@@ -489,6 +489,28 @@ describe('restrained surfaces (R7, R9)', () => {
     }
   })
 
+  it('leaves figures, protocols and progress words unboxed in every stylesheet, whatever the load order', () => {
+    const rules = [css, ...vueFiles(__dirname).flatMap((file) =>
+      [...readFileSync(file, 'utf8').matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((match) => match[1]!))]
+      .flatMap((sheet) => [...sheet.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{};]+)\{([^{}]*)\}/g)])
+    // Any state or tone of the class counts, e.g. `.node-type.strategy` or `.chip-btn.active .proxy-quick-count`.
+    for (const name of [
+      'node-type', 'delay', 'home-node-delay', 'home-group-delay', 'node-picker-delay-static', 'custom-node-delay', 'node-rank',
+      'proxy-quick-count', 'dns-history-count', 'search-match-count', 'custom-stat-pill',
+      'node-picker-state', 'node-switching-state', 'profile-sheet-state', 'apps-saving',
+      'home-welcome-steps li', 'reset-scope li', 'custom-error-source', 'backup-banner', 'web-login-badge',
+    ]) {
+      const target = new RegExp(`\\.${name}(\\.[\\w-]+)*\\)?$`)
+      const own = rules.filter(([, head]) => head!.split(',').some((part) => target.test(part.trim())))
+      expect(own.length, name).toBeGreaterThan(0)
+      for (const [, head, body] of own) {
+        for (const [, value] of body!.matchAll(/(?:^|[;\s])(?:background(?:-color)?|border|box-shadow):\s*([^;]+)/g)) {
+          expect(value!.trim(), head!.trim()).toMatch(/^(transparent|none|0)$/)
+        }
+      }
+    }
+  })
+
   it('badges only what needs attention and leaves the node picker summary unboxed', () => {
     // Accent badges are reserved for something left to do: an update, unsaved or not yet applied changes.
     const actionable = ["tr('更新')", "tr('待添加')", "tr('未保存')"]

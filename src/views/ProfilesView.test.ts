@@ -204,12 +204,17 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
 
     // An unreachable source turns the card to 更新失败 with an inline retry.
     const original = backend.refresh
-    backend.refresh = vi.fn(async () => {
-      throw new Error('订阅没有取回')
-    })
+    let fail!: (error: Error) => void
+    backend.refresh = vi.fn(() => new Promise<never>((_, reject) => { fail = reject }))
     void store.update('p2')
+    await flushPromises()
+    // Progress is a plain word; only states to handle are filled (R9).
+    expect(card().find('[data-testid="profile-status"]').attributes('data-status')).toBe('updating')
+    expect(card().find('[data-testid="profile-status"]').classes()).not.toContain('tag')
+    fail(new Error('订阅没有取回'))
     await settle(1500)
     expect(card().find('[data-testid="profile-status"]').attributes('data-status')).toBe('failed')
+    expect(card().find('[data-testid="profile-status"]').classes()).toEqual(expect.arrayContaining(['tag', 'danger']))
     expect(card().find('[data-testid="profile-status"]').text()).toBe('更新失败')
     backend.refresh = vi.fn(original)
     await card().find('[data-testid="retry-update"]').trigger('click')

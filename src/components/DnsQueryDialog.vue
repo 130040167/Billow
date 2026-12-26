@@ -712,9 +712,6 @@ onBeforeUnmount(() => {
 }
 
 .dns-history-count {
-  padding: 0 5px;
-  border-radius: var(--radius-pill);
-  background: var(--sunken);
   color: var(--text-3);
   font-size: max(var(--font-min), 11px);
 }

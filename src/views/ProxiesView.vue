@@ -2849,9 +2849,6 @@ onBeforeUnmount(() => {
 }
 .page.proxies .search-match-count {
   flex: none;
-  padding: 1px 7px;
-  border-radius: var(--radius-pill);
-  background: var(--sunken);
   color: var(--text-2);
   font-size: max(var(--font-min), 11px);
   font-variant-numeric: tabular-nums;
@@ -3834,22 +3831,13 @@ onBeforeUnmount(() => {
   font-size: var(--type-caption);
 }
 .page.proxies .node-rank {
-  display: inline-grid;
-  place-items: center;
-  min-width: 18px;
-  height: 18px;
   margin-right: 6px;
-  padding: 0 4px;
-  border-radius: 5px;
-  background: color-mix(in srgb, var(--text) 7%, transparent);
   color: var(--text-3);
   font-size: max(var(--font-min), 10.5px);
   font-weight: 600;
-  vertical-align: 1px;
 }
 .page.proxies .node.selected .node-rank {
-  background: var(--accent);
-  color: var(--on-accent);
+  color: var(--accent-ink);
 }
 .page.proxies .node.failed-node .node-rank {
   color: var(--poor-ink);
@@ -3870,9 +3858,6 @@ onBeforeUnmount(() => {
   text-align: right;
 }
 .page.proxies .node-meta .node-type {
-  display: inline;
-  padding: 0;
-  background: transparent;
   color: inherit;
   font-size: inherit;
   font-weight: inherit;
@@ -4002,10 +3987,7 @@ onBeforeUnmount(() => {
   flex: none;
   align-items: center;
   gap: 5px;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  background: var(--accent-soft);
-  color: var(--accent-ink);
+  color: var(--text-2);
   font-size: max(var(--font-min), 11px);
   font-weight: 600;
 }

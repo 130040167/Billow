@@ -1849,7 +1849,13 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(customHero.querySelector('[data-testid="custom-nodes-more"]')).not.toBeNull()
     expect(customHero.querySelector('[data-testid="open-custom-add"]')).toBeNull()
     expect(customHero.querySelector('[data-testid="open-landing-rules"]')).toBeNull()
-    expect(find('[data-testid="custom-nodes-more-badge"]').textContent?.trim()).toBe('1')
+    // The rule count is information, not something to handle: it shows inside the menu, not on the trigger (R9).
+    expect(customHero.querySelector('.menu-trigger-badge')).toBeNull()
+    find<HTMLButtonElement>('[data-testid="custom-nodes-more"]').click()
+    await nextTick()
+    expect(find('[data-testid="open-landing-rules"] .menu-badge').textContent?.trim()).toBe('1')
+    find<HTMLButtonElement>('[data-testid="custom-nodes-more"]').click()
+    await nextTick()
 
     const cardActions = find(`[data-custom-node="${node.id}"] .custom-node-actions`)
     expect(cardActions.querySelector(`[data-testid="toggle-custom-node-${node.id}"]`)).not.toBeNull()

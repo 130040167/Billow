@@ -2352,8 +2352,8 @@ watch(
           </div>
           <span
             v-if="profileStatus(profile)"
-            class="tag sm profile-status"
-            :class="profileStatus(profile)!.tone"
+            class="profile-status"
+            :class="profileStatus(profile)!.tone === 'accent' ? 'plain-tag' : ['tag', 'sm', profileStatus(profile)!.tone]"
             :data-status="profileStatus(profile)!.id"
             data-testid="profile-status"
           >{{ profileStatus(profile)!.label }}</span>

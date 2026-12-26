@@ -1527,6 +1527,7 @@ function onSearchKeydown(event: KeyboardEvent) {
   padding: 0 9px;
   border: 1px solid transparent;
   border-radius: var(--radius-pill);
+  background: var(--sunken);
   font-size: max(var(--font-min), 11.5px);
   font-weight: 640;
   font-variant-numeric: tabular-nums;

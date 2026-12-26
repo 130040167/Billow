@@ -732,9 +732,6 @@ onBeforeUnmount(() => {
 
 .custom-error-source {
   max-width: 100%;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--sunken);
   color: var(--text-2);
   font-size: max(var(--font-min), 11px);
 }

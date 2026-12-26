@@ -785,12 +785,6 @@ async function confirmDelete() {
             @click="moreOpen = !moreOpen"
           >
             <Icon name="more" :size="15" />
-            <span
-              v-if="activeRuleCount > 0"
-              class="menu-trigger-badge mono"
-              data-testid="custom-nodes-more-badge"
-              aria-hidden="true"
-            >{{ activeRuleCount }}</span>
           </button>
           <Menu
             :open="moreOpen"
@@ -995,7 +989,7 @@ async function confirmDelete() {
               </span>
               <span
                 v-if="tailscaleBadge(node)"
-                class="custom-node-delay"
+                class="custom-node-state"
                 :class="tailscaleBadge(node)!.tone"
                 :data-testid="`custom-node-ts-status-${node.id}`"
               >
@@ -1294,42 +1288,45 @@ async function confirmDelete() {
 </template>
 
 <style scoped>
-.custom-node-delay {
+.custom-node-delay,
+.custom-node-state {
   flex: none;
-  padding: 2px 7px;
-  border-radius: 999px;
-  border: 1px solid transparent;
   font-size: max(var(--font-min), 11px);
   font-weight: 620;
   font-variant-numeric: tabular-nums;
   line-height: 1.3;
-  background: var(--sunken);
   color: var(--text-2);
 }
 
-.custom-node-delay.good {
-  background: var(--good-soft);
-  border-color: color-mix(in srgb, var(--good) 22%, transparent);
+.custom-node-delay.good,
+.custom-node-state.good {
   color: var(--good-ink);
 }
 
 .custom-node-delay.fair {
-  background: var(--fair-soft);
-  border-color: color-mix(in srgb, var(--fair) 24%, transparent);
   color: var(--fair-ink);
 }
 
 .custom-node-delay.poor,
 .custom-node-delay.fail {
-  background: var(--poor-soft);
-  border-color: color-mix(in srgb, var(--poor) 24%, transparent);
   color: var(--poor-ink);
 }
 
-.custom-node-delay.info {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent);
+/* Filled only when the user has to sign in again or fix the node. */
+.custom-node-state.fair,
+.custom-node-state.poor {
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+}
+
+.custom-node-state.fair {
+  background: var(--fair-soft);
+  color: var(--fair-ink);
+}
+
+.custom-node-state.poor {
+  background: var(--poor-soft);
+  color: var(--poor-ink);
 }
 
 :global(.compact .custom-nodes-workspace .custom-hero-actions),

@@ -2619,8 +2619,6 @@ function backupTitle(item: RemoteBackup): string {
   gap: 8px;
   width: 100%;
   min-width: 0;
-  padding: 7px 10px;
-  border-radius: var(--radius-control);
 }
 .backup-banner > svg {
   flex: none;
@@ -2630,7 +2628,6 @@ function backupTitle(item: RemoteBackup): string {
   min-width: 0;
 }
 .backup-banner.ok {
-  background: var(--good-soft);
   color: var(--good-ink);
 }
 .backup-note {

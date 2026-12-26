@@ -461,10 +461,6 @@ watch(
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 9px;
-  border-radius: var(--radius-pill);
-  background: var(--surface-2);
-  border: 1px solid var(--card-border-subtle);
   white-space: nowrap;
 }
 
