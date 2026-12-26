@@ -2058,7 +2058,7 @@ async function saveAll() {
               </span>
               <span
                 v-if="rule.position === 'before_match'"
-                class="vr-meta-chip"
+                class="vr-meta-item"
                 data-testid="visual-rule-position-tag"
               >
                 {{ tr('兜底前') }}
@@ -2777,15 +2777,6 @@ async function saveAll() {
 }
 
 .vr-meta-item {
-  white-space: nowrap;
-}
-
-.vr-meta-chip {
-  padding: 0 6px;
-  border-radius: var(--radius-xs);
-  background: var(--surface-2);
-  color: var(--text-2);
-  font-size: max(var(--font-min), 11px);
   white-space: nowrap;
 }
 

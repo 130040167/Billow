@@ -355,7 +355,7 @@ watch(
             </span>
             <span v-if="appChangeState(app) === 'add'" class="tag accent sm">{{ tr('待添加') }}</span>
             <span v-else-if="appChangeState(app) === 'remove'" class="tag warn sm">{{ tr('待移除') }}</span>
-            <span v-else-if="app.exempted" class="tag ok sm">{{ tr('已豁免') }}</span>
+            <span v-else-if="app.exempted" class="plain-tag">{{ tr('已豁免') }}</span>
           </button>
         </li>
         <li v-if="virtual.tail.value > 0" class="uwp-spacer" aria-hidden="true" :style="{ height: `${virtual.tail.value}px` }" />

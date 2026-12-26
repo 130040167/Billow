@@ -1939,6 +1939,10 @@ textarea.input,
   font-weight: 500;
   white-space: nowrap;
 }
+.plain-tag > .icon {
+  margin-right: 4px;
+  vertical-align: -1.5px;
+}
 .chips {
   display: flex;
   flex-wrap: wrap;
@@ -4048,11 +4052,7 @@ html.compact[data-keyboard] .modal-foot {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 8px;
-  min-height: 46px;
-  padding: 6px 8px;
-  border-radius: 12px;
-  background: var(--surface-2);
-  border: 1px solid var(--card-border);
+  min-height: 32px;
   min-width: 0;
 }
 .node-picker-summary-body {
@@ -4062,7 +4062,6 @@ html.compact[data-keyboard] .modal-foot {
   flex: 1 1 150px;
   min-width: 0;
 }
-.node-picker-summary-body .tag,
 .node-picker-summary-body > .delay {
   flex: none;
 }

@@ -717,7 +717,7 @@ async function confirmDelete() {
     <div class="custom-workspace-bar">
       <div class="custom-workspace-status grow min0">
         <template v-if="store.customProfileActive.value">
-          <span class="tag accent sm" data-testid="custom-profile-active-badge">
+          <span class="plain-tag" data-testid="custom-profile-active-badge">
             {{ t('customNodes.standaloneActive') }}
           </span>
           <span class="muted small ellipsis">

@@ -189,11 +189,11 @@ const yamlFindHint = computed(() => {
           class="cfg-pipeline-summary small"
           data-testid="config-pipeline-summary"
         >
-          <span v-if="activeLibraryOverrides.length > 0" class="tag sm">
+          <span v-if="activeLibraryOverrides.length > 0" class="plain-tag">
             <Icon name="layers" :size="12" />
             {{ tr('覆写库 {0} 项', { 0: activeLibraryOverrides.length }) }}
           </span>
-          <span v-if="activeVisualRulesCount > 0" class="tag accent sm">
+          <span v-if="activeVisualRulesCount > 0" class="plain-tag">
             <Icon name="route" :size="12" />
             {{ tr('可视化规则 {0} 条', { 0: activeVisualRulesCount }) }}
           </span>
@@ -233,8 +233,8 @@ const yamlFindHint = computed(() => {
                   <span class="cfg-value" :class="{ muted: row.source === 'default' }" :title="row.title">
                     <template v-if="row.source === 'default'">{{ tr('默认 ·') }} </template><HighlightText :text="row.value" :query="query" />
                   </span>
-                  <span v-if="row.source === 'billow'" class="tag accent sm" :title="sourceTitle(row)">Billow</span>
-                  <span v-else-if="row.source === 'override'" class="tag sm" :title="sourceTitle(row)">{{ tr('覆写') }}</span>
+                  <span v-if="row.source === 'billow'" class="plain-tag" :title="sourceTitle(row)">Billow</span>
+                  <span v-else-if="row.source === 'override'" class="plain-tag" :title="sourceTitle(row)">{{ tr('覆写') }}</span>
                   <button
                     v-if="row.to"
                     type="button"
@@ -275,7 +275,7 @@ const yamlFindHint = computed(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 6px 14px;
   margin-bottom: 10px;
   padding: 0;
 }

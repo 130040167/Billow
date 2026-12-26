@@ -363,6 +363,9 @@ describe('Core workflow polish (R1–R2)', () => {
       const info = summary.find('.node-picker-summary-body')
       expect(info.text()).toContain('url-test')
       expect(info.find('[data-testid="node-picker-fixed-tag"]').text()).toBe('已固定')
+      // Group kind and pin are facts, not something to act on, so nothing here is badged (R9).
+      expect(body().find('[data-testid="picker-row-fixed"]').text()).toBe('已固定')
+      expect(body().findAll('[data-testid="home-node-picker"] .tag')).toHaveLength(0)
       expect(info.find('[data-testid="chain-path"]').text()).toContain('德国 02')
       // Actions sit in their own wrapping group so they never squeeze the chain out.
       const actions = summary.find('.node-picker-summary-actions')

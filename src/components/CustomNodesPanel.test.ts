@@ -361,6 +361,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(find('[data-testid="landing-preset-warning-ai"]').textContent).toContain('已停用')
     expect(find('[data-testid="landing-rule-warning-0"]').textContent).toContain('已停用')
     expect(find('[data-testid="landing-rule-target-tag-0"]').textContent).toContain('已停用')
+    expect(find('[data-testid="landing-rule-target-tag-0"]').className).toBe('tag warn')
 
     // Close, delete target node -> LandingRulesModal shows deleted target warning instead of fallback group
     find('[aria-label="关闭"]').click()
@@ -373,6 +374,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(find('[data-testid="landing-preset-warning-ai"]').textContent).toContain('已删除')
     expect(find('[data-testid="landing-rule-warning-0"]').textContent).toContain('已删除')
     expect(find('[data-testid="landing-rule-target-tag-0"]').textContent).toContain('已删除')
+    expect(find('[data-testid="landing-rule-target-tag-0"]').className).toBe('tag danger')
   })
 
   it('warns about affected chained nodes and landing rules before disabling or deleting a referenced node, and preserves missing dialer in edit modal (R1, R3)', async () => {

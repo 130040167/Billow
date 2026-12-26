@@ -97,7 +97,7 @@ function openExitIpTool() {
         >
           <span class="icon-pill"><Icon name="globe" :size="16" /></span>
           <div class="srow-main">
-            <span class="srow-title">{{ tr('服务可用性检测') }}<span v-if="services?.tag" class="tag sm" :class="services.tag.tone" :title="services.tag.title" data-testid="tool-service-tag">{{ services.tag.text }}</span></span>
+            <span class="srow-title">{{ tr('服务可用性检测') }}<span v-if="services?.tag" :class="services.tag.tone ? ['tag', 'sm', services.tag.tone] : 'plain-tag tool-note'" :title="services.tag.title" data-testid="tool-service-tag">{{ services.tag.text }}</span></span>
             <span class="srow-desc" data-testid="tool-service-recent">{{ services?.text ?? tr('ChatGPT、Netflix 等能否使用') }}</span>
           </div>
           <Icon name="chevron-right" :size="16" class="srow-chevron" />
@@ -112,7 +112,7 @@ function openExitIpTool() {
         >
           <span class="icon-pill"><Icon name="shield" :size="16" /></span>
           <div class="srow-main">
-            <span class="srow-title">{{ tr('泄漏检测') }}<span v-if="leak?.tag" class="tag sm" :class="leak.tag.tone" :title="leak.tag.title" data-testid="tool-leak-tag">{{ leak.tag.text }}</span></span>
+            <span class="srow-title">{{ tr('泄漏检测') }}<span v-if="leak?.tag" :class="leak.tag.tone ? ['tag', 'sm', leak.tag.tone] : 'plain-tag tool-note'" :title="leak.tag.title" data-testid="tool-leak-tag">{{ leak.tag.text }}</span></span>
             <span class="srow-desc" data-testid="tool-leak-recent">{{ leak?.text ?? tr('检查 DNS、IPv6 与 WebRTC') }}</span>
           </div>
           <Icon name="chevron-right" :size="16" class="srow-chevron" />
@@ -127,7 +127,7 @@ function openExitIpTool() {
         >
           <span class="icon-pill"><Icon name="url-test" :size="16" /></span>
           <div class="srow-main">
-            <span class="srow-title">{{ tr('带宽测速') }}<span v-if="bandwidth?.tag" class="tag sm" :class="bandwidth.tag.tone" :title="bandwidth.tag.title" data-testid="tool-bandwidth-tag">{{ bandwidth.tag.text }}</span></span>
+            <span class="srow-title">{{ tr('带宽测速') }}<span v-if="bandwidth?.tag" :class="bandwidth.tag.tone ? ['tag', 'sm', bandwidth.tag.tone] : 'plain-tag tool-note'" :title="bandwidth.tag.title" data-testid="tool-bandwidth-tag">{{ bandwidth.tag.text }}</span></span>
             <span class="srow-desc" data-testid="tool-bandwidth-recent">{{ bandwidth?.text ?? tr('下载与上传速度') }}</span>
           </div>
           <Icon name="chevron-right" :size="16" class="srow-chevron" />
@@ -144,16 +144,8 @@ function openExitIpTool() {
   gap: 16px;
 }
 
-.tools-sections .sgroup-card {
-  background: var(--card-bg);
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-shadow), var(--card-highlight);
-}
-
-.tools-sections .icon-pill.cat-icon {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
+.tool-note {
+  margin-left: 6px;
 }
 
 .tools-offline {

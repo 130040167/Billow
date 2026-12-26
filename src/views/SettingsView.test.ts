@@ -1436,6 +1436,9 @@ describe('SettingsView & panes (T7)', () => {
       expect(set).toHaveBeenCalledWith(true, false)
       expect(wrapper.get('[data-testid="kill-switch-toggle"]').attributes('aria-checked')).toBe('true')
       expect(wrapper.find('[data-testid="kill-switch-lan-toggle"]').exists()).toBe(true)
+      // What a safety switch still lets through stays spelled out, once.
+      expect(wrapper.get('[data-testid="kill-switch-lan-setting"]').text()).toContain('阻断期间仍可访问打印机、NAS 等局域网设备')
+      expect(row.text()).not.toContain('打印机')
 
       // Turning it off needs no confirmation.
       await wrapper.get('[data-testid="kill-switch-toggle"]').trigger('click')

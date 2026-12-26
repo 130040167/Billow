@@ -255,26 +255,26 @@ function openTool(open: () => void) {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 6px;
+  gap: 4px 12px;
   margin-top: 2px;
 }
 .exit-sheet-chip {
-  padding: 2px 9px;
-  border-radius: var(--radius-pill);
-  background: var(--sunken);
   color: var(--text-2);
   font-size: var(--type-caption);
   font-weight: 560;
 }
 .exit-sheet-chip.risk-low {
-  background: var(--good-soft);
   color: var(--good-ink);
 }
 .exit-sheet-chip.risk-medium {
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
   background: var(--fair-soft);
   color: var(--fair-ink);
 }
 .exit-sheet-chip.risk-high {
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
   background: var(--poor-soft);
   color: var(--poor-ink);
 }

@@ -221,8 +221,6 @@ const HIDDEN_DESCRIPTIONS: [id: string, zh: string[], en: string[], ctx?: keyof 
   ['tun-dns-hijack', ['DNS 查询交给内核'], ['queries']],
   ['tun-route-exclude', ['绕过 TUN', '192.168.0.0/16'], ['192.168.0.0/16', 'bypass']],
   ['desktop-app-split', ['进程名', '排除直连', '仅代理指定应用'], ['process']],
-  ['kill-switch', ['打印机', 'NAS', '局域网', '设备'], ['printer']],
-  ['kill-switch-vpn', ['打印机', 'NAS', '局域网', '设备'], ['printer'], 'android'],
   ['lan-access', ['访问认证', '允许的设备'], ['authentication']],
   ['extra-ports', ['SOCKS', 'HTTP 端口', '出口网卡', '路由标记'], ['routing mark']],
   ['ipv6', ['解析并连接 IPv6'], ['IPv6']],

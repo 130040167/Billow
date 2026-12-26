@@ -489,6 +489,20 @@ describe('restrained surfaces (R7, R9)', () => {
     }
   })
 
+  it('badges only what needs attention and leaves the node picker summary unboxed', () => {
+    // Accent badges are reserved for something left to do: an update, unsaved or not yet applied changes.
+    const actionable = ["tr('更新')", "tr('待添加')", "tr('未保存')"]
+    const decorative = sourceFiles(__dirname, ['.vue']).flatMap((file) =>
+      [...readFileSync(file, 'utf8').matchAll(/<span\b[^\n]*? class="tag(?: [^"]*)?"[^\n]*/g)]
+        .map(([line]) => line)
+        .filter((line) => !/class="tag[^"]*\b(warn|danger)\b/.test(line) && !actionable.some((text) => line.includes(text)))
+        .map((line) => `${file}: ${line}`))
+    expect(decorative).toEqual([])
+    const summary = bodiesOf('.node-picker-summary')
+    expect(summary.length).toBeGreaterThan(0)
+    for (const body of summary) expect(body).not.toMatch(/(^|[;\s])(background|border|border-radius|padding):/)
+  })
+
   it('leaves the profiles header on one line at every desktop width', () => {
     expect(css).not.toMatch(/\.page\.profiles \.page-head[^{}]*\{[^{}]*flex-(wrap: wrap|basis: 100%)/)
   })

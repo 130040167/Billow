@@ -428,7 +428,7 @@ watch(
           <span class="app-text">
             <span class="app-name-row">
               <strong class="ellipsis">{{ app.name }}</strong>
-              <span v-if="app.system" class="tag sm app-sys-tag">{{ tr('系统') }}</span>
+              <span v-if="app.system" class="plain-tag">{{ tr('系统') }}</span>
             </span>
             <span class="muted small mono ellipsis">{{ app.package_name }}</span>
           </span>
@@ -479,11 +479,6 @@ watch(
 .app-name-row > strong {
   flex: 0 1 auto;
   min-width: 0;
-}
-
-.app-sys-tag {
-  flex: none;
-  margin-left: 0;
 }
 
 :global(.apps-toolbar .chip-btn) {

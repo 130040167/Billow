@@ -536,7 +536,7 @@ onBeforeUnmount(() => {
 
       <section v-if="preview.parsed.length > 0" class="custom-preview-box" data-testid="custom-import-preview">
         <header class="custom-preview-head">
-          <span class="tag ok sm">{{ t('customNodes.import.previewReady', { count: preview.parsed.length }) }}</span>
+          <span class="plain-tag">{{ t('customNodes.import.previewReady', { count: preview.parsed.length }) }}</span>
           <span v-if="preview.errors.length > 0" class="tag warn sm">
             {{ t('customNodes.import.previewErrors', { count: preview.errors.length }) }}
           </span>
@@ -583,7 +583,7 @@ onBeforeUnmount(() => {
               <div class="custom-route-card-head">
                 <span class="custom-route-card-icon chain"><Icon name="globe" :size="14" /></span>
                 <strong>{{ tr('链式落地') }}</strong>
-                <span v-if="hasSubscription" class="tag accent sm">{{ tr('推荐') }}</span>
+                <span v-if="hasSubscription" class="plain-tag">{{ tr('推荐') }}</span>
                 <span class="custom-route-card-check" aria-hidden="true">
                   <Icon v-if="isChainedMode" name="check" :size="11" />
                 </span>
@@ -608,7 +608,7 @@ onBeforeUnmount(() => {
               <div class="custom-route-card-head">
                 <span class="custom-route-card-icon direct"><Icon name="zap" :size="14" /></span>
                 <strong>{{ tr('直连出口') }}</strong>
-                <span v-if="!hasSubscription" class="tag accent sm">{{ tr('推荐') }}</span>
+                <span v-if="!hasSubscription" class="plain-tag">{{ tr('推荐') }}</span>
                 <span class="custom-route-card-check" aria-hidden="true">
                   <Icon v-if="!isChainedMode" name="check" :size="11" />
                 </span>

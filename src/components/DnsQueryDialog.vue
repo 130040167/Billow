@@ -275,7 +275,7 @@ function compareVerdict(result: DnsCompareResult): { tone: string; label: string
   if (result.differs) return { tone: 'warn', label: tr('存在差异'), testid: 'dns-compare-differs' }
   if (sides.includes('failed')) return { tone: 'warn', label: tr('无法对照'), testid: 'dns-compare-failed' }
   if (sides[0] !== sides[1]) return { tone: 'warn', label: tr('存在差异'), testid: 'dns-compare-differs' }
-  return { tone: sides[0] === 'missing' ? '' : 'ok', label: tr('结果一致'), testid: 'dns-compare-consistent' }
+  return { tone: '', label: tr('结果一致'), testid: 'dns-compare-consistent' }
 }
 
 function compareReason(result: DnsCompareResult): string {
@@ -468,8 +468,8 @@ onBeforeUnmount(() => {
           <Icon name="alert" :size="13" /> {{ entry.qtype }} · {{ tr(entry.failure) }}
         </p>
         <div v-else-if="entry.compare" class="dns-conclusion">
-          <span class="tag sm" :class="compareVerdict(entry.compare).tone" :data-testid="compareVerdict(entry.compare).testid">{{ compareVerdict(entry.compare).label }}</span>
-          <span v-if="entry.compare.fake_ip_detected" class="tag accent sm" data-testid="dns-compare-fakeip">{{ tr('命中 FakeIP') }}</span>
+          <span :class="compareVerdict(entry.compare).tone ? ['tag', compareVerdict(entry.compare).tone] : 'plain-tag'" :data-testid="compareVerdict(entry.compare).testid">{{ compareVerdict(entry.compare).label }}</span>
+          <span v-if="entry.compare.fake_ip_detected" class="plain-tag" data-testid="dns-compare-fakeip">{{ tr('命中 FakeIP') }}</span>
           <span class="small">{{ entry.qtype }} · {{ compareReason(entry.compare) }}</span>
         </div>
         <p v-else-if="entry.single" class="muted small dns-meta" data-testid="dns-query-meta">

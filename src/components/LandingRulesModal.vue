@@ -474,11 +474,9 @@ async function submit() {
                 <div class="custom-domain-main">
                   <span class="mono grow min0 ellipsis">{{ item.pattern }}</span>
                   <span
-                    class="tag sm"
-                    :class="{
-                      danger: targetStatus(item.target).issue === 'missing',
-                      warn: targetStatus(item.target).issue === 'disabled',
-                    }"
+                    :class="targetStatus(item.target).issue
+                      ? ['tag', targetStatus(item.target).issue === 'missing' ? 'danger' : 'warn']
+                      : 'plain-tag'"
                     :data-testid="`landing-rule-target-tag-${index}`"
                   >
                     {{ targetStatus(item.target).label }}

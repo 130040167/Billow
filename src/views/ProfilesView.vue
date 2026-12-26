@@ -2593,7 +2593,7 @@ watch(
             <label class="pf-field">
               <span class="pf-label-row">
                 <span class="pf-label">{{ tr('名称') }}</span>
-                <span v-if="editFieldStatus('name') === 'saved'" class="tag ok sm" data-testid="field-state-name"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                <span v-if="editFieldStatus('name') === 'saved'" class="plain-tag" data-testid="field-state-name"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
                 <span v-else-if="editFieldStatus('name') === 'failed'" class="tag danger sm" data-testid="field-state-name"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
                 <span v-else-if="editFieldStatus('name') === 'pending'" class="tag warn sm" data-testid="field-state-name"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
               </span>
@@ -2616,7 +2616,7 @@ watch(
             <label v-if="editing.kind === 'subscription'" class="pf-field">
               <span class="pf-label-row">
                 <span class="pf-label">{{ tr('订阅链接') }}</span>
-                <span v-if="editFieldStatus('url') === 'saved'" class="tag ok sm" data-testid="field-state-url"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                <span v-if="editFieldStatus('url') === 'saved'" class="plain-tag" data-testid="field-state-url"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
                 <span v-else-if="editFieldStatus('url') === 'failed'" class="tag danger sm" data-testid="field-state-url"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
                 <span v-else-if="editFieldStatus('url') === 'pending'" class="tag warn sm" data-testid="field-state-url"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
               </span>
@@ -2646,7 +2646,7 @@ watch(
               <div class="pf-row" data-testid="profile-interval-field">
                 <span class="pf-row-text">
                   <span class="pf-row-title">{{ tr('自动更新') }}</span>
-                  <span v-if="editFieldStatus('interval') === 'saved'" class="tag ok sm" data-testid="field-state-interval"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                  <span v-if="editFieldStatus('interval') === 'saved'" class="plain-tag" data-testid="field-state-interval"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
                   <span v-else-if="editFieldStatus('interval') === 'failed'" class="tag danger sm" data-testid="field-state-interval"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
                   <span v-else-if="editFieldStatus('interval') === 'pending'" class="tag warn sm" data-testid="field-state-interval"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
                 </span>
@@ -2664,7 +2664,7 @@ watch(
                 <span class="pf-row-text">
                   <span class="pf-row-title">
                     {{ tr('更新后自动测速') }}
-                    <span v-if="editFieldStatus('auto') === 'saved'" class="tag ok sm" data-testid="field-state-auto"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                    <span v-if="editFieldStatus('auto') === 'saved'" class="plain-tag" data-testid="field-state-auto"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
                     <span v-else-if="editFieldStatus('auto') === 'failed'" class="tag danger sm" data-testid="field-state-auto"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
                     <span v-else-if="editFieldStatus('auto') === 'pending'" class="tag warn sm" data-testid="field-state-auto"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
                   </span>
@@ -2720,14 +2720,14 @@ watch(
             <summary class="pf-group-title pf-fold-summary">
               <Icon name="chevron-right" :size="13" class="pf-fold-chevron" />
               <span class="grow">{{ tr('高级') }}</span>
-              <span v-if="editing.age_recipients.length && !ageClear" class="tag sm">{{ tr('已配置私钥') }}</span>
-              <span v-if="form.userAgent.trim()" class="tag accent sm">{{ tr('已自定义 UA') }}</span>
+              <span v-if="editing.age_recipients.length && !ageClear" class="plain-tag">{{ tr('已配置私钥') }}</span>
+              <span v-if="form.userAgent.trim()" class="plain-tag">{{ tr('已自定义 UA') }}</span>
             </summary>
             <div class="pf-card">
               <div class="pf-field age-field" data-testid="age-field">
                 <span class="pf-label-row">
                   <span class="pf-label">{{ tr('age 私钥') }}</span>
-                  <span v-if="editFieldStatus('age') === 'saved'" class="tag ok sm" data-testid="field-state-age"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                  <span v-if="editFieldStatus('age') === 'saved'" class="plain-tag" data-testid="field-state-age"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
                   <span v-else-if="editFieldStatus('age') === 'failed'" class="tag danger sm" data-testid="field-state-age"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
                   <span v-else-if="editFieldStatus('age') === 'pending'" class="tag warn sm" data-testid="field-state-age"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
                 </span>
@@ -2783,7 +2783,7 @@ watch(
               <label class="pf-field">
                 <span class="pf-label-row">
                   <span class="pf-label">User-Agent</span>
-                  <span v-if="editFieldStatus('userAgent') === 'saved'" class="tag ok sm" data-testid="field-state-userAgent"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                  <span v-if="editFieldStatus('userAgent') === 'saved'" class="plain-tag" data-testid="field-state-userAgent"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
                   <span v-else-if="editFieldStatus('userAgent') === 'failed'" class="tag danger sm" data-testid="field-state-userAgent"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
                   <span v-else-if="editFieldStatus('userAgent') === 'pending'" class="tag warn sm" data-testid="field-state-userAgent"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
                 </span>
@@ -2970,7 +2970,7 @@ watch(
           <li v-for="(step, idx) in preview.steps" :key="`${step.source_id}-${idx}`" class="preview-step-row small">
             <div class="preview-step-head">
               <strong>{{ step.name }}</strong>
-              <span class="tag sm mono">{{ step.kind }}</span>
+              <span class="plain-tag mono">{{ step.kind }}</span>
               <span v-if="step.skipped_reason" class="tag warn sm">{{ step.skipped_reason }}</span>
               <span v-if="step.error" class="tag danger sm">{{ step.error }}</span>
             </div>
@@ -3090,7 +3090,7 @@ watch(
               <span class="pipeline-keys">
                 {{ tr('变更键') }}:
                 <template v-if="activePipelineStage.changed_keys.length">
-                  <span v-for="key in activePipelineStage.changed_keys" :key="key" class="tag sm mono">{{ key }}</span>
+                  <span v-for="key in activePipelineStage.changed_keys" :key="key" class="plain-tag mono">{{ key }}</span>
                 </template>
                 <span v-else>{{ tr('无变更') }}</span>
               </span>
@@ -3104,7 +3104,7 @@ watch(
               <li v-for="(step, idx) in activePipelineStage.steps" :key="`${step.source_id}-${idx}`" class="preview-step-row small">
                 <div class="preview-step-head">
                   <strong>{{ step.name }}</strong>
-                  <span class="tag sm mono">{{ step.kind }}</span>
+                  <span class="plain-tag mono">{{ step.kind }}</span>
                   <span v-if="step.skipped_reason" class="tag warn sm">{{ step.skipped_reason }}</span>
                   <span v-if="step.error" class="tag danger sm">{{ step.error }}</span>
                 </div>

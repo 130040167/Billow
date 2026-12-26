@@ -85,6 +85,7 @@ onMounted(() => {
     v-if="enabled && supported"
     nested
     :title="tr('阻断时允许局域网')"
+    :description="tr('阻断期间仍可访问打印机、NAS 等局域网设备')"
     data-testid="kill-switch-lan-setting"
   >
     <Toggle
