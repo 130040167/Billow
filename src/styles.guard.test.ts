@@ -465,3 +465,31 @@ describe('design system & stylesheet guards', () => {
     expect(uiShots).toMatch(/desktop \? store\.go\('diagnostics'\) : store\.openSettings\('tools'\)/)
   })
 })
+
+describe('restrained surfaces (R7, R9)', () => {
+  const css = sourceFiles(join(__dirname, 'styles'), ['.css']).map((file) => readFileSync(file, 'utf8')).join('\n')
+  const bodiesOf = (selector: string) =>
+    [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+      .filter(([, head]) => head!.split(',').some((part) => part.trim().endsWith(selector)))
+      .map(([, , body]) => body!)
+
+  it('draws page and row icons without a tile', () => {
+    for (const icon of ['.icon-pill', '.srow-icon', '.list-row-icon', '.cat-icon', '.sub-icon', '.group-icon', '.group-row-icon', '.home-node-badge', '.provider-glyph', '.geo-glyph', '.kernel-mark']) {
+      const bodies = bodiesOf(icon)
+      expect(bodies.length, icon).toBeGreaterThan(0)
+      for (const body of bodies) expect(body, icon).not.toMatch(/(^|[;\s])(background|border|box-shadow):/)
+    }
+  })
+
+  it('keeps informational counts and tags as plain text', () => {
+    for (const text of ['.plain-tag', '.count-pill', '.srow-badge', '.menu-badge', '.select-trigger-hint', '.chain-step-role', '.custom-proto-chip', '.diag-region-pill']) {
+      const bodies = bodiesOf(text)
+      expect(bodies.length, text).toBeGreaterThan(0)
+      for (const body of bodies) expect(body, text).not.toMatch(/(^|[;\s])(background|border):/)
+    }
+  })
+
+  it('leaves the profiles header on one line at every desktop width', () => {
+    expect(css).not.toMatch(/\.page\.profiles \.page-head[^{}]*\{[^{}]*flex-(wrap: wrap|basis: 100%)/)
+  })
+})

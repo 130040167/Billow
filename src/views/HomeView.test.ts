@@ -723,7 +723,7 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
 
     // home.css abolishes wispy --hero-glow washes and scrolling backdrop-filter overhead,
     // honors >=44pt mobile touch targets,
-    // and scopes the telemetry live divider strictly when a preceding node row exists.
+    // and separates the node row from live traffic with space instead of a divider (R9).
     const { readFileSync } = await import('node:fs')
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
     expect(css).not.toContain('var(--hero-glow)')
@@ -731,8 +731,7 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
     expect(css).toMatch(/\.compact \.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
     expect(css).toMatch(/:root\[data-platform='ios'\] \.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
     expect(css).toMatch(/:root\[data-platform='android'\] \.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
-    expect(css).toMatch(/\.home-telemetry > \* \+ \.home-telemetry-live\s*\{[^}]*border-top:/s)
-    expect(css).not.toMatch(/^\.home-telemetry-live\s*\{[^}]*border-top:/ms)
+    expect(css).not.toMatch(/\.home-telemetry-live\s*\{[^}]*border-top:/s)
     expect(controlCenter.find('.home-takeover-cell > .home-takeover-head').exists()).toBe(true)
     expect(controlCenter.find('.home-takeover-cell > .home-takeover-sub').exists()).toBe(true)
   })
@@ -946,7 +945,8 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
     expect(css).toMatch(/\.home-groups \.group-row-now \.chain-exit\s*\{[^}]*text-overflow:\s*ellipsis;/s)
     expect(css).toMatch(/\.home-node-name \.chain-exit\s*\{[^}]*text-overflow:\s*ellipsis;/s)
     expect(css).toMatch(/\.home-node-text\s*\{[^}]*min-width:\s*0;/s)
-    expect(css).toMatch(/\.home-groups \.group-row-icon\.has-icon\s*\{[^}]*background:\s*var\(--surface-solid\)/s)
+    // Group icons, configured ones included, sit on the row without a tile of their own (R7).
+    expect(css).not.toMatch(/\.group-row-icon[^{}]*\{[^}]*background/s)
   })
 
   it('keeps compact mobile proxy groups clean (pinned first, max 3, no pin/type/empty-delay clutter) and opens NodePickerModal', async () => {

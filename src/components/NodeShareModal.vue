@@ -861,10 +861,7 @@ async function copyYaml() {
   flex-direction: column;
   align-items: center;
   gap: 10px;
-  padding: 16px 14px 12px;
-  border-radius: 14px;
-  background: var(--sunken);
-  border: 1px solid var(--border);
+  padding: 0;
 }
 
 .node-share-qr-frame {
@@ -930,15 +927,11 @@ async function copyYaml() {
 .node-detail-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-  gap: 8px;
+  gap: 12px 16px;
   margin: 0;
 }
 
 .node-detail-cell {
-  padding: 8px 10px;
-  border-radius: var(--radius-control);
-  background: var(--sunken);
-  border: 1px solid var(--border);
   min-width: 0;
 }
 
@@ -957,9 +950,6 @@ async function copyYaml() {
 
 .node-detail-params {
   margin: 0;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--border);
-  background: var(--sunken);
   max-height: 180px;
   overflow-y: auto;
 }
@@ -969,8 +959,8 @@ async function copyYaml() {
   align-items: baseline;
   justify-content: space-between;
   gap: 12px;
-  padding: 6px 10px;
-  border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  padding: 6px 0;
+  border-bottom: 1px solid var(--separator);
 }
 
 .node-detail-param-row:last-child {

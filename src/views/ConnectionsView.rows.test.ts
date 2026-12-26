@@ -369,6 +369,36 @@ describe('ConnectionsView text-only list (R5)', () => {
     expect(ids(wrapper)).toEqual(['a'])
   })
 
+  it('keeps the outbound filter in force and uncounted labels in the phone scope row while the state changes', async () => {
+    const { wrapper, store } = await mountConnections(traffic(), true)
+    store.closedConnections.value = traffic().map((row) => ({ ...row, id: `old-${row.id}`, closed_at_ms: Date.now() }))
+    await flushPromises()
+    const scope = wrapper.get('[data-testid="connection-scope"]')
+    // Counts live in the summary line, so all six choices fit one 390px row.
+    expect(scope.text()).not.toMatch(/\d/)
+    await scope.get('[data-value="reject"]').trigger('click')
+    for (const [state, id] of [['closed', 'old-c'], ['active', 'c']]) {
+      await scope.get(`[data-value="${state}"]`).trigger('click')
+      expect(scope.get('[data-testid="connection-route-filter"] .segment.active').attributes('data-value')).toBe('reject')
+      expect(ids(wrapper)).toEqual([id])
+    }
+    const css = readFileSync(`${process.cwd()}/src/styles/views/tools.css`, 'utf8')
+    expect(css).toMatch(/\.compact \.conn-toolbar \.conn-scope\s*\{[^}]*flex:\s*1 1 100%/)
+  })
+
+  it('sorts phone cards, grouped ones included, from ···', async () => {
+    const { wrapper } = await mountConnections(traffic(), true)
+    await sortBy(wrapper, 'upload')
+    expect(ids(wrapper)).toEqual(['b', 'c', 'a'])
+    await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+    await flushPromises()
+    document.querySelector<HTMLElement>('[data-testid="connection-view-mode"] [data-value="domain"]')!.click()
+    await flushPromises()
+    await sortBy(wrapper, 'upload')
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+    expect(wrapper.get('[data-testid="connection-sort-menu"] .menu-badge').text()).toBe('累计上传 ↓')
+  })
+
   it('keeps column widths saved while the total columns still existed', async () => {
     localStorage.setItem('billow:cols:connections', JSON.stringify({ host: 300, process: 100, rule: 140, chain: 180, speed: 100, download: 170, upload: 160, time: 60 }))
     const { wrapper } = await mountConnections(traffic())

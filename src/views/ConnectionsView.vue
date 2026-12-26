@@ -11,7 +11,6 @@ import Menu, { type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import PageToolbar from '../components/PageToolbar.vue'
 import Segmented from '../components/Segmented.vue'
-import SelectField from '../components/SelectField.vue'
 import {
   compareText,
   connectionRules,
@@ -303,7 +302,7 @@ const viewModeOptions = computed<{ id: ViewMode; label: string }[]>(() => [
   { id: 'domain', label: tr('按域名') },
 ])
 
-/** On phones the group scrolls sideways; a new choice in either half is kept fully visible. */
+/** Phones narrower than the group scroll it sideways; a new choice, and an outbound filter in force, stay visible. */
 const scopeGroup = ref<HTMLElement | null>(null)
 function revealScope(testId: string) {
   const group = scopeGroup.value
@@ -315,7 +314,10 @@ function revealScope(testId: string) {
   if (left < group.scrollLeft) group.scrollLeft = Math.max(0, left)
   else if (right > group.scrollLeft + group.clientWidth) group.scrollLeft = right - group.clientWidth
 }
-watch(tab, () => revealScope('connection-tab'), { flush: 'post' })
+watch(tab, () => {
+  revealScope('connection-tab')
+  if (routeFilter.value !== 'all') revealScope('connection-route-filter')
+}, { flush: 'post' })
 watch(routeFilter, () => revealScope('connection-route-filter'), { flush: 'post' })
 
 function toggleFiltersDrawer() {
@@ -540,6 +542,14 @@ function networkOf(row: ConnectionRow): string {
   return (row.network || 'tcp').trim().toLowerCase()
 }
 
+/**
+ * A filter choice with its count. Phones drop the counts so state and outbound fit one row
+ * (the summary line carries the total); the shared key keeps the wording the same either way.
+ */
+function countLabel(key: string, count: number): string {
+  return tr(key, { 0: props.compact || !count ? '' : count }).trim()
+}
+
 const routeCounts = computed(() => {
   const counts = { proxy: 0, direct: 0, reject: 0 }
   for (const row of sourceRows.value) {
@@ -550,9 +560,9 @@ const routeCounts = computed(() => {
 
 const routeOptions = computed<{ id: RouteFilter; label: string }[]>(() => [
   { id: 'all', label: tr('全部') },
-  { id: 'proxy', label: routeCounts.value.proxy ? tr('代理 {0}', { 0: routeCounts.value.proxy }) : tr('代理') },
-  { id: 'direct', label: routeCounts.value.direct ? tr('直连 {0}', { 0: routeCounts.value.direct }) : tr('直连') },
-  { id: 'reject', label: routeCounts.value.reject ? tr('拦截 {0}', { 0: routeCounts.value.reject }) : tr('拦截') },
+  { id: 'proxy', label: countLabel('代理 {0}', routeCounts.value.proxy) },
+  { id: 'direct', label: countLabel('直连 {0}', routeCounts.value.direct) },
+  { id: 'reject', label: countLabel('拦截 {0}', routeCounts.value.reject) },
 ])
 
 const protocolCounts = computed(() => {
@@ -1343,17 +1353,9 @@ const hiddenRows = computed(() =>
   tab.value === 'active' ? Math.max(0, displayTotal.value - activeSourceRows.value.length) : 0,
 )
 
-/** Phone sort lives in a sheet next to the scope switch; the "按" prefix keeps the trigger self-explaining. */
-const sortOptions = computed(() =>
-  (tab.value === 'closed' ? CLOSED_SORTS : SORTS).map((item) => ({ value: item.id, label: tr('按{0}', { 0: item.label }) })),
-)
-const aggSortOptions = computed(() =>
-  (tab.value === 'closed' ? AGG_CLOSED_SORTS : AGG_SORTS).map((item) => ({ value: item.id, label: tr('按{0}', { 0: item.label }) })),
-)
-
 const tabOptions = computed<{ id: ConnTab; label: string }[]>(() => [
-  { id: 'active', label: tr('活动 {0}', { 0: displayTotal.value }) },
-  { id: 'closed', label: closedRows.value.length ? tr('已关闭 {0}', { 0: closedRows.value.length }) : tr('已关闭') },
+  { id: 'active', label: countLabel('活动 {0}', displayTotal.value) },
+  { id: 'closed', label: countLabel('已关闭 {0}', closedRows.value.length) },
 ])
 
 const showToolbar = computed(
@@ -2311,13 +2313,18 @@ async function exportCurrentView(format: 'csv' | 'json') {
   }
 }
 
-/** Desktop sort choices, including the cumulative totals that have no column of their own. */
+/** Sort choices, including the cumulative totals that have no column of their own; the badge names the current one. */
 const sortMenuItem = computed<MenuItem>(() => {
-  const labelOf = (item: { id: SortKey; label: string }) =>
+  const grouped = viewMode.value !== 'details'
+  const closed = tab.value === 'closed'
+  const options: { id: string; label: string }[] = grouped
+    ? closed ? AGG_CLOSED_SORTS : AGG_SORTS
+    : closed ? CLOSED_SORTS : SORTS
+  const labelOf = (item: { id: string; label: string }) =>
     item.id === 'download' ? tr('累计下载') : item.id === 'upload' ? tr('累计上传') : item.label
-  const options = tab.value === 'closed' ? CLOSED_SORTS : SORTS
-  const arrow = sortDir.value === 'asc' ? '↑' : '↓'
-  const current = options.find((item) => item.id === sortKey.value)
+  const key: string = grouped ? aggSortKey.value : sortKey.value
+  const arrow = (grouped ? aggSortDir.value : sortDir.value) === 'asc' ? '↑' : '↓'
+  const current = options.find((item) => item.id === key)
   return {
     id: 'sort',
     label: tr('排序方式'),
@@ -2327,8 +2334,8 @@ const sortMenuItem = computed<MenuItem>(() => {
     children: options.map((item) => ({
       id: `sort:${item.id}`,
       label: labelOf(item),
-      checked: item.id === sortKey.value,
-      badge: item.id === sortKey.value ? arrow : undefined,
+      checked: item.id === key,
+      badge: item.id === key ? arrow : undefined,
       testId: `connection-sort-option-${item.id}`,
     })),
   }
@@ -2336,7 +2343,8 @@ const sortMenuItem = computed<MenuItem>(() => {
 
 const moreItems = computed<MenuItem[]>(() => {
   const items: MenuItem[] = []
-  const sortable = !props.compact && viewMode.value === 'details'
+  // The desktop grouped table sorts by every total from its headers; phone cards have none.
+  const sortable = props.compact || viewMode.value === 'details'
   if (sortable) items.push(sortMenuItem.value)
   const noRowsReason = isFiltered.value
     ? tr('没有匹配的连接')
@@ -2410,7 +2418,11 @@ const moreItems = computed<MenuItem[]>(() => {
 function onMore(item: MenuItem) {
   mobileMoreOpen.value = false
   // Same as a column header: choosing the current key again reverses the order.
-  if (item.id.startsWith('sort:')) toggleColumnSort(item.id.slice('sort:'.length) as SortKey)
+  if (item.id.startsWith('sort:')) {
+    const key = item.id.slice('sort:'.length)
+    if (viewMode.value === 'details') toggleColumnSort(key as SortKey)
+    else toggleAggSort(key as AggregateSortKey)
+  }
   else if (item.id === 'export-csv') void exportCurrentView('csv')
   else if (item.id === 'export-json') void exportCurrentView('json')
   else if (item.id === 'reset-cols') connCols.resetAll()
@@ -2556,29 +2568,6 @@ function onMore(item: MenuItem) {
           size="sm"
           :label="tr('查看方式')"
           data-testid="connection-view-mode"
-        />
-        <!-- The desktop table sorts from its column headers; the ··· menu adds the cumulative totals. Phone cards pair sort with the filter group. -->
-        <SelectField
-          v-if="compact && viewMode === 'details'"
-          :model-value="sortKey"
-          :options="sortOptions"
-          sheet
-          size="sm"
-          :label="tr('排序方式')"
-          class="conn-sort"
-          data-testid="connection-sort"
-          @update:model-value="(key) => setSort(key as SortKey)"
-        />
-        <SelectField
-          v-else-if="compact"
-          :model-value="aggSortKey"
-          :options="aggSortOptions"
-          sheet
-          size="sm"
-          :label="tr('排序方式')"
-          class="conn-sort"
-          data-testid="connection-agg-sort"
-          @update:model-value="(key) => setAggSort(key as AggregateSortKey)"
         />
       </template>
       <template v-if="showToolbar && (hasFilterTrigger || (!compact && isFiltered))" #actions>
@@ -3319,7 +3308,7 @@ function onMore(item: MenuItem) {
           </dd>
           <dd v-else class="mono detail-val-row">
             <span>{{ entry.value }}</span>
-            <span v-if="entry.badge" class="tag sm" :title="tr('内核分配的虚拟映射地址')">{{ entry.badge }}</span>
+            <span v-if="entry.badge" class="plain-tag" :title="tr('内核分配的虚拟映射地址')">{{ entry.badge }}</span>
             <button
               v-if="entry.copyValue && entry.copyToast"
               type="button"
@@ -3416,7 +3405,7 @@ function onMore(item: MenuItem) {
               :title="tr('点击复制 {0}', { 0: item.rule })"
               @click="copyRule(item.rule)"
             >
-              <span class="tag sm">{{ item.label }}</span>
+              <span class="plain-tag">{{ item.label }}</span>
               <code class="mono ellipsis">{{ item.rule }}</code>
               <Icon name="copy" :size="13" class="muted" />
             </button>

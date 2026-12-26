@@ -2268,10 +2268,10 @@ onBeforeUnmount(() => {
           <span class="group-title">
             <span class="group-name">
               <strong>{{ group.name }}</strong>
-              <span v-if="autoTypeLabel(group)" class="tag group-kind" data-testid="group-kind">{{ autoTypeLabel(group) }}</span>
+              <span v-if="autoTypeLabel(group)" class="plain-tag group-kind" data-testid="group-kind">{{ autoTypeLabel(group) }}</span>
               <span
                 v-if="group.fixed"
-                class="tag accent fixed-tag"
+                class="plain-tag fixed-tag"
                 :title="tr('已固定使用 {0}，恢复自动后由组策略选择', { 0: group.fixed })"
                 :data-testid="`group-fixed-${group.name}`"
               >{{ tr('已固定') }}</span>
@@ -2788,13 +2788,10 @@ onBeforeUnmount(() => {
   gap: 12px;
   min-height: 46px;
   padding: 8px 12px 8px 15px;
-  border: 1px solid var(--card-border);
   border-radius: var(--radius-card);
   background: var(--card-bg);
-  box-shadow: var(--card-shadow), var(--card-highlight);
 }
 .page.proxies .proxies-connect-bar.direct-bar {
-  border-color: color-mix(in srgb, var(--fair) 30%, var(--card-border));
   background: color-mix(in srgb, var(--fair-soft) 50%, var(--surface));
 }
 .page.proxies .proxies-connect-text {
@@ -3255,20 +3252,14 @@ onBeforeUnmount(() => {
   display: inline-grid;
   flex: none;
   place-items: center;
-  width: 32px;
-  height: 32px;
-  overflow: hidden;
-  border-radius: 10px;
-  background: var(--control-track);
+  width: 24px;
+  height: 24px;
   color: var(--text-2);
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .page.proxies .group.open .group-head-icon {
-  background: var(--accent-soft);
   color: var(--accent-ink);
 }
 .page.proxies .group-head-icon .group-icon {
-  background: transparent;
   color: inherit;
 }
 .page.proxies .group-title {
@@ -3300,10 +3291,6 @@ onBeforeUnmount(() => {
   height: 18px;
   padding: 0 6px;
   font-size: max(var(--font-min), 10.5px);
-}
-.page.proxies .tag.group-kind {
-  background: var(--sunken);
-  color: var(--text-2);
 }
 .page.proxies .group-health,
 .page.proxies .group-tested {
@@ -3614,10 +3601,6 @@ onBeforeUnmount(() => {
 .compact .page.proxies .group-head:has(.group-pill-actions) .group-toggle {
   min-height: 58px;
   padding-bottom: 4px;
-}
-.compact .page.proxies .group-head-icon {
-  width: 34px;
-  height: 34px;
 }
 .compact .page.proxies .group-title {
   gap: 6px;
@@ -4046,10 +4029,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 8px;
   margin: 0;
-  padding: 10px 12px;
-  border: 1px solid var(--card-border-subtle);
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
+  padding: 4px 0;
   color: var(--text-3);
   font-size: var(--type-caption);
 }
@@ -4084,10 +4064,8 @@ onBeforeUnmount(() => {
 }
 .page.proxies .group-quota .group-info-item {
   max-width: 100%;
-  padding: 2px 8px;
+  padding: 0;
   overflow: hidden;
-  border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--text) 6%, transparent);
   color: var(--text-2);
   text-overflow: ellipsis;
   white-space: nowrap;

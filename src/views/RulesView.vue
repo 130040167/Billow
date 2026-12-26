@@ -862,18 +862,14 @@ function onMore(item: MenuItem) {
     <Teleport v-if="useMobileBackActions" to="#mobile-back-actions">
       <button
         type="button"
-        class="btn ghost sm menu-trigger rules-visual-btn"
+        class="btn ghost sm rules-visual-btn"
         :class="{ 'has-warn': store.visualRuleWarnings.value.length > 0 }"
         data-testid="open-visual-rules"
         @click="visualRulesOpen = true"
       >
         <Icon name="sliders" :size="14" />
         {{ tr('分流规则') }}
-        <span
-          v-if="enabledVisualRulesCount > 0 || store.visualRuleWarnings.value.length > 0"
-          class="rules-mini-badge mono"
-          :class="{ warn: store.visualRuleWarnings.value.length > 0 }"
-        >{{ enabledVisualRulesCount || store.visualRuleWarnings.value.length }}</span>
+        <span v-if="enabledVisualRulesCount > 0" class="rules-visual-count mono">{{ enabledVisualRulesCount }}</span>
       </button>
     </Teleport>
 
@@ -891,18 +887,14 @@ function onMore(item: MenuItem) {
       <template v-if="!useMobileBackActions" #actions>
         <button
           type="button"
-          class="btn ghost sm menu-trigger rules-visual-btn"
+          class="btn ghost sm rules-visual-btn"
           :class="{ 'has-warn': store.visualRuleWarnings.value.length > 0 }"
           data-testid="open-visual-rules"
           @click="visualRulesOpen = true"
         >
           <Icon name="sliders" :size="14" />
           {{ tr('分流规则') }}
-          <span
-            v-if="enabledVisualRulesCount > 0 || store.visualRuleWarnings.value.length > 0"
-            class="rules-mini-badge mono"
-            :class="{ warn: store.visualRuleWarnings.value.length > 0 }"
-          >{{ enabledVisualRulesCount || store.visualRuleWarnings.value.length }}</span>
+          <span v-if="enabledVisualRulesCount > 0" class="rules-visual-count mono">{{ enabledVisualRulesCount }}</span>
         </button>
       </template>
     </LargeTitleHeader>
@@ -1666,11 +1658,6 @@ function onMore(item: MenuItem) {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 11px 13px;
-  border-radius: var(--radius-control);
-  background: var(--accent-tint);
-  border: 1px solid var(--accent-border);
-  box-shadow: var(--card-highlight);
 }
 
 .rule-matcher-hit-main {
@@ -1726,10 +1713,7 @@ function onMore(item: MenuItem) {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 9px 11px;
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
-  border: 1px solid var(--card-border-subtle);
+  padding: 6px 0;
 }
 
 .rule-matcher-item-body {
@@ -1784,34 +1768,13 @@ function onMore(item: MenuItem) {
   text-overflow: clip;
 }
 
-.rules-visual-btn {
-  background: var(--accent-tint);
-  border: 1px solid var(--accent-border);
-  color: var(--accent-ink);
-}
 
-.rules-visual-btn:hover:not(:disabled) {
-  background: var(--accent-soft);
-}
 
-.rules-mini-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: var(--radius-pill);
-  font-size: max(var(--font-min), 11px);
+.rules-visual-count {
+  color: var(--text-3);
   font-variant-numeric: tabular-nums;
-  background: var(--accent-soft);
-  color: var(--accent-ink);
 }
 
-.rules-mini-badge.warn {
-  background: var(--fair-soft);
-  color: var(--fair-ink);
-}
 
 .head-actions .btn.has-warn,
 .rules-visual-btn.has-warn {

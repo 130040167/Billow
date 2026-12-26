@@ -308,7 +308,6 @@ function copy() {
   padding: 12px 14px;
   border-radius: var(--radius-control);
   background: var(--surface-2);
-  border: 1px solid var(--card-border);
 }
 .conclusion .icon,
 .conclusion .spinner {

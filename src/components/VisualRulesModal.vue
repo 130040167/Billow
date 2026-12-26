@@ -1342,7 +1342,7 @@ async function saveAll() {
           <button
             type="button"
             class="btn sm"
-            :class="formOpen ? 'ghost active' : 'primary'"
+            :class="{ 'ghost active': formOpen }"
             :aria-expanded="formOpen"
             data-testid="visual-rules-add-toggle"
             @click="openNewRuleForm"
@@ -1643,7 +1643,7 @@ async function saveAll() {
           </button>
           <button
             type="submit"
-            class="btn primary sm"
+            class="btn sm"
             data-testid="visual-rule-add"
           >
             <Icon :name="editingRuleId !== null ? 'check' : 'plus'" :size="14" />
@@ -1768,7 +1768,7 @@ async function saveAll() {
           </button>
           <button
             type="button"
-            class="btn primary sm"
+            class="btn sm"
             :disabled="!batchParseResult.items.length"
             data-testid="visual-rules-batch-submit"
             @click="submitBatchImport"
@@ -1956,7 +1956,7 @@ async function saveAll() {
         <div v-if="activePanel === 'none'" class="vr-empty-actions">
           <button
             type="button"
-            class="btn primary sm"
+            class="btn sm"
             data-testid="visual-rules-empty-add"
             @click="openNewRuleForm"
           >
@@ -2329,10 +2329,8 @@ async function saveAll() {
 .vr-panel {
   min-width: 0;
   padding: 14px;
-  border-radius: var(--radius-card);
-  border: 1px solid var(--card-border);
+  border-radius: var(--radius-control);
   background: var(--surface-2);
-  box-shadow: var(--card-highlight);
 }
 
 .vr-panel-head {
@@ -2496,12 +2494,6 @@ async function saveAll() {
   line-height: 1.5;
 }
 
-.vr-batch-feedback {
-  padding: 8px 10px;
-  border-radius: var(--radius-control);
-  background: var(--surface);
-  border: 1px solid var(--card-border);
-}
 
 .vr-batch-counts {
   display: flex;
@@ -2556,8 +2548,7 @@ async function saveAll() {
   gap: 8px;
   padding: 9px 11px;
   border-radius: var(--radius-control);
-  border: 1px solid var(--card-border);
-  background: var(--card-bg);
+  background: transparent;
   color: var(--text);
   font-size: 13px;
   cursor: pointer;
@@ -2565,7 +2556,6 @@ async function saveAll() {
 }
 
 .vr-preset-btn:hover {
-  border-color: var(--accent-border);
   background: var(--hover);
 }
 
@@ -2603,7 +2593,6 @@ async function saveAll() {
   padding: 10px 12px;
   border-radius: var(--radius-control);
   background: var(--surface);
-  border: 1px solid var(--card-border);
   max-height: 180px;
   overflow: auto;
   white-space: pre-wrap;
@@ -2624,7 +2613,6 @@ async function saveAll() {
   gap: 8px;
   padding: 8px 12px;
   border-radius: var(--radius-control);
-  border: 1px solid var(--accent-border);
   background: var(--accent-tint);
 }
 
@@ -2661,9 +2649,6 @@ async function saveAll() {
   gap: 6px;
   padding: 28px 16px;
   text-align: center;
-  border-radius: var(--radius-card);
-  border: 1px solid var(--card-border);
-  background: var(--surface-2);
 }
 
 .vr-empty p {
@@ -2694,11 +2679,10 @@ async function saveAll() {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 10px 12px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--card-border);
-  background: var(--card-bg);
-  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+  padding: 10px 0;
+}
+.vr-row + .vr-row {
+  border-top: 1px solid var(--separator);
 }
 
 .vr-row:has(.menu) {
@@ -2714,17 +2698,13 @@ async function saveAll() {
 }
 
 .vr-row.selected {
-  border-color: var(--accent-border);
   background: var(--accent-tint);
 }
 
-.vr-row.has-warning {
-  border-color: color-mix(in srgb, var(--fair) 55%, var(--border));
-}
 
 .vr-row.drag-over {
-  border-color: var(--accent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent);
+  border-radius: var(--radius-control);
 }
 
 .vr-row-check {
@@ -2751,9 +2731,6 @@ async function saveAll() {
 .vr-type-pill {
   display: inline-flex;
   align-items: center;
-  padding: 2px 7px;
-  border-radius: var(--radius-xs);
-  background: var(--surface-2);
   color: var(--text-2);
   font-size: max(var(--font-min), 11.5px);
   font-weight: 500;
@@ -2774,37 +2751,22 @@ async function saveAll() {
 .vr-policy-badge {
   display: inline-flex;
   align-items: center;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
+  color: var(--text);
 }
 
-.vr-policy-badge.tone-direct {
-  background: var(--good-soft);
-  color: var(--good-ink);
-}
 
-.vr-policy-badge.tone-reject {
-  background: var(--poor-soft);
-  color: var(--poor-ink);
-}
 
-.vr-policy-badge.tone-proxy {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-}
 
 .vr-policy-badge.tone-warn {
   background: var(--fair-soft);
   color: var(--fair-ink);
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
 }
 
-.vr-policy-badge.tone-neutral {
-  background: var(--surface-2);
-  color: var(--text-2);
-}
 
 .vr-row-meta {
   display: flex;
@@ -2950,9 +2912,7 @@ async function saveAll() {
   .vr-row-actions {
     width: 100%;
     justify-content: flex-end;
-    padding-top: 4px;
-    border-top: 1px solid var(--separator);
-  }
+}
 
   .vr-meta-note {
     max-width: 100%;

@@ -250,6 +250,7 @@ export const UI_EN: Record<string, string> = {
   '嗅探高级选项': 'Advanced sniffing options',
   '回收': 'Reclaim',
   '回收内存': 'Reclaim memory',
+  '内核内存占用': 'Kernel memory',
   '国内域名分流': 'Route Chinese domains separately',
   '在系统中创建虚拟网卡接管全部流量，包括不读取系统代理的应用和命令行工具。以下设置覆盖配置文件中的 tun 段。':
     'Creates a virtual adapter that takes over all traffic, including apps that ignore the system proxy and command-line tools. These settings override the tun section of the config.',

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
+import { applyLocale } from '../i18n'
 import { resolveSettingsTab } from '../store'
 import {
   categoryOf,
@@ -201,6 +202,61 @@ describe('settings catalog (seven categories & opt-in Tailscale)', () => {
     for (const id of ['tailscale', 'tailscale-routing', 'tailscale-peers', 'tailscale-coexistence']) {
       const entry = SETTINGS_INDEX.find((item) => item.id === id)!
       expect(entry.requires?.setting).toBe('tailscale-feature')
+    }
+  })
+})
+
+/**
+ * R7: rows whose title says enough stopped printing their explanation. Every hidden
+ * explanation is listed with words a user may still remember from it, in both languages.
+ */
+const HIDDEN_DESCRIPTIONS: [id: string, zh: string[], en: string[], ctx?: keyof typeof CONTEXTS][] = [
+  ['palette', ['明暗模式', '自由组合', '原生界面'], ['native']],
+  ['shortcuts', ['应用内快捷键', '全局快捷键', '命令面板', '搜索聚焦'], ['global']],
+  ['autostart', ['登录系统', '自动运行'], ['log in']],
+  ['tray-speed', ['下行', '上行'], ['menu bar']],
+  ['home-today-usage', ['首页', '上传', '下载用量'], ['today']],
+  ['pac-script', ['决定哪些网址走代理', 'JavaScript'], ['JavaScript']],
+  ['proxy-bypass', ['不经过代理', '局域网', '本机'], ['LAN']],
+  ['tun-dns-hijack', ['DNS 查询交给内核'], ['queries']],
+  ['tun-route-exclude', ['绕过 TUN', '192.168.0.0/16'], ['192.168.0.0/16', 'bypass']],
+  ['desktop-app-split', ['进程名', '排除直连', '仅代理指定应用'], ['process']],
+  ['kill-switch', ['打印机', 'NAS', '局域网', '设备'], ['printer']],
+  ['kill-switch-vpn', ['打印机', 'NAS', '局域网', '设备'], ['printer'], 'android'],
+  ['lan-access', ['访问认证', '允许的设备'], ['authentication']],
+  ['extra-ports', ['SOCKS', 'HTTP 端口', '出口网卡', '路由标记'], ['routing mark']],
+  ['ipv6', ['解析并连接 IPv6'], ['IPv6']],
+  ['tcp-concurrent', ['多个解析结果', '取最快'], ['fastest']],
+  ['test-url', ['节点延迟', '请求的网址'], ['URL']],
+  ['sniffer-options', ['嗅探端口', '强制与跳过的域名'], ['ports']],
+  ['dns-proxy-nameserver', ['解析代理节点服务器地址'], ['proxy']],
+  ['dns-proxy-nameserver-policy', ['特定节点域名', '解析服务器'], ['policy']],
+  ['dns-fallback-filter', ['fallback-filter', 'GeoIP', 'IP CIDR', 'GeoSite'], ['GeoIP']],
+  ['dns-policy', ['规则集', '上游 DNS', '分流污染'], ['upstream']],
+  ['dns-respect-rules', ['按分流规则走代理或直连', 'respect-rules'], ['respect-rules']],
+  ['dns-direct-follow', ['直连出站', '优先匹配'], ['direct']],
+  ['dns-use-hosts', ['静态域名映射', 'use-hosts'], ['static']],
+  ['dns-system-hosts', ['系统的 hosts 文件', 'use-system-hosts'], ['use-system-hosts']],
+  ['dns-hosts', ['固定解析', '指定的 IP'], ['IP']],
+  ['dns-fake-ip-filter', ['不返回虚拟地址', '*.lan'], ['*.lan']],
+  ['dns-ipv6', ['AAAA 记录'], ['AAAA']],
+  ['dns-query', ['当前的 DNS 配置', '记录与耗时'], ['records']],
+  ['dns-flush', ['重新解析所有域名'], ['resolve']],
+  ['effective-config', ['覆写', '合并后', '来源'], ['source']],
+  ['webdav-auto-sync', ['后台', '定期检查', '间隔'], ['interval']],
+  ['data-dir', ['订阅', '覆写库', '规则', '快照'], ['snapshot']],
+  ['tailscale-feature', ['内置节点', '授权', '托管分流', '拓扑', '官方共存'], ['peer']],
+]
+
+describe('search still reaches explanations the page no longer prints (R7)', () => {
+  afterEach(() => applyLocale('zh-CN'))
+
+  it.each(HIDDEN_DESCRIPTIONS)('%s', (id, zh, en, ctx = 'mac') => {
+    for (const [locale, words] of [['zh-CN', zh], ['en', en]] as const) {
+      applyLocale(locale)
+      for (const word of words) {
+        expect(searchSettings(word, CONTEXTS[ctx]!).map((entry) => entry.id), `${locale} ${word}`).toContain(id)
+      }
     }
   })
 })

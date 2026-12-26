@@ -7,7 +7,7 @@ import SelectField from '../../components/SelectField.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
 import { tr } from '../../lib/i18n'
-import { formatKernelVersion } from '../../lib/format'
+import { formatBytes, formatKernelVersion } from '../../lib/format'
 import { useSettingsSave } from '../../lib/settings/save'
 import { useServerMode } from '../../lib/webSession'
 import { useStore } from '../../lib/store'
@@ -195,7 +195,7 @@ function resetOverrides() {
     <div class="settings-col">
       <SettingsSection v-if="store.isIos.value" :title="tr('iOS 扩展')" data-testid="ios-vpn-card">
         <template #action>
-          <span class="tag" :class="iosAnyConnected ? 'ok' : 'warn'">
+          <span class="plain-tag">
             {{ iosAnyConnected ? tr('已连接') : tr('未连接') }}
           </span>
         </template>
@@ -220,9 +220,6 @@ function resetOverrides() {
               <template v-if="row.lastError"> · {{ tr('最后错误：{0}', { 0: row.lastError }) }}</template>
             </span>
           </div>
-          <div class="srow-control">
-            <span class="tag" :class="row.connected ? 'ok' : ''">{{ row.connected ? tr('已连接') : tr('未连接') }}</span>
-          </div>
         </div>
         <div v-if="!visibleIosEngines.length" class="srow srow-info" data-setting="kernel-engine" data-testid="ios-vpn-empty">
           <div class="srow-main">
@@ -245,7 +242,7 @@ function resetOverrides() {
 
       <SettingsSection v-if="!store.isIos.value" :title="tr('内核引擎')" data-testid="engine-card">
         <template #action>
-          <span class="tag" :class="snap.kernel_running ? 'ok' : 'warn'">{{ runningEngineText }}</span>
+          <span class="plain-tag">{{ runningEngineText }}</span>
         </template>
         <SettingsRow
           :title="activeEngine === 'rust' ? tr('Rust 内核') : 'Mihomo'"
@@ -279,7 +276,7 @@ function resetOverrides() {
             <span class="srow-title">Mihomo <span class="mono">{{ kernel.version ?? '' }}</span></span>
             <span class="srow-desc" data-testid="kernel-update-subtitle">{{ updateSubtitle }}</span>
           </div>
-          <span class="tag" :class="kernel.ready ? 'ok' : 'warn'">{{ kernel.ready ? tr('已安装') : tr('未安装') }}</span>
+          <span :class="kernel.ready ? 'plain-tag' : 'tag warn'">{{ kernel.ready ? tr('已安装') : tr('未安装') }}</span>
           <button
             type="button"
             class="btn sm"
@@ -326,12 +323,19 @@ function resetOverrides() {
         <SettingsRow
           nav
           :title="tr('生效配置')"
-          :description="snap.active_id ? tr('订阅、覆写与 Billow 设置合并后的全部选项，并标出每项来源') : tr('启用一份配置后可查看')"
+          :description="snap.active_id ? undefined : tr('启用一份配置后可查看')"
           :disabled="!snap.active_id"
           setting="effective-config"
           data-testid="settings-open-config"
           @open="store.openConfig()"
         />
+        <SettingsRow
+          v-if="snap.connected && snap.kernel_memory != null"
+          :title="tr('内核内存占用')"
+          data-testid="kernel-memory"
+        >
+          <span class="small muted">{{ formatBytes(snap.kernel_memory) }}</span>
+        </SettingsRow>
         <SettingsRow
           :title="tr('重启内核')"
           :description="snap.connected ? (isMobile ? tr('以当前配置重新启动内核，VPN 与出站模式保持不变') : tr('以当前配置重新启动内核，代理、TUN 与出站模式保持不变')) : tr('连接后可用')"

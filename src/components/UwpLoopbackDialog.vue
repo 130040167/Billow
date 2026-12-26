@@ -447,25 +447,19 @@ watch(
   height: 60px;
   padding: 8px 12px;
   border-radius: 12px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
+  background: transparent;
   text-align: left;
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
 
 .uwp-row:hover:not(:disabled) {
-  background: var(--surface);
-  border-color: var(--border-input);
+  background: var(--hover);
 }
 
 .uwp-row.selected {
   background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
-  border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
 }
 
-.uwp-row.changed {
-  border-style: dashed;
-}
 
 .uwp-check {
   display: inline-grid;

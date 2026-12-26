@@ -812,20 +812,13 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   margin: 4px 0 0;
-  padding: 11px 13px;
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-highlight);
+  padding: 0;
 }
 
 .dns-query-table {
   width: 100%;
   border-collapse: separate;
   border-spacing: 0;
-  border: 1px solid var(--card-border);
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
   overflow: hidden;
   font-variant-numeric: tabular-nums;
 }
@@ -847,7 +840,6 @@ onBeforeUnmount(() => {
   font-size: var(--text-xs);
   letter-spacing: 0.02em;
   color: var(--text-3);
-  background: var(--surface-tint);
 }
 
 .dns-query-table .num {
@@ -890,10 +882,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px;
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
-  border: 1px solid var(--card-border);
+  padding: 0;
   min-width: 0;
 }
 

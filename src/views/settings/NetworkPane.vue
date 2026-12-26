@@ -579,7 +579,6 @@ void props
             nav
             nested
             :title="tr('访问控制')"
-            :description="tr('访问认证与允许的设备')"
             :value="lanSummary"
             :badge="settings.lan_auth.length ? tr('已开启') : undefined"
             setting="lan-access"
@@ -611,19 +610,17 @@ void props
           v-if="showNetBlock"
           nav
           :title="tr('更多端口与出口')"
-          :description="tr('SOCKS / HTTP 端口、出口网卡与路由标记')"
           :value="clashCount ? tr('端口冲突') : netCustomCount ? tr('已自定义 {0} 项', { 0: netCustomCount }) : tr('跟随配置')"
           :class="{ 'srow-warn': clashCount > 0 }"
           setting="extra-ports"
           data-testid="open-extra-ports"
           @open="openNet"
         />
-        <SettingsRow :title="'IPv6'" :description="tr('解析并连接 IPv6 地址')" :badge="settings.ipv6 != null ? overridden : undefined" setting="ipv6">
+        <SettingsRow :title="'IPv6'" :badge="settings.ipv6 != null ? overridden : undefined" setting="ipv6">
           <Toggle :model-value="effective('ipv6')" :busy="busy" label="IPv6" @update:model-value="(on) => save({ ipv6: on })" />
         </SettingsRow>
         <SettingsRow
           :title="tr('TCP 并发')"
-          :description="tr('同时连接多个解析结果，取最快的一个')"
           :badge="settings.tcp_concurrent != null ? overridden : undefined"
           setting="tcp-concurrent"
         >

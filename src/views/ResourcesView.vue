@@ -1223,7 +1223,7 @@ onMounted(() => {
             <Icon name="chevron-right" :size="16" />
             <strong class="grow">{{ tr('自定义下载地址') }}</strong>
             <span v-if="geoUrlsDirty" class="tag accent sm">{{ tr('未保存') }}</span>
-            <span v-else-if="hasCustomGeoUrls" class="tag accent sm">{{ tr('已自定义') }}</span>
+            <span v-else-if="hasCustomGeoUrls" class="plain-tag">{{ tr('已自定义') }}</span>
           </button>
           <div v-show="geoExpanded" id="geo-url-editor" class="geo-url-list">
             <p class="muted small">{{ tr('留空则使用上方下载源。') }} {{ tr('四项地址一起保存。') }}</p>

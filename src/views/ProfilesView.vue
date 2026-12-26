@@ -2158,7 +2158,7 @@ watch(
       <div class="profiles-clipboard-actions">
         <button
           type="button"
-          class="btn primary sm"
+          class="btn tonal sm"
           :disabled="clipboardImporting || store.busy.add"
           data-testid="profiles-clipboard-import"
           @click="importClipboardCandidate"
@@ -3541,10 +3541,9 @@ watch(
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border: 1px solid var(--card-border);
+  border: 0;
   border-radius: var(--radius-card, 16px);
   background: color-mix(in srgb, var(--surface-2) 78%, var(--surface));
-  box-shadow: var(--card-highlight);
 }
 
 /* Hairlines inset to the text column, like the app's grouped lists. */
@@ -3861,7 +3860,6 @@ textarea.pf-input {
   padding: 8px 10px;
   border-radius: var(--radius-control);
   background: var(--poor-soft);
-  border: 1px solid color-mix(in srgb, var(--poor) 22%, transparent);
 }
 
 .profile-inline-error strong {
@@ -3895,7 +3893,6 @@ textarea.pf-input {
   border-radius: var(--radius-card);
   border: 1px solid var(--card-border);
   background: var(--card-bg);
-  box-shadow: var(--card-shadow), var(--card-highlight);
   color: var(--text);
 }
 
@@ -3968,7 +3965,7 @@ textarea.pf-input {
 }
 
 .override-diff {
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-control);
   background: var(--sunken);
   overflow: hidden;
@@ -3979,8 +3976,6 @@ textarea.pf-input {
   align-items: center;
   gap: 10px;
   padding: 5px 10px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
 }
 
 .diff-stat-add {
@@ -4105,10 +4100,7 @@ textarea.pf-input {
 }
 
 .preview-step-row {
-  padding: 6px 8px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--border);
-  background: var(--sunken);
+  padding: 6px 0;
 }
 
 .preview-step-head {
@@ -4194,10 +4186,7 @@ textarea.pf-input {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 16px;
-  border-radius: var(--radius-card);
-  background: var(--sunken);
-  border: 1px solid var(--border);
+  padding: 8px 0;
 }
 
 .sub-qr-frame {
@@ -4292,7 +4281,6 @@ textarea.pf-input {
   margin: 0;
   padding: 10px;
   border-radius: var(--radius-control);
-  border: 1px solid var(--border);
   background: var(--sunken);
   max-height: min(36vh, 300px);
   overflow: auto;

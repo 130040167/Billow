@@ -348,7 +348,7 @@ describe('phone layout', () => {
     expect(body().find('[data-testid="confirm-clear-logs"]').exists()).toBe(true)
   })
 
-  it('pairs the connection scope with a sort sheet and keeps summary facts whole', async () => {
+  it('sorts connections from the ··· menu and keeps summary facts whole', async () => {
     const { wrapper } = await mountPhone()
     await connect(wrapper)
     storeOf(wrapper).go('connections')
@@ -360,13 +360,16 @@ describe('phone layout', () => {
     expect(summary.text()).not.toContain('·')
     expect(summary.findAll(':scope > span').length).toBeGreaterThanOrEqual(3)
 
-    const sort = wrapper.find('[data-testid="connection-sort"]')
-    expect(sort.text()).toContain('按时间')
+    const openSort = async () => {
+      await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+      return body().get('[data-testid="connection-sort-menu"]')
+    }
+    const sort = await openSort()
+    expect(sort.text()).toContain('时间 ↓')
     await sort.trigger('click')
+    await body().get('[data-testid="connection-sort-option-download"]').trigger('click')
     await flushPromises()
-    await body().find('.option-row[data-option-value="download"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="connection-sort"]').text()).toContain('按下载')
+    expect((await openSort()).text()).toContain('累计下载 ↓')
   })
 
   it('gives immediate feedback and updates status when checking kernel updates on Android', async () => {

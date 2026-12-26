@@ -185,13 +185,7 @@ function openTool(open: () => void) {
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  padding: 20px 16px 16px;
-  border-radius: var(--radius-card);
-  background:
-    radial-gradient(88% 72% at 50% 0%, color-mix(in srgb, var(--accent) 10%, transparent) 0%, transparent 72%),
-    var(--surface-2);
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-highlight);
+  padding: 4px 0;
   text-align: center;
   min-width: 0;
 }
@@ -292,7 +286,6 @@ function openTool(open: () => void) {
   padding: 4px 10px;
   border-radius: var(--radius-pill);
   background: var(--fair-soft);
-  border: 1px solid color-mix(in srgb, var(--fair) 26%, transparent);
   color: var(--fair-ink);
   font-size: var(--type-caption);
   font-weight: 580;
@@ -338,10 +331,7 @@ function openTool(open: () => void) {
   place-items: center;
   width: 48px;
   height: 48px;
-  border-radius: 14px;
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  color: var(--accent-ink);
+  color: var(--text-3);
 }
 .exit-sheet-offline-text {
   margin: 0;

@@ -210,8 +210,7 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
       <span class="chain-step-name">{{ hop }}</span>
       <span
         v-if="stepRole(hop, index).label"
-        class="chain-step-tag chain-step-role"
-        :class="stepRole(hop, index).kind"
+        class="chain-step-role"
       >{{ stepRole(hop, index).label }}</span>
     </li>
   </ol>
@@ -283,7 +282,7 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
         >
           <span class="chain-detail-dot" aria-hidden="true" />
           <span class="chain-detail-name">{{ hop }}</span>
-          <span v-if="stepRole(hop, index).label" class="chain-detail-role chain-step-role" :class="stepRole(hop, index).kind">{{ stepRole(hop, index).label }}</span>
+          <span v-if="stepRole(hop, index).label" class="chain-detail-role chain-step-role">{{ stepRole(hop, index).label }}</span>
         </div>
       </div>
     </Teleport>

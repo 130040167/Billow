@@ -265,11 +265,11 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(wrapper.findAll('[data-testid="pause-connections"]')).toHaveLength(1)
       expect(wrapper.find('.conn-toolbar [data-testid="page-toolbar-more"]').exists()).toBe(false)
 
-      // Toolbar has ONLY 1 filter group (state + outbound) and sort; view-mode is NOT stacked in the toolbar.
+      // Toolbar has ONLY 1 filter group (state + outbound); sort lives in ···, view-mode is NOT stacked in the toolbar.
       const toolbar = wrapper.get('[data-testid="connection-toolbar"]')
       expect(toolbar.findAll('[role="radiogroup"]')).toHaveLength(2)
       expect(toolbar.findAll('[data-testid="connection-scope"] [role="radiogroup"]')).toHaveLength(2)
-      expect(toolbar.find('[data-testid="connection-sort"]').exists()).toBe(true)
+      expect(toolbar.find('.conn-sort, [data-testid="connection-sort"]').exists()).toBe(false)
       expect(toolbar.find('[data-testid="connection-view-mode"]').exists()).toBe(false)
 
       // Clean 3-line mobile cards without legacy rule tag pill soup.

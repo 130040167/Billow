@@ -150,7 +150,7 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
     const toolbar = mobile.wrapper.get('.page-toolbar')
     expect(toolbar.findAll('[role="radiogroup"]')).toHaveLength(2)
     expect(toolbar.findAll('[data-testid="connection-scope"] [role="radiogroup"]')).toHaveLength(2)
-    expect(toolbar.find('[data-testid="connection-sort"]').exists()).toBe(true)
+    expect(toolbar.find('.conn-sort, [data-testid="connection-sort"]').exists()).toBe(false)
     expect(toolbar.find('[data-testid="toggle-conn-filters"]').exists()).toBe(true)
     await toolbar.get('[data-testid="toggle-conn-filters"]').trigger('click')
     await flushPromises()
@@ -342,8 +342,14 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
     const { resolve } = await import('node:path')
     const toolsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/tools.css'), 'utf8')
     expect(toolsCss).toMatch(/\.conn-filter-drawer\s*\{[^}]*box-shadow:\s*none;/)
-    expect(toolsCss).toMatch(/\.conn-stat-item\s*\{[^}]*border:\s*0;/)
-    expect(toolsCss).toMatch(/\.conn-rule-box\s*\{[^}]*border:\s*0;/)
+    for (const block of ['conn-stat-item', 'conn-rule-box']) {
+      const rule = toolsCss.match(new RegExp(`\\.${block}\\s*\\{[^}]*\\}`))![0]
+      expect(rule, block).not.toMatch(/border(-\w+)?:|background:|box-shadow:/)
+    }
+    // Only warnings and errors colour a log line; every other message keeps the text colour.
+    const messageRules = [...toolsCss.matchAll(/([^{}]*\.log-msg[^{}]*)\{([^}]*)\}/g)].filter(([, , body]) => /(^|[;\s])color:/.test(body!))
+    expect(messageRules.map(([, head]) => head!.trim())).toEqual([':is(.log-line, .log-detail-meta).error .log-level,\n.log-line.error .log-msg', '.log-msg'])
+    expect(messageRules[1]![2]).toContain('color: var(--text);')
 
     const { wrapper, store } = await mountPage(LogsView, { connected: true })
     store.snapshot.value = {

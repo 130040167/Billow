@@ -1123,7 +1123,7 @@ onBeforeUnmount(() => {
               <Icon name="chevron-right" :size="16" class="home-chevron" />
             </button>
             <div v-else-if="snap.mode === 'direct'" class="home-node-note">
-              <span class="list-row-icon" data-tone="orange" aria-hidden="true"><Icon name="zap" :size="15" /></span>
+              <span class="list-row-icon" aria-hidden="true"><Icon name="zap" :size="15" /></span>
               <span class="grow">{{ tr('当前直连出站 · 不经过代理节点') }}</span>
               <button
                 type="button"
@@ -1177,7 +1177,7 @@ onBeforeUnmount(() => {
           <header class="home-section-head">
             <h2>
               {{ tr('代理组') }}<span v-if="allPickableGroups.length" class="home-count">{{ allPickableGroups.length }}</span>
-              <span v-if="snap.mode === 'direct' && manualGroups.length" class="tag sm">{{ tr('直连中') }}</span>
+              <span v-if="snap.mode === 'direct' && manualGroups.length" class="plain-tag">{{ tr('直连中') }}</span>
             </h2>
             <div class="home-section-actions">
               <button
@@ -1223,7 +1223,7 @@ onBeforeUnmount(() => {
                   <span class="group-row-name" :title="group.name">{{ group.name }}</span>
                   <span
                     v-if="group.fixed"
-                    class="tag sm accent"
+                    class="plain-tag"
                     :title="tr('已固定使用 {0}', { 0: group.fixed })"
                     data-testid="home-group-fixed"
                   >{{ tr('已固定') }}</span>
@@ -1279,7 +1279,7 @@ onBeforeUnmount(() => {
               data-testid="profile-card"
               @click="onProfileCardClick"
             >
-              <span class="list-row-icon" data-tone="accent" aria-hidden="true"><Icon :name="profile.kind === 'local' ? 'file' : 'link'" :size="15" /></span>
+              <span class="list-row-icon" aria-hidden="true"><Icon :name="profile.kind === 'local' ? 'file' : 'link'" :size="15" /></span>
               <span class="home-row-main">
                 <span class="home-row-title">{{ profile.name }}</span>
                 <span class="home-row-sub" :class="{ 'profile-times': currentRecovery?.reason }">
@@ -1384,7 +1384,7 @@ onBeforeUnmount(() => {
               data-testid="profile-card"
               @click="store.go('profiles')"
             >
-              <span class="list-row-icon" data-tone="accent" aria-hidden="true"><Icon name="layers" :size="15" /></span>
+              <span class="list-row-icon" aria-hidden="true"><Icon name="layers" :size="15" /></span>
               <span class="home-row-main" data-testid="home-custom-profile-summary">
                 <span class="home-row-title">{{ t('customNodes.standaloneActive') }}</span>
                 <span class="home-row-sub">{{ tr('独立使用 {0} 个已启用的自建节点', { 0: enabledCustomNodeCount }) }}</span>
@@ -1398,7 +1398,7 @@ onBeforeUnmount(() => {
               data-testid="profile-card"
               @click="store.go('profiles')"
             >
-              <span class="list-row-icon" data-tone="gray" aria-hidden="true"><Icon name="layers" :size="15" /></span>
+              <span class="list-row-icon" aria-hidden="true"><Icon name="layers" :size="15" /></span>
               <span v-if="!snap.profiles.length && snap.custom_nodes.nodes.length > 0" class="home-row-main home-row-sub" data-testid="home-custom-only-hint">
                 {{ tr('当前有 {0} 个自建节点，点击连接即可启用纯自建模式', { 0: snap.custom_nodes.nodes.length }) }}
               </span>
@@ -1414,13 +1414,12 @@ onBeforeUnmount(() => {
               data-testid="home-tailscale-row"
               @click="store.openSettings('tailscale')"
             >
-              <span class="list-row-icon" data-tone="accent" aria-hidden="true"><Icon name="network" :size="15" /></span>
+              <span class="list-row-icon" aria-hidden="true"><Icon name="network" :size="15" /></span>
               <span class="home-row-main">
                 <span class="home-row-title">
                   Tailscale
                   <span
-                    class="tag sm"
-                    :class="tailscaleEntry.tone"
+                    :class="[['warn', 'danger'].includes(tailscaleEntry.tone) ? 'tag sm' : 'plain-tag', tailscaleEntry.tone]"
                     data-testid="home-tailscale-badge"
                   >{{ tailscaleEntry.badge }}</span>
                 </span>
@@ -1438,7 +1437,7 @@ onBeforeUnmount(() => {
               data-testid="exit-ip-row"
               @click="store.openExitIpSheet()"
             >
-              <span class="list-row-icon" data-tone="blue" aria-hidden="true"><Icon name="globe" :size="15" /></span>
+              <span class="list-row-icon" aria-hidden="true"><Icon name="globe" :size="15" /></span>
               <span class="home-row-main">
                 <span class="home-row-title">
                   {{ t('exitIp.title') }}
@@ -1470,7 +1469,7 @@ onBeforeUnmount(() => {
               data-testid="today-usage-card"
               @click="store.openTrafficStats()"
             >
-              <span class="list-row-icon" data-tone="cyan" aria-hidden="true"><Icon name="activity" :size="15" /></span>
+              <span class="list-row-icon" aria-hidden="true"><Icon name="activity" :size="15" /></span>
               <span class="home-row-main">
                 <span class="home-row-title">{{ tr('今日用量') }}</span>
                 <span v-if="todaySummary.proxyShare != null" class="home-row-sub" data-testid="today-usage-share">
@@ -1487,7 +1486,7 @@ onBeforeUnmount(() => {
               </span>
             </button>
             <div v-else-if="todayUsageOn" class="home-row" data-testid="today-usage-card">
-              <span class="list-row-icon" data-tone="cyan" aria-hidden="true"><Icon name="activity" :size="15" /></span>
+              <span class="list-row-icon" aria-hidden="true"><Icon name="activity" :size="15" /></span>
               <span class="home-row-main">
                 <span class="home-row-title">{{ tr('今日用量') }}</span>
                 <span v-if="todayUsage" class="home-row-sub" data-testid="today-usage-off">{{ tr('今日用量来自流量历史，开启记录后开始统计') }}</span>
@@ -1509,7 +1508,7 @@ onBeforeUnmount(() => {
               data-testid="home-traffic-stats"
               @click="store.openTrafficStats()"
             >
-              <span class="list-row-icon" data-tone="violet" aria-hidden="true"><Icon name="bar-chart" :size="15" /></span>
+              <span class="list-row-icon" aria-hidden="true"><Icon name="bar-chart" :size="15" /></span>
               <span class="home-row-main"><span class="home-row-title">{{ t('traffic.viewStats') }}</span></span>
               <Icon name="chevron-right" :size="16" class="home-chevron" />
             </button>
@@ -1597,7 +1596,7 @@ onBeforeUnmount(() => {
               <span class="profile-sheet-body">
                 <span class="profile-sheet-title-row">
                   <span class="option-label profile-sheet-name" :title="item.name">{{ item.name }}</span>
-                  <span v-if="item.current" class="tag accent sm" data-testid="sheet-current-tag">{{ tr('使用中') }}</span>
+                  <span v-if="item.current" class="plain-tag" data-testid="sheet-current-tag">{{ tr('使用中') }}</span>
                 </span>
                 <span class="muted small">
                   {{ item.proxy_count ? tr('{0} 个节点', { 0: item.proxy_count }) : item.kind === 'local' ? tr('本地配置') : tr('远程订阅') }}

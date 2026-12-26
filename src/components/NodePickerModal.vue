@@ -1345,11 +1345,7 @@ function onSearchKeydown(event: KeyboardEvent) {
 
 <style scoped>
 .node-picker-summary {
-  padding: 8px 10px;
-  border-radius: 14px;
-  background: color-mix(in srgb, var(--surface-2) 78%, var(--surface));
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-highlight);
+  padding: 0;
 }
 
 .node-picker-head {

@@ -347,13 +347,15 @@ describe('UI/UX polish', () => {
     expect(labels.indexOf('下载')).toBeLessThan(labels.indexOf('上传'))
   })
 
-  it('R18: phone connection cards keep the sort switch and lead with the download speed', async () => {
+  it('R18: phone connection cards sort from the ··· menu and lead with the download speed', async () => {
     const { wrapper } = await mountApp({}, 390)
     void storeOf(wrapper).connect()
     await settle(1500)
     storeOf(wrapper).go('connections')
     await settle(1100)
-    expect(wrapper.find('[data-testid="connection-sort"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="connection-sort"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+    expect(new DOMWrapper(document.body).get('[data-testid="connection-sort-menu"]').text()).toContain('时间 ↓')
     const dual = wrapper.find('.conn [data-testid="conn-speed-dual"]').text()
     expect(dual.indexOf('↓')).toBeGreaterThan(-1)
     expect(dual.indexOf('↓')).toBeLessThan(dual.indexOf('↑'))
@@ -1929,7 +1931,7 @@ describe('UI/UX polish', () => {
 
       const btn = wrapper.get('[data-testid="open-visual-rules"]')
       expect(btn.classes()).toContain('has-warn')
-      expect(btn.find('.rules-mini-badge.warn').text()).toBe('1')
+      expect(btn.get('.rules-visual-count').text()).toBe('1')
       expect(btn.find('.menu-trigger-dot').exists()).toBe(false)
     })
   })

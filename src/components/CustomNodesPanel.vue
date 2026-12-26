@@ -767,7 +767,7 @@ async function confirmDelete() {
         </button>
         <button
           type="button"
-          class="btn primary sm"
+          class="btn tonal sm"
           data-testid="open-custom-import"
           @click="emit('openImport')"
         >

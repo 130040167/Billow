@@ -41,7 +41,7 @@ function openExitIpTool() {
   <div class="tools-sections" data-testid="tool-grid">
     <div class="sgroup-card">
       <button type="button" class="srow srow-nav" data-testid="tool-troubleshoot" @click="troubleshooting?.open()">
-        <span class="icon-pill cat-icon tone-accent"><Icon name="activity" :size="16" /></span>
+        <span class="icon-pill"><Icon name="activity" :size="16" /></span>
         <span class="srow-main">
           <span class="srow-title">{{ tr('连接排障') }}</span>
           <span class="srow-desc">{{ tr('检查接管、DNS、出口与服务') }}</span>
@@ -64,7 +64,7 @@ function openExitIpTool() {
           data-testid="tool-dns-query"
           @click="openDnsQueryTool"
         >
-          <span class="icon-pill cat-icon tone-accent"><Icon name="search" :size="16" /></span>
+          <span class="icon-pill"><Icon name="search" :size="16" /></span>
           <div class="srow-main">
             <span class="srow-title">{{ tr('DNS 查询') }}</span>
             <span class="srow-desc">{{ tr('解析域名与记录') }}</span>
@@ -79,7 +79,7 @@ function openExitIpTool() {
           data-testid="tool-exit-ip"
           @click="openExitIpTool"
         >
-          <span class="icon-pill cat-icon tone-accent"><Icon name="locate" :size="16" /></span>
+          <span class="icon-pill"><Icon name="locate" :size="16" /></span>
           <div class="srow-main">
             <span class="srow-title">{{ tr('出口 IP') }}<span v-if="exitIp && store.exitIpStale.value" class="tag sm warn" :title="tr('出口已变化，结果可能已过期')">{{ t('exitIp.changed') }}</span></span>
             <span class="srow-desc">{{ tr('当前出口与归属地') }}</span>
@@ -95,7 +95,7 @@ function openExitIpTool() {
           data-testid="tool-service-check"
           @click="openNetworkCheckTool('services')"
         >
-          <span class="icon-pill cat-icon tone-accent"><Icon name="globe" :size="16" /></span>
+          <span class="icon-pill"><Icon name="globe" :size="16" /></span>
           <div class="srow-main">
             <span class="srow-title">{{ tr('服务可用性检测') }}<span v-if="services?.tag" class="tag sm" :class="services.tag.tone" :title="services.tag.title" data-testid="tool-service-tag">{{ services.tag.text }}</span></span>
             <span class="srow-desc" data-testid="tool-service-recent">{{ services?.text ?? tr('ChatGPT、Netflix 等能否使用') }}</span>
@@ -110,7 +110,7 @@ function openExitIpTool() {
           data-testid="tool-leak-test"
           @click="openNetworkCheckTool('leak')"
         >
-          <span class="icon-pill cat-icon tone-accent"><Icon name="shield" :size="16" /></span>
+          <span class="icon-pill"><Icon name="shield" :size="16" /></span>
           <div class="srow-main">
             <span class="srow-title">{{ tr('泄漏检测') }}<span v-if="leak?.tag" class="tag sm" :class="leak.tag.tone" :title="leak.tag.title" data-testid="tool-leak-tag">{{ leak.tag.text }}</span></span>
             <span class="srow-desc" data-testid="tool-leak-recent">{{ leak?.text ?? tr('检查 DNS、IPv6 与 WebRTC') }}</span>
@@ -125,7 +125,7 @@ function openExitIpTool() {
           data-testid="tool-bandwidth-test"
           @click="openBandwidthTestTool"
         >
-          <span class="icon-pill cat-icon tone-accent"><Icon name="url-test" :size="16" /></span>
+          <span class="icon-pill"><Icon name="url-test" :size="16" /></span>
           <div class="srow-main">
             <span class="srow-title">{{ tr('带宽测速') }}<span v-if="bandwidth?.tag" class="tag sm" :class="bandwidth.tag.tone" :title="bandwidth.tag.title" data-testid="tool-bandwidth-tag">{{ bandwidth.tag.text }}</span></span>
             <span class="srow-desc" data-testid="tool-bandwidth-recent">{{ bandwidth?.text ?? tr('下载与上传速度') }}</span>

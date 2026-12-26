@@ -277,9 +277,6 @@ const yamlFindHint = computed(() => {
   align-items: center;
   gap: 6px;
   margin-bottom: 10px;
-  padding: 8px 10px;
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
-  border: 1px solid var(--card-border-subtle);
+  padding: 0;
 }
 </style>

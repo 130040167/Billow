@@ -465,7 +465,7 @@ onBeforeUnmount(() => {
         </div>
         <textarea
           v-model="raw"
-          class="mono custom-import-textarea"
+          class="input mono custom-import-textarea"
           rows="4"
           spellcheck="false"
           :placeholder="t('customNodes.import.placeholder')"

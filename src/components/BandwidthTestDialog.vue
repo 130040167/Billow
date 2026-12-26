@@ -581,7 +581,7 @@ function clearHistory() {
             <header class="bw-result-head">
               <div class="bw-result-state">
                 <span v-if="running" class="bw-phase" data-testid="bandwidth-phase"><span class="spinner xs" aria-hidden="true" />{{ phaseText }}</span>
-                <span v-else-if="status" class="tag" :class="status.tone" data-testid="bandwidth-status" :data-state="status.id">{{ status.text }}</span>
+                <span v-else-if="status" :class="['warn', 'danger'].includes(status.tone) ? ['tag', status.tone] : 'plain-tag'" data-testid="bandwidth-status" :data-state="status.id">{{ status.text }}</span>
                 <span class="small muted" data-testid="bandwidth-result-meta">{{ shownMeta }}<span v-if="shownStale" class="netcheck-stale" data-testid="bandwidth-stale"> · {{ shownStale }}</span></span>
               </div>
               <div class="bw-result-tools">
@@ -701,7 +701,7 @@ function clearHistory() {
       <BandwidthCompare v-else-if="compared" :before="compared.before" :after="compared.after" :unit="unit" @back="pages.back" />
       <section v-else-if="entry" class="bw-page" :aria-label="targetName(entry)" data-testid="bandwidth-entry">
         <PageHead :title="targetName(entry)" :subtitle="`${runTime(entry.at)} · ${sourceName(entry.source_id)}`" @back="pages.back">
-          <span class="tag" :class="runStatus(entry).tone">{{ runStatus(entry).text }}</span>
+          <span :class="['warn', 'danger'].includes(runStatus(entry).tone) ? ['tag', runStatus(entry).tone] : 'plain-tag'">{{ runStatus(entry).text }}</span>
         </PageHead>
         <BandwidthFiguresPanel :plan="entry" :run="entry" :progress="null" :unit="unit" />
         <p v-if="retestBlock(entry)" id="bandwidth-retest-note" class="bw-note small muted" data-testid="bandwidth-retest-note">
@@ -783,10 +783,6 @@ function clearHistory() {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 12px 14px;
-  border: 1px solid var(--card-border);
-  border-radius: var(--radius-card);
-  background: var(--surface-2);
 }
 
 .bw-result-head {
@@ -853,8 +849,6 @@ function clearHistory() {
 }
 
 .bw-more {
-  border: 1px solid var(--card-border);
-  border-radius: var(--radius-card);
   overflow: hidden;
 }
 

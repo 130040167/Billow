@@ -88,6 +88,14 @@ const EXTRA_SCREENS = [
   'conn-detail',
   'connections-menu',
   'logs-menu',
+  'node-detail',
+  'snapshots',
+  'override-library',
+  'webdav-backups',
+  'backup-restore',
+  'custom-nodes',
+  'custom-node-import',
+  'landing-rules',
 ]
 
 /** States of the tools, each on a fresh page with the demo flags it needs. */
@@ -542,11 +550,105 @@ const SCREEN_ACTIONS = {
     await goToolPage(page, variant, 'logs')
     await openByClick(page, '[data-testid="page-toolbar-more"]', '.menu')
   },
+  'node-detail': async (page) => {
+    await withStore(page, (store) => store.go('proxies'))
+    // The keyboard opens the same actions on desktop and phones; numbered names are real nodes, not groups.
+    await page.waitForSelector('[data-node$="01"] .node-select', { timeout: 5000 })
+    await page.locator('[data-node$="01"] .node-select').first().press('Shift+F10')
+    await page.locator('[data-testid="node-detail-share"], [data-testid="mobile-sheet-detail"]').first().click()
+    await page.waitForSelector('.modal', { timeout: 5000 })
+    await settle(page, 500)
+  },
+  snapshots: async (page) => {
+    await seedOverrides(page)
+    await openProfilesMenuItem(page, 'open-snapshots', 'snapshots-list')
+    // The diff opens inside its row.
+    await page.evaluate(() => document.querySelector('[data-testid^="snapshot-diff-"]').click())
+    await settle(page, 500)
+  },
+  'override-library': async (page) => {
+    await seedOverrides(page)
+    await openProfilesMenuItem(page, 'open-override-library', 'override-library-list')
+  },
+  'webdav-backups': async (page) => {
+    await openWebdavBackups(page)
+  },
+  'backup-restore': async (page) => {
+    await openWebdavBackups(page)
+    await page.evaluate(() => document.querySelector('[data-testid="webdav-restore"]').click())
+    await page.waitForSelector('.modal', { timeout: 5000 })
+    await settle(page, 600)
+  },
+  // These come last: the seeded nodes add a tab to the profiles page.
+  'custom-nodes': openCustomNodes,
+  'custom-node-import': async (page) => {
+    await openCustomNodes(page)
+    await openByClick(page, '[data-testid="open-custom-import"]', '.modal')
+  },
+  'landing-rules': async (page) => {
+    await openCustomNodes(page)
+    await openByClick(page, '[data-testid="custom-nodes-more"]', '.menu')
+    await page.evaluate(() => document.querySelector('[data-testid="open-landing-rules"]').click())
+    await page.waitForSelector('[data-testid="landing-rules-save"]', { timeout: 5000 })
+    await settle(page, 500)
+  },
   'conn-detail': async (page, variant) => {
     await goToolPage(page, variant, 'connections')
     // Near the left edge: the middle of a row is the chain's own popover.
     await openByClick(page, '[data-testid="connection-row"]', '.modal', { x: 90, y: 14 })
   },
+}
+
+/** One local and one remote override, bound to the active profile, so the library and the snapshots have content. */
+async function seedOverrides(page) {
+  await withStore(page, async (store) => {
+    if (!store.snapshot.value.override_library.length) {
+      const base = { language: 'yaml', user_agent: '', interval_hours: 0, enabled: true }
+      await store.saveOverrideItem({ ...base, name: '公司内网分流', source_kind: 'local', global: true, url: '', content: '+rules:\n  - DOMAIN-SUFFIX,corp.example,DIRECT\n' })
+      await store.saveOverrideItem({ ...base, name: '远程 DNS 优化', source_kind: 'remote', global: false, url: 'https://example.com/dns.yaml', content: 'dns:\n  enable: true\n' })
+      const bound = store.snapshot.value.override_library.find((item) => !item.global)
+      await store.setProfileOverrides(store.snapshot.value.active_id, [bound.id])
+    }
+    for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
+  })
+}
+
+/** Two of the user's own nodes on their tab of the profiles page. */
+async function openCustomNodes(page) {
+  await withStore(page, async (store) => {
+    if (!store.customNodes.value.nodes.length) {
+      await store.importCustomNodes('trojan://secret@home.example.com:443#自建 01\nss://YWVzLTEyOC1nY206cGFzcw@vps.example.com:8388#自建 02', { kind: 'direct' })
+    }
+    for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
+    store.go('profiles')
+  })
+  await press(page, 'profiles-tab-custom')
+  await page.waitForSelector('[data-testid="custom-nodes-panel"]', { timeout: 5000 })
+  await settle(page, 400)
+}
+
+async function openProfilesMenuItem(page, item, opened) {
+  await withStore(page, (store) => store.go('profiles'))
+  await openByClick(page, '[data-testid="profiles-more-trigger"]', '.menu')
+  await page.evaluate((id) => document.querySelector(`[data-testid="${id}"]`).click(), item)
+  await page.waitForSelector(`[data-testid="${opened}"]`, { timeout: 5000 })
+  await settle(page, 500)
+}
+
+/** A verified WebDAV account with one cloud backup. */
+async function openWebdavBackups(page) {
+  await withStore(page, (store) => store.openSettings('backup'))
+  await settle(page, 400)
+  if (!(await page.$('[data-testid="webdav-summary"]'))) {
+    await page.fill('[data-testid="webdav-url"]', 'https://dav.example.com/billow')
+    await page.fill('[data-testid="webdav-username"]', 'demo')
+    await page.fill('[data-testid="webdav-password"]', 'demo')
+    await page.evaluate(() => document.querySelector('[data-testid="webdav-test"]').click())
+    await page.waitForSelector('[data-testid="webdav-summary"]', { timeout: 5000 })
+    await page.evaluate(() => document.querySelector('[data-testid="webdav-upload"]').click())
+  }
+  await page.waitForSelector('[data-testid="webdav-restore"]', { timeout: 5000 })
+  await settle(page, 400)
 }
 
 const byId = (id) => `[data-testid="${id}"]`
