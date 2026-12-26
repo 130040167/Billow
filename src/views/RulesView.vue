@@ -1144,20 +1144,20 @@ function onMore(item: MenuItem) {
           class="rule-matcher-dns-basis small"
           data-testid="rule-match-dns-basis"
         >
-          <span v-if="matchResult.dns_used" class="tag accent sm">{{ tr('已通过 DNS 解析辅助判定') }}</span>
+          <span v-if="matchResult.dns_used" class="muted">{{ tr('已通过 DNS 解析辅助判定') }}</span>
           <span v-if="matchResult.resolved_ips?.length" class="mono muted">
             {{ tr('解析结果') }}: {{ matchResult.resolved_ips.join(', ') }}
           </span>
-          <span v-if="matchResult.fake_ip_detected" class="tag warn sm" data-testid="rule-match-fake-ip">
+          <span v-if="matchResult.fake_ip_detected" class="muted" data-testid="rule-match-fake-ip">
             {{ tr('检测到 FakeIP，已回退真实解析') }}
           </span>
         </div>
 
         <div v-if="matchResult.matched" class="rule-matcher-hit" data-testid="rule-match-hit">
           <div class="rule-matcher-hit-main">
-            <span class="tag accent">{{ tr('命中规则') }}</span>
+            <strong class="small">{{ tr('命中规则') }}</strong>
             <span class="mono small muted">#{{ matchResult.matched.row_index + 1 }}</span>
-            <span class="tag">{{ kindOf(matchResult.matched) }}</span>
+            <span class="mono small">{{ kindOf(matchResult.matched) }}</span>
             <span v-if="matchResult.matched.payload" class="mono ellipsis">{{ payloadOf(matchResult.matched) }}</span>
             <span class="muted" aria-hidden="true">→</span>
             <span class="rule-proxy" :data-policy="matchResult.matched.proxy.toUpperCase()">
@@ -1206,7 +1206,7 @@ function onMore(item: MenuItem) {
 
         <div v-if="matchResult.skipped_disabled.length" class="rule-matcher-section" data-testid="rule-match-skipped">
           <div class="rule-matcher-section-head small">
-            <span class="tag warn">{{ tr('已跳过') }}</span>
+            <strong>{{ tr('已跳过') }}</strong>
             <span class="muted">{{ tr('已跳过 {0} 条临时禁用规则', { 0: matchResult.skipped_disabled.length }) }}</span>
           </div>
           <ul class="rule-matcher-list">
@@ -1218,7 +1218,7 @@ function onMore(item: MenuItem) {
             >
               <div class="rule-matcher-item-main">
                 <span class="mono muted">#{{ item.row_index + 1 }}</span>
-                <span class="tag">{{ kindOf(item) }}</span>
+                <span class="mono small">{{ kindOf(item) }}</span>
                 <span v-if="item.payload" class="mono ellipsis">{{ payloadOf(item) }}</span>
                 <span class="muted" aria-hidden="true">→</span>
                 <span class="mono">{{ item.proxy }}</span>
@@ -1235,7 +1235,7 @@ function onMore(item: MenuItem) {
 
         <div v-if="matchResult.preceding_uncertain.length" class="rule-matcher-section" data-testid="rule-match-uncertain">
           <div class="rule-matcher-section-head small">
-            <span class="tag">{{ tr('待核验') }}</span>
+            <strong>{{ tr('待核验') }}</strong>
             <span class="muted">{{ tr('前置待核验（{0}）', { 0: matchResult.preceding_uncertain.length }) }} · {{ tr('以下规则位于确认命中之前，静态条件下无法完全排除') }}</span>
           </div>
           <ul class="rule-matcher-list">
@@ -1248,7 +1248,7 @@ function onMore(item: MenuItem) {
               <div class="rule-matcher-item-body">
                 <div class="rule-matcher-item-main">
                   <span class="mono muted">#{{ item.row_index + 1 }}</span>
-                  <span class="tag">{{ kindOf(item) }}</span>
+                  <span class="mono small">{{ kindOf(item) }}</span>
                   <span v-if="item.payload" class="mono ellipsis">{{ payloadOf(item) }}</span>
                   <span class="muted" aria-hidden="true">→</span>
                   <span class="mono">{{ item.proxy }}</span>
@@ -1439,15 +1439,16 @@ function onMore(item: MenuItem) {
         <span class="rule-kind-cell">
           <button
             type="button"
-            class="tag tag-btn"
-            :class="{ accent: kind === kindOf(rule) }"
+            class="rule-kind"
+            :class="{ filtered: kind === kindOf(rule) }"
+            :aria-pressed="kind === kindOf(rule)"
             :title="kind === kindOf(rule) ? `${kindOf(rule)} · ${tr('取消类型筛选')}` : tr('仅看 {0} 规则', { 0: kindOf(rule) })"
             data-testid="rule-kind-tag"
             @click="toggleKind(rule)"
           >
             <span class="ellipsis"><HighlightText :text="kindOf(rule)" :query="query" /></span>
           </button>
-          <span v-if="rule.disabled" class="tag warn rule-off-tag" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
+          <span v-if="rule.disabled" class="rule-off-tag" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
         </span>
         <span class="rule-payload mono ellipsis" :title="payloadOf(rule)">
           <template v-if="rule.payload">

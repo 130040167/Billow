@@ -2194,7 +2194,7 @@ describe('App', () => {
     expect(summary.text()).toContain(`${storeOf(wrapper).snapshot.value.connection_total} 个活动连接`)
   })
 
-  it('shows upload, download and duration on phone connection cards', async () => {
+  it('shows live speed and duration on phone connection cards and leaves the totals to the detail', async () => {
     const { wrapper } = await mountApp({}, 390)
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
@@ -2205,10 +2205,19 @@ describe('App', () => {
 
     const card = wrapper.find('.conn')
     expect(card.exists()).toBe(true)
-    const traffic = card.find('[data-testid="connection-traffic"]').text()
-    expect(traffic).toContain('↑')
-    expect(traffic).toContain('↓')
+    await vi.waitFor(async () => {
+      await settle(1000)
+      expect(wrapper.findAll('[data-testid="connection-traffic"]').some((item) => /[↓↑][\d.]+ [KMG]?B\/s/.test(item.text()))).toBe(true)
+    })
+    const traffic = wrapper.find('.conn [data-testid="connection-traffic"]').text()
     expect(traffic).toMatch(/\d+ (秒|分|时|天)/)
+    // Every amount left on the card is a rate, never a cumulative total.
+    expect(traffic.replace(/[KMG]?B\/s/g, '')).not.toMatch(/\d [KMG]?B/)
+
+    await wrapper.find('.conn').trigger('click')
+    await flushPromises()
+    const labels = [...document.body.querySelectorAll('[data-testid="detail-stats"] dt')].map((item) => item.textContent)
+    expect(labels).toEqual(['下载', '上传', '持续', '网络'])
   })
 
   it('confirms before disconnecting every connection', async () => {

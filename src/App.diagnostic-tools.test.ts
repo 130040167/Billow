@@ -217,7 +217,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(wrapper.find('[data-testid="rule-match-summary"]').text()).toContain('api.github.com')
     })
 
-    it('de-stacks mobile ConnectionsView (single title, top-bar pause & more, 1 primary segmented bar, filter sheet & 3-line cards)', async () => {
+    it('de-stacks mobile ConnectionsView (single title, top-bar pause & more, 1 primary filter group, filter sheet & 3-line cards)', async () => {
       const { wrapper, backend } = await mountApp({}, 390)
       const origState = backend.state.bind(backend)
       const conns: ConnectionRow[] = [
@@ -265,13 +265,12 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(wrapper.findAll('[data-testid="pause-connections"]')).toHaveLength(1)
       expect(wrapper.find('.conn-toolbar [data-testid="page-toolbar-more"]').exists()).toBe(false)
 
-      // Toolbar has ONLY 1 segmented bar (active/closed) + sort; view-mode & route-filter are NOT stacked in toolbar.
+      // Toolbar has ONLY 1 filter group (state + outbound) and sort; view-mode is NOT stacked in the toolbar.
       const toolbar = wrapper.get('[data-testid="connection-toolbar"]')
-      expect(toolbar.findAll('[role="radiogroup"]')).toHaveLength(1)
-      expect(toolbar.find('[data-testid="connection-tab"]').exists()).toBe(true)
+      expect(toolbar.findAll('[role="radiogroup"]')).toHaveLength(2)
+      expect(toolbar.findAll('[data-testid="connection-scope"] [role="radiogroup"]')).toHaveLength(2)
       expect(toolbar.find('[data-testid="connection-sort"]').exists()).toBe(true)
       expect(toolbar.find('[data-testid="connection-view-mode"]').exists()).toBe(false)
-      expect(toolbar.find('[data-testid="connection-route-filter"]').exists()).toBe(false)
 
       // Clean 3-line mobile cards without legacy rule tag pill soup.
       const firstCard = wrapper.get('[data-testid="connection-row"]')
@@ -280,27 +279,34 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(firstCard.find('[data-testid="connection-card-rule"]').text()).toContain('DOMAIN-SUFFIX')
       expect(firstCard.find('[data-testid="connection-traffic"]').text()).toContain('curl')
 
-      // Opening filter sheet reveals view-mode, route-filter, and quick filter chips.
+      // Opening filter sheet reveals view-mode and quick filter chips, without a second route filter.
       await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
       await settle(40)
       const sheet = body().get('[data-testid="conn-filter-drawer"]')
       expect(sheet.find('[data-testid="connection-view-mode"]').exists()).toBe(true)
-      expect(sheet.find('[data-testid="connection-route-filter"]').exists()).toBe(true)
+      expect(sheet.find('[data-testid="connection-route-filter"]').exists()).toBe(false)
 
-      await sheet.get('[data-testid="connection-route-filter"] [data-value="reject"]').trigger('click')
+      await sheet.get('[data-testid="conn-filter-udp"]').trigger('click')
       await settle(40)
       await body().get('[data-testid="close-conn-filter-sheet"]').trigger('click')
       await settle(40)
 
       expect(wrapper.get('[data-testid="conn-quick-filter-badge"]').text()).toBe('1')
       expect(wrapper.findAll('[data-testid="connection-row"]')).toHaveLength(1)
-      expect(wrapper.get('[data-testid="conn-active-chips"]').text()).toContain('拦截')
+      expect(wrapper.get('[data-testid="conn-active-chips"]').text()).toContain('UDP')
 
-      // Clicking the active chip clears the route filter cleanly.
-      await wrapper.get('[data-testid="conn-active-chip-route"]').trigger('click')
+      // Clicking the active chip clears that filter cleanly.
+      await wrapper.get('[data-testid="conn-active-chip-protocol"]').trigger('click')
       await settle(40)
       expect(wrapper.find('[data-testid="conn-active-chips"]').exists()).toBe(false)
       expect(wrapper.findAll('[data-testid="connection-row"]')).toHaveLength(2)
+
+      // The outbound filter is one tap away in the group, which already shows it: no extra chip.
+      await wrapper.get('[data-testid="connection-route-filter"] [data-value="reject"]').trigger('click')
+      await settle(40)
+      expect(wrapper.findAll('[data-testid="connection-row"]')).toHaveLength(1)
+      expect(wrapper.get('[data-testid="connection-row"]').text()).toContain('ads.tracker.example')
+      expect(wrapper.find('[data-testid="conn-active-chips"]').exists()).toBe(false)
     })
 
     it('unifies single-title mobile headers and back-bar actions across Logs, Rules, Resources, and Apps', async () => {

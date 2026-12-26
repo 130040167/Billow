@@ -319,7 +319,7 @@ describe('UI/UX polish', () => {
     expect(wrapper.find('[data-testid="rule-head"]').exists()).toBe(false)
   })
 
-  it('R18: connections list download before upload and sort from the table headers on desktop', async () => {
+  it('R18: connections sort from the table headers on desktop and list download before upload in the detail', async () => {
     const { wrapper } = await mountApp()
     await connect(wrapper)
     await openPage(wrapper, 'connections')
@@ -332,7 +332,8 @@ describe('UI/UX polish', () => {
     // The header buttons own sorting; the duplicate switch is phone-only.
     expect(wrapper.find('[data-testid="connection-sort"]').exists()).toBe(false)
     const sortable = wrapper.findAll('.conn-table th[aria-sort]')
-    expect(sortable).toHaveLength(5)
+    expect(sortable).toHaveLength(3)
+    expect(wrapper.findAll('.conn-table th').map((th) => th.text()).join()).not.toMatch(/下载|上传/)
     const host = sortable[0]!
     await host.find('button').trigger('click')
     expect(host.attributes('aria-sort')).toBe('ascending')
@@ -346,16 +347,16 @@ describe('UI/UX polish', () => {
     expect(labels.indexOf('下载')).toBeLessThan(labels.indexOf('上传'))
   })
 
-  it('R18: phone connection cards keep the sort switch and lead with download', async () => {
+  it('R18: phone connection cards keep the sort switch and lead with the download speed', async () => {
     const { wrapper } = await mountApp({}, 390)
     void storeOf(wrapper).connect()
     await settle(1500)
     storeOf(wrapper).go('connections')
     await settle(1100)
     expect(wrapper.find('[data-testid="connection-sort"]').exists()).toBe(true)
-    const traffic = wrapper.find('.conn [data-testid="connection-traffic"]').text()
-    expect(traffic.indexOf('↓')).toBeGreaterThan(-1)
-    expect(traffic.indexOf('↓')).toBeLessThan(traffic.indexOf('↑'))
+    const dual = wrapper.find('.conn [data-testid="conn-speed-dual"]').text()
+    expect(dual.indexOf('↓')).toBeGreaterThan(-1)
+    expect(dual.indexOf('↓')).toBeLessThan(dual.indexOf('↑'))
   })
 
   it('R19: home tests every node in place and only offers it while connected', async () => {
@@ -650,7 +651,12 @@ describe('UI/UX polish', () => {
       const chain = row.find('[data-testid="chain-path"]')
       expect(chain.find('.chain-via').text()).toBe('漏网之鱼')
       expect(chain.find('.chain-exit').text()).toBe(autoNow)
-      expect(chain.find('.chain-exit').classes()).toContain('outbound-pill')
+      // Text only here; the hop count still opens the full path.
+      expect(row.find('.chain-box').classes()).toContain('chain-plain')
+      await chain.find('[data-testid="chain-expand-trigger"]').trigger('click')
+      await flushPromises()
+      expect(document.body.querySelectorAll('[data-testid="chain-detail"] .chain-detail-row')).toHaveLength(4)
+      expect(document.body.querySelector('[data-testid="detail-stats"]')).toBeNull()
       expect(chain.attributes('title')).toBe(`漏网之鱼 → 节点选择 → 自动选择 → ${autoNow}`)
 
       await row.trigger('click')

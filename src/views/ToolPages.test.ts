@@ -145,17 +145,17 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
     expect(document.body.querySelector('[data-testid="confirm-clear-logs"]')).not.toBeNull()
   })
 
-  it('keeps mobile ConnectionsView toolbar to one segmented bar + filter sheet and desktop table full-width fluid', async () => {
+  it('keeps mobile ConnectionsView toolbar to one filter group + filter sheet and desktop table full-width fluid', async () => {
     const mobile = await mountPage(ConnectionsView, { connected: true, compact: true })
     const toolbar = mobile.wrapper.get('.page-toolbar')
-    expect(toolbar.findAll('[role="radiogroup"]')).toHaveLength(1)
-    expect(toolbar.find('[data-testid="connection-tab"]').exists()).toBe(true)
+    expect(toolbar.findAll('[role="radiogroup"]')).toHaveLength(2)
+    expect(toolbar.findAll('[data-testid="connection-scope"] [role="radiogroup"]')).toHaveLength(2)
     expect(toolbar.find('[data-testid="connection-sort"]').exists()).toBe(true)
     expect(toolbar.find('[data-testid="toggle-conn-filters"]').exists()).toBe(true)
     await toolbar.get('[data-testid="toggle-conn-filters"]').trigger('click')
     await flushPromises()
     expect(document.body.querySelector('[data-testid="conn-filter-drawer"] [data-testid="connection-view-mode"]')).not.toBeNull()
-    expect(document.body.querySelector('[data-testid="conn-filter-drawer"] [data-testid="connection-route-filter"]')).not.toBeNull()
+    expect(document.body.querySelector('[data-testid="conn-filter-drawer"] [data-testid="connection-route-filter"]')).toBeNull()
 
     const desktop = await mountPage(ConnectionsView, { connected: true, compact: false })
     expect(desktop.wrapper.find('.conn-table th.col-host').exists()).toBe(true)
@@ -282,47 +282,59 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
     expect(edit.classes()).not.toContain('primary')
   })
 
-  it('names the combined filter 警告与错误, sets it apart from single levels and calls the select 内核输出级别', async () => {
-    const matchMedia = vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => ({
-      matches: false, media: query, onchange: null,
-      addEventListener: () => {}, removeEventListener: () => {}, addListener: () => {}, removeListener: () => {}, dispatchEvent: () => false,
-    }) as MediaQueryList)
+  it('names the combined filter 警告与错误 and sets it apart from single levels', async () => {
     const { wrapper } = await mountPage(LogsView, { connected: true })
     const segments = wrapper.findAll('.log-level-filter .segment')
     expect(segments.map((item) => item.attributes('data-value'))).toEqual(['all', 'issues', 'debug', 'info', 'warning', 'error'])
     expect(segments[1]!.text()).toContain('警告与错误')
     expect(wrapper.text()).not.toMatch(/异常 \d/)
-    expect(wrapper.get('[data-testid="runtime-log-level-label"]').text()).toBe('内核输出级别')
-    expect(wrapper.find('[data-testid="runtime-log-level-help"]').attributes('aria-label')).toContain('筛选只影响当前显示')
-    expect(wrapper.find('[data-testid="runtime-log-level-select"]').exists()).toBe(true)
-    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
-    await flushPromises()
-    expect(document.body.querySelector('[data-testid="runtime-log-level-menu"]')).toBeNull()
-    matchMedia.mockRestore()
   })
 
   it.each([
-    ['narrow desktop (≤1100px)', false, true],
-    ['phone', true, false],
-  ])('folds the kernel output level into ··· on %s and changes it from there', async (_label, compact, narrow) => {
-    const matchMedia = vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => ({
-      matches: narrow && query.includes('1100px'), media: query, onchange: null,
-      addEventListener: () => {}, removeEventListener: () => {}, addListener: () => {}, removeListener: () => {}, dispatchEvent: () => false,
-    }) as MediaQueryList)
+    ['desktop', false],
+    ['phone', true],
+  ])('keeps the kernel output level in ··· on %s, shows its value and leaves the view filter alone', async (_label, compact) => {
     const { wrapper, store } = await mountPage(LogsView, { connected: true, compact })
-    expect(wrapper.find('[data-testid="runtime-log-level-select"]').exists()).toBe(false)
-    expect(wrapper.find('.log-runtime-level').exists()).toBe(false)
+    expect(wrapper.get('.page-toolbar').text()).not.toContain('内核输出级别')
+    await wrapper.get('.log-level-filter [data-value="info"]').trigger('click')
     const setLevel = vi.spyOn(store, 'setRuntimeLogLevel')
-    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
-    await flushPromises()
-    const entry = document.body.querySelector<HTMLElement>('[data-testid="runtime-log-level-menu"]')!
+    const openMenu = async () => {
+      await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+      await flushPromises()
+      return document.body.querySelector<HTMLElement>('[data-testid="runtime-log-level-menu"]')!
+    }
+    const entry = await openMenu()
     expect(entry.textContent).toContain('内核输出级别')
+    expect(entry.querySelector('.menu-badge')!.textContent).toBe('信息')
+    expect(document.body.querySelector('[role="menu"]')!.textContent).toContain('非筛选')
     entry.click()
     await flushPromises()
     document.body.querySelector<HTMLElement>('[data-testid="runtime-log-level-option-warning"]')!.click()
-    await settle(50)
+    await settle(400)
     expect(setLevel).toHaveBeenCalledWith('warning')
-    matchMedia.mockRestore()
+    expect(wrapper.get('.log-level-filter .segment.active').attributes('data-value')).toBe('info')
+    expect((await openMenu()).querySelector('.menu-badge')!.textContent).toBe('警告')
+  })
+
+  it('shows rule types, policies and log levels as text and colors only warnings and errors', async () => {
+    const rules = await mountPage(RulesView, { connected: true })
+    await settle(100)
+    const row = rules.wrapper.get('[data-testid="rule-row"]')
+    expect(row.find('.tag').exists()).toBe(false)
+    for (const id of ['rule-kind-tag', 'rule-proxy-link']) expect(row.get(`[data-testid="${id}"]`).element.tagName).toBe('BUTTON')
+
+    const css = readFileSync(resolve(process.cwd(), 'src/styles/views/tools.css'), 'utf8')
+    for (const selector of ['.rule-kind', '.rule-proxy-badge', '.log-level']) {
+      const own = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].filter(([, head]) => new RegExp(`\\${selector}(?![-\\w])`).test(head!))
+      expect(own.map(([, , body]) => body).join(), selector).not.toMatch(/background|border:/)
+      expect(css, selector).toContain(`${selector}:focus-visible`)
+      expect(css, selector).toContain(`${selector}:hover`)
+    }
+    const inks = [...css.matchAll(/([^{}]+)\{[^}]*color: var\(--(?:fair|poor|good|accent|tint-[a-z]+)-ink\)/g)]
+      .map(([, head]) => head!).filter((head) => /\.log-level(?![-\w])|\.rule-(kind|proxy)/.test(head))
+    expect(inks).toHaveLength(2)
+    expect(inks[0]).toContain('.warning')
+    expect(inks[1]).toContain('.error')
   })
 
   it('trims zero warning/error subtitle noise in LogsView and flattens nested borders in tools.css (R5)', async () => {

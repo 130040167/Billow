@@ -45,6 +45,40 @@
   gap: 8px;
 }
 
+/* State and outbound share one track; a hairline separates the two independent choices. */
+.conn-scope {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 3px;
+  border-radius: calc(var(--radius-control) + 1px);
+  background: var(--control-track);
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y;
+  scrollbar-width: none;
+}
+.conn-scope::-webkit-scrollbar {
+  display: none;
+}
+.conn-scope > .segmented {
+  flex: none;
+  padding: 0;
+  background: none;
+}
+.conn-scope-sep {
+  flex: none;
+  width: 1px;
+  height: 14px;
+  margin: 0 6px;
+  background: var(--border-strong);
+}
+.compact .conn-scope {
+  border-radius: var(--radius-pill);
+}
+
 /* Scope and outbound filter the data (left); the view switch only changes presentation (right). */
 .shell:not(.compact) .conn-toolbar [data-testid='connection-view-mode'] {
   order: 2;
@@ -106,13 +140,16 @@
   flex-wrap: nowrap;
   gap: 8px;
 }
-.compact .conn-toolbar .conn-tab-seg {
-  flex: 1 1 auto;
+.compact .conn-toolbar .conn-scope {
+  flex: 1 1 0;
   min-width: 0;
 }
 .compact .conn-toolbar .conn-sort {
   flex: none;
-  min-width: 92px;
+  width: auto;
+  min-width: 88px;
+  max-width: 124px;
+  padding-inline: 10px;
 }
 /* 「警告与错误」 is a combined view: a hairline separates it from the single-level chips. */
 .log-level-filter .segment[data-value='debug'] {
@@ -188,12 +225,8 @@
 .table:not(.custom-cols) th.col-speed {
   width: 92px;
 }
-.table:not(.custom-cols) th.col-down,
-.table:not(.custom-cols) th.col-up {
-  width: 70px;
-}
 .table:not(.custom-cols) th.col-time {
-  width: 58px;
+  width: 76px;
 }
 .table:not(.custom-cols) th.col-action,
 .conn-agg-table th.col-action {
@@ -263,17 +296,11 @@
 @container (max-width: 1150px) {
   .table:not(.custom-cols) th.col-rule { width: 150px; }
 }
-@container (max-width: 940px) {
-  .table:not(.custom-cols) .col-up { display: none; }
-}
-@container (max-width: 850px) {
-  .table:not(.custom-cols) .col-down { display: none; }
-}
 @container (max-width: 710px) {
   .resizable-table { width: 100%; }
-  .table .col-process,
-  .table .col-up,
-  .table .col-down { display: none; }
+  .table .col-process { display: none; }
+  .table:not(.custom-cols) th.col-rule { width: 134px; }
+  .table:not(.custom-cols) th.col-time { width: 72px; }
 }
 
 .col-resizer {
@@ -351,21 +378,12 @@ html[data-col-resizing] * {
   font-weight: 560;
 }
 .net {
-  font-size: max(var(--font-min), 10px);
-  font-weight: 700;
-  font-family: var(--mono);
-  letter-spacing: 0.03em;
-  padding: 2px 6px;
-  border-radius: var(--radius-xs);
-  background: var(--control-track);
-  border: 1px solid var(--card-border-subtle);
-  color: var(--text-2);
   flex: none;
-}
-.net.udp {
-  background: var(--fair-soft);
-  border-color: color-mix(in srgb, var(--fair) 24%, transparent);
-  color: var(--fair-ink);
+  min-width: 26px;
+  font-family: var(--mono);
+  font-size: max(var(--font-min), 10.5px);
+  font-weight: 500;
+  color: var(--text-3);
 }
 .table.virtual tbody tr {
   height: var(--conn-row-h);
@@ -826,7 +844,7 @@ html[data-col-resizing] * {
   align-items: center;
   gap: 10px;
   height: var(--control-h);
-  padding: 0 14px;
+  padding: 0 16px;
   border-bottom: 1px solid var(--separator);
   background: var(--surface-tint);
   color: var(--text-3);
@@ -882,15 +900,44 @@ html[data-col-resizing] * {
 .compact .rule-kind-cell {
   display: contents;
 }
-/* Long types (PROCESS-NAME-WILDCARD) clip inside their tag; the title keeps the full name. */
-.rule-kind-cell > .tag-btn {
+/* Rule types, policies and log levels are text that filters or navigates on click. */
+.rule-kind,
+.rule-proxy-badge {
+  max-width: calc(100% + 5px);
+  margin-left: -5px;
+  padding: 2px 5px;
+  border-radius: var(--radius-xs);
+  font-size: var(--text-xs);
+  color: var(--text-2);
+}
+.rule-kind.filtered,
+.rule-proxy-badge.filtered {
+  font-weight: 660;
+  color: var(--text);
+}
+.rule-kind:hover,
+button.rule-proxy-badge:hover,
+button.log-level:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.rule-kind:hover,
+button.rule-proxy-badge:hover {
+  color: var(--text);
+}
+/* Long types (PROCESS-NAME-WILDCARD) clip inside their label; the title keeps the full name. */
+.rule-kind {
+  display: inline-flex;
   flex: 0 1 auto;
   min-width: 0;
-  max-width: 100%;
 }
-.rule-kind-cell > .tag-btn:not(.accent):not(:hover) {
-  background: var(--control-track);
-  font-weight: 540;
+.rule-off-tag {
+  flex: none;
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+.shell:not(.compact) .rule-row .rule-kind-cell {
+  overflow: visible;
 }
 .rule-head-main,
 .shell:not(.compact) .rule-payload {
@@ -935,25 +982,10 @@ html[data-col-resizing] * {
 }
 .rule-proxy-badge {
   display: inline-block;
-  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-size: var(--text-xs);
-  font-weight: 640;
-  padding: 2px 9px;
-  border-radius: var(--radius-pill);
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-}
-.rule-proxy[data-policy='DIRECT'] .rule-proxy-badge {
-  background: var(--good-soft);
-  color: var(--good-ink);
-}
-.rule-proxy[data-policy='REJECT'] .rule-proxy-badge,
-.rule-proxy[data-policy='REJECT-DROP'] .rule-proxy-badge {
-  background: var(--poor-soft);
-  border-color: color-mix(in srgb, var(--poor) 24%, transparent);
-  color: var(--poor-ink);
+  font-weight: 560;
+  color: var(--text);
 }
 .rule-flag {
   display: block;
@@ -1048,7 +1080,7 @@ html[data-col-resizing] * {
 .compact .rule-hit { order: 5; width: auto; }
 .compact .rule-last-hit { order: 6; width: auto; }
 .compact .rule-actions { order: 3; margin-left: auto; }
-.compact .rule-row .tag { order: 1; }
+.compact .rule-row :is(.rule-kind, .rule-off-tag) { order: 1; }
 .compact .rule-hit::before {
   content: '命中 ';
   color: var(--muted);
@@ -1099,7 +1131,7 @@ html[data-col-resizing] * {
 }
 .log-line {
   display: grid;
-  grid-template-columns: 72px 46px minmax(0, 1fr) auto;
+  grid-template-columns: 72px 32px minmax(0, 1fr) auto;
   gap: 10px;
   align-items: start;
   padding: 6px var(--space-4);
@@ -1144,51 +1176,30 @@ html[data-col-resizing] * {
   line-height: 20px;
 }
 .log-level {
-  display: inline-grid;
-  place-items: center;
-  min-width: 42px;
-  height: 20px;
-  padding: 0 6px;
+  justify-self: start;
   border-radius: var(--radius-xs);
-  font-size: max(var(--font-min), 10px);
-  font-weight: 720;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  background: var(--control-track);
-  border: 1px solid var(--card-border-subtle);
+  font-size: max(var(--font-min), 11px);
+  font-weight: 600;
+  line-height: 20px;
+  text-align: left;
   color: var(--text-3);
-  margin-top: 1px;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
-}
-.log-line.debug .log-level {
-  background: var(--tint-violet);
-  border-color: color-mix(in srgb, var(--tint-violet-ink) 22%, transparent);
-  color: var(--tint-violet-ink);
-}
-.log-line.info .log-level {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent-ink);
 }
 .log-line.warning {
   background: color-mix(in srgb, var(--fair-soft) 36%, transparent);
   box-shadow: inset 3px 0 0 var(--fair);
 }
-.log-line.warning .log-level {
-  background: var(--fair-soft);
-  border-color: color-mix(in srgb, var(--fair) 28%, transparent);
-  color: var(--fair-ink);
-}
 .log-line.error {
   background: color-mix(in srgb, var(--poor-soft) 42%, transparent);
   box-shadow: inset 3px 0 0 var(--poor);
 }
-.log-line.error .log-level {
-  background: var(--poor-soft);
-  border-color: color-mix(in srgb, var(--poor) 28%, transparent);
+:is(.log-line, .log-detail-meta).warning .log-level {
+  color: var(--fair-ink);
+}
+:is(.log-line, .log-detail-meta).error .log-level,
+.log-line.error .log-msg {
   color: var(--poor-ink);
 }
-.log-line.error .log-msg {
+.log-msg {
   color: var(--poor-ink);
 }
 .log-msg {
@@ -1212,7 +1223,6 @@ html[data-col-resizing] * {
 }
 .compact .log-level {
   grid-area: level;
-  margin-top: 0;
 }
 .compact .log-time {
   grid-area: time;
@@ -1729,6 +1739,9 @@ html[data-keyboard] .geo-url-row {
 .conn-filter-toggle:focus-visible,
 .conn-active-chip:focus-visible,
 .conn-card-menu:focus-visible,
+.rule-kind:focus-visible,
+.rule-proxy-badge:focus-visible,
+.log-level:focus-visible,
 .log-more-btn:focus-visible,
 .detail-copy-btn:focus-visible {
   outline: 2px solid var(--accent-ring);

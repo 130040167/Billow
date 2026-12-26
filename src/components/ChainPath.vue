@@ -20,8 +20,8 @@ const props = defineProps<{
   /** Known policy group names so real transit servers are distinguished from groups. */
   groups?: ReadonlySet<string>
   variant?: 'inline' | 'steps'
-  /** Style the exit like the connection table's outbound pill. */
-  pill?: boolean
+  /** Text only, for dense lists: hop count and relay marker lose their badge background. */
+  plain?: boolean
   /** In a narrow slot, fold policy groups and relay text cleanly to preserve exit legibility. */
   fold?: boolean
   /** Allow tapping anywhere on a multi-hop inline chain to toggle full path details. */
@@ -215,7 +215,7 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
       >{{ stepRole(hop, index).label }}</span>
     </li>
   </ol>
-  <span ref="rootEl" v-else :class="[fold ? 'chain-box' : 'chain-wrap', { 'chain-expanded': expanded }]">
+  <span ref="rootEl" v-else :class="[fold ? 'chain-box' : 'chain-wrap', { 'chain-expanded': expanded, 'chain-plain': plain }]">
     <span
       class="chain"
       :class="{ 'is-chained': hasRelay, 'chain-expandable': Boolean(expandable && canExpand) }"
@@ -262,7 +262,7 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
         <span class="chain-relay" data-testid="chain-relay">{{ lastRelay }}</span>
         <span class="chain-relay-arrow" aria-hidden="true">→</span>
       </template>
-      <span class="chain-exit" :class="{ 'outbound-pill': pill }" :data-policy="pill ? exit.toUpperCase() : undefined"><template v-if="exitParts.prefix"><span class="chain-exit-prefix">{{ exitParts.prefix }}</span>{{ exitParts.rest }}</template><template v-else>{{ exit || '—' }}</template></span>
+      <span class="chain-exit"><template v-if="exitParts.prefix"><span class="chain-exit-prefix">{{ exitParts.prefix }}</span>{{ exitParts.rest }}</template><template v-else>{{ exit || '—' }}</template></span>
     </span>
     <Teleport to="body">
       <div

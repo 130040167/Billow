@@ -86,6 +86,8 @@ const EXTRA_SCREENS = [
   'palette',
   'menu',
   'conn-detail',
+  'connections-menu',
+  'logs-menu',
 ]
 
 /** States of the tools, each on a fresh page with the demo flags it needs. */
@@ -530,6 +532,14 @@ const SCREEN_ACTIONS = {
   },
   menu: async (page, variant) => {
     await goToolPage(page, variant, 'rules')
+    await openByClick(page, '[data-testid="page-toolbar-more"]', '.menu')
+  },
+  'connections-menu': async (page, variant) => {
+    await goToolPage(page, variant, 'connections')
+    await openByClick(page, '[data-testid="page-toolbar-more"]', '.menu')
+  },
+  'logs-menu': async (page, variant) => {
+    await goToolPage(page, variant, 'logs')
     await openByClick(page, '[data-testid="page-toolbar-more"]', '.menu')
   },
   'conn-detail': async (page, variant) => {
