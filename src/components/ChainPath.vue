@@ -9,7 +9,7 @@ import Icon from './Icon.vue'
  * - Prioritizes the final exit server name (`flex: 1 1 auto; min-width: 0`) so it
  *   never collapses to 1–3 chars behind policy groups or relay hops.
  * - On narrow viewports (`< 300px` container), folds policy groups and relay text
- *   cleanly behind a compact `链式` badge (or `+N` count), while wide desktop slots
+ *   cleanly behind a compact `链式` marker (or `+N` count), both plain text, while wide desktop slots
  *   show `relay → exit` with relay truncating first.
  * - Tap-to-expand `[data-testid="chain-detail"]` renders as a viewport-clamped
  *   floating popover with horizontal non-wrapping step role badges (`策略组`/`中转`/`出口`),
@@ -20,8 +20,6 @@ const props = defineProps<{
   /** Known policy group names so real transit servers are distinguished from groups. */
   groups?: ReadonlySet<string>
   variant?: 'inline' | 'steps'
-  /** Text only, for dense lists: hop count and relay marker lose their badge background. */
-  plain?: boolean
   /** In a narrow slot, fold policy groups and relay text cleanly to preserve exit legibility. */
   fold?: boolean
   /** Allow tapping anywhere on a multi-hop inline chain to toggle full path details. */
@@ -214,7 +212,7 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
       >{{ stepRole(hop, index).label }}</span>
     </li>
   </ol>
-  <span ref="rootEl" v-else :class="[fold ? 'chain-box' : 'chain-wrap', { 'chain-expanded': expanded, 'chain-plain': plain }]">
+  <span ref="rootEl" v-else :class="[fold ? 'chain-box' : 'chain-wrap', { 'chain-expanded': expanded }]">
     <span
       class="chain"
       :class="{ 'is-chained': hasRelay, 'chain-expandable': Boolean(expandable && canExpand) }"

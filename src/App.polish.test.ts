@@ -653,8 +653,7 @@ describe('UI/UX polish', () => {
       const chain = row.find('[data-testid="chain-path"]')
       expect(chain.find('.chain-via').text()).toBe('漏网之鱼')
       expect(chain.find('.chain-exit').text()).toBe(autoNow)
-      // Text only here; the hop count still opens the full path.
-      expect(row.find('.chain-box').classes()).toContain('chain-plain')
+      // The hop count opens the full path.
       await chain.find('[data-testid="chain-expand-trigger"]').trigger('click')
       await flushPromises()
       expect(document.body.querySelectorAll('[data-testid="chain-detail"] .chain-detail-row')).toHaveLength(4)
@@ -833,7 +832,7 @@ describe('UI/UX polish', () => {
       void store.selectNode('节点选择', chainedName)
       await settle(400)
 
-      // Home tile shows both the transit server (香港 01) and the landing exit server with 链式 badge.
+      // Home tile shows both the transit server (香港 01) and the landing exit server with the 链式 marker.
       await wrapper.find('[data-testid="home-groups-expand"]').trigger('click')
       const homeTile = wrapper.find('[data-group="漏网之鱼"] [data-testid="home-group-now"]')
       expect(homeTile.find('[data-testid="chain-relay-badge"]').text()).toBe('链式')

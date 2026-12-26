@@ -3149,7 +3149,7 @@ function onMore(item: MenuItem) {
                 <HighlightText :text="kindOf(row)" :query="query" />
               </span><span v-if="row.rule_payload" class="rule-payload-inline"><HighlightText :text="payloadOf(row)" :query="query" /></span>
             </td>
-            <td><ChainPath :hops="hopsOf(row)" :groups="groupNames" plain fold /></td>
+            <td><ChainPath :hops="hopsOf(row)" :groups="groupNames" fold /></td>
             <td v-if="tab === 'closed'" class="num mono muted">{{ closedTimeText(row) }}</td>
             <td
               v-else
@@ -3240,7 +3240,7 @@ function onMore(item: MenuItem) {
             >
               <HighlightText :text="kindOf(row)" :query="query" /><template v-if="row.rule_payload"><span class="conn-rule-sep">·</span><span class="mono"><HighlightText :text="payloadOf(row)" :query="query" /></span></template>
             </span>
-            <ChainPath :hops="hopsOf(row)" :groups="groupNames" plain fold />
+            <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold />
           </div>
           <div class="conn-meta conn-card-foot small muted" data-testid="connection-traffic">
             <span

@@ -2418,15 +2418,26 @@ button.delay:hover:not(:disabled) {
 .chain-box .chain.is-chained .chain-via {
   max-width: 24cqi;
 }
-.chain-more {
+/* Hop count and relay marker are plain text; the inset keeps them easy to tap. */
+.chain-more,
+.chain-count,
+.chain-relay-badge {
+  position: relative;
   flex: none;
-  padding: 0 5px;
-  border-radius: 5px;
-  background: var(--sunken);
   color: var(--text-3);
   font-size: max(var(--font-min), 10.5px);
-  font-weight: 600;
+  font-weight: 500;
   line-height: 17px;
+}
+.chain-trigger::after {
+  content: '';
+  position: absolute;
+  inset: -5px -8px;
+}
+.chain-trigger:hover {
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .chain-sep {
   flex: none;
@@ -2436,16 +2447,6 @@ button.delay:hover:not(:disabled) {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  flex: none;
-  height: 19px;
-  padding: 0 7px;
-  border-radius: var(--radius-pill);
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  color: var(--accent-ink);
-  font-size: max(var(--font-min), 10.5px);
-  font-weight: 640;
-  line-height: 1;
 }
 .chain-relay {
   flex: 0 2 auto;
@@ -2482,34 +2483,8 @@ button.delay:hover:not(:disabled) {
     display: none;
   }
   .chain-count {
-    display: inline-flex;
-    align-items: center;
-    flex: none;
-    height: 18px;
-    padding: 0 5px;
-    border-radius: 5px;
-    background: var(--sunken);
-    color: var(--text-3);
-    font-size: max(var(--font-min), 10.5px);
-    font-weight: 600;
-    line-height: 1;
+    display: inline;
   }
-}
-
-/* Text-only chains in dense lists; the hop count stays a visible control. */
-.chain-plain :is(.chain-more, .chain-count, .chain-relay-badge) {
-  height: auto;
-  padding: 0;
-  border: 0;
-  border-radius: 3px;
-  background: none;
-  color: var(--text-3);
-  font-weight: 500;
-}
-.chain-plain .chain-trigger:hover {
-  color: var(--text);
-  text-decoration: underline;
-  text-underline-offset: 2px;
 }
 
 .chain-steps {

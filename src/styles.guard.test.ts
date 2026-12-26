@@ -482,7 +482,7 @@ describe('restrained surfaces (R7, R9)', () => {
   })
 
   it('keeps informational counts and tags as plain text', () => {
-    for (const text of ['.plain-tag', '.count-pill', '.srow-badge', '.menu-badge', '.select-trigger-hint', '.chain-step-role', '.custom-proto-chip', '.diag-region-pill']) {
+    for (const text of ['.plain-tag', '.count-pill', '.srow-badge', '.menu-badge', '.select-trigger-hint', '.chain-step-role', '.custom-proto-chip', '.diag-region-pill', '.chain-more', '.chain-relay-badge', '.chain-count']) {
       const bodies = bodiesOf(text)
       expect(bodies.length, text).toBeGreaterThan(0)
       for (const body of bodies) expect(body, text).not.toMatch(/(^|[;\s])(background|border):/)
@@ -499,6 +499,7 @@ describe('restrained surfaces (R7, R9)', () => {
       'proxy-quick-count', 'dns-history-count', 'search-match-count', 'custom-stat-pill',
       'node-picker-state', 'node-switching-state', 'profile-sheet-state', 'apps-saving',
       'home-welcome-steps li', 'reset-scope li', 'custom-error-source', 'backup-banner', 'web-login-badge',
+      'chain-more', 'chain-relay-badge', 'chain-count', 'chain-trigger',
     ]) {
       const target = new RegExp(`\\.${name}(\\.[\\w-]+)*\\)?$`)
       const own = rules.filter(([, head]) => head!.split(',').some((part) => target.test(part.trim())))
