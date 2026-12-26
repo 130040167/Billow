@@ -22,7 +22,6 @@ import {
 } from './lib/backend'
 import type { WebServerStatus } from './lib/types'
 import { WEB_SESSION } from './lib/webSession'
-import { formatSpeed, formatSpeedCompact } from './lib/format'
 import { getPlatformSurfaceBg, paletteFaviconDataUrl } from './lib/palettes'
 import { createStore, PAGES, resolvePage, setNativeSystemDark, STORE, type PageId, type SettingsTab, type Toast } from './lib/store'
 import { closeTopLayer as dismissTopLayer, layerDepth, onLayerChange } from './lib/ui/focus'
@@ -34,6 +33,7 @@ import { detectChrome, isWindowDecorated, type WindowChrome } from './lib/ui/win
 import { getShortcut, pageShortcutCombo, SHORTCUTS, shortcutBindings, shortcutKeyLabel } from './lib/ui/shortcuts'
 import AppsView from './views/AppsView.vue'
 import ConnectionsView from './views/ConnectionsView.vue'
+import DiagnosticsView from './views/DiagnosticsView.vue'
 import HomeView from './views/HomeView.vue'
 import LogsView from './views/LogsView.vue'
 import ProfilesView from './views/ProfilesView.vue'
@@ -177,18 +177,13 @@ const sideStatusWord = computed(() => {
   if (store.connecting.value) return snap.value.connected ? tr('断开中…') : tr('连接中…')
   return snap.value.connected ? tr('已连接') : tr('未连接')
 })
-const sideModeLabel = computed(() => {
-  if (snap.value.mode === 'global') return tr('全局')
-  if (snap.value.mode === 'direct') return tr('直连')
-  return tr('规则')
-})
 const activeProfileName = computed(
   () => store.current.value?.name ?? (snap.value.custom_profile_active ? t('customNodes.standaloneActive') : null),
 )
-const sideMetaText = computed(() => {
-  const profileName = activeProfileName.value
-  return profileName ? `${sideModeLabel.value} · ${profileName}` : sideModeLabel.value
-})
+/** The collapsed rail hides the words, so its tooltip carries them. */
+const sideStatusTitle = computed(() =>
+  sidebarCollapsed.value ? [sideStatusWord.value, activeProfileName.value].filter(Boolean).join(' · ') : undefined,
+)
 
 const views = {
   home: HomeView,
@@ -198,6 +193,7 @@ const views = {
   rules: RulesView,
   resources: ResourcesView,
   logs: LogsView,
+  diagnostics: DiagnosticsView,
   settings: SettingsView,
   apps: AppsView,
 } as const
@@ -208,7 +204,7 @@ const navGroups = [
   { id: 'tools', get label() { return tr('工具') }, pages: PAGES.filter((page) => page.group === 'tools') },
 ]
 const settingsPage = PAGES.find((page) => page.id === 'settings')!
-/** Sidebar order doubles as the mod+1 … mod+7 order. */
+/** Sidebar order doubles as the mod+1 … mod+8 order. */
 const sidebarPages = navGroups.flatMap((group) => group.pages)
 const settingsKey = shortcutKeyLabel(getShortcut('settings').combo)
 
@@ -217,15 +213,14 @@ function pageKeyLabel(id: PageId): string | null {
   return combo ? shortcutKeyLabel(combo) : null
 }
 
-/** Nav tooltip: the keycap always; the label and live count only when the rail hides them. */
+/** Nav tooltip: the page name with its keycap. */
 function navTitle(item: { id: PageId; label: string }): string {
   const key = pageKeyLabel(item.id)
-  const count = sidebarCollapsed.value && item.id === 'connections' && snap.value.connected ? `（${snap.value.connection_total}）` : ''
-  return `${item.label}${count}${key ? ` (${key})` : ''}`
+  return `${item.label}${key ? ` (${key})` : ''}`
 }
-const TOOL_PAGES: readonly PageId[] = ['connections', 'rules', 'resources', 'logs', 'apps']
+const TOOL_PAGES: readonly PageId[] = ['connections', 'rules', 'resources', 'logs', 'diagnostics', 'apps']
 
-/** Connections/rules/resources/logs/apps live behind Settings on mobile, so Settings is the current tab there. */
+/** Connections/rules/resources/logs/diagnostics/apps live behind Settings on mobile, so Settings is the current tab there. */
 function isTabCurrent(id: PageId): boolean {
   return store.page.value === id || (id === 'settings' && TOOL_PAGES.includes(store.page.value))
 }
@@ -401,7 +396,7 @@ watch(
 
 function onPaletteNavigate(page: string) {
   paletteOpen.value = false
-  store.go(resolvePage(page))
+  store.go(page === 'diagnostics' ? page : resolvePage(page))
 }
 
 /** Tray menu targets: a page id, troubleshooting panel, or the add-profile dialog. */
@@ -786,13 +781,20 @@ function ensureGuard() {
   pushHistory({ billow: 'guard' })
 }
 
+/** The diagnostic tools are a page beside the sidebar and a Settings sub-page on phones. */
+function fitLayout(step: BackStep): BackStep {
+  if (compact.value && step.page === 'diagnostics') return { page: 'settings', tab: 'tools' }
+  if (!compact.value && step.page === 'settings' && step.tab === 'tools') return { page: 'diagnostics', tab: 'home' }
+  return step
+}
+
 /** Go to an earlier step without recording it as a new one. */
 function restoreStep(step: BackStep) {
-  const tab = step.tab ?? store.settingsTab.value
+  const { page, tab = store.settingsTab.value } = fitLayout(step)
   // An unchanged location triggers no watcher, so the flag would swallow the next real step.
-  ignoreHistory = step.page !== store.page.value || tab !== store.settingsTab.value
+  ignoreHistory = page !== store.page.value || tab !== store.settingsTab.value
   store.settingsTab.value = tab
-  store.go(step.page)
+  store.go(page)
   backStep.value = pageStack.at(-1) ?? null
 }
 
@@ -819,6 +821,13 @@ watch(
     backStep.value = pageStack.at(-1) ?? null
   },
 )
+
+// Resizing across the breakpoint keeps the tools open in the form the new layout has.
+// Registered after the history watcher, which must record the page the user came from first.
+watch([compact, store.page] as const, ([, page], [wasCompact]) => {
+  const here: BackStep = { page, tab: store.settingsTab.value }
+  if (page === 'diagnostics' ? compact.value : wasCompact && !compact.value && fitLayout(here) !== here) restoreStep(here)
+})
 
 /** Phone settings sub-page back: return to the step that opened it, else the settings list. */
 function settingsBack() {
@@ -1151,7 +1160,6 @@ defineExpose({ store })
           role="group"
           :aria-label="group.label"
         >
-          <p class="nav-group-label">{{ group.label }}</p>
           <button
             v-for="item in group.pages"
             :key="item.id"
@@ -1166,7 +1174,6 @@ defineExpose({ store })
           >
             <Icon navigation :name="item.icon" :size="20" :stroke="store.page.value === item.id ? 2.0 : 1.75" />
             <span class="nav-item-label">{{ item.label }}</span>
-            <span v-if="item.id === 'connections' && snap.connected" class="nav-count">{{ snap.connection_total }}</span>
           </button>
         </div>
       </nav>
@@ -1201,7 +1208,7 @@ defineExpose({ store })
         <div
           class="side-status"
           :class="{ on: snap.connected && !store.connecting.value, pending: store.connecting.value }"
-          :title="sidebarCollapsed ? `${sideStatusWord}${snap.connected ? ` · ${sideMetaText} · ↓${formatSpeed(snap.download ?? 0)} ↑${formatSpeed(snap.upload ?? 0)}` : ''}` : undefined"
+          :title="sideStatusTitle"
           data-testid="side-status"
         >
           <div
@@ -1217,21 +1224,7 @@ defineExpose({ store })
             <div class="side-status-head">
               <span>{{ sideStatusWord }}</span>
             </div>
-            <template v-if="snap.connected">
-              <div class="side-rates mono">
-                <span class="down" :title="tr('下载 {0}', { 0: formatSpeed(snap.download ?? 0) })"><Icon name="down" :size="11" /><em class="side-rate-num">{{ formatSpeedCompact(snap.download ?? 0) }}</em><small class="side-rate-unit" aria-hidden="true">/s</small></span>
-                <span class="up" :title="tr('上传 {0}', { 0: formatSpeed(snap.upload ?? 0) })"><Icon name="up" :size="11" /><em class="side-rate-num">{{ formatSpeedCompact(snap.upload ?? 0) }}</em><small class="side-rate-unit" aria-hidden="true">/s</small></span>
-              </div>
-              <div
-                class="side-status-meta ellipsis"
-                :title="sideMetaText"
-                data-testid="side-status-meta"
-              >
-                <span class="side-mode-badge">{{ sideModeLabel }}</span>
-                <span v-if="activeProfileName" class="side-profile-name ellipsis">{{ activeProfileName }}</span>
-              </div>
-            </template>
-            <div v-else class="side-rates muted ellipsis">{{ activeProfileName ?? tr('还没有配置') }}</div>
+            <div class="side-profile-name ellipsis" :title="activeProfileName ?? undefined" data-testid="side-profile">{{ activeProfileName ?? tr('还没有配置') }}</div>
           </div>
           <button
             v-if="store.hasProfiles.value"
@@ -1240,7 +1233,7 @@ defineExpose({ store })
             :class="{ quiet: store.page.value === 'home' }"
             :disabled="store.connecting.value"
             :aria-label="snap.connected ? tr('断开') : tr('连接')"
-            :title="sidebarCollapsed ? tr('{0}（点击{1}）', { 0: sideStatusWord, 1: snap.connected ? tr('断开') : tr('连接') }) : (snap.connected ? tr('断开') : tr('连接'))"
+            :title="sidebarCollapsed ? sideStatusTitle : (snap.connected ? tr('断开') : tr('连接'))"
             data-testid="side-power"
             @click="store.toggleConnection()"
           >

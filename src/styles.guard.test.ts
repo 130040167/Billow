@@ -284,7 +284,6 @@ describe('design system & stylesheet guards', () => {
     const homeVue = readFileSync(join(__dirname, 'views', 'HomeView.vue'), 'utf8')
     expect(homeVue).toContain('home-control-center')
     expect(homeVue).toContain('home-telemetry')
-    expect(homeVue).toContain('home-tools-strip')
     expect(homeVue).not.toContain('home-mobile-soft.css')
 
     const toolsCss = readFileSync(join(__dirname, 'styles', 'views', 'tools.css'), 'utf8')
@@ -414,13 +413,9 @@ describe('design system & stylesheet guards', () => {
     expect(settings).toMatch(/@container main \(min-width: 1200px\)/)
   })
 
-  it('gives the home tool cards one row only where English labels fit, and audits their text', () => {
-    const home = readFileSync(join(__dirname, 'styles', 'views', 'home.css'), 'utf8')
+  it('audits control labels for cut text in tool/ui-shots.mjs', () => {
     const uiShots = readFileSync(join(__dirname, '..', 'tool', 'ui-shots.mjs'), 'utf8')
-    const fourAcross = [...home.matchAll(/@container main \(min-width: (\d+)px\) \{\s*\.home-tools-strip \{\s*grid-template-columns: repeat\(4,/g)]
-    expect(fourAcross.map((match) => Number(match[1]))).toEqual([1000])
-    expect(home.match(/repeat\(4,/g)).toHaveLength(1)
-    expect(uiShots).toMatch(/el\.matches\('[^']*\.home-tool-title, \.home-tool-sub/)
+    expect(uiShots).toMatch(/el\.matches\('\.btn, \.segment, [^']*\.nav-item-label/)
   })
 
   it('scopes AppearancePane .palette-label rules under .palette-chip so CommandPalette rows stay left-aligned', () => {
@@ -455,6 +450,7 @@ describe('design system & stylesheet guards', () => {
       'connections',
       'logs',
       'rules',
+      'resources',
       'settings',
       'settings-sub',
       'tools',
@@ -464,5 +460,8 @@ describe('design system & stylesheet guards', () => {
     ]) {
       expect(uiShots, `screen ${screen}`).toContain(`'${screen}'`)
     }
+    // `tools` is the Diagnostics page itself on desktop, not a stand-in.
+    expect(uiShots).toMatch(/tools: openTools,/)
+    expect(uiShots).toMatch(/desktop \? store\.go\('diagnostics'\) : store\.openSettings\('tools'\)/)
   })
 })

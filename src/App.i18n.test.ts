@@ -205,10 +205,10 @@ describe('R42 language setting', () => {
     await close()
 
     // The entries now carry their last result.
-    store.go('home')
+    store.go('diagnostics')
     await settle(200)
-    expect(document.body.querySelector('[data-testid="home-bandwidth-recent"]')!.textContent).toContain('Mbps')
-    expectEnglish('home with last results')
+    expect(document.body.querySelector('[data-testid="tool-bandwidth-recent"]')!.textContent).toContain('Mbps')
+    expectEnglish('Diagnostics with last results')
   })
 
   it.each(['fail', 'upload-fail'] as const)('keeps failing tools free of untranslated text (speed test: %s)', async (bandwidth) => {

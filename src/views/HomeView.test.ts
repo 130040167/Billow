@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDemoBackend } from '../lib/demo'
 import { applyLocale } from '../lib/i18n'
 import { createStore, STORE } from '../lib/store'
-import BandwidthTestDialog from '../components/BandwidthTestDialog.vue'
 import HomeView from './HomeView.vue'
 import ProfilesView from './ProfilesView.vue'
 
@@ -44,9 +43,13 @@ afterEach(() => {
 describe('Home troubleshooting and subscription recovery', () => {
   it('opens the same checks after a failure and routes to TUN settings without switching it on', async () => {
     const { wrapper, store } = await mountHome()
-    expect(wrapper.find('[data-testid="home-troubleshoot"]').exists()).toBe(true)
+    // Without a failure Home has no troubleshooting entry; the failure brings its reason and ways out.
+    expect(wrapper.text()).not.toContain('连接排障')
     store.lastActionError.value = '启动失败'
     await flushPromises()
+    const banner = wrapper.get('[data-testid="home-failure"]')
+    expect(banner.text()).toContain('启动失败')
+    expect(banner.text()).toContain('查看日志')
     await wrapper.get('[data-testid="failure-troubleshoot"]').trigger('click')
     await flushPromises()
     expect(document.querySelector('[data-testid="troubleshooting"]')?.textContent).toContain('均未开启')
@@ -135,11 +138,11 @@ describe('HomeView switch-gated Exit IP & Traffic Stats entries (R4, T9)', () =>
     expect(row().exists()).toBe(false)
     expect(exitSpy).not.toHaveBeenCalled()
 
-    // Connect with auto-query off -> the row offers a lookup but sends zero background requests.
+    // Connect with auto-query off -> still no row and zero background requests.
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
     expect(store.connected.value).toBe(true)
-    expect(row().find('[data-testid="exit-ip-query"]').exists()).toBe(true)
+    expect(row().exists()).toBe(false)
     await settle(800)
     expect(exitSpy).not.toHaveBeenCalled()
 
@@ -461,35 +464,6 @@ describe('HomeView T4 refinements (R1, R3, R4)', () => {
 })
 
 describe('HomeView competitive parity upgrades (R5, R6, R7)', () => {
-  it('looks up the exit IP on demand from the row when auto_exit_ip is off', async () => {
-    const { wrapper, store, backend } = await mountHome()
-    const exitSpy = vi.spyOn(backend, 'exitIp')
-
-    // Disconnected + auto_exit_ip off: no row.
-    expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(false)
-
-    // Connected + auto_exit_ip off: row offers the lookup, zero background requests.
-    await wrapper.find('[data-testid="power"]').trigger('click')
-    await settle(1500)
-    expect(exitSpy).not.toHaveBeenCalled()
-    const row = () => wrapper.find('[data-testid="exit-ip-row"]')
-    expect(row().find('[data-testid="exit-ip-query"]').exists()).toBe(true)
-
-    // One tap opens the sheet and runs a single manual query; the row shows the answer.
-    await row().trigger('click')
-    await settle(600)
-    expect(store.exitIpSheetOpen.value).toBe(true)
-    expect(exitSpy).toHaveBeenCalledTimes(1)
-    expect(row().find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
-    expect(row().find('[data-testid="exit-ip-query"]').exists()).toBe(false)
-
-    // Reopening with a current answer does not ask again.
-    store.closeExitIpSheet()
-    await row().trigger('click')
-    await settle(600)
-    expect(exitSpy).toHaveBeenCalledTimes(1)
-  })
-
   it('persists pinned groups through the store backend and reacts to store updates', async () => {
     const { wrapper, store, backend } = await mountHome()
     const persistSpy = vi.spyOn(backend, 'setHomePinnedGroups')
@@ -589,7 +563,7 @@ describe('HomeView one-screen layout (R3)', () => {
     await flushPromises()
     expect(document.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
 
-    // Connecting shows rates and this session's usage at once, with no "collecting" placeholder.
+    // Connecting shows rates at once, with no "collecting" placeholder.
     const exitSpy = vi.spyOn(backend, 'exitIp')
     store.trafficSamples.value = 0
     await card().find('[data-testid="power"]').trigger('click')
@@ -597,11 +571,11 @@ describe('HomeView one-screen layout (R3)', () => {
     expect(store.connected.value).toBe(true)
     const rates = card().find('[data-testid="rates"]')
     expect(rates.exists()).toBe(true)
-    expect(rates.text()).toContain('本次')
+    expect(rates.text()).not.toContain('本次')
     expect(card().find('[data-testid="traffic-card"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="chart-collecting"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('正在采集流量')
-    expect(wrapper.find('[data-testid="runtime"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="runtime-uptime"]').exists()).toBe(true)
     expect(exitSpy).not.toHaveBeenCalled()
 
     // Disconnect is the same single control.
@@ -622,7 +596,7 @@ describe('HomeView one-screen layout (R3)', () => {
     expect(narrow).not.toMatch(/display:\s*contents/)
     expect(css).not.toMatch(/(^|[;{\s])order:/m)
     expect(css).toMatch(/@container main \(min-width: 900px\) \{\s*\.shell:not\(\.compact\) \.home-grid/)
-    expect(css).toMatch(/@container main \(min-width: 1400px\) \{[^@]*'control telemetry groups'\s*'tools info groups'/)
+    expect(css).toMatch(/@container main \(min-width: 1400px\) \{[^@]*'control telemetry groups'\s*'info info groups'/)
     // Desktop grid prevents giant vertical blank hole under connect when proxy groups expand.
     expect(css).toMatch(/\.shell:not\(\.compact\)\s+\.home-grid\s*\{[^}]*grid-template-areas:\s*'connect connect'\s*'groups info'/s)
     expect(css).toMatch(/\n\.home-grid\s*\{[^}]*align-items:\s*start/s)
@@ -711,7 +685,7 @@ describe('HomeView exit IP details and today usage (R3, R7, R9)', () => {
 })
 
 describe('HomeView Native Control Center & strict deduplication (R3, R6)', () => {
-  it('unifies hero status, power, mode and desktop takeover into one Control Center panel, pairs node+live traffic in one telemetry card, and strictly deduplicates Exit IP and runtime', async () => {
+  it('unifies hero status, power, mode and desktop takeover into one Control Center panel, pairs node+live traffic in one telemetry card, and keeps tools, runtime figures and exit IP off Home', async () => {
     const { wrapper, store, backend } = await mountHome({}, false)
     const exitSpy = vi.spyOn(backend, 'exitIp')
 
@@ -730,60 +704,25 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
     expect(telemetry.exists()).toBe(true)
     expect(telemetry.find('[data-testid="hero-node-pill"] .chain-box').exists()).toBe(true)
 
-    // 3. Quick Action Strip: desktop adds bandwidth and DNS tools to Connections+Runtime and Network Check (no duplicate Exit IP tile).
-    const strip = statusStack.find('[data-testid="home-quick-tools"]')
-    expect(strip.exists()).toBe(true)
-    expect(strip.findAll('.home-tool-tile')).toHaveLength(4)
+    // 3. Nothing else: no tool cards, runtime figures, mode explanation or exit IP, before or after connecting.
+    const onlyConnection = () => {
+      expect(statusStack.element.children).toHaveLength(2)
+      expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(false)
+      expect(wrapper.text()).not.toMatch(/活动连接|网络检测|带宽测速|DNS 查询|连接排障|按配置中的规则分流|峰值|本次|128 MB|1\.19\.17/)
+    }
     expect(telemetry.find('[data-testid="telemetry-idle"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="home-tool-exit-ip"]').exists()).toBe(false)
-
-    const connTile = strip.find('[data-testid="home-tool-connections"]')
-    const checkTile = strip.find('[data-testid="home-tool-network-check"]')
-    expect(connTile.text()).toContain('活动连接')
-    expect(connTile.text()).toContain('未连接')
-    expect(checkTile.text()).toContain('网络检测')
-    expect(wrapper.find('[data-testid="runtime"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(false)
-    expect(exitSpy).not.toHaveBeenCalled()
-
-    // Connect: rates + chart appear inside the unified telemetry card; runtime appears strictly once inside connTile; Exit IP appears strictly once in home-info with zero background calls.
+    onlyConnection()
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
     expect(store.connected.value).toBe(true)
     expect(telemetry.find('[data-testid="rates"]').exists()).toBe(true)
     expect(telemetry.find('[data-testid="telemetry-idle"]').exists()).toBe(false)
     expect(telemetry.find('[data-testid="traffic-card"]').exists()).toBe(true)
-    expect(wrapper.findAll('[data-testid="runtime"]')).toHaveLength(1)
-    expect(connTile.find('[data-testid="runtime"]').exists()).toBe(true)
-    expect(wrapper.find('.home-info [data-testid="runtime"]').exists()).toBe(false)
-    expect(connTile.find('[data-testid="runtime-connections"]').text()).toBe(String(store.snapshot.value.connection_total))
-    expect(connTile.find('[data-testid="runtime-memory"]').exists()).toBe(true)
-    expect(connTile.find('[data-testid="runtime-kernel"]').exists()).toBe(true)
-    expect(wrapper.findAll('[data-testid="exit-ip-row"]')).toHaveLength(1)
+    onlyConnection()
     expect(exitSpy).not.toHaveBeenCalled()
 
-    // Tile 1 opens Connections view.
-    await connTile.trigger('click')
-    await flushPromises()
-    expect(store.page.value).toBe('connections')
-    store.go('home')
-    await flushPromises()
-
-    // Tile 2 opens Network Check diagnostics center on the services tab.
-    await checkTile.trigger('click')
-    await flushPromises()
-    expect(store.networkCheck.value?.tab).toBe('services')
-
-    // Tiles 3 and 4 open their dialogs in place.
-    store.closeNetworkCheck()
-    await strip.find('[data-testid="home-tool-dns"]').trigger('click')
-    expect(store.dnsQueryOpen.value).toBe(true)
-    await strip.find('[data-testid="home-tool-bandwidth"]').trigger('click')
-    expect(store.bandwidthTestRequest.value).not.toBeNull()
-    expect(store.page.value).toBe('home')
-
     // home.css abolishes wispy --hero-glow washes and scrolling backdrop-filter overhead,
-    // honors >=44pt mobile touch targets, allows full-width wrapping Quick Action titles,
+    // honors >=44pt mobile touch targets,
     // and scopes the telemetry live divider strictly when a preceding node row exists.
     const { readFileSync } = await import('node:fs')
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
@@ -792,54 +731,19 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
     expect(css).toMatch(/\.compact \.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
     expect(css).toMatch(/:root\[data-platform='ios'\] \.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
     expect(css).toMatch(/:root\[data-platform='android'\] \.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
-    expect(css).toMatch(/\.compact \.home-tool-title\s*\{[^}]*white-space:\s*normal/s)
     expect(css).toMatch(/\.home-telemetry > \* \+ \.home-telemetry-live\s*\{[^}]*border-top:/s)
     expect(css).not.toMatch(/^\.home-telemetry-live\s*\{[^}]*border-top:/ms)
-    expect(connTile.find('.home-tool-top .home-tool-title').exists()).toBe(false)
-    expect(connTile.find('.home-tool-inner > .home-tool-title').exists()).toBe(true)
     expect(controlCenter.find('.home-takeover-cell > .home-takeover-head').exists()).toBe(true)
     expect(controlCenter.find('.home-takeover-cell > .home-takeover-sub').exists()).toBe(true)
   })
 
-  it('shows the speed test that just finished on its card, and what the card is for before that (R10)', async () => {
-    const { wrapper, store, backend } = await mountHome()
-    void store.connect()
-    await settle(1500)
-    const requests = (['bandwidthTest', 'serviceProbe', 'exitIp'] as const).map((name) => vi.spyOn(backend, name))
-    const card = (id: string) => wrapper.get(`[data-testid="home-${id}-recent"]`).text().replace(/\u00a0/g, ' ')
-    expect(card('bandwidth')).toBe('下载与上传速度')
-    expect(card('service')).toBe('服务可用性')
-    await settle(1000)
-    for (const request of requests) expect(request).not.toHaveBeenCalled()
-
-    store.openBandwidthTest({ start: true })
-    const dialog = mount(BandwidthTestDialog, { attachTo: document.body, global: { provide: { [STORE]: store } } })
-    cleanups.push(() => dialog.unmount())
-    await settle(1500)
-    expect(card('bandwidth')).toMatch(/^↓ [\d.,]+ ↑ [\d.,]+ Mbps · 刚刚$/)
-    // The card keeps up with the clock by itself.
-    await settle(3 * 60_000)
-    expect(card('bandwidth')).toContain('3 分钟前')
-    void store.selectNode('节点选择', '日本 01')
-    await settle(800)
-    expect(wrapper.get('[data-testid="home-bandwidth-tag"]').text()).toBe('可能已过期')
-  })
-
-  it('localizes the 2-tile Quick Action strip cleanly in English across disconnected and connected states', async () => {
+  it('leaves no untranslated text on an English phone Home, disconnected or connected', async () => {
     const { wrapper } = await mountHome({ systemLocale: 'en' }, true)
-    const strip = wrapper.find('[data-testid="home-quick-tools"]')
-    expect(strip.findAll('.home-tool-tile')).toHaveLength(2)
-    expect(strip.find('[data-testid="home-tool-exit-ip"]').exists()).toBe(false)
-    expect(strip.find('[data-testid="home-tool-connections"]').text()).toContain('Active connections')
-    expect(strip.find('[data-testid="home-tool-connections"]').text()).toContain('Disconnected')
-    expect(strip.find('[data-testid="home-tool-network-check"]').text()).toContain('Network check')
-    expect(strip.find('[data-testid="home-tool-network-check"]').text()).toContain('Service availability')
-    expect(strip.text()).not.toMatch(/[\u4e00-\u9fff]/)
-
+    const card = wrapper.get('[data-testid="home-hero"]')
+    expect(card.text()).not.toMatch(/[\u4e00-\u9fff]/)
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
-    expect(strip.find('[data-testid="runtime"]').exists()).toBe(true)
-    expect(strip.text()).not.toMatch(/[\u4e00-\u9fff]/)
+    expect(card.text()).not.toMatch(/[\u4e00-\u9fff]/)
   })
 
   it('makes today-usage-card a full-row non-nested button when stats are available', async () => {
@@ -950,13 +854,6 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
       expect(telemetry.find('[data-testid="hero-node-pill"]').exists()).toBe(true)
       expect(telemetry.find('[data-testid="rates"]').exists()).toBe(true)
       expect(telemetry.find('[data-testid="traffic-card"] .chart-wrap').attributes('data-scale')).toBe('sqrt')
-
-      // Quick tools keep semantic tinted icon tones and navigation.
-      const connTile = wrapper.find('[data-testid="home-tool-connections"]')
-      expect(connTile.find('.home-tool-icon').attributes('data-tone')).toBe('cyan')
-      expect(wrapper.find('[data-testid="home-tool-network-check"] .home-tool-icon').attributes('data-tone')).toBe('violet')
-      await connTile.trigger('click')
-      expect(store.page.value).toBe('connections')
     }
   })
 
@@ -983,7 +880,7 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
       expect(ys).toHaveLength(60)
       expect(new Set(ys.slice(0, 54).map((y) => y.toFixed(1))).size).toBe(1)
       expect(ys[59]!).toBeLessThan(ys[0]!)
-      expect(wrapper.find('[data-testid="traffic-card"] .chart-peak-float').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="traffic-card"]').text()).not.toContain('峰值')
     }
   })
 
@@ -1001,7 +898,6 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
       await flushPromises()
       const chart = wrapper.find('[data-testid="traffic-card"] .chart-wrap')
       expect(chart.classes()).not.toContain('idle')
-      expect(chart.find('[data-testid="chart-peak"]').exists()).toBe(true)
       expect(chart.find('[data-testid="chart-idle"]').exists()).toBe(false)
 
       // Real idle: 0 B/s now and nothing collected; a lifted baseline with an idle note.

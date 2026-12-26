@@ -69,7 +69,7 @@ describe('settings catalog', () => {
 describe('settings page', () => {
   it('uses single-color icons for desktop navigation and power while retaining accessible labels', async () => {
     const { wrapper } = await mountApp()
-    expect(wrapper.findAll('.sidebar .nav-item .nav-icon')).toHaveLength(8)
+    expect(wrapper.findAll('.sidebar .nav-item .nav-icon')).toHaveLength(9)
     expect(wrapper.get('.sidebar [aria-current="page"]').text()).toContain('首页')
     expect(wrapper.get('[data-testid="side-power"]').attributes('aria-label')).toBe('连接')
     for (const action of ['side-power', 'power']) {

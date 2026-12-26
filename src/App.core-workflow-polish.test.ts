@@ -465,18 +465,15 @@ describe('Core workflow polish (R1–R2)', () => {
       const { wrapper } = await mountApp()
       expect(wrapper.find('[data-testid="rates"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="traffic-card"]').exists()).toBe(false)
-      expect(wrapper.find('[data-testid="runtime"]').exists()).toBe(false)
 
       await connect(wrapper)
       expect(wrapper.find('[data-testid="rates"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="traffic-card"]').exists()).toBe(true)
-      expect(wrapper.find('[data-testid="runtime"]').exists()).toBe(true)
 
       await wrapper.find('[data-testid="power"]').trigger('click')
       await settle(1200)
       expect(wrapper.find('[data-testid="rates"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="traffic-card"]').exists()).toBe(false)
-      expect(wrapper.find('[data-testid="runtime"]').exists()).toBe(false)
     })
   })
 })
@@ -893,7 +890,7 @@ describe('Core workflow polish (R5–R6)', () => {
       expect(wrapper.find('[data-testid="power"]').exists()).toBe(true)
     })
 
-    it('removes standalone sidebar theme button in both expanded and collapsed states while keeping theme switching via CommandPalette and status meta visible', async () => {
+    it('removes standalone sidebar theme button in both expanded and collapsed states while keeping theme switching via CommandPalette and the status card visible', async () => {
       const { wrapper } = await mountApp({}, 1200)
       const store = storeOf(wrapper)
 
@@ -926,36 +923,27 @@ describe('Core workflow polish (R5–R6)', () => {
       expect(wrapper.find('.sidebar').classes()).not.toContain('collapsed')
       expect(wrapper.find('[data-testid="sidebar-theme-toggle"]').exists()).toBe(false)
 
-      // Disconnected: no side-status-meta row
-      expect(wrapper.find('[data-testid="side-status-meta"]').exists()).toBe(false)
-      expect(wrapper.find('[data-testid="side-status"]').text()).toContain('未连接')
-
-      // Connected: shows status, live rates, outbound mode, and active profile name
+      // The status card says the state and the profile, connected or not; mode and rates stay on Home.
+      const status = () => wrapper.get('[data-testid="side-status"]')
+      const profile = store.current.value!.name
+      expect(status().text()).toBe(`未连接${profile}`)
       await connect(wrapper)
-      const sideStatus = wrapper.find('[data-testid="side-status"]')
-      const meta = wrapper.find('[data-testid="side-status-meta"]')
-      expect(sideStatus.text()).toContain('已连接')
-      expect(sideStatus.find('.side-rates .down').exists()).toBe(true)
-      expect(sideStatus.find('.side-rates .up').exists()).toBe(true)
-      expect(meta.exists()).toBe(true)
-      expect(meta.text()).toContain('规则')
-      expect(meta.text()).toContain(store.current.value!.name)
-      expect(meta.attributes('title')).toContain('规则')
-      expect(meta.attributes('title')).toContain(store.current.value!.name)
-
-      // Switching outbound mode updates sidebar status meta in zh-CN and English
+      expect(status().text()).toBe(`已连接${profile}`)
+      expect(status().attributes('title')).toBeUndefined()
       void store.setMode('global')
       await settle(400)
-      expect(wrapper.find('[data-testid="side-status-meta"]').text()).toContain('全局')
+      expect(status().text()).toBe(`已连接${profile}`)
 
-      void store.setMode('direct')
-      await settle(400)
-      expect(wrapper.find('[data-testid="side-status-meta"]').text()).toContain('直连')
+      // Collapsed, the tooltip carries the same two facts over the whole card.
+      await wrapper.find('[data-testid="sidebar-toggle"]').trigger('click')
+      await flushPromises()
+      expect(status().attributes('title')).toBe(`已连接 · ${profile}`)
+      expect(wrapper.get('[data-testid="side-power"]').attributes('title')).toBe(`已连接 · ${profile}`)
+      expect(wrapper.get('[data-testid="side-power"]').attributes('aria-label')).toBe('断开')
 
       locale.value = 'en'
       await flushPromises()
-      expect(wrapper.find('[data-testid="side-status-meta"]').text()).toContain('Direct')
-      expect(wrapper.find('[data-testid="side-status-meta"]').text()).toContain(store.current.value!.name)
+      expect(status().attributes('title')).toBe(`Connected · ${profile}`)
     })
 
     it('preserves layerDepth, focus restoration, and Android hardware back across Modal, CommandPalette, Menu, and ContextMenu transitions', async () => {

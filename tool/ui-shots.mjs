@@ -22,10 +22,10 @@
 // settings pane, the common dialogs and the tool states below.
 //
 // Tool states (`--screens tool-states` for all of them) load their own demo data on a fresh
-// page: home-recent, tools-recent, traffic-month, traffic-detail, traffic-return,
+// page: tools-recent, traffic-month, traffic-detail, traffic-return,
 // bandwidth-running, bandwidth-done, bandwidth-upload-fail, bandwidth-history, service-check,
 // node-matrix, service-check-cancel, service-check-cancel-issues, node-matrix-cancel, leak-cancel,
-// troubleshoot-cancel, home-cancel, tools-cancel, troubleshoot, troubleshoot-fail, service-check-fail, leak-fail, exit-ip-fail,
+// troubleshoot-cancel, tools-cancel, troubleshoot, troubleshoot-fail, service-check-fail, leak-fail, exit-ip-fail,
 // proxies-long-names.
 // `traffic-return` also drills into a long ranking and back, and with `--check` reports a lost
 // scroll position or focus. `proxies-long-names` checks the columns per window width and density,
@@ -61,6 +61,7 @@ const SCREENS = [
   'connections',
   'logs',
   'rules',
+  'resources',
   'settings',
   'settings-sub',
   'tools',
@@ -86,7 +87,6 @@ const EXTRA_SCREENS = [
 
 /** States of the tools, each on a fresh page with the demo flags it needs. */
 const TOOL_STATES = {
-  'home-recent': '',
   'tools-recent': '',
   'traffic-month': 'traffic',
   'traffic-detail': 'traffic',
@@ -102,7 +102,6 @@ const TOOL_STATES = {
   'node-matrix-cancel': '',
   'leak-cancel': '',
   'troubleshoot-cancel': '',
-  'home-cancel': '',
   'tools-cancel': '',
   troubleshoot: '',
   'troubleshoot-fail': 'diagnostics-fail',
@@ -385,12 +384,12 @@ async function auditLayout(page) {
         const text = [...el.childNodes].some((node) => node.nodeType === 3 && node.data.trim())
         const size = parseFloat(style.fontSize)
         if (text && root.hasAttribute('data-low-dpi') && (size < 12 || size % 1)) small.add(`${name(el)} ${size}px`)
-        // Single-line controls and the home tool cards must not cut their label.
+        // Single-line controls must not cut their label.
         // Last results stay on one line, clear of the chevron.
         if (el.matches('.srow-desc[data-testid$="-recent"]') && el.getBoundingClientRect().height > parseFloat(style.lineHeight) * 1.5) {
           found.push(`wrapped summary "${el.textContent.trim()}"`)
         }
-        if ((text || el.matches('.home-tool-sub')) && el.matches('.btn, .segment, .settings-tab, .settings-subtab, .nav-item-label, .home-tool-title, .home-tool-sub, .home-row-sub[data-testid="exit-ip-query"], h1, h2') && el.scrollWidth - el.clientWidth > 1 && style.display !== 'inline') {
+        if (text && el.matches('.btn, .segment, .settings-tab, .settings-subtab, .nav-item-label, .home-row-sub[data-testid="exit-ip-query"], h1, h2') && el.scrollWidth - el.clientWidth > 1 && style.display !== 'inline') {
           found.push(`cut label ${name(el)} "${el.textContent.trim().slice(0, 20)}"`)
         }
         if (!/flex|grid|block/.test(style.display)) continue
@@ -429,7 +428,8 @@ async function auditLayout(page) {
         if (Math.abs(height - want) > 0.6) { found.push(`${selector} ${height}px, expected ${want}px`); break }
       }
     }
-    const title = main && [...main.querySelectorAll('h1')].find((el) => !el.matches('.sr-only') && visible(el))
+    // The first-run welcome is centered on purpose; every other page shares one title edge.
+    const title = main && [...main.querySelectorAll('h1')].find((el) => !el.matches('.sr-only, .home-welcome-title') && visible(el))
     return { found: [...new Set(found)], left: title ? Math.round(title.getBoundingClientRect().left * 10) / 10 : null }
   })
 }
@@ -446,6 +446,12 @@ async function goToolPage(page, variant, target) {
   await settle(page, 600)
 }
 
+/** Diagnostics: its own page on desktop, Settings → 诊断工具 on phones. */
+async function openTools(page, variant) {
+  await withStore(page, (store, desktop) => (desktop ? store.go('diagnostics') : store.openSettings('tools')), isDesktopForm(variant.form))
+  await page.waitForSelector('[data-testid="tool-grid"]', { timeout: 5000 })
+}
+
 const SCREEN_ACTIONS = {
   home: (page) => withStore(page, (store) => store.go('home')),
   proxies: (page) => withStore(page, (store) => store.go('proxies')),
@@ -455,13 +461,8 @@ const SCREEN_ACTIONS = {
   rules: (page, variant) => goToolPage(page, variant, 'rules'),
   settings: (page) => withStore(page, (store) => store.openSettings('home')),
   'settings-sub': (page) => withStore(page, (store) => store.openSettings('network')),
-  tools: async (page, variant) => {
-    if (isDesktopForm(variant.form)) {
-      await goToolPage(page, variant, 'resources')
-    } else {
-      await withStore(page, (store) => store.openSettings('tools'))
-    }
-  },
+  resources: (page, variant) => goToolPage(page, variant, 'resources'),
+  tools: openTools,
   'network-check': async (page) => {
     await withStore(page, (store) => store.go('home'))
     await withStore(page, (store) => store.openNetworkCheck('leak'))
@@ -842,13 +843,9 @@ Object.assign(SCREEN_ACTIONS, {
     await settle(page, 400)
     return checkLongNames(page, variant)
   },
-  'home-recent': async (page) => {
+  'tools-recent': async (page, variant) => {
     await leaveResults(page)
-    await withStore(page, (store) => store.go('home'))
-  },
-  'tools-recent': async (page) => {
-    await leaveResults(page)
-    await withStore(page, (store) => store.openSettings('tools'))
+    await openTools(page, variant)
   },
   'traffic-month': (page) => openTraffic(page, 'month', 'app'),
   'traffic-detail': async (page) => {
@@ -900,13 +897,9 @@ Object.assign(SCREEN_ACTIONS, {
     await cancelAt(page, 'gemini', 'trouble-cancel')
     await runTroubleshooting(page)
   },
-  'home-cancel': async (page) => {
+  'tools-cancel': async (page, variant) => {
     await leaveCancelled(page)
-    await withStore(page, (store) => store.go('home'))
-  },
-  'tools-cancel': async (page) => {
-    await leaveCancelled(page)
-    await withStore(page, (store) => store.openSettings('tools'))
+    await openTools(page, variant)
   },
   troubleshoot: runTroubleshooting,
   'troubleshoot-fail': runTroubleshooting,

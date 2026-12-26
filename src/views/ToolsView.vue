@@ -7,7 +7,7 @@ import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import { haptic } from '../lib/ui/haptics'
 
-/** Phone diagnostics sub-page: checks that run on demand. Pages and traffic stats open from the settings root. */
+/** Checks that run on demand: the body of the desktop Diagnostics page and of the phone's Settings sub-page. */
 const store = useStore()
 const troubleshooting = ref<InstanceType<typeof TroubleshootingPanel>>()
 const snap = computed(() => store.snapshot.value)

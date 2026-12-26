@@ -431,14 +431,6 @@ pre,
   flex-direction: column;
   gap: 2px;
 }
-.nav-group-label {
-  padding: 0 11px 4px;
-  color: var(--text-3);
-  font-size: max(var(--font-min), 11px);
-  font-weight: 620;
-  letter-spacing: 0.04em;
-  opacity: 0.88;
-}
 .nav-item {
   position: relative;
   display: flex;
@@ -469,20 +461,6 @@ pre,
   color: var(--text);
   font-weight: 620;
   box-shadow: none;
-}
-.nav-count {
-  margin-left: auto;
-  font-size: var(--text-xs);
-  font-family: var(--mono);
-  font-variant-numeric: tabular-nums;
-  padding: 1px 7px;
-  border-radius: var(--radius-pill);
-  background: var(--control-track);
-  color: var(--text-3);
-}
-.nav-item.active .nav-count {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
 }
 
 .side-foot {
@@ -544,75 +522,11 @@ pre,
   font-weight: 640;
   transition: color var(--dur-fast) var(--ease);
 }
-.side-rates {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  height: 18px;
-  line-height: 18px;
+.side-profile-name {
   margin-top: 3px;
   font-size: max(var(--font-min), 11px);
-  letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-2);
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.side-rates span {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-  overflow: hidden;
-}
-.side-rates span .icon {
-  flex: none;
-}
-.side-rate-num {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-style: normal;
-}
-.side-rate-unit {
-  flex: none;
-  font-size: max(var(--font-min), 10px);
+  line-height: 18px;
   color: var(--text-3);
-  margin-left: -1px;
-}
-.side-rates.muted {
-  display: block;
-}
-.side-rates span.down .icon {
-  color: var(--data-down);
-}
-.side-rates span.up .icon {
-  color: var(--data-up);
-}
-.side-status-meta {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  margin-top: 4px;
-  min-width: 0;
-  font-size: max(var(--font-min), 11px);
-  line-height: 16px;
-  color: var(--text-3);
-}
-.side-mode-badge {
-  flex: none;
-  padding: 0 5px;
-  border-radius: 5px;
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-  font-size: max(var(--font-min), 10px);
-  font-weight: 650;
-  line-height: 16px;
-}
-.side-profile-name {
-  min-width: 0;
-  color: var(--text-2);
 }
 .side-power {
   display: grid;
@@ -678,7 +592,6 @@ pre,
 .sidebar.collapsed .brand-name,
 .sidebar.collapsed .side-search-label,
 .sidebar.collapsed .side-search .palette-kbd,
-.sidebar.collapsed .nav-group-label,
 .sidebar.collapsed .nav-item-label,
 .sidebar.collapsed .nav-update-tag,
 .sidebar.collapsed .side-status-body {
@@ -701,21 +614,6 @@ pre,
 .sidebar.collapsed .nav-group + .nav-group {
   padding-top: 10px;
   border-top: 1px solid var(--separator);
-}
-.sidebar.collapsed .nav-count {
-  position: absolute;
-  top: 1px;
-  right: 1px;
-  min-width: 15px;
-  height: 14px;
-  padding: 0 3px;
-  font-size: max(var(--font-min), 9px);
-  font-weight: 700;
-  line-height: 14px;
-  text-align: center;
-  background: var(--accent);
-  color: var(--on-accent);
-  box-shadow: 0 0 0 1.5px var(--chrome);
 }
 .sidebar.collapsed .side-status {
   width: 42px;
@@ -5085,7 +4983,7 @@ html[data-keyboard] .toasts {
 }
 
 /* ───────────── Figures: UI font with tabular digits; monospace stays for addresses, rules and logs ───────────── */
-:is(.home-rate-value, .home-tool-metric, .home-node-delay, .home-group-delay, .home-row-value, .home-usage-text .mono, .home-pill.mono, .side-rates, .nav-count, .meta-line.mono, .conn-table .num.mono, .conn-rate-down, .conn-rate-up, .rule-hit.mono, .compact-usage .mono, .delay, .group-delay, .chart-peak, .chart-peak-float) {
+:is(.home-rate-value, .home-node-delay, .home-group-delay, .home-row-value, .home-usage-text .mono, .home-pill.mono, .meta-line.mono, .conn-table .num.mono, .conn-rate-down, .conn-rate-up, .rule-hit.mono, .compact-usage .mono, .delay, .group-delay, .chart-peak) {
   font-family: var(--font);
   font-variant-numeric: tabular-nums;
 }

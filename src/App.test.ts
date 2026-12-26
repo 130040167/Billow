@@ -192,7 +192,7 @@ describe('App', () => {
   it('shows the sidebar with every page on desktop and a tab bar on narrow screens', async () => {
     const { wrapper } = await mountApp()
     const pages = wrapper.findAll('.sidebar [data-page]').map((item) => item.attributes('data-page'))
-    expect(pages).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'settings'])
+    expect(pages).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'settings'])
     expect(wrapper.find('.tabbar').exists()).toBe(false)
     wrapper.unmount()
 
@@ -871,12 +871,15 @@ describe('App', () => {
 
   it('groups the desktop sidebar into core and tools with settings pinned last', async () => {
     const { wrapper } = await mountApp()
-    expect(wrapper.findAll('.sidebar .nav-group-label').map((label) => label.text())).toEqual(['核心', '工具'])
-    expect(wrapper.findAll('.nav-group').map((group) => group.findAll('[data-page]').length)).toEqual([4, 3])
+    // The groups are named for screen readers only.
+    const groups = wrapper.findAll('.sidebar [role="group"]')
+    expect(groups.map((group) => group.attributes('aria-label'))).toEqual(['核心', '工具'])
+    expect(groups.map((group) => group.findAll('[data-page]').length)).toEqual([4, 4])
+    expect(wrapper.get('.sidebar').text()).not.toMatch(/核心|工具/)
     expect(wrapper.find('.side-foot [data-page="settings"]').exists()).toBe(true)
     expect(wrapper.find('.nav [data-page="settings"]').exists()).toBe(false)
     const order = wrapper.findAll('.sidebar [data-page]').map((item) => item.attributes('data-page'))
-    expect(order).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'settings'])
+    expect(order).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'settings'])
     expect(order[order.length - 1]).toBe('settings')
   })
 
@@ -1194,18 +1197,20 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="hero-eyebrow"]').text()).toBe('VPN 已接管设备流量')
   })
 
-  it('shows the mode row with one live sentence on phones and desktop alike', async () => {
+  it('announces a mode switch to screen readers and shows no explanation on phones and desktop alike', async () => {
     for (const width of [390, 1200]) {
       const { wrapper } = await mountApp({}, width)
       const segments = wrapper.findAll('[data-testid="mode-segmented"] .segment')
       expect(segments.map((segment) => segment.text())).toEqual(['规则', '全局', '直连'])
       const hint = wrapper.find('[data-testid="mode-hint"]')
       expect(hint.attributes('aria-live')).toBe('polite')
-      expect(hint.text()).toBe('按配置中的规则分流')
+      expect(hint.classes()).toContain('sr-only')
+      expect(hint.text()).toBe('')
 
       await wrapper.find('[data-testid="mode-segmented"] [data-value="direct"]').trigger('click')
+      expect(hint.text()).toBe('切换中…')
       await settle(300)
-      expect(wrapper.find('[data-testid="mode-hint"]').text()).toBe('新连接都不经过代理')
+      expect(hint.text()).toBe('')
       expect(wrapper.find('[data-testid="mode-segmented"] [data-value="direct"]').attributes('aria-checked')).toBe('true')
       wrapper.unmount()
     }
@@ -1217,7 +1222,7 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="status"]').text()).toBe('欢迎使用 Billow')
     expect(wrapper.find('[data-testid="power"]').text()).toBe('添加配置')
     expect(wrapper.find('[data-testid="import-hint"]').text()).toContain('YAML')
-    for (const id of ['mode-card', 'takeover-card', 'traffic-card', 'groups-card', 'profile-card', 'runtime']) {
+    for (const id of ['mode-card', 'takeover-card', 'traffic-card', 'groups-card', 'profile-card']) {
       expect(wrapper.find(`[data-testid="${id}"]`).exists()).toBe(false)
     }
   })
@@ -1292,7 +1297,7 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="mode-segmented"] [data-value="direct"]').attributes('aria-checked')).toBe('true')
   })
 
-  it('hides unavailable runtime rows and distinguishes missing rates from idle', async () => {
+  it('hides an unavailable session length and distinguishes missing rates from idle', async () => {
     const demo = createDemoBackend()
     const readState = demo.state
     let rate: number | null = null
@@ -1306,11 +1311,7 @@ describe('App', () => {
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
 
-    expect(wrapper.find('[data-testid="runtime-kernel"]').text()).toContain('1.19.17')
-    expect(wrapper.find('[data-testid="runtime-connections"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="runtime-memory"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="runtime-uptime"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="runtime"]').text()).not.toContain('—')
     const rates = () => wrapper.findAll('[data-testid="rates"] .home-rate-value').map((item) => item.text())
     expect(rates()).toEqual(['—', '—'])
     rate = 0
@@ -1321,7 +1322,6 @@ describe('App', () => {
     const full = await mountApp()
     await full.wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
-    expect(full.wrapper.find('[data-testid="runtime-memory"]').text()).toContain('128 MB')
     expect(full.wrapper.find('[data-testid="runtime-uptime"]').text()).toBeTruthy()
   })
 
@@ -1335,13 +1335,12 @@ describe('App', () => {
     const control = wrapper.findAll('[data-testid="control-card"] > *').map((element) => element.attributes('data-testid'))
     expect(control).toEqual(['mode-card', 'takeover-card'])
 
-    // Live traffic lives in the connect card and runtime in one info row, so no number is shown twice.
+    // Live traffic lives in the connect card.
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
     for (const id of ['rates', 'traffic-card']) {
       expect(wrapper.find(`[data-testid="home-status"] [data-testid="${id}"]`).exists()).toBe(true)
     }
-    expect(wrapper.findAll('[data-testid="runtime"]')).toHaveLength(1)
     expect(wrapper.find('[data-testid="mobile-profile-trigger"]').text()).toContain('星河云')
     expect(wrapper.find('[data-testid="groups-card"]').text()).toContain('查看全部')
   })
@@ -2385,7 +2384,7 @@ describe('App', () => {
     expect(fail.wrapper.findAll('[data-testid="connection-row"]')).toHaveLength(0)
   })
 
-  it('counts kernel connections in the sidebar even when the list is not loaded', async () => {
+  it('counts kernel connections on their page even when the list is not loaded, and not in the sidebar', async () => {
     const demo = createDemoBackend()
     const read = demo.state
     demo.state = async () => ({
@@ -2397,7 +2396,9 @@ describe('App', () => {
     })
     const wrapper = await mountWith(demo)
     await settle(1100)
-    expect(wrapper.find('.sidebar [data-page="connections"] .nav-count').text()).toBe('15')
+    expect(wrapper.get('.sidebar [data-page="connections"]').text()).toBe('连接')
+    await openPage(wrapper, 'connections')
+    expect(wrapper.get('[data-testid="connection-summary"]').text()).toContain('15')
   })
 
   it('shows a rule skeleton before the first payload arrives', async () => {
@@ -3811,8 +3812,7 @@ describe('App', () => {
     await settle(100)
     expect(document.body.querySelector('[data-testid="troubleshooting"]')).not.toBeNull()
 
-    // Desktop sidebar navigation structure remains unchanged.
     const pages = wrapper.findAll('.sidebar [data-page]').map((item) => item.attributes('data-page'))
-    expect(pages).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'settings'])
+    expect(pages).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'settings'])
   })
 })

@@ -47,13 +47,11 @@ afterEach(() => {
 })
 
 describe('UI/UX polish', () => {
-  it('R1: home group cards badge only automatic strategies and keep a delay slot that never fakes a value', async () => {
+  it('R1: home group cards name no strategy and keep a delay slot that never fakes a value', async () => {
     const { wrapper } = await mountApp()
     const card = () => wrapper.find('[data-testid="groups-card"] [data-group="节点选择"]')
-    // Plain select groups are the norm and carry no “手选” badge; automatic strategies are named.
-    expect(card().find('[data-testid="home-group-type"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="groups-card"] [data-group="自动选择"] [data-testid="home-group-type"]').text()).toBe('url-test')
-    expect(wrapper.find('[data-testid="groups-card"]').text()).not.toContain('select')
+    expect(wrapper.find('[data-testid="groups-card"] [data-group="自动选择"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="groups-card"]').text()).not.toMatch(/select|url-test|fallback/)
     // Disconnected: no column of "—" placeholders (and never 0 ms or 超时); the slot returns once connected.
     expect(card().find('[data-testid="home-group-delay"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="groups-card"] [data-testid="home-group-delay"]')).toHaveLength(0)
@@ -396,10 +394,15 @@ describe('UI/UX polish', () => {
     press(',')
     await flushPromises()
     expect(store.page.value).toBe('settings')
-    // Nothing is bound past the sidebar list.
     press('8')
     await flushPromises()
-    expect(store.page.value).toBe('settings')
+    expect(store.page.value).toBe('diagnostics')
+    // Nothing is bound past the sidebar list.
+    press('9')
+    await flushPromises()
+    expect(store.page.value).toBe('diagnostics')
+    press(',')
+    await flushPromises()
 
     expect(wrapper.find('.sidebar [data-page="proxies"]').attributes('title')).toMatch(/^代理 \((Ctrl \+ 2|⌘2)\)$/)
 
@@ -448,19 +451,6 @@ describe('UI/UX polish', () => {
     expect(wrapper.find('[data-testid="status"]').text()).toBe('连接中')
     await settle(1500)
     expect(wrapper.find('[data-testid="status"]').text()).toBe('已连接')
-  })
-
-  it('keeps the sidebar status capsule on one rate row with full values in tooltips', async () => {
-    const { wrapper } = await mountApp()
-    await connect(wrapper)
-    const rates = wrapper.find('[data-testid="side-status"] .side-rates')
-    const cells = rates.findAll(':scope > span')
-    expect(cells).toHaveLength(2)
-    for (const cell of cells) {
-      // Compact value in the row, the unabridged speed in the tooltip.
-      expect(cell.find('.side-rate-num').text()).toMatch(/^\d+(\.\d+)?[BKMGT]$/)
-      expect(cell.attributes('title')).toMatch(/[下上][载传] .+\/s$/)
-    }
   })
 
   it('R7: empty states use the page icon, and errors keep the warning icon', async () => {

@@ -120,7 +120,12 @@ const query = ref('')
 const active = ref(0)
 const paletteKey = shortcutKeyLabel(getShortcut('palette').combo)
 const availablePages = computed(() =>
-  props.pages.filter((page) => page.id !== 'apps' || props.platform === 'android'),
+  props.pages.filter((page) => {
+    if (page.id === 'apps') return props.platform === 'android'
+    // Phones open these tools from Settings; the page exists only beside the sidebar.
+    if (page.id === 'diagnostics') return !props.compact
+    return true
+  }),
 )
 const settings = computed(() =>
   props.settings.filter(
