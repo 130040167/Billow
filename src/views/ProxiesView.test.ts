@@ -678,6 +678,59 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
     expect(document.querySelector('[data-testid="node-field-uuid"]')?.textContent?.trim()).toBe('••••••••')
   })
 
+  it('lists tags and the dialer that only the kernel reports in the node detail (R3)', async () => {
+    const { wrapper, store } = await mountProxies(false)
+    const base = {
+      name: '香港 01',
+      protocol: 'vless',
+      source: 'profile' as const,
+      provider: null,
+      server: 'hk.example.com',
+      port: 443,
+      transport: 'tcp',
+      tls: true,
+      sni: null,
+      udp: true,
+      dialer_proxy: null,
+      tags: ['UDP', 'Reality'],
+      insecure: [],
+      fields: [],
+      share_uri: null,
+      share_unsupported_reason: null,
+      has_sensitive_fields: false,
+      stripped_keys: [],
+      raw_yaml: null,
+    }
+    vi.spyOn(store.backend, 'nodeDetail').mockResolvedValue(base)
+    const report = (tags: string[], dialer_proxy: string | null) => {
+      store.snapshot.value = {
+        ...store.snapshot.value,
+        node_catalog: store.snapshot.value.node_catalog.map((item) => ({
+          ...item,
+          nodes: item.nodes.map((node) => (node.name === '香港 01' ? { ...node, tags, dialer_proxy } : node)),
+        })),
+      }
+    }
+    report(['UDP', 'XUDP'], null)
+    await flushPromises()
+    await wrapper.get('[data-group-card="节点选择"] [data-node="香港 01"]').trigger('contextmenu')
+    await flushPromises()
+    document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="detail"]')!.click()
+    await vi.dynamicImportSettled()
+    const cell = (label: string) =>
+      [...document.querySelectorAll('[data-testid="node-detail-basic"] .node-detail-cell')]
+        .find((item) => item.querySelector('dt')?.textContent === label)
+        ?.querySelector('dd')?.textContent
+    await vi.waitFor(() => expect(cell('标签')).toBe('UDP · Reality · XUDP'))
+    expect(cell('链式前置')).toBeUndefined()
+
+    // A runtime dialer gets its own cell instead of a bare "chained" tag.
+    report(['UDP', 'chained'], '日本 01')
+    await flushPromises()
+    expect(cell('标签')).toBe('UDP · Reality')
+    expect(cell('链式前置')).toBe('日本 01')
+  })
+
   it('supports mobile anti-misclick long press and node action drawer with test, probe, bandwidth, detail, favorite and pin', async () => {
     vi.useFakeTimers()
     try {

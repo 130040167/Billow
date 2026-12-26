@@ -325,8 +325,20 @@ const modalSubtitle = computed(() => {
   return props.nodeName ?? ''
 })
 
+/** The node as listed: it also carries what only the running kernel reports, which the detail omits. */
+const listedNode = computed(() => {
+  const name = detail.value?.name
+  if (!name) return null
+  for (const group of store.nodeCatalog.value) {
+    const found = group.nodes.find((item) => item.name === name)
+    if (found) return found
+  }
+  return null
+})
+const detailDialer = computed(() => detail.value?.dialer_proxy || listedNode.value?.dialer_proxy || null)
+
 const isChainedNode = computed(() =>
-  Boolean((props.node && props.node.dialer.kind !== 'direct') || detail.value?.dialer_proxy),
+  Boolean((props.node && props.node.dialer.kind !== 'direct') || detailDialer.value),
 )
 
 const detailSourceLabel = computed(() => {
@@ -360,11 +372,15 @@ const detailBasicItems = computed(() => {
     rows.push({ label: 'SNI', value: d.sni })
   }
   if (d.udp !== null) rows.push({ label: 'UDP', value: d.udp ? 'UDP' : '—' })
-  if (d.dialer_proxy) rows.push({ label: tr('链式前置'), value: d.dialer_proxy })
+  if (detailDialer.value) rows.push({ label: tr('链式前置'), value: detailDialer.value })
   if (detailSourceLabel.value) rows.push({ label: tr('来源'), value: detailSourceLabel.value })
   // Everything the node row leaves out (Reality, Vision, transport…); a named dialer has its own cell.
   const chained = (tag: string) => tag === 'chained' || tag === '链式'
-  const tags = d.tags.filter((tag) => !(chained(tag) && d.dialer_proxy)).map((tag) => (chained(tag) ? tr('链式') : tag))
+  const tags = [...new Set(
+    [...d.tags, ...(listedNode.value?.tags ?? [])]
+      .filter((tag) => !(chained(tag) && detailDialer.value))
+      .map((tag) => (chained(tag) ? tr('链式') : tag)),
+  )]
   if (tags.length) rows.push({ label: tr('标签'), value: tags.join(' · '), wide: true })
   return rows
 })

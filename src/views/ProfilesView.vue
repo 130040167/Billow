@@ -1899,6 +1899,16 @@ function openProfileContextMenu(event: MouseEvent, profile: ProfileItem) {
   ctxMenu.value = { x: event.clientX, y: event.clientY, profile }
 }
 
+// A background change (WebDAV sync, another window) can remove the profile while its menu is open.
+// Runs before the render, so the menu never reads a profile that is gone.
+watch(
+  () => snap.value.profiles,
+  (profiles) => {
+    const id = ctxMenu.value?.profile.id
+    if (id && !profiles.some((item) => item.id === id)) ctxMenu.value = null
+  },
+)
+
 function onProfileContextSelect(item: MenuItem) {
   const profile = ctxMenu.value?.profile
   ctxMenu.value = null

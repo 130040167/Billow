@@ -301,6 +301,33 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(document.querySelector('[data-testid="context-menu"] [data-menu-info="nodes"]')?.textContent).toBe('节点数：19')
   })
 
+  it('closes the right-click menu when its profile disappears in the background', async () => {
+    const { wrapper, store } = await mountProfiles()
+    const before = store.snapshot.value
+    const [kept, gone] = before.profiles
+    await wrapper.get(`[data-profile="${gone!.id}"]`).trigger('contextmenu', { clientX: 40, clientY: 40 })
+    await flushPromises()
+    expect(document.querySelector('[data-testid="context-menu"]')).not.toBeNull()
+
+    // Another profile's change leaves the menu alone.
+    store.snapshot.value = { ...before, profiles: before.profiles.map((item) => ({ ...item })) }
+    await flushPromises()
+    expect(document.querySelector('[data-testid="context-menu"]')).not.toBeNull()
+
+    store.snapshot.value = { ...before, profiles: before.profiles.filter((item) => item.id !== gone!.id) }
+    await flushPromises()
+    expect(document.querySelector('[data-testid="context-menu"]')).toBeNull()
+    expect(wrapper.find('.page-head').exists()).toBe(true)
+    expect(wrapper.find(`[data-profile="${kept!.id}"]`).exists()).toBe(true)
+    expect(wrapper.find(`[data-profile="${gone!.id}"]`).exists()).toBe(false)
+
+    // Coming back later does not reopen it.
+    store.snapshot.value = { ...before }
+    await flushPromises()
+    expect(wrapper.find(`[data-profile="${gone!.id}"]`).exists()).toBe(true)
+    expect(document.querySelector('[data-testid="context-menu"]')).toBeNull()
+  })
+
   it('says the same facts in English', async () => {
     try {
       const { wrapper } = await mountProfiles()
