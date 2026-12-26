@@ -103,7 +103,7 @@ const connectLabel = computed(() => {
   if (checkingVpn.value) return tr('正在确认 VPN 状态')
   if (store.restarting.value) return tr('重启中')
   if (store.connecting.value) return connected.value ? tr('断开中') : tr('连接中')
-  return connected.value ? tr('断开') : tr('连接')
+  return connected.value ? tr('断开') : t('action.connect')
 })
 const connectIcon = computed(() => (store.hasProfiles.value ? 'power' : 'plus'))
 

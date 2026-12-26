@@ -993,7 +993,7 @@ onMounted(() => {
                   >
                     <Icon name="check" :size="12" />{{ successText(row) }}
                   </span>
-                  <span v-else>{{ formatRelative(updatedMs(row)) }}{{ tr('更新') }}</span>
+                  <span v-else>{{ tr('{0}更新', { 0: formatRelative(updatedMs(row)) }) }}</span>
                   <span v-if="row.expire">{{ formatDate(row.expire) }} {{ tr('到期') }}</span>
                 </p>
               </div>

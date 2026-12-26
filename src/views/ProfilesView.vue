@@ -2519,7 +2519,7 @@ watch(
             <div class="custom-panel-title-row">
               <h2>{{ t('customNodes.title') }}</h2>
             </div>
-            <p class="muted small ellipsis">{{ t('customNodes.subtitle') }}</p>
+            <p class="muted small">{{ t('customNodes.subtitle') }}</p>
           </div>
         </div>
         <div class="custom-entry-actions">

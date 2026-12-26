@@ -6,7 +6,7 @@ import Segmented from '../../components/Segmented.vue'
 import SelectField from '../../components/SelectField.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
-import { tr } from '../../lib/i18n'
+import { t, tr } from '../../lib/i18n'
 import { formatBytes, formatKernelVersion } from '../../lib/format'
 import { useSettingsSave } from '../../lib/settings/save'
 import { useServerMode } from '../../lib/webSession'
@@ -232,7 +232,7 @@ function resetOverrides() {
           stacked
         >
           <div class="ios-vpn-actions">
-            <button type="button" class="btn primary sm" :disabled="Boolean(store.busy.connect)" data-testid="ios-connect" @click="store.connect()">{{ tr('连接') }}</button>
+            <button type="button" class="btn primary sm" :disabled="Boolean(store.busy.connect)" data-testid="ios-connect" @click="store.connect()">{{ t('action.connect') }}</button>
             <button type="button" class="btn ghost sm" :disabled="Boolean(store.busy.connect)" data-testid="ios-disconnect" @click="store.disconnect()">{{ tr('断开') }}</button>
             <button type="button" class="btn ghost sm" :disabled="Boolean(store.busy.connect)" data-testid="ios-reload" @click="store.reloadIos()">{{ tr('重载') }}</button>
             <button type="button" class="btn ghost sm" :disabled="Boolean(store.busy.connect)" data-testid="ios-prepare" @click="store.prepareIosResources()">{{ tr('准备当前配置') }}</button>

@@ -1486,20 +1486,6 @@ button.list-row:disabled {
 .btn.ghost.tool-btn.active {
   border-color: var(--accent-border);
 }
-.btn.tool-btn.icon-only {
-  width: 28px;
-  min-height: 26px;
-  height: 26px;
-  padding: 0;
-  border-radius: 7px;
-  justify-content: center;
-  flex: none;
-  color: var(--text-2);
-}
-.btn.tool-btn.icon-only:hover:not(:disabled) {
-  background: var(--segment-active-bg);
-  color: var(--text);
-}
 .compact .btn.block,
 .compact .modal-foot .btn {
   min-height: var(--touch-min);

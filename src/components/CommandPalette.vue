@@ -147,7 +147,7 @@ const primaryManualGroup = computed(() => {
 const defaultActions = computed<PaletteAction[]>(() => [
   {
     id: 'connect',
-    get label() { return tr('连接') },
+    get label() { return t('action.connect') },
     icon: 'power',
     disabled: props.connected,
     reason: props.connected ? tr('已连接') : undefined,

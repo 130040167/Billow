@@ -1232,8 +1232,8 @@ defineExpose({ store })
             class="side-power"
             :class="{ quiet: store.page.value === 'home' }"
             :disabled="store.connecting.value"
-            :aria-label="snap.connected ? tr('断开') : tr('连接')"
-            :title="sidebarCollapsed ? sideStatusTitle : (snap.connected ? tr('断开') : tr('连接'))"
+            :aria-label="snap.connected ? tr('断开') : t('action.connect')"
+            :title="sidebarCollapsed ? sideStatusTitle : (snap.connected ? tr('断开') : t('action.connect'))"
             data-testid="side-power"
             @click="store.toggleConnection()"
           >

@@ -2803,8 +2803,13 @@ async function saveAll() {
   flex: 1 1 200px;
 }
 
-.vr-quickfix-select {
-  min-width: 140px;
+/* SelectField has several roots, so a scoped class does not reach it. */
+.vr-row-warn :deep(.vr-quickfix-select) {
+  min-width: 180px;
+  flex: none;
+}
+
+.vr-missing-banner .link-btn {
   flex: none;
 }
 

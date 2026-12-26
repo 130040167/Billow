@@ -29,7 +29,9 @@
 // proxies-long-names.
 // `traffic-return` also drills into a long ranking and back, and with `--check` reports a lost
 // scroll position or focus. `proxies-long-names` checks the columns per window width and density,
-// that alike names stay distinguishable, and that hovering a card does not move its name. They need a connection, so `--offline` skips them.
+// that alike names stay distinguishable, and that hovering a card does not move its name.
+// They need a connection, so `--offline` and `--demo empty` skip them, along with the menus
+// and details of rows that are not there.
 //
 // Output: .ui-shots/<run>/<variant>-<screen>.png (the folder is git-ignored).
 // Browser: playwright-core drives a local Chromium; it never downloads one.
@@ -135,6 +137,16 @@ const FIRST_SCREEN = {
   'leak-cancel': ['leak-verdict'],
   'troubleshoot-cancel': ['trouble-conclusion', 'trouble-start'],
 }
+
+/** What a tool shows in place of a `FIRST_SCREEN` element while nothing is connected. */
+const OFFLINE_STAND_IN = {
+  'leak-verdict': 'network-check-offline',
+  'bandwidth-start': 'bandwidth-resolve',
+}
+
+/** Screens that open from something only a profile, or only a running kernel, puts on the page. */
+const NEEDS_PROFILE = ['node-picker', 'proxies-menu', 'profile-card-menu', 'node-detail']
+const NEEDS_CONNECTION = ['conn-detail', 'connections-menu', ...Object.keys(TOOL_STATES)]
 
 function isDesktopForm(form) {
   return form === 'macos' || form === 'windows'
@@ -1080,14 +1092,20 @@ async function shootVariant(browser, baseUrl, name, variant, screens, outDir, ar
     await settle(page, 1800)
   }
   await load(args.demo)
+  // Only what the run asked for is skipped: a connect that fails still shows up as findings.
+  const empty = Boolean(args.demo?.split(',').includes('empty'))
   let used = false
   const written = []
   const overflow = []
   const lefts = new Map()
   for (const screen of screens) {
     const state = TOOL_STATES[screen]
-    if (state !== undefined && args.offline) {
+    if ((args.offline || empty) && NEEDS_CONNECTION.includes(screen)) {
       console.warn(`${screen} needs a connection; skipped`)
+      continue
+    }
+    if (empty && NEEDS_PROFILE.includes(screen)) {
+      console.warn(`${screen} needs a profile; skipped`)
       continue
     }
     // Tool states start without earlier results and leave none for the next screen.
@@ -1095,12 +1113,23 @@ async function shootVariant(browser, baseUrl, name, variant, screens, outDir, ar
       await page.evaluate(() => {
         for (const key of Object.keys(localStorage)) if (key.startsWith('billow:tool-results:')) localStorage.removeItem(key)
       })
-      await load([args.demo, state].filter(Boolean).join(','))
+      // Both flags name the nodes and `long` wins; this screen is about its own names.
+      const demo = state === 'same-prefix' ? args.demo?.split(',').filter((flag) => flag !== 'long').join(',') : args.demo
+      await load([demo, state].filter(Boolean).join(','))
     }
     used = state !== undefined
     await resetOverlays(page)
     await applyForm(page, variant)
-    const reported = await SCREEN_ACTIONS[screen](page, variant)
+    let reported
+    try {
+      reported = await SCREEN_ACTIONS[screen](page, variant)
+    } catch (error) {
+      if (!args.check) throw error
+      // One screen that does not open is a finding; the others still get checked.
+      overflow.push(`${screen}: did not open: ${String(error?.message ?? error).split('\n')[0]}`)
+      used = true
+      continue
+    }
     if (args.check && Array.isArray(reported)) overflow.push(...reported.map((item) => `${screen}: ${item}`))
     await scrollTop(page)
     await settle(page)
@@ -1115,7 +1144,8 @@ async function shootVariant(browser, baseUrl, name, variant, screens, outDir, ar
     }
     if (args.check) {
       const { found, left } = await auditLayout(page)
-      for (const item of [...found, ...await belowFold(page, args.offline ? [] : FIRST_SCREEN[screen] ?? [])]) overflow.push(`${screen}: ${item}`)
+      const firstScreen = (FIRST_SCREEN[screen] ?? []).map((id) => (args.offline || empty ? OFFLINE_STAND_IN[id] ?? id : id))
+      for (const item of [...found, ...await belowFold(page, firstScreen)]) overflow.push(`${screen}: ${item}`)
       if (left != null && isDesktopForm(variant.form)) lefts.set(left, [...(lefts.get(left) ?? []), screen])
     }
     for (const item of await horizontalOverflow(page)) overflow.push(`${screen}: ${item}`)

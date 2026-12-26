@@ -4,6 +4,7 @@ import { nextTick } from 'vue'
 import App from './App.vue'
 import GroupIcon from './components/GroupIcon.vue'
 import { createDemoBackend } from './lib/demo'
+import { applyLocale } from './lib/i18n'
 import type { Store } from './lib/store'
 import type { ConnectionRow, LogLine } from './lib/types'
 
@@ -2412,6 +2413,30 @@ describe('App', () => {
     expect(wrapper.get('.sidebar [data-page="connections"]').text()).toBe('连接')
     await openPage(wrapper, 'connections')
     expect(wrapper.get('[data-testid="connection-summary"]').text()).toContain('15')
+  })
+
+  it('says Connect on the buttons, Connections on the page and Updated … ago on resources in English', async () => {
+    const { wrapper } = await mountApp()
+    try {
+      applyLocale('en')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="power"]').text()).toBe('Connect')
+      expect(wrapper.get('[data-testid="side-power"]').attributes()).toMatchObject({ 'aria-label': 'Connect', title: 'Connect' })
+      expect(wrapper.get('.sidebar [data-page="connections"]').text()).toBe('Connections')
+      await openPage(wrapper, 'connections')
+      expect(wrapper.get('.main h1').text()).toBe('Connections')
+
+      await openPalette()
+      expect(paletteOption('action:connect')!.textContent).toMatch(/Connect(?!ions)/)
+
+      await wrapper.get('[data-testid="side-power"]').trigger('click')
+      await settle(1500)
+      await openPage(wrapper, 'resources')
+      await settle(400)
+      expect(wrapper.get('.main').text()).toMatch(/Updated \d+ hours ago/)
+    } finally {
+      applyLocale('zh-CN')
+    }
   })
 
   it('shows a rule skeleton before the first payload arrives', async () => {
