@@ -526,6 +526,11 @@ describe('restrained surfaces (R7, R9)', () => {
     for (const body of summary) expect(body).not.toMatch(/(^|[;\s])(background|border|border-radius|padding):/)
   })
 
+  it('sizes the phone resource filter by its labels so none spills out of its segment', () => {
+    const tools = readFileSync(join(__dirname, 'styles', 'views', 'tools.css'), 'utf8')
+    expect(tools).toMatch(/\.compact \.res-toolbar \.segmented\.block\s*\{[^}]*grid-auto-columns:\s*minmax\(max-content, 1fr\)/)
+  })
+
   it('leaves the profiles header on one line at every desktop width', () => {
     expect(css).not.toMatch(/\.page\.profiles \.page-head[^{}]*\{[^{}]*flex-(wrap: wrap|basis: 100%)/)
   })

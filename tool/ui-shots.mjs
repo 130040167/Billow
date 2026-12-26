@@ -417,6 +417,22 @@ async function auditLayout(page) {
         if (text && el.matches('.btn, .segment, .settings-tab, .settings-subtab, .nav-item-label, .home-row-sub[data-testid="exit-ip-query"], h1, h2') && el.scrollWidth - el.clientWidth > 1 && style.display !== 'inline') {
           found.push(`cut label ${name(el)} "${el.textContent.trim().slice(0, 20)}"`)
         }
+        // Segment labels sit in a child span and spill evenly to both sides. The selected one is
+        // bolder, so every option is measured as if it were selected.
+        if (el.matches('.segmented')) {
+          const segments = [...el.querySelectorAll('.segment')]
+          const active = segments.filter((segment) => segment.classList.contains('active'))
+          for (const segment of segments) {
+            for (const other of segments) other.classList.toggle('active', other === segment)
+            const frame = segment.getBoundingClientRect()
+            const boxes = [...segment.children].map((child) => child.getBoundingClientRect())
+            const spill = Math.max(...boxes.map((box) => Math.max(frame.left - box.left, box.right - frame.right)))
+            if (spill > 0.5) found.push(`segment label "${segment.textContent.trim()}" spills ${spill.toFixed(1)}px`)
+            const past = el.matches('.scrollable') ? 0 : segments.at(-1).getBoundingClientRect().right - el.getBoundingClientRect().right
+            if (past > 0.5) found.push(`segments past ${name(el)} by ${past.toFixed(1)}px`)
+          }
+          for (const segment of segments) segment.classList.toggle('active', active.includes(segment))
+        }
         if (!/flex|grid|block/.test(style.display)) continue
         const items = [...el.children].filter((child) => {
           const own = getComputedStyle(child)

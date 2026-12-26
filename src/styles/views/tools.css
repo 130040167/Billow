@@ -184,6 +184,13 @@
   flex: 1 1 auto;
   min-width: 0;
 }
+/* Equal segments are narrower than "Proxy providers": a longer label takes the room it needs. */
+.compact .res-toolbar .segmented.block {
+  grid-auto-columns: minmax(max-content, 1fr);
+}
+.compact .res-toolbar .segmented.block .segment {
+  padding: 0 5px;
+}
 
 /* ───────────── Connections Table & Cards ───────────── */
 .table-card {
