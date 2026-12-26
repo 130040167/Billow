@@ -730,41 +730,32 @@ describe('Core workflow polish (R3–R4)', () => {
       expect(storeOf(filledApp.wrapper).snapshot.value.active_id).toBe(prevActive)
     })
 
-    it('resets update-all button label back to default after brief feedback while keeping retry-failed visible', async () => {
+    it('runs update-all from the page menu, disables it while running and keeps retry-failed afterwards', async () => {
       const { wrapper } = await mountApp({ failRefreshId: 'p2' })
       await openPage(wrapper, 'profiles')
+      const toggleMenu = async () => {
+        await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+        await flushPromises()
+      }
+      const updateAll = () => wrapper.get('[data-testid="update-all-profiles"]')
 
-      const updateAllBtn = () => wrapper.find('[data-testid="update-all-profiles"]')
-      expect(updateAllBtn().text()).toContain('全部更新')
+      await toggleMenu()
+      expect(updateAll().text()).toBe('全部更新')
+      await updateAll().trigger('click')
+      await settle(50)
+      await toggleMenu()
+      expect(updateAll().text()).toContain('正在更新 1/2')
+      expect(updateAll().attributes('aria-disabled')).toBe('true')
+      await toggleMenu()
 
-      await updateAllBtn().trigger('click')
       await settle(2200)
-      // Brief summary right after completion; retry-failed stays reachable in the overflow menu & refresh banner
-      expect(updateAllBtn().text()).toContain('已完成 2/2')
-      expect(updateAllBtn().text()).toContain('1 个失败')
+      expect(wrapper.get('[data-testid="profiles-refresh-banner"]').text()).toContain('1 个订阅失败')
       expect(wrapper.find('[data-testid="refresh-banner-retry"]').exists()).toBe(true)
-      await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
-      await flushPromises()
+      expect(wrapper.get('[data-testid="profiles-more-badge"]').text()).toBe('1')
+      await toggleMenu()
       expect(wrapper.find('[data-testid="retry-failed-profiles"]').exists()).toBe(true)
-      await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
-      await flushPromises()
-
-      // After brief feedback window, button returns to default label while retry-failed remains in menu & banner
-      await settle(4200)
-      expect(updateAllBtn().text()).toContain('全部更新')
-      expect(updateAllBtn().text()).not.toContain('已完成')
-      expect(wrapper.find('[data-testid="refresh-banner-retry"]').exists()).toBe(true)
-      await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
-      await flushPromises()
-      expect(wrapper.find('[data-testid="retry-failed-profiles"]').exists()).toBe(true)
-      await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
-      await flushPromises()
-
-      // Leaving and returning to Profiles MUST NOT replay the expired completion summary
-      await openPage(wrapper, 'home')
-      await openPage(wrapper, 'profiles')
-      expect(updateAllBtn().text()).toContain('全部更新')
-      expect(updateAllBtn().text()).not.toContain('已完成')
+      expect(updateAll().text()).toBe('全部更新')
+      expect(updateAll().attributes('aria-disabled')).toBeUndefined()
     })
 
     it('supports keyboard focus/Enter/Space activation and desktop ContextMenu on profile cards', async () => {

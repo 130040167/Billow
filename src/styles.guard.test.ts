@@ -392,7 +392,7 @@ describe('design system & stylesheet guards', () => {
       [nodes, '.profiles-search', 'search-h'],
       [nodes, '.profiles-tab', 'control-h-sm'],
       [nodes, '.custom-node-search', 'search-h'],
-      [proxies, '.page.proxies .proxies-toolbar .locate-btn', 'control-h'],
+      [proxies, '.page.proxies .proxies-toolbar .options-btn', 'control-h'],
       [proxies, '.page.proxies .head-actions .menu-trigger', 'icon-btn'],
     ] as const) {
       const start = css.indexOf(`\n${selector} {`)

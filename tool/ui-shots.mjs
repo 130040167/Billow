@@ -80,6 +80,9 @@ const EXTRA_SCREENS = [
   'dns-query',
   'bandwidth',
   'add-profile',
+  'proxies-menu',
+  'profiles-menu',
+  'profile-card-menu',
   'palette',
   'menu',
   'conn-detail',
@@ -508,6 +511,18 @@ const SCREEN_ACTIONS = {
     await withStore(page, (store) => store.go('profiles'))
     await openByClick(page, '[data-testid="add-profile"]', '.modal')
   },
+  'proxies-menu': async (page) => {
+    await withStore(page, (store) => store.go('proxies'))
+    await openByClick(page, '[data-testid="proxies-more-trigger"]', '.menu')
+  },
+  'profiles-menu': async (page) => {
+    await withStore(page, (store) => store.go('profiles'))
+    await openByClick(page, '[data-testid="profiles-more-trigger"]', '.menu')
+  },
+  'profile-card-menu': async (page) => {
+    await withStore(page, (store) => store.go('profiles'))
+    await openByClick(page, '[data-menu-trigger]', '.menu')
+  },
   palette: async (page) => {
     await withStore(page, (store) => store.go('home'))
     await page.keyboard.press('ControlOrMeta+k')
@@ -782,7 +797,7 @@ async function checkNodeHover(page, at) {
   return found
 }
 
-/** Columns per window width and density (sidebar open), then names, hover and the locate button. */
+/** Columns per window width and density (sidebar open), then names, hover and locating from ···. */
 async function checkLongNames(page, variant) {
   const found = []
   const toggle = async (id) => {
@@ -814,7 +829,7 @@ async function checkLongNames(page, variant) {
     // A windowed grid has to scroll by the new number of columns.
     await withStore(page, (store) => store.selectNode('节点选择', '英国 02'))
     await scrollTop(page)
-    await press(page, 'locate-active-node')
+    await toggle('locate-active-node')
     await settle(page, 700)
     const located = await page.evaluate(() => {
       const box = document.querySelector('[data-group-card="节点选择"] [data-node="英国 02"]')?.getBoundingClientRect()

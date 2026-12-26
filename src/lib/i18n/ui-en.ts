@@ -129,7 +129,6 @@ export const UI_EN: Record<string, string> = {
   '停止': 'Stop',
   '严格路由': 'Strict route',
   '个 ·': ' · ',
-  '个代理组 ·': ' proxy groups ·',
   '个活动连接': ' active connections',
   '个节点': ' nodes',
   '个节点，输入关键词缩小范围': ' nodes; type a keyword to narrow the list',
@@ -483,7 +482,6 @@ export const UI_EN: Record<string, string> = {
   '清除 FakeIP 缓存': 'Clear the FakeIP cache',
   '点击关闭': 'Click to close',
   '点击启用': 'Click to enable',
-  '点击编辑覆写': 'Click to edit the override',
   '版本说明': 'Release notes',
   '独立沙箱，没有网络、文件与定时器；超过 10 秒自动中止':
     'Isolated sandbox without network, files or timers; aborts after 10 seconds',
@@ -528,7 +526,6 @@ export const UI_EN: Record<string, string> = {
   '系统代理': 'System proxy',
   '系统代理设置': 'System proxy settings',
   '系统应用': 'System apps',
-  '经': 'via',
   '给出站连接打上 fwmark，配合策略路由；留空跟随配置，填 0 不设置': 'Tag outbound connections with a fwmark for policy routing; empty follows the config, 0 disables it',
   '继续': 'Continue',
   '继续刷新': 'Keep refreshing',
@@ -1002,7 +999,6 @@ export const UI_EN: Record<string, string> = {
   '已安装': 'Installed',
   '已安装的内核直接使用；可手动检查新版本': 'The installed kernel is used as is; check for a new version manually',
   '已完成 {0}/{1}': 'Completed {0}/{1}',
-  '已完成 {0}/{1} · {2} 个失败': 'Completed {0}/{1} · {2} failed',
   '已导入 {0}': 'Imported {0}',
   '已导入 {0} 个应用': 'Imported {0} apps',
   '已导出到 {0}': 'Exported to {0}',
@@ -2708,8 +2704,6 @@ export const UI_EN: Record<string, string> = {
   '有 {0} 条可视化分流规则引用的策略组在当前配置中不存在，已被安全跳过。':
     '{0} visual routing rules reference proxy groups missing from the current profile and were safely skipped.',
   '查看规则': 'View rules',
-  '点击管理此配置关联的覆写库条目': 'Manage override library items linked to this profile',
-  '覆写库 +{0}': 'Overrides +{0}',
   '有 {0} 条可视化分流规则指向当前配置中不存在的策略组，已被安全跳过。':
     '{0} visual routing rules target proxy groups missing from the current profile and were safely skipped.',
   '修改规则': 'Edit rules',
@@ -2992,7 +2986,6 @@ export const UI_EN: Record<string, string> = {
   '订阅二维码会先确认再添加；节点二维码转入自建节点导入。': 'Subscription QR codes are confirmed before adding; node QR codes go to custom node import.',
   '覆写有误': 'Override error',
   '即将到期': 'Expiring soon',
-  '配置工具': 'Profile tools',
   '基本信息': 'Basics',
   '本地配置不会自动更新，内容可在「编辑配置文件」中修改。': 'Local configs do not update automatically; change the content with “Edit config file”.',
   // T2

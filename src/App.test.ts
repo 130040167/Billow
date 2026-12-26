@@ -457,22 +457,24 @@ describe('App', () => {
   it('shows update-all progress, keeps partial failures after a page switch, and retries', async () => {
     const { wrapper, backend } = await mountApp({ failRefreshId: 'p2' })
     await openProfiles(wrapper)
-    const button = () => wrapper.find('[data-testid="update-all-profiles"]')
-    expect(button().text()).toContain('全部更新')
+    const banner = () => wrapper.get('[data-testid="profiles-refresh-banner"]')
+    await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+    await flushPromises()
+    const updateAll = wrapper.get('[data-testid="update-all-profiles"]')
+    expect(updateAll.text()).toBe('全部更新')
 
-    await button().trigger('click')
+    await updateAll.trigger('click')
     await settle(50)
-    expect(button().text()).toContain('正在更新 1/2')
-    expect(button().attributes('aria-busy')).toBe('true')
-    expect(button().find('.spin').exists()).toBe(false)
+    expect(banner().text()).toContain('0/2')
+    expect(banner().find('[role="progressbar"]').exists()).toBe(true)
     expect(wrapper.find('[data-profile="p1"] [data-update-state]').attributes('data-update-state')).toBe('updating')
 
     // Leaving the page mid-run must not lose progress or results.
     await wrapper.find('.sidebar [data-page="home"]').trigger('click')
     await settle(2200)
     await openProfiles(wrapper)
-    expect(button().text()).toContain('已完成 2/2')
-    expect(button().text()).toContain('1 个失败')
+    expect(banner().text()).toContain('更新完成：1/2')
+    expect(banner().text()).toContain('1 个订阅失败')
     expect(wrapper.find('[data-profile="p1"] [data-update-state]').attributes('data-update-state')).toBe('success')
     expect(wrapper.find('[data-profile="p1"] [data-update-state]').text()).toContain('已更新')
     const failed = wrapper.find('[data-profile="p2"] [data-update-state]')
@@ -685,7 +687,8 @@ describe('App', () => {
     expect(first).toContain('星河云')
     expect(first).toContain('sub.example.com')
     expect(first).toContain('86.4 GB / 200 GB')
-    expect(first).toContain('节点')
+    // Node count, update times and schedule open with the card's ··· (R4).
+    expect(first).not.toContain('节点')
     for (const card of cards) {
       expect(card.find('[aria-label="更多操作"]').exists()).toBe(true)
     }
@@ -1551,12 +1554,14 @@ describe('App', () => {
     expect(JSON.parse(localStorage.getItem('billow:proxy-open') ?? 'null')).toEqual([])
   })
 
-  it('counts nodes shared by several groups once in the page summary', async () => {
+  it('counts groups in the page summary and leaves node counts to the jump bar', async () => {
     const { wrapper } = await mountApp()
     await wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
     await flushPromises()
     // Two automatic groups are not listed on their own; the summary counts what is shown (R13).
-    expect(wrapper.find('.page-head p').text()).toBe('5 个代理组 · 23 个节点')
+    expect(wrapper.find('.page-head p').text()).toBe('5 个代理组')
+    expect(wrapper.get('[data-testid="jump-group-节点选择"] .group-pill-count').text()).toBe('22')
+    expect(wrapper.find('[data-group-card="节点选择"] .group-count').exists()).toBe(false)
     expect(wrapper.find('.page-head p').attributes('title')).toContain('2 个自动组')
   })
 
@@ -1906,13 +1911,12 @@ describe('App', () => {
     }
   })
 
-  it('shows protocol and capability tags quietly and finds nodes by tag', async () => {
+  it('shows only the protocol on a node row and still finds nodes by tag', async () => {
     const { wrapper } = await mountApp()
     await openPage(wrapper, 'proxies')
     const meta = wrapper.find('[data-group-card="节点选择"] [data-node="香港 01"] [data-testid="node-meta"]')
-    expect(meta.findAll('.node-tag').map((tag) => tag.text())).toEqual(['UDP', 'Reality', 'Vision'])
+    expect(meta.text()).toBe('VLESS')
     expect(meta.attributes('title')).toBe('VLESS · UDP · Reality · Vision')
-    expect(meta.find('.node-tag.udp').exists()).toBe(true)
 
     await wrapper.find('[data-testid="node-search"]').setValue('grpc')
     await flushPromises()
@@ -3071,12 +3075,14 @@ describe('App', () => {
     await openPage(wrapper, 'proxies')
     await flushPromises()
 
-    // Collapse the first group, then click locate-active-node to re-expand and highlight it.
+    // Collapse the first group, then locate from ··· to re-expand and highlight it.
     await wrapper.find('[data-testid="group-toggle-节点选择"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-group-card="节点选择"]').classes()).not.toContain('open')
 
-    await wrapper.find('[data-testid="locate-active-node"]').trigger('click')
+    await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="locate-active-node"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-group-card="节点选择"]').classes()).toContain('open')
     expect(wrapper.find('[data-group-card="节点选择"] .node.located').exists()).toBe(true)
@@ -3699,7 +3705,7 @@ describe('App', () => {
     const { wrapper, backend } = await mountApp({}, 1280)
     const store = storeOf(wrapper)
 
-    // R3: Desktop exposes tools in the header without duplicating them or their warnings in the overflow menu
+    // R3: page tools live in the overflow menu, and warnings stay visible on its trigger
     store.snapshot.value = {
       ...store.snapshot.value,
       visual_rule_warnings: [
@@ -3708,16 +3714,15 @@ describe('App', () => {
     }
     await openProfiles(wrapper)
     expect(wrapper.find('.quick-import').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="profiles-tool-visual-rules"]').classes()).toContain('warn')
-    expect(wrapper.find('[data-testid="profiles-tool-override-library"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="profiles-tool-snapshots"]').exists()).toBe(true)
     const profilesMore = wrapper.get('[data-testid="profiles-more-trigger"]')
-    expect(profilesMore.find('.menu-trigger-dot').exists()).toBe(false)
+    expect(profilesMore.get('.menu-trigger-badge.warn').text()).toBe('1')
     await profilesMore.trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="open-override-library"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="open-visual-rules"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="open-snapshots"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="open-visual-rules"]').classes()).toContain('warn')
+    expect(wrapper.find('[data-testid="open-override-library"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="open-snapshots"]').exists()).toBe(true)
+    await profilesMore.trigger('click')
+    await flushPromises()
 
     // R8: SnapshotsModal single-delete requires secondary confirmation dialog
     const saveTask = store.saveVisualRules([
@@ -3734,7 +3739,9 @@ describe('App', () => {
     ])
     await settle(600)
     await saveTask
-    await wrapper.get('[data-testid="profiles-tool-snapshots"]').trigger('click')
+    await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="open-snapshots"]').trigger('click')
     await vi.dynamicImportSettled()
     await settle(250)
     const bodyDom = new DOMWrapper(document.body)

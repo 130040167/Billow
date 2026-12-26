@@ -301,11 +301,7 @@
   outline: 2px solid var(--accent-ring);
   outline-offset: 2px;
 }
-.profile.current,
-.card.profile.active {
-  background: var(--surface);
-  border-color: color-mix(in srgb, var(--accent) 52%, transparent);
-  box-shadow: 0 0 0 3px var(--accent-tint);
+.profile.current {
   cursor: default;
 }
 .profile.failed:not(.current) {
@@ -359,47 +355,18 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.profile-name .tag {
-  flex: none;
-}
-.profile:not(.current) .sub-icon {
-  background: var(--surface-2);
-  border-color: var(--card-border-subtle);
-  color: var(--text-2);
-}
+/* The one visible mark of the profile in use; aria-current carries it for assistive technology. */
 .profile-active-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+  flex: none;
+  color: var(--accent-ink);
+  font-size: var(--text-xs);
+  font-weight: 620;
 }
 .compact .profile-head {
   gap: 8px;
 }
 .compact .profile-head:has(.profile-status) .profile-switch-hint {
   display: none;
-}
-.profile-foot {
-  display: flex;
-  align-items: center;
-  gap: 7px 12px;
-  flex-wrap: wrap;
-  margin-top: auto;
-  padding-top: 10px;
-  border-top: 1px solid var(--separator);
-}
-.profile-foot span {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-.profile-foot .tag .icon {
-  margin-right: 2px;
-}
-.profile-overlay-tag {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
 }
 .profile-update {
   display: flex;

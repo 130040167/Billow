@@ -7,6 +7,7 @@ export type ShortcutId =
   | 'pages'
   | 'settings'
   | 'search'
+  | 'node-menu'
   | 'escape'
   | 'help'
 
@@ -72,6 +73,14 @@ export const SHORTCUTS: readonly ShortcutSpec[] = [
     get label() { return tr('聚焦搜索') },
     get description() { return tr('把焦点移到当前页搜索框') },
     combo: '/',
+    scope: 'page',
+  },
+  {
+    id: 'node-menu',
+    get label() { return tr('节点操作菜单') },
+    get description() { return tr('在代理页聚焦节点后打开，可查看详情') },
+    // Handled by the node row itself, where the context menu key works too.
+    combo: 'Shift+F10',
     scope: 'page',
   },
   {

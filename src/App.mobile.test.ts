@@ -488,13 +488,12 @@ describe('phone layout', () => {
     await flushPromises()
     expect(options.attributes('aria-expanded')).toBe('true')
     expect(body().get('[role="dialog"] [data-testid="proxy-sort"]').findAll('.segment')).toHaveLength(3)
-    expect(toolbar.get('[data-testid="locate-active-node"]').attributes('aria-label')).toBeTruthy()
     await body().get('[data-testid="close-proxy-filters"]').trigger('click')
     await flushPromises()
     expect(options.attributes('aria-expanded')).toBe('false')
     await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
     await flushPromises()
-    for (const id of ['toggle-dense', 'toggle-all']) {
+    for (const id of ['locate-active-node', 'toggle-dense', 'toggle-all']) {
       const item = body().get(`[data-testid="${id}"]`)
       expect(item.text()).toBeTruthy()
     }

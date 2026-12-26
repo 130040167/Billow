@@ -105,7 +105,9 @@ describe('R42 language setting', () => {
     await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
     await settle(20)
 
-    await wrapper.get('[data-testid="profiles-tool-override-library"]').trigger('click')
+    await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="open-override-library"]').trigger('click')
     await vi.dynamicImportSettled()
     await settle(120)
     expect(document.body.querySelector('[data-testid="override-library-modal"]')).not.toBeNull()
@@ -113,7 +115,9 @@ describe('R42 language setting', () => {
     document.body.querySelector<HTMLElement>('.modal-close')?.click()
     await settle(40)
 
-    await wrapper.get('[data-testid="profiles-tool-visual-rules"]').trigger('click')
+    await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="open-visual-rules"]').trigger('click')
     await vi.dynamicImportSettled()
     await settle(120)
     expect(document.body.querySelector('[data-testid="visual-rules-modal"]')).not.toBeNull()
@@ -121,7 +125,9 @@ describe('R42 language setting', () => {
     document.body.querySelector<HTMLElement>('.modal-close')?.click()
     await settle(40)
 
-    await wrapper.get('[data-testid="profiles-tool-snapshots"]').trigger('click')
+    await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="open-snapshots"]').trigger('click')
     await vi.dynamicImportSettled()
     await settle(120)
     expect(document.body.querySelector('[data-testid="snapshots-modal"]')).not.toBeNull()

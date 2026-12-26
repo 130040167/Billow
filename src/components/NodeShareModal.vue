@@ -342,7 +342,7 @@ const detailSourceLabel = computed(() => {
 const detailBasicItems = computed(() => {
   const d = detail.value
   if (!d) return []
-  const rows: { label: string; value: string }[] = []
+  const rows: { label: string; value: string; wide?: boolean }[] = []
   if (d.protocol) rows.push({ label: tr('协议'), value: d.protocol.toUpperCase() })
   if (d.server) {
     rows.push({
@@ -362,6 +362,10 @@ const detailBasicItems = computed(() => {
   if (d.udp !== null) rows.push({ label: 'UDP', value: d.udp ? 'UDP' : '—' })
   if (d.dialer_proxy) rows.push({ label: tr('链式前置'), value: d.dialer_proxy })
   if (detailSourceLabel.value) rows.push({ label: tr('来源'), value: detailSourceLabel.value })
+  // Everything the node row leaves out (Reality, Vision, transport…); a named dialer has its own cell.
+  const chained = (tag: string) => tag === 'chained' || tag === '链式'
+  const tags = d.tags.filter((tag) => !(chained(tag) && d.dialer_proxy)).map((tag) => (chained(tag) ? tr('链式') : tag))
+  if (tags.length) rows.push({ label: tr('标签'), value: tags.join(' · '), wide: true })
   return rows
 })
 
@@ -675,9 +679,9 @@ async function copyYaml() {
       <section v-if="detail && detailBasicItems.length" class="node-detail-section" data-testid="node-detail-basic">
         <h3 class="node-detail-heading small">{{ tr('基本信息') }}</h3>
         <dl class="node-detail-grid">
-          <div v-for="item in detailBasicItems" :key="item.label" class="node-detail-cell">
+          <div v-for="item in detailBasicItems" :key="item.label" class="node-detail-cell" :class="{ wide: item.wide }">
             <dt class="muted small">{{ item.label }}</dt>
-            <dd class="mono small ellipsis" :title="item.value">{{ item.value }}</dd>
+            <dd class="mono small" :class="{ ellipsis: !item.wide }" :title="item.value">{{ item.value }}</dd>
           </div>
         </dl>
       </section>
@@ -920,6 +924,10 @@ async function copyYaml() {
   background: var(--sunken);
   border: 1px solid var(--border);
   min-width: 0;
+}
+
+.node-detail-cell.wide {
+  grid-column: 1 / -1;
 }
 
 .node-detail-cell dt {
