@@ -1,7 +1,3 @@
-<script lang="ts">
-const refreshResultWindow = new WeakMap<object, number>()
-</script>
-
 <script setup lang="ts">import { t, tr } from '../lib/i18n'
 
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
@@ -18,7 +14,7 @@ import CustomNodesPanel from '../components/CustomNodesPanel.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
 import LandingRulesModal from '../components/LandingRulesModal.vue'
-import Menu, { type MenuItem } from '../components/Menu.vue'
+import Menu, { type MenuInfo, type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import Segmented from '../components/Segmented.vue'
 import SelectField from '../components/SelectField.vue'
@@ -108,8 +104,8 @@ const snapshotsProfileId = ref<string | null>(null)
 const enabledOverrideLibraryCount = computed(
   () => store.overrideLibrary.value.filter((item) => item.enabled).length,
 )
-const overrideLibraryAttention = computed(() =>
-  store.overrideLibrary.value.some((item) => item.needs_script_confirmation || Boolean(item.failure)),
+const overrideLibraryAttentionCount = computed(
+  () => store.overrideLibrary.value.filter((item) => item.needs_script_confirmation || Boolean(item.failure)).length,
 )
 const enabledVisualRulesCount = computed(
   () => store.visualRules.value.rules.filter((rule) => rule.enabled).length,
@@ -206,19 +202,16 @@ const qrBusy = ref(false)
 const qrFileInput = ref<HTMLInputElement | null>(null)
 const showClipboardScan = computed(() => !store.isAndroid.value && !store.isIos.value)
 
-const showToolsInHeader = computed(() => !props.compact && snap.value.profiles.length > 0)
-const profilesMoreWarn = computed(() =>
-  showToolsInHeader.value
-    ? failedSubscriptionIds.value.length > 0
-    : overrideLibraryAttention.value ||
-      store.visualRuleWarnings.value.length > 0 ||
-      failedSubscriptionIds.value.length > 0,
+/** Everything that waits for the user behind ···; each one is also marked on its own entry. */
+const profilesAttentionCount = computed(
+  () => failedSubscriptionIds.value.length + overrideLibraryAttentionCount.value + store.visualRuleWarnings.value.length,
 )
-const profilesMoreBadgeCount = computed(() =>
-  showToolsInHeader.value
-    ? failedSubscriptionIds.value.length
-    : enabledOverrideLibraryCount.value + enabledVisualRulesCount.value,
-)
+const profilesMoreLabel = computed(() => {
+  if (qrBusy.value) return tr('正在识别二维码…')
+  return profilesAttentionCount.value > 0
+    ? tr('更多操作，{0} 项需要处理', { 0: profilesAttentionCount.value })
+    : tr('更多操作')
+})
 const profilesMoreItems = computed<MenuItem[]>(() => {
   void moreMenuOpen.value
   const items: MenuItem[] = []
@@ -233,40 +226,48 @@ const profilesMoreItems = computed<MenuItem[]>(() => {
       testId: 'retry-failed-profiles',
     })
   }
-  if (!showToolsInHeader.value) {
-    items.push(
-      {
-        id: 'override-library',
-        label: tr('覆写库'),
-        icon: 'layers',
-        badge: enabledOverrideLibraryCount.value > 0 ? enabledOverrideLibraryCount.value : undefined,
-        warn: overrideLibraryAttention.value,
-        divider: hasRetry,
-        testId: 'open-override-library',
-      },
-      {
-        id: 'visual-rules',
-        label: tr('分流规则'),
-        icon: 'route',
-        badge: enabledVisualRulesCount.value > 0 ? enabledVisualRulesCount.value : undefined,
-        warn: store.visualRuleWarnings.value.length > 0,
-        testId: 'open-visual-rules',
-      },
-      {
-        id: 'snapshots',
-        label: tr('快照'),
-        icon: 'clock',
-        testId: 'open-snapshots',
-      },
-    )
+  if (subscriptions.value) {
+    items.push({
+      id: 'update-all',
+      label: updateAllLabel.value,
+      icon: 'refresh',
+      disabled: Boolean(store.busy.refreshAll),
+      reason: tr('更新中'),
+      testId: 'update-all-profiles',
+    })
   }
-  items.push({
-    id: 'create-composite',
-    label: tr('创建组合配置'),
-    icon: 'layers',
-    divider: showToolsInHeader.value && hasRetry,
-    testId: 'open-create-composite',
-  })
+  items.push(
+    {
+      id: 'override-library',
+      label: tr('覆写库'),
+      icon: 'layers',
+      badge: enabledOverrideLibraryCount.value > 0 ? enabledOverrideLibraryCount.value : undefined,
+      warn: overrideLibraryAttentionCount.value > 0,
+      divider: true,
+      testId: 'open-override-library',
+    },
+    {
+      id: 'visual-rules',
+      label: tr('分流规则'),
+      icon: 'route',
+      badge: enabledVisualRulesCount.value > 0 ? enabledVisualRulesCount.value : undefined,
+      warn: store.visualRuleWarnings.value.length > 0,
+      testId: 'open-visual-rules',
+    },
+    {
+      id: 'snapshots',
+      label: tr('快照'),
+      icon: 'clock',
+      testId: 'open-snapshots',
+    },
+    {
+      id: 'create-composite',
+      label: tr('创建组合配置'),
+      icon: 'plus',
+      divider: true,
+      testId: 'open-create-composite',
+    },
+  )
   const hasCamera = canScanNativeQr() || store.isAndroid.value || store.isIos.value
   if (hasCamera) {
     items.push({
@@ -531,6 +532,7 @@ async function scanQrClipboard() {
 function onProfilesMoreSelect(item: MenuItem) {
   moreMenuOpen.value = false
   if (item.id === 'retry-failed') void store.refreshAll(failedSubscriptionIds.value)
+  else if (item.id === 'update-all') void store.refreshAll()
   else if (item.id === 'override-library') openOverrideLibrary()
   else if (item.id === 'visual-rules') openVisualRules()
   else if (item.id === 'snapshots') openSnapshots()
@@ -869,6 +871,33 @@ function closeProfileMenu(restoreFocus = false) {
     document.querySelector<HTMLElement>(`[data-menu-trigger="${id}"]`)?.focus({ preventScroll: true })
   }
   menuFor.value = null
+}
+
+function intervalText(hours: number): string {
+  const preset = INTERVALS.find((item) => item.hours === hours)
+  if (preset) return preset.label
+  return hours % 24 === 0 ? tr('每 {0} 天', { 0: hours / 24 }) : tr('每 {0} 小时', { 0: hours })
+}
+
+/** What the card leaves out: update history, size, schedule and what is applied on top (R4). */
+function profileInfo(profile: ProfileItem): MenuInfo[] {
+  const info: MenuInfo[] = []
+  if (profile.kind === 'subscription') {
+    const { success, attempt } = recovery.value[profile.id]!
+    info.push({ id: 'success', text: success }, { id: 'attempt', text: attempt })
+  } else {
+    info.push({ id: 'success', text: tr('更新于 {0}', { 0: formatRelative(profile.updated_ms ?? profile.last_success_ms) }) })
+  }
+  if (profile.proxy_count) info.push({ id: 'nodes', text: tr('节点数：{0}', { 0: profile.proxy_count }) })
+  if (profile.kind === 'subscription') info.push({ id: 'interval', text: tr('自动更新：{0}', { 0: intervalText(profile.interval_hours) }) })
+  if (profile.override_text.trim()) info.push({ id: 'override', text: tr('已设置本配置覆写') })
+  const bound = boundOverrideCount(profile)
+  if (bound > 0) info.push({ id: 'override-library', text: tr('关联覆写库：{0} 条', { 0: bound }) })
+  if (profile.age_recipients.length) info.push({ id: 'age', text: tr('订阅内容使用 age 私钥解密') })
+  if (profile.current && overlayActiveCount.value > 0) {
+    info.push({ id: 'overlay', text: tr('已叠加 {0} 个自建节点到当前订阅', { 0: overlayActiveCount.value }) })
+  }
+  return info
 }
 
 function menuItems(profile: ProfileItem): MenuItem[] {
@@ -1870,6 +1899,16 @@ function openProfileContextMenu(event: MouseEvent, profile: ProfileItem) {
   ctxMenu.value = { x: event.clientX, y: event.clientY, profile }
 }
 
+// A background change (WebDAV sync, another window) can remove the profile while its menu is open.
+// Runs before the render, so the menu never reads a profile that is gone.
+watch(
+  () => snap.value.profiles,
+  (profiles) => {
+    const id = ctxMenu.value?.profile.id
+    if (id && !profiles.some((item) => item.id === id)) ctxMenu.value = null
+  },
+)
+
 function onProfileContextSelect(item: MenuItem) {
   const profile = ctxMenu.value?.profile
   ctxMenu.value = null
@@ -1877,57 +1916,11 @@ function onProfileContextSelect(item: MenuItem) {
   selectMenuItem(profile, item)
 }
 
-const REFRESH_RESULT_MS = 4000
-const showRefreshResult = ref(false)
 const refreshBannerDismissed = ref(false)
-let refreshResetTimer: ReturnType<typeof setTimeout> | null = null
-
-function clearRefreshResetTimer() {
-  if (refreshResetTimer) {
-    clearTimeout(refreshResetTimer)
-    refreshResetTimer = null
-  }
-}
-
-function scheduleRefreshResultReset(durationMs = REFRESH_RESULT_MS) {
-  clearRefreshResetTimer()
-  showRefreshResult.value = true
-  refreshResetTimer = setTimeout(() => {
-    refreshResetTimer = null
-    showRefreshResult.value = false
-  }, durationMs)
-}
-
 watch(
-  () => [store.busy.refreshAll, store.refreshProgress.value.done, store.refreshProgress.value.total] as const,
-  ([busy, done, total], prev) => {
-    if (busy) {
-      clearRefreshResetTimer()
-      refreshResultWindow.delete(store)
-      showRefreshResult.value = false
-      refreshBannerDismissed.value = false
-      return
-    }
-    if (total > 0 && done >= total) {
-      const wasBusy = prev?.[0] === true
-      if (wasBusy) {
-        refreshResultWindow.set(store, Date.now() + REFRESH_RESULT_MS)
-        scheduleRefreshResultReset(REFRESH_RESULT_MS)
-        return
-      }
-      const expiresAt = refreshResultWindow.get(store)
-      if (expiresAt === undefined) {
-        refreshResultWindow.set(store, Date.now() + REFRESH_RESULT_MS)
-        scheduleRefreshResultReset(REFRESH_RESULT_MS)
-        return
-      }
-      const remaining = expiresAt - Date.now()
-      if (remaining > 0) {
-        scheduleRefreshResultReset(remaining)
-      } else {
-        showRefreshResult.value = false
-      }
-    }
+  () => store.busy.refreshAll,
+  (busy) => {
+    if (busy) refreshBannerDismissed.value = false
   },
   { immediate: true },
 )
@@ -1947,16 +1940,12 @@ onBeforeUnmount(() => {
   clipboardSeq += 1
   qrShareSeq += 1
   window.removeEventListener('paste', onPagePaste)
-  clearRefreshResetTimer()
 })
 
-/** "正在更新 x/y" while running, then a brief summary before returning to "全部更新" (R4). */
+/** The page banner reports progress and results; the entry only says that a run is on. */
 const updateAllLabel = computed(() => {
   const progress = store.refreshProgress.value
   if (store.busy.refreshAll) return tr('正在更新 {0}/{1}', { 0: Math.min(progress.done + 1, Math.max(progress.total, 1)), 1: progress.total })
-  if (showRefreshResult.value && progress.total && progress.done >= progress.total) {
-    return progress.failed ? tr('已完成 {0}/{1} · {2} 个失败', { 0: progress.done, 1: progress.total, 2: progress.failed }) : tr('已完成 {0}/{1}', { 0: progress.done, 1: progress.total })
-  }
   return tr('全部更新')
 })
 
@@ -2025,57 +2014,18 @@ watch(
         </p>
         <p v-else class="muted small meta-line">
           <span>{{ snap.profiles.length }} {{ tr('份配置') }}</span>
-          <span v-if="store.current.value" class="ellipsis">{{ tr('使用中') }} · {{ store.current.value.name }}</span>
-          <span v-else-if="store.customProfileActive.value">{{ t('customNodes.standaloneActive') }}</span>
-          <span v-else>{{ tr('同一时间启用一份') }}</span>
+          <span v-if="store.customProfileActive.value">{{ t('customNodes.standaloneActive') }}</span>
+          <span v-else-if="!store.current.value">{{ tr('同一时间启用一份') }}</span>
         </p>
       </div>
       <div v-if="activeTab === 'profiles'" class="head-actions">
-        <!-- Page-level tools: visible with readable labels on desktop; on compact/empty they live in the ··· menu without duplication. -->
-        <nav
-          v-if="showToolsInHeader"
-          class="profiles-head-tools"
-          :aria-label="tr('配置工具')"
-          data-testid="profiles-tools"
-        >
-          <button type="button" class="btn ghost sm profiles-tool" :class="{ warn: overrideLibraryAttention }" :title="tr('覆写库')" data-testid="profiles-tool-override-library" @click="openOverrideLibrary()">
-            <Icon name="layers" :size="14" />
-            <span class="profiles-tool-label">{{ tr('覆写库') }}</span>
-            <span v-if="enabledOverrideLibraryCount > 0" class="profiles-tool-count mono">{{ enabledOverrideLibraryCount }}</span>
-          </button>
-          <button type="button" class="btn ghost sm profiles-tool" :class="{ warn: store.visualRuleWarnings.value.length > 0 }" :title="tr('分流规则')" data-testid="profiles-tool-visual-rules" @click="openVisualRules()">
-            <Icon name="route" :size="14" />
-            <span class="profiles-tool-label">{{ tr('分流规则') }}</span>
-            <span v-if="enabledVisualRulesCount > 0" class="profiles-tool-count mono">{{ enabledVisualRulesCount }}</span>
-          </button>
-          <button type="button" class="btn ghost sm profiles-tool" :title="tr('快照')" data-testid="profiles-tool-snapshots" @click="openSnapshots()">
-            <Icon name="clock" :size="14" />
-            <span class="profiles-tool-label">{{ tr('快照') }}</span>
-          </button>
-        </nav>
-        <button
-          v-if="subscriptions"
-          type="button"
-          class="btn ghost sm"
-          :class="{ 'profiles-icon-action': compact }"
-          data-testid="update-all-profiles"
-          :disabled="store.busy.refreshAll"
-          :aria-busy="store.busy.refreshAll || undefined"
-          :title="compact ? updateAllLabel : undefined"
-          :aria-label="compact ? updateAllLabel : undefined"
-          @click="store.refreshAll()"
-        >
-          <span v-if="store.busy.refreshAll" class="spinner sm" aria-hidden="true" />
-          <Icon v-else name="refresh" :size="15" />
-          <template v-if="!compact">{{ updateAllLabel }}</template>
-        </button>
         <div class="menu-anchor" @keydown.esc.stop.prevent="moreMenuOpen = false">
           <button
             type="button"
             class="btn ghost sm menu-trigger profiles-more-btn"
-            :class="{ 'has-warn': profilesMoreWarn }"
-            :title="qrBusy ? tr('正在识别二维码…') : tr('更多操作')"
-            :aria-label="qrBusy ? tr('正在识别二维码…') : tr('更多操作')"
+            :class="{ 'has-warn': profilesAttentionCount > 0 }"
+            :title="profilesMoreLabel"
+            :aria-label="profilesMoreLabel"
             :aria-busy="qrBusy || undefined"
             aria-haspopup="menu"
             :aria-expanded="moreMenuOpen"
@@ -2085,18 +2035,11 @@ watch(
             <span v-if="qrBusy" class="spinner xs" aria-hidden="true" />
             <Icon v-else name="more" :size="15" />
             <span
-              v-if="profilesMoreBadgeCount > 0"
-              class="menu-trigger-badge mono"
-              :class="{ warn: profilesMoreWarn }"
+              v-if="profilesAttentionCount > 0"
+              class="menu-trigger-badge mono warn"
               data-testid="profiles-more-badge"
               aria-hidden="true"
-            >{{ profilesMoreBadgeCount }}</span>
-            <span
-              v-if="profilesMoreWarn"
-              class="menu-trigger-dot"
-              data-testid="profiles-more-warn-dot"
-              aria-hidden="true"
-            />
+            >{{ profilesAttentionCount }}</span>
           </button>
           <Menu
             :open="moreMenuOpen"
@@ -2215,7 +2158,7 @@ watch(
       <div class="profiles-clipboard-actions">
         <button
           type="button"
-          class="btn primary sm"
+          class="btn tonal sm"
           :disabled="clipboardImporting || store.busy.add"
           data-testid="profiles-clipboard-import"
           @click="importClipboardCandidate"
@@ -2400,7 +2343,7 @@ watch(
           <div class="grow min0">
             <div class="profile-name">
               <strong :title="profile.name">{{ profile.name }}</strong>
-              <span v-if="profile.current" class="tag accent profile-active-tag">{{ tr('使用中') }}</span>
+              <span v-if="profile.current" class="profile-active-tag">{{ tr('使用中') }}</span>
               <span v-else class="profile-switch-hint" data-testid="profile-switch-hint" aria-hidden="true">{{ tr('点击启用') }}</span>
             </div>
             <p class="profile-source ellipsis" data-testid="profile-source">
@@ -2409,8 +2352,8 @@ watch(
           </div>
           <span
             v-if="profileStatus(profile)"
-            class="tag sm profile-status"
-            :class="profileStatus(profile)!.tone"
+            class="profile-status"
+            :class="profileStatus(profile)!.tone === 'accent' ? 'plain-tag' : ['tag', 'sm', profileStatus(profile)!.tone]"
             :data-status="profileStatus(profile)!.id"
             data-testid="profile-status"
           >{{ profileStatus(profile)!.label }}</span>
@@ -2457,6 +2400,7 @@ watch(
             <Menu
               :open="menuFor === profile.id"
               :items="menuItems(profile)"
+              :info="profileInfo(profile)"
               :label="tr('配置操作')"
               @select="(item) => selectMenuItem(profile, item)"
               @close="closeProfileMenu(false)"
@@ -2499,43 +2443,6 @@ watch(
           </div>
         </div>
 
-        <footer class="profile-foot small muted">
-          <span>
-            <Icon name="clock" :size="13" />
-            {{ profile.kind === 'subscription' ? recovery[profile.id]!.success : formatRelative(profile.updated_ms ?? profile.last_success_ms) }}
-          </span>
-          <span v-if="profile.kind === 'subscription' && recovery[profile.id]?.reason">{{ recovery[profile.id]!.attempt }}</span>
-          <span v-if="profile.proxy_count"><Icon name="globe" :size="13" />{{ profile.proxy_count }} {{ tr('节点') }}</span>
-          <span v-if="profile.interval_hours"><Icon name="refresh" :size="13" />{{ profile.interval_hours >= 24 && profile.interval_hours % 24 === 0 ? tr('{0} 天', { 0: profile.interval_hours / 24 }) : tr('{0} 时', { 0: profile.interval_hours }) }}</span>
-          <span v-if="profile.kind === 'composite'" class="tag accent sm" data-testid="profile-composite-tag">{{ tr('组合配置') }}</span>
-          <button
-            v-if="profile.override_text.trim()"
-            type="button"
-            class="tag tag-btn"
-            :title="tr('点击编辑覆写')"
-            data-testid="quick-override"
-            @click.stop="openYaml(profile, 'override')"
-          > {{ tr('覆写') }} </button>
-          <button
-            v-if="boundOverrideCount(profile) > 0"
-            type="button"
-            class="tag tag-btn accent"
-            :title="tr('点击管理此配置关联的覆写库条目')"
-            data-testid="profile-override-library-badge"
-            @click.stop="openOverrideLibrary(profile.id)"
-          >
-            {{ tr('覆写库 +{0}', { 0: boundOverrideCount(profile) }) }}
-          </button>
-          <span v-if="profile.age_recipients.length" class="tag" :title="tr('订阅内容使用 age 私钥解密')"><Icon name="shield" :size="11" />age</span>
-          <span
-            v-if="profile.current && overlayActiveCount > 0"
-            class="tag accent sm profile-overlay-tag"
-            :title="tr('已叠加 {0} 个自建节点到当前订阅', { 0: overlayActiveCount })"
-            data-testid="profile-overlay-badge"
-          >
-            <Icon name="layers" :size="11" />+{{ overlayActiveCount }} {{ tr('自建') }}
-          </span>
-        </footer>
         <p
           v-if="profile.kind === 'composite' && profile.composite?.missing_members?.length"
           class="banner warn small profile-composite-warning"
@@ -2612,7 +2519,7 @@ watch(
             <div class="custom-panel-title-row">
               <h2>{{ t('customNodes.title') }}</h2>
             </div>
-            <p class="muted small ellipsis">{{ t('customNodes.subtitle') }}</p>
+            <p class="muted small">{{ t('customNodes.subtitle') }}</p>
           </div>
         </div>
         <div class="custom-entry-actions">
@@ -2686,7 +2593,7 @@ watch(
             <label class="pf-field">
               <span class="pf-label-row">
                 <span class="pf-label">{{ tr('名称') }}</span>
-                <span v-if="editFieldStatus('name') === 'saved'" class="tag ok sm" data-testid="field-state-name"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                <span v-if="editFieldStatus('name') === 'saved'" class="plain-tag" data-testid="field-state-name"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
                 <span v-else-if="editFieldStatus('name') === 'failed'" class="tag danger sm" data-testid="field-state-name"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
                 <span v-else-if="editFieldStatus('name') === 'pending'" class="tag warn sm" data-testid="field-state-name"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
               </span>
@@ -2709,7 +2616,7 @@ watch(
             <label v-if="editing.kind === 'subscription'" class="pf-field">
               <span class="pf-label-row">
                 <span class="pf-label">{{ tr('订阅链接') }}</span>
-                <span v-if="editFieldStatus('url') === 'saved'" class="tag ok sm" data-testid="field-state-url"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                <span v-if="editFieldStatus('url') === 'saved'" class="plain-tag" data-testid="field-state-url"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
                 <span v-else-if="editFieldStatus('url') === 'failed'" class="tag danger sm" data-testid="field-state-url"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
                 <span v-else-if="editFieldStatus('url') === 'pending'" class="tag warn sm" data-testid="field-state-url"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
               </span>
@@ -2739,7 +2646,7 @@ watch(
               <div class="pf-row" data-testid="profile-interval-field">
                 <span class="pf-row-text">
                   <span class="pf-row-title">{{ tr('自动更新') }}</span>
-                  <span v-if="editFieldStatus('interval') === 'saved'" class="tag ok sm" data-testid="field-state-interval"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                  <span v-if="editFieldStatus('interval') === 'saved'" class="plain-tag" data-testid="field-state-interval"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
                   <span v-else-if="editFieldStatus('interval') === 'failed'" class="tag danger sm" data-testid="field-state-interval"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
                   <span v-else-if="editFieldStatus('interval') === 'pending'" class="tag warn sm" data-testid="field-state-interval"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
                 </span>
@@ -2757,7 +2664,7 @@ watch(
                 <span class="pf-row-text">
                   <span class="pf-row-title">
                     {{ tr('更新后自动测速') }}
-                    <span v-if="editFieldStatus('auto') === 'saved'" class="tag ok sm" data-testid="field-state-auto"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                    <span v-if="editFieldStatus('auto') === 'saved'" class="plain-tag" data-testid="field-state-auto"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
                     <span v-else-if="editFieldStatus('auto') === 'failed'" class="tag danger sm" data-testid="field-state-auto"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
                     <span v-else-if="editFieldStatus('auto') === 'pending'" class="tag warn sm" data-testid="field-state-auto"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
                   </span>
@@ -2813,14 +2720,14 @@ watch(
             <summary class="pf-group-title pf-fold-summary">
               <Icon name="chevron-right" :size="13" class="pf-fold-chevron" />
               <span class="grow">{{ tr('高级') }}</span>
-              <span v-if="editing.age_recipients.length && !ageClear" class="tag sm">{{ tr('已配置私钥') }}</span>
-              <span v-if="form.userAgent.trim()" class="tag accent sm">{{ tr('已自定义 UA') }}</span>
+              <span v-if="editing.age_recipients.length && !ageClear" class="plain-tag">{{ tr('已配置私钥') }}</span>
+              <span v-if="form.userAgent.trim()" class="plain-tag">{{ tr('已自定义 UA') }}</span>
             </summary>
             <div class="pf-card">
               <div class="pf-field age-field" data-testid="age-field">
                 <span class="pf-label-row">
                   <span class="pf-label">{{ tr('age 私钥') }}</span>
-                  <span v-if="editFieldStatus('age') === 'saved'" class="tag ok sm" data-testid="field-state-age"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                  <span v-if="editFieldStatus('age') === 'saved'" class="plain-tag" data-testid="field-state-age"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
                   <span v-else-if="editFieldStatus('age') === 'failed'" class="tag danger sm" data-testid="field-state-age"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
                   <span v-else-if="editFieldStatus('age') === 'pending'" class="tag warn sm" data-testid="field-state-age"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
                 </span>
@@ -2876,7 +2783,7 @@ watch(
               <label class="pf-field">
                 <span class="pf-label-row">
                   <span class="pf-label">User-Agent</span>
-                  <span v-if="editFieldStatus('userAgent') === 'saved'" class="tag ok sm" data-testid="field-state-userAgent"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                  <span v-if="editFieldStatus('userAgent') === 'saved'" class="plain-tag" data-testid="field-state-userAgent"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
                   <span v-else-if="editFieldStatus('userAgent') === 'failed'" class="tag danger sm" data-testid="field-state-userAgent"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
                   <span v-else-if="editFieldStatus('userAgent') === 'pending'" class="tag warn sm" data-testid="field-state-userAgent"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
                 </span>
@@ -3063,7 +2970,7 @@ watch(
           <li v-for="(step, idx) in preview.steps" :key="`${step.source_id}-${idx}`" class="preview-step-row small">
             <div class="preview-step-head">
               <strong>{{ step.name }}</strong>
-              <span class="tag sm mono">{{ step.kind }}</span>
+              <span class="plain-tag mono">{{ step.kind }}</span>
               <span v-if="step.skipped_reason" class="tag warn sm">{{ step.skipped_reason }}</span>
               <span v-if="step.error" class="tag danger sm">{{ step.error }}</span>
             </div>
@@ -3183,7 +3090,7 @@ watch(
               <span class="pipeline-keys">
                 {{ tr('变更键') }}:
                 <template v-if="activePipelineStage.changed_keys.length">
-                  <span v-for="key in activePipelineStage.changed_keys" :key="key" class="tag sm mono">{{ key }}</span>
+                  <span v-for="key in activePipelineStage.changed_keys" :key="key" class="plain-tag mono">{{ key }}</span>
                 </template>
                 <span v-else>{{ tr('无变更') }}</span>
               </span>
@@ -3197,7 +3104,7 @@ watch(
               <li v-for="(step, idx) in activePipelineStage.steps" :key="`${step.source_id}-${idx}`" class="preview-step-row small">
                 <div class="preview-step-head">
                   <strong>{{ step.name }}</strong>
-                  <span class="tag sm mono">{{ step.kind }}</span>
+                  <span class="plain-tag mono">{{ step.kind }}</span>
                   <span v-if="step.skipped_reason" class="tag warn sm">{{ step.skipped_reason }}</span>
                   <span v-if="step.error" class="tag danger sm">{{ step.error }}</span>
                 </div>
@@ -3550,6 +3457,7 @@ watch(
       :x="ctxMenu?.x ?? 0"
       :y="ctxMenu?.y ?? 0"
       :items="ctxMenu ? menuItems(ctxMenu.profile) : []"
+      :info="ctxMenu ? profileInfo(ctxMenu.profile) : undefined"
       :label="tr('配置操作')"
       @select="onProfileContextSelect"
       @close="ctxMenu = null"
@@ -3633,10 +3541,9 @@ watch(
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border: 1px solid var(--card-border);
+  border: 0;
   border-radius: var(--radius-card, 16px);
   background: color-mix(in srgb, var(--surface-2) 78%, var(--surface));
-  box-shadow: var(--card-highlight);
 }
 
 /* Hairlines inset to the text column, like the app's grouped lists. */
@@ -3839,29 +3746,18 @@ textarea.pf-input {
   }
 }
 
-.card.profile.current {
-  background: var(--surface);
-  border-color: color-mix(in srgb, var(--accent) 52%, transparent);
-  box-shadow: 0 0 0 3px var(--accent-tint);
-}
-
 .card.profile.failed:not(.current) {
   border-color: color-mix(in srgb, var(--poor) 38%, var(--card-border));
   box-shadow: var(--card-shadow), var(--card-highlight);
 }
 
 .profile .sub-icon {
-  width: 36px;
+  width: 24px;
   height: 36px;
-  border-radius: 11px;
   border: 0;
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-}
-
-.profile:not(.current) .sub-icon {
-  background: var(--control-track);
-  color: var(--text-2);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-3);
 }
 
 .profile .profile-name strong {
@@ -3955,13 +3851,6 @@ textarea.pf-input {
   font-weight: 640;
 }
 
-.profile-foot {
-  gap: 7px 12px;
-  color: var(--text-3);
-  font-size: var(--type-caption, 11.5px);
-  font-variant-numeric: tabular-nums;
-}
-
 .profile-inline-error {
   display: flex;
   flex-wrap: wrap;
@@ -3971,7 +3860,6 @@ textarea.pf-input {
   padding: 8px 10px;
   border-radius: var(--radius-control);
   background: var(--poor-soft);
-  border: 1px solid color-mix(in srgb, var(--poor) 22%, transparent);
 }
 
 .profile-inline-error strong {
@@ -3985,62 +3873,11 @@ textarea.pf-input {
   margin-left: 0;
 }
 
-/* ── Page-level tools: secondary buttons in the header tool area (desktop) ── */
-.profiles-head-tools {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding-right: 8px;
-  margin-right: 2px;
-  border-right: 1px solid var(--border);
-}
-
-.profiles-tool {
-  position: relative;
-  gap: 6px;
-}
-
-.profiles-tool .icon {
-  color: var(--text-3);
-}
-
-.profiles-tool.warn {
-  border-color: color-mix(in srgb, var(--fair) 34%, var(--card-border));
-}
-
-.profiles-tool.warn .icon {
-  color: var(--fair-ink, var(--fair));
-}
-
-/* Keep tool labels readable on all desktop widths (1024px+); tighten spacing on narrower viewports instead of hiding text. */
-@media (max-width: 1100px) {
-  .profiles-head-tools {
-    gap: 4px;
-    padding-right: 6px;
-  }
-  .profiles-tool {
-    padding-inline: 8px;
-  }
-}
-
-.profiles-tool-count {
-  min-width: 18px;
-  padding: 0 5px;
-  border-radius: var(--radius-pill, 999px);
-  background: var(--accent-soft);
-  color: var(--accent-ink, var(--accent));
-  font-size: var(--type-caption, 11.5px);
-  font-variant-numeric: tabular-nums;
-  line-height: 18px;
-  text-align: center;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .card.profile,
   .pf-field,
   .pf-row,
-  .pf-fold-chevron,
-  .profiles-tool {
+  .pf-fold-chevron {
     transition: none;
   }
   .card.profile:hover:not(.current) {
@@ -4056,7 +3893,6 @@ textarea.pf-input {
   border-radius: var(--radius-card);
   border: 1px solid var(--card-border);
   background: var(--card-bg);
-  box-shadow: var(--card-shadow), var(--card-highlight);
   color: var(--text);
 }
 
@@ -4129,7 +3965,7 @@ textarea.pf-input {
 }
 
 .override-diff {
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-control);
   background: var(--sunken);
   overflow: hidden;
@@ -4140,8 +3976,6 @@ textarea.pf-input {
   align-items: center;
   gap: 10px;
   padding: 5px 10px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
 }
 
 .diff-stat-add {
@@ -4207,12 +4041,6 @@ textarea.pf-input {
   gap: 5px;
 }
 
-.profiles-more-btn .menu-trigger-dot {
-  top: -2px;
-  right: -2px;
-  box-shadow: 0 0 0 2px var(--bg);
-}
-
 /* Compact: title block and icon actions share one row; the title truncates first. */
 :global(.compact .page.profiles .page-head) {
   flex-wrap: nowrap;
@@ -4272,10 +4100,7 @@ textarea.pf-input {
 }
 
 .preview-step-row {
-  padding: 6px 8px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--border);
-  background: var(--sunken);
+  padding: 6px 0;
 }
 
 .preview-step-head {
@@ -4361,10 +4186,7 @@ textarea.pf-input {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 16px;
-  border-radius: var(--radius-card);
-  background: var(--sunken);
-  border: 1px solid var(--border);
+  padding: 8px 0;
 }
 
 .sub-qr-frame {
@@ -4459,7 +4281,6 @@ textarea.pf-input {
   margin: 0;
   padding: 10px;
   border-radius: var(--radius-control);
-  border: 1px solid var(--border);
   background: var(--sunken);
   max-height: min(36vh, 300px);
   overflow: auto;

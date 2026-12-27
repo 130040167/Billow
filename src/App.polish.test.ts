@@ -47,13 +47,11 @@ afterEach(() => {
 })
 
 describe('UI/UX polish', () => {
-  it('R1: home group cards badge only automatic strategies and keep a delay slot that never fakes a value', async () => {
+  it('R1: home group cards name no strategy and keep a delay slot that never fakes a value', async () => {
     const { wrapper } = await mountApp()
     const card = () => wrapper.find('[data-testid="groups-card"] [data-group="节点选择"]')
-    // Plain select groups are the norm and carry no “手选” badge; automatic strategies are named.
-    expect(card().find('[data-testid="home-group-type"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="groups-card"] [data-group="自动选择"] [data-testid="home-group-type"]').text()).toBe('url-test')
-    expect(wrapper.find('[data-testid="groups-card"]').text()).not.toContain('select')
+    expect(wrapper.find('[data-testid="groups-card"] [data-group="自动选择"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="groups-card"]').text()).not.toMatch(/select|url-test|fallback/)
     // Disconnected: no column of "—" placeholders (and never 0 ms or 超时); the slot returns once connected.
     expect(card().find('[data-testid="home-group-delay"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="groups-card"] [data-testid="home-group-delay"]')).toHaveLength(0)
@@ -112,9 +110,7 @@ describe('UI/UX polish', () => {
   it('R3: desktop proxy view controls live cleanly in toolbar and proxies-more menu with checked state', async () => {
     const { wrapper } = await mountApp()
     await openPage(wrapper, 'proxies')
-    const locate = wrapper.find('[data-testid="locate-active-node"]')
-    expect(locate.exists()).toBe(true)
-    expect(locate.attributes('aria-label')).toBe('定位当前选中节点')
+    expect(wrapper.find('[data-testid="locate-active-node"]').exists()).toBe(false)
 
     const openMore = async () => {
       await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
@@ -123,6 +119,8 @@ describe('UI/UX polish', () => {
 
     // Card and list view items live inside proxies-more menu with aria-checked state.
     await openMore()
+    // Locating is the first entry (R3).
+    expect(wrapper.get('[role="menu"] [role="menuitem"]').attributes('data-testid')).toBe('locate-active-node')
     expect(wrapper.get('[data-testid="node-view-card"]').attributes('aria-checked')).toBe('true')
     expect(wrapper.get('[data-testid="node-view-list"]').attributes('aria-checked')).toBe('false')
     await wrapper.get('[data-testid="node-view-list"]').trigger('click')
@@ -148,17 +146,15 @@ describe('UI/UX polish', () => {
     expect(wrapper.get('[data-testid="toggle-all"]').text()).toContain('展开全部')
   })
 
-  it('R12: phones label locate in options panel and view/expand controls in proxies-more menu', async () => {
+  it('R12: phones offer locate and view/expand controls in the proxies-more menu', async () => {
     const { wrapper } = await mountApp({}, 390)
     await wrapper.find('.tabbar [data-page="proxies"]').trigger('click')
     await flushPromises()
-    await wrapper.find('[data-testid="toggle-options"]').trigger('click')
-    expect(wrapper.get('[data-testid="locate-active-node"]').attributes('aria-label')).toBe('定位当前选中节点')
-
     await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
     await flushPromises()
     // The phone menu is a bottom action sheet teleported to <body>.
     const sheetMenu = new DOMWrapper(document.body).get('[role="menu"].sheet')
+    expect(sheetMenu.get('[data-testid="locate-active-node"]').text()).toBe('定位当前选中节点')
     expect(sheetMenu.get('[data-testid="toggle-dense"]').text()).toContain('双列视图')
     expect(sheetMenu.get('[data-testid="toggle-all"]').text()).toMatch(/(展开|收起)全部/)
   })
@@ -182,8 +178,10 @@ describe('UI/UX polish', () => {
 
     const entry = wrapper.find('[data-group-card="节点选择"] [data-node="故障转移"]')
     const via = entry.find('[data-testid="node-via"]')
-    expect(via.text()).toContain('fallback')
-    expect(via.text()).toContain(`→ ${fallback.now}`)
+    expect(via.text()).toBe(`→ ${fallback.now}`)
+    // The strategy is still named in the title and for assistive technology.
+    expect(via.get('.node-via-target').attributes('title')).toBe(`fallback → ${fallback.now}`)
+    expect(entry.get('.node-select').attributes('aria-label')).toContain(`fallback → ${fallback.now}`)
 
     await entry.find('[data-testid="open-auto-故障转移"]').trigger('click')
     await flushPromises()
@@ -321,7 +319,7 @@ describe('UI/UX polish', () => {
     expect(wrapper.find('[data-testid="rule-head"]').exists()).toBe(false)
   })
 
-  it('R18: connections list download before upload and sort from the table headers on desktop', async () => {
+  it('R18: connections sort from the table headers on desktop and list download before upload in the detail', async () => {
     const { wrapper } = await mountApp()
     await connect(wrapper)
     await openPage(wrapper, 'connections')
@@ -334,7 +332,8 @@ describe('UI/UX polish', () => {
     // The header buttons own sorting; the duplicate switch is phone-only.
     expect(wrapper.find('[data-testid="connection-sort"]').exists()).toBe(false)
     const sortable = wrapper.findAll('.conn-table th[aria-sort]')
-    expect(sortable).toHaveLength(5)
+    expect(sortable).toHaveLength(3)
+    expect(wrapper.findAll('.conn-table th').map((th) => th.text()).join()).not.toMatch(/下载|上传/)
     const host = sortable[0]!
     await host.find('button').trigger('click')
     expect(host.attributes('aria-sort')).toBe('ascending')
@@ -348,16 +347,18 @@ describe('UI/UX polish', () => {
     expect(labels.indexOf('下载')).toBeLessThan(labels.indexOf('上传'))
   })
 
-  it('R18: phone connection cards keep the sort switch and lead with download', async () => {
+  it('R18: phone connection cards sort from the ··· menu and lead with the download speed', async () => {
     const { wrapper } = await mountApp({}, 390)
     void storeOf(wrapper).connect()
     await settle(1500)
     storeOf(wrapper).go('connections')
     await settle(1100)
-    expect(wrapper.find('[data-testid="connection-sort"]').exists()).toBe(true)
-    const traffic = wrapper.find('.conn [data-testid="connection-traffic"]').text()
-    expect(traffic.indexOf('↓')).toBeGreaterThan(-1)
-    expect(traffic.indexOf('↓')).toBeLessThan(traffic.indexOf('↑'))
+    expect(wrapper.find('[data-testid="connection-sort"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+    expect(new DOMWrapper(document.body).get('[data-testid="connection-sort-menu"]').text()).toContain('时间 ↓')
+    const dual = wrapper.find('.conn [data-testid="conn-speed-dual"]').text()
+    expect(dual.indexOf('↓')).toBeGreaterThan(-1)
+    expect(dual.indexOf('↓')).toBeLessThan(dual.indexOf('↑'))
   })
 
   it('R19: home tests every node in place and only offers it while connected', async () => {
@@ -396,10 +397,15 @@ describe('UI/UX polish', () => {
     press(',')
     await flushPromises()
     expect(store.page.value).toBe('settings')
-    // Nothing is bound past the sidebar list.
     press('8')
     await flushPromises()
-    expect(store.page.value).toBe('settings')
+    expect(store.page.value).toBe('diagnostics')
+    // Nothing is bound past the sidebar list.
+    press('9')
+    await flushPromises()
+    expect(store.page.value).toBe('diagnostics')
+    press(',')
+    await flushPromises()
 
     expect(wrapper.find('.sidebar [data-page="proxies"]').attributes('title')).toMatch(/^代理 \((Ctrl \+ 2|⌘2)\)$/)
 
@@ -448,19 +454,6 @@ describe('UI/UX polish', () => {
     expect(wrapper.find('[data-testid="status"]').text()).toBe('连接中')
     await settle(1500)
     expect(wrapper.find('[data-testid="status"]').text()).toBe('已连接')
-  })
-
-  it('keeps the sidebar status capsule on one rate row with full values in tooltips', async () => {
-    const { wrapper } = await mountApp()
-    await connect(wrapper)
-    const rates = wrapper.find('[data-testid="side-status"] .side-rates')
-    const cells = rates.findAll(':scope > span')
-    expect(cells).toHaveLength(2)
-    for (const cell of cells) {
-      // Compact value in the row, the unabridged speed in the tooltip.
-      expect(cell.find('.side-rate-num').text()).toMatch(/^\d+(\.\d+)?[BKMGT]$/)
-      expect(cell.attributes('title')).toMatch(/[下上][载传] .+\/s$/)
-    }
   })
 
   it('R7: empty states use the page icon, and errors keep the warning icon', async () => {
@@ -545,7 +538,9 @@ describe('UI/UX polish', () => {
       const store = storeOf(wrapper)
       const saved = store.snapshot.value.profiles.find((profile) => profile.id === 'p1')!
       expect(saved.age_recipients).toHaveLength(1)
-      expect(wrapper.find('[data-profile="p1"] .profile-foot').text()).toContain('age')
+      await wrapper.get('[data-menu-trigger="p1"]').trigger('click')
+      expect(wrapper.get('[data-profile="p1"] [data-menu-info="age"]').text()).toContain('age')
+      await wrapper.get('[data-menu-trigger="p1"]').trigger('click')
 
       // Reopening shows the configured state, never the secret.
       await openEditor(wrapper)
@@ -634,7 +629,7 @@ describe('UI/UX polish', () => {
       // The entry's caption names how it picks and the server it currently leads to.
       const entry = wrapper.find('[data-group-card="节点选择"] [data-node="自动选择"]')
       expect(entry.find('[data-testid="node-via"] .node-via-target').text()).toBe(`→ ${autoNow}`)
-      expect(entry.find('[data-testid="node-via"] .node-via-target').attributes('title')).toBe(autoNow)
+      expect(entry.find('[data-testid="node-via"] .node-via-target').attributes('title')).toBe(`url-test → ${autoNow}`)
 
       // Home tiles fold the middle hops but keep the server.
       await openPage(wrapper, 'home')
@@ -658,7 +653,11 @@ describe('UI/UX polish', () => {
       const chain = row.find('[data-testid="chain-path"]')
       expect(chain.find('.chain-via').text()).toBe('漏网之鱼')
       expect(chain.find('.chain-exit').text()).toBe(autoNow)
-      expect(chain.find('.chain-exit').classes()).toContain('outbound-pill')
+      // The hop count opens the full path.
+      await chain.find('[data-testid="chain-expand-trigger"]').trigger('click')
+      await flushPromises()
+      expect(document.body.querySelectorAll('[data-testid="chain-detail"] .chain-detail-row')).toHaveLength(4)
+      expect(document.body.querySelector('[data-testid="detail-stats"]')).toBeNull()
       expect(chain.attributes('title')).toBe(`漏网之鱼 → 节点选择 → 自动选择 → ${autoNow}`)
 
       await row.trigger('click')
@@ -726,7 +725,7 @@ describe('UI/UX polish', () => {
       await flushPromises()
       const realNodes = wrapper.findAll('[data-group-card="节点选择"] .node')
       expect(realNodes.length).toBeGreaterThan(0)
-      expect(realNodes.every((n) => n.text().includes('Reality'))).toBe(true)
+      expect(realNodes.every((n) => n.get('.node-select').attributes('aria-label')?.includes('Reality'))).toBe(true)
 
       await wrapper.find('[data-testid="node-search"]').setValue('ss')
       await flushPromises()
@@ -770,7 +769,7 @@ describe('UI/UX polish', () => {
       expect(wrapper.findAll('[data-testid="rule-row"]')[0]!.find('.rule-payload').text()).toBe(defaultFirst)
     })
 
-    it('opens overrides in one click from profile cards or error banners, and saves dirty settings with Ctrl+S', async () => {
+    it('opens overrides from the profile card menu, and saves dirty settings with Ctrl+S', async () => {
       const { wrapper, backend } = await mountApp()
       const saveSpy = vi.spyOn(backend, 'saveSettings')
       const store = storeOf(wrapper)
@@ -778,9 +777,10 @@ describe('UI/UX polish', () => {
       await settle(300)
 
       await openPage(wrapper, 'profiles')
-      const quickTag = wrapper.find('[data-profile="p1"] [data-testid="quick-override"]')
-      expect(quickTag.exists()).toBe(true)
-      await quickTag.trigger('click')
+      await wrapper.get('[data-menu-trigger="p1"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-profile="p1"] [data-menu-info="override"]').text()).toBe('已设置本配置覆写')
+      await wrapper.get('[data-profile="p1"] [data-menu-item="override"]').trigger('click')
       await settle(200)
       expect(body().find('.modal').text()).toContain('覆写 · 星河云')
       await body().find('[data-testid="cancel-editor"]').trigger('click')
@@ -832,17 +832,19 @@ describe('UI/UX polish', () => {
       void store.selectNode('节点选择', chainedName)
       await settle(400)
 
-      // Home tile shows both the transit server (香港 01) and the landing exit server with 链式 badge.
+      // Home tile shows both the transit server (香港 01) and the landing exit server with the 链式 marker.
       await wrapper.find('[data-testid="home-groups-expand"]').trigger('click')
       const homeTile = wrapper.find('[data-group="漏网之鱼"] [data-testid="home-group-now"]')
       expect(homeTile.find('[data-testid="chain-relay-badge"]').text()).toBe('链式')
       expect(homeTile.find('[data-testid="chain-relay"]').text()).toBe('香港 01')
       expect(homeTile.find('.chain-exit').text()).toBe(chainedName)
 
-      // Proxies card annotates the chained node with its dialer-proxy target.
+      // The Proxies row keeps the dialer-proxy target in its title and label; the detail lists it.
       await openPage(wrapper, 'proxies')
       const nodeCard = wrapper.find(`[data-group-card="节点选择"] [data-node="${CSS.escape(chainedName)}"]`)
-      expect(nodeCard.find('.node-tag.chained').text()).toBe('链式 · 香港 01')
+      expect(nodeCard.find('.node-tag').exists()).toBe(false)
+      expect(nodeCard.get('[data-testid="node-meta"]').attributes('title')).toContain('链式（前置：香港 01）')
+      expect(nodeCard.get('.node-select').attributes('aria-label')).toContain('链式（前置：香港 01）')
 
       // Connections generated after switching resolve the transit hop and label roles in detail steps.
       await settle(2500)
@@ -1100,7 +1102,9 @@ describe('UI/UX polish', () => {
       }
       await openPage(wrapper, 'profiles')
       await settle(200)
-      await wrapper.find('[data-testid="update-all-profiles"]').trigger('click')
+      await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="update-all-profiles"]').trigger('click')
       await settle(2500)
       await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
       await flushPromises()
@@ -1727,7 +1731,9 @@ describe('UI/UX polish', () => {
         return origRefresh(id)
       })
 
-      await wrapper.find('[data-testid="update-all-profiles"]').trigger('click')
+      await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="update-all-profiles"]').trigger('click')
       await flushPromises()
       // Progress banner and bar appear while running.
       expect(wrapper.find('[data-testid="profiles-refresh-banner"]').exists()).toBe(true)
@@ -1771,9 +1777,9 @@ describe('UI/UX polish', () => {
       await wrapper.find('[data-testid="clear-search"]').trigger('click')
       await flushPromises()
 
-      // Desktop toolbar stays single-row with search, filter toggle, and locate; expand/collapse all lives in proxies-more menu.
+      // Desktop toolbar stays single-row with search and filter toggle; locate and expand/collapse all live in proxies-more menu.
       expect(wrapper.find('.proxies-toolbar [data-testid="toggle-proxy-filters"]').exists()).toBe(true)
-      expect(wrapper.find('.proxies-toolbar [data-testid="locate-active-node"]').exists()).toBe(true)
+      expect(wrapper.find('.proxies-toolbar [data-testid="locate-active-node"]').exists()).toBe(false)
       await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
       await flushPromises()
       expect(wrapper.find('[data-testid="toggle-all"]').exists()).toBe(true)
@@ -1793,7 +1799,7 @@ describe('UI/UX polish', () => {
       await flushPromises()
       expect(wrapper.find('[data-group-card="流媒体"]').classes().includes('open')).toBe(!wasOpen)
 
-      // When every entry in a pure server group has been tested, the redundant total badge hides in favor of 可用 X/Y.
+      // When every entry in a pure server group has been tested, the header reads 可用 X/Y; totals only show in the jump bar.
       const pureGroupName = '纯节点组'
       store.snapshot.value = {
         ...store.snapshot.value,
@@ -1924,7 +1930,7 @@ describe('UI/UX polish', () => {
 
       const btn = wrapper.get('[data-testid="open-visual-rules"]')
       expect(btn.classes()).toContain('has-warn')
-      expect(btn.find('.rules-mini-badge.warn').text()).toBe('1')
+      expect(btn.get('.rules-visual-count').text()).toBe('1')
       expect(btn.find('.menu-trigger-dot').exists()).toBe(false)
     })
   })

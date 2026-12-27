@@ -52,24 +52,6 @@ export function formatSpeed(value: number | null | undefined): string {
   return `${formatBytes(value)}/s`
 }
 
-/**
- * Narrow-slot speed (sidebar capsule): at most five characters plus a unit letter,
- * so the row never wraps or truncates; the full value lives in the tooltip.
- */
-export function formatSpeedCompact(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value) || value < 0) return '—'
-  const units = ['B', 'K', 'M', 'G', 'T']
-  let size = value
-  let unit = 0
-  while (size >= 1024 && unit < units.length - 1) {
-    size /= 1024
-    unit += 1
-  }
-  if (unit === 0) return `${Math.round(size)}B`
-  const digits = size >= 100 ? 0 : size >= 10 ? 1 : 2
-  return `${size.toFixed(digits)}${units[unit]}`
-}
-
 export function formatDate(seconds: number): string {
   const date = new Date(seconds * 1000)
   if (Number.isNaN(date.getTime())) return '—'

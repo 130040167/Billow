@@ -7,7 +7,7 @@ import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import { haptic } from '../lib/ui/haptics'
 
-/** Phone diagnostics sub-page: checks that run on demand. Pages and traffic stats open from the settings root. */
+/** Checks that run on demand: the body of the desktop Diagnostics page and of the phone's Settings sub-page. */
 const store = useStore()
 const troubleshooting = ref<InstanceType<typeof TroubleshootingPanel>>()
 const snap = computed(() => store.snapshot.value)
@@ -41,7 +41,7 @@ function openExitIpTool() {
   <div class="tools-sections" data-testid="tool-grid">
     <div class="sgroup-card">
       <button type="button" class="srow srow-nav" data-testid="tool-troubleshoot" @click="troubleshooting?.open()">
-        <span class="icon-pill cat-icon tone-accent"><Icon name="activity" :size="16" /></span>
+        <span class="icon-pill"><Icon name="activity" :size="16" /></span>
         <span class="srow-main">
           <span class="srow-title">{{ tr('连接排障') }}</span>
           <span class="srow-desc">{{ tr('检查接管、DNS、出口与服务') }}</span>
@@ -64,7 +64,7 @@ function openExitIpTool() {
           data-testid="tool-dns-query"
           @click="openDnsQueryTool"
         >
-          <span class="icon-pill cat-icon tone-accent"><Icon name="search" :size="16" /></span>
+          <span class="icon-pill"><Icon name="search" :size="16" /></span>
           <div class="srow-main">
             <span class="srow-title">{{ tr('DNS 查询') }}</span>
             <span class="srow-desc">{{ tr('解析域名与记录') }}</span>
@@ -79,7 +79,7 @@ function openExitIpTool() {
           data-testid="tool-exit-ip"
           @click="openExitIpTool"
         >
-          <span class="icon-pill cat-icon tone-accent"><Icon name="locate" :size="16" /></span>
+          <span class="icon-pill"><Icon name="locate" :size="16" /></span>
           <div class="srow-main">
             <span class="srow-title">{{ tr('出口 IP') }}<span v-if="exitIp && store.exitIpStale.value" class="tag sm warn" :title="tr('出口已变化，结果可能已过期')">{{ t('exitIp.changed') }}</span></span>
             <span class="srow-desc">{{ tr('当前出口与归属地') }}</span>
@@ -95,9 +95,9 @@ function openExitIpTool() {
           data-testid="tool-service-check"
           @click="openNetworkCheckTool('services')"
         >
-          <span class="icon-pill cat-icon tone-accent"><Icon name="globe" :size="16" /></span>
+          <span class="icon-pill"><Icon name="globe" :size="16" /></span>
           <div class="srow-main">
-            <span class="srow-title">{{ tr('服务可用性检测') }}<span v-if="services?.tag" class="tag sm" :class="services.tag.tone" :title="services.tag.title" data-testid="tool-service-tag">{{ services.tag.text }}</span></span>
+            <span class="srow-title">{{ tr('服务可用性检测') }}<span v-if="services?.tag" :class="services.tag.tone ? ['tag', 'sm', services.tag.tone] : 'plain-tag tool-note'" :title="services.tag.title" data-testid="tool-service-tag">{{ services.tag.text }}</span></span>
             <span class="srow-desc" data-testid="tool-service-recent">{{ services?.text ?? tr('ChatGPT、Netflix 等能否使用') }}</span>
           </div>
           <Icon name="chevron-right" :size="16" class="srow-chevron" />
@@ -110,9 +110,9 @@ function openExitIpTool() {
           data-testid="tool-leak-test"
           @click="openNetworkCheckTool('leak')"
         >
-          <span class="icon-pill cat-icon tone-accent"><Icon name="shield" :size="16" /></span>
+          <span class="icon-pill"><Icon name="shield" :size="16" /></span>
           <div class="srow-main">
-            <span class="srow-title">{{ tr('泄漏检测') }}<span v-if="leak?.tag" class="tag sm" :class="leak.tag.tone" :title="leak.tag.title" data-testid="tool-leak-tag">{{ leak.tag.text }}</span></span>
+            <span class="srow-title">{{ tr('泄漏检测') }}<span v-if="leak?.tag" :class="leak.tag.tone ? ['tag', 'sm', leak.tag.tone] : 'plain-tag tool-note'" :title="leak.tag.title" data-testid="tool-leak-tag">{{ leak.tag.text }}</span></span>
             <span class="srow-desc" data-testid="tool-leak-recent">{{ leak?.text ?? tr('检查 DNS、IPv6 与 WebRTC') }}</span>
           </div>
           <Icon name="chevron-right" :size="16" class="srow-chevron" />
@@ -125,9 +125,9 @@ function openExitIpTool() {
           data-testid="tool-bandwidth-test"
           @click="openBandwidthTestTool"
         >
-          <span class="icon-pill cat-icon tone-accent"><Icon name="url-test" :size="16" /></span>
+          <span class="icon-pill"><Icon name="url-test" :size="16" /></span>
           <div class="srow-main">
-            <span class="srow-title">{{ tr('带宽测速') }}<span v-if="bandwidth?.tag" class="tag sm" :class="bandwidth.tag.tone" :title="bandwidth.tag.title" data-testid="tool-bandwidth-tag">{{ bandwidth.tag.text }}</span></span>
+            <span class="srow-title">{{ tr('带宽测速') }}<span v-if="bandwidth?.tag" :class="bandwidth.tag.tone ? ['tag', 'sm', bandwidth.tag.tone] : 'plain-tag tool-note'" :title="bandwidth.tag.title" data-testid="tool-bandwidth-tag">{{ bandwidth.tag.text }}</span></span>
             <span class="srow-desc" data-testid="tool-bandwidth-recent">{{ bandwidth?.text ?? tr('下载与上传速度') }}</span>
           </div>
           <Icon name="chevron-right" :size="16" class="srow-chevron" />
@@ -144,16 +144,8 @@ function openExitIpTool() {
   gap: 16px;
 }
 
-.tools-sections .sgroup-card {
-  background: var(--card-bg);
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-shadow), var(--card-highlight);
-}
-
-.tools-sections .icon-pill.cat-icon {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
+.tool-note {
+  margin-left: 6px;
 }
 
 .tools-offline {

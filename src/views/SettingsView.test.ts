@@ -140,12 +140,12 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.findAll('.settings-phone h1')).toHaveLength(1)
       expect(wrapper.get('.settings-subhead h1').text()).toBe('诊断工具')
       expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(true)
-      // Tools and settings follow the same theme, including the troubleshooting shortcut.
-      const legacyBareTones = ['blue', 'amber', 'violet', 'green', 'teal', 'indigo', 'orange']
-      for (const icon of wrapper.findAll('[data-testid="tool-grid"] .icon-pill')) {
-        expect(icon.classes()).toContain('tone-accent')
+      // Tool icons carry no tint of their own (R7).
+      const toolIcons = wrapper.findAll('[data-testid="tool-grid"] .icon-pill')
+      expect(toolIcons.length).toBeGreaterThan(0)
+      for (const icon of toolIcons) {
+        expect(icon.classes()).toEqual(['icon-pill'])
         expect(icon.attributes('data-tone')).toBeUndefined()
-        for (const tone of legacyBareTones) expect(icon.classes()).not.toContain(tone)
       }
 
       await wrapper.get('[data-testid="tool-dns-query"]').trigger('click')
@@ -271,6 +271,17 @@ describe('SettingsView & panes (T7)', () => {
       expect(engineCard.find('[data-value="rust"]').exists()).toBe(false)
       expect(engineCard.text()).not.toContain('已选择')
       expect(engineCard.text()).not.toContain('未选择')
+
+      // Kernel memory left Home for this page and shows only while a connected kernel reports it.
+      expect(wrapper.find('[data-testid="kernel-memory"]').exists()).toBe(false)
+      const idle = store.snapshot.value
+      store.snapshot.value = { ...idle, connected: true, kernel_running: true, kernel_memory: 128 * 1024 * 1024 }
+      await flushPromises()
+      expect(wrapper.get('[data-testid="kernel-memory"]').text()).toContain('128')
+      store.snapshot.value = { ...store.snapshot.value, kernel_memory: null }
+      await flushPromises()
+      expect(wrapper.find('[data-testid="kernel-memory"]').exists()).toBe(false)
+      store.snapshot.value = idle
 
       // Picking a concrete log level uses setRuntimeLogLevel for live hot-switching.
       await wrapper.get('[data-testid="log-level-select"]').trigger('click')
@@ -1425,6 +1436,9 @@ describe('SettingsView & panes (T7)', () => {
       expect(set).toHaveBeenCalledWith(true, false)
       expect(wrapper.get('[data-testid="kill-switch-toggle"]').attributes('aria-checked')).toBe('true')
       expect(wrapper.find('[data-testid="kill-switch-lan-toggle"]').exists()).toBe(true)
+      // What a safety switch still lets through stays spelled out, once.
+      expect(wrapper.get('[data-testid="kill-switch-lan-setting"]').text()).toContain('阻断期间仍可访问打印机、NAS 等局域网设备')
+      expect(row.text()).not.toContain('打印机')
 
       // Turning it off needs no confirmation.
       await wrapper.get('[data-testid="kill-switch-toggle"]').trigger('click')

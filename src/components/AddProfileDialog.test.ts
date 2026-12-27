@@ -147,10 +147,13 @@ describe('AddProfileDialog: one entry for links, files and QR codes (R5, R8)', (
     expect(q('[data-testid="add-qr-error"]')).toBeNull()
   })
 
-  it('adopts the unified flagship overlay card surfaces, scrollable segment width reset, and reduced-motion opt-out', () => {
+  it('keeps one flat container per section, scrollable segment width reset, and reduced-motion opt-out', () => {
     const source = readFileSync(resolve(process.cwd(), 'src/components/AddProfileDialog.vue'), 'utf8')
-    expect(source).toMatch(/\.add-card\s*\{[^}]*var\(--card-highlight\)/)
-    expect(source).toMatch(/\.add-node-notice\s*\{[^}]*var\(--accent-border\)/)
+    // The card frames bare inputs, so it keeps its outline but no decorative shadow.
+    expect(source).toMatch(/\.add-card\s*\{[^}]*border: 1px solid var\(--card-border\);/)
+    expect(source).not.toMatch(/\.add-card\s*\{[^}]*box-shadow:/)
+    expect(source).toMatch(/\.add-node-notice\s*\{[^}]*var\(--accent-soft\)/)
+    expect(source).not.toMatch(/\.add-node-notice\s*\{[^}]*border:/)
     expect(source).toMatch(/\.add-profile\s+:deep\(\.segmented\.scrollable\.block\s+\.segment\)\s*\{[^}]*width:\s*auto/)
     expect(source).toMatch(/@media \(prefers-reduced-motion: reduce\)/)
   })

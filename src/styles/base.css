@@ -431,14 +431,6 @@ pre,
   flex-direction: column;
   gap: 2px;
 }
-.nav-group-label {
-  padding: 0 11px 4px;
-  color: var(--text-3);
-  font-size: max(var(--font-min), 11px);
-  font-weight: 620;
-  letter-spacing: 0.04em;
-  opacity: 0.88;
-}
 .nav-item {
   position: relative;
   display: flex;
@@ -469,20 +461,6 @@ pre,
   color: var(--text);
   font-weight: 620;
   box-shadow: none;
-}
-.nav-count {
-  margin-left: auto;
-  font-size: var(--text-xs);
-  font-family: var(--mono);
-  font-variant-numeric: tabular-nums;
-  padding: 1px 7px;
-  border-radius: var(--radius-pill);
-  background: var(--control-track);
-  color: var(--text-3);
-}
-.nav-item.active .nav-count {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
 }
 
 .side-foot {
@@ -544,75 +522,11 @@ pre,
   font-weight: 640;
   transition: color var(--dur-fast) var(--ease);
 }
-.side-rates {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  height: 18px;
-  line-height: 18px;
+.side-profile-name {
   margin-top: 3px;
   font-size: max(var(--font-min), 11px);
-  letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-2);
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.side-rates span {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-  overflow: hidden;
-}
-.side-rates span .icon {
-  flex: none;
-}
-.side-rate-num {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-style: normal;
-}
-.side-rate-unit {
-  flex: none;
-  font-size: max(var(--font-min), 10px);
+  line-height: 18px;
   color: var(--text-3);
-  margin-left: -1px;
-}
-.side-rates.muted {
-  display: block;
-}
-.side-rates span.down .icon {
-  color: var(--data-down);
-}
-.side-rates span.up .icon {
-  color: var(--data-up);
-}
-.side-status-meta {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  margin-top: 4px;
-  min-width: 0;
-  font-size: max(var(--font-min), 11px);
-  line-height: 16px;
-  color: var(--text-3);
-}
-.side-mode-badge {
-  flex: none;
-  padding: 0 5px;
-  border-radius: 5px;
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-  font-size: max(var(--font-min), 10px);
-  font-weight: 650;
-  line-height: 16px;
-}
-.side-profile-name {
-  min-width: 0;
-  color: var(--text-2);
 }
 .side-power {
   display: grid;
@@ -678,7 +592,6 @@ pre,
 .sidebar.collapsed .brand-name,
 .sidebar.collapsed .side-search-label,
 .sidebar.collapsed .side-search .palette-kbd,
-.sidebar.collapsed .nav-group-label,
 .sidebar.collapsed .nav-item-label,
 .sidebar.collapsed .nav-update-tag,
 .sidebar.collapsed .side-status-body {
@@ -701,21 +614,6 @@ pre,
 .sidebar.collapsed .nav-group + .nav-group {
   padding-top: 10px;
   border-top: 1px solid var(--separator);
-}
-.sidebar.collapsed .nav-count {
-  position: absolute;
-  top: 1px;
-  right: 1px;
-  min-width: 15px;
-  height: 14px;
-  padding: 0 3px;
-  font-size: max(var(--font-min), 9px);
-  font-weight: 700;
-  line-height: 14px;
-  text-align: center;
-  background: var(--accent);
-  color: var(--on-accent);
-  box-shadow: 0 0 0 1.5px var(--chrome);
 }
 .sidebar.collapsed .side-status {
   width: 42px;
@@ -1171,16 +1069,6 @@ html[data-keyboard] .compact .tabbar {
   justify-content: flex-end;
 }
 
-/* Small desktop windows: crowded header actions drop below the title instead of squeezing it. */
-@container main (max-width: 740px) {
-  .shell:not(.compact) .page.profiles .page-head {
-    flex-wrap: wrap;
-  }
-  .shell:not(.compact) .page.profiles .page-head > :first-child {
-    flex: 1 0 100%;
-  }
-}
-
 /* Single-title compact secondary page header: hides duplicate h1 visually, keeps compact subtitle strip */
 .large-title-header.is-compact-bar {
   align-items: center;
@@ -1224,7 +1112,6 @@ html[data-keyboard] .compact .tabbar {
   border: 1px solid var(--card-border);
   border-radius: var(--radius-card);
   padding: var(--card-pad);
-  box-shadow: var(--card-shadow), var(--card-highlight);
 }
 /* Frosted blur on calm cards & grouped surfaces — never on long scrolling virtual/row lists. */
 :is(.card:not(.table-card):not(.log-card):not(.list-card):not(.conn):not(.group), .bento-card, .sgroup-card) {
@@ -1302,7 +1189,6 @@ html[data-keyboard] .compact .tabbar {
   border: 1px solid var(--card-border);
   border-radius: var(--radius-card);
   background: var(--card-bg);
-  box-shadow: var(--card-shadow), var(--card-highlight);
 }
 .sgroup-card:has(.menu) {
   position: relative;
@@ -1321,7 +1207,7 @@ html[data-keyboard] .compact .tabbar {
 }
 .sgroup-card > .srow.has-icon + .srow.has-icon,
 .sgroup-card > .srow-cat + .srow-cat {
-  background-size: calc(100% - 56px) 1px;
+  background-size: calc(100% - 52px) 1px;
 }
 @media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 2dppx) {
   .sgroup-card > * + *,
@@ -1331,7 +1217,7 @@ html[data-keyboard] .compact .tabbar {
   }
   .sgroup-card > .srow.has-icon + .srow.has-icon,
   .sgroup-card > .srow-cat + .srow-cat {
-    background-size: calc(100% - 56px) 0.5px;
+    background-size: calc(100% - 52px) 0.5px;
   }
 }
 
@@ -1372,13 +1258,9 @@ html[data-keyboard] .compact .tabbar {
 .srow-badge {
   display: inline-flex;
   align-items: center;
-  height: 18px;
-  padding: 0 6px;
-  border-radius: var(--radius-pill);
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-  font-size: max(var(--font-min), 10.5px);
-  font-weight: 650;
+  color: var(--text-3);
+  font-size: var(--text-xs);
+  font-weight: 500;
 }
 .srow-control {
   display: flex;
@@ -1441,64 +1323,15 @@ html[data-keyboard] .compact .tabbar {
   margin-left: -4px;
   color: var(--text-4);
 }
-/* Refined Semantic Icon Pills (unified tinted surfaces across desktop & mobile) */
+/* Leading icons: one quiet colour and no tile (R7, R9) */
 .icon-pill,
 .srow-icon,
 .list-row-icon {
   display: inline-grid;
   place-items: center;
   flex: none;
-  width: 32px;
-  height: 32px;
-  border-radius: 10px;
-  background: var(--surface-2);
-  color: var(--text-3);
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
-}
-.icon-pill.sm {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-}
-.icon-pill.lg {
-  width: 38px;
-  height: 38px;
-  border-radius: 12px;
-}
-:is(.icon-pill, .srow-icon, .list-row-icon):is(.accent, .active, [data-tone='accent']) {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-}
-:is(.icon-pill, .srow-icon, .list-row-icon):is(.tone-good, [data-tone='green']) {
-  background: var(--good-soft);
-  color: var(--good-ink);
-}
-:is(.icon-pill, .srow-icon, .list-row-icon):is(.tone-fair, [data-tone='orange']) {
-  background: var(--fair-soft);
-  color: var(--fair-ink);
-}
-:is(.icon-pill, .srow-icon, .list-row-icon):is(.tone-poor, [data-tone='red']) {
-  background: var(--poor-soft);
-  color: var(--poor-ink);
-}
-:is(.icon-pill, .srow-icon, .list-row-icon):is(.tone-violet, [data-tone='violet']) {
-  background: var(--tint-violet);
-  color: var(--tint-violet-ink);
-}
-:is(.icon-pill, .srow-icon, .list-row-icon)[data-tone='cyan'] {
-  background: var(--tint-cyan);
-  color: var(--tint-cyan-ink);
-}
-:is(.icon-pill, .srow-icon, .list-row-icon)[data-tone='blue'] {
-  background: var(--tint-blue);
-  color: var(--tint-blue-ink);
-}
-:is(.icon-pill, .srow-icon, .list-row-icon)[data-tone='pink'] {
-  background: var(--tint-pink);
-  color: var(--tint-pink-ink);
-}
-:is(.icon-pill, .srow-icon, .list-row-icon):is(.tone-gray, [data-tone='gray']) {
-  background: var(--control-track);
+  width: 24px;
+  height: 24px;
   color: var(--text-2);
 }
 
@@ -1652,20 +1485,6 @@ button.list-row:disabled {
 }
 .btn.ghost.tool-btn.active {
   border-color: var(--accent-border);
-}
-.btn.tool-btn.icon-only {
-  width: 28px;
-  min-height: 26px;
-  height: 26px;
-  padding: 0;
-  border-radius: 7px;
-  justify-content: center;
-  flex: none;
-  color: var(--text-2);
-}
-.btn.tool-btn.icon-only:hover:not(:disabled) {
-  background: var(--segment-active-bg);
-  color: var(--text);
 }
 .compact .btn.block,
 .compact .modal-foot .btn {
@@ -2098,13 +1917,17 @@ textarea.input,
   background: var(--poor-soft);
   color: var(--poor-ink);
 }
-.tag.tag-btn {
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+/* A fact next to a name: plain text, while .tag stays for states that need attention (R9). */
+.plain-tag {
+  flex: none;
+  color: var(--text-3);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  white-space: nowrap;
 }
-.tag.tag-btn:hover {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-  box-shadow: inset 0 0 0 1px var(--accent-border);
+.plain-tag > .icon {
+  margin-right: 4px;
+  vertical-align: -1.5px;
 }
 .chips {
   display: flex;
@@ -2141,19 +1964,18 @@ textarea.input,
   color: var(--accent-ink);
 }
 
+/* Latency reads as a figure in its semantic colour; only the node picker's test button has a fill. */
 .delay {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-end;
   min-width: 54px;
   height: 24px;
-  padding: 0 8px;
   border-radius: var(--radius-pill);
   font-family: var(--mono);
   font-size: var(--text-xs);
   font-weight: 650;
   font-variant-numeric: tabular-nums;
-  background: var(--sunken);
   color: var(--text-3);
   flex: none;
   transition: box-shadow var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
@@ -2163,19 +1985,16 @@ button.delay:hover:not(:disabled) {
 }
 .delay.good,
 .home-group-delay.good {
-  background: var(--latency-good-bg);
   color: var(--good-ink);
 }
 .delay.fair,
 .home-group-delay.fair {
-  background: var(--latency-fair-bg);
   color: var(--fair-ink);
 }
 .delay.poor,
 .delay.fail,
 .home-group-delay.poor,
 .home-group-delay.fail {
-  background: var(--latency-poor-bg);
   color: var(--poor-ink);
 }
 .delay:disabled {
@@ -2192,29 +2011,6 @@ button.delay:hover:not(:disabled) {
 }
 .delay.untested:disabled {
   opacity: 0.4;
-}
-
-.outbound-pill {
-  display: inline-block;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 1px 8px;
-  border-radius: var(--radius-pill);
-  font-size: var(--text-xs);
-  font-weight: 600;
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-}
-.outbound-pill[data-policy='DIRECT'] {
-  background: var(--good-soft);
-  color: var(--good-ink);
-}
-.outbound-pill[data-policy='REJECT'],
-.outbound-pill[data-policy='REJECT-DROP'] {
-  background: var(--poor-soft);
-  color: var(--poor-ink);
 }
 
 /* Spinner, Banners, Empty States & Skeletons */
@@ -2425,27 +2221,17 @@ button.delay:hover:not(:disabled) {
 .group-row-icon {
   display: grid;
   place-items: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
-  background: var(--surface-2);
-  border: 1px solid var(--card-border-subtle);
+  width: 24px;
+  height: 24px;
   flex: none;
 }
 .sub-icon {
   display: grid;
   place-items: center;
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  background: var(--accent-soft);
-  color: var(--accent-ink);
+  width: 24px;
+  height: 24px;
+  color: var(--text-2);
   flex: none;
-}
-.sub-icon.sm {
-  width: 32px;
-  height: 32px;
-  border-radius: 9px;
 }
 .usage-bar {
   height: 6px;
@@ -2618,15 +2404,26 @@ button.delay:hover:not(:disabled) {
 .chain-box .chain.is-chained .chain-via {
   max-width: 24cqi;
 }
-.chain-more {
+/* Hop count and relay marker are plain text; the inset keeps them easy to tap. */
+.chain-more,
+.chain-count,
+.chain-relay-badge {
+  position: relative;
   flex: none;
-  padding: 0 5px;
-  border-radius: 5px;
-  background: var(--sunken);
   color: var(--text-3);
   font-size: max(var(--font-min), 10.5px);
-  font-weight: 600;
+  font-weight: 500;
   line-height: 17px;
+}
+.chain-trigger::after {
+  content: '';
+  position: absolute;
+  inset: -5px -8px;
+}
+.chain-trigger:hover {
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .chain-sep {
   flex: none;
@@ -2636,16 +2433,6 @@ button.delay:hover:not(:disabled) {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  flex: none;
-  height: 19px;
-  padding: 0 7px;
-  border-radius: var(--radius-pill);
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  color: var(--accent-ink);
-  font-size: max(var(--font-min), 10.5px);
-  font-weight: 640;
-  line-height: 1;
 }
 .chain-relay {
   flex: 0 2 auto;
@@ -2682,17 +2469,7 @@ button.delay:hover:not(:disabled) {
     display: none;
   }
   .chain-count {
-    display: inline-flex;
-    align-items: center;
-    flex: none;
-    height: 18px;
-    padding: 0 5px;
-    border-radius: 5px;
-    background: var(--sunken);
-    color: var(--text-3);
-    font-size: max(var(--font-min), 10.5px);
-    font-weight: 600;
-    line-height: 1;
+    display: inline;
   }
 }
 
@@ -2751,26 +2528,12 @@ button.delay:hover:not(:disabled) {
 .chain-steps li.exit::before {
   background: var(--accent);
 }
-.chain-step-tag,
 .chain-step-role {
   flex: none;
-  flex-shrink: 0;
   white-space: nowrap;
-  padding: 1px 6px;
-  border-radius: 5px;
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-  font-size: max(var(--font-min), 10.5px);
-  font-weight: 600;
-}
-.chain-step-tag.relay {
-  background: var(--fair-soft);
-  color: var(--fair-ink);
-}
-.chain-step-tag.group {
-  background: var(--sunken);
   color: var(--text-3);
-  font-weight: 550;
+  font-size: max(var(--font-min), 11px);
+  font-weight: 500;
 }
 
 /* Teleported ChainPath detail popover (escapes container-type/overflow clipping & stacks above modals) */
@@ -2837,25 +2600,6 @@ button.delay:hover:not(:disabled) {
 .chain-detail-row.exit .chain-detail-name {
   color: var(--text);
   font-weight: 640;
-}
-.chain-detail-role {
-  flex: none;
-  flex-shrink: 0;
-  white-space: nowrap;
-  padding: 1px 6px;
-  border-radius: 5px;
-  background: var(--sunken);
-  color: var(--text-3);
-  font-size: max(var(--font-min), 10.5px);
-  font-weight: 600;
-}
-.chain-detail-role.relay {
-  background: var(--fair-soft);
-  color: var(--fair-ink);
-}
-.chain-detail-role.exit {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
 }
 
 /* ───────────── 10. Overlays, Modals (Detents & Single Safe-Bottom) & Command Palette ───────────── */
@@ -3483,14 +3227,10 @@ html.compact[data-keyboard] .modal-foot {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 18px;
   height: 18px;
-  padding: 0 5px;
-  border-radius: var(--radius-pill);
-  background: var(--accent-soft);
-  color: var(--accent-ink);
+  color: var(--text-3);
   font-size: max(var(--font-min), 10.5px);
-  font-weight: 650;
+  font-weight: 500;
   line-height: 1;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -3498,6 +3238,8 @@ html.compact[data-keyboard] .modal-foot {
 .menu-badge.warn {
   background: var(--fair-soft);
   color: var(--fair-ink);
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
 }
 .menu-check {
   color: var(--accent-ink);
@@ -3756,11 +3498,8 @@ html.compact[data-keyboard] .modal-foot {
   white-space: nowrap;
 }
 .palette-hint.current {
-  padding: 1px 7px;
-  border-radius: var(--radius-pill);
-  background: var(--accent-soft);
   color: var(--accent-ink);
-  font-weight: 620;
+  font-weight: 500;
 }
 .palette-empty {
   padding: var(--space-5);
@@ -3825,18 +3564,14 @@ html.compact[data-keyboard] .modal-foot {
 }
 .select-trigger-hint {
   flex: none;
-  padding: 1px 6px;
-  border-radius: var(--radius-pill);
-  background: var(--sunken);
   color: var(--text-3);
   font-size: var(--text-xs);
-  font-weight: 600;
+  font-weight: 500;
   line-height: 1.45;
   font-variant-numeric: tabular-nums;
 }
 .select-trigger.filtered .select-trigger-hint,
 .select-trigger.open .select-trigger-hint {
-  background: var(--accent-soft);
   color: var(--accent-ink);
 }
 .select-popover {
@@ -3980,15 +3715,11 @@ html.compact[data-keyboard] .modal-foot {
 .select-option-hint {
   flex: none;
   margin-left: 6px;
-  padding: 1px 6px;
-  border-radius: var(--radius-pill);
-  background: var(--sunken);
   color: var(--text-3);
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
 }
 .select-option.selected .select-option-hint {
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
   color: var(--accent-ink);
 }
 .select-empty {
@@ -4278,16 +4009,8 @@ html.compact[data-keyboard] .modal-foot {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 8px;
-  min-height: 46px;
-  padding: 6px 8px;
-  border-radius: 12px;
-  background: var(--surface-2);
-  border: 1px solid var(--card-border);
+  min-height: 32px;
   min-width: 0;
-}
-.node-picker-summary .group-row-icon {
-  width: 30px;
-  height: 30px;
 }
 .node-picker-summary-body {
   display: flex;
@@ -4296,7 +4019,6 @@ html.compact[data-keyboard] .modal-foot {
   flex: 1 1 150px;
   min-width: 0;
 }
-.node-picker-summary-body .tag,
 .node-picker-summary-body > .delay {
   flex: none;
 }
@@ -4440,17 +4162,6 @@ html.compact[data-keyboard] .modal-foot {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.node-picker .node-type {
-  display: inline;
-  padding: 0;
-  background: transparent;
-  color: var(--text-2);
-  font-size: max(var(--font-min), 11.5px);
-  font-weight: 600;
-}
-.node-picker .node-type.strategy {
-  color: var(--accent-ink);
-}
 .node-picker .node-tag.udp {
   color: var(--text-3);
   font-weight: 500;
@@ -4466,6 +4177,7 @@ html.compact[data-keyboard] .modal-foot {
 }
 .node-picker-row > .delay,
 .node-picker-summary-body > .delay {
+  justify-content: center;
   min-width: 52px;
   height: 24px;
   padding: 0 8px;
@@ -4476,12 +4188,9 @@ html.compact[data-keyboard] .modal-foot {
   align-items: center;
   gap: 6px;
   flex: none;
-  padding: 3px 9px;
-  border-radius: var(--radius-pill);
-  background: var(--accent-soft);
-  color: var(--accent-ink);
+  color: var(--text-2);
   font-size: var(--text-xs);
-  font-weight: 640;
+  font-weight: 560;
 }
 .node-picker-error {
   display: flex;
@@ -4599,6 +4308,7 @@ html.compact[data-keyboard] .modal-foot {
   display: flex;
   align-items: center;
   gap: var(--space-2);
+  flex-wrap: wrap;
 }
 .override-preview .preview-editor {
   height: min(30vh, 260px);
@@ -5085,7 +4795,7 @@ html[data-keyboard] .toasts {
 }
 
 /* ───────────── Figures: UI font with tabular digits; monospace stays for addresses, rules and logs ───────────── */
-:is(.home-rate-value, .home-tool-metric, .home-node-delay, .home-group-delay, .home-row-value, .home-usage-text .mono, .home-pill.mono, .side-rates, .nav-count, .meta-line.mono, .conn-table .num.mono, .conn-rate-down, .conn-rate-up, .rule-hit.mono, .compact-usage .mono, .delay, .group-delay, .chart-peak, .chart-peak-float) {
+:is(.home-rate-value, .home-node-delay, .home-group-delay, .home-row-value, .home-usage-text .mono, .home-pill.mono, .meta-line.mono, .conn-table .num.mono, .conn-rate-down, .conn-rate-up, .rule-hit.mono, .compact-usage .mono, .delay, .group-delay, .chart-peak) {
   font-family: var(--font);
   font-variant-numeric: tabular-nums;
 }

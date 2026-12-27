@@ -7,6 +7,7 @@ import {
   currentMenuModality,
   ensureMenuModalityTracking,
   setMenuModality,
+  type MenuInfo,
   type MenuItem,
   type MenuNavMode,
 } from './Menu.vue'
@@ -17,6 +18,8 @@ const props = withDefaults(
     x: number
     y: number
     items: readonly MenuItem[]
+    /** Read-only facts shown at the top; announced as the menu's description. */
+    info?: readonly MenuInfo[]
     label?: string
   }>(),
   { open: true },
@@ -380,6 +383,7 @@ onBeforeUnmount(() => {
         :data-nav-mode="navMode"
         role="menu"
         :aria-label="resolvedLabel"
+        :aria-describedby="info?.length ? `${idPrefix}-info` : undefined"
         data-focus-portal
         data-testid="context-menu"
         @contextmenu.prevent
@@ -387,6 +391,9 @@ onBeforeUnmount(() => {
         @pointerdown="onMenuPointerDown"
         @pointermove="onMenuPointerMove"
       >
+        <div v-if="info?.length" :id="`${idPrefix}-info`" class="menu-info" role="presentation" data-testid="menu-info">
+          <p v-for="line in info" :key="line.id" :data-menu-info="line.id">{{ line.text }}</p>
+        </div>
         <template v-for="(item, index) in items" :key="item.id">
           <div
             v-if="item.groupLabel"

@@ -224,7 +224,7 @@ describe('phone layout', () => {
     expect(card.find('[data-value="rust"]').exists()).toBe(false)
   })
 
-  it('shows only the bundled engine and uses its version on the home page', async () => {
+  it('shows only the bundled engine and its version in the kernel settings', async () => {
     const { wrapper } = await mountPhone({ platform: 'android' })
     const store = storeOf(wrapper)
     store.app.value = { ...store.app.value!, edition: 'rust', version: '0.1.0' }
@@ -233,11 +233,11 @@ describe('phone layout', () => {
     await switching
     await connect(wrapper)
 
-    expect(wrapper.get('[data-testid="runtime-kernel"]').text()).toContain('0.1.0')
     store.openSettings('kernel')
     await flushPromises()
     const card = wrapper.get('[data-testid="engine-card"]')
     expect(card.text()).toContain('Rust 内核')
+    expect(card.text()).toContain('0.1.0')
     expect(card.text()).not.toContain('Mihomo')
     expect(wrapper.find('[data-testid="kernel-check-update"]').exists()).toBe(false)
   })
@@ -348,7 +348,7 @@ describe('phone layout', () => {
     expect(body().find('[data-testid="confirm-clear-logs"]').exists()).toBe(true)
   })
 
-  it('pairs the connection scope with a sort sheet and keeps summary facts whole', async () => {
+  it('sorts connections from the ··· menu and keeps summary facts whole', async () => {
     const { wrapper } = await mountPhone()
     await connect(wrapper)
     storeOf(wrapper).go('connections')
@@ -360,13 +360,16 @@ describe('phone layout', () => {
     expect(summary.text()).not.toContain('·')
     expect(summary.findAll(':scope > span').length).toBeGreaterThanOrEqual(3)
 
-    const sort = wrapper.find('[data-testid="connection-sort"]')
-    expect(sort.text()).toContain('按时间')
+    const openSort = async () => {
+      await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+      return body().get('[data-testid="connection-sort-menu"]')
+    }
+    const sort = await openSort()
+    expect(sort.text()).toContain('时间 ↓')
     await sort.trigger('click')
+    await body().get('[data-testid="connection-sort-option-download"]').trigger('click')
     await flushPromises()
-    await body().find('.option-row[data-option-value="download"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="connection-sort"]').text()).toContain('按下载')
+    expect((await openSort()).text()).toContain('累计下载 ↓')
   })
 
   it('gives immediate feedback and updates status when checking kernel updates on Android', async () => {
@@ -488,13 +491,12 @@ describe('phone layout', () => {
     await flushPromises()
     expect(options.attributes('aria-expanded')).toBe('true')
     expect(body().get('[role="dialog"] [data-testid="proxy-sort"]').findAll('.segment')).toHaveLength(3)
-    expect(toolbar.get('[data-testid="locate-active-node"]').attributes('aria-label')).toBeTruthy()
     await body().get('[data-testid="close-proxy-filters"]').trigger('click')
     await flushPromises()
     expect(options.attributes('aria-expanded')).toBe('false')
     await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
     await flushPromises()
-    for (const id of ['toggle-dense', 'toggle-all']) {
+    for (const id of ['locate-active-node', 'toggle-dense', 'toggle-all']) {
       const item = body().get(`[data-testid="${id}"]`)
       expect(item.text()).toBeTruthy()
     }

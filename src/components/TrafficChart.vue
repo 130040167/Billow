@@ -16,8 +16,8 @@ const props = withDefaults(
     hideLegend?: boolean
     /**
      * `sqrt` lifts small rates so a quiet session still shows readable movement;
-     * it also pads the plot 6px top and bottom and floats the peak label beside
-     * the highest point. `linear` (default) is the original desktop chart.
+     * it also pads the plot 6px top and bottom and leaves the peak to the
+     * accessible name. `linear` (default) is the original desktop chart.
      */
     scale?: 'linear' | 'sqrt'
     /**
@@ -206,26 +206,6 @@ const firstDataIndex = computed(() => {
   return Math.max(0, sampleCount.value - Math.max(1, collected))
 })
 
-/** Soft chart: the peak label floats level with the highest drawn point (px from the top). */
-const peakY = computed(() => {
-  if (highest.value <= 0) return null
-  const top = Math.max(...sharesOf(downVals.value), ...sharesOf(upVals.value))
-  return yOfShare(top)
-})
-/**
- * Soft chart: horizontal placement of the peak label beside the highest point.
- * A peak in the right half puts the label to its left, so it never covers the
- * newest part of the curve; otherwise it sits to the right of the point.
- */
-const peakSide = computed(() => {
-  const count = sampleCount.value
-  if (highest.value <= 0 || count < 2) return null
-  const shares = [...sharesOf(downVals.value), ...sharesOf(upVals.value)]
-  const top = Math.max(...shares)
-  const index = shares.indexOf(top) % count
-  const pct = (index / (count - 1)) * 100
-  return pct > 50 ? { right: `calc(${(100 - pct).toFixed(2)}% + 8px)` } : { left: `calc(${pct.toFixed(2)}% + 8px)` }
-})
 /** Soft chart: y of the lifted zero line, where the idle note sits. */
 const baselineY = computed(() => yOf(0))
 
@@ -375,15 +355,7 @@ const label = computed(() =>
         <span class="chart-dot up" :style="{ left: `${inspected.xPct}%`, top: `${inspected.upY}px` }" aria-hidden="true" />
       </template>
       <span
-        v-if="soft && peakY != null && !inspected"
-        class="chart-peak chart-peak-float"
-        :style="{ top: `${peakY}px`, ...peakSide }"
-        aria-hidden="true"
-        :title="tr('最近一分钟内的最高速率（下载或上传）')"
-        data-testid="chart-peak"
-      >{{ tr('峰值') }} {{ formatSpeed(highest) }}</span>
-      <span
-        v-else-if="soft && highest === 0 && !inspected"
+        v-if="soft && highest === 0 && !inspected"
         class="chart-idle-note"
         :style="{ top: `${baselineY}px` }"
         aria-hidden="true"
@@ -453,29 +425,21 @@ const label = computed(() =>
   opacity: 0.45;
 }
 
-.chart-peak-float,
 .chart-idle-note {
   position: absolute;
-  transform: translateY(-76%);
-  padding: 2px 7px;
-  border: 1px solid var(--card-border);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--surface) 94%, transparent);
-  box-shadow: 0 1px 3px rgba(22, 23, 26, 0.08);
-  color: var(--text-2);
+  left: 50%;
+  transform: translate(-50%, -50%);
+  letter-spacing: 0.04em;
+  padding: 0 8px;
+  /* Hides the dashed baseline behind the word. */
+  background: var(--card-bg);
+  color: var(--text-3);
   font-size: max(var(--font-min), 10.5px);
   font-weight: 560;
   font-variant-numeric: tabular-nums;
   line-height: 1.35;
   white-space: nowrap;
   pointer-events: none;
-}
-
-.chart-idle-note {
-  right: auto;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  letter-spacing: 0.04em;
 }
 
 :global(.compact .chart-readout) {

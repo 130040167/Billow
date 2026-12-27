@@ -99,9 +99,6 @@
   --danger-hover: #b91c1c;
   --on-poor: #ffffff;
   --on-inverse-good: #4ade80;
-  --latency-good-bg: var(--good-soft);
-  --latency-fair-bg: var(--fair-soft);
-  --latency-poor-bg: var(--poor-soft);
   --tint-violet: rgba(79, 70, 229, 0.11);
   --tint-violet-ink: #3730a3;
   --tint-amber: rgba(217, 119, 6, 0.12);
