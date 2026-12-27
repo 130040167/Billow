@@ -84,15 +84,56 @@ const ordered = computed(() => snap.value.profiles)
 const profileQuery = ref('')
 const profileNeedle = computed(() => profileQuery.value.trim().toLowerCase())
 const profileQueryTokens = computed(() => splitQueryTokens(profileQuery.value))
+type ProfileTypeFilter = 'all' | 'subscription' | 'local' | 'composite' | 'failed'
+const profileTypeFilter = ref<ProfileTypeFilter>('all')
 const profilesEmpty = computed(() => !snap.value.profiles.length)
+
+function isProfileFailed(profile: ProfileItem): boolean {
+  return Boolean(
+    recovery.value[profile.id]?.reason ||
+      profile.override_error ||
+      (profile.kind === 'composite' && profile.composite?.missing_members?.length),
+  )
+}
+
+const profileTypeOptions = computed<{ id: ProfileTypeFilter; label: string; count: number }[]>(() => {
+  const profiles = ordered.value
+  const subs = profiles.filter((p) => p.kind === 'subscription').length
+  const locals = profiles.filter((p) => p.kind === 'local').length
+  const composites = profiles.filter((p) => p.kind === 'composite').length
+  const failed = profiles.filter(isProfileFailed).length
+  const options: { id: ProfileTypeFilter; label: string; count: number }[] = [
+    { id: 'all', label: tr('全部'), count: profiles.length },
+  ]
+  if (subs > 0) options.push({ id: 'subscription', label: tr('订阅'), count: subs })
+  if (locals > 0) options.push({ id: 'local', label: tr('本地'), count: locals })
+  if (composites > 0) options.push({ id: 'composite', label: tr('组合'), count: composites })
+  if (failed > 0) options.push({ id: 'failed', label: tr('异常'), count: failed })
+  return options
+})
+
+watch(profileTypeOptions, (options) => {
+  if (!options.some((opt) => opt.id === profileTypeFilter.value)) {
+    profileTypeFilter.value = 'all'
+  }
+})
+
 const filteredProfiles = computed(() => {
-  if (!profileQueryTokens.value.length) return ordered.value
+  const type = profileTypeFilter.value
+  const tokens = profileQueryTokens.value
   return ordered.value.filter((profile) => {
+    if (type === 'subscription' && profile.kind !== 'subscription') return false
+    if (type === 'local' && profile.kind !== 'local') return false
+    if (type === 'composite' && profile.kind !== 'composite') return false
+    if (type === 'failed' && !isProfileFailed(profile)) return false
+    if (!tokens.length) return true
     const host = profile.kind === 'subscription' ? hostOf(profile.source) : ''
-    return matchesTokens(`${profile.name} ${host}`, profileQueryTokens.value)
+    return matchesTokens(`${profile.name} ${host}`, tokens)
   })
 })
-const canReorderProfiles = computed(() => snap.value.profiles.length > 1 && !profileNeedle.value)
+const canReorderProfiles = computed(
+  () => snap.value.profiles.length > 1 && !profileNeedle.value && profileTypeFilter.value === 'all',
+)
 const draggingProfileId = ref<string | null>(null)
 const dragOverProfileId = ref<string | null>(null)
 
@@ -136,6 +177,41 @@ function boundOverrideCount(profile: ProfileItem): number {
   if (!ids.length) return 0
   const valid = new Set(store.overrideLibrary.value.filter((item) => !item.global).map((item) => item.id))
   return ids.filter((id) => valid.has(id)).length
+}
+
+function profileOverrideCount(profile: ProfileItem): number {
+  return (profile.override_text.trim() ? 1 : 0) + boundOverrideCount(profile)
+}
+
+function profileVisualRuleCount(profile: ProfileItem): number {
+  return store.visualRules.value.rules.filter(
+    (rule) =>
+      rule.enabled &&
+      (rule.scope.kind === 'global' || (rule.scope.kind === 'profile' && rule.scope.profile_id === profile.id)),
+  ).length
+}
+
+function openProfileOverrides(profile: ProfileItem) {
+  const bound = boundOverrideCount(profile)
+  if (bound > 0 && !profile.override_text.trim()) {
+    openOverrideLibrary(profile.id)
+  } else {
+    void openYaml(profile, 'override')
+  }
+}
+
+function profileUpdatedLabel(profile: ProfileItem): string {
+  if (profile.kind === 'subscription') {
+    return profile.last_success_ms
+      ? tr('更新于 {0}', { 0: formatRelative(profile.last_success_ms) })
+      : tr('尚未更新')
+  }
+  return tr('更新于 {0}', { 0: formatRelative(profile.updated_ms ?? profile.last_success_ms) })
+}
+
+function profileAutoUpdateLabel(profile: ProfileItem): string {
+  if (profile.kind !== 'subscription') return ''
+  return profile.interval_hours > 0 ? intervalText(profile.interval_hours) : tr('手动更新')
 }
 
 async function moveProfile(index: number, delta: -1 | 1) {
@@ -228,31 +304,31 @@ const profilesMoreItems = computed<MenuItem[]>(() => {
       testId: 'retry-failed-profiles',
     })
   }
-  if (subscriptions.value) {
-    items.push({
-      id: 'update-all',
-      label: updateAllLabel.value,
-      icon: 'refresh',
-      disabled: Boolean(store.busy.refreshAll),
-      reason: tr('更新中'),
-      testId: 'update-all-profiles',
-    })
-  }
   items.push(
     {
       id: 'override-library',
       label: tr('覆写库'),
       icon: 'layers',
-      badge: enabledOverrideLibraryCount.value > 0 ? enabledOverrideLibraryCount.value : undefined,
+      badge:
+        overrideLibraryAttentionCount.value > 0
+          ? overrideLibraryAttentionCount.value
+          : enabledOverrideLibraryCount.value > 0
+            ? enabledOverrideLibraryCount.value
+            : undefined,
       warn: overrideLibraryAttentionCount.value > 0,
-      divider: true,
+      divider: hasRetry,
       testId: 'open-override-library',
     },
     {
       id: 'visual-rules',
       label: tr('分流规则'),
       icon: 'route',
-      badge: enabledVisualRulesCount.value > 0 ? enabledVisualRulesCount.value : undefined,
+      badge:
+        store.visualRuleWarnings.value.length > 0
+          ? store.visualRuleWarnings.value.length
+          : enabledVisualRulesCount.value > 0
+            ? enabledVisualRulesCount.value
+            : undefined,
       warn: store.visualRuleWarnings.value.length > 0,
       testId: 'open-visual-rules',
     },
@@ -362,6 +438,10 @@ const profileRows = computed(() => filteredProfiles.value.map((profile) => ({
   profile,
   source: profileSubtitle(profile),
   status: profileStatus(profile),
+  updatedLabel: profileUpdatedLabel(profile),
+  autoUpdateLabel: profileAutoUpdateLabel(profile),
+  overrideCount: profileOverrideCount(profile),
+  visualRuleCount: profileVisualRuleCount(profile),
 })))
 
 function openCustomImport(initial = '') {
@@ -369,13 +449,12 @@ function openCustomImport(initial = '') {
   customImportOpen.value = true
 }
 
-function consumeCustomNodeImportRequest(raw: string | null) {
+async function consumeCustomNodeImportRequest(raw: string | null) {
   const value = raw?.trim()
   if (!value) return
   store.customNodeImportRequest.value = null
   if (!store.customNodesVisible.value) {
-    store.openSettings('general', 'custom-nodes')
-    return
+    await store.setCustomNodesFeatureEnabled(true)
   }
   openCustomImport(value)
 }
@@ -383,7 +462,7 @@ function consumeCustomNodeImportRequest(raw: string | null) {
 watch(
   () => store.customNodeImportRequest.value,
   (value) => {
-    consumeCustomNodeImportRequest(value)
+    void consumeCustomNodeImportRequest(value)
   },
   { immediate: true },
 )
@@ -476,6 +555,9 @@ async function handleQrOutcome(outcome: QrImportOutcome) {
   }
   qrError.value = null
   if (outcome.route.kind === 'nodes') {
+    if (!store.customNodesVisible.value) {
+      await store.setCustomNodesFeatureEnabled(true)
+    }
     openCustomImport(outcome.route.raw)
     return
   }
@@ -578,8 +660,10 @@ async function importClipboardCandidate() {
   dismissClipboardImport(store, candidate.raw)
   clipboardCandidate.value = null
   if (candidate.kind === 'nodes') {
-    if (store.customNodesVisible.value) openCustomImport(candidate.raw)
-    else store.openSettings('general', 'custom-nodes')
+    if (!store.customNodesVisible.value) {
+      await store.setCustomNodesFeatureEnabled(true)
+    }
+    openCustomImport(candidate.raw)
     return
   }
   clipboardImporting.value = true
@@ -1888,6 +1972,7 @@ function onProfileContextSelect(item: MenuItem) {
 }
 
 const refreshBannerDismissed = ref(false)
+const visualRuleWarningDismissed = ref(false)
 watch(
   () => store.busy.refreshAll,
   (busy) => {
@@ -1895,9 +1980,34 @@ watch(
   },
   { immediate: true },
 )
+watch(
+  () => store.visualRuleWarnings.value.length,
+  (count) => {
+    if (count > 0) visualRuleWarningDismissed.value = false
+  },
+)
+
+function onProfilesWindowFocus() {
+  if (activeTab.value === 'profiles' && !hasOpenModal()) {
+    void checkClipboardOnce()
+  }
+}
+
+function onProfilesVisibilityChange() {
+  if (
+    typeof document !== 'undefined' &&
+    document.visibilityState === 'visible' &&
+    activeTab.value === 'profiles' &&
+    !hasOpenModal()
+  ) {
+    void checkClipboardOnce()
+  }
+}
 
 onMounted(() => {
   window.addEventListener('paste', onPagePaste)
+  window.addEventListener('focus', onProfilesWindowFocus)
+  document.addEventListener('visibilitychange', onProfilesVisibilityChange)
   const request = takeProfileEdit(store)
   if (request) {
     const profile = snap.value.profiles.find((item) => item.id === request.id)
@@ -1911,6 +2021,8 @@ onBeforeUnmount(() => {
   clipboardSeq += 1
   qrShareSeq += 1
   window.removeEventListener('paste', onPagePaste)
+  window.removeEventListener('focus', onProfilesWindowFocus)
+  document.removeEventListener('visibilitychange', onProfilesVisibilityChange)
 })
 
 /** The page banner reports progress and results; the entry only says that a run is on. */
@@ -1947,6 +2059,17 @@ const showRefreshBanner = computed(() => {
   if (activeTab.value !== 'profiles' || total <= 0) return false
   if (store.busy.refreshAll) return true
   return !refreshBannerDismissed.value && done >= total
+})
+
+type TopBannerKind = 'qr-error' | 'refresh' | 'visual-rule-warnings' | 'clipboard'
+const activeTopBanner = computed<TopBannerKind | null>(() => {
+  if (qrError.value) return 'qr-error'
+  if (showRefreshBanner.value) return 'refresh'
+  if (store.visualRuleWarnings.value.length > 0 && !visualRuleWarningDismissed.value) {
+    return 'visual-rule-warnings'
+  }
+  if (clipboardCandidate.value) return 'clipboard'
+  return null
 })
 
 // Last in setup: an immediate request (palette or Rules → this page) touches refs declared all over this script.
@@ -2045,12 +2168,50 @@ watch(
               <Icon name="x" :size="14" />
             </button>
           </div>
-          <span v-if="profileNeedle && filteredProfiles.length > 0" class="toolbar-count small" data-testid="profile-match-count" aria-live="polite">
+          <span v-if="(profileNeedle || profileTypeFilter !== 'all') && filteredProfiles.length > 0" class="toolbar-count small" data-testid="profile-match-count" aria-live="polite">
             {{ tr('匹配 {0} / {1}', { 0: filteredProfiles.length, 1: ordered.length }) }}
           </span>
         </div>
+
+        <div
+          v-if="activeTab === 'profiles' && profileTypeOptions.length > 2"
+          class="profiles-type-filter"
+          role="group"
+          :aria-label="tr('按类型筛选')"
+          data-testid="profile-type-filter"
+        >
+          <button
+            v-for="opt in profileTypeOptions"
+            :key="opt.id"
+            type="button"
+            class="chip-btn"
+            :class="{ active: profileTypeFilter === opt.id, 'is-warn': opt.id === 'failed' }"
+            :aria-pressed="profileTypeFilter === opt.id"
+            :data-testid="`profile-filter-${opt.id}`"
+            @click="profileTypeFilter = opt.id"
+          >
+            <span>{{ opt.label }}</span>
+            <span v-if="opt.id !== 'all'" class="mono profiles-filter-count">{{ opt.count }}</span>
+          </button>
+        </div>
       </div>
       <div v-if="activeTab === 'profiles'" class="head-actions">
+        <button
+          v-if="subscriptions > 0"
+          type="button"
+          class="btn ghost sm"
+          :class="{ 'profiles-icon-action': compact }"
+          :disabled="Boolean(store.busy.refreshAll)"
+          :aria-busy="Boolean(store.busy.refreshAll) || undefined"
+          :title="updateAllLabel"
+          :aria-label="updateAllLabel"
+          data-testid="update-all-profiles"
+          @click="store.refreshAll()"
+        >
+          <span v-if="store.busy.refreshAll" class="spinner xs" aria-hidden="true" />
+          <Icon v-else name="refresh" :size="14" />
+          <template v-if="!compact">{{ updateAllLabel }}</template>
+        </button>
         <div class="menu-anchor" @keydown.esc.stop.prevent="moreMenuOpen = false">
           <button
             type="button"
@@ -2108,56 +2269,27 @@ watch(
     <template v-if="activeTab === 'profiles'">
 
     <div
-      v-if="clipboardCandidate"
-      class="profiles-clipboard-banner"
-      role="status"
-      data-testid="profiles-clipboard-banner"
-    >
-      <div class="profiles-clipboard-main min0">
-        <Icon name="clipboard" :size="15" />
-        <div class="profiles-clipboard-text min0">
-          <strong class="small">{{ clipboardBannerLabel }}</strong>
-          <span class="muted small mono ellipsis" data-testid="profiles-clipboard-preview">{{ clipboardCandidate.preview }}</span>
-        </div>
-      </div>
-      <div class="profiles-clipboard-actions">
-        <button
-          type="button"
-          class="btn tonal sm"
-          :disabled="clipboardImporting || store.busy.add"
-          data-testid="profiles-clipboard-import"
-          @click="importClipboardCandidate"
-        >
-          {{ tr('一键导入') }}
-        </button>
-        <button
-          type="button"
-          class="btn ghost sm"
-          data-testid="profiles-clipboard-dismiss"
-          @click="dismissClipboardBanner"
-        >
-          {{ tr('忽略') }}
-        </button>
-      </div>
-    </div>
-
-    <div
-      v-if="store.visualRuleWarnings.value.length > 0"
-      class="banner warn small profiles-vr-warning"
-      role="status"
-      data-testid="profiles-visual-rule-warnings"
+      v-if="activeTopBanner === 'qr-error'"
+      class="banner danger small profiles-qr-error"
+      role="alert"
+      data-testid="profiles-qr-error"
     >
       <Icon name="alert" :size="15" />
-      <span class="grow">
-        {{ tr('有 {0} 条可视化分流规则引用的策略组在当前配置中不存在，已被安全跳过。', { 0: store.visualRuleWarnings.value.length }) }}
-      </span>
-      <button type="button" class="btn ghost sm" @click="openVisualRules()">
-        {{ tr('查看规则') }}
+      <span class="grow">{{ qrError }}</span>
+      <button
+        type="button"
+        class="icon-btn sm"
+        :aria-label="tr('关闭')"
+        :title="tr('关闭')"
+        data-testid="profiles-qr-error-dismiss"
+        @click="qrError = null"
+      >
+        <Icon name="x" :size="14" />
       </button>
     </div>
 
     <div
-      v-if="showRefreshBanner"
+      v-else-if="activeTopBanner === 'refresh'"
       class="profiles-refresh-banner"
       :class="{
         running: store.busy.refreshAll,
@@ -2237,23 +2369,62 @@ watch(
     </div>
 
     <div
-      v-if="qrError"
-      class="banner danger small profiles-qr-error"
-      role="alert"
-      data-testid="profiles-qr-error"
+      v-else-if="activeTopBanner === 'visual-rule-warnings'"
+      class="banner warn small profiles-vr-warning"
+      role="status"
+      data-testid="profiles-visual-rule-warnings"
     >
       <Icon name="alert" :size="15" />
-      <span class="grow">{{ qrError }}</span>
+      <span class="grow">
+        {{ tr('有 {0} 条可视化分流规则引用的策略组在当前配置中不存在，已被安全跳过。', { 0: store.visualRuleWarnings.value.length }) }}
+      </span>
+      <button type="button" class="btn ghost sm" @click="openVisualRules()">
+        {{ tr('查看规则') }}
+      </button>
       <button
         type="button"
         class="icon-btn sm"
         :aria-label="tr('关闭')"
         :title="tr('关闭')"
-        data-testid="profiles-qr-error-dismiss"
-        @click="qrError = null"
+        data-testid="profiles-vr-warning-dismiss"
+        @click="visualRuleWarningDismissed = true"
       >
         <Icon name="x" :size="14" />
       </button>
+    </div>
+
+    <div
+      v-else-if="activeTopBanner === 'clipboard' && clipboardCandidate"
+      class="profiles-clipboard-banner"
+      role="status"
+      data-testid="profiles-clipboard-banner"
+    >
+      <div class="profiles-clipboard-main min0">
+        <Icon name="clipboard" :size="15" />
+        <div class="profiles-clipboard-text min0">
+          <strong class="small">{{ clipboardBannerLabel }}</strong>
+          <span class="muted small mono ellipsis" data-testid="profiles-clipboard-preview">{{ clipboardCandidate.preview }}</span>
+        </div>
+      </div>
+      <div class="profiles-clipboard-actions">
+        <button
+          type="button"
+          class="btn tonal sm"
+          :disabled="clipboardImporting || store.busy.add"
+          data-testid="profiles-clipboard-import"
+          @click="importClipboardCandidate"
+        >
+          {{ tr('一键导入') }}
+        </button>
+        <button
+          type="button"
+          class="btn ghost sm"
+          data-testid="profiles-clipboard-dismiss"
+          @click="dismissClipboardBanner"
+        >
+          {{ tr('忽略') }}
+        </button>
+      </div>
     </div>
 
     <EmptyState
@@ -2276,13 +2447,13 @@ watch(
       data-testid="profiles-no-match"
     >
       <template #action>
-        <button type="button" class="btn ghost sm" data-testid="clear-profile-filter" @click="profileQuery = ''">{{ tr('清空筛选') }}</button>
+        <button type="button" class="btn ghost sm" data-testid="clear-profile-filter" @click="profileQuery = ''; profileTypeFilter = 'all'">{{ tr('清空筛选') }}</button>
       </template>
     </EmptyState>
 
     <div v-else-if="filteredProfiles.length" class="profile-grid" :class="{ single: filteredProfiles.length === 1 }">
       <article
-        v-for="{ profile, source, status } in profileRows"
+        v-for="{ profile, source, status, updatedLabel, autoUpdateLabel, overrideCount, visualRuleCount } in profileRows"
         :key="profile.id"
         class="card profile"
         :class="{
@@ -2393,6 +2564,26 @@ watch(
           </div>
         </header>
         <SubscriptionUsage :profile="profile" />
+
+        <div class="profile-facts small muted" data-testid="profile-facts">
+          <span class="profile-fact mono" data-testid="profile-fact-nodes">{{ tr('{0} 节点', { 0: profile.proxy_count }) }}</span>
+          <span class="profile-fact" data-testid="profile-fact-updated">{{ updatedLabel }}</span>
+          <span v-if="autoUpdateLabel" class="profile-fact" data-testid="profile-fact-interval">{{ autoUpdateLabel }}</span>
+          <button
+            v-if="overrideCount > 0"
+            type="button"
+            class="profile-fact-link"
+            data-testid="profile-fact-overrides"
+            @click.stop="openProfileOverrides(profile)"
+          >{{ tr('覆写 {0}', { 0: overrideCount }) }}</button>
+          <button
+            v-if="visualRuleCount > 0"
+            type="button"
+            class="profile-fact-link"
+            data-testid="profile-fact-rules"
+            @click.stop="openVisualRules(profile.id)"
+          >{{ tr('规则 {0}', { 0: visualRuleCount }) }}</button>
+        </div>
 
         <p
           v-if="profile.kind === 'composite' && profile.composite?.missing_members?.length"
@@ -3461,23 +3652,20 @@ watch(
   flex-direction: column;
   overflow: hidden;
   border: 0;
-  border-radius: var(--radius-card, 16px);
-  background: color-mix(in srgb, var(--surface-2) 78%, var(--surface));
+  border-radius: 0;
+  background: transparent;
 }
 
-/* Hairlines inset to the text column, like the app's grouped lists. */
+/* Flat horizontal hairline dividers inside modals (no nested bordered cards, R1/R4). */
 .pf-card > * + * {
-  background-image: linear-gradient(var(--separator, var(--border)), var(--separator, var(--border)));
-  background-position: right top;
-  background-repeat: no-repeat;
-  background-size: calc(100% - 16px) 0.5px;
+  border-top: 1px solid var(--separator, var(--border));
 }
 
 .pf-field {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 11px 14px 11px 16px;
+  padding: 10px 4px;
   min-width: 0;
   transition: background var(--dur-fast) var(--ease);
 }
@@ -3571,13 +3759,13 @@ textarea.pf-input {
   align-items: center;
   gap: 12px;
   min-height: var(--row-min-h, 48px);
-  padding: 9px 14px 9px 16px;
+  padding: 9px 4px;
   transition: opacity var(--dur-fast) var(--ease);
 }
 
 /* Options that depend on the automatic test sit one step in. */
 .pf-row.sub {
-  padding-left: 30px;
+  padding-left: 18px;
 }
 
 .pf-row.off .pf-row-text {
@@ -3860,11 +4048,57 @@ textarea.pf-input {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 11px 14px;
-  border-radius: var(--radius-card);
-  border: 1px solid var(--accent-border);
+  padding: 10px 14px;
+  border-radius: var(--radius-control);
+  border: 0;
   background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
-  box-shadow: var(--card-shadow), var(--card-highlight);
+}
+
+.profiles-type-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.profiles-type-filter .chip-btn.is-warn:not(.active) {
+  color: var(--poor-ink);
+}
+
+.profiles-filter-count {
+  font-size: max(var(--font-min), 11px);
+  opacity: 0.78;
+}
+
+.profile-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding-top: 2px;
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+
+.profile-fact {
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.profile-fact-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-ink, var(--accent));
+  font: inherit;
+  font-size: var(--text-xs);
+  font-weight: 540;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.profile-fact-link:hover {
+  text-decoration: underline;
 }
 
 .profiles-clipboard-main {

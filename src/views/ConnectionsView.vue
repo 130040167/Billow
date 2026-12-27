@@ -1,6 +1,60 @@
-<script setup lang="ts">import { tr } from '../lib/i18n'
+<script lang="ts">
+export interface ConnectionQueryClause {
+  negated: boolean
+  regex: RegExp | null
+  text: string
+}
 
-import { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, Teleport, Transition, watch } from 'vue'
+/**
+ * Parses connection search input supporting:
+ * - space-delimited AND terms
+ * - exclude prefixes: `-term` or `!term`
+ * - regex literals: `/pattern/` or `/pattern/i` (also `- /regex/` via `-/pattern/` or `!/pattern/`)
+ */
+export function parseConnectionQuery(raw: string): ConnectionQueryClause[] {
+  const trimmed = raw.trim()
+  if (!trimmed) return []
+  const tokens = trimmed.split(/\s+/).filter(Boolean)
+  const clauses: ConnectionQueryClause[] = []
+  for (const token of tokens) {
+    let negated = false
+    let body = token
+    if ((body.startsWith('-') || body.startsWith('!')) && body.length > 1) {
+      negated = true
+      body = body.slice(1)
+    }
+    const regexMatch = body.match(/^\/(.+)\/([gimsuy]*)$/)
+    if (regexMatch) {
+      const pattern = regexMatch[1]!
+      const rawFlags = regexMatch[2] ?? ''
+      const flags = rawFlags.includes('i') ? rawFlags : `${rawFlags}i`
+      try {
+        clauses.push({ negated, regex: new RegExp(pattern, flags), text: '' })
+        continue
+      } catch {
+        // Fall through to literal matching while the user is editing an incomplete regex.
+      }
+    }
+    clauses.push({ negated, regex: null, text: body.toLowerCase() })
+  }
+  return clauses
+}
+
+export function matchesConnectionQuery(haystack: string, clauses: readonly ConnectionQueryClause[]): boolean {
+  if (!clauses.length) return true
+  const lower = haystack.toLowerCase()
+  for (const clause of clauses) {
+    const hit = clause.regex ? clause.regex.test(haystack) : lower.includes(clause.text)
+    if (clause.negated ? hit : !hit) return false
+  }
+  return true
+}
+</script>
+
+<script setup lang="ts">
+import { tr } from '../lib/i18n'
+
+import { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, Teleport, Transition, watch } from 'vue'
 import ChainPath from '../components/ChainPath.vue'
 import ConnectionSpeed from '../components/ConnectionSpeed.vue'
 import ContextMenu from '../components/ContextMenu.vue'
@@ -25,7 +79,6 @@ import {
   smartDecisionLabel,
 } from '../lib/format'
 import { ruleKindLabel, ruleKindSearchText, rulePayloadLabel } from '../lib/clashKeywords'
-import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore, type ConnectionProtocolFilter, type ConnectionRouteFilter } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
 import { useDynamicVirtualList, type DynamicHeightUpdate } from '../lib/ui/dynamicVirtual'
@@ -47,11 +100,47 @@ const store = useStore()
 const snap = computed(() => store.snapshot.value)
 
 type ConnTab = 'active' | 'closed'
-type ViewMode = 'details' | 'app' | 'domain'
+type ViewMode = 'details' | 'app' | 'domain' | 'node' | 'rule'
 type RouteFilter = ConnectionRouteFilter
 type SortKey = 'time' | 'speed' | 'download' | 'upload' | 'host'
 type AggregateSortKey = 'total' | 'count' | 'speed' | 'download' | 'upload'
+type ConnColId = 'host' | 'process' | 'rule' | 'chain' | 'endpoints' | 'network' | 'download' | 'upload' | 'speed' | 'time'
+type ToggleableConnColId = Exclude<ConnColId, 'host'>
 const UNKNOWN_PROCESS_KEY = '__unknown__'
+const CONN_VISIBLE_COLS_KEY = 'billow:conn-visible-cols'
+const DEFAULT_VISIBLE_COLS: Record<ToggleableConnColId, boolean> = {
+  process: true,
+  rule: true,
+  chain: true,
+  endpoints: false,
+  network: false,
+  download: true,
+  upload: true,
+  speed: true,
+  time: true,
+}
+const TOGGLEABLE_COL_ORDER: readonly ToggleableConnColId[] = [
+  'process',
+  'rule',
+  'chain',
+  'endpoints',
+  'network',
+  'download',
+  'upload',
+  'speed',
+  'time',
+]
+const COL_LABELS = computed<Record<ToggleableConnColId, string>>(() => ({
+  process: tr('进程'),
+  rule: tr('规则'),
+  chain: tr('代理链'),
+  endpoints: tr('源/目标 IP'),
+  network: tr('协议类型'),
+  download: tr('下载'),
+  upload: tr('上传'),
+  speed: tr('实时速度'),
+  time: tr('时长'),
+}))
 const SORTS: { id: SortKey; label: string }[] = [
   { id: 'time', get label() { return tr('时间') } },
   { id: 'speed', get label() { return tr('速度') } },
@@ -92,6 +181,7 @@ const ConnectionDetailShell = defineComponent({
   props: {
     open: { type: Boolean, required: true },
     compact: { type: Boolean, default: false },
+    inline: { type: Boolean, default: false },
     title: { type: String, required: true },
     canPrev: { type: Boolean, default: false },
     canNext: { type: Boolean, default: false },
@@ -99,6 +189,74 @@ const ConnectionDetailShell = defineComponent({
   },
   emits: ['close', 'prev', 'next', 'keydown'],
   setup(shellProps, { emit, slots }) {
+    const renderAside = (layout: 'split' | 'drawer') =>
+      h(
+        'aside',
+        {
+          class: layout === 'split' ? 'conn-inspector-panel conn-inspector-split' : 'modal conn-inspector-panel',
+          role: 'complementary',
+          'aria-label': shellProps.title,
+          tabindex: '-1',
+          'data-testid': layout === 'split' ? 'connection-inspector' : undefined,
+          'data-inspector-layout': layout,
+          onKeydown: (event: KeyboardEvent) => emit('keydown', event),
+        },
+        [
+          h('header', { class: 'modal-head conn-inspector-head' }, [
+            h('h2', { class: 'conn-inspector-title' }, shellProps.title),
+            h('div', { class: 'conn-inspector-nav' }, [
+              shellProps.positionLabel
+                ? h(
+                    'span',
+                    { class: 'muted small mono conn-inspector-pos', 'data-testid': 'inspector-position' },
+                    shellProps.positionLabel,
+                  )
+                : null,
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'icon-btn sm',
+                  disabled: !shellProps.canPrev,
+                  'aria-label': tr('上一条连接'),
+                  title: tr('上一条连接 (↑)'),
+                  'data-testid': 'inspector-prev',
+                  onClick: () => emit('prev'),
+                },
+                [h(Icon, { name: 'up', size: 14 })],
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'icon-btn sm',
+                  disabled: !shellProps.canNext,
+                  'aria-label': tr('下一条连接'),
+                  title: tr('下一条连接 (↓)'),
+                  'data-testid': 'inspector-next',
+                  onClick: () => emit('next'),
+                },
+                [h(Icon, { name: 'down', size: 14 })],
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'icon-btn sm',
+                  'aria-label': tr('关闭'),
+                  title: tr('关闭 (Esc)'),
+                  'data-testid': 'inspector-close',
+                  onClick: () => emit('close'),
+                },
+                [h(Icon, { name: 'x', size: 16 })],
+              ),
+            ]),
+          ]),
+          h('div', { class: 'modal-body' }, slots.default ? slots.default() : []),
+          slots.footer ? h('footer', { class: 'modal-foot' }, slots.footer()) : null,
+        ],
+      )
+
     return () => {
       if (shellProps.compact) {
         return h(
@@ -111,6 +269,9 @@ const ConnectionDetailShell = defineComponent({
           slots,
         )
       }
+      if (shellProps.inline) {
+        return shellProps.open ? renderAside('split') : null
+      }
       return h(Teleport, { to: 'body' }, [
         h(Transition, { name: 'conn-inspector-slide', appear: true }, () =>
           shellProps.open
@@ -119,73 +280,9 @@ const ConnectionDetailShell = defineComponent({
                 {
                   class: 'conn-inspector-layer',
                   'data-testid': 'connection-inspector',
+                  'data-inspector-layout': 'drawer',
                 },
-                [
-                  h(
-                    'aside',
-                    {
-                      class: 'modal conn-inspector-panel',
-                      role: 'complementary',
-                      'aria-label': shellProps.title,
-                      tabindex: '-1',
-                      onKeydown: (event: KeyboardEvent) => emit('keydown', event),
-                    },
-                    [
-                      h('header', { class: 'modal-head conn-inspector-head' }, [
-                        h('h2', { class: 'conn-inspector-title' }, shellProps.title),
-                        h('div', { class: 'conn-inspector-nav' }, [
-                          shellProps.positionLabel
-                            ? h(
-                                'span',
-                                { class: 'muted small mono conn-inspector-pos', 'data-testid': 'inspector-position' },
-                                shellProps.positionLabel,
-                              )
-                            : null,
-                          h(
-                            'button',
-                            {
-                              type: 'button',
-                              class: 'icon-btn sm',
-                              disabled: !shellProps.canPrev,
-                              'aria-label': tr('上一条连接'),
-                              title: tr('上一条连接 (↑)'),
-                              'data-testid': 'inspector-prev',
-                              onClick: () => emit('prev'),
-                            },
-                            [h(Icon, { name: 'up', size: 14 })],
-                          ),
-                          h(
-                            'button',
-                            {
-                              type: 'button',
-                              class: 'icon-btn sm',
-                              disabled: !shellProps.canNext,
-                              'aria-label': tr('下一条连接'),
-                              title: tr('下一条连接 (↓)'),
-                              'data-testid': 'inspector-next',
-                              onClick: () => emit('next'),
-                            },
-                            [h(Icon, { name: 'down', size: 14 })],
-                          ),
-                          h(
-                            'button',
-                            {
-                              type: 'button',
-                              class: 'icon-btn sm',
-                              'aria-label': tr('关闭'),
-                              title: tr('关闭 (Esc)'),
-                              'data-testid': 'inspector-close',
-                              onClick: () => emit('close'),
-                            },
-                            [h(Icon, { name: 'x', size: 16 })],
-                          ),
-                        ]),
-                      ]),
-                      h('div', { class: 'modal-body' }, slots.default ? slots.default() : []),
-                      slots.footer ? h('footer', { class: 'modal-foot' }, slots.footer()) : null,
-                    ],
-                  ),
-                ],
+                [renderAside('drawer')],
               )
             : null,
         ),
@@ -210,19 +307,81 @@ function writeConnFiltersOpen(open: boolean) {
   }
 }
 
+function readVisibleCols(): Record<ToggleableConnColId, boolean> {
+  const base = { ...DEFAULT_VISIBLE_COLS }
+  try {
+    const raw = localStorage.getItem(CONN_VISIBLE_COLS_KEY)
+    if (!raw) return base
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    for (const id of TOGGLEABLE_COL_ORDER) {
+      if (typeof parsed[id] === 'boolean') base[id] = parsed[id] as boolean
+    }
+  } catch {
+    /* ignore malformed preference */
+  }
+  return base
+}
+
+function writeVisibleCols(cols: Record<ToggleableConnColId, boolean>) {
+  try {
+    localStorage.setItem(CONN_VISIBLE_COLS_KEY, JSON.stringify(cols))
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+const visibleCols = reactive<Record<ToggleableConnColId, boolean>>(readVisibleCols())
+const columnsMenuOpen = ref(false)
+const columnsAnchorRef = ref<HTMLElement | null>(null)
+
+function isColVisible(id: ToggleableConnColId): boolean {
+  return visibleCols[id]
+}
+
+function toggleColVisible(id: ToggleableConnColId) {
+  visibleCols[id] = !visibleCols[id]
+  writeVisibleCols({ ...visibleCols })
+}
+
+function resetVisibleCols() {
+  for (const id of TOGGLEABLE_COL_ORDER) visibleCols[id] = DEFAULT_VISIBLE_COLS[id]
+  writeVisibleCols({ ...visibleCols })
+}
+
+const hasCustomVisibleCols = computed(() =>
+  TOGGLEABLE_COL_ORDER.some((id) => visibleCols[id] !== DEFAULT_VISIBLE_COLS[id]),
+)
+
+const ALL_COL_IDS: readonly ConnColId[] = [
+  'host',
+  'process',
+  'rule',
+  'chain',
+  'endpoints',
+  'network',
+  'download',
+  'upload',
+  'speed',
+  'time',
+]
+
 const connCols = useColumnResize('connections', [
-  { id: 'host', defaultWidth: 256, minWidth: 150, maxWidth: 680 },
+  { id: 'host', defaultWidth: 230, minWidth: 150, maxWidth: 680 },
   { id: 'process', defaultWidth: 88, minWidth: 64, maxWidth: 360 },
   { id: 'rule', defaultWidth: 136, minWidth: 84, maxWidth: 480 },
-  { id: 'chain', defaultWidth: 172, minWidth: 110, maxWidth: 640 },
-  { id: 'speed', defaultWidth: 96, minWidth: 74, maxWidth: 220 },
-  { id: 'time', defaultWidth: 56, minWidth: 48, maxWidth: 180 },
+  { id: 'chain', defaultWidth: 164, minWidth: 110, maxWidth: 640 },
+  { id: 'endpoints', defaultWidth: 156, minWidth: 100, maxWidth: 420 },
+  { id: 'network', defaultWidth: 96, minWidth: 68, maxWidth: 220 },
+  { id: 'download', defaultWidth: 84, minWidth: 68, maxWidth: 200 },
+  { id: 'upload', defaultWidth: 84, minWidth: 68, maxWidth: 200 },
+  { id: 'speed', defaultWidth: 92, minWidth: 74, maxWidth: 220 },
+  { id: 'time', defaultWidth: 58, minWidth: 48, maxWidth: 180 },
 ], {
   measure: () => {
     const head = tableScroll.value
     if (!head) return {}
     return Object.fromEntries(
-      ['host', 'process', 'rule', 'chain', 'speed', 'time'].map((id) => [
+      ALL_COL_IDS.map((id) => [
         id,
         head.querySelector(`[data-testid="col-resize-${id}"]`)?.parentElement?.getBoundingClientRect().width ?? 0,
       ]),
@@ -235,23 +394,46 @@ const connCols = useColumnResize('connections', [
  * `.col-process` via `@container` never shifts `<col>` indices in WebKit) while
  * the host column absorbs all remaining width.
  */
-const connColStyle = (id: 'host' | 'process' | 'rule' | 'chain' | 'speed' | 'time') => {
+const connColStyle = (id: ConnColId) => {
   if (connCols.customized.value) return { width: `${connCols.widths[id]}px` }
   return undefined
 }
 
+const batchMode = ref(false)
+const selectedConnIds = ref<Set<string>>(new Set())
+
+const tableColSpan = computed(() => {
+  let count = 2 // host + action
+  if (batchMode.value) count += 1
+  for (const id of TOGGLEABLE_COL_ORDER) {
+    if (visibleCols[id]) count += 1
+  }
+  return count
+})
+
 const connTableStyle = computed(() => {
   if (!connCols.customized.value) return undefined
-  const total =
-    connCols.widths.host +
-    connCols.widths.process +
-    connCols.widths.rule +
-    connCols.widths.chain +
-    connCols.widths.speed +
-    connCols.widths.time +
-    36
+  let total = connCols.widths.host + 36
+  if (batchMode.value) total += 34
+  for (const id of TOGGLEABLE_COL_ORDER) {
+    if (visibleCols[id]) total += connCols.widths[id]
+  }
   return { '--conn-table-w': `${total}px` }
 })
+
+const windowWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1024)
+const splitInspector = computed(() => !props.compact && windowWidth.value >= 1100)
+
+function onWindowResize() {
+  if (typeof window !== 'undefined') windowWidth.value = window.innerWidth
+}
+
+function onColumnsOutsideClick(event: MouseEvent) {
+  if (!columnsMenuOpen.value) return
+  const target = event.target as Node | null
+  if (target && columnsAnchorRef.value?.contains(target)) return
+  columnsMenuOpen.value = false
+}
 
 const tab = ref<ConnTab>('active')
 const viewMode = ref<ViewMode>('details')
@@ -260,6 +442,8 @@ const protocolFilter = ref<ConnectionProtocolFilter>('all')
 const activeOnly = ref(false)
 const quickProcess = ref<string | null>(null)
 const quickHost = ref<string | null>(null)
+const quickNode = ref<string | null>(null)
+const quickRule = ref<string | null>(null)
 const filtersOpen = ref<boolean>(props.compact ? false : readConnFiltersOpen())
 watch(
   () => props.compact,
@@ -277,6 +461,8 @@ const viewModeOptions = computed<{ id: ViewMode; label: string }[]>(() => [
   { id: 'details', label: tr('明细') },
   { id: 'app', label: tr('按应用') },
   { id: 'domain', label: tr('按域名') },
+  { id: 'node', label: tr('按节点') },
+  { id: 'rule', label: tr('按规则') },
 ])
 
 /** Phones narrower than the group scroll it sideways; a new choice, and an outbound filter in force, stay visible. */
@@ -366,6 +552,8 @@ const frozenRates = shallowRef(new Map<string, { up: number; down: number }>())
 const frozenTotal = ref(0)
 const frozenUp = ref<number | null>(null)
 const frozenDown = ref<number | null>(null)
+const frozenUpSpeed = ref(0)
+const frozenDownSpeed = ref(0)
 const selecting = ref<string | null>(null)
 const selectedLast = shallowRef<(ConnectionRow & { closed_at_ms?: number }) | null>(null)
 const selectedAt = ref(Date.now())
@@ -464,6 +652,8 @@ function pause() {
   frozenTotal.value = snap.value.connection_total || snap.value.connections.length
   frozenUp.value = snap.value.upload_total
   frozenDown.value = snap.value.download_total
+  frozenUpSpeed.value = liveTotalSpeed.value.up
+  frozenDownSpeed.value = liveTotalSpeed.value.down
   pausedAt.value = Date.now()
   paused.value = true
 }
@@ -498,7 +688,13 @@ const newCount = computed(() => {
   return snap.value.connections.filter((row) => !frozenIds.value.has(idOf(row))).length
 })
 
-const queryTokens = computed(() => splitQueryTokens(query.value))
+const queryClauses = computed(() => parseConnectionQuery(query.value))
+const highlightQuery = computed(() =>
+  queryClauses.value
+    .filter((clause) => !clause.negated && !clause.regex && clause.text)
+    .map((clause) => clause.text)
+    .join(' '),
+)
 
 
 const rejectedPolicies = new Set(['REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE'])
@@ -603,7 +799,9 @@ const hasQuickFilter = computed(
     protocolFilter.value !== 'all' ||
     (tab.value === 'active' && activeOnly.value) ||
     quickProcess.value !== null ||
-    quickHost.value !== null,
+    quickHost.value !== null ||
+    quickNode.value !== null ||
+    quickRule.value !== null,
 )
 
 const quickFilterCount = computed(() => {
@@ -612,6 +810,8 @@ const quickFilterCount = computed(() => {
   if (tab.value === 'active' && activeOnly.value) count += 1
   if (quickProcess.value !== null) count += 1
   if (quickHost.value !== null) count += 1
+  if (quickNode.value !== null) count += 1
+  if (quickRule.value !== null) count += 1
   return count
 })
 
@@ -650,9 +850,17 @@ interface ActiveFilterChip {
 const activeMobileFilterChips = computed<ActiveFilterChip[]>(() => {
   const chips: ActiveFilterChip[] = []
   if (viewMode.value !== 'details') {
+    const label =
+      viewMode.value === 'app'
+        ? tr('按应用')
+        : viewMode.value === 'domain'
+          ? tr('按域名')
+          : viewMode.value === 'node'
+            ? tr('按节点')
+            : tr('按规则')
     chips.push({
       id: 'view-mode',
-      label: viewMode.value === 'app' ? tr('按应用') : tr('按域名'),
+      label,
       clear: () => {
         viewMode.value = 'details'
       },
@@ -694,16 +902,40 @@ const activeMobileFilterChips = computed<ActiveFilterChip[]>(() => {
       },
     })
   }
+  if (quickNode.value !== null) {
+    chips.push({
+      id: 'node',
+      label: `${tr('节点')}: ${quickNode.value}`,
+      clear: () => {
+        quickNode.value = null
+      },
+    })
+  }
+  if (quickRule.value !== null) {
+    chips.push({
+      id: 'rule',
+      label: `${tr('规则')}: ${quickRule.value}`,
+      clear: () => {
+        quickRule.value = null
+      },
+    })
+  }
   return chips
 })
 
+function exitNodeOf(row: ConnectionRow): string {
+  return (row.outbound || hopsOf(row)[hopsOf(row).length - 1] || 'DIRECT').trim()
+}
+
 const sortedRows = computed(() => {
-  const tokens = queryTokens.value
+  const clauses = queryClauses.value
   const route = routeFilter.value
   const protocol = protocolFilter.value
   const onlyActive = tab.value === 'active' && activeOnly.value
   const proc = quickProcess.value
   const host = quickHost.value
+  const node = quickNode.value
+  const rule = quickRule.value
   const list = sourceRows.value.filter((row) => {
     if (route !== 'all' && connectionRoute(row) !== route) return false
     if (protocol !== 'all' && networkOf(row) !== protocol) return false
@@ -720,10 +952,15 @@ const sortedRows = computed(() => {
       }
     }
     if (host && (row.host || '').trim() !== host) return false
-    if (!tokens.length) return true
-    return matchesTokens(
-      `${row.host} ${row.destination} ${row.process} ${ruleKindSearchText(row.rule, row.rule_payload)} ${row.rule_payload} ${payloadOf(row)} ${hopsOf(row).join(' ')} ${row.network} ${row.conn_type}`,
-      tokens,
+    if (node && exitNodeOf(row) !== node) return false
+    if (rule) {
+      const rowRule = row.rule ? ruleText(row) : tr('无规则')
+      if (rowRule !== rule) return false
+    }
+    if (!clauses.length) return true
+    return matchesConnectionQuery(
+      `${row.host} ${row.destination} ${row.source} ${row.process} ${ruleKindSearchText(row.rule, row.rule_payload)} ${row.rule_payload} ${payloadOf(row)} ${hopsOf(row).join(' ')} ${row.outbound} ${row.network} ${row.conn_type}`,
+      clauses,
     )
   })
   const dir = sortDir.value === 'asc' ? -1 : 1
@@ -817,7 +1054,7 @@ const sortedAggregatedRows = computed<AggregatedConnectionRow[]>(() => {
       key = proc || UNKNOWN_PROCESS_KEY
       label = proc || tr('未知进程')
       filterValue = proc || UNKNOWN_PROCESS_KEY
-    } else {
+    } else if (mode === 'domain') {
       const host = (row.host || '').trim()
       const fallback = extractEndpointIp(row.destination)?.ip || row.destination.trim()
       const name = host || fallback || '—'
@@ -825,6 +1062,17 @@ const sortedAggregatedRows = computed<AggregatedConnectionRow[]>(() => {
       key = host ? `host:${host}` : `dest:${name}`
       label = name
       filterValue = name
+    } else if (mode === 'node') {
+      const exit = exitNodeOf(row)
+      key = `node:${exit}`
+      label = exit
+      filterValue = exit
+    } else {
+      const ruleLbl = row.rule ? ruleText(row) : tr('无规则')
+      unknown = !row.rule
+      key = `rule:${ruleLbl}`
+      label = ruleLbl
+      filterValue = ruleLbl
     }
     let bucket = buckets.get(key)
     if (!bucket) {
@@ -917,22 +1165,99 @@ function selectAggregate(item: AggregatedConnectionRow) {
   aggHoverOrder.value = []
   const mode = viewMode.value
   viewMode.value = 'details'
+  quickProcess.value = null
+  quickHost.value = null
+  quickNode.value = null
+  quickRule.value = null
   if (mode === 'app') {
     quickProcess.value = item.filterValue
-    quickHost.value = null
     if (!props.compact) filtersOpen.value = true
   } else if (mode === 'domain') {
     if (item.hasHost) {
       quickHost.value = item.filterValue
-      quickProcess.value = null
       if (!props.compact) filtersOpen.value = true
     } else {
       query.value = item.filterValue
-      quickHost.value = null
-      quickProcess.value = null
     }
+  } else if (mode === 'node') {
+    quickNode.value = item.filterValue
+  } else if (mode === 'rule') {
+    quickRule.value = item.filterValue
   }
 }
+
+const aggColumnHeader = computed(() => {
+  if (viewMode.value === 'app') return tr('进程')
+  if (viewMode.value === 'domain') return tr('域名')
+  if (viewMode.value === 'node') return tr('节点 / 出站')
+  return tr('规则')
+})
+
+function toggleBatchMode() {
+  batchMode.value = !batchMode.value
+  if (!batchMode.value) selectedConnIds.value = new Set()
+}
+
+function toggleSelectConn(id: string) {
+  if (!id) return
+  const next = new Set(selectedConnIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  selectedConnIds.value = next
+}
+
+const selectableRowIds = computed(() => rows.value.map((r) => r.id).filter(Boolean))
+const allVisibleSelected = computed(
+  () => selectableRowIds.value.length > 0 && selectableRowIds.value.every((id) => selectedConnIds.value.has(id)),
+)
+
+function toggleSelectAllConns() {
+  const next = new Set(selectedConnIds.value)
+  if (allVisibleSelected.value) {
+    selectableRowIds.value.forEach((id) => next.delete(id))
+  } else {
+    selectableRowIds.value.forEach((id) => next.add(id))
+  }
+  selectedConnIds.value = next
+}
+
+async function closeSelectedConnections() {
+  const ids = [...selectedConnIds.value].filter(Boolean)
+  if (!ids.length) return
+  selectedConnIds.value = new Set()
+  clearArmedClose()
+  const result = await store.closeConnections(ids)
+  if (result && paused.value) {
+    const closed = new Set(ids)
+    const live = new Set(result.connections.map((row) => idOf(row)))
+    const before = frozenRows.value.length
+    const nextRows = frozenRows.value.filter((row) => !closed.has(row.id) || live.has(idOf(row)))
+    const removed = before - nextRows.length
+    frozenRows.value = nextRows
+    frozenIds.value = new Set(nextRows.map(idOf))
+    if (removed > 0) {
+      frozenTotal.value = Math.max(nextRows.length, frozenTotal.value - removed)
+    }
+  }
+  if (!rows.value.length) batchMode.value = false
+}
+
+watch(
+  [tab, viewMode, () => snap.value.connected],
+  ([t, mode, connected]) => {
+    if (t !== 'active' || mode !== 'details' || !connected) {
+      batchMode.value = false
+      selectedConnIds.value = new Set()
+    }
+  },
+)
+
+watch(selectableRowIds, (ids) => {
+  if (!selectedConnIds.value.size) return
+  const valid = new Set(ids)
+  const next = new Set([...selectedConnIds.value].filter((id) => valid.has(id)))
+  if (next.size !== selectedConnIds.value.size) selectedConnIds.value = next
+})
 
 const tableScroll = ref<HTMLElement | null>(null)
 const cardScroll = ref<HTMLElement | null>(null)
@@ -1045,6 +1370,8 @@ function applyDiagnosticTarget() {
   activeOnly.value = false
   quickProcess.value = null
   quickHost.value = null
+  quickNode.value = null
+  quickRule.value = null
 }
 
 async function restoreReturnContext() {
@@ -1213,6 +1540,8 @@ function syncInspectorLayer() {
 watch([() => props.compact, selecting], syncInspectorLayer, { flush: 'post' })
 
 onMounted(() => {
+  window.addEventListener('resize', onWindowResize)
+  document.addEventListener('click', onColumnsOutsideClick)
   void nextTick(() => restoreReturnContext())
   syncInspectorLayer()
 })
@@ -1229,6 +1558,8 @@ function flushPendingRevokes() {
 }
 
 onBeforeUnmount(() => {
+  window.removeEventListener('resize', onWindowResize)
+  document.removeEventListener('click', onColumnsOutsideClick)
   clearArmedClose()
   flushPendingRevokes()
   cardObserver?.disconnect()
@@ -1267,7 +1598,7 @@ watch(aggTableScroll, (el) => {
 })
 watch(aggCardScroll, (el) => aggCards.measure(el))
 watch(
-  [query, routeFilter, protocolFilter, activeOnly, quickProcess, quickHost, sortKey, sortDir, aggSortKey, aggSortDir, tab, viewMode],
+  [query, routeFilter, protocolFilter, activeOnly, quickProcess, quickHost, quickNode, quickRule, sortKey, sortDir, aggSortKey, aggSortDir, tab, viewMode],
   () => {
     clearArmedClose()
     hoverOrder.value = hoverHold.value && tab.value === 'active' && !paused.value ? sortedRows.value.map(idOf) : []
@@ -1290,6 +1621,20 @@ const displayTotal = computed(() =>
 )
 const displayUp = computed(() => (paused.value ? frozenUp.value : snap.value.upload_total))
 const displayDown = computed(() => (paused.value ? frozenDown.value : snap.value.download_total))
+const liveTotalSpeed = computed(() => {
+  let down = 0
+  let up = 0
+  for (const r of rates.value.values()) {
+    down += r.down
+    up += r.up
+  }
+  return {
+    down: snap.value.download ?? down,
+    up: snap.value.upload ?? up,
+  }
+})
+const displayDownSpeed = computed(() => (paused.value ? frozenDownSpeed.value : liveTotalSpeed.value.down))
+const displayUpSpeed = computed(() => (paused.value ? frozenUpSpeed.value : liveTotalSpeed.value.up))
 const hiddenRows = computed(() =>
   tab.value === 'active' ? Math.max(0, displayTotal.value - activeSourceRows.value.length) : 0,
 )
@@ -1386,6 +1731,8 @@ watch(
     activeOnly.value = false
     quickProcess.value = null
     quickHost.value = null
+    quickNode.value = null
+    quickRule.value = null
     returnNotice.value = null
     ctxMenu.value = null
     resume()
@@ -1917,6 +2264,8 @@ function resetFilters() {
   activeOnly.value = false
   quickProcess.value = null
   quickHost.value = null
+  quickNode.value = null
+  quickRule.value = null
   if (props.compact) viewMode.value = 'details'
 }
 
@@ -2392,7 +2741,7 @@ function onMore(item: MenuItem) {
       class="conn-toolbar"
       :class="{ 'is-compact': compact }"
       data-testid="connection-toolbar"
-      :placeholder="compact ? tr('搜索') : tr('搜索连接')"
+      :placeholder="compact ? tr('搜索（-排除 /正则/）') : tr('搜索连接（支持 -排除 /正则/）')"
       :search-label="tr('按主机、进程、规则或节点筛选')"
       :count="searchCount"
       menu-in-back-bar
@@ -2411,6 +2760,7 @@ function onMore(item: MenuItem) {
           ref="scopeGroup"
           v-drag-scroll
           class="conn-scope"
+          :class="{ 'is-compact-scope': compact }"
           role="group"
           :aria-label="tr('状态与出站筛选')"
           aria-describedby="connection-summary"
@@ -2419,15 +2769,17 @@ function onMore(item: MenuItem) {
           <Segmented
             :model-value="tab"
             :options="tabOptions"
+            :block="compact"
             size="sm"
             :label="tr('连接范围')"
             data-testid="connection-tab"
             @update:model-value="setTab"
           />
-          <span class="conn-scope-sep" aria-hidden="true" />
+          <span v-if="!compact" class="conn-scope-sep" aria-hidden="true" />
           <Segmented
             v-model="routeFilter"
             :options="routeOptions"
+            :block="compact"
             size="sm"
             :label="tr('出站分流筛选')"
             data-testid="connection-route-filter"
@@ -2460,6 +2812,67 @@ function onMore(item: MenuItem) {
       </template>
       <template #actions>
         <button
+          v-if="showToolbar && tab === 'active' && viewMode === 'details' && rows.length > 0"
+          type="button"
+          class="btn ghost sm tool-btn"
+          :class="{ active: batchMode }"
+          :aria-pressed="batchMode"
+          :title="batchMode ? tr('退出多选') : tr('多选批量关闭')"
+          data-testid="toggle-conn-batch"
+          @click="toggleBatchMode"
+        >
+          <Icon name="list" :size="14" />
+          <span v-if="!compact" class="filter-toggle-label">{{ batchMode ? tr('完成') : tr('多选') }}</span>
+        </button>
+        <div
+          v-if="showToolbar && !compact && viewMode === 'details'"
+          ref="columnsAnchorRef"
+          class="conn-cols-anchor"
+          @keydown.esc.stop.prevent="columnsMenuOpen = false"
+        >
+          <button
+            type="button"
+            class="btn ghost sm tool-btn"
+            :class="{ active: columnsMenuOpen || hasCustomVisibleCols }"
+            :aria-expanded="columnsMenuOpen"
+            :aria-label="tr('显示列')"
+            :title="tr('选择显示列')"
+            data-testid="conn-columns-toggle"
+            @click.stop="columnsMenuOpen = !columnsMenuOpen"
+          >
+            <Icon name="sliders" :size="14" />
+            <span class="filter-toggle-label">{{ tr('列') }}</span>
+          </button>
+          <div
+            v-if="columnsMenuOpen"
+            class="conn-columns-popover"
+            role="dialog"
+            :aria-label="tr('显示列')"
+            data-testid="conn-columns-popover"
+            @click.stop
+          >
+            <div class="conn-columns-head">
+              <strong class="small">{{ tr('显示列') }}</strong>
+              <button
+                v-if="hasCustomVisibleCols"
+                type="button"
+                class="link-btn small"
+                data-testid="conn-cols-reset-visible"
+                @click="resetVisibleCols"
+              >{{ tr('恢复默认') }}</button>
+            </div>
+            <label v-for="colId in TOGGLEABLE_COL_ORDER" :key="colId" class="conn-col-option">
+              <input
+                type="checkbox"
+                :checked="visibleCols[colId]"
+                :data-testid="`conn-col-toggle-${colId}`"
+                @change="toggleColVisible(colId)"
+              />
+              <span>{{ COL_LABELS[colId] }}</span>
+            </label>
+          </div>
+        </div>
+        <button
           v-if="showToolbar && hasFilterTrigger"
           type="button"
           class="btn ghost sm tool-btn filter-drawer-toggle conn-filter-toggle"
@@ -2485,6 +2898,96 @@ function onMore(item: MenuItem) {
         > {{ tr('重置') }} </button>
       </template>
     </PageToolbar>
+
+    <div
+      v-if="snap.connected && showToolbar"
+      class="conn-session-summary small muted"
+      role="status"
+      data-testid="conn-session-summary"
+    >
+      <span class="conn-session-metric mono" data-testid="conn-session-count">
+        <template v-if="tab === 'active'">
+          {{ isFiltered ? tr('筛选 {0} / {1} 活跃', { 0: rows.length, 1: displayTotal }) : tr('{0} 活跃', { 0: displayTotal }) }}
+        </template>
+        <template v-else>
+          {{ isFiltered ? tr('筛选 {0} / {1} 已关闭', { 0: rows.length, 1: closedRows.length }) : tr('{0} 已关闭', { 0: closedRows.length }) }}
+        </template>
+      </span>
+      <span v-if="tab === 'active'" class="conn-session-sep" aria-hidden="true">·</span>
+      <span v-if="tab === 'active'" class="conn-session-metric mono" data-testid="conn-session-speed">
+        ↓ {{ formatSpeed(displayDownSpeed) }} · ↑ {{ formatSpeed(displayUpSpeed) }}
+      </span>
+      <span class="conn-session-sep" aria-hidden="true">·</span>
+      <span class="conn-session-metric mono" data-testid="conn-session-totals">
+        {{ tr('累计') }} ↓ {{ formatBytes(displayDown) }} · ↑ {{ formatBytes(displayUp) }}
+      </span>
+    </div>
+
+    <div
+      v-if="!compact && showToolbar && (quickNode || quickRule)"
+      class="conn-active-chips"
+      role="region"
+      :aria-label="tr('当前下钻筛选')"
+      data-testid="conn-drilldown-chips"
+    >
+      <button
+        v-if="quickNode"
+        type="button"
+        class="chip-btn conn-active-chip active"
+        data-testid="conn-active-chip-node"
+        @click="quickNode = null"
+      >
+        <span class="conn-quick-label">{{ tr('节点') }}: {{ quickNode }}</span>
+        <Icon name="x" :size="12" />
+      </button>
+      <button
+        v-if="quickRule"
+        type="button"
+        class="chip-btn conn-active-chip active"
+        data-testid="conn-active-chip-rule"
+        @click="quickRule = null"
+      >
+        <span class="conn-quick-label">{{ tr('规则') }}: {{ quickRule }}</span>
+        <Icon name="x" :size="12" />
+      </button>
+    </div>
+
+    <div
+      v-if="batchMode && snap.connected && tab === 'active' && viewMode === 'details'"
+      class="conn-batch-bar"
+      role="region"
+      :aria-label="tr('批量关闭连接')"
+      data-testid="conn-batch-bar"
+    >
+      <button
+        type="button"
+        class="btn ghost sm"
+        data-testid="conn-batch-select-all"
+        @click="toggleSelectAllConns"
+      >
+        {{ allVisibleSelected ? tr('取消全选') : tr('全选当前') }}
+      </button>
+      <span class="muted small mono" data-testid="conn-batch-count">{{ tr('已选 {0} 条', { 0: selectedConnIds.size }) }}</span>
+      <span class="grow" />
+      <button
+        type="button"
+        class="btn danger sm"
+        :disabled="selectedConnIds.size === 0"
+        data-testid="conn-batch-close"
+        @click="closeSelectedConnections"
+      >
+        <Icon name="x" :size="13" />
+        {{ tr('关闭已选') }}
+      </button>
+      <button
+        type="button"
+        class="btn ghost sm"
+        data-testid="conn-batch-done"
+        @click="toggleBatchMode"
+      >
+        {{ tr('完成') }}
+      </button>
+    </div>
 
     <span id="connection-summary" class="sr-only" data-testid="connection-summary">
       <template v-if="!snap.connected">{{ tr('未连接') }}</template>
@@ -2698,6 +3201,8 @@ function onMore(item: MenuItem) {
       {{ tr('内核仅返回前 {0} 条连接，共 {1} 条', { 0: activeSourceRows.length, 1: displayTotal }) }}
     </p>
 
+    <div class="conn-workspace" :class="{ 'is-split': splitInspector && selecting !== null }">
+      <div class="conn-main-pane">
     <EmptyState v-if="!snap.connected" compact variant="unavailable" icon="activity" :title="tr('未连接')" :description="tr('连接后这里会实时显示经过 Billow 的连接。')">
       <template #action>
         <button
@@ -2760,7 +3265,7 @@ function onMore(item: MenuItem) {
       <table class="table virtual conn-agg-table-inner">
         <thead>
           <tr>
-            <th class="col-agg-name">{{ viewMode === 'app' ? tr('进程') : tr('域名') }}</th>
+            <th class="col-agg-name">{{ aggColumnHeader }}</th>
             <th class="num col-agg-count" :aria-sort="ariaAggSortOf('count')">
               <button type="button" class="th-sort num" :class="{ active: aggSortKey === 'count' }" data-testid="agg-sort-count" @click="toggleAggSort('count')">
                 {{ tr('连接数') }}
@@ -2915,16 +3420,29 @@ function onMore(item: MenuItem) {
     >
       <table class="table virtual resizable-table" :class="{ 'custom-cols': connCols.customized.value }" :style="connTableStyle">
         <colgroup>
+          <col v-if="batchMode" class="col-select" :style="{ width: '34px' }" />
           <col class="col-host" :style="connColStyle('host')" />
-          <col class="col-process" :style="connColStyle('process')" />
-          <col class="col-rule" :style="connColStyle('rule')" />
-          <col class="col-chain" :style="connColStyle('chain')" />
-          <col class="col-speed" :style="connColStyle('speed')" />
-          <col class="col-time" :style="connColStyle('time')" />
+          <col v-if="isColVisible('process')" class="col-process" :style="connColStyle('process')" />
+          <col v-if="isColVisible('rule')" class="col-rule" :style="connColStyle('rule')" />
+          <col v-if="isColVisible('chain')" class="col-chain" :style="connColStyle('chain')" />
+          <col v-if="isColVisible('endpoints')" class="col-endpoints" :style="connColStyle('endpoints')" />
+          <col v-if="isColVisible('network')" class="col-network" :style="connColStyle('network')" />
+          <col v-if="isColVisible('download')" class="col-download" :style="connColStyle('download')" />
+          <col v-if="isColVisible('upload')" class="col-upload" :style="connColStyle('upload')" />
+          <col v-if="isColVisible('speed')" class="col-speed" :style="connColStyle('speed')" />
+          <col v-if="isColVisible('time')" class="col-time" :style="connColStyle('time')" />
           <col class="col-action" :style="connCols.customized.value ? { width: '36px' } : undefined" />
         </colgroup>
         <thead @contextmenu="openHeadMenu">
           <tr>
+            <th v-if="batchMode" class="col-select">
+              <input
+                type="checkbox"
+                :checked="allVisibleSelected"
+                :aria-label="allVisibleSelected ? tr('取消全选') : tr('全选当前')"
+                @change="toggleSelectAllConns"
+              />
+            </th>
             <th class="col-host" :aria-sort="ariaSortOf('host')">
               <button type="button" class="th-sort" :class="{ active: sortKey === 'host' }" @click="toggleColumnSort('host')"> {{ tr('主机') }} <Icon v-if="sortKey === 'host'" :name="sortDir === 'asc' ? 'up' : 'down'" :size="11" />
               </button>
@@ -2940,7 +3458,7 @@ function onMore(item: MenuItem) {
                 @click.stop
               />
             </th>
-            <th class="col-process"> {{ tr('进程') }} <span
+            <th v-if="isColVisible('process')" class="col-process"> {{ tr('进程') }} <span
                 class="col-resizer"
                 :class="{ active: connCols.resizingId.value === 'process' }"
                 role="separator"
@@ -2952,7 +3470,7 @@ function onMore(item: MenuItem) {
                 @click.stop
               />
             </th>
-            <th class="col-rule"> {{ tr('规则') }} <span
+            <th v-if="isColVisible('rule')" class="col-rule"> {{ tr('规则') }} <span
                 class="col-resizer"
                 :class="{ active: connCols.resizingId.value === 'rule' }"
                 role="separator"
@@ -2964,7 +3482,7 @@ function onMore(item: MenuItem) {
                 @click.stop
               />
             </th>
-            <th class="col-chain"> {{ tr('代理链') }} <span
+            <th v-if="isColVisible('chain')" class="col-chain"> {{ tr('代理链') }} <span
                 class="col-resizer"
                 :class="{ active: connCols.resizingId.value === 'chain' }"
                 role="separator"
@@ -2976,7 +3494,77 @@ function onMore(item: MenuItem) {
                 @click.stop
               />
             </th>
-            <th class="num col-speed" :aria-sort="ariaSortOf(tab === 'closed' ? 'time' : 'speed')">
+            <th v-if="isColVisible('endpoints')" class="col-endpoints"> {{ tr('源/目标 IP') }} <span
+                class="col-resizer"
+                :class="{ active: connCols.resizingId.value === 'endpoints' }"
+                role="separator"
+                aria-orientation="vertical"
+                :title="tr('拖拽调整列宽，双击恢复默认')"
+                data-testid="col-resize-endpoints"
+                @pointerdown="connCols.startResize('endpoints', $event)"
+                @dblclick="connCols.resetColumn('endpoints', $event)"
+                @click.stop
+              />
+            </th>
+            <th v-if="isColVisible('network')" class="col-network"> {{ tr('协议类型') }} <span
+                class="col-resizer"
+                :class="{ active: connCols.resizingId.value === 'network' }"
+                role="separator"
+                aria-orientation="vertical"
+                :title="tr('拖拽调整列宽，双击恢复默认')"
+                data-testid="col-resize-network"
+                @pointerdown="connCols.startResize('network', $event)"
+                @dblclick="connCols.resetColumn('network', $event)"
+                @click.stop
+              />
+            </th>
+            <th v-if="isColVisible('download')" class="num col-download" :aria-sort="ariaSortOf('download')">
+              <button
+                type="button"
+                class="th-sort num"
+                :class="{ active: sortKey === 'download' }"
+                data-testid="col-sort-download"
+                @click="toggleColumnSort('download')"
+              >
+                {{ tr('下载') }}
+                <Icon v-if="sortKey === 'download'" :name="sortDir === 'asc' ? 'up' : 'down'" :size="11" />
+              </button>
+              <span
+                class="col-resizer"
+                :class="{ active: connCols.resizingId.value === 'download' }"
+                role="separator"
+                aria-orientation="vertical"
+                :title="tr('拖拽调整列宽，双击恢复默认')"
+                data-testid="col-resize-download"
+                @pointerdown="connCols.startResize('download', $event)"
+                @dblclick="connCols.resetColumn('download', $event)"
+                @click.stop
+              />
+            </th>
+            <th v-if="isColVisible('upload')" class="num col-upload" :aria-sort="ariaSortOf('upload')">
+              <button
+                type="button"
+                class="th-sort num"
+                :class="{ active: sortKey === 'upload' }"
+                data-testid="col-sort-upload"
+                @click="toggleColumnSort('upload')"
+              >
+                {{ tr('上传') }}
+                <Icon v-if="sortKey === 'upload'" :name="sortDir === 'asc' ? 'up' : 'down'" :size="11" />
+              </button>
+              <span
+                class="col-resizer"
+                :class="{ active: connCols.resizingId.value === 'upload' }"
+                role="separator"
+                aria-orientation="vertical"
+                :title="tr('拖拽调整列宽，双击恢复默认')"
+                data-testid="col-resize-upload"
+                @pointerdown="connCols.startResize('upload', $event)"
+                @dblclick="connCols.resetColumn('upload', $event)"
+                @click.stop
+              />
+            </th>
+            <th v-if="isColVisible('speed')" class="num col-speed" :aria-sort="ariaSortOf(tab === 'closed' ? 'time' : 'speed')">
               <button
                 type="button"
                 class="th-sort num"
@@ -2998,7 +3586,7 @@ function onMore(item: MenuItem) {
                 @click.stop
               />
             </th>
-            <th class="num col-time" :aria-sort="tab === 'active' ? ariaSortOf('time') : undefined">
+            <th v-if="isColVisible('time')" class="num col-time" :aria-sort="tab === 'active' ? ariaSortOf('time') : undefined">
               <button v-if="tab === 'active'" type="button" class="th-sort num" :class="{ active: sortKey === 'time' }" @click="toggleColumnSort('time')"> {{ tr('时长') }} <Icon v-if="sortKey === 'time'" :name="sortDir === 'asc' ? 'up' : 'down'" :size="11" />
               </button>
               <span v-else>{{ tr('历时') }}</span>
@@ -3019,7 +3607,7 @@ function onMore(item: MenuItem) {
         </thead>
         <tbody @pointerenter="onTablePointerEnter" @pointerleave="onTablePointerLeave">
           <tr v-if="table.offset.value" class="v-spacer" aria-hidden="true" :style="{ height: `${table.offset.value}px` }">
-            <td colspan="7" />
+            <td :colspan="tableColSpan" />
           </tr>
           <tr
             v-for="(row, index) in tableRows"
@@ -3035,45 +3623,67 @@ function onMore(item: MenuItem) {
             @keydown.self.enter.prevent="openDetail(row)"
             @keydown.self.space.prevent="openDetail(row)"
           >
+            <td v-if="batchMode" class="col-select" @click.stop>
+              <input
+                type="checkbox"
+                :checked="selectedConnIds.has(row.id)"
+                :disabled="!row.id"
+                :aria-label="tr('选择 {0}', { 0: row.host || row.destination })"
+                :data-testid="`select-conn-${row.id}`"
+                @change="toggleSelectConn(row.id)"
+              />
+            </td>
             <td>
               <div class="cell-host">
                 <span class="ellipsis" :title="row.host || row.destination">
-                  <HighlightText :text="row.host || row.destination" :query="query" />
+                  <HighlightText :text="row.host || row.destination" :query="highlightQuery" />
                 </span>
                 <span class="cell-host-meta">
                   <span class="net">{{ row.network.toUpperCase() || 'TCP' }}</span>
                   <span v-if="row.process" class="cell-host-process muted ellipsis" :title="row.process">
-                    <HighlightText :text="processBasename(row.process)" :query="query" />
+                    <HighlightText :text="processBasename(row.process)" :query="highlightQuery" />
                   </span>
                 </span>
               </div>
             </td>
-            <td class="muted ellipsis col-process" :title="row.process || undefined">
+            <td v-if="isColVisible('process')" class="muted ellipsis col-process" :title="row.process || undefined">
               <template v-if="row.process">
-                <HighlightText :text="row.process" :query="query" />
+                <HighlightText :text="row.process" :query="highlightQuery" />
               </template>
               <template v-else>—</template>
             </td>
-            <td class="conn-rule-cell" :title="ruleText(row)">
+            <td v-if="isColVisible('rule')" class="conn-rule-cell" :title="ruleText(row)">
               <span class="conn-rule-type muted">
-                <HighlightText :text="kindOf(row)" :query="query" />
-              </span><span v-if="row.rule_payload" class="rule-payload-inline"><HighlightText :text="payloadOf(row)" :query="query" /></span>
+                <HighlightText :text="kindOf(row)" :query="highlightQuery" />
+              </span><span v-if="row.rule_payload" class="rule-payload-inline"><HighlightText :text="payloadOf(row)" :query="highlightQuery" /></span>
             </td>
-            <td class="conn-route-cell">
+            <td v-if="isColVisible('chain')" class="conn-route-cell">
               <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold expandable />
               <span
                 v-if="row.rule && (row.rule.toUpperCase() !== 'MATCH' || row.rule_payload || query)"
                 class="cell-route-rule muted ellipsis"
                 :title="ruleText(row)"
               >
-                <HighlightText :text="row.rule_payload ? payloadOf(row) : kindOf(row)" :query="query" />
+                <HighlightText :text="row.rule_payload ? payloadOf(row) : kindOf(row)" :query="highlightQuery" />
               </span>
             </td>
-            <td v-if="tab === 'closed'" class="num mono muted">{{ closedTimeText(row) }}</td>
-            <td v-else class="num">
+            <td v-if="isColVisible('endpoints')" class="mono muted ellipsis col-endpoints" :title="`${row.source} → ${row.destination}`">
+              {{ row.destination || row.source || '—' }}
+            </td>
+            <td v-if="isColVisible('network')" class="mono muted ellipsis col-network">
+              {{ `${row.network.toUpperCase() || 'TCP'}${row.conn_type ? ` · ${row.conn_type}` : ''}` }}
+            </td>
+            <td v-if="isColVisible('download')" class="num mono col-download" data-testid="conn-cell-download">
+              {{ formatBytes(row.download) }}
+            </td>
+            <td v-if="isColVisible('upload')" class="num mono muted col-upload" data-testid="conn-cell-upload">
+              {{ formatBytes(row.upload) }}
+            </td>
+            <td v-if="isColVisible('speed') && tab === 'closed'" class="num mono muted">{{ closedTimeText(row) }}</td>
+            <td v-else-if="isColVisible('speed')" class="num">
               <ConnectionSpeed v-bind="rateOf(row)" />
             </td>
-            <td class="num muted">{{ rowDuration(row) }}</td>
+            <td v-if="isColVisible('time')" class="num muted">{{ rowDuration(row) }}</td>
             <td class="num">
               <button
                 v-if="tab === 'active'"
@@ -3090,7 +3700,7 @@ function onMore(item: MenuItem) {
             </td>
           </tr>
           <tr v-if="table.tail.value" class="v-spacer" aria-hidden="true" :style="{ height: `${table.tail.value}px` }">
-            <td colspan="7" />
+            <td :colspan="tableColSpan" />
           </tr>
         </tbody>
       </table>
@@ -3108,28 +3718,28 @@ function onMore(item: MenuItem) {
           class="card conn"
           tabindex="0"
           data-testid="connection-row"
-          @click="openDetail(row)"
-          @keydown.self.enter.prevent="openDetail(row)"
-          @keydown.self.space.prevent="openDetail(row)"
+          @click="batchMode ? toggleSelectConn(row.id) : openDetail(row)"
+          @keydown.self.enter.prevent="batchMode ? toggleSelectConn(row.id) : openDetail(row)"
+          @keydown.self.space.prevent="batchMode ? toggleSelectConn(row.id) : openDetail(row)"
         >
           <div class="conn-top">
+            <input
+              v-if="batchMode && tab === 'active'"
+              type="checkbox"
+              class="conn-card-check"
+              :checked="selectedConnIds.has(row.id)"
+              :disabled="!row.id"
+              :aria-label="tr('选择 {0}', { 0: row.host || row.destination })"
+              :data-testid="`select-conn-${row.id}`"
+              @click.stop
+              @change="toggleSelectConn(row.id)"
+            />
             <strong class="ellipsis grow conn-host">
-              <HighlightText :text="row.host || row.destination" :query="query" />
+              <HighlightText :text="row.host || row.destination" :query="highlightQuery" />
             </strong>
             <span v-if="tab === 'closed'" class="mono small muted">{{ closedTimeText(row) }}</span>
             <button
-              v-else
-              type="button"
-              class="icon-btn sm conn-close"
-              :class="{ armed: armedCloseId === idOf(row) }"
-              :data-armed="armedCloseId === idOf(row) ? 'true' : undefined"
-              :aria-label="armedCloseId === idOf(row) ? tr('再次点击确认断开 {0}', { 0: row.host || row.destination }) : tr('断开 {0}', { 0: row.host || row.destination })"
-              :title="armedCloseId === idOf(row) ? tr('再次点击确认断开') : tr('断开连接（需二次确认）')"
-              @click.stop="onInlineCloseClick(row)"
-            >
-              <Icon :name="armedCloseId === idOf(row) ? 'check' : 'x'" :size="14" />
-            </button>
-            <button
+              v-if="!batchMode"
               type="button"
               class="icon-btn sm conn-card-menu"
               :aria-label="tr('更多操作')"
@@ -3147,7 +3757,7 @@ function onMore(item: MenuItem) {
               class="conn-rule-inline ellipsis muted"
               :title="ruleText(row)"
             >
-              <HighlightText :text="kindOf(row)" :query="query" /><template v-if="row.rule_payload"><span class="conn-rule-sep">·</span><span class="mono"><HighlightText :text="payloadOf(row)" :query="query" /></span></template>
+              <HighlightText :text="kindOf(row)" :query="highlightQuery" /><template v-if="row.rule_payload"><span class="conn-rule-sep">·</span><span class="mono"><HighlightText :text="payloadOf(row)" :query="highlightQuery" /></span></template>
             </span>
             <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold expandable />
           </div>
@@ -3163,10 +3773,12 @@ function onMore(item: MenuItem) {
       </ul>
     </div>
     </template>
+      </div>
 
     <ConnectionDetailShell
       :open="selecting !== null"
       :compact="Boolean(compact)"
+      :inline="splitInspector"
       :title="tr('连接详情')"
       :can-prev="inspectorCanPrev"
       :can-next="inspectorCanNext"
@@ -3344,6 +3956,7 @@ function onMore(item: MenuItem) {
         > {{ tr('断开连接') }} </button>
       </template>
     </ConnectionDetailShell>
+    </div>
 
     <Modal
       :open="confirmAll"
@@ -3540,6 +4153,154 @@ function onMore(item: MenuItem) {
 .conn-toolbar.is-compact :deep(.segmented) {
   min-width: 0;
   max-width: 100%;
+}
+/* Mobile scope separates Active/Closed from Route filters into 2 clean rows instead of squeezing 6 segments into 1 pill (R5). */
+.conn-scope.is-compact-scope {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 0;
+  background: transparent;
+  border-radius: 0;
+  overflow: visible;
+  width: 100%;
+}
+.conn-scope.is-compact-scope > :deep(.segmented) {
+  width: 100%;
+  background: var(--control-track);
+  padding: 2px;
+  border-radius: var(--radius-pill);
+}
+.conn-session-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 2px 2px 4px;
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+.conn-session-metric {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.conn-session-sep {
+  opacity: 0.45;
+}
+.conn-cols-anchor {
+  position: relative;
+  display: inline-flex;
+}
+.conn-columns-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 50;
+  min-width: 168px;
+  padding: 8px 10px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--card-border);
+  background: var(--overlay-surface, var(--surface));
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--popover-shadow, 0 8px 24px rgba(15, 23, 42, 0.14));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.conn-columns-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--separator);
+}
+.conn-col-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-sm);
+  color: var(--text);
+  cursor: pointer;
+  padding: 2px 0;
+}
+.conn-batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 2px;
+}
+.conn-card-check {
+  flex: none;
+  margin: 0;
+}
+.conn-workspace {
+  display: flex;
+  align-items: stretch;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  gap: 0;
+}
+.conn-main-pane {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.conn-main-pane > .table-card {
+  border: 0;
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: none;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.conn-workspace.is-split {
+  border-radius: var(--radius-card);
+  overflow: hidden;
+  background: var(--surface);
+}
+.conn-workspace.is-split .conn-inspector-split {
+  flex: 0 0 clamp(340px, 34%, 420px);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--separator);
+  background: var(--surface);
+  overflow: hidden;
+}
+.conn-inspector-split :deep(.modal-head) {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--separator);
+}
+.conn-inspector-split :deep(.modal-body) {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 12px 16px;
+}
+.conn-inspector-split :deep(.modal-foot) {
+  padding: 10px 16px;
+  border-top: 1px solid var(--separator);
+}
+.table:not(.custom-cols) th.col-select,
+.table:not(.custom-cols) td.col-select {
+  width: 34px;
+  padding-inline: 8px;
+  text-align: center;
+}
+.table:not(.custom-cols) th.col-endpoints {
+  width: 148px;
+}
+.table:not(.custom-cols) th.col-network {
+  width: 96px;
+}
+.table:not(.custom-cols) th.col-download,
+.table:not(.custom-cols) th.col-upload {
+  width: 82px;
 }
 .conn-list {
   gap: 0;

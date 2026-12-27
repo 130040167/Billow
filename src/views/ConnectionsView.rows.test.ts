@@ -381,20 +381,52 @@ describe('ConnectionsView text-only list (R5)', () => {
     await flushPromises()
   }
 
-  it('drops the total columns, keeps them in the detail and the grouped views, and sorts by them from ···', async () => {
+  it('shows download and upload columns by default, supports header sorting and column visibility persistence (R5)', async () => {
     const { wrapper } = await mountConnections(traffic())
-    expect(wrapper.findAll('.conn-table th').map((th) => th.text()).filter(Boolean)).toEqual(['主机', '进程', '规则', '代理链', '速度', '时长'])
+    expect(wrapper.findAll('.conn-table th').map((th) => th.text()).filter(Boolean)).toEqual([
+      '主机',
+      '进程',
+      '规则',
+      '代理链',
+      '下载',
+      '上传',
+      '速度',
+      '时长',
+    ])
     expect(wrapper.find('.conn-table .tag, .conn-table .outbound-pill').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="conn-cell-download"]')).toHaveLength(3)
+    expect(wrapper.findAll('[data-testid="conn-cell-upload"]')).toHaveLength(3)
 
-    await sortBy(wrapper, 'download')
+    // Direct header sort on download & upload
+    await wrapper.get('[data-testid="col-sort-download"]').trigger('click')
     expect(ids(wrapper)).toEqual(['c', 'a', 'b'])
-    await sortBy(wrapper, 'download')
+    await wrapper.get('[data-testid="col-sort-download"]').trigger('click')
     expect(ids(wrapper)).toEqual(['b', 'a', 'c'])
-    await sortBy(wrapper, 'upload')
+    await wrapper.get('[data-testid="col-sort-upload"]').trigger('click')
     expect(ids(wrapper)).toEqual(['b', 'c', 'a'])
     await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
     expect(wrapper.get('[data-testid="connection-sort-menu"] .menu-badge').text()).toBe('累计上传 ↓')
     await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+
+    // Column visibility picker toggles columns and persists preference
+    await wrapper.get('[data-testid="conn-columns-toggle"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="conn-columns-popover"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="conn-col-toggle-upload"]').setValue(false)
+    await wrapper.get('[data-testid="conn-col-toggle-endpoints"]').setValue(true)
+    await flushPromises()
+    const headersAfter = wrapper.findAll('.conn-table th').map((th) => th.text()).filter(Boolean)
+    expect(headersAfter).not.toContain('上传')
+    expect(headersAfter).toContain('源/目标 IP')
+    expect(JSON.parse(localStorage.getItem('billow:conn-visible-cols') || '{}')).toMatchObject({
+      upload: false,
+      endpoints: true,
+    })
+
+    // Reset visible columns restores defaults
+    await wrapper.get('[data-testid="conn-cols-reset-visible"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.conn-table th').map((th) => th.text()).filter(Boolean)).toContain('上传')
 
     await wrapper.get('[data-connection-id="c"]').trigger('click')
     await flushPromises()
@@ -456,13 +488,149 @@ describe('ConnectionsView text-only list (R5)', () => {
     expect(wrapper.get('[data-testid="connection-sort-menu"] .menu-badge').text()).toBe('累计上传 ↓')
   })
 
-  it('keeps column widths saved while the total columns still existed', async () => {
+  it('keeps saved column widths including download and upload columns (R5)', async () => {
     localStorage.setItem('billow:cols:connections', JSON.stringify({ host: 300, process: 100, rule: 140, chain: 180, speed: 100, download: 170, upload: 160, time: 60 }))
     const { wrapper } = await mountConnections(traffic())
     const cols = wrapper.findAll('.conn-table colgroup col')
     expect(cols).toHaveLength(wrapper.findAll('.conn-table th').length)
-    expect(cols.map((col) => (col.element as HTMLElement).style.width)).toEqual(['300px', '100px', '140px', '180px', '100px', '60px', '36px'])
-    expect(wrapper.get('.conn-table table').attributes('style')).toContain('--conn-table-w: 916px')
+    expect(cols.map((col) => (col.element as HTMLElement).style.width)).toEqual(['300px', '100px', '140px', '180px', '170px', '160px', '100px', '60px', '36px'])
+    expect(wrapper.get('.conn-table table').attributes('style')).toContain('--conn-table-w: 1246px')
+  })
+
+  it('displays session summary directly above the table, splits mobile scope into 2 rows, and streamlines mobile card top actions (R5)', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    await store.start()
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: true,
+      kernel_running: true,
+      connections: traffic(),
+      connection_total: 3,
+      download: 2048,
+      upload: 512,
+      download_total: 1048576,
+      upload_total: 262144,
+    }
+    pollFixture(backend, store)
+    const wrapper = mount(ConnectionsView, {
+      attachTo: document.body,
+      props: { compact: true },
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    const summary = wrapper.get('[data-testid="conn-session-summary"]')
+    expect(summary.text()).toContain('3 活跃')
+    expect(wrapper.get('[data-testid="conn-session-speed"]').text()).toMatch(/↓.*↑/)
+    expect(wrapper.get('[data-testid="conn-session-totals"]').text()).toContain('累计')
+
+    // Mobile scope stacks Active/Closed and Route filter cleanly without .conn-scope-sep squeeze
+    const scope = wrapper.get('[data-testid="connection-scope"]')
+    expect(scope.classes()).toContain('is-compact-scope')
+    expect(scope.find('.conn-scope-sep').exists()).toBe(false)
+
+    // Mobile card keeps only a single action menu trigger in top-right (no competing close button)
+    const firstCard = wrapper.findAll('[data-testid="connection-row"]')[0]!
+    expect(firstCard.find('[data-testid="conn-card-actions"]').exists()).toBe(true)
+    expect(firstCard.find('.conn-close').exists()).toBe(false)
+  })
+
+  it('supports node & rule aggregation with drill-down, exclude/regex search, multi-select batch close, and wide-screen split inspector (R5)', async () => {
+    const origWidth = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true, writable: true })
+    cleanups.push(() => {
+      Object.defineProperty(window, 'innerWidth', { value: origWidth, configurable: true, writable: true })
+    })
+
+    const rowsFixture: ConnectionRow[] = [
+      { ...makeConn('r1', 'api.google.com', 'Chrome'), rule: 'DomainSuffix', rule_payload: 'google.com', chains: ['日本 01', '节点选择'], outbound: '日本 01', download: 5000 },
+      { ...makeConn('r2', 'gstatic.com', 'Chrome'), rule: 'DomainSuffix', rule_payload: 'google.com', chains: ['日本 01', '节点选择'], outbound: '日本 01', download: 3000 },
+      { ...makeConn('r3', 'local.lan', 'curl'), rule: 'Match', rule_payload: '', chains: ['DIRECT'], outbound: 'DIRECT', download: 1000 },
+    ]
+    const { wrapper, store } = await mountConnections(rowsFixture, false)
+    const closeSpy = vi.spyOn(store, 'closeConnections').mockResolvedValue(store.snapshot.value)
+
+    // 4-dimension aggregation: node & rule
+    const viewModes = wrapper.findAll('[data-testid="connection-view-mode"] [role="radio"]').map((el) => el.attributes('data-value'))
+    expect(viewModes).toEqual(['details', 'app', 'domain', 'node', 'rule'])
+
+    // Aggregate by node & drill down
+    await wrapper.get('[data-testid="connection-view-mode"] [data-value="node"]').trigger('click')
+    await flushPromises()
+    const nodeRows = wrapper.findAll('[data-testid="connection-aggregate-row"]')
+    expect(nodeRows.map((el) => el.attributes('data-aggregate-key'))).toEqual(['node:日本 01', 'node:DIRECT'])
+    await nodeRows[0]!.trigger('click')
+    await flushPromises()
+    expect(ids(wrapper)).toEqual(['r1', 'r2'])
+    expect(wrapper.find('[data-testid="conn-active-chip-node"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="conn-active-chip-node"]').trigger('click')
+    await flushPromises()
+    expect(ids(wrapper)).toHaveLength(3)
+
+    // Aggregate by rule & drill down
+    await wrapper.get('[data-testid="connection-view-mode"] [data-value="rule"]').trigger('click')
+    await flushPromises()
+    const ruleRows = wrapper.findAll('[data-testid="connection-aggregate-row"]')
+    expect(ruleRows).toHaveLength(2)
+    await ruleRows[0]!.trigger('click')
+    await flushPromises()
+    expect(ids(wrapper)).toEqual(['r1', 'r2'])
+    expect(wrapper.find('[data-testid="conn-active-chip-rule"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="conn-active-chip-rule"]').trigger('click')
+    await flushPromises()
+
+    // Search: exclude (-DIRECT) and regex (/google|gstatic/) and safe invalid regex fallback
+    await wrapper.get('[data-testid="connection-search"]').setValue('-DIRECT')
+    await flushPromises()
+    expect(ids(wrapper)).toEqual(['r1', 'r2'])
+
+    await wrapper.get('[data-testid="connection-search"]').setValue('/api\\.google\\.com|local\\.lan/')
+    await flushPromises()
+    expect(ids(wrapper)).toEqual(['r1', 'r3'])
+
+    await wrapper.get('[data-testid="connection-search"]').setValue('/google|gstatic/ -gstatic')
+    await flushPromises()
+    expect(ids(wrapper)).toEqual(['r1'])
+
+    await wrapper.get('[data-testid="connection-search"]').setValue('/[unclosed/')
+    await flushPromises()
+    expect(ids(wrapper)).toEqual([])
+
+    await wrapper.get('[data-testid="connection-search"]').setValue('')
+    await flushPromises()
+
+    // Multi-select batch close mode
+    await wrapper.get('[data-testid="toggle-conn-batch"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="conn-batch-bar"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="select-conn-r1"]').setValue(true)
+    await wrapper.get('[data-testid="select-conn-r3"]').setValue(true)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="conn-batch-count"]').text()).toContain('2')
+    await wrapper.get('[data-testid="conn-batch-close"]').trigger('click')
+    await flushPromises()
+    expect(closeSpy).toHaveBeenCalledWith(['r1', 'r3'])
+    await wrapper.get('[data-testid="conn-batch-done"]').trigger('click')
+    await flushPromises()
+
+    // Wide screen (>= 1100px) renders true inline split-pane inspector inside .conn-workspace
+    await wrapper.get('[data-connection-id="r1"]').trigger('click')
+    await flushPromises()
+    const splitInspector = wrapper.find('.conn-workspace [data-testid="connection-inspector"]')
+    expect(splitInspector.exists()).toBe(true)
+    expect(splitInspector.attributes('data-inspector-layout')).toBe('split')
+
+    // Narrow desktop (< 1100px) falls back to overlay drawer
+    Object.defineProperty(window, 'innerWidth', { value: 960, configurable: true, writable: true })
+    window.dispatchEvent(new Event('resize'))
+    await flushPromises()
+    expect(wrapper.find('.conn-workspace [data-testid="connection-inspector"]').exists()).toBe(false)
+    expect(document.body.querySelector('[data-testid="connection-inspector"]')?.getAttribute('data-inspector-layout')).toBe('drawer')
   })
 })
 

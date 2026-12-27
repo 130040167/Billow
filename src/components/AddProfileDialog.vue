@@ -1,4 +1,5 @@
 <script lang="ts">
+import { inTauri } from '../lib/backend'
 import { redactSecretUrl } from '../lib/format'
 import { classifyQrContent } from '../lib/qrImport'
 
@@ -7,6 +8,12 @@ export interface ClipboardImportCandidate {
   raw: string
   url: string
   preview: string
+}
+
+type ClipboardStoreLike = {
+  backend?: {
+    readSystemClipboard?: () => Promise<string>
+  }
 }
 
 const dismissedClipboardByStore = new WeakMap<object, Set<string>>()
@@ -43,25 +50,52 @@ function formatNodesClipboardPreview(raw: string): string {
   return '•••'
 }
 
+export async function readClipboardText(store: object, explicit = false): Promise<string> {
+  const nativeRead = (store as ClipboardStoreLike).backend?.readSystemClipboard
+  // Inside Tauri (macOS/iOS WKWebView, Windows/Linux desktop), native system clipboard reading
+  // works reliably without Permissions API or WebKit's unprompted Paste popup.
+  if (inTauri() && typeof nativeRead === 'function') {
+    try {
+      const native = await nativeRead()
+      if (typeof native === 'string' && native.trim()) return native
+    } catch {
+      /* fall through to Web Clipboard API when available */
+    }
+  }
+  if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.readText === 'function') {
+    if (explicit) {
+      return await navigator.clipboard.readText()
+    }
+    try {
+      // A read during navigation can open WebKit's Paste prompt before it rejects.
+      // Outside Tauri, only auto-detect with an existing grant. Explicit paste stays available.
+      const permission = await navigator.permissions?.query({ name: 'clipboard-read' as PermissionName })
+      if (permission?.state === 'granted') {
+        return await navigator.clipboard.readText()
+      }
+    } catch {
+      return ''
+    }
+  }
+  if (explicit && typeof nativeRead === 'function') {
+    return await nativeRead()
+  }
+  return ''
+}
+
 export async function detectClipboardImport(
   store: object,
   existingSubscriptionUrls: readonly string[] = [],
+  options?: { explicit?: boolean },
 ): Promise<ClipboardImportCandidate | null> {
-  if (typeof navigator === 'undefined' || typeof navigator.clipboard?.readText !== 'function') {
-    return null
-  }
-  let raw: string
+  let raw = ''
   try {
-    // A read during navigation can open WebKit's Paste prompt before it rejects.
-    // Only auto-detect with an existing grant. Explicit paste stays available.
-    const permission = await navigator.permissions?.query({ name: 'clipboard-read' as PermissionName })
-    if (permission?.state !== 'granted') return null
-    raw = await navigator.clipboard.readText()
+    raw = await readClipboardText(store, Boolean(options?.explicit))
   } catch {
     return null
   }
   const trimmed = raw.trim()
-  if (!trimmed || isClipboardImportDismissed(store, trimmed)) return null
+  if (!trimmed || (!options?.explicit && isClipboardImportDismissed(store, trimmed))) return null
   const route = classifyQrContent(trimmed)
   if (route.kind === 'unsupported') return null
   if (route.kind === 'subscription') {
@@ -100,7 +134,7 @@ export function parseCompositeKeywords(raw: string): string[] {
 </script>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { tr } from '../lib/i18n'
 import { looksLikeCustomNodeInput } from '../lib/links'
 import {
@@ -139,6 +173,8 @@ const KINDS = computed<{ id: AddKind; label: string; icon: string }[]>(() => [
 
 const addTab = ref<AddKind>('url')
 const url = ref('')
+const subAlias = ref('')
+const subInterval = ref<number>(-1)
 const dragging = ref(false)
 const addErrorCleared = ref(true)
 const qrBusy = ref(false)
@@ -146,6 +182,48 @@ const qrError = ref<string | null>(null)
 const nativeQrAvailable = ref(canScanNativeQr())
 const showCameraScan = computed(() => nativeQrAvailable.value || store.isAndroid.value || store.isIos.value)
 const showClipboardScan = computed(() => !store.isAndroid.value && !store.isIos.value)
+
+const SUB_INTERVAL_OPTIONS = computed(() => [
+  { value: -1, label: tr('默认') },
+  { value: 0, label: tr('不自动更新') },
+  { value: 6, label: tr('每 6 小时') },
+  { value: 12, label: tr('每 12 小时') },
+  { value: 24, label: tr('每天') },
+  { value: 72, label: tr('每 3 天') },
+  { value: 168, label: tr('每周') },
+])
+
+type BlankTemplateKind = 'blank' | 'standard'
+const blankName = ref('')
+const blankTemplate = ref<BlankTemplateKind>('blank')
+const blankError = ref<string | null>(null)
+const BLANK_TEMPLATE_OPTIONS = computed<{ id: BlankTemplateKind; label: string }[]>(() => [
+  { id: 'blank', label: tr('空白配置') },
+  { id: 'standard', label: tr('标准分流模板') },
+])
+
+function buildLocalTemplateYaml(kind: BlankTemplateKind): string {
+  if (kind === 'standard') {
+    return [
+      'mixed-port: 7890',
+      'allow-lan: false',
+      'mode: rule',
+      'log-level: info',
+      'proxies: []',
+      'proxy-groups:',
+      '  - name: PROXY',
+      '    type: select',
+      '    proxies:',
+      '      - DIRECT',
+      'rules:',
+      '  - GEOIP,LAN,DIRECT,no-resolve',
+      '  - GEOIP,CN,DIRECT,no-resolve',
+      '  - MATCH,PROXY',
+      '',
+    ].join('\n')
+  }
+  return ['mixed-port: 7890', 'mode: rule', 'proxies: []', 'proxy-groups: []', 'rules:', '  - MATCH,DIRECT', ''].join('\n')
+}
 
 const clipboardCandidate = ref<ClipboardImportCandidate | null>(null)
 let clipboardSeq = 0
@@ -180,19 +258,44 @@ async function importFromClipboardCandidate() {
   dismissClipboardImport(store, candidate.raw)
   clipboardCandidate.value = null
   if (candidate.kind === 'nodes') {
-    if (store.customNodesVisible.value) {
-      handoffCustomNodeImport(candidate.raw)
-    } else {
-      url.value = candidate.raw
-      addTab.value = 'url'
-      addErrorCleared.value = true
-    }
+    await handoffCustomNodeImport(candidate.raw)
     return
   }
   addTab.value = 'url'
   url.value = candidate.kind === 'install-link' ? candidate.raw : candidate.url
   await submitUrl()
 }
+
+function onDialogWindowFocus() {
+  if (!store.adding.value) return
+  void checkClipboardOnce()
+}
+
+function onDialogVisibilityChange() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible' && store.adding.value) {
+    void checkClipboardOnce()
+  }
+}
+
+let focusListenersBound = false
+function bindFocusListeners() {
+  if (focusListenersBound || typeof window === 'undefined') return
+  focusListenersBound = true
+  window.addEventListener('focus', onDialogWindowFocus)
+  document.addEventListener('visibilitychange', onDialogVisibilityChange)
+}
+
+function unbindFocusListeners() {
+  if (!focusListenersBound || typeof window === 'undefined') return
+  focusListenersBound = false
+  window.removeEventListener('focus', onDialogWindowFocus)
+  document.removeEventListener('visibilitychange', onDialogVisibilityChange)
+}
+
+onBeforeUnmount(() => {
+  clipboardSeq += 1
+  unbindFocusListeners()
+})
 
 // Composite profile creation state (R8)
 const compositeName = ref('')
@@ -287,12 +390,15 @@ watch(
       addErrorCleared.value = true
       qrError.value = null
       compositeError.value = null
+      blankError.value = null
       pruneCompositeMemberIds()
       dragging.value = false
+      bindFocusListeners()
       void checkClipboardOnce()
     } else {
       clipboardSeq += 1
       clipboardCandidate.value = null
+      unbindFocusListeners()
     }
   },
   { immediate: true },
@@ -302,6 +408,7 @@ watch(addTab, () => {
   addErrorCleared.value = true
   qrError.value = null
   compositeError.value = null
+  blankError.value = null
   dragging.value = false
 })
 
@@ -333,18 +440,16 @@ function close() {
   store.adding.value = false
 }
 
-function handoffCustomNodeImport(raw = url.value) {
+async function handoffCustomNodeImport(raw = url.value) {
   const value = raw.trim()
   if (!value) return
+  if (!store.customNodesVisible.value) {
+    await store.setCustomNodesFeatureEnabled(true)
+  }
   store.customNodeImportRequest.value = value
   url.value = ''
   close()
   store.go('profiles')
-}
-
-function openCustomNodeSetting() {
-  close()
-  store.openSettings('general', 'custom-nodes')
 }
 
 async function submitUrl() {
@@ -361,22 +466,62 @@ async function submitUrl() {
     return
   }
   if (looksLikeCustomNodeInput(value)) {
-    if (store.customNodesVisible.value) handoffCustomNodeImport(value)
+    await handoffCustomNodeImport(value)
     return
   }
   addErrorCleared.value = false
+  const prevIds = new Set(snap.value.profiles.map((item) => item.id))
   const before = snap.value.profiles.length
+  const alias = subAlias.value.trim()
+  const interval = subInterval.value
   await store.addSubscription(value)
   if (snap.value.profiles.length > before) {
+    const added =
+      snap.value.profiles.find((item) => !prevIds.has(item.id)) ??
+      snap.value.profiles[snap.value.profiles.length - 1]
+    if (added) {
+      if (alias) await store.rename(added.id, alias)
+      if (interval >= 0) await store.setInterval(added.id, interval)
+    }
     url.value = ''
+    subAlias.value = ''
+    subInterval.value = -1
     close()
     store.toast(
       tr('已添加订阅，点击即可启用'),
       'success',
       store.page.value !== 'profiles' ? { label: tr('查看配置'), onClick: () => store.go('profiles') } : undefined,
     )
-    const added = snap.value.profiles[snap.value.profiles.length - 1]
     if (!snap.value.active_id && added) void store.enable(added.id)
+  }
+}
+
+async function submitBlankLocal() {
+  const cleanName = blankName.value.trim()
+  if (!cleanName) {
+    blankError.value = tr('请填写配置名称')
+    return
+  }
+  blankError.value = null
+  addErrorCleared.value = false
+  const prevIds = new Set(snap.value.profiles.map((item) => item.id))
+  const before = snap.value.profiles.length
+  await store.addLocal(cleanName, buildLocalTemplateYaml(blankTemplate.value))
+  if (snap.value.profiles.length > before) {
+    const added =
+      snap.value.profiles.find((item) => !prevIds.has(item.id)) ??
+      snap.value.profiles[snap.value.profiles.length - 1]
+    blankName.value = ''
+    blankTemplate.value = 'blank'
+    close()
+    store.toast(
+      tr('已创建本地配置 {0}', { 0: cleanName }),
+      'success',
+      store.page.value !== 'profiles' ? { label: tr('查看配置'), onClick: () => store.go('profiles') } : undefined,
+    )
+    if (!snap.value.active_id && added) void store.enable(added.id)
+  } else if (snap.value.input_error) {
+    blankError.value = tr(snap.value.input_error)
   }
 }
 
@@ -418,13 +563,7 @@ async function handleQrOutcome(outcome: QrImportOutcome) {
   }
   qrError.value = null
   if (outcome.route.kind === 'nodes') {
-    if (store.customNodesVisible.value) {
-      handoffCustomNodeImport(outcome.route.raw)
-    } else {
-      url.value = outcome.route.raw
-      addTab.value = 'url'
-      addErrorCleared.value = true
-    }
+    await handoffCustomNodeImport(outcome.route.raw)
     return
   }
   const installLink =
@@ -481,10 +620,12 @@ function onPaste(event: ClipboardEvent) {
 
 async function pasteUrl() {
   try {
-    const text = await navigator.clipboard.readText()
-    if (text) {
+    const text = await readClipboardText(store, true)
+    if (text && text.trim()) {
       url.value = text.trim()
       addErrorCleared.value = true
+    } else {
+      store.toast(tr('剪贴板为空'), 'info')
     }
   } catch {
     store.toast(tr('无法读取剪贴板，请手动粘贴'), 'error')
@@ -627,6 +768,34 @@ function onDragLeave(event: DragEvent) {
           <Icon name="alert" :size="13" />
           <span>{{ tr(snap.input_error) }}</span>
         </p>
+        <div v-if="!urlLooksLikeNode && linkKind !== 'install'" class="add-card add-sub-options">
+          <label class="add-field">
+            <span class="add-label">{{ tr('配置别名（可选）') }}</span>
+            <span class="add-input-row">
+              <input
+                v-model="subAlias"
+                type="text"
+                maxlength="80"
+                :placeholder="tr('留空使用订阅默认名称')"
+                autocomplete="off"
+                data-testid="add-sub-alias"
+              />
+            </span>
+          </label>
+          <div class="add-composite-row">
+            <span class="add-composite-row-label">{{ tr('自动更新') }}</span>
+            <SelectField
+              :model-value="subInterval"
+              :options="SUB_INTERVAL_OPTIONS"
+              :sheet="compact"
+              size="sm"
+              :label="tr('自动更新')"
+              class="add-composite-select"
+              data-testid="add-sub-interval"
+              @update:model-value="(value) => { subInterval = Number(value) }"
+            />
+          </div>
+        </div>
         <div v-if="urlLooksLikeNode" class="add-node-notice" data-testid="add-node-detected" role="status">
           <Icon name="sparkles" :size="16" />
           <div class="add-node-notice-body">
@@ -635,27 +804,18 @@ function onDragLeave(event: DragEvent) {
               {{
                 store.customNodesVisible.value
                   ? tr('这不是订阅地址，将转入自建节点导入并自动预填内容。')
-                  : tr('自建节点功能当前已关闭，开启后即可导入并管理单个节点链接。')
+                  : tr('将自动启用自建节点功能，并转入导入预填内容。')
               }}
             </p>
           </div>
         </div>
         <button
-          v-if="urlLooksLikeNode && store.customNodesVisible.value"
+          v-if="urlLooksLikeNode"
           type="submit"
           class="btn primary block"
           data-testid="add-to-custom-nodes"
         >
-          {{ tr('转入自建节点导入') }}
-        </button>
-        <button
-          v-else-if="urlLooksLikeNode"
-          type="button"
-          class="btn primary block"
-          data-testid="add-enable-custom-nodes"
-          @click="openCustomNodeSetting"
-        >
-          {{ tr('前往开启') }}
+          {{ store.customNodesVisible.value ? tr('转入自建节点导入') : tr('启用并导入自建节点') }}
         </button>
         <button
           v-else
@@ -681,6 +841,50 @@ function onDragLeave(event: DragEvent) {
           <Icon name="alert" :size="13" />
           <span>{{ tr(snap.input_error) }}</span>
         </p>
+
+        <div class="add-divider" aria-hidden="true"><span>{{ tr('或新建本地配置') }}</span></div>
+
+        <form class="add-blank-form" data-testid="add-blank-profile" novalidate @submit.prevent="submitBlankLocal">
+          <div class="add-card add-composite-card">
+            <label class="add-field">
+              <span class="add-label">{{ tr('配置名称') }}</span>
+              <span class="add-input-row">
+                <input
+                  v-model="blankName"
+                  type="text"
+                  maxlength="80"
+                  :placeholder="tr('例如：自定义配置')"
+                  autocomplete="off"
+                  data-testid="blank-profile-name"
+                  @input="blankError = null"
+                />
+              </span>
+            </label>
+            <div class="add-composite-row">
+              <span class="add-composite-row-label">{{ tr('初始模板') }}</span>
+              <Segmented
+                v-model="blankTemplate"
+                :options="BLANK_TEMPLATE_OPTIONS"
+                size="sm"
+                :label="tr('初始模板')"
+                data-testid="blank-profile-template"
+              />
+            </div>
+          </div>
+          <p v-if="blankError" class="field-error add-error" role="alert" data-testid="blank-profile-error">
+            <Icon name="alert" :size="13" />
+            <span>{{ blankError }}</span>
+          </p>
+          <button
+            type="submit"
+            class="btn tonal block"
+            :disabled="store.busy.add"
+            data-testid="blank-profile-submit"
+          >
+            <Icon name="plus" :size="15" />
+            {{ tr('新建本地配置') }}
+          </button>
+        </form>
       </div>
 
       <div v-else-if="addTab === 'qr'" class="add-section" data-testid="add-qr-actions">
@@ -887,13 +1091,41 @@ function onDragLeave(event: DragEvent) {
   gap: 10px;
 }
 
-/* Inset grouped card: unified flagship overlay surface matching ProfilesView edit modal. */
+/* Flat inset surface inside Modal: avoids nested bordered boxes (R1). */
 .add-card {
   overflow: hidden;
-  border: 1px solid var(--card-border);
+  border: 0;
   border-radius: var(--radius-control);
-  background: var(--surface);
-  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
+  transition: box-shadow var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+
+.add-sub-options {
+  display: flex;
+  flex-direction: column;
+}
+
+.add-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 0 2px;
+  font-size: var(--type-caption, 12px);
+  color: var(--text-3);
+}
+
+.add-divider::before,
+.add-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--separator, var(--border));
+}
+
+.add-blank-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .add-field {
@@ -935,14 +1167,12 @@ function onDragLeave(event: DragEvent) {
 }
 
 .add-card:focus-within {
-  background: var(--surface);
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft), var(--card-highlight);
+  background: color-mix(in srgb, var(--surface-2) 92%, var(--surface));
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
 .add-card:has(input[aria-invalid='true']) {
-  border-color: color-mix(in srgb, var(--poor) 55%, var(--card-border));
-  box-shadow: 0 0 0 3px var(--poor-soft);
+  box-shadow: inset 2px 0 0 var(--poor);
 }
 
 .add-help {

@@ -82,7 +82,7 @@ describe('AddProfileDialog: one entry for links, files and QR codes (R5, R8)', (
   })
 
   it('recognises subscription, install and node links in the same field', async () => {
-    const { store } = await mountDialog()
+    await mountDialog()
     await typeLink('https://sub.example.org/feed')
     expect(q('[data-testid="add-url-kind"]')!.dataset.linkKind).toBe('subscription')
     expect(q('[data-testid="add-submit"]')!.textContent).toContain('添加订阅')
@@ -94,8 +94,80 @@ describe('AddProfileDialog: one entry for links, files and QR codes (R5, R8)', (
     await typeLink('vless://11111111-1111-1111-1111-111111111111@n.example.com:443?security=tls#N')
     expect(q('[data-testid="add-node-detected"]')).not.toBeNull()
     expect(q('[data-testid="add-url-kind"]')).toBeNull()
-    const nodeAction = store.customNodesVisible.value ? 'add-to-custom-nodes' : 'add-enable-custom-nodes'
-    expect(q(`[data-testid="${nodeAction}"]`)).not.toBeNull()
+    expect(q('[data-testid="add-to-custom-nodes"]')).not.toBeNull()
+    expect(q('[data-testid="add-enable-custom-nodes"]')).toBeNull()
+  })
+
+  it('auto-enables custom nodes and hands off pasted node share links without redirecting to Settings (R8)', async () => {
+    const { store } = await mountDialog()
+    const disableTask = store.setCustomNodesFeatureEnabled(false)
+    await settle(400)
+    await disableTask
+    expect(store.customNodesVisible.value).toBe(false)
+
+    const nodeLink = 'vless://11111111-1111-1111-1111-111111111111@n.example.com:443?security=tls#AutoEnable'
+    await typeLink(nodeLink)
+    expect(q('[data-testid="add-to-custom-nodes"]')?.textContent).toContain('启用并导入自建节点')
+
+    q<HTMLFormElement>('[data-testid="add-url"]')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await settle(400)
+
+    expect(store.customNodesFeatureEnabled.value).toBe(true)
+    expect(store.customNodeImportRequest.value).toBe(nodeLink)
+    expect(store.adding.value).toBe(false)
+    expect(store.page.value).toBe('profiles')
+  })
+
+  it('supports optional alias and auto-update interval when adding a subscription (R4)', async () => {
+    const { store, backend } = await mountDialog()
+    const renameSpy = vi.spyOn(backend, 'rename')
+    const intervalSpy = vi.spyOn(backend, 'setInterval')
+
+    await typeLink('https://alias.example.com/sub.yaml')
+    const aliasInput = q<HTMLInputElement>('[data-testid="add-sub-alias"]')!
+    aliasInput.value = '高速专线'
+    aliasInput.dispatchEvent(new Event('input', { bubbles: true }))
+    q<HTMLButtonElement>('[data-testid="add-sub-interval"]')!.click()
+    await flushPromises()
+    q<HTMLElement>('[role="option"][data-option-value="24"]')!.click()
+    await flushPromises()
+
+    q<HTMLFormElement>('[data-testid="add-url"]')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await settle(1000)
+
+    const created = store.snapshot.value.profiles.find((p) => p.source === 'https://alias.example.com/sub.yaml')
+    expect(created).toBeTruthy()
+    expect(renameSpy).toHaveBeenCalledWith(created!.id, '高速专线')
+    expect(intervalSpy).toHaveBeenCalledWith(created!.id, 24)
+    expect(created?.name).toBe('高速专线')
+    expect(created?.interval_hours).toBe(24)
+    expect(store.adding.value).toBe(false)
+  })
+
+  it('creates a blank or standard template local profile directly from the file tab (R4)', async () => {
+    const { store, backend } = await mountDialog()
+    const addLocal = vi.spyOn(backend, 'addLocal')
+    await chooseKind('file')
+
+    // Empty name validation
+    q<HTMLFormElement>('[data-testid="add-blank-profile"]')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(q('[data-testid="blank-profile-error"]')?.textContent).toContain('请填写配置名称')
+    expect(addLocal).not.toHaveBeenCalled()
+
+    const nameInput = q<HTMLInputElement>('[data-testid="blank-profile-name"]')!
+    nameInput.value = '我的规则模板'
+    nameInput.dispatchEvent(new Event('input', { bubbles: true }))
+    q<HTMLElement>('[data-testid="blank-profile-template"] [data-value="standard"]')!.click()
+    await flushPromises()
+
+    q<HTMLFormElement>('[data-testid="add-blank-profile"]')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await settle(600)
+
+    expect(addLocal).toHaveBeenCalledTimes(1)
+    expect(addLocal.mock.calls[0]![0]).toBe('我的规则模板')
+    expect(addLocal.mock.calls[0]![1]).toContain('GEOIP,CN,DIRECT,no-resolve')
+    expect(store.adding.value).toBe(false)
   })
 
   it('adds a subscription, closes and enables it when nothing is active', async () => {
@@ -147,10 +219,11 @@ describe('AddProfileDialog: one entry for links, files and QR codes (R5, R8)', (
     expect(q('[data-testid="add-qr-error"]')).toBeNull()
   })
 
-  it('keeps one flat container per section, scrollable segment width reset, and reduced-motion opt-out', () => {
+  it('keeps flat borderless inset sections inside the modal, scrollable segment width reset, and reduced-motion opt-out (R1)', () => {
     const source = readFileSync(resolve(process.cwd(), 'src/components/AddProfileDialog.vue'), 'utf8')
-    // The card frames bare inputs, so it keeps its outline but no decorative shadow.
-    expect(source).toMatch(/\.add-card\s*\{[^}]*border: 1px solid var\(--card-border\);/)
+    // No nested bordered card inside Modal.
+    expect(source).toMatch(/\.add-card\s*\{[^}]*border:\s*0;/)
+    expect(source).not.toMatch(/\.add-card\s*\{[^}]*border:\s*1px solid/)
     expect(source).not.toMatch(/\.add-card\s*\{[^}]*box-shadow:/)
     expect(source).toMatch(/\.add-node-notice\s*\{[^}]*var\(--accent-soft\)/)
     expect(source).not.toMatch(/\.add-node-notice\s*\{[^}]*border:/)
@@ -171,6 +244,41 @@ describe('AddProfileDialog clipboard prompt and composite profile tab (R3, R8)',
     await flushPromises()
     expect(readText).toHaveBeenCalledTimes(1)
     expect(q<HTMLInputElement>('[data-testid="add-url-input"]')!.value).toBe('https://example.org/feed')
+  })
+
+  it('uses native readSystemClipboard in WKWebView/Tauri without Permissions API and re-checks on window focus (R4)', async () => {
+    const win = window as unknown as Record<string, unknown>
+    win.__TAURI_INTERNALS__ = {}
+    cleanups.push(() => {
+      delete win.__TAURI_INTERNALS__
+    })
+    vi.spyOn(navigator, 'permissions', 'get').mockReturnValue(undefined as unknown as Permissions)
+
+    vi.useFakeTimers()
+    const backend = createDemoBackend()
+    const nativeRead = vi.spyOn(backend, 'readSystemClipboard').mockResolvedValue('')
+    const store = createStore(backend)
+    const wrapper = mount(AddProfileDialog, { attachTo: document.body, global: { provide: { [STORE]: store } } })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    store.start()
+    await settle(200)
+
+    store.adding.value = true
+    await flushPromises()
+    expect(nativeRead).toHaveBeenCalledTimes(1)
+    expect(q('[data-testid="add-clipboard-banner"]')).toBeNull()
+
+    // Window focus re-reads native clipboard and surfaces the newly copied subscription.
+    nativeRead.mockResolvedValue('https://wkwebview.example.com/sub?token=secret123')
+    window.dispatchEvent(new Event('focus'))
+    await flushPromises()
+    expect(nativeRead).toHaveBeenCalledTimes(2)
+    expect(q('[data-testid="add-clipboard-banner"]')).not.toBeNull()
+    expect(q('[data-testid="add-clipboard-preview"]')?.textContent).toContain('wkwebview.example.com')
+    expect(q('[data-testid="add-clipboard-preview"]')?.textContent).not.toContain('secret123')
   })
 
   it('checks clipboard once with prior permission, redacts the preview and supports import and session dismiss', async () => {

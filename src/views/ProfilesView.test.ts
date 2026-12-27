@@ -230,9 +230,9 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     await settle(1500)
   })
 
-  it('keeps only ··· and 添加 in the header, with update-all, override library, rules and snapshots in ···', async () => {
+  it('promotes update-all to the header alongside ··· and 添加, and separates warning counts from normal counts in ··· (R4)', async () => {
     const { wrapper, store } = await mountProfiles()
-    expect(wrapper.findAll('.page-head .head-actions button').map((item) => item.attributes('data-testid'))).toEqual(['profiles-more-trigger', 'add-profile'])
+    expect(wrapper.findAll('.page-head .head-actions button').map((item) => item.attributes('data-testid'))).toEqual(['update-all-profiles', 'profiles-more-trigger', 'add-profile'])
     expect(wrapper.findAll('.page-head .btn.primary').map((item) => item.attributes('data-testid'))).toEqual(['add-profile'])
     const more = wrapper.get('[data-testid="profiles-more-trigger"]')
 
@@ -245,15 +245,16 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     await more.trigger('click')
     await flushPromises()
     const entries = Array.from(document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')).map((el) => el.dataset.testid)
-    expect(entries.slice(0, 5)).toEqual(['update-all-profiles', 'open-override-library', 'open-visual-rules', 'open-snapshots', 'open-create-composite'])
+    expect(entries.slice(0, 4)).toEqual(['open-override-library', 'open-visual-rules', 'open-snapshots', 'open-create-composite'])
     expect(document.querySelector('[data-testid="open-visual-rules"] .menu-badge')?.textContent).toBe('1')
+    expect(document.querySelector('[data-testid="open-visual-rules"] .menu-badge')?.classList.contains('warn')).toBe(false)
 
     document.querySelector<HTMLElement>('[data-testid="open-snapshots"]')!.click()
     await vi.dynamicImportSettled()
     await settle(200)
     expect(document.querySelector('[data-testid="snapshots-modal"]')).not.toBeNull()
 
-    // A rule that lost its policy group shows on the trigger, in its name and on the entry.
+    // A rule that lost its policy group shows on the trigger, in its name and on the entry with warn styling (separate from normal count).
     store.snapshot.value = { ...store.snapshot.value, visual_rule_warnings: [{ rule_id: 'vr-1', policy: 'Gone', reason: '目标策略不存在' }] }
     await flushPromises()
     expect(wrapper.get('[data-testid="profiles-more-badge"]').text()).toBe('1')
@@ -261,12 +262,10 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(wrapper.find('[data-testid="profiles-visual-rule-warnings"]').exists()).toBe(true)
   })
 
-  it('runs update-all from ··· and says so while it runs', async () => {
+  it('runs update-all directly from the top header and reports progress (R4)', async () => {
     const { wrapper, store, backend } = await mountProfiles()
     const refresh = vi.spyOn(backend, 'refresh')
-    await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
-    await flushPromises()
-    document.querySelector<HTMLElement>('[data-testid="update-all-profiles"]')!.click()
+    await wrapper.get('[data-testid="update-all-profiles"]').trigger('click')
     await flushPromises()
     expect(store.busy.refreshAll).toBe(true)
     expect(wrapper.find('[data-testid="profiles-refresh-progress"]').exists()).toBe(true)
@@ -274,11 +273,16 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(refresh.mock.calls.map(([id]) => id)).toEqual(expect.arrayContaining(['p1', 'p2']))
   })
 
-  it('shows only name, source, quota, expiry and state on a card, with the rest on top of its ··· menu', async () => {
+  it('surfaces node count, relative update time, auto-update status and clickable override/rule counts directly on cards while keeping full details in ··· (R4)', async () => {
     const { wrapper, store } = await mountProfiles()
     const task = store.saveOverride('p1', '+rules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n')
     await settle(300)
     await task
+    const vrTask = store.saveVisualRules([
+      { id: 'vr-p1', enabled: true, scope: { kind: 'profile', profile_id: 'p1' }, rule_type: 'DOMAIN-SUFFIX', value: 'demo.test', policy: 'DIRECT', no_resolve: false, note: '' },
+    ])
+    await settle(250)
+    await vrTask
     store.snapshot.value = {
       ...store.snapshot.value,
       override_library: [{ id: 'lib-1', name: 'DNS', enabled: true, global: false }] as never,
@@ -286,12 +290,24 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     }
     await flushPromises()
     const card = wrapper.get('[data-profile="p1"]')
-    expect(card.find('.profile-foot').exists()).toBe(false)
-    expect(card.text()).not.toMatch(/上次成功|节点|覆写/)
+    expect(card.find('[data-testid="profile-facts"]').exists()).toBe(true)
+    expect(card.get('[data-testid="profile-fact-nodes"]').text()).toContain('19 节点')
+    expect(card.get('[data-testid="profile-fact-updated"]').text()).toContain('更新于')
+    expect(card.get('[data-testid="profile-fact-interval"]').text()).toBe('每 2 天')
+    expect(card.get('[data-testid="profile-fact-overrides"]').text()).toBe('覆写 2')
+    expect(card.get('[data-testid="profile-fact-rules"]').text()).toBe('规则 1')
     expect(card.text()).toContain('86.4 GB / 200 GB')
     expect(card.text()).not.toContain('剩 114 GB')
     expect(card.get('[role="progressbar"]').attributes('aria-valuetext')).toBe('剩余 114 GB')
     expect(card.text()).toContain('到期')
+
+    // Clicking the direct rules count opens VisualRulesModal without switching active profile.
+    await card.get('[data-testid="profile-fact-rules"]').trigger('click')
+    await vi.dynamicImportSettled()
+    await settle(150)
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull()
+    document.querySelector<HTMLButtonElement>('[role="dialog"] .modal-head .icon-btn')!.click()
+    await flushPromises()
 
     // One visible mark for the profile in use, plus aria-current.
     expect(card.attributes('aria-current')).toBe('true')
@@ -417,9 +433,9 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(add.classes()).toContain('primary')
     expect(add.text()).toBe('')
     expect(add.attributes('aria-label')).toBe('添加')
+    expect(wrapper.find('[data-testid="update-all-profiles"]').exists()).toBe(true)
     await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
     await flushPromises()
-    expect(document.querySelector('[data-testid="update-all-profiles"]')).not.toBeNull()
     expect(document.querySelector('[data-testid="open-override-library"]')).not.toBeNull()
     expect(document.querySelector('[data-testid="open-visual-rules"]')).not.toBeNull()
     expect(document.querySelector('[data-testid="open-snapshots"]')).not.toBeNull()
@@ -1000,5 +1016,110 @@ describe('empty profiles page (R1)', () => {
   it('keeps the header add as the solid primary once profiles exist', async () => {
     const { wrapper } = await mountProfiles()
     expect(wrapper.get('[data-testid="add-profile"]').classes()).toContain('primary')
+  })
+})
+
+describe('ProfilesView R4 & R8 upgrades: type filter, single-banner priority, WKWebView clipboard focus refresh, auto-enable custom nodes & flat modal groups', () => {
+  it('filters profiles by type (all/subscription/local/failed) and updates match counts', async () => {
+    const { wrapper, store } = await mountProfiles()
+    expect(wrapper.find('[data-testid="profile-type-filter"]').exists()).toBe(true)
+    expect(wrapper.findAll('[data-profile]').length).toBe(3)
+
+    await wrapper.get('[data-testid="profile-filter-local"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-profile]').length).toBe(1)
+    expect(wrapper.get('[data-testid="profile-match-count"]').text()).toContain('1 / 3')
+
+    await wrapper.get('[data-testid="profile-filter-subscription"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-profile]').length).toBe(2)
+
+    // Failing profile exposes the 异常 filter chip
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      profiles: store.snapshot.value.profiles.map((p) => (p.id === 'p2' ? { ...p, failure: 'HTTP 502' } : p)),
+    }
+    await flushPromises()
+    await wrapper.get('[data-testid="profile-filter-failed"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-profile]').map((el) => el.attributes('data-profile'))).toEqual(['p2'])
+  })
+
+  it('shows only one top notification banner at a time by priority and reveals lower priority on dismiss', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(navigator.permissions, 'query').mockResolvedValue({ state: 'granted' } as PermissionStatus)
+    vi.spyOn(navigator.clipboard, 'readText').mockResolvedValue('https://priority.example.com/sub.yaml')
+
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const wrapper = mount(ProfilesView, { attachTo: document.body, global: { provide: { [STORE]: store } } })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    store.start()
+    await settle(200)
+
+    // Clipboard banner alone is visible first
+    expect(wrapper.find('[data-testid="profiles-clipboard-banner"]').exists()).toBe(true)
+
+    // Higher-priority visual rule warning replaces it so banners never stack
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      visual_rule_warnings: [{ rule_id: 'vr-1', policy: 'Missing', reason: '目标策略不存在' }],
+    }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="profiles-visual-rule-warnings"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="profiles-clipboard-banner"]').exists()).toBe(false)
+
+    // Dismissing the warning reveals the queued clipboard banner
+    await wrapper.get('[data-testid="profiles-vr-warning-dismiss"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="profiles-visual-rule-warnings"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="profiles-clipboard-banner"]').exists()).toBe(true)
+  })
+
+  it('re-checks WKWebView native clipboard on window focus and auto-enables custom nodes when importing node links', async () => {
+    const win = window as unknown as Record<string, unknown>
+    win.__TAURI_INTERNALS__ = {}
+    cleanups.push(() => {
+      delete win.__TAURI_INTERNALS__
+    })
+    vi.spyOn(navigator, 'permissions', 'get').mockReturnValue(undefined as unknown as Permissions)
+
+    vi.useFakeTimers()
+    const backend = createDemoBackend()
+    const nativeRead = vi.spyOn(backend, 'readSystemClipboard').mockResolvedValue('')
+    const store = createStore(backend)
+    const wrapper = mount(ProfilesView, { attachTo: document.body, global: { provide: { [STORE]: store } } })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    store.start()
+    await settle(200)
+
+    const disableTask = store.setCustomNodesFeatureEnabled(false)
+    await settle(300)
+    await disableTask
+    expect(store.customNodesVisible.value).toBe(false)
+    expect(wrapper.find('[data-testid="profiles-clipboard-banner"]').exists()).toBe(false)
+
+    // User copies a vless:// link outside the app and focuses back to Billow
+    nativeRead.mockResolvedValue('vless://uuid-focus-test@focus.example.com:443?security=tls#FocusNode')
+    window.dispatchEvent(new Event('focus'))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="profiles-clipboard-banner"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="profiles-clipboard-import"]').trigger('click')
+    await settle(200)
+    expect(store.customNodesFeatureEnabled.value).toBe(true)
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull()
+  })
+
+  it('keeps modal form sections flat without nested .pf-card bordered boxes (R1, R4)', () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/views/ProfilesView.vue'), 'utf8')
+    expect(source).toMatch(/\.pf-card\s*\{[^}]*border:\s*0;[^}]*background:\s*transparent;/)
+    expect(source).not.toMatch(/\.profiles-clipboard-banner\s*\{[^}]*box-shadow:/)
   })
 })

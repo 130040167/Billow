@@ -1820,9 +1820,9 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
   it('T3: streamlines ProfilesView and CustomNodesPanel headers/cards and marks warnings on the overflow trigger', async () => {
     const { store } = await setupProfiles()
 
-    // The header holds only ··· and 添加; every page tool is an entry of ···.
+    // The header promotes update-all alongside ··· and 添加; secondary tools stay in ··· (R4).
     const headActions = find('.page-head .head-actions')
-    expect(Array.from(headActions.querySelectorAll('button')).map((el) => el.dataset.testid)).toEqual(['profiles-more-trigger', 'add-profile'])
+    expect(Array.from(headActions.querySelectorAll('button')).map((el) => el.dataset.testid)).toEqual(['update-all-profiles', 'profiles-more-trigger', 'add-profile'])
     expect(document.querySelector('form.quick-import')).toBeNull()
 
     // Enabling a visual rule with missing policy marks both ··· and the rules entry.
@@ -2126,6 +2126,9 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(titleWrap.textContent).toContain('Very-Long-Custom-Landing-Node')
     expect(titleWrap.querySelector('.custom-node-endpoint')).toBeNull()
     expect(metaRow.querySelector('.custom-node-endpoint')?.textContent).toContain('node.example.com:443')
+    // R8: card is streamlined into two clean rows (primary top + secondary meta row) with no third .custom-route-strip row.
+    expect(card.querySelector('.custom-route-strip')).toBeNull()
+    expect(card.children.length).toBe(2)
   })
 
   it('T5 (R2, R7): supports zero-YAML Tailscale visual form, inline validation, auth-key mask toggle, dialer hint, card summary, workspace jump & Demo state machine', async () => {

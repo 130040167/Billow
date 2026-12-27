@@ -556,7 +556,7 @@ const filteredNodes = computed(() => {
 
 const nodeGrid = ref<HTMLElement | null>(null)
 const { rows: nodeRows, before, after, enabled: windowed, onTab } = useWindowedRows(filteredNodes, nodeGrid, {
-  height: 128, gap: 12, grid: true, parent: '.main, .modal-body',
+  height: 96, gap: 12, grid: true, parent: '.main, .modal-body',
 })
 
 function extractEndpoint(rawYaml: string): string | null {
@@ -925,47 +925,25 @@ async function confirmDelete() {
           >
             <Icon v-if="selectedIds.has(node.id)" name="check" :size="12" :stroke="2.6" />
           </button>
-          <div class="custom-node-identity grow min0">
-            <div class="custom-node-title-wrap min0">
-              <strong
-                :id="`custom-name-${node.id}`"
-                class="custom-node-name"
-                :title="node.note ? `${node.name} · ${node.note}` : node.name"
-              ><NodeNameParts :parts="nameParts" /></strong>
-              <span v-if="!compact" class="custom-proto-chip mono">{{ node.protocol.toUpperCase() }}</span>
-            </div>
-            <div
-              v-if="compact || endpoint || state || testing || delay || !node.enabled || node.note"
-              class="custom-node-meta-row min0"
-            >
-              <span v-if="compact" class="custom-proto-chip mono">{{ node.protocol.toUpperCase() }}</span>
-              <span
-                v-if="endpoint"
-                class="custom-node-endpoint mono muted ellipsis"
-                :title="endpoint"
-                :data-testid="isTailscaleNode(node) ? `custom-node-ts-summary-${node.id}` : undefined"
-              >{{ endpoint }}</span>
-              <span
-                v-if="state"
-                class="custom-node-state"
-                :class="state.tone"
-                :data-testid="`custom-node-ts-status-${node.id}`"
-              >{{ state.label }}</span>
-              <span
-                v-if="testing"
-                class="custom-node-delay muted"
-                :data-testid="`custom-node-delay-${node.id}`"
-              >{{ t('customNodes.testing') }}</span>
-              <span
-                v-else-if="delay"
-                class="custom-node-delay"
-                :class="[nodeDelayTone(delay), { mono: !delay.error && !delay.failed }]"
-                :title="delay.error ? tr(delay.error) : undefined"
-                :data-testid="`custom-node-delay-${node.id}`"
-              >{{ nodeDelayLabel(delay) }}</span>
-              <span v-if="!node.enabled" class="custom-node-note-tag">{{ tr('已停用') }}</span>
-              <span v-else-if="node.note && !compact" class="custom-node-note-tag ellipsis" :title="node.note">{{ node.note }}</span>
-            </div>
+          <div class="custom-node-title-wrap grow min0">
+            <strong
+              :id="`custom-name-${node.id}`"
+              class="custom-node-name"
+              :title="node.note ? `${node.name} · ${node.note}` : node.name"
+            ><NodeNameParts :parts="nameParts" /></strong>
+            <span class="custom-proto-chip mono">{{ node.protocol.toUpperCase() }}</span>
+            <span
+              v-if="testing"
+              class="custom-node-delay muted"
+              :data-testid="`custom-node-delay-${node.id}`"
+            >{{ t('customNodes.testing') }}</span>
+            <span
+              v-else-if="delay"
+              class="custom-node-delay"
+              :class="[nodeDelayTone(delay), { mono: !delay.error && !delay.failed }]"
+              :title="delay.error ? tr(delay.error) : undefined"
+              :data-testid="`custom-node-delay-${node.id}`"
+            >{{ nodeDelayLabel(delay) }}</span>
           </div>
           <div class="custom-node-actions">
             <Toggle
@@ -1015,50 +993,66 @@ async function confirmDelete() {
           </div>
         </div>
 
-        <div class="custom-route-strip">
-          <button
-            type="button"
-            class="custom-route-trigger grow min0"
-            :aria-describedby="`custom-name-${node.id}`"
-            :title="tr('{0} · 点击调整中转方式', { 0: route.label })"
-            @click="emit('openEdit', node)"
-          >
-            <span v-if="route.warning" class="custom-hop-warning">
-              <Icon name="alert" :size="13" />
-              {{ route.warning }}
-              <span class="sr-only">{{ route.label }}</span>
-            </span>
-            <span v-else class="ellipsis">{{ route.label }}</span>
-            <span v-if="rules.length" class="custom-rule-hit-pill ellipsis" :title="rules.join('、')">
-              <Icon name="route" :size="12" />
+        <div class="custom-node-meta-row min0" data-testid="custom-node-secondary">
+          <div class="custom-node-meta-main grow min0">
+            <button
+              type="button"
+              class="custom-route-trigger min0"
+              :aria-describedby="`custom-name-${node.id}`"
+              :title="tr('{0} · 点击调整中转方式', { 0: route.label })"
+              @click="emit('openEdit', node)"
+            >
+              <span v-if="route.warning" class="custom-hop-warning">
+                <Icon name="alert" :size="12" />
+                {{ route.warning }}
+                <span class="sr-only">{{ route.label }}</span>
+              </span>
+              <span v-else class="ellipsis">{{ route.label }}</span>
+            </button>
+            <span
+              v-if="endpoint"
+              class="custom-node-endpoint mono muted ellipsis"
+              :title="endpoint"
+              :data-testid="isTailscaleNode(node) ? `custom-node-ts-summary-${node.id}` : undefined"
+            >{{ endpoint }}</span>
+            <span
+              v-if="state"
+              class="custom-node-state"
+              :class="state.tone"
+              :data-testid="`custom-node-ts-status-${node.id}`"
+            >{{ state.label }}</span>
+            <span v-if="rules.length" class="custom-rule-hit-inline ellipsis" :title="rules.join('、')">
               {{ rules.length === 1 ? rules[0] : tr('{0} 条落地', { 0: rules.length }) }}
             </span>
-          </button>
+            <span v-if="!node.enabled" class="custom-node-disabled-inline">{{ tr('已停用') }}</span>
+          </div>
 
-          <button
-            v-if="isTailscaleNode(node)"
-            type="button"
-            class="custom-quick-chain-btn custom-ts-workspace-btn"
-            :title="tr('前往 Tailscale 工作区查看状态、授权或管理 Peer')"
-            :data-testid="`open-tailscale-workspace-${node.id}`"
-            @click="openTailscaleWorkspace"
-          >
-            <Icon name="network" :size="15" />
-            <span :class="{ 'sr-only': compact }">{{ tr('Tailscale 工作区') }}</span>
-          </button>
+          <div v-if="isTailscaleNode(node) || (hasSubscription && node.enabled)" class="custom-node-meta-actions">
+            <button
+              v-if="isTailscaleNode(node)"
+              type="button"
+              class="custom-quick-chain-btn custom-ts-workspace-btn"
+              :title="tr('前往 Tailscale 工作区查看状态、授权或管理 Peer')"
+              :data-testid="`open-tailscale-workspace-${node.id}`"
+              @click="openTailscaleWorkspace"
+            >
+              <Icon name="network" :size="14" />
+              <span :class="{ 'sr-only': compact }">{{ tr('Tailscale 工作区') }}</span>
+            </button>
 
-          <button
-            v-if="hasSubscription && node.enabled"
-            type="button"
-            class="custom-quick-chain-btn"
-            :disabled="Boolean(store.busy['customNodes:save'])"
-            :title="node.dialer.kind === 'direct' ? tr('一键切换为通过当前订阅链式落地') : tr('切换为直连出口')"
-            :aria-describedby="`custom-name-${node.id}`"
-            :data-testid="`quick-chain-toggle-${node.id}`"
-            @click="quickToggleChain(node)"
-          >
-            <span>{{ node.dialer.kind === 'direct' ? tr('改链式') : tr('改直连') }}</span>
-          </button>
+            <button
+              v-if="hasSubscription && node.enabled"
+              type="button"
+              class="custom-quick-chain-btn"
+              :disabled="Boolean(store.busy['customNodes:save'])"
+              :title="node.dialer.kind === 'direct' ? tr('一键切换为通过当前订阅链式落地') : tr('切换为直连出口')"
+              :aria-describedby="`custom-name-${node.id}`"
+              :data-testid="`quick-chain-toggle-${node.id}`"
+              @click="quickToggleChain(node)"
+            >
+              <span>{{ node.dialer.kind === 'direct' ? tr('改链式') : tr('改直连') }}</span>
+            </button>
+          </div>
         </div>
       </li>
       <li v-if="after" class="window-spacer" aria-hidden="true" :style="{ height: `${after}px` }" />
@@ -1291,8 +1285,69 @@ async function confirmDelete() {
   display: none;
 }
 
+.custom-node-grid.windowed .custom-node-card {
+  height: 96px;
+}
+
+.custom-node-card {
+  gap: 6px;
+  padding: 12px var(--space-3);
+}
+
+.custom-node-card-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .custom-node-title-wrap {
+  display: flex;
+  align-items: baseline;
   flex-wrap: nowrap;
+  gap: 6px;
+  min-width: 0;
+  margin-right: 0;
+}
+
+.custom-node-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.custom-node-meta-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+
+.custom-node-meta-main .custom-route-trigger {
+  min-height: 24px;
+  font-size: var(--text-xs);
+  color: var(--text-2);
+  flex: 0 1 auto;
+}
+
+.custom-node-meta-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.custom-rule-hit-inline,
+.custom-node-disabled-inline {
+  flex: 0 1 auto;
+  font-size: var(--text-xs);
+  color: var(--text-3);
+  white-space: nowrap;
 }
 
 .custom-batch-bar {
@@ -1304,8 +1359,7 @@ async function confirmDelete() {
 }
 
 .custom-batch-check {
-  grid-area: 1 / 1;
-  margin-right: var(--space-2);
+  flex: none;
   width: 20px;
   height: 20px;
   border-radius: 6px;
