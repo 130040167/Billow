@@ -7,6 +7,7 @@ import { defaultGeoUrls } from '../lib/types'
 import LogsView from './LogsView.vue'
 import ResourcesView from './ResourcesView.vue'
 import RulesView from './RulesView.vue'
+import VisualRulesModal from '../components/VisualRulesModal.vue'
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
@@ -388,6 +389,113 @@ describe('ResourcesView R6 & R9 workflows', () => {
     await vi.waitFor(() => {
       expect(store.snapshot.value.visual_providers.rule_providers.some((r) => r.pack_id === 'ai')).toBe(false)
     })
+  })
+
+  it('includes custom visual providers in search count and failed filter without false empty state, and clears hidden health-check URL when disabled (R6, R9)', async () => {
+    const { backend, store, wrapper } = await setupConnected()
+    const saveSpy = vi.spyOn(backend, 'saveVisualProviders')
+
+    // Add a proxy provider with an invalid hidden health_check_url while health_check_enable is turned off
+    await wrapper.get('[data-testid="add-visual-proxy-provider"]').trigger('click')
+    await flushPromises()
+    const setField = (testId: string, val: string) => {
+      const el = document.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`)!
+      el.value = val
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    setField('vpp-name', 'custom-hidden-hc')
+    setField('vpp-url', 'https://example.com/custom-nodes.yaml')
+    setField('vpp-hc-url', 'not-a-url')
+    document.querySelector<HTMLButtonElement>('[data-testid="vpp-hc-enable"]')!.click()
+    await flushPromises()
+    document.querySelector<HTMLButtonElement>('[data-testid="vpp-save"]')!.click()
+    await vi.waitFor(() => {
+      expect(store.snapshot.value.visual_providers.proxy_providers.some((p) => p.name === 'custom-hidden-hc')).toBe(true)
+    })
+    const submitted = saveSpy.mock.calls.at(-1)?.[0]?.proxy_providers.find((p) => p.name === 'custom-hidden-hc')
+    expect(submitted?.health_check_enable).toBe(false)
+    expect(submitted?.health_check_url).toBe('')
+    const savedProxy = store.snapshot.value.visual_providers.proxy_providers.find((p) => p.name === 'custom-hidden-hc')!
+    expect(savedProxy.health_check_enable).toBe(false)
+    expect(savedProxy.health_check_url).not.toContain('not-a-url')
+
+    // Search for the custom provider: visibleCount includes it and noMatch stays false
+    await wrapper.get('[data-testid="provider-search"]').setValue('custom-hidden-hc')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="provider-no-match"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="visual-proxy-provider-row"]')).toHaveLength(1)
+    expect(wrapper.get('.page-toolbar-count').text()).toMatch(/^1\/\d+$/)
+
+    // Inject a visual_provider_warnings entry and switch to "异常" (failed) filter
+    await wrapper.get('[data-testid="provider-search"]').setValue('')
+    await flushPromises()
+    const failedBtn = wrapper.get('[data-testid="provider-filter"] [data-value="failed"]')
+    const parseCount = (text: string) => Number(text.match(/\((\d+)\)/)?.[1] ?? 0)
+    const beforeFailed = parseCount(failedBtn.text())
+    store.stop()
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      visual_provider_warnings: [
+        { provider_id: savedProxy.id, provider_name: savedProxy.name, kind: 'proxy', reason: 'fetch failed' },
+      ],
+    }
+    await flushPromises()
+    expect(parseCount(failedBtn.text())).toBe(beforeFailed + 1)
+    await failedBtn.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="provider-no-match"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="visual-proxy-provider-row"]')).toHaveLength(1)
+  })
+
+  it('VisualRulesModal links custom rule-providers and curated packs with toggle, remove, and Resources navigation (R9)', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    store.start()
+    await flushPromises()
+    await store.applyCuratedRulePack('ai', 'DIRECT', true)
+    await flushPromises()
+    const goSpy = vi.spyOn(store, 'go')
+    const closeSpy = vi.fn()
+    const wrapper = mount(VisualRulesModal, {
+      attachTo: document.body,
+      props: { open: true, profileId: 'p1', onClose: closeSpy },
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    expect(document.querySelector('[data-testid="visual-rules-providers-section"]')).not.toBeNull()
+    expect(document.querySelectorAll('[data-testid^="visual-rules-provider-row-"]')).toHaveLength(1)
+
+    // Toggle linked rule provider off
+    document.querySelector<HTMLButtonElement>('[data-testid="visual-rules-provider-toggle-0"]')!.click()
+    await vi.waitFor(() => {
+      expect(store.snapshot.value.visual_providers.rule_providers[0]?.enabled).toBe(false)
+    })
+
+    // Remove linked rule provider
+    document.querySelector<HTMLButtonElement>('[data-testid="visual-rules-provider-remove-0"]')!.click()
+    await vi.waitFor(() => {
+      expect(store.snapshot.value.visual_providers.rule_providers).toHaveLength(0)
+    })
+
+    // Jump to Resources page
+    document.querySelector<HTMLButtonElement>('[data-testid="visual-rules-manage-providers"]')!.click()
+    await flushPromises()
+    expect(closeSpy).toHaveBeenCalledTimes(1)
+    expect(goSpy).toHaveBeenCalledWith('resources')
+  })
+
+  it('uses :deep() selectors for multi-root SelectField styling in LogsView and ResourcesView (R1, R6)', async () => {
+    const { readFileSync } = await import('node:fs')
+    const { resolve } = await import('node:path')
+    const logsVue = readFileSync(resolve(process.cwd(), 'src/views/LogsView.vue'), 'utf8')
+    const resourcesVue = readFileSync(resolve(process.cwd(), 'src/views/ResourcesView.vue'), 'utf8')
+    expect(logsVue).toContain('.log-toolbar :deep(.log-kernel-level-select)')
+    expect(resourcesVue).toContain('.vp-pack-controls :deep(.vp-pack-policy)')
   })
 })
 

@@ -54,7 +54,9 @@ const kernelLogLevel = computed<RuntimeLogLevel>(() => {
 const runtimeLevelOptions = computed<SelectOption[]>(() =>
   RUNTIME_LOG_LEVELS.map((level) => ({
     value: level,
-    label: `${tr('内核输出')} · ${RUNTIME_LEVEL_LABELS[level]()}`,
+    label: props.compact
+      ? `${tr('内核')} · ${RUNTIME_LEVEL_LABELS[level]()}`
+      : `${tr('内核输出')} · ${RUNTIME_LEVEL_LABELS[level]()}`,
     hint: level,
     keywords: `${level} ${RUNTIME_LEVEL_LABELS[level]()}`,
   })),
@@ -734,7 +736,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
 </script>
 
 <template>
-  <div class="page logs">
+  <div class="page logs" :class="{ 'is-compact': compact }">
     <PageToolbar
       v-model="query"
       class="log-toolbar"
@@ -1100,13 +1102,21 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
 </template>
 
 <style scoped>
-.log-kernel-level-select {
+.log-toolbar :deep(.log-kernel-level-select) {
   flex: none;
   width: auto;
   min-width: 120px;
   border: 0;
   background: var(--control-track);
   box-shadow: none;
+}
+.logs.is-compact .log-toolbar :deep(.log-kernel-level-select) {
+  min-width: 0;
+  max-width: 132px;
+  padding-inline: 8px;
+}
+.logs.is-compact .log-toolbar :deep(.log-kernel-level-select .select-trigger-hint) {
+  display: none;
 }
 .log-empty-actions {
   display: inline-flex;

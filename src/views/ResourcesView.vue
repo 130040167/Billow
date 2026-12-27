@@ -119,11 +119,54 @@ const providerFilter = ref<ProviderFilter>('all')
 const needle = computed(() => query.value.trim().toLowerCase())
 const queryTokens = computed(() => splitQueryTokens(query.value))
 const isFiltered = computed(() => Boolean(needle.value) || providerFilter.value !== 'all')
-const canFilter = computed(() => snap.value.kernel_running && providers.value.length > 0)
+
+const visualProviders = computed(() => snap.value.visual_providers)
+const visualRuleProviders = computed(() => visualProviders.value.rule_providers)
+const visualProxyProviders = computed(() => visualProviders.value.proxy_providers)
+const visualProviderWarnings = computed(() => snap.value.visual_provider_warnings)
+const visualProvidersTotal = computed(
+  () => visualRuleProviders.value.length + visualProxyProviders.value.length,
+)
+
+const filteredVisualRuleProviders = computed(() => {
+  if (providerFilter.value === 'proxy') return []
+  if (providerFilter.value === 'failed') {
+    const warned = new Set(visualProviderWarnings.value.filter((w) => w.kind === 'rule').map((w) => w.provider_id))
+    return visualRuleProviders.value.filter((item) => warned.has(item.id))
+  }
+  if (!queryTokens.value.length) return visualRuleProviders.value
+  return visualRuleProviders.value.filter((item) =>
+    matchesTokens(`${item.name} ${item.policy} ${item.behavior} ${item.format} ${item.url} ${item.note}`, queryTokens.value),
+  )
+})
+const filteredVisualProxyProviders = computed(() => {
+  if (providerFilter.value === 'rule') return []
+  if (providerFilter.value === 'failed') {
+    const warned = new Set(visualProviderWarnings.value.filter((w) => w.kind === 'proxy').map((w) => w.provider_id))
+    return visualProxyProviders.value.filter((item) => warned.has(item.id))
+  }
+  if (!queryTokens.value.length) return visualProxyProviders.value
+  return visualProxyProviders.value.filter((item) =>
+    matchesTokens(`${item.name} ${item.url} ${item.filter} ${item.note}`, queryTokens.value),
+  )
+})
+const filteredVisualCount = computed(
+  () => filteredVisualRuleProviders.value.length + filteredVisualProxyProviders.value.length,
+)
+const showVisualProvidersCard = computed(() => {
+  if (!isFiltered.value) return true
+  return filteredVisualCount.value > 0
+})
+
+const canFilter = computed(
+  () => (snap.value.kernel_running && providers.value.length > 0) || visualProvidersTotal.value > 0,
+)
 // Keep the row and the error count in the Issues view until the retry finishes.
 const needsAttention = (row: ProviderRow) => stateOf(row)?.state === 'error' || stateOf(row)?.retrying
 const failedTotal = computed(() =>
-  providers.value.filter(needsAttention).length + Number(geoNeedsAttention.value),
+  providers.value.filter(needsAttention).length +
+  visualProviderWarnings.value.length +
+  Number(geoNeedsAttention.value),
 )
 const PROVIDER_FILTER_OPTIONS = computed(() => [
   { id: 'all' as const, label: tr('全部') },
@@ -144,8 +187,13 @@ const sections = computed(() => [
   { kind: 'proxy' as const, get title() { return props.compact ? t('resources.proxyShort') : tr('代理集') }, all: proxySets.value, rows: proxySets.value.filter(matches) },
   { kind: 'rule' as const, get title() { return tr('规则集') }, all: ruleSets.value, rows: ruleSets.value.filter(matches) },
 ])
-// GEO counts as one result, including when a filename is the only hit.
-const visibleCount = computed(() => sections.value.reduce((sum, section) => sum + section.rows.length, Number(showGeoCard.value)))
+// GEO counts as one result, including when a filename is the only hit; custom visual providers count too.
+const totalResourceCount = computed(() => providers.value.length + visualProvidersTotal.value + 1)
+const visibleCount = computed(
+  () =>
+    sections.value.reduce((sum, section) => sum + section.rows.length, Number(showGeoCard.value)) +
+    filteredVisualCount.value,
+)
 const noMatch = computed(() => canFilter.value && isFiltered.value && visibleCount.value === 0)
 
 function resetFilters() {
@@ -633,6 +681,12 @@ async function upgradeGeo(keys: GeoKey[] = geoKeys, jsdelivrOnce = false) {
 // ── Unified top-bar "Update All" (proxy providers + rule providers + GEO) (R6) ──
 const updatingAll = ref(false)
 const updateAllDone = ref(false)
+const updateAllRun = reactive({
+  active: false,
+  proxyTotal: 0,
+  ruleTotal: 0,
+  geoKeys: [] as GeoKey[],
+})
 
 const hasUpdatableProviders = computed(() =>
   snap.value.kernel_running && providers.value.some((row) => !isInline(row)),
@@ -644,17 +698,21 @@ const updateAllBusy = computed(() =>
   updatingAll.value || batchState.proxy.running || batchState.rule.running || geoBusy.value,
 )
 const updateAllProgress = computed(() => {
-  if (!updatingAll.value) return null
-  const proxyDone = batchState.proxy.running ? batchState.proxy.done : 0
-  const proxyTotal = batchState.proxy.running ? batchState.proxy.total : 0
-  const ruleDone = batchState.rule.running ? batchState.rule.done : 0
-  const ruleTotal = batchState.rule.running ? batchState.rule.total : 0
-  const geoStatuses = geoBusy.value ? Object.values(geoStatus) : []
-  const geoDone = geoStatuses.filter((item) => item.state !== 'pending').length
-  const geoTotal = geoStatuses.length
-  const total = proxyTotal + ruleTotal + geoTotal
+  if (!updatingAll.value || !updateAllRun.active) return null
+  const total = updateAllRun.proxyTotal + updateAllRun.ruleTotal + updateAllRun.geoKeys.length
   if (!total) return null
-  return { done: proxyDone + ruleDone + geoDone, total }
+  const proxyDone = updateAllRun.proxyTotal
+    ? (batchState.proxy.running ? batchState.proxy.done : updateAllRun.proxyTotal)
+    : 0
+  const ruleDone = updateAllRun.ruleTotal
+    ? (batchState.rule.running ? batchState.rule.done : updateAllRun.ruleTotal)
+    : 0
+  const geoDone = updateAllRun.geoKeys.length
+    ? (geoBusy.value
+        ? updateAllRun.geoKeys.filter((k) => geoStatus[k] && geoStatus[k].state !== 'pending').length
+        : updateAllRun.geoKeys.length)
+    : 0
+  return { done: Math.min(total, proxyDone + ruleDone + geoDone), total }
 })
 const allFailedCount = computed(() =>
   failedRows(proxySets.value).length +
@@ -664,21 +722,29 @@ const allFailedCount = computed(() =>
 
 async function updateAllResources() {
   if (updateAllBusy.value || !canUpdateAll.value) return
+  const proxyTargets = snap.value.kernel_running ? proxySets.value.filter((row) => !isInline(row)) : []
+  const ruleTargets = snap.value.kernel_running ? ruleSets.value.filter((row) => !isInline(row)) : []
+  const geoTargets: GeoKey[] = !downloadBlocked.value && shownGeoFiles.value.length > 0 ? [...geoKeys] : []
+  if (!proxyTargets.length && !ruleTargets.length && !geoTargets.length) return
+
   updatingAll.value = true
   updateAllDone.value = false
+  updateAllRun.proxyTotal = proxyTargets.length
+  updateAllRun.ruleTotal = ruleTargets.length
+  updateAllRun.geoKeys = geoTargets
+  updateAllRun.active = true
   const epoch = batchEpoch
   try {
     const tasks: Promise<unknown>[] = []
-    if (snap.value.kernel_running && proxySets.value.some((row) => !isInline(row))) {
+    if (proxyTargets.length) {
       tasks.push(runBatch(proxySets.value, 'proxy', 'update', false, true))
     }
-    if (snap.value.kernel_running && ruleSets.value.some((row) => !isInline(row))) {
+    if (ruleTargets.length) {
       tasks.push(runBatch(ruleSets.value, 'rule', 'update', false, true))
     }
-    if (!downloadBlocked.value && shownGeoFiles.value.length > 0) {
-      tasks.push(upgradeGeo())
+    if (geoTargets.length) {
+      tasks.push(upgradeGeo(geoTargets))
     }
-    if (!tasks.length) return
     await Promise.allSettled(tasks)
     if (disposed || epoch !== batchEpoch) return
     updateAllDone.value = true
@@ -689,26 +755,37 @@ async function updateAllResources() {
       store.toast(tr('已更新全部代理集、规则集与 GEO 数据库'), 'success')
     }
   } finally {
-    if (!disposed) updatingAll.value = false
+    if (!disposed) {
+      updatingAll.value = false
+      updateAllRun.active = false
+    }
   }
 }
 
 async function retryAllFailed() {
   if (updateAllBusy.value || allFailedCount.value === 0) return
+  const proxyTargets = snap.value.kernel_running ? failedRows(proxySets.value) : []
+  const ruleTargets = snap.value.kernel_running ? failedRows(ruleSets.value) : []
+  const geoTargets: GeoKey[] = !downloadBlocked.value ? [...failedGeoKeys.value] : []
+  if (!proxyTargets.length && !ruleTargets.length && !geoTargets.length) return
+
   updatingAll.value = true
+  updateAllRun.proxyTotal = proxyTargets.length
+  updateAllRun.ruleTotal = ruleTargets.length
+  updateAllRun.geoKeys = geoTargets
+  updateAllRun.active = true
   const epoch = batchEpoch
   try {
     const tasks: Promise<unknown>[] = []
-    if (snap.value.kernel_running && failedRows(proxySets.value).length > 0) {
+    if (proxyTargets.length) {
       tasks.push(runBatch(proxySets.value, 'proxy', 'update', true, true))
     }
-    if (snap.value.kernel_running && failedRows(ruleSets.value).length > 0) {
+    if (ruleTargets.length) {
       tasks.push(runBatch(ruleSets.value, 'rule', 'update', true, true))
     }
-    if (!downloadBlocked.value && failedGeoKeys.value.length > 0) {
-      tasks.push(upgradeGeo(failedGeoKeys.value))
+    if (geoTargets.length) {
+      tasks.push(upgradeGeo(geoTargets))
     }
-    if (!tasks.length) return
     await Promise.allSettled(tasks)
     if (disposed || epoch !== batchEpoch) return
     const failed = allFailedCount.value
@@ -719,46 +796,15 @@ async function retryAllFailed() {
       store.toast(tr('重试完成，仍有 {0} 项失败', { 0: failed }), 'error')
     }
   } finally {
-    if (!disposed) updatingAll.value = false
+    if (!disposed) {
+      updatingAll.value = false
+      updateAllRun.active = false
+    }
   }
 }
 
 // ── Visual rule-providers / proxy-providers & curated packs (R9) ──
 const MANUAL_POLICY = '__manual__'
-const visualProviders = computed(() => snap.value.visual_providers)
-const visualRuleProviders = computed(() => visualProviders.value.rule_providers)
-const visualProxyProviders = computed(() => visualProviders.value.proxy_providers)
-const visualProviderWarnings = computed(() => snap.value.visual_provider_warnings)
-const visualProvidersTotal = computed(
-  () => visualRuleProviders.value.length + visualProxyProviders.value.length,
-)
-
-const filteredVisualRuleProviders = computed(() => {
-  if (providerFilter.value === 'proxy') return []
-  if (providerFilter.value === 'failed') {
-    const warned = new Set(visualProviderWarnings.value.filter((w) => w.kind === 'rule').map((w) => w.provider_id))
-    return visualRuleProviders.value.filter((item) => warned.has(item.id))
-  }
-  if (!queryTokens.value.length) return visualRuleProviders.value
-  return visualRuleProviders.value.filter((item) =>
-    matchesTokens(`${item.name} ${item.policy} ${item.behavior} ${item.format} ${item.url} ${item.note}`, queryTokens.value),
-  )
-})
-const filteredVisualProxyProviders = computed(() => {
-  if (providerFilter.value === 'rule') return []
-  if (providerFilter.value === 'failed') {
-    const warned = new Set(visualProviderWarnings.value.filter((w) => w.kind === 'proxy').map((w) => w.provider_id))
-    return visualProxyProviders.value.filter((item) => warned.has(item.id))
-  }
-  if (!queryTokens.value.length) return visualProxyProviders.value
-  return visualProxyProviders.value.filter((item) =>
-    matchesTokens(`${item.name} ${item.url} ${item.filter} ${item.note}`, queryTokens.value),
-  )
-})
-const showVisualProvidersCard = computed(() => {
-  if (!isFiltered.value) return true
-  return filteredVisualRuleProviders.value.length > 0 || filteredVisualProxyProviders.value.length > 0
-})
 
 const RULE_BEHAVIOR_OPTIONS = computed((): readonly { id: VisualRuleProviderBehavior; label: string }[] => [
   { id: 'domain', label: 'domain' },
@@ -1166,7 +1212,9 @@ async function saveProxyProviderForm() {
     url,
     interval,
     health_check_enable: proxyProviderDraft.health_check_enable,
-    health_check_url: hcUrl || 'https://www.gstatic.com/generate_204',
+    health_check_url: proxyProviderDraft.health_check_enable
+      ? (hcUrl || 'https://www.gstatic.com/generate_204')
+      : '',
     health_check_interval: hcInterval,
     filter: proxyProviderDraft.filter.trim(),
     exclude_filter: proxyProviderDraft.exclude_filter.trim(),
@@ -1358,6 +1406,11 @@ async function openDetail(row: ProviderRow, keepSearch = false) {
   try {
     const data = await store.backend.providerDetail(row.kind, row.name)
     if (!disposed && version === detailVersion && detail.value?.row === row) {
+      if (row.kind === 'proxy') {
+        for (const proxy of data.proxies) {
+          delete detailProxyDelays[proxy.name]
+        }
+      }
       detail.value = { row, data, error: null }
       void nextTick(() => detailRulesVirtual.measure(detailRulesScroller.value))
     }
@@ -1447,7 +1500,7 @@ onMounted(() => {
       :hide-search="!canFilter"
       :placeholder="tr('搜索资源')"
       :search-label="tr('搜索代理集、规则集或 GEO 数据库')"
-      :count="isFiltered ? visibleCount + '/' + (providers.length + 1) : undefined"
+      :count="isFiltered ? visibleCount + '/' + totalResourceCount : undefined"
       search-test-id="provider-search"
     >
       <template #heading>
@@ -2847,7 +2900,8 @@ onMounted(() => {
   font-weight: 600;
 }
 
-.vp-pack-policy {
+.vp-pack-controls :deep(.vp-pack-policy) {
+  width: auto;
   min-width: 126px;
 }
 

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { tr } from '../lib/i18n'
+import { locale, tr } from '../lib/i18n'
 import { ruleKindSearchText } from '../lib/clashKeywords'
 import { useStore } from '../lib/store'
 import { registerLayer } from '../lib/ui/focus'
@@ -10,6 +10,7 @@ import {
   visualRuleSupportsNoResolve,
   type VisualRule,
   type VisualRulePosition,
+  type VisualRuleProvider,
   type VisualRuleScope,
   type VisualRulesPreview,
   type VisualRuleType,
@@ -68,6 +69,39 @@ const emit = defineEmits<{
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 const profiles = computed(() => snap.value.profiles)
+const visualRuleProviders = computed(() => snap.value.visual_providers.rule_providers)
+const visualProvidersSaving = computed(() => Boolean(store.busy['visualProviders:save']))
+
+const bi = (zh: string, en: string) => {
+  if (locale.value !== 'en') return tr(zh)
+  const translated = tr(zh)
+  return translated === zh ? en : translated
+}
+
+async function toggleLinkedRuleProvider(item: VisualRuleProvider, enabled: boolean) {
+  const current = snap.value.visual_providers
+  const saved = await store.saveVisualProviders({
+    ...current,
+    rule_providers: current.rule_providers.map((row) =>
+      row.id === item.id ? { ...row, enabled } : row,
+    ),
+  })
+  if (saved) emit('saved')
+}
+
+async function removeLinkedRuleProvider(item: VisualRuleProvider) {
+  const current = snap.value.visual_providers
+  const saved = await store.saveVisualProviders({
+    ...current,
+    rule_providers: current.rule_providers.filter((row) => row.id !== item.id),
+  })
+  if (saved) emit('saved')
+}
+
+function openResourcesForProviders() {
+  emit('close')
+  store.go('resources')
+}
 
 const targetProfileId = computed<string | null>(() => {
   if (props.profileId && profiles.value.some((p) => p.id === props.profileId)) return props.profileId
@@ -2159,6 +2193,78 @@ async function saveAll() {
           </div>
         </li>
       </ul>
+
+      <!-- Linked Visual Rule Providers & Curated Rule Packs (R9) -->
+      <section class="vr-providers-section" data-testid="visual-rules-providers-section">
+        <div class="vr-providers-head">
+          <div class="vr-providers-title">
+            <strong class="small">{{ bi('规则集与精选规则包', 'Rule-Sets & Curated Packs') }}</strong>
+            <span v-if="visualRuleProviders.length" class="muted small">
+              {{ visualRuleProviders.filter((p) => p.enabled).length }}/{{ visualRuleProviders.length }}
+            </span>
+          </div>
+          <button
+            type="button"
+            class="btn ghost sm"
+            data-testid="visual-rules-manage-providers"
+            @click="openResourcesForProviders"
+          >
+            <Icon name="database" :size="13" />
+            <span>{{ bi('前往资源页管理', 'Manage in Resources') }}</span>
+          </button>
+        </div>
+        <ul
+          v-if="visualRuleProviders.length"
+          class="vr-provider-list"
+          data-testid="visual-rules-provider-list"
+        >
+          <li
+            v-for="(item, idx) in visualRuleProviders"
+            :key="item.id"
+            class="vr-provider-row"
+            :class="{ disabled: !item.enabled }"
+            :data-testid="`visual-rules-provider-row-${idx}`"
+          >
+            <div class="vr-row-main grow min0">
+              <div class="vr-row-primary">
+                <span class="vr-type-pill">
+                  {{ item.pack_id ? bi('精选规则包', 'Curated Pack') : tr('规则集') }}
+                </span>
+                <code class="mono vr-row-value">{{ item.name }}</code>
+                <span class="vr-row-arrow muted" aria-hidden="true">→</span>
+                <span class="vr-provider-policy">{{ item.policy }}</span>
+              </div>
+              <div class="vr-row-meta small muted">
+                <span>{{ item.behavior }} · {{ item.format.toUpperCase() }}</span>
+                <span v-if="item.no_resolve" class="mono">no-resolve</span>
+              </div>
+            </div>
+            <div class="vr-row-actions">
+              <Toggle
+                :disabled="visualProvidersSaving"
+                :model-value="item.enabled"
+                :label="item.name"
+                :data-testid="`visual-rules-provider-toggle-${idx}`"
+                @update:model-value="(val) => toggleLinkedRuleProvider(item, val)"
+              />
+              <button
+                type="button"
+                class="icon-btn sm danger-text"
+                :disabled="visualProvidersSaving"
+                :title="tr('删除')"
+                :aria-label="`${tr('删除')} ${item.name}`"
+                :data-testid="`visual-rules-provider-remove-${idx}`"
+                @click="removeLinkedRuleProvider(item)"
+              >
+                <Icon name="trash" :size="14" />
+              </button>
+            </div>
+          </li>
+        </ul>
+        <p v-else class="muted small vr-providers-empty">
+          {{ bi('可在资源页一键启用广告拦截、AI、流媒体等精选规则包或添加远程规则集。', 'Enable curated rule packs or add remote rule-sets on the Resources page.') }}
+        </p>
+      </section>
     </div>
 
     <template v-if="canSave" #footer>
@@ -2847,6 +2953,62 @@ async function saveAll() {
   align-items: center;
   gap: 4px;
   flex: none;
+}
+
+/* Linked Visual Rule Providers & Curated Packs (R9) */
+.vr-providers-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--separator);
+}
+
+.vr-providers-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.vr-providers-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vr-providers-empty {
+  margin: 0;
+}
+
+.vr-provider-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.vr-provider-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 4px;
+}
+
+.vr-provider-row + .vr-provider-row {
+  border-top: 1px solid var(--separator);
+}
+
+.vr-provider-row.disabled .vr-row-main {
+  opacity: 0.56;
+}
+
+.vr-provider-policy {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
 }
 
 /* Grouped Rule Type Picker Popover & List */
