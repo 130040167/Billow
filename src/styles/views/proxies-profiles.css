@@ -1,4 +1,10 @@
 /* Shared proxy icons, subscription management and custom nodes. */
+/* Frameless proxy groups: node cards sit directly on the canvas without outer box-in-box (R1). */
+.page.proxies > .card.group {
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+}
 .toolbar-count {
   color: var(--text-3);
   font-variant-numeric: tabular-nums;

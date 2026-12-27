@@ -33,11 +33,10 @@
   --card-border-subtle: rgba(15, 23, 42, 0.055);
   --card-highlight: 0 0 0 0 transparent;
   --card-shadow: 0 1px 2px rgba(20, 23, 31, 0.035);
-  /* Solid header for sticky rows. Match the frame across tables and grouped lists. */
-  --table-head: color-mix(in srgb, var(--surface) 95%, var(--text-2));
-  --table-frame: color-mix(in srgb, var(--text) 14%, transparent);
-  --table-row: color-mix(in srgb, var(--text) 10%, transparent);
-  --table-column: color-mix(in srgb, var(--text) 6%, transparent);
+  /* Solid subtle header for sticky rows; frameless tables use horizontal row hairlines only (R1). */
+  --table-head: color-mix(in srgb, var(--surface) 97%, var(--text-2));
+  --table-frame: var(--card-border);
+  --table-row: var(--separator);
 
   /* ── Frosted Bars & Floating Dock ── */
   --glass-translucent: rgba(248, 249, 251, 0.88);
@@ -199,11 +198,11 @@
   --group-gap: 28px;
   /* Taken off literal paddings and heights in tighter tiers: calc(11px - 2 * var(--tighten)). */
   --tighten: 0px;
-  --node-min: 400px;
+  --node-min: 296px;
   --profile-min: 360px;
   /* Virtualized rows: keep in sync with DENSITY_ROWS in src/lib/ui/density.ts. */
   --rule-row-h: 50px;
-  --conn-row-h: 40px;
+  --conn-row-h: 46px;
 
   /* Card pages stop growing here and stay left-aligned; table pages always fill the panel. */
   --content-max: 2000px;
@@ -687,10 +686,10 @@
   --tab-h: 37px;
   --group-gap: 24px;
   --tighten: 1px;
-  --node-min: 380px;
+  --node-min: 288px;
   --profile-min: 345px;
-  --rule-row-h: 45px;
-  --conn-row-h: 38px;
+  --rule-row-h: 47px;
+  --conn-row-h: 44px;
 }
 :root[data-density='compact'] {
   --text-md: 12.5px;
@@ -737,10 +736,10 @@
   --tab-h: 34px;
   --group-gap: 20px;
   --tighten: 2px;
-  --node-min: 360px;
+  --node-min: 280px;
   --profile-min: 330px;
-  --rule-row-h: 40px;
-  --conn-row-h: 36px;
+  --rule-row-h: 44px;
+  --conn-row-h: 42px;
 }
 
 /* ── Low-DPI desktops (scale below 1.25): 12px minimum and whole-pixel type, so text stays crisp ── */

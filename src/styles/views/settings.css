@@ -622,12 +622,13 @@ button.lan-endpoint:hover,
   gap: 10px;
   padding: 12px 14px;
   border-radius: var(--radius-control);
-  border: 1px solid var(--card-border);
+  border: 0;
   background: var(--surface-2);
   min-width: 0;
 }
 /* Warning border strictly preserved on .sync-conflict-box */
 .sync-conflict-box {
+  border: 1px solid transparent;
   border-color: color-mix(in srgb, var(--fair) 42%, var(--border));
   background: var(--fair-soft);
   color: var(--fair-ink);

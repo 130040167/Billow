@@ -1100,12 +1100,20 @@ html[data-keyboard] .compact .tabbar {
 }
 /* Give each group a single edge. Its rows share the surface. */
 .sgroup-card,
-.page > .card,
+.page > .card:not(.group),
 .home-list,
 .profile,
 .custom-node-card {
   border: 1px solid var(--card-border);
   box-shadow: var(--card-shadow);
+}
+/* Eliminate nested bordered cards inside cards, grouped sections, or modals (R1). */
+:is(.card, .bento-card, .sgroup-card, .modal) :is(.card, .bento-card, .sgroup-card) {
+  border: 0;
+  box-shadow: none;
+}
+.modal :is(.card, .bento-card, .sgroup-card) {
+  background: var(--surface-2);
 }
 .bento-card {
   display: flex;
@@ -1626,7 +1634,7 @@ textarea.input,
   padding: 0 8px 0 12px;
   border-radius: var(--radius-control);
   background: var(--surface);
-  border: 1px solid var(--table-frame);
+  border: 1px solid var(--card-border);
   color: var(--text-3);
   min-width: 160px;
   transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
@@ -4073,9 +4081,9 @@ html.compact:has(.modal) .toast:not(.has-action) {
   flex-direction: column;
   gap: 2px;
   margin: 0 -6px;
-  border: 1px solid var(--table-frame);
+  border: 0;
   border-radius: var(--radius-control);
-  background: var(--surface);
+  background: transparent;
 }
 .node-picker-item + .node-picker-item {
   box-shadow: inset 0 1px var(--separator);
@@ -4270,7 +4278,7 @@ html.compact:has(.modal) .toast:not(.has-action) {
 .override-syntax {
   margin-bottom: var(--space-2);
   padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-control);
   background: var(--surface-2);
 }
@@ -4318,7 +4326,7 @@ html.compact:has(.modal) .toast:not(.has-action) {
   max-height: 120px;
   overflow: auto;
   list-style: none;
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-control);
   background: var(--sunken);
   color: var(--text-2);

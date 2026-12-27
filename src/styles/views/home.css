@@ -39,7 +39,7 @@
 .shell:not(.compact) .home-profile-pill {
   border: 1px solid var(--card-border);
   background: var(--surface);
-  box-shadow: var(--card-shadow);
+  box-shadow: none;
 }
 .shell:not(.compact) .home-profile-pill:hover,
 .home-pill:hover {
@@ -75,7 +75,7 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
-  border: 1px solid var(--table-frame);
+  border: 1px solid var(--card-border);
   border-radius: var(--radius-panel);
   background: var(--surface);
   box-shadow: var(--card-shadow);
@@ -126,7 +126,7 @@
     position: absolute;
     inset: 0 auto 0 -20px;
     width: 1px;
-    background: var(--table-row);
+    background: var(--separator);
   }
   .home-connect:not(:has(> .home-telemetry)) > .home-control-center {
     grid-column: 1 / -1;

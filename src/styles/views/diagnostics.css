@@ -14,7 +14,7 @@
 .report-table,
 .diag-mono-table {
   width: 100%;
-  border: 1px solid var(--table-frame);
+  border: 0;
   border-radius: var(--radius-control);
   border-collapse: separate;
   border-spacing: 0;
@@ -24,11 +24,7 @@
 .report-table thead th,
 .diag-mono-table thead th {
   background: var(--table-head);
-  border-bottom: 1px solid var(--table-frame);
-}
-.report-table :is(th, td) + :is(th, td),
-.diag-mono-table :is(th, td) + :is(th, td) {
-  border-inline-start: 1px solid var(--table-column);
+  border-bottom: 1px solid var(--separator);
 }
 .report-table tbody tr + tr > :is(th, td),
 .diag-mono-table tbody tr + tr > :is(th, td) {
@@ -41,7 +37,7 @@
 }
 .diag-mono-table th,
 .diag-mono-table td {
-  padding: 6px 8px;
+  padding: 8px 10px;
   text-align: left;
   vertical-align: top;
 }
@@ -239,7 +235,10 @@
   min-height: 56px;
   min-width: 0;
   padding: 10px 0;
-  border-bottom: 1px solid var(--separator);
+  border-top: 1px solid var(--separator);
+}
+.diag-service-card:nth-child(-n + 2) {
+  border-top: 0;
 }
 .diag-service-top {
   display: flex;
@@ -503,6 +502,9 @@
   .diag-service-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+  .diag-service-card:nth-child(2) {
+    border-top: 1px solid var(--separator);
+  }
   .leak-evidence-row {
     grid-template-columns: minmax(0, 1fr);
     gap: 2px;
@@ -511,6 +513,9 @@
 
 .compact .diag-service-grid {
   grid-template-columns: minmax(0, 1fr);
+}
+.compact .diag-service-card:nth-child(2) {
+  border-top: 1px solid var(--separator);
 }
 .compact .leak-evidence-row {
   grid-template-columns: minmax(0, 1fr);

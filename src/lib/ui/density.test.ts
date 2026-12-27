@@ -234,8 +234,8 @@ describe('density tokens', () => {
       ['toggle-w', 36, 40, 44],
       ['toggle-h', 20, 22, 24],
       ['row-min-h', 42, 45, 48],
-      ['rule-row-h', 40, 45, 50],
-      ['conn-row-h', 36, 38, 40],
+      ['rule-row-h', 44, 47, 50],
+      ['conn-row-h', 42, 44, 46],
       ['text-base', 13, 13.5, 14],
     ] as [string, number, number, number][]) {
       expect(DENSITIES.map((tier) => tiers[tier][token]), token).toEqual(sizes)

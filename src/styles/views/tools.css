@@ -187,10 +187,10 @@
 .conn-list-scroll,
 .page > .rule-scroll,
 .page > .log-card {
-  border: 1px solid var(--table-frame);
+  border: 0;
   border-radius: var(--radius-card);
   background: var(--surface);
-  box-shadow: var(--card-shadow);
+  box-shadow: none;
 }
 .table-card {
   width: 100%;
@@ -255,17 +255,17 @@
   top: 0;
   z-index: 2;
   background: var(--table-head);
-  border-bottom: 1px solid var(--table-frame);
+  border-bottom: 1px solid var(--separator);
   text-align: left;
   font-weight: 630;
   color: var(--text-2);
   font-size: var(--text-sm);
   letter-spacing: 0.02em;
-  padding: calc(10px - 2 * var(--tighten)) 12px;
+  padding: calc(10px - var(--tighten)) 14px;
   white-space: nowrap;
 }
 .table td {
-  padding: 9px 12px;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--table-row);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -275,12 +275,6 @@
 .rule-row:last-child,
 .log-line:last-child {
   border-bottom-color: transparent;
-}
-.table :is(th, td) + :is(th, td) {
-  border-inline-start: 1px solid var(--table-column);
-}
-.table th + th {
-  border-inline-start-color: var(--table-row);
 }
 .table td:last-child {
   overflow: visible;
@@ -331,8 +325,8 @@
   .table:not(.custom-cols) .cell-host {
     align-items: stretch;
     flex-direction: column;
-    gap: 1px;
-    line-height: 1.2;
+    gap: 2px;
+    line-height: 1.28;
   }
   .table:not(.custom-cols) .cell-host-process {
     display: block;
@@ -354,11 +348,11 @@
     width: 26%;
   }
   .table:not(.custom-cols) .conn-route-cell {
-    line-height: 1.2;
+    line-height: 1.28;
   }
   .table:not(.custom-cols) .cell-route-rule {
     display: block;
-    margin-top: 1px;
+    margin-top: 2px;
     font-size: var(--text-xs);
   }
 }
@@ -613,7 +607,7 @@ html[data-col-resizing] * {
   padding: 10px 14px;
   border-radius: var(--radius-card);
   background: var(--surface-2);
-  border: 1px solid var(--card-border-subtle);
+  border: 0;
   box-shadow: none;
 }
 .conn-filter-drawer .drawer-row-label {
@@ -954,9 +948,7 @@ html[data-col-resizing] * {
   height: var(--control-h);
   padding: 0 var(--rule-inset);
   background: var(--table-head);
-  border-bottom: 1px solid var(--table-frame);
-  --divider-height: calc(var(--control-h) - 1px);
-  --divider-color: var(--table-row);
+  border-bottom: 1px solid var(--separator);
   color: var(--text-2);
   font-size: var(--text-sm);
   font-weight: 630;
@@ -980,29 +972,10 @@ html[data-col-resizing] * {
   gap: var(--rule-gutter);
   border-bottom: 1px solid var(--table-row);
   height: var(--rule-row-h);
-  --divider-height: calc(var(--rule-row-h) - 1px);
-  --divider-color: var(--table-column);
   box-sizing: border-box;
   padding: 0 var(--rule-inset);
   font-size: var(--text-md);
   transition: background var(--dur-fast) var(--ease);
-}
-/* Draw dividers in the gaps. They follow resized cells without changing
-   the measured widths or the virtual row height. */
-.shell:not(.compact) .rule-scroll :is(.rule-head-cell:not(:first-child), .rule-payload, .rule-proxy, .rule-hit, .rule-last-hit, .rule-actions) {
-  position: relative;
-  overflow: visible;
-}
-.shell:not(.compact) .rule-scroll :is(.rule-head-cell:not(:first-child), .rule-payload, .rule-proxy, .rule-hit, .rule-last-hit, .rule-actions)::before {
-  content: '';
-  position: absolute;
-  inset-inline-start: calc(var(--rule-gutter) / -2);
-  top: 50%;
-  transform: translateY(-50%);
-  width: 1px;
-  height: var(--divider-height);
-  background: var(--divider-color);
-  pointer-events: none;
 }
 .rule-head .col-resizer {
   right: calc(var(--rule-gutter) / -2 - 5px);
@@ -1068,7 +1041,7 @@ button.rule-proxy-badge:hover {
 .shell:not(.compact) .rule-row.disabled .rule-kind-cell {
   flex-direction: column;
   align-items: flex-start;
-  gap: 0;
+  gap: 2px;
 }
 .shell:not(.compact) .rule-row.disabled :is(.rule-proxy-badge, .rule-kind) {
   padding-block: 0;
@@ -1077,7 +1050,7 @@ button.rule-proxy-badge:hover {
   opacity: 1;
 }
 .shell:not(.compact) .rule-row.disabled :is(.rule-proxy, .rule-kind-cell) {
-  line-height: 1.3;
+  line-height: 1.32;
 }
 .rule-head-main,
 .shell:not(.compact) .rule-payload {
@@ -1127,12 +1100,13 @@ button.rule-proxy-badge:hover {
 }
 .rule-flag {
   display: block;
-  margin-top: 1px;
+  margin-top: 2px;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--muted);
   font-size: max(var(--font-min), 10.5px);
+  line-height: 1.28;
 }
 .shell:not(.compact) .rule-hit {
   flex: 0 0 var(--col-rule-hit, 60px);
@@ -1385,12 +1359,7 @@ button.rule-proxy-badge:hover {
   justify-content: center;
   align-items: start;
   justify-self: stretch;
-  align-self: stretch;
-  margin-block: -6px;
-  padding-block: 6px;
-  border-inline: 1px solid var(--table-column);
   text-align: center;
-  border-radius: 0;
 }
 .log-line:hover,
 .log-line.menu-open {
@@ -1505,7 +1474,7 @@ button.rule-proxy-badge:hover {
   padding-bottom: 6px;
   border-bottom: 1px solid var(--table-row);
 }
-.provider-list:not(.multi) > .provider + .provider,
+.provider-list > .provider + .provider,
 .geo-file-list > li + li,
 .detail-list > li + li {
   border-top: 1px solid var(--separator);
@@ -1635,9 +1604,11 @@ button.rule-proxy-badge:hover {
 }
 @container (min-width: 860px) {
   .provider-list.multi { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .provider-list.multi > .provider:nth-child(-n + 2) { border-top: 0; }
 }
 @container (min-width: 1380px) {
   .provider-list.multi { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .provider-list.multi > .provider:nth-child(-n + 3) { border-top: 0; }
 }
 .provider-head {
   flex-wrap: wrap;

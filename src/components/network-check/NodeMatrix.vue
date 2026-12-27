@@ -106,7 +106,7 @@ function cell(run: ServiceRun, id: string) {
   overflow-x: auto;
   overscroll-behavior-x: contain;
   background: var(--surface);
-  border: 1px solid var(--table-frame);
+  border: 0;
   border-radius: var(--radius-control);
 }
 .matrix-scroll table {

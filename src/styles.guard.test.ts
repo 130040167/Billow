@@ -108,8 +108,9 @@ describe('design system & stylesheet guards', () => {
     }
   })
 
-  it('preserves warning border styling on .sync-conflict-box and removes rainbow .cat-icon tiles', () => {
+  it('preserves warning border styling on .sync-conflict-box, removes nested borders on status/QR boxes, and removes rainbow .cat-icon tiles', () => {
     const settingsCss = readFileSync(join(__dirname, 'styles', 'views', 'settings.css'), 'utf8')
+    expect(settingsCss).toMatch(/\.sync-status-card,\s*\.sync-conflict-box,\s*\.lan-qr-card\s*\{[^}]*border:\s*0;/)
     expect(settingsCss).toMatch(/\.sync-conflict-box\s*\{[^}]*border-color:/)
     expect(settingsCss).not.toMatch(/\.cat-icon\.(blue|amber|violet|green|orange|indigo|teal)\b/)
   })
@@ -182,23 +183,40 @@ describe('design system & stylesheet guards', () => {
     for (const selector of ['card', 'bento-card', 'sgroup-card', 'list-card', 'table-card', 'log-card']) {
       expect(base).not.toMatch(new RegExp('\\.' + selector + '\\b[^{}]*\\{[^}]*backdrop-filter:'))
     }
-    // Tables retain their frame, fixed header, and row dividers in either theme.
+    // Frameless minimalist tables and logs: no outer --table-frame border, no vertical column lines,
+    // sticky header with subtle bottom divider, horizontal row lines, and preserved resize/scroll mechanics (R1).
+    const tableFrameBlockStart = tools.indexOf('.page > .table-card')
+    expect(tableFrameBlockStart).toBeGreaterThan(-1)
+    const tableFrameBlock = tools.slice(tableFrameBlockStart, tools.indexOf('}', tableFrameBlockStart))
     for (const selector of ['.table-card', '.rule-scroll', '.log-card', '.conn-list-scroll']) {
-      const head = tools.indexOf(selector, tools.indexOf('.page > .table-card'))
-      expect(head, selector).toBeGreaterThan(-1)
-      expect(tools.slice(head, tools.indexOf('}', head)), selector).toContain('border: 1px solid var(--table-frame)')
+      expect(tableFrameBlock, selector).toContain(selector)
     }
+    expect(tableFrameBlock).toContain('border: 0;')
+    expect(tableFrameBlock).not.toContain('--table-frame')
     for (const selector of ['.table th', '.rule-head', '.table td', '.rule-row', '.log-line']) {
       const start = tools.indexOf('\n' + selector + ' {')
       expect(start, selector).toBeGreaterThan(-1)
       const block = tools.slice(start, tools.indexOf('}', start))
-      expect(block, selector).toMatch(/border-bottom: 1px solid var\(--table-(frame|row)\)/)
       if (selector.endsWith('th') || selector === '.rule-head') {
+        expect(block, selector).toMatch(/border-bottom: 1px solid var\(--(separator|table-row)\)/)
         expect(block, selector).toContain('background: var(--table-head)')
         expect(block, selector).toContain('position: sticky')
+      } else {
+        expect(block, selector).toMatch(/border-bottom: 1px solid var\(--(separator|table-row)\)/)
       }
     }
-    expect(diagnostics).toMatch(/\.report-table,[^{}]*\{[^}]*border: 1px solid var\(--table-frame\)/)
+    expect(diagnostics).toMatch(/\.report-table,[^{}]*\{[^}]*border:\s*0;/)
+    expect(diagnostics).not.toContain('var(--table-frame)')
+    expect(diagnostics).not.toContain('border-inline-start')
+    expect(tools).not.toContain('var(--table-frame)')
+    expect(tools).not.toContain('border-inline-start')
+    expect(tools).not.toContain('border-inline:')
+    expect(tools).not.toContain('--divider-height')
+    // Keep table column resize handles and horizontal scroll containers intact.
+    expect(tools).toContain('.col-resizer')
+    expect(tools).toContain('.resizable-table.custom-cols')
+    expect(tools).toContain('.rule-scroll.custom-cols')
+    expect(tools).toMatch(/\.table-card\s*\{[^}]*overflow:\s*auto;/)
     expect(base).toMatch(/\.sgroup-card > [^{}]*::before\s*\{[^}]*background: var\(--separator\)/)
 
     // Unified desktop & mobile radii ergonomics in tokens.css.
@@ -325,6 +343,7 @@ describe('design system & stylesheet guards', () => {
       { label: '--soft-blur token', pattern: /--soft-blur\b/ },
       { label: '--bad-soft token', pattern: /--bad-soft\b/ },
       { label: '--bad-ink token', pattern: /--bad-ink\b/ },
+      { label: '--table-column token (vertical table gridlines removed in R1)', pattern: /--table-column\b/ },
       { label: 'var(--hero-glow)', pattern: /var\(--hero-glow\)/ },
       { label: 'var(--hero-wash)', pattern: /var\(--hero-wash\)/ },
     ]
@@ -554,5 +573,55 @@ describe('restrained surfaces (R7, R9)', () => {
 
   it('leaves the profiles header on one line at every desktop width', () => {
     expect(css).not.toMatch(/\.page\.profiles \.page-head[^{}]*\{[^{}]*flex-(wrap: wrap|basis: 100%)/)
+  })
+
+  it('enforces R1 frameless tables, zero vertical gridlines, zero nested card frames, unified borders, and clean dividers', () => {
+    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
+    const home = readFileSync(join(__dirname, 'styles', 'views', 'home.css'), 'utf8')
+    const proxiesProfiles = readFileSync(join(__dirname, 'styles', 'views', 'proxies-profiles.css'), 'utf8')
+    const tools = readFileSync(join(__dirname, 'styles', 'views', 'tools.css'), 'utf8')
+    const diagnostics = readFileSync(join(__dirname, 'styles', 'views', 'diagnostics.css'), 'utf8')
+    const trafficRanking = readFileSync(join(__dirname, 'components', 'traffic', 'TrafficRanking.vue'), 'utf8')
+    const nodeMatrix = readFileSync(join(__dirname, 'components', 'network-check', 'NodeMatrix.vue'), 'utf8')
+    const overrideLibrary = readFileSync(join(__dirname, 'components', 'OverrideLibraryModal.vue'), 'utf8')
+
+    // Zero vertical column borders across all tables and logs.
+    for (const [label, sheet] of [
+      ['tools.css', tools],
+      ['diagnostics.css', diagnostics],
+      ['TrafficRanking.vue', trafficRanking],
+      ['NodeMatrix.vue', nodeMatrix],
+    ] as const) {
+      expect(sheet, `${label} must not draw vertical column lines`).not.toMatch(/border-inline(?:-start)?\s*:/)
+    }
+
+    // Traffic ranking, diagnostic matrix, and modal lists drop heavy --table-frame outer borders.
+    expect(trafficRanking).toMatch(/\.traffic-table\s*\{[^}]*border:\s*0;/)
+    expect(trafficRanking).not.toContain('--table-frame')
+    expect(nodeMatrix).toMatch(/\.matrix-scroll\s*\{[^}]*border:\s*0;/)
+    expect(nodeMatrix).not.toContain('--table-frame')
+    expect(overrideLibrary).toMatch(/\.ov-list\s*\{[^}]*border:\s*0;/)
+    expect(overrideLibrary).not.toContain('--table-frame')
+
+    // Zero box-in-box nesting across cards, grouped sections, modals, and proxy groups.
+    expect(base).toMatch(/:is\(\.card, \.bento-card, \.sgroup-card, \.modal\) :is\(\.card, \.bento-card, \.sgroup-card\)\s*\{[^}]*border:\s*0;[^}]*box-shadow:\s*none;/s)
+    expect(base).toMatch(/\.node-picker-list\s*\{[^}]*border:\s*0;/)
+    expect(base).not.toContain('var(--table-frame)')
+    expect(proxiesProfiles).toMatch(/\.page\.proxies > \.card\.group\s*\{[^}]*border:\s*0;[^}]*box-shadow:\s*none;/s)
+
+    // Unified light border tier on home control card and search inputs.
+    expect(home).toMatch(/\.home-connect\s*\{[^}]*border:\s*1px solid var\(--card-border\);/)
+    expect(home).not.toContain('var(--table-frame)')
+    expect(base).toMatch(/\n\.search\s*\{[^}]*border:\s*1px solid var\(--card-border\);/)
+
+    // Diagnostics service grid uses top dividers (no dangling bottom border on last row).
+    expect(diagnostics).toMatch(/\.diag-service-card\s*\{[^}]*border-top:\s*1px solid var\(--separator\);/)
+    expect(diagnostics).not.toMatch(/\.diag-service-card\s*\{[^}]*border-bottom:/)
+    expect(diagnostics).toMatch(/\.diag-service-card:nth-child\(-n \+ 2\)\s*\{[^}]*border-top:\s*0;/)
+
+    // Unified single-column and multi-column provider list horizontal dividers.
+    expect(tools).toMatch(/\.provider-list > \.provider \+ \.provider,[^{}]*\{[^}]*border-top:\s*1px solid var\(--separator\);/)
+    expect(tools).toMatch(/\.provider-list\.multi > \.provider:nth-child\(-n \+ 2\)\s*\{\s*border-top:\s*0;\s*\}/)
+    expect(tools).toMatch(/\.provider-list\.multi > \.provider:nth-child\(-n \+ 3\)\s*\{\s*border-top:\s*0;\s*\}/)
   })
 })

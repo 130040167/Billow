@@ -1604,9 +1604,9 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   list-style: none;
   margin: 0;
   padding: 0;
-  border: 1px solid var(--table-frame);
+  border: 0;
   border-radius: var(--radius-control);
-  background: var(--surface);
+  background: var(--surface-2);
   display: flex;
   flex-direction: column;
   gap: 0;

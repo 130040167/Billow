@@ -276,7 +276,7 @@ defineExpose({ focusRow })
 }
 
 .traffic-table {
-  border: 1px solid var(--table-frame);
+  border: 0;
   border-radius: var(--radius-control);
   background: var(--surface);
   overflow: hidden;
@@ -470,9 +470,9 @@ button.traffic-label-text:focus-visible {
   }
 
   .traffic-table th {
-    padding: 6px 8px;
+    padding: 8px 10px;
     background: var(--table-head);
-    border-bottom: 1px solid var(--table-frame);
+    border-bottom: 1px solid var(--separator);
     color: var(--text-3);
     font-size: var(--text-xs);
     font-weight: 600;
@@ -489,12 +489,8 @@ button.traffic-label-text:focus-visible {
   }
 
   .traffic-table tr[data-key] td {
-    padding: 8px;
+    padding: 9px 10px;
     border-bottom: 1px solid var(--table-row);
-  }
-
-  .traffic-table tr > :is(th, td) + :is(th, td) {
-    border-inline-start: 1px solid var(--table-column);
   }
 
   .traffic-table tr[data-key]:last-child td {

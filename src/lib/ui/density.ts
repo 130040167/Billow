@@ -17,9 +17,9 @@ export const DENSITY_STORAGE_KEY = 'billow.density'
 
 /** Pixel row heights for virtual lists; mirrors --rule-row-h, --conn-row-h and --row-min-h in tokens.css. */
 export const DENSITY_ROWS: Readonly<Record<Density, { rule: number; connection: number; setting: number }>> = {
-  compact: { rule: 40, connection: 36, setting: 42 },
-  standard: { rule: 45, connection: 38, setting: 45 },
-  comfortable: { rule: 50, connection: 40, setting: 48 },
+  compact: { rule: 44, connection: 42, setting: 42 },
+  standard: { rule: 47, connection: 44, setting: 45 },
+  comfortable: { rule: 50, connection: 46, setting: 48 },
 }
 
 /** Extra room a growing window needs beyond a threshold before the tier loosens. */
