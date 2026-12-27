@@ -178,17 +178,27 @@ describe('proxy grid windowing', () => {
     await btnAt(8).trigger('keydown', { key: 'Home' })
     expect(document.activeElement).toBe(btnAt(0).element)
 
-    // 2. Virtualized 3-column grid (240 nodes): End jumps and mounts the final row.
+    // 2. Virtualized 3-column grid (240 nodes): moving to an already-mounted neighbor does not recenter-jump scrollTop,
+    // while jumping to an unmounted distant row (End) reveals and mounts the target row.
     const large = setup(240)
     await nextTick()
+    large.host.scrollTop = 120
     const first = large.wrapper.get<HTMLButtonElement>('[data-node="node 0"] button')
     first.element.focus()
-    await first.trigger('keydown', { key: 'End' })
+    await first.trigger('keydown', { key: 'ArrowRight' })
+    await nextTick()
+    expect(document.activeElement?.textContent).toBe('node 1')
+    expect(large.host.scrollTop).toBe(120)
+
+    await large.wrapper.get<HTMLButtonElement>('[data-node="node 1"] button').trigger('keydown', { key: 'End' })
     await nextTick()
     expect(document.activeElement?.textContent).toBe('node 239')
+    const scrollAfterEnd = large.host.scrollTop
+    expect(scrollAfterEnd).toBeGreaterThan(120)
     await large.wrapper.get<HTMLButtonElement>('[data-node="node 239"] button').trigger('keydown', { key: 'ArrowUp' })
     await nextTick()
     expect(document.activeElement?.textContent).toBe('node 236')
+    expect(large.host.scrollTop).toBe(scrollAfterEnd)
   })
 
   it('releases its observers and pending animation frame on page departure', async () => {

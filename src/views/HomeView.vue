@@ -678,9 +678,15 @@ const groupNames = computed(() => new Set(store.nodeCatalog.value.map((group) =>
 /** Latency belongs to the exit server. Untested groups and direct routes have no reading. */
 function groupDelay(group: NodeGroup): { text: string; tone: string; delayKind: DelayKind | null; target: string } {
   const none = { text: '—', tone: 'none', delayKind: null as DelayKind | null, target: '' }
-  if (!snap.value.connected) return none
   const state = effectiveGroupDelay(group, store.nodeIndex.value, store.testResults.value)
-  if (!state.target || (!state.failed && state.delay == null)) return { ...none, target: state.target }
+  if (!state.target) return none
+  const hasSessionMeasurement = Boolean(
+    store.testResults.value[state.target]
+      || store.testTimes.value[state.target]
+      || (group.now && (store.testResults.value[group.now] || store.testTimes.value[group.now])),
+  )
+  if (!snap.value.connected && !hasSessionMeasurement) return { ...none, target: state.target }
+  if (!state.failed && state.delay == null) return { ...none, target: state.target }
   const live = store.testResults.value[state.target]
   const nodeItem = group.nodes.find((node) => node.name === state.target) ?? store.nodeIndex.value.measured.get(state.target)
   const delayKind = state.failed ? null : (live ? (live.delay_kind ?? null) : (nodeItem?.delay_kind ?? null))

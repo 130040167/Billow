@@ -215,9 +215,13 @@ async function onKeydown(event: KeyboardEvent) {
     if (nextIndex === currentIndex) return
     const nextNode = props.nodes[nextIndex]
     if (!nextNode) return
-    if (virtual.value) await reveal(nextNode.name)
-    if (disposed) return
-    const row = root.value?.querySelector<HTMLElement>(`[data-node="${CSS.escape(nextNode.name)}"]`)
+    const selector = `[data-node="${CSS.escape(nextNode.name)}"]`
+    let row = root.value?.querySelector<HTMLElement>(selector) ?? null
+    if (!row && virtual.value) {
+      await reveal(nextNode.name)
+      if (disposed) return
+      row = root.value?.querySelector<HTMLElement>(selector) ?? null
+    }
     const focusTarget = row?.querySelector<HTMLButtonElement>('.node-select:not(:disabled), button:not(:disabled)')
     if (focusTarget) {
       focusTarget.focus({ preventScroll: false })

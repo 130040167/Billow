@@ -692,8 +692,17 @@ describe('ProxiesView native layout', () => {
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-pill-actions\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;[^}]*gap:\s*6px;/)
     expect(proxiesVue).not.toMatch(/\.compact\s+\.page\.proxies\s+\.group-head:has\(\.group-unfix\)\s+\.group-retest-failed/)
     expect(proxiesVue).not.toMatch(/\.compact\s+\.page\.proxies\s+\.group-head:has\(\.group-unfix\)\s+\.group-fastest/)
-    // Adaptive 2/3/4 column grid uses --node-min directly without 36cqi bloat, and frameless groups drop sticky group-head (R3).
+    // Adaptive 2/3/4 column grid aligns with .main container breakpoints (<860px 2 cols, 860–1199px 3 cols, >=1200px 4+ cols)
+    // and frameless groups drop sticky group-head (R3).
     expect(proxiesVue).toMatch(/\.page\.proxies\s+\.nodes\s*\{[^}]*minmax\(min\(100%, var\(--node-min\)\), 1fr\)/)
+    expect(proxiesVue).toMatch(/\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\);/)
+    expect(proxiesVue).toMatch(/@container main \(min-width: 860px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(3, minmax\(0, 1fr\)\);/)
+    expect(proxiesVue).toMatch(/@container main \(min-width: 1200px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(auto-fill, minmax\(min\(100%, 268px\), 1fr\)\);/)
+    // Verify batch-selected rule overrides active .node.selected at equal specificity (R10).
+    const selectedIdx = proxiesVue.indexOf('\n.page.proxies .node.selected {')
+    const batchSelectedIdx = proxiesVue.indexOf('\n.page.proxies .node.batch-selected {')
+    expect(selectedIdx).toBeGreaterThan(-1)
+    expect(batchSelectedIdx).toBeGreaterThan(selectedIdx)
     expect(proxiesVue).not.toContain('36cqi')
     expect(proxiesVue).not.toMatch(/\.group\.open\s+\.group-head\s*\{[^}]*position:\s*sticky/)
     expect(proxiesVue).toMatch(/\.page\.proxies\s+\.proxies-toolbar\s*\{[^}]*background:\s*var\(--bg\);/)

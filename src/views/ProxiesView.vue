@@ -4283,6 +4283,21 @@ onBeforeUnmount(() => {
   padding: 10px 0 4px;
   background: transparent;
 }
+/* Desktop adaptive 2 / 3 / 4 column grid aligned with .main content breakpoints (R3):
+   <860px: 2 cols; 860-1199px: 3 cols (1280px expanded sidebar); >=1200px: 4 cols (1440px+ or 1280px collapsed). */
+.shell:not(.compact) .page.proxies .nodes:not(.list) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+@container main (min-width: 860px) {
+  .shell:not(.compact) .page.proxies .nodes:not(.list) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@container main (min-width: 1200px) {
+  .shell:not(.compact) .page.proxies .nodes:not(.list) {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 268px), 1fr));
+  }
+}
 .page.proxies .nodes.list,
 .compact .page.proxies .nodes:not(.dense) {
   grid-template-columns: minmax(0, 1fr);
@@ -4313,15 +4328,11 @@ onBeforeUnmount(() => {
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease);
 }
-.page.proxies .node.batch-selected {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-}
 .page.proxies .node.locked {
   cursor: default;
 }
 @media (hover: hover) {
-  .page.proxies .node:hover:not(.selected):not(.locked) {
+  .page.proxies .node:hover:not(.selected):not(.batch-selected):not(.locked) {
     --node-tint: var(--hover);
     background: var(--node-tint);
   }
@@ -4329,6 +4340,11 @@ onBeforeUnmount(() => {
 .page.proxies .node.selected {
   --node-tint: var(--accent-tint);
   border-color: var(--accent-border);
+  background: var(--node-tint);
+}
+.page.proxies .node.batch-selected {
+  --node-tint: var(--accent-soft);
+  border-color: var(--accent);
   background: var(--node-tint);
 }
 .page.proxies .node.located {

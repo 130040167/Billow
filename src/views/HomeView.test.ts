@@ -1440,6 +1440,72 @@ describe('HomeView R2 upgrades: live connections, session totals, quick retest a
     expect(document.querySelector('[data-testid="home-node-picker"]')).toBeNull()
   })
 
+  it('shows freshly measured offline probe latency on Home after disconnected quick retest without showing idle placeholders', async () => {
+    const { wrapper, store, backend } = await mountHome()
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: false,
+      kernel_running: false,
+      offline_node_test: true,
+    }
+    await flushPromises()
+
+    // Initial disconnected state: quick retest buttons are available, but no stale/placeholder latency is rendered.
+    expect(wrapper.find('[data-testid="home-retest-primary"]').exists()).toBe(true)
+    expect(wrapper.find('.home-node-delay').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="home-group-delay"]').exists()).toBe(false)
+
+    // Mock offline probe completing with a TCPing latency on the primary exit node.
+    const primaryTarget = store.nodeIndex.value.resolve(store.snapshot.value.node_catalog[0]!.name).at(-1) ?? store.snapshot.value.node_catalog[0]!.now
+    vi.spyOn(backend, 'testNode').mockImplementation(async (node) => {
+      store.snapshot.value = {
+        ...store.snapshot.value,
+        nodes_error: null,
+        node_catalog: store.snapshot.value.node_catalog.map((group) => ({
+          ...group,
+          nodes: group.nodes.map((item) =>
+            item.name === node ? { ...item, delay_ms: 46, delay_kind: 'tcping', failed: false } : item,
+          ),
+        })),
+      }
+      return store.snapshot.value
+    })
+
+    await wrapper.get('[data-testid="home-retest-primary"]').trigger('click')
+    await settle(100)
+
+    const primaryDelay = wrapper.find('.home-node-delay')
+    expect(primaryDelay.exists()).toBe(true)
+    expect(primaryDelay.text()).toContain('46 ms')
+    expect(primaryDelay.text()).toContain('TCP')
+    expect(store.testTimes.value[primaryTarget]).toBeTypeOf('number')
+
+    // Secondary manual group offline probe also surfaces its measured latency.
+    const secondaryGroupName = '流媒体'
+    const secondaryBtn = wrapper.get(`[data-testid="home-test-group-${secondaryGroupName}"]`)
+    vi.spyOn(backend, 'testGroup').mockImplementation(async (groupName) => {
+      store.snapshot.value = {
+        ...store.snapshot.value,
+        nodes_error: null,
+        node_catalog: store.snapshot.value.node_catalog.map((group) =>
+          group.name === groupName
+            ? {
+                ...group,
+                nodes: group.nodes.map((item) => ({ ...item, delay_ms: 72, delay_kind: 'http', failed: false })),
+              }
+            : group,
+        ),
+      }
+      return store.snapshot.value
+    })
+    await secondaryBtn.trigger('click')
+    await settle(100)
+
+    const secondaryDelay = wrapper.find(`[data-group="${secondaryGroupName}"] [data-testid="home-group-delay"]`)
+    expect(secondaryDelay.exists()).toBe(true)
+    expect(secondaryDelay.text()).toContain('72 ms')
+  })
+
   it('avoids absolute-positioning chart header over live rates on short mobile viewports and keeps single profile switcher on desktop', async () => {
     const { readFileSync } = await import('node:fs')
     const homeCss = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
