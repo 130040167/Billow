@@ -300,10 +300,10 @@ function commit() {
           if (!disposed) savedTimer = setTimeout(() => { saving.value = 'idle' }, 2000)
         } else {
           // Roll back unsaved draft to the authoritative snapshot so UI never drifts from kernel state.
-          mode.value = snap.value.app_mode
+          if (mode.value === savedMode) mode.value = snap.value.app_mode
           drafts.value = {
-            exclude: new Set(snap.value.excluded),
-            include: new Set(snap.value.included),
+            ...drafts.value,
+            [savedMode]: new Set(savedMode === 'exclude' ? snap.value.excluded : snap.value.included),
           }
           reorder()
           saving.value = 'idle'
@@ -554,9 +554,10 @@ onBeforeUnmount(() => {
 
 watch(
   [() => snap.value.app_mode, () => snap.value.excluded, () => snap.value.included],
-  ([nextMode, excluded, included]) => {
+  ([nextMode, excluded, included], [prevMode]) => {
     if (commitTimer || pending) return
-    mode.value = nextMode
+    // Preserve an unapplied mode preview when only excluded/included updates (e.g. flushed previous-mode commit or snapshot poll).
+    if (nextMode !== prevMode) mode.value = nextMode
     drafts.value = { exclude: new Set(excluded), include: new Set(included) }
   },
 )

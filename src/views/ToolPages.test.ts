@@ -584,4 +584,29 @@ describe('AppsView desktop split workspace and Android anti-misclick (R7, R8)', 
     await settle(100)
     expect(setRules).toHaveBeenCalledWith('include', expect.any(Array))
   })
+
+  it('keeps Android mode preview active when a debounced edit from the previous mode finishes saving (R7)', async () => {
+    const { wrapper, backend } = await mountPage(AppsView, { connected: true, os: 'android', compact: true })
+    const setRules = vi.spyOn(backend, 'setAppRules')
+
+    // Toggle an app in current exclude mode (starts 700ms debounce timer).
+    const firstRow = wrapper.findAll('.app-row')[0]!
+    await firstRow.trigger('click')
+
+    // Within 700ms, switch to include mode to preview it: flushes exclude commit asynchronously.
+    await wrapper.get('[data-testid="apps-mode"] [data-value="include"]').trigger('click')
+    await settle(300)
+
+    // The flushed exclude save completed, yet the previewed include mode and apply bar MUST remain intact.
+    expect(setRules).toHaveBeenCalledTimes(1)
+    expect(setRules).toHaveBeenCalledWith('exclude', expect.any(Array))
+    expect(wrapper.find('[data-testid="apps-mode-apply-bar"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="apps-mode"] [data-value="include"]').attributes('aria-checked')).toBe('true')
+
+    // Confirming apply now commits include mode.
+    await wrapper.get('[data-testid="apps-mode-apply"]').trigger('click')
+    await settle(300)
+    expect(setRules).toHaveBeenCalledWith('include', expect.any(Array))
+    expect(wrapper.find('[data-testid="apps-mode-apply-bar"]').exists()).toBe(false)
+  })
 })

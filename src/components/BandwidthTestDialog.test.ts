@@ -388,6 +388,51 @@ describe('BandwidthTestDialog', () => {
     expect(selectNode).toHaveBeenCalled()
   })
 
+  it('enables node_probe in place from batch mode and immediately continues starting the batch queue (R8, R10)', async () => {
+    const { backend, store } = await setup()
+    const ensureProbe = vi.spyOn(store, 'ensureNodeProbe')
+    const batchSpy = vi.spyOn(backend, 'bandwidthTestBatch')
+    await openDialog(store, { nodes: ['香港 01', '日本 01'], label: '节点选择' })
+    expect(el('bandwidth-batch-probe')).not.toBeNull()
+
+    await click('bandwidth-batch-enable-probe')
+    await settle(4000)
+    expect(ensureProbe).toHaveBeenCalledTimes(1)
+    expect(store.snapshot.value.settings.node_probe).toBe(true)
+    expect(batchSpy).toHaveBeenCalledWith(expect.objectContaining({ nodes: ['香港 01', '日本 01'] }))
+    expect(document.body.querySelectorAll('[data-testid="bandwidth-batch-row"]').length).toBe(2)
+  })
+
+  it('restores the batch tab and results when reopened after a background batch test finishes (R7, R10)', async () => {
+    const { store } = await setup()
+    void store.saveSettings({ node_probe: true })
+    await settle(300)
+
+    const first = await openDialog(store, { nodes: ['香港 01', '日本 01'], label: '节点选择' })
+    await click('bandwidth-batch-start')
+    expect(el('bandwidth-background')).not.toBeNull()
+    await click('bandwidth-background')
+    expect(first.emitted('close')).toBeTruthy()
+    first.unmount()
+    mounted.pop()
+
+    // Let the batch test finish completely in the background while the dialog is closed.
+    await settle(4000)
+
+    // Reopen generically without request.nodes: must land back on batch tab showing completed results.
+    const reopened = await openDialog(store)
+    expect(el('bandwidth-batch-panel')).not.toBeNull()
+    expect(el('bandwidth-batch-results')).not.toBeNull()
+    expect(document.body.querySelectorAll('[data-testid="bandwidth-batch-row"]').length).toBe(2)
+    reopened.unmount()
+    mounted.pop()
+
+    // Counter-example: reopening with a specific single node target still opens single-target mode.
+    await openDialog(store, { node: '日本 01', label: '日本 01' })
+    expect(el('bandwidth-batch-panel')).toBeNull()
+    expect(text('bandwidth-target')).toContain('日本 01')
+  })
+
   it('checks a custom address before anything is sent', async () => {
     const { backend, store } = await setup()
     const run = vi.spyOn(backend, 'bandwidthTest')

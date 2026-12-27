@@ -2332,4 +2332,51 @@ describe('SettingsView & panes (T7)', () => {
       store.stop()
     }
   })
+
+  it('omits the redundant 3-step LAN hotspot tutorial in NetworkPane and hides desktop open-apps tab in macOS Packet Tunnel mode (R1, R8)', async () => {
+    const backend = createDemoBackend({ os: 'macos' })
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      // Regular desktop exposes the Apps tab in SettingsView.
+      expect(wrapper.find('[data-testid="open-apps"]').exists()).toBe(true)
+
+      await wrapper.get('[data-testid="open-network"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-setting="allow-lan"] [role="switch"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="lan-address"]').exists()).toBe(true)
+      })
+      expect(wrapper.find('[data-testid="lan-refresh"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="lan-qr-open"]').exists()).toBe(true)
+      // R1: embedded 3-step hotspot guide is removed.
+      expect(wrapper.find('[data-testid="lan-guide"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+
+    // macOS Packet Tunnel sandbox must hide the desktop Apps tab consistently with App.vue and CommandPalette.
+    const ptBackend = createDemoBackend({ os: 'macos', packetTunnel: true })
+    const ptStore = createStore(ptBackend)
+    const ptWrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: ptStore } },
+    })
+    try {
+      ptStore.start()
+      await flushPromises()
+      expect(ptWrapper.find('[data-testid="open-apps"]').exists()).toBe(false)
+    } finally {
+      ptWrapper.unmount()
+      ptStore.stop()
+    }
+  })
 })

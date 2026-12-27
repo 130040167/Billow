@@ -535,24 +535,6 @@ void props
                   {{ extra.label }} {{ lanAddress ?? tr('本机局域网 IP') }}:{{ extra.port }}
                 </span>
               </span>
-              <details class="lan-guide" data-testid="lan-guide">
-                <summary class="lan-guide-summary">
-                  <span>{{ tr('使用步骤（含手机热点共享）') }}</span>
-                  <Icon name="chevron-down" :size="13" class="lan-guide-chevron" />
-                </summary>
-                <ol class="lan-guide-steps">
-                  <li>{{ tr('保持 Billow 已连接，并开启上方“局域网连接”。') }}</li>
-                  <li>{{ tr('让其他设备连上同一 Wi-Fi，或连接本机开启的个人热点（开启热点后可点“刷新地址”重新获取热点 IP）。') }}</li>
-                  <li>{{ tr('在其他设备的 Wi-Fi / 网络代理设置中选择“手动代理（HTTP / SOCKS5）”，服务器填 {0}，端口填 {1}；若开启了访问认证，一并填写用户名和密码。', { 0: lanAddress ?? tr('上方局域网 IP'), 1: effectiveMixedPort }) }}</li>
-                </ol>
-                <p class="lan-guide-note">
-                  {{
-                    store.isIos.value
-                      ? tr('关于个人热点共享：受 iOS 系统限制，热点流量默认不经过本机 VPN 扩展；连入热点的设备需按上述步骤填写代理地址。')
-                      : tr('关于手机热点自动走代理：受 Android 系统限制，未 Root 设备开启的热点流量默认绕过系统 VPN，无法自动透明代理；连入热点的设备需按上述步骤填写代理地址。')
-                  }}
-                </p>
-              </details>
             </div>
           </div>
           <SettingsRow

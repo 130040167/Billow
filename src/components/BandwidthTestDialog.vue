@@ -43,6 +43,8 @@ interface BandwidthSession {
   batchResult: BandwidthBatchResult | null
   batchError: string | null
   offBatchProgress: (() => void) | null
+  // Last actively started mode so reopening restores batch results without hijacking single runs
+  lastMode: 'single' | 'batch'
 }
 
 const sessions = new WeakMap<Store, BandwidthSession>()
@@ -67,6 +69,7 @@ function sessionOf(store: Store): BandwidthSession {
       batchResult: null,
       batchError: null,
       offBatchProgress: null,
+      lastMode: 'single',
     }) as BandwidthSession
     sessions.set(store, state)
   }
@@ -161,7 +164,18 @@ const PanelShell = defineComponent({
 type TestMode = 'single' | 'batch'
 const request = computed(() => store.bandwidthTestRequest.value)
 const initialBatchNodes = request.value?.nodes?.length ? [...request.value.nodes] : []
-const mode = ref<TestMode>(initialBatchNodes.length || session.batchRunning ? 'batch' : 'single')
+function hasBatchSessionToRestore(): boolean {
+  return session.batchRunning || (Boolean(session.batchResult || session.batchError) && session.lastMode === 'batch')
+}
+function resolveInitialMode(): TestMode {
+  if (initialBatchNodes.length) return 'batch'
+  if (request.value?.node || request.value?.start) return 'single'
+  if (session.batchRunning) return 'batch'
+  if (session.live !== null) return 'single'
+  if (hasBatchSessionToRestore()) return 'batch'
+  return 'single'
+}
+const mode = ref<TestMode>(resolveInitialMode())
 const modeOptions = computed<{ id: TestMode; label: string }[]>(() => [
   { id: 'single', label: bi('单目标测速', 'Single Target') },
   { id: 'batch', label: bi('批量节点测速', 'Batch Nodes') },
@@ -270,7 +284,7 @@ const blocker = computed(() => {
 async function resolveBlocker() {
   if (blocker.value?.id === 'missing') chooseTarget('')
   else if (blocker.value?.id === 'probe') {
-    await enableNodeProbeInPlace(true)
+    await enableNodeProbeInPlace('single')
   } else if (store.hasProfiles.value) {
     void store.connect()
   } else {
@@ -278,13 +292,16 @@ async function resolveBlocker() {
     store.go('profiles')
   }
 }
-async function enableNodeProbeInPlace(autoStartSingle = false) {
+async function enableNodeProbeInPlace(autoStart: 'single' | 'batch' | false = false) {
   if (enablingProbe.value) return
   enablingProbe.value = true
   try {
     const ok = await store.ensureNodeProbe()
-    if (ok && autoStartSingle && !running.value && !blocker.value) {
+    if (!ok) return
+    if (autoStart === 'single' && !running.value && !blocker.value) {
       void start()
+    } else if (autoStart === 'batch' && !session.batchRunning && connected.value && selectedBatchNodes.value.length > 0) {
+      void startBatch()
     }
   } finally {
     enablingProbe.value = false
@@ -360,6 +377,7 @@ async function start() {
   }
   const custom = plan.source_id === 'custom'
   const runId = store.nextBandwidthRunId()
+  session.lastMode = 'single'
   session.activeRunId = runId
   session.live = plan
   session.outcome = null
@@ -495,6 +513,7 @@ async function startBatch() {
     if (!ok) return
   }
   const queue = [...selectedBatchNodes.value]
+  session.lastMode = 'batch'
   session.batchNodes = queue
   session.batchRunning = true
   session.batchStopping = false
@@ -602,6 +621,10 @@ watch(
       mode.value = 'batch'
       selectedBatchNodes.value = [...request.value.nodes]
       if (request.value.start && !session.batchRunning) void startBatch()
+      return
+    }
+    if (!request.value?.node && !request.value?.start && hasBatchSessionToRestore()) {
+      mode.value = 'batch'
       return
     }
     mode.value = 'single'
@@ -863,7 +886,7 @@ function clearHistory() {
                 class="btn primary sm"
                 :disabled="enablingProbe"
                 data-testid="bandwidth-batch-enable-probe"
-                @click="enableNodeProbeInPlace(false)"
+                @click="enableNodeProbeInPlace('batch')"
               >
                 <span v-if="enablingProbe" class="spinner xs" aria-hidden="true" />
                 {{ tr('开启节点探针并继续') }}

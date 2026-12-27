@@ -488,7 +488,7 @@ const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
         </button>
       </template>
       <button
-        v-if="store.isAndroid.value || (!store.isIos.value && !webSession?.isServerMode.value)"
+        v-if="store.isAndroid.value || (!store.isIos.value && !webSession?.isServerMode.value && !store.snapshot.value.packet_tunnel)"
         type="button"
         class="settings-tab"
         data-testid="open-apps"
