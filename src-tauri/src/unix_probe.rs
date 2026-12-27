@@ -322,8 +322,10 @@ mod tests {
         fs::write(&config, "read input\n").unwrap();
         #[cfg(target_os = "linux")]
         let program = record.copy_executable(Path::new("/bin/sh")).unwrap();
+        // On macOS /bin/sh execs the configured shell, changing the image
+        // proc_pidpath reports. Use the actual image for this identity test.
         #[cfg(target_os = "macos")]
-        let program = Path::new("/bin/sh");
+        let program = Path::new("/bin/bash");
         let mut child = record
             .spawn(
                 Command::new(&program)
