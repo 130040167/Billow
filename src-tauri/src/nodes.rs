@@ -1352,7 +1352,12 @@ fn transport_timed_out(transport: &ureq::Transport) -> bool {
 /// releasing the overlapping socket first, including inside a Packet Tunnel
 /// where the host has no child process to respawn.
 pub fn put_rust_config(endpoint: &ControllerEndpoint, yaml: &str) -> Result<(), String> {
-    let error = match put_config(endpoint, yaml) {
+    // The Rust controller reports the outcome synchronously. Keep its bind
+    // conflict recovery independent of Mihomo's rules and groups snapshots.
+    let body = serde_json::json!({ "path": "", "payload": yaml });
+    let reload = || request_config(endpoint, "PUT", "/configs?force=true", &body, Duration::from_secs(12), None)
+        .map_err(ConfigRequestError::into_message);
+    let error = match reload() {
         Ok(()) => return Ok(()),
         Err(error) => error,
     };
@@ -1404,7 +1409,7 @@ pub fn put_rust_config(endpoint: &ControllerEndpoint, yaml: &str) -> Result<(), 
     // them. Retry only the original binding failure within this hand-off.
     let deadline = std::time::Instant::now() + Duration::from_millis(500);
     loop {
-        match put_config(endpoint, yaml) {
+        match reload() {
             Ok(()) => return Ok(()),
             Err(reload) if reload == error && std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
@@ -2842,13 +2847,9 @@ proxies:
         let yaml = "allow-lan: true\nbind-address: '*'\nmixed-port: 7890\nsocks-port: 1080\n";
         for fail in [false, true] {
             let mut responses = vec![
-                http_response("200 OK", r#"{"rules":[]}"#),
-                http_response("200 OK", r#"{"proxies":{}}"#),
                 http_response("400 Bad Request", conflict),
                 http_response("200 OK", current),
                 http_response("204 No Content", ""),
-                http_response("200 OK", r#"{"rules":[]}"#),
-                http_response("200 OK", r#"{"proxies":{}}"#),
                 if fail { http_response("400 Bad Request", r#"{"message":"another port is busy"}"#) }
                 else { http_response("204 No Content", "") },
             ];
@@ -2859,13 +2860,13 @@ proxies:
             assert_eq!(result.err().as_deref(), fail.then_some("another port is busy"));
             let requests = server.join().unwrap();
             let patch = |i: usize| {
-                assert!(requests[i].starts_with("PATCH /configs "), "{}", requests[i]);
+                assert!(requests[i].starts_with("PATCH /configs "));
                 serde_json::from_str::<serde_json::Value>(requests[i].split_once("\r\n\r\n").unwrap().1).unwrap()
             };
-            assert!(requests[2].starts_with("PUT /configs?force=true "));
-            assert_eq!(patch(4), serde_json::json!({"mixed-port": 0, "socks-port": 0}));
-            assert!(requests[7].starts_with("PUT /configs?force=true "));
-            if fail { assert_eq!(patch(8), serde_json::json!({"mixed-port": 7890, "socks-port": 1080})); }
+            assert!(requests[0].starts_with("PUT /configs?force=true "));
+            assert_eq!(patch(2), serde_json::json!({"mixed-port": 0, "socks-port": 0}));
+            assert!(requests[3].starts_with("PUT /configs?force=true "));
+            if fail { assert_eq!(patch(4), serde_json::json!({"mixed-port": 7890, "socks-port": 1080})); }
         }
     }
 
