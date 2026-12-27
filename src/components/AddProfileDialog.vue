@@ -892,9 +892,8 @@ function onDragLeave(event: DragEvent) {
 .add-card {
   overflow: hidden;
   border: 1px solid var(--card-border);
-  border-radius: var(--radius-card, 16px);
-  background: color-mix(in srgb, var(--surface-2) 78%, var(--surface));
-  box-shadow: var(--card-highlight);
+  border-radius: var(--radius-control);
+  background: var(--surface);
   transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
 
@@ -970,10 +969,8 @@ function onDragLeave(event: DragEvent) {
 }
 
 .add-node-notice {
-  border-radius: var(--radius-card, 16px);
-  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-control);
   background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
-  box-shadow: var(--card-highlight);
 }
 
 .add-dropzone {
@@ -1013,7 +1010,7 @@ function onDragLeave(event: DragEvent) {
   background-image: linear-gradient(var(--separator, var(--border)), var(--separator, var(--border)));
   background-position: right top;
   background-repeat: no-repeat;
-  background-size: calc(100% - 62px) 0.5px;
+  background-size: calc(100% - 52px) 0.5px;
 }
 
 .add-qr-row:hover:not(:disabled):not(.disabled) {
@@ -1036,13 +1033,9 @@ function onDragLeave(event: DragEvent) {
   display: inline-grid;
   place-items: center;
   flex: none;
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
-  border: 1px solid var(--accent-border);
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-  box-shadow: var(--card-highlight);
+  width: 24px;
+  height: 24px;
+  color: var(--text-2);
 }
 
 .add-qr-text {
@@ -1064,10 +1057,8 @@ function onDragLeave(event: DragEvent) {
   justify-content: space-between;
   gap: 10px;
   padding: 10px 12px;
-  border-radius: var(--radius-card, 16px);
-  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-control);
   background: color-mix(in srgb, var(--accent-soft) 58%, var(--surface));
-  box-shadow: var(--card-highlight);
 }
 
 .clipboard-banner-main {

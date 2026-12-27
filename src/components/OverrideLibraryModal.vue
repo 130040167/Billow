@@ -945,7 +945,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
             </button>
             <button
               type="button"
-              class="btn primary sm"
+              class="btn sm"
               data-testid="add-local-override"
               @click="startCreate('local')"
             >
@@ -989,7 +989,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
             >
               <span class="ov-order-num mono muted">{{ idx + 1 }}</span>
               <span class="ellipsis grow small">{{ item.name }}</span>
-              <span class="tag sm">{{ item.kind === 'script' ? 'JS' : 'YAML' }}</span>
+              <span class="plain-tag">{{ item.kind === 'script' ? 'JS' : 'YAML' }}</span>
               <button
                 type="button"
                 class="icon-btn xs"
@@ -1056,11 +1056,11 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
               <div class="ov-card-main grow min0">
                 <div class="ov-card-title-row">
                   <strong class="ellipsis" :title="item.name">{{ item.name }}</strong>
-                  <span class="tag sm" :class="item.global ? 'accent' : ''">
+                  <span class="plain-tag">
                     {{ item.global ? tr('全局') : tr('按配置') }}
                   </span>
-                  <span class="tag sm">{{ item.source_kind === 'remote' ? tr('远程') : tr('本地') }}</span>
-                  <span class="tag sm mono">{{ item.kind === 'script' ? 'JS' : 'YAML' }}</span>
+                  <span class="plain-tag">{{ item.source_kind === 'remote' ? tr('远程') : tr('本地') }}</span>
+                  <span class="plain-tag mono">{{ item.kind === 'script' ? 'JS' : 'YAML' }}</span>
                   <span
                     v-if="item.needs_script_confirmation"
                     class="tag warn sm"
@@ -1161,7 +1161,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
         >
           <header>
             <strong class="small">{{ tr('完整生效链路预览') }}</strong>
-            <span v-if="fullPreview" class="tag sm">{{ fullPreview.profile_name }}</span>
+            <span v-if="fullPreview" class="plain-tag">{{ fullPreview.profile_name }}</span>
             <span class="grow" />
             <Segmented
               v-if="activePipelineStage && activePipelineStageIndex > 0 && !activePipelineStage.error"
@@ -1254,7 +1254,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
                 <span class="grow" />
                 <span class="muted">{{ tr('变更键') }}:</span>
                 <template v-if="activePipelineStage.changed_keys.length">
-                  <span v-for="key in activePipelineStage.changed_keys" :key="key" class="tag sm mono">{{ key }}</span>
+                  <span v-for="key in activePipelineStage.changed_keys" :key="key" class="plain-tag mono">{{ key }}</span>
                 </template>
                 <span v-else class="muted">{{ tr('无变更') }}</span>
               </div>
@@ -1267,7 +1267,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
                 <li v-for="(step, idx) in activePipelineStage.steps" :key="`${step.source_id}-${idx}`" class="ov-step-item small">
                   <div class="ov-step-head">
                     <strong>{{ step.name }}</strong>
-                    <span class="tag sm mono">{{ step.kind }}</span>
+                    <span class="plain-tag mono">{{ step.kind }}</span>
                     <span v-if="step.skipped_reason" class="tag warn sm">{{ step.skipped_reason }}</span>
                     <span v-if="step.error" class="tag danger sm">{{ step.error }}</span>
                   </div>
@@ -1327,7 +1327,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
         >
           <header>
             <strong class="small">{{ tr('预览 · {0}', { 0: livePreviewItem.name }) }}</strong>
-            <span class="tag sm mono">{{ livePreviewItem.kind === 'script' ? 'JavaScript' : 'YAML' }}</span>
+            <span class="plain-tag mono">{{ livePreviewItem.kind === 'script' ? 'JavaScript' : 'YAML' }}</span>
             <span
               v-if="livePreviewItem.content_sha256"
               class="muted small mono"
@@ -1377,7 +1377,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
             </div>
             <button
               type="button"
-              class="btn primary sm"
+              class="btn sm"
               :disabled="confirmingScript"
               data-testid="override-confirm-script-btn"
               @click="confirmRemoteScript"
@@ -1400,7 +1400,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
               <li v-for="(step, idx) in previewResult.steps" :key="`${step.source_id}-${idx}`" class="ov-step-item small">
                 <div class="ov-step-head">
                   <strong>{{ step.name }}</strong>
-                  <span class="tag sm mono">{{ step.kind }}</span>
+                  <span class="plain-tag mono">{{ step.kind }}</span>
                   <span v-if="step.skipped_reason" class="tag warn sm">{{ step.skipped_reason }}</span>
                   <span v-if="step.error" class="tag danger sm">{{ step.error }}</span>
                 </div>
@@ -1542,13 +1542,6 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   gap: 8px;
 }
 
-.ov-bound-card {
-  padding: 11px 13px;
-  border-radius: var(--radius-card);
-  border: 1px solid var(--accent-border);
-  background: color-mix(in srgb, var(--accent-soft) 36%, var(--surface-2));
-  box-shadow: var(--card-highlight);
-}
 
 .ov-bound-head {
   display: flex;
@@ -1564,18 +1557,14 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 0;
 }
 
 .ov-bound-row {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 10px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--card-border);
-  background: var(--card-bg);
-  box-shadow: var(--card-highlight);
+  padding: 6px 0;
   cursor: grab;
 }
 
@@ -1584,8 +1573,8 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
 }
 
 .ov-bound-row.drag-over {
-  border-color: var(--accent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent);
+  border-radius: var(--radius-control);
 }
 
 .ov-order-num {
@@ -1602,9 +1591,6 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   text-align: center;
   gap: 6px;
   padding: 28px 16px;
-  border-radius: var(--radius-card);
-  border: 1px dashed var(--border-input);
-  background: var(--surface-2);
 }
 
 .ov-list {
@@ -1613,7 +1599,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 0;
 }
 
 .ov-card {
@@ -1621,13 +1607,12 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 12px 14px;
-  border-radius: var(--radius-card);
-  border: 1px solid var(--card-border);
-  background: var(--card-bg);
-  box-shadow: var(--card-highlight);
+  padding: 12px 0;
   cursor: grab;
-  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+.ov-card + .ov-card,
+.ov-bound-card + .ov-list {
+  border-top: 1px solid var(--separator);
 }
 
 .ov-card:has(.menu) {
@@ -1638,17 +1623,11 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   opacity: 0.72;
 }
 
-.ov-card.needs-confirm {
-  border-color: color-mix(in srgb, var(--fair) 55%, var(--border));
-}
 
-.ov-card.has-error {
-  border-color: color-mix(in srgb, var(--poor) 55%, var(--border));
-}
 
 .ov-card.drag-over {
-  border-color: var(--accent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+  border-radius: var(--radius-control);
 }
 
 .ov-card-top {
@@ -1691,12 +1670,6 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   margin: 0;
 }
 
-.ov-remote-advanced {
-  border: 1px solid var(--card-border);
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
-  padding: 9px 13px;
-}
 
 .ov-advanced-summary {
   display: flex;
@@ -1721,8 +1694,6 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
 
 .ov-remote-advanced[open] .ov-remote-grid {
   margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border);
 }
 
 .ov-edit-top {
@@ -1742,10 +1713,6 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  padding: 10px 12px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--card-border);
-  background: var(--surface-2);
 }
 
 .ov-switch-item p {
@@ -1812,10 +1779,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
 }
 
 .ov-step-item {
-  padding: 7px 10px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--card-border);
-  background: var(--surface-2);
+  padding: 6px 0;
 }
 
 .ov-step-head {
@@ -1826,7 +1790,6 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
 }
 
 .override-diff {
-  border: 1px solid var(--card-border);
   border-radius: var(--radius-control);
   background: var(--surface-2);
   overflow: hidden;
@@ -1836,8 +1799,6 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   display: flex;
   gap: 10px;
   padding: 7px 10px;
-  background: var(--surface-tint);
-  border-bottom: 1px solid var(--separator);
   font-variant-numeric: tabular-nums;
 }
 

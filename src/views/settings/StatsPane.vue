@@ -139,7 +139,6 @@ function queryExitIpNow() {
         <SettingsRow
           v-if="app.traffic_history || app.home_today_usage"
           :title="tr('首页今日用量')"
-          :description="tr('在首页显示今天的上传与下载用量')"
           setting="home-today-usage"
           data-testid="home-today-usage-setting"
         >

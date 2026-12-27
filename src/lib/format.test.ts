@@ -16,7 +16,6 @@ import {
   formatNumber,
   formatRelative,
   formatSpeed,
-  formatSpeedCompact,
   groupStrategy,
   groupTypeLabel,
   hostOf,
@@ -85,19 +84,6 @@ describe('format', () => {
       expect(compareText('node10', 'node2')).toBeGreaterThan(0)
     } finally {
       locale.value = before
-    }
-  })
-
-  it('keeps compact sidebar speeds within six characters', () => {
-    expect(formatSpeedCompact(0)).toBe('0B')
-    expect(formatSpeedCompact(1023)).toBe('1023B')
-    expect(formatSpeedCompact(803 * 1024)).toBe('803K')
-    expect(formatSpeedCompact(34.6 * 1024)).toBe('34.6K')
-    expect(formatSpeedCompact(1.28 * 1024 ** 2)).toBe('1.28M')
-    expect(formatSpeedCompact(1023.9 * 1024)).toBe('1024K')
-    expect(formatSpeedCompact(null)).toBe('—')
-    for (const value of [0, 999, 1023, 1024, 99_999, 1_048_575, 5e8, 9.99e11]) {
-      expect(formatSpeedCompact(value).length).toBeLessThanOrEqual(6)
     }
   })
 

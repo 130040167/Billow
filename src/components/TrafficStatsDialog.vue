@@ -908,7 +908,6 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 10px;
   padding: 8px 8px 8px 13px;
-  border: 1px solid var(--card-border);
   border-radius: var(--radius-control);
   background: var(--surface-2);
 }
@@ -973,10 +972,6 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding: 10px 14px 12px;
-  border: 1px solid var(--card-border);
-  border-radius: var(--radius-card);
-  background: var(--surface-2);
 }
 
 .traffic-chart {

@@ -870,8 +870,8 @@ function onSearchKeydown(event: KeyboardEvent) {
       <div class="node-picker-summary" data-testid="node-picker-summary">
         <span class="group-row-icon"><GroupIcon :icon="group.icon" :type="group.group_type" :size="18" /></span>
         <div class="node-picker-summary-body">
-          <span v-if="autoTypeLabel(group)" class="tag sm">{{ autoTypeLabel(group) }}</span>
-          <span v-if="group.fixed" class="tag sm accent" data-testid="node-picker-fixed-tag">{{ tr('已固定') }}</span>
+          <span v-if="autoTypeLabel(group)" class="plain-tag">{{ autoTypeLabel(group) }}</span>
+          <span v-if="group.fixed" class="plain-tag" data-testid="node-picker-fixed-tag">{{ tr('已固定') }}</span>
           <ChainPath
             v-if="currentHops.length"
             class="node-picker-chain"
@@ -1237,7 +1237,7 @@ function onSearchKeydown(event: KeyboardEvent) {
                       <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
                     </template>
                   </span>
-                  <span v-if="row.fixed" class="tag accent sm">{{ tr('已固定') }}</span>
+                  <span v-if="row.fixed" class="plain-tag" data-testid="picker-row-fixed">{{ tr('已固定') }}</span>
                   <span v-else-if="row.selected" class="sr-only" data-testid="picker-current-tag">{{ tr('当前') }}</span>
                 </span>
                 <span v-if="row.nestedGroup" class="node-meta node-via" data-testid="picker-node-via">
@@ -1344,14 +1344,6 @@ function onSearchKeydown(event: KeyboardEvent) {
 </template>
 
 <style scoped>
-.node-picker-summary {
-  padding: 8px 10px;
-  border-radius: 14px;
-  background: color-mix(in srgb, var(--surface-2) 78%, var(--surface));
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-highlight);
-}
-
 .node-picker-head {
   margin-top: 0;
   background: color-mix(in srgb, var(--overlay-surface) 96%, var(--surface));
@@ -1535,6 +1527,7 @@ function onSearchKeydown(event: KeyboardEvent) {
   padding: 0 9px;
   border: 1px solid transparent;
   border-radius: var(--radius-pill);
+  background: var(--sunken);
   font-size: max(var(--font-min), 11.5px);
   font-weight: 640;
   font-variant-numeric: tabular-nums;

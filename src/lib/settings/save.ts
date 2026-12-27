@@ -153,6 +153,6 @@ export function useSettingsSave() {
 /** Which option a list summary shows: the first entry and how many more. */
 export function listSummary(items: readonly string[] | null | undefined, empty: string): string {
   if (!items?.length) return empty
-  const first = items[0]!.replace(/^[a-z]+:\/\//i, '').replace(/\/.*$/, '')
+  const first = items[0]!.replace(/^[a-z]+:\/\//i, '').replace(/\/(?!\d{1,3}$).*$/, '')
   return items.length > 1 ? `${first} +${items.length - 1}` : first
 }

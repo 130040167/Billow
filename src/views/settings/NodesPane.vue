@@ -138,7 +138,7 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
             @update:model-value="(on) => save({ close_connections_on_switch: on })"
           />
         </SettingsRow>
-        <SettingsRow :title="tr('测速地址')" :description="tr('测试节点延迟时请求的网址')" setting="test-url" stacked>
+        <SettingsRow :title="tr('测速地址')" setting="test-url" stacked>
           <template #below>
             <span v-if="testUrlError" id="test-url-error" class="field-error small" role="alert" data-testid="test-url-error"><Icon name="alert" :size="13" />{{ testUrlError }}</span>
           </template>

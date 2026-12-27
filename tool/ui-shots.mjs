@@ -22,14 +22,16 @@
 // settings pane, the common dialogs and the tool states below.
 //
 // Tool states (`--screens tool-states` for all of them) load their own demo data on a fresh
-// page: home-recent, tools-recent, traffic-month, traffic-detail, traffic-return,
+// page: tools-recent, traffic-month, traffic-detail, traffic-return,
 // bandwidth-running, bandwidth-done, bandwidth-upload-fail, bandwidth-history, service-check,
 // node-matrix, service-check-cancel, service-check-cancel-issues, node-matrix-cancel, leak-cancel,
-// troubleshoot-cancel, home-cancel, tools-cancel, troubleshoot, troubleshoot-fail, service-check-fail, leak-fail, exit-ip-fail,
+// troubleshoot-cancel, tools-cancel, troubleshoot, troubleshoot-fail, service-check-fail, leak-fail, exit-ip-fail,
 // proxies-long-names.
 // `traffic-return` also drills into a long ranking and back, and with `--check` reports a lost
 // scroll position or focus. `proxies-long-names` checks the columns per window width and density,
-// that alike names stay distinguishable, and that hovering a card does not move its name. They need a connection, so `--offline` skips them.
+// that alike names stay distinguishable, and that hovering a card does not move its name.
+// They need a connection, so `--offline` and `--demo empty` skip them, along with the menus
+// and details of rows that are not there.
 //
 // Output: .ui-shots/<run>/<variant>-<screen>.png (the folder is git-ignored).
 // Browser: playwright-core drives a local Chromium; it never downloads one.
@@ -61,6 +63,7 @@ const SCREENS = [
   'connections',
   'logs',
   'rules',
+  'resources',
   'settings',
   'settings-sub',
   'tools',
@@ -79,14 +82,26 @@ const EXTRA_SCREENS = [
   'dns-query',
   'bandwidth',
   'add-profile',
+  'proxies-menu',
+  'profiles-menu',
+  'profile-card-menu',
   'palette',
   'menu',
   'conn-detail',
+  'connections-menu',
+  'logs-menu',
+  'node-detail',
+  'snapshots',
+  'override-library',
+  'webdav-backups',
+  'backup-restore',
+  'custom-nodes',
+  'custom-node-import',
+  'landing-rules',
 ]
 
 /** States of the tools, each on a fresh page with the demo flags it needs. */
 const TOOL_STATES = {
-  'home-recent': '',
   'tools-recent': '',
   'traffic-month': 'traffic',
   'traffic-detail': 'traffic',
@@ -102,7 +117,6 @@ const TOOL_STATES = {
   'node-matrix-cancel': '',
   'leak-cancel': '',
   'troubleshoot-cancel': '',
-  'home-cancel': '',
   'tools-cancel': '',
   troubleshoot: '',
   'troubleshoot-fail': 'diagnostics-fail',
@@ -123,6 +137,16 @@ const FIRST_SCREEN = {
   'leak-cancel': ['leak-verdict'],
   'troubleshoot-cancel': ['trouble-conclusion', 'trouble-start'],
 }
+
+/** What a tool shows in place of a `FIRST_SCREEN` element while nothing is connected. */
+const OFFLINE_STAND_IN = {
+  'leak-verdict': 'network-check-offline',
+  'bandwidth-start': 'bandwidth-resolve',
+}
+
+/** Screens that open from something only a profile, or only a running kernel, puts on the page. */
+const NEEDS_PROFILE = ['node-picker', 'proxies-menu', 'profile-card-menu', 'node-detail']
+const NEEDS_CONNECTION = ['conn-detail', 'connections-menu', ...Object.keys(TOOL_STATES)]
 
 function isDesktopForm(form) {
   return form === 'macos' || form === 'windows'
@@ -385,13 +409,29 @@ async function auditLayout(page) {
         const text = [...el.childNodes].some((node) => node.nodeType === 3 && node.data.trim())
         const size = parseFloat(style.fontSize)
         if (text && root.hasAttribute('data-low-dpi') && (size < 12 || size % 1)) small.add(`${name(el)} ${size}px`)
-        // Single-line controls and the home tool cards must not cut their label.
+        // Single-line controls must not cut their label.
         // Last results stay on one line, clear of the chevron.
         if (el.matches('.srow-desc[data-testid$="-recent"]') && el.getBoundingClientRect().height > parseFloat(style.lineHeight) * 1.5) {
           found.push(`wrapped summary "${el.textContent.trim()}"`)
         }
-        if ((text || el.matches('.home-tool-sub')) && el.matches('.btn, .segment, .settings-tab, .settings-subtab, .nav-item-label, .home-tool-title, .home-tool-sub, .home-row-sub[data-testid="exit-ip-query"], h1, h2') && el.scrollWidth - el.clientWidth > 1 && style.display !== 'inline') {
+        if (text && el.matches('.btn, .segment, .settings-tab, .settings-subtab, .nav-item-label, .home-row-sub[data-testid="exit-ip-query"], h1, h2') && el.scrollWidth - el.clientWidth > 1 && style.display !== 'inline') {
           found.push(`cut label ${name(el)} "${el.textContent.trim().slice(0, 20)}"`)
+        }
+        // Segment labels sit in a child span and spill evenly to both sides. The selected one is
+        // bolder, so every option is measured as if it were selected.
+        if (el.matches('.segmented')) {
+          const segments = [...el.querySelectorAll('.segment')]
+          const active = segments.filter((segment) => segment.classList.contains('active'))
+          for (const segment of segments) {
+            for (const other of segments) other.classList.toggle('active', other === segment)
+            const frame = segment.getBoundingClientRect()
+            const boxes = [...segment.children].map((child) => child.getBoundingClientRect())
+            const spill = Math.max(...boxes.map((box) => Math.max(frame.left - box.left, box.right - frame.right)))
+            if (spill > 0.5) found.push(`segment label "${segment.textContent.trim()}" spills ${spill.toFixed(1)}px`)
+            const past = el.matches('.scrollable') ? 0 : segments.at(-1).getBoundingClientRect().right - el.getBoundingClientRect().right
+            if (past > 0.5) found.push(`segments past ${name(el)} by ${past.toFixed(1)}px`)
+          }
+          for (const segment of segments) segment.classList.toggle('active', active.includes(segment))
         }
         if (!/flex|grid|block/.test(style.display)) continue
         const items = [...el.children].filter((child) => {
@@ -429,7 +469,8 @@ async function auditLayout(page) {
         if (Math.abs(height - want) > 0.6) { found.push(`${selector} ${height}px, expected ${want}px`); break }
       }
     }
-    const title = main && [...main.querySelectorAll('h1')].find((el) => !el.matches('.sr-only') && visible(el))
+    // The first-run welcome is centered on purpose; every other page shares one title edge.
+    const title = main && [...main.querySelectorAll('h1')].find((el) => !el.matches('.sr-only, .home-welcome-title') && visible(el))
     return { found: [...new Set(found)], left: title ? Math.round(title.getBoundingClientRect().left * 10) / 10 : null }
   })
 }
@@ -446,6 +487,12 @@ async function goToolPage(page, variant, target) {
   await settle(page, 600)
 }
 
+/** Diagnostics: its own page on desktop, Settings → 诊断工具 on phones. */
+async function openTools(page, variant) {
+  await withStore(page, (store, desktop) => (desktop ? store.go('diagnostics') : store.openSettings('tools')), isDesktopForm(variant.form))
+  await page.waitForSelector('[data-testid="tool-grid"]', { timeout: 5000 })
+}
+
 const SCREEN_ACTIONS = {
   home: (page) => withStore(page, (store) => store.go('home')),
   proxies: (page) => withStore(page, (store) => store.go('proxies')),
@@ -455,13 +502,8 @@ const SCREEN_ACTIONS = {
   rules: (page, variant) => goToolPage(page, variant, 'rules'),
   settings: (page) => withStore(page, (store) => store.openSettings('home')),
   'settings-sub': (page) => withStore(page, (store) => store.openSettings('network')),
-  tools: async (page, variant) => {
-    if (isDesktopForm(variant.form)) {
-      await goToolPage(page, variant, 'resources')
-    } else {
-      await withStore(page, (store) => store.openSettings('tools'))
-    }
-  },
+  resources: (page, variant) => goToolPage(page, variant, 'resources'),
+  tools: openTools,
   'network-check': async (page) => {
     await withStore(page, (store) => store.go('home'))
     await withStore(page, (store) => store.openNetworkCheck('leak'))
@@ -507,6 +549,18 @@ const SCREEN_ACTIONS = {
     await withStore(page, (store) => store.go('profiles'))
     await openByClick(page, '[data-testid="add-profile"]', '.modal')
   },
+  'proxies-menu': async (page) => {
+    await withStore(page, (store) => store.go('proxies'))
+    await openByClick(page, '[data-testid="proxies-more-trigger"]', '.menu')
+  },
+  'profiles-menu': async (page) => {
+    await withStore(page, (store) => store.go('profiles'))
+    await openByClick(page, '[data-testid="profiles-more-trigger"]', '.menu')
+  },
+  'profile-card-menu': async (page) => {
+    await withStore(page, (store) => store.go('profiles'))
+    await openByClick(page, '[data-menu-trigger]', '.menu')
+  },
   palette: async (page) => {
     await withStore(page, (store) => store.go('home'))
     await page.keyboard.press('ControlOrMeta+k')
@@ -516,11 +570,113 @@ const SCREEN_ACTIONS = {
     await goToolPage(page, variant, 'rules')
     await openByClick(page, '[data-testid="page-toolbar-more"]', '.menu')
   },
+  'connections-menu': async (page, variant) => {
+    await goToolPage(page, variant, 'connections')
+    await openByClick(page, '[data-testid="page-toolbar-more"]', '.menu')
+  },
+  'logs-menu': async (page, variant) => {
+    await goToolPage(page, variant, 'logs')
+    await openByClick(page, '[data-testid="page-toolbar-more"]', '.menu')
+  },
+  'node-detail': async (page) => {
+    await withStore(page, (store) => store.go('proxies'))
+    // The keyboard opens the same actions on desktop and phones; numbered names are real nodes, not groups.
+    await page.waitForSelector('[data-node$="01"] .node-select', { timeout: 5000 })
+    await page.locator('[data-node$="01"] .node-select').first().press('Shift+F10')
+    await page.locator('[data-testid="node-detail-share"], [data-testid="mobile-sheet-detail"]').first().click()
+    await page.waitForSelector('.modal', { timeout: 5000 })
+    await settle(page, 500)
+  },
+  snapshots: async (page) => {
+    await seedOverrides(page)
+    await openProfilesMenuItem(page, 'open-snapshots', 'snapshots-list')
+    // The diff opens inside its row.
+    await page.evaluate(() => document.querySelector('[data-testid^="snapshot-diff-"]').click())
+    await settle(page, 500)
+  },
+  'override-library': async (page) => {
+    await seedOverrides(page)
+    await openProfilesMenuItem(page, 'open-override-library', 'override-library-list')
+  },
+  'webdav-backups': async (page) => {
+    await openWebdavBackups(page)
+  },
+  'backup-restore': async (page) => {
+    await openWebdavBackups(page)
+    await page.evaluate(() => document.querySelector('[data-testid="webdav-restore"]').click())
+    await page.waitForSelector('.modal', { timeout: 5000 })
+    await settle(page, 600)
+  },
+  // These come last: the seeded nodes add a tab to the profiles page.
+  'custom-nodes': openCustomNodes,
+  'custom-node-import': async (page) => {
+    await openCustomNodes(page)
+    await openByClick(page, '[data-testid="open-custom-import"]', '.modal')
+  },
+  'landing-rules': async (page) => {
+    await openCustomNodes(page)
+    await openByClick(page, '[data-testid="custom-nodes-more"]', '.menu')
+    await page.evaluate(() => document.querySelector('[data-testid="open-landing-rules"]').click())
+    await page.waitForSelector('[data-testid="landing-rules-save"]', { timeout: 5000 })
+    await settle(page, 500)
+  },
   'conn-detail': async (page, variant) => {
     await goToolPage(page, variant, 'connections')
     // Near the left edge: the middle of a row is the chain's own popover.
     await openByClick(page, '[data-testid="connection-row"]', '.modal', { x: 90, y: 14 })
   },
+}
+
+/** One local and one remote override, bound to the active profile, so the library and the snapshots have content. */
+async function seedOverrides(page) {
+  await withStore(page, async (store) => {
+    if (!store.snapshot.value.override_library.length) {
+      const base = { language: 'yaml', user_agent: '', interval_hours: 0, enabled: true }
+      await store.saveOverrideItem({ ...base, name: '公司内网分流', source_kind: 'local', global: true, url: '', content: '+rules:\n  - DOMAIN-SUFFIX,corp.example,DIRECT\n' })
+      await store.saveOverrideItem({ ...base, name: '远程 DNS 优化', source_kind: 'remote', global: false, url: 'https://example.com/dns.yaml', content: 'dns:\n  enable: true\n' })
+      const bound = store.snapshot.value.override_library.find((item) => !item.global)
+      await store.setProfileOverrides(store.snapshot.value.active_id, [bound.id])
+    }
+    for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
+  })
+}
+
+/** Two of the user's own nodes on their tab of the profiles page. */
+async function openCustomNodes(page) {
+  await withStore(page, async (store) => {
+    if (!store.customNodes.value.nodes.length) {
+      await store.importCustomNodes('trojan://secret@home.example.com:443#自建 01\nss://YWVzLTEyOC1nY206cGFzcw@vps.example.com:8388#自建 02', { kind: 'direct' })
+    }
+    for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
+    store.go('profiles')
+  })
+  await press(page, 'profiles-tab-custom')
+  await page.waitForSelector('[data-testid="custom-nodes-panel"]', { timeout: 5000 })
+  await settle(page, 400)
+}
+
+async function openProfilesMenuItem(page, item, opened) {
+  await withStore(page, (store) => store.go('profiles'))
+  await openByClick(page, '[data-testid="profiles-more-trigger"]', '.menu')
+  await page.evaluate((id) => document.querySelector(`[data-testid="${id}"]`).click(), item)
+  await page.waitForSelector(`[data-testid="${opened}"]`, { timeout: 5000 })
+  await settle(page, 500)
+}
+
+/** A verified WebDAV account with one cloud backup. */
+async function openWebdavBackups(page) {
+  await withStore(page, (store) => store.openSettings('backup'))
+  await settle(page, 400)
+  if (!(await page.$('[data-testid="webdav-summary"]'))) {
+    await page.fill('[data-testid="webdav-url"]', 'https://dav.example.com/billow')
+    await page.fill('[data-testid="webdav-username"]', 'demo')
+    await page.fill('[data-testid="webdav-password"]', 'demo')
+    await page.evaluate(() => document.querySelector('[data-testid="webdav-test"]').click())
+    await page.waitForSelector('[data-testid="webdav-summary"]', { timeout: 5000 })
+    await page.evaluate(() => document.querySelector('[data-testid="webdav-upload"]').click())
+  }
+  await page.waitForSelector('[data-testid="webdav-restore"]', { timeout: 5000 })
+  await settle(page, 400)
 }
 
 const byId = (id) => `[data-testid="${id}"]`
@@ -781,7 +937,7 @@ async function checkNodeHover(page, at) {
   return found
 }
 
-/** Columns per window width and density (sidebar open), then names, hover and the locate button. */
+/** Columns per window width and density (sidebar open), then names, hover and locating from ···. */
 async function checkLongNames(page, variant) {
   const found = []
   const toggle = async (id) => {
@@ -813,7 +969,7 @@ async function checkLongNames(page, variant) {
     // A windowed grid has to scroll by the new number of columns.
     await withStore(page, (store) => store.selectNode('节点选择', '英国 02'))
     await scrollTop(page)
-    await press(page, 'locate-active-node')
+    await toggle('locate-active-node')
     await settle(page, 700)
     const located = await page.evaluate(() => {
       const box = document.querySelector('[data-group-card="节点选择"] [data-node="英国 02"]')?.getBoundingClientRect()
@@ -842,13 +998,9 @@ Object.assign(SCREEN_ACTIONS, {
     await settle(page, 400)
     return checkLongNames(page, variant)
   },
-  'home-recent': async (page) => {
+  'tools-recent': async (page, variant) => {
     await leaveResults(page)
-    await withStore(page, (store) => store.go('home'))
-  },
-  'tools-recent': async (page) => {
-    await leaveResults(page)
-    await withStore(page, (store) => store.openSettings('tools'))
+    await openTools(page, variant)
   },
   'traffic-month': (page) => openTraffic(page, 'month', 'app'),
   'traffic-detail': async (page) => {
@@ -900,13 +1052,9 @@ Object.assign(SCREEN_ACTIONS, {
     await cancelAt(page, 'gemini', 'trouble-cancel')
     await runTroubleshooting(page)
   },
-  'home-cancel': async (page) => {
+  'tools-cancel': async (page, variant) => {
     await leaveCancelled(page)
-    await withStore(page, (store) => store.go('home'))
-  },
-  'tools-cancel': async (page) => {
-    await leaveCancelled(page)
-    await withStore(page, (store) => store.openSettings('tools'))
+    await openTools(page, variant)
   },
   troubleshoot: runTroubleshooting,
   'troubleshoot-fail': runTroubleshooting,
@@ -960,14 +1108,20 @@ async function shootVariant(browser, baseUrl, name, variant, screens, outDir, ar
     await settle(page, 1800)
   }
   await load(args.demo)
+  // Only what the run asked for is skipped: a connect that fails still shows up as findings.
+  const empty = Boolean(args.demo?.split(',').includes('empty'))
   let used = false
   const written = []
   const overflow = []
   const lefts = new Map()
   for (const screen of screens) {
     const state = TOOL_STATES[screen]
-    if (state !== undefined && args.offline) {
+    if ((args.offline || empty) && NEEDS_CONNECTION.includes(screen)) {
       console.warn(`${screen} needs a connection; skipped`)
+      continue
+    }
+    if (empty && NEEDS_PROFILE.includes(screen)) {
+      console.warn(`${screen} needs a profile; skipped`)
       continue
     }
     // Tool states start without earlier results and leave none for the next screen.
@@ -975,12 +1129,23 @@ async function shootVariant(browser, baseUrl, name, variant, screens, outDir, ar
       await page.evaluate(() => {
         for (const key of Object.keys(localStorage)) if (key.startsWith('billow:tool-results:')) localStorage.removeItem(key)
       })
-      await load([args.demo, state].filter(Boolean).join(','))
+      // Both flags name the nodes and `long` wins; this screen is about its own names.
+      const demo = state === 'same-prefix' ? args.demo?.split(',').filter((flag) => flag !== 'long').join(',') : args.demo
+      await load([demo, state].filter(Boolean).join(','))
     }
     used = state !== undefined
     await resetOverlays(page)
     await applyForm(page, variant)
-    const reported = await SCREEN_ACTIONS[screen](page, variant)
+    let reported
+    try {
+      reported = await SCREEN_ACTIONS[screen](page, variant)
+    } catch (error) {
+      if (!args.check) throw error
+      // One screen that does not open is a finding; the others still get checked.
+      overflow.push(`${screen}: did not open: ${String(error?.message ?? error).split('\n')[0]}`)
+      used = true
+      continue
+    }
     if (args.check && Array.isArray(reported)) overflow.push(...reported.map((item) => `${screen}: ${item}`))
     await scrollTop(page)
     await settle(page)
@@ -995,7 +1160,8 @@ async function shootVariant(browser, baseUrl, name, variant, screens, outDir, ar
     }
     if (args.check) {
       const { found, left } = await auditLayout(page)
-      for (const item of [...found, ...await belowFold(page, args.offline ? [] : FIRST_SCREEN[screen] ?? [])]) overflow.push(`${screen}: ${item}`)
+      const firstScreen = (FIRST_SCREEN[screen] ?? []).map((id) => (args.offline || empty ? OFFLINE_STAND_IN[id] ?? id : id))
+      for (const item of [...found, ...await belowFold(page, firstScreen)]) overflow.push(`${screen}: ${item}`)
       if (left != null && isDesktopForm(variant.form)) lefts.set(left, [...(lefts.get(left) ?? []), screen])
     }
     for (const item of await horizontalOverflow(page)) overflow.push(`${screen}: ${item}`)

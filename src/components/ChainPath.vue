@@ -9,7 +9,7 @@ import Icon from './Icon.vue'
  * - Prioritizes the final exit server name (`flex: 1 1 auto; min-width: 0`) so it
  *   never collapses to 1–3 chars behind policy groups or relay hops.
  * - On narrow viewports (`< 300px` container), folds policy groups and relay text
- *   cleanly behind a compact `链式` badge (or `+N` count), while wide desktop slots
+ *   cleanly behind a compact `链式` marker (or `+N` count), both plain text, while wide desktop slots
  *   show `relay → exit` with relay truncating first.
  * - Tap-to-expand `[data-testid="chain-detail"]` renders as a viewport-clamped
  *   floating popover with horizontal non-wrapping step role badges (`策略组`/`中转`/`出口`),
@@ -20,8 +20,6 @@ const props = defineProps<{
   /** Known policy group names so real transit servers are distinguished from groups. */
   groups?: ReadonlySet<string>
   variant?: 'inline' | 'steps'
-  /** Style the exit like the connection table's outbound pill. */
-  pill?: boolean
   /** In a narrow slot, fold policy groups and relay text cleanly to preserve exit legibility. */
   fold?: boolean
   /** Allow tapping anywhere on a multi-hop inline chain to toggle full path details. */
@@ -210,8 +208,7 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
       <span class="chain-step-name">{{ hop }}</span>
       <span
         v-if="stepRole(hop, index).label"
-        class="chain-step-tag chain-step-role"
-        :class="stepRole(hop, index).kind"
+        class="chain-step-role"
       >{{ stepRole(hop, index).label }}</span>
     </li>
   </ol>
@@ -262,7 +259,7 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
         <span class="chain-relay" data-testid="chain-relay">{{ lastRelay }}</span>
         <span class="chain-relay-arrow" aria-hidden="true">→</span>
       </template>
-      <span class="chain-exit" :class="{ 'outbound-pill': pill }" :data-policy="pill ? exit.toUpperCase() : undefined"><template v-if="exitParts.prefix"><span class="chain-exit-prefix">{{ exitParts.prefix }}</span>{{ exitParts.rest }}</template><template v-else>{{ exit || '—' }}</template></span>
+      <span class="chain-exit"><template v-if="exitParts.prefix"><span class="chain-exit-prefix">{{ exitParts.prefix }}</span>{{ exitParts.rest }}</template><template v-else>{{ exit || '—' }}</template></span>
     </span>
     <Teleport to="body">
       <div
@@ -283,7 +280,7 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
         >
           <span class="chain-detail-dot" aria-hidden="true" />
           <span class="chain-detail-name">{{ hop }}</span>
-          <span v-if="stepRole(hop, index).label" class="chain-detail-role chain-step-role" :class="stepRole(hop, index).kind">{{ stepRole(hop, index).label }}</span>
+          <span v-if="stepRole(hop, index).label" class="chain-detail-role chain-step-role">{{ stepRole(hop, index).label }}</span>
         </div>
       </div>
     </Teleport>

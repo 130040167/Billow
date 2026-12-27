@@ -606,9 +606,11 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
     expect(wrapper.find('[data-testid="proxy-filter-drawer"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
 
-    // dialer_proxy fallback renders chained tag and empty node_type renders no empty .node-type.
+    // An empty node_type renders no protocol line; the relay stays in the label and title.
     const nodeCard = wrapper.find('[data-group-card="自动选择"] [data-node="🇭🇰 落地 01"]')
-    expect(nodeCard.find('[data-testid="node-dialer-fallback"]').text()).toContain('链式 · 🇸🇬 中转 01')
+    expect(nodeCard.find('[data-testid="node-meta"]').exists()).toBe(false)
+    expect(nodeCard.get('.node-select').attributes('aria-label')).toContain('链式（前置：🇸🇬 中转 01）')
+    expect(nodeCard.get('.node-name').attributes('title')).toContain('链式（前置：🇸🇬 中转 01）')
     expect(nodeCard.find('.node-type').exists()).toBe(false)
 
     // Touch ChainPath expansion reveals full chain detail without toggling group collapse.

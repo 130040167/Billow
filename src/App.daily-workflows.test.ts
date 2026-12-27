@@ -429,9 +429,12 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       // Filter host, adjust sort (download ascending), scroll list, pause list, and open conn-5.
       await wrapper.find('[data-testid="connection-search"]').setValue('github.com')
       await wrapper.find('[data-testid="connection-route-filter"] [data-value="proxy"]').trigger('click')
-      const downloadSortBtn = wrapper.findAll('.conn-table th button.th-sort').find((b) => b.text().includes('下载'))!
-      await downloadSortBtn.trigger('click') // desc
-      await downloadSortBtn.trigger('click') // asc
+      for (let i = 0; i < 2; i += 1) { // desc, then asc
+        await wrapper.get('.conn-toolbar [data-testid="page-toolbar-more"]').trigger('click')
+        await flushPromises()
+        await wrapper.get('[data-testid="connection-sort-menu"]').trigger('click')
+        await wrapper.get('[data-testid="connection-sort-option-download"]').trigger('click')
+      }
       await flushPromises()
 
       const scroller = wrapper.find('[data-testid="connection-scroll"]')

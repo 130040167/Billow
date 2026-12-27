@@ -120,6 +120,9 @@ export const ZH_CN = {
   'backup.encrypt.lockedDetail': '已加密备份：未输入口令前不显示包含的配置列表',
   'backup.encrypt.unlock': '输入口令查看配置',
 
+  // 动作“连接”与页面名“连接”中文相同、英文不同
+  'action.connect': '连接',
+
   // 全局快捷键 (R39)
   'settings.hotkey.title': '全局快捷键',
   'settings.hotkey.detail': '窗口在后台或隐藏时也生效，默认均不绑定',

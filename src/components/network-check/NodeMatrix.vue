@@ -105,8 +105,6 @@ function cell(run: ServiceRun, id: string) {
   position: relative;
   overflow-x: auto;
   overscroll-behavior-x: contain;
-  border: 1px solid var(--card-border);
-  border-radius: var(--radius-control);
   background: var(--surface);
 }
 table {

@@ -325,8 +325,20 @@ const modalSubtitle = computed(() => {
   return props.nodeName ?? ''
 })
 
+/** The node as listed: it also carries what only the running kernel reports, which the detail omits. */
+const listedNode = computed(() => {
+  const name = detail.value?.name
+  if (!name) return null
+  for (const group of store.nodeCatalog.value) {
+    const found = group.nodes.find((item) => item.name === name)
+    if (found) return found
+  }
+  return null
+})
+const detailDialer = computed(() => detail.value?.dialer_proxy || listedNode.value?.dialer_proxy || null)
+
 const isChainedNode = computed(() =>
-  Boolean((props.node && props.node.dialer.kind !== 'direct') || detail.value?.dialer_proxy),
+  Boolean((props.node && props.node.dialer.kind !== 'direct') || detailDialer.value),
 )
 
 const detailSourceLabel = computed(() => {
@@ -342,7 +354,7 @@ const detailSourceLabel = computed(() => {
 const detailBasicItems = computed(() => {
   const d = detail.value
   if (!d) return []
-  const rows: { label: string; value: string }[] = []
+  const rows: { label: string; value: string; wide?: boolean }[] = []
   if (d.protocol) rows.push({ label: tr('协议'), value: d.protocol.toUpperCase() })
   if (d.server) {
     rows.push({
@@ -360,8 +372,16 @@ const detailBasicItems = computed(() => {
     rows.push({ label: 'SNI', value: d.sni })
   }
   if (d.udp !== null) rows.push({ label: 'UDP', value: d.udp ? 'UDP' : '—' })
-  if (d.dialer_proxy) rows.push({ label: tr('链式前置'), value: d.dialer_proxy })
+  if (detailDialer.value) rows.push({ label: tr('链式前置'), value: detailDialer.value })
   if (detailSourceLabel.value) rows.push({ label: tr('来源'), value: detailSourceLabel.value })
+  // Everything the node row leaves out (Reality, Vision, transport…); a named dialer has its own cell.
+  const chained = (tag: string) => tag === 'chained' || tag === '链式'
+  const tags = [...new Set(
+    [...d.tags, ...(listedNode.value?.tags ?? [])]
+      .filter((tag) => !(chained(tag) && detailDialer.value))
+      .map((tag) => (chained(tag) ? tr('链式') : tag)),
+  )]
+  if (tags.length) rows.push({ label: tr('标签'), value: tags.join(' · '), wide: true })
   return rows
 })
 
@@ -675,9 +695,9 @@ async function copyYaml() {
       <section v-if="detail && detailBasicItems.length" class="node-detail-section" data-testid="node-detail-basic">
         <h3 class="node-detail-heading small">{{ tr('基本信息') }}</h3>
         <dl class="node-detail-grid">
-          <div v-for="item in detailBasicItems" :key="item.label" class="node-detail-cell">
+          <div v-for="item in detailBasicItems" :key="item.label" class="node-detail-cell" :class="{ wide: item.wide }">
             <dt class="muted small">{{ item.label }}</dt>
-            <dd class="mono small ellipsis" :title="item.value">{{ item.value }}</dd>
+            <dd class="mono small" :class="{ ellipsis: !item.wide }" :title="item.value">{{ item.value }}</dd>
           </div>
         </dl>
       </section>
@@ -841,10 +861,7 @@ async function copyYaml() {
   flex-direction: column;
   align-items: center;
   gap: 10px;
-  padding: 16px 14px 12px;
-  border-radius: 14px;
-  background: var(--sunken);
-  border: 1px solid var(--border);
+  padding: 0;
 }
 
 .node-share-qr-frame {
@@ -910,16 +927,16 @@ async function copyYaml() {
 .node-detail-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-  gap: 8px;
+  gap: 12px 16px;
   margin: 0;
 }
 
 .node-detail-cell {
-  padding: 8px 10px;
-  border-radius: var(--radius-control);
-  background: var(--sunken);
-  border: 1px solid var(--border);
   min-width: 0;
+}
+
+.node-detail-cell.wide {
+  grid-column: 1 / -1;
 }
 
 .node-detail-cell dt {
@@ -933,9 +950,6 @@ async function copyYaml() {
 
 .node-detail-params {
   margin: 0;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--border);
-  background: var(--sunken);
   max-height: 180px;
   overflow-y: auto;
 }
@@ -945,8 +959,8 @@ async function copyYaml() {
   align-items: baseline;
   justify-content: space-between;
   gap: 12px;
-  padding: 6px 10px;
-  border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  padding: 6px 0;
+  border-bottom: 1px solid var(--separator);
 }
 
 .node-detail-param-row:last-child {

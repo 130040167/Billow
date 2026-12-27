@@ -125,7 +125,7 @@ onMounted(() => {
           <p class="web-login-subtitle">{{ tr('远程管理面板') }}</p>
         </div>
         <div v-if="versionBadge || hostBadge" class="web-login-badges" data-testid="web-login-badges">
-          <span v-if="versionBadge" class="web-login-badge accent" data-testid="web-login-version">{{ versionBadge }}</span>
+          <span v-if="versionBadge" class="web-login-badge" data-testid="web-login-version">{{ versionBadge }}</span>
           <span v-if="hostBadge" class="web-login-badge" data-testid="web-login-host">{{ hostBadge }}</span>
         </div>
       </header>
@@ -278,27 +278,14 @@ onMounted(() => {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 6px;
+  gap: 4px 12px;
 }
 
 .web-login-badge {
-  display: inline-flex;
-  align-items: center;
-  height: 22px;
-  padding: 0 9px;
-  border-radius: var(--radius-pill);
   font-size: var(--text-xs);
   font-weight: 580;
   font-family: var(--mono);
-  background: var(--control-track);
-  color: var(--text-2);
-  border: 1px solid var(--card-border-subtle);
-}
-
-.web-login-badge.accent {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-  border-color: var(--accent-border);
+  color: var(--text-3);
 }
 
 .web-login-form {
