@@ -361,6 +361,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(find('[data-testid="landing-preset-warning-ai"]').textContent).toContain('已停用')
     expect(find('[data-testid="landing-rule-warning-0"]').textContent).toContain('已停用')
     expect(find('[data-testid="landing-rule-target-tag-0"]').textContent).toContain('已停用')
+    expect(find('[data-testid="landing-rule-target-tag-0"]').className).toBe('tag warn')
 
     // Close, delete target node -> LandingRulesModal shows deleted target warning instead of fallback group
     find('[aria-label="关闭"]').click()
@@ -373,6 +374,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(find('[data-testid="landing-preset-warning-ai"]').textContent).toContain('已删除')
     expect(find('[data-testid="landing-rule-warning-0"]').textContent).toContain('已删除')
     expect(find('[data-testid="landing-rule-target-tag-0"]').textContent).toContain('已删除')
+    expect(find('[data-testid="landing-rule-target-tag-0"]').className).toBe('tag danger')
   })
 
   it('warns about affected chained nodes and landing rules before disabling or deleting a referenced node, and preserves missing dialer in edit modal (R1, R3)', async () => {
@@ -517,9 +519,11 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await click('[data-testid="custom-filter-all"]')
     expect(document.querySelectorAll('[data-custom-node]')).toHaveLength(3)
 
-    // Switch to Subscriptions tab -> active profile card displays overlay badge
+    // Switch to Subscriptions tab -> the active profile's menu says how many nodes are overlaid
     await click('[data-testid="profiles-tab-subscriptions"]')
-    expect(find('[data-testid="profile-overlay-badge"]').textContent).toContain('+3')
+    await click(`[data-menu-trigger="${store.current.value!.id}"]`)
+    expect(find('[data-menu-info="overlay"]').textContent).toContain('已叠加 3 个自建节点')
+    await click(`[data-menu-trigger="${store.current.value!.id}"]`)
 
     // Switch back to Custom Nodes tab, toggle overlay off -> paused badge appears & clicking route strip opens edit modal
     await click('[data-testid="profiles-tab-custom"]')
@@ -1463,7 +1467,8 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
         ? { ...p, name: 'Sub.example.net', source: 'https://sub.example.net/path?token=private' }
         : p),
     }
-    await click('[data-testid="profiles-tool-override-library"]')
+    await click('[data-testid="profiles-more-trigger"]')
+    await click('[data-testid="open-override-library"]')
     await vi.dynamicImportSettled()
     await waitDemo(100)
     const picker = find('[data-testid="override-target-profile"]')
@@ -1479,7 +1484,8 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
   it('T7: manages OverrideLibraryModal local/remote overrides, remote JS SHA-256 confirmation, and profile binding', async () => {
     const { store } = await setupProfiles()
 
-    await click('[data-testid="profiles-tool-override-library"]')
+    await click('[data-testid="profiles-more-trigger"]')
+    await click('[data-testid="open-override-library"]')
     await vi.dynamicImportSettled()
     await waitDemo(100)
     expect(find('[data-testid="override-library-modal"]')).toBeTruthy()
@@ -1618,7 +1624,8 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     }))
     expect(store.visualRules.value.rules.some((r) => r.value === 'snap-test.example')).toBe(true)
 
-    await click('[data-testid="profiles-tool-snapshots"]')
+    await click('[data-testid="profiles-more-trigger"]')
+    await click('[data-testid="open-snapshots"]')
     await vi.dynamicImportSettled()
     await waitDemo(120)
     expect(find('[data-testid="snapshots-modal"]')).toBeTruthy()
@@ -1674,7 +1681,8 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     ]))
 
     // Open VisualRulesModal while p1 is active
-    await click('[data-testid="profiles-tool-visual-rules"]')
+    await click('[data-testid="profiles-more-trigger"]')
+    await click('[data-testid="open-visual-rules"]')
     await vi.dynamicImportSettled()
     await waitDemo(100)
 
@@ -1769,7 +1777,8 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
         note: '',
       },
     ]))
-    await click('[data-testid="profiles-tool-visual-rules"]')
+    await click('[data-testid="profiles-more-trigger"]')
+    await click('[data-testid="open-visual-rules"]')
     await vi.dynamicImportSettled()
     await waitDemo(100)
     expect(document.querySelector('[data-testid="visual-rule-warning-0"]')).not.toBeNull()
@@ -1781,22 +1790,15 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(document.querySelector('[data-testid="visual-rule-warning-0"]')).toBeNull()
   })
 
-  it('T3: streamlines ProfilesView and CustomNodesPanel headers/cards without duplicating desktop tool badges on overflow triggers', async () => {
+  it('T3: streamlines ProfilesView and CustomNodesPanel headers/cards and marks warnings on the overflow trigger', async () => {
     const { store } = await setupProfiles()
 
-    // Desktop ProfilesView exposes the 3 named tools once in profiles-tools plus update-all, ··· and add-profile.
+    // The header holds only ··· and 添加; every page tool is an entry of ···.
     const headActions = find('.page-head .head-actions')
-    expect(headActions.querySelector('[data-testid="profiles-tools"]')).not.toBeNull()
-    expect(headActions.querySelector('[data-testid="profiles-tool-override-library"]')).not.toBeNull()
-    expect(headActions.querySelector('[data-testid="profiles-tool-visual-rules"]')).not.toBeNull()
-    expect(headActions.querySelector('[data-testid="profiles-tool-snapshots"]')).not.toBeNull()
-    expect(headActions.querySelector('[data-testid="update-all-profiles"]')).not.toBeNull()
-    expect(headActions.querySelector('[data-testid="profiles-more-trigger"]')).not.toBeNull()
-    expect(headActions.querySelector('[data-testid="add-profile"]')).not.toBeNull()
-    expect(headActions.querySelector('[data-testid="profiles-qr-trigger"]')).toBeNull()
+    expect(Array.from(headActions.querySelectorAll('button')).map((el) => el.dataset.testid)).toEqual(['profiles-more-trigger', 'add-profile'])
     expect(document.querySelector('form.quick-import')).toBeNull()
 
-    // Enabling a visual rule with missing policy surfaces count & warning ONLY on profiles-tool-visual-rules (not duplicated on ···).
+    // Enabling a visual rule with missing policy marks both ··· and the rules entry.
     await finishDemo(store.saveVisualRules([
       {
         id: '',
@@ -1809,16 +1811,15 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
         note: '',
       },
     ]))
-    const visualTool = find('[data-testid="profiles-tool-visual-rules"]')
-    expect(visualTool.classList.contains('warn')).toBe(true)
-    expect(visualTool.querySelector('.profiles-tool-count')?.textContent?.trim()).toBe('1')
-    expect(document.querySelector('[data-testid="profiles-more-badge"]')).toBeNull()
-    expect(document.querySelector('[data-testid="profiles-more-warn-dot"]')).toBeNull()
+    expect(find('[data-testid="profiles-more-badge"]').textContent?.trim()).toBe('1')
+    expect(find('[data-testid="profiles-more-trigger"]').getAttribute('aria-label')).toBe('更多操作，1 项需要处理')
 
     await click('[data-testid="profiles-more-trigger"]')
-    expect(document.querySelector('[data-testid="open-visual-rules"]')).toBeNull()
-    expect(document.querySelector('[data-testid="open-override-library"]')).toBeNull()
-    expect(document.querySelector('[data-testid="open-snapshots"]')).toBeNull()
+    const visualRules = find('[data-testid="open-visual-rules"]')
+    expect(visualRules.classList.contains('warn')).toBe(true)
+    expect(visualRules.querySelector('.menu-badge')?.textContent?.trim()).toBe('1')
+    expect(document.querySelector('[data-testid="open-override-library"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="open-snapshots"]')).not.toBeNull()
     expect(document.querySelector('[data-testid="open-create-composite"]')).not.toBeNull()
     expect(document.querySelector('[data-menu-item="image"]')).not.toBeNull()
     // Close menu
@@ -1848,7 +1849,13 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(customHero.querySelector('[data-testid="custom-nodes-more"]')).not.toBeNull()
     expect(customHero.querySelector('[data-testid="open-custom-add"]')).toBeNull()
     expect(customHero.querySelector('[data-testid="open-landing-rules"]')).toBeNull()
-    expect(find('[data-testid="custom-nodes-more-badge"]').textContent?.trim()).toBe('1')
+    // The rule count is information, not something to handle: it shows inside the menu, not on the trigger (R9).
+    expect(customHero.querySelector('.menu-trigger-badge')).toBeNull()
+    find<HTMLButtonElement>('[data-testid="custom-nodes-more"]').click()
+    await nextTick()
+    expect(find('[data-testid="open-landing-rules"] .menu-badge').textContent?.trim()).toBe('1')
+    find<HTMLButtonElement>('[data-testid="custom-nodes-more"]').click()
+    await nextTick()
 
     const cardActions = find(`[data-custom-node="${node.id}"] .custom-node-actions`)
     expect(cardActions.querySelector(`[data-testid="toggle-custom-node-${node.id}"]`)).not.toBeNull()
@@ -1901,11 +1908,11 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(headActions.querySelector('[data-testid="retest-failed"]')).toBeNull()
     expect(find('[data-testid="proxies-more-failed-badge"]').textContent?.trim()).toBe('1')
 
-    // Toolbar stays compact single-row with search + filter drawer toggle + locate button; sort & hide-failed fold into drawer
+    // Toolbar stays compact single-row with search + filter drawer toggle, locating sits in ···; sort & hide-failed fold into drawer
     const toolbar = find('[data-testid="proxy-toolbar"]')
     expect(toolbar.querySelector('[data-testid="node-search"]')).not.toBeNull()
     expect(toolbar.querySelector('[data-testid="toggle-proxy-filters"]')).not.toBeNull()
-    expect(toolbar.querySelector('[data-testid="locate-active-node"]')).not.toBeNull()
+    expect(toolbar.querySelector('[data-testid="locate-active-node"]')).toBeNull()
     expect(toolbar.querySelector('[data-testid="node-view"]')).toBeNull()
     expect(toolbar.querySelector('[data-testid="toggle-all"]')).toBeNull()
     expect(toolbar.querySelector('[data-testid="hide-failed-nodes"]')).toBeNull()
@@ -1970,12 +1977,12 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     clearSmartSpy.mockRestore()
     desktopWrap.unmount()
 
-    // Compact mode: proxies-more-trigger exposes toggle-dense & toggle-all; toolbar exposes toggle-options & locate-active-node
+    // Compact mode: proxies-more-trigger exposes locate, toggle-dense & toggle-all; toolbar exposes toggle-options
     const compactWrap = await mountProxies(true)
     cleanups.push(() => compactWrap.unmount())
     expect(find('[data-testid="toggle-options"]')).toBeTruthy()
-    expect(find('[data-testid="locate-active-node"]')).toBeTruthy()
     await click('[data-testid="proxies-more-trigger"]')
+    expect(find('[data-testid="locate-active-node"]')).toBeTruthy()
     expect(find('[data-testid="toggle-dense"]')).toBeTruthy()
     expect(find('[data-testid="toggle-all"]')).toBeTruthy()
     await click('[data-testid="toggle-dense"]')

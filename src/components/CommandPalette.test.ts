@@ -76,6 +76,22 @@ describe('CommandPalette', () => {
     desktop.wrapper.unmount()
   })
 
+  it('lists Diagnostics with its shortcut beside the sidebar, never in the phone layout', async () => {
+    const desktop = mountPalette({ platform: 'desktop' })
+    await settle()
+    expect(option('page:diagnostics')?.textContent).toContain('诊断')
+    expect(option('page:diagnostics')?.textContent).toContain(shortcutKeyLabel('mod+8'))
+    desktop.wrapper.unmount()
+
+    for (const platform of ['android', 'ios', 'desktop']) {
+      const phone = mountPalette({ platform, compact: true })
+      await settle()
+      expect(option('page:diagnostics')).toBeNull()
+      expect(option('page:logs')).not.toBeNull()
+      phone.wrapper.unmount()
+    }
+  })
+
   it('never lists irreversible actions, even when a caller supplies one', async () => {
     const { wrapper } = mountPalette({
       actions: [

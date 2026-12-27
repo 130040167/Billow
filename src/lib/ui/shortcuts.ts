@@ -7,11 +7,12 @@ export type ShortcutId =
   | 'pages'
   | 'settings'
   | 'search'
+  | 'node-menu'
   | 'escape'
   | 'help'
 
 /** `mod+1` … `mod+N` follow the sidebar order; the registry lists them as one row. */
-export const PAGE_SHORTCUT_COUNT = 7
+export const PAGE_SHORTCUT_COUNT = 8
 
 /** Combo for the Nth sidebar page (0-based), or null past the numbered range. */
 export function pageShortcutCombo(index: number): string | null {
@@ -53,8 +54,8 @@ export const SHORTCUTS: readonly ShortcutSpec[] = [
   {
     id: 'pages',
     get label() { return tr('切换页面') },
-    get description() { return tr('按侧边栏顺序：首页、代理、配置、连接、规则、资源、日志') },
-    // Display form of the range; App binds mod+1 … mod+7 individually.
+    get description() { return tr('按侧边栏顺序：首页、代理、配置、连接、规则、资源、日志、诊断') },
+    // Display form of the range; App binds mod+1 … mod+8 individually.
     combo: `mod+1…${PAGE_SHORTCUT_COUNT}`,
     scope: 'global',
     allowInInput: true,
@@ -72,6 +73,14 @@ export const SHORTCUTS: readonly ShortcutSpec[] = [
     get label() { return tr('聚焦搜索') },
     get description() { return tr('把焦点移到当前页搜索框') },
     combo: '/',
+    scope: 'page',
+  },
+  {
+    id: 'node-menu',
+    get label() { return tr('节点操作菜单') },
+    get description() { return tr('在代理页聚焦节点后打开，可查看详情') },
+    // Handled by the node row itself, where the context menu key works too.
+    combo: 'Shift+F10',
     scope: 'page',
   },
   {

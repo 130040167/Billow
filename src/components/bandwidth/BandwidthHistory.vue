@@ -117,8 +117,6 @@ ul {
   margin: 0;
   padding: 0;
   list-style: none;
-  border: 1px solid var(--card-border);
-  border-radius: var(--radius-card);
   overflow: hidden;
 }
 

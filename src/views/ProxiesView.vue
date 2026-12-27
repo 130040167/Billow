@@ -545,6 +545,13 @@ function metaTitle(node: NodeItem): string {
   return parts.filter(Boolean).join(' · ')
 }
 
+/** Rows without a protocol line carry the full list on the name instead. */
+function nameTitle(node: NodeItem): string {
+  if (autoOf(node)) return dense.value && viaOf(node) ? `${node.name} → ${viaOf(node)}` : node.name
+  const meta = dense.value || !protocolLabel(node.node_type) ? metaTitle(node) : ''
+  return meta ? `${node.name} · ${meta}` : node.name
+}
+
 function dialerTargetLabel(node: NodeItem): string {
   const dp = node.dialer_proxy
   if (!dp) return ''
@@ -715,13 +722,6 @@ const matchCount = computed(() =>
   hasSearchOrTag.value ? groups.value.reduce((total, group) => total + group.nodes.length, 0) : 0,
 )
 
-/** Groups share nodes, so the page total counts distinct names instead of row copies. */
-const distinctNodeCount = computed(() => {
-  const seen = new Set<string>()
-  modeListed.value.forEach((group) => group.nodes.forEach((node) => seen.add(node.name)))
-  return seen.size
-})
-
 const allExpanded = computed(
   () => groups.value.length > 0 && groups.value.every((group) => open.value.has(group.name)),
 )
@@ -854,12 +854,6 @@ function groupHealthText(group: NodeGroup): string {
   const stats = groupHealthStats(group)
   if (!stats) return ''
   return props.compact ? `${stats.ok}/${stats.tested}` : tr('可用 {0}/{1}', { 0: stats.ok, 1: stats.tested })
-}
-
-function showGroupCount(group: NodeGroup): boolean {
-  const stats = groupHealthStats(group)
-  if (props.compact && stats) return false
-  return !stats || stats.tested < group.nodes.length
 }
 
 type NameParts = Record<'prefix' | 'head' | 'tail', HighlightPart[]>
@@ -1053,6 +1047,22 @@ function isTouchOrCompact(): boolean {
 function openNodeContextMenu(event: MouseEvent, group: NodeGroup, node: NodeItem) {
   event.preventDefault()
   if (isTouchOrCompact()) return
+  openNodeMenu(event.clientX, event.clientY, group, node)
+}
+
+/** Shift+F10 or the menu key opens the same actions from any control of the row; macOS sends no contextmenu event. */
+function onNodeKeydown(event: KeyboardEvent, group: NodeGroup, node: NodeItem) {
+  if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey)) return
+  event.preventDefault()
+  if (props.compact) {
+    openMobileNodeSheet(group, node)
+    return
+  }
+  const box = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  openNodeMenu(box.left + 16, box.bottom - 6, group, node)
+}
+
+function openNodeMenu(x: number, y: number, group: NodeGroup, node: NodeItem) {
   const items: MenuItem[] = []
   if (canPickNode(group)) {
     const isAuto = group.kind === 'auto'
@@ -1129,7 +1139,7 @@ function openNodeContextMenu(event: MouseEvent, group: NodeGroup, node: NodeItem
     })
   }
   if (isFilterableProxyNode(node)) items.push(probeMenuItem())
-  ctxMenu.value = { x: event.clientX, y: event.clientY, items, group, node }
+  ctxMenu.value = { x, y, items, group, node }
 }
 
 function onNodeContextSelect(item: MenuItem) {
@@ -1422,6 +1432,16 @@ onBeforeUnmount(() => {
 const moreMenuOpen = ref(false)
 const proxiesMoreItems = computed<MenuItem[]>(() => {
   const items: MenuItem[] = []
+  if (listed.value.length > 0) {
+    items.push({
+      id: 'locate',
+      label: tr('定位当前选中节点'),
+      icon: 'locate',
+      disabled: !canLocateActive.value,
+      reason: tr('未选择'),
+      testId: 'locate-active-node',
+    })
+  }
   if (canTest.value && failedNodeCount.value > 0) {
     items.push({
       id: 'retest-failed',
@@ -1452,7 +1472,6 @@ const proxiesMoreItems = computed<MenuItem[]>(() => {
     })
   }
   if (listed.value.length > 0) {
-    const hasActions = items.length > 0
     if (!props.compact) {
       items.push(
         {
@@ -1460,7 +1479,7 @@ const proxiesMoreItems = computed<MenuItem[]>(() => {
           label: tr('{0}视图', { 0: tr('卡片') }),
           icon: 'grid',
           checked: desktopView.value === 'card',
-          divider: hasActions,
+          divider: true,
           testId: 'node-view-card',
         },
         {
@@ -1477,7 +1496,7 @@ const proxiesMoreItems = computed<MenuItem[]>(() => {
         label: tr('双列视图'),
         icon: 'grid',
         checked: dense.value,
-        divider: hasActions,
+        divider: true,
         testId: 'toggle-dense',
       })
     }
@@ -1508,7 +1527,8 @@ function onProxiesMoreSelect(item: MenuItem) {
   if (item.id === 'probe') {
     const group = currentManualGroup()
     if (group) probeNodes(probeTargets(group), group.name)
-  } else if (item.id === 'retest-failed') void store.retestFailedNodes()
+  } else if (item.id === 'locate') void locateActiveNode()
+  else if (item.id === 'retest-failed') void store.retestFailedNodes()
   else if (item.id === 'clear-smart-history') void store.clearSmartHistory()
   else if (item.id === 'view-card') view.value = 'card'
   else if (item.id === 'view-list') view.value = 'list'
@@ -1651,7 +1671,7 @@ onBeforeUnmount(() => {
       <div>
         <h1>{{ tr('代理') }}</h1>
         <p class="muted small" :title="hiddenAutoCount ? tr('另有 {0} 个自动组由内核择优，未单独列出', { 0: hiddenAutoCount }) : undefined">
-          <template v-if="modeListed.length">{{ modeListed.length - hiddenAutoCount }} {{ tr('个代理组 ·') }} {{ distinctNodeCount }} {{ tr('个节点') }}</template>
+          <template v-if="modeListed.length">{{ tr('{0} 个代理组', { 0: modeListed.length - hiddenAutoCount }) }}</template>
           <template v-else-if="allGroupsHidden">{{ tr('配置中的代理组均已隐藏') }}</template>
           <template v-else>{{ snap.nodes_notice ? tr(snap.nodes_notice) : tr('没有代理组') }}</template>
         </p>
@@ -1926,17 +1946,6 @@ onBeforeUnmount(() => {
         <Icon name="filter" :size="14" />
         <span class="filter-toggle-label">{{ tr('筛选') }}</span>
         <span v-if="hasHiddenSortCue" class="menu-trigger-dot accent" aria-hidden="true" />
-      </button>
-      <button
-        type="button"
-        :class="compact ? 'icon-btn options-btn locate-btn' : 'btn ghost sm tool-btn icon-only locate-btn'"
-        :disabled="!canLocateActive"
-        :aria-label="tr('定位当前选中节点')"
-        :title="canLocateActive ? tr('定位当前选中节点') : tr('当前没有已选中的节点')"
-        data-testid="locate-active-node"
-        @click="locateActiveNode"
-      >
-        <Icon name="locate" :size="15" />
       </button>
       <span v-if="compact && hasSearchOrTag && matchCount > 0" class="toolbar-count small" data-testid="match-count" aria-live="polite"> {{ tr('匹配') }} {{ matchCount }} {{ tr('个节点') }} </span>
 
@@ -2264,14 +2273,13 @@ onBeforeUnmount(() => {
           <span class="group-title">
             <span class="group-name">
               <strong>{{ group.name }}</strong>
-              <span v-if="autoTypeLabel(group)" class="tag group-kind" data-testid="group-kind">{{ autoTypeLabel(group) }}</span>
+              <span v-if="autoTypeLabel(group)" class="plain-tag group-kind" data-testid="group-kind">{{ autoTypeLabel(group) }}</span>
               <span
                 v-if="group.fixed"
-                class="tag accent fixed-tag"
+                class="plain-tag fixed-tag"
                 :title="tr('已固定使用 {0}，恢复自动后由组策略选择', { 0: group.fixed })"
                 :data-testid="`group-fixed-${group.name}`"
               >{{ tr('已固定') }}</span>
-              <span v-if="showGroupCount(group)" class="muted small group-count mono">{{ group.nodes.length }}</span>
               <span v-if="groupHealthText(group)" class="group-health muted small mono">{{ groupHealthText(group) }}</span>
             </span>
             <span class="group-now small">
@@ -2442,6 +2450,7 @@ onBeforeUnmount(() => {
             }"
             :data-node="node.name"
             @contextmenu.prevent="openNodeContextMenu($event, group, node)"
+            @keydown="onNodeKeydown($event, group, node)"
             @pointerdown="onNodePointerDown($event, group, node)"
             @pointermove="onNodePointerMove"
             @pointerup="onNodePointerEnd"
@@ -2457,13 +2466,14 @@ onBeforeUnmount(() => {
               :aria-pressed="canPickNode(group) ? node.selected : undefined"
               :aria-label="nodeLabel(group, node)"
               :title="nodeTitle(group)"
+              aria-keyshortcuts="Shift+F10"
               :data-testid="`node-select-${node.name}`"
               @click="onNodeSelectClick(group, node)"
               @keydown.enter.prevent="pick(group, node)"
               @keydown.space.prevent="pick(group, node)"
             >
-              <span class="node-name" :title="dense && autoOf(node) && viaOf(node) ? `${node.name} → ${viaOf(node)}` : node.name">
-                <span class="node-name-head"><span v-if="isSmartGroup(group) && node.selected" class="tag sm">{{ tr('最近常用') }}</span>
+              <span class="node-name" :title="nameTitle(node)">
+                <span class="node-name-head"><span v-if="isSmartGroup(group) && node.selected" class="node-recent">{{ tr('最近常用') }}</span>
                 <Icon v-else-if="node.selected" name="check" :size="13" :stroke="2.8" class="node-check" />
                 <span
                   v-if="groupStrategy(group.group_type)?.ordered"
@@ -2472,28 +2482,16 @@ onBeforeUnmount(() => {
                   data-testid="node-rank"
                 >{{ rankOf(group, node) }}</span>
                 <span v-if="nameParts(group, node).prefix.length" class="node-prefix"><template v-for="(part, partIndex) in nameParts(group, node).prefix" :key="partIndex"><mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span><template v-for="(part, partIndex) in nameParts(group, node).head" :key="partIndex"><mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span><span v-if="nameParts(group, node).tail.length" class="node-name-tail"><template v-for="(part, partIndex) in nameParts(group, node).tail" :key="partIndex"><mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
-                <!-- 紧凑 has no meta line, so an auto entry or chained node keeps its target beside the name. -->
+                <!-- 紧凑 has no meta line, so an auto entry keeps its target beside the name. -->
                 <span v-if="dense && autoOf(node) && viaOf(node)" class="node-via-inline">→ {{ viaOf(node) }}</span>
-                <span v-else-if="dense && node.dialer_proxy" class="node-via-inline">{{ tr('经') }} {{ node.dialer_proxy }}</span>
               </span>
-              <!-- An auto group entry says how it picks and where it currently points (R14). -->
+              <!-- An auto group entry shows where it currently points (R14); its strategy is in the title and label. -->
               <span v-if="!dense && autoOf(node)" class="node-meta node-via" data-testid="node-via">
-                <span class="node-type strategy">{{ groupTypeLabel(autoOf(node)!) }}</span>
-                <span class="node-via-target" :title="viaOf(node) || undefined">{{ viaText(node) }}</span>
+                <span class="node-via-target" :title="`${groupTypeLabel(autoOf(node)!)} ${viaText(node)}`">{{ viaText(node) }}</span>
               </span>
-              <span v-else-if="!dense" class="node-meta" :title="metaTitle(node) || undefined" data-testid="node-meta">
-                <span v-if="protocolLabel(node.node_type)" class="node-type">{{ protocolLabel(node.node_type) }}</span>
-                <span
-                  v-for="tag in node.tags"
-                  :key="tag"
-                  class="node-tag"
-                  :class="{ udp: tag === 'UDP', chained: tag === 'chained' }"
-                >{{ tag === 'chained' ? (node.dialer_proxy ? tr('链式 · {0}', { 0: node.dialer_proxy }) : tr('链式')) : tag }}</span>
-                <span
-                  v-if="node.dialer_proxy && !node.tags.includes('chained')"
-                  class="node-tag chained"
-                  data-testid="node-dialer-fallback"
-                >{{ tr('链式 · {0}', { 0: node.dialer_proxy }) }}</span>
+              <!-- Only the protocol; every other capability is in the node detail (R3). -->
+              <span v-else-if="!dense && protocolLabel(node.node_type)" class="node-meta" :title="metaTitle(node)" data-testid="node-meta">
+                <span class="node-type">{{ protocolLabel(node.node_type) }}</span>
               </span>
             </button>
             <button
@@ -2795,13 +2793,10 @@ onBeforeUnmount(() => {
   gap: 12px;
   min-height: 46px;
   padding: 8px 12px 8px 15px;
-  border: 1px solid var(--card-border);
   border-radius: var(--radius-card);
   background: var(--card-bg);
-  box-shadow: var(--card-shadow), var(--card-highlight);
 }
 .page.proxies .proxies-connect-bar.direct-bar {
-  border-color: color-mix(in srgb, var(--fair) 30%, var(--card-border));
   background: color-mix(in srgb, var(--fair-soft) 50%, var(--surface));
 }
 .page.proxies .proxies-connect-text {
@@ -2823,7 +2818,7 @@ onBeforeUnmount(() => {
   color: var(--fair-ink);
 }
 
-/* ───────────── Sticky toolbar: streamlined search + filter + locate + jump bar ───────────── */
+/* ───────────── Sticky toolbar: streamlined search + filter + jump bar ───────────── */
 .page.proxies .proxies-toolbar {
   position: sticky;
   top: 0;
@@ -2859,9 +2854,6 @@ onBeforeUnmount(() => {
 }
 .page.proxies .search-match-count {
   flex: none;
-  padding: 1px 7px;
-  border-radius: var(--radius-pill);
-  background: var(--sunken);
   color: var(--text-2);
   font-size: max(var(--font-min), 11px);
   font-variant-numeric: tabular-nums;
@@ -2876,10 +2868,9 @@ onBeforeUnmount(() => {
   order: 3;
 }
 
-/* Filter and locate align visually with the search field on desktop and compact. */
+/* The filter button aligns visually with the search field on desktop and compact. */
 .page.proxies .proxies-toolbar .filter-drawer-toggle,
-.page.proxies .proxies-toolbar .options-btn,
-.page.proxies .proxies-toolbar .locate-btn {
+.page.proxies .proxies-toolbar .options-btn {
   position: relative;
   flex: none;
   display: inline-flex;
@@ -2899,8 +2890,7 @@ onBeforeUnmount(() => {
   font-weight: 560;
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
-.compact .page.proxies .proxies-toolbar .options-btn,
-.compact .page.proxies .proxies-toolbar .locate-btn {
+.compact .page.proxies .proxies-toolbar .options-btn {
   width: 40px;
   height: 40px;
   min-height: 40px;
@@ -2910,20 +2900,17 @@ onBeforeUnmount(() => {
   background: var(--card-bg);
   box-shadow: var(--shadow-sm), var(--card-highlight);
 }
-.compact .page.proxies .proxies-toolbar .options-btn::after,
-.compact .page.proxies .proxies-toolbar .locate-btn::after {
+.compact .page.proxies .proxies-toolbar .options-btn::after {
   content: '';
   position: absolute;
   inset: -2px;
 }
-.page.proxies .proxies-toolbar .options-btn,
-.page.proxies .proxies-toolbar .locate-btn {
+.page.proxies .proxies-toolbar .options-btn {
   width: var(--control-h);
   padding: 0;
 }
 .page.proxies .proxies-toolbar .filter-drawer-toggle:hover:not(:disabled),
-.page.proxies .proxies-toolbar .options-btn:hover:not(:disabled),
-.page.proxies .proxies-toolbar .locate-btn:hover:not(:disabled) {
+.page.proxies .proxies-toolbar .options-btn:hover:not(:disabled) {
   border-color: var(--border-input);
   background: var(--surface);
   color: var(--text);
@@ -2933,9 +2920,6 @@ onBeforeUnmount(() => {
   border-color: var(--accent-border);
   background: var(--accent-soft);
   color: var(--accent-ink);
-}
-.page.proxies .proxies-toolbar .locate-btn:disabled {
-  opacity: 0.45;
 }
 @media (max-width: 900px) {
   .page.proxies .proxies-toolbar .filter-drawer-toggle {
@@ -3270,20 +3254,14 @@ onBeforeUnmount(() => {
   display: inline-grid;
   flex: none;
   place-items: center;
-  width: 32px;
-  height: 32px;
-  overflow: hidden;
-  border-radius: 10px;
-  background: var(--control-track);
+  width: 24px;
+  height: 24px;
   color: var(--text-2);
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .page.proxies .group.open .group-head-icon {
-  background: var(--accent-soft);
   color: var(--accent-ink);
 }
 .page.proxies .group-head-icon .group-icon {
-  background: transparent;
   color: inherit;
 }
 .page.proxies .group-title {
@@ -3316,28 +3294,12 @@ onBeforeUnmount(() => {
   padding: 0 6px;
   font-size: max(var(--font-min), 10.5px);
 }
-.page.proxies .tag.group-kind {
-  background: var(--sunken);
-  color: var(--text-2);
-}
-.page.proxies .group-count,
 .page.proxies .group-health,
 .page.proxies .group-tested {
   flex: none;
   color: var(--text-3);
   font-size: max(var(--font-min), 11.5px);
   font-variant-numeric: tabular-nums;
-}
-.page.proxies .group-count {
-  padding: 1px 6px;
-  border-radius: var(--radius-pill);
-  background: var(--sunken);
-  color: var(--text-3);
-  font-size: max(var(--font-min), 11px);
-  font-weight: 600;
-}
-.page.proxies .group-count + .group-health::before {
-  content: none;
 }
 .page.proxies .group-delay + .group-tested::before {
   content: '· ';
@@ -3407,7 +3369,7 @@ onBeforeUnmount(() => {
   display: none;
 }
 
-/* Latency capsule: refined tabular-nums semantic pills for group headers and node rows. */
+/* Latency: tabular figures in the semantic colour, no fill or outline. */
 .page.proxies .group-delay,
 .page.proxies .node .delay {
   position: relative;
@@ -3417,54 +3379,43 @@ onBeforeUnmount(() => {
   justify-content: center;
   min-width: 50px;
   height: 23px;
-  padding: 0 8px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-pill);
-  background: var(--sunken);
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
   color: var(--text-3);
   font-family: var(--font);
   font-size: max(var(--font-min), 11.5px);
   font-weight: 650;
   font-variant-numeric: tabular-nums;
-  box-shadow: none;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .page.proxies .group-delay {
   min-width: 0;
   height: 22px;
-  padding: 0 8px;
+  padding: 0;
   font-size: max(var(--font-min), 11px);
 }
 .page.proxies :is(.group-delay, .node .delay).good {
-  background: var(--good-soft);
-  border-color: color-mix(in srgb, var(--good) 22%, transparent);
   color: var(--good-ink);
 }
 .page.proxies :is(.group-delay, .node .delay).fair {
-  background: var(--fair-soft);
-  border-color: color-mix(in srgb, var(--fair) 24%, transparent);
   color: var(--fair-ink);
 }
 .page.proxies :is(.group-delay, .node .delay):is(.poor, .fail) {
-  background: var(--poor-soft);
-  border-color: color-mix(in srgb, var(--poor) 24%, transparent);
   color: var(--poor-ink);
 }
 .page.proxies .node .delay.untested {
   min-width: 30px;
   width: 30px;
   padding: 0;
-  border-color: transparent;
-  background: transparent;
-  color: var(--text-3);
 }
 .page.proxies .node button.delay:hover:not(:disabled) {
-  border-color: color-mix(in srgb, currentColor 40%, transparent);
+  background: var(--hover);
 }
 .page.proxies .node .delay.untested:hover:not(:disabled),
 .page.proxies .node .delay.untested:focus-visible {
   background: var(--hover);
-  border-color: var(--border);
   color: var(--accent-ink);
 }
 .page.proxies .node .delay:disabled {
@@ -3485,7 +3436,7 @@ onBeforeUnmount(() => {
     z-index: 1;
     order: -1;
     opacity: 0;
-    transition: opacity var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+    transition: opacity var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
   }
   /* A negative margin of the own width plus the row gap: no net width. */
   .page.proxies .node .node-fav:not(.active) {
@@ -3653,10 +3604,6 @@ onBeforeUnmount(() => {
   min-height: 58px;
   padding-bottom: 4px;
 }
-.compact .page.proxies .group-head-icon {
-  width: 34px;
-  height: 34px;
-}
 .compact .page.proxies .group-title {
   gap: 6px;
 }
@@ -3758,39 +3705,25 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  padding: 0 10px 0 13px;
-  border: 1px solid var(--card-border-subtle);
+  padding: 0 11px 0 14px;
+  border: 0;
   border-radius: 12px;
-  background: var(--surface);
-  box-shadow: none;
+  background: transparent;
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease);
 }
 .page.proxies .node.locked {
   cursor: default;
 }
 @media (hover: hover) {
   .page.proxies .node:hover:not(.selected):not(.locked) {
-    background: var(--surface);
-    border-color: var(--border-input);
-    box-shadow: var(--shadow-sm);
+    --node-tint: var(--hover);
+    background: var(--node-tint);
   }
 }
 .page.proxies .node.selected {
-  --node-tint: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
+  --node-tint: var(--accent-tint);
   background: var(--node-tint);
-  border-color: color-mix(in srgb, var(--accent) 46%, transparent);
-  box-shadow: none;
-}
-.page.proxies .node.selected::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 10px;
-  bottom: 10px;
-  width: 3px;
-  border-radius: 0 3px 3px 0;
-  background: var(--accent);
 }
 .page.proxies .node.located {
   animation: proxy-locate 1.6s var(--ease) both;
@@ -3799,31 +3732,17 @@ onBeforeUnmount(() => {
   color: var(--text-3);
 }
 .page.proxies .node.switching {
-  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface-2));
-  border-color: var(--accent-border);
+  background: var(--accent-soft);
 }
 .page.proxies .node.auto-hidden-node {
   opacity: 0.6;
-  border-color: var(--separator);
 }
 
 /* List rows (phones, desktop 列表): flush rows with an inset hairline. */
 .page.proxies .nodes.list .node,
 .compact .page.proxies .nodes:not(.dense) .node {
   padding: 0 12px 0 16px;
-  border: 0;
   border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  transform: none;
-}
-@media (hover: hover) {
-  .page.proxies .nodes.list .node:hover:not(.selected):not(.locked) {
-    --node-tint: var(--hover);
-    background: var(--node-tint);
-    box-shadow: none;
-    transform: none;
-  }
 }
 .page.proxies .nodes.list .node + .node::after,
 .compact .page.proxies .nodes:not(.dense) .node + .node::after {
@@ -3834,17 +3753,6 @@ onBeforeUnmount(() => {
   right: 0;
   height: 0.5px;
   background: var(--separator);
-}
-.page.proxies .nodes.list .node.selected,
-.compact .page.proxies .nodes:not(.dense) .node.selected {
-  --node-tint: var(--accent-tint);
-  background: var(--node-tint);
-  box-shadow: none;
-}
-.page.proxies .nodes.list .node.selected::before,
-.compact .page.proxies .nodes:not(.dense) .node.selected::before {
-  top: 8px;
-  bottom: 8px;
 }
 .compact .page.proxies .nodes:not(.dense) .node:active:not(.locked) {
   background: var(--hover);
@@ -3923,23 +3831,18 @@ onBeforeUnmount(() => {
   color: var(--accent);
   vertical-align: -2px;
 }
-.page.proxies .node-rank {
-  display: inline-grid;
-  place-items: center;
-  min-width: 18px;
-  height: 18px;
+.page.proxies .node-recent {
   margin-right: 6px;
-  padding: 0 4px;
-  border-radius: 5px;
-  background: color-mix(in srgb, var(--text) 7%, transparent);
+  font-size: var(--type-caption);
+}
+.page.proxies .node-rank {
+  margin-right: 6px;
   color: var(--text-3);
   font-size: max(var(--font-min), 10.5px);
   font-weight: 600;
-  vertical-align: 1px;
 }
 .page.proxies .node.selected .node-rank {
-  background: var(--accent);
-  color: var(--on-accent);
+  color: var(--accent-ink);
 }
 .page.proxies .node.failed-node .node-rank {
   color: var(--poor-ink);
@@ -3960,35 +3863,12 @@ onBeforeUnmount(() => {
   text-align: right;
 }
 .page.proxies .node-meta .node-type {
-  display: inline;
-  padding: 0;
-  background: transparent;
-  color: var(--text-2);
+  color: inherit;
   font-size: inherit;
-  font-weight: 540;
-}
-.page.proxies .node-meta .node-type:empty {
-  display: none;
-}
-.page.proxies .node-type.strategy {
-  color: var(--accent-ink);
-}
-.page.proxies .node-tag::before {
-  content: '·';
-  margin: 0 5px;
-  color: var(--text-4);
-}
-.page.proxies .node-meta > .node-tag:first-child::before {
-  content: none;
-  margin: 0;
-}
-.page.proxies .node-tag.chained {
-  background: transparent;
-  color: var(--fair-ink);
-  font-weight: 560;
+  font-weight: inherit;
 }
 .page.proxies .node-via-target {
-  margin-left: 5px;
+  margin-left: 0;
   color: var(--text-2);
 }
 .page.proxies .node-via-inline {
@@ -4112,10 +3992,7 @@ onBeforeUnmount(() => {
   flex: none;
   align-items: center;
   gap: 5px;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  background: var(--accent-soft);
-  color: var(--accent-ink);
+  color: var(--text-2);
   font-size: max(var(--font-min), 11px);
   font-weight: 600;
 }
@@ -4139,10 +4016,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 8px;
   margin: 0;
-  padding: 10px 12px;
-  border: 1px solid var(--card-border-subtle);
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
+  padding: 4px 0;
   color: var(--text-3);
   font-size: var(--type-caption);
 }
@@ -4177,10 +4051,8 @@ onBeforeUnmount(() => {
 }
 .page.proxies .group-quota .group-info-item {
   max-width: 100%;
-  padding: 2px 8px;
+  padding: 0;
   overflow: hidden;
-  border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--text) 6%, transparent);
   color: var(--text-2);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -4208,9 +4080,6 @@ onBeforeUnmount(() => {
   .page.proxies .node.located {
     animation: none;
     box-shadow: inset 0 0 0 2px var(--accent);
-  }
-  .page.proxies .node:hover:not(.selected):not(.locked) {
-    transform: none;
   }
   :is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-chip,
   :is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-reset,

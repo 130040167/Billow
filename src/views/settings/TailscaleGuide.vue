@@ -27,9 +27,7 @@ function openWorkspace() {
   <SettingsRow
     nav
     title="Tailscale"
-    icon="link"
     :value="status"
-    :description="tr('内置节点、授权、托管分流、Peer 拓扑与官方共存')"
     data-testid="open-tailscale-pane"
     @open="openWorkspace"
   />

@@ -10,7 +10,6 @@ import Menu, { type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import PageToolbar from '../components/PageToolbar.vue'
 import Segmented from '../components/Segmented.vue'
-import SelectField from '../components/SelectField.vue'
 import { formatClock } from '../lib/format'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
@@ -67,31 +66,7 @@ const kernelLogLevel = computed<RuntimeLogLevel>(() => {
   const raw = (snap.value.settings.log_level || snap.value.config_values.log_level || 'info').trim().toLowerCase()
   return (RUNTIME_LOG_LEVELS as readonly string[]).includes(raw) ? (raw as RuntimeLogLevel) : 'info'
 })
-const runtimeLevelOptions = computed(() =>
-  RUNTIME_LOG_LEVELS.map((level) => ({
-    value: level,
-    label: RUNTIME_LEVEL_LABELS[level](),
-    hint: level,
-  })),
-)
-/**
- * Below ~1100px the kernel output level select folds into the ··· menu so the
- * search field keeps its width; the filter chips only change what is shown.
- */
-const NARROW_TOOLBAR_QUERY = '(max-width: 1100px)'
-const narrowToolbar = ref(false)
-let narrowQuery: MediaQueryList | null = null
-function syncNarrowToolbar() {
-  narrowToolbar.value = Boolean(narrowQuery?.matches)
-}
-if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-  narrowQuery = window.matchMedia(NARROW_TOOLBAR_QUERY)
-  syncNarrowToolbar()
-}
-const runtimeLevelInMenu = computed(() => Boolean(props.compact) || narrowToolbar.value)
-const RUNTIME_LEVEL_HELP = () => tr('修改内核记录哪些级别的日志；左侧筛选只影响当前显示，不改变内核。')
-
-async function onRuntimeLogLevelChange(value: string | number) {
+async function onRuntimeLogLevelChange(value: string) {
   const next = String(value) as RuntimeLogLevel
   if (next === kernelLogLevel.value || store.busy.logLevel) return
   await store.setRuntimeLogLevel(next)
@@ -337,7 +312,6 @@ const runtimeLevelMenuItem = computed<MenuItem>(() => ({
   icon: 'sliders',
   badge: RUNTIME_LEVEL_LABELS[kernelLogLevel.value](),
   groupLabel: tr('修改内核输出（非筛选）'),
-  divider: true,
   disabled: Boolean(store.busy.logLevel),
   testId: 'runtime-log-level-menu',
   children: RUNTIME_LOG_LEVELS.map((level) => ({
@@ -349,11 +323,12 @@ const runtimeLevelMenuItem = computed<MenuItem>(() => ({
 }))
 
 const moreItems = computed<MenuItem[]>(() => [
-  ...(runtimeLevelInMenu.value ? [runtimeLevelMenuItem.value] : []),
+  runtimeLevelMenuItem.value,
   {
     id: 'wrap',
     label: wrap.value ? tr('关闭自动换行') : tr('开启自动换行'),
     icon: 'list',
+    divider: true,
     checked: wrap.value,
   },
   {
@@ -503,7 +478,6 @@ watch(wrap, () => {
 })
 
 onMounted(() => {
-  narrowQuery?.addEventListener?.('change', syncNarrowToolbar)
   const el = scroller.value
   if (el) {
     virtual.measure(el)
@@ -527,7 +501,6 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  narrowQuery?.removeEventListener?.('change', syncNarrowToolbar)
   rowObserver?.disconnect()
   rowObserver = null
   containerObserver?.disconnect()
@@ -777,20 +750,6 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
     >
       <template #filters>
         <Segmented v-model="filter" class="log-level-filter" :options="filterOptions" size="sm" :scrollable="compact" :label="tr('日志级别')" />
-        <div v-if="!runtimeLevelInMenu" class="log-runtime-level" :title="RUNTIME_LEVEL_HELP()">
-          <span class="small muted log-runtime-label" data-testid="runtime-log-level-label">{{ tr('内核输出级别') }}</span>
-          <Icon name="info" :size="13" class="log-runtime-help" :label="RUNTIME_LEVEL_HELP()" data-testid="runtime-log-level-help" />
-          <SelectField
-            :model-value="kernelLogLevel"
-            :options="runtimeLevelOptions"
-            :sheet="compact"
-            size="sm"
-            :label="tr('内核输出级别')"
-            :disabled="Boolean(store.busy.logLevel)"
-            data-testid="runtime-log-level-select"
-            @update:model-value="onRuntimeLogLevelChange"
-          />
-        </div>
       </template>
       <template #actions>
         <button v-if="isFiltered" type="button" class="btn ghost sm" data-testid="reset-log-toolbar" @click="resetFilters"> {{ tr('重置') }} </button>
@@ -930,6 +889,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
               class="log-level mono"
               :title="filter === item.entry.line.level ? tr('点击恢复全部级别') : tr('仅看 {0} 级别日志', { 0: LABEL[item.entry.line.level] })"
               data-testid="log-level-badge"
+              :aria-pressed="filter === item.entry.line.level"
               @click.stop="filter = filter === item.entry.line.level ? 'all' : item.entry.line.level"
             >{{ LABEL[item.entry.line.level] }}</button>
             <span class="log-msg mono">
@@ -995,10 +955,10 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
       @close="detailLine = null"
     >
       <div v-if="detailLine" class="log-detail-body" data-testid="log-detail-body">
-        <div class="log-detail-meta">
-          <span class="log-level mono" :class="detailLine.level">{{ LABEL[detailLine.level] }}</span>
+        <div class="log-detail-meta" :class="detailLine.level">
+          <span class="log-level mono">{{ LABEL[detailLine.level] }}</span>
           <span class="mono small muted">{{ formatClock(detailLine.time_ms) }}</span>
-          <span v-if="detailExtracted" class="tag sm mono">{{ detailExtracted.target }}{{ detailExtracted.port ? `:${detailExtracted.port}` : '' }}</span>
+          <span v-if="detailExtracted" class="mono small muted">{{ detailExtracted.target }}{{ detailExtracted.port ? `:${detailExtracted.port}` : '' }}</span>
         </div>
         <pre class="log-detail-message mono" data-selectable>{{ detailLine.message }}</pre>
         <div class="chips log-detail-chips">
@@ -1086,20 +1046,6 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
 </template>
 
 <style scoped>
-.log-runtime-level {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-}
-.log-runtime-label {
-  white-space: nowrap;
-}
-.log-runtime-help {
-  margin-left: -2px;
-  color: var(--text-3);
-  cursor: help;
-}
 .log-empty-actions {
   display: inline-flex;
   flex-wrap: wrap;
@@ -1119,26 +1065,6 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
   align-items: center;
   flex-wrap: wrap;
   gap: var(--space-2);
-}
-.log-detail-meta .log-level.debug {
-  background: var(--tint-violet);
-  border-color: color-mix(in srgb, var(--tint-violet-ink) 22%, transparent);
-  color: var(--tint-violet-ink);
-}
-.log-detail-meta .log-level.info {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent-ink);
-}
-.log-detail-meta .log-level.warning {
-  background: var(--fair-soft);
-  border-color: color-mix(in srgb, var(--fair) 28%, transparent);
-  color: var(--fair-ink);
-}
-.log-detail-meta .log-level.error {
-  background: var(--poor-soft);
-  border-color: color-mix(in srgb, var(--poor) 28%, transparent);
-  color: var(--poor-ink);
 }
 .log-detail-message {
   margin: 0;

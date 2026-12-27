@@ -219,37 +219,32 @@ describe('Exit IP lookup (R40)', () => {
     expect(wrapper.find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
   })
 
-  it('supports on-demand manual exit IP lookup from Home while auto-query stays off without background calls', async () => {
+  it('looks up on demand from Diagnostics while auto-query stays off, without a Home row or background calls', async () => {
     const { wrapper, backend } = await mountApp()
     const store = storeOf(wrapper)
     const exitSpy = vi.spyOn(backend, 'exitIp')
 
+    await connect(wrapper)
     expect(store.app.value?.auto_exit_ip).toBe(false)
     expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(false)
 
-    await connect(wrapper)
+    store.go('diagnostics')
+    await flushPromises()
     expect(exitSpy).not.toHaveBeenCalled()
-    expect(wrapper.find('[data-testid="exit-ip-value"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="exit-ip-query"]').exists()).toBe(true)
-
-    // Tapping the row opens the sheet in place and queries on demand.
-    await wrapper.find('[data-testid="exit-ip-row"]').trigger('click')
+    await wrapper.get('[data-testid="tool-exit-ip"]').trigger('click')
     await settle(600)
     expect(exitSpy).toHaveBeenCalledTimes(1)
     expect(store.exitIpSheetOpen.value).toBe(true)
-    expect(store.page.value).toBe('home')
-    expect(wrapper.find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
+    expect(wrapper.get('[data-testid="tool-exit-ip"]').text()).toContain('203.0.113.42')
 
-    // Switching nodes marks stale without triggering an automatic background query
+    // Switching nodes marks it stale without an automatic query, and Home still shows nothing.
     void store.selectNode('节点选择', '日本 01')
     await settle(800)
-    expect(exitSpy).toHaveBeenCalledTimes(1)
-    expect(wrapper.find('[data-testid="exit-ip-stale"]').exists()).toBe(true)
-
-    // Closing the sheet leaves the row in place without extra requests.
+    expect(wrapper.get('[data-testid="tool-exit-ip"] .tag').text()).toBe('可能已过期')
     store.closeExitIpSheet()
+    store.go('home')
     await settle(300)
-    expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(false)
     expect(exitSpy).toHaveBeenCalledTimes(1)
   })
 

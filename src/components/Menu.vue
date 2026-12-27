@@ -27,6 +27,12 @@ export interface MenuItem {
   testId?: string
 }
 
+/** One read-only line above the actions, e.g. when a profile was last updated. */
+export interface MenuInfo {
+  id: string
+  text: string
+}
+
 let modality: MenuNavMode = 'pointer'
 let lastContextMenuKeyAt = 0
 let modalityWired = false
@@ -82,6 +88,8 @@ const props = withDefaults(
   defineProps<{
     open?: boolean
     items: readonly MenuItem[]
+    /** Read-only facts shown at the top; announced as the menu's description. */
+    info?: readonly MenuInfo[]
     label?: string
     align?: 'start' | 'end'
     /** Optional anchor to treat as part of the menu for outside clicks. */
@@ -502,10 +510,14 @@ onBeforeUnmount(() => {
       :data-focus-portal="sheet ? '' : undefined"
       role="menu"
       :aria-label="resolvedLabel"
+      :aria-describedby="info?.length ? `${idPrefix}-info` : undefined"
       @keydown="onKeydown"
       @pointerdown="onMenuPointerDown"
       @pointermove="onMenuPointerMove"
     >
+      <div v-if="info?.length" :id="`${idPrefix}-info`" class="menu-info" role="presentation" data-testid="menu-info">
+        <p v-for="line in info" :key="line.id" :data-menu-info="line.id">{{ line.text }}</p>
+      </div>
       <template v-for="(item, index) in items" :key="item.id">
         <div
           v-if="item.groupLabel"
@@ -642,3 +654,28 @@ onBeforeUnmount(() => {
   </button>
   </Teleport>
 </template>
+
+<style>
+/* Shared with ContextMenu, which renders the same read-only block. */
+.menu-info {
+  flex: 0 0 auto;
+  display: grid;
+  gap: 2px;
+  margin-bottom: 4px;
+  padding: 6px 11px 9px;
+  border-bottom: 1px solid var(--separator);
+  color: var(--text-2);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+}
+.menu-info p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.menu.sheet .menu-info {
+  margin-bottom: 0;
+  padding: 14px 18px 12px;
+  font-size: var(--type-footnote);
+}
+</style>

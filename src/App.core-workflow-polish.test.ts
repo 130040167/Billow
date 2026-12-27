@@ -365,6 +365,9 @@ describe('Core workflow polish (R1–R2)', () => {
       const info = summary.find('.node-picker-summary-body')
       expect(info.text()).toContain('url-test')
       expect(info.find('[data-testid="node-picker-fixed-tag"]').text()).toBe('已固定')
+      // Group kind and pin are facts, not something to act on, so nothing here is badged (R9).
+      expect(body().find('[data-testid="picker-row-fixed"]').text()).toBe('已固定')
+      expect(body().findAll('[data-testid="home-node-picker"] .tag')).toHaveLength(0)
       expect(info.find('[data-testid="chain-path"]').text()).toContain('德国 02')
       // Actions sit in their own wrapping group so they never squeeze the chain out.
       const actions = summary.find('.node-picker-summary-actions')
@@ -467,18 +470,15 @@ describe('Core workflow polish (R1–R2)', () => {
       const { wrapper } = await mountApp()
       expect(wrapper.find('[data-testid="rates"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="traffic-card"]').exists()).toBe(false)
-      expect(wrapper.find('[data-testid="runtime"]').exists()).toBe(false)
 
       await connect(wrapper)
       expect(wrapper.find('[data-testid="rates"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="traffic-card"]').exists()).toBe(true)
-      expect(wrapper.find('[data-testid="runtime"]').exists()).toBe(true)
 
       await wrapper.find('[data-testid="power"]').trigger('click')
       await settle(1200)
       expect(wrapper.find('[data-testid="rates"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="traffic-card"]').exists()).toBe(false)
-      expect(wrapper.find('[data-testid="runtime"]').exists()).toBe(false)
     })
   })
 })
@@ -735,41 +735,32 @@ describe('Core workflow polish (R3–R4)', () => {
       expect(storeOf(filledApp.wrapper).snapshot.value.active_id).toBe(prevActive)
     })
 
-    it('resets update-all button label back to default after brief feedback while keeping retry-failed visible', async () => {
+    it('runs update-all from the page menu, disables it while running and keeps retry-failed afterwards', async () => {
       const { wrapper } = await mountApp({ failRefreshId: 'p2' })
       await openPage(wrapper, 'profiles')
+      const toggleMenu = async () => {
+        await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+        await flushPromises()
+      }
+      const updateAll = () => wrapper.get('[data-testid="update-all-profiles"]')
 
-      const updateAllBtn = () => wrapper.find('[data-testid="update-all-profiles"]')
-      expect(updateAllBtn().text()).toContain('全部更新')
+      await toggleMenu()
+      expect(updateAll().text()).toBe('全部更新')
+      await updateAll().trigger('click')
+      await settle(50)
+      await toggleMenu()
+      expect(updateAll().text()).toContain('正在更新 1/2')
+      expect(updateAll().attributes('aria-disabled')).toBe('true')
+      await toggleMenu()
 
-      await updateAllBtn().trigger('click')
       await settle(2200)
-      // Brief summary right after completion; retry-failed stays reachable in the overflow menu & refresh banner
-      expect(updateAllBtn().text()).toContain('已完成 2/2')
-      expect(updateAllBtn().text()).toContain('1 个失败')
+      expect(wrapper.get('[data-testid="profiles-refresh-banner"]').text()).toContain('1 个订阅失败')
       expect(wrapper.find('[data-testid="refresh-banner-retry"]').exists()).toBe(true)
-      await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
-      await flushPromises()
+      expect(wrapper.get('[data-testid="profiles-more-badge"]').text()).toBe('1')
+      await toggleMenu()
       expect(wrapper.find('[data-testid="retry-failed-profiles"]').exists()).toBe(true)
-      await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
-      await flushPromises()
-
-      // After brief feedback window, button returns to default label while retry-failed remains in menu & banner
-      await settle(4200)
-      expect(updateAllBtn().text()).toContain('全部更新')
-      expect(updateAllBtn().text()).not.toContain('已完成')
-      expect(wrapper.find('[data-testid="refresh-banner-retry"]').exists()).toBe(true)
-      await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
-      await flushPromises()
-      expect(wrapper.find('[data-testid="retry-failed-profiles"]').exists()).toBe(true)
-      await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
-      await flushPromises()
-
-      // Leaving and returning to Profiles MUST NOT replay the expired completion summary
-      await openPage(wrapper, 'home')
-      await openPage(wrapper, 'profiles')
-      expect(updateAllBtn().text()).toContain('全部更新')
-      expect(updateAllBtn().text()).not.toContain('已完成')
+      expect(updateAll().text()).toBe('全部更新')
+      expect(updateAll().attributes('aria-disabled')).toBeUndefined()
     })
 
     it('supports keyboard focus/Enter/Space activation and desktop ContextMenu on profile cards', async () => {
@@ -895,7 +886,7 @@ describe('Core workflow polish (R5–R6)', () => {
       expect(wrapper.find('[data-testid="power"]').exists()).toBe(true)
     })
 
-    it('removes standalone sidebar theme button in both expanded and collapsed states while keeping theme switching via CommandPalette and status meta visible', async () => {
+    it('removes standalone sidebar theme button in both expanded and collapsed states while keeping theme switching via CommandPalette and the status card visible', async () => {
       const { wrapper } = await mountApp({}, 1200)
       const store = storeOf(wrapper)
 
@@ -928,36 +919,27 @@ describe('Core workflow polish (R5–R6)', () => {
       expect(wrapper.find('.sidebar').classes()).not.toContain('collapsed')
       expect(wrapper.find('[data-testid="sidebar-theme-toggle"]').exists()).toBe(false)
 
-      // Disconnected: no side-status-meta row
-      expect(wrapper.find('[data-testid="side-status-meta"]').exists()).toBe(false)
-      expect(wrapper.find('[data-testid="side-status"]').text()).toContain('未连接')
-
-      // Connected: shows status, live rates, outbound mode, and active profile name
+      // The status card says the state and the profile, connected or not; mode and rates stay on Home.
+      const status = () => wrapper.get('[data-testid="side-status"]')
+      const profile = store.current.value!.name
+      expect(status().text()).toBe(`未连接${profile}`)
       await connect(wrapper)
-      const sideStatus = wrapper.find('[data-testid="side-status"]')
-      const meta = wrapper.find('[data-testid="side-status-meta"]')
-      expect(sideStatus.text()).toContain('已连接')
-      expect(sideStatus.find('.side-rates .down').exists()).toBe(true)
-      expect(sideStatus.find('.side-rates .up').exists()).toBe(true)
-      expect(meta.exists()).toBe(true)
-      expect(meta.text()).toContain('规则')
-      expect(meta.text()).toContain(store.current.value!.name)
-      expect(meta.attributes('title')).toContain('规则')
-      expect(meta.attributes('title')).toContain(store.current.value!.name)
-
-      // Switching outbound mode updates sidebar status meta in zh-CN and English
+      expect(status().text()).toBe(`已连接${profile}`)
+      expect(status().attributes('title')).toBeUndefined()
       void store.setMode('global')
       await settle(400)
-      expect(wrapper.find('[data-testid="side-status-meta"]').text()).toContain('全局')
+      expect(status().text()).toBe(`已连接${profile}`)
 
-      void store.setMode('direct')
-      await settle(400)
-      expect(wrapper.find('[data-testid="side-status-meta"]').text()).toContain('直连')
+      // Collapsed, the tooltip carries the same two facts over the whole card.
+      await wrapper.find('[data-testid="sidebar-toggle"]').trigger('click')
+      await flushPromises()
+      expect(status().attributes('title')).toBe(`已连接 · ${profile}`)
+      expect(wrapper.get('[data-testid="side-power"]').attributes('title')).toBe(`已连接 · ${profile}`)
+      expect(wrapper.get('[data-testid="side-power"]').attributes('aria-label')).toBe('断开')
 
       locale.value = 'en'
       await flushPromises()
-      expect(wrapper.find('[data-testid="side-status-meta"]').text()).toContain('Direct')
-      expect(wrapper.find('[data-testid="side-status-meta"]').text()).toContain(store.current.value!.name)
+      expect(status().attributes('title')).toBe(`Connected · ${profile}`)
     })
 
     it('preserves layerDepth, focus restoration, and Android hardware back across Modal, CommandPalette, Menu, and ContextMenu transitions', async () => {

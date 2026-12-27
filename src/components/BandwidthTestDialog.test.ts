@@ -115,7 +115,8 @@ describe('BandwidthTestDialog', () => {
     await settle(600)
     expect(run).toHaveBeenCalledWith(expect.objectContaining({ node: null, sourceId: 'cloudflare', downloadOnly: false }))
     expect(el('bandwidth-status')!.dataset.state).toBe('complete')
-    expect(el('bandwidth-status')!.classList).toContain('ok')
+    // Only outcomes that need attention keep a badge (R9).
+    expect(el('bandwidth-status')!.classList).not.toContain('tag')
     for (const id of ['bandwidth-download-rate', 'bandwidth-upload-rate']) expect(text(id)).toMatch(/^[\d.,]+$/)
     expect(text('bandwidth-download-note')).toContain('峰值')
     expect(text('bandwidth-idle')).toBe('46 ms')

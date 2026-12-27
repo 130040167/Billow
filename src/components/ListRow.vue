@@ -2,7 +2,7 @@
 import Icon from './Icon.vue'
 
 /**
- * One row of an inset grouped list: optional 28px icon tile, title, one-line
+ * One row of an inset grouped list: optional icon, title, one-line
  * subtitle, a trailing value and a chevron when it navigates. Renders a button
  * when it is actionable (`nav` or `clickable`), otherwise a plain row; extra
  * controls go in the `trailing` slot.
@@ -13,7 +13,6 @@ const props = withDefaults(
     subtitle?: string
     value?: string
     icon?: string
-    iconTone?: 'accent' | 'good' | 'fair' | 'poor' | 'violet' | 'gray'
     /** Shows a chevron and renders as a button. */
     nav?: boolean
     /** Renders as a button without a chevron. */
@@ -41,7 +40,7 @@ function onClick(event: MouseEvent) {
     @click="onClick"
   >
     <slot name="leading">
-      <span v-if="icon" class="list-row-icon" :class="`tone-${iconTone ?? 'accent'}`" aria-hidden="true">
+      <span v-if="icon" class="list-row-icon" aria-hidden="true">
         <Icon :name="icon" :size="16" :stroke="2" />
       </span>
     </slot>

@@ -65,6 +65,11 @@ async function mountProxies(compact = false) {
   return { wrapper, store }
 }
 
+async function openMore(wrapper: Awaited<ReturnType<typeof mountProxies>>['wrapper']) {
+  await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
+  await flushPromises()
+}
+
 describe('ProxiesView native layout', () => {
   it('summarises each group in one header row: icon, name, current node · latency, test and expand', async () => {
     const { wrapper } = await mountProxies()
@@ -190,7 +195,7 @@ describe('ProxiesView native layout', () => {
     expect(label('JP')).toBe('JP, SS · UDP')
   })
 
-  it('tints node latency capsules by tone and keeps untested nodes as a one-tap test', async () => {
+  it('colours node latency by tone and keeps untested nodes as a one-tap test', async () => {
     const { wrapper, store } = await mountProxies()
     const card = wrapper.get('[data-group-card="节点选择"]')
     const tone = (name: string) => card.get(`[data-node="${name}"] .delay`).classes()
@@ -205,7 +210,7 @@ describe('ProxiesView native layout', () => {
     expect(testNode).toHaveBeenCalledWith('德国 01')
   })
 
-  it('highlights the current node and locates it with one tap, clearing filters that hide it', async () => {
+  it('highlights the current node and locates it from ···, clearing filters that hide it', async () => {
     vi.useFakeTimers()
     try {
       const { wrapper } = await mountProxies()
@@ -216,6 +221,7 @@ describe('ProxiesView native layout', () => {
       await wrapper.get('[data-testid="node-search"]').setValue('香港')
       expect(wrapper.find('[data-group-card="节点选择"] [data-node="日本 01"]').exists()).toBe(false)
 
+      await openMore(wrapper)
       await wrapper.get('[data-testid="locate-active-node"]').trigger('click')
       await flushPromises()
       expect((wrapper.get('[data-testid="node-search"]').element as HTMLInputElement).value).toBe('')
@@ -269,12 +275,12 @@ describe('ProxiesView native layout', () => {
     expect(cancel).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps the desktop toolbar to search, filter and locate with an inline filter drawer', async () => {
+  it('keeps the desktop toolbar to search and filter with an inline filter drawer', async () => {
     const { wrapper } = await mountProxies()
     const toolbar = wrapper.get('[data-testid="proxy-toolbar"]')
     expect(toolbar.find('[data-testid="node-search"]').exists()).toBe(true)
     expect(toolbar.find('[data-testid="toggle-proxy-filters"]').exists()).toBe(true)
-    expect(toolbar.find('[data-testid="locate-active-node"]').exists()).toBe(true)
+    expect(toolbar.find('[data-testid="locate-active-node"]').exists()).toBe(false)
     expect(toolbar.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
 
     await toolbar.get('[data-testid="toggle-proxy-filters"]').trigger('click')
@@ -438,7 +444,6 @@ describe('ProxiesView native layout', () => {
     const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
     expect(proxiesVue).toMatch(/\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.group-now\s*\{[^}]*container-type:\s*inline-size;/)
     expect(proxiesVue).toMatch(/\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.group-now\s+\.chain-box\s*\{[^}]*flex:\s*0 1 auto;[^}]*container-type:\s*normal;/)
-    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.node-tag\.chained\s*\{[^}]*background:\s*transparent;/)
     expect(sharedCss).toMatch(/\.node-tag\.chained\s*\{[^}]*background:\s*transparent;/)
   })
 
@@ -446,7 +451,10 @@ describe('ProxiesView native layout', () => {
     const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
     expect(proxiesVue).not.toContain('var(--hero-glow)')
     expect(proxiesVue).toMatch(/\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.group-name\s*\{[^}]*max-width:\s*52%;/)
-    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.node\.selected::before\s*\{[^}]*width:\s*3px;/)
+    // Nodes are borderless rows: the selected one is a light tint plus the check mark.
+    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node \{[^}]*border: 0;[^}]*background: transparent;/)
+    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node\.selected \{[^}]*--node-tint: var\(--accent-tint\);[^}]*background: var\(--node-tint\);/)
+    expect(proxiesVue).not.toMatch(/\.node\.selected::before/)
     // Compact interactive controls expand effective touch hit areas without breaking ProxyNodeGrid NODE_ROW height.
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node-fav::after\s*\{[^}]*position:\s*absolute;/)
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node-insecure::after\s*\{[^}]*position:\s*absolute;/)
@@ -465,6 +473,77 @@ describe('ProxiesView native layout', () => {
     const card = wrapper.get('[data-group-card="节点选择"]')
     expect(card.find('.group-health').exists()).toBe(true)
     expect(card.find('.group-count').exists()).toBe(false)
+  })
+})
+
+describe('ProxiesView focused rows (R3)', () => {
+  it('shows only name, protocol and latency on a row and keeps the full list in the title and label', async () => {
+    const { wrapper, store } = await mountProxies()
+    const [first] = store.snapshot.value.node_catalog
+    const nodes = first!.nodes.map((node) => ({ ...node, tags: ['UDP', 'Reality', 'Vision', 'chained'], dialer_proxy: '中转 01' }))
+    store.snapshot.value = { ...store.snapshot.value, node_catalog: [{ ...first!, nodes }] }
+    await flushPromises()
+    const row = wrapper.get('[data-node="日本 01"]')
+    expect(row.text().replace(/\s+/g, ' ')).toMatch(/^日本 01 ?VLESS ?450 ms$/)
+    expect(row.find('.node-check').exists()).toBe(true)
+    const full = 'VLESS · UDP · Reality · Vision · 链式（前置：中转 01）'
+    expect(row.get('[data-testid="node-meta"]').attributes('title')).toBe(full)
+    expect(row.get('.node-select').attributes('aria-label')).toBe(`日本 01, ${full}`)
+  })
+
+  it('counts nodes only in the group jump bar', async () => {
+    const { wrapper } = await mountProxies()
+    expect(wrapper.get('.page-head p').text()).toBe('3 个代理组')
+    expect(wrapper.find('.group-count').exists()).toBe(false)
+    expect(wrapper.findAll('.group-pill-count').map((item) => item.text())).toEqual(['5', '2', '1'])
+  })
+
+  it('lists locating first in ··· and disables it with a reason when nothing is selected', async () => {
+    const { wrapper, store } = await mountProxies()
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      node_catalog: store.snapshot.value.node_catalog.map((item) => ({ ...item, now: '', nodes: item.nodes.map((node) => ({ ...node, selected: false })) })),
+    }
+    await flushPromises()
+    await openMore(wrapper)
+    const first = wrapper.get('[role="menu"] [role="menuitem"]')
+    expect(first.attributes('data-testid')).toBe('locate-active-node')
+    expect(first.attributes('aria-disabled')).toBe('true')
+    expect(first.text()).toContain('未选择')
+    await first.trigger('click')
+    expect(wrapper.find('.node.located').exists()).toBe(false)
+    expect(wrapper.find('[role="menu"]').exists()).toBe(true)
+  })
+
+  it.each([{ key: 'F10', shiftKey: true }, { key: 'ContextMenu' }])('opens the node menu from the keyboard ($key), enters the detail and returns focus', async (keys) => {
+    const { wrapper } = await mountProxies()
+    const select = wrapper.get<HTMLButtonElement>('[data-group-card="节点选择"] [data-testid="node-select-香港 01"]')
+    expect(select.attributes('aria-keyshortcuts')).toBe('Shift+F10')
+    select.element.focus()
+    await select.trigger('keydown', { key: 'F10' })
+    expect(document.querySelector('[data-testid="context-menu"]')).toBeNull()
+
+    await select.trigger('keydown', keys)
+    await flushPromises()
+    const menu = () => document.querySelector<HTMLElement>('[data-testid="context-menu"]')
+    expect(menu()!.contains(document.activeElement)).toBe(true)
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(menu()).toBeNull()
+    expect(document.activeElement).toBe(select.element)
+
+    await select.trigger('keydown', keys)
+    await flushPromises()
+    menu()!.querySelector<HTMLElement>('[data-menu-item="detail"]')!.click()
+    await vi.dynamicImportSettled()
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')?.textContent).toContain('香港 01'))
+  })
+
+  it('opens the phone action sheet from the same keys', async () => {
+    const { wrapper } = await mountProxies(true)
+    await wrapper.get('[data-testid="node-select-香港 01"]').trigger('keydown', { key: 'F10', shiftKey: true })
+    await flushPromises()
+    expect(document.querySelector('[data-testid="mobile-node-sheet"]')).not.toBeNull()
   })
 })
 
@@ -615,6 +694,59 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
       expect(document.querySelector('[data-testid="node-detail-basic"]')).not.toBeNull()
     })
     expect(document.querySelector('[data-testid="node-field-uuid"]')?.textContent?.trim()).toBe('••••••••')
+  })
+
+  it('lists tags and the dialer that only the kernel reports in the node detail (R3)', async () => {
+    const { wrapper, store } = await mountProxies(false)
+    const base = {
+      name: '香港 01',
+      protocol: 'vless',
+      source: 'profile' as const,
+      provider: null,
+      server: 'hk.example.com',
+      port: 443,
+      transport: 'tcp',
+      tls: true,
+      sni: null,
+      udp: true,
+      dialer_proxy: null,
+      tags: ['UDP', 'Reality'],
+      insecure: [],
+      fields: [],
+      share_uri: null,
+      share_unsupported_reason: null,
+      has_sensitive_fields: false,
+      stripped_keys: [],
+      raw_yaml: null,
+    }
+    vi.spyOn(store.backend, 'nodeDetail').mockResolvedValue(base)
+    const report = (tags: string[], dialer_proxy: string | null) => {
+      store.snapshot.value = {
+        ...store.snapshot.value,
+        node_catalog: store.snapshot.value.node_catalog.map((item) => ({
+          ...item,
+          nodes: item.nodes.map((node) => (node.name === '香港 01' ? { ...node, tags, dialer_proxy } : node)),
+        })),
+      }
+    }
+    report(['UDP', 'XUDP'], null)
+    await flushPromises()
+    await wrapper.get('[data-group-card="节点选择"] [data-node="香港 01"]').trigger('contextmenu')
+    await flushPromises()
+    document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="detail"]')!.click()
+    await vi.dynamicImportSettled()
+    const cell = (label: string) =>
+      [...document.querySelectorAll('[data-testid="node-detail-basic"] .node-detail-cell')]
+        .find((item) => item.querySelector('dt')?.textContent === label)
+        ?.querySelector('dd')?.textContent
+    await vi.waitFor(() => expect(cell('标签')).toBe('UDP · Reality · XUDP'))
+    expect(cell('链式前置')).toBeUndefined()
+
+    // A runtime dialer gets its own cell instead of a bare "chained" tag.
+    report(['UDP', 'chained'], '日本 01')
+    await flushPromises()
+    expect(cell('标签')).toBe('UDP · Reality')
+    expect(cell('链式前置')).toBe('日本 01')
   })
 
   it('supports mobile anti-misclick long press and node action drawer with test, probe, bandwidth, detail, favorite and pin', async () => {
