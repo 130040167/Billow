@@ -149,6 +149,48 @@ describe('proxy grid windowing', () => {
     expect(document.activeElement?.textContent).toBe(`node ${previous}`)
   })
 
+  it('navigates across columns and rows with Arrow keys, Home and End on both small and virtualized grids', async () => {
+    // 1. Small 3-column grid (9 nodes).
+    const small = setup(9)
+    await nextTick()
+    vi.spyOn(window, 'getComputedStyle').mockReturnValue({
+      gridTemplateColumns: '320px 320px 320px',
+      paddingTop: '0',
+    } as CSSStyleDeclaration)
+
+    const btnAt = (idx: number) => small.wrapper.get<HTMLButtonElement>(`[data-node="node ${idx}"] button`)
+    btnAt(0).element.focus()
+    await btnAt(0).trigger('keydown', { key: 'ArrowRight' })
+    expect(document.activeElement).toBe(btnAt(1).element)
+
+    await btnAt(1).trigger('keydown', { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(btnAt(4).element)
+
+    await btnAt(4).trigger('keydown', { key: 'ArrowLeft' })
+    expect(document.activeElement).toBe(btnAt(3).element)
+
+    await btnAt(3).trigger('keydown', { key: 'ArrowUp' })
+    expect(document.activeElement).toBe(btnAt(0).element)
+
+    await btnAt(0).trigger('keydown', { key: 'End' })
+    expect(document.activeElement).toBe(btnAt(8).element)
+
+    await btnAt(8).trigger('keydown', { key: 'Home' })
+    expect(document.activeElement).toBe(btnAt(0).element)
+
+    // 2. Virtualized 3-column grid (240 nodes): End jumps and mounts the final row.
+    const large = setup(240)
+    await nextTick()
+    const first = large.wrapper.get<HTMLButtonElement>('[data-node="node 0"] button')
+    first.element.focus()
+    await first.trigger('keydown', { key: 'End' })
+    await nextTick()
+    expect(document.activeElement?.textContent).toBe('node 239')
+    await large.wrapper.get<HTMLButtonElement>('[data-node="node 239"] button').trigger('keydown', { key: 'ArrowUp' })
+    await nextTick()
+    expect(document.activeElement?.textContent).toBe('node 236')
+  })
+
   it('releases its observers and pending animation frame on page departure', async () => {
     const disconnect = vi.fn()
     vi.stubGlobal('ResizeObserver', class { observe() {} disconnect = disconnect })
@@ -887,7 +929,7 @@ describe('ProxiesView insecure marks, auto-hidden nodes and per-node checks (R1,
     return wrapper.findAll('[data-group-card="节点选择"] .node[data-node]').map((el) => el.attributes('data-node') ?? '')
   }
 
-  it('renders no new marks, filters or group menu while every preference is off, and explains the node check', async () => {
+  it('renders no insecure/auto-hidden marks while off and offers in-place node_probe enable on probe actions (R8)', async () => {
     const { wrapper, store, backend } = await mountWith()
     expect(wrapper.find('[data-testid^="node-insecure-"]').exists()).toBe(false)
     await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
@@ -899,18 +941,29 @@ describe('ProxiesView insecure marks, auto-hidden nodes and per-node checks (R1,
     await wrapper.find('[data-node="日本 01"]').trigger('contextmenu')
     await flushPromises()
     const probe = document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="probe"]')!
-    expect(document.querySelector('[data-testid="context-menu"]')!.textContent).toContain('按节点检测未开启带宽测速检测服务可用性')
+    expect(document.querySelector('[data-testid="context-menu"]')!.textContent).toContain('需开启节点探针')
     const requests = [vi.spyOn(backend, 'serviceProbe'), vi.spyOn(backend, 'serviceProbeGroup')]
     probe.click()
     await flushPromises()
+    // Opens in-place enable modal instead of forcing navigation to Settings (R8).
+    expect(store.networkCheck.value).toBeNull()
+    expect(document.querySelector('[data-testid="enable-node-probe-modal"]')).not.toBeNull()
+    for (const request of requests) expect(request).not.toHaveBeenCalled()
+
+    const ensureSpy = vi.spyOn(store, 'ensureNodeProbe').mockImplementation(async () => {
+      store.snapshot.value = {
+        ...store.snapshot.value,
+        settings: { ...store.snapshot.value.settings, node_probe: true },
+      }
+      return true
+    })
+    document.querySelector<HTMLElement>('[data-testid="confirm-enable-node-probe"]')!.click()
+    await flushPromises()
+    expect(ensureSpy).toHaveBeenCalledTimes(1)
     expect(store.networkCheck.value).toMatchObject({ nodes: ['日本 01'] })
     const dialog = mount(NetworkCheckDialog, { attachTo: document.body, global: { provide: { [STORE]: store } } })
     await flushPromises()
-    expect(document.querySelector('[data-testid="network-check-probe-off"]')!.textContent).toContain('允许按节点检测')
-    document.querySelector<HTMLElement>('[data-testid="network-check-enable-probe"]')!.click()
-    await flushPromises()
-    expect(store.settingsTab.value).toBe('nodes')
-    for (const request of requests) expect(request).not.toHaveBeenCalled()
+    expect(document.querySelector('[data-testid="network-check-probe-off"]')).toBeNull()
     dialog.unmount()
 
     await wrapper.find('[data-node="日本 01"]').trigger('contextmenu')
@@ -918,12 +971,11 @@ describe('ProxiesView insecure marks, auto-hidden nodes and per-node checks (R1,
     document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="copy"]')?.click()
     await flushPromises()
 
-    // No group menu: the browser default is left alone.
-    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
-    wrapper.find('[data-group-card="节点选择"] .group-head').element.dispatchEvent(event)
+    // Group context menu exposes batch bandwidth test, probe, and custom test URL.
+    await wrapper.find('[data-group-card="节点选择"] .group-head').trigger('contextmenu')
     await flushPromises()
-    expect(event.defaultPrevented).toBe(false)
-    expect(document.querySelector('[data-testid="context-menu"]')).toBeNull()
+    expect(document.querySelector('[data-testid="context-menu"] [data-menu-item="batch-bandwidth"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="context-menu"] [data-menu-item="probe"]')).not.toBeNull()
   })
 
   it('marks insecure nodes with their reasons and hides them from view while keeping the selected node', async () => {

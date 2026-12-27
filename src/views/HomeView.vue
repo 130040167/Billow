@@ -38,7 +38,7 @@ import {
 } from '../lib/tailscaleStage'
 import { useStore } from '../lib/store'
 import { t, tr } from '../lib/i18n'
-import type { Mode, NodeGroup, ProfileItem, TrafficHistoryView } from '../lib/types'
+import type { DelayKind, Mode, NodeGroup, ProfileItem, TrafficHistoryView } from '../lib/types'
 
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -106,6 +106,9 @@ const connectLabel = computed(() => {
 const connectIcon = computed(() => (store.hasProfiles.value ? 'power' : 'plus'))
 
 const modeBusy = computed(() => Boolean(store.busy.mode))
+const canTest = computed(() => snap.value.kernel_running || snap.value.offline_node_test)
+const activeConnectionCount = computed(() => snap.value.connection_total || snap.value.connections.length)
+const hasSessionTraffic = computed(() => (snap.value.download_total ?? 0) > 0 || (snap.value.upload_total ?? 0) > 0)
 
 /** Any running test blocks another; only a full run reads as 测速中 here. */
 const testBlocked = computed(() => store.testing.value)
@@ -332,14 +335,6 @@ const allPickableGroups = computed(() => {
   }
   return [...pinned, ...rest]
 })
-const manualGroups = computed(() =>
-  showAllGroups.value && !props.compact
-    ? allPickableGroups.value
-    : allPickableGroups.value.slice(0, homeGroupLimit.value),
-)
-const hiddenGroupCount = computed(() =>
-  props.compact ? 0 : Math.max(0, allPickableGroups.value.length - HOME_GROUP_LIMIT),
-)
 const primaryGroup = computed(() => {
   const groups = allPickableGroups.value
   if (!groups.length) return null
@@ -351,6 +346,23 @@ const primaryGroup = computed(() => {
   }
   return groups.find((group) => Boolean(group.now)) ?? groups[0]!
 })
+/** Avoid duplicating the primary group already displayed in `.home-telemetry` (R2). */
+const secondaryPickableGroups = computed(() => {
+  if (snap.value.mode === 'direct' || !primaryGroup.value) return allPickableGroups.value
+  const primaryName = primaryGroup.value.name
+  return allPickableGroups.value.filter((group) => group.name !== primaryName)
+})
+const manualGroups = computed(() =>
+  showAllGroups.value && !props.compact
+    ? secondaryPickableGroups.value
+    : secondaryPickableGroups.value.slice(0, homeGroupLimit.value),
+)
+const hiddenGroupCount = computed(() =>
+  props.compact ? 0 : Math.max(0, secondaryPickableGroups.value.length - HOME_GROUP_LIMIT),
+)
+const showGroupsSection = computed(
+  () => allPickableGroups.value.length === 0 || secondaryPickableGroups.value.length > 0,
+)
 
 function openProfileOverride(id: string) {
   store.overrideRequest.value = { id, append: '' }
@@ -664,12 +676,15 @@ function uptimeText(seconds: number): string {
 const groupNames = computed(() => new Set(store.nodeCatalog.value.map((group) => group.name)))
 
 /** Latency belongs to the exit server. Untested groups and direct routes have no reading. */
-function groupDelay(group: NodeGroup): { text: string; tone: string } {
-  const none = { text: '—', tone: 'none' }
+function groupDelay(group: NodeGroup): { text: string; tone: string; delayKind: DelayKind | null; target: string } {
+  const none = { text: '—', tone: 'none', delayKind: null as DelayKind | null, target: '' }
   if (!snap.value.connected) return none
   const state = effectiveGroupDelay(group, store.nodeIndex.value, store.testResults.value)
-  if (!state.target || (!state.failed && state.delay == null)) return none
-  return { text: delayText(state.delay, state.failed), tone: delayTone(state.delay, state.failed) }
+  if (!state.target || (!state.failed && state.delay == null)) return { ...none, target: state.target }
+  const live = store.testResults.value[state.target]
+  const nodeItem = group.nodes.find((node) => node.name === state.target) ?? store.nodeIndex.value.measured.get(state.target)
+  const delayKind = state.failed ? null : (live ? (live.delay_kind ?? null) : (nodeItem?.delay_kind ?? null))
+  return { text: delayText(state.delay, state.failed), tone: delayTone(state.delay, state.failed), delayKind, target: state.target }
 }
 
 /** A phone still shows relay servers and the exit, but skips policy-group prefixes. */
@@ -686,11 +701,25 @@ const groupRows = computed(() => manualGroups.value.map(groupRow))
 const primaryNode = computed(() => {
   const group = primaryGroup.value
   if (!group) return null
-  const row = groupRows.value.find((item) => item.group === group) ?? groupRow(group)
+  const row = groupRow(group)
   const hops = row.hops.length ? row.hops : [group.name]
   const hasFlag = /[\u{1F1E6}-\u{1F1FF}]{2}/u.test(hops[hops.length - 1]!)
   return { ...row, hops, hasFlag }
 })
+const primaryTesting = computed(() => {
+  const node = primaryNode.value
+  if (!node) return false
+  if (store.activeTest.value?.group === node.group.name) return true
+  const target = node.delay.target || effectiveGroupDelay(node.group, store.nodeIndex.value, store.testResults.value).target
+  return Boolean(target && store.pendingTests.value.has(target))
+})
+function retestPrimaryNode() {
+  const node = primaryNode.value
+  if (!node || !canTest.value || store.testing.value) return
+  const target = node.delay.target || effectiveGroupDelay(node.group, store.nodeIndex.value, store.testResults.value).target
+  if (target) void store.testNode(target)
+  else void store.testGroup(node.group.name)
+}
 
 function onPrimary() {
   if (!store.hasProfiles.value) {
@@ -817,7 +846,7 @@ onBeforeUnmount(() => {
             <Icon :name="portCopied ? 'check' : 'copy'" :size="12" />
           </button>
           <button
-            v-if="activeProfileLabel"
+            v-if="compact && activeProfileLabel"
             type="button"
             class="home-pill home-profile-pill"
             data-testid="mobile-profile-trigger"
@@ -837,7 +866,6 @@ onBeforeUnmount(() => {
           class="home-connect"
           :class="[status.tone, {
             bare: snap.kernel_running && !takeoverOn,
-            setup: !snap.connected && showDesktopTakeoverCard && showTelemetryCard,
           }]"
           data-testid="home-status"
         >
@@ -1063,29 +1091,64 @@ onBeforeUnmount(() => {
           </section>
 
           <section v-if="showTelemetryCard" class="home-panel home-telemetry" data-testid="home-telemetry">
-            <button
-              v-if="primaryNode && snap.mode !== 'direct'"
-              type="button"
-              class="home-node"
-              data-testid="hero-node-pill"
-              :title="tr('点击切换「{0}」节点', { 0: primaryNode.group.name })"
-              @click="openNodePicker(primaryNode.group.name)"
-            >
-              <span v-if="!primaryNode.hasFlag" class="home-node-badge" aria-hidden="true">
-                <Icon name="globe" :size="17" />
-              </span>
-              <span class="home-node-text">
-                <ChainPath
-                  class="home-node-name"
-                  :hops="primaryNode.hops"
-                  :groups="groupNames"
-                  fold
-                />
-                <span v-if="primaryNode.group.now" class="home-node-group">{{ primaryNode.group.name }}</span>
-              </span>
-              <span v-if="primaryNode.delay.tone !== 'none'" class="delay home-node-delay mono" :class="primaryNode.delay.tone">{{ primaryNode.delay.text }}</span>
-              <Icon name="chevron-right" :size="16" class="home-chevron" />
-            </button>
+            <div v-if="primaryNode && snap.mode !== 'direct'" class="home-node-row">
+              <button
+                type="button"
+                class="home-node"
+                data-testid="hero-node-pill"
+                :title="tr('点击切换「{0}」节点', { 0: primaryNode.group.name })"
+                @click="openNodePicker(primaryNode.group.name)"
+              >
+                <span v-if="!primaryNode.hasFlag" class="home-node-badge" aria-hidden="true">
+                  <Icon name="globe" :size="17" />
+                </span>
+                <span class="home-node-text">
+                  <ChainPath
+                    class="home-node-name"
+                    :hops="primaryNode.hops"
+                    :groups="groupNames"
+                    fold
+                  />
+                  <span v-if="primaryNode.group.now" class="home-node-group">{{ primaryNode.group.name }}</span>
+                </span>
+                <span
+                  v-if="primaryNode.delay.tone !== 'none'"
+                  class="delay home-node-delay mono"
+                  :class="primaryNode.delay.tone"
+                  :title="primaryNode.delay.delayKind === 'tcping' ? tr('TCPing 握手延迟：{0}', { 0: primaryNode.delay.text }) : undefined"
+                >
+                  <span v-if="primaryNode.delay.delayKind === 'tcping'" class="home-delay-kind">TCP</span>
+                  {{ primaryNode.delay.text }}
+                </span>
+                <Icon name="chevron-right" :size="16" class="home-chevron" />
+              </button>
+              <button
+                v-if="!compact && primaryNode.pinned"
+                type="button"
+                class="icon-btn xs home-node-pin"
+                aria-pressed="true"
+                :aria-label="tr('取消置顶')"
+                :title="tr('取消置顶')"
+                :data-testid="`pin-group-${primaryNode.group.name}`"
+                @click.stop="togglePinGroup(primaryNode.group.name)"
+              >
+                <Icon name="pin" :size="13" />
+              </button>
+              <button
+                v-if="canTest"
+                type="button"
+                class="icon-btn sm home-node-retest"
+                :disabled="store.testing.value"
+                :aria-busy="primaryTesting || undefined"
+                :title="tr('重测当前节点延迟')"
+                :aria-label="tr('重测当前节点延迟')"
+                data-testid="home-retest-primary"
+                @click.stop="retestPrimaryNode"
+              >
+                <span v-if="primaryTesting" class="spinner xs" aria-hidden="true" />
+                <Icon v-else name="zap" :size="14" />
+              </button>
+            </div>
             <div v-else-if="snap.mode === 'direct'" class="home-node-note">
               <span class="list-row-icon" aria-hidden="true"><Icon name="zap" :size="15" /></span>
               <span class="grow">{{ tr('当前直连出站 · 不经过代理节点') }}</span>
@@ -1110,6 +1173,21 @@ onBeforeUnmount(() => {
                   <span class="home-rate-value mono">{{ speedParts(snap.upload).value }}<small>{{ speedParts(snap.upload).unit }}</small></span>
                 </div>
               </div>
+              <div class="home-live-meta" data-testid="home-live-meta">
+                <button
+                  type="button"
+                  class="home-live-link"
+                  data-testid="home-active-connections"
+                  :title="tr('查看实时连接')"
+                  @click="store.go('connections')"
+                >
+                  <Icon name="activity" :size="12" />
+                  <span>{{ tr('{0} 个活跃连接', { 0: activeConnectionCount }) }}</span>
+                </button>
+                <span v-if="hasSessionTraffic" class="home-live-session mono" data-testid="home-session-total">
+                  ↓ {{ formatBytes(snap.download_total ?? 0) }} · ↑ {{ formatBytes(snap.upload_total ?? 0) }}
+                </span>
+              </div>
               <div class="home-chart" data-testid="traffic-card">
                 <TrafficChart
                   :up="store.traffic.value.up"
@@ -1132,7 +1210,7 @@ onBeforeUnmount(() => {
           </section>
         </div>
 
-        <section class="home-section home-groups" :class="{ 'direct-dim': snap.mode === 'direct' }" data-testid="groups-card">
+        <section v-if="showGroupsSection" class="home-section home-groups" :class="{ 'direct-dim': snap.mode === 'direct' }" data-testid="groups-card">
           <header class="home-section-head">
             <h2>
               {{ tr('代理组') }}
@@ -1192,6 +1270,21 @@ onBeforeUnmount(() => {
               </span>
               <span class="group-row-side">
                 <button
+                  v-if="canTest"
+                  type="button"
+                  class="icon-btn xs group-test-btn"
+                  :disabled="store.testing.value"
+                  :aria-busy="store.activeTest.value?.group === group.name || undefined"
+                  :aria-label="tr('测试「{0}」延迟', { 0: group.name })"
+                  :title="tr('测试「{0}」延迟', { 0: group.name })"
+                  :data-testid="`home-test-group-${group.name}`"
+                  @click.stop="store.testGroup(group.name)"
+                  @keydown.stop
+                >
+                  <span v-if="store.activeTest.value?.group === group.name" class="spinner xs" aria-hidden="true" />
+                  <Icon v-else name="zap" :size="12" />
+                </button>
+                <button
                   v-if="!compact"
                   type="button"
                   class="icon-btn xs group-pin-btn"
@@ -1209,8 +1302,12 @@ onBeforeUnmount(() => {
                   v-if="delay.tone !== 'none'"
                   class="delay home-group-delay mono"
                   :class="delay.tone"
+                  :title="delay.delayKind === 'tcping' ? tr('TCPing 握手延迟：{0}', { 0: delay.text }) : undefined"
                   data-testid="home-group-delay"
-                >{{ delay.text }}</span>
+                >
+                  <span v-if="delay.delayKind === 'tcping'" class="home-delay-kind">TCP</span>
+                  {{ delay.text }}
+                </span>
                 <Icon name="chevron-right" :size="14" class="home-chevron" />
               </span>
             </div>
@@ -1246,6 +1343,18 @@ onBeforeUnmount(() => {
                     <template v-else>{{ profile.name }}</template>
                   </h2>
                   <span class="home-row-trailing">
+                    <button
+                      v-if="!compact && snap.profiles.length > 0"
+                      type="button"
+                      class="link-btn home-profile-switch"
+                      :title="tr('当前配置：{0}（点击切换配置）', { 0: profile.name })"
+                      :aria-label="tr('当前配置：{0}，点击切换配置', { 0: profile.name })"
+                      data-testid="home-profile-switch"
+                      @click.stop="openProfileSheet()"
+                    >
+                      <span>{{ hasQuota ? profile.name : tr('切换') }}</span>
+                      <Icon name="chevron-down" :size="12" />
+                    </button>
                     <button
                       v-if="profile.kind === 'subscription'"
                       type="button"

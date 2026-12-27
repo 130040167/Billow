@@ -39,7 +39,7 @@ import NodeNameParts from './NodeNameParts.vue'
 import { useStore } from '../lib/store'
 import { vDragScroll } from '../lib/ui/dragScroll'
 import { listContentTop, useVirtualList } from '../lib/ui/virtual'
-import type { NodeGroup, NodeItem } from '../lib/types'
+import type { DelayKind, NodeGroup, NodeItem } from '../lib/types'
 
 const BUILTIN_POLICIES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE', 'COMPATIBLE'])
 const NON_PROTOCOL_TYPES = new Set([
@@ -267,9 +267,11 @@ const subtitle = computed(() => {
   return group.kind !== 'manual' && !group.fixed ? tr('点选后固定使用该节点，可随时恢复自动') : ''
 })
 
-function nodeState(node: NodeItem): { delay: number | null; failed: boolean } {
+function nodeState(node: NodeItem): { delay: number | null; failed: boolean; delayKind: DelayKind | null } {
   const live = store.testResults.value[node.name]
-  return live ? { delay: live.delay, failed: live.failed } : { delay: node.delay_ms, failed: node.failed }
+  return live
+    ? { delay: live.delay, failed: live.failed, delayKind: live.delay_kind ?? null }
+    : { delay: node.delay_ms, failed: node.failed, delayKind: node.delay_kind ?? null }
 }
 
 function isSelected(node: NodeItem): boolean {
@@ -532,6 +534,7 @@ interface PickerRowModel {
   warning: string
   canTest: boolean
   delayLabel: string
+  delayKind: DelayKind | null
   tone: string
   testing: boolean
 }
@@ -575,6 +578,7 @@ const visibleRows = computed<PickerRowModel[]>(() => {
       warning,
       canTest: canTestNode(node),
       delayLabel: delayText(state.delay, state.failed),
+      delayKind: state.failed ? null : state.delayKind,
       tone: delayTone(state.delay, state.failed),
       testing: pending.has(node.name),
     }
@@ -1285,7 +1289,7 @@ function onSearchKeydown(event: KeyboardEvent) {
               :disabled="!canTest || store.testing.value || isSwitching"
               :aria-busy="row.testing || undefined"
               :aria-label="tr('测速 {0}', { 0: row.node.name })"
-              :title="canTest ? tr('测试延迟') : tr('连接后才能测速')"
+              :title="canTest ? (row.delayKind === 'tcping' && row.delayLabel ? tr('TCPing 握手延迟：{0}', { 0: row.delayLabel }) : tr('测试延迟')) : tr('连接后才能测速')"
               :data-testid="`picker-test-node-${row.node.name}`"
               @click.stop="store.testNode(row.node.name)"
             >
@@ -1294,6 +1298,7 @@ function onSearchKeydown(event: KeyboardEvent) {
                 <span class="sr-only">{{ tr('测速中') }}</span>
               </template>
               <template v-else-if="row.delayLabel">
+                <span v-if="row.delayKind === 'tcping'" class="delay-kind" data-testid="picker-delay-kind-tcping">TCP</span>
                 {{ row.delayLabel }}
               </template>
               <Icon v-else name="zap" :size="13" class="delay-zap" />
@@ -1302,7 +1307,11 @@ function onSearchKeydown(event: KeyboardEvent) {
               v-else-if="switchingNode !== row.node.name && row.delayLabel"
               class="delay node-picker-delay-static"
               :class="row.tone"
-            >{{ row.delayLabel }}</span>
+              :title="row.delayKind === 'tcping' ? tr('TCPing 握手延迟：{0}', { 0: row.delayLabel }) : undefined"
+            >
+              <span v-if="row.delayKind === 'tcping'" class="delay-kind">TCP</span>
+              {{ row.delayLabel }}
+            </span>
           </div>
 
           <div
@@ -1534,6 +1543,14 @@ function onSearchKeydown(event: KeyboardEvent) {
 .node-picker-delay-static {
   flex: none;
   margin-right: 10px;
+}
+
+.node-picker .delay-kind {
+  margin-right: 3px;
+  font-size: max(var(--font-min), 10px);
+  font-weight: 640;
+  letter-spacing: 0.02em;
+  opacity: 0.78;
 }
 
 .node-picker-spacer {

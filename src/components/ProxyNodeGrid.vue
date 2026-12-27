@@ -159,9 +159,74 @@ async function reveal(name: string) {
   await nextTick()
 }
 
-// Tab across a window boundary must reach the next node, not skip the unseen rows.
+function resolveColumnCount(): number {
+  if (props.list || (props.compact && !props.dense)) return 1
+  const el = root.value
+  if (el) {
+    const raw = getComputedStyle(el).gridTemplateColumns?.trim() ?? ''
+    if (raw && raw !== 'none' && !raw.includes('repeat(')) {
+      const tracks = raw.split(/\s+/).filter(Boolean).length
+      if (tracks >= 1) return tracks
+    }
+  }
+  if (virtual.value) return Math.max(1, columns.value)
+  return props.compact && props.dense ? 2 : 1
+}
+
+// Arrow keys traverse the grid across columns and rows (R3), while Tab across a
+// window boundary reaches the next node instead of skipping unseen rows.
 async function onKeydown(event: KeyboardEvent) {
-  if (!virtual.value || event.key !== 'Tab' || !root.value) return
+  if (!root.value) return
+  if (
+    !event.altKey &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.isComposing &&
+    (event.key === 'ArrowLeft' ||
+      event.key === 'ArrowRight' ||
+      event.key === 'ArrowUp' ||
+      event.key === 'ArrowDown' ||
+      event.key === 'Home' ||
+      event.key === 'End')
+  ) {
+    const target = event.target as HTMLElement | null
+    if (target?.closest('input, textarea, select')) return
+    const currentRow = target?.closest<HTMLElement>('[data-node]')
+    if (!currentRow) return
+    const currentIndex = props.nodes.findIndex((item) => item.name === currentRow.dataset.node)
+    if (currentIndex < 0) return
+    const cols = resolveColumnCount()
+    const last = props.nodes.length - 1
+    let nextIndex = currentIndex
+    if (event.key === 'ArrowRight') nextIndex = Math.min(last, currentIndex + 1)
+    else if (event.key === 'ArrowLeft') nextIndex = Math.max(0, currentIndex - 1)
+    else if (event.key === 'ArrowDown') {
+      if (Math.floor(currentIndex / cols) < Math.floor(last / cols)) {
+        nextIndex = Math.min(last, currentIndex + cols)
+      }
+    } else if (event.key === 'ArrowUp') {
+      if (currentIndex >= cols) nextIndex = currentIndex - cols
+    } else if (event.key === 'Home') {
+      nextIndex = 0
+    } else if (event.key === 'End') {
+      nextIndex = last
+    }
+    event.preventDefault()
+    if (nextIndex === currentIndex) return
+    const nextNode = props.nodes[nextIndex]
+    if (!nextNode) return
+    if (virtual.value) await reveal(nextNode.name)
+    if (disposed) return
+    const row = root.value?.querySelector<HTMLElement>(`[data-node="${CSS.escape(nextNode.name)}"]`)
+    const focusTarget = row?.querySelector<HTMLButtonElement>('.node-select:not(:disabled), button:not(:disabled)')
+    if (focusTarget) {
+      focusTarget.focus({ preventScroll: false })
+      focusTarget.scrollIntoView?.({ block: 'nearest' })
+    }
+    return
+  }
+
+  if (!virtual.value || event.key !== 'Tab') return
   const buttons = [...root.value.querySelectorAll<HTMLButtonElement>('button:not(:disabled):not([tabindex="-1"])')]
   const backward = event.shiftKey
   if (event.target !== (backward ? buttons[0] : buttons[buttons.length - 1])) return

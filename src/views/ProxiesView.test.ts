@@ -430,7 +430,7 @@ describe('ProxiesView native layout', () => {
     expect(testNode).toHaveBeenCalledWith('德国 01')
   })
 
-  it('highlights the current node and locates it from ···, clearing filters that hide it', async () => {
+  it('highlights the current node and locates it directly from the toolbar, clearing filters that hide it', async () => {
     vi.useFakeTimers()
     try {
       const { wrapper } = await mountProxies()
@@ -441,7 +441,6 @@ describe('ProxiesView native layout', () => {
       await wrapper.get('[data-testid="node-search"]').setValue('香港')
       expect(wrapper.find('[data-group-card="节点选择"] [data-node="日本 01"]').exists()).toBe(false)
 
-      await openMore(wrapper)
       await wrapper.get('[data-testid="locate-active-node"]').trigger('click')
       await flushPromises()
       expect((wrapper.get('[data-testid="node-search"]').element as HTMLInputElement).value).toBe('')
@@ -495,12 +494,17 @@ describe('ProxiesView native layout', () => {
     expect(cancel).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps the desktop toolbar to search and filter with an inline filter drawer', async () => {
+  it('exposes direct desktop toolbar controls (sort, locate, expand/collapse, view switch, test URL) plus inline filter drawer', async () => {
     const { wrapper } = await mountProxies()
     const toolbar = wrapper.get('[data-testid="proxy-toolbar"]')
     expect(toolbar.find('[data-testid="node-search"]').exists()).toBe(true)
+    expect(toolbar.find('[data-testid="proxy-sort"]').exists()).toBe(true)
+    expect(toolbar.find('[data-testid="locate-active-node"]').exists()).toBe(true)
+    expect(toolbar.find('[data-testid="toggle-all"]').exists()).toBe(true)
+    expect(toolbar.find('[data-testid="node-view-card"]').exists()).toBe(true)
+    expect(toolbar.find('[data-testid="node-view-list"]').exists()).toBe(true)
+    expect(toolbar.find('[data-testid="proxy-test-url-btn"]').exists()).toBe(true)
     expect(toolbar.find('[data-testid="toggle-proxy-filters"]').exists()).toBe(true)
-    expect(toolbar.find('[data-testid="locate-active-node"]').exists()).toBe(false)
     expect(toolbar.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
 
     await toolbar.get('[data-testid="toggle-proxy-filters"]').trigger('click')
@@ -681,11 +685,17 @@ describe('ProxiesView native layout', () => {
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node-insecure::after\s*\{[^}]*position:\s*absolute;/)
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-pin::after,\s*\.compact\s+\.page\.proxies\s+\.group-test::after\s*\{/)
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node\s+\.delay::after\s*\{[^}]*position:\s*absolute;/)
-    // Compact group headers give row 2 full card width (no clipped chain badge/exit) and place bottom pills in a non-overlapping flex row.
-    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-toggle\s*\{[^}]*width:\s*100%;/)
+    // Compact group headers use clean flex-wrap flow (no absolute positioning or hardcoded padding-right) (R3).
+    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-head\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;/)
+    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-toggle\s*\{[^}]*flex:\s*1 1 0;/)
+    expect(proxiesVue).not.toMatch(/\.compact\s+\.page\.proxies\s+\.group-name\s*\{[^}]*padding-right:\s*92px/)
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-pill-actions\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;[^}]*gap:\s*6px;/)
     expect(proxiesVue).not.toMatch(/\.compact\s+\.page\.proxies\s+\.group-head:has\(\.group-unfix\)\s+\.group-retest-failed/)
     expect(proxiesVue).not.toMatch(/\.compact\s+\.page\.proxies\s+\.group-head:has\(\.group-unfix\)\s+\.group-fastest/)
+    // Adaptive 2/3/4 column grid uses --node-min directly without 36cqi bloat, and frameless groups drop sticky group-head (R3).
+    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.nodes\s*\{[^}]*minmax\(min\(100%, var\(--node-min\)\), 1fr\)/)
+    expect(proxiesVue).not.toContain('36cqi')
+    expect(proxiesVue).not.toMatch(/\.group\.open\s+\.group-head\s*\{[^}]*position:\s*sticky/)
     expect(proxiesVue).toMatch(/\.page\.proxies\s+\.proxies-toolbar\s*\{[^}]*background:\s*var\(--bg\);/)
     expect(proxiesVue).toMatch(/\.compact \.page\.proxies \.proxies-toolbar\s*\{[^}]*background:\s*var\(--bg\);/)
   })
@@ -741,21 +751,29 @@ describe('ProxiesView focused rows (R3)', () => {
     expect(direct.find('.node-meta').exists()).toBe(false)
   })
 
-  it('lists locating first in ··· and disables it with a reason when nothing is selected', async () => {
+  it('disables toolbar locate button when nothing is selected and lists locate first in compact ···', async () => {
     const { wrapper, store } = await mountProxies()
     store.snapshot.value = {
       ...store.snapshot.value,
       node_catalog: store.snapshot.value.node_catalog.map((item) => ({ ...item, now: '', nodes: item.nodes.map((node) => ({ ...node, selected: false })) })),
     }
     await flushPromises()
-    await openMore(wrapper)
-    const first = wrapper.get('[role="menu"] [role="menuitem"]')
+    const locateBtn = wrapper.get('[data-testid="locate-active-node"]')
+    expect(locateBtn.attributes('disabled')).toBeDefined()
+    expect(locateBtn.attributes('title')).toBe('未选择')
+
+    // Compact mode keeps locate first inside ··· menu.
+    const mobile = await mountProxies(true)
+    mobile.store.snapshot.value = {
+      ...mobile.store.snapshot.value,
+      node_catalog: mobile.store.snapshot.value.node_catalog.map((item) => ({ ...item, now: '', nodes: item.nodes.map((node) => ({ ...node, selected: false })) })),
+    }
+    await flushPromises()
+    await openMore(mobile.wrapper)
+    const first = mobile.wrapper.get('[role="menu"] [role="menuitem"]')
     expect(first.attributes('data-testid')).toBe('locate-active-node')
     expect(first.attributes('aria-disabled')).toBe('true')
     expect(first.text()).toContain('未选择')
-    await first.trigger('click')
-    expect(wrapper.find('.node.located').exists()).toBe(false)
-    expect(wrapper.find('[role="menu"]').exists()).toBe(true)
   })
 
   it.each([{ key: 'F10', shiftKey: true }, { key: 'ContextMenu' }])('opens the node menu from the keyboard ($key), enters the detail and returns focus', async (keys) => {
@@ -899,8 +917,13 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
     expect(wrapper.find('[data-group-card="自动选择"]').exists()).toBe(false)
   })
 
-  it('opens node detail/share modal and bandwidth test from desktop context menu', async () => {
+  it('opens node detail/share modal and bandwidth test from desktop context menu (with in-place probe enable when off)', async () => {
     const { wrapper, store } = await mountProxies(false)
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      settings: { ...store.snapshot.value.settings, node_probe: true },
+    }
+    await flushPromises()
     vi.spyOn(store.backend, 'nodeDetail').mockResolvedValue({
       name: '香港 01',
       protocol: 'vless',
@@ -1251,5 +1274,176 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
     const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
     expect(proxiesVue).toMatch(/\.page\.proxies\s+\.group-pin\s*\{[^}]*opacity:\s*0\.45;/)
     expect(proxiesVue).toMatch(/\.page\.proxies\s+\.group-pin\.active\s*\{[^}]*opacity:\s*1;/)
+  })
+})
+
+describe('ProxiesView R3/R8/R10 upgrades: TCPing badge, in-place probe enable, test URL editor and batch bandwidth', () => {
+  it('renders TCPing delay indicator for tcping nodes and keeps HTTP delays clean', async () => {
+    const { wrapper, store } = await mountProxies(false)
+    const [first, ...rest] = store.snapshot.value.node_catalog
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      node_catalog: [
+        {
+          ...first!,
+          nodes: first!.nodes.map((node) =>
+            node.name === '香港 01'
+              ? { ...node, delay_ms: 48, delay_kind: 'tcping' }
+              : node.name === '日本 01'
+                ? { ...node, delay_ms: 120, delay_kind: 'http' }
+                : node,
+          ),
+        },
+        ...rest,
+      ],
+    }
+    await flushPromises()
+
+    const hk = wrapper.get('[data-node="香港 01"] .delay')
+    expect(hk.find('[data-testid="delay-kind-tcping"]').text()).toBe('TCP')
+    expect(hk.text()).toContain('48 ms')
+    expect(hk.attributes('title')).toContain('TCPing')
+
+    const jp = wrapper.get('[data-node="日本 01"] .delay')
+    expect(jp.find('[data-testid="delay-kind-tcping"]').exists()).toBe(false)
+    expect(jp.text()).toBe('120 ms')
+  })
+
+  it('prompts to enable node_probe in place and continues into probe or bandwidth test without leaving ProxiesView', async () => {
+    const { wrapper, store } = await mountProxies(false)
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      settings: { ...store.snapshot.value.settings, node_probe: false },
+    }
+    await flushPromises()
+
+    const ensureSpy = vi.spyOn(store, 'ensureNodeProbe').mockImplementation(async () => {
+      store.snapshot.value = {
+        ...store.snapshot.value,
+        settings: { ...store.snapshot.value.settings, node_probe: true },
+      }
+      return true
+    })
+
+    // Triggering bandwidth test when node_probe is off opens the in-place confirmation modal.
+    await wrapper.get('[data-group-card="节点选择"] [data-node="香港 01"]').trigger('contextmenu')
+    await flushPromises()
+    document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="bandwidth"]')!.click()
+    await flushPromises()
+
+    expect(store.bandwidthTestRequest.value).toBeNull()
+    expect(document.querySelector('[data-testid="enable-node-probe-modal"]')).not.toBeNull()
+    document.querySelector<HTMLButtonElement>('[data-testid="confirm-enable-node-probe"]')!.click()
+    await flushPromises()
+
+    expect(ensureSpy).toHaveBeenCalledTimes(1)
+    expect(document.querySelector('[data-testid="enable-node-probe-modal"]')).toBeNull()
+    expect(store.bandwidthTestRequest.value).toMatchObject({ node: '香港 01', label: '香港 01' })
+    expect(store.page.value).toBe('home') // never navigated away to settings
+  })
+
+  it('supports editing global test URL, delay test mode and per-group test URL directly from the toolbar', async () => {
+    const { wrapper, store } = await mountProxies(false)
+    const saveSpy = vi.spyOn(store, 'saveSettings').mockResolvedValue(store.snapshot.value)
+
+    await wrapper.get('[data-testid="proxy-test-url-btn"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="proxy-test-config-modal"]')).not.toBeNull()
+
+    const modeTcp = document.querySelector<HTMLElement>('[data-testid="proxy-test-mode"] [data-value="tcping"]')!
+    modeTcp.click()
+    const urlInput = document.querySelector<HTMLInputElement>('[data-testid="proxy-test-url-input"]')!
+    urlInput.value = 'https://cp.cloudflare.com/generate_204'
+    urlInput.dispatchEvent(new Event('input', { bubbles: true }))
+    const groupUrlInput = document.querySelector<HTMLInputElement>('[data-testid="proxy-group-test-url-input"]')!
+    groupUrlInput.value = 'https://example.com/204'
+    groupUrlInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+
+    document.querySelector<HTMLButtonElement>('[data-testid="proxy-test-config-save"]')!.click()
+    await flushPromises()
+
+    expect(saveSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        test_mode: 'tcping',
+        test_url: 'https://cp.cloudflare.com/generate_204',
+        group_test_urls: expect.objectContaining({ 节点选择: 'https://example.com/204' }),
+      }),
+    )
+  })
+
+  it('provides batch bandwidth test entry for both multi-selected nodes and a whole group', async () => {
+    const { wrapper, store } = await mountProxies(false)
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      settings: { ...store.snapshot.value.settings, node_probe: true },
+    }
+    await flushPromises()
+
+    // 1. Multi-select batch bandwidth mode from ··· menu.
+    await openMore(wrapper)
+    document.querySelector<HTMLElement>('[data-testid="proxies-batch-bandwidth"]')!.click()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="batch-bandwidth-bar"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="node-select-香港 01"]').trigger('click')
+    await wrapper.get('[data-testid="node-select-日本 01"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="start-batch-bandwidth"]').trigger('click')
+    await flushPromises()
+
+    expect(store.bandwidthTestRequest.value).toMatchObject({
+      nodes: ['香港 01', '日本 01'],
+      start: true,
+    })
+    expect(wrapper.find('[data-testid="batch-bandwidth-bar"]').exists()).toBe(false)
+
+    // 2. Whole-group batch bandwidth from group header ··· menu.
+    store.closeBandwidthTest()
+    await wrapper.get('[data-testid="group-more-节点选择"]').trigger('click')
+    await flushPromises()
+    document.querySelector<HTMLElement>('[data-testid="group-batch-bandwidth-节点选择"]')!.click()
+    await flushPromises()
+    expect(store.bandwidthTestRequest.value).toMatchObject({
+      label: '节点选择',
+      start: true,
+      nodes: expect.arrayContaining(['香港 01', '日本 01', '美国 01']),
+    })
+  })
+
+  it('reveals hidden auto strategy groups directly from the toolbar auto-groups toggle chip', async () => {
+    const store = createStore(createDemoBackend())
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: true,
+      kernel_running: true,
+      active_id: 'demo',
+      node_catalog: [
+        group('节点选择', '香港 01', [['香港 01', 80]]),
+        {
+          ...group('自动选择', '香港 01', [['香港 01', 80]]),
+          kind: 'auto',
+          group_type: 'url-test',
+        },
+      ],
+    }
+    const wrapper = mount(ProxiesView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-group-card="自动选择"]').exists()).toBe(false)
+    const autoChip = wrapper.get('[data-testid="toolbar-toggle-auto-groups"]')
+    expect(autoChip.attributes('aria-pressed')).toBe('false')
+    await autoChip.trigger('click')
+    await flushPromises()
+    expect(autoChip.attributes('aria-pressed')).toBe('true')
+    expect(wrapper.find('[data-group-card="自动选择"]').exists()).toBe(true)
   })
 })

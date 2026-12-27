@@ -28,7 +28,7 @@ import {
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { insecureReasonLabel } from '../lib/i18n/diagnostics'
 import { useStore } from '../lib/store'
-import type { Mode, NodeGroup, NodeItem } from '../lib/types'
+import type { DelayKind, Mode, NodeGroup, NodeItem, NodeTestMode } from '../lib/types'
 
 const NodeShareModal = defineAsyncComponent(() => import('../components/NodeShareModal.vue'))
 
@@ -68,6 +68,17 @@ const MODES: { id: Mode; label: string }[] = [
   { id: 'global', get label() { return tr('全局') } },
   { id: 'direct', get label() { return tr('直连') } },
 ]
+const TEST_MODE_OPTIONS: { id: NodeTestMode; label: string }[] = [
+  { id: 'http', label: 'HTTP' },
+  { id: 'tcping', label: 'TCPing' },
+  { id: 'http_fallback_tcping', get label() { return tr('HTTP 回退 TCPing') } },
+]
+const TEST_URL_PRESETS = [
+  { label: 'gstatic', url: 'https://www.gstatic.com/generate_204' },
+  { label: 'Cloudflare', url: 'https://cp.cloudflare.com/generate_204' },
+  { label: 'Apple', url: 'https://captive.apple.com/hotspot-detect.html' },
+  { label: 'GitHub', url: 'https://api.github.com' },
+] as const
 
 const OPEN_KEY = 'proxy-open'
 
@@ -755,15 +766,22 @@ function toggleAll() {
   persistOpen()
 }
 
-/** A running test streams results before the next snapshot; afterwards rows use the snapshot (R26). */
-function nodeState(node: NodeItem): { delay: number | null; failed: boolean } {
+/** A running test streams results before the next snapshot; afterwards rows use the snapshot (R26, R10). */
+function nodeState(node: NodeItem): { delay: number | null; failed: boolean; delayKind: DelayKind | null } {
   const result = store.testResults.value[node.name]
-  return result ? { delay: result.delay, failed: result.failed } : { delay: node.delay_ms, failed: node.failed }
+  return result
+    ? { delay: result.delay, failed: result.failed, delayKind: result.delay_kind ?? null }
+    : { delay: node.delay_ms, failed: node.failed, delayKind: node.delay_kind ?? null }
 }
 
 function nodeDelay(node: NodeItem): string {
   const state = nodeState(node)
   return delayText(state.delay, state.failed)
+}
+
+function nodeDelayKind(node: NodeItem): DelayKind | null {
+  const state = nodeState(node)
+  return state.failed || state.delay == null ? null : state.delayKind
 }
 
 function nodeTone(node: NodeItem): string {
@@ -775,6 +793,15 @@ function groupNowDelay(group: NodeGroup): string {
   const state = effectiveGroupDelay(group, store.nodeIndex.value, store.testResults.value)
   if (!state.target) return ''
   return delayText(state.delay, state.failed)
+}
+
+function groupNowDelayKind(group: NodeGroup): DelayKind | null {
+  const state = effectiveGroupDelay(group, store.nodeIndex.value, store.testResults.value)
+  if (!state.target || state.failed || state.delay == null) return null
+  const live = store.testResults.value[state.target]
+  if (live) return live.delay_kind ?? null
+  const item = group.nodes.find((node) => node.name === state.target) ?? store.nodeIndex.value.measured.get(state.target)
+  return item?.delay_kind ?? null
 }
 
 function groupNowTone(group: NodeGroup): string {
@@ -812,9 +839,185 @@ function probeTargets(group: NodeGroup): string[] {
   return group.nodes.filter(isFilterableProxyNode).map((node) => node.name)
 }
 
+type PendingProbeAction =
+  | { kind: 'probe'; nodes: string[]; label: string }
+  | { kind: 'bandwidth'; node: string; label: string }
+  | { kind: 'batch-bandwidth'; nodes: string[]; label: string }
+
+const pendingProbeAction = ref<PendingProbeAction | null>(null)
+const probeEnabling = ref(false)
+
+function executeProbeAction(action: PendingProbeAction) {
+  if (action.kind === 'probe') {
+    store.openNetworkCheck('services', { nodes: action.nodes, label: action.label })
+  } else if (action.kind === 'bandwidth') {
+    store.openBandwidthTest({ node: action.node, label: action.label })
+  } else {
+    store.openBandwidthTest({ nodes: action.nodes, label: action.label, start: true })
+  }
+}
+
+/** In-place node_probe enable prompt when triggering per-node/group probe or bandwidth test (R8). */
+function runWithNodeProbe(action: PendingProbeAction) {
+  if (nodeProbe.value) {
+    executeProbeAction(action)
+    return
+  }
+  pendingProbeAction.value = action
+}
+
+async function confirmEnableNodeProbe() {
+  const action = pendingProbeAction.value
+  if (!action || probeEnabling.value) return
+  probeEnabling.value = true
+  try {
+    const ok = await store.ensureNodeProbe()
+    if (ok) {
+      pendingProbeAction.value = null
+      executeProbeAction(action)
+    }
+  } finally {
+    probeEnabling.value = false
+  }
+}
+
 function probeNodes(nodes: string[], label: string) {
   if (!nodes.length) return
-  store.openNetworkCheck('services', { nodes, label })
+  runWithNodeProbe({ kind: 'probe', nodes, label })
+}
+
+function startNodeBandwidth(nodeName: string) {
+  runWithNodeProbe({ kind: 'bandwidth', node: nodeName, label: nodeName })
+}
+
+function startGroupBatchBandwidth(group: NodeGroup) {
+  const targets = probeTargets(group)
+  if (!targets.length) return
+  runWithNodeProbe({ kind: 'batch-bandwidth', nodes: targets, label: group.name })
+}
+
+/** Multi-select mode for launching a sequential batch bandwidth test queue (R10). */
+const batchSelectMode = ref(false)
+const batchSelected = ref<Set<string>>(new Set())
+
+function toggleBatchNode(name: string) {
+  const next = new Set(batchSelected.value)
+  if (next.has(name)) next.delete(name)
+  else next.add(name)
+  batchSelected.value = next
+}
+
+function enterBatchBandwidthMode() {
+  batchSelectMode.value = true
+  batchSelected.value = new Set()
+}
+
+function selectCurrentGroupForBatch() {
+  const preferred =
+    groups.value.find((item) => isOpen(item.name) && probeTargets(item).length > 0) ??
+    currentManualGroup() ??
+    groups.value[0]
+  if (!preferred) return
+  const next = new Set(batchSelected.value)
+  for (const name of probeTargets(preferred)) next.add(name)
+  batchSelected.value = next
+}
+
+function clearBatchSelection() {
+  batchSelected.value = new Set()
+}
+
+function cancelBatchBandwidth() {
+  batchSelectMode.value = false
+  batchSelected.value = new Set()
+}
+
+function startBatchBandwidth() {
+  const nodes = [...batchSelected.value]
+  if (!nodes.length) return
+  batchSelectMode.value = false
+  batchSelected.value = new Set()
+  runWithNodeProbe({
+    kind: 'batch-bandwidth',
+    nodes,
+    label: tr('批量带宽测速 ({0})', { 0: nodes.length }),
+  })
+}
+
+/** Quick in-page latency test URL / mode editor (R3, R10). */
+const testConfigOpen = ref(false)
+const testConfigSaving = ref(false)
+const testConfigUrl = ref('')
+const testConfigMode = ref<NodeTestMode>('http')
+const testConfigGroup = ref('')
+const testConfigGroupUrl = ref('')
+const testConfigGroupUrls = ref<Record<string, string>>({})
+
+const testConfigSummary = computed(() => {
+  const settings = snap.value.settings
+  const modeVal = settings?.test_mode ?? 'http'
+  if (modeVal === 'tcping') return 'TCPing'
+  const rawUrl = (settings?.test_url || '').trim()
+  if (!rawUrl) return 'HTTP'
+  try {
+    const host = new URL(rawUrl).hostname.replace(/^www\./, '')
+    return modeVal === 'http_fallback_tcping' ? `${host} · TCP` : host
+  } catch {
+    return rawUrl.slice(0, 22)
+  }
+})
+
+const testConfigTitle = computed(() => {
+  const settings = snap.value.settings
+  const modeVal = settings?.test_mode ?? 'http'
+  const url = settings?.test_url || 'https://www.gstatic.com/generate_204'
+  const modeLabel = modeVal === 'tcping' ? 'TCPing' : modeVal === 'http_fallback_tcping' ? tr('HTTP 失败自动回退 TCPing') : 'HTTP'
+  return tr('测速配置：{0} · {1}', { 0: modeLabel, 1: url })
+})
+
+function openTestConfigModal(groupName?: string) {
+  const settings = snap.value.settings
+  testConfigUrl.value = settings?.test_url || 'https://www.gstatic.com/generate_204'
+  testConfigMode.value = settings?.test_mode ?? 'http'
+  testConfigGroupUrls.value = { ...(settings?.group_test_urls ?? {}) }
+  const targetGroup = groupName ?? currentManualGroup()?.name ?? groups.value[0]?.name ?? ''
+  testConfigGroup.value = targetGroup
+  testConfigGroupUrl.value = targetGroup ? (testConfigGroupUrls.value[targetGroup] ?? '') : ''
+  testConfigOpen.value = true
+}
+
+function onTestConfigGroupChange(nextGroup: string) {
+  if (testConfigGroup.value) {
+    const prevVal = testConfigGroupUrl.value.trim()
+    if (prevVal) testConfigGroupUrls.value[testConfigGroup.value] = prevVal
+    else delete testConfigGroupUrls.value[testConfigGroup.value]
+  }
+  testConfigGroup.value = nextGroup
+  testConfigGroupUrl.value = nextGroup ? (testConfigGroupUrls.value[nextGroup] ?? '') : ''
+}
+
+async function saveTestConfig() {
+  if (testConfigSaving.value) return
+  const nextGroupUrls: Record<string, string> = { ...testConfigGroupUrls.value }
+  if (testConfigGroup.value) {
+    const groupVal = testConfigGroupUrl.value.trim()
+    if (groupVal) nextGroupUrls[testConfigGroup.value] = groupVal
+    else delete nextGroupUrls[testConfigGroup.value]
+  }
+  const url = testConfigUrl.value.trim() || 'https://www.gstatic.com/generate_204'
+  testConfigSaving.value = true
+  try {
+    const res = await store.saveSettings({
+      test_url: url,
+      test_mode: testConfigMode.value,
+      group_test_urls: nextGroupUrls,
+    })
+    if (res && !res.input_error) {
+      testConfigOpen.value = false
+    }
+  } finally {
+    testConfigSaving.value = false
+  }
 }
 
 // Group headers are rendered even when their grid is folded. Keep node scans
@@ -1003,6 +1206,10 @@ function onNodeSelectClick(group: NodeGroup, node: NodeItem) {
     suppressNextSelectClick = false
     return
   }
+  if (batchSelectMode.value) {
+    if (isFilterableProxyNode(node)) toggleBatchNode(node.name)
+    return
+  }
   void pick(group, node)
 }
 
@@ -1015,15 +1222,15 @@ function runMobileSheetAction(action: 'pick' | 'unfix' | 'test' | 'probe' | 'ban
   else if (action === 'unfix') void store.unfixGroup(group.name)
   else if (action === 'test') void store.testNode(node.name)
   else if (action === 'probe') probeNodes([node.name], node.name)
-  else if (action === 'bandwidth') store.openBandwidthTest({ node: node.name, label: node.name })
+  else if (action === 'bandwidth') startNodeBandwidth(node.name)
   else if (action === 'detail') openNodeDetail(node)
   else if (action === 'favorite') toggleNodeFavorite(group.name, node.name)
   else if (action === 'copy') copyNodeName(node)
   else if (action === 'open-auto') openAuto(node.name)
 }
 
-/** Said at the entry; the dialogs behind it explain it in full and lead to the setting. */
-const probeOffNote = computed(() => (kernelRunning.value && !nodeProbe.value ? tr('按节点检测未开启') : undefined))
+/** Said at the entry; triggering when off offers an in-place one-click enable prompt (R8). */
+const probeOffNote = computed(() => (kernelRunning.value && !nodeProbe.value ? tr('需开启节点探针') : undefined))
 
 /** 检测服务可用性 (R1): needs a running kernel. */
 function probeMenuItem(): MenuItem {
@@ -1037,11 +1244,46 @@ function probeMenuItem(): MenuItem {
   }
 }
 
-/** Its only entry is the check, so with per-node checks off the browser default stays. */
+function groupMenuItems(group: NodeGroup): MenuItem[] {
+  const targets = probeTargets(group)
+  const items: MenuItem[] = []
+  if (targets.length > 0) {
+    items.push({
+      id: 'batch-bandwidth',
+      label: tr('该组批量带宽测速'),
+      icon: 'url-test',
+      disabled: !kernelRunning.value,
+      reason: !kernelRunning.value ? tr('未连接') : undefined,
+      groupLabel: probeOffNote.value,
+      testId: `group-batch-bandwidth-${group.name}`,
+    })
+    items.push(probeMenuItem())
+  }
+  items.push({
+    id: 'group-test-url',
+    label: snap.value.settings?.group_test_urls?.[group.name] ? tr('修改该组测速 URL') : tr('自定义该组测速 URL'),
+    icon: 'link',
+    divider: targets.length > 0,
+    testId: `group-test-url-${group.name}`,
+  })
+  return items
+}
+
 function openGroupContextMenu(event: MouseEvent, group: NodeGroup) {
-  if (!nodeProbe.value || isTouchOrCompact() || !probeTargets(group).length) return
+  if (isTouchOrCompact() || !probeTargets(group).length) return
   event.preventDefault()
-  ctxMenu.value = { x: event.clientX, y: event.clientY, items: [probeMenuItem()], group, node: null }
+  ctxMenu.value = { x: event.clientX, y: event.clientY, items: groupMenuItems(group), group, node: null }
+}
+
+const openGroupMenuName = ref<string | null>(null)
+function toggleGroupMoreMenu(name: string) {
+  openGroupMenuName.value = openGroupMenuName.value === name ? null : name
+}
+function onGroupMoreSelect(group: NodeGroup, item: MenuItem) {
+  openGroupMenuName.value = null
+  if (item.id === 'probe') probeNodes(probeTargets(group), group.name)
+  else if (item.id === 'batch-bandwidth') startGroupBatchBandwidth(group)
+  else if (item.id === 'group-test-url') openTestConfigModal(group.name)
 }
 
 function isTouchOrCompact(): boolean {
@@ -1160,6 +1402,14 @@ function onNodeContextSelect(item: MenuItem) {
     else probeNodes(probeTargets(target.group), target.group.name)
     return
   }
+  if (item.id === 'batch-bandwidth') {
+    startGroupBatchBandwidth(target.group)
+    return
+  }
+  if (item.id === 'group-test-url') {
+    openTestConfigModal(target.group.name)
+    return
+  }
   const node = target.node
   if (!node) return
   if (item.id === 'pick') pick(target.group, node)
@@ -1169,7 +1419,7 @@ function onNodeContextSelect(item: MenuItem) {
   else if (item.id === 'copy') copyNodeName(node)
   else if (item.id === 'open-auto') openAuto(node.name)
   else if (item.id === 'detail') openNodeDetail(node)
-  else if (item.id === 'bandwidth') store.openBandwidthTest({ node: node.name, label: node.name })
+  else if (item.id === 'bandwidth') startNodeBandwidth(node.name)
 }
 
 const pendingSelectByGroup = ref<Record<string, string>>({})
@@ -1443,7 +1693,7 @@ onBeforeUnmount(() => {
 const moreMenuOpen = ref(false)
 const proxiesMoreItems = computed<MenuItem[]>(() => {
   const items: MenuItem[] = []
-  if (listed.value.length > 0) {
+  if (props.compact && listed.value.length > 0) {
     items.push({
       id: 'locate',
       label: tr('定位当前选中节点'),
@@ -1451,6 +1701,16 @@ const proxiesMoreItems = computed<MenuItem[]>(() => {
       disabled: !canLocateActive.value,
       reason: tr('未选择'),
       testId: 'locate-active-node',
+    })
+  }
+  if (listed.value.length > 0) {
+    items.push({
+      id: 'batch-bandwidth',
+      label: tr('批量带宽测速'),
+      icon: 'url-test',
+      disabled: !kernelRunning.value,
+      reason: !kernelRunning.value ? tr('未连接') : undefined,
+      testId: 'proxies-batch-bandwidth',
     })
   }
   if (canTest.value && failedNodeCount.value > 0) {
@@ -1462,6 +1722,14 @@ const proxiesMoreItems = computed<MenuItem[]>(() => {
       warn: true,
       disabled: store.testing.value,
       testId: 'retest-failed',
+    })
+  }
+  if (props.compact && listed.value.length > 0) {
+    items.push({
+      id: 'test-config',
+      label: tr('测速模式与 URL'),
+      icon: 'link',
+      testId: 'menu-test-config',
     })
   }
   // Phones have no right-click menus, so the group check sits here (R1).
@@ -1482,35 +1750,15 @@ const proxiesMoreItems = computed<MenuItem[]>(() => {
       testId: 'clear-smart-history',
     })
   }
-  if (listed.value.length > 0) {
-    if (!props.compact) {
-      items.push(
-        {
-          id: 'view-card',
-          label: tr('{0}视图', { 0: tr('卡片') }),
-          icon: 'grid',
-          checked: desktopView.value === 'card',
-          divider: true,
-          testId: 'node-view-card',
-        },
-        {
-          id: 'view-list',
-          label: tr('{0}视图', { 0: tr('列表') }),
-          icon: 'list',
-          checked: desktopView.value === 'list',
-          testId: 'node-view-list',
-        },
-      )
-    } else {
-      items.push({
-        id: 'toggle-dense',
-        label: tr('双列视图'),
-        icon: 'grid',
-        checked: dense.value,
-        divider: true,
-        testId: 'toggle-dense',
-      })
-    }
+  if (props.compact && listed.value.length > 0) {
+    items.push({
+      id: 'toggle-dense',
+      label: tr('双列视图'),
+      icon: 'grid',
+      checked: dense.value,
+      divider: true,
+      testId: 'toggle-dense',
+    })
     if (hasAutoGroups.value) {
       items.push({
         id: 'toggle-auto-groups',
@@ -1538,11 +1786,11 @@ function onProxiesMoreSelect(item: MenuItem) {
   if (item.id === 'probe') {
     const group = currentManualGroup()
     if (group) probeNodes(probeTargets(group), group.name)
-  } else if (item.id === 'locate') void locateActiveNode()
+  } else if (item.id === 'batch-bandwidth') enterBatchBandwidthMode()
+  else if (item.id === 'test-config') openTestConfigModal()
+  else if (item.id === 'locate') void locateActiveNode()
   else if (item.id === 'retest-failed') void store.retestFailedNodes()
   else if (item.id === 'clear-smart-history') void store.clearSmartHistory()
-  else if (item.id === 'view-card') view.value = 'card'
-  else if (item.id === 'view-list') view.value = 'list'
   else if (item.id === 'toggle-dense') view.value = dense.value ? 'card' : 'dense'
   else if (item.id === 'toggle-auto-groups') showAutoGroups.value = !showAutoGroups.value
   else if (item.id === 'toggle-all') toggleAll()
@@ -1945,7 +2193,7 @@ onBeforeUnmount(() => {
         <Icon name="x" :size="12" />
       </button>
       <button
-        v-if="!drawerExpanded && showAutoGroups && hasAutoGroups"
+        v-if="!drawerExpanded && showAutoGroups && hasAutoGroups && compact"
         type="button"
         class="chip-btn active proxy-active-filter-pill"
         :aria-label="tr('显示自动策略组')"
@@ -1968,6 +2216,90 @@ onBeforeUnmount(() => {
       >
         <span>{{ tr('已自动隐藏 {0} 个', { 0: autoHiddenCount }) }}</span>
       </button>
+      <div v-if="!compact" class="proxy-direct-tools" data-testid="proxy-direct-tools">
+        <Segmented
+          v-model="sort"
+          :options="SORTS"
+          size="sm"
+          :label="tr('排序')"
+          class="proxy-toolbar-sort"
+          data-testid="proxy-sort"
+        />
+        <button
+          v-if="hasAutoGroups"
+          type="button"
+          class="chip-btn proxy-auto-groups-chip"
+          :class="{ active: showAutoGroups }"
+          :aria-pressed="showAutoGroups"
+          :title="showAutoGroups ? tr('隐藏自动策略组') : tr('显示 {0} 个自动策略组', { 0: totalAutoGroupCount })"
+          data-testid="toolbar-toggle-auto-groups"
+          @click="showAutoGroups = !showAutoGroups"
+        >
+          <Icon name="cpu" :size="12" />
+          <span>{{ tr('自动组') }}</span>
+          <span class="proxy-quick-count">{{ totalAutoGroupCount }}</span>
+        </button>
+        <button
+          type="button"
+          class="btn ghost sm tool-btn proxy-test-url-btn"
+          :title="testConfigTitle"
+          :aria-label="testConfigTitle"
+          data-testid="proxy-test-url-btn"
+          @click="openTestConfigModal()"
+        >
+          <Icon name="link" :size="13" />
+          <span class="proxy-test-url-label">{{ testConfigSummary }}</span>
+        </button>
+        <button
+          type="button"
+          class="icon-btn sm tool-icon-btn"
+          :disabled="!canLocateActive"
+          :title="canLocateActive ? tr('定位当前选中节点') : tr('未选择')"
+          :aria-label="tr('定位当前选中节点')"
+          data-testid="locate-active-node"
+          @click="locateActiveNode"
+        >
+          <Icon name="locate" :size="15" />
+        </button>
+        <button
+          type="button"
+          class="icon-btn sm tool-icon-btn"
+          :title="allExpanded ? tr('收起全部') : tr('展开全部')"
+          :aria-label="allExpanded ? tr('收起全部') : tr('展开全部')"
+          data-testid="toggle-all"
+          @click="toggleAll"
+        >
+          <Icon :name="allExpanded ? 'collapse-all' : 'expand-all'" :size="15" />
+        </button>
+        <div class="proxy-view-switch" role="radiogroup" :aria-label="tr('视图切换')" data-testid="proxy-view-switch">
+          <button
+            type="button"
+            class="icon-btn sm proxy-view-btn"
+            role="radio"
+            :aria-checked="desktopView === 'card'"
+            :class="{ active: desktopView === 'card' }"
+            :title="tr('{0}视图', { 0: tr('卡片') })"
+            :aria-label="tr('{0}视图', { 0: tr('卡片') })"
+            data-testid="node-view-card"
+            @click="view = 'card'"
+          >
+            <Icon name="grid" :size="14" />
+          </button>
+          <button
+            type="button"
+            class="icon-btn sm proxy-view-btn"
+            role="radio"
+            :aria-checked="desktopView === 'list'"
+            :class="{ active: desktopView === 'list' }"
+            :title="tr('{0}视图', { 0: tr('列表') })"
+            :aria-label="tr('{0}视图', { 0: tr('列表') })"
+            data-testid="node-view-list"
+            @click="view = 'list'"
+          >
+            <Icon name="list" :size="14" />
+          </button>
+        </div>
+      </div>
       <button
         v-if="compact"
         type="button"
@@ -1998,7 +2330,6 @@ onBeforeUnmount(() => {
       >
         <Icon name="filter" :size="14" />
         <span class="filter-toggle-label">{{ tr('筛选') }}</span>
-        <span v-if="hasHiddenSortCue" class="menu-trigger-dot accent" aria-hidden="true" />
       </button>
       <span v-if="compact && hasSearchOrTag && matchCount > 0" class="toolbar-count small" data-testid="match-count" aria-live="polite"> {{ tr('匹配') }} {{ matchCount }} {{ tr('个节点') }} </span>
 
@@ -2020,22 +2351,12 @@ onBeforeUnmount(() => {
         data-testid="proxy-filter-drawer"
         @keydown.esc="onDrawerEscape"
       >
-        <div v-if="compact" class="proxy-sheet-label">{{ tr('排序') }}</div>
-        <div class="proxy-quick-row proxy-sort-row">
-          <span v-if="!compact" class="drawer-row-label">{{ tr('排序') }}</span>
-          <Segmented v-model="sort" :options="SORTS" size="sm" :label="tr('排序')" data-testid="proxy-sort" />
-          <button
-            v-if="!compact"
-            type="button"
-            class="icon-btn sm drawer-close-btn"
-            :aria-label="tr('收起筛选')"
-            :title="tr('收起筛选')"
-            data-testid="close-proxy-filters"
-            @click="filtersOpen = false"
-          >
-            <Icon name="x" :size="14" />
-          </button>
-        </div>
+        <template v-if="compact">
+          <div class="proxy-sheet-label">{{ tr('排序') }}</div>
+          <div class="proxy-quick-row proxy-sort-row">
+            <Segmented v-model="sort" :options="SORTS" size="sm" :label="tr('排序')" data-testid="proxy-sort" />
+          </div>
+        </template>
 
         <div
           v-if="quickFilters.length || favoriteCount > 0 || failedNodeCount > 0 || insecureNodeCount > 0 || autoHiddenCount > 0 || hasAutoGroups"
@@ -2201,8 +2522,9 @@ onBeforeUnmount(() => {
         </template>
       </component>
 
-      <div v-if="groups.length > 2" class="proxy-group-nav-row proxy-group-nav-standalone">
+      <div v-if="groups.length > 2 || (compact && hasAutoGroups)" class="proxy-group-nav-row proxy-group-nav-standalone">
         <nav
+          v-if="groups.length > 2"
           ref="groupPillsEl"
           class="group-pills"
           :class="{ dragging: draggingRow !== null && draggingRow === groupPillsEl }"
@@ -2237,6 +2559,18 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </nav>
+        <button
+          v-if="compact && hasAutoGroups"
+          type="button"
+          class="chip-btn proxy-auto-groups-chip"
+          :class="{ active: showAutoGroups }"
+          :aria-pressed="showAutoGroups"
+          data-testid="toolbar-toggle-auto-groups"
+          @click="showAutoGroups = !showAutoGroups"
+        >
+          <span>{{ tr('自动组') }}</span>
+          <span class="proxy-quick-count">{{ totalAutoGroupCount }}</span>
+        </button>
         <SelectField
           v-if="groupOverflow"
           class="group-jump-all"
@@ -2254,6 +2588,44 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="testAllProgressPct != null" class="test-progress-track" aria-hidden="true">
         <span class="test-progress-fill" :style="{ width: `${testAllProgressPct}%` }" />
+      </div>
+    </div>
+
+    <div
+      v-if="batchSelectMode"
+      class="proxies-connect-bar batch-bandwidth-bar"
+      data-testid="batch-bandwidth-bar"
+    >
+      <span class="proxies-connect-text small">
+        <Icon name="url-test" :size="14" />
+        <span>{{ tr('点选节点加入批量带宽测速队列 · 已选 {0} 个', { 0: batchSelected.size }) }}</span>
+      </span>
+      <div class="batch-bandwidth-actions">
+        <button
+          type="button"
+          class="btn ghost sm"
+          data-testid="batch-select-current-group"
+          @click="selectCurrentGroupForBatch"
+        >{{ tr('选当前组') }}</button>
+        <button
+          v-if="batchSelected.size > 0"
+          type="button"
+          class="btn ghost sm"
+          @click="clearBatchSelection"
+        >{{ tr('清空') }}</button>
+        <button
+          type="button"
+          class="btn primary sm"
+          :disabled="batchSelected.size === 0 || !kernelRunning"
+          data-testid="start-batch-bandwidth"
+          @click="startBatchBandwidth"
+        >{{ tr('开始测速') }}</button>
+        <button
+          type="button"
+          class="btn ghost sm"
+          data-testid="cancel-batch-bandwidth"
+          @click="cancelBatchBandwidth"
+        >{{ tr('取消') }}</button>
       </div>
     </div>
 
@@ -2327,7 +2699,7 @@ onBeforeUnmount(() => {
     <section
       v-for="(group, index) in groups"
       :key="group.name"
-      v-memo="[group, autoNowKey, isOpen(group.name), view, compact, hideFailed, showAutoGroups, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, kernelRunning, offlineProbe, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupStats.get(group.name), busyKeys, store.isHomeGroupPinned(group.name)]"
+      v-memo="[group, autoNowKey, isOpen(group.name), view, compact, hideFailed, showAutoGroups, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, kernelRunning, offlineProbe, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupStats.get(group.name), busyKeys, store.isHomeGroupPinned(group.name), batchSelectMode, batchSelected.size, openGroupMenuName === group.name, snap.settings?.group_test_urls?.[group.name]]"
       class="card group"
       :class="{ open: isOpen(group.name), located: store.focusGroup.value === group.name }"
       :data-group-card="group.name"
@@ -2353,7 +2725,7 @@ onBeforeUnmount(() => {
                 :data-testid="`group-fixed-${group.name}`"
               >{{ tr('已固定') }}</span>
               <span
-                v-if="groupHealthText(group)"
+                v-if="isOpen(group.name) && groupHealthText(group)"
                 class="group-health muted small mono"
                 :title="groupTestedAt(group) ? tr('测速') + ' ' + formatRelative(groupTestedAt(group)!) : undefined"
               >{{ groupHealthText(group) }}</span>
@@ -2362,7 +2734,15 @@ onBeforeUnmount(() => {
               <span v-if="isSmartGroup(group) && group.now" class="muted">{{ tr('最近常用') }}</span>
               <ChainPath v-if="group.now" class="group-now-name" :hops="groupHops(group)" :groups="groupNamesSet" fold />
               <span v-else-if="group.kind === 'auto'" class="group-now-name">{{ isSmartGroup(group) && kernelRunning ? tr('尚无使用记录') : tr('连接后显示') }}</span>
-              <span v-if="groupNowDelay(group)" class="group-delay mono" :class="groupNowTone(group)">{{ groupNowDelay(group) }}</span>
+              <span
+                v-if="groupNowDelay(group)"
+                class="group-delay mono"
+                :class="groupNowTone(group)"
+                :title="groupNowDelayKind(group) === 'tcping' ? tr('TCPing 握手延迟：{0}', { 0: groupNowDelay(group) }) : undefined"
+              >
+                <span v-if="groupNowDelayKind(group) === 'tcping'" class="delay-kind">TCP</span>
+                {{ groupNowDelay(group) }}
+              </span>
               <span v-if="store.activeTest.value?.group === group.name" class="small mono" data-testid="group-test-progress" aria-live="polite">{{ tr('已测') }} {{ store.testProgress.value.tested }}/{{ store.testProgress.value.total }}</span>
               <span v-else-if="groupTestedAt(group)" class="group-tested sr-only">{{ tr('测速') }} {{ formatRelative(groupTestedAt(group)!) }}</span>
             </span>
@@ -2409,37 +2789,64 @@ onBeforeUnmount(() => {
             @click="store.unfixGroup(group.name)"
           > {{ tr('恢复自动') }} </button>
         </div>
-        <!-- Pin the group to the top of Home's group list; on phones this is the only pin entry (R4). -->
-        <button
-          v-if="canPickNode(group) && !group.hidden"
-          type="button"
-          class="icon-btn group-pin"
-          :class="{ active: store.isHomeGroupPinned(group.name) }"
-          :aria-pressed="store.isHomeGroupPinned(group.name)"
-          :aria-label="store.isHomeGroupPinned(group.name) ? tr('取消在首页置顶 {0}', { 0: group.name }) : tr('在首页置顶 {0}', { 0: group.name })"
-          :title="store.isHomeGroupPinned(group.name) ? tr('取消在首页置顶') : tr('在首页置顶')"
-          :data-testid="`proxies-pin-group-${group.name}`"
-          @click="store.toggleHomePinnedGroup(group.name)"
-        >
-          <Icon name="pin" :size="15" />
-        </button>
-        <button
-          type="button"
-          class="icon-btn group-test"
-          :aria-label="tr('测速 {0}', { 0: group.name })"
-          :aria-describedby="!kernelRunning && offlineProbe ? 'proxy-test-hint' : undefined"
-          :title="canTest ? tr('测试该组延迟') : tr('连接后才能测速')"
-          :disabled="!canTest || store.testing.value"
-          :aria-busy="store.activeTest.value?.group === group.name || undefined"
-          :data-testid="`test-group-${group.name}`"
-          @click="store.testGroup(group.name)"
-        >
-          <span v-if="store.busy[`test:${group.name}`]" class="spinner sm" />
-          <Icon v-else name="zap" :size="16" />
-        </button>
-        <span class="group-chevron" aria-hidden="true" @click="toggle(group.name)">
-          <Icon name="chevron-down" class="chevron" :size="16" />
-        </span>
+        <div class="group-head-controls">
+          <!-- Pin the group to the top of Home's group list; on phones this is the only pin entry (R4). -->
+          <button
+            v-if="canPickNode(group) && !group.hidden"
+            type="button"
+            class="icon-btn group-pin"
+            :class="{ active: store.isHomeGroupPinned(group.name) }"
+            :aria-pressed="store.isHomeGroupPinned(group.name)"
+            :aria-label="store.isHomeGroupPinned(group.name) ? tr('取消在首页置顶 {0}', { 0: group.name }) : tr('在首页置顶 {0}', { 0: group.name })"
+            :title="store.isHomeGroupPinned(group.name) ? tr('取消在首页置顶') : tr('在首页置顶')"
+            :data-testid="`proxies-pin-group-${group.name}`"
+            @click="store.toggleHomePinnedGroup(group.name)"
+          >
+            <Icon name="pin" :size="15" />
+          </button>
+          <button
+            type="button"
+            class="icon-btn group-test"
+            :aria-label="tr('测速 {0}', { 0: group.name })"
+            :aria-describedby="!kernelRunning && offlineProbe ? 'proxy-test-hint' : undefined"
+            :title="canTest ? tr('测试该组延迟') : tr('连接后才能测速')"
+            :disabled="!canTest || store.testing.value"
+            :aria-busy="store.activeTest.value?.group === group.name || undefined"
+            :data-testid="`test-group-${group.name}`"
+            @click="store.testGroup(group.name)"
+          >
+            <span v-if="store.busy[`test:${group.name}`]" class="spinner sm" />
+            <Icon v-else name="zap" :size="16" />
+          </button>
+          <div
+            v-if="isOpen(group.name)"
+            class="menu-anchor group-more-anchor"
+            @keydown.esc.stop.prevent="openGroupMenuName = null"
+          >
+            <button
+              type="button"
+              class="icon-btn group-more"
+              :aria-label="tr('{0} 更多操作', { 0: group.name })"
+              :title="tr('更多操作')"
+              aria-haspopup="menu"
+              :aria-expanded="openGroupMenuName === group.name"
+              :data-testid="`group-more-${group.name}`"
+              @click="toggleGroupMoreMenu(group.name)"
+            >
+              <Icon name="more" :size="14" />
+            </button>
+            <Menu
+              :open="openGroupMenuName === group.name"
+              :items="groupMenuItems(group)"
+              :label="tr('{0} 更多操作', { 0: group.name })"
+              @select="(item) => onGroupMoreSelect(group, item)"
+              @close="openGroupMenuName = null"
+            />
+          </div>
+          <span class="group-chevron" aria-hidden="true" @click="toggle(group.name)">
+            <Icon name="chevron-down" class="chevron" :size="16" />
+          </span>
+        </div>
         <div v-if="groupTestProgressPct(group.name) != null" class="test-progress-track" aria-hidden="true">
           <span class="test-progress-fill" :style="{ width: `${groupTestProgressPct(group.name)}%` }" />
         </div>
@@ -2517,6 +2924,7 @@ onBeforeUnmount(() => {
             class="node"
             :class="{
               selected: node.selected,
+              'batch-selected': batchSelectMode && batchSelected.has(node.name),
               switching: isNodeSwitching(group.name, node.name),
               favorited: store.isFavoriteNode(group.name, node.name),
               locked: !canPickNode(group),
@@ -2545,8 +2953,8 @@ onBeforeUnmount(() => {
               aria-keyshortcuts="Shift+F10"
               :data-testid="`node-select-${node.name}`"
               @click="onNodeSelectClick(group, node)"
-              @keydown.enter.prevent="pick(group, node)"
-              @keydown.space.prevent="pick(group, node)"
+              @keydown.enter.prevent="onNodeSelectClick(group, node)"
+              @keydown.space.prevent="onNodeSelectClick(group, node)"
             >
               <span class="node-name" :title="nameTitle(node)">
                 <Icon v-if="node.selected && !isSmartGroup(group)" name="check" :size="14" :stroke="2.6" class="node-check" />
@@ -2631,12 +3039,15 @@ onBeforeUnmount(() => {
               :aria-describedby="!kernelRunning && offlineProbe ? 'proxy-test-hint' : undefined"
               :disabled="!canTest || store.testing.value"
               :aria-busy="store.pendingTests.value.has(node.name) || undefined"
-              :title="canTest ? tr('测试延迟') : tr('连接后才能测速')"
+              :title="canTest ? (nodeDelayKind(node) === 'tcping' && nodeDelay(node) ? tr('TCPing 握手延迟：{0}', { 0: nodeDelay(node) }) : tr('测试延迟')) : tr('连接后才能测速')"
               :data-testid="`test-node-${node.name}`"
               @click="store.testNode(node.name)"
             >
               <template v-if="store.pendingTests.value.has(node.name)"><span class="spinner xs" /><span class="sr-only">{{ tr('测速中') }}</span></template>
-              <template v-else-if="nodeDelay(node)">{{ nodeDelay(node) }}</template>
+              <template v-else-if="nodeDelay(node)">
+                <span v-if="nodeDelayKind(node) === 'tcping'" class="delay-kind" data-testid="delay-kind-tcping">TCP</span>
+                {{ nodeDelay(node) }}
+              </template>
               <Icon v-else name="zap" :size="13" class="delay-zap" />
             </button>
             <button
@@ -2778,6 +3189,114 @@ onBeforeUnmount(() => {
       </template>
     </Modal>
 
+    <Modal
+      :open="Boolean(pendingProbeAction)"
+      :title="tr('开启节点探针')"
+      :subtitle="tr('启用后立即继续当前检测')"
+      detent="auto"
+      :before-close="() => !probeEnabling"
+      @close="pendingProbeAction = null"
+    >
+      <div class="probe-enable-modal" data-testid="enable-node-probe-modal">
+        <p class="small">
+          {{ tr('按节点进行服务解锁检测或带宽测速需要先开启节点探针。开启后会在本地配置中注入探测监听并重载内核，不会改变你当前选中的代理节点。') }}
+        </p>
+      </div>
+      <template #footer>
+        <button type="button" class="btn ghost" :disabled="probeEnabling" @click="pendingProbeAction = null">{{ tr('取消') }}</button>
+        <button
+          type="button"
+          class="btn primary"
+          :disabled="probeEnabling"
+          :aria-busy="probeEnabling || undefined"
+          data-testid="confirm-enable-node-probe"
+          @click="confirmEnableNodeProbe"
+        >
+          <span v-if="probeEnabling" class="spinner xs" aria-hidden="true" />
+          {{ tr('开启节点探针并继续') }}
+        </button>
+      </template>
+    </Modal>
+
+    <Modal
+      :open="testConfigOpen"
+      :title="tr('测速模式与 URL')"
+      :subtitle="tr('在代理页直接调整延迟测速方式与测试地址')"
+      detent="auto"
+      :before-close="() => !testConfigSaving"
+      @close="testConfigOpen = false"
+    >
+      <div class="proxy-test-config" data-testid="proxy-test-config-modal">
+        <div class="field">
+          <label>{{ tr('测速模式') }}</label>
+          <Segmented
+            v-model="testConfigMode"
+            :options="TEST_MODE_OPTIONS"
+            size="sm"
+            :label="tr('测速模式')"
+            data-testid="proxy-test-mode"
+          />
+        </div>
+        <div class="field">
+          <label for="proxy-test-url-input">{{ tr('全局测速 URL') }}</label>
+          <input
+            id="proxy-test-url-input"
+            v-model="testConfigUrl"
+            type="url"
+            class="input mono"
+            placeholder="https://www.gstatic.com/generate_204"
+            data-testid="proxy-test-url-input"
+          />
+          <div class="proxy-url-presets">
+            <button
+              v-for="preset in TEST_URL_PRESETS"
+              :key="preset.url"
+              type="button"
+              class="chip-btn"
+              :class="{ active: testConfigUrl.trim() === preset.url }"
+              @click="testConfigUrl = preset.url"
+            >{{ preset.label }}</button>
+          </div>
+        </div>
+        <div v-if="groups.length > 0" class="field">
+          <label for="proxy-group-test-url-input">{{ tr('单组自定义测速 URL（可选）') }}</label>
+          <div class="proxy-group-url-row">
+            <select
+              class="input proxy-group-url-select"
+              :value="testConfigGroup"
+              :aria-label="tr('选择代理组')"
+              data-testid="proxy-group-test-url-select"
+              @change="onTestConfigGroupChange(($event.target as HTMLSelectElement).value)"
+            >
+              <option v-for="item in modeListed" :key="item.name" :value="item.name">{{ item.name }}</option>
+            </select>
+            <input
+              id="proxy-group-test-url-input"
+              v-model="testConfigGroupUrl"
+              type="url"
+              class="input mono"
+              :placeholder="tr('留空使用全局测速 URL')"
+              data-testid="proxy-group-test-url-input"
+            />
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <button type="button" class="btn ghost" :disabled="testConfigSaving" @click="testConfigOpen = false">{{ tr('取消') }}</button>
+        <button
+          type="button"
+          class="btn primary"
+          :disabled="testConfigSaving"
+          :aria-busy="testConfigSaving || undefined"
+          data-testid="proxy-test-config-save"
+          @click="saveTestConfig"
+        >
+          <span v-if="testConfigSaving" class="spinner xs" aria-hidden="true" />
+          {{ tr('保存') }}
+        </button>
+      </template>
+    </Modal>
+
     <NodeShareModal
       v-if="shareNodeName"
       :open="Boolean(shareNodeName)"
@@ -2890,6 +3409,101 @@ onBeforeUnmount(() => {
 .page.proxies .proxies-toolbar .search input {
   flex: 1;
   min-width: 0;
+}
+.page.proxies .proxy-direct-tools {
+  display: inline-flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.page.proxies .proxy-direct-tools .tool-icon-btn {
+  width: var(--control-h-sm);
+  height: var(--control-h-sm);
+  color: var(--text-2);
+}
+.page.proxies .proxy-direct-tools .tool-icon-btn:hover:not(:disabled) {
+  color: var(--text);
+}
+.page.proxies .proxy-view-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-control);
+  background: var(--control-track);
+}
+.page.proxies .proxy-view-btn {
+  width: calc(var(--control-h-sm) - 4px);
+  height: calc(var(--control-h-sm) - 4px);
+  border-radius: calc(var(--radius-control) - 2px);
+  color: var(--text-3);
+}
+.page.proxies .proxy-view-btn.active {
+  background: var(--surface);
+  color: var(--accent-ink);
+  box-shadow: var(--shadow-sm);
+}
+.page.proxies .proxy-test-url-btn {
+  gap: 5px;
+  max-width: 170px;
+  height: var(--control-h-sm);
+  padding-inline: 8px;
+  color: var(--text-2);
+  font-size: var(--type-caption);
+}
+.page.proxies .proxy-test-url-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.page.proxies .proxy-auto-groups-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: var(--segment-h-sm);
+  padding: 0 9px;
+  border-radius: var(--radius-control);
+  font-size: var(--type-caption);
+}
+.page.proxies .batch-bandwidth-bar {
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  background: var(--accent-tint);
+}
+.page.proxies .batch-bandwidth-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.probe-enable-modal p {
+  margin: 0;
+  color: var(--text-2);
+  line-height: 1.55;
+}
+.proxy-test-config {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.proxy-url-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.proxy-group-url-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 160px) minmax(0, 1fr);
+  gap: 8px;
+}
+@media (max-width: 560px) {
+  .proxy-group-url-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 .page.proxies .search-match-count {
   flex: none;
@@ -3160,14 +3774,11 @@ onBeforeUnmount(() => {
   background: var(--accent-soft);
   color: var(--accent-ink);
 }
-/* A single sticky row on wide windows. Give filters their own line when in use. */
-@container main (min-width: 860px) {
-  .page.proxies .proxies-toolbar:not(:has(.proxy-filter-drawer, .proxy-active-filter-pill)) .search {
-    flex: 0 1 320px;
-  }
-  .page.proxies .proxies-toolbar:not(:has(.proxy-filter-drawer, .proxy-active-filter-pill)) .proxy-group-nav-row {
-    flex: 1 1 0;
-    margin-left: var(--space-3);
+/* Keep toolbar to at most two clean strips: search + direct tools, then group nav (R3). */
+@container main (min-width: 1120px) {
+  .page.proxies .proxies-toolbar .search {
+    flex: 1 1 220px;
+    max-width: 340px;
   }
 }
 .page.proxies .group-pill {
@@ -3230,10 +3841,12 @@ onBeforeUnmount(() => {
   transition: width var(--dur-base) var(--ease);
 }
 
-/* Group headers stay visible while scrolling through a long list. */
+/* Frameless proxy groups: headers and node grids sit directly on the canvas (R1, R3). */
 .page.proxies .group {
   padding: 0;
-  overflow: clip;
+  border-radius: 0;
+  background: transparent;
+  overflow: visible;
 }
 .page.proxies .group.located {
   animation: proxy-locate 1.6s var(--ease) both;
@@ -3244,18 +3857,25 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 4px 8px;
-  background: var(--surface);
+  padding: 4px 0;
+  background: transparent;
+  border-bottom: 1px solid var(--separator);
 }
-.page.proxies .group.open .group-head {
-  position: sticky;
-  top: var(--toolbar-h, 0px);
-  z-index: 3;
-  background: var(--table-head);
-  border-bottom: 1px solid var(--table-row);
+.page.proxies .group-head-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
 }
-.compact .page.proxies .group.open .group-head {
-  top: calc(var(--safe-top) + var(--toolbar-h, 0px));
+.page.proxies .group-more {
+  color: var(--text-3);
+}
+.page.proxies .delay-kind {
+  margin-right: 3px;
+  font-size: max(var(--font-min), 10px);
+  font-weight: 640;
+  letter-spacing: 0.02em;
+  opacity: 0.78;
 }
 .page.proxies .group-toggle {
   display: flex;
@@ -3501,13 +4121,13 @@ onBeforeUnmount(() => {
 /* Leave the full first line to the route when translated actions need more space. */
 @container main (max-width: 899px) {
   .page.proxies .group-head:has(.group-pill-actions > :not(:only-child)) {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto auto auto;
-    row-gap: 0;
+    display: flex;
+    flex-wrap: wrap;
+    row-gap: 2px;
   }
-  .page.proxies .group-head .group-pill-actions {
-    grid-column: 1 / -1;
-    grid-row: 2;
+  .page.proxies .group-head:has(.group-pill-actions > :not(:only-child)) .group-pill-actions {
+    flex: 1 1 100%;
+    order: 3;
     justify-content: flex-end;
     flex-wrap: wrap;
   }
@@ -3572,59 +4192,59 @@ onBeforeUnmount(() => {
   cursor: default;
 }
 .compact .page.proxies .group-head {
-  display: block;
-  padding: 4px 6px 4px 4px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 0;
 }
 .compact .page.proxies .group-toggle {
-  width: 100%;
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
   gap: 10px;
-  min-height: 60px;
-  padding: 6px 8px;
+  min-height: 54px;
+  padding: 6px 4px;
 }
 .compact .page.proxies .group-head:has(.group-pill-actions) .group-toggle {
-  min-height: 58px;
+  min-height: 52px;
   padding-bottom: 4px;
 }
 .compact .page.proxies .group-title {
   gap: 2px;
 }
 .compact .page.proxies .group-name {
-  min-height: 24px;
-  padding-right: 92px;
+  min-height: 22px;
 }
 .compact .page.proxies .group-name:has(.fixed-tag) .group-health {
   display: none;
 }
-.compact .page.proxies .group-head:not(:has(.group-pin)) .group-name {
-  padding-right: 58px;
-}
 .compact .page.proxies .group-now {
-  min-height: 24px;
+  min-height: 22px;
   gap: 6px;
+}
+.compact .page.proxies .group-head-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
 }
 .compact .page.proxies .group-pin,
 .compact .page.proxies .group-test,
+.compact .page.proxies .group-more,
 .compact .page.proxies .group-chevron {
-  position: absolute;
-  top: 8px;
-  z-index: 1;
+  position: relative;
   height: 32px;
   min-height: 32px;
 }
 .compact .page.proxies .group-chevron {
-  right: 6px;
   width: 24px;
 }
 .compact .page.proxies .group-pin,
-.compact .page.proxies .group-test {
+.compact .page.proxies .group-test,
+.compact .page.proxies .group-more {
   width: 32px;
   min-width: 32px;
-}
-.compact .page.proxies .group-test {
-  right: 32px;
-}
-.compact .page.proxies .group-pin {
-  right: 66px;
 }
 .compact .page.proxies .group-pin::after,
 .compact .page.proxies .group-test::after {
@@ -3633,12 +4253,14 @@ onBeforeUnmount(() => {
   inset: -6px -2px -1px -2px;
 }
 .compact .page.proxies .group-pill-actions {
+  flex: 1 1 100%;
+  order: 3;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
-  margin: 0 8px 0 40px;
+  margin: 0 4px 2px 34px;
 }
 .compact .page.proxies .group-pill-actions :is(.group-retest-failed, .group-fastest, .group-unfix) {
   position: relative;
@@ -3657,9 +4279,9 @@ onBeforeUnmount(() => {
 /* ───────────── Nodes (strictly synced with ProxyNodeGrid NODE_ROW height) ───────────── */
 .page.proxies .nodes {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(296px, 36cqi, var(--node-min))), 1fr));
-  padding: var(--space-4);
-  background: var(--surface);
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--node-min)), 1fr));
+  padding: 10px 0 4px;
+  background: transparent;
 }
 .page.proxies .nodes.list,
 .compact .page.proxies .nodes:not(.dense) {
@@ -3668,15 +4290,14 @@ onBeforeUnmount(() => {
 }
 .compact .page.proxies .nodes.dense {
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  /* Reserve 132px for three actions per tile, plus borders and the gutter. */
-  padding: 8px clamp(0px, calc(50% - 138px), 10px);
+  padding: 8px 0;
 }
 .page.proxies .node-grid-header {
   padding-top: 2px;
 }
 .page.proxies .nodes.list > .node-grid-header,
 .compact .page.proxies .nodes:not(.dense) > .node-grid-header {
-  padding: 10px 16px 6px;
+  padding: 10px 4px 6px;
 }
 
 .page.proxies .node {
@@ -3691,6 +4312,10 @@ onBeforeUnmount(() => {
   background: var(--surface);
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease);
+}
+.page.proxies .node.batch-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
 .page.proxies .node.locked {
   cursor: default;

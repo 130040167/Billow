@@ -574,7 +574,9 @@ describe('HomeView one-screen layout (R3)', () => {
     for (const id of ['power', 'hero-node-pill', 'mode-segmented']) {
       expect(card().find(`[data-testid="${id}"]`).exists()).toBe(true)
     }
-    expect(wrapper.find('[data-testid="mobile-profile-trigger"]').exists()).toBe(true)
+    // Desktop removes the redundant top-right profile pill; switching lives once inside profile-card (R2).
+    expect(wrapper.find('[data-testid="mobile-profile-trigger"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="home-profile-switch"]').exists()).toBe(true)
     // The sidebar already carries the brand on desktop, so the page is titled by its place.
     expect(wrapper.find('.large-title-header h1').text()).toBe('首页')
 
@@ -635,7 +637,7 @@ describe('HomeView one-screen layout (R3)', () => {
     expect(css).toMatch(/\n\.home-grid\s*\{[^}]*align-items:\s*start/s)
   })
 
-  it('lists at most five groups on Home and expands the rest in place', async () => {
+  it('lists at most five secondary groups on Home without repeating primaryNode and expands the rest in place', async () => {
     const { wrapper, store } = await mountHome()
     const base = store.snapshot.value.node_catalog.find((group) => group.kind === 'manual' && !group.hidden)!
     store.snapshot.value = {
@@ -643,12 +645,15 @@ describe('HomeView one-screen layout (R3)', () => {
       node_catalog: Array.from({ length: 7 }, (_, index) => ({ ...base, name: `组 ${index + 1}` })),
     }
     await flushPromises()
+    // 组 1 is shown in hero-node-pill; the 6 remaining groups show 5 + expand 1 (zero duplication, R2).
+    expect(wrapper.get('[data-testid="hero-node-pill"]').text()).toContain('组 1')
     const rows = () => wrapper.findAll('[data-testid="groups-card"] .group-row')
     expect(rows()).toHaveLength(5)
+    expect(rows().map((r) => r.attributes('data-group'))).not.toContain('组 1')
     const expand = wrapper.find('[data-testid="home-groups-expand"]')
-    expect(expand.text()).toContain('2')
+    expect(expand.text()).toContain('1')
     await expand.trigger('click')
-    expect(rows()).toHaveLength(7)
+    expect(rows()).toHaveLength(6)
   })
 })
 
@@ -743,7 +748,8 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
       expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(false)
       expect(wrapper.text()).not.toMatch(/活动连接|网络检测|带宽测速|DNS 查询|连接排障|按配置中的规则分流|峰值|本次|128 MB|1\.19\.17/)
     }
-    expect(statusStack.classes()).toContain('setup')
+    // Zero layout shift between disconnected and connected: no .setup class reordering takeover switches (R2).
+    expect(statusStack.classes()).not.toContain('setup')
     expect(telemetry.find('[data-testid="telemetry-idle"]').exists()).toBe(false)
     onlyConnection()
     await wrapper.find('[data-testid="power"]').trigger('click')
@@ -755,13 +761,15 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
     onlyConnection()
     expect(exitSpy).not.toHaveBeenCalled()
 
-    // home.css abolishes wispy --hero-glow washes and scrolling backdrop-filter overhead,
+    // home.css abolishes wispy --hero-glow washes, scrolling backdrop-filter overhead, and setup display:contents jump,
     // honors >=44pt mobile touch targets,
     // and separates live traffic from the node switch on narrow screens.
     const { readFileSync } = await import('node:fs')
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
     expect(css).not.toContain('var(--hero-glow)')
     expect(css).not.toContain('backdrop-filter')
+    expect(css).not.toContain('.home-connect.setup')
+    expect(css).not.toMatch(/\.home-connect[^{]*\.home-control-center[^{]*\{[^}]*display:\s*contents/)
     expect(css).toMatch(/\.compact \.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
     expect(css).toMatch(/\n\.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
     expect(css).toMatch(/\.compact \.home-telemetry-live\s*\{[^}]*border-top: 1px solid var\(--separator\)/s)
@@ -949,10 +957,10 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
       ...store.snapshot.value,
       node_catalog: Array.from({ length: 18 }, (_, index) => ({
         ...base,
-        name: index === 0 ? longGroup : `组 ${index + 1}`,
-        now: index === 0 ? longNode : base.now,
-        nodes: index === 0 ? [...base.nodes, { ...base.nodes[0]!, name: longNode }] : base.nodes,
-        icon: index < 2 ? icon : null,
+        name: index === 1 ? longGroup : `组 ${index + 1}`,
+        now: index <= 1 ? longNode : base.now,
+        nodes: index <= 1 ? [...base.nodes, { ...base.nodes[0]!, name: longNode }] : base.nodes,
+        icon: index < 3 ? icon : null,
       })),
     }
     await flushPromises()
@@ -960,7 +968,7 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
     expect(wrapper.find('[data-testid="home-group-list"]').classes()).not.toContain('home-group-rail')
     const rows = wrapper.findAll('[data-testid="groups-card"] .group-row')
     expect(rows).toHaveLength(3)
-    // Config icons render their own image on a clean plate; built-in glyphs stay styled cleanly.
+    // Primary group (组 1) is in hero-node-pill; secondary rows start at index 1 without duplication (R2).
     expect(rows[0]!.find('.group-row-icon').classes()).toContain('has-icon')
     expect(rows[0]!.find('.group-row-icon img.group-icon-img').attributes('src')).toBe(icon)
     expect(rows[2]!.find('.group-row-icon').classes()).not.toContain('has-icon')
@@ -990,10 +998,11 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
 
     const card = wrapper.find('[data-testid="groups-card"]')
     expect(card.find('[data-testid="home-group-list"]').classes()).not.toContain('home-group-rail')
+    // Pinned group (组 6) is promoted to primaryNode without repeating in the group list below (R2).
+    expect(wrapper.get('[data-testid="hero-node-pill"]').text()).toContain('组 6')
     const rows = card.findAll('.group-row')
     expect(rows).toHaveLength(3)
-    // Pinned groups lead the list.
-    expect(rows.map((row) => row.attributes('data-group'))).toEqual(['组 6', '组 1', '组 2'])
+    expect(rows.map((row) => row.attributes('data-group'))).toEqual(['组 1', '组 2', '组 3'])
     for (const row of rows) {
       expect(row.find('[data-testid="home-group-now"]').exists()).toBe(true)
       expect(row.find('.group-pin-btn').exists()).toBe(false)
@@ -1027,14 +1036,15 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
     expect(card.findAll('[data-testid="home-group-delay"]').every((delay) => delay.text() !== '—')).toBe(true)
   })
 
-  it('keeps desktop 5-group list, pins, and expand row alongside the unified smooth sqrt TrafficChart', async () => {
+  it('keeps desktop 5-group secondary list, pins, and expand row alongside the unified smooth sqrt TrafficChart', async () => {
     const { wrapper, store } = await mountHome()
     expect(wrapper.find('.page.home').classes()).not.toContain('home-soft')
     sevenGroups(store)
     await flushPromises()
+    expect(wrapper.get('[data-testid="hero-node-pill"]').text()).toContain('组 1')
     expect(wrapper.findAll('[data-testid="groups-card"] .group-row')).toHaveLength(5)
     expect(wrapper.find('[data-testid="home-group-list"]').classes()).not.toContain('home-group-rail')
-    expect(wrapper.find('[data-testid="pin-group-组 1"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="pin-group-组 2"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="home-groups-expand"]').exists()).toBe(true)
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
@@ -1070,10 +1080,11 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
     }
     await flushPromises()
 
+    // 节点选择 is rendered once in hero-node-pill; secondary groups render in groups-card without empty placeholders.
+    expect(wrapper.get('[data-testid="hero-node-pill"]').text()).toContain('节点选择')
+    expect(wrapper.get('[data-testid="hero-node-pill"]').text()).toContain('香港 01')
     const card = wrapper.find('[data-testid="groups-card"]')
-    const manualRow = card.find('[data-group="节点选择"]')
-    expect(manualRow.find('.group-row-name').text()).toBe('节点选择')
-    expect(manualRow.find('[data-testid="home-group-now"]').text()).toContain('香港 01')
+    expect(card.find('[data-group="节点选择"]').exists()).toBe(false)
 
     for (const emptyName of ['自动选择', '故障转移']) {
       const row = card.find(`[data-group="${emptyName}"]`)
@@ -1113,10 +1124,10 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
     }
     await flushPromises()
 
+    expect(wrapper.get('[data-testid="hero-node-pill"]').text()).toContain('节点选择')
+    expect(wrapper.get('[data-testid="hero-node-pill"]').text()).toContain('香港 01')
     const card = wrapper.find('[data-testid="groups-card"]')
-    const manualRow = card.find('[data-group="节点选择"]')
-    expect(manualRow.find('.group-row-name').text()).toBe('节点选择')
-    expect(manualRow.find('[data-testid="home-group-now"]').text()).toContain('香港 01')
+    expect(card.find('[data-group="节点选择"]').exists()).toBe(false)
 
     for (const emptyName of ['自动选择', '故障转移']) {
       const row = card.find(`[data-group="${emptyName}"]`)
@@ -1365,5 +1376,87 @@ describe('HomeView restrained Tailscale linkage (R7)', () => {
     await settle(600)
     await disableP
     expect(wrapper.find('[data-testid="home-tailscale-row"]').exists()).toBe(false)
+  })
+})
+
+describe('HomeView R2 upgrades: live connections, session totals, quick retest and mobile short-screen flow', () => {
+  it('shows clickable active connections count and session cumulative traffic only when connected and non-zero', async () => {
+    const { wrapper, store } = await mountHome()
+
+    // Disconnected: live meta hidden.
+    expect(wrapper.find('[data-testid="home-active-connections"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="home-session-total"]').exists()).toBe(false)
+
+    // Connected with zero cumulative traffic: shows active connections, omits session total.
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connection_total: 14,
+      download_total: 0,
+      upload_total: 0,
+    }
+    await flushPromises()
+
+    const connBtn = wrapper.get('[data-testid="home-active-connections"]')
+    expect(connBtn.text()).toContain('14')
+    expect(wrapper.find('[data-testid="home-session-total"]').exists()).toBe(false)
+
+    // Non-zero cumulative traffic appears cleanly inline.
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      download_total: 1024 * 1024 * 12,
+      upload_total: 1024 * 512,
+    }
+    await flushPromises()
+    const total = wrapper.get('[data-testid="home-session-total"]')
+    expect(total.text()).toContain('12')
+    expect(total.text()).toContain('512')
+
+    // Clicking active connections jumps straight to ConnectionsView.
+    await connBtn.trigger('click')
+    expect(store.page.value).toBe('connections')
+  })
+
+  it('retests current exit node and individual secondary groups in place without opening NodePickerModal', async () => {
+    const { wrapper, store } = await mountHome()
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+
+    const testNodeSpy = vi.spyOn(store, 'testNode').mockResolvedValue(undefined as never)
+    const testGroupSpy = vi.spyOn(store, 'testGroup').mockResolvedValue(undefined as never)
+
+    await wrapper.get('[data-testid="home-retest-primary"]').trigger('click')
+    await flushPromises()
+    expect(testNodeSpy).toHaveBeenCalledTimes(1)
+    expect(document.querySelector('[data-testid="home-node-picker"]')).toBeNull()
+
+    const secondaryGroupBtn = wrapper.find('[data-testid^="home-test-group-"]')
+    expect(secondaryGroupBtn.exists()).toBe(true)
+    const groupName = secondaryGroupBtn.attributes('data-testid')!.replace('home-test-group-', '')
+    await secondaryGroupBtn.trigger('click')
+    await flushPromises()
+    expect(testGroupSpy).toHaveBeenCalledWith(groupName)
+    expect(document.querySelector('[data-testid="home-node-picker"]')).toBeNull()
+  })
+
+  it('avoids absolute-positioning chart header over live rates on short mobile viewports and keeps single profile switcher on desktop', async () => {
+    const { readFileSync } = await import('node:fs')
+    const homeCss = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
+    const shortBlock = homeCss.slice(homeCss.indexOf('@media (max-height: 800px)'))
+    const endOfShort = shortBlock.indexOf('\n}\n')
+    expect(shortBlock.slice(0, endOfShort)).not.toContain('position: absolute')
+    expect(shortBlock.slice(0, endOfShort)).not.toContain('opacity: 0')
+
+    // Desktop opens profile sheet from single profile-card switcher; compact keeps header pill.
+    const desktop = await mountHome({}, false)
+    expect(desktop.wrapper.find('[data-testid="mobile-profile-trigger"]').exists()).toBe(false)
+    await desktop.wrapper.get('[data-testid="home-profile-switch"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="home-profile-sheet"]')).not.toBeNull()
+
+    const mobile = await mountHome({}, true)
+    expect(mobile.wrapper.find('[data-testid="mobile-profile-trigger"]').exists()).toBe(true)
+    expect(mobile.wrapper.find('[data-testid="home-profile-switch"]').exists()).toBe(false)
   })
 })
