@@ -241,6 +241,9 @@ defineExpose({ focusRow })
   flex-direction: column;
   gap: 8px;
   min-width: 0;
+  /* The fold button after the table can otherwise pull a reader to the new
+     bottom when a live refresh appends rows while returning from detail. */
+  overflow-anchor: none;
 }
 
 .ranking-controls {
@@ -272,10 +275,11 @@ defineExpose({ focusRow })
   align-self: center;
 }
 
-/* Windowing swaps rows for spacers of the same height. Anchored to one of those
-   rows, the browser would move the scroll position along with every swap. */
 .traffic-table {
-  overflow-anchor: none;
+  border: 1px solid var(--table-frame);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  overflow: hidden;
 }
 
 /* Narrow first: name and total on one line, the split below. A wide dialog turns it into columns. */
@@ -298,8 +302,8 @@ defineExpose({ focusRow })
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   gap: 4px 12px;
-  padding: 9px 0;
-  border-bottom: 1px solid var(--separator);
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--table-row);
 }
 
 /* Hidden rather than removed: every row is equally high, whichever of them are in the page. */
@@ -467,7 +471,8 @@ button.traffic-label-text:focus-visible {
 
   .traffic-table th {
     padding: 6px 8px;
-    border-bottom: 1px solid var(--separator);
+    background: var(--table-head);
+    border-bottom: 1px solid var(--table-frame);
     color: var(--text-3);
     font-size: var(--text-xs);
     font-weight: 600;
@@ -485,7 +490,11 @@ button.traffic-label-text:focus-visible {
 
   .traffic-table tr[data-key] td {
     padding: 8px;
-    border-bottom: 1px solid var(--separator);
+    border-bottom: 1px solid var(--table-row);
+  }
+
+  .traffic-table tr > :is(th, td) + :is(th, td) {
+    border-inline-start: 1px solid var(--table-column);
   }
 
   .traffic-table tr[data-key]:last-child td {

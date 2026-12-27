@@ -1,20 +1,25 @@
-<script setup lang="ts">import { tr } from '../lib/i18n'
+<script setup lang="ts">
+import { t, tr } from '../lib/i18n'
 
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch, type Ref } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import EmptyState from '../components/EmptyState.vue'
+import GeoUpdateReport from '../components/GeoUpdateReport.vue'
 import HighlightText from '../components/HighlightText.vue'
 import Icon from '../components/Icon.vue'
 import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import Modal from '../components/Modal.vue'
+import NodeNameParts from '../components/NodeNameParts.vue'
 import PageToolbar from '../components/PageToolbar.vue'
 import Segmented from '../components/Segmented.vue'
+import SubscriptionUsage from '../components/SubscriptionUsage.vue'
 import Toggle from '../components/Toggle.vue'
 import Skeleton from '../components/Skeleton.vue'
-import { delayText, delayTone, formatBytes, formatDate, formatRelative, protocolLabel, protocolSearchTerms, usagePercent } from '../lib/format'
+import { delayText, delayTone, formatBytes, formatRelative, protocolLabel, protocolSearchTerms } from '../lib/format'
 import { geoFailure, geoKeys, geoOrigin, geoUrlError, originLabel, type GeoKey, type GeoOrigin, type GeoUpdate } from '../lib/geo'
 import { runPool } from '../lib/pool'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
+import { nodeNameTails, splitNodeName } from '../lib/ui/nodeName'
 import { useWindowedRows } from '../lib/ui/windowedRows'
 import { useVirtualList } from '../lib/ui/virtual'
 import {
@@ -32,21 +37,6 @@ const store = useStore()
 const snap = computed(() => store.snapshot.value)
 const connectionBack = inject<(() => void) | null>('connectionBack', null)
 const ruleBack = inject<(() => void) | null>('ruleBack', null)
-const mobileBackBar = inject<Ref<boolean> | null>('mobileBackBar', null)
-const backBarTargetExists = ref(
-  typeof document !== 'undefined' && Boolean(document.getElementById('mobile-back-actions')),
-)
-watch(
-  () => [props.compact, mobileBackBar?.value] as const,
-  () => {
-    backBarTargetExists.value =
-      typeof document !== 'undefined' && Boolean(document.getElementById('mobile-back-actions'))
-  },
-  { flush: 'post' },
-)
-const useMobileBackActions = computed(() =>
-  Boolean(props.compact && mobileBackBar?.value && backBarTargetExists.value),
-)
 
 function closeProviderDetail() {
   const closedName = detail.value?.row.name ?? null
@@ -89,7 +79,7 @@ interface RowProgress {
   state: RowState
   action: Action
   reason: string | null
-  at: number | null
+  retrying?: boolean
 }
 
 interface BatchState {
@@ -118,11 +108,16 @@ const providerFilter = ref<ProviderFilter>('all')
 const needle = computed(() => query.value.trim().toLowerCase())
 const queryTokens = computed(() => splitQueryTokens(query.value))
 const isFiltered = computed(() => Boolean(needle.value) || providerFilter.value !== 'all')
-const failedTotal = computed(() => providers.value.filter((row) => stateOf(row)?.state === 'error').length)
+const canFilter = computed(() => snap.value.kernel_running && providers.value.length > 0)
+// Keep the row and the error count in the Issues view until the retry finishes.
+const needsAttention = (row: ProviderRow) => stateOf(row)?.state === 'error' || stateOf(row)?.retrying
+const failedTotal = computed(() =>
+  providers.value.filter(needsAttention).length + Number(geoNeedsAttention.value),
+)
 const PROVIDER_FILTER_OPTIONS = computed(() => [
   { id: 'all' as const, label: tr('全部') },
-  { id: 'proxy' as const, label: tr('代理集') },
-  { id: 'rule' as const, label: tr('规则集') },
+  { id: 'proxy' as const, label: props.compact ? tr('代理') : tr('代理集'), accessibleLabel: tr('代理集') },
+  { id: 'rule' as const, label: props.compact ? tr('规则') : tr('规则集'), accessibleLabel: tr('规则集') },
   { id: 'failed' as const, label: failedTotal.value > 0 ? `${tr('异常')} (${failedTotal.value})` : tr('异常') },
 ])
 const matchesQuery = (row: ProviderRow) =>
@@ -130,16 +125,17 @@ const matchesQuery = (row: ProviderRow) =>
 const matchesFilter = (row: ProviderRow) => {
   if (providerFilter.value === 'proxy' && row.kind !== 'proxy') return false
   if (providerFilter.value === 'rule' && row.kind !== 'rule') return false
-  if (providerFilter.value === 'failed' && stateOf(row)?.state !== 'error') return false
+  if (providerFilter.value === 'failed' && !needsAttention(row)) return false
   return true
 }
 const matches = (row: ProviderRow) => matchesFilter(row) && matchesQuery(row)
 const sections = computed(() => [
-  { kind: 'proxy' as const, get title() { return tr('代理集') }, all: proxySets.value, rows: proxySets.value.filter(matches) },
+  { kind: 'proxy' as const, get title() { return props.compact ? t('resources.proxyShort') : tr('代理集') }, all: proxySets.value, rows: proxySets.value.filter(matches) },
   { kind: 'rule' as const, get title() { return tr('规则集') }, all: ruleSets.value, rows: ruleSets.value.filter(matches) },
 ])
-const visibleCount = computed(() => sections.value.reduce((sum, section) => sum + section.rows.length, 0))
-const noMatch = computed(() => isFiltered.value && providers.value.length > 0 && visibleCount.value === 0 && !showGeoCard.value)
+// GEO counts as one result, including when a filename is the only hit.
+const visibleCount = computed(() => sections.value.reduce((sum, section) => sum + section.rows.length, Number(showGeoCard.value)))
+const noMatch = computed(() => canFilter.value && isFiltered.value && visibleCount.value === 0)
 
 function resetFilters() {
   query.value = ''
@@ -189,8 +185,8 @@ const isInline = (row: ProviderRow) => row.vehicle.toLowerCase().includes('inlin
 
 const keyOf = (row: ProviderRow) => `${row.kind}:${row.name}`
 const stateOf = (row: ProviderRow) => progress[keyOf(row)] ?? null
-const fruitless = (row: ProviderRow) => stateOf(row)?.state === 'pending'
-const rowBusy = (row: ProviderRow) => fruitless(row) || batchState[row.kind].running
+const isPending = (row: ProviderRow) => stateOf(row)?.state === 'pending'
+const rowBusy = (row: ProviderRow) => isPending(row) || batchState[row.kind].running
 const hasPendingInKind = (kind: 'proxy' | 'rule') =>
   Object.entries(progress).some(([key, value]) => key.startsWith(`${kind}:`) && value.state === 'pending')
 const sectionBusy = (kind: 'proxy' | 'rule') =>
@@ -239,13 +235,13 @@ async function load(quiet = false) {
 }
 
 async function act(row: ProviderRow, action: Action, quiet = false, expectedEpoch = batchEpoch) {
-  if (fruitless(row)) return false
+  if (isPending(row)) return false
   const key = keyOf(row)
-  progress[key] = { state: 'pending', action, reason: null, at: null }
+  progress[key] = { state: 'pending', action, reason: null, retrying: stateOf(row)?.state === 'error' }
   try {
     await store.backend.providerAction(row.kind, row.name, action)
     if (disposed || expectedEpoch !== batchEpoch) return false
-    progress[key] = { state: 'success', action, reason: null, at: Date.now() }
+    progress[key] = { state: 'success', action, reason: null }
     if (!quiet) {
       store.toast(action === 'update' ? tr('{0} 已更新', { 0: row.name }) : tr('{0} 健康检查完成', { 0: row.name }), 'success')
     }
@@ -253,14 +249,14 @@ async function act(row: ProviderRow, action: Action, quiet = false, expectedEpoc
   } catch (err) {
     if (disposed || expectedEpoch !== batchEpoch) return false
     const reason = err instanceof Error ? err.message : String(err)
-    progress[key] = { state: 'error', action, reason, at: null }
+    progress[key] = { state: 'error', action, reason }
     if (!quiet) store.toast(`${row.name}：${reason}`, 'error')
     return false
   }
 }
 
 async function single(row: ProviderRow, action: Action): Promise<boolean> {
-  if (!snap.value.kernel_running || rowBusy(row)) return false
+  if (!snap.value.kernel_running || rowBusy(row) || (action === 'update' && isInline(row))) return false
   const epoch = batchEpoch
   const ok = await act(row, action, false, epoch)
   if (disposed || epoch !== batchEpoch) return false
@@ -273,11 +269,12 @@ async function single(row: ProviderRow, action: Action): Promise<boolean> {
 async function runDetailAction(action: Action) {
   const row = detail.value?.row
   if (!row) return
+  const version = detailVersion
   const ok = await single(row, action)
-  if (!ok || disposed) return
+  if (!ok || disposed || detailVersion !== version) return
   const current = detail.value?.row
   if (current && current.kind === row.kind && current.name === row.name) {
-    await openDetail(current)
+    await openDetail(providers.value.find((item) => keyOf(item) === keyOf(current)) ?? current, true)
   }
 }
 
@@ -420,27 +417,27 @@ watch(geoSheet, (sheet, _, onCleanup) => {
   onCleanup(() => observer.disconnect())
 })
 const geoSettings = computed(() => snap.value.settings)
-const geoMissing = computed(() => geoFiles.value.filter((file) => !file.exists).length)
+const missingFiles = computed(() => geoFiles.value.filter((file) => !file.exists))
+const geoNeedsAttention = computed(() =>
+  missingFiles.value.length > 0 || geoError.value || activationFailed.value ||
+  Object.values(geoStatus).some((status) => status.sync === 'failed'),
+)
 const geoLatest = computed(() =>
   geoFiles.value.reduce<number | null>((latest, file) => (file.exists && file.modified_ms && (!latest || file.modified_ms > latest) ? file.modified_ms : latest), null),
 )
-/** One plain sentence instead of four cards: ready or not, how fresh, and whether it maintains itself. */
 const geoSummary = computed(() => {
   if (!geoFiles.value.length) return tr('分流规则依赖的地域与域名数据')
-  const parts = [
-    geoMissing.value ? tr('{0} 个尚未下载', { 0: geoMissing.value }) : tr('全部就绪'),
-  ]
-  if (geoLatest.value) parts.push(tr('{0}更新', { 0: formatRelative(geoLatest.value) }))
-  parts.push(geoSettings.value.geo_auto_update ? tr('自动更新') : tr('手动更新'))
+  const missing = missingFiles.value
+  if (missing.length) return tr('{0} 未下载', { 0: missing.map((file) => file.label).join('、') })
+  const parts = [tr('全部就绪')]
+  if (geoLatest.value) parts.push(tr('{0}更新', { 0: formatRelative(geoLatest.value, Date.now(), 'narrow') }))
   return parts.join(' · ')
 })
-/**
- * GEO data is not a provider: it belongs to the unfiltered view, shows under
- * 异常 only when it needs attention, and survives a search only if the query names it.
- */
 const showGeoCard = computed(() => {
+  // When the kernel stops or loading fails, hidden filters must not hide GEO.
+  if (!canFilter.value) return true
   if (providerFilter.value === 'proxy' || providerFilter.value === 'rule') return false
-  if (providerFilter.value === 'failed' && geoMissing.value === 0 && !geoError.value) return false
+  if (providerFilter.value === 'failed' && !geoNeedsAttention.value && !geoBusy.value) return false
   if (!queryTokens.value.length) return true
   const haystack = ['geo', tr('GEO 数据库'), ...geoFiles.value.flatMap((file) => [file.label, file.file])].join(' ')
   return matchesTokens(haystack, queryTokens.value)
@@ -452,6 +449,10 @@ const geodataModeId = computed(() => {
 })
 const shownGeoFiles = computed(() => geoFiles.value.filter(
   (file): file is GeoFile & { key: GeoKey } => geoKeys.some((key) => key === file.key),
+))
+// File sizes live in settings. Surface individual files on a search or update.
+const geoResults = computed(() => shownGeoFiles.value.filter((file) =>
+  geoStatus[file.key] || (canFilter.value && queryTokens.value.length && matchesTokens([file.label, file.file].join(' '), queryTokens.value)),
 ))
 const rustGeoLoader = computed(() => store.displayedKernel.value.id === 'rust')
 const geodataLoaderId = computed(() => geoSettings.value.geodata_loader ?? '')
@@ -620,6 +621,7 @@ async function upgradeGeo(keys: GeoKey[] = geoKeys, jsdelivrOnce = false) {
 // ── Provider detail sheet ──
 const detail = shallowRef<{ row: ProviderRow; data: ProviderDetail | null; error: string | null } | null>(null)
 const detailQuery = ref('')
+const detailSearchLabel = computed(() => detail.value?.row.kind === 'proxy' ? tr('搜索节点、协议或 UDP') : tr('搜索规则'))
 const detailNeedle = computed(() => detailQuery.value.trim().toLowerCase())
 const detailTokens = computed(() => splitQueryTokens(detailQuery.value))
 const detailProxies = computed(() => {
@@ -629,6 +631,7 @@ const detailProxies = computed(() => {
     matchesTokens(`${row.name} ${protocolSearchTerms(row.node_type).join(' ')} ${row.tags.join(' ')}`, detailTokens.value),
   )
 })
+const detailNameTail = computed(() => nodeNameTails(detail.value?.data?.proxies.map((proxy) => proxy.name) ?? []))
 const proxyList = ref<HTMLElement | null>(null)
 const { rows: proxyRows, before: proxyBefore, after: proxyAfter, enabled: windowProxies, onTab: tabProxy } = useWindowedRows(
   detailProxies, proxyList, { height: 60, parent: '.modal-body' },
@@ -678,6 +681,7 @@ const detailRulesVirtual = useVirtualList(
   computed(() => detailRules.value.length),
   DETAIL_RULE_ROW,
   10,
+  detailRulesScroller,
 )
 const visibleDetailRules = computed(() =>
   detailRules.value.slice(detailRulesVirtual.window.value.start, detailRulesVirtual.window.value.end),
@@ -698,9 +702,9 @@ function ruleFormat(row: ProviderRow): string {
   return row.format.replace(/Rule$/, '').toUpperCase()
 }
 
-async function openDetail(row: ProviderRow) {
+async function openDetail(row: ProviderRow, keepSearch = false) {
   const version = ++detailVersion
-  detailQuery.value = ''
+  if (!keepSearch) detailQuery.value = ''
   detailRulesVirtual.reset(detailRulesScroller.value)
   detail.value = { row, data: null, error: null }
   try {
@@ -757,7 +761,7 @@ watch(
     batchState.rule = { running: false, action: null, done: 0, total: 0 }
     detail.value = null
     providers.value = []
-    providerFilter.value = 'all'
+    resetFilters()
     for (const key of Object.keys(progress)) delete progress[key]
     if (running) {
       void load()
@@ -786,23 +790,20 @@ onMounted(() => {
 
 <template>
   <div class="page resources">
-    <Teleport v-if="useMobileBackActions && snap.kernel_running" to="#mobile-back-actions">
-      <button
-        type="button"
-        class="btn ghost sm"
-        :disabled="loading"
-        :aria-busy="loading || undefined"
-        data-testid="refresh-providers"
-        @click="load()"
-      >
-        <span v-if="loading" class="spinner sm" aria-hidden="true" />
-        <Icon v-else name="refresh" :size="15" />
-        {{ loading ? tr('刷新中') : tr('刷新') }}
-      </button>
-    </Teleport>
-
-    <LargeTitleHeader :title="tr('资源')" :subtitle="tr('配置引用的代理集与规则集')">
-      <template v-if="!useMobileBackActions && snap.kernel_running" #actions>
+    <PageToolbar
+      v-model="query"
+      class="res-toolbar"
+      data-testid="provider-toolbar"
+      :hide-search="!canFilter"
+      :placeholder="tr('搜索资源')"
+      :search-label="tr('搜索代理集、规则集或 GEO 数据库')"
+      :count="isFiltered ? visibleCount + '/' + (providers.length + 1) : undefined"
+      search-test-id="provider-search"
+    >
+      <template #heading>
+        <LargeTitleHeader :title="tr('资源')" />
+      </template>
+      <template v-if="snap.kernel_running && (!error || providers.length)" #headerActions>
         <button
           type="button"
           class="btn ghost sm"
@@ -816,20 +817,10 @@ onMounted(() => {
           {{ loading ? tr('刷新中') : tr('刷新') }}
         </button>
       </template>
-    </LargeTitleHeader>
-
-    <PageToolbar
-      v-if="snap.kernel_running && providers.length"
-      v-model="query"
-      class="res-toolbar"
-      data-testid="provider-toolbar"
-      :placeholder="tr('筛选代理集与规则集')"
-      :count="isFiltered ? `${visibleCount}/${providers.length}` : undefined"
-      search-test-id="provider-search"
-    >
-      <template #filters>
+      <template v-if="canFilter" #filters>
         <Segmented
           v-model="providerFilter"
+          :class="{ 'has-issues': failedTotal > 0 }"
           :options="PROVIDER_FILTER_OPTIONS"
           size="sm"
           :block="compact"
@@ -837,21 +828,22 @@ onMounted(() => {
           data-testid="provider-filter"
         />
       </template>
-      <template v-if="isFiltered" #actions>
+      <template v-if="canFilter && providerFilter !== 'all' && !noMatch" #actions>
         <button
           type="button"
           class="btn ghost sm"
           data-testid="reset-provider-filters"
+          :aria-label="tr('重置筛选')"
           @click="resetFilters"
         >
-          {{ tr('重置筛选') }}
+          {{ compact ? tr('重置') : tr('重置筛选') }}
         </button>
       </template>
     </PageToolbar>
 
     <Skeleton v-if="loading && !providers.length && snap.kernel_running" variant="card" :cards="2" />
 
-    <EmptyState v-if="!snap.kernel_running" compact variant="unavailable" icon="database" :title="tr('内核未运行')" :description="tr('连接后可以查看并更新配置中的 proxy-providers 与 rule-providers。')">
+    <EmptyState v-if="!snap.kernel_running" compact variant="unavailable" icon="database" :title="tr('内核未运行')" :description="tr('连接后可查看和更新代理集与规则集。')">
       <template #action>
         <button
           type="button"
@@ -872,22 +864,17 @@ onMounted(() => {
         <button type="button" class="btn ghost sm" data-testid="retry-providers" @click="load()">{{ tr('重试') }}</button>
       </template>
     </EmptyState>
-    <EmptyState v-else-if="loaded && !providers.length && !loading" variant="no-data" :title="tr('这份配置没有使用外部资源')" :description="tr('配置里的 proxy-providers 和 rule-providers 会显示在这里。')">
-      <template #action>
-        <button type="button" class="btn ghost sm" @click="load()">{{ tr('刷新') }}</button>
-      </template>
-    </EmptyState>
+    <EmptyState v-else-if="loaded && !providers.length && !loading" compact variant="no-data" :title="tr('这份配置没有使用外部资源')" />
 
     <EmptyState
       v-if="noMatch"
       compact
       variant="no-match"
       :title="needle ? tr('没有名称匹配「{0}」的资源', { 0: query.trim() }) : providerFilter === 'failed' ? tr('当前没有异常的外部资源') : tr('当前筛选条件下没有外部资源')"
-      :description="tr('换一个关键词，或重置当前筛选条件。')"
       data-testid="provider-no-match"
     >
       <template #action>
-        <button type="button" class="btn ghost sm" @click="resetFilters">{{ tr('重置筛选') }}</button>
+        <button type="button" class="btn ghost sm" data-testid="reset-provider-filters" @click="resetFilters">{{ tr('重置筛选') }}</button>
       </template>
     </EmptyState>
 
@@ -902,10 +889,10 @@ onMounted(() => {
             :data-testid="`fold-${section.kind}`"
             @click="toggleSection(section.kind)"
           >
-            <Icon name="chevron-right" :size="15" class="fold-chevron" />
+            <Icon v-if="!isFiltered" name="chevron-right" :size="14" class="fold-chevron" />
             <h2>{{ section.title }}</h2>
             <span class="count-pill">{{ isFiltered ? `${section.rows.length}/${section.all.length}` : section.all.length }}</span>
-            <span v-if="!isOpen(section.kind)" class="muted small ellipsis provider-fold-summary">{{ sectionSummary(section.all) }}</span>
+            <span v-if="!isOpen(section.kind)" class="muted small provider-fold-summary">{{ sectionSummary(section.all) }}</span>
           </button>
           <div class="card-head-actions">
             <button
@@ -916,7 +903,7 @@ onMounted(() => {
               :data-testid="`retry-failed-${section.kind}`"
               @click="retryFailed(section.all, section.kind)"
             >
-              <Icon name="refresh" :size="14" />{{ tr('重试失败 (') }}{{ failedRows(section.all).length }})
+              {{ tr('重试失败') }} ({{ failedRows(section.all).length }})
             </button>
             <button
               v-if="section.kind === 'proxy'"
@@ -924,16 +911,18 @@ onMounted(() => {
               class="btn ghost sm res-head-action"
               :disabled="sectionBusy('proxy')"
               :aria-busy="(batchState.proxy.running && batchState.proxy.action === 'healthcheck') || undefined"
+              :title="tr('全部健康检查')"
+              :aria-label="batchState.proxy.running && batchState.proxy.action === 'healthcheck' ? undefined : tr('全部健康检查')"
               data-testid="healthcheck-all-proxy"
               @click="runBatch(section.all, 'proxy', 'healthcheck')"
             >
               <span v-if="batchState.proxy.running && batchState.proxy.action === 'healthcheck'" class="spinner sm" aria-hidden="true" />
-              <Icon v-else name="zap" :size="14" />
               {{ batchState.proxy.running && batchState.proxy.action === 'healthcheck'
                 ? tr('检查中 {0}/{1}', { 0: batchState.proxy.done, 1: batchState.proxy.total })
-                : tr('全部健康检查') }}
+                : tr('全部检查') }}
             </button>
             <button
+              v-if="section.all.some(row => !isInline(row))"
               type="button"
               class="btn ghost sm res-head-action"
               :disabled="sectionBusy(section.kind)"
@@ -942,7 +931,6 @@ onMounted(() => {
               @click="runBatch(section.all, section.kind, 'update')"
             >
               <span v-if="batchState[section.kind].running && batchState[section.kind].action === 'update'" class="spinner sm" aria-hidden="true" />
-              <Icon v-else name="refresh" :size="14" />
               {{ batchState[section.kind].running && batchState[section.kind].action === 'update'
                 ? tr('更新中 {0}/{1}', { 0: batchState[section.kind].done, 1: batchState[section.kind].total })
                 : tr('全部更新') }}
@@ -950,36 +938,32 @@ onMounted(() => {
           </div>
         </header>
         <div v-if="isOpen(section.kind)" class="provider-list" :class="{ multi: section.rows.length >= 6 }">
-        <div
-          v-for="row in section.rows"
-          :key="row.name"
-          class="provider"
-          :data-provider="row.name"
-          :data-inline="isInline(row) ? 'true' : undefined"
-          :data-busy="stateOf(row) && stateOf(row)?.state !== 'success' ? 'true' : undefined"
-        >
-          <div class="provider-main">
-            <button
-              type="button"
-              class="provider-open"
-              :aria-label="tr('查看 {0} 的{1}', { 0: row.name, 1: row.kind === 'proxy' ? tr('节点') : tr('规则') })"
-              :data-testid="`open-provider-${row.name}`"
-              @click="openDetail(row)"
-            />
-            <div class="provider-title">
-              <span class="provider-glyph" :class="row.kind" aria-hidden="true">
-                <Icon :name="row.kind === 'proxy' ? 'globe' : isInline(row) ? 'code' : 'route'" :size="16" />
-              </span>
-              <div class="min0 grow">
-                <strong class="ellipsis">
+          <div
+            v-for="row in section.rows"
+            :key="row.name"
+            class="provider"
+            :data-provider="row.name"
+            :data-inline="isInline(row) ? 'true' : undefined"
+            :data-busy="stateOf(row) && stateOf(row)?.state !== 'success' ? 'true' : undefined"
+          >
+            <div class="provider-main">
+              <button
+                type="button"
+                class="provider-open"
+                :aria-label="tr('查看 {0} 的{1}', { 0: row.name, 1: row.kind === 'proxy' ? tr('节点') : tr('规则') })"
+                :data-testid="`open-provider-${row.name}`"
+                @click="openDetail(row)"
+              />
+              <div class="provider-title">
+                <strong :title="row.name">
                   <HighlightText :text="row.name" :query="query" />
                 </strong>
                 <p class="muted small provider-meta">
                   <span>{{ row.kind === 'proxy' ? tr('{0} 个节点', { 0: row.count }) : tr('{0} 条规则', { 0: row.count.toLocaleString() }) }}</span>
-                  <span v-if="row.behavior">{{ row.behavior }}</span>
-                  <span v-if="isInline(row)" data-provider-inline>{{ tr('内联 · 无需更新') }}</span>
+                  <span v-if="needle && row.behavior"><HighlightText :text="row.behavior" :query="query" /></span>
+                  <span v-if="needle && row.format"><HighlightText :text="ruleFormat(row)" :query="query" /></span>
                   <span
-                    v-else-if="stateOf(row)?.state === 'pending'"
+                    v-if="isPending(row)"
                     class="provider-state-inline pending"
                     role="status"
                     data-provider-state="pending"
@@ -993,60 +977,52 @@ onMounted(() => {
                   >
                     <Icon name="check" :size="12" />{{ successText(row) }}
                   </span>
-                  <span v-else>{{ tr('{0}更新', { 0: formatRelative(updatedMs(row)) }) }}</span>
-                  <span v-if="row.expire">{{ formatDate(row.expire) }} {{ tr('到期') }}</span>
+                  <span v-else-if="isInline(row)" data-provider-inline>{{ tr('内联 · 无需更新') }}</span>
+                  <span v-else>{{ tr('{0}更新', { 0: formatRelative(updatedMs(row), Date.now(), compact ? 'narrow' : 'long') }) }}</span>
                 </p>
               </div>
+              <SubscriptionUsage v-if="row.total || row.expire" class="compact-usage" :profile="row" />
+              <p v-if="stateOf(row)?.state === 'error'" class="provider-note field-error small" role="alert" data-provider-state="error">
+                <span>{{ stateOf(row)?.action === 'healthcheck' ? tr('健康检查失败') : tr('更新失败') }}：{{ stateOf(row)?.reason }}</span>
+                <button type="button" class="btn ghost sm" :disabled="rowBusy(row)" data-testid="retry-provider" @click="retry(row)">{{ tr('重试') }}</button>
+              </p>
             </div>
-            <div v-if="usagePercent(row.used, row.total) != null" class="usage compact-usage">
-              <div class="usage-bar"><span :style="{ width: `${usagePercent(row.used, row.total)}%` }" /></div>
-              <span class="small mono muted">{{ formatBytes(row.used) }} / {{ formatBytes(row.total) }}</span>
+            <div v-if="row.kind === 'proxy' || !isInline(row)" class="provider-actions">
+              <button
+                v-if="row.kind === 'proxy'"
+                type="button"
+                class="icon-btn"
+                :aria-label="tr('{0} 健康检查', { 0: row.name })"
+                :title="tr('{0} 健康检查', { 0: row.name })"
+                :disabled="rowBusy(row)"
+                @click="single(row, 'healthcheck')"
+              >
+                <span v-if="stateOf(row)?.state === 'pending' && stateOf(row)?.action === 'healthcheck'" class="spinner sm" />
+                <Icon v-else name="zap" />
+              </button>
+              <button
+                v-if="!isInline(row)"
+                type="button"
+                class="icon-btn"
+                :aria-label="tr('更新 {0}', { 0: row.name })"
+                :title="tr('更新 {0}', { 0: row.name })"
+                :disabled="rowBusy(row)"
+                @click="single(row, 'update')"
+              >
+                <span v-if="stateOf(row)?.state === 'pending' && stateOf(row)?.action === 'update'" class="spinner sm" />
+                <Icon v-else name="refresh" />
+              </button>
             </div>
-            <p v-if="stateOf(row)?.state === 'error'" class="provider-note field-error small" role="alert" data-provider-state="error">
-              <Icon name="alert" :size="13" />
-              {{ stateOf(row)?.action === 'healthcheck' ? tr('健康检查失败') : tr('更新失败') }}：{{ stateOf(row)?.reason }}
-              <button type="button" class="btn ghost sm" :disabled="rowBusy(row)" data-testid="retry-provider" @click="retry(row)">{{ tr('重试') }}</button>
-            </p>
           </div>
-          <div class="provider-actions">
-            <button
-              v-if="row.kind === 'proxy'"
-              type="button"
-              class="icon-btn"
-              :aria-label="tr('{0} 健康检查', { 0: row.name })"
-              :title="tr('{0} 健康检查', { 0: row.name })"
-              :disabled="rowBusy(row)"
-              @click="single(row, 'healthcheck')"
-            >
-              <span v-if="stateOf(row)?.state === 'pending' && stateOf(row)?.action === 'healthcheck'" class="spinner sm" />
-              <Icon v-else name="zap" />
-            </button>
-            <button
-              type="button"
-              class="icon-btn"
-              :aria-label="isInline(row) ? tr('{0} 无需更新', { 0: row.name }) : tr('更新 {0}', { 0: row.name })"
-              :title="isInline(row) ? tr('内联资源无需更新') : tr('更新 {0}', { 0: row.name })"
-              :disabled="isInline(row) || rowBusy(row)"
-              @click="single(row, 'update')"
-            >
-              <span v-if="stateOf(row)?.state === 'pending' && stateOf(row)?.action === 'update'" class="spinner sm" />
-              <Icon v-else name="refresh" />
-            </button>
-            <span class="provider-chevron" aria-hidden="true"><Icon name="chevron-right" :size="15" /></span>
-          </div>
-        </div>
         </div>
       </section>
     </template>
 
-
-    <!-- GEO data is plumbing: one quiet strip with a single action; everything else lives behind 设置. -->
     <section v-if="showGeoCard" class="card geo-card" data-testid="geo-card">
       <div class="geo-strip">
-        <span class="geo-glyph" :class="{ warn: geoMissing > 0 }" aria-hidden="true"><Icon name="globe" :size="18" /></span>
         <div class="grow min0">
-          <strong>{{ tr('GEO 数据库') }}</strong>
-          <p class="muted small ellipsis" data-testid="geo-summary">{{ geoSummary }}</p>
+          <h2>{{ tr('GEO 数据库') }}</h2>
+          <p class="muted small" :class="{ 'geo-missing': missingFiles.length }" data-testid="geo-summary">{{ geoSummary }}</p>
         </div>
         <button
           type="button"
@@ -1064,39 +1040,37 @@ onMounted(() => {
           :disabled="downloadBlocked"
           :aria-busy="geoBusy || undefined"
           :title="tr('下载并更新全部 GEO 数据库')"
+          :aria-label="geoBusy ? tr('更新中') : tr('下载并更新全部 GEO 数据库')"
           data-testid="upgrade-geo"
           @click="upgradeGeo()"
         >
           <span v-if="geoBusy" class="spinner sm" aria-hidden="true" />
           <Icon v-else name="download" :size="14" />
-          {{ geoBusy ? tr('更新中') : tr('更新') }}
+          <span>{{ geoBusy ? tr('更新中') : tr('更新') }}</span>
         </button>
       </div>
-      <ul v-if="shownGeoFiles.length" class="geo-chips" data-testid="geo-files">
-        <li v-for="file in shownGeoFiles" :key="file.key" :class="{ missing: !file.exists }" :title="file.file">
-          <strong>{{ file.label }}</strong>
-          <span class="muted">{{ file.exists ? formatBytes(file.size) : tr('未下载') }}</span>
-          <span v-if="geoStatus[file.key]" :class="{ 'is-failed': geoStatus[file.key].state === 'failed' }">{{ geoStatusText(file.key) }}</span>
+      <ul v-if="geoResults.length" class="geo-chips" data-testid="geo-files">
+        <li v-for="file in geoResults" :key="file.key" :class="{ missing: !file.exists }" :title="file.file">
+          <strong><HighlightText :text="file.label" :query="query" /></strong>
+          <span v-if="geoStatus[file.key]" :class="{ 'is-failed': geoStatus[file.key].state === 'failed' || geoStatus[file.key].sync === 'failed' }">{{ geoStatusText(file.key) }}</span>
+          <span v-else class="muted">{{ file.exists ? formatBytes(file.size) : tr('未下载') }}</span>
         </li>
       </ul>
-      <div v-if="geoReport" class="geo-results small" role="status" :class="{ 'is-failed': geoError }" :data-testid="geoError ? 'geo-error' : 'geo-report'">
-        <strong>{{ geoReport }}</strong>
-        <p v-if="activationFailed">{{ tr('文件已下载，同步或重载失败。请重新连接。') }}</p>
-        <template v-if="geoError">
-          <p>{{ tr('按当前设置重试') }} · {{ retrySource }}</p>
-          <div class="geo-alert-actions">
-            <button type="button" class="btn ghost sm" data-testid="geo-edit" @click="editFailedGeo">{{ tr('编辑地址') }}</button>
-            <button type="button" class="btn ghost sm" :disabled="downloadBlocked" data-testid="geo-switch-jsdelivr" @click="upgradeGeo(failedGeoKeys, true)">{{ tr('仅本次用 jsDelivr 重试') }}</button>
-            <button type="button" class="btn primary sm" :disabled="downloadBlocked" data-testid="geo-retry" @click="upgradeGeo(failedGeoKeys)">{{ tr('重试失败项') }}</button>
-          </div>
-        </template>
-      </div>
+      <GeoUpdateReport
+        v-if="geoReport"
+        prefix="geo"
+        :report="geoReport"
+        :activation-failed="activationFailed"
+        :retry-source="geoError ? retrySource : ''"
+        :disabled="downloadBlocked"
+        @edit="editFailedGeo"
+        @retry="upgradeGeo(failedGeoKeys, $event)"
+      />
     </section>
 
     <Modal
       :open="geoOpen"
       :title="tr('GEO 数据库')"
-      :subtitle="tr('GEOIP、GEOSITE 规则使用的地域与域名数据')"
       wide
       detent="medium"
       :before-close="beforeCloseGeo"
@@ -1104,18 +1078,16 @@ onMounted(() => {
       @close="geoOpen = false"
     >
       <div ref="geoSheet" class="geo-sheet" data-testid="geo-settings">
-        <div v-if="geoReport" class="geo-results small" role="status" :class="{ 'is-failed': geoError }" :data-testid="geoError ? 'geo-modal-error' : 'geo-modal-report'">
-          <strong>{{ geoReport }}</strong>
-          <p v-if="activationFailed">{{ tr('文件已下载，同步或重载失败。请重新连接。') }}</p>
-          <template v-if="geoError">
-            <p>{{ tr('按当前设置重试') }} · {{ retrySource }}</p>
-            <div class="geo-alert-actions">
-              <button type="button" class="btn ghost sm" data-testid="geo-modal-edit" @click="editFailedGeo">{{ tr('编辑地址') }}</button>
-              <button type="button" class="btn ghost sm" :disabled="downloadBlocked" data-testid="geo-modal-switch-jsdelivr" @click="upgradeGeo(failedGeoKeys, true)">{{ tr('仅本次用 jsDelivr 重试') }}</button>
-              <button type="button" class="btn primary sm" :disabled="downloadBlocked" data-testid="geo-modal-retry" @click="upgradeGeo(failedGeoKeys)">{{ tr('重试失败项') }}</button>
-            </div>
-          </template>
-        </div>
+        <GeoUpdateReport
+          v-if="geoReport"
+          prefix="geo-modal"
+          :report="geoReport"
+          :activation-failed="activationFailed"
+          :retry-source="geoError ? retrySource : ''"
+          :disabled="downloadBlocked"
+          @edit="editFailedGeo"
+          @retry="upgradeGeo(failedGeoKeys, $event)"
+        />
         <ul class="geo-file-list" data-testid="geo-file-list">
           <li v-for="file in shownGeoFiles" :key="file.key" :class="{ missing: !file.exists }">
             <div class="grow min0">
@@ -1123,12 +1095,12 @@ onMounted(() => {
                 <strong>{{ file.label }}</strong>
                 <span class="muted small mono">{{ file.file }}</span>
               </div>
-              <p class="small" :class="{ 'is-failed': geoStatus[file.key]?.state === 'failed' }">
+              <p class="small" :class="{ 'is-failed': geoStatus[file.key]?.state === 'failed' || geoStatus[file.key]?.sync === 'failed' }">
                 {{ geoStatusText(file.key) || originLabel(geoOrigin(geoSettings, file.key)) }}
               </p>
             </div>
             <span class="muted small geo-file-meta">
-              {{ file.exists ? `${formatBytes(file.size)} · ${formatRelative(file.modified_ms)}` : tr('尚未下载') }}
+              {{ file.exists ? `${formatBytes(file.size)} · ${formatRelative(file.modified_ms, Date.now(), compact ? 'narrow' : 'long')}` : tr('尚未下载') }}
             </span>
             <button
               type="button"
@@ -1147,7 +1119,7 @@ onMounted(() => {
 
         <div class="geo-options">
           <div class="setting-row">
-            <div class="grow">
+            <div class="grow min0">
               <strong>{{ tr('自动更新') }}</strong>
               <p class="muted small">{{ tr('内核运行时在后台定期同步') }}</p>
             </div>
@@ -1222,8 +1194,8 @@ onMounted(() => {
           <button type="button" class="geo-disclosure" :aria-expanded="geoExpanded" aria-controls="geo-url-editor" @click="geoExpanded = !geoExpanded">
             <Icon name="chevron-right" :size="16" />
             <strong class="grow">{{ tr('自定义下载地址') }}</strong>
-            <span v-if="geoUrlsDirty" class="tag accent sm">{{ tr('未保存') }}</span>
-            <span v-else-if="hasCustomGeoUrls" class="plain-tag">{{ tr('已自定义') }}</span>
+            <span v-if="geoUrlsDirty" class="small geo-dirty">{{ tr('未保存') }}</span>
+            <span v-else-if="hasCustomGeoUrls" class="small muted">{{ tr('已自定义') }}</span>
           </button>
           <div v-show="geoExpanded" id="geo-url-editor" class="geo-url-list">
             <p class="muted small">{{ tr('留空则使用上方下载源。') }} {{ tr('四项地址一起保存。') }}</p>
@@ -1315,7 +1287,7 @@ onMounted(() => {
         </div>
         <div v-if="detail.data && (detail.data.proxies.length || detail.data.rules.length)" class="search">
           <Icon name="search" :size="16" />
-          <input v-model="detailQuery" type="search" :placeholder="detail.row.kind === 'proxy' ? tr('搜索节点、协议或 UDP') : tr('搜索规则')" />
+          <input v-model="detailQuery" type="search" :placeholder="detailSearchLabel" :aria-label="detailSearchLabel" />
           <span v-if="detailNeedle && detailSearching" class="spinner xs" :aria-label="tr('正在搜索全部规则')" />
           <span v-else-if="detailNeedle" class="small muted mono" data-testid="provider-match-count">
             {{ (detail.row.kind === 'proxy' ? detailProxies.length : detailRuleCount).toLocaleString() }}
@@ -1334,13 +1306,13 @@ onMounted(() => {
         <p v-if="detail.error" class="field-error" role="alert">{{ tr(detail.error) }}</p>
         <div v-else-if="!detail.data" class="detail-loading muted small"><span class="spinner xs" /> {{ tr('正在读取…') }}</div>
         <template v-else>
-          <p v-if="detailNotice" class="banner info small" data-testid="provider-notice"><Icon name="info" :size="15" />{{ tr(detailNotice) }}</p>
+          <p v-if="detailNotice" class="small detail-notice" :class="detailPartial && !detailSearch?.error ? 'muted' : 'field-error'" data-testid="provider-notice">{{ tr(detailNotice) }}</p>
           <ul v-if="detail.row.kind === 'proxy'" ref="proxyList" class="detail-list" :class="{ windowed: windowProxies }" @keydown.tab="tabProxy">
             <li v-if="proxyBefore" class="window-spacer" aria-hidden="true" :style="{ height: `${proxyBefore}px` }" />
             <li v-for="{ item: proxy, index } in proxyRows" :data-window-index="index" :key="proxy.name" class="detail-proxy">
               <span class="grow min0">
-                <strong class="ellipsis">
-                  <HighlightText :text="proxy.name" :query="detailQuery" />
+                <strong class="node-name" :title="proxy.name">
+                  <NodeNameParts :parts="splitNodeName(proxy.name, detailNameTail(proxy.name, compact ? 6 : 10), detailQuery)" />
                 </strong>
                 <span class="node-meta">
                   <span class="node-type">{{ protocolLabel(proxy.node_type) || proxy.node_type }}</span>
@@ -1412,7 +1384,7 @@ onMounted(() => {
                 :data-rule-row="detailRulesVirtual.window.value.start + offsetIdx"
               >
                 <span v-if="ruleParts(rule).type" class="rule-type">{{ ruleParts(rule).type }}</span>
-                <span class="ellipsis grow">
+                <span class="ellipsis grow" :title="rule">
                   <HighlightText :text="ruleParts(rule).rest" :query="detailQuery" />
                 </span>
                 <button
@@ -1433,7 +1405,7 @@ onMounted(() => {
                 :style="{ height: `${detailRulesVirtual.tail.value}px` }"
               />
             </ol>
-            <p v-if="detailPartial && !detailNeedle" class="muted small detail-preview-note" data-testid="detail-preview-cap">
+            <p v-if="detailPartial && !detailNotice && !detailNeedle" class="muted small detail-preview-note" data-testid="detail-preview-cap">
               {{ tr('共 {0} 条，当前已载入前 {1} 条预览；输入关键词可搜索整份规则集', { 0: detail.data.total.toLocaleString(), 1: detailRules.length.toLocaleString() }) }}
             </p>
           </template>
@@ -1448,8 +1420,10 @@ onMounted(() => {
           />
         </template>
       </div>
-      <!-- The sheet's work action is primary; closing is the quiet way out. -->
-      <template #footer>
+      <template
+        v-if="detail && (detail.row.kind === 'proxy' || !isInline(detail.row) || store.connectionReturn.value?.targetPage === 'resources' || store.ruleReturn.value?.targetPage === 'resources')"
+        #footer
+      >
         <button
           v-if="store.connectionReturn.value?.targetPage === 'resources'"
           type="button"
@@ -1466,29 +1440,29 @@ onMounted(() => {
           @click="returnToRule"
         >
           <Icon name="chevron-left" :size="15" />{{ tr('返回规则') }} </button>
-        <button type="button" class="btn ghost" data-testid="close-provider-detail" @click="closeProviderDetail">{{ tr('关闭') }}</button>
         <template v-if="detail && detail.row.kind === 'proxy'">
           <button
             v-if="!isInline(detail.row)"
             type="button"
             class="btn ghost"
             :disabled="!snap.kernel_running || rowBusy(detail.row)"
-            :aria-busy="(fruitless(detail.row) && stateOf(detail.row)?.action === 'update') || undefined"
+            :aria-busy="(isPending(detail.row) && stateOf(detail.row)?.action === 'update') || undefined"
+            :aria-label="isPending(detail.row) && stateOf(detail.row)?.action === 'update' ? tr('更新中') : tr('更新代理集')"
             data-testid="detail-update-proxy"
             @click="runDetailAction('update')"
           >
-            <span v-if="fruitless(detail.row) && stateOf(detail.row)?.action === 'update'" class="spinner sm" aria-hidden="true" />
-            <Icon v-else name="refresh" :size="15" />{{ fruitless(detail.row) && stateOf(detail.row)?.action === 'update' ? tr('更新中') : tr('更新代理集') }}
+            <span v-if="isPending(detail.row) && stateOf(detail.row)?.action === 'update'" class="spinner sm" aria-hidden="true" />
+            <Icon v-else name="refresh" :size="15" />{{ isPending(detail.row) && stateOf(detail.row)?.action === 'update' ? tr('更新中') : compact ? tr('更新') : tr('更新代理集') }}
           </button>
           <button
             type="button"
             class="btn primary"
             :disabled="!snap.kernel_running || rowBusy(detail.row)"
-            :aria-busy="(fruitless(detail.row) && stateOf(detail.row)?.action === 'healthcheck') || undefined"
+            :aria-busy="(isPending(detail.row) && stateOf(detail.row)?.action === 'healthcheck') || undefined"
             @click="runDetailAction('healthcheck')"
           >
-            <span v-if="fruitless(detail.row) && stateOf(detail.row)?.action === 'healthcheck'" class="spinner sm" aria-hidden="true" />
-            <Icon v-else name="zap" :size="15" />{{ fruitless(detail.row) && stateOf(detail.row)?.action === 'healthcheck' ? tr('检查中') : tr('健康检查') }}
+            <span v-if="isPending(detail.row) && stateOf(detail.row)?.action === 'healthcheck'" class="spinner sm" aria-hidden="true" />
+            <Icon v-else name="zap" :size="15" />{{ isPending(detail.row) && stateOf(detail.row)?.action === 'healthcheck' ? tr('检查中') : tr('健康检查') }}
           </button>
         </template>
         <button
@@ -1496,11 +1470,11 @@ onMounted(() => {
           type="button"
           class="btn primary"
           :disabled="!snap.kernel_running || rowBusy(detail.row)"
-          :aria-busy="fruitless(detail.row) || undefined"
+          :aria-busy="isPending(detail.row) || undefined"
           @click="runDetailAction('update')"
         >
-          <span v-if="fruitless(detail.row)" class="spinner sm" aria-hidden="true" />
-          <Icon v-else name="refresh" :size="15" />{{ fruitless(detail.row) ? tr('更新中') : tr('更新规则集') }}
+          <span v-if="isPending(detail.row)" class="spinner sm" aria-hidden="true" />
+          <Icon v-else name="refresh" :size="15" />{{ isPending(detail.row) ? tr('更新中') : tr('更新规则集') }}
         </button>
       </template>
     </Modal>
@@ -1508,11 +1482,6 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.res-toolbar {
-  align-items: center;
-  gap: 8px;
-}
-
 .res-head-action {
   color: var(--text-2);
   font-weight: 550;
@@ -1533,7 +1502,7 @@ onMounted(() => {
 
 .detail-rules-virtual {
   flex: 1 1 0;
-  min-height: 220px;
+  min-height: 112px;
   overflow-y: auto;
 }
 

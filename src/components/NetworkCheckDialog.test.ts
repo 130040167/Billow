@@ -104,7 +104,8 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     open(store)
     await settle(600)
     expect(body().querySelector('[data-testid="network-check-offline"]')!.textContent).toContain('连接后才能检测')
-    expect((body().querySelector('[data-testid="network-check-run-services"]') as HTMLButtonElement).disabled).toBe(true)
+    expect(body().querySelector('.modal')?.getAttribute('data-detent')).toBe('auto')
+    expect(body().querySelector('[data-testid="network-check-run-services"]')).toBeNull()
     expect(body().querySelector('[data-testid="network-check-connect"]')).not.toBeNull()
     expect(probe).not.toHaveBeenCalled()
     expect(leak).not.toHaveBeenCalled()
@@ -443,6 +444,8 @@ describe('NetworkCheckDialog (R1, R2)', () => {
 
     expect(store.snapshot.value.connected).toBe(true)
     expect(probe).toHaveBeenCalledTimes(1)
+    expect(body().querySelector('[data-testid="network-check-run-services"]')).not.toBeNull()
+    expect(body().querySelector('.modal')?.getAttribute('data-detent')).toBe('tall')
     expect(body().querySelector('[data-service="spotify"]')!.getAttribute('data-status')).toBe('available')
   })
 
@@ -862,7 +865,8 @@ describe('single rechecks, saved results and node comparison (R7)', () => {
     await settle(700)
     expect(probe).not.toHaveBeenCalled()
     expect($('network-check-summary')!.textContent).toContain('3/9 可用')
-    expect($('network-check-meta')!.textContent).toMatch(/\d{2}:\d{2}:\d{2} · 节点选择 · 香港 01/)
+    expect($('network-check-meta')!.textContent?.trim()).toMatch(/^\d{2}:\d{2}:\d{2}$/)
+    expect($('network-check-exit-ip')!.textContent).toContain('节点选择 · 香港 01')
     expect($('network-check-stale')).toBeNull()
     expect($('service-picker-toggle')!.textContent).toContain('8/9')
 
@@ -870,6 +874,8 @@ describe('single rechecks, saved results and node comparison (R7)', () => {
     await settle(800)
     expect(probe).not.toHaveBeenCalled()
     expect($('network-check-stale')!.textContent).toContain('可能已过期')
+    expect($('network-check-meta')!.textContent).toContain('节点选择 · 香港 01')
+    expect($('network-check-exit-ip')!.textContent).toContain('节点选择 · 日本 01')
     // Only the service checked again counts as current.
     await press('service-retest-claude', 300)
     expect(service('claude').textContent).not.toContain('旧结果')
@@ -881,8 +887,8 @@ describe('single rechecks, saved results and node comparison (R7)', () => {
     store.openNetworkCheck('services')
     open(store)
     await settle(700)
-    const before = $('network-check-meta')!.textContent!.trim()
-    expect(before).toContain('香港 01')
+    expect($('network-check-exit-ip')!.textContent).toContain('香港 01')
+    expect($('network-check-meta')!.textContent).not.toContain('香港 01')
     const at = findServiceCheck([])!.runs[0]!.items.find((item) => item.id === 'claude')!.at
 
     vi.setSystemTime(Date.now() + 3_600_000)
@@ -996,6 +1002,25 @@ describe('single rechecks, saved results and node comparison (R7)', () => {
     expect(probe).not.toHaveBeenCalled()
     expect(service('chatgpt').getAttribute('data-status')).toBe('unavailable')
     expect(service('steam').textContent).toContain('已取消')
+  })
+
+  it('shows each exit once and keeps the old IP with the leak result after a node switch', async () => {
+    const { store } = await setup()
+    store.openNetworkCheck('leak')
+    open(store)
+    await settle(800)
+    const header = () => $('network-check-exit-ip')!.textContent
+    const measured = () => $('leak-meta')!.textContent
+    expect(header()).toContain('203.0.113.42')
+    expect(measured()).not.toContain('203.0.113.42')
+    expect(measured()).not.toContain('香港 01')
+    void store.selectNode('节点选择', '日本 01')
+    await settle(800)
+    expect(header()).toContain('日本 01')
+    expect(header()).not.toContain('203.0.113.42')
+    expect(measured()).toContain('香港 01')
+    expect(measured()).toContain('203.0.113.42')
+    expect($('leak-stale')).not.toBeNull()
   })
 
   it('offers a different main fix once TUN is on, and marks the old leak result', async () => {

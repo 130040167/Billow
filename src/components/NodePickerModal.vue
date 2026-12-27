@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import ChainPath from './ChainPath.vue'
 import EmptyState from './EmptyState.vue'
 import GroupIcon from './GroupIcon.vue'
+import HighlightText from './HighlightText.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
@@ -18,9 +19,10 @@ import {
   isInfoNode,
   protocolLabel,
   protocolSearchTerms,
-  splitNodePrefix,
+  rowProtocol,
 } from '../lib/format'
 import { tr } from '../lib/i18n'
+import { insecureReasonLabel } from '../lib/i18n/diagnostics'
 import {
   buildFrozenNodeOrder,
   collectNodeRegions,
@@ -31,7 +33,9 @@ import {
   type NodeRegionId,
   type ProxyNodeSort,
 } from '../lib/proxyFilters'
-import { highlightTokens, matchesTokens, splitQueryTokens, type HighlightPart } from '../lib/search'
+import { matchesTokens, splitQueryTokens } from '../lib/search'
+import { nodeNameTails, splitNodeName, type NameParts } from '../lib/ui/nodeName'
+import NodeNameParts from './NodeNameParts.vue'
 import { useStore } from '../lib/store'
 import { vDragScroll } from '../lib/ui/dragScroll'
 import { listContentTop, useVirtualList } from '../lib/ui/virtual'
@@ -127,7 +131,7 @@ const query = ref('')
 const activeProtocol = ref<string | null>(null)
 const activeRegion = ref<NodeRegionId | null>(null)
 const favoritesOnly = ref(false)
-const mobileFiltersOpen = ref(false)
+const filtersOpen = ref(false)
 const sortMode = ref<PickerSort>(readSortPref())
 const hideFailed = ref<boolean>(readBoolPref(PICKER_HIDE_FAILED_KEY, false))
 const switchingNode = ref<string | null>(null)
@@ -148,7 +152,7 @@ watch(
       activeProtocol.value = null
       activeRegion.value = null
       favoritesOnly.value = false
-      mobileFiltersOpen.value = false
+      filtersOpen.value = false
       switchingNode.value = null
       unfixing.value = false
       failedNode.value = null
@@ -260,9 +264,7 @@ const currentDelay = computed(() => {
 const subtitle = computed(() => {
   const group = props.group
   if (!group) return ''
-  if (group.fixed) return tr('当前已固定为 {0}。', { 0: group.fixed })
-  if (group.kind !== 'manual') return tr('点选后固定使用该节点，可随时恢复自动')
-  return tr('选择后立即切换，无需离开首页')
+  return group.kind !== 'manual' && !group.fixed ? tr('点选后固定使用该节点，可随时恢复自动') : ''
 })
 
 function nodeState(node: NodeItem): { delay: number | null; failed: boolean } {
@@ -276,10 +278,7 @@ function isSelected(node: NodeItem): boolean {
 
 const queryTokens = computed(() => splitQueryTokens(query.value))
 
-function nameParts(name: string) {
-  const { prefix, rest } = splitNodePrefix(name)
-  return { prefix: prefix ? highlightTokens(prefix, query.value) : [], rest: highlightTokens(rest, query.value) }
-}
+const nameTail = computed(() => nodeNameTails(props.group?.nodes.map((node) => node.name) ?? []))
 
 const failedNodeCount = computed(() => {
   const group = props.group
@@ -485,6 +484,7 @@ const filteredResult = computed(() => {
     if (tokens.length) {
       const haystack = [
         node.name,
+        node.provider_name ?? '',
         ...protocolSearchTerms(node.node_type),
         node.dialer_proxy ?? '',
         viaOf(node),
@@ -515,27 +515,21 @@ const filteredResult = computed(() => {
 const filteredNodes = computed(() => filteredResult.value.nodes)
 const hiddenFailedByFilterCount = computed(() => filteredResult.value.hiddenFailedMatched)
 
-interface PickerRowTag {
-  key: string
-  label: string
-  udp: boolean
-  chained: boolean
-}
-
 interface PickerRowModel {
   node: NodeItem
   index: number
   selected: boolean
   fixed: boolean
   favorited: boolean
-  prefix: HighlightPart[]
-  rest: HighlightPart[]
+  nameParts: NameParts
   nestedGroup: NodeGroup | null
   nestedLabel: string
   nestedSmart: boolean
   via: string
   protocol: string
-  tags: PickerRowTag[]
+  chain: string
+  capabilities: string
+  warning: string
   canTest: boolean
   delayLabel: string
   tone: string
@@ -557,37 +551,28 @@ const visibleRows = computed<PickerRowModel[]>(() => {
   const { start, end } = windowed.value ? vlist.window.value : { start: 0, end: nodes.length }
   return nodes.slice(start, end).map((node, offset) => {
     const index = start + offset
-    const parts = nameParts(node.name)
     const nested = nestedGroupOf(node)
     const state = nodeState(node)
-    const tags: PickerRowTag[] = node.tags.map((tag) => ({
-      key: tag,
-      label: tagLabel(node, tag),
-      udp: tag === 'UDP',
-      chained: tag === 'chained',
-    }))
-    if (node.dialer_proxy && !node.tags.includes('chained')) {
-      tags.push({
-        key: 'dialer-fallback',
-        label: tr('链式 · {0}', { 0: node.dialer_proxy }),
-        udp: false,
-        chained: true,
-      })
-    }
+    const chain = node.dialer_proxy || node.tags.includes('chained') ? tagLabel(node, 'chained') : ''
+    const capabilities = node.tags.filter((tag) => tag !== 'chained').join(' · ')
+    const warning = store.app.value?.insecure_node_marks && node.insecure?.length
+      ? tr('不安全：{0}', { 0: node.insecure.map(insecureReasonLabel).join('、') })
+      : ''
     return {
       node,
       index,
       selected: isSelected(node),
       fixed: group.fixed === node.name,
       favorited: favs.has(node.name),
-      prefix: parts.prefix,
-      rest: parts.rest,
+      nameParts: splitNodeName(node.name, nameTail.value(node.name, props.compact ? 6 : 10), query.value),
       nestedGroup: nested,
       nestedLabel: nested ? groupTypeLabel(nested) : '',
       nestedSmart: nested ? isSmartGroup(nested) : false,
       via: nested ? viaOf(node) : '',
-      protocol: protocolLabel(node.node_type),
-      tags,
+      protocol: rowProtocol(node),
+      chain,
+      capabilities,
+      warning,
       canTest: canTestNode(node),
       delayLabel: delayText(state.delay, state.failed),
       tone: delayTone(state.delay, state.failed),
@@ -638,13 +623,9 @@ watch([query, activeProtocol, activeRegion, favoritesOnly, hideFailed, sortMode,
   vlist.reset(activeScroller)
 })
 
-const secondaryFilterCount = computed(
-  () => Number(Boolean(activeRegion.value)) + Number(Boolean(activeProtocol.value)),
-)
 const activeRegionMeta = computed(() =>
   activeRegion.value ? (regionFilters.value.find((item) => item.id === activeRegion.value) ?? null) : null,
 )
-const showMobileSecondaryFilters = computed(() => !props.compact || mobileFiltersOpen.value)
 
 function onChipRowWheel(event: WheelEvent) {
   const el = event.currentTarget as HTMLElement | null
@@ -865,6 +846,7 @@ function onSearchKeydown(event: KeyboardEvent) {
     :open="modalOpen"
     :title="group?.name ?? ''"
     :subtitle="subtitle"
+    :detent="group && group.nodes.length >= 9 ? 'tall' : 'auto'"
     :before-close="() => !isSwitching"
     :initial-focus="initialFocus"
     @close="requestClose"
@@ -926,8 +908,8 @@ function onSearchKeydown(event: KeyboardEvent) {
             <input
               v-model="query"
               type="search"
-              :placeholder="tr('搜索节点、协议或 UDP')"
-              :aria-label="tr('搜索节点、协议或 UDP')"
+              :placeholder="compact ? tr('搜索') : tr('名称、来源或协议')"
+              :aria-label="tr('搜索节点、来源、协议或标签')"
               :disabled="isSwitching"
               data-testid="node-picker-search"
               @keydown="onSearchKeydown"
@@ -1002,33 +984,33 @@ function onSearchKeydown(event: KeyboardEvent) {
             data-testid="node-picker-sort"
           />
           <button
-            v-if="compact && (protocolFilters.length || regionFilters.length)"
+            v-if="protocolFilters.length || regionFilters.length"
             type="button"
             class="chip sm node-picker-hide-failed"
-            :class="{ active: mobileFiltersOpen || secondaryFilterCount > 0 }"
-            :aria-expanded="mobileFiltersOpen"
+            :class="{ active: filtersOpen }"
+            :aria-expanded="filtersOpen"
             data-testid="node-picker-filter-toggle"
-            @click="mobileFiltersOpen = !mobileFiltersOpen"
+            @click="filtersOpen = !filtersOpen"
           >
             <Icon name="filter" :size="12" />
             <span>{{ tr('筛选') }}</span>
-            <span v-if="secondaryFilterCount > 0" class="picker-number">{{ secondaryFilterCount }}</span>
           </button>
           <button
-            v-if="compact && !mobileFiltersOpen && activeRegionMeta"
+            v-if="!filtersOpen && activeRegionMeta"
             type="button"
             class="chip sm node-picker-hide-failed active"
+            :aria-label="tr('清除筛选：{0}', { 0: nodeRegionLabel(activeRegionMeta.id) })"
             data-testid="node-picker-active-region-pill"
             @click="activeRegion = null"
           >
-            <span class="region-flag" aria-hidden="true">{{ activeRegionMeta.flag }}</span>
             <span>{{ nodeRegionLabel(activeRegionMeta.id) }}</span>
             <Icon name="x" :size="11" />
           </button>
           <button
-            v-if="compact && !mobileFiltersOpen && activeProtocol"
+            v-if="!filtersOpen && activeProtocol"
             type="button"
             class="chip sm node-picker-hide-failed active"
+            :aria-label="tr('清除筛选：{0}', { 0: activeProtocol })"
             data-testid="node-picker-active-protocol-pill"
             @click="activeProtocol = null"
           >
@@ -1078,7 +1060,7 @@ function onSearchKeydown(event: KeyboardEvent) {
         </div>
 
         <div
-          v-if="showMobileSecondaryFilters && (protocolFilters.length || regionFilters.length)"
+          v-if="filtersOpen && (protocolFilters.length || regionFilters.length)"
           class="node-picker-filters"
           data-testid="node-picker-filters"
         >
@@ -1102,7 +1084,6 @@ function onSearchKeydown(event: KeyboardEvent) {
               :data-testid="`picker-region-${region.id}`"
               @click="toggleRegionFilter(region.id)"
             >
-              <span class="region-flag" aria-hidden="true">{{ region.flag }}</span>
               <span>{{ nodeRegionLabel(region.id) }}</span>
               <span class="node-picker-chip-count">{{ region.count }}</span>
             </button>
@@ -1237,10 +1218,10 @@ function onSearchKeydown(event: KeyboardEvent) {
               <span class="node-picker-body">
                 <span class="node-picker-title-row">
                   <span class="node-name node-picker-name">
-                    <span v-if="row.prefix.length" class="node-prefix"><template v-for="(part, partIdx) in row.prefix" :key="partIdx"><mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
-                    <template v-for="(part, partIdx) in row.rest" :key="`r${partIdx}`">
-                      <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                    </template>
+                    <NodeNameParts :parts="row.nameParts" />
+                  </span>
+                  <span v-if="row.warning" class="node-picker-warning" role="img" :title="row.warning" :aria-label="row.warning">
+                    <Icon name="alert" :size="13" />
                   </span>
                   <span v-if="row.fixed" class="plain-tag" data-testid="picker-row-fixed">{{ tr('已固定') }}</span>
                   <span v-else-if="row.selected" class="sr-only" data-testid="picker-current-tag">{{ tr('当前') }}</span>
@@ -1251,14 +1232,19 @@ function onSearchKeydown(event: KeyboardEvent) {
                     {{ row.nestedSmart ? tr('按站点选择出口') : row.via ? `→ ${row.via}` : kernelRunning ? tr('→ 等待测速') : tr('→ 连接后显示') }}
                   </span>
                 </span>
-                <span v-else class="node-meta" data-testid="picker-node-meta">
+                <span
+                  v-else-if="row.node.provider_name || row.protocol || row.chain || row.capabilities"
+                  class="node-meta"
+                  :class="{ 'with-provider': row.node.provider_name }"
+                  :title="[row.node.provider_name, row.protocol, row.capabilities, row.chain].filter(Boolean).join(' · ')"
+                  data-testid="picker-node-meta"
+                >
+                  <span v-if="row.node.provider_name" class="node-provider">
+                    <HighlightText :text="row.node.provider_name" :query="query" />
+                  </span>
                   <span v-if="row.protocol" class="node-type">{{ row.protocol }}</span>
-                  <span
-                    v-for="tag in row.tags"
-                    :key="tag.key"
-                    class="node-tag"
-                    :class="{ udp: tag.udp, chained: tag.chained }"
-                  >{{ tag.label }}</span>
+                  <span v-if="row.capabilities" class="sr-only">{{ row.capabilities }}</span>
+                  <span v-if="row.chain" class="node-tag chained">{{ row.chain }}</span>
                 </span>
               </span>
 
@@ -1362,32 +1348,22 @@ function onSearchKeydown(event: KeyboardEvent) {
 }
 
 .node-picker-hide-failed {
-  display: inline-flex;
-  align-items: center;
   gap: 5px;
   min-height: 28px;
-  padding: 0 10px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--card-border);
-  background: var(--surface-2);
-  color: var(--text-2);
+  padding: 0 8px;
+  background: transparent;
   font-size: var(--text-xs);
-  font-weight: 560;
   font-variant-numeric: tabular-nums;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
 .node-picker-hide-failed:hover:not(:disabled) {
-  border-color: var(--border-input);
-  background: var(--surface);
-  color: var(--text);
+  background: var(--hover);
 }
 
 .node-picker-hide-failed.active {
   background: var(--accent-soft);
-  border-color: var(--accent-border);
   color: var(--accent-ink);
-  font-weight: 640;
+  font-weight: 620;
 }
 
 .node-picker-hide-failed:focus-visible,
@@ -1429,13 +1405,15 @@ function onSearchKeydown(event: KeyboardEvent) {
   height: 27px;
   padding: 0 10px;
   font-size: var(--text-xs);
-  border-color: var(--card-border);
-  background: var(--surface-2);
+  background: transparent;
+}
+
+.node-picker-chip:hover {
+  background: var(--hover);
 }
 
 .node-picker-chip.active {
   background: var(--accent-soft);
-  border-color: var(--accent-border);
   color: var(--accent-ink);
 }
 
@@ -1456,29 +1434,15 @@ function onSearchKeydown(event: KeyboardEvent) {
   font-size: var(--text-xs);
 }
 
-.region-flag {
-  font-size: 13px;
-  line-height: 1;
-}
 
 .node-picker-fav-only.active .star-icon {
   color: var(--fair-ink);
 }
 
-.node-picker-item {
-  border: 1px solid transparent;
-  border-radius: 12px;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
-}
-
-.node-picker-item.active {
-  background: linear-gradient(
-    135deg,
-    color-mix(in srgb, var(--accent-soft) 88%, var(--surface)),
-    color-mix(in srgb, var(--accent-tint) 60%, var(--surface))
-  );
-  border-color: var(--accent-border);
-  box-shadow: var(--card-highlight);
+.node-picker-warning {
+  flex: none;
+  display: inline-flex;
+  color: var(--fair-ink);
 }
 
 .icon-btn.node-picker-fav {
@@ -1520,6 +1484,16 @@ function onSearchKeydown(event: KeyboardEvent) {
   width: auto;
 }
 
+.node-picker-body .node-meta.with-provider {
+  display: flex;
+  align-items: center;
+}
+
+.node-meta.with-provider .chained {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .node-picker-node-test {
   position: relative;
   flex: none;
@@ -1530,48 +1504,25 @@ function onSearchKeydown(event: KeyboardEvent) {
   height: 26px;
   margin-right: 7px;
   padding: 0 9px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-pill);
-  background: var(--sunken);
+  border-radius: var(--radius-control);
+  background: transparent;
   font-size: max(var(--font-min), 11.5px);
   font-weight: 640;
   font-variant-numeric: tabular-nums;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
-}
-
-.node-picker-node-test.good {
-  background: var(--good-soft);
-  border-color: color-mix(in srgb, var(--good) 22%, transparent);
-  color: var(--good-ink);
-}
-
-.node-picker-node-test.fair {
-  background: var(--fair-soft);
-  border-color: color-mix(in srgb, var(--fair) 24%, transparent);
-  color: var(--fair-ink);
-}
-
-.node-picker-node-test.poor,
-.node-picker-node-test.fail {
-  background: var(--poor-soft);
-  border-color: color-mix(in srgb, var(--poor) 24%, transparent);
-  color: var(--poor-ink);
 }
 
 .node-picker-node-test:hover:not(:disabled) {
-  border-color: color-mix(in srgb, currentColor 36%, transparent);
+  background: var(--hover);
+  box-shadow: none;
 }
 
 .node-picker-node-test.untested {
   min-width: 32px;
   padding: 0 6px;
-  background: transparent;
   color: var(--text-3);
 }
 
 .node-picker-node-test.untested:hover:not(:disabled) {
-  background: var(--hover);
-  border-color: var(--border);
   color: var(--accent-ink);
 }
 

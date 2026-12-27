@@ -6,7 +6,7 @@ import Icon from './Icon.vue'
 
 const props = defineProps<{
   modelValue: T | null
-  options: readonly { id: T; label: string; icon?: string }[]
+  options: readonly { id: T; label: string; icon?: string; accessibleLabel?: string }[]
   label?: string
   size?: 'sm' | 'md'
   block?: boolean
@@ -81,6 +81,8 @@ function onKeydown(event: KeyboardEvent, index: number) {
       class="segment"
       :class="{ active: modelValue === option.id }"
       :aria-checked="modelValue === option.id"
+      :aria-label="option.accessibleLabel"
+      :title="option.accessibleLabel"
       :tabindex="tabIndex(index)"
       :disabled="disabled"
       :data-value="option.id"

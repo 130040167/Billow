@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import Icon from '../Icon.vue'
+import { tr } from '../../lib/i18n'
 
 /**
  * One group of settings rows: a quiet caption above a rounded card, in the
@@ -14,8 +15,9 @@ defineProps<{
   /** Summary shown on the folded row, e.g. the options it hides. */
   summary?: string
   open?: boolean
-  /** Highlights the collapsible disclosure cue when advanced options have custom overrides. */
-  customized?: boolean
+  /** How many settings in this group differ from the defaults. */
+  customCount?: number
+  warning?: string
 }>()
 </script>
 
@@ -31,16 +33,16 @@ defineProps<{
     <details
       v-if="collapsible"
       class="sgroup-card sgroup-fold"
-      :class="{ customized }"
+      :class="{ customized: customCount, warning }"
       :open="open || undefined"
     >
       <summary class="srow srow-nav sgroup-fold-summary">
-        <span class="sgroup-fold-icon" aria-hidden="true">
-          <Icon name="sliders" :size="15" />
-        </span>
         <div class="srow-main">
-          <span class="srow-title">{{ title }}</span>
-          <span v-if="summary" class="srow-desc">{{ summary }}</span>
+          <span class="srow-title">
+            {{ title || tr('高级设置') }}
+            <span v-if="customCount" class="srow-badge">{{ tr('已自定义 {0} 项', { 0: customCount }) }}</span>
+          </span>
+          <span v-if="summary || warning" class="srow-desc">{{ warning || summary }}</span>
         </div>
         <span class="sgroup-fold-indicator" aria-hidden="true">
           <Icon name="chevron-right" :size="15" class="sgroup-fold-chevron" />

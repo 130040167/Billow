@@ -36,7 +36,7 @@ afterEach(() => {
 })
 
 async function mountPage(view: Component, options: { connected?: boolean; os?: string; compact?: boolean } = {}) {
-  const backend = createDemoBackend(options.os ? { os: options.os } : {})
+  const backend = createDemoBackend({ os: options.os, platform: options.os === 'android' ? 'android' : 'desktop' })
   const store = createStore(backend)
   store.start()
   await settle()
@@ -169,7 +169,10 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
     expect(mobile.wrapper.findAll('.log-line').length).toBeGreaterThan(0)
     expect(mobile.wrapper.find('[data-testid="log-line-more"]').exists()).toBe(false)
     expect(mobile.wrapper.find('[data-testid="copy-log-line"]').exists()).toBe(false)
-    expect(mobile.wrapper.find('.log-compact-chevron').exists()).toBe(true)
+    const detail = mobile.wrapper.get('button.log-time')
+    expect(detail.attributes('aria-haspopup')).toBe('dialog')
+    expect(detail.attributes('aria-label')).toContain('日志详情')
+    expect(mobile.wrapper.find('.log-compact-chevron').exists()).toBe(false)
 
     await mobile.wrapper.get('.log-line').trigger('click')
     await flushPromises()
@@ -194,6 +197,10 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
   it('puts troubleshooting first and shows the last results with their time, without a request (R10)', async () => {
     const { wrapper, store, backend } = await mountPage(ToolsView, { connected: true, compact: true })
     expect(wrapper.findAll('[data-testid="tool-grid"] .srow-title')[0]!.text()).toBe('连接排障')
+    expect(wrapper.find('[data-testid="tool-grid"] .sgroup-head').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="tool-service-recent"]').text()).toContain('Netflix')
+    expect(wrapper.get('[data-testid="tool-leak-recent"]').text()).toContain('WebRTC')
+    expect(wrapper.get('[data-testid="tool-bandwidth-recent"]').classes()).toContain('sr-only')
     const requests = (['bandwidthTest', 'serviceProbe', 'serviceProbeGroup', 'leakTest', 'exitIp'] as const).map((name) => vi.spyOn(backend, name))
     const row = (id: string) => wrapper.get(`[data-testid="tool-${id}-recent"]`).text().replace(/\u00a0/g, ' ')
     expect(row('bandwidth')).toBe('下载与上传速度')
@@ -217,6 +224,7 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
     })
     await flushPromises()
     expect(row('bandwidth')).toBe('↓ 100 ↑ 20.0 Mbps · 5 分钟前')
+    expect(wrapper.get('[data-testid="tool-bandwidth-recent"]').classes()).toContain('tool-result')
     expect(row('service')).toBe('1/2 可用 · 5 分钟前')
     expect(row('leak')).toBe('1 项有风险 · 5 分钟前')
     expect(wrapper.find('[data-testid="tool-bandwidth-tag"]').exists()).toBe(false)
@@ -275,10 +283,12 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
     }
   }
 
-  it('keeps 编辑分流规则 as a secondary action on the disconnected rules page', async () => {
+  it('keeps one routing editor and skips unusable search when disconnected', async () => {
     const { wrapper } = await mountPage(RulesView)
-    const edit = wrapper.get('[data-testid="empty-open-visual-rules"]')
-    expect(edit.text()).toContain('编辑分流规则')
+    const edit = wrapper.get('[data-testid="open-visual-rules"]')
+    expect(edit.text()).toContain('分流规则')
+    expect(wrapper.findAll('[data-testid="open-visual-rules"]')).toHaveLength(1)
+    expect(wrapper.find('input[data-page-search]').exists()).toBe(false)
     expect(edit.classes()).not.toContain('primary')
   })
 
@@ -337,7 +347,7 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
     expect(inks[1]).toContain('.error')
   })
 
-  it('trims zero warning/error subtitle noise in LogsView and flattens nested borders in tools.css (R5)', async () => {
+  it('shows only actionable warning/error counts and keeps connection detail sections within one frame', async () => {
     const { readFileSync } = await import('node:fs')
     const { resolve } = await import('node:path')
     const toolsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/tools.css'), 'utf8')
@@ -346,20 +356,26 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
       const rule = toolsCss.match(new RegExp(`\\.${block}\\s*\\{[^}]*\\}`))![0]
       expect(rule, block).not.toMatch(/border(-\w+)?:|background:|box-shadow:/)
     }
-    // Only warnings and errors colour a log line; every other message keeps the text colour.
+    // Severity is shown on the level and the row. Long messages always keep the normal text colour.
     const messageRules = [...toolsCss.matchAll(/([^{}]*\.log-msg[^{}]*)\{([^}]*)\}/g)].filter(([, , body]) => /(^|[;\s])color:/.test(body!))
-    expect(messageRules.map(([, head]) => head!.trim())).toEqual([':is(.log-line, .log-detail-meta).error .log-level,\n.log-line.error .log-msg', '.log-msg'])
-    expect(messageRules[1]![2]).toContain('color: var(--text);')
+    expect(messageRules.map(([, head]) => head!.trim())).toEqual(['.log-msg'])
+    expect(messageRules[0]![2]).toContain('color: var(--text);')
+    for (const level of ['warning', 'error']) {
+      expect(toolsCss).toContain(`:is(.log-line, .log-detail-meta).${level} .log-level`)
+    }
 
     const { wrapper, store } = await mountPage(LogsView, { connected: true })
+    // Keep live demo events from replacing the two snapshots under test.
+    store.stop()
     store.snapshot.value = {
       ...store.snapshot.value,
       logs: [{ level: 'info', message: 'all clear', time_ms: Date.now() }],
     }
     await flushPromises()
-    const subtitle = wrapper.get('.large-title-header').text()
-    expect(subtitle).not.toContain('0 警告')
-    expect(subtitle).not.toContain('0 错误')
+    expect(wrapper.find('.large-title-header p').exists()).toBe(false)
+    const levels = wrapper.get('.log-level-filter')
+    expect(levels.text()).not.toMatch(/\d/)
+    expect(levels.get('[data-value="info"]').attributes('aria-label')).toBe('信息 1')
 
     store.snapshot.value = {
       ...store.snapshot.value,
@@ -369,7 +385,13 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
       ],
     }
     await flushPromises()
-    expect(wrapper.get('.large-title-header').text()).toContain('1 警告')
+    expect(levels.get('[data-value="issues"]').text()).toBe('警告与错误 1')
+    expect(levels.classes()).toContain('has-warnings')
+    expect(levels.classes()).not.toContain('has-errors')
+    expect(levels.get('[data-value="error"]').text()).toBe('错误')
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+    await flushPromises()
+    expect(document.body.querySelector('[role="menu"]')?.textContent).toContain('信息 1 · 警告 1')
   })
 })
 
@@ -440,7 +462,8 @@ describe('Clash keywords keep their config spelling (R3)', () => {
     store.ruleReturn.value = {
       sessionId: store.connectionSessionId.value, profileId: store.snapshot.value.active_id, targetPage: 'resources',
       query: '', kindFilter: 'IP-CIDR6', proxyFilter: 'all', disabledOnly: false, listScrollTop: 0, limit: 1,
-      matcherOpen: false, matchTarget: '', matchPort: '', matchProcess: '', matchResult: null,
+      matcherOpen: false, matchTarget: '', matchPort: '', matchProcess: '',
+      sort: 'order', matchSrcIp: '', matchNetwork: '', matchResolveDns: false, matchExtraOpen: false, matchResult: null,
     }
     wrapper.unmount()
     expect(payloads(await mountAgain())).toEqual(['2001:db8::/32'])

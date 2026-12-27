@@ -20,7 +20,7 @@ import TunPane from './TunPane.vue'
 /**
  * Renders the panes belonging to one settings category:
  * - Single pane: rendered directly.
- * - `layout === 'tabs'`: one scrollable row of sub-tabs with live status pills.
+ * - `layout === 'tabs'`: one scrollable row of sub-tabs with live status.
  * - `layout === 'stack'`: flat vertical sections with pane headings.
  */
 const props = defineProps<{
@@ -40,13 +40,19 @@ const currentSubPane = computed<CategoryId>(() =>
   props.activePane && props.panes.includes(props.activePane) ? props.activePane : props.panes[0]!,
 )
 
-function subTabStatus(id: CategoryId): { on: boolean; warn?: boolean; accent?: boolean; label: string } | null {
-  if (id === 'proxy') return { on: snap.value.system_proxy, label: snap.value.system_proxy ? tr('已开启') : tr('已关闭') }
-  if (id === 'tun') return { on: snap.value.tun, label: snap.value.tun ? tr('已开启') : tr('已关闭') }
-  if (id === 'dns' && snap.value.settings.dns_override) return { on: true, label: tr('已覆写') }
-  if (id === 'about' && store.appUpdate.offer.value) return { on: false, accent: true, label: tr('更新') }
+function subTabStatus(id: CategoryId) {
+  if (id === 'proxy' || id === 'tun') {
+    const on = id === 'proxy' ? snap.value.system_proxy : snap.value.tun
+    return { on, label: on ? tr('已开启') : tr('已关闭'), hidden: !on || id === currentSubPane.value }
+  }
+  if (id === 'dns' && snap.value.settings.dns_override) return { on: true, label: tr('已覆写'), hidden: id === currentSubPane.value }
+  if (id === 'about' && id !== currentSubPane.value && store.appUpdate.needsAction.value) {
+    return { on: false, accent: true, label: store.appUpdate.status.value === 'ready' ? tr('重启') : tr('更新') }
+  }
   return null
 }
+
+const tabs = computed(() => props.panes.map((id) => ({ id, label: paneOf(id).label(), state: subTabStatus(id) })))
 
 function onSubTabsKeydown(event: KeyboardEvent) {
   if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
@@ -99,7 +105,7 @@ const PANES: Record<CategoryId, Component> = {
       @keydown="onSubTabsKeydown"
     >
       <button
-        v-for="id in panes"
+        v-for="{ id, label, state } in tabs"
         :key="id"
         type="button"
         role="tab"
@@ -111,13 +117,13 @@ const PANES: Record<CategoryId, Component> = {
         :data-testid="`subtab-${id}`"
         @click="emit('select', id)"
       >
-        <span class="settings-subtab-label">{{ paneOf(id).label() }}</span>
+        <span class="settings-subtab-label">{{ label }}</span>
         <span
-          v-if="subTabStatus(id)"
+          v-if="state"
           class="settings-subtab-state"
-          :class="{ on: subTabStatus(id)!.on, warn: subTabStatus(id)!.warn, accent: subTabStatus(id)!.accent }"
+          :class="{ on: state.on, accent: state.accent, 'sr-only': state.hidden }"
           :data-testid="`pane-status-${id}`"
-        >{{ subTabStatus(id)!.label }}</span>
+        >{{ state.label }}</span>
       </button>
     </ScrollTabs>
     <div :key="currentSubPane" class="settings-pane" :data-pane="currentSubPane">

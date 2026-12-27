@@ -1,4 +1,6 @@
+import { parseHttpUrl } from './httpUrl'
 import type { Backend, NodeTestEvent } from './backend'
+import { customUrlError } from './bandwidthSummary'
 import { geoOrigin, type GeoUpdate } from './geo'
 import { locale, resolveLanguage, translate } from './i18n'
 import {
@@ -209,7 +211,7 @@ interface DemoOptions {
   manyProviders?: boolean
   /** Airport-style long node names and a nested group chain (`?demo=long`). */
   longNames?: boolean
-  /** One provider's nodes that differ only in the number, never tested (`?demo=same-prefix`). */
+  /** Similar names with independent controller-provided sources (`?demo=same-prefix`). */
   samePrefix?: boolean
   /** A heavy subscription: ~60 nodes and ~30 policy groups (`?demo=big`), for performance checks. */
   big?: boolean
@@ -357,20 +359,33 @@ const DEMO_DNS_ANSWERS: Record<string, { type: string; value: string; ttl: numbe
   HTTPS: [{ type: 'HTTPS', value: '1 . alpn="h2,h3"', ttl: 300 }],
 }
 
-/** Real subscriptions pack region, line, rate and unlocks into one name. */
-/** Airport subscriptions smuggle quota lines in as fake nodes; the heavy demo carries a set (`?demo=big`). */
-export const DEMO_QUOTA_INFO = ['【KLM】Traffic Reset：12 Days Left', '【KLM】Expire Date：2027/05/04', '【KLM】16.47 GB | 500 GB']
+/** Quota and expiry entries in the heavy demo (`?demo=big`). */
+export const DEMO_QUOTA_INFO = ['【AAA】Traffic Reset：14 Days Left', '【AAA】Expire Date：2030/01/01', '【AAA】32.25 GB | 200 GB']
 
 export const DEMO_LONG_NAMES = [
-  '🇭🇰 香港 HKT 家宽 01 丨 0.8x 倍率 丨 解锁 Netflix / Disney+ / ChatGPT 丨 IPLC 专线',
-  '🇺🇸 美国 洛杉矶 CN2 GIA 高速 02 [x1.5] Hysteria2 原生 IP 落地',
-  '🇯🇵 日本 东京 Oracle → 新加坡 中转 → 美国 落地（链式）',
+  '🇭🇰 香港实验性 IPLC 专线 1 丨 低延迟 丨 流媒体与游戏加速 丨 双栈网络',
+  '🇸🇬 新加坡实验性 IEPL 专线 1',
+  '【AAA】🇯🇵 日本实验性 IEPL 专线 2 → 新加坡中转 → 美国落地（链式）',
 ]
 
-/** The number is last, last after a long name, or followed by the same tags. */
-const DEMO_SAME_PREFIX = ['', ' IEPL Dedicated Line', ' IEPL Dedicated Line'].flatMap((line, kind) =>
-  Array.from({ length: 30 }, (_, index) =>
-    `【KLM】🇭🇰 Hong Kong${line} ${String(index + 1).padStart(2, '0')}${kind === 2 ? ' | x1.5 | Netflix' : ''}`))
+// Names and provider-name are independent fields in Mihomo's controller response.
+const DEMO_SAME_PREFIX: { name: string; provider_name?: string }[] = [
+  ...Array.from({ length: 15 }, (_, index) => {
+    const n = index * 2 + 1
+    return [
+      { name: `🇸🇬 新加坡实验性 IEPL 专线 ${n}` },
+      { name: `🇸🇬 新加坡实验性 IEPL 专线 ${n + 1}`, provider_name: 'AAA' },
+      { name: `🇯🇵 日本实验性 IEPL 专线 ${n} | x1.5 | Netflix`, provider_name: 'AAA' },
+      { name: `🇯🇵 日本实验性 IEPL 专线 ${n + 1} | x1.5 | Netflix`, provider_name: 'AAA' },
+      { name: `🇺🇸 美国实验性 IEPL 专线 · Los Angeles · Premium Streaming · Line ${n}` },
+      { name: `🇺🇸 美国实验性 IEPL 专线 · Los Angeles · Premium Streaming · Line ${n + 1}` },
+    ]
+  }).flat(),
+  ...[1, 2].map((number) => ({
+    name: `【AAA】🇭🇰 香港实验性 IEPL 专线 | Singapore | Tokyo | Sydney | Los Angeles | San Francisco | New York | London | Netflix | Disney+ | Dedicated Line ${number}`,
+    provider_name: number === 2 ? 'SAMPLE' : undefined,
+  })),
+]
 
 const DUPLICATE_ERROR = '该订阅已存在'
 const AGE_KEY_ERROR = 'age 私钥格式不正确：每行一个以 AGE-SECRET-KEY-1 开头的私钥，# 开头的行视为注释'
@@ -486,11 +501,12 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     : options.longNames
       ? [...DEMO_LONG_NAMES, ...nodeNames()]
       : options.samePrefix
-        ? [...DEMO_SAME_PREFIX, ...nodeNames()]
+        ? [...DEMO_SAME_PREFIX.map((node) => node.name), ...nodeNames()]
         : nodeNames()
   const names = options.big
-    ? [...baseNames, ...Array.from({ length: 48 }, (_, index) => `【KLM】Hong Kong ${String(index + 1).padStart(2, '0')}`)]
+    ? [...baseNames, ...Array.from({ length: 48 }, (_, index) => `【AAA】🇸🇬 新加坡备用 IEPL 专线 ${index + 1}`)]
     : baseNames
+  const nodeProviders = options.samePrefix ? new Map(DEMO_SAME_PREFIX.map((node) => [node.name, node.provider_name])) : null
   const groupIcons = options.groupIcons ?? DEMO_GROUP_ICONS
   const rulesExtra = options.rulesExtra !== false
   const failRefreshId = options.failRefreshId ?? null
@@ -1266,6 +1282,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           const isChained = name === DEMO_LONG_NAMES[2]
           return {
             name,
+            provider_name: nodeProviders?.get(name),
             delay_ms: delay ?? null,
             failed: delay === null,
             selected: name === now,
@@ -3440,16 +3457,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       )
       if (options?.customUrl?.trim()) {
         const custom = options.customUrl.trim()
-        let parsed: URL
-        try {
-          parsed = new URL(custom)
-        } catch {
-          throw new Error('测速地址格式无效，请输入有效的公开 HTTPS 地址')
-        }
-        if (parsed.protocol !== 'https:' || /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1)$/i.test(parsed.hostname)) {
-          throw new Error('仅允许使用公开 HTTPS 测速地址')
-        }
-        url = custom
+        const error = customUrlError(custom)
+        if (error) throw new Error(error)
+        url = new URL(custom).href
       } else if (options?.sourceId?.trim()) {
         const found = BANDWIDTH_TEST_SOURCES.find((s) => s.id === options.sourceId?.trim().toLowerCase())
         if (!found) throw new Error('未知的内置测速源')
@@ -3952,9 +3962,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     state: async () => snapshot(),
     async addSubscription(url) {
       try {
-        const parsed = new URL(url.trim())
-        if (!/^https?:$/.test(parsed.protocol)) throw new Error('scheme')
         const source = url.trim()
+        const parsed = parseHttpUrl(source)
+        if (!parsed) throw new Error('url')
         if (state.profiles.some((item) => item.source.trim() === source)) {
           state.input_error = DUPLICATE_ERROR
         } else {
@@ -4208,15 +4218,10 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       const item = profile(id)
       if (!item || item.kind !== 'subscription') return done()
       const trimmed = url.trim()
-      try {
-        if (!/^https?:\/\//i.test(trimmed) || /[\s\x00-\x1f\x7f]/.test(trimmed)) throw new Error('scheme')
-        const parsed = new URL(trimmed)
-        if (!/^https?:$/.test(parsed.protocol)) throw new Error('scheme')
-        const host = parsed.hostname
-        if (!host || (!host.includes('.') && host !== 'localhost' && !host.startsWith('['))) throw new Error('host')
+      if (parseHttpUrl(trimmed)) {
         item.source = trimmed
         state.input_error = null
-      } catch {
+      } else {
         state.input_error = '订阅链接不可用'
       }
       return done()
@@ -4533,7 +4538,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       if (!name) throw new Error('请填写覆写名称')
       const sourceKind: OverrideSourceKind = input.source_kind === 'remote' ? 'remote' : 'local'
       const url = (input.url ?? '').trim()
-      if (sourceKind === 'remote' && !/^https?:\/\//i.test(url)) {
+      if (sourceKind === 'remote' && !parseHttpUrl(url)) {
         throw new Error('远程覆写地址需要以 http:// 或 https:// 开头')
       }
       captureWorkspaceSnapshot('override_save')
@@ -7298,15 +7303,10 @@ function parseDemoInstallLink(
   }
   if (urls.length !== 1) return { ok: false, error: '导入链接必须包含唯一的订阅地址' }
   const targetUrl = urls[0]!
-  try {
-    const parsed = new URL(targetUrl)
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return { ok: false, error: '订阅地址必须以 http:// 或 https:// 开头' }
-    }
-    if (!parsed.hostname) return { ok: false, error: '订阅链接不可用' }
-  } catch {
-    return { ok: false, error: '订阅链接不可用' }
+  if (!/^https?:\/\//i.test(targetUrl)) {
+    return { ok: false, error: '订阅地址必须以 http:// 或 https:// 开头' }
   }
+  if (!parseHttpUrl(targetUrl)) return { ok: false, error: '订阅链接不可用' }
   return { ok: true, url: targetUrl, name }
 }
 

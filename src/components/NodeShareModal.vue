@@ -2,11 +2,12 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { t, tr } from '../lib/i18n'
 import { insecureReasonLabel } from '../lib/i18n/diagnostics'
-import { encodeQrMatrix } from '../lib/qrEncode'
+import { encodeQrMatrix, matrixToSvgPath } from '../lib/qrEncode'
 import { useStore } from '../lib/store'
 import type { CustomNode, CustomNodeShare, NodeDetailView } from '../lib/types'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
+import QrPreview from './QrPreview.vue'
 
 const props = defineProps<{
   open: boolean
@@ -250,6 +251,7 @@ function maskYamlSecrets(
       const keyLower = key!.toLowerCase()
       const valTrimmed = valPart!.trim()
       if (sensitiveKeys.has(keyLower)) {
+        if (isAuthKeyFieldName(key) && /^['"]?••••['"]?$/.test(valTrimmed)) return line
         if (valTrimmed.length === 0 || /^[|>][+-]?\d*$/.test(valTrimmed)) {
           maskBlockIndent = indent
           return line
@@ -273,24 +275,6 @@ function maskYamlSecrets(
     }
   }
   return result
-}
-
-function matrixToSvgPath(matrix: boolean[][]): string {
-  const parts: string[] = []
-  for (let y = 0; y < matrix.length; y += 1) {
-    const row = matrix[y]!
-    let x = 0
-    while (x < row.length) {
-      if (!row[x]) {
-        x += 1
-        continue
-      }
-      const start = x
-      while (x < row.length && row[x]) x += 1
-      parts.push(`M${start} ${y}h${x - start}v1h-${x - start}z`)
-    }
-  }
-  return parts.join('')
 }
 
 function resetState() {
@@ -354,26 +338,6 @@ const detailSourceLabel = computed(() => {
 const detailBasicItems = computed(() => {
   const d = detail.value
   if (!d) return []
-  const rows: { label: string; value: string; wide?: boolean }[] = []
-  if (d.protocol) rows.push({ label: tr('协议'), value: d.protocol.toUpperCase() })
-  if (d.server) {
-    rows.push({
-      label: tr('服务器'),
-      value: d.port != null ? `${d.server}:${d.port}` : d.server,
-    })
-  }
-  if (d.transport) rows.push({ label: tr('传输层'), value: d.transport.toUpperCase() })
-  if (d.tls !== null) {
-    rows.push({
-      label: 'TLS',
-      value: d.tls ? (d.sni ? `TLS (${d.sni})` : 'TLS') : '—',
-    })
-  } else if (d.sni) {
-    rows.push({ label: 'SNI', value: d.sni })
-  }
-  if (d.udp !== null) rows.push({ label: 'UDP', value: d.udp ? 'UDP' : '—' })
-  if (detailDialer.value) rows.push({ label: tr('链式前置'), value: detailDialer.value })
-  if (detailSourceLabel.value) rows.push({ label: tr('来源'), value: detailSourceLabel.value })
   // Everything the node row leaves out (Reality, Vision, transport…); a named dialer has its own cell.
   const chained = (tag: string) => tag === 'chained' || tag === '链式'
   const tags = [...new Set(
@@ -381,18 +345,31 @@ const detailBasicItems = computed(() => {
       .filter((tag) => !(chained(tag) && detailDialer.value))
       .map((tag) => (chained(tag) ? tr('链式') : tag)),
   )]
-  if (tags.length) rows.push({ label: tr('标签'), value: tags.join(' · '), wide: true })
+  const rows: { label: string; value: string }[] = []
+  if (d.server) {
+    rows.push({
+      label: tr('服务器'),
+      value: d.port != null ? `${d.server}:${d.port}` : d.server,
+    })
+  }
+  if (d.transport && !tags.includes(d.transport.toUpperCase())) rows.push({ label: tr('传输层'), value: d.transport.toUpperCase() })
+  if (d.tls && d.sni) {
+    rows.push({ label: 'TLS · SNI', value: d.sni })
+  } else if (d.tls !== null && !(d.tls && tags.includes('TLS'))) {
+    rows.push({ label: 'TLS', value: d.tls ? tr('已开启') : tr('已关闭') })
+  }
+  if (!d.tls && d.sni) rows.push({ label: 'SNI', value: d.sni })
+  if (d.udp !== null && !(d.udp && tags.includes('UDP'))) {
+    rows.push({ label: 'UDP', value: d.udp ? tr('已开启') : tr('已关闭') })
+  }
+  if (detailDialer.value) rows.push({ label: tr('链式前置'), value: detailDialer.value })
+  if (detailSourceLabel.value) rows.push({ label: tr('来源'), value: detailSourceLabel.value })
+  if (tags.length) rows.push({ label: tr('标签'), value: tags.join(' · ') })
   return rows
 })
 
-const displayedUri = computed(() => {
-  const uri = share.value?.uri ?? ''
-  if (!uri) return ''
-  if (isDetailMode.value && !secretsRevealed.value) {
-    return maskShareUri(uri)
-  }
-  return uri
-})
+const maskedUri = computed(() => share.value?.uri ? maskShareUri(share.value.uri) : '')
+const displayedUri = computed(() => secretsRevealed.value ? share.value?.uri : maskedUri.value)
 
 const safeYaml = computed(() => redactAuthKeyYaml(share.value?.yaml ?? ''))
 const hasRedactedAuthKey = computed(() => {
@@ -406,13 +383,13 @@ const hasRedactedAuthKey = computed(() => {
 })
 const maskedYaml = computed(() => {
   const yaml = safeYaml.value
-  if (!yaml || !isDetailMode.value) return yaml
+  if (!yaml) return yaml
   return maskYamlSecrets(yaml, detail.value?.fields ?? [])
 })
 const hasMaskedYaml = computed(() => maskedYaml.value !== safeYaml.value)
 const displayedYaml = computed(() => (secretsRevealed.value ? safeYaml.value : maskedYaml.value))
 const hasRevealableSecrets = computed(() => {
-  if (detail.value?.share_uri || hasMaskedYaml.value) return true
+  if (hasMaskedYaml.value || maskedUri.value !== (share.value?.uri ?? '')) return true
   if (!detail.value?.has_sensitive_fields) return false
   if (detail.value.fields.length === 0) return true
   return detail.value.fields.some((field) => field.sensitive && !isAuthKeyFieldName(field.key))
@@ -667,7 +644,7 @@ async function copyYaml() {
 
       <div
         v-if="hasRevealableSecrets || hasRedactedAuthKey"
-        class="banner info small node-share-secret-bar"
+        class="muted small node-share-secret-bar"
         role="status"
         data-testid="node-share-secret-banner"
       >
@@ -678,43 +655,26 @@ async function copyYaml() {
         <span v-else-if="hasRedactedAuthKey" class="grow">
           {{ tr('凭据默认已遮罩，且入网密钥（auth-key）已自动脱敏不会以明文导出') }}
         </span>
-        <span v-else class="grow">{{ tr('凭据与密钥默认已遮罩，分享前请确认接收方可信') }}</span>
+        <span v-else class="grow">{{ tr('分享内容含凭据，请只发给可信的人') }}</span>
         <button
           v-if="hasRevealableSecrets"
           type="button"
-          class="btn ghost sm"
+          class="icon-btn"
+          :title="secretsRevealed ? tr('隐藏敏感字段') : tr('显示敏感字段')"
+          :aria-label="secretsRevealed ? tr('隐藏敏感字段') : tr('显示敏感字段')"
           :aria-pressed="secretsRevealed"
           data-testid="node-share-toggle-secrets"
           @click="secretsRevealed = !secretsRevealed"
         >
-          <Icon :name="secretsRevealed ? 'eye-off' : 'eye'" :size="13" />
-          {{ secretsRevealed ? tr('隐藏敏感字段') : tr('显示敏感字段') }}
+          <Icon :name="secretsRevealed ? 'eye-off' : 'eye'" :size="16" />
         </button>
       </div>
 
-      <section v-if="detail && detailBasicItems.length" class="node-detail-section" data-testid="node-detail-basic">
-        <h3 class="node-detail-heading small">{{ tr('基本信息') }}</h3>
+      <section v-if="detail && detailBasicItems.length" :aria-label="tr('基本信息')" data-testid="node-detail-basic">
         <dl class="node-detail-grid">
-          <div v-for="item in detailBasicItems" :key="item.label" class="node-detail-cell" :class="{ wide: item.wide }">
+          <div v-for="item in detailBasicItems" :key="item.label" class="node-detail-cell">
             <dt class="muted small">{{ item.label }}</dt>
-            <dd class="mono small" :class="{ ellipsis: !item.wide }" :title="item.value">{{ item.value }}</dd>
-          </div>
-        </dl>
-      </section>
-
-      <section v-if="detail && detail.fields.length" class="node-detail-section" data-testid="node-detail-fields">
-        <h3 class="node-detail-heading small">{{ tr('完整参数') }}</h3>
-        <dl class="node-detail-params">
-          <div
-            v-for="field in detail.fields"
-            :key="field.key"
-            class="node-detail-param-row"
-            :data-sensitive="field.sensitive ? 'true' : undefined"
-          >
-            <dt class="mono small muted">{{ field.key }}</dt>
-            <dd class="mono small node-detail-param-val" :data-testid="`node-field-${field.key}`">
-              {{ formatDetailFieldValue(field) }}
-            </dd>
+            <dd class="mono small">{{ item.value }}</dd>
           </div>
         </dl>
       </section>
@@ -731,19 +691,13 @@ async function copyYaml() {
 
       <template v-if="share.uri">
         <div class="node-share-qr-wrap" data-testid="node-share-qr">
-          <div v-if="qrPath && qrSize > 0" class="node-share-qr-frame">
-            <svg
-              class="node-share-qr-svg"
-              :viewBox="`0 0 ${qrSize} ${qrSize}`"
-              role="img"
-              :aria-label="share.name"
-              shape-rendering="crispEdges"
-              data-testid="node-share-qr-svg"
-            >
-              <rect width="100%" height="100%" fill="#ffffff" />
-              <path :d="qrPath" fill="#000000" />
-            </svg>
-          </div>
+          <QrPreview
+            v-if="qrPath && qrSize > 0"
+            :size="qrSize"
+            :path="qrPath"
+            :label="share.name + ' · ' + t('customNodes.share.qrHint')"
+            data-testid="node-share-qr-svg"
+          />
           <p v-else-if="qrError" class="field-error small" role="alert" data-testid="node-share-qr-error">
             <Icon name="alert" :size="14" />
             <span>{{ qrError }}</span>
@@ -768,7 +722,6 @@ async function copyYaml() {
               <Icon name="copy" :size="13" />{{ tr('复制二维码') }}
             </button>
           </div>
-          <p class="muted small node-share-hint">{{ t('customNodes.share.qrHint') }}</p>
         </div>
 
         <div v-if="isChainedNode" class="banner info small" role="status" data-testid="node-share-chain-note">
@@ -814,10 +767,26 @@ async function copyYaml() {
           <pre class="url-box mono node-share-yaml" data-testid="node-share-yaml">{{ displayedYaml }}</pre>
         </div>
       </template>
+
+      <details v-if="detail && detail.fields.length" class="node-detail-fields" data-testid="node-detail-fields">
+        <summary>{{ tr('完整参数') }}</summary>
+        <dl class="node-detail-params">
+          <div
+            v-for="field in detail.fields"
+            :key="field.key"
+            class="node-detail-param-row"
+            :data-sensitive="field.sensitive ? 'true' : undefined"
+          >
+            <dt class="mono small muted">{{ field.key }}</dt>
+            <dd class="mono small node-detail-param-val" :data-testid="`node-field-${field.key}`">
+              {{ formatDetailFieldValue(field) }}
+            </dd>
+          </div>
+        </dl>
+      </details>
     </div>
 
-    <template #footer>
-      <button type="button" class="btn ghost" @click="emit('close')">{{ tr('关闭') }}</button>
+    <template v-if="share?.uri || safeYaml" #footer>
       <button
         v-if="share && safeYaml"
         type="button"
@@ -864,24 +833,6 @@ async function copyYaml() {
   padding: 0;
 }
 
-.node-share-qr-frame {
-  padding: 10px;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
-  line-height: 0;
-}
-
-.node-share-qr-svg {
-  width: 196px;
-  height: 196px;
-  display: block;
-}
-
-.node-share-hint {
-  text-align: center;
-}
-
 .node-share-qr-actions {
   display: flex;
   flex-wrap: wrap;
@@ -908,50 +859,44 @@ async function copyYaml() {
 }
 
 .node-share-secret-bar {
-  align-items: center;
-  flex-wrap: wrap;
-}
-
-.node-detail-section {
   display: flex;
-  flex-direction: column;
-  gap: 8px;
+  align-items: center;
+  gap: 10px;
 }
 
-.node-detail-heading {
-  margin: 0;
-  font-weight: 600;
+.node-detail-fields > summary {
   color: var(--text-2);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  line-height: var(--touch-min);
+  cursor: pointer;
 }
 
 .node-detail-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-  gap: 12px 16px;
+  gap: 6px;
   margin: 0;
 }
 
 .node-detail-cell {
-  min-width: 0;
-}
-
-.node-detail-cell.wide {
-  grid-column: 1 / -1;
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
 }
 
 .node-detail-cell dt {
-  margin: 0 0 2px;
+  flex: none;
 }
 
 .node-detail-cell dd {
   margin: 0;
-  color: var(--text);
+  text-align: right;
+  overflow-wrap: anywhere;
 }
 
 .node-detail-params {
   margin: 0;
-  max-height: 180px;
-  overflow-y: auto;
 }
 
 .node-detail-param-row {
@@ -960,15 +905,11 @@ async function copyYaml() {
   justify-content: space-between;
   gap: 12px;
   padding: 6px 0;
-  border-bottom: 1px solid var(--separator);
-}
-
-.node-detail-param-row:last-child {
-  border-bottom: 0;
 }
 
 .node-detail-param-row dt {
-  flex: none;
+  max-width: 48%;
+  overflow-wrap: anywhere;
 }
 
 .node-detail-param-val {

@@ -346,11 +346,14 @@ describe('Core workflow polish (R1–R2)', () => {
       expect(body().find('.node-picker-summary [data-testid="node-picker-open-proxies"]').exists()).toBe(true)
       expect(body().find('.modal-foot').exists()).toBe(false)
 
-      // Protocol and capability tags use the proxy page's row vocabulary.
+      // Match the proxy list. Retain capabilities for hover and assistive technology.
       const meta = current.find('[data-testid="picker-node-meta"]')
       expect(meta.classes()).toContain('node-meta')
       expect(meta.find('.node-type').exists()).toBe(true)
-      expect(meta.findAll('.node-tag').map((tag) => tag.text())).toContain('UDP')
+      expect(meta.find('.node-tag').exists()).toBe(false)
+      expect(meta.attributes('title')).toContain('UDP')
+      expect(meta.find('.sr-only').text()).toContain('UDP')
+      expect(body().find('.modal-head p').exists()).toBe(false)
     })
 
     it('keeps the pinned node, status tags and actions in separate summary slots for a fixed group', async () => {

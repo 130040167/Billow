@@ -66,6 +66,8 @@ describe('GEO download URLs', () => {
     for (const url of ['file:///tmp/foo', 'https://', 'https:///path', 'http://a b', 'http://a\nb']) {
       expect(geoUrlError(url)).toBeTruthy()
     }
+    expect(geoUrlError('HTTP://nas:8080/country.mmdb')).toBe('')
+    expect(geoUrlError('http://[fd00::2]/geoip.dat')).toBe('')
     const max = 'https://example.org/'.padEnd(1000, '界')
     expect(geoUrlError(max)).toBe('')
     await edit('geoip', max + 'a')

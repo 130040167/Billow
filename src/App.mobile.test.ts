@@ -247,16 +247,16 @@ describe('phone layout', () => {
     storeOf(wrapper).go('settings')
     await flushPromises()
 
-    // The root is a grouped list of categories; each says what is on without opening it.
+    // The root keeps the port visible and omits defaults and static descriptions.
     expect(wrapper.find('[data-testid="open-network"] .srow-value').text()).toBe('端口 7890')
-    expect(wrapper.find('[data-testid="open-general"] .srow-value').text()).toBe('跟随系统')
-    expect(wrapper.find('[data-testid="open-tools"] .srow-value').text()).toBe('排障、检测与测速')
+    expect(wrapper.find('[data-testid="open-general"] .srow-value').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="open-tools"]').text()).toBe('诊断工具')
     expect(wrapper.findAll('.page.settings > section.card')).toHaveLength(0)
 
     await wrapper.find('[data-testid="open-nodes"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('.settings-subhead h1').text()).toBe('节点与订阅')
-    // The subscription User-Agent is a row in the same grouped list, marked once customised.
+    // The custom User-Agent is readable directly in the input, without a second label.
     const row = wrapper.find('[data-testid="subscription-settings"]')
     expect(row.classes()).toContain('srow')
     expect(row.find('.srow-badge').exists()).toBe(false)
@@ -268,7 +268,9 @@ describe('phone layout', () => {
     await input.trigger('blur')
     await settle(300)
     expect(save).toHaveBeenCalledWith(expect.objectContaining({ subscription_user_agent: 'phone-client/1' }))
-    expect(wrapper.find('[data-testid="subscription-settings"] .srow-badge').text()).toBe('已自定义')
+    expect((input.element as HTMLInputElement).value).toBe('phone-client/1')
+    expect(row.find('.srow-badge').exists()).toBe(false)
+    expect(wrapper.get('[data-setting="test-timeout"] .srow-title').text()).toContain('毫秒')
 
     // Update status sits in the about sub-tab under Backup & About.
     await wrapper.find('[data-testid="settings-back"]').trigger('click')
@@ -305,6 +307,13 @@ describe('phone layout', () => {
     await scrollTo(0)
     expect(bar().classes()).not.toContain('visible')
 
+    // The proxy search stays pinned at the top without a second title blocking it.
+    store.go('proxies')
+    await settle(60)
+    await scrollTo(180)
+    expect(bar().exists()).toBe(false)
+    expect(wrapper.find('[data-testid="node-search"]').exists()).toBe(true)
+
     // Settings root has a large title; a settings sub-page and tool pages use their own back bars.
     store.go('settings')
     await settle(60)
@@ -330,7 +339,7 @@ describe('phone layout', () => {
     expect(wrapper.find('[data-testid="clear-logs"]').exists()).toBe(false)
 
     const openMenu = async () => {
-      await wrapper.find('.logs [data-testid="page-toolbar-more"]').trigger('click')
+      await wrapper.find('#mobile-back-actions [data-testid="page-toolbar-more"]').trigger('click')
       await flushPromises()
     }
     await openMenu()
@@ -348,23 +357,42 @@ describe('phone layout', () => {
     expect(body().find('[data-testid="confirm-clear-logs"]').exists()).toBe(true)
   })
 
-  it('sorts connections from the ··· menu and keeps summary facts whole', async () => {
+  it('makes room for a mobile log query and clears both filters from the back bar menu', async () => {
+    const { wrapper } = await mountPhone()
+    await connect(wrapper)
+    storeOf(wrapper).go('logs')
+    await settle(200)
+
+    const query = wrapper.get('.log-toolbar input')
+    await query.setValue('api.example')
+    await wrapper.get('.log-level-filter [data-value="error"]').trigger('click')
+    expect(wrapper.find('.log-toolbar .menu-trigger, .log-toolbar .btn').exists()).toBe(false)
+    await wrapper.get('#mobile-back-actions [data-testid="page-toolbar-more"]').trigger('click')
+    await flushPromises()
+    await body().get('[data-testid="reset-log-toolbar"]').trigger('click')
+    expect((query.element as HTMLInputElement).value).toBe('')
+    expect(wrapper.get('.log-level-filter .active').attributes('data-value')).toBe('all')
+  })
+
+  it('keeps only the connection count beside mobile search and the totals with sorting in the menu', async () => {
     const { wrapper } = await mountPhone()
     await connect(wrapper)
     storeOf(wrapper).go('connections')
     await settle(1100)
 
     const summary = wrapper.find('[data-testid="connection-summary"]')
-    expect(summary.classes()).toContain('meta-line')
-    // Separators are drawn by CSS after each fact, never typed as text that could start a line.
-    expect(summary.text()).not.toContain('·')
-    expect(summary.findAll(':scope > span').length).toBeGreaterThanOrEqual(3)
+    expect(summary.classes()).toContain('sr-only')
+    expect(wrapper.get('[data-testid="connection-scope"]').attributes('aria-describedby')).toBe(summary.attributes('id'))
+    expect(wrapper.get('.conn-toolbar .page-toolbar-count').text()).toBe(String(storeOf(wrapper).snapshot.value.connection_total))
 
     const openSort = async () => {
       await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
       return body().get('[data-testid="connection-sort-menu"]')
     }
     const sort = await openSort()
+    expect(body().get('[data-menu-info="routes"]').text()).toMatch(/代理 \d+ · 直连 \d+ · 拦截 \d+/)
+    expect(body().get('[data-menu-info="download"]').text()).toContain('本次累计下载')
+    expect(body().get('[data-menu-info="upload"]').text()).toContain('本次累计上传')
     expect(sort.text()).toContain('时间 ↓')
     await sort.trigger('click')
     await body().get('[data-testid="connection-sort-option-download"]').trigger('click')
@@ -388,7 +416,32 @@ describe('phone layout', () => {
 
     expect(checkSpy).toHaveBeenCalledWith(false)
     expect(wrapper.find('[data-testid="kernel-update-subtitle"]').text()).toContain('最新版本')
-    expect(wrapper.find('.toasts').text()).toContain('最新版本')
+    expect(wrapper.get('[data-testid="kernel-update-subtitle"]').attributes('role')).toBe('status')
+    expect(wrapper.find('.toasts').text()).not.toContain('最新版本')
+
+    store.appUpdate.offer.value = {
+      kind: 'android',
+      version: '0.2.1',
+      download: vi.fn(), install: vi.fn(), close: vi.fn().mockResolvedValue(undefined),
+    }
+    store.appUpdate.status.value = 'downloading'
+    store.appUpdate.total.value = 100
+    store.appUpdate.downloaded.value = 65
+    await flushPromises()
+    expect(wrapper.get('[data-testid="app-update-progress"] [role="progressbar"]').attributes('aria-valuenow')).toBe('65')
+    expect(checkBtn.attributes('disabled')).toBeDefined()
+    expect(checkBtn.text()).not.toContain('检查中')
+
+    store.appUpdate.status.value = 'error'
+    store.appUpdate.error.value = '下载中断'
+    await flushPromises()
+    const failure = wrapper.get('[data-testid="kernel-update-subtitle"]')
+    expect(failure.attributes('role')).toBe('alert')
+    expect(failure.text()).toContain('下载中断')
+    expect(checkBtn.attributes('disabled')).toBeUndefined()
+    const retry = vi.spyOn(store.appUpdate, 'install').mockResolvedValue(undefined)
+    await checkBtn.trigger('click')
+    expect(retry).toHaveBeenCalledOnce()
   })
 
   it('shows mobile mode switcher and group jump directly while keeping quick filters inside options', async () => {
@@ -465,8 +518,6 @@ describe('phone layout', () => {
     // Group title line never wraps into uneven 3-line cards, and the floating dock clears the home-indicator safe area
     expect(proxiesStyle).toMatch(/\.page\.proxies\s+\.group-name\s*\{[^}]*flex-wrap:\s*nowrap;/)
     expect(baseCss).toMatch(/\.compact\s+\.tabbar\s*\{[^}]*bottom:\s*calc\(var\(--dock-gap\) \+ var\(--safe-bottom\)\)/)
-    // Mobile group-now strips leading airport 【PREFIX】 tags so server names stay readable
-    expect(proxiesStyle).toMatch(/\.compact\s+\.page\.proxies\s+\.group-now\s+\.chain-exit-prefix\s*\{\s*display:\s*none;/)
     // Mobile shell & main container clamp horizontal width so wide filter/group strips never scroll the whole page sideways
     expect(baseCss).toMatch(/\.shell\.compact\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/)
     expect(baseCss).toMatch(/\.main\s*\{[^}]*overflow-x:\s*hidden;/)
@@ -524,7 +575,7 @@ describe('phone layout', () => {
       [realServer.name]: { delay: null, failed: true },
       '香港 01': { delay: 120, failed: false },
       '新加坡 01': { delay: 45, failed: false },
-      '【KLM】 Traffic Reset: 10 Days Left': { delay: null, failed: true },
+      '【AAA】 Traffic Reset: 10 Days Left': { delay: null, failed: true },
     }
     await flushPromises()
 
@@ -886,7 +937,7 @@ describe('phone layout', () => {
     const wrapper = mount(ChainPath, {
       attachTo: document.body,
       props: {
-        hops: ['自动选择', '🇸🇬 中转 01', '🇺🇸 落地出口节点-01'],
+        hops: ['自动选择', '🇸🇬 中转 01', '【AAA】🇺🇸 落地出口节点-01'],
         groups: new Set(['自动选择']),
         fold: true,
       },
@@ -894,7 +945,8 @@ describe('phone layout', () => {
     mounted.push(wrapper)
 
     expect(wrapper.get('[data-testid="chain-relay-badge"]').text()).toBe('链式')
-    expect(wrapper.get('.chain-exit').text()).toBe('🇺🇸 落地出口节点-01')
+    expect(wrapper.get('.chain-exit').text()).toBe('【AAA】🇺🇸 落地出口节点-01')
+    expect(wrapper.get('.chain-exit .node-name-tail').text()).toBe('01')
     expect(document.body.querySelector('[data-testid="chain-detail"]')).toBeNull()
 
     await wrapper.get('[data-testid="chain-relay-badge"]').trigger('click')
@@ -904,6 +956,7 @@ describe('phone layout', () => {
     const detail = document.body.querySelector<HTMLElement>('[data-testid="chain-detail"]')!
     expect(detail).not.toBeNull()
     expect(detail.parentElement).toBe(document.body)
+    expect(detail.textContent).toContain('【AAA】🇺🇸 落地出口节点-01')
     const roleEls = [...detail.querySelectorAll('.chain-detail-role')]
     expect(roleEls.map((el) => el.textContent)).toEqual(['策略组', '中转', '出口'])
     for (const role of roleEls) {

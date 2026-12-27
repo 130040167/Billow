@@ -38,7 +38,7 @@ const description = computed(() => {
   if (status.value && !status.value.supported) {
     return tr('不可用：{0}', { 0: killSwitchReasonLabel(status.value.reason) })
   }
-  if (tunRequired.value) return tr('需要先开启 TUN 模式：Kill Switch 只在 TUN 接管时阻断流量')
+  if (tunRequired.value) return tr('需要先开启 TUN 模式，仅接管期间生效')
   if (status.value?.needs_tun) return tr('内核意外退出时阻断全部流量，防止真实 IP 泄漏；仅在 TUN 模式接管时生效')
   return tr('内核意外退出时阻断全部流量，防止真实 IP 泄漏')
 })

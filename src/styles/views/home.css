@@ -1,48 +1,50 @@
-/* ═══════════════════════════════════════════════════════════════════════════
-   Home View — Unified Modern Flagship Control Center.
-   Single cross-platform visual language across macOS, Windows, Linux, iOS,
-   and Android. Template order matches mobile order; wide desktop panels place
-   regions by grid area: from 900px the dashboard row (control + telemetry) spans the
-   full width over Proxy Groups / Overview; from 1400px they form three columns.
-   Shared card frosted glass surfaces and solid fallbacks live in base.css.
-   ═══════════════════════════════════════════════════════════════════════════ */
-
+/* The connection, node and rates share one surface. On desktop the groups
+   and quota align with the two halves of that surface. */
 .page.home {
-  gap: var(--space-3);
+  gap: var(--space-5);
 }
 .compact .page.home {
-  gap: var(--space-3);
+  gap: var(--space-2);
 }
-
-/* ───────────── Title Capsules ───────────── */
+.home-title .large-title-actions {
+  min-width: 0;
+  flex: 0 1 auto;
+  flex-wrap: nowrap;
+}
+.home-title .large-title-text {
+  flex-shrink: 0;
+}
 .home-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  max-width: 224px;
-  height: min(31px, var(--control-h-sm));
-  padding: 0 11px;
-  border: 1px solid var(--card-border);
-  border-radius: var(--radius-pill);
-  background: var(--surface);
-  box-shadow: none;
-  color: var(--text-2);
-  font: inherit;
-  font-size: var(--type-footnote);
-  font-weight: 540;
-  cursor: pointer;
-  -webkit-tap-highlight-color: transparent;
-  transition:
-    color var(--dur-fast) var(--ease),
-    border-color var(--dur-fast) var(--ease),
-    background var(--dur-fast) var(--ease),
-    box-shadow var(--dur-fast) var(--ease);
+  max-width: 260px;
+  min-width: 0;
+  height: var(--control-h);
+  padding: 0 10px;
+  border-radius: var(--radius-control);
+  color: var(--text-3);
+  font-size: var(--type-secondary);
+  font-weight: 500;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
+.home-pill > .icon,
+.home-pill.mono {
+  flex: none;
+}
+.home-profile-pill {
+  color: var(--text);
+  font-size: var(--type-body);
+}
+.shell:not(.compact) .home-profile-pill {
+  border: 1px solid var(--card-border);
+  background: var(--surface);
+  box-shadow: var(--card-shadow);
+}
+.shell:not(.compact) .home-profile-pill:hover,
 .home-pill:hover {
   color: var(--text);
-  border-color: var(--border-input);
-  background: var(--surface);
-  box-shadow: var(--shadow-sm), var(--card-highlight);
+  background: var(--hover);
 }
 .home-pill.copied .icon {
   color: var(--good);
@@ -53,149 +55,159 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.compact .home-title.large-title-header {
-  align-items: center;
-}
 .compact .home-pill {
   max-width: 54vw;
   min-width: var(--touch-min);
   min-height: var(--touch-min);
-  height: auto;
-  padding: 0 14px;
+  padding: 0 6px;
 }
 
-/* ───────────── Top-Level Adaptive Grid (Zero Blank-Hole Desktop Fix) ───────────── */
 .home-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-4);
+  gap: var(--space-6);
   align-items: start;
 }
 .compact .home-grid {
   gap: var(--space-3);
 }
-@container main (min-width: 900px) {
+.home-connect {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--table-frame);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+  box-shadow: var(--card-shadow);
+  padding: var(--space-6);
+  gap: var(--space-3);
+}
+.home-connect.bare,
+.home-connect.pending {
+  border-color: color-mix(in srgb, var(--fair) 42%, var(--card-border));
+}
+.compact .home-connect {
+  gap: var(--space-2);
+  padding: var(--space-4);
+}
+.compact .home-telemetry-live {
+  border-top: 1px solid var(--separator);
+  padding-top: 12px;
+}
+
+@container main (min-width: 520px) {
   .shell:not(.compact) .home-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     grid-template-areas:
       'connect connect'
       'groups info';
-    gap: calc(20px - 2 * var(--tighten)) var(--space-4);
+    gap: var(--space-5);
   }
-  .shell:not(.compact) .home-connect { grid-area: connect; }
-  .shell:not(.compact) .home-groups { grid-area: groups; }
-  .shell:not(.compact) .home-info { grid-area: info; }
-  /* Dashboard row: control center and live telemetry share one height. */
-  .shell:not(.compact) .home-connect {
+  .home-groups { grid-area: groups; }
+  .home-info { grid-area: info; }
+  .home-connect { grid-area: connect; }
+}
+@container main (max-width: 639px) {
+  .shell:not(.compact) .home-grid { column-gap: var(--space-6); }
+  .home-section .home-section-actions { gap: 10px; }
+  .home-info .home-profile-head { gap: 6px; }
+}
+@container main (min-width: 640px) {
+  .home-connect {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--space-3) var(--space-4);
+    gap: var(--space-4) 40px;
   }
-  .shell:not(.compact) .home-connect:not(:has(> .home-telemetry)) > .home-control-center {
+  .home-connect:not(.setup) .home-telemetry {
+    position: relative;
+  }
+  .home-connect:not(.setup) .home-telemetry::before {
+    content: '';
+    position: absolute;
+    inset: 0 auto 0 -20px;
+    width: 1px;
+    background: var(--table-row);
+  }
+  .home-connect:not(:has(> .home-telemetry)) > .home-control-center {
     grid-column: 1 / -1;
   }
+  /* Before connecting, put the switches under the node. When the graph
+     appears they sit under the mode control, leaving the top row stable. */
+  .home-connect.setup .home-control-center,
+  .home-connect.setup .home-controls-dock {
+    display: contents;
+  }
+  .home-connect.setup .home-telemetry {
+    grid-row: 1;
+    grid-column: 2;
+  }
+  .home-connect:not(.setup) .home-takeover-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .home-connect:not(.setup) .home-takeover-title {
+    flex: none;
+  }
+  .home-connect:not(.setup) .home-takeover-actions {
+    display: contents;
+  }
+  .home-connect:not(.setup) .home-takeover-actions .toggle {
+    margin-left: auto;
+  }
 }
-/* Wide panels: control + telemetry over the overview, proxy groups beside them. The second row takes the
-   slack of a long group list, so the dashboard cards keep their own height. */
 @container main (min-width: 1400px) {
   .shell:not(.compact) .home-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
     grid-template-rows: auto 1fr;
     grid-template-areas:
-      'control telemetry groups'
+      'connect connect groups'
       'info info groups';
   }
-  .shell:not(.compact) .home-grid:not(:has(.home-telemetry)) {
-    grid-template-areas: 'control info groups';
-    grid-template-rows: auto;
+}
+@container main (max-width: 899px) {
+  .shell:not(.compact) .home-connect {
+    padding: var(--space-4);
+    column-gap: 28px;
   }
-  .shell:not(.compact) .home-connect { display: contents; }
-  .shell:not(.compact) .home-connect > .home-control-center { grid-area: control; align-self: stretch; }
-  .shell:not(.compact) .home-connect > .home-telemetry { grid-area: telemetry; align-self: stretch; }
+  .home-connect:not(.setup) .home-telemetry::before { left: -14px; }
+  .home-connect .home-mode-band .segment { padding: 0 5px; }
+  .home-connect .home-takeover-grid { gap: var(--space-4); }
 }
-
-/* ───────────── Primary Column Stack & Unified Flagship Panel ───────────── */
-.home-connect {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-  min-width: 0;
+@container main (min-width: 640px) and (max-width: 779px) {
+  .home-connect .home-status-word { font-size: 20px; }
+  .home-connect .home-power {
+    min-width: 90px;
+    padding-inline: 12px;
+  }
+  .home-connect .home-power:not(.pending) .connect-glyph { display: none; }
+  .home-connect .home-mode-band .segment { gap: 4px; }
+  .home-connect .home-rate {
+    padding-inline: 0;
+    column-gap: 4px;
+  }
+  .home-connect .home-rate-value { font-size: 22px; }
+  .home-connect.setup .home-takeover-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
 }
-
 .home-panel {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  padding: 0;
-  background: var(--card-bg);
-  border: 1px solid var(--card-border);
-  border-radius: var(--radius-card);
-  overflow: hidden;
+  gap: var(--space-4);
 }
-
-/* ───────────── 1. Unified Focal Control Center ───────────── */
 .home-control-center {
-  position: relative;
-  background: var(--surface);
-  transition:
-    border-color var(--dur-base) var(--ease),
-    box-shadow var(--dur-base) var(--ease);
+  gap: var(--space-6);
 }
-.home-control-center.on:not(.bare) {
-  border-color: color-mix(in srgb, var(--good) 26%, var(--card-border));
-}
-.home-control-center.bare {
-  border-color: color-mix(in srgb, var(--fair) 42%, var(--card-border));
-}
-
 .home-hero-band {
-  position: relative;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: calc(15px - 2 * var(--tighten)) 18px calc(14px - 2 * var(--tighten));
-  isolation: isolate;
 }
-.compact .home-hero-band {
-  gap: 8px;
-  padding: 14px 15px 13px;
+.compact .home-panel {
+  gap: 12px;
 }
-
-/* Crisp state-driven subtle top wash (curves cleanly around all radii, zero neon haze on warm screens) */
-.home-hero-band::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  pointer-events: none;
-  background: transparent;
-  transition: opacity var(--dur-slow) var(--ease);
-}
-.home-control-center.on:not(.bare) .home-hero-band::before {
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--good) 6%, transparent) 0%,
-    color-mix(in srgb, var(--good) 1.5%, transparent) 52%,
-    transparent 100%
-  );
-}
-.home-control-center.pending .home-hero-band::before {
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--fair) 7%, transparent) 0%,
-    color-mix(in srgb, var(--fair) 1.5%, transparent) 48%,
-    transparent 100%
-  );
-}
-.home-control-center.bare .home-hero-band::before {
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--fair) 8%, transparent) 0%,
-    color-mix(in srgb, var(--fair) 2%, transparent) 48%,
-    transparent 100%
-  );
-}
-
 .home-connect-top {
   display: flex;
   align-items: center;
@@ -214,9 +226,10 @@
 }
 .home-status-word {
   margin: 0;
-  font-size: 21px;
+  font-size: var(--type-large-title);
   font-weight: 680;
   letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
   line-height: 1.2;
   color: var(--text);
 }
@@ -224,33 +237,30 @@
   font-size: 20px;
 }
 .home-status-line {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 3px 0 0;
+  margin: 4px 0 0 16px;
   color: var(--text-3);
   font-size: var(--type-footnote);
   font-variant-numeric: tabular-nums;
-  line-height: 1.35;
+  line-height: 1.4;
 }
-.home-status-text {
-  min-width: 0;
+.home-control-center.bare .home-status-line {
+  margin-left: 0;
+  color: var(--fair-ink);
 }
 .home-status-dot {
   flex: none;
-  width: 8.5px;
-  height: 8.5px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   background: var(--text-4);
-  transition: background var(--dur-base) var(--ease), box-shadow var(--dur-base) var(--ease);
+  transition: background var(--dur-base) var(--ease);
 }
 .home-control-center.on:not(.bare) .home-status-dot {
-  background: var(--good);
-  box-shadow: 0 0 0 3px var(--good-soft);
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .home-control-center.pending .home-status-dot {
   background: var(--fair);
-  box-shadow: 0 0 0 3px var(--fair-soft);
 }
 .home-status-alert {
   flex: none;
@@ -265,79 +275,46 @@
   align-items: center;
   justify-content: center;
   gap: 7px;
-  min-width: 102px;
-  min-height: calc(var(--control-h) + 8px);
-  height: calc(var(--control-h) + 8px);
-  padding: 0 17px;
-  border-radius: var(--radius-pill);
-  border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
-  background: var(--primary-gradient);
+  min-width: 108px;
+  min-height: var(--touch-min);
+  padding: 0 18px;
+  border-radius: var(--radius-control);
+  background: var(--primary-fill);
   color: var(--on-accent);
-  font: inherit;
-  font-size: var(--type-secondary);
-  font-weight: 640;
-  letter-spacing: -0.01em;
+  font-size: var(--type-body);
+  font-weight: 600;
   white-space: nowrap;
-  cursor: pointer;
-  -webkit-tap-highlight-color: transparent;
-  box-shadow: var(--primary-shadow);
-  transition:
-    background var(--dur-fast) var(--ease),
-    border-color var(--dur-fast) var(--ease),
-    color var(--dur-fast) var(--ease),
-    box-shadow var(--dur-fast) var(--ease),
-    transform var(--dur-fast) var(--ease),
-    filter var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
 }
 .compact .home-power {
-  min-width: 98px;
+  min-width: 94px;
   min-height: var(--touch-min);
-  height: var(--touch-min);
-  padding: 0 16px;
-}
-:root[data-platform='ios'] .home-power {
-  min-height: var(--touch-min);
-}
-:root[data-platform='android'] .home-power {
-  min-height: var(--touch-min);
+  padding: 0 14px;
 }
 .home-power .connect-glyph {
   display: inline-grid;
   place-items: center;
   flex: none;
 }
-.home-power .connect-label {
-  line-height: 1.1;
-}
 .home-power.off:hover:not(:disabled) {
-  filter: brightness(1.04);
-  box-shadow:
-    0 8px 20px -8px color-mix(in srgb, var(--accent) 56%, transparent),
-    inset 0 1px 0 rgba(255, 255, 255, 0.26);
+  background: var(--accent-hover);
 }
 .home-power.on {
   background: var(--surface);
-  border-color: var(--border-input);
+  border: 1px solid var(--border-input);
+  box-shadow: var(--card-shadow);
   color: var(--text);
-  box-shadow: var(--shadow-sm), var(--card-highlight);
 }
-.home-power.on .connect-glyph {
-  color: var(--good);
+.home-power.on:not(:hover) .connect-glyph {
+  color: var(--accent-ink);
 }
 .home-power.on:hover:not(:disabled) {
   background: var(--poor-soft);
-  border-color: color-mix(in srgb, var(--poor) 38%, var(--border));
-  color: var(--poor-ink);
-  box-shadow: none;
-}
-.home-power.on:hover:not(:disabled) .connect-glyph {
   color: var(--poor-ink);
 }
 .home-power.pending {
   background: var(--accent-soft);
-  border-color: var(--accent-border);
   color: var(--accent-ink);
-  box-shadow: none;
 }
 .home-power:active:not(:disabled) {
   transform: scale(0.97);
@@ -361,11 +338,7 @@
   align-items: center;
   gap: 5px;
   max-width: 100%;
-  height: 26px;
-  padding: 0 10px;
-  border: 1px solid var(--accent-border);
-  border-radius: var(--radius-pill);
-  background: var(--accent-soft);
+  min-height: var(--control-h-sm);
   color: var(--accent-ink);
   font: inherit;
   font-size: var(--type-caption);
@@ -376,7 +349,7 @@
   min-width: var(--touch-min);
   min-height: var(--touch-min);
   height: auto;
-  padding: 8px 14px;
+  padding: 4px 0;
 }
 .home-scene-ssid {
   min-width: 0;
@@ -391,65 +364,35 @@
   gap: 8px;
 }
 
-/* Docked Controls inside Control Center (flush architectural bands, zero nested card clutter) */
 .home-controls-dock {
-  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
+  gap: var(--space-4);
   min-width: 0;
 }
-.home-dock-band {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
+.home-mode-band .segment {
+  font-size: var(--type-secondary);
 }
-
-.home-mode-band {
-  padding: calc(10px - var(--tighten)) 18px;
-}
-.compact .home-mode-band {
-  padding: 10px 15px;
-}
-
-.home-takeover-band {
-  flex: 1 1 auto;
-  gap: 0;
-  padding: 0;
-}
-.home-takeover-hint {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  margin: 0;
-  padding: 8px 18px 0;
-  font-size: var(--type-caption);
-  font-weight: 580;
+.home-mode-band .segment.active {
+  color: var(--accent-ink);
 }
 .home-takeover-grid {
   flex: 1 1 auto;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0;
-}
-@media (max-width: 480px) {
-  .home-takeover-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
+  gap: var(--space-6);
 }
 .home-takeover-cell {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 2px;
+  gap: 4px;
   min-width: 0;
-  padding: calc(12px - 2 * var(--tighten)) 16px;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
+  margin: 0 -6px;
+  padding: 6px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
-  transition:
-    background var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease);
 }
 .home-takeover-cell:hover {
   background: var(--hover);
@@ -460,42 +403,22 @@
 .home-takeover-head {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 5px;
   min-width: 0;
-}
-.home-takeover-icon {
-  display: inline-grid;
-  place-items: center;
-  flex: none;
-  width: 24px;
-  height: 24px;
-  color: var(--text-3);
-}
-.home-takeover-icon.active {
-  color: var(--accent-ink);
 }
 .home-takeover-title {
   flex: 1 1 auto;
   min-width: 0;
-  overflow: hidden;
   color: var(--text);
-  font-size: var(--type-secondary);
-  font-weight: 600;
-  line-height: 1.25;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: var(--type-body);
+  font-weight: 540;
+  line-height: 1.35;
 }
 .home-takeover-sub {
-  display: block;
-  width: 100%;
   min-width: 0;
-  padding-left: 35px;
-  overflow: hidden;
   color: var(--text-3);
-  font-size: var(--type-caption);
-  line-height: 1.3;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: var(--type-footnote);
+  overflow-wrap: anywhere;
 }
 .web-lan-copy {
   text-align: left;
@@ -510,55 +433,30 @@
   align-items: center;
   gap: 4px;
 }
-/* Narrow two-column desktop (panel just past 900px): keep 系统代理 / TUN 模式 readable instead of ellipsized (R10). */
-@container main (min-width: 900px) and (max-width: 980px) {
-  .shell:not(.compact) .home-takeover-cell {
-    padding: 10px 11px;
+@media (max-width: 480px) {
+  .home-takeover-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-1);
   }
-  .shell:not(.compact) .home-takeover-head {
-    gap: 6px;
-  }
-  .shell:not(.compact) .home-takeover-actions {
-    gap: 2px;
-  }
-  .shell:not(.compact) .home-takeover-title {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    white-space: normal;
-  }
-  .shell:not(.compact) .home-takeover-sub {
-    padding-left: 32px;
+  .home-takeover-actions .icon-btn {
+    width: var(--touch-min);
+    height: var(--touch-min);
   }
 }
 
-/* ───────────── 2. Unified Node & Live Telemetry Card ───────────── */
-.home-telemetry {
-  background: var(--surface);
-}
+/* Current route and live throughput */
 .home-node {
   display: flex;
-  flex-direction: row;
   align-items: center;
-  gap: 11px;
-  width: 100%;
+  gap: 10px;
   min-width: 0;
-  max-width: 100%;
-  min-height: calc(54px - 4 * var(--tighten));
-  padding: calc(10px - 2 * var(--tighten)) 14px calc(10px - 2 * var(--tighten)) 16px;
-  border: 0;
-  background: transparent;
+  min-height: var(--touch-min);
+  padding: 4px 6px;
+  margin-inline: -6px;
+  border-radius: var(--radius-control);
   color: var(--text);
-  font: inherit;
   text-align: left;
-  overflow: hidden;
-  cursor: pointer;
-  -webkit-tap-highlight-color: transparent;
   transition: background var(--dur-fast) var(--ease);
-}
-.compact .home-node {
-  min-height: 54px;
-  padding: 10px 13px 10px 14px;
 }
 .home-node:hover {
   background: var(--hover);
@@ -575,15 +473,11 @@
   height: 24px;
   color: var(--text-2);
 }
-.home-node-badge.flag {
-  font-size: 19px;
-  line-height: 1;
-}
 .home-node-text {
   display: flex;
   flex: 1 1 0;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   min-width: 0;
   overflow: hidden;
 }
@@ -591,7 +485,7 @@
   display: block;
   min-width: 0;
   max-width: 100%;
-  font-size: var(--type-body);
+  font-size: var(--type-title-3);
   font-weight: 620;
   line-height: 1.28;
 }
@@ -641,36 +535,17 @@
   color: var(--text-4);
 }
 
-/* Integrated Live Throughput & Recessed Precision TrafficChart Well */
 .home-telemetry-live {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
-  gap: 8px;
-  padding: calc(11px - 2 * var(--tighten)) 16px calc(12px - 2 * var(--tighten));
+  justify-content: space-between;
+  gap: var(--space-2);
 }
 .compact .home-telemetry-live {
-  gap: 7px;
-  padding: 10px 14px 11px;
+  gap: 4px;
 }
-.shell:not(.compact) .home-telemetry-live {
-  flex: 1 1 auto;
-  justify-content: space-between;
-}
-.home-telemetry-idle {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  min-height: 112px;
-  padding: 16px;
-  color: var(--text-3);
-  font-size: var(--type-footnote);
-}
-.home-telemetry-idle .icon {
-  color: var(--text-4);
-}
+
 .home-rates {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -706,7 +581,7 @@
 }
 .home-rate-value {
   overflow: hidden;
-  font-size: 23px;
+  font-size: 26px;
   font-weight: 640;
   letter-spacing: -0.025em;
   line-height: 1.16;
@@ -714,7 +589,7 @@
   white-space: nowrap;
 }
 .compact .home-rate-value {
-  font-size: 19px;
+  font-size: 21px;
 }
 .home-rate-value small {
   margin-left: 3px;
@@ -725,7 +600,6 @@
 }
 .home-chart {
   min-width: 0;
-  padding: 4px 0 0;
   border: 0;
   background: transparent;
 }
@@ -743,30 +617,27 @@
 .compact .home-section {
   gap: 4px;
 }
-.home-section-head {
+.home-section-head,
+.home-profile-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  min-height: var(--segment-h-sm);
-  padding: 0 4px 0 8px;
+  min-height: var(--control-h-sm);
 }
 .compact .home-section-head {
-  min-height: var(--touch-min);
+  padding-inline: 12px 0;
 }
-.home-section-head h2 {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+.home-section-head h2,
+.home-profile-head .home-row-title {
+  display: block;
   margin: 0;
-  color: var(--text-3);
-  font-size: var(--type-footnote);
+  color: var(--text);
+  font-size: var(--type-title-3);
   font-weight: 640;
-  letter-spacing: 0.01em;
-}
-.home-count {
-  color: var(--text-4);
-  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .home-section-actions {
   display: inline-flex;
@@ -797,7 +668,6 @@
 }
 .home-section-foot {
   margin: 0;
-  padding: 0 8px;
   color: var(--text-3);
   font-size: var(--type-caption);
 }
@@ -807,18 +677,35 @@
   padding: 0;
   overflow: hidden;
 }
-.home-list > * {
-  position: relative;
+.home-list > * + * {
+  box-shadow: inset 0 1px var(--separator);
 }
-.home-groups .home-list > * + *::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  right: 0;
-  left: 50px;
-  height: 1px;
-  background: var(--separator);
-  pointer-events: none;
+.shell:not(.compact) .home-groups {
+  gap: 0;
+  overflow: hidden;
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--card-shadow);
+}
+.shell:not(.compact) .home-groups .home-list {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.shell:not(.compact) .home-section-head,
+.shell:not(.compact) .home-profile-head {
+  min-height: var(--control-h-sm);
+}
+.shell:not(.compact) .home-section-head {
+  padding: 8px var(--space-4);
+  border-bottom: 1px solid var(--separator);
+}
+.shell:not(.compact) .home-section-foot {
+  padding: 6px var(--space-4) 0;
+}
+.home-groups .home-list {
+  container-type: inline-size;
 }
 .home-empty {
   margin: 0;
@@ -842,9 +729,7 @@
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease);
 }
-.home-more::before {
-  left: 16px;
-}
+
 .home-more:hover {
   background: var(--hover);
 }
@@ -853,9 +738,9 @@
 .home-groups .group-row {
   display: flex;
   align-items: center;
-  gap: 12px;
-  min-height: calc(56px - 4 * var(--tighten));
-  padding: calc(9px - 2 * var(--tighten)) 13px calc(9px - 2 * var(--tighten)) 14px;
+  gap: 10px;
+  min-height: var(--row-min-h);
+  padding: 8px var(--space-4);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
   transition: background var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
@@ -882,20 +767,31 @@
 }
 .group-row-text {
   display: flex;
+  align-items: center;
   flex: 1 1 0;
-  flex-direction: column;
-  gap: 2px;
+  gap: 12px;
   min-width: 0;
   overflow: hidden;
 }
+.compact .home-groups .group-row {
+  padding-inline: var(--space-4);
+}
+@container (max-width: 299px) {
+  .group-row-text {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+}
 .group-row-head {
+  flex: 0 1 auto;
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
   overflow: hidden;
 }
-.group-row-head .tag.sm {
+.group-row-head .plain-tag {
   flex: none;
   margin-left: 0;
 }
@@ -911,15 +807,22 @@
 .home-groups .group-row-now {
   display: flex;
   align-items: center;
+  flex: 1 0 50%;
   min-width: 0;
   overflow: hidden;
   color: var(--text-3);
-  font-size: var(--type-caption);
+  font-size: var(--type-secondary);
   white-space: nowrap;
 }
 .home-groups .group-row-now .chain-box {
   flex: 1 1 0;
   min-width: 0;
+  text-align: right;
+}
+@container (max-width: 299px) {
+  .home-groups .group-row-now .chain-box {
+    text-align: left;
+  }
 }
 .home-groups .group-row-now .chain-exit {
   overflow: hidden;
@@ -938,11 +841,7 @@
   font-weight: 640;
   font-variant-numeric: tabular-nums;
 }
-.home-group-delay.none {
-  min-width: 24px;
-  background: transparent;
-  color: var(--text-4);
-}
+
 .group-pin-btn {
   width: 24px;
   height: 24px;
@@ -965,7 +864,6 @@
   }
 }
 .group-pin-btn.active {
-  background: var(--accent-soft);
   color: var(--accent-ink);
 }
 .home-groups.direct-dim .group-row {
@@ -1093,21 +991,27 @@
   align-items: center;
   gap: 2px;
 }
-.home-profile {
-  align-items: flex-start;
+.shell:not(.compact) .home-row {
+  padding-inline: var(--space-4);
 }
-.home-profile > .home-chevron,
-.home-profile > .home-row-trailing {
-  align-self: center;
+.shell:not(.compact) .home-profile:not(.home-profile-row) {
+  padding-block: 8px var(--space-5);
 }
-.home-profile-row {
-  min-height: calc(54px - 4 * var(--tighten));
+.compact .home-profile {
+  padding: 6px 16px 16px;
 }
 .home-usage {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin-top: 8px;
+  gap: 10px;
+  margin-top: var(--space-3);
+}
+.compact .home-usage {
+  margin-top: 2px;
+}
+.home-usage-text strong {
+  color: var(--text);
+  font-weight: 620;
 }
 .home-usage .usage-bar {
   display: block;
@@ -1133,9 +1037,9 @@
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
-  gap: 2px 10px;
+  gap: 4px 10px;
   color: var(--text-3);
-  font-size: var(--type-caption);
+  font-size: var(--type-secondary);
   font-variant-numeric: tabular-nums;
 }
 /* "· 剩 114 GB" wraps as one unit, never leaving the unit alone on a line (R10). */
@@ -1156,89 +1060,96 @@
   flex: none;
 }
 
+/* On shorter phones let the inspected sample take the place of the live
+   rates. The chart stays under the finger and keeps its full hit area. */
+@media (max-height: 800px) {
+  .compact .home-grid { gap: var(--space-2); }
+  .compact .home-connect { padding-block: var(--space-3); }
+  .compact .home-panel { gap: var(--space-2); }
+  .compact .home-groups .group-row { min-height: var(--touch-min); }
+  .compact .home-profile { padding-block: 2px var(--space-3); }
+  .compact .home-usage { gap: var(--space-2); }
+  .compact .home-chart { position: relative; }
+  .compact .home-chart:not(:has(.chart-link)) .chart-head {
+    position: absolute;
+    bottom: calc(100% + 7px);
+    width: 100%;
+  }
+  .compact .home-telemetry-live:has(.chart-head.inspecting):not(:has(.chart-link)) .home-rates {
+    opacity: 0;
+  }
+}
+
+/* Leave room for translations and long transfer rates on a narrow phone. */
+@media (max-width: 380px) {
+  .compact .home-power {
+    padding-inline: 12px;
+  }
+  .compact .home-power:not(.pending) .connect-glyph {
+    display: none;
+  }
+  .compact .home-status-word {
+    font-size: 18px;
+  }
+  .compact .home-connect-top {
+    gap: 8px;
+  }
+  .compact .home-mode-band .segment {
+    padding: 0 4px;
+  }
+  .compact .home-rate-value {
+    font-size: 18px;
+  }
+  .compact .home-rate + .home-rate {
+    padding-left: 4px;
+  }
+  .compact .home-profile .home-row-trailing .home-update {
+    padding-inline: 4px;
+  }
+  .compact .home-profile-head {
+    gap: 6px;
+  }
+  .compact .home-section-actions .link-btn {
+    padding-inline: 6px;
+  }
+}
+
 /* ───────────── Welcome Empty State ───────────── */
 .home-welcome {
-  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 13px;
-  padding: 40px 24px 32px;
-  text-align: center;
-  overflow: hidden;
-  isolation: isolate;
-}
-.home-welcome::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  pointer-events: none;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 5%, transparent) 0%, transparent 56%);
-}
-/* Desktop first run: the welcome content owns the workspace instead of a card stuck to the top edge. */
-.shell:not(.compact) .home-welcome {
   justify-content: center;
-  min-height: calc(100vh - 116px);
-  border-color: transparent;
+  gap: 14px;
+  padding: 32px 16px;
+  min-height: calc(100dvh - 116px);
+  text-align: center;
   background: transparent;
-  box-shadow: none;
 }
-.shell:not(.compact) .home-welcome::before {
-  background: none;
-}
-.shell:not(.compact) .home-welcome.over {
-  border-color: var(--accent);
-  background: var(--accent-tint);
-  box-shadow: 0 0 0 2px var(--accent-ring);
+.compact .home-welcome {
+  min-height: calc(100dvh - var(--safe-top) - var(--dock-clearance) - 60px);
 }
 .home-welcome.over {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-ring), var(--card-shadow);
+  background: var(--accent-tint);
+  box-shadow: inset 0 0 0 2px var(--accent-ring);
 }
 .home-welcome-title {
-  margin: 4px 0 0;
-  font-size: 22px;
-  font-weight: 740;
-  letter-spacing: -0.025em;
-}
-.home-welcome-sub {
-  max-width: 48ch;
-  margin: 0;
-  text-wrap: balance;
-  color: var(--text-3);
-  font-size: var(--type-secondary);
+  margin-top: 6px;
+  font-size: var(--type-large-title);
+  font-weight: 660;
+  letter-spacing: -0.02em;
 }
 .home-welcome-add {
-  min-width: 184px;
+  min-width: 168px;
   min-height: var(--touch-min);
-  margin-top: 4px;
-  border-radius: var(--radius-pill);
-}
-.home-welcome-steps {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 8px 20px;
-  margin: 6px 0 0;
-  padding: 0;
-  list-style: none;
-  color: var(--text-2);
-  font-size: var(--type-caption);
-}
-.home-welcome-steps li {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+  margin-top: 10px;
 }
 .home-welcome-hint {
-  max-width: 56ch;
-  margin: 2px 0 0;
+  max-width: 44ch;
   text-wrap: balance;
   color: var(--text-3);
-  font-size: var(--type-caption);
+  font-size: var(--type-body);
 }
-
 /* ───────────── Traffic Chart (TrafficChart.vue) ───────────── */
 .chart-wrap {
   display: flex;
@@ -1432,39 +1343,7 @@
   padding-left: var(--space-3);
 }
 
-/* ───────────── Subtle State Motion (Opt-In When Reduced Motion Is Off) ───────────── */
-@media (prefers-reduced-motion: no-preference) {
-  .home-control-center.pending .home-hero-band::before {
-    animation: home-aura-pulse 1.8s ease-in-out infinite;
-  }
-  .home-control-center.on:not(.bare) .home-status-dot {
-    animation: home-dot-breathe 2.8s ease-in-out infinite;
-  }
-}
-@keyframes home-aura-pulse {
-  0%,
-  100% {
-    opacity: 0.62;
-  }
-  50% {
-    opacity: 1;
-  }
-}
-@keyframes home-dot-breathe {
-  0%,
-  100% {
-    box-shadow: 0 0 0 3px var(--good-soft);
-  }
-  50% {
-    box-shadow: 0 0 0 5.5px color-mix(in srgb, var(--good) 22%, transparent);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .home-control-center.pending .home-hero-band::before,
-  .home-control-center.on:not(.bare) .home-status-dot {
-    animation: none;
-  }
   .home-power:active:not(:disabled) {
     transform: none;
   }

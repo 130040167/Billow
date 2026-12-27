@@ -16,6 +16,8 @@ const props = withDefaults(
     open?: boolean
     items: readonly string[] | null
     placeholder?: string
+    /** Rule expressions can contain commas inside a single entry. */
+    linesOnly?: boolean
     /** Shown under the box, e.g. what an empty list means. */
     hint?: string
     validate?: (item: string) => boolean
@@ -54,7 +56,7 @@ watch(
 const parsed = computed(() => {
   const seen = new Set<string>()
   const out: string[] = []
-  for (const raw of text.value.split(/[\n,]+/)) {
+  for (const raw of text.value.split(props.linesOnly ? /\n/ : /[\n,]+/)) {
     const item = raw.trim()
     if (item && !seen.has(item)) {
       seen.add(item)

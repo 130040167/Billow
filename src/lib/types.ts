@@ -96,6 +96,8 @@ export type AppMode = 'exclude' | 'include'
 
 export interface NodeItem {
   name: string
+  /** Source reported by the kernel, independent of the visible node name. */
+  provider_name?: string
   delay_ms: number | null
   failed: boolean
   selected: boolean
@@ -2771,10 +2773,12 @@ function normalizeLevel(value: unknown): LogLevel {
 function normalizeNode(raw: unknown): NodeItem {
   const node = obj(raw)
   const failed = Boolean(node.failed)
+  const provider = optStr(node.provider_name)
   const dialer = optStr(node.dialer_proxy)
   const insecure = Array.isArray(node.insecure) ? strings(node.insecure).filter(Boolean) : []
   return {
     name: str(node.name),
+    ...(provider?.trim() ? { provider_name: provider } : {}),
     delay_ms: failed ? null : num(node.delay_ms),
     failed,
     selected: Boolean(node.selected),

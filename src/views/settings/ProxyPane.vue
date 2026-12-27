@@ -72,11 +72,6 @@ watch(() => proxy.value.host, (value) => {
 })
 const hostDirty = computed(() => host.value.trim() !== proxy.value.host)
 const proxyAdvancedCount = computed(() => (proxy.value.host.trim() ? 1 : 0))
-const proxyAdvancedTitle = computed(() =>
-  proxyAdvancedCount.value
-    ? `${tr('高级设置')} · ${tr('已自定义 {0} 项', { 0: proxyAdvancedCount.value })}`
-    : tr('高级设置'),
-)
 function onHostInput() {
   if (hostError.value) hostError.value = null
 }
@@ -105,8 +100,7 @@ function openPac() {
   pacOpen.value = true
 }
 async function savePac() {
-  await saveProxy({ pac_script: pacDraft.value.trim() || DEFAULT_PAC_SCRIPT })
-  pacOpen.value = false
+  if (await saveProxy({ pac_script: pacDraft.value.trim() || DEFAULT_PAC_SCRIPT })) pacOpen.value = false
 }
 
 // ── Bypass list editor: a list with quick add, or the whole thing as text.
@@ -192,9 +186,7 @@ function addDefaultBypass() {
 }
 
 async function saveBypass() {
-  const list = bypassDraft.value
-  await saveProxy({ bypass: list })
-  bypassOpen.value = false
+  if (await saveProxy({ bypass: bypassDraft.value })) bypassOpen.value = false
 }
 
 /** TUN sends every app to the kernel; bypass entries need DIRECT rules there. */
@@ -238,7 +230,7 @@ const uwpOpen = ref(false)
     <div class="settings-cols">
       <div class="settings-col">
         <SettingsSection>
-          <SettingsRow :title="tr('启用系统代理')" setting="system-proxy" class="srow-master" :class="{ on: snap.system_proxy }">
+          <SettingsRow :title="tr('启用系统代理')" setting="system-proxy" class="srow-master">
             <template #description>{{ statusText }}</template>
             <Toggle :model-value="snap.system_proxy" :busy="store.busy.proxy" :label="tr('启用系统代理')" @update:model-value="store.setSystemProxy" />
           </SettingsRow>
@@ -279,7 +271,7 @@ const uwpOpen = ref(false)
           </div>
           <SettingsRow
             :title="tr('系统代理守卫')"
-            :description="proxy.guard ? tr('仅在 Billow 主动开启系统代理时生效；手动关闭或断开后立即停止守护') : tr('定期核查系统代理是否被外部修改并自动恢复')"
+            :description="proxy.guard ? tr('只守护 Billow 开启的系统代理，手动关闭或断开后停止') : tr('定期核查系统代理是否被外部修改并自动恢复')"
             setting="proxy-guard"
             data-testid="proxy-guard-setting"
           >
@@ -291,12 +283,9 @@ const uwpOpen = ref(false)
               @update:model-value="(on) => saveProxy({ guard: on })"
             />
           </SettingsRow>
-        </SettingsSection>
-
-        <SettingsSection :title="tr('代理方式')">
           <SettingsRow
             :title="tr('代理模式')"
-            :description="proxy.mode === 'pac' ? tr('PAC：由脚本按网址决定是否走代理') : tr('手动：HTTP / HTTPS / SOCKS 都指向混合端口')"
+            :description="proxy.mode === 'pac' ? tr('由脚本按网址决定是否使用代理') : tr('HTTP、HTTPS 和 SOCKS 共用混合端口')"
             setting="proxy-mode"
             :stacked="compact"
           >
@@ -323,7 +312,7 @@ const uwpOpen = ref(false)
         </SettingsSection>
       </div>
       <div class="settings-col">
-        <SettingsSection :title="tr('例外')">
+        <SettingsSection>
           <SettingsRow
             nav
             :title="tr('代理绕过列表')"
@@ -336,15 +325,15 @@ const uwpOpen = ref(false)
             v-if="isWindows"
             nav
             :title="tr('UWP 工具')"
-            :description="tr('解除 Windows 商店（UWP）应用的本地回环代理限制')"
+            :description="tr('允许 Windows 商店应用使用本地代理')"
             setting="uwp"
             data-testid="open-uwp-tool"
             @open="uwpOpen = true"
           />
         </SettingsSection>
 
-        <SettingsSection collapsible :customized="proxyAdvancedCount > 0" :title="proxyAdvancedTitle" :summary="tr('代理主机')" data-testid="proxy-advanced">
-          <SettingsRow :title="tr('代理主机')" :description="tr('一般无需修改；留空使用 127.0.0.1')" setting="proxy-host" :stacked="compact">
+        <SettingsSection collapsible :custom-count="proxyAdvancedCount" :summary="tr('代理主机')" data-testid="proxy-advanced">
+          <SettingsRow :title="tr('代理主机')" :description="tr('留空使用 127.0.0.1')" setting="proxy-host" :stacked="compact">
             <template #below>
               <span v-if="hostError" id="proxy-host-error" class="field-error small" role="alert" data-testid="proxy-host-error">
                 <Icon name="alert" :size="13" /><span>{{ hostError }}</span>
@@ -419,14 +408,14 @@ const uwpOpen = ref(false)
       <div class="bypass-editor" data-testid="proxy-bypass-card">
         <div v-if="snap.tun || snap.tun_wanted" class="hint-box small bypass-tun-note" data-testid="bypass-tun-note">
           <Icon name="info" :size="15" />
-          <p class="grow">{{ tr('TUN 已开启：所有应用的流量都会进入内核，命令行工具等不读系统代理的程序不受绕过列表影响。需要直连请在当前配置的覆写里添加 DIRECT 规则。') }}</p>
+          <p class="grow">{{ tr('TUN 接管的流量可能仍会进入内核。命令行等忽略系统代理的应用需在覆写中添加 DIRECT 规则。') }}</p>
           <button type="button" class="btn sm" data-testid="bypass-to-override" @click="bypassToOverride">{{ tr('生成直连规则') }}</button>
         </div>
         <div class="bypass-toolbar">
           <span class="muted small">{{ tr('{0} 条', { 0: bypassDraft.length }) }}</span>
           <span class="grow" />
           <button type="button" class="btn ghost sm" data-testid="add-default-bypass" @click="addDefaultBypass">
-            <Icon name="plus" :size="14" />{{ tr('添加默认项') }}
+            {{ tr('添加默认项') }}
           </button>
           <button
             v-if="bypassItems.length && !bypassBatchMode"
@@ -444,18 +433,18 @@ const uwpOpen = ref(false)
             <input
               v-model="newBypassItem"
               class="input sm mono grow"
-              :placeholder="tr('域名、IP 或网段，如 *.corp.local 或 10.*')"
+              :placeholder="tr('域名、IP 或网段')"
               :aria-label="tr('新增代理绕过地址')"
               data-testid="bypass-add-input"
               @keydown.enter.prevent="addBypassItem"
             />
             <button type="button" class="btn sm" :disabled="!newBypassItem.trim()" data-testid="bypass-add-btn" @click="addBypassItem">
-              <Icon name="plus" :size="14" />{{ tr('添加') }}
+              {{ tr('添加') }}
             </button>
           </div>
           <ul v-if="bypassItems.length" class="bypass-list" data-testid="bypass-list">
             <li v-for="(item, index) in bypassItems" :key="`${item}-${index}`" class="bypass-item">
-              <span class="mono small ellipsis grow" :title="item">{{ item }}</span>
+              <span class="mono small grow">{{ item }}</span>
               <button
                 type="button"
                 class="icon-btn sm"
@@ -467,7 +456,7 @@ const uwpOpen = ref(false)
               </button>
             </li>
           </ul>
-          <p v-else class="muted small empty-hint">{{ tr('列表是空的。点“添加默认项”可填入局域网与本机地址。') }}</p>
+          <p v-else class="muted small empty-hint">{{ tr('可添加默认的局域网和本机地址') }}</p>
         </template>
         <template v-else>
           <p class="muted small">{{ tr('每行一条，也支持分号或逗号分隔') }}</p>

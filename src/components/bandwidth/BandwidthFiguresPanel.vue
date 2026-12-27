@@ -37,18 +37,22 @@ const capability = computed(() => bandwidthCapability(props.plan.source_id))
 const transfers = computed(() =>
   (['download', 'upload'] as const).map((id: Transfer) => {
     const view = props.run ? finalTransfer(id, props.run, props.run.result) : liveTransfer(id, props.plan, props.progress)
+    const peak = view.peak && rateText(view.peak, props.unit)
     const note = {
       waiting: tr('等待中'),
       running: tr('实时速率'),
-      done: view.peak ? tr('峰值 {0}', { 0: rateText(view.peak, props.unit) }) : '',
+      done: peak && view.bps !== null && peak !== rateText(view.bps, props.unit) ? tr('峰值 {0}', { 0: peak }) : '',
       stopped: tr('未完成，仅供参考'),
       failed: tr('失败：{0}', { 0: failureText(view.reason ?? '') }),
-      skipped: capability.value.upload ? tr('已选择只测下载') : tr('测速源不支持'),
+      skipped: '',
       none: tr('未测'),
     }[view.state]
     return { id, label: id === 'download' ? tr('下载') : tr('上传'), icon: id === 'download' ? 'down' : 'up', view, note }
-  }),
+  }).filter(({ view }) => view.state !== 'skipped'),
 )
+
+const bytes = computed(() => formatBytes(figures.value?.total_bytes))
+const downloadOnly = computed(() => transfers.value.length === 1)
 
 const metrics = computed(() => {
   const value = figures.value
@@ -63,7 +67,7 @@ const metrics = computed(() => {
     latency('download-latency', tr('下载时延迟'), value?.download_latency_ms, measured('download') ? tr('数据不足') : '—')
     if (withUpload) latency('upload-latency', tr('上传时延迟'), value?.upload_latency_ms, measured('upload') ? tr('数据不足') : '—')
   }
-  items.push({ id: 'bytes', label: tr('消耗流量'), text: value ? formatBytes(value.total_bytes) : '—' })
+  if (!downloadOnly.value) items.push({ id: 'bytes', label: tr('消耗流量'), text: bytes.value })
   return items
 })
 
@@ -90,7 +94,11 @@ const details = computed(() => {
           <strong :data-testid="`bandwidth-${item.id}-rate`">{{ item.view.bps === null ? '—' : rateNumber(item.view.bps, unit) }}</strong>
           <span v-if="item.view.bps !== null" class="muted small">{{ rateUnitLabel(unit) }}</span>
         </span>
-        <span class="transfer-note small" :data-testid="`bandwidth-${item.id}-note`">{{ item.note }}</span>
+        <span v-if="item.note" class="transfer-note small" :data-testid="`bandwidth-${item.id}-note`">{{ item.note }}</span>
+      </div>
+      <div v-if="downloadOnly" class="transfer">
+        <span class="transfer-label small">{{ tr('消耗流量') }}</span>
+        <span class="transfer-rate"><strong class="usage" data-testid="bandwidth-bytes">{{ bytes }}</strong></span>
       </div>
     </div>
 
@@ -98,7 +106,7 @@ const details = computed(() => {
 
     <slot />
 
-    <dl class="metrics" :class="{ single: metrics.length === 1 }">
+    <dl v-if="metrics.length" class="metrics" :class="{ extended: metrics.length > 3 }">
       <div v-for="item in metrics" :key="item.id">
         <dt class="muted">{{ item.label }}</dt>
         <dd :data-testid="`bandwidth-${item.id}`">{{ item.text }}</dd>
@@ -165,9 +173,10 @@ const details = computed(() => {
 
 .transfer-rate {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   gap: 5px;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .transfer-rate strong {
@@ -177,7 +186,12 @@ const details = computed(() => {
   letter-spacing: -0.02em;
 }
 
-.transfer:is(.waiting, .skipped, .none, .failed, .stopped) strong {
+.transfer-rate .usage {
+  font-size: var(--text-xl);
+  line-height: 1.65;
+}
+
+.transfer:is(.waiting, .none, .failed, .stopped) strong {
   color: var(--text-3);
 }
 
@@ -194,8 +208,7 @@ const details = computed(() => {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--separator);
+  overflow-wrap: anywhere;
 }
 
 .metrics dt {
@@ -242,7 +255,7 @@ const details = computed(() => {
 }
 
 @container bandwidth (min-width: 560px) {
-  .metrics {
+  .metrics.extended {
     grid-template-columns: repeat(5, minmax(0, 1fr));
   }
 }

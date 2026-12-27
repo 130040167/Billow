@@ -136,10 +136,26 @@ describe('bandwidth summary', () => {
     expect(text).not.toContain('example.com')
   })
 
-  it('accepts public HTTPS addresses only', () => {
-    expect(customUrlError('https://speed.example.com/a.bin')).toBeNull()
-    for (const url of ['', 'nope', 'http://example.com/a', 'https://127.0.0.1/a', 'https://192.168.1.2/a', 'https://[::1]/a', 'https://localhost/a']) {
-      expect(customUrlError(url), url).toContain('HTTPS')
+  it('accepts HTTP and HTTPS download servers on the internet, LAN and tailnet', () => {
+    for (const url of [
+      'https://speed.example.com/a.bin', 'http://example.com/a', ' HTTP://nas:8000/a ',
+      'http://speed.local/file', 'https://192.168.1.2/a', 'http://100.64.0.1:8000/a',
+      'http://nas.office1/file', 'http://hs-peer.billow.test./file', 'http://本地.测试/file',
+      'https://[::ffff:1.1.1.1]/file', 'http://192-server.local/10mb', 'http://127.example.com/',
+      'http://[fd7a:115c:a1e0::1]/test', 'http://10.1.2.3/10mb.bin?token=123',
+    ]) {
+      expect(customUrlError(url), url).toBeNull()
+    }
+    for (const url of [
+      '', 'nope', 'ftp://example.com/a', 'http://user:password@example.com/a',
+      'https://127.0.0.1/a', 'https://[::1]/a', 'http://localhost/a', 'http://169.254.169.254/',
+      'http://10.1/file', 'http://167772161/file', 'http://0x0a000001/file', 'http://localhost./test',
+      'http://nas:/file', 'http://nas:+80/file', 'http://@nas/file', 'http://a..b/file',
+      'http://[::ffff:127.0.0.1]/', 'http://[::7f00:1]/', 'http://[64:ff9b::7f00:1]/',
+      'http://test/' + 'x'.repeat(2048), 'http://nas/file\u0000name',
+      'http://speed.local:0/', 'http://test/a b', 'http:example.com',
+    ]) {
+      expect(customUrlError(url), url).toBeTruthy()
     }
   })
 })

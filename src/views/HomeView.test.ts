@@ -1,5 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import TroubleshootingPanel from '../components/TroubleshootingPanel.vue'
 import { createDemoBackend } from '../lib/demo'
 import { applyLocale } from '../lib/i18n'
 import { createStore, STORE } from '../lib/store'
@@ -41,6 +42,34 @@ afterEach(() => {
 })
 
 describe('Home troubleshooting and subscription recovery', () => {
+  it('shows a single import hint and a single action on first launch', async () => {
+    const { wrapper } = await mountHome({ profiles: false })
+    const welcome = wrapper.get('[data-testid="welcome"]')
+    expect(welcome.findAll('p')).toHaveLength(1)
+    expect(welcome.get('p').text()).toMatch(/订阅链接.*YAML/)
+    expect(welcome.findAll('button').map((button) => button.text())).toEqual(['添加配置'])
+  })
+
+  it('keeps the port and quota in one place while preserving custom routes and update details', async () => {
+    const { wrapper, store } = await mountHome()
+    const status = wrapper.get('[data-testid="home-status"]')
+    expect(status.find('.card').exists()).toBe(false)
+    expect(status.find('.home-takeover-sub').exists()).toBe(false)
+    expect(status.get('[data-testid="toggle-tun"]').attributes('title')).toContain('虚拟网卡')
+    const profile = wrapper.get('[data-testid="profile-card"]')
+    expect(profile.get('h2').text()).toContain('订阅用量')
+    expect(profile.get('.home-usage').text()).toMatch(/GB.*GB.*到期/)
+    expect(profile.text()).not.toContain('上次成功')
+    expect(profile.get('[data-testid="update-subscription"]').attributes('title')).toContain('上次成功')
+    const { settings } = store.snapshot.value
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      settings: { ...settings, system_proxy: { ...settings.system_proxy, mode: 'pac' } },
+    }
+    await flushPromises()
+    expect(status.get('.home-takeover-sub').text()).toContain('PAC')
+  })
+
   it('opens the same checks after a failure and routes to TUN settings without switching it on', async () => {
     const { wrapper, store } = await mountHome()
     // Without a failure Home has no troubleshooting entry; the failure brings its reason and ways out.
@@ -51,7 +80,11 @@ describe('Home troubleshooting and subscription recovery', () => {
     expect(banner.text()).toContain('启动失败')
     expect(banner.text()).toContain('查看日志')
     await wrapper.get('[data-testid="failure-troubleshoot"]').trigger('click')
+    expect(store.troubleshootingRequest.value?.start).toBe(false)
+    const panel = mount(TroubleshootingPanel, { attachTo: document.body, global: { provide: { [STORE]: store } } })
+    cleanups.push(() => panel.unmount())
     await flushPromises()
+    expect(store.troubleshootingRequest.value).toBeNull()
     expect(document.querySelector('[data-testid="troubleshooting"]')?.textContent).toContain('均未开启')
     document.querySelector<HTMLButtonElement>('[data-testid="trouble-tun"]')!.click()
     expect(store.page.value).toBe('settings')
@@ -595,8 +628,8 @@ describe('HomeView one-screen layout (R3)', () => {
     const narrow = css.replace(/@container main[^{]*\{(?:[^{}]|\{[^{}]*\})*\}/g, '')
     expect(narrow).not.toMatch(/display:\s*contents/)
     expect(css).not.toMatch(/(^|[;{\s])order:/m)
-    expect(css).toMatch(/@container main \(min-width: 900px\) \{\s*\.shell:not\(\.compact\) \.home-grid/)
-    expect(css).toMatch(/@container main \(min-width: 1400px\) \{[^@]*'control telemetry groups'\s*'info info groups'/)
+    expect(css).toMatch(/@container main \(min-width: 520px\) \{\s*\.shell:not\(\.compact\) \.home-grid/)
+    expect(css).toMatch(/@container main \(min-width: 1400px\) \{[^@]*'connect connect groups'\s*'info info groups'/)
     // Desktop grid prevents giant vertical blank hole under connect when proxy groups expand.
     expect(css).toMatch(/\.shell:not\(\.compact\)\s+\.home-grid\s*\{[^}]*grid-template-areas:\s*'connect connect'\s*'groups info'/s)
     expect(css).toMatch(/\n\.home-grid\s*\{[^}]*align-items:\s*start/s)
@@ -710,30 +743,30 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
       expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(false)
       expect(wrapper.text()).not.toMatch(/活动连接|网络检测|带宽测速|DNS 查询|连接排障|按配置中的规则分流|峰值|本次|128 MB|1\.19\.17/)
     }
-    expect(telemetry.find('[data-testid="telemetry-idle"]').exists()).toBe(true)
+    expect(statusStack.classes()).toContain('setup')
+    expect(telemetry.find('[data-testid="telemetry-idle"]').exists()).toBe(false)
     onlyConnection()
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
     expect(store.connected.value).toBe(true)
     expect(telemetry.find('[data-testid="rates"]').exists()).toBe(true)
-    expect(telemetry.find('[data-testid="telemetry-idle"]').exists()).toBe(false)
+    expect(statusStack.classes()).not.toContain('setup')
     expect(telemetry.find('[data-testid="traffic-card"]').exists()).toBe(true)
     onlyConnection()
     expect(exitSpy).not.toHaveBeenCalled()
 
     // home.css abolishes wispy --hero-glow washes and scrolling backdrop-filter overhead,
     // honors >=44pt mobile touch targets,
-    // and separates the node row from live traffic with space instead of a divider (R9).
+    // and separates live traffic from the node switch on narrow screens.
     const { readFileSync } = await import('node:fs')
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
     expect(css).not.toContain('var(--hero-glow)')
     expect(css).not.toContain('backdrop-filter')
     expect(css).toMatch(/\.compact \.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
-    expect(css).toMatch(/:root\[data-platform='ios'\] \.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
-    expect(css).toMatch(/:root\[data-platform='android'\] \.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
-    expect(css).not.toMatch(/\.home-telemetry-live\s*\{[^}]*border-top:/s)
+    expect(css).toMatch(/\n\.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
+    expect(css).toMatch(/\.compact \.home-telemetry-live\s*\{[^}]*border-top: 1px solid var\(--separator\)/s)
     expect(controlCenter.find('.home-takeover-cell > .home-takeover-head').exists()).toBe(true)
-    expect(controlCenter.find('.home-takeover-cell > .home-takeover-sub').exists()).toBe(true)
+    expect(controlCenter.find('.home-takeover-cell > .home-takeover-sub').exists()).toBe(false)
   })
 
   it('leaves no untranslated text on an English phone Home, disconnected or connected', async () => {
@@ -909,8 +942,8 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
   it('keeps 18 groups focused to three clean unified rows on compact mobile, truncates long names and preserves config icons', async () => {
     const { wrapper, store } = await mountHome({ platform: 'android' }, true)
     const base = store.snapshot.value.node_catalog.find((group) => group.kind === 'manual' && !group.hidden)!
-    const longNode = '🇭🇰 香港|kxy9929->nnc 专线节点名称特别长的一个节点 01'
-    const longGroup = 'klm 一个特别特别长的代理组名称用于测试截断'
+    const longNode = '🇭🇰 香港|relay-01->exit-02 专线节点名称特别长的一个节点 01'
+    const longGroup = 'DEMO 一个特别特别长的代理组名称用于测试截断'
     const icon = 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='
     store.snapshot.value = {
       ...store.snapshot.value,
@@ -934,10 +967,10 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
     expect(rows[2]!.find('.group-row-icon img').exists()).toBe(false)
     // Long names stay whole in the DOM (title for the full text) and are cut by CSS ellipsis.
     expect(rows[0]!.find('.group-row-name').attributes('title')).toBe(longGroup)
-    expect(rows[0]!.find('[data-testid="home-group-now"] .chain-exit').text()).toContain('kxy9929->nnc')
+    expect(rows[0]!.find('[data-testid="home-group-now"] .chain-exit').text()).toContain('relay-01->exit-02')
     const pill = wrapper.find('[data-testid="hero-node-pill"]')
-    expect(pill.find('.home-node-name .chain-exit').text()).toContain('kxy9929->nnc')
-    expect(pill.find('.home-node-badge').text()).toBe('🇭🇰')
+    expect(pill.get('.home-node-name .chain-exit').text()).toBe(longNode)
+    expect(pill.text().match(/🇭🇰/gu)).toHaveLength(1)
 
     const { readFileSync } = await import('node:fs')
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
@@ -1108,7 +1141,10 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
     expect(homeCss).not.toContain('backdrop-filter')
     expect(homeCss).not.toContain('148px')
     expect(homeCss).toMatch(/\.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
-    expect(homeCss).toMatch(/\.home-control-center\.on:not\(\.bare\)\s+\.home-hero-band::before/s)
+    expect(homeCss).not.toContain('.home-hero-band::before')
+    expect(homeCss).not.toMatch(/\.home-connect[^{]*\{[^}]*gradient\(/)
+    expect(homeCss).toMatch(/\.home-control-center\.on:not\(\.bare\)\s+\.home-status-dot\s*\{[^}]*background:\s*var\(--accent\)/)
+    expect(homeCss).toMatch(/\.home-power\.on:not\(:hover\) \.connect-glyph\s*\{[^}]*color:\s*var\(--accent-ink\)/)
     expect(homeCss).toMatch(/@media \(prefers-reduced-motion: reduce\)/)
 
     // Compact mobile interactive controls meet >=44pt (var(--touch-min)) hit targets.

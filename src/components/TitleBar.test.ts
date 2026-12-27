@@ -87,7 +87,7 @@ describe('desktop window chrome', () => {
     expect(wrapper.find('.main').attributes('data-page')).toBe('settings')
     navigate!('add-profile')
     await flushPromises()
-    expect(document.body.textContent).toContain('订阅链接、节点分享链接、YAML 文件或二维码')
+    expect(document.querySelector('[data-testid="add-url-input"]')?.getAttribute('aria-label')).toBe('订阅或节点分享链接')
   })
 
   it('detects the platform chrome only inside Tauri', () => {

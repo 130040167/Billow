@@ -27,9 +27,9 @@ const LANGUAGES = computed<{ id: LanguagePreference; label: string }[]>(() => [
 
 const isMobile = computed(() => store.isAndroid.value || store.isIos.value)
 const autoConnectDescription = computed(() => {
-  if (isMobile.value) return tr('打开 Billow 后自动连接；连续失败时会停止重试')
-  if (store.snapshot.value.packet_tunnel) return tr('打开 Billow 后自动连接。连接成功后由 macOS 在更新或断线后恢复连接；在 Billow 断开或退出会停止恢复。')
-  return tr('打开 Billow 后自动连接；连续失败时会停下并恢复系统代理')
+  if (isMobile.value) return tr('连续失败后停止重试')
+  if (store.snapshot.value.packet_tunnel) return tr('更新或断线后由 macOS 恢复连接。手动断开或退出 Billow 后停止恢复。')
+  return tr('连续失败后停止重试并恢复系统代理')
 })
 const desktopWindow = computed(() => Boolean(app.value && !isMobile.value && !serverMode.value))
 const confirmDisableCustomNodes = ref(false)
@@ -37,7 +37,7 @@ const confirmDisableTailscale = ref(false)
 
 function onToggleCustomNodes(on: boolean) {
   if (on) {
-    void store.setCustomNodesFeatureEnabled(true)
+    void store.setCustomNodesFeatureEnabled(true, { silent: true })
     return
   }
   const snap = store.snapshot.value
@@ -55,7 +55,7 @@ function confirmDisableCustomNodesAction() {
 
 function onToggleTailscale(on: boolean) {
   if (on) {
-    void store.setTailscaleFeatureEnabled(true)
+    void store.setTailscaleFeatureEnabled(true, { silent: true })
     return
   }
   if (store.hasActiveTailscale.value) {
@@ -74,7 +74,7 @@ function confirmDisableTailscaleAction() {
 <template>
   <div class="settings-cols">
     <div class="settings-col">
-      <SettingsSection v-if="!serverMode" :title="tr('启动')" data-testid="startup-settings">
+      <SettingsSection v-if="!serverMode" :title="desktopWindow && app?.autostart != null ? tr('启动') : undefined" data-testid="startup-settings">
         <SettingsRow
           :title="tr('打开时自动启动内核')"
           :description="autoConnectDescription"
@@ -95,7 +95,7 @@ function confirmDisableTailscaleAction() {
             v-if="app.autostart"
             nested
             :title="tr('静默启动')"
-            :description="tr('开机自启时不弹出主窗口，只在托盘显示')"
+            :description="tr('仅在托盘显示，不打开主窗口')"
             setting="silent-start"
           >
             <Toggle
@@ -108,7 +108,7 @@ function confirmDisableTailscaleAction() {
       </SettingsSection>
 
       <SettingsSection v-if="desktopWindow && app" :title="tr('窗口')">
-        <SettingsRow :title="tr('关闭时最小化到托盘')" :description="tr('关闭窗口后继续在后台运行；从托盘菜单退出')" setting="close-to-tray">
+        <SettingsRow :title="tr('关闭时最小化到托盘')" :description="tr('从托盘菜单退出 Billow')" setting="close-to-tray">
           <Toggle
             :model-value="app.close_to_tray"
             :label="tr('关闭时最小化到托盘')"
@@ -147,10 +147,9 @@ function confirmDisableTailscaleAction() {
       </SettingsSection>
     </div>
     <div class="settings-col">
-      <SettingsSection :title="tr('语言')" data-testid="language-settings">
+      <SettingsSection data-testid="language-settings">
         <SettingsRow
           :title="t('settings.language.title')"
-          :description="t('settings.language.detail')"
           setting="language"
           :stacked="compact"
           data-testid="language-setting"
@@ -170,7 +169,7 @@ function confirmDisableTailscaleAction() {
       <SettingsSection :title="tr('功能')" data-testid="settings-features">
         <SettingsRow
           :title="t('customNodes.title')"
-          :description="tr('在配置页管理独立自建节点、链式代理与落地分流规则；关闭后隐藏入口并停止注入')"
+          :description="tr('在配置页管理节点、链式代理和落地规则。关闭后隐藏并停用。')"
           setting="custom-nodes"
           data-testid="custom-nodes-feature-setting"
         >
@@ -184,7 +183,7 @@ function confirmDisableTailscaleAction() {
         </SettingsRow>
         <SettingsRow
           title="Tailscale"
-          :description="tr('开启后显示 Tailscale 设置分类与首页状态入口，支持内置节点、托管分流与官方共存')"
+          :description="tr('在首页和设置中显示组网入口，支持与官方客户端共存')"
           setting="tailscale-feature"
           data-testid="tailscale-feature-setting"
         >
@@ -198,7 +197,7 @@ function confirmDisableTailscaleAction() {
         </SettingsRow>
       </SettingsSection>
 
-      <SettingsSection v-if="openShortcuts && !compact" :title="tr('键盘')">
+      <SettingsSection v-if="openShortcuts && !compact">
         <SettingsRow
           nav
           :title="tr('键盘快捷键')"

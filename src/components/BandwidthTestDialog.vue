@@ -130,8 +130,8 @@ function formatBytesCap(bytes: number) {
 }
 const cost = computed(() => {
   const cap = formatBytesCap(Number(maxBytesKey.value))
-  if (!capability.value.upload) return tr('最多消耗 {0}。这个测速源只测下载，不测上传和延迟', { 0: cap })
-  return downloadOnly.value ? tr('最多消耗 {0}，只测下载', { 0: cap }) : tr('最多消耗 {0}，下载与上传合计', { 0: cap })
+  if (!downloadOnly.value) return tr('最多消耗 {0}，下载与上传合计', { 0: cap })
+  return capability.value.latency ? tr('最多消耗 {0}，测下载和延迟', { 0: cap }) : tr('最多消耗 {0}，只测下载', { 0: cap })
 })
 
 // ── Readiness ──
@@ -223,7 +223,7 @@ function onProgress(event: BandwidthTestProgress) {
   progress.value = event
   if (event.phase === 'latency' || event.done) return
   const bps = event.phase === 'download' ? event.current_bps : event.upload_current_bps
-  if (bps > 0) samples.value[event.phase].push({ at: phaseShare(event), bps })
+  if (bps > 0) samples.value[event.phase].push({ at: phaseShare(event), elapsedMs: event.phase_elapsed_ms, bps })
 }
 
 /** What had been measured when a run ended without a result of its own. */
@@ -525,7 +525,7 @@ function clearHistory() {
 </script>
 
 <template>
-  <Modal :title="tr('带宽测速')" wide detent="tall" @close="emit('close')">
+  <Modal :title="tr('带宽测速')" wide :detent="running ? 'tall' : 'auto'" @close="emit('close')">
     <div ref="root" class="bandwidth" data-testid="bandwidth-test-dialog">
       <p class="sr-only" role="status" data-testid="bandwidth-announcement">{{ announcement }}</p>
 
@@ -573,7 +573,7 @@ function clearHistory() {
           </button>
         </div>
 
-        <section class="bw-result" :aria-label="tr('测速结果')" data-testid="bandwidth-result">
+        <section v-if="shownPlan || closedEarly" class="bw-result" :aria-label="tr('测速结果')" data-testid="bandwidth-result">
           <p v-if="closedEarly && !running" class="bw-note small muted" data-testid="bandwidth-closed-early">
             <Icon name="info" :size="14" /><span>{{ tr('上次测速在关闭窗口时已取消，没有保存结果') }}</span>
           </p>
@@ -612,11 +612,10 @@ function clearHistory() {
                 v-if="running || (outcome && (samples.download.length || samples.upload.length))"
                 :download="samples.download"
                 :upload="plansUpload(shownPlan) ? samples.upload : null"
-                :unit="unit"
+                :running="running"
               />
             </BandwidthFiguresPanel>
           </template>
-          <p v-else class="bw-empty small muted" data-testid="bandwidth-empty">{{ tr('还没有测速结果') }}</p>
         </section>
 
         <div class="bw-more">
@@ -629,7 +628,7 @@ function clearHistory() {
             @click="optionsOpen = !optionsOpen"
           >
             <span>{{ tr('测速选项') }}</span>
-            <span class="small muted bw-row-value" data-testid="bandwidth-options-summary">{{ optionsSummary }}</span>
+            <span v-if="!optionsOpen" class="small muted bw-row-value" data-testid="bandwidth-options-summary">{{ optionsSummary }}</span>
             <Icon name="chevron-down" :size="15" :class="{ flipped: optionsOpen }" />
           </button>
           <div v-if="optionsOpen" class="bw-options" data-testid="bandwidth-options">
@@ -644,14 +643,14 @@ function clearHistory() {
                   spellcheck="false"
                   autocomplete="off"
                   placeholder="https://example.com/100mb.bin"
-                  :aria-label="tr('自定义 HTTPS 地址')"
+                  :aria-label="tr('自定义测速地址')"
                   :aria-invalid="Boolean(urlError)"
                   aria-describedby="bandwidth-url-note"
                   data-testid="bandwidth-custom-url"
                   @input="urlError = null"
                 />
                 <p v-if="urlError" id="bandwidth-url-note" class="field-error" role="alert" data-testid="bandwidth-url-error"><Icon name="alert" :size="13" /><span>{{ urlError }}</span></p>
-                <p v-else id="bandwidth-url-note" class="small muted">{{ tr('仅支持公开 HTTPS 地址；历史不保存地址中的参数') }}</p>
+                <p v-else id="bandwidth-url-note" class="small muted">{{ tr('支持 HTTP 和 HTTPS，历史记录不保存地址参数') }}</p>
               </template>
             </div>
             <div v-if="capability.upload" class="bw-field">
@@ -843,22 +842,14 @@ function clearHistory() {
   gap: 8px 12px;
 }
 
-.bw-empty {
-  padding: 22px 0;
-  text-align: center;
-}
-
-.bw-more {
-  overflow: hidden;
-}
-
 .bw-row {
   display: flex;
   align-items: center;
   gap: 10px;
   width: 100%;
   min-height: var(--touch-min);
-  padding: 8px 14px;
+  padding: 10px 0;
+  border-radius: var(--radius-control);
   font-size: var(--text-md);
   text-align: left;
 }
@@ -881,6 +872,7 @@ function clearHistory() {
 
 .bw-row > .icon {
   flex: none;
+  margin-left: auto;
   color: var(--text-3);
 }
 
@@ -894,15 +886,11 @@ function clearHistory() {
   text-align: right;
 }
 
-.bw-more > .bw-row:not(:first-child) {
-  border-top: 1px solid var(--separator);
-}
-
 .bw-options {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 14px;
-  padding: 4px 14px 14px;
+  padding: 4px 0 14px;
 }
 
 .bw-field {
@@ -954,8 +942,7 @@ function clearHistory() {
   }
 
   .bw-options {
-    grid-template-columns: repeat(3, auto);
-    justify-content: start;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 14px 24px;
   }
 

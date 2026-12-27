@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, provide, ref, watch } from 'vue'
 import EmptyState from '../components/EmptyState.vue'
+import HighlightText from '../components/HighlightText.vue'
 import Icon from '../components/Icon.vue'
 import ScrollTabs from '../components/ScrollTabs.vue'
-import { highlightTokens } from '../lib/search'
+import { splitQueryTokens } from '../lib/search'
 import {
   categoryOf,
   entryById,
@@ -16,7 +17,7 @@ import {
   type SettingsCategory,
   type SettingsEntry,
 } from '../lib/settings/catalog'
-import { t, tr } from '../lib/i18n'
+import { tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import { tailscaleSummaryOf } from '../lib/tailscaleStage'
 import { WEB_SESSION } from '../lib/webSession'
@@ -78,8 +79,10 @@ const activeSubPane = computed<CategoryId>(() => {
   return list.includes(tab) ? tab : list[0]!
 })
 
+const subpage = computed(() => props.compact && !atRoot.value)
 const subSearchOpen = ref(false)
-const subSearchInputEl = ref<HTMLInputElement | null>(null)
+const searchInput = ref<HTMLInputElement | null>(null)
+const searchToggle = ref<HTMLButtonElement | null>(null)
 
 function openCategory(id: CategoryId) {
   if (props.compact && store.isIos.value) haptic('light')
@@ -87,7 +90,7 @@ function openCategory(id: CategoryId) {
   subSearchOpen.value = false
   store.settingsFocus.value = null
   store.settingsTab.value = id
-  void nextTick(scrollToTop)
+  void nextTick(() => setScrollPosition(0))
 }
 
 function openTools() {
@@ -97,7 +100,7 @@ function openTools() {
   store.settingsFocus.value = null
   if (store.settingsTab.value !== 'tools') {
     store.settingsTab.value = 'tools'
-    void nextTick(scrollToTop)
+    void nextTick(() => setScrollPosition(0))
   }
 }
 
@@ -125,13 +128,13 @@ function openApps() {
 }
 
 function toggleSubSearch() {
-  if (subSearchOpen.value) {
+  if (subSearchOpen.value || searching.value) {
     subSearchOpen.value = false
     query.value = ''
     return
   }
   subSearchOpen.value = true
-  void nextTick(() => subSearchInputEl.value?.focus())
+  void nextTick(() => searchInput.value?.focus({ preventScroll: true }))
 }
 
 function onSettingsBack() {
@@ -146,45 +149,30 @@ function selectSubPane(id: CategoryId) {
   store.settingsTab.value = id
 }
 
-const languageLabel = computed(() => {
-  const lang = store.language.value
-  if (lang === 'en') return 'English'
-  if (lang === 'zh-CN') return tr('简体中文')
-  return t('language.system')
-})
-
-/** Current value per category on the phone list (port, DNS override, timeout, theme, version...). */
+// Show routing state, the installed engine and items that need attention.
 function summary(id: CategoryId): string {
   const s = snap.value
   switch (id) {
-    case 'general':
-      return languageLabel.value
-    case 'appearance':
-      return store.theme.value === 'dark' ? tr('深色') : store.theme.value === 'light' ? tr('浅色') : tr('自动')
     case 'proxy': {
       const on: string[] = []
       if (s.system_proxy) on.push(tr('系统代理'))
       if (s.tun) on.push('TUN')
-      return on.length ? on.join(' · ') : tr('已关闭')
+      return on.join(' · ')
     }
     case 'network': {
       const port = tr('端口 {0}', { 0: s.mixed_port ?? s.settings.mixed_port ?? s.config_values.mixed_port ?? 7890 })
-      const parts = [port]
-      if (s.settings.dns_override) parts.push('DNS')
-      return parts.join(' · ')
+      return s.settings.dns_override ? port + ' · DNS' : port
     }
     case 'tailscale':
       return tailscale.value.label
-    case 'nodes':
-      return s.settings.test_timeout_ms ? `${s.settings.test_timeout_ms} ms` : tr('默认')
     case 'kernel': {
-      const { ready, version } = kernel.value
-      if (ready === null) return tr('正在读取…')
-      if (!ready) return tr('未安装')
-      return version ?? tr('已安装')
+      const { ready, label, version } = kernel.value
+      if (ready === false) return tr('未安装')
+      return version ? label + ' ' + version : label
     }
     case 'backup':
-      return store.app.value?.version ? `v${store.app.value.version}` : ''
+      if (store.appUpdate.status.value === 'ready') return tr('更新已就绪')
+      return store.appUpdate.needsAction.value ? tr('有可用更新') : ''
     default:
       return ''
   }
@@ -192,7 +180,7 @@ function summary(id: CategoryId): string {
 
 const appSummary = computed(() => {
   const s = snap.value
-  if (s.app_mode === 'include' && s.included.length) return tr('仅 {0} 个应用', { 0: s.included.length })
+  if (s.app_mode === 'include') return s.included.length ? tr('仅 {0} 个应用', { 0: s.included.length }) : tr('全部应用')
   return s.excluded.length ? tr('绕过 {0} 个', { 0: s.excluded.length }) : tr('全部应用')
 })
 
@@ -200,19 +188,50 @@ const appSummary = computed(() => {
 const query = ref('')
 const results = computed(() => searchSettings(query.value, platform.value))
 const searching = computed(() => query.value.trim().length > 0)
+const terms = computed(() => splitQueryTokens(query.value))
+// Keep the current form (including any open details and draft values) behind
+// search. A cancelled search should take the user back to the same row.
+let scrollBeforeSearch = 0
+watch(() => subSearchOpen.value || searching.value, (active) => {
+  if (active) scrollBeforeSearch = document.querySelector('.main')?.scrollTop ?? 0
+  else if (!store.settingsFocus.value) void nextTick(() => setScrollPosition(scrollBeforeSearch))
+})
+watch(searching, (active) => {
+  if (active) setScrollPosition(0)
+  else if (subSearchOpen.value) void nextTick(() => setScrollPosition(scrollBeforeSearch))
+})
+
+function matchedDescription(entry: SettingsEntry, title: string) {
+  const lowerTitle = title.toLowerCase()
+  const description = entry.description?.() ?? ''
+  const lower = description.toLowerCase()
+  return terms.value.some((term) => !lowerTitle.includes(term) && lower.includes(term)) ? description : ''
+}
+
+function clearSearch() {
+  query.value = ''
+  void nextTick(() => searchInput.value?.focus({ preventScroll: true }))
+}
+
 function resultTitle(tab: CategoryId): string {
   const category = categoryOf(tab)
   return category.panes.length > 1 ? `${category.label()} · ${paneOf(tab).label()}` : category.label()
 }
+interface SettingsMatch {
+  entry: SettingsEntry
+  title: string
+  description: string
+}
 const resultGroups = computed(() => {
-  const groups: { id: CategoryId; title: string; entries: SettingsEntry[] }[] = []
+  const groups: { id: CategoryId; title: string; entries: SettingsMatch[] }[] = []
   for (const entry of results.value) {
     let group = groups.find((item) => item.id === entry.tab)
     if (!group) {
       group = { id: entry.tab, title: resultTitle(entry.tab), entries: [] }
       groups.push(group)
     }
-    group.entries.push(entry)
+    const title = entry.title()
+    group.entries.push({ entry, title, description: matchedDescription(entry, title) })
   }
   return groups
 })
@@ -233,6 +252,7 @@ function pick(entry: SettingsEntry) {
   store.settingsFocus.value = entry.id
 }
 function onSearchKey(event: KeyboardEvent) {
+  if (event.isComposing) return
   if (event.key === 'Enter' && results.value[0]) {
     event.preventDefault()
     pick(results.value[0])
@@ -240,7 +260,10 @@ function onSearchKey(event: KeyboardEvent) {
     event.preventDefault()
     event.stopPropagation()
     query.value = ''
-    subSearchOpen.value = false
+    if (subSearchOpen.value) {
+      subSearchOpen.value = false
+      void nextTick(() => searchToggle.value?.focus({ preventScroll: true }))
+    }
   }
 }
 
@@ -268,9 +291,9 @@ function onNavKeydown(event: KeyboardEvent) {
   nextTab?.focus()
 }
 
-function scrollToTop() {
+function setScrollPosition(top: number) {
   const main = document.querySelector('.main')
-  if (main) main.scrollTop = 0
+  if (main) main.scrollTop = top
 }
 
 function prefersReducedMotion(): boolean {
@@ -284,7 +307,12 @@ function flashRow(target: HTMLElement) {
     fold = fold.parentElement?.closest('details') ?? null
   }
   target.scrollIntoView?.({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
-  target.classList.remove('srow-flash')
+  if (typeof window !== 'undefined' && !window.matchMedia?.('(pointer: coarse)').matches && document.activeElement === searchInput.value) {
+    const selector = 'button:not(:disabled), input:not(:disabled), select:not(:disabled), summary, [tabindex="0"]'
+    const control = target.matches(selector) ? target : target.querySelector<HTMLElement>(selector)
+    control?.focus({ preventScroll: true })
+  }
+  content.value?.querySelector('.srow-flash')?.classList.remove('srow-flash')
   void target.offsetWidth
   target.classList.add('srow-flash')
   clearTimeout(flashTimer)
@@ -296,6 +324,7 @@ let flashTimer: ReturnType<typeof setTimeout> | undefined
 async function revealSetting(id: string) {
   await nextTick()
   await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+  if (store.settingsFocus.value !== id) return
   const target = content.value?.querySelector<HTMLElement>(`[data-setting="${CSS.escape(id)}"]`)
   if (target) {
     flashRow(target)
@@ -337,7 +366,8 @@ onBeforeUnmount(() => clearTimeout(flashTimer))
  * While it is, settings save failures show only there (no duplicate toast); leaving
  * Settings clears it so failures elsewhere never leave a stale alert (R9).
  */
-const saveErrorInline = computed(() => !props.compact || (!atRoot.value && !atTools.value && !searching.value))
+const saveErrorInline = computed(() => !atRoot.value && !atTools.value)
+provide('settingsSaveError', store.settingsSaveError)
 watch(saveErrorInline, (visible) => {
   store.settingsSaveErrorInline.value = visible
   if (!visible) store.settingsSaveError.value = null
@@ -353,293 +383,80 @@ const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
 </script>
 
 <template>
-  <!-- ───────── Phone: tools area, grouped settings and their sub-pages ───────── -->
-  <div v-if="compact" class="page settings settings-phone" :class="{ 'settings-root': atRoot }">
-    <template v-if="atRoot">
-      <header class="page-head settings-phone-head">
-        <h1>{{ tr('设置') }}</h1>
+  <div class="page settings" :class="{ 'settings-desktop': !compact, 'settings-phone': compact, 'settings-root': atRoot }">
+    <header :class="{ 'settings-subhead': subpage, 'page-head': !subpage, 'settings-phone-head': atRoot, 'settings-head': !compact }">
+      <template v-if="subpage">
         <button
-          v-if="webSession?.canLogout.value"
           type="button"
-          class="btn ghost sm"
-          :disabled="webSession.loggingOut.value"
-          data-testid="mobile-web-logout"
-          @click="webSession.logout()"
+          class="back-btn"
+          data-testid="settings-back"
+          :aria-label="atTools ? tr('设置') : backLabel"
+          @click="onSettingsBack"
         >
-          <Icon name="log-out" :size="15" />
-          <span>{{ tr('退出登录') }}</span>
+          <Icon name="chevron-left" :size="19" :stroke="2.2" />
+          <span class="ellipsis">{{ atTools ? tr('设置') : backLabel }}</span>
         </button>
-      </header>
-      <label class="settings-search">
-        <Icon name="search" :size="16" />
-        <input
-          v-model="query"
-          type="search"
-          data-page-search
-          :placeholder="tr('搜索设置')"
-          :aria-label="tr('搜索设置')"
-          data-testid="settings-search"
-          @keydown="onSearchKey"
-        />
+        <h1 class="ellipsis">{{ atTools ? tr('诊断工具') : active.label() }}</h1>
         <button
-          v-if="query"
-          type="button"
-          class="icon-btn xs"
-          :aria-label="tr('清空搜索')"
-          data-testid="clear-settings-search"
-          @click.prevent="query = ''"
-        >
-          <Icon name="x" :size="13" />
-        </button>
-      </label>
-
-      <div v-if="searching" ref="content" class="settings-results" data-testid="settings-results">
-        <template v-if="resultGroups.length">
-          <section v-for="group in resultGroups" :key="group.id" class="sgroup">
-            <header class="sgroup-head"><h3>{{ group.title }}</h3></header>
-            <div class="sgroup-card">
-              <button v-for="entry in group.entries" :key="entry.id" type="button" class="srow srow-nav" :data-result="entry.id" @click="pick(entry)">
-                <div class="srow-main">
-                  <span class="srow-title">
-                    <template v-for="(part, idx) in highlightTokens(entry.title(), query)" :key="idx">
-                      <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                    </template>
-                  </span>
-                  <span v-if="entry.description" class="srow-desc">
-                    <template v-for="(part, idx) in highlightTokens(entry.description(), query)" :key="idx">
-                      <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                    </template>
-                  </span>
-                </div>
-                <Icon name="chevron-right" :size="16" class="srow-chevron" />
-              </button>
-            </div>
-          </section>
-        </template>
-        <EmptyState
-          v-else
-          compact
-          variant="no-match"
-          :title="tr('没有找到“{0}”相关的设置', { 0: query.trim() })"
-          :description="tr('换一个关键词，或清空搜索查看全部分类。')"
-        >
-          <template #action>
-            <button type="button" class="btn ghost sm" data-testid="reset-settings-search" @click="query = ''">{{ tr('清空搜索') }}</button>
-          </template>
-        </EmptyState>
-      </div>
-
-      <template v-else>
-        <section class="sgroup" data-group="tools">
-          <header class="sgroup-head"><h3>{{ tr('工具') }}</h3></header>
-          <div class="sgroup-card">
-            <div class="tool-shortcuts">
-              <button
-                v-for="item in SHORTCUTS"
-                :key="item.page"
-                type="button"
-                class="tool-shortcut"
-                :data-tool="item.page"
-                @click="openShortcut(item.page)"
-              >
-                <span class="cat-icon"><Icon navigation :name="item.icon" :size="21" /></span>
-                <span class="tool-shortcut-label">{{ item.label }}</span>
-              </button>
-            </div>
-            <button type="button" class="srow srow-nav srow-cat" data-testid="open-tools" @click="openTools">
-              <span class="cat-icon"><Icon navigation name="locate" :size="20" /></span>
-              <div class="srow-main"><span class="srow-title">{{ tr('诊断工具') }}</span></div>
-              <span class="srow-value">{{ tr('排障、检测与测速') }}</span>
-              <Icon name="chevron-right" :size="16" class="srow-chevron" />
-            </button>
-            <button
-              type="button"
-              class="srow srow-nav srow-cat"
-              data-tool="traffic-stats"
-              data-testid="tool-traffic-stats"
-              @click="openTrafficStats"
-            >
-              <span class="cat-icon"><Icon navigation name="bar-chart" :size="20" /></span>
-              <div class="srow-main"><span class="srow-title">{{ tr('流量统计') }}</span></div>
-              <span class="srow-value">{{ store.app.value?.traffic_history ? tr('记录中') : tr('未记录') }}</span>
-              <Icon name="chevron-right" :size="16" class="srow-chevron" />
-            </button>
-          </div>
-        </section>
-        <section v-for="group in groups" :key="group.id" class="sgroup" :data-group="group.id">
-          <header class="sgroup-head"><h3>{{ group.label }}</h3></header>
-          <div class="sgroup-card">
-            <template v-for="category in group.items" :key="category.id">
-              <button
-                type="button"
-                class="srow srow-nav srow-cat"
-                :data-testid="`open-${category.id}`"
-                @click="openCategory(category.id)"
-              >
-                <span class="cat-icon"><Icon navigation :name="category.icon" :size="20" /></span>
-                <div class="srow-main">
-                  <span class="srow-title">{{ category.label() }}</span>
-                </div>
-                <span v-if="category.id === 'backup' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
-                <span v-else-if="summary(category.id)" class="srow-value">{{ summary(category.id) }}</span>
-                <Icon name="chevron-right" :size="16" class="srow-chevron" />
-              </button>
-            </template>
-            <button
-              v-if="group.id === 'connection' && store.isAndroid.value"
-              type="button"
-              class="srow srow-nav srow-cat"
-              data-testid="open-apps"
-              @click="openApps()"
-            >
-              <span class="cat-icon"><Icon navigation name="apps" :size="20" /></span>
-              <div class="srow-main"><span class="srow-title">{{ tr('应用访问控制') }}</span></div>
-              <span class="srow-value">{{ appSummary }}</span>
-              <Icon name="chevron-right" :size="16" class="srow-chevron" />
-            </button>
-          </div>
-        </section>
-      </template>
-    </template>
-
-    <template v-else-if="atTools">
-      <header class="settings-subhead">
-        <button type="button" class="back-btn" data-testid="settings-back" @click="onSettingsBack">
-          <Icon name="chevron-left" :size="19" :stroke="2.2" /><span>{{ tr('设置') }}</span>
-        </button>
-        <h1 class="ellipsis">{{ tr('诊断工具') }}</h1>
-        <span aria-hidden="true" />
-      </header>
-      <ToolsView />
-    </template>
-
-    <template v-else>
-      <header class="settings-subhead">
-        <button type="button" class="back-btn" data-testid="settings-back" @click="onSettingsBack">
-          <Icon name="chevron-left" :size="19" :stroke="2.2" /><span>{{ backLabel }}</span>
-        </button>
-        <h1 class="ellipsis">{{ active.label() }}</h1>
-        <button
+          v-if="!atTools"
+          ref="searchToggle"
           type="button"
           class="icon-btn sm settings-subhead-search"
           :class="{ active: subSearchOpen || searching }"
-          :aria-label="tr('搜索设置')"
+          :aria-label="subSearchOpen || searching ? tr('关闭搜索') : tr('搜索设置')"
           :aria-expanded="subSearchOpen || searching"
           data-testid="mobile-subpage-search-toggle"
           @click="toggleSubSearch"
         >
           <Icon :name="subSearchOpen || searching ? 'x' : 'search'" :size="16" />
         </button>
-      </header>
-      <label v-if="subSearchOpen || searching" class="settings-search settings-sub-search">
-        <Icon name="search" :size="16" />
+      </template>
+      <h1 v-else>{{ tr('设置') }}</h1>
+      <label
+        v-if="!subpage || (!atTools && (subSearchOpen || searching))"
+        class="settings-search search"
+        :class="{ 'settings-head-search': !compact, 'settings-sub-search': subpage }"
+      >
+        <Icon name="search" :size="15" />
         <input
-          ref="subSearchInputEl"
+          ref="searchInput"
           v-model="query"
           type="search"
           data-page-search
           :placeholder="tr('搜索设置')"
           :aria-label="tr('搜索设置')"
           data-testid="settings-search"
+          autocomplete="off"
+          spellcheck="false"
           @keydown="onSearchKey"
         />
+        <span v-if="searching" class="page-toolbar-count" aria-live="polite">{{ results.length }}</span>
         <button
           v-if="query"
           type="button"
-          class="icon-btn xs"
+          class="icon-btn sm"
           :aria-label="tr('清空搜索')"
           data-testid="clear-settings-search"
-          @click.prevent="query = ''"
+          @click.prevent="clearSearch"
         >
-          <Icon name="x" :size="13" />
+          <Icon name="x" :size="14" />
         </button>
       </label>
-      <div v-if="searching" class="settings-results" data-testid="settings-results">
-        <template v-if="resultGroups.length">
-          <section v-for="group in resultGroups" :key="group.id" class="sgroup">
-            <header class="sgroup-head"><h3>{{ group.title }}</h3></header>
-            <div class="sgroup-card">
-              <button v-for="entry in group.entries" :key="entry.id" type="button" class="srow srow-nav" :data-result="entry.id" @click="pick(entry)">
-                <div class="srow-main">
-                  <span class="srow-title">
-                    <template v-for="(part, idx) in highlightTokens(entry.title(), query)" :key="idx">
-                      <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                    </template>
-                  </span>
-                  <span v-if="entry.description" class="srow-desc">
-                    <template v-for="(part, idx) in highlightTokens(entry.description(), query)" :key="idx">
-                      <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                    </template>
-                  </span>
-                </div>
-                <Icon name="chevron-right" :size="16" class="srow-chevron" />
-              </button>
-            </div>
-          </section>
-        </template>
-        <EmptyState
-          v-else
-          compact
-          variant="no-match"
-          :title="tr('没有找到“{0}”相关的设置', { 0: query.trim() })"
-          :description="tr('换一个关键词，或清空搜索查看全部分类。')"
-        >
-          <template #action>
-            <button type="button" class="btn ghost sm" data-testid="reset-settings-search" @click="query = ''">{{ tr('清空搜索') }}</button>
-          </template>
-        </EmptyState>
-      </div>
-      <div v-else ref="content">
-        <p v-if="store.settingsSaveError.value" class="field-error settings-save-error" role="alert" data-testid="settings-save-error">
-          <Icon name="alert" :size="14" />
-          <span class="grow">{{ store.settingsSaveError.value }}</span>
-          <button type="button" class="link-btn" data-testid="settings-save-error-dismiss" @click="store.settingsSaveError.value = null">{{ tr('关闭') }}</button>
-        </p>
-        <PaneStack
-          :key="active.id"
-          :panes="activePanes"
-          :layout="active.layout"
-          :active-pane="activeSubPane"
-          :compact="compact"
-          @select="selectSubPane"
-        />
-      </div>
-    </template>
-  </div>
-
-  <!-- ───────── Desktop: one row of categories above the grouped cards ───────── -->
-  <div v-else class="page settings settings-desktop">
-    <header class="page-head settings-head">
-      <div class="settings-head-title">
-        <h1>{{ tr('设置') }}</h1>
-        <p class="muted small">{{ searching ? tr('搜索全部设置项') : active.description(platform) }}</p>
-      </div>
-      <label class="settings-search settings-head-search">
-        <Icon name="search" :size="15" />
-        <input
-          v-model="query"
-          type="search"
-          data-page-search
-          :placeholder="tr('搜索设置')"
-          :aria-label="tr('搜索设置')"
-          data-testid="settings-search"
-          @keydown="onSearchKey"
-        />
-        <kbd v-if="!query" class="search-kbd" aria-hidden="true">/</kbd>
-        <button
-          v-else
-          type="button"
-          class="icon-btn xs"
-          :aria-label="tr('清空搜索')"
-          data-testid="clear-settings-search"
-          @click.prevent="query = ''"
-        >
-          <Icon name="x" :size="13" />
-        </button>
-      </label>
+      <button
+        v-if="atRoot && webSession?.canLogout.value"
+        type="button"
+        class="btn ghost sm"
+        :disabled="webSession.loggingOut.value"
+        data-testid="mobile-web-logout"
+        @click="webSession.logout()"
+      >
+        <Icon name="log-out" :size="15" />
+        <span>{{ tr('退出登录') }}</span>
+      </button>
     </header>
 
     <ScrollTabs
+      v-if="!compact"
       tag="nav"
       arrows
       class="settings-nav-bar"
@@ -655,14 +472,17 @@ const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
           :class="{ active: !searching && active.id === category.id }"
           :aria-current="!searching && active.id === category.id ? 'page' : undefined"
           :data-value="category.id"
+          :title="category.description(platform)"
           :data-testid="`open-${category.id}`"
           @click="openCategory(category.id)"
         >
-          <Icon navigation :name="category.icon" :size="17" :stroke="!searching && active.id === category.id ? 2 : 1.75" />
+          <Icon navigation :name="category.icon" :size="15" />
           <span class="settings-tab-label">{{ category.label() }}</span>
-          <span v-if="category.id === 'backup' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
+          <span v-if="category.id === 'backup' && (searching || active.id !== 'backup') && store.appUpdate.needsAction.value" class="settings-update">
+            {{ store.appUpdate.status.value === 'ready' ? tr('重启') : tr('更新') }}
+          </span>
           <span
-            v-else-if="categoryState(category.id)"
+            v-else-if="categoryState(category.id) && (searching || active.id !== category.id || tailscale.kind === 'conflict' || tailscale.kind === 'coexist')"
             class="settings-subtab-state"
             :class="{ on: categoryState(category.id)!.on, warn: categoryState(category.id)!.warn }"
             :data-testid="`pane-status-${category.id}`"
@@ -676,62 +496,117 @@ const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
         data-testid="open-apps"
         @click="store.go('apps')"
       >
-        <Icon navigation name="apps" :size="17" />
         <span class="settings-tab-label">{{ tr('应用访问控制') }}</span>
       </button>
     </ScrollTabs>
 
-    <div ref="content" class="settings-content">
+    <ToolsView v-if="atTools" />
+    <template v-else-if="atRoot && !searching">
+      <section class="sgroup" data-group="tools" :aria-label="tr('工具')">
+        <div class="sgroup-card">
+          <div class="tool-shortcuts">
+            <button
+              v-for="item in SHORTCUTS"
+              :key="item.page"
+              type="button"
+              class="tool-shortcut"
+              :data-tool="item.page"
+              @click="openShortcut(item.page)"
+            >
+              <span class="cat-icon"><Icon navigation :name="item.icon" :size="21" /></span>
+              <span class="tool-shortcut-label">{{ item.label }}</span>
+            </button>
+          </div>
+          <button type="button" class="srow srow-nav srow-cat" data-testid="open-tools" @click="openTools">
+            <span class="cat-icon"><Icon name="activity" :size="19" /></span>
+            <div class="srow-main"><span class="srow-title">{{ tr('诊断工具') }}</span></div>
+            <Icon name="chevron-right" :size="16" class="srow-chevron" />
+          </button>
+          <button
+            type="button"
+            class="srow srow-nav srow-cat"
+            data-tool="traffic-stats"
+            data-testid="tool-traffic-stats"
+            @click="openTrafficStats"
+          >
+            <span class="cat-icon"><Icon name="bar-chart" :size="19" /></span>
+            <div class="srow-main"><span class="srow-title">{{ tr('流量统计') }}</span></div>
+            <span class="srow-value">{{ store.app.value?.traffic_history ? tr('记录中') : tr('未记录') }}</span>
+            <Icon name="chevron-right" :size="16" class="srow-chevron" />
+          </button>
+        </div>
+      </section>
+      <section v-for="group in groups" :key="group.id" class="sgroup" :data-group="group.id" :aria-label="group.label">
+        <div class="sgroup-card">
+          <template v-for="category in group.items" :key="category.id">
+            <button
+              type="button"
+              class="srow srow-nav srow-cat"
+              :data-testid="`open-${category.id}`"
+              @click="openCategory(category.id)"
+            >
+              <span class="cat-icon"><Icon navigation :name="category.icon" :size="19" /></span>
+              <div class="srow-main">
+                <span class="srow-title">{{ category.label() }}</span>
+              </div>
+              <span
+                v-if="summary(category.id)"
+                class="srow-value"
+                :class="{ 'settings-update': category.id === 'backup', 'settings-alert': (category.id === 'kernel' && kernel.ready === false) || categoryState(category.id)?.warn }"
+              >{{ summary(category.id) }}</span>
+              <Icon name="chevron-right" :size="16" class="srow-chevron" />
+            </button>
+          </template>
+          <button
+            v-if="group.id === 'connection' && store.isAndroid.value"
+            type="button"
+            class="srow srow-nav srow-cat"
+            data-testid="open-apps"
+            @click="openApps()"
+          >
+            <span class="cat-icon"><Icon name="apps" :size="19" /></span>
+            <div class="srow-main"><span class="srow-title">{{ tr('应用访问控制') }}</span></div>
+            <span class="srow-value">{{ appSummary }}</span>
+            <Icon name="chevron-right" :size="16" class="srow-chevron" />
+          </button>
+        </div>
+      </section>
+    </template>
+    <div v-else ref="content" class="settings-content">
       <p v-if="store.settingsSaveError.value" class="field-error settings-save-error" role="alert" data-testid="settings-save-error">
         <Icon name="alert" :size="14" />
         <span class="grow">{{ store.settingsSaveError.value }}</span>
         <button type="button" class="link-btn" data-testid="settings-save-error-dismiss" @click="store.settingsSaveError.value = null">{{ tr('关闭') }}</button>
       </p>
-      <template v-if="searching">
-        <header class="settings-pane-head">
-          <div>
-            <h2>{{ tr('搜索结果') }}</h2>
-            <p class="muted">{{ results.length ? tr('找到 {0} 项', { 0: results.length }) : tr('没有找到“{0}”相关的设置', { 0: query.trim() }) }}</p>
+      <div v-if="searching" class="settings-results" data-testid="settings-results">
+        <section v-for="group in resultGroups" :key="group.id" class="sgroup">
+          <header class="sgroup-head"><h3>{{ group.title }}</h3></header>
+          <div class="sgroup-card">
+            <button v-for="{ entry, title, description } in group.entries" :key="entry.id" type="button" class="srow srow-nav" :data-result="entry.id" @click="pick(entry)">
+              <span class="srow-main">
+                <span class="srow-title"><HighlightText :text="title" :query="query" /></span>
+                <span v-if="description" class="srow-desc">
+                  <HighlightText :text="description" :query="query" />
+                </span>
+              </span>
+              <Icon name="chevron-right" :size="16" class="srow-chevron" />
+            </button>
           </div>
-        </header>
-        <div class="settings-results" data-testid="settings-results">
-          <template v-if="resultGroups.length">
-            <section v-for="group in resultGroups" :key="group.id" class="sgroup">
-              <header class="sgroup-head"><h3>{{ group.title }}</h3></header>
-              <div class="sgroup-card">
-                <button v-for="entry in group.entries" :key="entry.id" type="button" class="srow srow-nav" :data-result="entry.id" @click="pick(entry)">
-                  <div class="srow-main">
-                    <span class="srow-title">
-                      <template v-for="(part, idx) in highlightTokens(entry.title(), query)" :key="idx">
-                        <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                      </template>
-                    </span>
-                    <span v-if="entry.description" class="srow-desc">
-                      <template v-for="(part, idx) in highlightTokens(entry.description(), query)" :key="idx">
-                        <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                      </template>
-                    </span>
-                  </div>
-                  <Icon name="chevron-right" :size="16" class="srow-chevron" />
-                </button>
-              </div>
-            </section>
+        </section>
+        <EmptyState
+          v-if="!resultGroups.length"
+          compact
+          variant="no-match"
+          :title="tr('没有找到“{0}”相关的设置', { 0: query.trim() })"
+        >
+          <template #action>
+            <button type="button" class="btn ghost sm" data-testid="reset-settings-search" @click="clearSearch">{{ tr('清空搜索') }}</button>
           </template>
-          <EmptyState
-            v-else
-            compact
-            variant="no-match"
-            :title="tr('没有找到匹配的设置')"
-            :description="tr('换一个关键词，或清空搜索查看全部分类。')"
-          >
-            <template #action>
-              <button type="button" class="btn ghost sm" data-testid="reset-settings-search" @click="query = ''">{{ tr('清空搜索') }}</button>
-            </template>
-          </EmptyState>
-        </div>
-      </template>
+        </EmptyState>
+      </div>
       <PaneStack
-        v-else
+        v-if="!atRoot"
+        v-show="!searching"
         :key="active.id"
         :panes="activePanes"
         :layout="active.layout"

@@ -90,7 +90,7 @@ async function confirmDiscard() {
 }
 
 const hasSubscription = computed(() => store.snapshot.value.profiles.length > 0 && !store.customProfileActive.value)
-const isChainedMode = computed(() => dialerChoice.value !== 'direct')
+const qrImageInput = ref<HTMLInputElement | null>(null)
 const nativeQrAvailable = ref(canScanNativeQr())
 const showCameraScan = computed(() => nativeQrAvailable.value || store.isAndroid.value || store.isIos.value)
 const showClipboardScan = computed(() => !store.isAndroid.value && !store.isIos.value)
@@ -199,22 +199,14 @@ async function onPaste(event: ClipboardEvent) {
   }
 }
 
-function selectRouteMode(mode: 'chain' | 'direct') {
-  if (mode === 'direct') {
-    dialerChoice.value = 'direct'
-  } else if (dialerChoice.value === 'direct') {
-    dialerChoice.value = 'profile_group:'
-  }
-}
-
 const dialerOptions = computed<SelectOption[]>(() => {
   const options: SelectOption[] = hasSubscription.value
     ? [
-        { value: 'profile_group:', label: t('customNodes.dialer.profileGroup'), icon: 'globe', hint: tr('推荐') },
+        { value: 'profile_group:', label: t('customNodes.dialer.profileGroup'), icon: 'globe' },
         { value: 'direct', label: t('customNodes.dialer.direct'), icon: 'zap' },
       ]
     : [
-        { value: 'direct', label: t('customNodes.dialer.direct'), icon: 'zap', hint: tr('推荐') },
+        { value: 'direct', label: t('customNodes.dialer.direct'), icon: 'zap' },
         { value: 'profile_group:', label: t('customNodes.dialer.profileGroup'), icon: 'globe' },
       ]
   for (const group of store.nodeCatalog.value) {
@@ -286,14 +278,6 @@ function onFixedProxySelect(value: string | number) {
   }
   fixedProxyManual.value = false
   fixedProxyName.value = next
-}
-
-function protocolTone(protocol: string): string {
-  const p = protocol.toLowerCase()
-  if (p === 'anytls' || p === 'vless') return 'proto-teal'
-  if (p === 'hysteria2' || p === 'tuic') return 'proto-indigo'
-  if (p === 'socks5' || p === 'http') return 'proto-amber'
-  return 'proto-slate'
 }
 
 function resolveDialer(choice: string): DialerTarget {
@@ -430,60 +414,29 @@ onBeforeUnmount(() => {
 <template>
   <Modal
     :open="open"
-    wide
     :title="t('customNodes.import.title')"
-    :subtitle="tr('支持主流协议分享链接、Base64 列表或单节点 YAML')"
     :before-close="beforeClose"
     @close="emit('close')"
   >
     <div class="stack custom-import-body" @paste="onPaste">
       <div class="field">
-        <div class="field-label-row">
-          <span>{{ t('customNodes.import') }}</span>
-          <div class="custom-inline-actions">
-            <button
-              v-if="raw.trim()"
-              type="button"
-              class="btn ghost sm"
-              data-testid="custom-import-clear"
-              @click="raw = ''; schedulePreview('')"
-            >
-              <Icon name="x" :size="14" /> {{ tr('清空') }}
-            </button>
-            <button type="button" class="btn ghost sm" data-testid="custom-import-paste" @click="pasteClipboard">
-              <Icon name="clipboard" :size="14" /> {{ tr('粘贴') }}
-            </button>
-            <button
-              type="button"
-              class="btn ghost sm"
-              data-testid="custom-import-to-form"
-              @click="emit('switchToForm')"
-            >
-              <Icon name="sliders" :size="14" /> {{ t('customNodes.quickForm') }}
-            </button>
-          </div>
-        </div>
         <textarea
           v-model="raw"
           class="input mono custom-import-textarea"
           rows="4"
           spellcheck="false"
-          :placeholder="t('customNodes.import.placeholder')"
+          :aria-label="t('customNodes.import')"
+          :title="t('customNodes.import.placeholder')"
+          :placeholder="tr('粘贴分享链接、Base64 列表或单节点 YAML')"
           data-testid="custom-node-import-input"
           @input="schedulePreview(raw)"
           @keydown.meta.enter.prevent="submit"
           @keydown.ctrl.enter.prevent="submit"
         />
-        <div v-if="!raw.trim()" class="custom-proto-strip" aria-hidden="true">
-          <span class="custom-proto-mini">VLESS</span>
-          <span class="custom-proto-mini">AnyTLS</span>
-          <span class="custom-proto-mini">Hysteria2</span>
-          <span class="custom-proto-mini">Trojan</span>
-          <span class="custom-proto-mini">SS</span>
-          <span class="custom-proto-mini">SOCKS5 / HTTP</span>
-          <span class="custom-proto-mini">YAML</span>
-        </div>
         <div class="custom-qr-actions" data-testid="custom-import-qr-actions">
+          <button type="button" class="btn ghost sm" data-testid="custom-import-paste" @click="pasteClipboard">
+            <Icon v-if="!compact" name="clipboard" :size="14" /> {{ tr('粘贴') }}
+          </button>
           <button
             v-if="showCameraScan"
             type="button"
@@ -492,23 +445,29 @@ onBeforeUnmount(() => {
             data-testid="custom-import-qr-camera"
             @click="scanFromCamera"
           >
-            <Icon name="locate" :size="14" /> {{ tr('相机扫码') }}
+            <Icon v-if="!compact" name="locate" :size="14" /> {{ tr('扫码') }}
           </button>
-          <label
-            class="btn ghost sm custom-qr-file-btn"
-            :class="{ disabled: qrBusy }"
+          <button
+            type="button"
+            class="btn ghost sm"
+            :disabled="qrBusy"
+            :title="tr('从图片识别')"
+            :aria-label="tr('从图片识别')"
             data-testid="custom-import-qr-image"
+            @click="qrImageInput?.click()"
           >
-            <Icon name="grid" :size="14" /> {{ tr('从图片识别') }}
-            <input
-              type="file"
-              accept="image/*"
-              hidden
-              :disabled="qrBusy"
-              data-testid="custom-import-qr-file"
-              @change="onQrImageChange"
-            />
-          </label>
+            <Icon v-if="!compact" name="grid" :size="14" />
+            {{ compact ? tr('图片') : tr('从图片识别') }}
+          </button>
+          <input
+            ref="qrImageInput"
+            type="file"
+            accept="image/*"
+            hidden
+            :disabled="qrBusy"
+            data-testid="custom-import-qr-file"
+            @change="onQrImageChange"
+          />
           <button
             v-if="showClipboardScan"
             type="button"
@@ -518,7 +477,27 @@ onBeforeUnmount(() => {
             data-testid="custom-import-qr-clipboard"
             @click="scanFromClipboard"
           >
-            <Icon name="clipboard" :size="14" /> {{ tr('粘贴二维码截图') }}
+            <Icon v-if="!compact" name="clipboard" :size="14" /> {{ tr('粘贴二维码截图') }}
+          </button>
+          <button
+            type="button"
+            class="btn ghost sm"
+            :aria-label="t('customNodes.quickForm')"
+            data-testid="custom-import-to-form"
+            @click="emit('switchToForm')"
+          >
+            <Icon v-if="!compact" name="sliders" :size="14" /> {{ compact ? tr('表单') : t('customNodes.quickForm') }}
+          </button>
+          <button
+            v-if="raw.trim()"
+            type="button"
+            class="icon-btn custom-import-clear"
+            :aria-label="tr('清空')"
+            :title="tr('清空')"
+            data-testid="custom-import-clear"
+            @click="raw = ''; schedulePreview('')"
+          >
+            <Icon name="x" :size="15" />
           </button>
         </div>
       </div>
@@ -535,143 +514,80 @@ onBeforeUnmount(() => {
       </div>
 
       <section v-if="preview.parsed.length > 0" class="custom-preview-box" data-testid="custom-import-preview">
-        <header class="custom-preview-head">
-          <span class="plain-tag">{{ t('customNodes.import.previewReady', { count: preview.parsed.length }) }}</span>
-          <span v-if="preview.errors.length > 0" class="tag warn sm">
-            {{ t('customNodes.import.previewErrors', { count: preview.errors.length }) }}
-          </span>
-        </header>
+        <span class="sr-only" role="status">{{ t('customNodes.import.previewReady', { count: preview.parsed.length }) }}</span>
         <ul ref="previewList" class="custom-preview-list" :class="{ windowed }">
           <li v-if="before" class="window-spacer" aria-hidden="true" :style="{ height: `${before}px` }" />
           <li v-for="{ item, index } in previewRows" :key="`${item.name}-${index}`" class="custom-preview-item">
-            <span class="custom-proto-chip mono" :class="protocolTone(item.protocol)">{{ item.protocol.toUpperCase() }}</span>
+            <span class="custom-proto-chip mono">{{ item.protocol.toUpperCase() }}</span>
             <span class="custom-preview-name ellipsis grow">{{ item.name }}</span>
-            <span class="muted small mono ellipsis">{{ item.protocol === 'tailscale' ? 'Tailscale' : item.server + ':' + item.port }}</span>
+            <span v-if="item.protocol !== 'tailscale'" class="muted small mono ellipsis">{{ item.server }}:{{ item.port }}</span>
           </li>
           <li v-if="after" class="window-spacer" aria-hidden="true" :style="{ height: `${after}px` }" />
         </ul>
       </section>
 
-      <section v-if="preview.errors.length > 0" class="banner warn small custom-preview-errors" data-testid="custom-import-errors">
+      <section v-if="preview.errors.length > 0" class="banner warn small custom-preview-errors" role="status" data-testid="custom-import-errors">
         <Icon name="alert" :size="15" />
-        <div class="grow stack-xs">
+        <div class="grow min0 stack-xs">
           <strong>{{ t('customNodes.import.previewErrors', { count: preview.errors.length }) }}</strong>
           <ul class="custom-error-list">
             <li v-for="err in preview.errors" :key="`${err.index}-${err.source}`" class="custom-error-item">
               <span class="mono">#{{ err.index }}</span>
-              <span>{{ err.reason }}</span>
+              <span>{{ tr(err.reason) }}</span>
               <code v-if="err.source" class="custom-error-source mono ellipsis" :title="err.source">{{ err.source }}</code>
             </li>
           </ul>
         </div>
       </section>
 
-      <!-- Unified Route Mode Picker -->
       <div class="custom-form-section">
-        <p class="custom-section-title">{{ tr('出站与中转') }}</p>
-        <div class="custom-form-card custom-route-panel">
-          <div class="custom-route-cards" role="radiogroup" :aria-label="t('customNodes.dialer.label')">
-            <button
-              type="button"
-              class="custom-route-card"
-              :class="{ active: isChainedMode }"
-              role="radio"
-              :aria-checked="isChainedMode"
-              data-testid="import-mode-chain"
-              @click="selectRouteMode('chain')"
-            >
-              <div class="custom-route-card-head">
-                <span class="custom-route-card-icon chain"><Icon name="globe" :size="14" /></span>
-                <strong>{{ tr('链式落地') }}</strong>
-                <span v-if="hasSubscription" class="plain-tag">{{ tr('推荐') }}</span>
-                <span class="custom-route-card-check" aria-hidden="true">
-                  <Icon v-if="isChainedMode" name="check" :size="11" />
-                </span>
-              </div>
-              <p class="custom-route-card-flow">
-                <span>{{ tr('订阅中转') }}</span>
-                <span aria-hidden="true">→</span>
-                <span>{{ tr('自建节点') }}</span>
-              </p>
-              <p class="muted small">{{ tr('隐藏真实 IP，适合 AI、住宅与纯净落地') }}</p>
-            </button>
+        <div class="custom-inline-field">
+          <span class="custom-inline-field-label">{{ t('customNodes.dialer.label') }}</span>
+          <div class="grow min0">
+            <SelectField
+              :model-value="dialerChoice"
+              :options="dialerOptions"
+              :sheet="compact"
+              :label="t('customNodes.dialer.label')"
+              class="field-select"
+              data-testid="custom-import-dialer"
+              @update:model-value="(value) => { dialerChoice = String(value); submitError = null }"
+            />
+          </div>
+        </div>
 
+        <div v-if="dialerChoice === 'fixed_proxy'" class="field">
+          <div class="field-label-row">
+            <span>{{ tr('固定中转节点或组名') }}</span>
             <button
+              v-if="fixedProxyManual && hasFixedProxyCatalog"
               type="button"
-              class="custom-route-card"
-              :class="{ active: !isChainedMode }"
-              role="radio"
-              :aria-checked="!isChainedMode"
-              data-testid="import-mode-direct"
-              @click="selectRouteMode('direct')"
+              class="link-btn small"
+              @click="fixedProxyManual = false"
             >
-              <div class="custom-route-card-head">
-                <span class="custom-route-card-icon direct"><Icon name="zap" :size="14" /></span>
-                <strong>{{ tr('直连出口') }}</strong>
-                <span v-if="!hasSubscription" class="plain-tag">{{ tr('推荐') }}</span>
-                <span class="custom-route-card-check" aria-hidden="true">
-                  <Icon v-if="!isChainedMode" name="check" :size="11" />
-                </span>
-              </div>
-              <p class="custom-route-card-flow">
-                <span>{{ tr('本机') }}</span>
-                <span aria-hidden="true">→</span>
-                <span>{{ tr('自建节点') }}</span>
-              </p>
-              <p class="muted small">{{ tr('不经中转直连，适合高速自建或纯自建') }}</p>
+              {{ tr('从列表选择') }}
             </button>
           </div>
-
-          <div class="custom-route-panel-divider" aria-hidden="true" />
-
-          <div class="custom-dialer-select-wrap" :class="{ muted: !isChainedMode }">
-            <div class="custom-inline-field">
-              <span class="custom-inline-field-label">{{ isChainedMode ? tr('前置中转') : t('customNodes.dialer.label') }}</span>
-              <div class="grow min0">
-                <SelectField
-                  :model-value="dialerChoice"
-                  :options="dialerOptions"
-                  :sheet="compact"
-                  :label="t('customNodes.dialer.label')"
-                  class="field-select"
-                  data-testid="custom-import-dialer"
-                  @update:model-value="(value) => { dialerChoice = String(value); submitError = null }"
-                />
-              </div>
-            </div>
-
-            <div v-if="dialerChoice === 'fixed_proxy'" class="field">
-              <div class="field-label-row">
-                <span>{{ tr('固定中转节点或组名') }}</span>
-                <button
-                  v-if="fixedProxyManual && hasFixedProxyCatalog"
-                  type="button"
-                  class="link-btn small"
-                  @click="fixedProxyManual = false"
-                >
-                  {{ tr('从列表选择') }}
-                </button>
-              </div>
-              <SelectField
-                v-if="hasFixedProxyCatalog && !fixedProxyManual"
-                :model-value="fixedProxyName"
-                :options="fixedProxyOptions"
-                :sheet="compact"
-                :label="tr('固定中转节点或组名')"
-                class="field-select"
-                data-testid="custom-import-fixed-proxy"
-                @update:model-value="onFixedProxySelect"
-              />
-              <input
-                v-else
-                v-model="fixedProxyName"
-                type="text"
-                spellcheck="false"
-                :placeholder="tr('例如：香港 01')"
-                data-testid="custom-import-fixed-proxy"
-              />
-            </div>
-          </div>
+          <SelectField
+            v-if="hasFixedProxyCatalog && !fixedProxyManual"
+            :model-value="fixedProxyName"
+            node-names
+            :options="fixedProxyOptions"
+            :sheet="compact"
+            :label="tr('固定中转节点或组名')"
+            class="field-select"
+            data-testid="custom-import-fixed-proxy"
+            @update:model-value="onFixedProxySelect"
+          />
+          <input
+            v-else
+            v-model="fixedProxyName"
+            type="text"
+            spellcheck="false"
+            :placeholder="tr('例如：香港 01')"
+            :aria-label="tr('固定中转节点或组名')"
+            data-testid="custom-import-fixed-proxy"
+          />
         </div>
       </div>
 
@@ -691,7 +607,9 @@ onBeforeUnmount(() => {
         @click="submit"
       >
         <span v-if="store.busy['customNodes:import']" class="spinner xs" aria-hidden="true" />
-        {{ preview.parsed.length > 0 ? tr('导入 {0} 个节点', { 0: preview.parsed.length }) : t('customNodes.import.confirm') }}
+        <template v-if="preview.parsed.length === 1">{{ tr('导入 1 个节点') }}</template>
+        <template v-else-if="preview.parsed.length">{{ tr('导入 {0} 个节点', { 0: preview.parsed.length }) }}</template>
+        <template v-else>{{ t('customNodes.import.confirm') }}</template>
       </button>
     </template>
   </Modal>
@@ -710,17 +628,19 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  margin-top: 2px;
+  gap: var(--space-1);
+  margin-left: -8px;
 }
-
-.custom-qr-file-btn {
-  cursor: pointer;
+.custom-qr-actions .btn {
+  padding-inline: var(--space-2);
 }
-
-.custom-qr-file-btn.disabled {
-  opacity: 0.5;
-  pointer-events: none;
+.custom-import-clear {
+  margin-left: auto;
+}
+:global(html.compact .custom-qr-actions .btn),
+:global(html.compact .custom-qr-actions .icon-btn) {
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
 }
 
 .custom-error-item {

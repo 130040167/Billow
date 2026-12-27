@@ -87,12 +87,14 @@ describe('BandwidthTestDialog', () => {
 
     expect(run).not.toHaveBeenCalled()
     expect(text('bandwidth-cost')).toBe('最多消耗 25 MB，下载与上传合计')
+    expect(el('bandwidth-result')).toBeNull()
     expect(el('bandwidth-options')).toBeNull()
     expect(text('bandwidth-options-summary')).toBe('Cloudflare · 下载与上传 · 25 MB · 10 秒')
 
     await click('bandwidth-options-toggle')
+    expect(el('bandwidth-options-summary')).toBeNull()
     await click('bandwidth-source', 'hetzner')
-    expect(text('bandwidth-cost')).toContain('这个测速源只测下载')
+    expect(text('bandwidth-cost')).toBe('最多消耗 25 MB，只测下载')
     expect(el('bandwidth-items')).toBeNull()
   })
 
@@ -110,6 +112,7 @@ describe('BandwidthTestDialog', () => {
     expect(text('bandwidth-phase')).toContain('正在测下载 · 2/3')
     expect(text('bandwidth-announcement')).toBe('正在测下载 · 2/3')
     expect(text('bandwidth-download-note')).toBe('实时速率')
+    await settle(60)
     expect(el('bandwidth-curve')).not.toBeNull()
 
     await settle(600)
@@ -134,6 +137,7 @@ describe('BandwidthTestDialog', () => {
     save()
     const wrapper = await openDialog(store)
     expect(text('bandwidth-download-rate')).toBe('100')
+    expect(el('bandwidth-download-note')).toBeNull()
     await click('bandwidth-unit', 'mbytes')
     expect(text('bandwidth-download-rate')).toBe('12.5')
     expect(bandwidthUnit.read()).toBe('mbytes')
@@ -370,25 +374,30 @@ describe('BandwidthTestDialog', () => {
       input.value = url
       input.dispatchEvent(new Event('input', { bubbles: true }))
       await click('bandwidth-start')
-      expect(text('bandwidth-url-error')).toContain('HTTPS')
+      expect(text('bandwidth-url-error')).toContain('不能用于测速')
     }
     expect(run).not.toHaveBeenCalled()
     const input = el<HTMLInputElement>('bandwidth-custom-url')!
-    input.value = 'https://speed.example.com/10mb.bin?token=secret'
+    input.value = 'http://192.168.1.2:8080/10mb.bin?token=secret'
     input.dispatchEvent(new Event('input', { bubbles: true }))
     await click('bandwidth-start')
     await settle(800)
-    expect(run).toHaveBeenCalledWith(expect.objectContaining({ customUrl: 'https://speed.example.com/10mb.bin?token=secret', sourceId: null, downloadOnly: true }))
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ customUrl: 'http://192.168.1.2:8080/10mb.bin?token=secret', sourceId: null, downloadOnly: true }))
     expect(JSON.stringify(localStorage)).not.toContain('secret')
+    expect(el('bandwidth-upload')).toBeNull()
+    expect(text('bandwidth-bytes')).toContain('MB')
+    expect(el('bandwidth-bytes')!.closest('.transfers')).toBeTruthy()
+    expect(el('bandwidth-metrics')!.querySelector('dl')).toBeNull()
 
     // The query is gone, so repeating it only fills in the rest.
     run.mockClear()
     await click('bandwidth-open-history')
     await click('bandwidth-history-row')
+    expect(el('bandwidth-entry')!.querySelector('[data-testid="bandwidth-upload"]')).toBeNull()
     expect(text('bandwidth-retest-note')).toContain('不能直接重测')
     await click('bandwidth-retest')
     expect(run).not.toHaveBeenCalled()
-    expect(el<HTMLInputElement>('bandwidth-custom-url')!.value).toBe('https://speed.example.com/10mb.bin')
+    expect(el<HTMLInputElement>('bandwidth-custom-url')!.value).toBe('http://192.168.1.2:8080/10mb.bin')
   })
 
   it('leaves history pages one at a time and puts the focus back', async () => {
@@ -480,7 +489,9 @@ describe('BandwidthTestDialog', () => {
     await click('bandwidth-clear-confirm')
     expect(bandwidthHistory.read()).toHaveLength(0)
     expect(el('bandwidth-history')).toBeNull()
-    expect(el('bandwidth-empty')).not.toBeNull()
+    expect(el('bandwidth-result')).toBeNull()
+    expect(el('bandwidth-open-history')).toBeNull()
+    expect(el('bandwidth-start')).not.toBeNull()
   })
 
   it('says next to the upload that high latency can make it read low', async () => {

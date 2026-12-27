@@ -8,7 +8,7 @@ import {
   decodeQrFromBlob,
   decodeQrRgba,
 } from './qrDecode'
-import { encodeQrMatrix, encodeQrSvg } from './qrEncode'
+import { encodeQrMatrix, encodeQrSvg, matrixToSvgPath } from './qrEncode'
 import {
   canScanNativeQr,
   classifyQrContent,
@@ -82,6 +82,14 @@ describe('links.ts scheme detection', () => {
 })
 
 describe('qrEncode & qrDecode', () => {
+  it('preserves dark modules at the edges and separates disjoint runs in previews', () => {
+    expect(matrixToSvgPath([
+      [true, true, false],
+      [false, false, false],
+      [true, false, true],
+    ])).toBe('M0 0h2v1h-2zM0 2h1v1h-1zM2 2h1v1h-1z')
+  })
+
   it('encodes SVG and round-trips UTF-8 URIs through uqr and jsqr', async () => {
     const uri = 'vless://11111111-2222-3333-4444-555555555555@hk.example.com:443?security=reality#香港节点'
     const svg = await encodeQrSvg(uri)
@@ -304,6 +312,17 @@ describe('classifyQrContent', () => {
       raw: 'clash://install-config?url=https://a.example.com&url=https://b.example.com',
       reason: 'invalid_install_link',
     })
+  })
+
+  it('accepts local HTTP subscriptions from plain and install QR codes without repairing broken links', () => {
+    for (const url of ['HTTP://nas/sub?sig=A%2FB+Cd', 'http://[fd00::7]:7890/sub', 'http://路由器/订阅']) {
+      expect(classifyQrContent(url)).toMatchObject({ kind: 'subscription', url })
+      expect(classifyQrContent('billow://install-config?url=' + encodeURIComponent(url)))
+        .toMatchObject({ kind: 'install-link', url })
+    }
+    for (const bad of ['http:///path', 'http://[::1', 'http://host:0/path', 'http://nas:65536', 'http://bad host']) {
+      expect(classifyQrContent(bad).kind).toBe('unsupported')
+    }
   })
 
   it('routes plain HTTP(S) URLs as subscriptions and credentialed HTTP proxies as nodes', () => {

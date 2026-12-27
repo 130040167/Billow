@@ -1,3 +1,4 @@
+import { parseHttpUrl } from './httpUrl'
 import { tr } from './i18n'
 import type { GeoFile, GeoSource, GeoUrls, KernelSettings } from './types'
 
@@ -39,11 +40,7 @@ export function geoUrlError(value: string): string {
   if (!value) return ''
   if ([...value].length > 1000) return tr('地址不能超过 1000 个字符')
   if (/[\s\p{Cc}]/u.test(value)) return tr('请移除空格、换行或控制字符')
-  if (/^https?:\/\/[^/\\?#]/.test(value) && !value.includes('\\')) {
-    try {
-      if (new URL(value).hostname) return ''
-    } catch { /* Show the same safe validation message below. */ }
-  }
+  if (parseHttpUrl(value)) return ''
   return tr('请输入以 http:// 或 https:// 开头的完整地址')
 }
 

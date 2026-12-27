@@ -206,6 +206,12 @@ const firstDataIndex = computed(() => {
   return Math.max(0, sampleCount.value - Math.max(1, collected))
 })
 
+// Leave unsampled time as a guide. Include one extra slot for the first rising edge.
+const traceStart = computed(() => {
+  if (!soft.value || !highest.value || sampleCount.value < 2) return 0
+  return (Math.max(0, firstDataIndex.value - 1) * W) / (sampleCount.value - 1)
+})
+
 /** Soft chart: y of the lifted zero line, where the idle note sits. */
 const baselineY = computed(() => yOf(0))
 
@@ -322,6 +328,9 @@ const label = computed(() =>
     >
       <svg :viewBox="`0 0 ${W} ${H}`" preserveAspectRatio="none" :height="H" role="img" :aria-label="label">
         <defs>
+          <clipPath v-if="traceStart" :id="`${uid}-samples`">
+            <rect :x="traceStart" y="0" :width="W - traceStart" :height="H" />
+          </clipPath>
           <linearGradient :id="`${uid}-down`" x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stop-color="var(--data-down)" :stop-opacity="soft ? 0.4 : 0.3" />
             <stop offset="58%" stop-color="var(--data-down)" stop-opacity="0.09" />
@@ -335,11 +344,13 @@ const label = computed(() =>
         </defs>
         <!-- Quiet mid and baseline guides; the smooth gradient curves carry the signal. -->
         <line x1="0" :x2="W" :y1="H / 2" :y2="H / 2" class="chart-grid" vector-effect="non-scaling-stroke" />
-        <line x1="0" :x2="W" :y1="H - 1" :y2="H - 1" class="chart-base" vector-effect="non-scaling-stroke" />
-        <path :d="downArea" :fill="`url(#${uid}-down)`" class="chart-area down" />
-        <path :d="upArea" :fill="`url(#${uid}-up)`" class="chart-area up" />
-        <path :d="downLine" class="chart-line down" vector-effect="non-scaling-stroke" stroke-linecap="round" />
-        <path :d="upLine" class="chart-line up" vector-effect="non-scaling-stroke" stroke-linecap="round" />
+        <line x1="0" :x2="W" :y1="soft ? baselineY : H - 1" :y2="soft ? baselineY : H - 1" class="chart-base" vector-effect="non-scaling-stroke" />
+        <g :clip-path="traceStart ? `url(#${uid}-samples)` : undefined">
+          <path :d="downArea" :fill="`url(#${uid}-down)`" class="chart-area down" />
+          <path :d="upArea" :fill="`url(#${uid}-up)`" class="chart-area up" />
+          <path :d="downLine" class="chart-line down" vector-effect="non-scaling-stroke" stroke-linecap="round" />
+          <path :d="upLine" class="chart-line up" vector-effect="non-scaling-stroke" stroke-linecap="round" />
+        </g>
         <line
           v-if="inspected"
           :x1="inspected.svgX"
@@ -410,8 +421,12 @@ const label = computed(() =>
   stroke-width: 2.2;
 }
 
+.chart-wrap.soft .chart-base {
+  stroke: var(--table-frame);
+}
+
 .chart-wrap.soft .chart-grid {
-  display: none;
+  stroke-dasharray: 3 5;
 }
 
 .chart-wrap.soft.idle .chart-line {

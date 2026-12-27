@@ -488,7 +488,7 @@ onBeforeUnmount(() => {
               <span v-if="pane.server" class="muted small mono ellipsis" :title="pane.server">{{ pane.server }}</span>
               <span class="muted small mono dns-compare-ms">{{ pane.result.elapsed_ms }} ms</span>
             </header>
-            <table v-if="pane.result.answers.length" class="dns-query-table small">
+            <table v-if="pane.result.answers.length" class="report-table dns-query-table small">
               <thead>
                 <tr>
                   <th>{{ tr('类型') }}</th>
@@ -813,10 +813,6 @@ onBeforeUnmount(() => {
 }
 
 .dns-query-table {
-  width: 100%;
-  border-collapse: separate;
-  border-spacing: 0;
-  overflow: hidden;
   font-variant-numeric: tabular-nums;
 }
 
@@ -824,12 +820,7 @@ onBeforeUnmount(() => {
 .dns-query-table td {
   padding: 7px 10px;
   text-align: left;
-  border-bottom: 1px solid var(--separator);
   vertical-align: top;
-}
-
-.dns-query-table tbody tr:last-child td {
-  border-bottom: 0;
 }
 
 .dns-query-table th {

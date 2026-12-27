@@ -86,14 +86,6 @@ const report = computed(() => assess({
   stale: hasFindings.value && state.session !== session.value,
 }))
 
-/** With `run`, the click that opened it also starts the check. */
-function open(run = false) {
-  inputError.value = ''
-  opened.value = true
-  if (run) void start()
-}
-defineExpose({ open })
-
 // ── Run ──
 
 /** Resolved when no domain is given: it has stable records everywhere. */
@@ -196,7 +188,20 @@ function close() {
   opened.value = false
 }
 
-/** Only the open panel owns a run. */
+// Consume the initial request after the async chunk has loaded, then subsequent
+// requests from Home, Diagnostics, the command palette or the tray.
+watch(
+  store.troubleshootingRequest,
+  (request) => {
+    if (!request) return
+    store.clearTroubleshooting()
+    inputError.value = ''
+    opened.value = true
+    if (request.start) void start()
+  },
+  { immediate: true },
+)
+
 onBeforeUnmount(() => {
   if (opened.value) cancel()
 })
@@ -255,26 +260,23 @@ function copy() {
       </div>
 
       <form @submit.prevent="start">
-        <label class="small" for="trouble-domain">{{ tr('无法访问的域名（可选）') }}</label>
+        <label class="sr-only" for="trouble-domain">{{ tr('无法访问的域名（可选）') }}</label>
         <input
           id="trouble-domain" v-model="state.input" class="input" type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false"
-          placeholder="example.com" :disabled="!!state.running" :aria-invalid="inputError ? 'true' : undefined" data-testid="trouble-domain"
+          :placeholder="tr('无法访问的域名（可选）')" :disabled="!!state.running" :aria-invalid="inputError ? 'true' : undefined" data-testid="trouble-domain"
+          :aria-describedby="inputError ? 'trouble-domain-error' : undefined"
           @input="inputError = ''"
         />
-        <p v-if="inputError" class="field-error small" role="alert" data-testid="trouble-domain-error"><Icon name="alert" :size="13" /> {{ inputError }}</p>
+        <p v-if="inputError" id="trouble-domain-error" class="field-error small" role="alert" data-testid="trouble-domain-error"><Icon name="alert" :size="13" /> {{ inputError }}</p>
       </form>
 
       <ul>
         <li v-for="item in report.items" :key="item.id" :class="item.status" :data-check="item.id" :data-status="item.status">
           <span v-if="item.status === 'running'" class="spinner xs mark" aria-hidden="true" />
-          <Icon v-else :name="ICONS[item.status]" :size="16" class="mark" />
-          <div class="min0">
-            <div class="head">
-              <strong>{{ item.title }}</strong>
-              <span class="small state">{{ checkStatusLabel(item.status) }}</span>
-            </div>
-            <p v-if="item.text && item.status !== 'running'" class="small">{{ item.text }}</p>
-          </div>
+          <Icon v-else :name="ICONS[item.status]" :size="15" class="mark" :title="checkStatusLabel(item.status)" />
+          <strong>{{ item.title }}</strong>
+          <span :class="!item.text || item.status === 'running' ? 'small state' : 'sr-only'">{{ checkStatusLabel(item.status) }}</span>
+          <p v-if="item.text && item.status !== 'running'" class="small">{{ item.text }}</p>
           <button v-if="item.fix" class="link-btn small" type="button" :data-testid="`trouble-${item.fix}`" @click="FIXES[item.fix].run()">
             {{ FIXES[item.fix].label() }}
           </button>
@@ -296,6 +298,7 @@ function copy() {
 .checks {
   display: grid;
   gap: 14px;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 .checks p {
@@ -303,36 +306,32 @@ function copy() {
 }
 .conclusion {
   display: flex;
+  gap: 9px;
   align-items: flex-start;
-  gap: 10px;
-  padding: 12px 14px;
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
 }
 .conclusion .icon,
 .conclusion .spinner {
   flex: none;
-  margin-top: 1px;
+  margin-top: 2px;
 }
 .conclusion strong {
+  display: block;
+  text-wrap: balance;
+  font-size: var(--text-lg);
   font-weight: 620;
+  line-height: 1.4;
 }
-.conclusion.fail {
-  background: var(--poor-soft);
-}
-.conclusion.unknown,
-.conclusion.warn {
-  background: var(--fair-soft);
-}
-.conclusion.ok {
-  background: var(--good-soft);
+.conclusion p {
+  margin-top: 4px;
 }
 .checks form {
   display: grid;
   gap: 6px;
+  min-width: 0;
 }
 .checks form .input {
   width: 100%;
+  min-width: 0;
 }
 .checks ul {
   margin: 0;
@@ -341,50 +340,51 @@ function copy() {
 }
 .checks li {
   display: grid;
-  grid-template-columns: 16px minmax(0, 1fr) auto;
-  gap: 10px;
+  grid-template-columns: 15px minmax(0, 1fr) auto;
+  gap: 2px 8px;
   align-items: center;
-  padding: 10px 0;
-  border-top: 1px solid var(--separator);
-}
-.checks li:first-child {
-  border-top: 0;
+  min-height: 36px;
+  padding: 7px 0;
 }
 .mark {
-  align-self: start;
-  margin-top: 2px;
   color: var(--text-3);
 }
-.head {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-}
-.head strong {
-  font-weight: 600;
+.checks li strong {
+  font-weight: 560;
 }
 .state,
 .checks li p {
   color: var(--text-2);
 }
-.fail .mark,
-.fail .state {
+.checks li p {
+  grid-column: 2 / -1;
+  grid-row: 2;
+}
+.fail .icon {
   color: var(--poor-ink);
 }
-.warn .mark,
-.warn .state,
-.unknown .mark,
-.unknown .state {
+.warn .icon,
+.unknown .icon {
   color: var(--fair-ink);
 }
-.ok .mark,
-.ok .state {
+.ok .icon {
   color: var(--good-ink);
 }
 .checks li .link-btn {
-  max-width: 40vw;
+  grid-area: 1 / 3;
+  max-width: min(40vw, 180px);
   min-height: 32px;
+  margin-block: -6px;
   font-size: var(--text-sm);
   text-align: right;
+}
+@media (pointer: coarse), (max-width: 759px) {
+  .checks li {
+    padding-block: 10px;
+  }
+  .checks li .link-btn {
+    min-height: var(--touch-min);
+    margin-block: -9px;
+  }
 }
 </style>

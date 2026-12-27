@@ -17,14 +17,13 @@ const { current, save } = useSettingsSave()
 const settings = computed(() => store.snapshot.value.settings)
 const config = computed(() => store.snapshot.value.config_values)
 const busy = computed(() => Boolean(store.busy.settings))
-const overridden = tr('已覆盖')
 // ── Sniffer (R33): the switch here, the details in their own editor.
 const snifferOn = computed(() => current.value.sniffer ?? config.value.sniffer ?? false)
 type OverrideChoice = '' | 'on' | 'off'
-const OVERRIDE_CHOICES = computed<{ id: OverrideChoice; label: string }[]>(() => [
-  { id: '', label: tr('跟随配置') },
-  { id: 'on', label: tr('覆盖') },
-  { id: 'off', label: tr('不覆盖') },
+const OVERRIDE_CHOICES = computed<{ id: OverrideChoice; label: string; accessibleLabel: string }[]>(() => [
+  { id: '', label: tr('按配置'), accessibleLabel: tr('跟随配置') },
+  { id: 'on', label: tr('已开启'), accessibleLabel: tr('覆盖') },
+  { id: 'off', label: tr('已关闭'), accessibleLabel: tr('不覆盖') },
 ])
 const SNIFF_PORTS = [
   { key: 'http', title: () => tr('HTTP 端口'), config: 'sniff_http_ports' },
@@ -41,7 +40,7 @@ const sniffOverridden = computed(
 const sniffOpen = ref(false)
 const sniffText = ref({ http: '', tls: '', quic: '', force: '', skip: '' })
 const sniffOverride = ref<OverrideChoice>('')
-const sniffError = ref<string | null>(null)
+const sniffError = ref<{ key: keyof typeof sniffSaved.value.ports; message: string } | null>(null)
 function openSniff() {
   const value = sniffSaved.value
   sniffText.value = {
@@ -68,33 +67,35 @@ const sniffDraft = computed(() => ({
   override: sniffOverride.value === '' ? null : sniffOverride.value === 'on',
 }))
 const sniffDirty = computed(() => JSON.stringify(sniffDraft.value) !== JSON.stringify(sniffSaved.value))
-const configList = (items: string[] | null) => (items?.length ? tr('配置中为 {0}', { 0: items.join('、') }) : tr('配置未设置'))
 async function saveSniff() {
   const draft = sniffDraft.value
   for (const field of SNIFF_PORTS) {
     const bad = draft.ports[field.key]?.find((item) => !isPortEntry(item))
     if (bad) {
-      sniffError.value = tr('{0}中的「{1}」无效，请填 1–65535 的端口或“起-止”范围，例如 443 或 8000-9000', { 0: field.title(), 1: bad })
+      sniffError.value = {
+        key: field.key,
+        message: tr('{0}中的「{1}」无效，请填 1–65535 的端口或“起-止”范围，例如 443 或 8000-9000', { 0: field.title(), 1: bad }),
+      }
       return
     }
   }
   sniffError.value = null
-  await save({
+  const saved = await save({
     sniff_ports: draft.ports,
     sniff_force_domain: draft.force,
     sniff_skip_domain: draft.skip,
     sniff_override_destination: draft.override,
   })
-  sniffOpen.value = false
+  if (saved) sniffOpen.value = false
 }
 </script>
 
 <template>
-  <SettingsSection :title="tr('域名嗅探')" data-testid="sniffer-settings">
+  <SettingsSection data-testid="sniffer-settings">
     <SettingsRow
       :title="tr('域名嗅探')"
-      :description="tr('从 HTTP / TLS / QUIC 流量中识别域名，让按域名分流在 IP 直连时也生效')"
-      :badge="settings.sniffer != null ? overridden : undefined"
+      :description="tr('识别直连 IP 的域名，按域名分流')"
+      :badge="settings.sniffer != null ? tr('已覆盖') : undefined"
       setting="sniffer"
     >
       <Toggle :model-value="snifferOn" :busy="busy" :label="tr('域名嗅探')" @update:model-value="(on) => save({ sniffer: on })" />
@@ -124,40 +125,55 @@ async function saveSniff() {
     @close="sniffOpen = false"
   >
     <div class="form-stack">
-      <div class="form-grid three">
+      <div class="sniff-ports">
         <label v-for="field in SNIFF_PORTS" :key="field.key" class="field">
-          <span>{{ field.title() }}</span>
+          <span>{{ field.key.toUpperCase() }}</span>
           <input
             v-model="sniffText[field.key]"
             class="input mono"
             spellcheck="false"
-            :placeholder="config[field.config]?.join(', ') || tr('跟随配置')"
+            :placeholder="config[field.config]?.join(', ') || '—'"
+            :aria-invalid="sniffError?.key === field.key || undefined"
+            :aria-describedby="sniffError?.key === field.key ? 'sniff-error' : 'sniff-port-help'"
+            @input="sniffError = null"
             :aria-label="tr('{0} 嗅探端口', { 0: field.key.toUpperCase() })"
             :data-testid="`sniff-ports-${field.key}`"
           />
         </label>
       </div>
-      <p class="muted small">{{ tr('端口或“起-止”范围，逗号分隔') }}</p>
+      <p v-if="sniffError" id="sniff-error" class="field-error small" role="alert" data-testid="sniff-error">
+        <Icon name="alert" :size="13" /><span>{{ sniffError.message }}</span>
+      </p>
+      <p v-show="!sniffError" id="sniff-port-help" class="muted small">{{ tr('端口或“起-止”范围，逗号分隔') }}</p>
       <label class="field">
         <span>{{ tr('强制嗅探域名') }}</span>
-        <textarea v-model="sniffText.force" class="input list-input mono" rows="3" spellcheck="false" :aria-label="tr('强制嗅探域名')" data-testid="sniff-force-domain" />
-        <span class="muted small field-note">{{ tr('这些域名总是嗅探，每行一个') }} · {{ configList(config.sniff_force_domain) }}</span>
+        <textarea v-model="sniffText.force" class="input list-input mono" rows="2" :placeholder="tr('每行一个')" spellcheck="false" :aria-label="tr('强制嗅探域名')" data-testid="sniff-force-domain" />
+        <span v-if="config.sniff_force_domain?.length" class="muted small field-note">{{ tr('配置中为 {0}', { 0: config.sniff_force_domain.join('、') }) }}</span>
       </label>
       <label class="field">
         <span>{{ tr('跳过嗅探域名') }}</span>
-        <textarea v-model="sniffText.skip" class="input list-input mono" rows="3" spellcheck="false" :aria-label="tr('跳过嗅探域名')" data-testid="sniff-skip-domain" />
-        <span class="muted small field-note">{{ tr('嗅探到这些域名时不改写，每行一个') }} · {{ configList(config.sniff_skip_domain) }}</span>
+        <textarea v-model="sniffText.skip" class="input list-input mono" rows="2" :placeholder="tr('每行一个')" spellcheck="false" :aria-label="tr('跳过嗅探域名')" data-testid="sniff-skip-domain" />
+        <span v-if="config.sniff_skip_domain?.length" class="muted small field-note">{{ tr('配置中为 {0}', { 0: config.sniff_skip_domain.join('、') }) }}</span>
       </label>
       <div class="field">
         <span>{{ tr('用嗅探结果覆盖目标') }}</span>
-        <Segmented v-model="sniffOverride" :options="OVERRIDE_CHOICES" size="sm" :label="tr('用嗅探结果覆盖目标')" data-testid="sniff-override" />
+        <Segmented v-model="sniffOverride" block :options="OVERRIDE_CHOICES" size="sm" :label="tr('用嗅探结果覆盖目标')" data-testid="sniff-override" />
         <span class="muted small field-note">
           {{ tr('用嗅探到的域名替换连接的目标地址') }}{{ config.sniff_override_destination == null ? '' : tr(' · 配置中为{0}', { 0: config.sniff_override_destination ? tr('覆盖') : tr('不覆盖') }) }}
         </span>
       </div>
-      <p v-if="sniffError" class="field-error small" role="alert" data-testid="sniff-error">
-        <Icon name="alert" :size="13" /><span>{{ sniffError }}</span>
-      </p>
     </div>
   </EditorDialog>
 </template>
+
+<style scoped>
+.sniff-ports {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.sniff-ports .input {
+  padding-inline: 8px;
+}
+</style>

@@ -72,6 +72,33 @@ async function mountModal(options?: {
 }
 
 describe('VisualRulesModal redesign (R4)', () => {
+  it('offers one set of empty-state actions and shows save once there is a rule', async () => {
+    const { store } = await mountModal()
+    const actions = () => Array.from(find('[data-testid="visual-rules-toolbar"]').querySelectorAll('button'))
+      .map(button => button.textContent?.trim())
+    expect(actions()).toEqual(['添加规则', '批量导入', '常用模板'])
+    expect(document.querySelector('[data-testid="visual-rules-search"]')).toBeNull()
+    expect(document.querySelector('[data-testid="visual-rules-save"]')).toBeNull()
+    await click('[data-testid="visual-rules-add-toggle"]')
+    expect(document.querySelector('[data-testid="visual-rules-empty"]')).toBeNull()
+    await setInput('[data-testid="visual-rule-value"]', 'office.example')
+    await click('[data-testid="visual-rule-add"]')
+    await click('[data-testid="visual-rules-save"]')
+    await vi.waitFor(() => expect(store.visualRules.value.rules).toHaveLength(1))
+  })
+
+  it('keeps save available after deleting the last stored rule', async () => {
+    const { store } = await mountModal({ rules: [{
+      id: 'r1', enabled: true, scope: { kind: 'global' }, rule_type: 'DOMAIN-SUFFIX',
+      value: 'office.example', policy: 'DIRECT', no_resolve: false, note: '', position: 'prepend',
+    }] })
+    await click('[data-testid="visual-rule-more-0"]')
+    await click('[data-testid="visual-rule-delete-0"]')
+    expect(find('[data-testid="visual-rules-empty"]')).toBeTruthy()
+    await click('[data-testid="visual-rules-save"]')
+    await vi.waitFor(() => expect(store.visualRules.value.rules).toHaveLength(0))
+  })
+
   it('renders grouped Chinese rule types, applies smart URL/IP/ASN suggestions, and keeps advanced options folded by default', async () => {
     const { store } = await mountModal()
 

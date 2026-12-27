@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { parseHttpUrl } from '../../lib/httpUrl'
 import Icon from '../../components/Icon.vue'
 import Toggle from '../../components/Toggle.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
@@ -16,7 +17,6 @@ const snap = computed(() => store.snapshot.value)
 const settings = computed(() => snap.value.settings)
 const config = computed(() => snap.value.config_values)
 const busy = computed(() => Boolean(store.busy.settings))
-const overridden = tr('已覆盖')
 
 function effective(key: 'unified_delay'): boolean {
   return current.value[key] ?? config.value[key] ?? false
@@ -37,19 +37,10 @@ watch(() => settings.value.test_timeout_ms, (value) => {
 const testUrlDirty = computed(() => testUrl.value.trim() !== current.value.test_url)
 const timeoutDirty = computed(() => timeout.value.trim() !== (current.value.test_timeout_ms ? String(current.value.test_timeout_ms) : ''))
 
-function isValidProbeUrl(raw: string): boolean {
-  try {
-    const parsed = new URL(raw)
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
-  } catch {
-    return false
-  }
-}
-
 function commitTestUrl(unmounting = false) {
   probeFocused.value = null
   const url = testUrl.value.trim()
-  if (url && !isValidProbeUrl(url)) {
+  if (url && !parseHttpUrl(url)) {
     const msg = tr('测速地址必须是有效的 http:// 或 https:// 网址')
     testUrlError.value = msg
     if (unmounting) store.toast(msg, 'error')
@@ -113,11 +104,6 @@ const nodesAdvancedCount = computed(() => {
   if (current.value.node_probe) count += 1
   return count
 })
-const nodesAdvancedTitle = computed(() =>
-  nodesAdvancedCount.value
-    ? `${tr('测速与节点高级设置')} · ${tr('已自定义 {0} 项', { 0: nodesAdvancedCount.value })}`
-    : tr('测速与节点高级设置'),
-)
 const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点标记与按节点检测'))
 </script>
 
@@ -127,7 +113,7 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
       <SettingsSection>
         <SettingsRow
           :title="tr('切换节点后重连')"
-          :description="tr('让旧连接立即改走新节点，下载或通话可能中断')"
+          :description="tr('立即切换已有连接，下载或通话可能中断')"
           setting="node-switch"
           data-testid="node-switch-settings"
         >
@@ -172,7 +158,7 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
             >{{ tr('保存') }}</button>
           </div>
         </SettingsRow>
-        <SettingsRow :title="tr('测速超时')" :description="tr('超过这个时间（毫秒）算作超时')" setting="test-timeout">
+        <SettingsRow :title="tr('测速超时（毫秒）')" setting="test-timeout">
           <template #below>
             <span v-if="timeoutError" id="test-timeout-error" class="field-error small" role="alert" data-testid="test-timeout-error"><Icon name="alert" :size="13" />{{ timeoutError }}</span>
           </template>
@@ -182,7 +168,7 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
               class="input sm mono srow-input short"
               inputmode="numeric"
               placeholder="5000"
-              :aria-label="tr('测速超时')"
+              :aria-label="tr('测速超时（毫秒）')"
               :aria-invalid="timeoutError ? 'true' : undefined"
               :aria-describedby="timeoutError ? 'test-timeout-error' : undefined"
               data-testid="test-timeout"
@@ -204,8 +190,7 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
         </SettingsRow>
         <SettingsRow
           :title="tr('订阅 User-Agent')"
-          :description="tr('更新订阅时使用；留空用默认值，单个订阅可在「编辑信息」中覆盖')"
-          :badge="settings.subscription_user_agent ? tr('已自定义') : undefined"
+          :description="tr('留空使用默认值，单个订阅可单独设置')"
           setting="subscription-ua"
           stacked
           data-testid="subscription-settings"
@@ -249,15 +234,14 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
     <div class="settings-col">
       <SettingsSection
         collapsible
-        :customized="nodesAdvancedCount > 0"
-        :title="nodesAdvancedTitle"
+        :custom-count="nodesAdvancedCount"
         :summary="nodesAdvancedSummary"
         data-testid="behavior-advanced"
       >
         <SettingsRow
           :title="tr('统一延迟')"
-          :description="tr('测速时去除握手耗时，结果更接近真实体验')"
-          :badge="settings.unified_delay != null ? overridden : undefined"
+          :description="tr('测速不计握手耗时')"
+          :badge="settings.unified_delay != null ? tr('已覆盖') : undefined"
           setting="unified-delay"
         >
           <Toggle :model-value="effective('unified_delay')" :busy="busy" :label="tr('统一延迟')" @update:model-value="(on) => save({ unified_delay: on })" />
@@ -280,7 +264,7 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
         </SettingsRow>
         <SettingsRow
           :title="tr('允许按节点检测')"
-          :description="tr('在节点和分组菜单中检测服务可用性，不改变当前选择；会在本机增加一个隐藏探测端口，重新连接后生效')"
+          :description="tr('无需切换节点即可检测服务。重连后会在本机开启隐藏探测端口。')"
           setting="node-probe"
           data-testid="node-probe-setting"
         >

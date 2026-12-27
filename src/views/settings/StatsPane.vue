@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import Icon from '../../components/Icon.vue'
 import Toggle from '../../components/Toggle.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
@@ -24,11 +23,6 @@ const advancedCount = computed(() => {
   if (prefs.home_today_usage) count += 1
   return count
 })
-const advancedTitle = computed(() =>
-  advancedCount.value
-    ? `${tr('首页与统计高级设置')} · ${tr('已自定义 {0} 项', { 0: advancedCount.value })}`
-    : tr('首页与统计高级设置'),
-)
 const advancedSummary = computed(() => tr('出口 IP 详情、流量洞察与首页今日用量'))
 
 /** Query now in the in-place exit IP sheet; offline the sheet explains why and offers to connect. */
@@ -41,56 +35,54 @@ function queryExitIpNow() {
 <template>
   <div class="settings-cols">
     <div class="settings-col">
-      <SettingsSection v-if="app" data-testid="settings-network">
+      <SettingsSection v-if="app" class="traffic-settings" data-testid="settings-network">
         <SettingsRow
           :title="t('settings.exitIp.auto')"
           :description="t('settings.exitIp.detail')"
           setting="exit-ip"
-          :stacked="compact"
           data-testid="auto-exit-ip-setting"
         >
-          <div class="traffic-row-actions">
+          <template #below>
             <button
               type="button"
-              class="btn ghost sm"
+              class="traffic-action"
               :disabled="store.exitIpBusy.value"
               :title="store.connected.value ? t('exitIp.query') : t('exitIp.offline')"
               data-testid="manual-exit-ip-btn"
               @click="queryExitIpNow"
             >
-              <Icon name="locate" :size="14" />{{ store.exitIpBusy.value ? t('exitIp.querying') : t('exitIp.query') }}
+              {{ store.exitIpBusy.value ? t('exitIp.querying') : t('exitIp.query') }}
             </button>
-            <Toggle
-              :model-value="app.auto_exit_ip"
-              :label="t('settings.exitIp.auto')"
-              data-testid="auto-exit-ip-toggle"
-              @update:model-value="store.setAutoExitIp"
-            />
-          </div>
+          </template>
+          <Toggle
+            :model-value="app.auto_exit_ip"
+            :label="t('settings.exitIp.auto')"
+            data-testid="auto-exit-ip-toggle"
+            @update:model-value="store.setAutoExitIp"
+          />
         </SettingsRow>
         <SettingsRow
-          :title="t('settings.traffic.title')"
+          :title="t('settings.traffic.record')"
           :description="t('settings.traffic.detail', { days: store.trafficStats.value?.retention_days ?? 90 })"
           setting="traffic-history"
-          :stacked="compact"
           data-testid="traffic-history-setting"
         >
-          <div class="traffic-row-actions">
+          <template #below>
             <button
               type="button"
-              class="btn ghost sm"
+              class="traffic-action"
               data-testid="open-traffic-stats"
               @click="store.openTrafficStats"
             >
-              <Icon name="activity" :size="14" />{{ t('settings.traffic.viewButton') }}
+              {{ t('settings.traffic.viewButton') }}
             </button>
-            <Toggle
-              :model-value="app.traffic_history"
-              :label="t('settings.traffic.record')"
-              data-testid="traffic-history-toggle"
-              @update:model-value="store.setTrafficRecording"
-            />
-          </div>
+          </template>
+          <Toggle
+            :model-value="app.traffic_history"
+            :label="t('settings.traffic.record')"
+            data-testid="traffic-history-toggle"
+            @update:model-value="store.setTrafficRecording"
+          />
         </SettingsRow>
       </SettingsSection>
     </div>
@@ -99,8 +91,7 @@ function queryExitIpNow() {
       <SettingsSection
         v-if="app"
         collapsible
-        :customized="advancedCount > 0"
-        :title="advancedTitle"
+        :custom-count="advancedCount"
         :summary="advancedSummary"
         data-testid="stats-advanced"
       >
@@ -156,10 +147,26 @@ function queryExitIpNow() {
 </template>
 
 <style scoped>
-.traffic-row-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
+.traffic-settings :deep(.srow) {
+  align-items: flex-start;
+}
+.traffic-action {
+  align-self: flex-start;
+  min-height: 30px;
+  color: var(--accent-ink);
+  font-size: var(--type-secondary);
+  font-weight: 540;
+  text-align: start;
+}
+.traffic-action:hover:not(:disabled) {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.traffic-action:disabled {
+  color: var(--text-3);
+}
+.settings-phone .traffic-action {
+  min-height: var(--touch-min);
+  margin-bottom: -8px;
 }
 </style>

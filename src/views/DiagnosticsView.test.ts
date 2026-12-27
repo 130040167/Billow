@@ -100,7 +100,16 @@ describe('Diagnostics page on desktop (R2)', () => {
     await open('bandwidth-test')
     expect(store.bandwidthTestRequest.value).not.toBeNull()
     await open('troubleshoot')
+    expect(store.troubleshootingRequest.value?.start).toBe(false)
+  })
+
+  it('opens the shared troubleshooting panel from Diagnostics without starting checks', async () => {
+    const { wrapper, store } = await mountApp()
+    await wrapper.get('.sidebar [data-page="diagnostics"]').trigger('click')
+    await wrapper.get('[data-testid="tool-troubleshoot"]').trigger('click')
+    await vi.dynamicImportSettled()
     await flushPromises()
+    expect(store.troubleshootingRequest.value).toBeNull()
     expect(document.querySelector('[data-testid="troubleshooting"]')).not.toBeNull()
   })
 

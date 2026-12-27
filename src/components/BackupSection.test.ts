@@ -164,13 +164,32 @@ describe('BackupSection', () => {
     expect(store.snapshot.value.profiles.map((profile) => profile.name)).toEqual(before)
   })
 
+  it('keeps the selected restore scope and profile policy after a local error for retry', async () => {
+    const { backend, store } = await setup()
+    const restore = vi.spyOn(backend, 'restoreBackup').mockRejectedValueOnce(new Error('快照写入失败'))
+    await chooseFile(backupText({ names: ['其他配置'] }))
+    expect(find('[data-testid="backup-confirm-scope"]').textContent).toContain('全部')
+    await click('backup-restore-mode-selective')
+    expect(find('[data-testid="backup-confirm-scope"]').textContent).toContain('只恢复所选分类')
+    expect(find('[data-testid="backup-confirm-restore"]').textContent).toContain('恢复所选项')
+    await click('restore-policy-keep-copy')
+    await click('backup-confirm-restore')
+    expect(store.lastRunError.value).toContain('快照写入失败')
+    expect(find('[data-testid="restore-policy-keep-copy"]').getAttribute('aria-pressed')).toBe('true')
+    expect(find('[data-testid="backup-restore-mode-selective"]').getAttribute('aria-pressed')).toBe('true')
+    await click('backup-confirm-restore')
+    expect(restore).toHaveBeenCalledTimes(2)
+    expect(restore.mock.calls[1]).toEqual(restore.mock.calls[0])
+    expect(document.querySelector('[data-testid="backup-confirm-restore"]')).toBeNull()
+  })
+
   it('shows a WebDAV 401 with its status code and keeps the account unusable', async () => {
     await setup()
     await type('webdav-url', 'https://dav.example.com/remote.php/dav/files/me')
     await type('webdav-username', 'me')
     await type('webdav-password', 'bad')
 
-    expect((find('[data-testid="webdav-upload"]') as HTMLButtonElement).disabled).toBe(true)
+    expect(document.querySelector('[data-testid="webdav-upload"]')).toBeNull()
     expect(find('[data-testid="webdav-status"]').textContent).toContain('未测试')
 
     await click('webdav-test')
@@ -178,7 +197,7 @@ describe('BackupSection', () => {
       expect(find('[data-testid="webdav-error"]').textContent).toContain('401')
     })
     expect(find('[data-testid="webdav-error"]').textContent).toContain('认证失败')
-    expect((find('[data-testid="webdav-upload"]') as HTMLButtonElement).disabled).toBe(true)
+    expect(document.querySelector('[data-testid="webdav-upload"]')).toBeNull()
     expect(document.querySelector('[data-testid="webdav-list"]')).toBeNull()
   })
 
@@ -208,6 +227,11 @@ describe('BackupSection', () => {
     expect(item.textContent).toContain('demo')
 
     await click('webdav-restore')
+    expect(find('[data-testid="backup-restore-diff"]').textContent).toContain('所有分类均无变更')
+    expect(document.querySelectorAll('[data-testid^="backup-restore-cat-"]')).toHaveLength(0)
+    await click('backup-restore-mode-selective')
+    expect(document.querySelectorAll('[data-testid^="restore-category-"]')).toHaveLength(5)
+    await click('backup-restore-mode-full')
     expect(find('[data-testid="backup-confirm-warning"]').textContent).toContain('敏感信息')
     await click('backup-confirm-restore')
     await vi.waitFor(() => {
@@ -250,7 +274,7 @@ describe('BackupSection', () => {
     expect(find('[data-testid="webdav-sync-actions-row"]').textContent).not.toContain('未同步更改')
     expect(document.querySelector('[data-testid="webdav-sync-conflict-banner"]')).toBeNull()
     expect(document.querySelector('[data-testid="webdav-sync-error"]')).toBeNull()
-    expect(document.querySelector('[data-testid="webdav-sync-resolve-btn"]')).toBeNull()
+    expect(document.querySelector('[data-testid="webdav-sync-open-conflict"]')).toBeNull()
     expect(find<HTMLButtonElement>('[data-testid="webdav-sync-now"]').disabled).toBe(false)
     expect(resolve).not.toHaveBeenCalled()
     expect(trigger).not.toHaveBeenCalled()
@@ -356,12 +380,49 @@ describe('BackupSection', () => {
     await flushPromises()
     expect(await remoteBackups(backend)).toHaveLength(1)
 
-    await click('webdav-item-delete')
+    await click('webdav-item-details')
+    await click('webdav-detail-delete')
     await click('webdav-delete-confirm')
     await vi.waitFor(() => {
       expect(find('[data-testid="webdav-list"]').textContent).toContain('云端还没有备份')
     })
     expect(await remoteBackups(backend)).toHaveLength(0)
+  })
+
+  it('distinguishes a successful upload with a stale listing from an empty cloud folder', async () => {
+    const { backend } = await setup()
+    await type('webdav-url', 'https://dav.example.com/billow')
+    await click('webdav-test')
+    vi.spyOn(backend, 'listRemoteBackups').mockRejectedValueOnce(new Error('云端列表读取超时'))
+    await click('webdav-upload')
+    expect(find('[data-testid="webdav-uploaded"]').textContent).toContain('billow-backup-demo-')
+    expect(find('[data-testid="webdav-list-error"]').textContent).toContain('云端列表读取超时')
+    expect(document.querySelector('[data-testid="webdav-list"]')).toBeNull()
+    await click('webdav-refresh')
+    const receipt = find('[data-testid="webdav-uploaded"]')
+    expect(receipt.closest('[data-testid="webdav-item"]')).not.toBeNull()
+    expect(document.querySelectorAll('[data-testid="webdav-uploaded"]')).toHaveLength(1)
+    expect(document.querySelector('[data-testid="webdav-list-error"]')).toBeNull()
+  })
+
+  it('keeps recent backups accessible and counts hidden backups in the delete confirmation', async () => {
+    const { backend } = await setup()
+    await type('webdav-url', 'https://dav.example.com/billow')
+    await click('webdav-test')
+    for (let i = 0; i < 5; i++) {
+      vi.setSystemTime(Date.now() + 2000)
+      await click('webdav-upload')
+    }
+    const items = () => document.querySelectorAll('[data-testid="webdav-item"]')
+    expect(items()).toHaveLength(3)
+    await click('webdav-show-all')
+    expect(find('[data-testid="webdav-show-all"]').getAttribute('aria-expanded')).toBe('true')
+    expect(items()).toHaveLength(5)
+    await click('webdav-show-all')
+    expect(items()).toHaveLength(3)
+    await click('webdav-delete-all')
+    expect(find('[data-testid="webdav-delete-all-confirm"]').closest('[role="dialog"]')?.textContent).toContain('5 份')
+    expect(await remoteBackups(backend)).toHaveLength(5)
   })
 
   it('deletes every cloud backup after confirming', async () => {
@@ -660,7 +721,7 @@ describe('BackupSection', () => {
     await type('webdav-url', 'https://other.example.com/dav')
     await type('webdav-password', 'changed')
     expect(document.querySelectorAll('[data-testid="webdav-item"]')).toHaveLength(1)
-    expect((find('[data-testid="webdav-upload"]') as HTMLButtonElement).disabled).toBe(true)
+    expect(document.querySelector('[data-testid="webdav-upload"]')).toBeNull()
     expect(find('[data-testid="webdav-collapse"]').textContent).toContain('取消修改')
 
     // Cancelling edit restores the verified summary bar and preserves the list.
@@ -950,11 +1011,10 @@ describe('BackupSection', () => {
     })
   })
 
-  it('uses valid semantic danger tokens (--poor-soft/--poor-ink) instead of undefined --bad-* tokens for sync error tags (T5)', async () => {
+  it('keeps a sync error visible outside the fold without duplicating it in a badge', async () => {
     const source = readFileSync(join(__dirname, 'BackupSection.vue'), 'utf8')
     expect(source).not.toContain('--bad-soft')
     expect(source).not.toContain('--bad-ink')
-    expect(source).toMatch(/\.tag\.bad\s*\{[^}]*background:\s*var\(--poor-soft\);[^}]*color:\s*var\(--poor-ink\);/s)
 
     const { store } = await setup({ secretStoreAvailable: true })
     store.syncStatus.value = {
@@ -964,9 +1024,12 @@ describe('BackupSection', () => {
       last_error: '同步失败',
     }
     await flushPromises()
-    const phaseTag = find('[data-testid="webdav-sync-phase"]')
-    expect(phaseTag.classList.contains('bad')).toBe(true)
-    expect(document.querySelector('[data-testid="webdav-sync-options"] .sgroup-fold-icon')).not.toBeNull()
+    const error = find('[data-testid="webdav-sync-error"]')
+    expect(error.textContent).toContain('同步失败')
+    expect(error.getAttribute('role')).toBe('alert')
+    expect(error.closest('details')).toBeNull()
+    expect(find('[data-testid="webdav-sync-phase"]').classList.contains('sr-only')).toBe(true)
+    expect(document.querySelector('[data-testid="webdav-sync-options"] summary .sgroup-fold-chevron')).not.toBeNull()
   })
 
   it('previews category diff and restores only selected categories with same-name profile policy (R7)', async () => {
@@ -1083,6 +1146,7 @@ describe('BackupSection', () => {
 
     await click('webdav-sync-open-conflict')
     expect(find('[data-testid="webdav-conflict-diff"]').textContent).toContain('同名冲突：星河云')
+    expect(find('[data-testid="webdav-conflict-diff"]').textContent).not.toContain('无变更')
 
     // Expand per-category merge mode, pick remote for profiles & override_library, keep_copy policy, and submit.
     await click('webdav-conflict-toggle-merge')

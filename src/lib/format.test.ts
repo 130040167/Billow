@@ -27,7 +27,6 @@ import {
   protocolLabel,
   protocolSearchTerms,
   smartDecisionLabel,
-  splitNodePrefix,
   usagePercent,
 } from './format'
 
@@ -48,14 +47,6 @@ describe('node and group labels', () => {
     expect(autoTypeLabel({ group_type: 'Selector', kind: 'manual' })).toBe('')
     expect(groupTypeLabel({ group_type: 'Selector', kind: 'manual' })).toBe('select')
     expect(groupTypeLabel({ group_type: 'LoadBalance', kind: 'auto' })).toBe('load-balance')
-  })
-
-  it('splits a provider tag off the front of a node name', () => {
-    expect(splitNodePrefix('【KLM】 🇭🇰 Hong Kong 01')).toEqual({ prefix: '【KLM】 ', rest: '🇭🇰 Hong Kong 01' })
-    expect(splitNodePrefix('[LOCAL] dmit-us')).toEqual({ prefix: '[LOCAL] ', rest: 'dmit-us' })
-    expect(splitNodePrefix('香港 01')).toEqual({ prefix: '', rest: '香港 01' })
-    // A name that is only a tag stays whole.
-    expect(splitNodePrefix('【公告】')).toEqual({ prefix: '', rest: '【公告】' })
   })
 })
 
@@ -106,7 +97,25 @@ describe('format', () => {
     expect(formatRelative(now - 3 * 3_600_000, now)).toBe('3 小时前')
     expect(formatRelative(now - 2 * 86_400_000, now)).toBe('2 天前')
     expect(daysLeft(now / 1000 + 10 * 86400, now)).toBe(10)
+    expect(daysLeft(now / 1000 + 60, now)).toBe(1)
+    expect(daysLeft(now / 1000, now)).toBeLessThan(0)
+    expect(daysLeft(now / 1000 - 60, now)).toBeLessThan(0)
     expect(daysLeft(now / 1000 - 86400, now)).toBeLessThan(0)
+  })
+
+  it('uses singular English time units and a short reading for narrow columns', () => {
+    const originalLocale = locale.value
+    const now = Date.UTC(2026, 10, 15)
+    try {
+      locale.value = 'en'
+      expect(formatRelative(now - 60_000, now)).toBe('1 minute ago')
+      expect(formatRelative(now - 3_600_000, now)).toBe('1 hour ago')
+      expect(formatRelative(now - 86_400_000, now)).toBe('1 day ago')
+      expect(formatRelative(now - 3 * 3_600_000, now)).toBe('3 hours ago')
+      expect(formatRelative(now - 30 * 60_000, now, 'narrow')).toBe('30m ago')
+    } finally {
+      locale.value = originalLocale
+    }
   })
 
   it('computes usage only when a positive total exists', () => {
@@ -130,16 +139,16 @@ describe('format', () => {
 
   it('recognises subscription quota/expiry pseudo-nodes without catching real servers', () => {
     for (const name of [
-      '【KLM】Traffic Reset：17 Days Left',
-      '【KLM】Expire Date：2027/05/04',
-      '【KLM】4.49 GB | 500 GB',
+      '【AAA】Traffic Reset：7 Days Left',
+      '【AAA】Expire Date：2030/01/01',
+      '【AAA】1.80 GB | 200 GB',
       '剩余流量：120.5 GB',
       '套餐到期：2026-12-31',
       '距离下次重置剩余：12 天',
     ]) {
       expect(isInfoNode(name)).toBe(true)
     }
-    for (const name of ['【KLM】🇭🇰 Hong Kong 01', '香港 01 流量倍率 0.5', '【LOCAL】🇭🇰 香港|hyperpods->nnc', 'US 10Gbps']) {
+    for (const name of ['【AAA】🇭🇰 Hong Kong 01', '香港 01 流量倍率 0.5', '【AAA】🇭🇰 香港|relay-01->exit-02', 'US 10Gbps']) {
       expect(isInfoNode(name)).toBe(false)
     }
   })
@@ -207,11 +216,11 @@ describe('format', () => {
 
 describe('parseSubscriptionInfo', () => {
   it('reads an airport quota pair, expiry and reset countdown', () => {
-    const info = parseSubscriptionInfo(['Traffic Reset: 12 Days Left', 'Expire Date: 2027/05/04', '16.47 GB | 500 GB'])
-    expect(info.usage).toMatchObject({ used: '16.47 GB', total: '500 GB' })
-    expect(info.usage!.percent).toBeCloseTo(3.294, 2)
-    expect(info.expire).toMatchObject({ value: '2027/05/04', source: 'Expire Date: 2027/05/04' })
-    expect(info.resetDays).toMatchObject({ value: 12 })
+    const info = parseSubscriptionInfo(['Traffic Reset: 14 Days Left', 'Expire Date: 2030/01/01', '32.25 GB | 200 GB'])
+    expect(info.usage).toMatchObject({ used: '32.25 GB', total: '200 GB' })
+    expect(info.usage!.percent).toBeCloseTo(16.125, 2)
+    expect(info.expire).toMatchObject({ value: '2030/01/01', source: 'Expire Date: 2030/01/01' })
+    expect(info.resetDays).toMatchObject({ value: 14 })
     expect(info.others).toEqual([])
   })
 
@@ -249,8 +258,8 @@ describe('parseSubscriptionInfo', () => {
   it('reads grouped thousands and the common countdown shapes', () => {
     expect(parseSubscriptionInfo(['剩余流量：1,024 GB']).remaining).toMatchObject({ value: '1,024 GB' })
     expect(parseSubscriptionInfo(['1,024 GB | 2,048 GB']).usage).toMatchObject({ used: '1,024 GB', percent: 50 })
-    expect(parseSubscriptionInfo(['16.47GB|500GB']).usage).toMatchObject({ used: '16.47 GB', total: '500 GB' })
-    expect(parseSubscriptionInfo(['Traffic Reset：17 Days Left']).resetDays).toMatchObject({ value: 17 })
+    expect(parseSubscriptionInfo(['32.25GB|200GB']).usage).toMatchObject({ used: '32.25 GB', total: '200 GB' })
+    expect(parseSubscriptionInfo(['Traffic Reset：7 Days Left']).resetDays).toMatchObject({ value: 7 })
     expect(parseSubscriptionInfo(['Resets in 3 days']).resetDays).toMatchObject({ value: 3 })
     expect(parseSubscriptionInfo(['重置剩余：9 天']).resetDays).toMatchObject({ value: 9 })
     expect(parseSubscriptionInfo(['到期时间：2026-12-31 23:59:59']).expire).toMatchObject({ value: '2026-12-31 23:59:59' })
@@ -264,15 +273,15 @@ describe('parseSubscriptionInfo', () => {
 
   it('suppresses fake timeout delay state when a group currently points to a subscription info node', () => {
     const infoGroup = {
-      name: 'klm',
+      name: 'DEMO',
       group_type: 'select',
       kind: 'manual' as const,
-      now: '【KLM】 Traffic Reset: 10 Days Left',
+      now: '【AAA】 Traffic Reset: 10 Days Left',
       sort: 'default',
       icon: null,
       nodes: [
         {
-          name: '【KLM】 Traffic Reset: 10 Days Left',
+          name: '【AAA】 Traffic Reset: 10 Days Left',
           node_type: 'ss',
           tags: [],
           delay_ms: null,
@@ -280,7 +289,7 @@ describe('parseSubscriptionInfo', () => {
           selected: true,
         },
         {
-          name: '【KLM】 HK 01',
+          name: '【AAA】 HK 01',
           node_type: 'ss',
           tags: ['UDP'],
           delay_ms: 88,
@@ -310,11 +319,11 @@ describe('parseSubscriptionInfo', () => {
       name: '自建落地',
       group_type: 'select',
       kind: 'manual' as const,
-      now: '香港|nnr',
+      now: '香港|exit-01',
       sort: 'default',
       icon: null,
       nodes: [
-        node('香港|nnr', 305, { dialer_proxy: '【KLM】 HK Hong Kong 01', selected: true }),
+        node('香港|exit-01', 305, { dialer_proxy: '【AAA】 HK Hong Kong 01', selected: true }),
       ],
     }
     const available = {
@@ -330,7 +339,7 @@ describe('parseSubscriptionInfo', () => {
     expect(effectiveGroupDelay(available, [available, landing])).toEqual({
       delay: 48,
       failed: false,
-      target: '香港|nnr',
+      target: '香港|exit-01',
     })
 
     const untestedAvailable = {
@@ -340,7 +349,7 @@ describe('parseSubscriptionInfo', () => {
     expect(effectiveGroupDelay(untestedAvailable, [untestedAvailable, landing])).toEqual({
       delay: 305,
       failed: false,
-      target: '香港|nnr',
+      target: '香港|exit-01',
     })
   })
 })

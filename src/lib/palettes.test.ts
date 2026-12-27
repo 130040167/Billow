@@ -377,7 +377,6 @@ describe('palette metadata single source of truth', () => {
 
     // The appearance preview feeds each palette's light/dark gradient & brand stops to unified desktop + mobile previews.
     const appearancePane = readFileSync(resolve(process.cwd(), 'src/views/settings/AppearancePane.vue'), 'utf8')
-    const settingsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/settings.css'), 'utf8')
     for (const binding of [
       "'--pv-grad-a': item.grad[0]",
       "'--pv-grad-b': item.grad[1]",
@@ -394,8 +393,8 @@ describe('palette metadata single source of truth', () => {
     expect(palettesCss).toContain('var(--pv-grad-b)')
     expect(palettesCss).toContain('var(--pv-dark-grad-a)')
     expect(palettesCss).toContain('var(--pv-dark-grad-b)')
-    expect(settingsCss).toContain('var(--pv-brand-a')
-    expect(settingsCss).toContain('var(--pv-dark-brand-a')
+    expect(palettesCss).toContain('var(--pv-brand-a')
+    expect(palettesCss).toContain('var(--pv-dark-brand-a')
   })
 
   it('generates distinct theme-aware SVG favicon data URLs matching each palette brandTile stops', () => {

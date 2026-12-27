@@ -95,7 +95,7 @@ describe('tailscaleStage (ADR-1)', () => {
   it('maps every Rust phase to the existing badge and single action', () => {
     expect(stage({ controllerReady: false })).toMatchObject({ stage: 'waiting-controller', primary: { id: 'refresh' } })
     expect(stage({ phase: 'online' })).toMatchObject({ stage: 'online', label: '已在线', tone: 'good', primary: { id: 'routing' } })
-    expect(stage({ phase: 'online', routingEnabled: true }).primary).toEqual({ id: 'peers', label: '查看 Peer' })
+    expect(stage({ phase: 'online', routingEnabled: true }).primary).toEqual({ id: 'peers', label: '查看设备' })
     expect(stage({ phase: 'pending_auth' })).toMatchObject({ label: '待授权', primary: { id: 'check-auth', label: '确认授权' } })
     expect(stage({ phase: 'idle', loginPending: true }).stage).toBe('pending-auth')
     expect(stage({ phase: 'key_expired' })).toMatchObject({ stage: 'key-expired', label: '密钥过期', primary: { id: 'reauthorize' } })

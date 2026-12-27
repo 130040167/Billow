@@ -479,8 +479,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       expect(body().find('.modal').text()).not.toContain('127.0.0.1:59999')
 
       // Close detail: filter, sort, paused state, frozen list, and scroll offset are preserved.
-      const closeBtn = body().findAll('.modal-foot button').find((b) => b.text() === '关闭')!
-      await closeBtn.trigger('click')
+      await body().get('.modal-head button[aria-label="关闭"]').trigger('click')
       await flushPromises()
 
       expect((wrapper.find('[data-testid="connection-search"]').element as HTMLInputElement).value).toBe('github.com')

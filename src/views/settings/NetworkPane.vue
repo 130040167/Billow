@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import Icon from '../../components/Icon.vue'
 import Modal from '../../components/Modal.vue'
+import QrPreview from '../../components/QrPreview.vue'
 import Segmented from '../../components/Segmented.vue'
 import SelectField from '../../components/SelectField.vue'
 import Toggle from '../../components/Toggle.vue'
@@ -12,6 +13,7 @@ import TailscaleGuide from './TailscaleGuide.vue'
 import KillSwitchRow from './KillSwitchRow.vue'
 import WifiSceneSection from './WifiSceneSection.vue'
 import { tr } from '../../lib/i18n'
+import { encodeQrMatrix, matrixToSvgPath } from '../../lib/qrEncode'
 import { useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
 import { useServerMode } from '../../lib/webSession'
@@ -24,7 +26,7 @@ const snap = computed(() => store.snapshot.value)
 const settings = computed(() => snap.value.settings)
 const config = computed(() => snap.value.config_values)
 const busy = computed(() => Boolean(store.busy.settings))
-const overridden = tr('已覆盖')
+const overridden = computed(() => tr('已覆盖'))
 /** Android / iOS VPN and the macOS system VPN; desktop TUN keeps the Kill Switch on its own pane. */
 const vpnTakeover = computed(() => store.isAndroid.value || store.isIos.value || snap.value.packet_tunnel)
 
@@ -59,6 +61,11 @@ watch(
 )
 const savedPortText = computed(() => (current.value.mixed_port ? String(current.value.mixed_port) : ''))
 const portDirty = computed(() => port.value.trim() !== savedPortText.value)
+// Especially while editing an invalid override, distinguish the live port from the draft.
+const showEffectivePort = computed(() =>
+  portDirty.value || Boolean(portError.value) ||
+  String(effectiveMixedPort.value) !== (savedPortText.value || String(config.value.mixed_port ?? 7890)),
+)
 const PORT_RANGE_ERROR = computed(() => tr('混合端口必须是 1–65535 之间的整数'))
 
 function onPortInput() {
@@ -130,7 +137,6 @@ watch(
   },
   { immediate: true },
 )
-const lanPort = computed(() => snap.value.mixed_port ?? settings.value.mixed_port ?? config.value.mixed_port ?? 7890)
 const isMobile = computed(() => store.isAndroid.value || store.isIos.value)
 /** SOCKS / HTTP listeners other devices can also use, with the value the kernel would bind (R34). */
 const lanExtraPorts = computed(() => {
@@ -145,10 +151,10 @@ const lanExtraPorts = computed(() => {
 })
 async function copyLanAddress() {
   if (!lanAddress.value) return
-  await store.copyText(`${lanAddress.value}:${lanPort.value}`, tr('已复制局域网代理地址'))
+  await store.copyText(`${lanAddress.value}:${effectiveMixedPort.value}`, tr('已复制局域网代理地址'))
 }
 
-// ── LAN proxy QR code modal (R7): lazily loads qrEncode.ts only when opened.
+// ── LAN proxy QR code modal (R7): the encoder loads uqr when opened.
 type LanQrScheme = 'http' | 'socks5'
 const LAN_QR_SCHEMES: { id: LanQrScheme; label: string }[] = [
   { id: 'http', label: 'HTTP' },
@@ -162,27 +168,9 @@ const lanQrBusy = ref(false)
 const lanQrError = ref<string | null>(null)
 let lanQrSeq = 0
 
-function matrixToSvgPath(matrix: boolean[][]): string {
-  const parts: string[] = []
-  for (let y = 0; y < matrix.length; y += 1) {
-    const row = matrix[y]!
-    let x = 0
-    while (x < row.length) {
-      if (!row[x]) {
-        x += 1
-        continue
-      }
-      const start = x
-      while (x < row.length && row[x]) x += 1
-      parts.push(`M${start} ${y}h${x - start}v1h-${x - start}z`)
-    }
-  }
-  return parts.join('')
-}
-
 const lanQrUri = computed(() => {
   if (!lanAddress.value) return ''
-  return `${lanQrScheme.value}://${lanAddress.value}:${lanPort.value}`
+  return `${lanQrScheme.value}://${lanAddress.value}:${effectiveMixedPort.value}`
 })
 
 async function renderLanQr() {
@@ -197,7 +185,6 @@ async function renderLanQr() {
   }
   lanQrBusy.value = true
   try {
-    const { encodeQrMatrix } = await import('../../lib/qrEncode')
     const matrix = await encodeQrMatrix(uri, { border: 2 })
     if (seq !== lanQrSeq) return
     lanQrSize.value = matrix.size
@@ -295,7 +282,6 @@ async function saveLan() {
   const rest = settings.value.lan_auth.slice(1)
   const saved = await save({ lan_auth: user ? [`${user}:${pass}`, ...rest] : rest, lan_allowed_ips: ips })
   if (saved) lanOpen.value = false
-  else lanError.value = store.lastRunError.value ?? tr('操作没有完成')
 }
 
 // ── TCP keep-alive (desktop: mihomo always disables it on Android).
@@ -409,11 +395,6 @@ const networkAdvancedCount = computed(() => {
   if (processMatching.value && settings.value.find_process_mode) count += 1
   return count
 })
-const networkAdvancedTitle = computed(() =>
-  networkAdvancedCount.value
-    ? `${tr('网络高级设置')} · ${tr('已自定义 {0} 项', { 0: networkAdvancedCount.value })}`
-    : tr('网络高级设置'),
-)
 const networkAdvancedSummary = computed(() =>
   processMatching.value
     ? tr('更多端口与出口、IPv6、TCP 与进程匹配')
@@ -458,7 +439,6 @@ async function saveNet() {
   if (error) return
   const saved = await save({ ...netDraft.value })
   if (saved) netOpen.value = false
-  else netError.value = store.lastRunError.value ?? tr('操作没有完成')
 }
 void props
 </script>
@@ -466,7 +446,7 @@ void props
 <template>
   <div class="settings-cols">
     <div class="settings-col">
-      <SettingsSection :title="tr('代理端口')">
+      <SettingsSection>
         <SettingsRow
           :title="tr('混合代理端口')"
           :badge="settings.mixed_port ? overridden : undefined"
@@ -475,7 +455,10 @@ void props
           :class="{ 'has-error': Boolean(portError) }"
         >
           <template #description>
-            <span data-testid="mixed-port-effective">{{ isMobile ? tr('HTTP 与 SOCKS5 共用 · 当前生效') : tr('HTTP 与 SOCKS5 共用，系统代理指向它 · 当前生效') }} {{ effectiveMixedPort }}</span>
+            <span data-testid="mixed-port-effective">
+              {{ isMobile ? tr('HTTP 与 SOCKS5 共用') : tr('HTTP 与 SOCKS5 共用，系统代理使用此端口') }}
+              <template v-if="showEffectivePort"> · {{ tr('当前生效 {0}', { 0: effectiveMixedPort }) }}</template>
+            </span>
           </template>
           <template #below>
             <span v-if="portError" id="mixed-port-error" class="field-error small" role="alert" data-testid="mixed-port-error">
@@ -509,9 +492,6 @@ void props
             >{{ tr('保存') }}</button>
           </div>
         </SettingsRow>
-      </SettingsSection>
-
-      <SettingsSection :title="tr('局域网共享')">
         <SettingsRow
           :title="tr('局域网连接')"
           :description="tr('允许同一网络的其他设备使用本机代理')"
@@ -523,47 +503,47 @@ void props
         <template v-if="lanOn">
           <div class="srow srow-info nested" data-testid="lan-block">
             <div class="srow-main">
-              <span class="srow-title">{{ tr('在其他设备上填写') }}</span>
-              <span class="srow-desc lan-addresses">
+              <span class="lan-addresses" role="group" :aria-label="tr('在其他设备上填写')">
                 <button
                   v-if="lanAddress"
                   type="button"
-                  class="copy-chip mono"
+                  class="lan-endpoint mono"
                   :title="tr('复制')"
+                  :aria-label="tr('复制 {0}', { 0: lanAddress + ':' + effectiveMixedPort })"
                   data-testid="lan-address"
                   @click="copyLanAddress"
-                >{{ lanAddress }}:{{ lanPort }}<Icon name="copy" :size="12" /></button>
-                <span v-else>{{ tr('本机局域网 IP 与端口') }} {{ lanPort }}</span>
+                >{{ lanAddress }}:{{ effectiveMixedPort }}<Icon name="copy" :size="12" /></button>
+                <span v-else>{{ tr('本机局域网 IP 与端口') }} {{ effectiveMixedPort }}</span>
                 <button
                   type="button"
-                  class="copy-chip lan-refresh"
+                  class="icon-btn sm lan-refresh"
                   :disabled="lanRefreshing"
                   :title="tr('刷新局域网地址')"
                   :aria-label="tr('刷新局域网地址')"
                   data-testid="lan-refresh"
                   @click="refreshLanAddress"
-                ><Icon name="refresh" :size="12" />{{ tr('刷新地址') }}</button>
+                ><Icon name="refresh" :size="15" :class="{ spin: lanRefreshing }" /></button>
                 <button
                   type="button"
-                  class="copy-chip lan-qr-btn"
+                  class="lan-qr-btn"
+                  :aria-label="tr('扫码配置局域网代理')"
                   :title="tr('扫码配置局域网代理')"
                   data-testid="lan-qr-open"
                   @click="openLanQr"
-                ><Icon name="grid" :size="12" />{{ tr('扫码配置') }}</button>
-                <span v-for="extra in lanExtraPorts" :key="extra.label" class="copy-chip static mono" data-testid="lan-extra-address">
+                >{{ tr('扫码配置') }}</button>
+                <span v-for="extra in lanExtraPorts" :key="extra.label" class="lan-endpoint mono" data-testid="lan-extra-address">
                   {{ extra.label }} {{ lanAddress ?? tr('本机局域网 IP') }}:{{ extra.port }}
                 </span>
               </span>
               <details class="lan-guide" data-testid="lan-guide">
                 <summary class="lan-guide-summary">
-                  <Icon name="info" :size="13" />
                   <span>{{ tr('使用步骤（含手机热点共享）') }}</span>
                   <Icon name="chevron-down" :size="13" class="lan-guide-chevron" />
                 </summary>
                 <ol class="lan-guide-steps">
                   <li>{{ tr('保持 Billow 已连接，并开启上方“局域网连接”。') }}</li>
                   <li>{{ tr('让其他设备连上同一 Wi-Fi，或连接本机开启的个人热点（开启热点后可点“刷新地址”重新获取热点 IP）。') }}</li>
-                  <li>{{ tr('在其他设备的 Wi-Fi / 网络代理设置中选择“手动代理（HTTP / SOCKS5）”，服务器填 {0}，端口填 {1}；若开启了访问认证，一并填写用户名和密码。', { 0: lanAddress ?? tr('上方局域网 IP'), 1: lanPort }) }}</li>
+                  <li>{{ tr('在其他设备的 Wi-Fi / 网络代理设置中选择“手动代理（HTTP / SOCKS5）”，服务器填 {0}，端口填 {1}；若开启了访问认证，一并填写用户名和密码。', { 0: lanAddress ?? tr('上方局域网 IP'), 1: effectiveMixedPort }) }}</li>
                 </ol>
                 <p class="lan-guide-note">
                   {{
@@ -579,8 +559,7 @@ void props
             nav
             nested
             :title="tr('访问控制')"
-            :value="lanSummary"
-            :badge="settings.lan_auth.length ? tr('已开启') : undefined"
+            :description="lanSummary"
             setting="lan-access"
             data-testid="open-lan-access"
             @open="openLan"
@@ -598,8 +577,8 @@ void props
       <SettingsSection
         collapsible
         :open="clashCount > 0"
-        :customized="networkAdvancedCount > 0 || clashCount > 0"
-        :title="networkAdvancedTitle"
+        :warning="clashCount ? tr('端口冲突') : undefined"
+        :custom-count="networkAdvancedCount"
         :summary="networkAdvancedSummary"
         data-testid="network-advanced"
       >
@@ -616,7 +595,7 @@ void props
           data-testid="open-extra-ports"
           @open="openNet"
         />
-        <SettingsRow :title="'IPv6'" :badge="settings.ipv6 != null ? overridden : undefined" setting="ipv6">
+        <SettingsRow title="IPv6" :badge="settings.ipv6 != null ? overridden : undefined" setting="ipv6">
           <Toggle :model-value="effective('ipv6')" :busy="busy" label="IPv6" @update:model-value="(on) => save({ ipv6: on })" />
         </SettingsRow>
         <SettingsRow
@@ -679,7 +658,7 @@ void props
     <div class="form-stack">
       <div class="field">
         <span>{{ tr('访问认证') }}</span>
-        <div class="field-pair">
+        <div class="field-pair lan-credentials">
           <input
             v-model="lanUser"
             class="input"
@@ -800,7 +779,7 @@ void props
   <Modal
     :open="lanQrOpen"
     :title="tr('局域网代理扫码配置')"
-    :subtitle="tr('同一局域网或热点下的其他设备可扫码快速填入代理地址')"
+    :subtitle="tr('请用同一网络或热点下的设备扫码')"
     @close="lanQrOpen = false"
   >
     <div class="lan-qr-body" data-testid="lan-qr-modal">
@@ -826,51 +805,23 @@ void props
       <div v-else class="lan-qr-stage">
         <div class="lan-qr-frame" data-testid="lan-qr-svg">
           <span v-if="lanQrBusy" class="spinner sm" aria-hidden="true" />
-          <svg
-            v-else-if="lanQrSize > 0 && lanQrPath"
-            class="lan-qr-code"
-            :viewBox="`0 0 ${lanQrSize} ${lanQrSize}`"
-            shape-rendering="crispEdges"
-            role="img"
-            :aria-label="lanQrUri"
-          >
-            <rect width="100%" height="100%" fill="#ffffff" />
-            <path :d="lanQrPath" fill="#000000" />
-          </svg>
+          <QrPreview v-else-if="lanQrSize > 0 && lanQrPath" :size="lanQrSize" :path="lanQrPath" :label="lanQrUri ?? ''" />
         </div>
-        <div class="lan-qr-uri-row">
+        <button
+          type="button"
+          class="lan-qr-uri-row"
+          data-testid="lan-qr-copy"
+          :aria-label="tr('复制 {0}', { 0: lanQrUri ?? '' })"
+          @click="copyLanQrUri"
+        >
           <code class="mono small lan-qr-uri" data-testid="lan-qr-uri">{{ lanQrUri }}</code>
-          <button
-            type="button"
-            class="btn sm"
-            data-testid="lan-qr-copy"
-            @click="copyLanQrUri"
-          >
-            <Icon name="copy" :size="13" />{{ tr('复制') }}
-          </button>
-        </div>
-        <dl class="lan-qr-params small">
-          <div>
-            <dt>{{ tr('服务器') }}</dt>
-            <dd class="mono">{{ lanAddress }}</dd>
-          </div>
-          <div>
-            <dt>{{ tr('端口') }}</dt>
-            <dd class="mono">{{ lanPort }}</dd>
-          </div>
-          <div>
-            <dt>{{ tr('协议') }}</dt>
-            <dd class="mono">{{ lanQrScheme.toUpperCase() }}</dd>
-          </div>
-        </dl>
+          <Icon name="copy" :size="15" />
+        </button>
         <p v-if="settings.lan_auth.length" class="wifi-scene-note muted small" data-testid="lan-qr-auth-note">
           <Icon name="lock" :size="13" /><span>{{ tr('已开启局域网访问认证，其他设备连接时请同时填写用户名与密码。') }}</span>
         </p>
       </div>
     </div>
-    <template #footer>
-      <button type="button" class="btn primary" @click="lanQrOpen = false">{{ tr('完成') }}</button>
-    </template>
   </Modal>
 </template>
 
@@ -911,54 +862,41 @@ void props
 .lan-qr-frame {
   display: grid;
   place-items: center;
-  width: 212px;
-  height: 212px;
-  padding: 10px;
-  border-radius: 14px;
-  background: #ffffff;
-  border: 1px solid var(--card-border);
-  box-shadow: var(--shadow-sm);
-}
-.lan-qr-code {
-  width: 100%;
-  height: 100%;
-  display: block;
+  width: min(224px, 100%);
+  aspect-ratio: 1;
 }
 .lan-qr-uri-row {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 8px;
-  width: 100%;
-  padding: 8px 10px;
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
-  border: 1px solid var(--card-border);
+  max-width: 100%;
+  min-height: var(--control-h);
+  color: var(--accent-ink);
+}
+.lan-qr-uri-row:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 .lan-qr-uri {
-  flex: 1;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.lan-credentials {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.lan-credentials .input,
+.lan-credentials .input-with-action {
   min-width: 0;
-  overflow-wrap: anywhere;
-  user-select: text;
 }
-.lan-qr-params {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  width: 100%;
-  margin: 0;
-  padding: 10px 12px;
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
-  border: 1px solid var(--card-border-subtle);
+@media (max-width: 355px) {
+  .lan-credentials {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
-.lan-qr-params dt {
-  color: var(--text-3);
-  font-size: var(--text-xs);
-}
-.lan-qr-params dd {
-  margin: 2px 0 0;
-  color: var(--text);
-  overflow-wrap: anywhere;
-  user-select: text;
+@media (pointer: coarse) {
+  .lan-qr-uri-row {
+    min-height: var(--touch-min);
+  }
 }
 </style>

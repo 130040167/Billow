@@ -1,6 +1,8 @@
-<script setup lang="ts">import { tr } from '../lib/i18n'
-
+<script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { tr } from '../lib/i18n'
+import { nodeNameTails, splitNodeName } from '../lib/ui/nodeName'
+import NodeNameParts from './NodeNameParts.vue'
 import { useWindowedRows } from '../lib/ui/windowedRows'
 import { registerLayer } from '../lib/ui/focus'
 import GroupIcon from './GroupIcon.vue'
@@ -34,8 +36,17 @@ const props = defineProps<{
    */
   sheet?: boolean
   size?: 'sm'
+  /** Keep distinguishing suffixes visible when selecting a proxy or Tailscale node. */
+  nodeNames?: boolean
+  /** A trailing jump menu keeps its short trigger label even when a value is selected. */
+  triggerLabel?: string
+  /** Keep search available even for a short list of long names. */
+  searchPlaceholder?: string
 }>()
-const emit = defineEmits<{ 'update:modelValue': [value: string | number] }>()
+const emit = defineEmits<{
+  'update:modelValue': [value: string | number]
+  choose: [value: string | number]
+}>()
 
 const SEARCH_THRESHOLD = 8
 const open = ref(false)
@@ -55,7 +66,12 @@ const listId = useId()
 let releaseLayer: (() => void) | null = null
 
 const current = computed(() => props.options.find((option) => option.value === props.modelValue) ?? null)
-const searchable = computed(() => props.options.length > SEARCH_THRESHOLD)
+const nodeTail = computed(() => nodeNameTails(props.options.map((option) => option.label)))
+function nameParts(name: string, search = '') {
+  return splitNodeName(name, nodeTail.value(name, props.sheet ? 6 : 9), search)
+}
+
+const searchable = computed(() => Boolean(props.searchPlaceholder) || props.options.length > SEARCH_THRESHOLD)
 const visibleOptions = computed(() => {
   const needle = filterQuery.value.trim().toLowerCase()
   if (!needle) return props.options
@@ -114,15 +130,17 @@ function updatePosition() {
   const placeAbove = spaceBelow < 280 && spaceAbove > spaceBelow
   flipAbove.value = placeAbove
 
-  const minWidth = Math.max(Math.round(rect.width), 172)
+  const minWidth = Math.min(vw - margin * 2, Math.max(Math.round(rect.width), props.triggerLabel ? 312 : 172))
   const maxWidth = Math.min(Math.max(minWidth, 380), vw - margin * 2)
-  const left = Math.max(margin, Math.min(Math.round(rect.left), vw - minWidth - margin))
+  const anchor = props.triggerLabel ? rect.right - minWidth : rect.left
+  const left = Math.max(margin, Math.min(Math.round(anchor), vw - minWidth - margin))
   const rawAvailable = Math.max(0, (placeAbove ? spaceAbove : spaceBelow) - gap)
   const availableSpace = Math.min(340, Math.max(88, rawAvailable))
   const chrome = searchable.value ? 48 : 12
   const listMaxHeight = Math.max(56, Math.min(280, availableSpace - chrome))
 
   popoverStyle.value = {
+    ...(props.triggerLabel && { width: `${minWidth}px` }),
     minWidth: `${minWidth}px`,
     maxWidth: `${maxWidth}px`,
     maxHeight: `${Math.round(availableSpace)}px`,
@@ -143,7 +161,7 @@ async function scrollActiveIntoView() {
     reveal(activeIndex.value)
     await nextTick()
   }
-  activeOptionElement()?.scrollIntoView?.({ block: 'nearest' })
+  activeOptionElement()?.scrollIntoView?.({ block: props.triggerLabel && props.sheet ? 'center' : 'nearest' })
 }
 
 function resolveSheetInitialFocus(): HTMLElement | null | undefined {
@@ -185,6 +203,7 @@ function choose(option: SelectOption) {
   const changed = option.value !== props.modelValue
   closePopover(true)
   if (changed) emit('update:modelValue', option.value)
+  emit('choose', option.value)
 }
 
 function moveActive(delta: number) {
@@ -203,6 +222,7 @@ function onTriggerKeydown(event: KeyboardEvent) {
 }
 
 function onPopoverKeydown(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return
   if (event.key === 'ArrowDown') {
     event.preventDefault()
     moveActive(1)
@@ -233,6 +253,7 @@ function onPopoverKeydown(event: KeyboardEvent) {
 }
 
 function onSheetKeydown(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return
   const count = visibleOptions.value.length
   if (!count) return
   const inSearch = event.target === sheetSearchRef.value
@@ -336,18 +357,23 @@ onBeforeUnmount(detachDesktopListeners)
 </script>
 
 <template>
-  <template v-if="sheet">
-    <button
-      ref="triggerRef"
-      type="button"
-      class="input select-trigger"
-      :class="[size, { open }]"
-      aria-haspopup="dialog"
-      :aria-expanded="open"
-      :aria-label="`${label}：${current?.label ?? tr('未选择')}`"
-      v-bind="$attrs"
-      @click="openPopover"
-    >
+  <button
+    ref="triggerRef"
+    type="button"
+    :role="sheet ? undefined : 'combobox'"
+    class="input select-trigger"
+    :class="[size, { open }]"
+    :aria-haspopup="sheet ? 'dialog' : 'listbox'"
+    :aria-expanded="open"
+    :aria-controls="!sheet && open ? listId : undefined"
+    :aria-activedescendant="sheet ? undefined : activeOptionId"
+    :aria-label="triggerLabel ? label : `${label}：${current?.label ?? tr('未选择')}`"
+    v-bind="$attrs"
+    @click="toggle"
+    @keydown="onTriggerKeydown"
+  >
+    <span v-if="triggerLabel" class="select-trigger-text">{{ triggerLabel }}</span>
+    <template v-else>
       <GroupIcon
         v-if="current && (current.groupIcon !== undefined || current.groupType)"
         :icon="current.groupIcon"
@@ -356,36 +382,50 @@ onBeforeUnmount(detachDesktopListeners)
         class="select-option-icon"
       />
       <Icon v-else-if="current?.icon" :name="current.icon" :size="15" class="select-option-glyph" />
-      <span class="select-trigger-text">{{ current?.label ?? tr('未选择') }}</span>
+      <span v-if="nodeNames && current" class="select-trigger-text select-node-label" :title="current.label">
+        <NodeNameParts :parts="nameParts(current.label)" />
+      </span>
+      <span v-else class="select-trigger-text">{{ current?.label ?? tr('未选择') }}</span>
       <span v-if="current?.hint" class="select-trigger-hint mono">{{ current.hint }}</span>
-      <Icon name="chevron-down" :size="14" class="select-chevron" />
-    </button>
-    <Modal :open="open" :title="label" :initial-focus="resolveSheetInitialFocus" @close="closePopover(false)">
-      <div class="select-sheet-body" @keydown="onSheetKeydown">
-        <div v-if="searchable" class="search">
-          <Icon name="search" :size="15" />
-          <input
-            ref="sheetSearchRef"
-            v-model="filterQuery"
-            type="search"
-            role="combobox"
-            aria-autocomplete="list"
-            :aria-expanded="open"
-            :aria-controls="listId"
-            :aria-activedescendant="activeOptionId"
-            :placeholder="tr('搜索选项…')"
-            :aria-label="tr('筛选选项')"
-            data-testid="select-sheet-search"
-          />
-          <button
-            v-if="filterQuery"
-            type="button"
-            class="icon-btn sm"
-            :aria-label="tr('清空')"
-            @click="filterQuery = ''"
-          >
-            <Icon name="x" :size="13" />
-          </button>
+    </template>
+    <Icon name="chevron-down" :size="14" class="select-chevron" />
+  </button>
+
+  <template v-if="sheet">
+    <Modal
+      :open="open"
+      :title="label"
+      :detent="triggerLabel && options.length > SEARCH_THRESHOLD ? 'tall' : 'auto'"
+      :initial-focus="resolveSheetInitialFocus"
+      @close="closePopover(false)"
+    >
+      <div class="select-sheet-body" :class="{ 'jump-sheet': triggerLabel }" @keydown="onSheetKeydown">
+        <div v-if="searchable" class="sheet-search">
+          <div class="search">
+            <Icon name="search" :size="15" />
+            <input
+              ref="sheetSearchRef"
+              v-model="filterQuery"
+              type="search"
+              role="combobox"
+              aria-autocomplete="list"
+              :aria-expanded="open"
+              :aria-controls="listId"
+              :aria-activedescendant="activeOptionId"
+              :placeholder="searchPlaceholder || tr('搜索选项…')"
+              :aria-label="searchPlaceholder || tr('筛选选项')"
+              data-testid="select-sheet-search"
+            />
+            <button
+              v-if="filterQuery"
+              type="button"
+              class="icon-btn sm"
+              :aria-label="tr('清空')"
+              @click="filterQuery = ''"
+            >
+              <Icon name="x" :size="13" />
+            </button>
+          </div>
         </div>
         <div :id="listId" ref="sheetListRef" class="option-list" :class="{ windowed }" role="listbox" :aria-label="label">
           <div v-if="before" class="window-spacer" aria-hidden="true" :style="{ height: `${before}px` }" />
@@ -413,7 +453,10 @@ onBeforeUnmount(detachDesktopListeners)
               class="select-option-icon"
             />
             <Icon v-else-if="option.icon" :name="option.icon" :size="16" class="select-option-glyph" />
-            <span class="option-label">{{ option.label }}</span>
+            <span v-if="nodeNames" class="option-label select-node-label" :title="option.label">
+              <NodeNameParts :parts="nameParts(option.label, filterQuery)" />
+            </span>
+            <span v-else class="option-label">{{ option.label }}</span>
             <span v-if="option.hint" class="option-hint" :title="option.hint">{{ option.hint }}</span>
             <Icon v-if="option.value === modelValue" name="check" :size="18" :stroke="2.4" class="option-check" />
           </button>
@@ -425,34 +468,6 @@ onBeforeUnmount(detachDesktopListeners)
   </template>
 
   <template v-else>
-    <button
-      ref="triggerRef"
-      type="button"
-      role="combobox"
-      class="input select-trigger"
-      :class="[size, { open }]"
-      aria-haspopup="listbox"
-      :aria-expanded="open"
-      :aria-controls="open ? listId : undefined"
-      :aria-activedescendant="activeOptionId"
-      :aria-label="`${label}：${current?.label ?? tr('未选择')}`"
-      v-bind="$attrs"
-      @click="toggle"
-      @keydown="onTriggerKeydown"
-    >
-      <GroupIcon
-        v-if="current && (current.groupIcon !== undefined || current.groupType)"
-        :icon="current.groupIcon"
-        :type="current.groupType"
-        :size="18"
-        class="select-option-icon"
-      />
-      <Icon v-else-if="current?.icon" :name="current.icon" :size="15" class="select-option-glyph" />
-      <span class="select-trigger-text">{{ current?.label ?? tr('未选择') }}</span>
-      <span v-if="current?.hint" class="select-trigger-hint mono">{{ current.hint }}</span>
-      <Icon name="chevron-down" :size="14" class="select-chevron" />
-    </button>
-
     <Teleport to="body">
       <div
         v-if="open"
@@ -476,8 +491,8 @@ onBeforeUnmount(detachDesktopListeners)
             :aria-expanded="open"
             :aria-controls="listId"
             :aria-activedescendant="activeOptionId"
-            :placeholder="tr('搜索选项…')"
-            :aria-label="tr('筛选下拉选项')"
+            :placeholder="searchPlaceholder || tr('搜索选项…')"
+            :aria-label="searchPlaceholder || tr('筛选下拉选项')"
             data-testid="select-search"
           />
           <button
@@ -518,7 +533,10 @@ onBeforeUnmount(detachDesktopListeners)
               class="select-option-icon"
             />
             <Icon v-else-if="option.icon" :name="option.icon" :size="15" class="select-option-glyph" />
-            <span class="select-option-label" :title="option.label">{{ option.label }}</span>
+            <span v-if="nodeNames" class="select-option-label select-node-label" :title="option.label">
+              <NodeNameParts :parts="nameParts(option.label, filterQuery)" />
+            </span>
+            <span v-else class="select-option-label" :title="option.label">{{ option.label }}</span>
             <span v-if="option.hint" class="select-option-hint mono" :title="option.hint">{{ option.hint }}</span>
           </button>
           <div v-if="after" class="window-spacer" aria-hidden="true" :style="{ height: `${after}px` }" />
@@ -528,3 +546,21 @@ onBeforeUnmount(detachDesktopListeners)
     </Teleport>
   </template>
 </template>
+
+<style scoped>
+.jump-sheet .sheet-search {
+  position: sticky;
+  z-index: 1;
+  top: -8px;
+  margin: -8px -16px 0;
+  padding: 8px 16px;
+  background: var(--overlay-surface);
+}
+.jump-sheet .option-row {
+  scroll-margin-top: 56px;
+}
+.select-node-label {
+  display: flex;
+  min-width: 0;
+}
+</style>

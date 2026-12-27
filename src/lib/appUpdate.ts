@@ -66,6 +66,7 @@ export function createAppUpdater(driver: UpdateDriver) {
   const downloaded = ref(0)
   const total = ref<number | null>(null)
   const busy = computed(() => ['checking', 'downloading', 'installing'].includes(status.value))
+  const needsAction = computed(() => status.value === 'ready' || (Boolean(offer.value) && !busy.value))
   let generation = 0
   let checking: Promise<void> | null = null
   let installing = false
@@ -170,5 +171,5 @@ export function createAppUpdater(driver: UpdateDriver) {
     status.value = 'idle'
   }
 
-  return { status, offer, error, downloaded, total, busy, automatic, setAutomatic, checkAutomatically, check, install, restart, stop }
+  return { status, offer, error, downloaded, total, busy, needsAction, automatic, setAutomatic, checkAutomatically, check, install, restart, stop }
 }

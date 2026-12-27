@@ -249,7 +249,8 @@ async function startVite(port) {
   const server = await createServer({
     root: ROOT,
     logLevel: 'error',
-    server: { port: port || 0, strictPort: false, host: '127.0.0.1' },
+    // A reload in the middle of a long matrix loses the active dialog and fixture.
+    server: { port: port || 0, strictPort: false, host: '127.0.0.1', hmr: false, watch: null },
   })
   await server.listen()
   const address = server.httpServer?.address()
@@ -496,7 +497,7 @@ async function openTools(page, variant) {
 const SCREEN_ACTIONS = {
   home: (page) => withStore(page, (store) => store.go('home')),
   proxies: (page) => withStore(page, (store) => store.go('proxies')),
-  profiles: (page) => withStore(page, (store) => store.go('profiles')),
+  profiles: openSubscriptions,
   connections: (page, variant) => goToolPage(page, variant, 'connections'),
   logs: (page, variant) => goToolPage(page, variant, 'logs'),
   rules: (page, variant) => goToolPage(page, variant, 'rules'),
@@ -546,7 +547,7 @@ const SCREEN_ACTIONS = {
     await settle(page, 600)
   },
   'add-profile': async (page) => {
-    await withStore(page, (store) => store.go('profiles'))
+    await openSubscriptions(page)
     await openByClick(page, '[data-testid="add-profile"]', '.modal')
   },
   'proxies-menu': async (page) => {
@@ -554,11 +555,11 @@ const SCREEN_ACTIONS = {
     await openByClick(page, '[data-testid="proxies-more-trigger"]', '.menu')
   },
   'profiles-menu': async (page) => {
-    await withStore(page, (store) => store.go('profiles'))
+    await openSubscriptions(page)
     await openByClick(page, '[data-testid="profiles-more-trigger"]', '.menu')
   },
   'profile-card-menu': async (page) => {
-    await withStore(page, (store) => store.go('profiles'))
+    await openSubscriptions(page)
     await openByClick(page, '[data-menu-trigger]', '.menu')
   },
   palette: async (page) => {
@@ -655,8 +656,16 @@ async function openCustomNodes(page) {
   await settle(page, 400)
 }
 
-async function openProfilesMenuItem(page, item, opened) {
+/** A previous custom-nodes screen can leave the other tab selected. */
+async function openSubscriptions(page) {
   await withStore(page, (store) => store.go('profiles'))
+  await page.waitForSelector('.page.profiles', { timeout: 5000 })
+  const tab = page.locator('[data-testid="profiles-tab-subscriptions"][aria-selected="false"]')
+  if (await tab.isVisible()) await tab.click()
+}
+
+async function openProfilesMenuItem(page, item, opened) {
+  await openSubscriptions(page)
   await openByClick(page, '[data-testid="profiles-more-trigger"]', '.menu')
   await page.evaluate((id) => document.querySelector(`[data-testid="${id}"]`).click(), item)
   await page.waitForSelector(`[data-testid="${opened}"]`, { timeout: 5000 })
@@ -671,9 +680,10 @@ async function openWebdavBackups(page) {
     await page.fill('[data-testid="webdav-url"]', 'https://dav.example.com/billow')
     await page.fill('[data-testid="webdav-username"]', 'demo')
     await page.fill('[data-testid="webdav-password"]', 'demo')
-    await page.evaluate(() => document.querySelector('[data-testid="webdav-test"]').click())
-    await page.waitForSelector('[data-testid="webdav-summary"]', { timeout: 5000 })
-    await page.evaluate(() => document.querySelector('[data-testid="webdav-upload"]').click())
+    await page.getByTestId('webdav-test').click({ timeout: 5000 })
+    // The account summary appears while the first backup list is loading.
+    // Wait for upload to be actionable before creating the demo backup.
+    await page.getByTestId('webdav-upload').click({ timeout: 5000 })
   }
   await page.waitForSelector('[data-testid="webdav-restore"]', { timeout: 5000 })
   await settle(page, 400)
@@ -848,7 +858,7 @@ async function checkTrafficReturn(page) {
 function readNodeCards(page) {
   return page.evaluate(() => {
     const grid = document.querySelector('[data-group-card="节点选择"] .nodes')
-    const shown = (piece) => {
+    const shown = (piece, title) => {
       const box = piece.getBoundingClientRect()
       const walker = document.createTreeWalker(piece, NodeFilter.SHOW_TEXT)
       let text = ''
@@ -859,38 +869,79 @@ function readNodeCards(page) {
           range.setStart(node, index)
           range.setEnd(node, index + 1)
           const rect = range.getBoundingClientRect()
-          if (rect.right <= box.right + 0.5 && rect.bottom <= box.bottom + 4) text += node.data[index]
+          if (rect.right <= Math.min(box.right, title.right) + 0.5 && rect.bottom <= Math.min(box.bottom, title.bottom) + 2) text += node.data[index]
         }
       }
       return text
     }
     return {
       columns: getComputedStyle(grid).gridTemplateColumns.split(' ').length,
-      cards: [...grid.querySelectorAll('.node')].filter((card) => card.dataset.node.startsWith('【KLM】')).map((card) => {
+      cards: [...grid.querySelectorAll('.node')].filter((card) => card.dataset.node.includes('实验性')).map((card) => {
         const pieces = [...card.querySelectorAll('.node-name-head, .node-name-tail')]
-        const style = getComputedStyle(card)
+        const label = card.querySelector('.node-name')
+        const title = label.getBoundingClientRect()
+        const bounds = card.getBoundingClientRect()
+        const stacked = grid.classList.contains('stacked')
+        const dense = grid.classList.contains('dense')
+        const inset = parseFloat(getComputedStyle(dense ? label : card)[dense ? 'left' : 'paddingLeft'])
+        const delay = card.querySelector('.delay:not(.untested)')
+        const delayRange = document.createRange()
+        if (delay) delayRange.selectNodeContents(delay)
+        const controls = card.querySelectorAll('.node-meta, .delay, .node-fav, .node-more, .node-insecure, .node-open-auto')
+        const overlap = [...controls].some((control) => {
+          const box = control.getBoundingClientRect()
+          return Math.min(title.right, box.right) - Math.max(title.left, box.left) > 0.5
+            && Math.min(title.bottom, box.bottom) - Math.max(title.top, box.top) > 0.5
+        })
         return {
           name: card.dataset.node,
-          text: pieces.map(shown).join('…'),
-          cut: pieces.some((piece) => piece.scrollWidth > piece.clientWidth),
-          // Room lost to buttons nobody sees.
-          lost: Math.round(card.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - card.querySelector('.node-select').getBoundingClientRect().width),
+          text: pieces.map((piece) => shown(piece, title)).join(''),
+          provider: card.querySelector('.node-provider')?.textContent,
+          dense,
+          overlap,
+          outside: title.left < bounds.left || title.right > bounds.right || title.top < bounds.top || title.bottom > bounds.bottom,
+          lines: Math.round(title.height / parseFloat(getComputedStyle(label).lineHeight)),
+          measured: Boolean(delay),
+          wrappedDelay: Boolean(delay && delayRange.getClientRects().length > 1),
+          stacked,
+          lost: Math.round(card.clientWidth - 2 * inset - title.width),
         }
       }),
     }
   })
 }
 
-/** Every shown name is unique, and on desktop the name has the whole card. */
-async function checkNodeNames(page, at, desktop) {
+/** Read both ends of the long fixture, including the pair that only differs past line two. */
+async function checkNodeNames(page, at, stacked, measured = false) {
   const { cards } = await readNodeCards(page)
+  await page.evaluate(() => {
+    const grid = document.querySelector('[data-group-card="节点选择"] .nodes')
+    const style = getComputedStyle(grid)
+    const cols = style.gridTemplateColumns.split(' ').length
+    const stride = parseFloat(style.getPropertyValue('--node-height')) + parseFloat(style.rowGap)
+    const main = grid.closest('.main')
+    main.scrollTop += grid.getBoundingClientRect().top - main.getBoundingClientRect().top + Math.floor(88 / cols) * stride
+  })
+  await settle(page, 150)
+  cards.push(...(await readNodeCards(page)).cards)
+  await scrollTop(page)
+  await settle(page, 150)
   const found = []
-  if (cards.length < 10) found.push(`long names: ${at}: only ${cards.length} cards`)
+  if (new Set(cards.map((card) => card.name)).size < 10) found.push(`long names: ${at}: only ${cards.length} cards`)
+  if (cards.filter((card) => card.name.includes('Dedicated Line')).length < 2) found.push(`long names: ${at}: missing the longest pair`)
+  if (measured && !cards.some((card) => card.measured)) found.push(`long names: ${at}: missing latency results`)
   const seen = new Map()
+  const sources = new Map(await withStore(page, (store) =>
+    store.snapshot.value.node_catalog.find((group) => group.name === '节点选择').nodes
+      .filter((node) => node.provider_name).map((node) => [node.name, node.provider_name])))
+  if (!sources.size) found.push(`long names: ${at}: no provider data to check`)
   for (const card of cards) {
-    if (seen.has(card.text)) found.push(`long names: ${at}: "${seen.get(card.text)}" and "${card.name}" both read "${card.text}"`)
+    if (seen.has(card.text) && seen.get(card.text) !== card.name) found.push(`long names: ${at}: "${seen.get(card.text)}" and "${card.name}" both read "${card.text}"`)
     seen.set(card.text, card.name)
-    if (desktop && card.lost > 1) found.push(`long names: ${at}: hidden buttons take ${card.lost}px from "${card.name}"`)
+    if (card.stacked !== stacked || card.overlap || card.outside || card.wrappedDelay || !card.text || card.lines !== 1) found.push(`long names: ${at}: invalid layout ${JSON.stringify(card)}`)
+    if (stacked && card.lost > 1) found.push(`long names: ${at}: hidden buttons take ${card.lost}px from "${card.name}"`)
+    if (stacked && card.text.match(/\d+/)?.[0] !== card.name.match(/\d+/)[0]) found.push(`long names: ${at}: missing number of "${card.name}"`)
+    if (card.provider !== (card.dense && card.measured ? undefined : sources.get(card.name))) found.push(`long names: ${at}: incorrect provider on "${card.name}"`)
   }
   return found.slice(0, 5)
 }
@@ -903,7 +954,8 @@ async function checkNodeHover(page, at) {
     const card = document.querySelector(`[data-group-card="节点选择"] [data-node="${value}"]`)
     const boxes = [...card.querySelectorAll('.node-name-head, .node-name-tail, .node-meta')].map((piece) => {
       const box = piece.getBoundingClientRect()
-      return [box.left, box.width].map((side) => Math.round(side * 10) / 10)
+      const parent = card.getBoundingClientRect()
+      return [box.left - parent.left, box.top - parent.top, box.width, box.height].map((side) => Math.round(side * 10) / 10)
     })
     const buttons = [...card.querySelectorAll('.node-fav, .delay')].map((button) => {
       const box = button.getBoundingClientRect()
@@ -944,12 +996,38 @@ async function checkLongNames(page, variant) {
     await press(page, 'proxies-more-trigger')
     await press(page, id)
   }
+  const tested = async () => {
+    await withStore(page, async (store) => {
+      await store.testGroup('节点选择')
+      for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
+    })
+    await settle(page, 300)
+    found.push(...await checkNodeNames(page, 'after latency test', true, true))
+  }
   if (!isDesktopForm(variant.form)) {
-    found.push(...await checkNodeNames(page, 'phone list', false))
+    found.push(...await checkNodeNames(page, 'phone list', true))
     await toggle('toggle-dense')
     const { columns } = await readNodeCards(page)
     if (columns !== 2) found.push(`long names: phone grid has ${columns} columns instead of 2`)
-    found.push(...await checkNodeNames(page, 'phone grid', false))
+    found.push(...await checkNodeNames(page, 'phone grid', true))
+    const name = (await readNodeCards(page)).cards[0].name
+    const favorite = () => withStore(page, (store, node) => store.toggleFavoriteNode('节点选择', node), name)
+    await favorite()
+    await tested()
+    const tile = page.locator(`[data-group-card="节点选择"] [data-node="${name}"]`)
+    await tile.scrollIntoViewIfNeeded()
+    const reachable = await tile.evaluate((card) =>
+      ['.node-name', '.node-fav', '.delay', '.node-more'].every((selector) => {
+        const item = card.querySelector(selector)
+        if (!item) return false
+        const box = item.getBoundingClientRect()
+        const target = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+        return box.width > 0 && item.contains(target)
+      }))
+    if (!reachable) found.push('long names: cannot reach a tested favourite and its actions in the phone grid')
+    await favorite()
+    await toggle('toggle-dense')
+    found.push(...await checkNodeNames(page, 'phone list after latency test', true, true))
     return found
   }
   const original = page.viewportSize()
@@ -962,7 +1040,7 @@ async function checkLongNames(page, variant) {
       await settle(page, 200)
       const { columns } = await readNodeCards(page)
       const at = `${width}px ${tier}`
-      if (width < 1920 ? columns !== 2 : columns <= 2) found.push(`long names: ${at}: ${columns} columns`)
+      if (width === 1920 ? columns < 3 : columns !== 2) found.push(`long names: ${at}: ${columns} columns`)
       found.push(...await checkNodeNames(page, at, true))
     }
     found.push(...await checkNodeHover(page, `${width}px`))
@@ -985,9 +1063,9 @@ async function checkLongNames(page, variant) {
     else delete document.documentElement.dataset.density
   }, density)
   await toggle('node-view-list')
-  found.push(...await checkNodeNames(page, 'list', true), ...await checkNodeHover(page, 'list'))
+  found.push(...await checkNodeNames(page, 'list', false), ...await checkNodeHover(page, 'list'))
   await toggle('node-view-card')
-  await withStore(page, (store) => { for (const toast of [...store.toasts.value]) store.dismissToast(toast.id) })
+  await tested()
   return found
 }
 
@@ -1097,7 +1175,7 @@ async function shootVariant(browser, baseUrl, name, variant, screens, outDir, ar
   const errors = []
   page.on('pageerror', (error) => errors.push(error.message))
   const load = async (demo) => {
-    await page.goto(pageUrl(baseUrl, variant.form, demo), { waitUntil: 'domcontentloaded' })
+    await page.goto(pageUrl(baseUrl, variant.form, demo), { waitUntil: 'domcontentloaded', timeout: 60000 })
     await page.waitForSelector('.shell .main', { timeout: 20000 })
     await settle(page, 600)
     await withStore(page, async (store, { theme, lang, offline }) => {

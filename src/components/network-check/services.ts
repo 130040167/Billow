@@ -58,8 +58,14 @@ const ONE_CHECK_MS = 60_000
 /** The time of day while it is unambiguous; older results say how long ago instead. */
 export const clock = (at: number) => (Date.now() - at < 12 * 3_600_000 ? formatClock(at) : formatRelative(at))
 
+/** Keep an old or different exit alongside its result, even after the user switches nodes. */
+function exitInHeader(exit: CheckExit | null | undefined, header: CheckExit | null) {
+  return Boolean(exit && header && exit.name === header.name && (!exit.ip || exit.ip === header.ip))
+}
+
 /** `12:30:05 · Group · Node · IP` */
-export function measuredText(at: number, exit: CheckExit | null): string {
+export function measuredText(at: number, exit: CheckExit | null, header: CheckExit | null = null): string {
+  if (at && exitInHeader(exit, header)) return clock(at)
   return at ? [clock(at), exit?.name, exit?.ip].filter(Boolean).join(' · ') : ''
 }
 
@@ -67,7 +73,7 @@ const resultsOf = (runs: readonly ServiceRun[]) =>
   runs.flatMap((run) => run.services.flatMap((id) => run.items[id] ?? [])).filter(isMeasured)
 
 /** One line for all results; results of separate checks give the time span and never borrow one another's exit. */
-export function provenance(runs: readonly ServiceRun[]): { text: string; mixed: boolean } {
+export function provenance(runs: readonly ServiceRun[], header: CheckExit | null = null): { text: string; mixed: boolean } {
   const items = resultsOf(runs)
   if (!items.length) return { text: '', mixed: false }
   const first = Math.min(...items.map((item) => item.at))
@@ -81,6 +87,7 @@ export function provenance(runs: readonly ServiceRun[]): { text: string; mixed: 
   const apart = last - first > ONE_CHECK_MS && (batches.size > 1 || batches.has(0))
   const mixed = apart || names.size > 1
   const time = mixed && clock(first) !== clock(last) ? tr('{0} 至 {1} 分次检测', { 0: clock(first), 1: clock(last) }) : clock(last)
+  if (!mixed && header && items.every((item) => exitInHeader(item.exit, header))) return { text: time, mixed }
   const exits = known.length > 1 ? [tr('经过 {0} 个出口，见各项说明', { 0: known.length })] : known
   if (known.length === 1 && ips.size === 1) exits.push(...ips)
   if (known.length && names.has('')) exits.push(tr('部分结果的出口未记录'))

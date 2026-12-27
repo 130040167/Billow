@@ -1,3 +1,4 @@
+import { parseHttpUrl } from './httpUrl'
 import { HTTP_PROXY_CRED_RE, NODE_SCHEME_RE } from './links'
 import type { QrDecodeOptions } from './qrDecode'
 import { postIosNativeMessage } from './ui/haptics'
@@ -106,19 +107,6 @@ function safePercentDecode(input: string, plusAsSpace = false): string {
   }
 }
 
-function isValidHttpSubscriptionUrl(candidate: string): boolean {
-  const trimmed = candidate.trim()
-  if (!trimmed) return false
-  if (/[\s\u0000-\u001f\u007f]/.test(trimmed)) return false
-  if (!/^https?:\/\//i.test(trimmed)) return false
-  try {
-    const parsed = new URL(trimmed)
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.length > 0
-  } catch {
-    return false
-  }
-}
-
 function parseInstallLink(raw: string): Extract<QrRouteResult, { kind: 'install-link' }> | null {
   const match = raw.match(INSTALL_SCHEME_RE)
   if (!match) return null
@@ -146,7 +134,7 @@ function parseInstallLink(raw: string): Extract<QrRouteResult, { kind: 'install-
   }
   if (urls.length !== 1) return null
   const targetUrl = urls[0]!
-  if (!isValidHttpSubscriptionUrl(targetUrl)) return null
+  if (!parseHttpUrl(targetUrl)) return null
   return {
     kind: 'install-link',
     scheme,
@@ -214,7 +202,7 @@ export function classifyQrContent(raw: string): QrRouteResult {
     return { kind: 'nodes', raw: trimmed }
   }
 
-  if (!trimmed.includes('\n') && !trimmed.includes('\r') && isValidHttpSubscriptionUrl(trimmed)) {
+  if (parseHttpUrl(trimmed)) {
     return { kind: 'subscription', raw: trimmed, url: trimmed }
   }
 

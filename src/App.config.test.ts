@@ -216,8 +216,9 @@ describe('LAN sharing', () => {
     expect(last.lan_auth).toEqual(['alice:s3cret'])
     expect(last.lan_allowed_ips).toEqual(['192.168.1.0/24', '10.0.0.8'])
     expect(body().find('[data-testid="save-lan"]').exists()).toBe(false)
-    expect(rowWith(wrapper, '访问控制').find('.srow-badge').text()).toBe('已开启')
-    expect(rowWith(wrapper, '访问控制').text()).toContain('需要密码 · 限 2 个地址')
+    const access = rowWith(wrapper, '访问控制')
+    expect(access.find('.srow-badge').exists()).toBe(false)
+    expect(access.get('.srow-desc').text()).toBe('需要密码 · 限 2 个地址')
   })
 
   it('R23: 撤销 asks before discarding dirty edits and restores the saved values', async () => {
@@ -348,6 +349,14 @@ describe('options aligned with mihomo v1.19.34', () => {
     await settle(400)
     expect(wrapper.text()).toContain('MATCH,fake-ip')
     expect(saved[saved.length - 1]!.dns.fake_ip_filter_mode).toBe('rule')
+    const lines = ['GEOSITE,cn,real-ip', 'MATCH,fake-ip']
+    await openEditor(wrapper, 'open-dns-fake-ip-filter')
+    await body().find('[data-testid="dns-fake-ip-filter-input"]').setValue(lines.join('\n'))
+    await body().find('[data-testid="dns-fake-ip-filter-save"]').trigger('click')
+    await settle(400)
+    expect(saved.at(-1)!.dns.fake_ip_filter).toEqual(lines)
+    await openEditor(wrapper, 'open-dns-fake-ip-filter')
+    expect((body().find('[data-testid="dns-fake-ip-filter-input"]').element as HTMLTextAreaElement).value).toBe(lines.join('\n'))
   })
 })
 
@@ -357,13 +366,41 @@ describe('batch editors', () => {
     await flushPromises()
   }
 
+  it.each([
+    ['dns', 'open-dns-nameserver', 'dns-nameserver-input', 'dns-nameserver-save', '1.1.1.1'],
+    ['dns', 'sniff-advanced', 'sniff-ports-tls', 'save-sniff', '443, 8443'],
+    ['tun', 'open-tun-dns-hijack', 'tun-dns-hijack-input', 'tun-dns-hijack-save', 'tcp://any:53'],
+    ['proxy', 'open-bypass', 'bypass-add-input', 'save-bypass', '*.my.lan'],
+  ] as const)('keeps the %s draft and a single error in %s until retry succeeds', async (tab, opener, input, save, draft) => {
+    const { wrapper, backend } = await mountApp()
+    await openPane(wrapper, tab)
+    await openEditor(wrapper, opener)
+    const field = '[data-testid="' + input + '"]'
+    const button = '[data-testid="' + save + '"]'
+    await body().get(field).setValue(draft)
+    const attempt = vi.spyOn(backend, 'saveSettings').mockRejectedValueOnce(new Error('无法写入设置'))
+    await body().get(button).trigger('click')
+    await settle(400)
+
+    expect((body().get(field).element as HTMLInputElement).value).toBe(draft)
+    expect(body().get('.modal [data-testid="editor-save-error"]').text()).toContain('无法写入设置')
+    expect(wrapper.find('[data-testid="settings-save-error"]').exists()).toBe(false)
+    expect(storeOf(wrapper).toasts.value.some((item) => item.tone === 'error')).toBe(false)
+
+    await body().get(button).trigger('click')
+    await settle(400)
+    expect(attempt).toHaveBeenCalledTimes(2)
+    expect(body().find(field).exists()).toBe(false)
+    expect(body().find('[data-testid="editor-save-error"]').exists()).toBe(false)
+  })
+
   it('keeps batch-edited DNS policies when switching back to the list, including YAML and #suffix servers', async () => {
     const { wrapper, saved } = await mountApp()
     await openDns(wrapper)
     await openEditor(wrapper, 'open-dns-policy')
     await body().find('[data-testid="toggle-policy-batch"]').trigger('click')
     await body().find('[data-testid="policy-batch-textarea"]').setValue(
-      "+.corp.example = 180.76.76.76, 223.5.5.5\n'+.e6yun.com': [180.76.76.76]\ngeosite:cn = https://doh.pub/dns-query#DIRECT # note",
+      "+.corp.example = 180.76.76.76, 223.5.5.5\n'+.e6yun.com': [180.76.76.76]\ngeosite:cn = https://doh.pub/dns-query#DIRECT # note\n'+.a.com': [https://example.com/dns-query#h3=true]",
     )
     await body().find('[data-testid="toggle-policy-batch"]').trigger('click')
     const values = body().findAll('[data-testid="policy-list"] input').map((input) => (input.element as HTMLInputElement).value)
@@ -371,6 +408,7 @@ describe('batch editors', () => {
       '+.corp.example', '180.76.76.76, 223.5.5.5',
       '+.e6yun.com', '180.76.76.76',
       'geosite:cn', 'https://doh.pub/dns-query#DIRECT',
+      '+.a.com', 'https://example.com/dns-query#h3=true',
     ])
     await body().find('[data-testid="save-dns-policy"]').trigger('click')
     await settle(400)
@@ -384,8 +422,34 @@ describe('batch editors', () => {
     await body().find('[data-testid="toggle-policy-batch"]').trigger('click')
     await body().find('[data-testid="policy-batch-textarea"]').setValue('+.ok.com = 1.1.1.1\n+.missing.com')
     expect(body().find('[data-testid="policy-batch-invalid"]').text()).toContain('第 2 行')
+    expect(body().get('[data-testid="preset-cn-policy"]').attributes('disabled')).toBeDefined()
     await body().find('[data-testid="toggle-policy-batch"]').trigger('click')
     expect(body().find('[data-testid="policy-batch-textarea"]').exists()).toBe(true)
+    expect((body().get('[data-testid="policy-batch-textarea"]').element as HTMLTextAreaElement).value).toContain('+.missing.com')
+  })
+
+  it('keeps incomplete DNS policy rows visible when switching between list and batch', async () => {
+    const { wrapper } = await mountApp()
+    await openDns(wrapper)
+    await openEditor(wrapper, 'open-dns-policy')
+    const toggle = () => body().get('[data-testid="toggle-policy-batch"]').trigger('click')
+    await body().get('[data-testid="policy-pattern-input"]').setValue('+.example.org')
+    await toggle()
+    await flushPromises()
+    expect(body().find('[data-testid="policy-batch-textarea"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(body().get('[data-testid="policy-servers-input"]').element)
+    expect(body().get('[data-testid="kv-editor-error"]').text()).toContain('填写不完整')
+    await body().get('[data-testid="policy-servers-input"]').setValue('1.1.1.1')
+    await toggle()
+    expect((body().get('[data-testid="policy-batch-textarea"]').element as HTMLTextAreaElement).value).toContain('+.example.org = 1.1.1.1')
+    await toggle()
+    const first = body().get('[data-testid="policy-list"] input')
+    await first.setValue('')
+    await toggle()
+    await flushPromises()
+    expect(first.attributes('aria-invalid')).toBe('true')
+    expect(document.activeElement).toBe(first.element)
+    expect(body().get('[data-testid="kv-editor-error"]').text()).toContain('第 1 条')
   })
 
   it('keeps batch-edited bypass entries when switching back to the list', async () => {
@@ -529,6 +593,9 @@ describe('sniffer details (R33)', () => {
     await settle(400)
     expect(saved.length).toBe(count)
     expect(body().find('[data-testid="sniff-error"]').text()).toContain('「70000」')
+    expect(tls().attributes('aria-invalid')).toBe('true')
+    expect(tls().attributes('aria-describedby')).toBe('sniff-error')
+    expect(document.activeElement).toBe(tls().element)
     expect(((await overviewOf(backend)).effective.sniffer as { sniff: Record<string, { ports: unknown }> }).sniff.TLS!.ports).toEqual([443, 8443])
     await body().find('[data-testid="undo-sniff"]').trigger('click')
     await flushPromises()

@@ -1,12 +1,12 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
-import { computed, defineAsyncComponent, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch, type Ref } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
 import HighlightText from '../components/HighlightText.vue'
 import Icon from '../components/Icon.vue'
 import LargeTitleHeader from '../components/LargeTitleHeader.vue'
-import type { MenuItem } from '../components/Menu.vue'
+import type { MenuInfo, MenuItem } from '../components/Menu.vue'
 import PageToolbar from '../components/PageToolbar.vue'
 import Segmented from '../components/Segmented.vue'
 import SelectField from '../components/SelectField.vue'
@@ -25,25 +25,8 @@ const VisualRulesModal = defineAsyncComponent(() => import('../components/Visual
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
-const mobileBackBar = inject<Ref<boolean> | null>('mobileBackBar', null)
-const backBarTargetExists = ref(
-  typeof document !== 'undefined' && Boolean(document.getElementById('mobile-back-actions')),
-)
-watch(
-  () => [props.compact, mobileBackBar?.value] as const,
-  () => {
-    backBarTargetExists.value =
-      typeof document !== 'undefined' && Boolean(document.getElementById('mobile-back-actions'))
-  },
-  { flush: 'post' },
-)
-const useMobileBackActions = computed(() =>
-  Boolean(props.compact && mobileBackBar?.value && backBarTargetExists.value),
-)
 const visualRulesOpen = ref(false)
-const enabledVisualRulesCount = computed(
-  () => store.visualRules.value.rules.filter((rule) => rule.enabled).length,
-)
+const warningCount = computed(() => store.visualRuleWarnings.value.length)
 
 function onVisualRulesSaved() {
   if (snap.value.kernel_running) {
@@ -53,15 +36,26 @@ function onVisualRulesSaved() {
 
 type SortKey = 'order' | 'hits'
 
-const ROW_HEIGHT = computed(() => (props.compact ? 92 : densityRows.value.rule))
+const ROW_HEIGHT = computed(() => (props.compact ? 76 : densityRows.value.rule))
 
 const ruleCols = useColumnResize('rules', [
   { id: 'kind', defaultWidth: 148, minWidth: 80, maxWidth: 260 },
-  { id: 'payload', defaultWidth: 180, minWidth: 110, maxWidth: 860 },
-  { id: 'proxy', defaultWidth: 136, minWidth: 88, maxWidth: 380 },
+  { id: 'payload', defaultWidth: 180, minWidth: 96, maxWidth: 860 },
+  { id: 'proxy', defaultWidth: 136, minWidth: 72, maxWidth: 380 },
   { id: 'hit', defaultWidth: 60, minWidth: 48, maxWidth: 180 },
   { id: 'last', defaultWidth: 74, minWidth: 62, maxWidth: 220 },
-])
+], {
+  measure: () => {
+    const head = scroller.value?.querySelector('.rule-head')
+    if (!head) return {}
+    return Object.fromEntries(
+      ['kind', 'payload', 'proxy', 'hit', 'last'].map(id => [
+        id,
+        head.querySelector(`[data-testid="col-resize-rule-${id}"]`)?.parentElement?.getBoundingClientRect().width ?? 0,
+      ]),
+    )
+  },
+})
 
 const ruleScrollStyle = computed(() =>
   props.compact
@@ -103,6 +97,8 @@ async function load(quiet = false) {
       rules.value = []
     } else {
       rules.value = result.rules
+      if (!hasHits.value) sort.value = 'order'
+      if (!disabledCount.value) onlyDisabled.value = false
       error.value = null
     }
   } catch (err) {
@@ -148,11 +144,11 @@ const kinds = computed(() => countsOf(rules.value.map(kindOf)))
 const proxies = computed(() => countsOf(rules.value.map((rule) => rule.proxy)))
 
 const kindOptions = computed(() => [
-  { value: 'all', get label() { return tr('全部类型') }, hint: String(rules.value.length) },
+  { value: 'all', get label() { return tr('全部类型') } },
   ...kinds.value.map(([name, count]) => ({ value: name, label: name, hint: String(count), keywords: ruleKindSearchText(name) })),
 ])
 const proxyOptions = computed(() => [
-  { value: 'all', get label() { return tr('全部策略') }, hint: String(proxies.value.length) },
+  { value: 'all', get label() { return tr('全部策略') } },
   ...proxies.value.map(([name, count]) => ({ value: name, label: name, hint: String(count) })),
 ])
 
@@ -426,6 +422,10 @@ async function locateRuleRow(rowIndex: number, ruleKey?: string | null) {
   clearHighlight()
   const resolvedIndex = filtered.value[pos]?.index ?? rowIndex
   highlightedRowIndex.value = resolvedIndex
+  // The tester can push the entire list below the fold on small displays.
+  void nextTick(() => {
+    scroller.value?.querySelector<HTMLElement>('[data-rule-highlighted]')?.scrollIntoView?.({ block: 'nearest' })
+  })
   highlightTimer = setTimeout(() => {
     highlightedRowIndex.value = null
     highlightTimer = null
@@ -447,6 +447,11 @@ function saveRuleReturn(targetPage: 'resources' | 'proxies') {
     matchTarget: matchTarget.value,
     matchPort: matchPort.value,
     matchProcess: matchProcess.value,
+    sort: sort.value,
+    matchSrcIp: matchSrcIp.value,
+    matchNetwork: matchNetwork.value,
+    matchResolveDns: matchResolveDns.value,
+    matchExtraOpen: matchExtraOpen.value,
     matchResult: matchResult.value,
   }
 }
@@ -581,11 +586,16 @@ function onContextSelect(item: MenuItem) {
 function lastHitText(rule: RuleRow): string {
   if (!rule.last_hit) return ''
   const ms = Date.parse(rule.last_hit)
-  return Number.isNaN(ms) ? '' : formatRelative(ms)
+  return Number.isNaN(ms) ? '' : formatRelative(ms, Date.now(), 'narrow')
 }
 
 function hitText(rule: RuleRow): string {
   return rule.hit_count == null ? '—' : rule.hit_count.toLocaleString()
+}
+
+function hitLabel(rule: RuleRow): string {
+  if (rule.hit_count == null) return '—'
+  return rule.hit_count === 1 ? tr('命中 1 次') : tr('命中 {0} 次', { 0: hitText(rule) })
 }
 
 /**
@@ -728,9 +738,11 @@ function restoreRuleReturn(): boolean {
   matchTarget.value = saved.matchTarget
   matchPort.value = saved.matchPort
   matchProcess.value = saved.matchProcess
-  if (saved.matchPort || saved.matchProcess) {
-    matchExtraOpen.value = true
-  }
+  sort.value = saved.sort
+  matchSrcIp.value = saved.matchSrcIp
+  matchNetwork.value = saved.matchNetwork
+  matchResolveDns.value = saved.matchResolveDns
+  matchExtraOpen.value = saved.matchExtraOpen
   matchResult.value = saved.matchResult
   pendingRestoreScrollTop = saved.listScrollTop
   void nextTick(() => {
@@ -818,6 +830,14 @@ onBeforeUnmount(() => {
   clearObservedRows()
 })
 
+const menuInfo = computed<MenuInfo[]>(() => {
+  if (!rules.value.length) return []
+  const total = isFiltered.value
+    ? tr('匹配 {0} / {1} 条规则，自上而下匹配', { 0: filtered.value.length, 1: rules.value.length })
+    : tr('{0} 条规则，自上而下匹配', { 0: rules.value.length })
+  return [{ id: 'rules', text: hasHits.value ? `${total} ${tr('· 命中信息来自内核')}` : total }]
+})
+
 const moreItems = computed<MenuItem[]>(() => {
   const items: MenuItem[] = [
     {
@@ -859,95 +879,58 @@ function onMore(item: MenuItem) {
 
 <template>
   <div class="page rules">
-    <Teleport v-if="useMobileBackActions" to="#mobile-back-actions">
-      <button
-        type="button"
-        class="btn ghost sm rules-visual-btn"
-        :class="{ 'has-warn': store.visualRuleWarnings.value.length > 0 }"
-        data-testid="open-visual-rules"
-        @click="visualRulesOpen = true"
-      >
-        <Icon name="sliders" :size="14" />
-        {{ tr('分流规则') }}
-        <span v-if="enabledVisualRulesCount > 0" class="rules-visual-count mono">{{ enabledVisualRulesCount }}</span>
-      </button>
-    </Teleport>
-
-    <LargeTitleHeader :title="tr('规则')">
-      <template #subtitle>
-        {{
-          rules.length
-            ? isFiltered
-              ? tr('匹配 {0} / {1} 条规则，自上而下匹配', { 0: filtered.length, 1: rules.length })
-              : tr('{0} 条规则，自上而下匹配', { 0: rules.length })
-            : tr('运行中的内核按这些规则分流')
-        }}
-        <template v-if="rules.length && hasHits"> {{ tr('· 命中信息来自内核') }}</template>
+    <PageToolbar
+      v-model="query"
+      class="rule-toolbar"
+      data-testid="rule-toolbar"
+      :hide-search="!rules.length"
+      :placeholder="tr('搜索规则')"
+      :search-label="tr('搜索规则内容或策略')"
+      :count="isFiltered ? `${filtered.length} / ${rules.length}` : undefined"
+      :menu-items="snap.kernel_running ? moreItems : []"
+      :menu-info="menuInfo"
+      @select="onMore"
+    >
+      <template #heading>
+        <LargeTitleHeader :title="tr('规则')" />
       </template>
-      <template v-if="!useMobileBackActions" #actions>
+      <template #headerActions>
         <button
           type="button"
           class="btn ghost sm rules-visual-btn"
-          :class="{ 'has-warn': store.visualRuleWarnings.value.length > 0 }"
+          :class="{ 'has-warn': warningCount }"
           data-testid="open-visual-rules"
           @click="visualRulesOpen = true"
         >
           <Icon name="sliders" :size="14" />
           {{ tr('分流规则') }}
-          <span v-if="enabledVisualRulesCount > 0" class="rules-visual-count mono">{{ enabledVisualRulesCount }}</span>
+          <span v-if="warningCount" class="rules-visual-count">{{ warningCount }}</span>
         </button>
       </template>
-    </LargeTitleHeader>
-    <p v-if="rules.length && !hasHits" class="muted small rules-no-hits" data-testid="rules-no-hits"> {{ tr('当前内核不提供命中信息，已隐藏命中列。') }} </p>
-
-    <div
-      v-if="store.visualRuleWarnings.value.length > 0"
-      class="banner warn small"
-      role="status"
-      data-testid="rules-visual-warnings"
-    >
-      <Icon name="alert" :size="15" />
-      <span class="grow">
-        {{ tr('有 {0} 条可视化分流规则指向当前配置中不存在的策略组，已被安全跳过。', { 0: store.visualRuleWarnings.value.length }) }}
-      </span>
-      <button type="button" class="btn ghost sm" @click="visualRulesOpen = true">
-        {{ tr('修改规则') }}
-      </button>
-    </div>
-
-    <Skeleton v-if="loading && !rules.length && snap.kernel_running" variant="list" :rows="8" />
-
-    <PageToolbar
-      v-model="query"
-      class="rule-toolbar"
-      data-testid="rule-toolbar"
-      :placeholder="tr('搜索规则内容或策略')"
-      :count="isFiltered ? `${filtered.length} / ${rules.length}` : undefined"
-      :menu-items="moreItems"
-      :menu-label="tr('更多操作')"
-      @select="onMore"
-    >
       <template v-if="rules.length" #filters>
-        <SelectField
-          v-model="kind"
-          :options="kindOptions"
-          :sheet="compact"
-          size="sm"
-          :label="tr('按类型筛选')"
-          class="rule-filter"
-          :class="{ filtered: kind !== 'all' }"
-          data-testid="rule-kind-filter"
-        />
-        <SelectField
-          v-model="proxy"
-          :options="proxyOptions"
-          :sheet="compact"
-          size="sm"
-          :label="tr('按策略筛选')"
-          class="rule-filter"
-          :class="{ filtered: proxy !== 'all' }"
-          data-testid="rule-proxy-filter"
-        />
+        <div class="rule-filters">
+          <SelectField
+            v-model="kind"
+            :options="kindOptions"
+            :sheet="compact"
+            size="sm"
+            :label="tr('按类型筛选')"
+            class="rule-filter"
+            :class="{ filtered: kind !== 'all' }"
+            data-testid="rule-kind-filter"
+          />
+          <SelectField
+            v-model="proxy"
+            :options="proxyOptions"
+            :sheet="compact"
+            size="sm"
+            :label="tr('按策略筛选')"
+            class="rule-filter"
+            :class="{ filtered: proxy !== 'all' }"
+            data-testid="rule-proxy-filter"
+          />
+          <Segmented v-if="compact && hasHits" v-model="sort" :options="SORTS" size="sm" :label="tr('排序')" />
+        </div>
         <button
           v-if="disabledCount > 0"
           type="button"
@@ -958,9 +941,6 @@ function onMore(item: MenuItem) {
           @click="onlyDisabled = !onlyDisabled"
         > {{ tr('已禁用') }} {{ disabledCount }}
         </button>
-        <Segmented v-if="hasHits" v-model="sort" :options="SORTS" size="sm" :label="tr('排序')" />
-      </template>
-      <template v-if="rules.length" #actions>
         <button
           v-if="disabledCount > 0"
           type="button"
@@ -974,22 +954,46 @@ function onMore(item: MenuItem) {
           <Icon v-else name="play" :size="13" />
           {{ restoringAll ? tr('恢复中') : tr('恢复全部') }}
         </button>
-        <button v-if="isFiltered" type="button" class="btn ghost sm" data-testid="reset-rule-toolbar" @click="resetFilters"> {{ tr('重置') }} </button>
+        <button
+          v-if="kind !== 'all' || proxy !== 'all' || onlyDisabled"
+          type="button"
+          class="btn ghost sm"
+          data-testid="reset-rule-toolbar"
+          @click="resetFilters"
+        >{{ tr('重置') }}</button>
       </template>
     </PageToolbar>
+    <p v-if="rules.length && !hasHits" class="muted small rules-no-hits" data-testid="rules-no-hits"> {{ tr('当前内核不提供命中信息，已隐藏命中列。') }} </p>
+
+    <div
+      v-if="warningCount > 0"
+      class="banner warn small"
+      role="status"
+      data-testid="rules-visual-warnings"
+    >
+      <Icon name="alert" :size="15" />
+      <span class="grow">
+        {{ tr('有 {0} 条可视化分流规则指向当前配置中不存在的策略组，已被安全跳过。', { 0: warningCount }) }}
+      </span>
+      <button type="button" class="btn ghost sm" @click="visualRulesOpen = true">
+        {{ tr('修改规则') }}
+      </button>
+    </div>
+
+    <Skeleton v-if="loading && !rules.length && snap.kernel_running" variant="list" :rows="8" />
 
     <section v-if="matcherOpen" id="rule-matcher-panel" class="card rule-matcher" data-testid="rule-matcher-panel">
       <div class="rule-matcher-head">
-        <div>
-          <h2 class="rule-matcher-title">{{ tr('规则匹配测试') }}</h2>
-          <p class="muted small">
-            {{
-              matchResolveDns
-                ? tr('仅在勾选且遇到未带 no-resolve 的 IP 规则时发起直连 DNS 解析')
-                : tr('静态按顺序评估当前生效规则与本地已缓存规则集，不发起网络请求')
-            }}
-          </p>
-        </div>
+        <h2 class="rule-matcher-title">{{ tr('规则匹配测试') }}</h2>
+        <button
+          v-if="matchTarget || matchPort || matchProcess || matchSrcIp || matchNetwork || matchResolveDns || matchResult || matchError"
+          type="button"
+          class="btn ghost sm"
+          data-testid="rule-match-clear"
+          @click="clearMatch()"
+        >
+          {{ tr('清空') }}
+        </button>
         <button
           type="button"
           class="icon-btn sm"
@@ -1008,7 +1012,7 @@ function onMore(item: MenuItem) {
             v-model="matchTarget"
             class="input mono grow"
             type="text"
-            placeholder="example.com / 1.1.1.1 / host:443"
+            :placeholder="tr('目标域名或 IP')"
             spellcheck="false"
             autocomplete="off"
             autocapitalize="off"
@@ -1020,17 +1024,6 @@ function onMore(item: MenuItem) {
             @input="matchError = null"
           />
           <button
-            type="button"
-            class="btn ghost sm"
-            :class="{ active: matchExtraOpen || Boolean(matchPort || matchProcess || matchSrcIp || matchNetwork) }"
-            :aria-expanded="matchExtraOpen"
-            data-testid="rule-match-extra-toggle"
-            @click="matchExtraOpen = !matchExtraOpen"
-          >
-            <Icon name="sliders" :size="13" />
-            {{ tr('端口/进程') }}
-          </button>
-          <button
             type="submit"
             class="btn primary sm"
             :disabled="!snap.kernel_running || matchPending"
@@ -1041,30 +1034,40 @@ function onMore(item: MenuItem) {
             <Icon v-else name="locate" :size="14" />
             {{ matchPending ? tr('匹配中') : tr('测试') }}
           </button>
+        </div>
+        <div class="rule-matcher-options">
           <button
-            v-if="matchTarget || matchPort || matchProcess || matchSrcIp || matchNetwork || matchResolveDns || matchResult || matchError"
             type="button"
             class="btn ghost sm"
-            data-testid="rule-match-clear"
-            @click="clearMatch()"
+            :class="{ active: matchExtraOpen || Boolean(matchPort || matchProcess || matchSrcIp || matchNetwork) }"
+            :aria-expanded="matchExtraOpen"
+            aria-controls="rule-match-optional"
+            data-testid="rule-match-extra-toggle"
+            @click="matchExtraOpen = !matchExtraOpen"
           >
-            {{ tr('清空') }}
+            <Icon name="sliders" :size="13" />
+            {{ tr('高级选项') }}
           </button>
+          <label class="rule-matcher-dns-opt small">
+            <input
+              v-model="matchResolveDns"
+              type="checkbox"
+              :disabled="!snap.kernel_running"
+              aria-describedby="rule-match-dns-scope"
+              data-testid="rule-match-resolve-dns"
+            />
+            <span>{{ tr('允许直连 DNS 解析') }}</span>
+          </label>
         </div>
+        <p id="rule-match-dns-scope" class="muted small">
+          {{ matchResolveDns
+            ? tr('仅在勾选且遇到未带 no-resolve 的 IP 规则时发起直连 DNS 解析')
+            : tr('仅检查生效规则和缓存的规则集，不联网。') }}
+        </p>
 
-        <label class="rule-matcher-dns-opt small">
-          <input
-            v-model="matchResolveDns"
-            type="checkbox"
-            :disabled="!snap.kernel_running"
-            data-testid="rule-match-resolve-dns"
-          />
-          <span>{{ tr('允许使用 DNS 解析辅助 IP 规则匹配') }}</span>
-        </label>
-
-        <div v-if="matchExtraOpen" class="rule-matcher-extra" data-testid="rule-match-extra">
+        <div v-if="matchExtraOpen" id="rule-match-optional" class="rule-matcher-extra" data-testid="rule-match-extra">
           <label class="rule-matcher-field">
-            <span class="small muted">{{ tr('目标端口（可选）') }}</span>
+            <span class="small muted">{{ tr('目标端口') }}</span>
             <input
               v-model="matchPort"
               class="input mono"
@@ -1077,12 +1080,12 @@ function onMore(item: MenuItem) {
             />
           </label>
           <label class="rule-matcher-field grow">
-            <span class="small muted">{{ tr('进程名或路径（可选）') }}</span>
+            <span class="small muted">{{ tr('进程名或路径') }}</span>
             <input
               v-model="matchProcess"
               class="input mono"
               type="text"
-              :placeholder="tr('如 curl 或 /usr/bin/curl')"
+              placeholder="curl"
               spellcheck="false"
               autocomplete="off"
               :disabled="!snap.kernel_running"
@@ -1091,7 +1094,7 @@ function onMore(item: MenuItem) {
             />
           </label>
           <label class="rule-matcher-field">
-            <span class="small muted">{{ tr('来源 IP（可选）') }}</span>
+            <span class="small muted">{{ tr('来源 IP') }}</span>
             <input
               v-model="matchSrcIp"
               class="input mono"
@@ -1128,7 +1131,7 @@ function onMore(item: MenuItem) {
       <div v-if="matchResult" class="rule-matcher-result" aria-live="polite" data-testid="rule-match-result">
         <p class="muted small rule-matcher-summary" data-testid="rule-match-summary">
           <span class="rule-matcher-summary-label">{{ tr('匹配结果') }}</span>
-          <span class="mono ellipsis">{{ matchResult.normalized_host || matchResult.normalized_ip || matchTarget.trim() }}<template v-if="matchResult.effective_port != null">:{{ matchResult.effective_port }}</template><template v-if="matchResult.effective_network"> · {{ matchResult.effective_network.toUpperCase() }}</template><template v-if="matchResult.effective_src_ip"> · {{ matchResult.effective_src_ip }}</template><template v-if="matchResult.effective_process"> · {{ matchResult.effective_process }}</template></span>
+          <span class="mono">{{ matchResult.normalized_host || matchResult.normalized_ip || matchTarget.trim() }}<template v-if="matchResult.effective_port != null">:{{ matchResult.effective_port }}</template><template v-if="matchResult.effective_network"> · {{ matchResult.effective_network.toUpperCase() }}</template><template v-if="matchResult.effective_src_ip"> · {{ matchResult.effective_src_ip }}</template><template v-if="matchResult.effective_process"> · {{ matchResult.effective_process }}</template></span>
         </p>
 
         <div
@@ -1150,10 +1153,18 @@ function onMore(item: MenuItem) {
             <strong class="small">{{ tr('命中规则') }}</strong>
             <span class="mono small muted">#{{ matchResult.matched.row_index + 1 }}</span>
             <span class="mono small">{{ kindOf(matchResult.matched) }}</span>
-            <span v-if="matchResult.matched.payload" class="mono ellipsis">{{ payloadOf(matchResult.matched) }}</span>
-            <span class="muted" aria-hidden="true">→</span>
-            <span class="rule-proxy" :data-policy="matchResult.matched.proxy.toUpperCase()">
-              <span class="rule-proxy-badge">{{ matchResult.matched.proxy }}</span>
+            <span v-if="matchResult.matched.payload" class="mono small">{{ payloadOf(matchResult.matched) }}</span>
+            <span class="rule-match-policy">
+              <span class="muted" aria-hidden="true">→</span>
+              <button
+                v-if="isGroup(matchResult.matched.proxy)"
+                type="button"
+                class="link-btn"
+                :aria-label="tr('前往代理组「{0}」', { 0: matchResult.matched.proxy })"
+                data-testid="rule-match-open-group"
+                @click="openProxyGroup(matchResult.matched.proxy)"
+              >{{ matchResult.matched.proxy }}</button>
+              <strong v-else>{{ matchResult.matched.proxy }}</strong>
             </span>
           </div>
           <p v-if="matchResult.matched.sub_rule" class="rule-matcher-sub small" data-testid="rule-match-sub-rule">
@@ -1180,16 +1191,6 @@ function onMore(item: MenuItem) {
               <Icon name="database" :size="13" />
               {{ tr('查看规则集') }}
             </button>
-            <button
-              v-if="isGroup(matchResult.matched.proxy)"
-              type="button"
-              class="btn ghost sm"
-              data-testid="rule-match-open-group"
-              @click="openProxyGroup(matchResult.matched.proxy)"
-            >
-              <Icon name="globe" :size="13" />
-              {{ tr('前往代理组') }}
-            </button>
           </div>
         </div>
         <p v-else class="muted small rule-matcher-miss" data-testid="rule-match-miss">
@@ -1198,8 +1199,7 @@ function onMore(item: MenuItem) {
 
         <div v-if="matchResult.skipped_disabled.length" class="rule-matcher-section" data-testid="rule-match-skipped">
           <div class="rule-matcher-section-head small">
-            <strong>{{ tr('已跳过') }}</strong>
-            <span class="muted">{{ tr('已跳过 {0} 条临时禁用规则', { 0: matchResult.skipped_disabled.length }) }}</span>
+            <strong>{{ tr('已跳过 {0} 条临时禁用规则', { 0: matchResult.skipped_disabled.length }) }}</strong>
           </div>
           <ul class="rule-matcher-list">
             <li
@@ -1211,7 +1211,7 @@ function onMore(item: MenuItem) {
               <div class="rule-matcher-item-main">
                 <span class="mono muted">#{{ item.row_index + 1 }}</span>
                 <span class="mono small">{{ kindOf(item) }}</span>
-                <span v-if="item.payload" class="mono ellipsis">{{ payloadOf(item) }}</span>
+                <span v-if="item.payload" class="mono">{{ payloadOf(item) }}</span>
                 <span class="muted" aria-hidden="true">→</span>
                 <span class="mono">{{ item.proxy }}</span>
                 <code v-if="item.sub_rule" class="mono muted">({{ item.sub_rule }})</code>
@@ -1227,8 +1227,8 @@ function onMore(item: MenuItem) {
 
         <div v-if="matchResult.preceding_uncertain.length" class="rule-matcher-section" data-testid="rule-match-uncertain">
           <div class="rule-matcher-section-head small">
-            <strong>{{ tr('待核验') }}</strong>
-            <span class="muted">{{ tr('前置待核验（{0}）', { 0: matchResult.preceding_uncertain.length }) }} · {{ tr('以下规则位于确认命中之前，静态条件下无法完全排除') }}</span>
+            <strong>{{ tr('前置待核验（{0}）', { 0: matchResult.preceding_uncertain.length }) }}</strong>
+            <span class="muted">{{ tr('以下规则位于确认命中之前，静态条件下无法完全排除') }}</span>
           </div>
           <ul class="rule-matcher-list">
             <li
@@ -1241,7 +1241,7 @@ function onMore(item: MenuItem) {
                 <div class="rule-matcher-item-main">
                   <span class="mono muted">#{{ item.row_index + 1 }}</span>
                   <span class="mono small">{{ kindOf(item) }}</span>
-                  <span v-if="item.payload" class="mono ellipsis">{{ payloadOf(item) }}</span>
+                  <span v-if="item.payload" class="mono">{{ payloadOf(item) }}</span>
                   <span class="muted" aria-hidden="true">→</span>
                   <span class="mono">{{ item.proxy }}</span>
                 </div>
@@ -1280,7 +1280,7 @@ function onMore(item: MenuItem) {
       </div>
     </section>
 
-    <EmptyState v-if="!snap.kernel_running" compact variant="unavailable" icon="route" :title="tr('内核未运行')" :description="tr('连接后可以查看当前配置生效的分流规则。')">
+    <EmptyState v-if="!snap.kernel_running" compact variant="unavailable" icon="route" :title="tr('内核未运行')" :description="tr('连接后可查看生效的规则并测试匹配结果。')">
       <template #action>
         <button
           type="button"
@@ -1293,15 +1293,6 @@ function onMore(item: MenuItem) {
           <span v-if="store.connecting.value" class="spinner xs" aria-hidden="true" />
           <Icon v-else :name="store.hasProfiles.value ? 'power' : 'plus'" :size="14" />
           {{ store.hasProfiles.value ? (store.connecting.value ? tr('连接中') : tr('立即连接')) : tr('添加配置') }}
-        </button>
-        <button
-          type="button"
-          class="btn ghost sm"
-          data-testid="empty-open-visual-rules"
-          @click="visualRulesOpen = true"
-        >
-          <Icon name="sliders" :size="14" />
-          {{ tr('编辑分流规则') }}
         </button>
       </template>
     </EmptyState>
@@ -1325,7 +1316,7 @@ function onMore(item: MenuItem) {
       v-if="filtered.length"
       ref="scroller"
       class="card list-card rule-scroll"
-      :class="{ 'custom-cols': !compact && ruleCols.customized.value }"
+      :class="{ 'custom-cols': !compact && ruleCols.customized.value, 'has-hits': hasHits }"
       :style="ruleScrollStyle"
       data-testid="rule-scroll"
       @scroll="virtual.onScroll"
@@ -1334,7 +1325,6 @@ function onMore(item: MenuItem) {
       <div
         v-if="!compact"
         class="rule-head"
-        :aria-hidden="hasHits ? undefined : 'true'"
         data-testid="rule-head"
         @contextmenu="openHeadMenu"
       >
@@ -1380,7 +1370,8 @@ function onMore(item: MenuItem) {
               type="button"
               class="th-sort num"
               :class="{ active: sort === 'hits' }"
-              :aria-label="tr('按命中次数排序')"
+              :aria-pressed="sort === 'hits'"
+              :aria-label="sort === 'hits' ? tr('点击恢复默认顺序') : tr('按命中次数排序')"
               :title="sort === 'hits' ? tr('点击恢复默认顺序') : tr('点击按命中次数降序排列')"
               data-testid="rule-sort-hits"
               @click="sort = sort === 'hits' ? 'order' : 'hits'"
@@ -1411,7 +1402,7 @@ function onMore(item: MenuItem) {
             />
           </span>
         </template>
-        <span class="rule-actions" />
+        <span class="rule-actions">{{ tr('操作') }}</span>
       </div>
       <div v-if="virtual.offset.value" class="rule-spacer" aria-hidden="true" :style="{ height: `${virtual.offset.value}px` }" />
       <div
@@ -1428,7 +1419,7 @@ function onMore(item: MenuItem) {
         data-testid="rule-row"
         @contextmenu="openRowMenu(rule, $event)"
       >
-        <span class="rule-kind-cell">
+        <span class="rule-kind-cell" :class="{ 'no-payload': !rule.payload }">
           <button
             type="button"
             class="rule-kind"
@@ -1440,9 +1431,9 @@ function onMore(item: MenuItem) {
           >
             <span class="ellipsis"><HighlightText :text="kindOf(rule)" :query="query" /></span>
           </button>
-          <span v-if="rule.disabled" class="rule-off-tag" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
+          <span v-if="rule.disabled && !compact" class="rule-off-tag" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
         </span>
-        <span class="rule-payload mono ellipsis" :title="payloadOf(rule)">
+        <span v-if="!compact || rule.payload" class="rule-payload mono ellipsis" :title="payloadOf(rule)">
           <template v-if="rule.payload">
             <span class="rule-payload-text ellipsis">
               <HighlightText :text="payloadOf(rule)" :query="query" />
@@ -1472,15 +1463,37 @@ function onMore(item: MenuItem) {
           >
             <HighlightText :text="rule.proxy" :query="query" />
           </button>
-          <span v-if="rule.disabled" class="rule-flag small" data-rule-flag>{{ tr('临时，重启后恢复') }}</span>
-          <span v-else-if="!rule.key" class="rule-flag small muted">{{ tr('内核注入，无法临时禁用') }}</span>
+          <template v-if="!compact">
+            <span v-if="rule.disabled" class="rule-flag small" data-rule-flag>{{ tr('临时，重启后恢复') }}</span>
+            <span v-else-if="!rule.key" class="rule-flag small muted" :title="tr('内核注入，无法临时禁用')">{{ tr('内核规则，不可禁用') }}</span>
+          </template>
         </span>
-        <template v-if="hasHits">
-          <span class="rule-hit mono" :title="tr('命中 {0} 次', { 0: hitText(rule) })" data-rule-hit>{{ hitText(rule) }}</span>
-          <span class="rule-last-hit small muted">{{ lastHitText(rule) }}</span>
-        </template>
+        <span v-if="hasHits" class="rule-stats">
+          <span class="rule-hit mono" :title="hitLabel(rule)" data-rule-hit>
+            {{ compact ? hitLabel(rule) : hitText(rule) }}
+          </span>
+          <span v-if="!compact || rule.last_hit" class="rule-last-hit small muted">{{ lastHitText(rule) }}</span>
+        </span>
+        <div v-if="compact && (rule.disabled || !rule.key)" class="rule-status small">
+          <template v-if="rule.disabled">
+            <span class="rule-off-tag" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
+            <span data-rule-flag>{{ tr('临时，重启后恢复') }}</span>
+            <button
+              v-if="rule.key"
+              type="button"
+              class="btn ghost sm rule-toggle pinned"
+              :disabled="toggling[rule.key]"
+              :aria-busy="toggling[rule.key] || undefined"
+              :aria-label="tr('启用规则 {0}', { 0: labelOf(rule) })"
+              data-testid="rule-toggle"
+              @click="toggle(rule)"
+            >{{ toggling[rule.key] ? tr('恢复中') : tr('启用') }}</button>
+          </template>
+          <span v-else>{{ tr('内核注入，无法临时禁用') }}</span>
+        </div>
         <span class="rule-actions">
           <button
+            v-if="!compact"
             type="button"
             class="icon-btn sm rule-copy"
             :aria-label="tr('复制规则 {0}', { 0: labelOf(rule) })"
@@ -1490,24 +1503,8 @@ function onMore(item: MenuItem) {
           >
             <Icon name="copy" :size="13" />
           </button>
-          <!-- Desktop reveals the action on hover/focus; disabled rows keep 「启用」 visible (R4). Phones use a compact icon. -->
           <button
-            v-if="rule.key && compact"
-            type="button"
-            class="icon-btn sm rule-toggle"
-            :class="{ active: rule.disabled }"
-            :disabled="toggling[rule.key]"
-            :aria-busy="toggling[rule.key] || undefined"
-            :aria-label="rule.disabled ? tr('启用规则 {0}', { 0: labelOf(rule) }) : tr('临时禁用规则 {0}', { 0: labelOf(rule) })"
-            :title="rule.disabled ? tr('启用') : tr('临时禁用')"
-            data-testid="rule-toggle"
-            @click="toggle(rule)"
-          >
-            <span v-if="toggling[rule.key]" class="spinner xs" aria-hidden="true" />
-            <Icon v-else :name="rule.disabled ? 'play' : 'pause'" :size="14" />
-          </button>
-          <button
-            v-else-if="rule.key"
+            v-if="!compact && rule.key"
             type="button"
             class="btn ghost sm rule-toggle"
             :class="{ pinned: rule.disabled || toggling[rule.key] }"
@@ -1525,12 +1522,12 @@ function onMore(item: MenuItem) {
             type="button"
             class="icon-btn sm rule-row-more"
             aria-haspopup="menu"
-            :aria-label="tr('更多操作')"
+            :aria-label="`${tr('规则操作')} · ${labelOf(rule)}`"
             :title="tr('更多操作')"
             data-testid="rule-row-menu"
             @click="openMobileRowMenu(rule, $event)"
           >
-            <Icon name="more" :size="14" />
+            <Icon name="more" :size="17" />
           </button>
         </span>
       </div>
@@ -1568,13 +1565,12 @@ function onMore(item: MenuItem) {
 
 .rule-matcher-head {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
+  align-items: center;
+  gap: 6px;
 }
 
 .rule-matcher-title {
-  margin: 0;
+  margin: 0 auto 0 0;
   font-size: 15px;
   font-weight: 660;
 }
@@ -1585,21 +1581,66 @@ function onMore(item: MenuItem) {
   gap: 8px;
 }
 
-.rule-matcher-row {
+.rule-matcher-row,
+.rule-matcher-options {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 
+.rule-matcher-options {
+  flex-wrap: wrap;
+  column-gap: 16px;
+}
+
+.rule-matcher-options > .btn {
+  margin-left: -8px;
+}
+
 .rule-matcher-row .input {
-  min-width: 180px;
+  flex: 1 1 0;
+  min-width: 0;
 }
 
 .rule-matcher-extra {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: minmax(96px, 0.65fr) minmax(128px, 1.5fr) minmax(132px, 1fr) auto;
   gap: 10px;
+}
+
+@container main (max-width: 760px) {
+  .rule-matcher-extra {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.compact .rule-matcher {
+  gap: 8px;
+  padding: 10px var(--space-3) 14px;
+}
+
+.compact .rule-matcher .btn.sm {
+  min-height: var(--touch-min);
+}
+
+.compact .rule-matcher .icon-btn {
+  width: var(--touch-min);
+  height: var(--touch-min);
+  margin-right: -6px;
+}
+
+.compact .rule-matcher-extra {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.compact .rule-matcher-field :deep(.segment) {
+  flex: 1 1 0;
+  justify-content: center;
+  padding-inline: 3px;
+}
+
+.compact .rule-matcher-field :deep(.segmented) {
+  min-height: var(--touch-min);
 }
 
 .rule-matcher-dns-opt {
@@ -1622,7 +1663,12 @@ function onMore(item: MenuItem) {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  min-width: 120px;
+  min-width: 0;
+}
+
+.rule-matcher-field .input {
+  width: 100%;
+  min-width: 0;
 }
 
 .rule-matcher-status {
@@ -1636,8 +1682,8 @@ function onMore(item: MenuItem) {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border);
+  padding-top: 4px;
+  overflow-wrap: anywhere;
 }
 
 .rule-matcher-summary {
@@ -1667,12 +1713,25 @@ function onMore(item: MenuItem) {
   gap: 8px;
 }
 
+.rule-match-policy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.rule-match-policy .link-btn {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .rule-matcher-sub {
   margin: 0;
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
 .rule-matcher-actions {
+  margin-left: -8px;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
@@ -1748,36 +1807,7 @@ function onMore(item: MenuItem) {
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
-.rule-row.is-compact {
-  height: auto;
-  min-height: 76px;
-  align-content: flex-start;
-  overflow: visible;
-}
-
-.rule-row.is-compact .rule-payload {
-  white-space: normal;
-  word-break: break-word;
-  overflow: visible;
-}
-
-.rule-row.is-compact .rule-payload-text {
-  white-space: normal;
-  word-break: break-word;
-  overflow: visible;
-  text-overflow: clip;
-}
-
-
-
-.rules-visual-count {
-  color: var(--text-3);
-  font-variant-numeric: tabular-nums;
-}
-
-
-.head-actions .btn.has-warn,
 .rules-visual-btn.has-warn {
-  border-color: color-mix(in srgb, var(--fair) 55%, var(--border));
+  color: var(--fair-ink);
 }
 </style>

@@ -1,7 +1,7 @@
 export default {
   '代理端口、局域网、DNS 与嗅探': 'Proxy ports, LAN, DNS, and sniffing',
   '设置托管分流': 'Set up managed routing',
-  '查看 Peer': 'View peers',
+  '查看设备': 'View devices',
   '待接入': 'Not in profile',
   '待填写密钥': 'Needs auth key',
   '填写入网密钥': 'Add auth key',

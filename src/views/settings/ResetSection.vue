@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import Icon from '../../components/Icon.vue'
 import Modal from '../../components/Modal.vue'
 import { tr } from '../../lib/i18n'
 
@@ -28,7 +27,7 @@ function confirm() {
 <template>
   <div class="settings-pane-foot">
     <button type="button" class="btn ghost sm" :data-testid="`reset-${props.name}`" @click="open = true">
-      <Icon name="refresh" :size="14" />{{ props.title }}
+      {{ props.title }}
     </button>
     <Modal :open="open" :title="props.title" @close="open = false">
       <div class="reset-scope small" :data-testid="`reset-${props.name}-scope`">

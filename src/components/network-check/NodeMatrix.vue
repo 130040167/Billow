@@ -44,7 +44,7 @@ function cell(run: ServiceRun, id: string) {
 <template>
   <div class="matrix" data-testid="network-check-matrix">
     <div class="matrix-scroll" tabindex="0" role="region" :aria-label="tr('节点与服务对照')">
-      <table>
+      <table class="report-table">
         <thead>
           <tr>
             <th scope="col" class="node">{{ tr('节点') }}</th>
@@ -106,23 +106,24 @@ function cell(run: ServiceRun, id: string) {
   overflow-x: auto;
   overscroll-behavior-x: contain;
   background: var(--surface);
+  border: 1px solid var(--table-frame);
+  border-radius: var(--radius-control);
 }
-table {
-  width: 100%;
-  border-collapse: separate;
-  border-spacing: 0;
+.matrix-scroll table {
+  /* The frame belongs to the viewport so the node column can stay sticky. */
+  border: 0;
+  border-radius: 0;
+  overflow: visible;
   font-size: var(--text-xs);
 }
 th,
 td {
   min-width: 60px;
   padding: 6px 4px;
-  border-top: 1px solid var(--separator);
   text-align: center;
   vertical-align: middle;
 }
 thead th {
-  border-top: 0;
   font-weight: 600;
 }
 thead button {
@@ -150,8 +151,10 @@ thead button.active {
   max-width: 180px;
   padding: 0 10px;
   background: var(--surface);
-  border-right: 1px solid var(--separator);
   text-align: left;
+}
+thead .node {
+  background: var(--table-head);
 }
 tbody .node button {
   display: flex;

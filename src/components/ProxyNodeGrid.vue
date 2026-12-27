@@ -1,106 +1,36 @@
 <script lang="ts">
-import { splitNodePrefix } from '../lib/format'
-
 /**
  * Row geometry is the single source for both the windowing math and the CSS: every row
  * renders at exactly `--node-height`, so a virtualised group scrolls with the same stride
- * it paints. Phone list rows are 48px (name + protocol line), the phone two-column grid
- * 52px (two-line names), desktop list rows 44px and desktop cards 58px.
+ * it paints. Card titles stay on one line regardless of the subscription's naming scheme.
  */
 export const NODE_ROW = {
   phoneList: { height: 48, gap: 0 },
-  phoneGrid: { height: 52, gap: 8 },
+  phoneLong: { height: 74, gap: 0 },
+  phoneGrid: { height: 72, gap: 8 },
   desktopList: { height: 44, gap: 0 },
-  desktopCard: { height: 58, gap: 8 },
+  desktopCard: { height: 72, gap: 12 },
 } as const
-
-/** Widest tail, in half-width units: past this the start of a name would have no room left. */
-const TAIL_MAX = 24
-const SEPARATOR = /[\s|丨·/_\-]/
-const graphemes = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null
-
-function commonSuffix(a: string, b: string): number {
-  let length = 0
-  while (length < a.length && length < b.length && a[a.length - 1 - length] === b[b.length - 1 - length]) length += 1
-  return length
-}
-
-/**
- * Where the tail of a node name starts, or `name.length` for no tail. A name that does not fit is
- * shortened before its tail, so the tail holds what tells the node from the others that start alike
- * (usually its number) and whole words before that, up to `fill` units.
- */
-export function nodeNameTails(names: readonly string[]): (name: string, fill?: number) => number {
-  const alike = new Map<string, string[]>()
-  for (const name of names) {
-    const { prefix, rest } = splitNodePrefix(name)
-    const key = prefix + rest.slice(0, 4)
-    const list = alike.get(key)
-    if (list) list.push(name)
-    else alike.set(key, [name])
-  }
-  // Sorted from their ends, the names with the longest common ending are neighbours.
-  const shared = new Map<string, number>()
-  for (const list of alike.values()) {
-    const sorted = list.map((name) => [[...name].reverse().join(''), name] as const).sort((a, b) => (a[0] < b[0] ? -1 : 1))
-    sorted.forEach(([, name], index) => {
-      const around = [sorted[index - 1]?.[1], sorted[index + 1]?.[1]]
-      shared.set(name, Math.max(0, ...around.map((other) => (other === undefined || other === name ? 0 : commonSuffix(name, other)))))
-    })
-  }
-  const cache = new Map<string, number>()
-  return (name, fill = 10) => {
-    const key = `${fill}:${name}`
-    const hit = cache.get(key)
-    if (hit !== undefined) return hit
-    const cut = tailStart(name, name.length - (shared.get(name) ?? 0) - 1, fill)
-    cache.set(key, cut)
-    return cut
-  }
-}
-
-function tailStart(name: string, distinct: number, fill: number): number {
-  const first = splitNodePrefix(name).prefix.length
-  const parts = graphemes ? [...graphemes.segment(name)].map((part) => part.segment) : [...name]
-  const search = (target: number): number | null => {
-    let start = name.length
-    let units = 0
-    let cut: number | null = null
-    let atWord = false
-    for (let index = parts.length - 1; index >= 0; index -= 1) {
-      const part = parts[index]!
-      units += /^[\u0020-\u02ff]$/.test(part) ? 1 : 2
-      start -= part.length
-      if (units > TAIL_MAX || start < first) break
-      if (start > target) continue
-      const word = start === first || (SEPARATOR.test(parts[index - 1]!) && !SEPARATOR.test(part))
-      if (cut === null || (word && (!atWord || units <= fill))) {
-        cut = start
-        atWord = word
-      }
-      if (atWord && units > fill) break
-    }
-    return cut
-  }
-  const cut = search(distinct) ?? search(name.length - 1) ?? name.length
-  // Nothing left to shorten before the tail.
-  return cut <= first ? name.length : cut
-}
 </script>
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { NodeItem } from '../lib/types'
 
-const props = defineProps<{ nodes: NodeItem[]; dense: boolean; list?: boolean; compact?: boolean }>()
+const props = defineProps<{ nodes: NodeItem[]; dense: boolean; list?: boolean; compact?: boolean; longNames?: boolean }>()
 const root = ref<HTMLElement | null>(null)
 const header = ref<HTMLElement | null>(null)
 const columns = ref(1)
 const top = ref(0)
 const viewport = ref(600)
-const geometry = computed(() => props.compact
-  ? (props.dense ? NODE_ROW.phoneGrid : NODE_ROW.phoneList)
-  : props.list ? NODE_ROW.desktopList : NODE_ROW.desktopCard)
+const geometry = computed(() => {
+  if (props.compact) {
+    if (props.dense) return NODE_ROW.phoneGrid
+    return props.longNames ? NODE_ROW.phoneLong : NODE_ROW.phoneList
+  }
+  return props.list ? NODE_ROW.desktopList : NODE_ROW.desktopCard
+})
+const stacked = computed(() => geometry.value !== NODE_ROW.desktopList && geometry.value !== NODE_ROW.phoneList)
 const gap = computed(() => geometry.value.gap)
 const height = computed(() => geometry.value.height)
 const stride = computed(() => height.value + gap.value)
@@ -117,6 +47,7 @@ const PARK_MARGIN = 600
 const parked = ref(props.nodes.length > PARK_MIN && typeof IntersectionObserver !== 'undefined')
 const parkedHeight = ref(0)
 let parkObserver: IntersectionObserver | null = null
+let parkSize: ResizeObserver | null = null
 const rows = computed(() => Math.ceil(props.nodes.length / columns.value))
 const range = computed<{ start: number; end: number }>((previous) => {
   if (!virtual.value) return { start: 0, end: rows.value }
@@ -168,6 +99,8 @@ function invalidateLayout() {
 function unpark() {
   parkObserver?.disconnect()
   parkObserver = null
+  parkSize?.disconnect()
+  parkSize = null
   parked.value = false
   if (mounted) observe()
 }
@@ -195,6 +128,17 @@ function park() {
     return
   }
   updateParkedHeight()
+  // The sidebar and window can both change the number of tracks before the
+  // group is visible. Ignore height changes caused by our own spacer.
+  if (typeof ResizeObserver !== 'undefined') {
+    let width = rect.width
+    parkSize = new ResizeObserver(([entry]) => {
+      if (!entry || entry.contentRect.width === width) return
+      width = entry.contentRect.width
+      updateParkedHeight()
+    })
+    parkSize.observe(el)
+  }
   parkObserver = new IntersectionObserver((entries) => {
     if (entries.some((entry) => entry.isIntersecting)) unpark()
   }, { root: area ?? null, rootMargin: `${PARK_MARGIN}px 0px` })
@@ -263,7 +207,7 @@ watch(virtual, (enabled) => {
   if (enabled) observe()
   else disconnect()
 }, { flush: 'post' })
-watch(() => [props.nodes, props.dense, props.list, props.compact], () => {
+watch([() => props.nodes, geometry], () => {
   if (parked.value) {
     if (props.nodes.length <= PARK_MIN) {
       unpark()
@@ -271,18 +215,25 @@ watch(() => [props.nodes, props.dense, props.list, props.compact], () => {
       updateParkedHeight()
     }
   }
-  if (!parked.value) void nextTick(invalidateLayout)
-})
+  if (!parked.value) invalidateLayout()
+}, { flush: 'post' })
 onBeforeUnmount(() => {
   disposed = true
   disconnect()
   parkObserver?.disconnect()
+  parkSize?.disconnect()
 })
 defineExpose({ reveal })
 </script>
 
 <template>
-  <div ref="root" class="nodes" :class="{ dense, list, 'windowed-nodes': virtual }" :style="{ '--node-height': `${height}px`, '--node-gap': `${gap}px` }" @keydown="onKeydown">
+  <div
+    ref="root"
+    class="nodes"
+    :class="{ dense, list, stacked, 'long-names': longNames, 'windowed-nodes': virtual }"
+    :style="{ '--node-height': `${height}px`, '--node-gap': `${gap}px` }"
+    @keydown="onKeydown"
+  >
     <div v-if="$slots.header" ref="header" class="node-grid-header"><slot name="header" /></div>
     <div v-if="parked" class="node-spacer" :style="{ height: `${parkedHeight}px` }" aria-hidden="true" data-testid="node-grid-parked" />
     <template v-else>

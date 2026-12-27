@@ -100,6 +100,18 @@ describe('TrafficChart', () => {
     expect(peakOf(one)).toContain(`峰值 ${formatSpeed(100_000)}`)
   })
 
+  it('only paints the collected span and removes the clip once the minute is full', async () => {
+    const wrapper = mount(TrafficChart, {
+      props: { up: zeros(60), down: [...zeros(58), 1000, 2000], scale: 'sqrt', samples: 2 },
+    })
+    const rect = wrapper.get('clipPath rect')
+    expect(Number(rect.attributes('width'))).toBeCloseTo(600 * 2 / 59)
+    expect(wrapper.get('g').attributes('clip-path')).toContain(wrapper.get('clipPath').attributes('id'))
+    await wrapper.setProps({ samples: 60 })
+    expect(wrapper.find('clipPath').exists()).toBe(false)
+    expect(wrapper.get('g').attributes('clip-path')).toBeUndefined()
+  })
+
   it('hovers only the collected span, never invented seconds before connecting', async () => {
     const wrapper = mount(TrafficChart, {
       props: { up: zeros(60), down: [...zeros(58), 1000, 2000], height: 64, scale: 'sqrt', samples: 2 },

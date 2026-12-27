@@ -339,7 +339,7 @@ describe('customNodeForm', () => {
     expect(browserOut).not.toContain('auth-key')
   })
 
-  it('validates tailscale hostname, HTTPS control-url origin, relative state-dir, and auth-key mode', () => {
+  it('validates Tailscale hostname, HTTP(S) control origin, relative state-dir, and auth-key mode', () => {
     const form = defaultCustomNodeForm('tailscale')
     expect(validateCustomNodeForm(form)).toBeNull()
 
@@ -352,10 +352,18 @@ describe('customNodeForm', () => {
     form.hostname = 'my-node-01'
     expect(validateTailscaleFormFields(form).hostname).toBeNull()
 
-    // Invalid control URLs (plaintext HTTP non-loopback, credentials, path, query, fragment, port 0)
+    // Keep control URLs to an origin, including when using a custom HTTP server.
     for (const badUrl of [
       'not-a-url',
-      'http://headscale.example.com',
+      'ftp://headscale.example.com',
+      'http://user@headscale.example.com',
+      'http://headscale.example.com:',
+      'http://headscale.example.com:/',
+      'http://headscale.example.com/../',
+      'http://headscale.example.com:65536',
+      'http://headscale.example.com/login',
+      'http://headscale.example.com/?',
+      'http://headscale.example.com/#',
       'https://user:pass@headscale.example.com',
       'https://headscale.example.com/api',
       'https://headscale.example.com/?a=1',
@@ -365,10 +373,17 @@ describe('customNodeForm', () => {
       form.control_url = badUrl
       expect(validateTailscaleFormFields(form).control_url, badUrl).toBeTruthy()
     }
-    // Valid HTTPS origin and loopback HTTP test origins
+    // Self-hosted HTTP servers can use DNS names, IPv4 or IPv6.
     for (const goodUrl of [
       'https://headscale.example.com',
       'https://headscale.example.com:8443',
+      'http://headscale.example.com',
+      'HTTP://Headscale.example.com:80/',
+      'http://headscale',
+      'http://控制.测试:8080',
+      'http://headscale.example.com:8080/',
+      'http://192.168.1.20:8080',
+      'http://[2001:db8::1]:8080',
       'http://127.0.0.1:8080',
       'http://[::1]:8080',
     ]) {

@@ -309,6 +309,7 @@ const leakStale = computed(() => connected.value && !leakRunning.value && leakMe
 
 function restoreLeak() {
   const saved = lastLeakCheck.read()
+  leakExitIp.value = null
   leakChecksMap.value = Object.fromEntries((saved?.checks ?? []).map((check) => [check.id, check]))
   leakStarted.value = Boolean(saved)
   leakAt.value = saved?.at ?? 0
@@ -395,7 +396,8 @@ async function runLeak() {
     leakStarted.value = true
     leakAt.value = 0
     leakMeasuredOn.value = leakSignatureNow.value
-    leakExit.value = currentExit()
+    const startedOn = currentExit()
+    leakExit.value = startedOn
 
     let candidates: string[] | null = null
     if (gathersWebrtc.value) {
@@ -417,7 +419,7 @@ async function runLeak() {
       if (event.phase === 'exit_ip') {
         if (event.exit_ip) {
           leakExitIp.value = event.exit_ip
-          leakExit.value = { name: activeExitLabel.value, ip: event.exit_ip.ip }
+          leakExit.value = { name: startedOn.name, ip: event.exit_ip.ip }
         }
       } else if (event.check) {
         leakChecksMap.value = { ...leakChecksMap.value, [event.phase]: event.check }
@@ -484,7 +486,13 @@ function openFix(item: LeakFix) {
 
 // ── Header & progress ──
 
-const displayExitIp = computed<ExitIpInfo | null>(() => leakExitIp.value ?? store.exitIp.value)
+const displayExitIp = computed<ExitIpInfo | null>(() => {
+  if (leakExitIp.value && leakMeasuredOn.value === leakSignatureNow.value) return leakExitIp.value
+  return store.exitIpStale.value ? null : store.exitIp.value
+})
+const headerExit = computed<CheckExit | null>(() => connected.value && !nodes.value.length
+  ? { name: activeExitLabel.value, ip: displayExitIp.value?.ip ?? null }
+  : null)
 const displayExitMeta = computed(() => {
   const info = displayExitIp.value
   return info ? `${countryFlag(info.country_code)} ${[info.region, info.isp].filter(Boolean).join(' · ')}`.trim() : ''
@@ -586,7 +594,7 @@ const shownRuns = computed(() => (level.value ? serviceRuns.value.filter((run) =
 /** A single target shows its services directly; several show the matrix first. */
 const gridRun = computed(() => (level.value || nodes.value.length < 2 ? shownRuns.value[0] ?? null : null))
 const summary = computed(() => total(shownRuns.value))
-const origin = computed(() => provenance(shownRuns.value))
+const origin = computed(() => provenance(shownRuns.value, servicesStale.value ? null : headerExit.value))
 const failedCount = computed(() => shownRuns.value.reduce((sum, run) => sum + failedServices(run).length, 0))
 const unfinishedCount = computed(() => shownRuns.value.reduce((sum, run) => sum + unfinishedServices(run).length, 0))
 const cancelled = computed(() => cancelledCheck(shownRuns.value))
@@ -611,6 +619,8 @@ function openSpeedTest() {
 // ── Lifecycle & full check ──
 
 const running = computed(() => serviceRunning.value || leakRunning.value || fullCheckRunning.value)
+const needsResultsSpace = computed(() => (connected.value && !probeOff.value) || running.value ||
+  serviceRuns.value.length > 0 || leakChecks.value.length > 0)
 useRunFocus(root, () => running.value)
 let current: Promise<void> | null = null
 
@@ -730,7 +740,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Modal :title="title" wide detent="tall" @close="close">
+  <Modal :title="title" :wide="needsResultsSpace" :detent="needsResultsSpace ? 'tall' : 'auto'" @close="close">
     <div ref="root" class="netcheck" data-testid="network-check">
       <header v-if="level" class="netcheck-level">
         <button type="button" class="icon-btn" :aria-label="tr('返回')" :title="tr('返回')" data-page-back data-testid="network-check-back" @click="pages.back">
@@ -877,7 +887,7 @@ onBeforeUnmount(() => {
             :verdict="leakVerdict"
             :checks="leakChecksMap"
             :active="activeLeakPhase"
-            :meta="leakRunning ? '' : measuredText(leakAt, leakExit)"
+            :meta="leakRunning ? '' : measuredText(leakAt, leakExit, leakStale ? null : headerExit)"
             :stale="leakStale"
             :fixes="fixes"
             @fix="openFix"
@@ -912,21 +922,19 @@ onBeforeUnmount(() => {
         @click="openFix({ id: 'node-probe', tab: 'nodes', title: '' })"
       >{{ tr('去开启') }}</button>
       <button
-        v-else-if="!level && (tab === 'services' || nodes.length)"
+        v-else-if="connected && !level && (tab === 'services' || nodes.length)"
         type="button"
-        class="btn"
-        :class="connected ? 'primary' : 'ghost'"
-        :disabled="!connected || noServicesSelected"
+        class="btn primary"
+        :disabled="noServicesSelected"
         data-run-button
         data-testid="network-check-run-services"
         @click="start('services')"
       >{{ serviceRuns.length ? tr('重新检测') : tr('开始检测') }}</button>
       <button
-        v-else-if="!level"
+        v-else-if="connected && !level"
         type="button"
         class="btn"
-        :class="fixes.length || !connected ? 'ghost' : 'primary'"
-        :disabled="!connected"
+        :class="fixes.length ? 'ghost' : 'primary'"
         data-run-button
         data-testid="network-check-run-leak"
         @click="start('leak')"

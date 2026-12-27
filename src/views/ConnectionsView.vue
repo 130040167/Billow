@@ -1,13 +1,14 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
-import { computed, defineComponent, h, inject, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, Teleport, Transition, watch, type Ref } from 'vue'
+import { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, Teleport, Transition, watch } from 'vue'
 import ChainPath from '../components/ChainPath.vue'
+import ConnectionSpeed from '../components/ConnectionSpeed.vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
 import HighlightText from '../components/HighlightText.vue'
 import Icon from '../components/Icon.vue'
 import LargeTitleHeader from '../components/LargeTitleHeader.vue'
-import Menu, { type MenuItem } from '../components/Menu.vue'
+import type { MenuInfo, MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import PageToolbar from '../components/PageToolbar.vue'
 import Segmented from '../components/Segmented.vue'
@@ -44,23 +45,6 @@ import {
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
-const mobileBackBar = inject<Ref<boolean> | null>('mobileBackBar', null)
-const backBarTargetExists = ref(
-  typeof document !== 'undefined' && Boolean(document.getElementById('mobile-back-actions')),
-)
-watch(
-  () => [props.compact, mobileBackBar?.value] as const,
-  () => {
-    backBarTargetExists.value =
-      typeof document !== 'undefined' && Boolean(document.getElementById('mobile-back-actions'))
-  },
-  { flush: 'post' },
-)
-const useMobileBackActions = computed(() =>
-  Boolean(props.compact && mobileBackBar?.value && backBarTargetExists.value),
-)
-const mobileMoreOpen = ref(false)
-const mobileMoreAnchor = ref<HTMLElement | null>(null)
 
 type ConnTab = 'active' | 'closed'
 type ViewMode = 'details' | 'app' | 'domain'
@@ -109,7 +93,6 @@ const ConnectionDetailShell = defineComponent({
     open: { type: Boolean, required: true },
     compact: { type: Boolean, default: false },
     title: { type: String, required: true },
-    subtitle: { type: String, default: '' },
     canPrev: { type: Boolean, default: false },
     canNext: { type: Boolean, default: false },
     positionLabel: { type: String, default: '' },
@@ -123,7 +106,6 @@ const ConnectionDetailShell = defineComponent({
           {
             open: shellProps.open,
             title: shellProps.title,
-            subtitle: shellProps.subtitle || undefined,
             onClose: () => emit('close'),
           },
           slots,
@@ -150,12 +132,7 @@ const ConnectionDetailShell = defineComponent({
                     },
                     [
                       h('header', { class: 'modal-head conn-inspector-head' }, [
-                        h('div', { class: 'conn-inspector-title' }, [
-                          h('h2', null, shellProps.title),
-                          shellProps.subtitle
-                            ? h('p', { class: 'muted small ellipsis', title: shellProps.subtitle }, shellProps.subtitle)
-                            : null,
-                        ]),
+                        h('h2', { class: 'conn-inspector-title' }, shellProps.title),
                         h('div', { class: 'conn-inspector-nav' }, [
                           shellProps.positionLabel
                             ? h(
@@ -390,7 +367,6 @@ const frozenTotal = ref(0)
 const frozenUp = ref<number | null>(null)
 const frozenDown = ref<number | null>(null)
 const selecting = ref<string | null>(null)
-const selectedHost = ref('')
 const selectedLast = shallowRef<(ConnectionRow & { closed_at_ms?: number }) | null>(null)
 const selectedAt = ref(Date.now())
 const detailFromClosed = ref(false)
@@ -542,10 +518,7 @@ function networkOf(row: ConnectionRow): string {
   return (row.network || 'tcp').trim().toLowerCase()
 }
 
-/**
- * A filter choice with its count. Phones drop the counts so state and outbound fit one row
- * (the summary line carries the total); the shared key keeps the wording the same either way.
- */
+// On phones the current total sits in the search field, leaving room for all six filters.
 function countLabel(key: string, count: number): string {
   return tr(key, { 0: props.compact || !count ? '' : count }).trim()
 }
@@ -560,9 +533,9 @@ const routeCounts = computed(() => {
 
 const routeOptions = computed<{ id: RouteFilter; label: string }[]>(() => [
   { id: 'all', label: tr('全部') },
-  { id: 'proxy', label: countLabel('代理 {0}', routeCounts.value.proxy) },
-  { id: 'direct', label: countLabel('直连 {0}', routeCounts.value.direct) },
-  { id: 'reject', label: countLabel('拦截 {0}', routeCounts.value.reject) },
+  { id: 'proxy', label: tr('代理 {0}', { 0: '' }).trim() },
+  { id: 'direct', label: tr('直连 {0}', { 0: '' }).trim() },
+  { id: 'reject', label: tr('拦截 {0}', { 0: '' }).trim() },
 ])
 
 const protocolCounts = computed(() => {
@@ -961,36 +934,6 @@ function selectAggregate(item: AggregatedConnectionRow) {
   }
 }
 
-interface SpeedPresentation {
-  idle: boolean
-  hasDown: boolean
-  hasUp: boolean
-  downText: string
-  upText: string
-  title: string
-}
-
-function formatBidirectionalSpeed(down: number, up: number): SpeedPresentation {
-  const hasDown = down >= 1
-  const hasUp = up >= 1
-  if (!hasDown && !hasUp) {
-    return { idle: true, hasDown: false, hasUp: false, downText: '', upText: '', title: tr('当前无活动传输') }
-  }
-  const downText = hasDown ? formatSpeed(down) : ''
-  const upText = hasUp ? formatSpeed(up) : ''
-  const title =
-    hasDown && hasUp
-      ? tr('下载 {0} · 上传 {1}', { 0: downText, 1: upText })
-      : hasDown
-        ? tr('下载 {0}', { 0: downText })
-        : tr('上传 {0}', { 0: upText })
-  return { idle: false, hasDown, hasUp, downText, upText, title }
-}
-
-function aggSpeedDisplay(item: AggregatedConnectionRow): SpeedPresentation {
-  return formatBidirectionalSpeed(item.speedDown, item.speedUp)
-}
-
 const tableScroll = ref<HTMLElement | null>(null)
 const cardScroll = ref<HTMLElement | null>(null)
 const aggTableScroll = ref<HTMLElement | null>(null)
@@ -1195,7 +1138,6 @@ async function restoreReturnContext() {
     if (closedMatch) {
       detailFromClosed.value = saved.detailFromClosed
       selecting.value = saved.connectionKey
-      selectedHost.value = closedMatch.host || closedMatch.destination
       selectedLast.value = closedMatch
       selectedAt.value = closedMatch.closed_at_ms
       if (rulePolicies.value.includes(saved.rulePolicy)) rulePolicy.value = saved.rulePolicy
@@ -1208,7 +1150,6 @@ async function restoreReturnContext() {
     if (frozenMatch) {
       detailFromClosed.value = false
       selecting.value = saved.connectionKey
-      selectedHost.value = frozenMatch.host || frozenMatch.destination
       selectedLast.value = frozenMatch
       selectedAt.value = saved.pausedAt ?? Date.now()
       if (rulePolicies.value.includes(saved.rulePolicy)) rulePolicy.value = saved.rulePolicy
@@ -1358,6 +1299,26 @@ const tabOptions = computed<{ id: ConnTab; label: string }[]>(() => [
   { id: 'closed', label: countLabel('已关闭 {0}', closedRows.value.length) },
 ])
 
+const scopeTotal = computed(() => tab.value === 'active' ? displayTotal.value : closedRows.value.length)
+const searchCount = computed(() => {
+  if (isFiltered.value) return `${rows.value.length}/${scopeTotal.value}`
+  return props.compact ? String(scopeTotal.value) : undefined
+})
+const menuInfo = computed<MenuInfo[]>(() => {
+  const { proxy, direct, reject } = routeCounts.value
+  const info = [{
+    id: 'routes',
+    text: [tr('代理 {0}', { 0: proxy }), tr('直连 {0}', { 0: direct }), tr('拦截 {0}', { 0: reject })].join(' · '),
+  }]
+  if (tab.value === 'active') {
+    info.push(
+      { id: 'download', text: `${tr('本次累计下载')} ${formatBytes(displayDown.value)}` },
+      { id: 'upload', text: `${tr('本次累计上传')} ${formatBytes(displayUp.value)}` },
+    )
+  }
+  return info
+})
+
 const showToolbar = computed(
   () =>
     snap.value.connected &&
@@ -1433,7 +1394,6 @@ watch(
     if (selecting.value !== null) {
       selectedLast.value = null
       selecting.value = null
-      selectedHost.value = ''
       detailFromClosed.value = false
     }
   },
@@ -1607,7 +1567,6 @@ const detailStats = computed<DetailStat[]>(() => {
       sub: liveRate && liveRate.up >= 1 ? formatSpeed(liveRate.up) : undefined,
     },
     { get label() { return tr('持续') }, value: formatDuration(row.start, endAt) || tr('0 秒') },
-    { get label() { return tr('网络') }, value: `${row.network.toUpperCase() || 'TCP'}${row.conn_type ? ` · ${row.conn_type}` : ''}` },
   ]
 })
 
@@ -1632,6 +1591,7 @@ const detail = computed<DetailEntry[]>(() => {
       badge: detailIsFakeIp.value ? 'Fake-IP' : undefined,
     },
     { get label() { return tr('来源') }, value: row.source, copyValue: row.source, copyToast: tr('已复制来源地址') },
+    { get label() { return tr('网络') }, value: `${row.network.toUpperCase() || 'TCP'}${row.conn_type ? ` · ${row.conn_type}` : ''}` },
     { get label() { return tr('进程') }, value: row.process || tr('此连接未提供进程信息'), copyValue: row.process || undefined, copyToast: tr('已复制进程名') },
     { get label() { return tr('规则') }, value: row.rule ? ruleText(row) : '' },
     { get label() { return tr('代理链') }, value: hopsOf(row).join(' → ') },
@@ -1651,7 +1611,6 @@ function openDetail(row: ConnectionRow & { closed_at_ms?: number }) {
   const isClosed = Boolean(row.closed_at_ms) || tab.value === 'closed'
   detailFromClosed.value = isClosed
   selecting.value = idOf(row)
-  selectedHost.value = row.host || row.destination
   selectedLast.value = row
   selectedAt.value = row.closed_at_ms ?? Date.now()
   if (!rulePolicies.value.includes(rulePolicy.value)) {
@@ -1662,7 +1621,6 @@ function openDetail(row: ConnectionRow & { closed_at_ms?: number }) {
 function closeDetail(restoreFocus = true) {
   const closedKey = selecting.value
   selecting.value = null
-  selectedHost.value = ''
   selectedLast.value = null
   detailFromClosed.value = false
   if (restoreFocus && closedKey && !coarsePointer()) {
@@ -2172,11 +2130,6 @@ function closedTimeText(row: ConnectionRow & { closed_at_ms?: number }): string 
   return row.closed_at_ms ? formatClock((row as ClosedConnectionRow).closed_at_ms) : '—'
 }
 
-function speedDisplay(row: ConnectionRow): SpeedPresentation {
-  const r = rateOf(row)
-  return formatBidirectionalSpeed(r.down, r.up)
-}
-
 function escapeCsvCell(value: string | number | boolean): string {
   let text = String(value)
   if (/^[\t\r ]*[=+\-@\t\r]/.test(text)) {
@@ -2416,7 +2369,6 @@ const moreItems = computed<MenuItem[]>(() => {
 })
 
 function onMore(item: MenuItem) {
-  mobileMoreOpen.value = false
   // Same as a column header: choosing the current key again reverses the order.
   if (item.id.startsWith('sort:')) {
     const key = item.id.slice('sort:'.length)
@@ -2434,106 +2386,25 @@ function onMore(item: MenuItem) {
 
 <template>
   <div class="page connections">
-    <Teleport v-if="useMobileBackActions" to="#mobile-back-actions">
-      <button
-        v-if="snap.connected && tab === 'active'"
-        type="button"
-        class="btn ghost sm mobile-back-pause"
-        :class="{ active: paused }"
-        :aria-pressed="paused"
-        data-testid="pause-connections"
-        @click="togglePause"
-      >
-        <Icon :name="paused ? 'play' : 'pause'" :size="14" />{{ paused ? tr('继续') : tr('暂停') }}
-      </button>
-      <div v-if="snap.connected && moreItems.length" ref="mobileMoreAnchor" class="menu-anchor">
-        <button
-          type="button"
-          class="icon-btn menu-trigger"
-          aria-haspopup="menu"
-          :aria-expanded="mobileMoreOpen"
-          :aria-label="tr('更多操作')"
-          :title="tr('更多操作')"
-          data-testid="page-toolbar-more"
-          @click="mobileMoreOpen = !mobileMoreOpen"
-        >
-          <Icon name="more" :size="16" />
-        </button>
-        <Menu
-          :open="mobileMoreOpen"
-          :items="moreItems"
-          :label="tr('更多操作')"
-          :anchor="mobileMoreAnchor"
-          @select="onMore"
-          @close="mobileMoreOpen = false"
-        />
-      </div>
-    </Teleport>
-
-    <LargeTitleHeader :title="tr('连接')">
-      <!-- Each fact wraps as a unit with its trailing separator, so no line starts with a stray dot. -->
-      <template #subtitle>
-        <span class="mono meta-line" data-testid="connection-summary">
-          <span v-if="!snap.connected">{{ tr('未连接') }}</span>
-          <template v-else-if="tab === 'closed'">
-            <span v-if="isFiltered">{{ tr('当前筛选 {0} / 共 {1} 条已关闭连接', { 0: rows.length, 1: closedRows.length }) }}</span>
-            <span v-else>{{ tr('已记录') }} {{ closedRows.length }} {{ tr('条已关闭连接') }}</span>
-          </template>
-          <template v-else>
-            <span v-if="isFiltered">{{ tr('当前筛选 {0} / 共 {1} 条活动连接', { 0: rows.length, 1: displayTotal }) }}</span>
-            <span v-else>{{ displayTotal }} {{ tr('个活动连接') }}</span>
-            <span v-if="hiddenRows">{{ tr('显示前') }} {{ activeSourceRows.length }} {{ tr('条') }}</span>
-            <span v-if="paused">{{ tr('暂停于') }} {{ formatClock(pausedAt ?? 0) }}</span>
-            <span v-if="paused && newCount" data-testid="new-connections">{{ newCount }} {{ tr('条新连接') }}</span>
-            <span :title="tr('本次累计下载')"><Icon name="down" :size="11" />{{ formatBytes(displayDown) }}</span>
-            <span :title="tr('本次累计上传')"><Icon name="up" :size="11" />{{ formatBytes(displayUp) }}</span>
-          </template>
-        </span>
-      </template>
-      <!-- Nothing to pause while disconnected; phones mount pause & overflow inline in the back bar. -->
-      <template v-if="!useMobileBackActions && snap.connected && tab === 'active'" #actions>
-        <button
-          type="button"
-          class="btn ghost sm"
-          :class="{ active: paused }"
-          :aria-pressed="paused"
-          data-testid="pause-connections"
-          @click="togglePause"
-        >
-          <Icon :name="paused ? 'play' : 'pause'" :size="14" />{{ paused ? tr('继续') : tr('暂停') }}
-        </button>
-      </template>
-    </LargeTitleHeader>
-
-    <details v-if="snap.smart_events.length" class="card smart-events-card small" data-testid="smart-route-events">
-      <summary class="smart-events-summary">
-        <Icon name="sparkles" :size="14" class="smart-events-icon" />
-        <span class="smart-events-title">{{ tr('近期 Smart 诊断') }}</span>
-        <span class="mono muted">{{ snap.smart_events.length }}</span>
-        <Icon name="chevron-right" :size="14" class="smart-events-chevron muted" />
-      </summary>
-      <ul class="smart-events-list">
-        <li v-for="(event, index) in snap.smart_events" :key="index" class="smart-event-item">
-          <time class="smart-event-time mono">{{ formatClock(event.time_ms) }}</time>
-          <span class="smart-event-text grow">{{ [event.group, event.member, smartDecisionLabel(event.reason, 'reason'), smartDecisionLabel(event.phase, 'phase')].filter(Boolean).join(' · ') }}</span>
-          <span v-if="event.count > 1" class="mono muted smart-event-count">× {{ event.count }}</span>
-        </li>
-      </ul>
-    </details>
-
     <PageToolbar
-      v-if="snap.connected"
       v-model="query"
+      :hide-search="!showToolbar"
       class="conn-toolbar"
       :class="{ 'is-compact': compact }"
       data-testid="connection-toolbar"
-      :placeholder="tr('按主机、进程、规则或节点筛选')"
-      :count="isFiltered ? `${rows.length}/${tab === 'active' ? displayTotal : closedRows.length}` : undefined"
-      :menu-items="useMobileBackActions ? [] : moreItems"
+      :placeholder="compact ? tr('搜索') : tr('搜索连接')"
+      :search-label="tr('按主机、进程、规则或节点筛选')"
+      :count="searchCount"
+      menu-in-back-bar
+      :menu-items="snap.connected ? moreItems : []"
+      :menu-info="menuInfo"
       :menu-label="tr('更多操作')"
       search-test-id="connection-search"
       @select="onMore"
     >
+      <template #heading>
+        <LargeTitleHeader :title="tr('连接')" />
+      </template>
       <template v-if="showToolbar" #filters>
         <!-- One control group: the state and the outbound route filter the same list and combine freely. -->
         <div
@@ -2542,6 +2413,7 @@ function onMore(item: MenuItem) {
           class="conn-scope"
           role="group"
           :aria-label="tr('状态与出站筛选')"
+          aria-describedby="connection-summary"
           data-testid="connection-scope"
         >
           <Segmented
@@ -2570,9 +2442,25 @@ function onMore(item: MenuItem) {
           data-testid="connection-view-mode"
         />
       </template>
-      <template v-if="showToolbar && (hasFilterTrigger || (!compact && isFiltered))" #actions>
+      <template #headerActions>
         <button
-          v-if="hasFilterTrigger"
+          v-if="snap.connected && tab === 'active' && showToolbar"
+          type="button"
+          class="btn ghost sm mobile-back-pause"
+          :aria-label="paused ? tr('继续') : tr('暂停')"
+          :title="paused ? tr('继续') : tr('暂停')"
+          :class="{ active: paused }"
+          :aria-pressed="paused"
+          data-testid="pause-connections"
+          @click="togglePause"
+        >
+          <Icon :name="paused ? 'play' : 'pause'" :size="compact ? 16 : 14" />
+          <span>{{ paused ? tr('继续') : tr('暂停') }}</span>
+        </button>
+      </template>
+      <template #actions>
+        <button
+          v-if="showToolbar && hasFilterTrigger"
           type="button"
           class="btn ghost sm tool-btn filter-drawer-toggle conn-filter-toggle"
           :class="{ active: filtersOpen || filterBadgeCount > 0 }"
@@ -2589,7 +2477,7 @@ function onMore(item: MenuItem) {
           <span v-if="filterBadgeCount" class="proxy-quick-count mono" data-testid="conn-quick-filter-badge">{{ filterBadgeCount }}</span>
         </button>
         <button
-          v-if="!compact && isFiltered"
+          v-if="showToolbar && !compact && isFiltered"
           type="button"
           class="btn ghost sm"
           data-testid="reset-connection-toolbar"
@@ -2597,6 +2485,32 @@ function onMore(item: MenuItem) {
         > {{ tr('重置') }} </button>
       </template>
     </PageToolbar>
+
+    <span id="connection-summary" class="sr-only" data-testid="connection-summary">
+      <template v-if="!snap.connected">{{ tr('未连接') }}</template>
+      <template v-else-if="tab === 'closed'">
+        <template v-if="isFiltered">{{ tr('当前筛选 {0} / 共 {1} 条已关闭连接', { 0: rows.length, 1: closedRows.length }) }}</template>
+        <template v-else>{{ tr('已记录') }} {{ closedRows.length }} {{ tr('条已关闭连接') }}</template>
+      </template>
+      <template v-else-if="isFiltered">{{ tr('当前筛选 {0} / 共 {1} 条活动连接', { 0: rows.length, 1: displayTotal }) }}</template>
+      <template v-else>{{ displayTotal }} {{ tr('个活动连接') }}</template>
+    </span>
+
+    <details v-if="snap.smart_events.length" class="card smart-events-card small" data-testid="smart-route-events">
+      <summary class="smart-events-summary">
+        <Icon name="sparkles" :size="14" class="smart-events-icon" />
+        <span class="smart-events-title">{{ tr('近期 Smart 诊断') }}</span>
+        <span class="mono muted">{{ snap.smart_events.length }}</span>
+        <Icon name="chevron-right" :size="14" class="smart-events-chevron muted" />
+      </summary>
+      <ul class="smart-events-list">
+        <li v-for="(event, index) in snap.smart_events" :key="index" class="smart-event-item">
+          <time class="smart-event-time mono">{{ formatClock(event.time_ms) }}</time>
+          <span class="smart-event-text grow">{{ [event.group, event.member, smartDecisionLabel(event.reason, 'reason'), smartDecisionLabel(event.phase, 'phase')].filter(Boolean).join(' · ') }}</span>
+          <span v-if="event.count > 1" class="mono muted smart-event-count">× {{ event.count }}</span>
+        </li>
+      </ul>
+    </details>
 
     <div
       v-if="compact && showToolbar && activeMobileFilterChips.length"
@@ -2747,7 +2661,9 @@ function onMore(item: MenuItem) {
       data-testid="connections-paused-bar"
     >
       <Icon name="pause" :size="14" />
-      <span class="grow"> {{ tr('列表已暂停于') }} {{ formatClock(pausedAt ?? 0) }}<template v-if="newCount"> {{ tr('· 已缓存') }} {{ newCount }} {{ tr('条新连接') }}</template>
+      <span class="grow">
+        {{ tr('列表已暂停于') }} {{ formatClock(pausedAt ?? 0) }}
+        <template v-if="newCount">{{ tr('· 已缓存') }} <span data-testid="new-connections">{{ newCount }} {{ tr('条新连接') }}</span></template>
       </span>
       <button type="button" class="btn ghost sm" data-testid="resume-connections-bar" @click="resume()">
         <Icon name="play" :size="13" />{{ tr('继续刷新') }} </button>
@@ -2773,6 +2689,15 @@ function onMore(item: MenuItem) {
       </button>
     </div>
 
+    <p
+      v-if="snap.connected && !snap.connections_error && hiddenRows && activeSourceRows.length"
+      class="small muted conn-slice-notice"
+      role="status"
+      :data-testid="viewMode === 'details' ? 'connection-slice-notice' : 'aggregate-slice-notice'"
+    >
+      {{ tr('内核仅返回前 {0} 条连接，共 {1} 条', { 0: activeSourceRows.length, 1: displayTotal }) }}
+    </p>
+
     <EmptyState v-if="!snap.connected" compact variant="unavailable" icon="activity" :title="tr('未连接')" :description="tr('连接后这里会实时显示经过 Billow 的连接。')">
       <template #action>
         <button
@@ -2794,6 +2719,17 @@ function onMore(item: MenuItem) {
         <button type="button" class="btn ghost sm" data-testid="retry-connections" @click="store.refresh()">{{ tr('重试') }}</button>
       </template>
     </EmptyState>
+    <EmptyState
+      v-else-if="hiddenRows && !activeSourceRows.length"
+      variant="unavailable"
+      icon="activity"
+      :title="tr('内核未返回连接明细')"
+      :description="tr('活动 {0}', { 0: displayTotal })"
+    >
+      <template #action>
+        <button type="button" class="btn ghost sm" @click="store.refresh()">{{ tr('刷新') }}</button>
+      </template>
+    </EmptyState>
     <EmptyState v-else-if="!rows.length && isFiltered" variant="no-match" :title="tr('没有匹配的连接')" :description="tr('换一个关键词或切换出站范围，或清空当前筛选。')">
       <template #action>
         <button type="button" class="btn ghost sm" data-testid="clear-connection-filter" @click="resetFilters">{{ tr('清空筛选') }}</button>
@@ -2813,16 +2749,6 @@ function onMore(item: MenuItem) {
     </EmptyState>
 
     <template v-else>
-      <div
-        v-if="viewMode !== 'details' && hiddenRows > 0"
-        class="banner info small conn-agg-slice-notice"
-        role="status"
-        data-testid="aggregate-slice-notice"
-      >
-        <Icon name="info" :size="14" />
-        <span class="grow">{{ tr('当前聚合基于内核返回的前 {0} 条活动连接（共 {1} 条），未返回部分不计入统计。', { 0: activeSourceRows.length, 1: displayTotal }) }}</span>
-      </div>
-
       <div
         v-if="viewMode !== 'details' && !compact"
         ref="aggTableScroll"
@@ -2892,18 +2818,8 @@ function onMore(item: MenuItem) {
               </div>
             </td>
             <td class="num mono">{{ item.count }}</td>
-            <td
-              v-if="tab === 'active'"
-              class="num mono"
-              :title="aggSpeedDisplay(item).title"
-            >
-              <span v-if="aggSpeedDisplay(item).idle" class="muted">—</span>
-              <span v-else-if="aggSpeedDisplay(item).hasDown && aggSpeedDisplay(item).hasUp" class="conn-speed-dual" data-testid="conn-speed-dual">
-                <span class="conn-rate-down">↓{{ aggSpeedDisplay(item).downText }}</span>
-                <span class="conn-rate-up">↑{{ aggSpeedDisplay(item).upText }}</span>
-              </span>
-              <span v-else-if="aggSpeedDisplay(item).hasDown" class="conn-rate-down">↓{{ aggSpeedDisplay(item).downText }}</span>
-              <span v-else class="conn-rate-up">↑{{ aggSpeedDisplay(item).upText }}</span>
+            <td v-if="tab === 'active'" class="num">
+              <ConnectionSpeed :down="item.speedDown" :up="item.speedUp" />
             </td>
             <td class="num mono">{{ formatBytes(item.download) }}</td>
             <td class="num mono muted">{{ formatBytes(item.upload) }}</td>
@@ -2980,18 +2896,7 @@ function onMore(item: MenuItem) {
           <div class="conn-meta conn-card-foot small muted">
             <span class="mono">↓{{ formatBytes(item.download) }}</span>
             <span class="mono">↑{{ formatBytes(item.upload) }}</span>
-            <span
-              v-if="tab === 'active' && !aggSpeedDisplay(item).idle"
-              class="mono conn-speed-inline"
-              :title="aggSpeedDisplay(item).title"
-            >
-              <span v-if="aggSpeedDisplay(item).hasDown && aggSpeedDisplay(item).hasUp" class="conn-speed-dual-inline" data-testid="conn-speed-dual">
-                <span class="conn-rate-down">↓{{ aggSpeedDisplay(item).downText }}</span>
-                <span class="conn-rate-up">↑{{ aggSpeedDisplay(item).upText }}</span>
-              </span>
-              <span v-else-if="aggSpeedDisplay(item).hasDown" class="conn-rate-down">↓{{ aggSpeedDisplay(item).downText }}</span>
-              <span v-else class="conn-rate-up">↑{{ aggSpeedDisplay(item).upText }}</span>
-            </span>
+            <ConnectionSpeed v-if="tab === 'active'" :down="item.speedDown" :up="item.speedUp" inline />
             <span class="grow" />
             <strong class="mono conn-agg-total">{{ tr('总流量') }} {{ formatBytes(item.total) }}</strong>
           </div>
@@ -3132,9 +3037,14 @@ function onMore(item: MenuItem) {
           >
             <td>
               <div class="cell-host">
-                <span class="net">{{ row.network.toUpperCase() || 'TCP' }}</span>
                 <span class="ellipsis" :title="row.host || row.destination">
                   <HighlightText :text="row.host || row.destination" :query="query" />
+                </span>
+                <span class="cell-host-meta">
+                  <span class="net">{{ row.network.toUpperCase() || 'TCP' }}</span>
+                  <span v-if="row.process" class="cell-host-process muted ellipsis" :title="row.process">
+                    <HighlightText :text="processBasename(row.process)" :query="query" />
+                  </span>
                 </span>
               </div>
             </td>
@@ -3149,20 +3059,19 @@ function onMore(item: MenuItem) {
                 <HighlightText :text="kindOf(row)" :query="query" />
               </span><span v-if="row.rule_payload" class="rule-payload-inline"><HighlightText :text="payloadOf(row)" :query="query" /></span>
             </td>
-            <td><ChainPath :hops="hopsOf(row)" :groups="groupNames" fold /></td>
-            <td v-if="tab === 'closed'" class="num mono muted">{{ closedTimeText(row) }}</td>
-            <td
-              v-else
-              class="num mono"
-              :title="speedDisplay(row).title"
-            >
-              <span v-if="speedDisplay(row).idle" class="muted">—</span>
-              <span v-else-if="speedDisplay(row).hasDown && speedDisplay(row).hasUp" class="conn-speed-dual" data-testid="conn-speed-dual">
-                <span class="conn-rate-down">↓{{ speedDisplay(row).downText }}</span>
-                <span class="conn-rate-up">↑{{ speedDisplay(row).upText }}</span>
+            <td class="conn-route-cell">
+              <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold expandable />
+              <span
+                v-if="row.rule && (row.rule.toUpperCase() !== 'MATCH' || row.rule_payload || query)"
+                class="cell-route-rule muted ellipsis"
+                :title="ruleText(row)"
+              >
+                <HighlightText :text="row.rule_payload ? payloadOf(row) : kindOf(row)" :query="query" />
               </span>
-              <span v-else-if="speedDisplay(row).hasDown" class="conn-rate-down">↓{{ speedDisplay(row).downText }}</span>
-              <span v-else class="conn-rate-up">↑{{ speedDisplay(row).upText }}</span>
+            </td>
+            <td v-if="tab === 'closed'" class="num mono muted">{{ closedTimeText(row) }}</td>
+            <td v-else class="num">
+              <ConnectionSpeed v-bind="rateOf(row)" />
             </td>
             <td class="num muted">{{ rowDuration(row) }}</td>
             <td class="num">
@@ -3204,7 +3113,6 @@ function onMore(item: MenuItem) {
           @keydown.self.space.prevent="openDetail(row)"
         >
           <div class="conn-top">
-            <span class="net">{{ row.network.toUpperCase() || 'TCP' }}</span>
             <strong class="ellipsis grow conn-host">
               <HighlightText :text="row.host || row.destination" :query="query" />
             </strong>
@@ -3233,28 +3141,18 @@ function onMore(item: MenuItem) {
             </button>
           </div>
           <div class="conn-meta conn-card-route small" data-testid="connection-card-rule">
+            <span class="net">{{ row.network.toUpperCase() || 'TCP' }}</span>
             <span
-              v-if="row.rule"
+              v-if="row.rule && (row.rule.toUpperCase() !== 'MATCH' || row.rule_payload || query)"
               class="conn-rule-inline ellipsis muted"
               :title="ruleText(row)"
             >
               <HighlightText :text="kindOf(row)" :query="query" /><template v-if="row.rule_payload"><span class="conn-rule-sep">·</span><span class="mono"><HighlightText :text="payloadOf(row)" :query="query" /></span></template>
             </span>
-            <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold />
+            <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold expandable />
           </div>
           <div class="conn-meta conn-card-foot small muted" data-testid="connection-traffic">
-            <span
-              v-if="tab === 'active' && !speedDisplay(row).idle"
-              class="mono conn-speed-inline"
-              :title="speedDisplay(row).title"
-            >
-              <span v-if="speedDisplay(row).hasDown && speedDisplay(row).hasUp" class="conn-speed-dual-inline" data-testid="conn-speed-dual">
-                <span class="conn-rate-down">↓{{ speedDisplay(row).downText }}</span>
-                <span class="conn-rate-up">↑{{ speedDisplay(row).upText }}</span>
-              </span>
-              <span v-else-if="speedDisplay(row).hasDown" class="conn-rate-down">↓{{ speedDisplay(row).downText }}</span>
-              <span v-else class="conn-rate-up">↑{{ speedDisplay(row).upText }}</span>
-            </span>
+            <ConnectionSpeed v-if="tab === 'active'" v-bind="rateOf(row)" inline />
             <span class="conn-foot-meta">
               <span v-if="row.process" class="ellipsis conn-process" :title="row.process">{{ processBasename(row.process) }}</span>
               <span class="tabular conn-duration">{{ rowDuration(row) }}</span>
@@ -3270,7 +3168,6 @@ function onMore(item: MenuItem) {
       :open="selecting !== null"
       :compact="Boolean(compact)"
       :title="tr('连接详情')"
-      :subtitle="selectedHost"
       :can-prev="inspectorCanPrev"
       :can-next="inspectorCanNext"
       :position-label="inspectorPositionLabel"
@@ -3323,29 +3220,28 @@ function onMore(item: MenuItem) {
         </template>
       </dl>
 
-      <div v-if="detailSource" class="chips conn-detail-chips">
+      <div v-if="detailSource" class="conn-detail-actions">
         <button
           v-if="detailEntryGroup"
           type="button"
-          class="chip"
+          :title="tr('前往代理组「{0}」', { 0: detailEntryGroup })"
           data-testid="open-conn-group"
           @click="openConnectionGroup(detailEntryGroup)"
         >
-          <Icon name="globe" :size="13" />{{ tr('前往「') }}{{ detailEntryGroup }}」
+          <Icon name="globe" :size="13" />{{ tr('前往代理组') }}
         </button>
         <button
           v-if="detailRuleSet"
           type="button"
-          class="chip"
+          :title="tr('查看规则集「{0}」', { 0: detailRuleSet })"
           data-testid="open-conn-ruleset"
           @click="openConnectionRuleSet(detailRuleSet)"
         >
-          <Icon name="database" :size="13" />{{ tr('查看规则集「') }}{{ detailRuleSet }}」
+          <Icon name="database" :size="13" />{{ tr('查看规则集') }}
         </button>
         <button
           v-if="detailSource.host || detailSource.destination"
           type="button"
-          class="chip"
           data-testid="match-conn-rule"
           @click="openConnectionRuleMatch(detailSource, true)"
         >
@@ -3354,7 +3250,6 @@ function onMore(item: MenuItem) {
         <button
           v-if="detailDnsDomain"
           type="button"
-          class="chip"
           data-testid="dns-query-conn"
           @click="store.openDnsQuery(detailDnsDomain)"
         >
@@ -3363,57 +3258,61 @@ function onMore(item: MenuItem) {
         <button
           v-if="detailSource.host"
           type="button"
-          class="chip"
           data-testid="filter-conn-host"
           @click="filterBy(detailSource.host)"
         >
-          <Icon name="filter" :size="13" />{{ tr('筛选此主机') }} </button>
+          <Icon name="filter" :size="13" />{{ tr('筛选此主机') }}
+        </button>
         <button
           v-if="detailSource.process"
           type="button"
-          class="chip"
+          :title="detailSource.process"
           data-testid="filter-conn-process"
           @click="filterBy(detailSource.process)"
         >
-          <Icon name="filter" :size="13" />{{ tr('筛选') }} {{ detailSource.process }}
+          <Icon name="filter" :size="13" />{{ tr('筛选此进程') }}
         </button>
       </div>
 
-      <section v-if="generatedRules.length" class="conn-rule-box" data-testid="conn-rule-box">
-        <header class="conn-rule-head">
-          <span class="small muted">{{ tr('复制为规则') }}</span>
-          <div class="conn-rule-policies" role="group" :aria-label="tr('规则出站策略')">
-            <button
-              v-for="policy in rulePolicies"
-              :key="policy"
-              type="button"
-              class="conn-policy-pill"
-              :class="{ active: rulePolicy === policy }"
-              :data-testid="`rule-policy-${policy}`"
-              @click="rulePolicy = policy"
-            >
-              {{ policy }}
-            </button>
-          </div>
-        </header>
+      <details v-if="generatedRules.length" class="conn-rule-box" data-testid="conn-rule-box">
+        <summary class="conn-rule-head">
+          <Icon name="chevron-right" :size="14" />
+          {{ tr('生成规则') }}
+        </summary>
+        <div class="conn-rule-policies" role="group" :aria-label="tr('规则出站策略')">
+          <button
+            v-for="policy in rulePolicies"
+            :key="policy"
+            type="button"
+            class="conn-policy"
+            :aria-pressed="rulePolicy === policy"
+            :class="{ active: rulePolicy === policy }"
+            :data-testid="`rule-policy-${policy}`"
+            @click="rulePolicy = policy"
+          >
+            {{ policy }}
+          </button>
+        </div>
         <div class="conn-rule-list">
           <div v-for="item in generatedRules" :key="item.id" class="conn-rule-row">
             <button
               type="button"
               class="conn-rule-copy"
               :data-testid="`copy-rule-${item.id}`"
+              :aria-label="tr('点击复制 {0}', { 0: item.rule })"
               :title="tr('点击复制 {0}', { 0: item.rule })"
               @click="copyRule(item.rule)"
             >
-              <span class="plain-tag">{{ item.label }}</span>
-              <code class="mono ellipsis">{{ item.rule }}</code>
+              <span class="small muted">{{ item.label }}</span>
+              <code class="mono">{{ item.rule }}</code>
               <Icon name="copy" :size="13" class="muted" />
             </button>
             <button
               type="button"
-              class="btn tonal sm conn-rule-write"
+              class="btn ghost sm conn-rule-write"
               :disabled="Boolean(store.busy['visualRules:add'])"
               :data-testid="`add-visual-rule-${item.id}`"
+              :aria-label="tr('加入规则') + ' · ' + item.label"
               :title="tr('直接添加到可视化分流规则顶部')"
               @click="addRuleToVisualRules(item.rule)"
             >
@@ -3424,15 +3323,15 @@ function onMore(item: MenuItem) {
               type="button"
               class="btn ghost sm conn-rule-write"
               :data-testid="`write-rule-${item.id}`"
+              :aria-label="tr('覆写') + ' · ' + item.label"
               :title="tr('写入当前配置的覆写编辑器')"
               @click="writeRuleToOverride(item.rule)"
             > {{ tr('覆写') }} </button>
           </div>
         </div>
-      </section>
+      </details>
 
       <template #footer>
-        <button type="button" class="btn ghost" @click="closeDetail()">{{ tr('关闭') }}</button>
         <button type="button" class="btn ghost" data-testid="copy-connection" :disabled="!detailSource" @click="copySummary">
           <Icon name="copy" :size="15" />{{ tr('复制摘要') }} </button>
         <button
@@ -3642,17 +3541,6 @@ function onMore(item: MenuItem) {
   min-width: 0;
   max-width: 100%;
 }
-.conn-toolbar.is-compact :deep(.segmented .segment) {
-  min-width: 0;
-  padding-inline: 6px;
-}
-/* Phones: rows of one inset grouped list instead of separate cards. */
-.conn-list-scroll {
-  border-radius: var(--radius-card);
-  background: var(--card-bg);
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-shadow), var(--card-highlight);
-}
 .conn-list {
   gap: 0;
 }
@@ -3661,10 +3549,9 @@ function onMore(item: MenuItem) {
   border-radius: 0;
   background: transparent;
   box-shadow: none;
-  padding: 10px 16px;
+  padding: 10px 12px;
 }
-.conn-list .conn-meta > .mono,
-.conn-list .conn-speed-inline {
+.conn-list .conn-meta > .mono {
   flex: none;
   white-space: nowrap;
   font-size: max(var(--font-min), 10.5px);
@@ -3695,7 +3582,7 @@ function onMore(item: MenuItem) {
   min-width: 0;
 }
 .conn-list .conn + .conn {
-  box-shadow: inset 0 0.5px 0 var(--separator);
+  box-shadow: inset 0 1px 0 var(--table-row);
 }
 .conn-list .conn:not(.conn-agg-card) {
   min-height: 84px;
@@ -3732,20 +3619,13 @@ function onMore(item: MenuItem) {
   flex: none;
   white-space: nowrap;
 }
-.conn-agg-slice-notice {
-  margin-bottom: var(--space-2);
+.conn-slice-notice {
+  margin: 0;
 }
 .conn-quick-rule-groups {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-}
-.conn-speed-dual {
-  display: inline-flex;
-  flex-direction: column;
-  align-items: flex-end;
-  line-height: 1.15;
-  font-size: max(var(--font-min), 11px);
 }
 /* Type over content, like the stacked speeds: config types such as DOMAIN-KEYWORD
    would otherwise push the content out of the column in the default window. */
@@ -3773,15 +3653,6 @@ function onMore(item: MenuItem) {
   padding-bottom: 0;
   box-sizing: border-box;
   vertical-align: middle;
-}
-.conn-speed-inline {
-  flex: none;
-  white-space: nowrap;
-}
-.conn-speed-dual-inline {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
 }
 .conn-table tbody tr.selected {
   background: color-mix(in srgb, var(--accent-soft) 58%, transparent);
@@ -3875,9 +3746,9 @@ function onMore(item: MenuItem) {
   justify-content: flex-end;
   pointer-events: none;
 }
-:global(.conn-inspector-panel) {
+:global(.modal.conn-inspector-panel) {
   pointer-events: auto;
-  width: min(440px, 44vw);
+  width: clamp(380px, 44vw, 460px);
   max-width: 100vw;
   height: 100%;
   max-height: 100%;
@@ -3886,13 +3757,11 @@ function onMore(item: MenuItem) {
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
   border: 0;
-  border-left: 1px solid var(--border-input);
   border-radius: var(--radius-panel) 0 0 var(--radius-panel);
-  box-shadow: -16px 0 44px -12px rgba(16, 24, 48, 0.22), var(--card-highlight);
+  box-shadow: -8px 0 32px rgba(16, 24, 48, 0.12);
 }
 :global(.conn-inspector-head) {
   gap: var(--space-2);
-  border-bottom: 1px solid var(--separator);
   padding-bottom: 12px;
 }
 :global(.conn-inspector-title) {

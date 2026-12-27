@@ -171,7 +171,7 @@ describe('design system & stylesheet guards', () => {
       expect(base, `base.css ${platform}`).toContain(`[data-platform='${platform}']`)
     }
 
-    // Unified ambient canvas, translucent hairline-bordered cards, frosted overlay surfaces, and solid fallback.
+    // The canvas and overlays support a solid fallback. Ordinary cards stay flat when scrolling.
     expect(tokens).toContain('--ambient-canvas:')
     expect(tokens).toContain('--surface-glass:')
     expect(tokens).toContain('--overlay-surface:')
@@ -179,7 +179,27 @@ describe('design system & stylesheet guards', () => {
     expect(tokens).toMatch(/@supports not \(\(backdrop-filter/)
     expect(base).toMatch(/\.shell\s*\{[^}]*background:\s*var\(--ambient-canvas\),\s*var\(--bg\)/)
     expect(base).toMatch(/\.shell\.compact\s*\{[^}]*background:\s*var\(--ambient-canvas\),\s*var\(--bg\)/)
-    expect(base).toMatch(/:not\(\.table-card\):not\(\.log-card\):not\(\.list-card\):not\(\.conn\):not\(\.group\)/)
+    for (const selector of ['card', 'bento-card', 'sgroup-card', 'list-card', 'table-card', 'log-card']) {
+      expect(base).not.toMatch(new RegExp('\\.' + selector + '\\b[^{}]*\\{[^}]*backdrop-filter:'))
+    }
+    // Tables retain their frame, fixed header, and row dividers in either theme.
+    for (const selector of ['.table-card', '.rule-scroll', '.log-card', '.conn-list-scroll']) {
+      const head = tools.indexOf(selector, tools.indexOf('.page > .table-card'))
+      expect(head, selector).toBeGreaterThan(-1)
+      expect(tools.slice(head, tools.indexOf('}', head)), selector).toContain('border: 1px solid var(--table-frame)')
+    }
+    for (const selector of ['.table th', '.rule-head', '.table td', '.rule-row', '.log-line']) {
+      const start = tools.indexOf('\n' + selector + ' {')
+      expect(start, selector).toBeGreaterThan(-1)
+      const block = tools.slice(start, tools.indexOf('}', start))
+      expect(block, selector).toMatch(/border-bottom: 1px solid var\(--table-(frame|row)\)/)
+      if (selector.endsWith('th') || selector === '.rule-head') {
+        expect(block, selector).toContain('background: var(--table-head)')
+        expect(block, selector).toContain('position: sticky')
+      }
+    }
+    expect(diagnostics).toMatch(/\.report-table,[^{}]*\{[^}]*border: 1px solid var\(--table-frame\)/)
+    expect(base).toMatch(/\.sgroup-card > [^{}]*::before\s*\{[^}]*background: var\(--separator\)/)
 
     // Unified desktop & mobile radii ergonomics in tokens.css.
     expect(tokens).toContain('--radius-control: 10px;')
@@ -199,7 +219,7 @@ describe('design system & stylesheet guards', () => {
     expect(base).toMatch(/\.compact \.page\s*\{[^}]*padding-bottom:\s*calc\(var\(--dock-clearance\)/)
     expect(base).toMatch(/html\[data-keyboard\] \.compact \.tabbar\s*\{[^}]*display:\s*none/)
 
-    // Unified flagship controls: neutral active sidebar item, floating workspace panel, unified switch geometry, and semantic icon pills.
+    // Sidebar selection, desktop workspace, switch geometry and plain row icons.
     expect(base).toMatch(/\.nav-item\.active\s*\{[^}]*background:\s*var\(--segment-active-bg\)/)
     expect(base).toMatch(/\.shell:not\(\.compact\) \.main\s*\{[^}]*border-radius:\s*var\(--workspace-radius\)/)
     expect(base).toMatch(/\.toggle\s*\{[^}]*width:\s*var\(--toggle-w\);[^}]*height:\s*var\(--toggle-h\);/)
@@ -291,8 +311,9 @@ describe('design system & stylesheet guards', () => {
     expect(toolsCss).toMatch(/\.app-row\s*\{[^}]*height:\s*72px;/)
 
     const backupVue = readFileSync(join(__dirname, 'components', 'BackupSection.vue'), 'utf8')
-    expect(backupVue).toContain('var(--poor-soft)')
-    expect(backupVue).toContain('var(--poor-ink)')
+    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
+    expect(backupVue).toMatch(/class="field-error[^"]*" role="alert" data-testid="webdav-sync-error"/)
+    expect(base).toMatch(/\.field-error\s*\{[^}]*color:\s*var\(--poor-ink\);/)
 
     // Ban all deleted mobile-soft patches, legacy hero glows, and undefined danger tokens across all non-test source files.
     const bannedPatterns: Array<{ label: string; pattern: RegExp }> = [
@@ -393,7 +414,8 @@ describe('design system & stylesheet guards', () => {
       [nodes, '.profiles-tab', 'control-h-sm'],
       [nodes, '.custom-node-search', 'search-h'],
       [proxies, '.page.proxies .proxies-toolbar .options-btn', 'control-h'],
-      [proxies, '.page.proxies .head-actions .menu-trigger', 'icon-btn'],
+      [sheet('styles', 'base.css'), '.icon-btn', 'icon-btn'],
+      [proxies, '.compact .page.proxies .head-actions .menu-trigger', 'touch-min'],
     ] as const) {
       const start = css.indexOf(`\n${selector} {`)
       expect(start, selector).toBeGreaterThan(-1)
@@ -425,7 +447,6 @@ describe('design system & stylesheet guards', () => {
     expect(palettesCss).not.toMatch(/^\.palette-label\s*\{/m)
     expect(settingsCss).not.toMatch(/^\.palette-label\s*\{/m)
     expect(palettesCss).toMatch(/\.palette-chip\s+\.palette-label\s*\{/)
-    expect(settingsCss).toMatch(/\.palette-chip\s+\.palette-label\s*\{/)
     expect(baseCss).toMatch(/\.palette-option\s+\.palette-label\s*\{[^}]*text-align:\s*left;/s)
   })
 
@@ -474,7 +495,7 @@ describe('restrained surfaces (R7, R9)', () => {
       .map(([, , body]) => body!)
 
   it('draws page and row icons without a tile', () => {
-    for (const icon of ['.icon-pill', '.srow-icon', '.list-row-icon', '.cat-icon', '.sub-icon', '.group-icon', '.group-row-icon', '.home-node-badge', '.provider-glyph', '.geo-glyph', '.kernel-mark']) {
+    for (const icon of ['.icon-pill', '.srow-icon', '.list-row-icon', '.cat-icon', '.sub-icon', '.group-icon', '.group-row-icon', '.home-node-badge']) {
       const bodies = bodiesOf(icon)
       expect(bodies.length, icon).toBeGreaterThan(0)
       for (const body of bodies) expect(body, icon).not.toMatch(/(^|[;\s])(background|border|box-shadow):/)
@@ -495,10 +516,10 @@ describe('restrained surfaces (R7, R9)', () => {
       .flatMap((sheet) => [...sheet.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{};]+)\{([^{}]*)\}/g)])
     // Any state or tone of the class counts, e.g. `.node-type.strategy` or `.chip-btn.active .proxy-quick-count`.
     for (const name of [
-      'node-type', 'delay', 'home-node-delay', 'home-group-delay', 'node-picker-delay-static', 'custom-node-delay', 'node-rank',
+      'node-type', 'delay', 'home-node-delay', 'home-group-delay', 'node-picker-delay-static', 'node-picker-node-test', 'custom-node-delay', 'node-rank',
       'proxy-quick-count', 'dns-history-count', 'search-match-count', 'custom-stat-pill',
       'node-picker-state', 'node-switching-state', 'profile-sheet-state', 'apps-saving',
-      'home-welcome-steps li', 'reset-scope li', 'custom-error-source', 'backup-banner', 'web-login-badge',
+      'reset-scope li', 'custom-error-source', 'backup-banner', 'web-login-badge',
       'chain-more', 'chain-relay-badge', 'chain-count', 'chain-trigger',
     ]) {
       const target = new RegExp(`\\.${name}(\\.[\\w-]+)*\\)?$`)

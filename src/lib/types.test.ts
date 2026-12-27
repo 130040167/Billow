@@ -50,6 +50,21 @@ import { leakPhaseLabel, probeCategoryLabel, probeElapsedLabel } from './i18n/di
 import { createStore, resolvePage } from './store'
 
 describe('normalizeSnapshot', () => {
+  it('keeps the controller provider independent of any bracketed text in the name', () => {
+    const { node_catalog } = normalizeSnapshot({
+      node_catalog: [{ name: 'Group', nodes: [
+        { name: '【AAA】One' },
+        { name: '【AAA】Two', provider_name: 'SAMPLE' },
+        { name: 'Three', provider_name: 'AAA' },
+        { name: 'Four', provider_name: '   ' },
+        { name: 'Five', provider_name: null },
+      ] }],
+    })
+    const nodes = node_catalog[0]!.nodes
+    expect(nodes.map((node) => node.provider_name)).toEqual([undefined, 'SAMPLE', 'AAA', undefined, undefined])
+    expect(nodes[1]!.name).toBe('【AAA】Two')
+  })
+
   it('reuses a catalog at the same revision and clears it when the new revision is empty', () => {
     const previous = normalizeSnapshot({
       node_catalog: [{ name: 'Group', nodes: [{ name: 'Node' }] }],

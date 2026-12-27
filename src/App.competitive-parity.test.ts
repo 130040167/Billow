@@ -104,7 +104,8 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
 
     await body().get(`[data-testid="override-bind-${localItem!.id}"]`).trigger('click')
     await settle(300)
-    expect(body().find(`[data-testid="bound-override-${localItem!.id}"]`).exists()).toBe(true)
+    expect(body().get(`[data-testid="override-bind-${localItem!.id}"]`).attributes('aria-pressed')).toBe('true')
+    expect(body().find('[data-testid="override-bound-order"]').exists()).toBe(false)
 
     // Failure boundary: remote override rejects non-http(s) URLs
     await body().get('[data-testid="add-remote-override"]').trigger('click')
@@ -146,7 +147,7 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     // Available from RulesView even when disconnected
     store.go('rules')
     await settle(60)
-    await wrapper.get('[data-testid="empty-open-visual-rules"]').trigger('click')
+    await wrapper.get('[data-testid="open-visual-rules"]').trigger('click')
     await settleAsync(200)
     expect(body().find('[data-testid="visual-rules-modal"]').exists()).toBe(true)
 
@@ -379,14 +380,14 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
 
     wrapper.unmount()
 
-    // iOS platform displays NEOnDemandRule guidance once enabled instead of desktop direct/disconnect segmented control
+    // iOS platform displays On Demand guidance once enabled instead of desktop direct/disconnect segmented control
     const ios = await mountApp({ os: 'ios' }, 390)
     storeOf(ios.wrapper).openSettings('network')
     await settle(100)
     await ios.wrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
     await settle(80)
     expect(ios.wrapper.find('[data-testid="wifi-scene-ios-note"]').exists()).toBe(true)
-    expect(ios.wrapper.find('[data-testid="wifi-scene-ios-note"]').text()).toContain('NEOnDemandRule')
+    expect(ios.wrapper.find('[data-testid="wifi-scene-ios-note"]').text()).toContain('断开 VPN，离开后自动恢复')
     expect(ios.wrapper.find('[data-testid="wifi-scene-action"]').exists()).toBe(false)
   })
 

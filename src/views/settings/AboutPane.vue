@@ -53,33 +53,37 @@ async function copyDataDir() {
     <div class="settings-col">
       <section class="about-hero" data-setting="about" data-testid="settings-about">
         <div class="about-hero-main">
-          <BrandMark size="xl" />
+          <BrandMark size="lg" />
           <div class="about-hero-text">
-            <div class="about-hero-head">
-              <h3>{{ product }}</h3>
-              <span class="about-hero-versions mono">
-                <span class="about-version-pill">v{{ app?.version ?? '—' }}</span>
-                <span v-if="distinctKernelVersion" class="about-version-pill muted">{{ distinctKernelVersion }}</span>
-              </span>
+            <h3>{{ product }}</h3>
+            <div class="about-hero-versions small muted">
+              <span class="mono">v{{ app?.version ?? '—' }}</span>
+              <span v-if="distinctKernelVersion">{{ kernel.label }} <span class="mono">{{ distinctKernelVersion }}</span></span>
             </div>
-            <p class="muted about-hero-tagline">{{ tr('跨平台代理客户端 · GPL-3.0') }}</p>
+            <span class="muted small">GPL-3.0</span>
           </div>
         </div>
         <div class="about-hero-actions">
-          <button type="button" class="btn ghost sm" :title="REPO_URL" data-testid="open-repo" @click="openRepo">
-            <Icon name="github" :size="15" />{{ REPO_LABEL }}<Icon name="external" :size="12" />
+          <button
+            type="button"
+            :class="compact ? 'icon-btn' : 'btn ghost sm'"
+            :title="REPO_URL"
+            :aria-label="REPO_LABEL"
+            data-testid="open-repo"
+            @click="openRepo"
+          >
+            <Icon name="github" :size="compact ? 20 : 16" />
+            <span v-if="!compact">GitHub</span>
           </button>
         </div>
       </section>
 
-      <SettingsSection v-if="!serverMode" :title="tr('应用更新')">
-        <div data-setting="app-update" class="about-update">
-          <AppUpdateCard variant="row" hide-brand />
-        </div>
+      <SettingsSection v-if="!serverMode">
+        <AppUpdateCard />
       </SettingsSection>
     </div>
     <div class="settings-col">
-      <SettingsSection :title="tr('本地数据')">
+      <SettingsSection>
         <div class="srow srow-datadir" data-setting="data-dir" data-testid="data-dir-row">
           <div class="datadir-head">
             <div class="srow-main">
@@ -109,6 +113,7 @@ async function copyDataDir() {
             </div>
           </div>
           <code v-if="dataDir" class="data-dir-path mono" data-testid="data-dir-path">{{ dataDir }}</code>
+          <span v-else-if="isMobile || serverMode" class="muted small">{{ tr('暂不可用') }}</span>
         </div>
       </SettingsSection>
     </div>

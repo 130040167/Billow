@@ -34,6 +34,7 @@ import {
   type BandwidthTestProgress,
   type BandwidthTestResult,
   type Snapshot,
+  type TailscaleStatus,
   type InsightsView,
   type TrafficDetailView,
   type TrafficHistoryView,
@@ -189,6 +190,11 @@ describe('store lifecycle', () => {
       matchTarget: 'openai.com',
       matchPort: '443',
       matchProcess: 'curl',
+      sort: 'order' as const,
+      matchSrcIp: '',
+      matchNetwork: '' as const,
+      matchResolveDns: false,
+      matchExtraOpen: false,
       matchResult: null,
     }
     store.ruleReturn.value = ruleReturn
@@ -454,6 +460,22 @@ describe('store lifecycle', () => {
     expect(store.snapshot.value.node_catalog[0]!.now).toBe('b')
   })
 
+  it('updates node sources when the controller adds, changes or clears only the provider', async () => {
+    const { store, state } = setup()
+    const initial = emptySnapshot()
+    initial.node_catalog = [{ name: 'Available', kind: 'manual', now: 'a', sort: 'default',
+      group_type: 'select', icon: null, nodes: [{ name: 'a', node_type: 'ss', tags: [], delay_ms: null, failed: false, selected: true }] }]
+    state.mockResolvedValue(initial)
+    await store.start()
+    for (const source of ['AAA', 'SAMPLE', undefined]) {
+      const next = structuredClone(initial)
+      if (source) next.node_catalog[0]!.nodes[0]!.provider_name = source
+      state.mockResolvedValue(next)
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(store.snapshot.value.node_catalog[0]!.nodes[0]!.provider_name).toBe(source)
+    }
+  })
+
   it('retains app list identity but publishes changed node capabilities', async () => {
     const { store, state } = setup()
     const initial = emptySnapshot()
@@ -663,6 +685,48 @@ describe('store lifecycle', () => {
     store.stop()
     expect(vi.getTimerCount()).toBe(0)
     expect(store.toasts.value).toHaveLength(0)
+  })
+
+  it('shows one recent passive success without displacing actions, errors or paused feedback', async () => {
+    const { store } = setup()
+    const notices = () => store.toasts.value.map((item) => item.text)
+    const undo = vi.fn()
+    store.toast('保存完成', 'success', { label: '撤销', onClick: undo })
+    store.toast('未同步', 'error')
+    store.toast('保存完成', 'success')
+    store.toast('已导入', 'success')
+    expect(notices()).toEqual(['保存完成', '未同步', '已导入'])
+    expect(store.toasts.value[0]?.action?.onClick).toBe(undo)
+    const imported = store.toasts.value.at(-1)!.id
+    store.pauseToast(imported)
+    store.toast('已复制', 'success')
+    store.toast('已连接', 'success')
+    expect(notices()).toEqual(['保存完成', '未同步', '已导入', '已连接'])
+    await vi.advanceTimersByTimeAsync(5300)
+    expect(notices()).toEqual(['已导入'])
+    store.resumeToast(imported)
+    await vi.advanceTimersByTimeAsync(2800)
+    expect(notices()).toEqual([])
+  })
+
+  it('retires stale connection feedback without dismissing errors or undo actions', async () => {
+    const { backend, store } = setupLiveDemo()
+    store.snapshot.value = await backend.state()
+    const notices = () => store.toasts.value.map((item) => item.text)
+    store.toast('导入完成', 'success', { label: '撤销', onClick: vi.fn() })
+    store.toast('未保存', 'error')
+    const connecting = store.connect()
+    await vi.advanceTimersByTimeAsync(1100)
+    await connecting
+    expect(notices()).toContain('已连接')
+    const disconnecting = store.disconnect()
+    await vi.advanceTimersByTimeAsync(500)
+    await disconnecting
+    expect(notices()).not.toContain('已连接')
+    expect(notices()).toContain('已断开')
+    store.snapshot.value = { ...store.snapshot.value, connected: true, kernel_running: true }
+    expect(notices()).toEqual(['导入完成', '未保存'])
+    expect(store.toasts.value[0]?.action?.label).toBe('撤销')
   })
 
   it('deduplicates active toasts with the same tone and text, supports dedupe:false and respects paused state', async () => {
@@ -1953,7 +2017,8 @@ describe('T2 decoupled node tests, exit IP signature, settings catalog/save, and
     expect(searchSettings('更新渠道', { ...desktopCtx, edition: 'mihomo' }).map((e) => e.id)).toContain('kernel-channel')
     expect(searchSettings('更新渠道', { ...desktopCtx, edition: 'rust' })).toEqual([])
     expect(searchSettings('更新渠道', iosCtx)).toEqual([])
-    expect(searchSettings('检查更新', { ...desktopCtx, edition: 'rust' })).toEqual([])
+    expect(searchSettings('检查更新', { ...desktopCtx, edition: 'rust' }).map((e) => e.id)).toEqual(['app-update'])
+    expect(searchSettings('检查更新', { ...desktopCtx, edition: 'mihomo' }).map((e) => e.id)).toContain('kernel-update')
 
     // Unavailable autostart and non-debug log level filter cleanly when passed in context.
     expect(searchSettings('开机自启', { ...desktopCtx, autostartAvailable: false })).toEqual([])
@@ -3057,6 +3122,28 @@ describe('diagnostics and protection data layer (R1–R7, R9)', () => {
     const restored = await restoring
     expect(restored.custom_nodes.nodes.some((node) => node.enabled)).toBe(true)
     expect(restored.active_id).toBe(CUSTOM_PROFILE_ID)
+  })
+
+  it('ignores a superseded Tailscale read and a response from a previous profile', async () => {
+    const { store, backend } = setupLiveDemo()
+    const first = deferred<TailscaleStatus>()
+    const stale = deferred<TailscaleStatus>()
+    const online = { phase: 'online' } as TailscaleStatus
+    vi.spyOn(backend, 'tailscaleStatus')
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(online)
+      .mockReturnValueOnce(stale.promise)
+    const pending = store.tailscaleStatus('Office')
+    await store.tailscaleStatus('Office')
+    first.resolve({ phase: 'connecting' } as TailscaleStatus)
+    await pending
+    expect(store.tailscaleStatuses.value.Office?.phase).toBe('online')
+    const oldProfile = store.tailscaleStatus('Office')
+    store.snapshot.value = { ...store.snapshot.value, active_id: 'next' }
+    await flushPromises()
+    stale.resolve(online)
+    await oldProfile
+    expect(store.tailscaleStatuses.value.Office).toBeUndefined()
   })
 
   it('keeps Tailscale opt-in by default, preserves existing Tailscale setups, deactivates safely while keeping nodes, and auto-enables on new Tailscale node (R8)', async () => {

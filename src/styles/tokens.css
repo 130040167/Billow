@@ -23,7 +23,7 @@
   --overlay-surface: var(--overlay-glass);
   --sidebar-bg: var(--sidebar-glass);
   --surface-tint: color-mix(in srgb, var(--surface) 92%, var(--bg));
-  --ambient-canvas: radial-gradient(130% 44% at 50% -12%, color-mix(in srgb, var(--accent) 5%, transparent) 0%, transparent 70%);
+  --ambient-canvas: radial-gradient(130% 44% at 50% -12%, color-mix(in srgb, var(--accent) 3%, transparent) 0%, transparent 70%);
   --hover: rgba(15, 23, 42, 0.045);
   --separator: rgba(15, 23, 42, 0.075);
   --border: rgba(15, 23, 42, 0.085);
@@ -33,6 +33,11 @@
   --card-border-subtle: rgba(15, 23, 42, 0.055);
   --card-highlight: 0 0 0 0 transparent;
   --card-shadow: 0 1px 2px rgba(20, 23, 31, 0.035);
+  /* Solid header for sticky rows. Match the frame across tables and grouped lists. */
+  --table-head: color-mix(in srgb, var(--surface) 95%, var(--text-2));
+  --table-frame: color-mix(in srgb, var(--text) 14%, transparent);
+  --table-row: color-mix(in srgb, var(--text) 10%, transparent);
+  --table-column: color-mix(in srgb, var(--text) 6%, transparent);
 
   /* ── Frosted Bars & Floating Dock ── */
   --glass-translucent: rgba(248, 249, 251, 0.88);
@@ -44,7 +49,7 @@
   --tabbar-solid: rgba(255, 255, 255, 0.97);
   --tabbar-bg: var(--tabbar-glass);
   --dock-gap: 10px;
-  --dock-shadow: 0 12px 30px -10px rgba(15, 23, 42, 0.14), 0 2px 8px -2px rgba(15, 23, 42, 0.06);
+  --dock-shadow: 0 2px 12px rgba(15, 23, 42, 0.06);
   --page-wash: none;
 
   /* ── Overlays & Controls ── */
@@ -112,7 +117,7 @@
 
   --segment-active-bg: #ffffff;
   --segment-active-border: rgba(15, 23, 42, 0.07);
-  --segment-active-shadow: 0 1px 4px rgba(15, 23, 42, 0.09), 0 1px 1px rgba(15, 23, 42, 0.04);
+  --segment-active-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
   --toast-bg: rgba(15, 23, 42, 0.94);
   --toast-fg: #f8fafc;
   --toast-border: rgba(255, 255, 255, 0.12);
@@ -138,7 +143,7 @@
   --text-xl: 20px;
   --text-2xl: 26px;
   --text-3xl: 30px;
-  --type-large-title: 24px;
+  --type-large-title: 26px;
   --type-title: 20px;
   --type-title-3: 16.5px;
   --type-body: 14.5px;
@@ -159,10 +164,10 @@
   --space-4: 16px;
   --space-5: 20px;
   --space-6: 24px;
-  --page-pad: 22px;
-  --page-pad-x: 26px;
+  --page-pad: 28px;
+  --page-pad-x: 36px;
   --card-pad: 16px;
-  --row-gap: 14px;
+  --row-gap: 20px;
   --row-min-h: 48px;
   --touch-min: 44px;
 
@@ -191,10 +196,10 @@
   --row-pad-x: 16px;
   --menu-item-h: 36px;
   --tab-h: 40px;
-  --group-gap: 20px;
+  --group-gap: 28px;
   /* Taken off literal paddings and heights in tighter tiers: calc(11px - 2 * var(--tighten)). */
   --tighten: 0px;
-  --node-min: 360px;
+  --node-min: 400px;
   --profile-min: 360px;
   /* Virtualized rows: keep in sync with DENSITY_ROWS in src/lib/ui/density.ts. */
   --rule-row-h: 50px;
@@ -237,9 +242,8 @@
   --z-select: 150;
   --z-toast: 200;
 
-  /* ── Layout (desktop workspace panel floats inside the window canvas) ── */
-  --workspace-gap: 8px;
-  --workspace-radius: 14px;
+  /* ── Layout ── */
+  --workspace-radius: 14px 0 0 0;
   --sidebar: 224px;
   --sidebar-collapsed: 68px;
   --tabbar-h: 54px;
@@ -265,7 +269,7 @@
     --overlay-glass: rgba(24, 26, 32, 0.96);
     --sidebar-glass: rgba(19, 21, 25, 0.92);
     --surface-tint: color-mix(in srgb, var(--surface) 90%, var(--bg));
-    --ambient-canvas: radial-gradient(130% 42% at 50% -12%, color-mix(in srgb, var(--accent) 8%, transparent) 0%, transparent 70%);
+    --ambient-canvas: radial-gradient(130% 42% at 50% -12%, color-mix(in srgb, var(--accent) 4%, transparent) 0%, transparent 70%);
     --hover: rgba(241, 245, 249, 0.065);
     --separator: rgba(226, 232, 240, 0.085);
     --border: rgba(226, 232, 240, 0.095);
@@ -281,7 +285,7 @@
     --glass-border: rgba(226, 232, 240, 0.095);
     --tabbar-glass: rgba(24, 26, 32, 0.92);
     --tabbar-solid: rgba(24, 26, 32, 0.97);
-    --dock-shadow: 0 14px 36px -10px rgba(0, 0, 0, 0.68), 0 2px 8px -2px rgba(0, 0, 0, 0.44);
+    --dock-shadow: 0 2px 12px rgba(0, 0, 0, 0.22);
 
     --overlay-rgb: 4, 6, 10;
     --overlay-alpha: 0.62;
@@ -365,7 +369,7 @@
   --overlay-glass: rgba(24, 26, 32, 0.96);
   --sidebar-glass: rgba(19, 21, 25, 0.92);
   --surface-tint: color-mix(in srgb, var(--surface) 90%, var(--bg));
-  --ambient-canvas: radial-gradient(130% 42% at 50% -12%, color-mix(in srgb, var(--accent) 8%, transparent) 0%, transparent 70%);
+  --ambient-canvas: radial-gradient(130% 42% at 50% -12%, color-mix(in srgb, var(--accent) 4%, transparent) 0%, transparent 70%);
   --hover: rgba(241, 245, 249, 0.065);
   --separator: rgba(226, 232, 240, 0.085);
   --border: rgba(226, 232, 240, 0.095);
@@ -381,7 +385,7 @@
   --glass-border: rgba(226, 232, 240, 0.095);
   --tabbar-glass: rgba(24, 26, 32, 0.92);
   --tabbar-solid: rgba(24, 26, 32, 0.97);
-  --dock-shadow: 0 14px 36px -10px rgba(0, 0, 0, 0.68), 0 2px 8px -2px rgba(0, 0, 0, 0.44);
+  --dock-shadow: 0 2px 12px rgba(0, 0, 0, 0.22);
 
   --overlay-rgb: 4, 6, 10;
   --overlay-alpha: 0.62;
@@ -645,17 +649,17 @@
   --text-xl: 19px;
   --text-2xl: 25px;
   --text-3xl: 29px;
-  --type-large-title: 22px;
+  --type-large-title: 24px;
   --type-title: 19px;
   --type-title-3: 15.5px;
   --type-body: 13.5px;
   --type-secondary: 13px;
   --type-footnote: 12.5px;
   --type-action: 14.5px;
-  --page-pad: 18px;
-  --page-pad-x: 22px;
+  --page-pad: 24px;
+  --page-pad-x: 32px;
   --card-pad: 14px;
-  --row-gap: 12px;
+  --row-gap: 18px;
   --row-min-h: 45px;
   --control-h: 34px;
   --control-h-sm: 30px;
@@ -681,9 +685,9 @@
   --row-pad-x: 15px;
   --menu-item-h: 34px;
   --tab-h: 37px;
-  --group-gap: 17px;
+  --group-gap: 24px;
   --tighten: 1px;
-  --node-min: 345px;
+  --node-min: 380px;
   --profile-min: 345px;
   --rule-row-h: 45px;
   --conn-row-h: 38px;
@@ -695,17 +699,17 @@
   --text-xl: 18px;
   --text-2xl: 24px;
   --text-3xl: 28px;
-  --type-large-title: 20px;
+  --type-large-title: 22px;
   --type-title: 18px;
   --type-title-3: 15px;
   --type-body: 13px;
   --type-secondary: 12.5px;
   --type-footnote: 12px;
   --type-action: 14px;
-  --page-pad: 16px;
-  --page-pad-x: 20px;
+  --page-pad: 20px;
+  --page-pad-x: 26px;
   --card-pad: 12px;
-  --row-gap: 10px;
+  --row-gap: 14px;
   --row-min-h: 42px;
   --control-h: 32px;
   --control-h-sm: 28px;
@@ -731,9 +735,9 @@
   --row-pad-x: 14px;
   --menu-item-h: 32px;
   --tab-h: 34px;
-  --group-gap: 14px;
+  --group-gap: 20px;
   --tighten: 2px;
-  --node-min: 330px;
+  --node-min: 360px;
   --profile-min: 330px;
   --rule-row-h: 40px;
   --conn-row-h: 36px;

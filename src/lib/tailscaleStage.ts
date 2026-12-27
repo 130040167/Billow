@@ -10,6 +10,17 @@ import type { CustomNode, KernelEngine, Snapshot, TailscaleStatus } from './type
  * not actually usable yet.
  */
 
+export function tailscalePathLabel(path: string) {
+  if (path === 'lan') return tr('局域网直连')
+  if (path === 'p2p') return tr('P2P 直连')
+  if (path === 'derp') return tr('DERP 中继')
+  return tr('待建立')
+}
+
+export function cleanDnsName(raw: string | null | undefined) {
+  return (raw ?? '').replace(/\.$/, '')
+}
+
 export type TailscaleTone = 'good' | 'warn' | 'poor' | 'accent' | 'neutral'
 
 export type TailscaleStageId =
@@ -141,7 +152,7 @@ export interface TailscaleStageInput {
 
 function readyPrimary(input: TailscaleStageInput, rust: boolean): TailscaleStage['primary'] {
   if (!input.routingEnabled) return { id: 'routing', label: tr('设置托管分流') }
-  return rust ? { id: 'peers', label: tr('查看 Peer') } : null
+  return rust ? { id: 'peers', label: tr('查看设备') } : null
 }
 
 /** Stage, badge and the single next step for the built-in node mode. */

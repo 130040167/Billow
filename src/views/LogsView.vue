@@ -1,6 +1,5 @@
-<script setup lang="ts">import { tr } from '../lib/i18n'
-
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Ref } from 'vue'
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
 import HighlightText from '../components/HighlightText.vue'
@@ -11,6 +10,7 @@ import Modal from '../components/Modal.vue'
 import PageToolbar from '../components/PageToolbar.vue'
 import Segmented from '../components/Segmented.vue'
 import { formatClock } from '../lib/format'
+import { locale, tr } from '../lib/i18n'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
 import { RUNTIME_LOG_LEVELS, type LogLevel, type LogLine, type RuntimeLogLevel } from '../lib/types'
@@ -19,21 +19,6 @@ import { useDynamicVirtualList, type DynamicHeightUpdate } from '../lib/ui/dynam
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
-const mobileBackBar = inject<Ref<boolean> | null>('mobileBackBar', null)
-const backBarTargetExists = ref(
-  typeof document !== 'undefined' && Boolean(document.getElementById('mobile-back-actions')),
-)
-watch(
-  () => [props.compact, mobileBackBar?.value] as const,
-  () => {
-    backBarTargetExists.value =
-      typeof document !== 'undefined' && Boolean(document.getElementById('mobile-back-actions'))
-  },
-  { flush: 'post' },
-)
-const useMobileBackActions = computed(() =>
-  Boolean(props.compact && mobileBackBar?.value && backBarTargetExists.value),
-)
 
 type Filter = 'all' | 'issues' | LogLevel
 interface LogEntry {
@@ -47,7 +32,6 @@ interface ExtractedLogTarget {
 
 const FILTERS: { id: Filter; label: string; shortLabel: string }[] = [
   { id: 'all', get label() { return tr('全部') }, get shortLabel() { return tr('全部') } },
-  // 'issues' is a combined view (warning + error); CSS separates it from the single-level chips.
   { id: 'issues', get label() { return tr('警告与错误') }, get shortLabel() { return 'WRN+ERR' } },
   { id: 'debug', get label() { return tr('调试') }, get shortLabel() { return 'DBG' } },
   { id: 'info', get label() { return tr('信息') }, get shortLabel() { return 'INF' } },
@@ -293,13 +277,25 @@ function countOfFilter(id: Filter): number {
   return counts.value[id]
 }
 
-/** Level counts ride on the filter so pausing freezes them too (R28). */
+// Only the actionable warning/error total needs to compete with the messages.
 const filterOptions = computed(() =>
-  FILTERS.map((option) => ({
-    id: option.id,
-    label: `${props.compact ? option.shortLabel : option.label} ${countOfFilter(option.id)}`,
-  })),
+  FILTERS.map((option) => {
+    const count = countOfFilter(option.id)
+    const label = props.compact && locale.value === 'en' ? option.shortLabel : option.label
+    return {
+      id: option.id,
+      label: option.id === 'issues' && count ? `${label} ${count}` : label,
+      accessibleLabel: `${option.label} ${count}`,
+    }
+  }),
 )
+
+const logSummary = computed(() => {
+  const details = FILTERS
+    .filter(({ id }) => id !== 'all' && id !== 'issues' && counts.value[id] > 0)
+    .map(({ label, id }) => `${label} ${countOfFilter(id)}`)
+  return details.length ? [{ id: 'levels', text: details.join(' · ') }] : []
+})
 
 const emptyActionReason = computed(() =>
   source.value.length ? tr('当前筛选无匹配日志') : tr('没有日志'),
@@ -323,6 +319,9 @@ const runtimeLevelMenuItem = computed<MenuItem>(() => ({
 }))
 
 const moreItems = computed<MenuItem[]>(() => [
+  ...(props.compact && isFiltered.value
+    ? [{ id: 'reset', label: tr('重置筛选'), icon: 'filter', testId: 'reset-log-toolbar' }]
+    : []),
   runtimeLevelMenuItem.value,
   {
     id: 'wrap',
@@ -364,6 +363,7 @@ const moreItems = computed<MenuItem[]>(() => [
 ])
 function onMore(item: MenuItem) {
   if (item.id.startsWith('runtime-level:')) void onRuntimeLogLevelChange(item.id.slice('runtime-level:'.length))
+  else if (item.id === 'reset') resetFilters()
   else if (item.id === 'wrap') wrap.value = !wrap.value
   else if (item.id === 'copy') void copyFiltered()
   else if (item.id === 'export') void exportLogs()
@@ -700,61 +700,62 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
 
 <template>
   <div class="page logs">
-    <Teleport v-if="useMobileBackActions" to="#mobile-back-actions">
-      <button
-        type="button"
-        class="btn ghost sm mobile-back-pause"
-        :class="{ active: paused }"
-        :disabled="!canPause"
-        :title="!canPause ? tr('未连接且暂无日志') : undefined"
-        :aria-pressed="paused"
-        data-testid="pause-logs"
-        @click="togglePause"
-      >
-        <Icon :name="paused ? 'play' : 'pause'" :size="14" />{{ paused ? tr('继续') : tr('暂停') }}
-      </button>
-    </Teleport>
-
-    <LargeTitleHeader :title="tr('日志')">
-      <template #subtitle>
-        <span data-testid="log-count">{{ source.length }} {{ tr('条') }}</span>
-        <template v-if="isFiltered"> {{ tr('· 显示') }} {{ lines.length }} {{ tr('条') }}</template>
-        <template v-if="counts.warning > 0 || counts.error > 0"> · {{ counts.warning }} {{ tr('警告 ·') }} {{ counts.error }} {{ tr('错误') }}</template>
-        <template v-if="paused"> {{ tr('· 暂停于') }} {{ formatClock(pausedAt ?? 0) }}</template>
+    <PageToolbar
+      v-model="query"
+      class="log-toolbar"
+      menu-in-back-bar
+      :hide-search="compact && idleEmpty && !isFiltered"
+      :placeholder="compact && isFiltered ? tr('搜索') : tr('搜索日志')"
+      :search-label="tr('搜索日志')"
+      :count="isFiltered ? `${lines.length}/${source.length}` : undefined"
+      :menu-items="idleEmpty && !isFiltered ? [runtimeLevelMenuItem] : moreItems"
+      :menu-info="logSummary"
+      :menu-label="tr('更多日志操作')"
+      @select="onMore"
+    >
+      <template #heading>
+        <LargeTitleHeader :title="tr('日志')" />
       </template>
-      <template v-if="!useMobileBackActions" #actions>
+      <template #headerActions>
         <button
+          v-if="canPause"
           type="button"
-          class="btn ghost sm"
+          class="btn ghost sm mobile-back-pause"
           :class="{ active: paused }"
-          :disabled="!canPause"
-          :title="!canPause ? tr('未连接且暂无日志') : undefined"
+          :aria-label="paused ? tr('继续') : tr('暂停')"
           :aria-pressed="paused"
           data-testid="pause-logs"
           @click="togglePause"
         >
-          <Icon :name="paused ? 'play' : 'pause'" :size="14" />{{ paused ? tr('继续') : tr('暂停') }}
+          <Icon :name="paused ? 'play' : 'pause'" :size="compact ? 16 : 14" />
+          <span>{{ paused ? tr('继续') : tr('暂停') }}</span>
         </button>
       </template>
-    </LargeTitleHeader>
-    <p v-if="paused" class="muted small log-status" role="status" aria-live="polite" data-testid="log-paused"> {{ tr('已暂停，新增') }} <strong data-testid="log-new">{{ newCount }}</strong> {{ tr('条日志；') }}<button type="button" class="link-btn" data-testid="log-resume-inline" @click="resume()">{{ tr('继续') }}</button>{{ tr('后追平。') }} </p>
-
-    <PageToolbar
-      v-model="query"
-      class="log-toolbar"
-      :placeholder="tr('搜索日志')"
-      :count="isFiltered ? `${lines.length}/${source.length}` : undefined"
-      :menu-items="moreItems"
-      :menu-label="tr('更多日志操作')"
-      @select="onMore"
-    >
-      <template #filters>
-        <Segmented v-model="filter" class="log-level-filter" :options="filterOptions" size="sm" :scrollable="compact" :label="tr('日志级别')" />
-      </template>
       <template #actions>
-        <button v-if="isFiltered" type="button" class="btn ghost sm" data-testid="reset-log-toolbar" @click="resetFilters"> {{ tr('重置') }} </button>
+        <button
+          v-if="!compact && needle && filter !== 'all'"
+          type="button"
+          class="btn ghost sm"
+          data-testid="reset-log-toolbar"
+          @click="resetFilters"
+        >{{ tr('重置') }}</button>
+      </template>
+      <template v-if="!idleEmpty || isFiltered" #filters>
+        <Segmented
+          v-model="filter"
+          class="log-level-filter"
+          :class="{ 'has-warnings': counts.warning, 'has-errors': counts.error }"
+          :options="filterOptions"
+          size="sm"
+          :label="tr('日志级别')"
+        />
       </template>
     </PageToolbar>
+    <span class="sr-only" data-testid="log-count">{{ tr('{0} 条', { 0: source.length }) }}</span>
+    <p v-if="paused" class="small log-status" role="status" data-testid="log-paused">
+      {{ tr('暂停于') }} <time>{{ formatClock(pausedAt ?? 0) }}</time>
+      <template v-if="newCount"> · {{ tr('新日志') }} <strong data-testid="log-new">{{ newCount }}</strong></template>
+    </p>
 
     <div v-if="conflictAction" class="banner error log-conflict" role="alert" data-testid="log-conflict">
       <Icon name="alert" :size="16" />
@@ -783,7 +784,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
       </button>
     </div>
 
-    <div class="card log-card" :class="{ paused, 'is-idle': idleEmpty }" data-testid="log-card">
+    <div class="card log-card" :class="{ 'is-idle': idleEmpty }" data-testid="log-card">
       <div
         ref="scroller"
         class="log-scroll"
@@ -883,7 +884,15 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
             @click="onRowClick(item.entry.line, $event)"
             @contextmenu.prevent="openRowContextMenu(item.entry.line, $event)"
           >
-            <span class="log-time mono">{{ formatClock(item.entry.line.time_ms) }}</span>
+            <button
+              v-if="compact"
+              type="button"
+              class="log-time mono"
+              :aria-label="`${tr('日志详情')} · ${formatClock(item.entry.line.time_ms)}`"
+              aria-haspopup="dialog"
+              @click.stop="detailLine = item.entry.line"
+            >{{ formatClock(item.entry.line.time_ms) }}</button>
+            <span v-else class="log-time mono">{{ formatClock(item.entry.line.time_ms) }}</span>
             <button
               type="button"
               class="log-level mono"
@@ -895,10 +904,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
             <span class="log-msg mono">
               <HighlightText :text="item.entry.line.message" :query="query" />
             </span>
-            <span v-if="compact" class="log-compact-chevron" aria-hidden="true">
-              <Icon name="chevron-right" :size="14" />
-            </span>
-            <div v-else class="log-line-actions">
+            <div v-if="!compact" class="log-line-actions">
               <button
                 type="button"
                 class="icon-btn sm log-copy"
@@ -950,7 +956,6 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
     <Modal
       :open="detailLine !== null"
       :title="tr('日志详情')"
-      :subtitle="detailLine ? formatClock(detailLine.time_ms) : undefined"
       detent="medium"
       @close="detailLine = null"
     >
@@ -961,10 +966,10 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
           <span v-if="detailExtracted" class="mono small muted">{{ detailExtracted.target }}{{ detailExtracted.port ? `:${detailExtracted.port}` : '' }}</span>
         </div>
         <pre class="log-detail-message mono" data-selectable>{{ detailLine.message }}</pre>
-        <div class="chips log-detail-chips">
+        <div class="log-detail-actions">
           <button
             type="button"
-            class="chip"
+            class="btn ghost sm"
             @click="filter = filter === detailLine.level ? 'all' : detailLine.level; detailLine = null"
           >
             <Icon name="filter" :size="13" />{{ filter === detailLine.level ? tr('恢复全部级别') : tr('仅看 {0} 级别', { 0: LABEL[detailLine.level] }) }}
@@ -972,21 +977,21 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
           <template v-if="detailExtracted">
             <button
               type="button"
-              class="chip"
+              class="btn ghost sm"
               @click="query = detailExtracted.target; detailLine = null"
             >
               <Icon name="search" :size="13" />{{ tr('日志内筛选') }}
             </button>
             <button
               type="button"
-              class="chip"
+              class="btn ghost sm"
               @click="store.openConnectionSearch(detailExtracted.target); detailLine = null"
             >
               <Icon name="activity" :size="13" />{{ tr('在连接页搜索') }}
             </button>
             <button
               type="button"
-              class="chip"
+              class="btn ghost sm"
               @click="store.openRuleMatch({ target: detailExtracted.target, dstPort: detailExtracted.port }); detailLine = null"
             >
               <Icon name="route" :size="13" />{{ tr('规则匹配测试') }}
@@ -994,7 +999,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
             <button
               v-if="isDomainTarget(detailExtracted.target)"
               type="button"
-              class="chip"
+              class="btn ghost sm"
               data-testid="log-detail-dns-query"
               @click="store.openDnsQuery(detailExtracted.target); detailLine = null"
             >
@@ -1003,7 +1008,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
           </template>
           <button
             type="button"
-            class="chip"
+            class="btn ghost sm"
             data-testid="log-detail-traffic-stats"
             @click="store.openTrafficStats(); detailLine = null"
           >
@@ -1012,7 +1017,6 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
         </div>
       </div>
       <template #footer>
-        <button type="button" class="btn ghost" @click="detailLine = null">{{ tr('关闭') }}</button>
         <button
           v-if="detailLine"
           type="button"
@@ -1081,9 +1085,24 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
   max-height: 44vh;
   overflow-y: auto;
 }
-.log-detail-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+.log-detail-meta .mono {
+  overflow-wrap: anywhere;
+}
+.log-detail-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 8px;
+}
+.log-detail-actions .btn {
+  justify-content: flex-start;
+  height: auto;
+  min-height: 38px;
+  padding: 6px;
+  text-align: left;
+  line-height: 1.35;
+  white-space: normal;
+}
+.compact .log-detail-actions .btn {
+  min-height: var(--touch-min);
 }
 </style>

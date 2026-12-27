@@ -37,9 +37,10 @@ export function useColumnResize(
     Object.fromEntries(specs.map((spec) => [spec.id, spec.defaultWidth])),
   )
   const resizingId = ref<string | null>(null)
-  const customized = computed(() =>
-    specs.some((spec) => widths[spec.id] !== spec.defaultWidth),
-  )
+  // Measured neighbours keep the layout steady during a drag. Only columns
+  // explicitly dragged should keep the table fixed after a double-click.
+  const resized = reactive(new Set<string>())
+  const customized = computed(() => resized.size > 0)
   let cleanupDrag: (() => void) | null = null
 
   try {
@@ -50,6 +51,10 @@ export function useColumnResize(
         const saved = parsed[spec.id]
         if (typeof saved === 'number' && Number.isFinite(saved)) {
           widths[spec.id] = clampWidth(saved, spec)
+          const changed = Array.isArray(parsed.resized)
+            ? parsed.resized.includes(spec.id)
+            : widths[spec.id] !== spec.defaultWidth
+          if (changed) resized.add(spec.id)
         }
       }
     }
@@ -59,7 +64,7 @@ export function useColumnResize(
 
   function persist() {
     try {
-      localStorage.setItem(`${STORAGE_PREFIX}${storageKey}`, JSON.stringify({ ...widths }))
+      localStorage.setItem(`${STORAGE_PREFIX}${storageKey}`, JSON.stringify({ ...widths, resized: [...resized] }))
     } catch {
       /* ignore unavailable storage */
     }
@@ -77,26 +82,31 @@ export function useColumnResize(
     event.stopPropagation()
     stopDrag()
 
-    if (!customized.value && options.measure) {
-      const rendered = options.measure()
-      for (const other of specs) {
-        const value = rendered[other.id]
-        if (typeof value === 'number' && value > 0) widths[other.id] = clampWidth(value, other)
-      }
-    }
-
+    const rendered = customized.value ? undefined : options.measure?.()
     const startX = event.clientX
-    const startWidth = widths[id] ?? spec.defaultWidth
+    const startWidth = rendered?.[id] || widths[id] || spec.defaultWidth
+    let moved = false
     resizingId.value = id
     document.documentElement.setAttribute('data-col-resizing', 'true')
 
     const onMove = (moveEvent: PointerEvent | MouseEvent) => {
+      if (!moved) {
+        if (moveEvent.clientX === startX) return
+        moved = true
+        if (rendered) {
+          for (const other of specs) {
+            const value = rendered[other.id]
+            if (typeof value === 'number' && value > 0) widths[other.id] = clampWidth(value, other)
+          }
+        }
+        resized.add(id)
+      }
       const next = clampWidth(startWidth + (moveEvent.clientX - startX), spec)
       if (widths[id] !== next) widths[id] = next
     }
     const onEnd = () => {
       stopDrag()
-      persist()
+      if (moved) persist()
     }
 
     window.addEventListener('pointermove', onMove)
@@ -121,11 +131,14 @@ export function useColumnResize(
     event?.stopPropagation()
     const spec = byId.get(id)
     if (!spec) return
+    resized.delete(id)
+    if (!resized.size) return resetAll()
     widths[id] = spec.defaultWidth
     persist()
   }
 
   function resetAll() {
+    resized.clear()
     for (const spec of specs) {
       widths[spec.id] = spec.defaultWidth
     }

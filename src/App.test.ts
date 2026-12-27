@@ -710,6 +710,8 @@ describe('App', () => {
     expect(wrapper.find('.main').attributes('data-page')).toBe('apps')
     expect(wrapper.find('[data-testid="page-back"]').text()).toBe('设置')
 
+    expect(wrapper.find('.back-bar-actions [data-testid="page-toolbar-more"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="apps-summary"]').text()).not.toContain('重连')
     // Selected apps lead; system apps stay hidden until asked for.
     const rows = () => wrapper.findAll('.app-row').map((row) => row.attributes('data-app'))
     expect(rows()[0]).toBe('com.tencent.mm')
@@ -721,24 +723,46 @@ describe('App', () => {
     await wrapper.find('.app-row[data-app="org.telegram.messenger"]').trigger('click')
     await wrapper.find('.app-row[data-app="tv.danmaku.bili"]').trigger('click')
     const order = rows()
+    expect(wrapper.get('.back-bar-actions [data-testid="apps-saving"]').text()).toContain('正在保存')
     expect(save).not.toHaveBeenCalled()
     await settle(800)
     expect(save).toHaveBeenCalledTimes(1)
     expect(save).toHaveBeenLastCalledWith('exclude', ['com.tencent.mm', 'org.telegram.messenger', 'tv.danmaku.bili'])
     expect(rows()).toEqual(order)
     expect(wrapper.find('[data-testid="apps-summary"]').text()).toContain('3 个应用绕过 VPN')
+    // The backend still has to confirm the change after the debounce fires.
+    expect(wrapper.get('[data-testid="apps-saving"]').text()).toContain('正在保存')
+    await settle(200)
+    expect(wrapper.get('[data-testid="apps-saving"]').text()).toContain('已保存')
+    await settle(2100)
+    expect(wrapper.find('[data-testid="apps-saving"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="apps-selected-filter"]').trigger('click')
 
     // The allowlist keeps its own (empty) list and says what an empty allowlist means.
     await wrapper.find('[data-testid="apps-mode"] [data-value="include"]').trigger('click')
     await settle(300)
     expect(save).toHaveBeenLastCalledWith('include', [])
     expect(wrapper.find('[data-testid="apps-summary"]').text()).toContain('所有应用都经过 VPN')
+    expect(wrapper.find('[data-testid="apps-selected-filter"]').exists()).toBe(false)
     await wrapper.find('.app-row[data-app="com.android.chrome"]').trigger('click')
     expect(wrapper.find('.app-row[data-app="com.android.chrome"]').attributes('aria-checked')).toBe('true')
     expect(wrapper.find('.app-row[data-app="com.tencent.mm"]').attributes('aria-checked')).toBe('false')
     await settle(800)
     expect(save).toHaveBeenLastCalledWith('include', ['com.android.chrome'])
     expect(storeOf(wrapper).snapshot.value.excluded).toEqual(['com.tencent.mm', 'org.telegram.messenger', 'tv.danmaku.bili'])
+  })
+
+  it('summarizes the active Android mode after an empty allowlist replaces a bypass list', async () => {
+    const { wrapper } = await mountApp({ platform: 'android' }, 390)
+    await wrapper.get('.tabbar [data-page="settings"]').trigger('click')
+    await wrapper.get('[data-testid="open-apps"]').trigger('click')
+    await wrapper.get('[data-testid="apps-mode"] [data-value="include"]').trigger('click')
+    await settle(350)
+    await wrapper.get('[data-testid="page-back"]').trigger('click')
+    await flushPromises()
+    const apps = wrapper.get('[data-testid="open-apps"]').text()
+    expect(apps).toContain('全部应用')
+    expect(apps).not.toContain('绕过')
   })
 
   it('preserves edits and mode changes while an earlier app save is in flight', async () => {
@@ -780,6 +804,11 @@ describe('App', () => {
     await nextTick()
     expect(wrapper.findAll('.app-row')).toHaveLength(1)
     expect(wrapper.find('.app-row').attributes('data-app')).toBe('com.example.app699')
+    expect(wrapper.get('.app-row mark').text()).toBe('com.example.app699')
+    store.snapshot.value = { ...store.snapshot.value, installed: [] }
+    await nextTick()
+    expect(wrapper.find('[data-testid="apps-search"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('没有读取到已安装的应用')
   })
 
   it('activates the only imported profile before the first connection', async () => {
@@ -1118,6 +1147,34 @@ describe('App', () => {
       window.innerWidth = original - 400
       window.dispatchEvent(new Event('resize'))
       expect(main.scrollTop).toBe(180)
+    } finally {
+      window.innerWidth = original
+    }
+  })
+
+  it('moves tool actions between desktop and the current phone back bar on every resize', async () => {
+    const original = window.innerWidth
+    try {
+      vi.useFakeTimers()
+      window.innerWidth = 1050
+      const wrapper = mount(App, { props: { backend: createDemoBackend() }, attachTo: document.body })
+      mounted.push(wrapper)
+      await settle(100)
+      await wrapper.get('[data-testid="power"]').trigger('click')
+      await settle(1500)
+      for (const [page, action] of [['logs', 'pause-logs'], ['rules', 'open-visual-rules'], ['connections', 'pause-connections']] as const) {
+        await openPage(wrapper, page)
+        await settle(300)
+        for (const width of [390, 1024, 360, 980]) {
+          window.innerWidth = width
+          window.dispatchEvent(new Event('resize'))
+          await settle(60)
+          const actions = wrapper.findAll(`[data-testid="${action}"]`)
+          expect(actions).toHaveLength(1)
+          expect(!!actions[0]!.element.closest('#mobile-back-actions')).toBe(width < 760)
+          expect(wrapper.findAll('[data-testid="page-toolbar-more"]')).toHaveLength(1)
+        }
+      }
     } finally {
       window.innerWidth = original
     }
@@ -1556,15 +1613,15 @@ describe('App', () => {
     expect(JSON.parse(localStorage.getItem('billow:proxy-open') ?? 'null')).toEqual([])
   })
 
-  it('counts groups in the page summary and leaves node counts to the jump bar', async () => {
+  it('announces the visible group count and puts node totals on the jump controls', async () => {
     const { wrapper } = await mountApp()
     await wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
     await flushPromises()
     // Two automatic groups are not listed on their own; the summary counts what is shown (R13).
-    expect(wrapper.find('.page-head p').text()).toBe('5 个代理组')
-    expect(wrapper.get('[data-testid="jump-group-节点选择"] .group-pill-count').text()).toBe('22')
+    expect(wrapper.get('.page-head h1 .sr-only').text()).toBe('5 个代理组')
+    expect(wrapper.get('[data-testid="jump-group-节点选择"]').attributes('title')).toBe('节点选择 · 22 个节点')
     expect(wrapper.find('[data-group-card="节点选择"] .group-count').exists()).toBe(false)
-    expect(wrapper.find('.page-head p').attributes('title')).toContain('2 个自动组')
+    expect(wrapper.get('.page-head h1').attributes('title')).toContain('2 个自动组')
   })
 
   it('selects an untested node and filters the list with highlighted matches', async () => {
@@ -1970,9 +2027,15 @@ describe('App', () => {
     await nextTick()
     expect(sheet()?.querySelectorAll('.detail-proxy').length).toBeGreaterThan(0)
     for (const row of sheet()!.querySelectorAll('.detail-proxy')) expect(row.textContent).toContain('gRPC')
-    // The work action leads the footer; closing is the quiet secondary button.
+    // Updating a provider keeps the user's current search.
+    bodyClick('[data-testid="detail-update-proxy"]')
+    await settle(1600)
+    expect(sheet()?.querySelector<HTMLInputElement>('input[type="search"]')?.value).toBe('grpc')
+    expect(sheet()?.querySelectorAll('.detail-proxy').length).toBeGreaterThan(0)
+    for (const row of sheet()!.querySelectorAll('.detail-proxy')) expect(row.textContent).toContain('gRPC')
+    // The header closes the sheet. Only work actions stay in the footer.
     expect(document.body.querySelector('.modal-foot .btn.primary')?.textContent).toContain('健康检查')
-    bodyClick('[data-testid="close-provider-detail"]')
+    bodyClick('.modal-head .icon-btn[aria-label="关闭"]')
     await flushPromises()
 
     await wrapper.find('[data-testid="open-provider-private"]').trigger('click')
@@ -1981,7 +2044,7 @@ describe('App', () => {
     expect(sheet()?.querySelector('.detail-rules .rule-type')?.textContent).toBe('DOMAIN-SUFFIX')
     // Inline sets have nothing to fetch, so no update action is offered.
     expect(document.body.querySelector('.modal-foot .btn.primary')).toBeNull()
-    bodyClick('[data-testid="close-provider-detail"]')
+    bodyClick('.modal-head .icon-btn[aria-label="关闭"]')
     await flushPromises()
 
     // MRS sets are decoded; large ones preview the first rows and search the whole set.
@@ -1992,6 +2055,7 @@ describe('App', () => {
     expect(document.body.querySelector('.modal-head')?.textContent).toContain('MRS')
     expect(sheet()?.querySelector('.detail-rules li')?.textContent).toBe('site000000.cn')
     expect(document.body.querySelector('[data-testid="provider-notice"]')?.textContent).toContain('搜索会查找全部规则')
+    expect(document.body.querySelector('[data-testid="detail-preview-cap"]')).toBeNull()
     const ruleSearch = sheet()!.querySelector<HTMLInputElement>('input[type="search"]')!
     ruleSearch.value = 'site112479'
     ruleSearch.dispatchEvent(new Event('input', { bubbles: true }))
@@ -2012,6 +2076,8 @@ describe('App', () => {
     await settle(400)
     let finish!: (value: Awaited<ReturnType<typeof backend.providers>>) => void
     vi.spyOn(backend, 'providers').mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    await wrapper.get('[data-testid="provider-search"]').setValue('telegram')
+    expect(wrapper.find('[data-testid="geo-card"]').exists()).toBe(false)
     await wrapper.find('[data-testid="refresh-providers"]').trigger('click')
     const store = storeOf(wrapper)
     store.stop()
@@ -2020,6 +2086,8 @@ describe('App', () => {
     finish({ providers: [{ name: 'obsolete', kind: 'proxy' } as never], error: null })
     await flushPromises()
     expect(wrapper.find('[data-provider="obsolete"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="geo-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="provider-search"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('内核未运行')
   })
 
@@ -2029,10 +2097,8 @@ describe('App', () => {
     const upgrade = vi.spyOn(backend, 'upgradeGeo')
     await openPage(wrapper, 'resources')
     await settle(300)
-    const items = wrapper.findAll('[data-testid="geo-files"] li')
-    expect(items.map((item) => item.find('strong').text())).toEqual(['GeoIP', 'GeoSite', 'MMDB', 'ASN'])
-    expect(items[3].text()).toContain('未下载')
-    expect(wrapper.find('[data-testid="geo-summary"]').text()).toContain('1 个尚未下载')
+    expect(wrapper.find('[data-testid="geo-files"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="geo-summary"]').text()).toContain('ASN 未下载')
     expect(wrapper.find('[data-testid="upgrade-geo"]').attributes('disabled')).toBeUndefined()
     // Options stay out of the page until asked for.
     expect(document.body.querySelector('[data-testid="geo-settings"]')).toBeNull()
@@ -2042,6 +2108,9 @@ describe('App', () => {
     const q = <T extends HTMLElement = HTMLElement>(selector: string) => document.body.querySelector<T>(selector)!
     expect(q('[data-testid="geo-settings"]')).not.toBeNull()
 
+    const files = q('[data-testid="geo-file-list"]').querySelectorAll('li')
+    expect([...files].map((item) => item.querySelector('strong')?.textContent)).toEqual(['GeoIP', 'GeoSite', 'MMDB', 'ASN'])
+    expect(files[3].textContent).toContain('尚未下载')
     // Download ASN individually while disconnected: turns "尚未下载" into downloaded size/time
     q('[data-testid="upgrade-geo-asn"]').click()
     await settle(500)
@@ -2178,20 +2247,27 @@ describe('App', () => {
     const summary = wrapper.find('[data-testid="connection-summary"]')
     await wrapper.find('[data-testid="pause-connections"]').trigger('click')
     await flushPromises()
-    // The new-connection badge is the one field that is expected to grow while frozen.
-    const factsOf = () =>
-      summary.findAll('span').filter((item) => item.attributes('data-testid') !== 'new-connections').map((item) => item.text()).join(' · ')
+    const paused = wrapper.get('[data-testid="connections-paused-bar"]')
+    expect(paused.text()).toContain('列表已暂停于')
+    const more = wrapper.get('.conn-toolbar [data-testid="page-toolbar-more"]')
+    await more.trigger('click')
+    const factsOf = () => [
+      summary.text(),
+      ...new DOMWrapper(document.body).findAll('[data-menu-info]').map((item) => item.text()),
+    ]
     const frozen = factsOf()
-    expect(frozen).toContain('暂停于')
+    expect(frozen).toHaveLength(4)
+    expect(frozen[2]).toContain('本次累计下载')
     expect(wrapper.find('[data-testid="pause-connections"]').attributes('aria-pressed')).toBe('true')
 
     await settle(3000)
-    expect(factsOf()).toBe(frozen)
+    expect(factsOf()).toEqual(frozen)
+    await more.trigger('click')
     expect(wrapper.find('[data-testid="new-connections"]').text()).toMatch(/^\d+ 条新连接$/)
 
     await wrapper.find('[data-testid="pause-connections"]').trigger('click')
     await flushPromises()
-    expect(summary.text()).not.toContain('暂停于')
+    expect(wrapper.find('[data-testid="connections-paused-bar"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="new-connections"]').exists()).toBe(false)
     expect(summary.text()).toContain(`${storeOf(wrapper).snapshot.value.connection_total} 个活动连接`)
   })
@@ -2219,7 +2295,14 @@ describe('App', () => {
     await wrapper.find('.conn').trigger('click')
     await flushPromises()
     const labels = [...document.body.querySelectorAll('[data-testid="detail-stats"] dt')].map((item) => item.textContent)
-    expect(labels).toEqual(['下载', '上传', '持续', '网络'])
+    expect(labels).toEqual(['下载', '上传', '持续'])
+    const details = new DOMWrapper(document.body)
+    expect(details.get('.conn-detail-grid').text()).toContain('网络')
+    const generator = details.get('[data-testid="conn-rule-box"]')
+    expect((generator.element as HTMLDetailsElement).open).toBe(false)
+    await generator.get('summary').trigger('click')
+    expect((generator.element as HTMLDetailsElement).open).toBe(true)
+    expect(generator.get('[data-testid^="copy-rule-"]').attributes('aria-label')).toContain('复制')
   })
 
   it('confirms before disconnecting every connection', async () => {
@@ -2461,7 +2544,7 @@ describe('App', () => {
 
     expect(wrapper.find('[data-testid="rules-no-hits"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-rule-hit]').length).toBeGreaterThan(5)
-    await wrapper.find('.page-toolbar [data-value="hits"]').trigger('click')
+    await wrapper.find('[data-testid="rule-sort-hits"]').trigger('click')
     await flushPromises()
     expect(wrapper.findAll('[data-rule-hit]')[0].text()).toBe('1,204')
 
@@ -2528,7 +2611,7 @@ describe('App', () => {
 
     expect(wrapper.findAll('[data-rule-hit]')).toHaveLength(0)
     expect(wrapper.find('[data-testid="rules-no-hits"]').text()).toContain('不提供命中信息')
-    expect(wrapper.find('.page-toolbar [data-value="hits"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="rule-sort-hits"]').exists()).toBe(false)
   })
 
   it('freezes logs while paused, counts new lines and copies the chosen range', async () => {
@@ -2550,13 +2633,15 @@ describe('App', () => {
     await wrapper.find('[data-testid="pause-logs"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="log-count"]').text()).toBe('20 条')
-    const frozenHeader = wrapper.find('.page-head p').text()
+    const pausedAt = wrapper.get('[data-testid="log-paused"] time').text()
+    expect(wrapper.get('.log-level-filter [data-value="issues"]').text()).toBe('警告与错误 4')
 
     logs = [...logs, { level: 'error', message: 'new-line', time_ms: 2000, hint: null, hint_kind: null }]
     await storeOf(wrapper).refresh()
     await flushPromises()
     expect(wrapper.find('[data-testid="log-count"]').text()).toBe('20 条')
-    expect(wrapper.find('.page-head p').text()).toBe(frozenHeader)
+    expect(wrapper.get('[data-testid="log-paused"] time').text()).toBe(pausedAt)
+    expect(wrapper.get('.log-level-filter [data-value="issues"]').text()).toBe('警告与错误 4')
     expect(wrapper.find('[data-testid="log-new"]').text()).toBe('1')
     expect(wrapper.findAll('.log-line')).toHaveLength(20)
 
@@ -2809,8 +2894,8 @@ describe('App', () => {
 
     const inline = wrapper.find('[data-provider="private"]')
     expect(inline.text()).toContain('无需更新')
-    expect(inline.findAll('.provider-actions button')).toHaveLength(1)
-    expect(inline.find('.provider-actions button').attributes('disabled')).not.toBeUndefined()
+    expect(inline.find('.provider-actions').exists()).toBe(false)
+    expect(inline.find('[data-testid="open-provider-private"]').exists()).toBe(true)
 
     const action = vi.spyOn(backend, 'providerAction')
     action.mockImplementationOnce(async () => {
@@ -2829,9 +2914,19 @@ describe('App', () => {
     )
     expect(wrapper.find('[data-provider="自建节点"] [data-provider-state]').exists()).toBe(false)
 
-    await wrapper.find('[data-provider="机场订阅"] [data-testid="retry-provider"]').trigger('click')
+    const issues = wrapper.get('[data-testid="provider-filter"] [data-value="failed"]')
+    await issues.trigger('click')
+    // The failed update and missing GEO file count as separate problems.
+    expect(issues.text()).toContain('(2)')
+    await wrapper.get('[data-provider="机场订阅"] [data-testid="retry-provider"]').trigger('click')
+    await settle(50)
+    expect(wrapper.get('[data-provider="机场订阅"] [data-provider-state="pending"]').text()).toContain('更新中')
+    expect(issues.text()).toContain('(2)')
     await settle(1300)
-    expect(wrapper.find('[data-provider="机场订阅"] [data-provider-state="success"]').text()).toContain('已更新')
+    expect(issues.text()).toContain('(1)')
+    expect(wrapper.find('[data-provider="机场订阅"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="reset-provider-filters"]').trigger('click')
+    expect(wrapper.get('[data-provider="机场订阅"] [data-provider-state="success"]').text()).toContain('已更新')
     expect(wrapper.find('[data-provider="机场订阅"] [data-testid="retry-provider"]').exists()).toBe(false)
   })
 
@@ -2853,6 +2948,29 @@ describe('App', () => {
     await settle(1200)
     expect(wrapper.find('[data-testid="update-all-proxy"]').text()).toBe('全部更新')
     expect(wrapper.findAll('.toast').at(-1)?.text()).toContain('2/2')
+  })
+
+  it('keeps an inline proxy health check visible and omits its unavailable update', async () => {
+    const demo = createDemoBackend()
+    const providers = demo.providers.bind(demo)
+    demo.providers = async () => {
+      const data = await providers()
+      return { ...data, providers: data.providers.map((row) => ({ ...row, vehicle: 'Inline' })) }
+    }
+    const wrapper = await mountWith(demo)
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    await openPage(wrapper, 'resources')
+    await settle(400)
+    const row = wrapper.get('[data-provider="机场订阅"]')
+    expect(row.text()).toContain('无需更新')
+    expect(row.get('[role="progressbar"]').attributes('aria-valuenow')).toBe('43')
+    expect(wrapper.find('[data-testid="update-all-proxy"]').exists()).toBe(false)
+    expect(row.findAll('.provider-actions button')).toHaveLength(1)
+    await row.get('.provider-actions button').trigger('click')
+    expect(row.get('[data-provider-state="pending"]').text()).toContain('检查中')
+    await settle(1200)
+    expect(row.get('[data-provider-state="success"]').text()).toContain('检查通过')
   })
 
   it('keeps a health check on its own row', async () => {

@@ -228,7 +228,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
           process: '/usr/bin/curl',
           rule: 'DOMAIN-SUFFIX',
           rule_payload: 'github.com',
-          chains: ['nnc-repl-01', '节点选择'],
+          chains: ['demo-relay-01', '节点选择'],
           outbound: '节点选择',
         }),
         makeConnection({
@@ -310,14 +310,14 @@ describe('Diagnostic tools polish (R1–R5)', () => {
     })
 
     it('unifies single-title mobile headers and back-bar actions across Logs, Rules, Resources, and Apps', async () => {
-      const { wrapper } = await mountApp({ os: 'android' }, 390)
+      const { wrapper } = await mountApp({ platform: 'android' }, 390)
       await connect(wrapper)
 
       const checks: { page: PageId; title: string; backActionTestId?: string }[] = [
         { page: 'logs', title: '日志', backActionTestId: 'pause-logs' },
         { page: 'rules', title: '规则', backActionTestId: 'open-visual-rules' },
         { page: 'resources', title: '资源', backActionTestId: 'refresh-providers' },
-        { page: 'apps', title: '应用访问控制' },
+        { page: 'apps', title: '应用访问控制', backActionTestId: 'page-toolbar-more' },
       ]
 
       for (const item of checks) {
@@ -339,13 +339,11 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       const { wrapper } = await mountApp()
       await openPage(wrapper, 'rules')
 
-      // Disconnected: matcher item inside rules-more menu is disabled.
-      await wrapper.find('.rules [data-testid="page-toolbar-more"]').trigger('click')
-      await settle(20)
-      const toggleBtn = wrapper.find('[data-testid="rule-match-toggle"]')
-      expect(toggleBtn.attributes('aria-disabled')).toBe('true')
-      await wrapper.find('.rules [data-testid="page-toolbar-more"]').trigger('click')
-      await settle(20)
+      // Matching needs a running kernel. The offline view offers connection and rule editing.
+      expect(wrapper.find('.rules [data-testid="page-toolbar-more"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="rule-matcher-panel"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="empty-connect"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="open-visual-rules"]').exists()).toBe(true)
 
       await openPage(wrapper, 'home')
       await connect(wrapper)
@@ -561,6 +559,9 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       await wrapper.find('[data-testid="provider-search"]').setValue('geosite')
       await settle(40)
       expect(wrapper.find('[data-testid="geo-card"]').exists()).toBe(true)
+      expect(wrapper.get('.res-toolbar .page-toolbar-count').text()).toBe('1/6')
+      expect(wrapper.findAll('[data-testid="geo-files"] li')).toHaveLength(1)
+      expect(wrapper.get('[data-testid="geo-files"] li').text()).toContain('GeoSite')
       await wrapper.find('[data-testid="provider-search"]').setValue('zzz-no-such-provider')
       await settle(40)
       expect(wrapper.find('[data-testid="geo-card"]').exists()).toBe(false)
@@ -623,6 +624,12 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       await openPage(wrapper, 'rules')
       await settle(150)
 
+      // Returning should restore the same query without sending another DNS request.
+      await wrapper.get('[data-testid="rule-sort-hits"]').trigger('click')
+      storeOf(wrapper).openRulesMatcher({ target: 'site000001.cn', srcIp: '192.168.0.1', network: 'udp', resolveDns: true })
+      await settle(200)
+      const match = vi.spyOn(storeOf(wrapper), 'matchRule')
+
       // Open a RULE-SET from Rules page.
       const openProviderBtn = wrapper.find('[data-testid="rule-open-provider"]')
       expect(openProviderBtn.exists()).toBe(true)
@@ -635,9 +642,16 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       const backBtn = body().find('[data-testid="provider-return-rule"]')
       expect(backBtn.exists()).toBe(true)
       await backBtn.trigger('click')
-      await settle(150)
+      await settle(400)
       expect(storeOf(wrapper).page.value).toBe('rules')
       expect(storeOf(wrapper).ruleReturn.value).toBeNull()
+
+      expect(wrapper.get('[data-testid="rule-sort-hits"]').attributes('aria-pressed')).toBe('true')
+      expect((wrapper.get('[data-testid="rule-match-src-ip"]').element as HTMLInputElement).value).toBe('192.168.0.1')
+      expect(wrapper.get('[data-testid="rule-match-network"] .active').text()).toBe('UDP')
+      expect((wrapper.get('[data-testid="rule-match-resolve-dns"]').element as HTMLInputElement).checked).toBe(true)
+      expect(wrapper.get('[data-testid="rule-match-summary"]').text()).toContain('site000001.cn')
+      expect(match).not.toHaveBeenCalled()
 
       // Disconnecting clears any active ruleReturn context.
       storeOf(wrapper).ruleReturn.value = {
@@ -654,6 +668,11 @@ describe('Diagnostic tools polish (R1–R5)', () => {
         matchTarget: 'api.github.com',
         matchPort: '',
         matchProcess: '',
+        sort: 'order',
+        matchSrcIp: '',
+        matchNetwork: '',
+        matchResolveDns: false,
+        matchExtraOpen: false,
         matchResult: null,
       }
       await openPage(wrapper, 'home')
@@ -673,7 +692,8 @@ describe('Diagnostic tools polish (R1–R5)', () => {
 
       // Desktop connections table fills 100% card width with a generous fluid Host column.
       expect(toolsCss).toContain('.table:not(.custom-cols) th.col-host')
-      expect(toolsCss).toContain('min-width: 240px')
+      expect(toolsCss).toMatch(/@container \(max-width: 840px\)[\s\S]*?\.table:not\(\.custom-cols\) \.cell-host-process \{\s*display: block/)
+      expect(toolsCss).toMatch(/@container \(max-width: 656px\)[\s\S]*?\.table:not\(\.custom-cols\) \.cell-route-rule \{\s*display: block/)
       expect(toolsCss).toContain('.resizable-table.custom-cols')
       expect(toolsCss).toContain('width: max(100%, var(--conn-table-w, 100%))')
 

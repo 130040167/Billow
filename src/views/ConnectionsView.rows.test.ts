@@ -47,7 +47,8 @@ describe('ConnectionsView desktop row pitch', () => {
   })
 
   it('keeps the stacked dual speed within the tightest row, at the low-DPI minimum size', () => {
-    const dual = /\.conn-speed-dual \{([^}]*)\}/.exec(source)?.[1] ?? ''
+    const speed = readFileSync(join(__dirname, '../components/ConnectionSpeed.vue'), 'utf8')
+    const dual = /\.conn-speed-dual \{([^}]*)\}/.exec(speed)?.[1] ?? ''
     expect(dual).toContain('font-size: max(var(--font-min), 11px)')
     const lineHeight = Number(/line-height: ([\d.]+);/.exec(dual)?.[1])
     expect(12 * lineHeight * 2).toBeLessThan(DENSITY_ROWS.compact.connection - 8)
@@ -71,7 +72,8 @@ describe('tool view virtualization pitch & layout alignment', () => {
   const overrideSource = readFileSync(join(__dirname, '../components/OverrideLibraryModal.vue'), 'utf8')
 
   it('aligns RulesView desktop ROW_HEIGHT (density) and AppsView APP_ROW (72px) with tools.css', () => {
-    expect(rulesSource).toContain('const ROW_HEIGHT = computed(() => (props.compact ? 92 : densityRows.value.rule))')
+    expect(rulesSource).toContain('const ROW_HEIGHT = computed(() => (props.compact ? 76 : densityRows.value.rule))')
+    expect(toolsCss).toMatch(/\.compact \.rule-row\s*\{[^}]*min-height:\s*76px;/)
     expect(toolsCss).toMatch(/\.rule-row\s*\{[^}]*height:\s*var\(--rule-row-h\);/)
     expect(appsSource).toMatch(/const APP_ROW = 72\b/)
     expect(toolsCss).toMatch(/\.app-row\s*\{[^}]*height:\s*72px;/)
@@ -103,6 +105,60 @@ function makeConn(id: string, host: string, process = 'curl'): ConnectionRow {
   }
 }
 
+describe('Connection summaries and folded paths', () => {
+  async function mountRows(connections: ConnectionRow[], total = connections.length) {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    await store.start()
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: true,
+      kernel_running: true,
+      connections,
+      connection_total: total,
+    }
+    pollFixture(backend, store)
+    const wrapper = mount(ConnectionsView, {
+      attachTo: document.body,
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+    return { wrapper, store }
+  }
+
+  it('shows incomplete results in both views and distinguishes a missing list from zero traffic', async () => {
+    const { wrapper, store } = await mountRows([makeConn('partial', 'example.com')], 23)
+    expect(wrapper.get('[data-testid="connection-slice-notice"]').text()).toContain('前 1 条连接，共 23 条')
+    await wrapper.get('[data-testid="connection-view-mode"] [data-value="app"]').trigger('click')
+    expect(wrapper.get('[data-testid="aggregate-slice-notice"]').text()).toContain('23')
+    store.snapshot.value = { ...store.snapshot.value, connections: [] }
+    await flushPromises()
+    expect(wrapper.text()).toContain('内核未返回连接明细')
+    expect(wrapper.text()).not.toContain('没有当前连接')
+    store.snapshot.value = { ...store.snapshot.value, connections_error: '请求超时' }
+    await flushPromises()
+    expect(wrapper.text()).toContain('请求超时')
+    expect(wrapper.text()).not.toContain('内核未返回连接明细')
+  })
+
+  it('opens the whole two-hop path with the keyboard without opening the connection', async () => {
+    const { wrapper } = await mountRows([makeConn('a', 'example.com')])
+    const chain = wrapper.get('[data-testid="chain-path"]')
+    expect(chain.attributes('aria-label')).toBe('节点选择 → 香港 01')
+    expect(chain.find('.chain-count').exists()).toBe(false)
+    await chain.trigger('keydown', { key: 'Enter' })
+    expect(chain.attributes('aria-expanded')).toBe('true')
+    expect(document.querySelector('[data-testid="chain-detail"]')?.textContent).toContain('节点选择')
+    await chain.trigger('keydown', { key: ' ' })
+    expect(chain.attributes('aria-expanded')).toBe('false')
+    expect(document.querySelector('[data-testid="connection-inspector"]')).toBeNull()
+  })
+})
+
 describe('ConnectionsView quick-add rules, >500 search & export (R1)', () => {
   it('supports quick-add rules from desktop/mobile rows and aggregate views with duplicate protection', async () => {
     const backend = createDemoBackend()
@@ -110,7 +166,8 @@ describe('ConnectionsView quick-add rules, >500 search & export (R1)', () => {
     await store.start()
     const customConnections = [
       makeConn('c1', 'api.openai.com', 'Cursor'),
-      makeConn('c2', 'cdn.example.net', 'Chrome'),
+      // The table sorts newest first. Target the host by id even when it moves.
+      { ...makeConn('c2', 'cdn.example.net', 'Chrome'), start: new Date(Date.now() - 9_999).toISOString() },
     ]
     const origAddVisualRule = backend.addVisualRule.bind(backend)
     vi.spyOn(backend, 'addVisualRule').mockImplementation(async (rule, prepend) => {
@@ -166,7 +223,7 @@ describe('ConnectionsView quick-add rules, >500 search & export (R1)', () => {
     await flushPromises()
 
     // Desktop row right-click -> quick-add REJECT writes visual rule in place
-    await wrapper.findAll('[data-testid="connection-row"]')[0]!.trigger('contextmenu')
+    await wrapper.get('[data-connection-id="c1"]').trigger('contextmenu')
     await flushPromises()
     document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="quick-rule-reject"]')!.click()
     await vi.waitFor(() => {
@@ -175,7 +232,7 @@ describe('ConnectionsView quick-add rules, >500 search & export (R1)', () => {
 
     // Duplicate rule shows clear feedback without creating a duplicate entry
     const countAfterFirst = store.visualRules.value.rules.length
-    await wrapper.findAll('[data-testid="connection-row"]')[0]!.trigger('contextmenu')
+    await wrapper.get('[data-connection-id="c1"]').trigger('contextmenu')
     await flushPromises()
     document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="quick-rule-reject"]')!.click()
     await flushPromises()
@@ -183,7 +240,7 @@ describe('ConnectionsView quick-add rules, >500 search & export (R1)', () => {
     expect(store.toasts.value.some((t) => t.text.includes('规则已存在，未重复添加'))).toBe(true)
 
     // Desktop row right-click -> quick-add via proxy group opens picker when multiple groups exist
-    await wrapper.findAll('[data-testid="connection-row"]')[1]!.trigger('contextmenu')
+    await wrapper.get('[data-connection-id="c2"]').trigger('contextmenu')
     await flushPromises()
     document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="quick-rule-proxy"]')!.click()
     await flushPromises()

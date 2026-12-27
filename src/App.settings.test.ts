@@ -224,13 +224,57 @@ describe('settings page', () => {
     expect(store.settingsFocus.value).toBeNull()
   })
 
+  it('shows description hits and lets an IME confirm text without jumping to the first setting', async () => {
+    const { wrapper } = await mountApp()
+    const store = storeOf(wrapper)
+    store.go('settings')
+    await flushPromises()
+    const search = wrapper.get('[data-testid="settings-search"]')
+    await search.setValue('测速地址')
+    expect(wrapper.find('[data-result="test-url"] .srow-desc').exists()).toBe(false)
+    const tab = store.settingsTab.value
+    await search.setValue('请求的网址')
+    expect(wrapper.get('[data-result="test-url"] .srow-desc mark').text()).toBe('请求的网址')
+    await search.trigger('keydown', { key: 'Enter', isComposing: true })
+    expect(store.settingsTab.value).toBe(tab)
+    expect(wrapper.find('[data-result="test-url"]').exists()).toBe(true)
+    await search.trigger('keydown', { key: 'Enter' })
+    await settle(100)
+    expect(store.settingsTab.value).toBe('nodes')
+    expect(wrapper.get('[data-setting="test-url"]').classes()).toContain('srow-flash')
+  })
+
+  it('returns to the same expanded setting and scroll position after cancelling a phone search', async () => {
+    const { wrapper } = await mountApp({ os: 'ios' }, 390)
+    storeOf(wrapper).openSettings('nodes')
+    await settle(100)
+    const main = wrapper.get('.main').element
+    const fold = wrapper.get('[data-testid="behavior-advanced"] details').element as HTMLDetailsElement
+    fold.open = true
+    main.scrollTop = 300
+    await wrapper.get('[data-testid="mobile-subpage-search-toggle"]').trigger('click')
+    const input = wrapper.get('[data-testid="settings-search"]')
+    await input.setValue('DNS')
+    await flushPromises()
+    expect(main.scrollTop).toBe(0)
+    await input.trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="settings-search"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="behavior-advanced"] details').element).toBe(fold)
+    expect(fold.open).toBe(true)
+    expect(main.scrollTop).toBe(300)
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="mobile-subpage-search-toggle"]').element)
+  })
+
   it('says so when nothing matches, and Escape clears the query', async () => {
     const { wrapper } = await mountApp()
     storeOf(wrapper).go('settings')
     await flushPromises()
     const search = wrapper.find('[data-testid="settings-search"]')
     await search.setValue('zzzz')
-    expect(wrapper.find('.settings-pane-head').text()).toContain('没有找到“zzzz”相关的设置')
+    expect(wrapper.get('[data-testid="settings-results"]').text()).toContain('没有找到“zzzz”相关的设置')
+    expect(wrapper.get('.settings-search .page-toolbar-count').text()).toBe('0')
+    expect(wrapper.find('.settings-pane-head').exists()).toBe(false)
     expect(wrapper.find('[data-testid="clear-settings-search"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="reset-settings-search"]').exists()).toBe(true)
     await search.trigger('keydown', { key: 'Escape' })
@@ -238,7 +282,7 @@ describe('settings page', () => {
     expect(wrapper.find('[data-testid="settings-results"]').exists()).toBe(false)
   })
 
-  it('highlights search matches and shows live status badges on System Proxy / TUN sub-tabs', async () => {
+  it('highlights matches and only prints active takeover states on the other tab', async () => {
     const { wrapper } = await mountApp()
     const store = storeOf(wrapper)
     store.go('settings')
@@ -256,6 +300,13 @@ describe('settings page', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="pane-status-proxy"]').text()).toBe('已关闭')
     expect(wrapper.find('[data-testid="pane-status-tun"]').text()).toBe('已关闭')
+    expect(wrapper.get('[data-testid="pane-status-tun"]').classes()).toContain('sr-only')
+    store.snapshot.value = { ...store.snapshot.value, tun: true }
+    await flushPromises()
+    expect(wrapper.get('[data-testid="pane-status-tun"]').text()).toBe('已开启')
+    expect(wrapper.get('[data-testid="pane-status-tun"]').classes()).not.toContain('sr-only')
+    await wrapper.get('[data-testid="subtab-tun"]').trigger('click')
+    expect(wrapper.get('[data-testid="pane-status-tun"]').classes()).toContain('sr-only')
   })
 
   it('keeps proxy and TUN out of the Android list, with single per-app access and Diagnostics drill-down', async () => {

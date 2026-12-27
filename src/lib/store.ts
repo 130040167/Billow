@@ -405,6 +405,11 @@ export interface RuleReturnState {
   matchTarget: string
   matchPort: string
   matchProcess: string
+  sort: 'order' | 'hits'
+  matchSrcIp: string
+  matchNetwork: '' | 'tcp' | 'udp'
+  matchResolveDns: boolean
+  matchExtraOpen: boolean
   matchResult: RuleMatchResult | null
 }
 
@@ -602,6 +607,11 @@ export function createStore(backend: Backend) {
   const customNodeDelays = ref<Record<string, CustomNodeDelayResult>>({})
   /** Latest on-demand Tailscale node status snapshots keyed by runtime node name (R4, R7). */
   const tailscaleStatuses = ref<Record<string, TailscaleStatus>>({})
+  const tailscaleReads = new Map<string, symbol>()
+  function clearTailscaleStatuses() {
+    tailscaleReads.clear()
+    tailscaleStatuses.value = {}
+  }
   /** Windows optional background service status (R4). */
   const winService = ref<WinServiceStatus | null>(null)
   const winServiceStage = ref<ServiceStage | null>(null)
@@ -1001,6 +1011,14 @@ export function createStore(backend: Backend) {
   }
 
   const MAX_TOASTS = 4
+  let passiveSuccessId: number | undefined
+  let connectionToastId: number | undefined
+  // VPN status can also change outside the app (for example from a system tile).
+  watch(connected, () => {
+    if (connectionToastId == null) return
+    dismissToast(connectionToastId)
+    connectionToastId = undefined
+  }, { flush: 'sync' })
 
   function toast(text: string, tone: Toast['tone'] = 'info', actionOrOptions?: ToastAction | ToastOptions) {
     if (stopped) return
@@ -1011,7 +1029,15 @@ export function createStore(backend: Backend) {
     const shown = tr(text)
     const duration = tone === 'error' || action ? 5200 : 2800
     if (dedupe) {
-      const existingIndex = toasts.value.findIndex((item) => item.tone === tone && item.text === shown)
+      // One transient confirmation is enough during a sequence of changes. Keep
+      // paused messages, explicit repeats, warnings and buttons such as Undo.
+      if (tone === 'success' && !action && passiveSuccessId != null && toastTimers.has(passiveSuccessId)) {
+        const previous = toasts.value.find((item) => item.id === passiveSuccessId)
+        if (previous && !previous.action && previous.text !== shown) dismissToast(previous.id)
+      }
+      const existingIndex = toasts.value.findIndex(
+        (item) => item.tone === tone && item.text === shown && (!item.action || action),
+      )
       if (existingIndex !== -1) {
         const existing = toasts.value[existingIndex]!
         const next = toasts.value.slice()
@@ -1023,10 +1049,11 @@ export function createStore(backend: Backend) {
         } else {
           scheduleToast(existing.id, duration)
         }
-        return
+        return existing.id
       }
     }
     const id = ++toastId
+    if (dedupe && tone === 'success' && !action) passiveSuccessId = id
     const overflow =
       toasts.value.length >= MAX_TOASTS
         ? toasts.value.slice(0, toasts.value.length - (MAX_TOASTS - 1))
@@ -1038,6 +1065,7 @@ export function createStore(backend: Backend) {
     }
     toasts.value = [...toasts.value.slice(-(MAX_TOASTS - 1)), { id, tone, text: shown, action }]
     scheduleToast(id, duration)
+    return id
   }
 
   function proxyEnvCommand(): { host: string; port: number; command: string } {
@@ -1794,7 +1822,7 @@ export function createStore(backend: Backend) {
       a.group_type === b.group_type && a.icon === b.icon && a.nodes.length === b.nodes.length &&
       a.nodes.every((node, index) => {
         const other = b.nodes[index]!
-        return node.name === other.name && node.node_type === other.node_type &&
+        return node.name === other.name && node.node_type === other.node_type && node.provider_name === other.provider_name &&
           node.selected === other.selected && node.delay_ms === other.delay_ms && node.failed === other.failed &&
           (node.dialer_proxy ?? null) === (other.dialer_proxy ?? null) &&
           Boolean(node.auto_hidden) === Boolean(other.auto_hidden) &&
@@ -2197,7 +2225,8 @@ export function createStore(backend: Backend) {
         )
       }
     } else if (!failed && success) {
-      toast(success, 'success')
+      const id = toast(success, 'success')
+      if (attempt?.action.kind === 'connect' || attempt?.action.kind === 'disconnect') connectionToastId = id
     }
     if (attempt) {
       if (failed) {
@@ -2353,7 +2382,7 @@ export function createStore(backend: Backend) {
         invalidateNodeTest(false)
         clearTestProgress()
         customNodeDelays.value = {}
-        tailscaleStatuses.value = {}
+        clearTailscaleStatuses()
       }
     },
   )
@@ -2703,7 +2732,7 @@ export function createStore(backend: Backend) {
     invalidateNodeTest(false)
     retiredRunId = 0
     customNodeDelays.value = {}
-    tailscaleStatuses.value = {}
+    clearTailscaleStatuses()
     dnsQueryOpen.value = false
     dnsQueryPrefill.value = null
     dnsQueryHistory.value = []
@@ -3072,7 +3101,7 @@ export function createStore(backend: Backend) {
       const next = await readIosAfterAction()
       haptic('success')
       return next
-    }, tr('已断开'), {
+    }, connectStatusVisible() ? undefined : tr('已断开'), {
       action: { kind: 'disconnect' },
       done: (next) => (!next.failure || next.failure === previousFailure) && (isIos.value ? !connected.value : !next.connected && !next.kernel_running),
     })
@@ -3893,7 +3922,7 @@ export function createStore(backend: Backend) {
         tailscalePreferenceExplicit = true
         tailscaleFeatureEnabled.value = false
         rememberTailscaleEnabled(false)
-        tailscaleStatuses.value = {}
+        clearTailscaleStatuses()
         if (settingsTab.value === 'tailscale') {
           settingsTab.value = 'general'
         }
@@ -3984,14 +4013,24 @@ export function createStore(backend: Backend) {
     /** Runs outside the action queue: a slow resolver must not hold up other controls. */
     tailscaleLogin: (node: string, check: boolean, openOrigin?: string) => backend.tailscaleLogin(node, check, openOrigin),
     async tailscaleStatus(node: string): Promise<TailscaleStatus> {
-      const status = await backend.tailscaleStatus(node)
-      tailscaleStatuses.value = { ...tailscaleStatuses.value, [node]: status }
-      return status
+      // A previous profile can contain a different device with the same name.
+      const read = Symbol()
+      tailscaleReads.set(node, read)
+      try {
+        const status = await backend.tailscaleStatus(node)
+        if (tailscaleReads.get(node) === read) {
+          tailscaleStatuses.value = { ...tailscaleStatuses.value, [node]: status }
+        }
+        return status
+      } finally {
+        if (tailscaleReads.get(node) === read) tailscaleReads.delete(node)
+      }
     },
     tailscalePing: (node: string, target: string): Promise<TailscalePingResult> =>
       backend.tailscalePing(node, target),
     async tailscaleLogout(node: string): Promise<TailscaleLogoutResult> {
       const result = await backend.tailscaleLogout(node)
+      tailscaleReads.delete(node)
       if (node in tailscaleStatuses.value) {
         const next = { ...tailscaleStatuses.value }
         delete next[node]

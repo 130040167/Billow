@@ -49,7 +49,7 @@ afterEach(() => {
 })
 
 describe('WebLoginGate', () => {
-  it('renders server version/edition badges and validates empty submission', async () => {
+  it('keeps server details after sign-in controls and validates empty submission', async () => {
     const submit = vi.fn(async () => undefined)
     const wrapper = mount(WebLoginGate, {
       props: { serverStatus: sampleStatus, submit },
@@ -57,12 +57,34 @@ describe('WebLoginGate', () => {
     })
     mounted.push(wrapper)
 
-    expect(wrapper.find('[data-testid="web-login-version"]').text()).toBe('v1.2.3 · Rust')
-    expect(wrapper.find('[data-testid="web-login-host"]').text()).toBe('linux / aarch64')
+    const details = wrapper.get('form + details')
+    expect(details.attributes('open')).toBeUndefined()
+    expect(details.get('summary').text()).toBe('服务器信息')
+    expect(details.get('[data-testid="web-login-version"]').text()).toBe('v1.2.3 · Rust')
+    expect(details.get('[data-testid="web-login-host"]').text()).toBe('linux / aarch64')
 
     await wrapper.find('form').trigger('submit')
     expect(submit).not.toHaveBeenCalled()
     expect(wrapper.find('[data-testid="web-login-error"]').text()).toContain('请输入访问密码')
+    expect(wrapper.get('input').attributes('aria-describedby')).toBe(wrapper.get('[role="alert"]').attributes('id'))
+  })
+
+  it('focuses the enabled password field after a failed attempt without extra server UI', async () => {
+    const submit = vi.fn().mockRejectedValueOnce(new WebAuthError('wrong', 401))
+    const wrapper = mount(WebLoginGate, { props: { submit }, attachTo: document.body })
+    mounted.push(wrapper)
+    expect(wrapper.find('details').exists()).toBe(false)
+    const input = wrapper.get('input')
+    await input.setValue('wrong')
+    const button = wrapper.get<HTMLButtonElement>('[data-testid="web-login-submit"]')
+    button.element.focus()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(document.activeElement).toBe(input.element)
+    expect(input.element.disabled).toBe(false)
+    expect(input.attributes('aria-invalid')).toBe('true')
+    await input.setValue('retry')
+    expect(input.attributes('aria-describedby')).toBeUndefined()
   })
 
   it('toggles password visibility between password and text', async () => {

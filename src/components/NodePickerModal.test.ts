@@ -94,6 +94,48 @@ afterEach(() => {
 })
 
 describe('NodePickerModal R6 parity (name sort, protocol/region chips, favorites)', () => {
+  it('uses the controller source for display and search while retaining bracketed names verbatim', async () => {
+    const group = makeGroup()
+    const original = '【AAA】🇯🇵 东京 02'
+    group.nodes[2]!.name = original
+    group.nodes[2]!.provider_name = 'SAMPLE'
+    group.nodes[3]!.name = '【AAA】🇺🇸 洛杉矶 01'
+    const { store } = await mountPicker(group)
+    expect(document.querySelector('[data-picker-node="【AAA】🇺🇸 洛杉矶 01"] .node-provider')).toBeNull()
+    const input = findEl('[data-testid="node-picker-search"]') as HTMLInputElement
+    input.value = 'sample vless'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+    expect(pickerNodeOrder()).toEqual([original])
+    const row = findEl(`[data-picker-node="${original}"]`)
+    expect(row.querySelector('.node-provider mark')?.textContent).toBe('SAMPLE')
+    expect(row.querySelector('.node-meta')?.getAttribute('title')).toBe('SAMPLE · VLESS · UDP')
+    expect(row.title).toBe(original)
+    const select = vi.spyOn(store, 'selectNode').mockResolvedValue(undefined)
+    row.click()
+    await flushPromises()
+    expect(select).toHaveBeenCalledWith(group.name, original)
+  })
+
+  it('keeps risk marks visible when enabled and finds capabilities outside the visible protocol', async () => {
+    const group = makeGroup()
+    group.nodes[1]!.insecure = ['cert_unverified']
+    const { store, backend } = await mountPicker(group)
+    store.app.value = { ...await backend.appInfo(), insecure_node_marks: true }
+    await flushPromises()
+    const warning = findEl('[data-picker-node="🇭🇰 香港 01"] .node-picker-warning')
+    expect(warning.getAttribute('aria-label')).toContain('不安全')
+    expect(warning.getAttribute('title')).toBe(warning.getAttribute('aria-label'))
+    const input = findEl('[data-testid="node-picker-search"]') as HTMLInputElement
+    input.value = 'UDP'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+    expect(pickerNodeOrder()).toEqual(['🇭🇰 香港 01', '🇯🇵 东京 02', '🇸🇬 新加坡 01'])
+    store.app.value = { ...store.app.value, insecure_node_marks: false }
+    await flushPromises()
+    expect(document.querySelector('.node-picker-warning')).toBeNull()
+  })
+
   it('gates disconnected latency tests on the backend offline-probe capability', async () => {
     const { store } = await mountPicker()
     const testGroupButton = () => findEl('[data-testid="node-picker-test"]') as HTMLButtonElement
@@ -184,6 +226,13 @@ describe('NodePickerModal R6 parity (name sort, protocol/region chips, favorites
   it('offers dynamic protocol and region filter chips, supports combining them, and resets cleanly on empty results', async () => {
     await mountPicker()
 
+    const filters = findEl('[data-testid="node-picker-filter-toggle"]')
+    expect(filters.getAttribute('aria-expanded')).toBe('false')
+    expect(document.querySelector('[data-testid="node-picker-filters"]')).toBeNull()
+    filters.click()
+    await flushPromises()
+    expect(filters.getAttribute('aria-expanded')).toBe('true')
+
     // Only regions actually present in the group appear (HK, JP, SG, US; no DE or GB).
     const regionBar = findEl('[data-testid="node-picker-region-filters"]')
     expect(regionBar.querySelector('[data-testid="picker-region-HK"]')).not.toBeNull()
@@ -206,6 +255,15 @@ describe('NodePickerModal R6 parity (name sort, protocol/region chips, favorites
     findEl('[data-testid="picker-region-JP"]').click()
     await flushPromises()
     expect(pickerNodeOrder()).toEqual(['🇯🇵 东京 02'])
+
+    // Collapsing the chooser keeps the two applied filters visible and removable.
+    filters.click()
+    await flushPromises()
+    expect(findEl('[data-testid="node-picker-active-region-pill"]').getAttribute('aria-label')).toContain('日本')
+    expect(findEl('[data-testid="node-picker-active-protocol-pill"]').getAttribute('aria-label')).toContain('VLESS')
+    expect(pickerNodeOrder()).toEqual(['🇯🇵 东京 02'])
+    filters.click()
+    await flushPromises()
 
     // Switch protocol to Trojan while JP region is active -> empty state with one-click reset.
     findEl('[data-testid="picker-protocol-Trojan"]').click()
@@ -241,6 +299,18 @@ describe('NodePickerModal T4 virtualization, keyboard nav, anti-jump & compact h
       })),
     }
   }
+
+  it('keeps the search field in a tall sheet when a long group narrows to one row', async () => {
+    await mountPicker(makeLargeGroup())
+    const panel = findEl('.modal')
+    expect(panel.dataset.detent).toBe('tall')
+    const input = findEl('[data-testid="node-picker-search"]') as HTMLInputElement
+    input.value = '125'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+    expect(pickerNodeOrder()).toEqual(['🇭🇰 香港 125'])
+    expect(panel.dataset.detent).toBe('tall')
+  })
 
   it('shows config group types and still finds them by Chinese names', async () => {
     for (const language of ['zh-CN', 'en'] as const) {
@@ -436,10 +506,10 @@ describe('NodePickerModal T4 virtualization, keyboard nav, anti-jump & compact h
     expect(pickerNodeOrder()[0]).toBe('🇺🇸 洛杉矶 01')
   })
 
-  it('uses unified flagship overlay surfaces, semantic latency pills, and compact touch targets', () => {
+  it('uses the overlay surface, plain latency figures and compact touch targets', () => {
     const source = readFileSync(resolve(process.cwd(), 'src/components/NodePickerModal.vue'), 'utf8')
     expect(source).toMatch(/\.node-picker-head\s*\{[^}]*var\(--overlay-surface\)/)
-    expect(source).toMatch(/\.node-picker-node-test\.good\s*\{[^}]*var\(--good-soft\)/)
+    expect(source).not.toMatch(/\.node-picker-node-test\.(good|fair|poor|fail)\s*\{[^}]*background:/)
     expect(source).not.toContain('class="icon-btn xs node-picker-fav"')
     expect(source).toMatch(/\.icon-btn\.node-picker-fav\s*\{[^}]*width:\s*28px;[^}]*height:\s*28px;/)
     expect(source).toMatch(/:global\(\.compact \.icon-btn\.node-picker-fav\)\s*\{[^}]*width:\s*34px;[^}]*height:\s*34px;/)

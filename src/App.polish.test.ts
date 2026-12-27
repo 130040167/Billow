@@ -47,16 +47,17 @@ afterEach(() => {
 })
 
 describe('UI/UX polish', () => {
-  it('R1: home group cards name no strategy and keep a delay slot that never fakes a value', async () => {
+  it('shows only measured delays and failures in home group rows', async () => {
     const { wrapper } = await mountApp()
     const card = () => wrapper.find('[data-testid="groups-card"] [data-group="节点选择"]')
     expect(wrapper.find('[data-testid="groups-card"] [data-group="自动选择"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="groups-card"]').text()).not.toMatch(/select|url-test|fallback/)
-    // Disconnected: no column of "—" placeholders (and never 0 ms or 超时); the slot returns once connected.
+    // Disconnected and untested rows never show a latency placeholder.
     expect(card().find('[data-testid="home-group-delay"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="groups-card"] [data-testid="home-group-delay"]')).toHaveLength(0)
 
     await connect(wrapper)
+    expect(card().find('[data-testid="home-group-delay"]').exists()).toBe(false)
     const store = storeOf(wrapper)
     void store.testAll()
     await settle(3000)
@@ -71,7 +72,7 @@ describe('UI/UX polish', () => {
 
     // DIRECT targets have no latency to show (listed after expanding past the first five groups).
     await wrapper.find('[data-testid="home-groups-expand"]').trigger('click')
-    expect(wrapper.find('[data-testid="groups-card"] [data-group="国内网站"] [data-testid="home-group-delay"]').text()).toBe('—')
+    expect(wrapper.get('[data-testid="groups-card"] [data-group="国内网站"]').find('[data-testid="home-group-delay"]').exists()).toBe(false)
 
     await card().trigger('click')
     await flushPromises()
@@ -215,7 +216,7 @@ describe('UI/UX polish', () => {
     vi.useFakeTimers()
     const backend = createDemoBackend()
     const readState = backend.state
-    const info = ['【KLM】Traffic Reset：17 Days Left', '【KLM】4.49 GB | 500 GB', '剩余流量：120 GB']
+    const info = ['【AAA】Traffic Reset：7 Days Left', '【AAA】1.80 GB | 200 GB', '剩余流量：120 GB']
     backend.state = async () => {
       const state = await readState.call(backend)
       return {
@@ -242,23 +243,23 @@ describe('UI/UX polish', () => {
     const line = card.find('[data-testid="group-info"]')
     // Quota reads as a usage bar with figures; reset and leftover become quiet chips (UI/UX R6).
     const usage = line.find('[data-testid="group-quota-usage"]')
-    expect(usage.find('.group-quota-figure').text()).toBe('4.49 GB / 500 GB')
+    expect(usage.find('.group-quota-figure').text()).toBe('1.80 GB / 200 GB')
     expect(usage.find('.group-quota-pct').text()).toBe('0.9%')
     expect(usage.find('[role="progressbar"]').attributes('aria-valuenow')).toBe('1')
     expect(line.findAll('.group-info-item').map((item) => item.text())).toEqual([
       '剩余 120 GB',
-      '17 天后重置',
+      '7 天后重置',
     ])
     expect(line.findAll('.group-info-item').map((item) => item.attributes('title'))).toEqual([
       '剩余流量：120 GB',
-      'Traffic Reset：17 Days Left',
+      'Traffic Reset：7 Days Left',
     ])
     for (const name of info) expect(card.find(`[data-node="${name}"]`).exists()).toBe(false)
 
     // Searching still finds them as rows.
     await wrapper.find('[data-testid="node-search"]').setValue('traffic')
     await flushPromises()
-    expect(wrapper.find('[data-group-card="节点选择"] [data-node="【KLM】Traffic Reset：17 Days Left"]').exists()).toBe(true)
+    expect(wrapper.find('[data-group-card="节点选择"] [data-node="【AAA】Traffic Reset：7 Days Left"]').exists()).toBe(true)
   })
 
   it('R4: disabled rules are marked and keep a pinned enable action', async () => {
@@ -325,9 +326,14 @@ describe('UI/UX polish', () => {
     await openPage(wrapper, 'connections')
     await settle(1100)
 
-    const summary = wrapper.find('[data-testid="connection-summary"]')
-    const marks = summary.findAll('span[title]').map((item) => item.attributes('title'))
-    expect(marks).toEqual(['本次累计下载', '本次累计上传'])
+    const more = wrapper.get('.conn-toolbar [data-testid="page-toolbar-more"]')
+    expect(wrapper.find('.conn-toolbar .large-title-header').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="connection-route-filter"]').text()).not.toMatch(/\d/)
+    await more.trigger('click')
+    const facts = new DOMWrapper(document.body).findAll('[data-menu-info]').map((item) => item.text())
+    expect(facts[1]).toContain('本次累计下载')
+    expect(facts[2]).toContain('本次累计上传')
+    await more.trigger('click')
 
     // The header buttons own sorting; the duplicate switch is phone-only.
     expect(wrapper.find('[data-testid="connection-sort"]').exists()).toBe(false)
@@ -367,9 +373,9 @@ describe('UI/UX polish', () => {
 
     await connect(wrapper)
     const button = () => wrapper.find('[data-testid="home-test-all"]')
-    const delay = () => wrapper.find('[data-testid="groups-card"] [data-group="节点选择"] [data-testid="home-group-delay"]').text()
+    const delay = () => wrapper.get('[data-testid="groups-card"] [data-group="节点选择"]').find('[data-testid="home-group-delay"]')
     expect(button().text()).toBe('测速')
-    expect(delay()).toBe('—')
+    expect(delay().exists()).toBe(false)
 
     await button().trigger('click')
     await flushPromises()
@@ -379,7 +385,7 @@ describe('UI/UX polish', () => {
     await settle(4000)
     expect(button().attributes('disabled')).toBeUndefined()
     expect(storeOf(wrapper).page.value).toBe('home')
-    expect(delay()).toMatch(/^(\d+ ms|超时)$/)
+    expect(delay().text()).toMatch(/^(\d+ ms|超时)$/)
   })
 
   it('R20: mod+digit follows the sidebar order, mod+comma opens settings, and overlays keep the keys', async () => {
@@ -429,18 +435,32 @@ describe('UI/UX polish', () => {
     expect(desktop.wrapper.find('[data-testid="add-profile"]').exists()).toBe(true)
   })
 
-  it('R4: phones toggle rules with a labelled icon button', async () => {
+  it('phones disable rules from the row menu and can restore them in one tap', async () => {
     const { wrapper } = await mountApp({}, 390)
     void storeOf(wrapper).connect()
     await settle(1500)
     storeOf(wrapper).go('rules')
     await settle(500)
-    const toggle = wrapper.findAll('[data-testid="rule-toggle"]')[0]!
-    expect(toggle.classes()).toContain('icon-btn')
-    expect(toggle.attributes('aria-label')).toContain('临时禁用规则')
-    await toggle.trigger('click')
+    const row = wrapper.get('[data-testid="rule-row"]')
+    expect(row.find('[data-testid="rule-copy"]').exists()).toBe(false)
+    expect(row.find('[data-testid="rule-toggle"]').exists()).toBe(false)
+    const menu = row.get('[data-testid="rule-row-menu"]')
+    expect(menu.attributes('aria-label')).toContain(row.get('.rule-payload-text').text())
+    await menu.trigger('click')
+    await settle(40)
+    const body = () => new DOMWrapper(document.body)
+    expect(body().get('[data-menu-item="copy"]').text()).toContain('复制规则')
+    await body().get('[data-menu-item="toggle"]').trigger('click')
     await settle(300)
-    expect(wrapper.find('[data-rule-disabled="true"] [data-testid="rule-toggle"]').attributes('aria-label')).toContain('启用规则')
+    const disabled = wrapper.get('[data-rule-disabled="true"]')
+    expect(disabled.text()).toContain('重启后恢复')
+    const restore = disabled.get('[data-testid="rule-toggle"]')
+    expect(restore.attributes('aria-label')).toContain('启用规则')
+    await restore.trigger('click')
+    await settle(300)
+    expect(wrapper.find('[data-rule-disabled="true"]').exists()).toBe(false)
+    await wrapper.get('.page-toolbar [data-value="hits"]').trigger('click')
+    expect(wrapper.get('[data-rule-hit]').text()).toContain('1,204')
   })
 
   it('R6: the phone hero states the connection once and keeps the orb named', async () => {
@@ -936,6 +956,7 @@ describe('UI/UX polish', () => {
       expect(body().find('[data-testid="detail-disconnected"]').text()).toContain('关闭于')
       expect(body().find('.modal').text()).toContain('Fake-IP')
       // Fake-IP 198.18.0.42 must NOT produce a broken IP-CIDR rule.
+      await body().get('.conn-rule-head').trigger('click')
       expect(body().find('[data-testid="copy-rule-ip-cidr"]').exists()).toBe(false)
       expect(body().find('[data-testid="copy-rule-domain-suffix"]').text()).toContain('DOMAIN-SUFFIX,openai.com,DIRECT')
       expect(body().find('[data-testid="copy-rule-process"]').text()).toContain('PROCESS-NAME,Cursor,DIRECT')
@@ -1217,7 +1238,7 @@ describe('UI/UX polish', () => {
       expect(store.page.value).toBe('resources')
       expect(body().find('[data-testid="provider-detail"]').exists()).toBe(true)
       expect(body().find('.modal').text()).toContain('telegram')
-      await body().find('[data-testid="close-provider-detail"]').trigger('click')
+      await body().find('.modal-head .icon-btn[aria-label="关闭"]').trigger('click')
       await flushPromises()
 
       // Connections page: pause banner with 1-click resume, plus RuleSet connection jump & expanded manual group policies.
@@ -1470,6 +1491,7 @@ describe('UI/UX polish', () => {
       await flushPromises()
       expect(body().find('[data-testid="detail-stats"]').exists()).toBe(true)
 
+      await body().get('.conn-rule-head').trigger('click')
       const writeBtn = body().find('[data-testid^="write-rule-"]')
       expect(writeBtn.exists()).toBe(true)
       await writeBtn.trigger('click')
@@ -1850,7 +1872,9 @@ describe('UI/UX polish', () => {
       await openPage(wrapper, 'proxies')
       expect(side().classes()).not.toContain('quiet')
       const css = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
-      expect(css).toMatch(/\.side-status\.on \.side-power\.quiet\s*\{[^}]*box-shadow:\s*none/)
+      expect(css).toMatch(/\.sidebar:not\(\.collapsed\) \.side-status\.on \.side-power\.quiet:not\(:hover\)\s*\{[^}]*background:\s*var\(--control-track\)/)
+      expect(css).toMatch(/\.side-status\.on \.side-status-head::before\s*\{[^}]*background:\s*var\(--accent\)/)
+      expect(css).toMatch(/\.side-status\.on \.side-power\s*\{[^}]*color:\s*var\(--accent-ink\)/)
     })
 
     it('skips the 已连接 toast when the status is already visible on desktop', async () => {
@@ -1893,10 +1917,10 @@ describe('UI/UX polish', () => {
       expect(successToasts(wrapper)).toHaveLength(0)
     })
 
-    it('R5: keeps sidebar active/status surfaces restrained, softens warn trigger badges, and avoids stacked dots on RulesView', async () => {
+    it('distinguishes sidebar selection from connection status and avoids stacked warning dots on RulesView', async () => {
       const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
-      expect(baseCss).toMatch(/\.nav-item\.active\s*\{[^}]*box-shadow:\s*none;/)
-      expect(baseCss).toMatch(/\.side-status\s*\{[^}]*box-shadow:\s*none;/)
+      expect(baseCss).toMatch(/\.nav-item\.active\s*\{[^}]*background:\s*var\(--segment-active-bg\);[^}]*color:\s*var\(--accent-ink\);/)
+      expect(baseCss).toMatch(/\.side-status\s*\{[^}]*background:\s*var\(--card-bg\);[^}]*box-shadow:\s*var\(--card-shadow\);/)
       expect(baseCss).toMatch(/\.icon-btn\s*>\s*\.menu-trigger-badge\.warn\s*\{[^}]*color:\s*var\(--fair-ink\);/)
       expect(baseCss).not.toMatch(/\.icon-btn\s*>\s*\.menu-trigger-badge\.warn\s*\{[^}]*background:\s*var\(--fair\);/)
 

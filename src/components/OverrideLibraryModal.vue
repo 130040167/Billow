@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
+import { parseHttpUrl } from '../lib/httpUrl'
 import { formatRelative, hostOf } from '../lib/format'
 import { tr } from '../lib/i18n'
 import { computeLineDiff } from '../lib/lineDiff'
@@ -322,15 +323,6 @@ function beforeClose(): boolean {
   return true
 }
 
-function requestClose() {
-  if (store.busy['overrideLibrary:save']) return
-  if (isEditorDirty.value) {
-    discardOpen.value = true
-    return
-  }
-  emit('close')
-}
-
 async function confirmDiscard() {
   discardOpen.value = false
   editing.value = null
@@ -374,7 +366,7 @@ async function saveDraft() {
   }
   if (draft.source_kind === 'remote') {
     const url = draft.url.trim()
-    if (!/^https?:\/\//i.test(url)) {
+    if (!parseHttpUrl(url)) {
       editorError.value = tr('远程覆写地址需要以 http:// 或 https:// 开头')
       return
     }
@@ -737,9 +729,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
     :open="open"
     wide
     :title="editing ? (editing.id ? tr('编辑覆写条目') : tr('新建覆写条目')) : tr('覆写库')"
-    :subtitle="editing
-      ? tr('支持 YAML 合并或 JavaScript 脚本')
-      : tr('管理可复用的 YAML 与 JS 覆写，支持全局或按配置按序叠加')"
+    :subtitle="editing ? tr('支持 YAML 合并或 JavaScript 脚本') : undefined"
     :before-close="beforeClose"
     @close="emit('close')"
   >
@@ -908,7 +898,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
       <div v-else class="stack">
         <div class="ov-toolbar">
           <div v-if="profiles.length > 0" class="ov-profile-picker grow min0">
-            <span class="small muted">{{ tr('关联与预览配置') }}</span>
+            <span class="small muted">{{ tr('目标配置') }}</span>
             <SelectField
               :model-value="selectedProfileId"
               :options="profileOptions"
@@ -930,26 +920,33 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
               type="button"
               class="btn ghost sm"
               :class="{ active: fullPreviewOpen }"
+              :aria-label="tr('全链路预览')"
+              :title="tr('全链路预览')"
+              :aria-expanded="fullPreviewOpen"
               data-testid="open-full-pipeline-preview"
               @click="fullPreviewOpen ? closeFullPipelinePreview() : openFullPipelinePreview()"
             >
-              <Icon name="code" :size="14" />{{ tr('全链路预览') }}
+              <Icon name="code" :size="14" />{{ tr('预览') }}
             </button>
             <button
               type="button"
               class="btn ghost sm"
+              :aria-label="tr('添加远程覆写')"
+              :title="tr('添加远程覆写')"
               data-testid="add-remote-override"
               @click="startCreate('remote')"
             >
-              <Icon name="link" :size="14" />{{ tr('添加远程覆写') }}
+              <Icon name="link" :size="14" />{{ tr('添加远程') }}
             </button>
             <button
               type="button"
               class="btn sm"
+              :aria-label="tr('新建本地覆写')"
+              :title="tr('新建本地覆写')"
               data-testid="add-local-override"
               @click="startCreate('local')"
             >
-              <Icon name="plus" :size="14" />{{ tr('新建本地覆写') }}
+              <Icon name="plus" :size="14" />{{ tr('新建本地') }}
             </button>
           </div>
         </div>
@@ -966,7 +963,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
 
         <!-- Per-profile bound override execution order -->
         <section
-          v-if="targetProfile && boundItems.length > 0"
+          v-if="targetProfile && boundItems.length > 1"
           class="ov-bound-card stack-xs"
           data-testid="override-bound-order"
         >
@@ -1056,11 +1053,6 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
               <div class="ov-card-main grow min0">
                 <div class="ov-card-title-row">
                   <strong class="ellipsis" :title="item.name">{{ item.name }}</strong>
-                  <span class="plain-tag">
-                    {{ item.global ? tr('全局') : tr('按配置') }}
-                  </span>
-                  <span class="plain-tag">{{ item.source_kind === 'remote' ? tr('远程') : tr('本地') }}</span>
-                  <span class="plain-tag mono">{{ item.kind === 'script' ? 'JS' : 'YAML' }}</span>
                   <span
                     v-if="item.needs_script_confirmation"
                     class="tag warn sm"
@@ -1070,14 +1062,13 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
                   </span>
                 </div>
                 <div class="ov-card-meta small muted">
-                  <span v-if="item.source_kind === 'remote' && item.url" class="ellipsis mono" :title="item.url">
-                    {{ item.url }}
-                  </span>
-                  <span v-if="item.updated_ms">
+                  <span v-if="item.global">{{ tr('全局') }}</span>
+                  <span v-else-if="!targetProfile">{{ tr('按配置') }}</span>
+                  <span>{{ item.kind === 'script' ? 'JS' : 'YAML' }}</span>
+                  <span v-if="item.source_kind === 'remote' && item.url" class="ellipsis">{{ hostOf(item.url) || tr('远程') }}</span>
+                  <span v-else>{{ tr('本地') }}</span>
+                  <span v-if="item.source_kind === 'remote' && item.updated_ms">
                     {{ tr('更新于 {0}', { 0: formatRelative(item.updated_ms) }) }}
-                  </span>
-                  <span v-if="item.source_kind === 'remote' && item.interval_hours > 0">
-                    {{ tr('每 {0} 小时', { 0: item.interval_hours }) }}
                   </span>
                 </div>
               </div>
@@ -1086,14 +1077,16 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
                 <button
                   v-if="!item.global && targetProfile"
                   type="button"
-                  class="chip-btn"
-                  :class="{ active: isBoundToTarget(item.id) }"
+                  class="btn ghost sm ov-link"
+                  :aria-pressed="isBoundToTarget(item.id)"
+                  :title="isBoundToTarget(item.id) ? tr('取消关联') : tr('关联当前配置')"
+                  :aria-label="isBoundToTarget(item.id) ? tr('已关联当前配置') : tr('关联当前配置')"
                   :disabled="isBusy(`overrideLibrary:bind:${targetProfile.id}`)"
                   :data-testid="`override-bind-${item.id}`"
                   @click="toggleBindItem(item)"
                 >
                   <Icon :name="isBoundToTarget(item.id) ? 'check' : 'plus'" :size="12" />
-                  {{ isBoundToTarget(item.id) ? tr('已关联当前配置') : tr('关联当前配置') }}
+                  {{ isBoundToTarget(item.id) ? tr('已关联') : tr('关联') }}
                 </button>
                 <button
                   v-if="item.needs_script_confirmation"
@@ -1448,28 +1441,20 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
       </div>
     </div>
 
-    <template #footer>
-      <template v-if="editing">
-        <button type="button" class="btn ghost" @click="cancelEdit">{{ tr('返回列表') }}</button>
-        <span class="grow" />
-        <button
-          type="submit"
-          form="override-item-form"
-          class="btn primary"
-          :disabled="isBusy('overrideLibrary:save')"
-          data-testid="override-item-save"
-          @click.prevent="saveDraft"
-        >
-          <span v-if="isBusy('overrideLibrary:save')" class="spinner xs" aria-hidden="true" />
-          {{ tr('保存') }}
-        </button>
-      </template>
-      <template v-else>
-        <span class="muted small grow">
-          {{ tr('共 {0} 份覆写条目', { 0: items.length }) }}
-        </span>
-        <button type="button" class="btn primary" @click="requestClose">{{ tr('完成') }}</button>
-      </template>
+    <template v-if="editing" #footer>
+      <button type="button" class="btn ghost" @click="cancelEdit">{{ tr('返回列表') }}</button>
+      <span class="grow" />
+      <button
+        type="submit"
+        form="override-item-form"
+        class="btn primary"
+        :disabled="isBusy('overrideLibrary:save')"
+        data-testid="override-item-save"
+        @click.prevent="saveDraft"
+      >
+        <span v-if="isBusy('overrideLibrary:save')" class="spinner xs" aria-hidden="true" />
+        {{ tr('保存') }}
+      </button>
     </template>
   </Modal>
 
@@ -1539,9 +1524,27 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
 .ov-toolbar-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 4px;
 }
 
+.ov-link[aria-pressed="true"] {
+  color: var(--accent-ink);
+}
+
+@media (max-width: 399px) {
+  .ov-toolbar-actions {
+    width: 100%;
+  }
+
+  .ov-toolbar-actions .btn.sm {
+    flex: 1;
+    padding-inline: 6px;
+  }
+
+  .ov-toolbar-actions .ghost :deep(svg) {
+    display: none;
+  }
+}
 
 .ov-bound-head {
   display: flex;
@@ -1566,6 +1569,10 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   gap: 6px;
   padding: 6px 0;
   cursor: grab;
+}
+
+.ov-bound-row + .ov-bound-row {
+  border-top: 1px solid var(--table-row);
 }
 
 .ov-bound-row.disabled {
@@ -1597,6 +1604,9 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   list-style: none;
   margin: 0;
   padding: 0;
+  border: 1px solid var(--table-frame);
+  border-radius: var(--radius-control);
+  background: var(--surface);
   display: flex;
   flex-direction: column;
   gap: 0;
@@ -1607,12 +1617,11 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 12px 0;
+  padding: 12px;
   cursor: grab;
 }
-.ov-card + .ov-card,
-.ov-bound-card + .ov-list {
-  border-top: 1px solid var(--separator);
+.ov-card + .ov-card {
+  border-top: 1px solid var(--table-row);
 }
 
 .ov-card:has(.menu) {
@@ -1639,6 +1648,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
 }
 
 .ov-card-main {
+  flex-basis: 140px;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -1655,7 +1665,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 3px 8px;
 }
 
 .ov-card-actions {
@@ -1664,6 +1674,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   align-items: center;
   gap: 6px;
   flex: none;
+  max-width: 100%;
 }
 
 .ov-card-alert {

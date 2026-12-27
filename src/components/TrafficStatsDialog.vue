@@ -491,6 +491,7 @@ watch(insightsOn, (on) => {
 
 // ── Recording ──
 const enabled = computed(() => latest.value?.enabled ?? false)
+const showHistory = computed(() => Boolean(shown.value && (enabled.value || recordedSince.value)))
 const recordingBusy = ref(false)
 async function enable() {
   recordingBusy.value = true
@@ -638,7 +639,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Modal :title="t('traffic.title')" wide detent="tall" @close="emit('close')">
+  <Modal :title="t('traffic.title')" :wide="showHistory" :detent="showHistory ? 'tall' : 'auto'" @close="emit('close')">
     <div ref="root" class="traffic-stats" data-testid="traffic-stats">
       <EmptyState v-if="!shown && loadError" variant="error" :title="tr('没有读到流量统计')" :description="tr(loadError)" data-testid="traffic-error">
         <template #action>
@@ -648,7 +649,7 @@ onBeforeUnmount(() => {
       <EmptyState v-else-if="!shown" variant="loading" compact :title="t('traffic.loading')" description="" data-testid="traffic-loading" />
 
       <!-- Never recorded, or cleared while recording is off: how to start. -->
-      <EmptyState v-else-if="!enabled && !recordedSince" icon="activity" :title="t('traffic.off')" :description="t('traffic.offDetail')" data-testid="traffic-off">
+      <EmptyState v-else-if="!showHistory" icon="activity" :title="t('traffic.off')" :description="t('traffic.offDetail')" data-testid="traffic-off">
         <template #action>
           <button type="button" class="btn primary sm" :disabled="recordingBusy" data-testid="traffic-enable" @click="enable">{{ t('traffic.enable') }}</button>
         </template>

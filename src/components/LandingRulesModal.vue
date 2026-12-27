@@ -100,12 +100,6 @@ const baseTargetOptions = computed(() => {
   return options
 })
 
-function presetIcon(id: string): string {
-  if (id === 'ai') return 'zap'
-  if (id === 'streaming') return 'play'
-  return 'globe'
-}
-
 function encodeTarget(target: LandingRuleTarget): string {
   return target.kind === 'custom_node' ? `custom_node:${target.id}` : 'custom_group'
 }
@@ -309,7 +303,6 @@ async function submit() {
     :open="open"
     wide
     :title="t('customNodes.rules.title')"
-    :subtitle="t('customNodes.landingRulesHint')"
     :before-close="beforeClose"
     @close="emit('close')"
   >
@@ -321,7 +314,7 @@ async function submit() {
             <span v-if="!rulesEnabled" class="custom-stat-pill">
               {{ tr('已暂停') }}
             </span>
-            <span v-else-if="enabledSummaryCount > 0" class="custom-stat-pill accent">
+            <span v-else-if="enabledSummaryCount > 0" class="sr-only">
               {{ tr('已选 {0} 项', { 0: enabledSummaryCount }) }}
             </span>
           </div>
@@ -341,38 +334,30 @@ async function submit() {
             v-for="preset in store.landingPresets.value"
             :key="preset.id"
             class="custom-preset-row"
-            :class="{
-              active: Boolean(presetDrafts[preset.id]?.enabled),
-              'has-warning': Boolean(presetDrafts[preset.id]?.enabled && targetStatus(presetDrafts[preset.id]!.target).issue),
-            }"
           >
             <div class="custom-preset-top">
-              <span class="custom-preset-icon" aria-hidden="true">
-                <Icon :name="presetIcon(preset.id)" :size="15" />
-              </span>
               <div class="grow min0">
-                <strong class="custom-preset-title">{{ preset.label }}</strong>
-                <span class="muted small">{{ tr('{0} 个内置域名', { 0: preset.domains.length }) }}</span>
+                <strong class="custom-preset-title">{{ tr(preset.label) }}</strong>
+                <details v-if="preset.domains.length" class="custom-preset-domains muted small">
+                  <summary>{{ tr('{0} 个内置域名', { 0: preset.domains.length }) }}</summary>
+                  <p class="mono">{{ preset.domains.join(' · ') }}</p>
+                </details>
               </div>
               <Toggle
                 :model-value="Boolean(presetDrafts[preset.id]?.enabled)"
-                :label="preset.label"
+                :label="tr(preset.label)"
                 :data-testid="`landing-preset-${preset.id}`"
                 @update:model-value="(value) => { if (presetDrafts[preset.id]) presetDrafts[preset.id]!.enabled = value }"
               />
             </div>
 
-            <div class="custom-preset-domains" aria-hidden="true">
-              <span v-for="domain in preset.domains.slice(0, 3)" :key="domain" class="custom-proto-mini mono">{{ domain }}</span>
-              <span v-if="preset.domains.length > 3" class="custom-proto-mini">+{{ preset.domains.length - 3 }}</span>
-            </div>
-
             <div v-if="presetDrafts[preset.id]?.enabled" class="custom-preset-target" :data-testid="`landing-preset-target-${preset.id}`">
               <SelectField
                 :model-value="presetDrafts[preset.id]!.target"
+                node-names
                 :options="targetOptionsFor(presetDrafts[preset.id]!.target)"
                 :sheet="compact"
-                :label="preset.label"
+                :label="tr(preset.label)"
                 class="field-select"
                 @update:model-value="(value) => { presetDrafts[preset.id]!.target = String(value) }"
               />
@@ -398,6 +383,7 @@ async function submit() {
             type="text"
             class="input grow"
             spellcheck="false"
+            :aria-label="t('customNodes.rules.customDomains')"
             :placeholder="t('customNodes.rules.domainPlaceholder')"
             data-testid="landing-domain-input"
             @input="error = null"
@@ -405,6 +391,7 @@ async function submit() {
           <div class="custom-domain-target-select" data-testid="landing-domain-target">
             <SelectField
               :model-value="newDomainTarget"
+              node-names
               :options="baseTargetOptions"
               :sheet="compact"
               :label="t('customNodes.rules.targetGroup')"
@@ -426,10 +413,7 @@ async function submit() {
             v-for="(item, index) in domainRules"
             :key="`${item.id || item.pattern}-${index}`"
             class="custom-domain-row"
-            :class="{
-              disabled: !item.enabled,
-              'has-warning': Boolean(item.enabled && targetStatus(item.target).issue),
-            }"
+            :class="{ disabled: !item.enabled }"
           >
             <template v-if="editingIndex === index">
               <div class="custom-domain-edit-row grow">
@@ -438,6 +422,7 @@ async function submit() {
                   type="text"
                   class="input grow mono"
                   spellcheck="false"
+                  :aria-label="t('customNodes.rules.customDomains')"
                   :placeholder="t('customNodes.rules.domainPlaceholder')"
                   :data-testid="`landing-rule-edit-input-${index}`"
                   @keydown.enter.prevent="saveEditDomainRule(index)"
@@ -445,6 +430,7 @@ async function submit() {
                 <div class="custom-domain-target-select" :data-testid="`landing-rule-edit-target-${index}`">
                   <SelectField
                     :model-value="editTarget"
+                    node-names
                     :options="targetOptionsFor(editTarget)"
                     :sheet="compact"
                     :label="t('customNodes.rules.targetGroup')"

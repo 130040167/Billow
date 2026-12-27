@@ -6,7 +6,8 @@ import { FAVORITE_NODES_STORAGE_KEY } from '../lib/proxyFilters'
 import { createStore, STORE } from '../lib/store'
 import type { NodeItem } from '../lib/types'
 import ProxiesView from '../views/ProxiesView.vue'
-import ProxyNodeGrid, { NODE_ROW, nodeNameTails } from './ProxyNodeGrid.vue'
+import { nodeNameLayout, nodeNameTails } from '../lib/ui/nodeName'
+import ProxyNodeGrid, { NODE_ROW } from './ProxyNodeGrid.vue'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import NetworkCheckDialog from './NetworkCheckDialog.vue'
@@ -86,7 +87,8 @@ describe('proxy grid windowing', () => {
     const { host, wrapper } = setup(2000)
     await nextTick()
     const style = vi.spyOn(window, 'getComputedStyle')
-    for (const y of [300, 5000, 2000 * 66 - host.clientHeight]) {
+    const { height, gap } = NODE_ROW.desktopCard
+    for (const y of [300, 5000, 2000 * (height + gap) - gap - host.clientHeight]) {
       host.scrollTop = y
       host.dispatchEvent(new Event('scroll'))
     }
@@ -186,6 +188,32 @@ describe('phone row height', () => {
 })
 
 describe('row geometry matches the painted rows', () => {
+  it('aligns both spacers and reveals the last long name through card, list and phone layout changes', async () => {
+    const { wrapper } = setup(2000)
+    for (const [props, row, stacked] of [
+      [{ longNames: true }, NODE_ROW.desktopCard, true],
+      [{ list: true }, NODE_ROW.desktopList, false],
+      [{ list: false, compact: true }, NODE_ROW.phoneLong, true],
+      [{ dense: true }, NODE_ROW.phoneGrid, true],
+    ] as const) {
+      await wrapper.setProps(props)
+      expect(wrapper.classes().includes('stacked')).toBe(stacked)
+      const style = (wrapper.element as HTMLElement).style
+      expect(style.getPropertyValue('--node-height')).toBe(`${row.height}px`)
+      expect(style.getPropertyValue('--node-gap')).toBe(`${row.gap}px`)
+      await wrapper.vm.reveal('node 1000')
+      const cards = wrapper.findAll('.node')
+      const first = Number(cards[0]!.attributes('data-node')!.split(' ')[1])
+      const remaining = 2000 - first - cards.length
+      expect(wrapper.findAll('.node-spacer').map((item) => (item.element as HTMLElement).style.height)).toEqual(
+        [first, remaining].map((count) => `${count * (row.height + row.gap) - row.gap}px`),
+      )
+      await wrapper.vm.reveal('node 1999')
+      expect(wrapper.findAll('.node').at(-1)!.attributes('data-node')).toBe('node 1999')
+      expect(wrapper.findAll('.node-spacer')).toHaveLength(1)
+    }
+  })
+
   it('scrolls a windowed phone grid with the same stride the CSS paints (no 50/56 drift)', async () => {
     const { wrapper, host } = setup(400)
     await wrapper.setProps({ compact: true, dense: true })
@@ -239,7 +267,7 @@ describe('node name tails', () => {
   }
 
   it('keeps the number that tells alike names apart, with whole words before it', () => {
-    expect(tails(['【KLM】🇭🇰 Hong Kong 01', '【KLM】🇭🇰 Hong Kong 11'])).toEqual(['Kong 01', 'Kong 11'])
+    expect(tails(['【AAA】🇭🇰 Hong Kong 01', '【AAA】🇭🇰 Hong Kong 11'])).toEqual(['Kong 01', 'Kong 11'])
     expect(tails(['HK Line 01 | x1.5 | Netflix', 'HK Line 02 | x1.5 | Netflix'])).toEqual(['01 | x1.5 | Netflix', '02 | x1.5 | Netflix'])
     expect(tails(['Hong Kong 01', 'Hong Kong 02'], 14)).toEqual(['', ''])
   })
@@ -251,6 +279,32 @@ describe('node name tails', () => {
     expect(tails(['香港', ''])).toEqual(['', ''])
   })
 
+  it('allows a card to omit a long shared suffix while other layouts keep their usual tail', () => {
+    const names = [1, 2].map((n) => `🇭🇰 香港实验性 IEPL 专线 ${n} | 流媒体加速 | 双栈网络 | 原生 IP | Disney+ · Netflix`)
+    const cut = nodeNameTails(names)
+    for (const name of names) {
+      expect(cut(name, 10, 'card')).toBe(name.length)
+      expect(name.slice(cut(name))).toBe('Netflix')
+    }
+  })
+
+  it('keeps complete line numbers in two-column titles even when the last digit and description are shared', () => {
+    const names = [1, 11, 21].map((n) => `🇯🇵 日本实验性 IEPL 专线 ${n} | x1.5 | Netflix`)
+    const { compact } = nodeNameLayout(names)
+    expect(names.map(compact)).toEqual([1, 11, 21].map((n) => `🇯🇵 日本实验性 IEPL 专线 ${n}`))
+    expect(compact('【AAA】🇸🇬 新加坡实验性 IEPL 专线 11')).toBe('【AAA】🇸🇬 新加坡实验性 IEPL 专线 11')
+  })
+
+  it('keeps the same number visible in different regions even when their names start identically', () => {
+    const names = ['【AAA】🇸🇬 新加坡实验性 IEPL 专线 4', '【AAA】🇯🇵 日本实验性 IEPL 专线 4']
+    const { compact, tail } = nodeNameLayout(names)
+    for (const name of names) {
+      expect(compact(name)).toBe(name)
+      expect(name.slice(tail(name, 4, 'card'))).toBe('4')
+      expect(name.slice(tail(name, 10, 'card'))).toBe('专线 4')
+    }
+  })
+
   it('never cuts inside an emoji', () => {
     const line = '高速专线'.repeat(4)
     expect(tails([`${line}👨‍👩‍👧‍👦🇭🇰`, `${line}👨‍👩‍👧‍👦🇯🇵`])).toEqual(['🇭🇰', '🇯🇵'])
@@ -259,6 +313,36 @@ describe('node name tails', () => {
 })
 
 describe('off-screen grids', () => {
+  it('recounts parked rows when a resize or layout change alters the number of columns', async () => {
+    let resize!: (entries: { contentRect: { width: number } }[]) => void
+    const disconnect = vi.fn()
+    vi.stubGlobal('IntersectionObserver', class { observe() {} disconnect() {} })
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: typeof resize) { resize = callback }
+      observe() {}
+      disconnect = disconnect
+    })
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      return { top: this.classList.contains('main') ? 0 : 1500, width: 960 } as DOMRect
+    })
+    const style = vi.spyOn(window, 'getComputedStyle').mockReturnValue({ gridTemplateColumns: '474px 474px' } as CSSStyleDeclaration)
+    const { wrapper } = setup(40)
+    const spacerHeight = () => (wrapper.get('.node-spacer').element as HTMLElement).style.height
+    await nextTick()
+    const { height, gap } = NODE_ROW.desktopCard
+    expect(spacerHeight()).toBe(`${20 * (height + gap) - gap}px`)
+    style.mockReturnValue({ gridTemplateColumns: '650px' } as CSSStyleDeclaration)
+    resize([{ contentRect: { width: 650 } }])
+    await nextTick()
+    expect(spacerHeight()).toBe(`${40 * (height + gap) - gap}px`)
+    await wrapper.setProps({ list: true })
+    await nextTick()
+    expect(spacerHeight()).toBe(`${40 * NODE_ROW.desktopList.height}px`)
+    await wrapper.vm.reveal('node 30')
+    expect(disconnect).toHaveBeenCalledOnce()
+    expect(wrapper.findAll('.node')).toHaveLength(40)
+  })
+
   it('waits as a placeholder below the viewport and renders once it scrolls near', async () => {
     let notify: ((entries: { isIntersecting: boolean }[]) => void) | null = null
     vi.stubGlobal('IntersectionObserver', class {

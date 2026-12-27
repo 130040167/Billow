@@ -12,7 +12,6 @@ import {
   isSupportedFormProtocol,
   normalizeFormProtocol,
   parseCustomNodeYaml,
-  parseTailscaleNodeMeta,
   PROTOCOL_OPTIONS,
   serializeCustomNodeForm,
   SS_CIPHERS,
@@ -292,41 +291,6 @@ function onFixedProxySelect(value: string | number) {
   fixedProxyName.value = next
 }
 
-const modalSubtitle = computed(() => {
-  if (!props.node) return tr('填写主流协议参数或直接粘贴单节点 YAML')
-  const p = props.node.protocol.toUpperCase()
-  if (props.node.protocol.toLowerCase() === 'tailscale') {
-    const meta = parseTailscaleNodeMeta(props.node.raw_yaml, props.node.name)
-    const parts = [p]
-    if (meta.hostname) parts.push(meta.hostname)
-    if (meta.controlHost) parts.push(meta.controlHost)
-    return parts.join(' · ')
-  }
-  let server = ''
-  let port = ''
-  for (const line of props.node.raw_yaml.split(/\r?\n/)) {
-    const trimmed = line.trim().replace(/^-\s+/, '')
-    if (!trimmed || trimmed.startsWith('#')) continue
-    const idx = trimmed.indexOf(':')
-    if (idx <= 0) continue
-    const key = trimmed.slice(0, idx).trim()
-    const val = trimmed.slice(idx + 1).trim().replace(/^['"]|['"]$/g, '')
-    if (key === 'server' && !server) server = val
-    else if (key === 'port' && !port) port = val
-    if (server && port) break
-  }
-  return server ? `${p} · ${port ? `${server}:${port}` : server}` : p
-})
-
-function selectRouteMode(routeMode: 'chain' | 'direct') {
-  error.value = null
-  if (routeMode === 'direct') {
-    dialerChoice.value = 'direct'
-  } else if (dialerChoice.value === 'direct') {
-    dialerChoice.value = 'profile_group:'
-  }
-}
-
 const modeOptions = computed((): readonly { id: 'simple' | 'yaml'; label: string }[] => [
   { id: 'simple', label: tr('可视化表单') },
   { id: 'yaml', label: t('customNodes.yamlEdit') },
@@ -335,11 +299,11 @@ const modeOptions = computed((): readonly { id: 'simple' | 'yaml'; label: string
 const dialerOptions = computed<SelectOption[]>(() => {
   const options: SelectOption[] = hasSubscription.value
     ? [
-        { value: 'profile_group:', label: t('customNodes.dialer.profileGroup'), icon: 'globe', hint: tr('推荐') },
+        { value: 'profile_group:', label: t('customNodes.dialer.profileGroup'), icon: 'globe' },
         { value: 'direct', label: t('customNodes.dialer.direct'), icon: 'zap' },
       ]
     : [
-        { value: 'direct', label: t('customNodes.dialer.direct'), icon: 'zap', hint: tr('推荐') },
+        { value: 'direct', label: t('customNodes.dialer.direct'), icon: 'zap' },
         { value: 'profile_group:', label: t('customNodes.dialer.profileGroup'), icon: 'globe' },
       ]
   for (const group of store.nodeCatalog.value) {
@@ -666,7 +630,6 @@ async function submit() {
     :open="open"
     wide
     :title="node ? t('customNodes.edit.titleEdit') : t('customNodes.edit.titleAdd')"
-    :subtitle="modalSubtitle"
     :before-close="beforeClose"
     @close="emit('close')"
   >
@@ -826,12 +789,13 @@ async function submit() {
                     type="text"
                     class="mono grow min0"
                     spellcheck="false"
-                    :placeholder="tr('留空不使用，可填 auto:any、设备名或 Tailscale IP')"
+                    :placeholder="tr('设备名或 IP')"
+                    :title="tr('留空不使用，可填 auto:any、设备名或 Tailscale IP')"
                     data-testid="custom-node-ts-exit-node"
                   />
                   <button
                     type="button"
-                    class="custom-filter-chip ts-exit-auto"
+                    class="chip-btn ts-exit-auto"
                     :class="{ active: form.exit_node.trim() === 'auto:any' }"
                     :aria-pressed="form.exit_node.trim() === 'auto:any'"
                     data-testid="custom-node-ts-exit-auto"
@@ -845,7 +809,7 @@ async function submit() {
                     v-for="peer in availableExitPeers"
                     :key="peer.name"
                     type="button"
-                    class="custom-filter-chip mono"
+                    class="chip-btn mono"
                     :class="{
                       active:
                         Boolean(form.exit_node.trim()) &&
@@ -859,7 +823,7 @@ async function submit() {
                   <button
                     v-if="form.exit_node.trim()"
                     type="button"
-                    class="custom-filter-chip"
+                    class="chip-btn"
                     @click="form.exit_node = ''"
                   >
                     {{ tr('清除') }}
@@ -892,7 +856,7 @@ async function submit() {
             </template>
 
             <!-- Auth fields by protocol -->
-            <div v-else-if="supportsAuthUserPass" class="custom-form-grid">
+            <div v-else-if="supportsAuthUserPass" class="custom-form-grid custom-login-grid">
               <label class="field">
                 <span>{{ t('customNodes.edit.username') }}</span>
                 <input
@@ -1272,14 +1236,23 @@ async function submit() {
                 spellcheck="false"
                 placeholder="https://controlplane.tailscale.com"
                 :aria-invalid="Boolean(tsFieldErrors.control_url)"
+                :aria-describedby="tsFieldErrors.control_url || /^http:/i.test(form.control_url.trim()) ? 'ts-control-hint' : undefined"
                 data-testid="custom-node-ts-control-url"
               />
               <span
                 v-if="tsFieldErrors.control_url"
+                id="ts-control-hint"
                 class="field-error small"
                 role="alert"
                 data-testid="custom-node-ts-control-url-error"
               >{{ tsFieldErrors.control_url }}</span>
+              <span
+                v-else-if="/^http:/i.test(form.control_url.trim())"
+                id="ts-control-hint"
+                class="small ts-control-warning"
+                role="note"
+                data-testid="custom-node-ts-http-warning"
+              >{{ tr('HTTP 无法验证服务器身份，仅在可信网络中使用。') }}</span>
             </label>
 
             <label class="field">
@@ -1315,120 +1288,66 @@ async function submit() {
         </div>
 
       <div class="custom-form-section">
-        <p class="custom-section-title">{{ tr('出站与中转') }}</p>
+        <div class="custom-inline-field" data-testid="custom-node-dialer">
+          <span class="custom-inline-field-label">{{ t('customNodes.dialer.label') }}</span>
+          <div class="grow min0">
+            <SelectField
+              :model-value="dialerChoice"
+              :options="dialerOptions"
+              :sheet="compact"
+              :label="t('customNodes.dialer.label')"
+              class="field-select"
+              @update:model-value="(value) => { dialerChoice = String(value); error = null }"
+            />
+          </div>
+        </div>
+        <p v-if="dialerWarning" class="field-error small custom-target-warning" role="status" data-testid="custom-node-dialer-warning">
+          <Icon name="alert" :size="13" />
+          <span>{{ dialerWarning }}</span>
+        </p>
+        <p
+          v-if="isTailscale && isChainedMode"
+          class="muted small custom-ts-dialer-hint"
+          role="status"
+          data-testid="custom-node-ts-dialer-hint"
+        >
+          <Icon name="info" :size="13" />
+          <span>{{ tr('开启前置代理后，Tailscale 控制面与 DERP 流量均经前置代理出站，不绕过前置代理发起公网直连探测。') }}</span>
+        </p>
 
-        <div class="custom-form-card custom-route-panel">
-          <div class="custom-route-cards" role="radiogroup" :aria-label="t('customNodes.dialer.label')">
+        <div v-if="dialerChoice === 'fixed_proxy'" class="field">
+          <div class="field-label-row">
+            <span>{{ tr('固定中转节点或组名') }}</span>
             <button
+              v-if="fixedProxyManual && hasFixedProxyCatalog"
               type="button"
-              class="custom-route-card"
-              :class="{ active: isChainedMode }"
-              role="radio"
-              :aria-checked="isChainedMode"
-              data-testid="edit-mode-chain"
-              @click="selectRouteMode('chain')"
+              class="link-btn small"
+              data-testid="custom-node-fixed-proxy-use-select"
+              @click="fixedProxyManual = false"
             >
-              <div class="custom-route-card-head">
-                <span class="custom-route-card-icon chain"><Icon name="globe" :size="14" /></span>
-                <strong>{{ tr('链式落地') }}</strong>
-                <span class="custom-route-card-check" aria-hidden="true">
-                  <Icon v-if="isChainedMode" name="check" :size="11" />
-                </span>
-              </div>
-              <p class="custom-route-card-flow">
-                <span>{{ tr('前置中转') }}</span>
-                <span aria-hidden="true">→</span>
-                <span>{{ tr('此节点') }}</span>
-              </p>
-            </button>
-
-            <button
-              type="button"
-              class="custom-route-card"
-              :class="{ active: !isChainedMode }"
-              role="radio"
-              :aria-checked="!isChainedMode"
-              data-testid="edit-mode-direct"
-              @click="selectRouteMode('direct')"
-            >
-              <div class="custom-route-card-head">
-                <span class="custom-route-card-icon direct"><Icon name="zap" :size="14" /></span>
-                <strong>{{ tr('直连出口') }}</strong>
-                <span class="custom-route-card-check" aria-hidden="true">
-                  <Icon v-if="!isChainedMode" name="check" :size="11" />
-                </span>
-              </div>
-              <p class="custom-route-card-flow">
-                <span>{{ tr('本机') }}</span>
-                <span aria-hidden="true">→</span>
-                <span>{{ tr('此节点') }}</span>
-              </p>
+              {{ tr('从列表选择') }}
             </button>
           </div>
-
-          <div class="custom-route-panel-divider" aria-hidden="true" />
-
-          <div class="custom-dialer-select-wrap" :class="{ muted: !isChainedMode }">
-            <div class="custom-inline-field" data-testid="custom-node-dialer">
-              <span class="custom-inline-field-label">{{ isChainedMode ? tr('前置中转') : t('customNodes.dialer.label') }}</span>
-              <div class="grow min0">
-                <SelectField
-                  :model-value="dialerChoice"
-                  :options="dialerOptions"
-                  :sheet="compact"
-                  :label="t('customNodes.dialer.label')"
-                  class="field-select"
-                  @update:model-value="(value) => { dialerChoice = String(value); error = null }"
-                />
-              </div>
-            </div>
-            <p v-if="dialerWarning" class="field-error small custom-target-warning" role="status" data-testid="custom-node-dialer-warning">
-              <Icon name="alert" :size="13" />
-              <span>{{ dialerWarning }}</span>
-            </p>
-            <p
-              v-if="isTailscale && isChainedMode"
-              class="muted small custom-ts-dialer-hint"
-              role="status"
-              data-testid="custom-node-ts-dialer-hint"
-            >
-              <Icon name="info" :size="13" />
-              <span>{{ tr('开启前置代理后，Tailscale 控制面与 DERP 流量均经前置代理出站，不绕过前置代理发起公网直连探测。') }}</span>
-            </p>
-
-            <div v-if="dialerChoice === 'fixed_proxy'" class="field">
-              <div class="field-label-row">
-                <span>{{ tr('固定中转节点或组名') }}</span>
-                <button
-                  v-if="fixedProxyManual && hasFixedProxyCatalog"
-                  type="button"
-                  class="link-btn small"
-                  data-testid="custom-node-fixed-proxy-use-select"
-                  @click="fixedProxyManual = false"
-                >
-                  {{ tr('从列表选择') }}
-                </button>
-              </div>
-              <SelectField
-                v-if="hasFixedProxyCatalog && !fixedProxyManual"
-                :model-value="fixedProxyName"
-                :options="fixedProxyOptions"
-                :sheet="compact"
-                :label="tr('固定中转节点或组名')"
-                class="field-select"
-                data-testid="custom-node-fixed-proxy"
-                @update:model-value="onFixedProxySelect"
-              />
-              <input
-                v-else
-                v-model="fixedProxyName"
-                type="text"
-                spellcheck="false"
-                :placeholder="tr('例如：香港 01')"
-                data-testid="custom-node-fixed-proxy"
-              />
-            </div>
-          </div>
+          <SelectField
+            v-if="hasFixedProxyCatalog && !fixedProxyManual"
+            :model-value="fixedProxyName"
+            node-names
+            :options="fixedProxyOptions"
+            :sheet="compact"
+            :label="tr('固定中转节点或组名')"
+            class="field-select"
+            data-testid="custom-node-fixed-proxy"
+            @update:model-value="onFixedProxySelect"
+          />
+          <input
+            v-else
+            v-model="fixedProxyName"
+            type="text"
+            spellcheck="false"
+            :aria-label="tr('固定中转节点或组名')"
+            :placeholder="tr('例如：香港 01')"
+            data-testid="custom-node-fixed-proxy"
+          />
         </div>
       </div>
       </component>
@@ -1438,7 +1357,6 @@ async function submit() {
         <input
           v-model="note"
           type="text"
-          :placeholder="tr('可选备注，便于区分用途')"
           data-testid="custom-node-note"
         />
       </label>
@@ -1552,6 +1470,9 @@ async function submit() {
   display: contents;
 }
 
+.ts-control-warning {
+  color: var(--fair-ink);
+}
 .custom-ts-advanced {
   display: flex;
   flex-direction: column;

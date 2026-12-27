@@ -238,13 +238,13 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     tab: 'appearance',
     title: () => tr('界面密度'),
     description: () => tr('自动、紧凑、标准或宽松'),
-    keywords: 'density compact standard comfortable spacing size 密度 紧凑 标准 宽松 间距 行高',
+    keywords: 'density compact standard comfortable spacing size 密度 紧凑 标准 宽松 间距 行高 屏幕分辨率 缩放倍率 窗口大小 resolution scaling window size',
     when: (ctx) => desktop(ctx) && !ctx.compact,
   },
   // 通用
-  { id: 'language', tab: 'general', title: () => tr('界面语言'), keywords: 'language english 中文 语言' },
+  { id: 'language', tab: 'general', title: () => tr('界面语言'), description: () => t('settings.language.detail'), keywords: 'language english 中文 语言' },
   { id: 'shortcuts', tab: 'general', title: () => tr('键盘快捷键'), description: () => tr('应用内快捷键与全局快捷键'), keywords: 'shortcut hotkey keyboard 快捷键 热键 全局 命令面板 搜索聚焦 快速清除 command palette', when: notCompact },
-  { id: 'auto-connect', tab: 'general', title: () => tr('打开时自动启动内核'), keywords: 'auto connect start 自动连接', when: localApp },
+  { id: 'auto-connect', tab: 'general', title: () => tr('打开时自动启动内核'), keywords: 'auto connect start launch retry 自动连接 连续失败 停止重试', when: localApp },
   { id: 'autostart', tab: 'general', title: () => tr('开机自启'), description: () => tr('登录系统后自动运行 Billow'), keywords: 'autostart login boot 开机', when: autostartSupported },
   {
     id: 'silent-start',
@@ -254,7 +254,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     when: autostartSupported,
     requires: { setting: 'autostart', hint: () => tr('请先开启「开机自启」') },
   },
-  { id: 'close-to-tray', tab: 'general', title: () => tr('关闭时最小化到托盘'), keywords: 'tray close minimize 托盘', when: (ctx) => !ctx.server && desktop(ctx) },
+  { id: 'close-to-tray', tab: 'general', title: () => tr('关闭时最小化到托盘'), keywords: 'tray close minimize quit background 托盘 退出 后台运行', when: (ctx) => !ctx.server && desktop(ctx) },
   {
     id: 'release-ui',
     tab: 'general',
@@ -275,7 +275,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   // 系统代理
   { id: 'system-proxy', tab: 'proxy', title: () => tr('启用系统代理'), keywords: 'system proxy 系统代理', when: desktopTakeover },
   { id: 'proxy-guard', tab: 'proxy', title: () => tr('系统代理守卫'), description: () => tr('定期核查系统代理是否被外部修改并自动恢复'), keywords: 'system proxy guard protect restore 守卫 守护 保护 恢复', when: desktopTakeover },
-  { id: 'proxy-mode', tab: 'proxy', title: () => tr('代理模式'), description: () => tr('手动或 PAC'), keywords: 'pac manual mode', when: desktopTakeover },
+  { id: 'proxy-mode', tab: 'proxy', title: () => tr('代理模式'), description: () => tr('手动或 PAC'), keywords: 'pac manual mode url http https socks mixed port 混合端口 脚本 网址', when: desktopTakeover },
   {
     id: 'pac-script',
     tab: 'proxy',
@@ -339,7 +339,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     tab: 'tailscale',
     title: () => 'Tailscale',
     description: () => tr('内置节点、授权、托管分流、Peer 拓扑与官方共存'),
-    keywords: 'tailnet magicdns ts.net 100.64.0.0/10 vpn 共存 组网 旁路 软路由 headscale',
+    keywords: 'tailnet magicdns ts.net 100.64.0.0/10 vpn 共存 组网 旁路 软路由 headscale auth-key auth key 入网密钥 yaml 模板 浏览器登录',
     requires: { setting: 'tailscale-feature', hint: () => tr('请先开启「Tailscale」') },
   },
   {
@@ -347,7 +347,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     tab: 'tailscale',
     title: () => tr('Tailnet 托管分流与 MagicDNS'),
     description: () => tr('一键托管 Tailnet 网段分流、子网路由与 MagicDNS 解析'),
-    keywords: 'tailscale tailnet routing magicdns ts.net subnet nameserver-policy 托管 分流 子网 路由',
+    keywords: 'tailscale tailnet routing magicdns ts.net subnet nameserver-policy 托管 分流 子网 路由 ipv6 cidr headscale 规则预览',
     requires: { setting: 'tailscale-feature', hint: () => tr('请先开启「Tailscale」') },
   },
   {
@@ -355,7 +355,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     tab: 'tailscale',
     title: () => tr('Tailscale 设备与 Peer 拓扑'),
     description: () => tr('查看本机 Tailnet 状态、Peer 路径、连通验证与退出重置'),
-    keywords: 'tailscale peer topology ping derp p2p lan exit-node logout 拓扑 探活 连通 出口 退出',
+    keywords: 'tailscale peer topology ping derp p2p lan exit-node logout 拓扑 探活 连通 出口 退出 magicdns 测通 ip 主机名 中继',
     requires: { setting: 'tailscale-feature', hint: () => tr('请先开启「Tailscale」') },
   },
   {
@@ -363,11 +363,11 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     tab: 'tailscale',
     title: () => tr('Tailscale 官方客户端共存'),
     description: () => tr('为本机或软路由配置绕过 Billow 的 Tailscale 地址范围'),
-    keywords: 'tailscale coexistence official app 共存 官方客户端 旁路',
+    keywords: 'tailscale coexistence official app 共存 官方客户端 旁路 单 VPN single vpn',
     requires: { setting: 'tailscale-feature', hint: () => tr('请先开启「Tailscale」') },
   },
   // 网络
-  { id: 'mixed-port', tab: 'network', title: () => tr('混合代理端口'), keywords: 'mixed-port port 端口 7890' },
+  { id: 'mixed-port', tab: 'network', title: () => tr('混合代理端口'), keywords: 'mixed-port port http socks5 系统代理 端口 7890' },
   { id: 'extra-ports', tab: 'network', title: () => tr('更多端口与出口'), description: () => tr('SOCKS / HTTP 端口、出口网卡与路由标记'), keywords: 'socks-port port redir tproxy interface-name routing-mark 网卡 端口', when: desktop },
   { id: 'allow-lan', tab: 'network', title: () => tr('局域网连接'), keywords: 'allow-lan lan share 共享 局域网' },
   {
@@ -387,15 +387,15 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     tab: 'network',
     title: () => tr('Wi-Fi 场景自动化'),
     description: () => tr('接入受信任 Wi-Fi（SSID）时自动切直连或断开代理，离开自动恢复'),
-    keywords: 'wifi ssid trusted scene automation on-demand 场景 自动化 受信任 旁路由 软路由 按需',
+    keywords: 'wifi ssid trusted scene automation on-demand NEOnDemandRule 场景 自动化 受信任 旁路由 软路由 按需',
   },
   { id: 'process-mode', tab: 'network', title: () => tr('进程匹配'), keywords: 'find-process-mode process 进程', when: desktopTakeover },
   // 节点与订阅；域名嗅探在 DNS 子页
   { id: 'node-switch', tab: 'nodes', title: () => tr('切换节点后重连'), keywords: 'reconnect close connections 断开' },
   { id: 'test-url', tab: 'nodes', title: () => tr('测速地址'), description: () => tr('测试节点延迟时请求的网址'), keywords: 'url test delay latency 延迟 测速' },
-  { id: 'test-timeout', tab: 'nodes', title: () => tr('测速超时'), keywords: 'timeout 超时' },
-  { id: 'unified-delay', tab: 'nodes', title: () => tr('统一延迟'), keywords: 'unified-delay 延迟' },
-  { id: 'sniffer', tab: 'dns', title: () => tr('域名嗅探'), keywords: 'sniffer sniff 嗅探' },
+  { id: 'test-timeout', tab: 'nodes', title: () => tr('测速超时（毫秒）'), keywords: 'timeout ms 超时' },
+  { id: 'unified-delay', tab: 'nodes', title: () => tr('统一延迟'), keywords: 'unified-delay latency handshake 延迟 握手耗时' },
+  { id: 'sniffer', tab: 'dns', title: () => tr('域名嗅探'), description: () => tr('从 HTTP / TLS / QUIC 流量中识别域名，让按域名分流在 IP 直连时也生效'), keywords: 'sniffer sniff 嗅探' },
   {
     id: 'sniffer-options',
     tab: 'dns',
@@ -404,7 +404,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     keywords: 'sniff ports force-domain skip-domain override-destination',
     requires: { setting: 'sniffer', hint: () => tr('请先开启「域名嗅探」') },
   },
-  { id: 'subscription-ua', tab: 'nodes', title: () => tr('订阅 User-Agent'), keywords: 'user-agent ua subscription 订阅' },
+  { id: 'subscription-ua', tab: 'nodes', title: () => tr('订阅 User-Agent'), keywords: 'user-agent ua subscription edit info 订阅 编辑信息 更新订阅' },
   {
     id: 'insecure-node-marks',
     tab: 'nodes',
@@ -417,13 +417,13 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     tab: 'nodes',
     title: () => tr('允许按节点检测'),
     description: () => tr('在节点和分组菜单中检测服务可用性，不改变当前选择'),
-    keywords: 'probe per node service check unlock 按节点 检测 探测 解锁',
+    keywords: 'probe per node service check unlock hidden port reconnect 按节点 检测 探测 解锁 隐藏探测端口 重新连接',
   },
   // DNS
-  { id: 'dns-override', tab: 'dns', title: () => tr('DNS 覆写'), keywords: 'dns override 覆写' },
-  { id: 'dns-mode', tab: 'dns', title: () => tr('域名映射模式'), keywords: 'enhanced-mode fake-ip redir-host normal' },
-  { id: 'dns-nameserver', tab: 'dns', title: () => tr('主 DNS 服务器'), keywords: 'nameserver doh dot 上游' },
-  { id: 'dns-default-nameserver', tab: 'dns', title: () => tr('引导 DNS'), keywords: 'default-nameserver bootstrap' },
+  { id: 'dns-override', tab: 'dns', title: () => tr('DNS 覆写'), keywords: 'dns override 覆写 全局 DNS 配置文件 TUN 兜底 global profile fallback' },
+  { id: 'dns-mode', tab: 'dns', title: () => tr('域名映射模式'), keywords: 'enhanced-mode fake-ip redir-host normal 解析方式 虚拟地址 真实 IP 兼容性 resolution' },
+  { id: 'dns-nameserver', tab: 'dns', title: () => tr('主 DNS 服务器'), description: () => tr('默认用于解析所有域名，支持 DoH / DoT / DoQ'), keywords: 'nameserver 上游服务器 upstream' },
+  { id: 'dns-default-nameserver', tab: 'dns', title: () => tr('引导 DNS'), description: () => tr('只用 IP 形式，用于解析 DoH 等服务器自身的域名'), keywords: 'default-nameserver bootstrap' },
   { id: 'dns-proxy-nameserver', tab: 'dns', title: () => tr('节点域名解析'), description: () => tr('解析代理节点服务器地址'), keywords: 'proxy-server-nameserver' },
   {
     id: 'dns-proxy-nameserver-policy',
@@ -432,8 +432,8 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     description: () => tr('为特定节点域名指定解析服务器'),
     keywords: 'proxy-server-nameserver-policy proxy nameserver policy 节点 域名 策略',
   },
-  { id: 'dns-direct-nameserver', tab: 'dns', title: () => tr('直连域名解析'), keywords: 'direct-nameserver' },
-  { id: 'dns-fallback', tab: 'dns', title: () => tr('备用 DNS'), keywords: 'fallback' },
+  { id: 'dns-direct-nameserver', tab: 'dns', title: () => tr('直连域名解析'), description: () => tr('直连出站使用；留空则用主 DNS'), keywords: 'direct-nameserver' },
+  { id: 'dns-fallback', tab: 'dns', title: () => tr('备用 DNS'), description: () => tr('可选，海外服务器；留空则不启用'), keywords: 'fallback' },
   {
     id: 'dns-fallback-filter',
     tab: 'dns',
@@ -485,11 +485,11 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'dns-query', tab: 'dns', title: () => tr('DNS 查询'), description: () => tr('用内核当前的 DNS 配置解析域名，查看记录与耗时'), keywords: 'lookup resolve nslookup dig compare direct proxy 查询 对照 直连' },
   // 内核
   { id: 'kernel-engine', tab: 'kernel', title: () => tr('内核引擎'), description: () => tr('查看当前发行版内核与运行状态'), keywords: 'engine kernel mihomo rust extension 引擎 内核 状态 扩展' },
-  { id: 'kernel-channel', tab: 'kernel', title: () => tr('更新渠道'), keywords: 'channel stable preview alpha 预览', when: mihomoKernelManageable },
-  { id: 'kernel-update', tab: 'kernel', title: () => tr('检查更新'), keywords: 'kernel update mihomo 内核 更新', when: mihomoKernelManageable },
-  { id: 'log-level', tab: 'kernel', title: () => tr('日志级别'), keywords: 'log-level debug info warning error silent 日志 静默' },
+  { id: 'kernel-channel', tab: 'kernel', title: () => tr('更新渠道'), description: () => tr('预览版更新更快，可能不稳定；切换后下次连接生效'), keywords: 'channel stable preview alpha 预览', when: mihomoKernelManageable },
+  { id: 'kernel-update', tab: 'kernel', title: () => tr('检查更新'), keywords: 'kernel update mihomo 内核版本 更新 手动检查新版本 installed version', when: mihomoKernelManageable },
+  { id: 'log-level', tab: 'kernel', title: () => tr('日志级别'), description: () => tr('指定级别运行时热切换生效'), keywords: 'log-level debug info warning error silent 日志 静默' },
   { id: 'effective-config', tab: 'kernel', title: () => tr('生效配置'), description: () => tr('订阅、覆写与 Billow 设置合并后的全部选项，并标出每项来源'), keywords: 'config yaml effective 配置' },
-  { id: 'kernel-restart', tab: 'kernel', title: () => tr('重启内核'), keywords: 'restart 重启' },
+  { id: 'kernel-restart', tab: 'kernel', title: () => tr('重启内核'), keywords: 'restart 重启 当前配置 VPN 代理 TUN 出站模式保持不变 outbound mode' },
   {
     id: 'kernel-gc',
     tab: 'kernel',
@@ -498,7 +498,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     when: debugLogEnabled,
     requires: { setting: 'log-level', hint: () => tr('请先将日志级别切换为调试（debug）') },
   },
-  { id: 'kernel-reset', tab: 'kernel', title: () => tr('全部跟随配置'), keywords: 'reset follow 恢复 覆盖' },
+  { id: 'kernel-reset', tab: 'kernel', title: () => tr('全部跟随配置'), description: () => tr('将已覆盖的内核选项恢复为跟随配置'), keywords: 'reset follow 恢复 覆盖 高级与维护' },
   // 首页与统计
   { id: 'exit-ip', tab: 'stats', title: () => tr('自动查询出口 IP'), description: () => tr('开启后在首页显示出口 IP 卡片并自动查询，关闭时隐藏'), keywords: 'exit ip 出口 ip.sb ipinfo' },
   {
@@ -543,8 +543,8 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     opensNetworkCheck: 'leak',
   },
   // 备份与同步
-  { id: 'backup-file', tab: 'backup', title: () => tr('备份文件'), keywords: 'backup export import restore encrypt passphrase password 备份 导出 导入 恢复 加密 口令' },
-  { id: 'webdav', tab: 'backup', title: () => 'WebDAV', keywords: 'webdav cloud sync encrypt passphrase 云端 同步 加密 口令' },
+  { id: 'backup-file', tab: 'backup', title: () => tr('备份文件'), keywords: 'backup export import restore encrypt passphrase password .json age scrypt 备份 导出 导入 恢复 加密 口令 私钥 覆写' },
+  { id: 'webdav', tab: 'backup', title: () => 'WebDAV', keywords: 'webdav cloud sync encrypt passphrase upload test connection 云端 同步 加密 口令 上传 恢复 测试连接' },
   {
     id: 'webdav-auto-sync',
     tab: 'backup',
@@ -553,7 +553,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     keywords: 'webdav auto sync cloud conflict keystore keychain 自动 同步 双向 冲突 凭据 检查周期 间隔 后台 定期检查 更新 check interval background',
   },
   // 关于
-  { id: 'app-update', tab: 'about', title: () => tr('应用更新'), keywords: 'update version 更新 版本', when: localApp },
+  { id: 'app-update', tab: 'about', title: () => tr('应用更新'), description: () => tr('启动时检查更新'), keywords: 'update version 更新 版本 自动检查 自动更新 automatic startup', when: localApp },
   {
     id: 'data-dir',
     tab: 'about',
@@ -561,7 +561,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     description: () => tr('打开或复制 Billow 本地配置与数据存储目录'),
     keywords: 'data dir folder path config directory 数据 目录 文件夹 路径 配置 订阅 覆写库 规则 快照 subscription override rules snapshot',
   },
-  { id: 'about', tab: 'about', title: () => tr('关于 Billow'), keywords: 'about github license 版本' },
+  { id: 'about', tab: 'about', title: () => tr('关于 Billow'), description: () => tr('跨平台代理客户端 · GPL-3.0'), keywords: 'about github license 版本' },
 ]
 
 /** Plain lower-case substring search over title, description, keywords and category name. */

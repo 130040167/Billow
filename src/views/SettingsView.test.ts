@@ -32,7 +32,7 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
       expect(wrapper.find('.settings-phone-head p').exists()).toBe(false)
       const kernel = wrapper.get('[data-testid="open-kernel"]')
-      expect(kernel.text()).toContain('0.1.3')
+      expect(kernel.text()).toContain('Rust 0.1.3')
       expect(kernel.text()).not.toContain('Mihomo')
 
       await wrapper.get('[data-testid="open-backup"]').trigger('click')
@@ -140,13 +140,9 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.findAll('.settings-phone h1')).toHaveLength(1)
       expect(wrapper.get('.settings-subhead h1').text()).toBe('诊断工具')
       expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(true)
-      // Tool icons carry no tint of their own (R7).
-      const toolIcons = wrapper.findAll('[data-testid="tool-grid"] .icon-pill')
-      expect(toolIcons.length).toBeGreaterThan(0)
-      for (const icon of toolIcons) {
-        expect(icon.classes()).toEqual(['icon-pill'])
-        expect(icon.attributes('data-tone')).toBeUndefined()
-      }
+      const grid = wrapper.get('[data-testid="tool-grid"]')
+      expect(grid.find('.icon-pill').exists()).toBe(false)
+      expect(grid.findAll('button.srow-nav .srow-chevron')).toHaveLength(6)
 
       await wrapper.get('[data-testid="tool-dns-query"]').trigger('click')
       expect(store.dnsQueryOpen.value).toBe(true)
@@ -183,7 +179,7 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('gives About & Update its own page apart from Backup, attaches auto-update copy to toggle row with dynamic product, and renders download progress', async () => {
+  it('shows the product version once on About, with an automatic update switch and download progress', async () => {
     const baseBackend = createDemoBackend()
     const baseApp = await baseBackend.appInfo()
     const backend = {
@@ -214,24 +210,22 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.find('[data-testid="settings-about"] .about-hero-actions [data-testid="open-repo"]').exists()).toBe(true)
 
       const updateCard = wrapper.get('[data-testid="app-update"]')
-      expect(updateCard.classes()).toContain('no-brand')
-      expect(updateCard.find('.nav-row-brand').exists()).toBe(false)
-
-      // Row 1 shows current version status in idle state; Row 2 carries the auto-update toggle description with dynamic product name.
+      expect(wrapper.get('[data-testid="settings-about"]').text()).toContain('Billow Rust')
+      expect(wrapper.get('[data-testid="settings-about"]').text()).toContain('v0.1.33')
       store.appUpdate.status.value = 'idle'
       await flushPromises()
       const checkRow = updateCard.get('[data-testid="app-update-check-row"]')
       const autoRow = updateCard.get('[data-testid="app-update-auto-row"]')
-      expect(checkRow.text()).toContain('Billow Rust')
-      expect(checkRow.text()).toContain('v0.1.33')
-      expect(checkRow.text()).not.toContain('启动时自动检查')
-      expect(autoRow.text()).toContain('启动时自动检查 Billow Rust 新版本')
+      expect(checkRow.text()).toContain('检查更新')
+      expect(updateCard.text()).not.toContain('v0.1.33')
+      expect(updateCard.text()).not.toContain('Billow Rust')
+      expect(autoRow.text()).toContain('启动时检查更新')
+      expect(autoRow.get('[role="switch"]').attributes('aria-checked')).toBe('true')
 
-      // Disabling automatic updates updates Row 2 description without polluting Row 1.
       store.appUpdate.automatic.value = false
       await flushPromises()
-      expect(autoRow.text()).toContain('自动检查更新已关闭')
-      expect(checkRow.text()).not.toContain('自动检查更新已关闭')
+      expect(autoRow.get('[role="switch"]').attributes('aria-checked')).toBe('false')
+      expect(updateCard.text()).not.toContain('自动检查更新已关闭')
 
       store.appUpdate.status.value = 'downloading'
       store.appUpdate.downloaded.value = 5 * 1024 * 1024
@@ -265,6 +259,7 @@ describe('SettingsView & panes (T7)', () => {
       const engineCard = wrapper.get('[data-testid="engine-card"]')
       expect(engineCard.classes()).toContain('sgroup')
       expect(engineCard.classes()).not.toContain('card')
+      expect(engineCard.find('.kernel-mark').exists()).toBe(false)
       expect(engineCard.find('[data-setting="kernel-engine"]').exists()).toBe(true)
       // T9: independent editions display current kernel read-only without switchers or selected/unselected badges.
       expect(engineCard.find('[role="radiogroup"]').exists()).toBe(false)
@@ -303,7 +298,7 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('dims dependent DNS rows when override is off, blocks invalid batch saves, and validates Fake-IP/proxy-host inputs', async () => {
+  it('allows DNS drafts while override is off, blocks invalid batch saves, and validates Fake-IP/proxy-host inputs', async () => {
     const backend = createDemoBackend()
     const saveSpy = vi.spyOn(backend, 'saveSettings')
     const store = createStore(backend)
@@ -320,8 +315,9 @@ describe('SettingsView & panes (T7)', () => {
       await wrapper.get('[data-testid="subtab-dns"]').trigger('click')
       await flushPromises()
 
-      // Dependent DNS sections are dimmed while DNS override is off.
-      expect(wrapper.get('[data-testid="dns-dependent"]').classes()).toContain('dimmed')
+      expect(wrapper.get('[data-testid="dns-override"]').attributes('aria-checked')).toBe('false')
+      expect(wrapper.get('[data-setting="dns-override"] [data-testid="dns-override-note"]').text()).toContain('TUN 兜底')
+      expect(wrapper.get('[data-testid="open-dns-nameserver"]').attributes('disabled')).toBeUndefined()
 
       // Invalid Fake-IP range displays inline error rather than silently reverting.
       const fakeIp = wrapper.get('[data-testid="dns-fake-ip-range"]')
@@ -556,6 +552,14 @@ describe('SettingsView & panes (T7)', () => {
       expect(iosCard.find('[data-setting="kernel-engine"]').exists()).toBe(true)
       expect(iosCard.findAll('.srow-title').map((el) => el.text())).toContain('Mihomo')
       expect(iosCard.findAll('.srow-title').map((el) => el.text())).not.toContain('Rust')
+      expect(iosCard.find('[data-testid="ios-connect"]').exists()).toBe(true)
+      expect(iosCard.find('[data-testid="ios-disconnect"]').exists()).toBe(false)
+      iosStore.iosEngines.value[0]!.connected = true
+      await flushPromises()
+      expect(iosCard.find('[data-testid="ios-connect"]').exists()).toBe(false)
+      expect(iosCard.find('[data-testid="ios-disconnect"]').exists()).toBe(true)
+      expect(iosCard.find('[data-testid="ios-prepare"]').exists()).toBe(true)
+      expect(iosCard.find('[data-testid="ios-reload"]').exists()).toBe(true)
     } finally {
       iosWrapper.unmount()
       iosStore.stop()
@@ -766,6 +770,9 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
       expect(wrapper.find('[data-testid="wifi-ssid-item"][data-ssid="Home-5G"]').exists()).toBe(true)
       expect(wrapper.get('[data-testid="wifi-scene-active"]').text()).toContain('Home-5G')
+      expect(wrapper.find('[data-testid="wifi-scene-add-current"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="wifi-ssid-input"]').setValue('Home-5G')
+      expect(wrapper.get('[data-testid="wifi-ssid-add"]').attributes('disabled')).toBeDefined()
 
       await wrapper.get('[data-testid="wifi-ssid-input"]').setValue('Office-WiFi')
       await wrapper.get('[data-testid="wifi-ssid-add"]').trigger('submit')
@@ -806,12 +813,17 @@ describe('SettingsView & panes (T7)', () => {
       await vi.waitFor(() => {
         expect(wrapper.find('[data-testid="lan-qr-open"]').exists()).toBe(true)
       })
+      const accessRow = wrapper.get('[data-testid="open-lan-access"]')
+      expect(accessRow.get('.srow-desc').text()).toContain('无需密码')
+      const copyLink = vi.spyOn(store, 'copyText').mockResolvedValue(true)
       await wrapper.get('[data-testid="lan-qr-open"]').trigger('click')
       await vi.waitFor(() => {
         expect(document.body.querySelector('[data-testid="lan-qr-modal"]')).not.toBeNull()
         expect(document.body.querySelector('[data-testid="lan-qr-svg"] svg')).not.toBeNull()
       })
       expect(document.body.querySelector('[data-testid="lan-qr-uri"]')?.textContent).toMatch(/^http:\/\/.+:\d+$/)
+      document.body.querySelector<HTMLButtonElement>('[data-testid="lan-qr-copy"]')!.click()
+      expect(copyLink).toHaveBeenCalledWith(document.body.querySelector('[data-testid="lan-qr-uri"]')!.textContent, expect.any(String))
 
       // Switch QR scheme to SOCKS5 and confirm URI updates.
       document.body.querySelector<HTMLElement>('[data-testid="lan-qr-scheme"] [data-value="socks5"]')?.click()
@@ -823,7 +835,7 @@ describe('SettingsView & panes (T7)', () => {
       store.stop()
     }
 
-    // iOS: collapsed when off; once enabled, hides desktop/Android action toggle and displays NEOnDemandRule note.
+    // iOS: collapsed when off; once enabled, hides desktop/Android action toggle and displays On Demand note.
     const iosBackend = createDemoBackend({ os: 'ios' })
     const iosStore = createStore(iosBackend)
     const iosWrapper = mount(SettingsView, {
@@ -840,7 +852,7 @@ describe('SettingsView & panes (T7)', () => {
       await iosWrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
       await flushPromises()
       expect(iosWrapper.find('[data-testid="wifi-scene-action-row"]').exists()).toBe(false)
-      expect(iosWrapper.get('[data-testid="wifi-scene-ios-note"]').text()).toContain('NEOnDemandRule')
+      expect(iosWrapper.get('[data-testid="wifi-scene-ios-note"]').text()).toContain('断开 VPN，离开后自动恢复')
     } finally {
       iosWrapper.unmount()
       iosStore.stop()
@@ -987,6 +999,10 @@ describe('SettingsView & panes (T7)', () => {
       await wrapper.get('[data-testid="open-backup"]').trigger('click')
       await flushPromises()
       expect(wrapper.get('[data-testid="pane-status-about"]').text()).toBe('更新')
+      await wrapper.get('[data-testid="subtab-about"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="pane-status-about"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="app-update-check-row"]').text()).toContain('9.9.9')
       store.appUpdate.offer.value = null
       await flushPromises()
 
@@ -1330,15 +1346,18 @@ describe('SettingsView & panes (T7)', () => {
         for (const tone of legacyBareTones) expect(icon.classes()).not.toContain(tone)
       }
 
-      // Grouped rows show live current values.
-      const value = (id: string) => wrapper.get(`[data-testid="open-${id}"] .srow-value`).text()
-      expect(value('network')).toBe('端口 7890')
-      expect(value('general')).toBeTruthy()
-      expect(value('kernel')).toBeTruthy()
-      expect(value('nodes')).toBe('默认')
-      expect(value('appearance')).toBe('自动')
-      expect(value('backup')).toMatch(/^v\d/)
-      expect(value('tools')).toBe('排障、检测与测速')
+      // Identify the running engine without repeating app and preference defaults.
+      expect(wrapper.get('[data-testid="open-kernel"] .srow-value').text()).toContain('Mihomo')
+      expect(wrapper.get('[data-testid="open-network"] .srow-value').text()).toBe('端口 7890')
+      for (const id of ['general', 'nodes', 'appearance', 'backup', 'tools']) {
+        const row = wrapper.get('[data-testid="open-' + id + '"]')
+        expect(row.find('.srow-value').exists(), id).toBe(false)
+        expect(row.get('.cat-icon svg').attributes('aria-hidden'), id).toBe('true')
+      }
+      store.appUpdate.offer.value = { version: '9.9.9', notes: '', url: '', pubDate: null, asset: null } as never
+      await flushPromises()
+      expect(wrapper.get('[data-testid="open-backup"] .srow-value').text()).toContain('更新')
+      store.appUpdate.offer.value = null
 
       // Tool pages and traffic stats are one tap away on the root.
       const rootTools = wrapper.findAll('.settings-root [data-tool]')
@@ -1542,8 +1561,8 @@ describe('SettingsView & panes (T7)', () => {
   it('unifies flagship settings workspace, 6-palette previews, progressive-disclosure folds, and full-width/normalized settings inputs (T5)', async () => {
     const settingsCss = readFileSync(join(__dirname, '..', 'styles', 'views', 'settings.css'), 'utf8')
 
-    // Unified flagship horizontal category bar & tinted semantic category icons (no solid iOS/Android square override or legacy Fluent pivot).
-    expect(settingsCss).toMatch(/\.settings-nav-bar\s*\{[^}]*box-shadow:\s*inset 0 -1px 0 var\(--separator\)/s)
+    // The tab strip has a shared baseline and the active tab alone carries the accent.
+    expect(settingsCss).toMatch(/\.settings-nav-bar\s*\{[^}]*box-shadow:\s*inset 0 -1px var\(--table-row\)/s)
     expect(settingsCss).toMatch(/\.settings-tab\.active::after\s*\{[^}]*background:\s*var\(--accent\)/s)
     expect(settingsCss).not.toContain(":root[data-platform='windows'] .settings-nav-bar")
     expect(settingsCss).not.toContain('--cat-solid:')
@@ -1580,12 +1599,27 @@ describe('SettingsView & panes (T7)', () => {
         expect(styleAttr).toContain('--pv-grad-a:')
         expect(styleAttr).toContain('--pv-dark-grad-a:')
         expect(styleAttr).toContain('--pv-brand-a:')
-        expect(chip.find('.palette-swatch-dot').exists()).toBe(true)
+        expect(chip.findAll('.palette-preview')).toHaveLength(1)
       }
       await wrapper.get('[data-testid="palette-picker"] [data-value="indigo"]').trigger('click')
       await flushPromises()
       expect(iosStore.palette.value).toBe('indigo')
       expect(wrapper.get('[data-testid="palette-picker"] [data-value="indigo"]').attributes('aria-checked')).toBe('true')
+
+      expect(chips.filter((chip) => chip.attributes('tabindex') === '0')).toEqual([chips[2]])
+      expect(chips[2]!.find('.palette-preview svg').exists()).toBe(true)
+      expect(wrapper.findAll('.palette-preview svg')).toHaveLength(1)
+      await chips[2]!.trigger('keydown', { key: 'ArrowLeft' })
+      await flushPromises()
+      expect(iosStore.palette.value).toBe('teal')
+      expect(document.activeElement).toBe(chips[1]!.element)
+      await chips[1]!.trigger('keydown', { key: 'Home' })
+      await flushPromises()
+      expect(iosStore.palette.value).toBe('sapphire')
+      await chips[0]!.trigger('keydown', { key: 'ArrowUp' })
+      await flushPromises()
+      expect(iosStore.palette.value).toBe('graphite')
+      expect(document.activeElement).toBe(chips[5]!.element)
 
       // NodesPane: both test-url and subscription-ua stack full-width cleanly; test-timeout stays compact short numeric; advanced fold exposes disclosure icon & customized cue.
       await wrapper.get('[data-testid="settings-back"]').trigger('click')
@@ -1607,7 +1641,7 @@ describe('SettingsView & panes (T7)', () => {
       expect(timeoutRow.get('[data-testid="test-timeout"]').classes()).toContain('short')
 
       const advFold = wrapper.get('[data-testid="behavior-advanced"] details.sgroup-fold')
-      expect(advFold.find('.sgroup-fold-icon').exists()).toBe(true)
+      expect(advFold.find('summary .sgroup-fold-chevron').exists()).toBe(true)
       expect(advFold.classes()).not.toContain('customized')
       await wrapper.get('[data-setting="unified-delay"] [role="switch"]').trigger('click')
       await vi.waitFor(() => {
@@ -1652,14 +1686,23 @@ describe('SettingsView & panes (T7)', () => {
       expect(billowBtn.attributes('disabled')).toBeDefined()
       expect(billowBtn.text()).toContain('已保护')
 
-      // Selecting a running process adds it to the split list.
+      // A single field searches by name or path and also accepts manual entries.
+      const manualInput = wrapper.get('[data-testid="desktop-app-split-manual-input"]')
+      expect(wrapper.findAll('[data-testid="desktop-app-split-editor"] input')).toHaveLength(1)
+      for (const value of ['Billow', '/usr/local/bin/mihomo']) {
+        await manualInput.setValue(value)
+        expect(wrapper.get('[data-testid="desktop-app-split-add"]').attributes('disabled')).toBeDefined()
+        await wrapper.get('.app-split-manual').trigger('submit')
+        expect(splitSpy).toHaveBeenCalledTimes(1)
+      }
+      await manualInput.setValue('fire')
+      expect(wrapper.find('[data-testid="desktop-process-Code"]').exists()).toBe(false)
       await wrapper.get('[data-testid="desktop-process-Firefox"]').trigger('click')
       await vi.waitFor(() => {
         expect(store.snapshot.value.settings.desktop_app_split.processes).toContain('Firefox')
       })
 
       // Manual input validates invalid characters and adds valid process path.
-      const manualInput = wrapper.get('[data-testid="desktop-app-split-manual-input"]')
       await manualInput.setValue('bad,name')
       await wrapper.get('.app-split-manual').trigger('submit')
       await flushPromises()
@@ -1943,6 +1986,11 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.get('[data-testid="pane-status-tailscale"]').text()).toBe('规则冲突')
       // On non-coexistence-editable packet_tunnel builds, the pill shows the real node stage instead of 已配置.
       store.snapshot.value = { ...store.snapshot.value, packet_tunnel: true }
+      await flushPromises()
+      // The open pane already displays the node stage. The tab shows it again when navigating away.
+      expect(wrapper.find('[data-testid="pane-status-tailscale"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="tailscale-overview-badge"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="open-network"]').trigger('click')
       await flushPromises()
       expect(wrapper.get('[data-testid="pane-status-tailscale"]').text()).not.toBe('规则冲突')
       expect(wrapper.get('[data-testid="pane-status-tailscale"]').text()).not.toBe('已配置')

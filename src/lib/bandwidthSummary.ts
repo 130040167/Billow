@@ -1,4 +1,5 @@
 import { formatBytes, formatNumber } from './format'
+import { parseHttpUrl } from './httpUrl'
 import { locale, tr } from './i18n'
 import type { BandwidthHistoryEntry, BandwidthUnit } from './toolResults'
 import {
@@ -302,27 +303,47 @@ export function runReport(run: BandwidthRun, unit: BandwidthUnit): string {
 
 // ── Custom address ──
 
-/** Only public HTTPS; the backend checks again, including where a name resolves to. */
+/** IPv4 embedded in IPv6 must still identify a public address. */
+function unavailableIpv4(host: string, embedded = false): boolean {
+  if (/^(0|127|169\.254|198\.1[89]|22[4-9]|2[3-5]\d|192\.0\.2|198\.51\.100|203\.0\.113)\./.test(host)) return true
+  if (!embedded) return false
+  const [first, second = 0] = host.split('.').map(Number)
+  return first === 10 || (first === 192 && second === 168) ||
+    (first === 172 && second >= 16 && second <= 31) ||
+    (first === 100 && second >= 64 && second <= 127)
+}
+
+/** The URL parser normalizes IPv4-mapped and compatible addresses to hex. */
+function unavailableIpv6(host: string): boolean {
+  if (/^(?:fe[89ab][0-9a-f]|ff[0-9a-f]{2}|2001:db8|64:ff9b:1):/.test(host)) return true
+  if (host.startsWith('64:ff9b::') || host.startsWith('100::')) return true
+  const embedded = /^::(?:ffff:(?:0:)?)?([\da-f]{1,4}):([\da-f]{1,4})$/.exec(host)
+  if (!embedded) return /^::[\da-f]{0,4}$/.test(host)
+  const high = parseInt(embedded[1]!, 16)
+  const low = parseInt(embedded[2]!, 16)
+  return unavailableIpv4([high >> 8, high & 255, low >> 8, low & 255].join('.'), true)
+}
+
+/** Accept self-hosted download sources. The backend also checks each redirect. */
 export function customUrlError(raw: string): string | null {
-  const trimmed = raw.trim()
-  if (!trimmed) return tr('请输入公开 HTTPS 测速地址')
-  let parsed: URL
-  try {
-    parsed = new URL(trimmed)
-  } catch {
-    return tr('测速地址格式无效，请输入有效的公开 HTTPS 地址')
+  const value = raw.trim()
+  const invalid = tr('请输入 HTTP 或 HTTPS 测速地址')
+  const authority = /^https?:\/\/([^/?#]+)/i.exec(value)?.[1]
+  const parsed = parseHttpUrl(value)
+  if (!authority || !parsed) return invalid
+  if (authority.includes('@')) return tr('测速 URL 不能包含认证凭据')
+  if (parsed.href.length > 2048 || new TextEncoder().encode(value).byteLength > 2048) {
+    return tr('测速 URL 过长（上限 2048 字节）')
   }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-  if (
-    parsed.protocol !== 'https:' ||
-    !host ||
-    host === 'localhost' ||
-    host === '::1' ||
-    host === '::' ||
-    host.startsWith('::ffff:') ||
-    /^fe[89ab][0-9a-f]:/.test(host) ||
-    /^f[cd][0-9a-f]{2}:/.test(host) ||
-    /^(0\.|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/.test(host)
-  ) return tr('仅允许使用公开 HTTPS 测速地址')
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '')
+  if (host.startsWith('[')) {
+    return unavailableIpv6(host.slice(1, -1)) ? tr('该 IP 地址不能用于测速') : null
+  }
+  if (/^[\d.]+$/.test(host)) {
+    // Do not let "10.1" or another shorthand silently select a different host.
+    return authority.split(':')[0] !== host || unavailableIpv4(host) ? tr('该 IP 地址不能用于测速') : null
+  }
+  if (host === 'localhost' || host.endsWith('.localhost')) return tr('该主机名不能用于测速')
+  if (host.length > 253 || host.split('.').some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return invalid
   return null
 }

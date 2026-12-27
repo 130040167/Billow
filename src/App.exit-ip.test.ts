@@ -240,7 +240,7 @@ describe('Exit IP lookup (R40)', () => {
     // Switching nodes marks it stale without an automatic query, and Home still shows nothing.
     void store.selectNode('节点选择', '日本 01')
     await settle(800)
-    expect(wrapper.get('[data-testid="tool-exit-ip"] .tag').text()).toBe('可能已过期')
+    expect(wrapper.get('[data-testid="tool-exit-ip-tag"]').text()).toBe('可能已过期')
     store.closeExitIpSheet()
     store.go('home')
     await settle(300)

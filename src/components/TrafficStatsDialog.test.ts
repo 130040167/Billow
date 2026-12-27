@@ -138,11 +138,14 @@ describe('TrafficStatsDialog (R43)', () => {
   it('says recording is off and turns it on from the empty state', async () => {
     const { store } = await setup(view({ enabled: false, entries: [] }))
     expect(find('[data-testid="traffic-off"]').textContent).toContain('未开启流量记录')
+    expect(find('.modal').dataset.detent).toBe('auto')
+    expect(find('.modal').classList.contains('wide')).toBe(false)
     expect(document.querySelector('[data-testid="traffic-row"]')).toBeNull()
     expect(document.querySelector('[data-testid="traffic-daily-bars"]')).toBeNull()
 
     await click('traffic-enable')
     expect(store.app.value?.traffic_history).toBe(true)
+    expect(find('.modal').dataset.detent).toBe('tall')
     // Once the switch is on the controls appear, with an empty state instead of zero totals.
     expect(document.querySelector('[data-testid="traffic-off"]')).toBeNull()
     expect(find('[data-testid="traffic-range"]')).toBeTruthy()
@@ -156,6 +159,7 @@ describe('TrafficStatsDialog (R43)', () => {
     // The off banner names the switch, but the rows are still there (R43).
     expect(find('[data-testid="traffic-off"]').textContent).toContain('未开启流量记录')
     expect(document.querySelectorAll('[data-testid="traffic-row"]').length).toBe(3)
+    expect(find('.modal').classList.contains('wide')).toBe(true)
     expect(find('[data-testid="traffic-total-download"]').textContent).toContain('350 B')
     expect(find('[data-testid="traffic-daily-bars"]')).toBeTruthy()
 
@@ -163,6 +167,7 @@ describe('TrafficStatsDialog (R43)', () => {
     await click('traffic-clear-confirm')
     expect(cleared).toHaveBeenCalledTimes(1)
     // With no rows left the dialog falls back to the on-switch empty state.
+    expect(find('.modal').dataset.detent).toBe('auto')
     expect(find('[data-testid="traffic-off"]').textContent).toContain('未开启流量记录')
     expect(document.querySelector('[data-testid="traffic-row"]')).toBeNull()
     expect(document.querySelector('[data-testid="traffic-enable"]')).not.toBeNull()
@@ -1062,8 +1067,9 @@ describe('TrafficStatsDialog browsing and drill-down (R1-R3)', () => {
   })
 
   // Only a real browser anchors scrolling, so the rule itself is all that can be checked here.
-  it('keeps windowed rows out of scroll anchoring, and all of them equally high', () => {
-    expect(rankingSource).toMatch(/\.traffic-table \{\s*overflow-anchor: none;/)
+  it('keeps both the windowed rows and their fold button out of scroll anchoring', () => {
+    expect(rankingSource).toMatch(/\.ranking \{[^}]*overflow-anchor: none;/)
+    expect(rankingSource).toMatch(/\.traffic-table tr\[data-key\] td \{[^}]*border-bottom: 1px solid var\(--table-row\)/)
     expect(rankingSource).not.toContain('border-collapse: collapse')
   })
 

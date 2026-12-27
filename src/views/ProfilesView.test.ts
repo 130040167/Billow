@@ -199,7 +199,12 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     const expiring = store.snapshot.value.profiles.find((item) => item.id === 'p2')!
     const card = () => wrapper.find('[data-profile="p2"]')
     expect(card().find('[data-testid="profile-source"]').text()).not.toBe('')
-    expect(card().find('[data-testid="profile-status"]').attributes('data-status')).toBe('expiring')
+    expect(card().find('[data-testid="profile-status"]').exists()).toBe(false)
+    const expiry = () => card().get('[data-testid="profile-expiry"]')
+    expect(expiry().attributes('data-status')).toBe('expiring')
+    expect(expiry().classes()).toContain('text-warn')
+    expect(expiry().text()).toMatch(/到期 · 剩 \d+ 天/)
+    expect(card().text()).not.toContain('即将到期')
     expect(expiring.expire).toBeTruthy()
 
     // An unreachable source turns the card to 更新失败 with an inline retry.
@@ -208,13 +213,16 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     backend.refresh = vi.fn(() => new Promise<never>((_, reject) => { fail = reject }))
     void store.update('p2')
     await flushPromises()
-    // Progress is a plain word; only states to handle are filled (R9).
+    // A refresh does not displace the expiry warning or add a second progress label.
+    expect(expiry().classes()).toContain('text-warn')
+    expect(card().text().match(/更新中/g)).toHaveLength(1)
     expect(card().find('[data-testid="profile-status"]').attributes('data-status')).toBe('updating')
     expect(card().find('[data-testid="profile-status"]').classes()).not.toContain('tag')
     fail(new Error('订阅没有取回'))
     await settle(1500)
     expect(card().find('[data-testid="profile-status"]').attributes('data-status')).toBe('failed')
-    expect(card().find('[data-testid="profile-status"]').classes()).toEqual(expect.arrayContaining(['tag', 'danger']))
+    expect(card().find('[data-testid="profile-status"]').classes()).toContain('text-error')
+    expect(expiry().classes()).toContain('text-warn')
     expect(card().find('[data-testid="profile-status"]').text()).toBe('更新失败')
     backend.refresh = vi.fn(original)
     await card().find('[data-testid="retry-update"]').trigger('click')
@@ -281,6 +289,8 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(card.find('.profile-foot').exists()).toBe(false)
     expect(card.text()).not.toMatch(/上次成功|节点|覆写/)
     expect(card.text()).toContain('86.4 GB / 200 GB')
+    expect(card.text()).not.toContain('剩 114 GB')
+    expect(card.get('[role="progressbar"]').attributes('aria-valuetext')).toBe('剩余 114 GB')
     expect(card.text()).toContain('到期')
 
     // One visible mark for the profile in use, plus aria-current.
@@ -291,6 +301,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     await openMenu('p1')
     expect(menuInfo('success')).toMatch(/^上次成功 /)
     expect(menuInfo('attempt')).toMatch(/^最近尝试 \d/)
+    expect(menuInfo('remaining')).toBe('剩余 114 GB')
     expect(menuInfo('nodes')).toBe('节点数：19')
     expect(menuInfo('interval')).toBe('自动更新：每 2 天')
     expect(menuInfo('override')).toBe('已设置本配置覆写')
@@ -369,7 +380,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(entry.find('.custom-stat-pill').exists()).toBe(false)
 
     const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
-    expect(sharedCss).toMatch(/\.profile-grid\s*\{[^}]*minmax\(var\(--profile-min\),\s*1fr\)/s)
+    expect(sharedCss).toMatch(/\.profile-grid\s*\{[^}]*repeat\(auto-fill, minmax\(min\(100%, var\(--profile-min\)\), 1fr\)\)/)
     expect(sharedCss).toMatch(/\.profile-grid\.single\s*\{[^}]*minmax\(0,\s*1fr\)/s)
     expect(sharedCss).not.toMatch(/\.custom-nodes-entry\s*\{[^}]*border:\s*1px dashed/s)
   })
@@ -434,7 +445,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(name.find('.profile-touch-cue').exists()).toBe(false)
     const hint = name.get('[data-testid="profile-switch-hint"]')
     expect(hint.classes()).not.toContain('tag')
-    expect(hint.text()).toBe('点击启用')
+    expect(hint.text()).toBe('启用')
     const current = store.snapshot.value.profiles.find((item) => item.current)!
     const currentName = wrapper.get(`[data-profile="${current.id}"] .profile-name`)
     expect(currentName.find('.profile-active-tag').text()).toBe('使用中')
@@ -478,6 +489,23 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
 
   })
 
+  it.each(['HTTP://nas:8080/sub?sig=A%2FB+Cd', 'http://[fd7a:115c:a1e0::42]/sub'])(
+    'saves a self-hosted subscription without rewriting the link %s', async (source) => {
+      const { store, profile } = await mountProfiles()
+      await openMenu(profile.id)
+      menuItem('edit')!.click()
+      await flushPromises()
+      const input = document.querySelector<HTMLInputElement>('[data-testid="profile-edit-url"]')!
+      input.value = source
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      await flushPromises()
+      document.querySelector<HTMLButtonElement>('[data-testid="save-profile-edit"]')!.click()
+      await settle()
+      expect(document.querySelector('[data-testid="field-error-url"]')).toBeNull()
+      expect(store.snapshot.value.profiles.find(item => item.id === profile.id)?.source).toBe(source)
+    },
+  )
+
   it('shows only the basic group when editing a local file', async () => {
     const { store } = await mountProfiles()
     const local = store.snapshot.value.profiles.find((item) => item.kind === 'local')!
@@ -493,7 +521,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
   it('uses medium detent for the edit form, tall detent for YAML/override editors, and a quota section on subscription cards', async () => {
     const { wrapper, profile } = await mountProfiles()
     const card = wrapper.get(`[data-profile="${profile.id}"]`)
-    expect(card.find('.usage .usage-bar').exists()).toBe(true)
+    expect(card.find('.profile-head + .usage .usage-bar').exists()).toBe(true)
     expect(card.find('.usage .usage-text').exists()).toBe(true)
 
     await openMenu(profile.id)
@@ -512,14 +540,13 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
   it('keeps the compact mobile header on one row: title truncates, actions stay icon-sized without horizontal overflow', () => {
     const source = readFileSync(resolve(process.cwd(), 'src/views/ProfilesView.vue'), 'utf8')
     const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
-    expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head\)\s*\{[^}]*flex-wrap:\s*nowrap;/)
-    expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head > \.min0\)\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;/)
-    expect(source).not.toMatch(/:global\(\.compact \.page\.profiles \.page-head > \.min0\)\s*\{[^}]*flex:\s*1 1 100%;/)
-    // Residual --hero-glow wash is removed; the profile in use is marked by its label alone, without an outline.
+    expect(sharedCss).toMatch(/\.compact \.profiles \.page-head\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) auto;/)
+    expect(sharedCss).toContain("grid-template-areas: 'title actions' 'toolbar toolbar'")
+    // A subtle tint and the existing card edge identify the active profile.
     expect(source).not.toContain('var(--hero-glow)')
     expect(sharedCss).not.toContain('var(--hero-glow)')
     expect(source).not.toMatch(/\.card\.profile\.current\s*\{/)
-    expect(sharedCss).not.toMatch(/\.profile\.current[^{]*\{[^}]*(border|box-shadow|background)/)
+    expect(sharedCss).toMatch(/\.profile\.current\s*\{[^}]*border-color:\s*var\(--accent-border\);[^}]*background:\s*linear-gradient\([^;]*var\(--accent-tint\)/)
     expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head \.head-actions \.btn\)\s*\{[^}]*min-width:\s*var\(--touch-min,\s*44px\);[^}]*min-height:\s*var\(--touch-min,\s*44px\);/)
     // Compact cards with a status badge hide the switch cue across all locales (including zh-CN); the badge-styled touch cue is gone, and compact header chrome stays tight with >=44px hit targets.
     expect(sharedCss).not.toContain('.profile-touch-cue')
@@ -527,9 +554,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(sharedCss).toMatch(/^\.compact\s+\.profile-head:has\(\.profile-status\)\s+\.profile-switch-hint\s*\{\s*display:\s*none;/m)
     // Touch devices show the cue as muted text (no hover-only reveal), hover devices reveal it on hover/focus.
     expect(sharedCss).toMatch(/^\.profile-switch-hint\s*\{[^}]*display:\s*inline;[^}]*color:\s*var\(--text-3\);/m)
-    expect(source).toMatch(/:global\(\.compact \.profile-head\)\s*\{[^}]*gap:\s*8px;/)
-    expect(source).toMatch(/:global\(\.compact \.profile-head \.icon-btn\)\s*\{[^}]*width:\s*34px;[^}]*height:\s*34px;/)
-    expect(source).toMatch(/:global\(\.compact \.profile-head \.icon-btn::after\)\s*\{[^}]*inset:\s*-5px;/)
+    expect(sharedCss).toMatch(/\.compact \.profile-actions \.icon-btn\s*\{[^}]*width:\s*var\(--touch-min\);[^}]*height:\s*var\(--touch-min\);/)
   })
 })
 
@@ -658,6 +683,10 @@ describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions,
     await vi.dynamicImportSettled()
     await settle(200)
     expect(document.querySelector('[data-testid="sub-share-qr-svg"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="sub-qr-url"]')!.textContent).toBe(maskedUrl)
+    expect(document.querySelector('[data-testid="sub-qr-toggle-secret"]')!.getAttribute('aria-pressed')).toBe('false')
+    expect(document.querySelector('[data-testid="sub-qr-warning"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="confirm-show-sub-qr"]')).toBeNull()
   })
 
   it('consumes store.profilesActionRequest to open modals and composite editor directly', async () => {
@@ -946,7 +975,7 @@ describe('ProfilesView R9: grouped card menu, ContextMenu parity, pointer modali
 })
 
 describe('empty profiles page (R1)', () => {
-  it('keeps one solid primary: the empty state adds, the header add steps back to tonal', async () => {
+  it('offers one add action in the empty state, without repeating it in the header', async () => {
     vi.useFakeTimers()
     const store = createStore(createDemoBackend({ profiles: false }))
     const wrapper = mount(ProfilesView, { attachTo: document.body, global: { provide: { [STORE]: store } } })
@@ -958,14 +987,13 @@ describe('empty profiles page (R1)', () => {
     await settle(200)
     expect(store.snapshot.value.profiles).toHaveLength(0)
 
-    const headerAdd = wrapper.get('[data-testid="add-profile"]')
-    expect(headerAdd.classes()).toContain('tonal')
-    expect(headerAdd.classes()).not.toContain('primary')
+    expect(wrapper.find('.page-head [data-testid="add-profile"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="add-profile"]')).toHaveLength(1)
     const primaries = wrapper.findAll('.btn.primary')
     expect(primaries).toHaveLength(1)
     expect(primaries[0]!.text()).toContain('添加配置')
 
-    await headerAdd.trigger('click')
+    await wrapper.get('[data-testid="add-profile"]').trigger('click')
     expect(store.adding.value).toBe(true)
   })
 

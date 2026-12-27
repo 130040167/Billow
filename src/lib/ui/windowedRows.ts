@@ -5,10 +5,10 @@ import { listContentTop, useVirtualList } from './virtual'
 export function useWindowedRows<T>(
   items: Readonly<Ref<readonly T[]>>,
   root: Readonly<Ref<HTMLElement | null>>,
-  options: { height: number; gap?: number; grid?: boolean; parent?: string },
+  options: { height: number; gap?: number; grid?: boolean; parent?: string; threshold?: number },
 ) {
   const stride = () => options.height + (options.gap ?? 0)
-  const enabled = computed(() => items.value.length > 80)
+  const enabled = computed(() => items.value.length > (options.threshold ?? 80))
   const columns = ref(1)
   const count = computed(() => Math.ceil(items.value.length / columns.value))
   const list = useVirtualList(count, stride, 4)

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import BrandMark from './BrandMark.vue'
 import Icon from './Icon.vue'
 import { loginWebServer, WebAuthError } from '../lib/backend'
@@ -30,7 +30,7 @@ const editionLabel = computed(() => {
   return raw
 })
 
-const versionBadge = computed(() => {
+const serverVersion = computed(() => {
   const version = props.serverStatus?.version?.trim()
   const edition = editionLabel.value
   if (!version && !edition) return ''
@@ -38,7 +38,7 @@ const versionBadge = computed(() => {
   return [v, edition].filter(Boolean).join(' · ')
 })
 
-const hostBadge = computed(() => {
+const serverHost = computed(() => {
   const os = props.serverStatus?.host_os?.trim()
   const arch = props.serverStatus?.host_arch?.trim()
   return [os, arch].filter(Boolean).join(' / ')
@@ -90,10 +90,14 @@ async function onSubmit() {
     emit('authenticated')
   } catch (error) {
     errorText.value = formatLoginError(error)
-    inputEl.value?.focus()
-    inputEl.value?.select?.()
   } finally {
     busy.value = false
+  }
+  if (errorText.value) {
+    // Wait for Vue to re-enable the input before focusing it for a retry.
+    await nextTick()
+    inputEl.value?.focus()
+    inputEl.value?.select?.()
   }
 }
 
@@ -124,17 +128,12 @@ onMounted(() => {
           <h1 id="web-login-title">Billow</h1>
           <p class="web-login-subtitle">{{ tr('远程管理面板') }}</p>
         </div>
-        <div v-if="versionBadge || hostBadge" class="web-login-badges" data-testid="web-login-badges">
-          <span v-if="versionBadge" class="web-login-badge" data-testid="web-login-version">{{ versionBadge }}</span>
-          <span v-if="hostBadge" class="web-login-badge" data-testid="web-login-host">{{ hostBadge }}</span>
-        </div>
       </header>
 
       <form class="web-login-form" novalidate @submit.prevent="onSubmit">
-        <label class="web-login-field" for="web-login-secret-input">
-          <span class="web-login-label">{{ tr('访问密码') }}</span>
+        <div class="web-login-field">
+          <label class="web-login-label" for="web-login-secret-input">{{ tr('访问密码') }}</label>
           <div class="web-login-input-wrap" :class="{ invalid: Boolean(errorText) }">
-            <Icon name="lock" :size="16" class="web-login-lead-icon" />
             <input
               id="web-login-secret-input"
               ref="inputEl"
@@ -142,7 +141,7 @@ onMounted(() => {
               :type="showSecret ? 'text' : 'password'"
               autocomplete="current-password"
               :disabled="busy"
-              :placeholder="tr('输入管理面板访问密码')"
+              :aria-describedby="visibleError ? 'web-login-error' : undefined"
               :aria-invalid="Boolean(errorText) || undefined"
               data-testid="web-login-secret"
               @input="errorText = null"
@@ -159,10 +158,11 @@ onMounted(() => {
               <Icon :name="showSecret ? 'eye-off' : 'eye'" :size="16" />
             </button>
           </div>
-        </label>
+        </div>
 
         <div
           v-if="visibleError"
+          id="web-login-error"
           class="web-login-error"
           role="alert"
           data-testid="web-login-error"
@@ -182,6 +182,14 @@ onMounted(() => {
           <span>{{ busy ? tr('登录中…') : tr('登录') }}</span>
         </button>
       </form>
+
+      <details v-if="serverVersion || serverHost" class="web-login-server" data-testid="web-login-server">
+        <summary>{{ tr('服务器信息') }}</summary>
+        <div class="web-login-info">
+          <span v-if="serverVersion" class="web-login-badge" data-testid="web-login-version">{{ serverVersion }}</span>
+          <span v-if="serverHost" class="web-login-badge" data-testid="web-login-host">{{ serverHost }}</span>
+        </div>
+      </details>
     </section>
   </div>
 </template>
@@ -189,60 +197,45 @@ onMounted(() => {
 <style scoped>
 .web-login-shell {
   position: relative;
-  display: grid;
-  place-items: center;
-  min-height: 100vh;
-  min-height: 100dvh;
-  padding: var(--space-6) var(--space-4);
-  background: var(--ambient-canvas), var(--bg);
+  display: flex;
+  height: 100%;
+  height: 100dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: calc(var(--safe-top) + 56px) max(24px, var(--safe-right)) calc(var(--safe-bottom) + 48px) max(24px, var(--safe-left));
   color: var(--text);
 }
 
 .web-login-top {
-  position: fixed;
-  top: max(var(--space-4), var(--safe-top));
-  right: max(var(--space-4), var(--safe-right));
-  z-index: var(--z-bar);
+  position: absolute;
+  top: calc(var(--safe-top) + 8px);
+  right: calc(var(--safe-right) + 12px);
 }
 
 .web-login-lang {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
-  height: 32px;
-  padding: 0 11px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--card-border);
-  background: var(--card-bg);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  min-height: var(--touch-min);
+  padding: 0 12px;
+  border-radius: var(--radius-control);
   color: var(--text-2);
   font-size: var(--text-sm);
   font-weight: 560;
-  cursor: pointer;
-  box-shadow: var(--shadow-sm);
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
 
 .web-login-lang:hover {
-  background: var(--surface);
+  background: var(--hover);
   color: var(--text);
-  border-color: var(--border-input);
 }
 
 .web-login-card {
-  width: 100%;
-  max-width: 392px;
+  width: min(100%, 328px);
+  margin: auto;
   display: flex;
   flex-direction: column;
   gap: var(--space-5);
-  padding: 30px 26px 26px;
-  border-radius: var(--radius-panel);
-  background: var(--card-bg);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  border: 1px solid var(--card-border);
-  box-shadow: var(--shadow-lg), var(--card-highlight);
 }
 
 .web-login-head {
@@ -274,7 +267,24 @@ onMounted(() => {
   color: var(--text-3);
 }
 
-.web-login-badges {
+.web-login-server {
+  text-align: center;
+  font-size: var(--text-sm);
+  color: var(--text-3);
+}
+
+.web-login-server summary {
+  width: fit-content;
+  margin: 0 auto;
+  padding: 12px;
+  cursor: pointer;
+}
+
+.web-login-server summary:hover {
+  color: var(--text);
+}
+
+.web-login-info {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
@@ -283,7 +293,7 @@ onMounted(() => {
 
 .web-login-badge {
   font-size: var(--text-xs);
-  font-weight: 580;
+  overflow-wrap: anywhere;
   font-family: var(--mono);
   color: var(--text-3);
 }
@@ -311,7 +321,7 @@ onMounted(() => {
   align-items: center;
   gap: 8px;
   height: 44px;
-  padding: 0 6px 0 12px;
+  padding-inline-start: 12px;
   border-radius: var(--radius-control);
   background: var(--surface);
   border: 1px solid var(--border-input);
@@ -327,10 +337,6 @@ onMounted(() => {
   border-color: var(--poor);
 }
 
-.web-login-lead-icon {
-  color: var(--text-3);
-}
-
 .web-login-input-wrap input {
   flex: 1 1 auto;
   min-width: 0;
@@ -338,19 +344,15 @@ onMounted(() => {
   border: 0;
   background: transparent;
   color: var(--text);
-  font-size: var(--text-base);
+  font-size: max(16px, var(--text-base));
   outline: none;
-}
-
-.web-login-input-wrap input::placeholder {
-  color: var(--text-4);
 }
 
 .web-login-eye {
   display: grid;
   place-items: center;
-  width: 32px;
-  height: 32px;
+  width: var(--touch-min);
+  height: 100%;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -368,9 +370,7 @@ onMounted(() => {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 10px 12px;
-  border-radius: var(--radius-control);
-  background: var(--poor-soft);
+  overflow-wrap: anywhere;
   color: var(--poor-ink);
   font-size: var(--text-sm);
   line-height: var(--leading-normal);
@@ -387,5 +387,28 @@ onMounted(() => {
   font-size: var(--text-base);
   font-weight: 600;
   border-radius: var(--radius-control);
+}
+
+@media (max-height: 480px) {
+  .web-login-shell {
+    padding-block: calc(var(--safe-top) + 16px) calc(var(--safe-bottom) + 12px);
+  }
+  .web-login-card {
+    gap: var(--space-3);
+  }
+  .web-login-head {
+    flex-direction: row;
+    justify-content: center;
+    text-align: left;
+  }
+  .web-login-form {
+    gap: var(--space-3);
+  }
+}
+
+@media (max-height: 480px) and (max-width: 540px) {
+  .web-login-shell {
+    padding-top: calc(var(--safe-top) + 52px);
+  }
 }
 </style>

@@ -146,7 +146,6 @@ const qrError = ref<string | null>(null)
 const nativeQrAvailable = ref(canScanNativeQr())
 const showCameraScan = computed(() => nativeQrAvailable.value || store.isAndroid.value || store.isIos.value)
 const showClipboardScan = computed(() => !store.isAndroid.value && !store.isIos.value)
-const subtitle = computed(() => tr('订阅链接、节点分享链接、YAML 文件或二维码'))
 
 const clipboardCandidate = ref<ClipboardImportCandidate | null>(null)
 let clipboardSeq = 0
@@ -535,7 +534,7 @@ function onDragLeave(event: DragEvent) {
 </script>
 
 <template>
-  <Modal :open="store.adding.value" :title="tr('添加配置')" :subtitle="subtitle" detent="auto" @close="close">
+  <Modal :open="store.adding.value" :title="tr('添加配置')" detent="auto" @close="close">
     <div
       class="add-profile"
       :class="{ 'drop-over': dragging }"
@@ -590,35 +589,35 @@ function onDragLeave(event: DragEvent) {
 
       <form v-if="addTab === 'url'" class="add-section" data-testid="add-url" novalidate @submit.prevent="submitUrl">
         <div class="add-card">
-          <label class="add-field">
-            <span class="add-label">{{ tr('链接') }}</span>
-            <span class="add-input-row">
+          <div class="add-field">
+            <div class="add-input-row">
               <!-- Phones open the sheet without the keyboard; paste or tap the field to type. -->
               <input
                 v-model="url"
                 type="text"
                 inputmode="url"
                 enterkeyhint="go"
-                placeholder="https://… / vless://…"
+                :aria-label="tr('订阅或节点分享链接')"
+                :placeholder="tr('订阅或节点分享链接')"
                 autocomplete="off"
                 spellcheck="false"
                 :autofocus="!compact"
                 :aria-invalid="snap.input_error && !addErrorCleared ? 'true' : undefined"
-                aria-describedby="add-url-help"
+                :aria-describedby="urlLooksLikeNode ? undefined : 'add-url-help'"
                 data-testid="add-url-input"
                 @input="addErrorCleared = true; qrError = null"
               />
               <button type="button" class="btn ghost sm" :title="tr('从剪贴板粘贴')" data-testid="paste-url" @click="pasteUrl">
                 <Icon name="clipboard" :size="15" />{{ tr('粘贴') }}
               </button>
-            </span>
-          </label>
+            </div>
+          </div>
         </div>
         <p
           v-if="!urlLooksLikeNode"
           id="add-url-help"
           class="add-help"
-          :class="{ detected: linkKind === 'subscription' || linkKind === 'install' }"
+          :class="{ 'sr-only': linkKind === 'empty', detected: linkKind === 'subscription' || linkKind === 'install' }"
           :data-link-kind="linkKind"
           data-testid="add-url-kind"
         >

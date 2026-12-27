@@ -1,6 +1,6 @@
-<script setup lang="ts">import { t, tr } from '../lib/i18n'
-
+<script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { parseHttpUrl } from '../lib/httpUrl'
 import {
   detectClipboardImport,
   dismissClipboardImport,
@@ -13,17 +13,20 @@ import CustomNodeImportModal from '../components/CustomNodeImportModal.vue'
 import CustomNodesPanel from '../components/CustomNodesPanel.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
+import QrPreview from '../components/QrPreview.vue'
 import LandingRulesModal from '../components/LandingRulesModal.vue'
 import Menu, { type MenuInfo, type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import Segmented from '../components/Segmented.vue'
 import SelectField from '../components/SelectField.vue'
+import SubscriptionUsage from '../components/SubscriptionUsage.vue'
 import Toggle from '../components/Toggle.vue'
 import YamlEditor from '../components/YamlEditor.vue'
-import { daysLeft, formatBytes, formatDate, formatRelative, hostOf, redactSecretUrl, usagePercent } from '../lib/format'
+import { formatBytes, formatRelative, hostOf, redactSecretUrl } from '../lib/format'
+import { t, tr } from '../lib/i18n'
 import { computeLineDiff } from '../lib/lineDiff'
 import { takeProfileEdit, useProfileRecovery } from '../lib/profileRecovery'
-import { encodeQrMatrix } from '../lib/qrEncode'
+import { encodeQrMatrix, matrixToSvgPath } from '../lib/qrEncode'
 import {
   canScanNativeQr,
   extractImageFromClipboardData,
@@ -81,8 +84,7 @@ const ordered = computed(() => snap.value.profiles)
 const profileQuery = ref('')
 const profileNeedle = computed(() => profileQuery.value.trim().toLowerCase())
 const profileQueryTokens = computed(() => splitQueryTokens(profileQuery.value))
-/** No profiles and no custom nodes: the empty state is the page's one call to action. */
-const profilesEmpty = computed(() => !snap.value.profiles.length && !store.hasCustomNodes.value)
+const profilesEmpty = computed(() => !snap.value.profiles.length)
 const filteredProfiles = computed(() => {
   if (!profileQueryTokens.value.length) return ordered.value
   return ordered.value.filter((profile) => {
@@ -304,6 +306,7 @@ const customImportInitial = ref('')
 const customEditOpen = ref(false)
 const editingCustomNode = ref<CustomNode | null>(null)
 const landingRulesOpen = ref(false)
+const customActions = ref<HTMLElement | null>(null)
 const activeTab = ref<'profiles' | 'custom'>(store.customProfileActive.value ? 'custom' : 'profiles')
 const showCustomTabs = computed(
   () => store.customNodesVisible.value && (store.hasCustomNodes.value || store.customProfileActive.value),
@@ -346,23 +349,20 @@ function profileSubtitle(profile: ProfileItem): string {
   return tr('远程订阅')
 }
 
-type ProfileStatus = { id: 'updating' | 'failed' | 'override' | 'expired' | 'expiring'; label: string; tone: string }
-
-/** One status tag per card: the most urgent state wins (R5). */
-function profileStatus(profile: ProfileItem): ProfileStatus | null {
+/** Keep updates beside the source. Expiry stays visible next to the quota during a refresh. */
+function profileStatus(profile: ProfileItem) {
   const update = store.profileUpdates[profile.id]?.state
-  if (store.busy[`update:${profile.id}`] || update === 'updating') return { id: 'updating', label: tr('更新中'), tone: 'accent' }
-  if (recovery.value[profile.id]?.reason) {
-    return { id: 'failed', label: tr('更新失败'), tone: 'danger' }
-  }
-  if (profile.override_error) return { id: 'override', label: tr('覆写有误'), tone: 'danger' }
-  if (profile.expire) {
-    const left = daysLeft(profile.expire)
-    if (left < 0) return { id: 'expired', label: tr('已过期'), tone: 'danger' }
-    if (left <= 7) return { id: 'expiring', label: tr('即将到期'), tone: 'warn' }
-  }
+  if (store.busy[`update:${profile.id}`] || update === 'updating') return { id: 'updating', label: tr('更新中') }
+  if (recovery.value[profile.id]?.reason) return { id: 'failed', label: tr('更新失败') }
+  if (profile.override_error) return { id: 'override', label: tr('覆写有误') }
+  if (update === 'success') return { id: 'success', label: tr('已更新') }
   return null
 }
+const profileRows = computed(() => filteredProfiles.value.map((profile) => ({
+  profile,
+  source: profileSubtitle(profile),
+  status: profileStatus(profile),
+})))
 
 function openCustomImport(initial = '') {
   customImportInitial.value = initial
@@ -612,24 +612,6 @@ const qrShareLoading = ref(false)
 const qrShareError = ref<string | null>(null)
 let qrShareSeq = 0
 
-function matrixToSvgPath(matrix: boolean[][]): string {
-  const parts: string[] = []
-  for (let y = 0; y < matrix.length; y += 1) {
-    const row = matrix[y]!
-    let x = 0
-    while (x < row.length) {
-      if (!row[x]) {
-        x += 1
-        continue
-      }
-      const start = x
-      while (x < row.length && row[x]) x += 1
-      parts.push(`M${start} ${y}h${x - start}v1h-${x - start}z`)
-    }
-  }
-  return parts.join('')
-}
-
 function openSubQrShare(profile: ProfileItem) {
   menuFor.value = null
   qrShareSeq += 1
@@ -657,6 +639,7 @@ async function confirmShowSubQr() {
   const profile = qrShareProfile.value
   if (!profile || !profile.source.trim() || qrShareLoading.value) return
   const seq = ++qrShareSeq
+  qrShareRevealUrl.value = false
   qrShareConfirmed.value = true
   qrShareLoading.value = true
   qrShareError.value = null
@@ -885,6 +868,9 @@ function profileInfo(profile: ProfileItem): MenuInfo[] {
   if (profile.kind === 'subscription') {
     const { success, attempt } = recovery.value[profile.id]!
     info.push({ id: 'success', text: success }, { id: 'attempt', text: attempt })
+    if (profile.total != null && profile.used != null && profile.total > 0) {
+      info.push({ id: 'remaining', text: tr('剩余 {0}', { 0: formatBytes(Math.max(0, profile.total - profile.used)) }) })
+    }
   } else {
     info.push({ id: 'success', text: tr('更新于 {0}', { 0: formatRelative(profile.updated_ms ?? profile.last_success_ms) }) })
   }
@@ -1133,22 +1119,7 @@ function cleanProfileName(raw: string): string {
 function validateSubscriptionUrl(raw: string): string | null {
   const url = raw.trim()
   if (!url) return tr('请填写订阅链接')
-  if (!/^https?:\/\//i.test(url) || /[\s\x00-\x1f\x7f]/.test(url)) {
-    return tr('请输入以 http:// 或 https:// 开头的有效订阅链接')
-  }
-  try {
-    const parsed = new URL(url)
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return tr('请输入以 http:// 或 https:// 开头的有效订阅链接')
-    }
-    const host = parsed.hostname
-    if (!host || (!host.includes('.') && host !== 'localhost' && !host.startsWith('['))) {
-      return tr('请输入有效的订阅链接域名或地址')
-    }
-    return null
-  } catch {
-    return tr('请输入以 http:// 或 https:// 开头的有效订阅链接')
-  }
+  return parseHttpUrl(url) ? null : tr('请输入以 http:// 或 https:// 开头的有效订阅链接')
 }
 
 function validateAgeInput(raw: string): string | null {
@@ -2006,17 +1977,78 @@ watch(
     <header class="page-head">
       <div class="min0">
         <h1>{{ tr('配置') }}</h1>
-        <p v-if="activeTab === 'custom'" class="muted small meta-line">
-          <span>{{ t('customNodes.count', { count: store.customNodes.value.nodes.length, enabled: store.enabledCustomNodes.value.length }) }}</span>
-          <span v-if="store.customProfileActive.value">{{ t('customNodes.standaloneActive') }}</span>
-          <span v-else-if="store.customNodes.value.overlay_enabled">{{ tr('已叠加到当前订阅') }}</span>
-          <span v-else>{{ tr('已暂停叠加') }}</span>
+        <p v-if="activeTab === 'profiles' && !profilesEmpty && !store.current.value" class="muted small">
+          {{ store.customProfileActive.value ? t('customNodes.standaloneActive') : tr('同一时间启用一份') }}
         </p>
-        <p v-else class="muted small meta-line">
-          <span>{{ snap.profiles.length }} {{ tr('份配置') }}</span>
-          <span v-if="store.customProfileActive.value">{{ t('customNodes.standaloneActive') }}</span>
-          <span v-else-if="!store.current.value">{{ tr('同一时间启用一份') }}</span>
-        </p>
+      </div>
+      <div
+        v-if="showCustomTabs || (activeTab === 'profiles' && (snap.profiles.length > 1 || profileQuery))"
+        class="profiles-nav-row"
+        data-testid="profiles-toolbar"
+      >
+        <div
+          v-if="showCustomTabs"
+          class="profiles-tabs"
+          role="tablist"
+          :aria-label="tr('配置视图切换')"
+          data-testid="profiles-tabs"
+        >
+          <button
+            type="button"
+            role="tab"
+            class="profiles-tab"
+            :class="{ active: activeTab === 'profiles' }"
+            :aria-selected="activeTab === 'profiles'"
+            data-testid="profiles-tab-subscriptions"
+            @click="activeTab = 'profiles'"
+          >
+            <span>{{ tr('订阅配置') }}</span>
+            <span class="sr-only">{{ snap.profiles.length }} {{ tr('份配置') }}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="profiles-tab"
+            :class="{ active: activeTab === 'custom' }"
+            :aria-selected="activeTab === 'custom'"
+            data-testid="profiles-tab-custom"
+            @click="activeTab = 'custom'"
+          >
+            <span>{{ tr('自建节点') }}</span>
+            <span class="sr-only">{{ tr('{0} 个节点', { 0: store.customNodes.value.nodes.length }) }}</span>
+          </button>
+        </div>
+
+        <div
+          v-if="activeTab === 'profiles' && (snap.profiles.length > 1 || profileQuery)"
+          class="profiles-search-wrap"
+        >
+          <div class="search profiles-search">
+            <Icon name="search" :size="15" />
+            <input
+              v-model="profileQuery"
+              type="search"
+              :aria-label="tr('筛选配置名称或域名')"
+              :placeholder="tr('筛选配置名称或域名')"
+              data-testid="profile-search"
+              data-page-search
+            />
+            <kbd v-if="!compact && !profileQuery" class="search-kbd" aria-hidden="true">/</kbd>
+            <button
+              v-if="profileQuery"
+              type="button"
+              class="icon-btn sm"
+              :aria-label="tr('清空筛选')"
+              data-testid="clear-profile-search"
+              @click="profileQuery = ''"
+            >
+              <Icon name="x" :size="14" />
+            </button>
+          </div>
+          <span v-if="profileNeedle && filteredProfiles.length > 0" class="toolbar-count small" data-testid="profile-match-count" aria-live="polite">
+            {{ tr('匹配 {0} / {1}', { 0: filteredProfiles.length, 1: ordered.length }) }}
+          </span>
+        </div>
       </div>
       <div v-if="activeTab === 'profiles'" class="head-actions">
         <div class="menu-anchor" @keydown.esc.stop.prevent="moreMenuOpen = false">
@@ -2057,88 +2089,21 @@ watch(
             @change="onQrFileChange"
           />
         </div>
-        <!-- With no profiles the empty state carries the one solid 添加配置; the header add steps back (R1). -->
         <button
+          v-if="!profilesEmpty"
           type="button"
-          class="btn sm"
-          :class="[profilesEmpty ? 'tonal' : 'primary', { 'profiles-icon-action': compact }]"
+          class="btn primary sm"
+          :class="{ 'profiles-icon-action': compact }"
           data-testid="add-profile"
           :title="compact ? tr('添加') : undefined"
           :aria-label="compact ? tr('添加') : undefined"
           @click="store.adding.value = true"
         >
-          <Icon name="plus" :size="15" /><template v-if="!compact"> {{ tr('添加') }} </template></button>
+          <Icon name="plus" :size="15" /><template v-if="!compact"> {{ tr('添加') }} </template>
+        </button>
       </div>
+      <div v-else ref="customActions" class="head-actions" />
     </header>
-
-    <div
-      v-if="showCustomTabs || (activeTab === 'profiles' && (snap.profiles.length > 1 || profileQuery))"
-      class="profiles-nav-row"
-      data-testid="profiles-toolbar"
-    >
-      <div
-        v-if="showCustomTabs"
-        class="profiles-tabs"
-        role="tablist"
-        :aria-label="tr('配置视图切换')"
-        data-testid="profiles-tabs"
-      >
-        <button
-          type="button"
-          role="tab"
-          class="profiles-tab"
-          :class="{ active: activeTab === 'profiles' }"
-          :aria-selected="activeTab === 'profiles'"
-          data-testid="profiles-tab-subscriptions"
-          @click="activeTab = 'profiles'"
-        >
-          <span>{{ tr('订阅配置') }}</span>
-          <span class="profiles-tab-count mono">{{ snap.profiles.length }}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="profiles-tab"
-          :class="{ active: activeTab === 'custom' }"
-          :aria-selected="activeTab === 'custom'"
-          data-testid="profiles-tab-custom"
-          @click="activeTab = 'custom'"
-        >
-          <span>{{ tr('自建节点') }}</span>
-          <span class="profiles-tab-count mono">{{ store.customNodes.value.nodes.length }}</span>
-        </button>
-      </div>
-
-      <div
-        v-if="activeTab === 'profiles' && (snap.profiles.length > 1 || profileQuery)"
-        class="profiles-search-wrap"
-      >
-        <div class="search profiles-search">
-          <Icon name="search" :size="15" />
-          <input
-            v-model="profileQuery"
-            type="search"
-            :placeholder="tr('筛选配置名称或域名')"
-            data-testid="profile-search"
-            data-page-search
-          />
-          <kbd v-if="!compact && !profileQuery" class="search-kbd" aria-hidden="true">/</kbd>
-          <button
-            v-if="profileQuery"
-            type="button"
-            class="icon-btn sm"
-            :aria-label="tr('清空筛选')"
-            data-testid="clear-profile-search"
-            @click="profileQuery = ''"
-          >
-            <Icon name="x" :size="14" />
-          </button>
-        </div>
-        <span v-if="profileNeedle && filteredProfiles.length > 0" class="toolbar-count small" data-testid="profile-match-count" aria-live="polite">
-          {{ tr('匹配 {0} / {1}', { 0: filteredProfiles.length, 1: ordered.length }) }}
-        </span>
-      </div>
-    </div>
 
     <template v-if="activeTab === 'profiles'">
 
@@ -2299,7 +2264,7 @@ watch(
       :description="tr('添加机场订阅链接，或导入本地 Clash / Mihomo 配置文件。')"
     >
       <template #action>
-        <button type="button" class="btn primary sm" @click="store.adding.value = true"><Icon name="plus" :size="15" /> {{ tr('添加配置') }}</button>
+        <button type="button" class="btn primary sm" data-testid="add-profile" @click="store.adding.value = true"><Icon name="plus" :size="15" /> {{ tr('添加配置') }}</button>
       </template>
     </EmptyState>
     <EmptyState
@@ -2317,7 +2282,7 @@ watch(
 
     <div v-else-if="filteredProfiles.length" class="profile-grid" :class="{ single: filteredProfiles.length === 1 }">
       <article
-        v-for="profile in filteredProfiles"
+        v-for="{ profile, source, status } in profileRows"
         :key="profile.id"
         class="card profile"
         :class="{
@@ -2328,8 +2293,10 @@ watch(
         }"
         :draggable="canReorderProfiles"
         :data-profile="profile.id"
+        :aria-labelledby="'profile-name-' + profile.id"
         tabindex="0"
         :aria-current="profile.current ? 'true' : undefined"
+        :aria-busy="store.busy[`enable:${profile.id}`] || undefined"
         @click="onCardClick(profile)"
         @keydown="onCardKeydown($event, profile)"
         @contextmenu="openProfileContextMenu($event, profile)"
@@ -2339,109 +2306,93 @@ watch(
         @dragend="onProfileDragEnd"
       >
         <header class="profile-head">
-          <span class="sub-icon"><Icon :name="profile.kind === 'composite' ? 'layers' : profile.kind === 'local' ? 'file' : 'link'" /></span>
-          <div class="grow min0">
+          <Icon
+            class="profile-kind"
+            :name="profile.kind === 'composite' ? 'layers' : profile.kind === 'local' ? 'file' : 'link'"
+            :size="19"
+            aria-hidden="true"
+          />
+          <div class="profile-identity min0">
             <div class="profile-name">
-              <strong :title="profile.name">{{ profile.name }}</strong>
+              <strong :id="'profile-name-' + profile.id" :title="profile.name">{{ profile.name }}</strong>
               <span v-if="profile.current" class="profile-active-tag">{{ tr('使用中') }}</span>
-              <span v-else class="profile-switch-hint" data-testid="profile-switch-hint" aria-hidden="true">{{ tr('点击启用') }}</span>
+              <span v-else-if="store.busy[`enable:${profile.id}`]" role="status">
+                <span class="spinner xs" aria-hidden="true" />
+                <span class="sr-only">{{ tr('正在启用') }}</span>
+              </span>
+              <span v-else class="profile-switch-hint" data-testid="profile-switch-hint" aria-hidden="true">{{ tr('启用') }}</span>
             </div>
-            <p class="profile-source ellipsis" data-testid="profile-source">
-              {{ profileSubtitle(profile) }}
-            </p>
+            <div class="profile-meta">
+              <span class="profile-source ellipsis" :title="source" data-testid="profile-source">{{ source }}</span>
+              <span
+                v-if="status"
+                class="profile-status"
+                :class="{
+                  'text-error': status.id === 'failed' || status.id === 'override',
+                  'text-ok': status.id === 'success',
+                }"
+                :data-status="status.id"
+                :data-update-state="status.id === 'updating' || status.id === 'success' ? status.id : undefined"
+                aria-live="polite"
+                data-testid="profile-status"
+              >{{ status.label }}</span>
+            </div>
           </div>
-          <span
-            v-if="profileStatus(profile)"
-            class="profile-status"
-            :class="profileStatus(profile)!.tone === 'accent' ? 'plain-tag' : ['tag', 'sm', profileStatus(profile)!.tone]"
-            :data-status="profileStatus(profile)!.id"
-            data-testid="profile-status"
-          >{{ profileStatus(profile)!.label }}</span>
-          <span v-if="store.busy[`enable:${profile.id}`]" class="spinner sm" />
-          <button
-            v-if="profile.kind === 'subscription'"
-            type="button"
-            class="icon-btn"
-            :title="store.busy[`update:${profile.id}`] ? tr('更新中') : tr('更新订阅')"
-            :aria-label="store.busy[`update:${profile.id}`] ? tr('更新中') : tr('更新订阅')"
-            :aria-busy="store.busy[`update:${profile.id}`] || undefined"
-            :disabled="store.busy[`update:${profile.id}`]"
-            @click.stop="store.update(profile.id)"
-          >
-            <span v-if="store.busy[`update:${profile.id}`]" class="spinner sm" aria-hidden="true" />
-            <Icon v-else name="refresh" />
-          </button>
-          <button
-            v-else-if="profile.kind === 'composite'"
-            type="button"
-            class="icon-btn"
-            :title="store.busy[`composite:resync:${profile.id}`] ? tr('更新中') : tr('重新合成')"
-            :aria-label="tr('重新合成')"
-            :aria-busy="store.busy[`composite:resync:${profile.id}`] || undefined"
-            :disabled="store.busy[`composite:resync:${profile.id}`]"
-            :data-testid="`resync-composite-${profile.id}`"
-            @click.stop="store.resyncCompositeProfile(profile.id)"
-          >
-            <span v-if="store.busy[`composite:resync:${profile.id}`]" class="spinner sm" aria-hidden="true" />
-            <Icon v-else name="refresh" />
-          </button>
-          <div class="menu-anchor" @click.stop @keydown.esc.stop.prevent="closeProfileMenu(true)">
+          <div class="profile-actions">
             <button
+              v-if="profile.kind === 'subscription'"
               type="button"
               class="icon-btn"
-              :aria-label="tr('更多操作')"
-              aria-haspopup="menu"
-              :aria-expanded="menuFor === profile.id"
-              :data-menu-trigger="profile.id"
-              @click="menuFor = menuFor === profile.id ? null : profile.id"
+              :title="store.busy[`update:${profile.id}`] ? tr('更新中') : tr('更新订阅')"
+              :aria-label="store.busy[`update:${profile.id}`] ? tr('更新中') : tr('更新订阅')"
+              :aria-describedby="'profile-name-' + profile.id"
+              :aria-busy="store.busy[`update:${profile.id}`] || undefined"
+              :disabled="store.busy[`update:${profile.id}`]"
+              @click.stop="store.update(profile.id)"
             >
-              <Icon name="more" />
+              <span v-if="store.busy[`update:${profile.id}`]" class="spinner sm" aria-hidden="true" />
+              <Icon v-else name="refresh" />
             </button>
-            <Menu
-              :open="menuFor === profile.id"
-              :items="menuItems(profile)"
-              :info="profileInfo(profile)"
-              :label="tr('配置操作')"
-              @select="(item) => selectMenuItem(profile, item)"
-              @close="closeProfileMenu(false)"
-            />
+            <button
+              v-else-if="profile.kind === 'composite'"
+              type="button"
+              class="icon-btn"
+              :title="store.busy[`composite:resync:${profile.id}`] ? tr('更新中') : tr('重新合成')"
+              :aria-label="tr('重新合成')"
+              :aria-describedby="'profile-name-' + profile.id"
+              :aria-busy="store.busy[`composite:resync:${profile.id}`] || undefined"
+              :disabled="store.busy[`composite:resync:${profile.id}`]"
+              :data-testid="`resync-composite-${profile.id}`"
+              @click.stop="store.resyncCompositeProfile(profile.id)"
+            >
+              <span v-if="store.busy[`composite:resync:${profile.id}`]" class="spinner sm" aria-hidden="true" />
+              <Icon v-else name="refresh" />
+            </button>
+            <div class="menu-anchor" @click.stop @keydown.esc.stop.prevent="closeProfileMenu(true)">
+              <button
+                type="button"
+                class="icon-btn"
+                :aria-label="tr('更多操作')"
+                aria-haspopup="menu"
+                :aria-expanded="menuFor === profile.id"
+                :aria-describedby="'profile-name-' + profile.id"
+                :data-menu-trigger="profile.id"
+                @click="menuFor = menuFor === profile.id ? null : profile.id"
+              >
+                <Icon name="more" />
+              </button>
+              <Menu
+                :open="menuFor === profile.id"
+                :items="menuItems(profile)"
+                :info="profileInfo(profile)"
+                :label="tr('配置操作')"
+                @select="(item) => selectMenuItem(profile, item)"
+                @close="closeProfileMenu(false)"
+              />
+            </div>
           </div>
         </header>
-
-        <div v-if="usagePercent(profile.used, profile.total) != null || profile.expire" class="usage">
-          <div v-if="usagePercent(profile.used, profile.total) != null" class="usage-bar">
-            <span
-              :style="{ width: `${(usagePercent(profile.used, profile.total) ?? 0) > 0 ? Math.max(usagePercent(profile.used, profile.total) ?? 0, 1.5) : 0}%` }"
-              :class="{
-                danger: (usagePercent(profile.used, profile.total) ?? 0) >= 98 || (Boolean(profile.expire) && daysLeft(profile.expire!) < 0),
-                warn: (usagePercent(profile.used, profile.total) ?? 0) > 85 && (usagePercent(profile.used, profile.total) ?? 0) < 98 && (!profile.expire || daysLeft(profile.expire) >= 0),
-              }"
-            />
-          </div>
-          <div class="usage-text small">
-            <span v-if="usagePercent(profile.used, profile.total) != null" class="mono">
-              {{ formatBytes(profile.used) }} / {{ formatBytes(profile.total) }}
-              <span v-if="profile.total != null && profile.used != null && profile.total > 0" class="muted"> {{ tr('· 剩 {0}', { 0: formatBytes(Math.max(0, profile.total - profile.used)) }) }}
-              </span>
-            </span>
-            <span v-else class="muted">{{ tr('不限流量') }}</span>
-            <span
-              v-if="profile.expire"
-              :class="{
-                'text-error': daysLeft(profile.expire) < 0,
-                'text-warn': daysLeft(profile.expire) >= 0 && daysLeft(profile.expire) <= 7,
-              }"
-            >
-              {{
-                daysLeft(profile.expire) < 0
-                  ? tr('已过期')
-                  : daysLeft(profile.expire) <= 14
-                    ? tr('{0} 到期 · 剩 {1} 天', { 0: formatDate(profile.expire), 1: daysLeft(profile.expire) })
-                    : tr('{0} 到期', { 0: formatDate(profile.expire) })
-              }}
-            </span>
-          </div>
-        </div>
+        <SubscriptionUsage :profile="profile" />
 
         <p
           v-if="profile.kind === 'composite' && profile.composite?.missing_members?.length"
@@ -2490,19 +2441,6 @@ watch(
             @click.stop="openYaml(profile, 'override')"
           > {{ tr('修改覆写') }} </button>
         </p>
-        <div
-          v-if="store.profileUpdates[profile.id]?.state === 'updating' || (store.profileUpdates[profile.id]?.state === 'success' && !recovery[profile.id]?.reason && !profile.override_error)"
-          class="profile-update small"
-          :data-update-state="store.profileUpdates[profile.id]?.state"
-          aria-live="polite"
-        >
-          <template v-if="store.profileUpdates[profile.id]?.state === 'updating'">
-            <span class="muted">{{ tr('更新中') }}</span>
-          </template>
-          <template v-else-if="store.profileUpdates[profile.id]?.state === 'success'">
-            <span class="text-ok"><Icon name="check" :size="13" /> {{ tr('已更新') }}</span>
-          </template>
-        </div>
       </article>
     </div>
 
@@ -2511,17 +2449,7 @@ watch(
         class="card custom-nodes-entry"
         data-testid="custom-nodes-entry"
       >
-        <div class="custom-entry-main grow min0">
-          <div class="custom-entry-icon" aria-hidden="true">
-            <Icon name="layers" :size="16" />
-          </div>
-          <div class="custom-entry-body grow min0">
-            <div class="custom-panel-title-row">
-              <h2>{{ t('customNodes.title') }}</h2>
-            </div>
-            <p class="muted small">{{ t('customNodes.subtitle') }}</p>
-          </div>
-        </div>
+        <h2 :title="t('customNodes.subtitle')">{{ tr('自建节点') }}</h2>
         <div class="custom-entry-actions">
           <button
             type="button"
@@ -2533,7 +2461,7 @@ watch(
           </button>
           <button
             type="button"
-            class="btn tonal sm"
+            class="btn ghost sm"
             data-testid="add-custom-node-entry"
             @click="openCustomImport()"
           >
@@ -2556,6 +2484,7 @@ watch(
     <CustomNodesPanel
       v-else
       :compact="compact"
+      :actions-host="customActions"
       @open-import="openCustomImport"
       @open-add="openCustomAdd"
       @open-edit="openCustomEdit"
@@ -3237,68 +3166,58 @@ watch(
           <span>{{ tr('订阅链接包含个人凭据或令牌，请勿向他人公开或截图外传') }}</span>
         </div>
 
-        <div class="sub-qr-url-card">
-          <div class="sub-qr-url-head">
-            <span class="pf-label">{{ tr('订阅链接') }}</span>
-            <button
-              type="button"
-              class="link-btn small"
-              data-testid="sub-qr-toggle-secret"
-              @click="qrShareRevealUrl = !qrShareRevealUrl"
-            >
-              <Icon :name="qrShareRevealUrl ? 'eye-off' : 'eye'" :size="13" />
-              {{ qrShareRevealUrl ? tr('隐藏敏感字段') : tr('显示敏感字段') }}
-            </button>
-          </div>
-          <p class="url-box mono small sub-qr-url-text" data-testid="sub-qr-url">
-            {{ qrShareRevealUrl ? qrShareProfile.source : redactSecretUrl(qrShareProfile.source) }}
-          </p>
-        </div>
-
-        <div v-if="!qrShareConfirmed" class="sub-qr-confirm-box">
-          <button
-            type="button"
-            class="btn primary"
-            data-testid="confirm-show-sub-qr"
-            @click="confirmShowSubQr"
-          >
-            <Icon name="grid" :size="14" />{{ tr('确认显示二维码') }}
-          </button>
-        </div>
-
-        <div v-else class="sub-qr-canvas-wrap" data-testid="sub-qr-result">
+        <div v-if="qrShareConfirmed" class="sub-qr-canvas-wrap" data-testid="sub-qr-result">
           <div v-if="qrShareLoading" class="muted small">
             <span class="spinner xs" aria-hidden="true" /> {{ tr('正在加载') }}
           </div>
           <p v-else-if="qrShareError" class="field-error small" role="alert">
             <Icon name="alert" :size="14" /> {{ qrShareError }}
           </p>
-          <div v-else-if="qrSharePath && qrShareSize > 0" class="sub-qr-frame">
-            <svg
-              class="sub-qr-svg"
-              :viewBox="`0 0 ${qrShareSize} ${qrShareSize}`"
-              role="img"
-              :aria-label="qrShareProfile.name"
-              shape-rendering="crispEdges"
-              data-testid="sub-share-qr-svg"
-            >
-              <rect width="100%" height="100%" fill="#ffffff" />
-              <path :d="qrSharePath" fill="#000000" />
-            </svg>
-          </div>
+          <QrPreview
+            v-else-if="qrSharePath && qrShareSize > 0"
+            :size="qrShareSize"
+            :path="qrSharePath"
+            :label="qrShareProfile.name"
+            data-testid="sub-share-qr-svg"
+          />
+        </div>
+
+        <div class="sub-qr-url">
+          <p class="mono small" data-testid="sub-qr-url">
+            <span class="sr-only">{{ tr('订阅链接') }}</span>
+            {{ qrShareRevealUrl ? qrShareProfile.source : redactSecretUrl(qrShareProfile.source) }}
+          </p>
+          <button
+            type="button"
+            class="icon-btn"
+            :aria-label="qrShareRevealUrl ? tr('隐藏敏感字段') : tr('显示敏感字段')"
+            :title="qrShareRevealUrl ? tr('隐藏敏感字段') : tr('显示敏感字段')"
+            :aria-pressed="qrShareRevealUrl"
+            data-testid="sub-qr-toggle-secret"
+            @click="qrShareRevealUrl = !qrShareRevealUrl"
+          >
+            <Icon :name="qrShareRevealUrl ? 'eye-off' : 'eye'" :size="16" />
+          </button>
         </div>
       </div>
       <template #footer>
-        <button type="button" class="btn ghost" @click="closeSubQrShare">{{ tr('关闭') }}</button>
         <button
           v-if="qrShareProfile"
           type="button"
-          class="btn primary"
+          class="btn"
+          :class="qrShareConfirmed ? 'primary' : 'ghost'"
           data-testid="sub-qr-copy-link"
           @click="copyLink(qrShareProfile)"
         >
-          <Icon name="copy" :size="14" />{{ tr('复制链接') }}
+          {{ tr('复制链接') }}
         </button>
+        <button
+          v-if="!qrShareConfirmed"
+          type="button"
+          class="btn primary"
+          data-testid="confirm-show-sub-qr"
+          @click="confirmShowSubQr"
+        >{{ tr('确认显示二维码') }}</button>
       </template>
     </Modal>
 
@@ -3722,144 +3641,14 @@ textarea.pf-input {
   margin: 2px 0;
 }
 
-/* ── Subscription cards (Unified Modern Flagship elevated cards) ── */
-.profile-grid {
-  gap: var(--row-gap);
-}
-
-.card.profile {
-  position: relative;
-  gap: calc(13px - var(--tighten));
-  padding: calc(16px - 2 * var(--tighten)) 17px;
-  border: 1px solid var(--card-border);
-  border-radius: var(--radius-card, 16px);
-  background: var(--card-bg);
-  box-shadow: var(--card-shadow), var(--card-highlight);
-  overflow: visible;
-  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
-}
-
-@media (hover: hover) {
-  .card.profile:hover:not(.current) {
-    border-color: var(--border-input);
-    box-shadow: var(--shadow-sm);
-  }
-}
-
-.card.profile.failed:not(.current) {
-  border-color: color-mix(in srgb, var(--poor) 38%, var(--card-border));
-  box-shadow: var(--card-shadow), var(--card-highlight);
-}
-
-.profile .sub-icon {
-  width: 24px;
-  height: 36px;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--text-3);
-}
-
-.profile .profile-name strong {
-  font-size: var(--type-title-3, 16.5px);
-  font-weight: 650;
-  letter-spacing: -0.015em;
-}
-
-.profile-source {
-  margin: 2px 0 0;
-  font-size: var(--type-footnote, 12.5px);
-  color: var(--text-3);
-}
-
-.profile-status {
-  flex: none;
-}
-
-.profile-head .icon-btn {
-  position: relative;
-  flex: none;
-  width: var(--icon-btn);
-  height: var(--icon-btn);
-  border-radius: var(--radius-control);
-  color: var(--text-2);
-}
-
-.profile-head .icon-btn:hover:not(:disabled) {
-  background: var(--hover);
-  color: var(--text);
-}
-
-:global(.compact .profile-head) {
-  gap: 8px;
-}
-
-:global(.compact .profile-head .icon-btn) {
-  width: 34px;
-  height: 34px;
-  min-width: 34px;
-  min-height: 34px;
-}
-
-:global(.compact .profile-head .icon-btn::after) {
-  content: '';
-  position: absolute;
-  inset: -5px;
-}
-
-.profile .usage {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.profile .usage-bar {
-  height: 6px;
-  border-radius: var(--radius-pill);
-  background: var(--control-track);
-}
-
-.profile .usage-bar span {
-  background: var(--flow-gradient);
-}
-
-.profile .usage-bar span.warn {
-  background: var(--flow-gradient-warn);
-}
-
-.profile .usage-bar span.danger {
-  background: var(--poor);
-}
-
-.profile .usage-text {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 6px 12px;
-  margin-top: 0;
-  font-size: var(--type-footnote, 12.5px);
-  font-variant-numeric: tabular-nums;
-}
-
-.profile .usage-text .text-warn {
-  color: var(--fair-ink);
-  font-weight: 620;
-}
-
-.profile .usage-text .text-error {
-  color: var(--poor-ink);
-  font-weight: 640;
-}
-
 .profile-inline-error {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   margin: 0;
-  padding: 8px 10px;
-  border-radius: var(--radius-control);
-  background: var(--poor-soft);
+  padding: 0;
+  overflow-wrap: anywhere;
 }
 
 .profile-inline-error strong {
@@ -3867,21 +3656,16 @@ textarea.pf-input {
   color: var(--text);
 }
 
-.profile-inline-error .btn,
-.profile-update .btn {
+.profile-inline-error .btn {
   flex: none;
   margin-left: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .card.profile,
   .pf-field,
   .pf-row,
   .pf-fold-chevron {
     transition: none;
-  }
-  .card.profile:hover:not(.current) {
-    transform: none;
   }
 }
 
@@ -3889,28 +3673,9 @@ textarea.pf-input {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 12px 15px;
-  border-radius: var(--radius-card);
-  border: 1px solid var(--card-border);
-  background: var(--card-bg);
+  padding: var(--space-2) 0;
   color: var(--text);
 }
-
-.profiles-refresh-banner.running {
-  border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
-  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
-}
-
-.profiles-refresh-banner.ok {
-  border-color: color-mix(in srgb, var(--good) 35%, var(--border));
-  background: color-mix(in srgb, var(--good) 8%, var(--surface));
-}
-
-.profiles-refresh-banner.warn {
-  border-color: color-mix(in srgb, var(--poor) 38%, var(--border));
-  background: color-mix(in srgb, var(--poor) 8%, var(--surface));
-}
-
 .profiles-refresh-row {
   display: flex;
   align-items: center;
@@ -4042,35 +3807,14 @@ textarea.pf-input {
 }
 
 /* Compact: title block and icon actions share one row; the title truncates first. */
-:global(.compact .page.profiles .page-head) {
-  flex-wrap: nowrap;
-  align-items: center;
-  column-gap: 10px;
-}
-
-:global(.compact .page.profiles .page-head > .min0) {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-:global(.compact .page.profiles .page-head .meta-line) {
-  flex-wrap: nowrap;
-  overflow: hidden;
-  white-space: nowrap;
-}
-
-:global(.compact .page.profiles .page-head .head-actions) {
-  flex: none;
-  flex-wrap: nowrap;
-  justify-content: flex-end;
-  gap: 6px;
-}
-
 :global(.compact .page.profiles .page-head .head-actions .btn) {
   min-width: var(--touch-min, 44px);
   min-height: var(--touch-min, 44px);
-  padding: 0;
   justify-content: center;
+}
+:global(.compact .profiles-icon-action),
+:global(.compact .profiles-more-btn) {
+  padding: 0;
 }
 
 .profiles-qr-error {
@@ -4154,53 +3898,25 @@ textarea.pf-input {
   gap: 12px;
 }
 
-.sub-qr-url-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.sub-qr-url-head {
+.sub-qr-url {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
+  color: var(--text-2);
 }
 
-.sub-qr-url-text {
+.sub-qr-url p {
+  flex: 1;
+  min-width: 0;
   margin: 0;
   word-break: break-all;
-}
-
-.sub-qr-confirm-box {
-  display: flex;
-  justify-content: center;
-  padding: 14px 10px;
-  border-radius: var(--radius-card);
-  border: 1px dashed var(--border-input);
-  background: var(--sunken);
+  max-height: 7em;
+  overflow-y: auto;
 }
 
 .sub-qr-canvas-wrap {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: 8px 0;
-}
-
-.sub-qr-frame {
-  padding: 10px;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
-  line-height: 0;
-}
-
-.sub-qr-svg {
-  width: 196px;
-  height: 196px;
-  display: block;
+  display: grid;
+  justify-items: center;
 }
 
 .composite-modal-members {

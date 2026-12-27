@@ -1,39 +1,26 @@
-<script setup lang="ts">import { tr } from '../lib/i18n'
-
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Ref } from 'vue'
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import EmptyState from '../components/EmptyState.vue'
+import HighlightText from '../components/HighlightText.vue'
 import Icon from '../components/Icon.vue'
 import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import type { MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import PageToolbar from '../components/PageToolbar.vue'
 import Segmented from '../components/Segmented.vue'
+import { tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
+import { useWindowedRows } from '../lib/ui/windowedRows'
 import type { AppMode, InstalledApp } from '../lib/types'
 
-const props = defineProps<{ compact?: boolean }>()
+defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
-const mobileBackBar = inject<Ref<boolean> | null>('mobileBackBar', null)
-const backBarTargetExists = ref(
-  typeof document !== 'undefined' && Boolean(document.getElementById('mobile-back-actions')),
-)
-watch(
-  () => [props.compact, mobileBackBar?.value] as const,
-  () => {
-    backBarTargetExists.value =
-      typeof document !== 'undefined' && Boolean(document.getElementById('mobile-back-actions'))
-  },
-  { flush: 'post' },
-)
-const useMobileBackActions = computed(() =>
-  Boolean(props.compact && mobileBackBar?.value && backBarTargetExists.value),
-)
 
-const MODES: { id: AppMode; label: string }[] = [
-  { id: 'exclude', get label() { return tr('绕过选中应用') } },
-  { id: 'include', get label() { return tr('仅代理选中应用') } },
-]
+const MODES = computed(() => [
+  { id: 'exclude' as const, label: tr('绕过所选应用'), accessibleLabel: tr('绕过选中应用') },
+  { id: 'include' as const, label: tr('仅代理所选应用'), accessibleLabel: tr('仅代理选中应用') },
+])
 
 // ── Drafts: each mode keeps its own list; edits commit in one batch ──
 const mode = ref<AppMode>(snap.value.app_mode)
@@ -43,6 +30,8 @@ const drafts = ref<Record<AppMode, Set<string>>>({
 })
 const selected = computed(() => drafts.value[mode.value])
 const saving = ref<'idle' | 'pending' | 'saved'>('idle')
+const saveStatus = computed(() => saving.value === 'pending' ? (snap.value.vpn ? tr('正在应用') : tr('正在保存')) : tr('已保存'))
+let savedTimer: ReturnType<typeof setTimeout> | undefined
 let commitTimer: ReturnType<typeof setTimeout> | null = null
 let revision = 0
 let pending = 0
@@ -53,6 +42,7 @@ const COMMIT_DELAY = 700
 
 function scheduleCommit(delay = COMMIT_DELAY) {
   revision++
+  clearTimeout(savedTimer)
   saving.value = 'pending'
   if (commitTimer) clearTimeout(commitTimer)
   commitTimer = setTimeout(() => void commit(), delay)
@@ -71,6 +61,7 @@ function commit() {
       if (version === revision) {
         if (result) {
           saving.value = 'saved'
+          if (!disposed) savedTimer = setTimeout(() => { saving.value = 'idle' }, 2000)
         } else {
           // Roll back unsaved draft to the authoritative snapshot so UI never drifts from kernel state.
           mode.value = snap.value.app_mode
@@ -93,6 +84,7 @@ function setMode(next: AppMode) {
   if (next === mode.value) return
   if (commitTimer) void commit()
   mode.value = next
+  if (!selected.value.size) onlySelected.value = false
   reorder()
   scheduleCommit(0)
 }
@@ -121,43 +113,32 @@ function reorder() {
 }
 watch([needle, showSystem, onlySelected], reorder)
 
-const visible = computed(() => {
+function matchesQuery(app: InstalledApp) {
   const term = needle.value
+  return !term || app.name.toLowerCase().includes(term) || app.package_name.toLowerCase().includes(term)
+}
+const hiddenSystemMatch = computed(() =>
+  !showSystem.value && !onlySelected.value && snap.value.installed.some((app) => app.system && matchesQuery(app)),
+)
+
+const visible = computed(() => {
   return snap.value.installed
     .filter((app) => !onlySelected.value || selected.value.has(app.package_name))
     .filter((app) => showSystem.value || !app.system || selected.value.has(app.package_name))
-    .filter((app) => !term || app.name.toLowerCase().includes(term) || app.package_name.toLowerCase().includes(term))
+    .filter(matchesQuery)
     .sort((a, b) => Number(pinned.value.has(b.package_name)) - Number(pinned.value.has(a.package_name)))
 })
-// Mount only the page viewport so app icon textures and DOM do not grow with scrolling.
+// Only the visible rows load app icons. Keep off-screen items reachable by Tab.
 const listElement = ref<HTMLElement | null>(null)
-const pageOffset = ref(0)
-const pageHeight = ref(600)
 const APP_ROW = 72
-let pageScroller: HTMLElement | null = null
-let scrollFrame = 0
-const rowStart = computed(() => Math.min(Math.max(0, Math.floor(pageOffset.value / APP_ROW) - 4), Math.max(0, visible.value.length - 1)))
-const rowEnd = computed(() => Math.min(visible.value.length, rowStart.value + Math.ceil(pageHeight.value / APP_ROW) + 8))
-const rendered = computed(() => visible.value.slice(rowStart.value, rowEnd.value))
-function measurePage() {
-  scrollFrame = 0
-  if (!listElement.value || !pageScroller) return
-  pageOffset.value = Math.max(0, pageScroller.getBoundingClientRect().top - listElement.value.getBoundingClientRect().top)
-  pageHeight.value = pageScroller.clientHeight || 600
-}
-function pageScroll() {
-  if (!scrollFrame) scrollFrame = requestAnimationFrame(measurePage)
-}
-watch(visible, () => void nextTick(measurePage))
-watch(listElement, (element) => {
-  pageScroller?.removeEventListener('scroll', pageScroll)
-  pageScroller = element?.closest<HTMLElement>('.main') ?? null
-  pageScroller?.addEventListener('scroll', pageScroll, { passive: true })
-  measurePage()
+const { rows: rendered, before, after, onTab } = useWindowedRows(visible, listElement, {
+  height: APP_ROW,
+  threshold: 24,
+  parent: '.main',
 })
 watch([needle, showSystem, onlySelected, mode], () => {
-  pageOffset.value = 0
-  if (pageScroller) pageScroller.scrollTop = 0
+  const scroller = listElement.value?.closest('.main')
+  if (scroller) scroller.scrollTop = 0
 })
 const systemCount = computed(() => snap.value.installed.filter((app) => app.system).length)
 
@@ -243,14 +224,12 @@ function resetAppFilters() {
 // ── Summary ──
 const summary = computed(() => {
   const count = selected.value.size
-  if (mode.value === 'include') return count ? tr('只有 {0} 个应用经过 VPN', { 0: count }) : tr('还没有选择应用，目前所有应用都经过 VPN')
-  return count ? tr('{0} 个应用绕过 VPN，其余都经过 VPN', { 0: count }) : tr('所有应用都经过 VPN')
+  if (!count) return mode.value === 'include'
+    ? tr('还没有选择应用，目前所有应用都经过 VPN')
+    : tr('所有应用都经过 VPN')
+  if (mode.value === 'include') return count === 1 ? tr('只有 1 个应用经过 VPN') : tr('只有 {0} 个应用经过 VPN', { 0: count })
+  return count === 1 ? tr('1 个应用绕过 VPN') : tr('{0} 个应用绕过 VPN', { 0: count })
 })
-const hint = computed(() =>
-  mode.value === 'include'
-    ? tr('适合只想让少数应用（如浏览器、Telegram）走代理')
-    : tr('适合银行、支付、游戏等需要直连的应用'),
-)
 
 // ── Icons: native bridge, loaded lazily as rows scroll into view ──
 const icons = shallowRef<Record<string, string>>({})
@@ -284,32 +263,19 @@ function observe(element: unknown) {
 }
 
 watch(rendered, (rows) => {
-  const keep = new Set(rows.map((row) => row.package_name))
-  icons.value = Object.fromEntries(Object.entries(icons.value).filter(([pkg]) => keep.has(pkg)))
+  if (!bridge) return
+  const keep = new Set(rows.map(({ item }) => item.package_name))
+  if (Object.keys(icons.value).some((pkg) => !keep.has(pkg))) {
+    icons.value = Object.fromEntries(Object.entries(icons.value).filter(([pkg]) => keep.has(pkg)))
+  }
   for (let i = iconQueue.length - 1; i >= 0; i--) {
     if (!keep.has(iconQueue[i])) iconQueue.splice(i, 1)
   }
 })
 
-const AVATAR_HUES = [210, 260, 160, 20, 330, 190, 40]
-function avatarHue(name: string): number {
-  let hash = 0
-  for (const char of name) hash = (hash * 31 + char.charCodeAt(0)) >>> 0
-  return AVATAR_HUES[hash % AVATAR_HUES.length]
-}
-
-onMounted(() => {
-  reorder()
-  pageScroller = listElement.value?.closest<HTMLElement>('.main') ?? null
-  pageScroller?.addEventListener('scroll', pageScroll, { passive: true })
-  window.addEventListener('resize', pageScroll)
-  measurePage()
-})
 onBeforeUnmount(() => {
   disposed = true
-  pageScroller?.removeEventListener('scroll', pageScroll)
-  window.removeEventListener('resize', pageScroll)
-  if (scrollFrame) cancelAnimationFrame(scrollFrame)
+  clearTimeout(savedTimer)
   if (iconTimer !== null) clearTimeout(iconTimer)
   iconQueue.length = 0
   icons.value = {}
@@ -333,63 +299,67 @@ watch(
 
 <template>
   <div class="page apps">
-    <Teleport v-if="useMobileBackActions && saving !== 'idle'" to="#mobile-back-actions">
-      <span class="muted small apps-saving" aria-live="polite" data-testid="apps-saving">
-        <span v-if="saving === 'pending'" class="spinner xs" aria-hidden="true" />
-        <Icon v-else name="check" :size="13" />
-        {{ saving === 'pending' ? (snap.vpn ? tr('正在应用') : tr('正在保存')) : tr('已保存') }}
-      </span>
-    </Teleport>
+    <LargeTitleHeader :title="tr('应用访问控制')" />
 
-    <LargeTitleHeader :title="tr('应用访问控制')">
-      <template #subtitle>
-        <span aria-live="polite" data-testid="apps-summary">{{ summary }}</span>
-      </template>
-      <template v-if="!useMobileBackActions && saving !== 'idle'" #actions>
-        <span class="muted small apps-saving" aria-live="polite" data-testid="apps-saving">
-          <span v-if="saving === 'pending'" class="spinner xs" aria-hidden="true" />
-          <Icon v-else name="check" :size="13" />
-          {{ saving === 'pending' ? (snap.vpn ? tr('正在应用') : tr('正在保存')) : tr('已保存') }}
-        </span>
-      </template>
-    </LargeTitleHeader>
+    <div class="apps-controls">
+      <section class="apps-mode">
+        <Segmented
+          :model-value="mode"
+          :options="MODES"
+          :label="tr('访问控制模式')"
+          block
+          data-testid="apps-mode"
+          @update:model-value="setMode"
+        />
+        <p class="muted small" aria-live="polite" data-testid="apps-summary">
+          {{ summary }}<span v-if="snap.vpn"> · {{ tr('修改后 VPN 会短暂重连') }}</span>
+        </p>
+      </section>
 
-    <section class="card apps-mode">
-      <Segmented :model-value="mode" :options="MODES" :label="tr('访问控制模式')" data-testid="apps-mode" @update:model-value="setMode" />
-      <p class="muted small">{{ hint }}{{ snap.vpn ? tr('；修改后 VPN 会短暂重连') : '' }}</p>
-    </section>
-
-    <PageToolbar
-      v-model="query"
-      class="apps-toolbar"
-      :placeholder="tr('搜索应用或包名')"
-      :count="needle ? `${visible.length}/${snap.installed.length}` : undefined"
-      :menu-items="menuItems"
-      :menu-label="tr('批量操作')"
-      search-test-id="apps-search"
-      @select="onMenu"
-    >
-      <template v-if="selected.size > 0 || onlySelected || systemCount" #filters>
-        <button
-          v-if="selected.size > 0 || onlySelected"
-          type="button"
-          class="chip-btn"
-          :class="{ active: onlySelected }"
-          :aria-pressed="onlySelected"
-          data-testid="apps-selected-filter"
-          @click="onlySelected = !onlySelected"
-        > {{ tr('已选') }} {{ selected.size }} </button>
-        <button
-          v-if="systemCount"
-          type="button"
-          class="chip-btn"
-          :class="{ active: showSystem }"
-          :aria-pressed="showSystem"
-          data-testid="apps-system"
-          @click="showSystem = !showSystem"
-        > {{ tr('系统应用') }} </button>
-      </template>
-    </PageToolbar>
+      <PageToolbar
+        v-model="query"
+        class="apps-toolbar"
+        :placeholder="compact ? tr('搜索') : tr('搜索应用或包名')"
+        :search-label="tr('搜索应用或包名')"
+        :hide-search="!snap.installed.length"
+        :count="needle ? String(visible.length) : undefined"
+        :menu-items="menuItems"
+        :menu-label="tr('批量操作')"
+        menu-in-back-bar
+        search-test-id="apps-search"
+        @select="onMenu"
+      >
+        <template v-if="saving !== 'idle'" #headerActions>
+          <span class="muted small apps-saving" role="status" data-testid="apps-saving" :title="saveStatus">
+            <span v-if="saving === 'pending'" class="spinner xs" aria-hidden="true" />
+            <Icon v-else name="check" :size="16" />
+            <span :class="{ 'sr-only': compact }">{{ saveStatus }}</span>
+          </span>
+        </template>
+        <template v-if="snap.installed.length" #actions>
+          <button
+            v-if="selected.size || onlySelected"
+            type="button"
+            class="chip-btn"
+            :class="{ active: onlySelected }"
+            :aria-pressed="onlySelected"
+            data-testid="apps-selected-filter"
+            @click="onlySelected = !onlySelected"
+          >{{ tr('已选') }}</button>
+          <button
+            v-if="systemCount"
+            type="button"
+            class="chip-btn"
+            :class="{ active: showSystem }"
+            :aria-label="tr('包含系统应用')"
+            :title="tr('包含系统应用')"
+            :aria-pressed="showSystem"
+            data-testid="apps-system"
+            @click="showSystem = !showSystem"
+          >{{ compact ? tr('系统') : tr('系统应用') }}</button>
+        </template>
+      </PageToolbar>
+    </div>
 
     <EmptyState
       v-if="!snap.installed.length"
@@ -403,17 +373,17 @@ watch(
       compact
       variant="no-match"
       :title="tr('没有匹配的应用')"
-      :description="onlySelected && !selected.size ? tr('当前模式下还没有选中的应用。') : tr('换一个关键词或筛选条件试试。')"
+      :description="onlySelected && !selected.size ? tr('当前模式下还没有选中的应用。') : undefined"
     >
       <template #action>
         <button v-if="onlySelected || query" type="button" class="btn ghost sm" data-testid="apps-reset-filters" @click="resetAppFilters">{{ tr('重置筛选') }}</button>
-        <button v-if="!showSystem && systemCount && !onlySelected" type="button" class="btn ghost sm" @click="showSystem = true">{{ tr('包含系统应用') }}</button>
+        <button v-if="hiddenSystemMatch" type="button" class="btn ghost sm" @click="showSystem = true">{{ tr('包含系统应用') }}</button>
       </template>
     </EmptyState>
 
-    <ul v-else ref="listElement" class="card list-card app-list" data-testid="app-list">
-      <li v-if="rowStart" aria-hidden="true" :style="{ height: `${rowStart * APP_ROW}px` }" />
-      <li v-for="app in rendered" :key="app.package_name">
+    <ul v-else ref="listElement" class="card list-card app-list" data-testid="app-list" @keydown.tab="onTab">
+      <li v-if="before" aria-hidden="true" :style="{ height: before + 'px' }" />
+      <li v-for="{ item: app, index } in rendered" :key="app.package_name" :data-window-index="index">
         <button
           :ref="observe"
           type="button"
@@ -421,21 +391,24 @@ watch(
           class="app-row"
           :aria-checked="selected.has(app.package_name)"
           :data-app="app.package_name"
+          :title="app.name + ' · ' + app.package_name"
           @click="toggle(app)"
         >
-          <img v-if="icons[app.package_name]" class="app-icon" :src="icons[app.package_name]" alt="" />
-          <span v-else class="app-icon letter" :style="{ '--hue': avatarHue(app.name) }" aria-hidden="true">{{ app.name.slice(0, 1).toUpperCase() }}</span>
+          <span v-if="bridge" class="app-icon" aria-hidden="true">
+            <img v-if="icons[app.package_name]" :src="icons[app.package_name]" alt="" />
+            <span v-else>{{ app.name.slice(0, 1).toUpperCase() }}</span>
+          </span>
           <span class="app-text">
             <span class="app-name-row">
-              <strong class="ellipsis">{{ app.name }}</strong>
-              <span v-if="app.system" class="plain-tag">{{ tr('系统') }}</span>
+              <strong class="ellipsis"><HighlightText :text="app.name" :query="query" /></strong>
+              <span v-if="app.system" class="muted small">{{ tr('系统') }}</span>
             </span>
-            <span class="muted small mono ellipsis">{{ app.package_name }}</span>
+            <span class="muted small ellipsis" dir="rtl"><bdi dir="ltr"><HighlightText :text="app.package_name" :query="query" /></bdi></span>
           </span>
           <span class="check-box" aria-hidden="true"><Icon v-if="selected.has(app.package_name)" name="check" :size="14" :stroke="2.6" /></span>
         </button>
       </li>
-      <li v-if="rowEnd < visible.length" aria-hidden="true" :style="{ height: `${(visible.length - rowEnd) * APP_ROW}px` }" />
+      <li v-if="after" aria-hidden="true" :style="{ height: after + 'px' }" />
     </ul>
 
     <Modal :open="Boolean(bulkConfirm)" :title="bulkConfirmTitle" @close="bulkConfirm = null">
@@ -457,13 +430,6 @@ watch(
 </template>
 
 <style scoped>
-.apps-saving {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  white-space: nowrap;
-}
-
 .app-name-row {
   display: flex;
   align-items: center;
@@ -475,10 +441,6 @@ watch(
 .app-name-row > strong {
   flex: 0 1 auto;
   min-width: 0;
-}
-
-:global(.apps-toolbar .chip-btn) {
-  height: 36px;
 }
 
 @media (hover: hover) {

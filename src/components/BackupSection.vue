@@ -207,11 +207,11 @@ function categoryLabel(category: BackupCategory): string {
 
 function categoryDiffSummaryText(cat: CategoryDiff): string {
   if (!cat.changed) return tr('无变更')
-  return tr('新增 {0} · 变更 {1} · 移除 {2}', {
-    0: cat.added.length,
-    1: cat.modified.length,
-    2: cat.removed.length,
-  })
+  return [
+    cat.added.length && tr('新增 {0}', { 0: cat.added.length }),
+    cat.modified.length && tr('变更 {0}', { 0: cat.modified.length }),
+    cat.removed.length && tr('已移除 {0} 项', { 0: cat.removed.length }),
+  ].filter(Boolean).join(' · ') || tr('有变更')
 }
 
 function toggleRestoreCategory(category: BackupCategory) {
@@ -225,6 +225,13 @@ function toggleRestoreCategory(category: BackupCategory) {
 function diffForCategory(summary: BackupDiffSummary | null | undefined, category: BackupCategory): CategoryDiff | null {
   return summary?.categories.find((item) => item.category === category) ?? null
 }
+
+// The full restore still includes all categories. Only omit unchanged rows from its preview.
+const restoreDiffRows = computed(() =>
+  BACKUP_CATEGORIES
+    .map((category) => ({ category, diff: diffForCategory(pendingDiff.value, category) }))
+    .filter(({ diff }) => restoreMode.value === 'selective' || diff?.changed || diff?.name_conflicts.length),
+)
 
 const restoreCategoryError = computed(() =>
   restoreMode.value === 'selective' && restoreCategories.value.length === 0
@@ -300,6 +307,12 @@ const listError = ref<string | null>(null)
 const uploaded = ref<string | null>(null)
 const remote = ref<RemoteBackup[]>([])
 const listed = ref(false)
+const RECENT_BACKUPS = 3
+const showAllRemote = ref(false)
+const visibleRemote = computed(() => showAllRemote.value ? remote.value : remote.value.slice(0, RECENT_BACKUPS))
+const uploadMissingFromList = computed(() =>
+  uploaded.value && !listing.value && !visibleRemote.value.some((item) => item.name === uploaded.value),
+)
 
 /**
  * One WebDAV dialog at a time: the account details, forgetting the account,
@@ -326,7 +339,7 @@ const dialogBusy = ref(false)
 const detailPassword = ref(false)
 const detailUnlockPassphrase = ref('')
 const showDetailUnlockPassphrase = ref(false)
-const hasAccount = computed(() => Boolean(savedAccount.value.url || savedAccount.value.username || savedAccount.value.password || form.value.url || form.value.username || form.value.password))
+const hasAccount = computed(() => Boolean(savedAccount.value.url || savedAccount.value.username || savedAccount.value.password))
 const draftDirty = computed(
   () =>
     form.value.url.trim() !== savedAccount.value.url.trim() ||
@@ -450,6 +463,9 @@ const syncOptionsSummary = computed(() => {
  * the input after a failed encrypted `use_remote` attempt so a rotated remote
  * passphrase can be entered directly.
  */
+const conflictDiffRows = computed(() =>
+  sync.value.conflict?.diff?.categories.filter((diff) => conflictMergeOpen.value || diff.changed || diff.name_conflicts.length) ?? [],
+)
 const conflictPassphraseRequired = computed(() =>
   Boolean(sync.value.conflict?.remote_encrypted && (!sync.value.passphrase_stored || !sync.value.encrypted)),
 )
@@ -490,18 +506,12 @@ const syncPhaseLabel = computed(() => {
   }
 })
 
-const syncPhaseClass = computed(() => {
-  if (sync.value.phase === 'conflict') return 'warn'
-  if (sync.value.phase === 'error') return 'bad'
-  return ''
-})
-
 const syncMasterDescription = computed(() => {
   if (!available.value && !sync.value.enabled) {
-    return tr('请先在上方配置并测试可用的 WebDAV 连接')
+    return tr('测试连接通过后可开启')
   }
-  if (sync.value.phase === 'conflict') {
-    return tr('检测到本机与云端同时变更，自动同步已暂停，请手动选择保留版本')
+  if (sync.value.phase === 'conflict' && sync.value.conflict) {
+    return undefined
   }
   if (sync.value.last_synced_ms) {
     return tr('上次同步：{0}（版本 r{1}）', {
@@ -510,7 +520,7 @@ const syncMasterDescription = computed(() => {
     })
   }
   if (sync.value.enabled) {
-    return tr('本机配置变更后自动去抖上传，并按周期检查云端更新')
+    return tr('本机变更后自动上传，定期检查云端更新')
   }
   return tr('开启后将在多设备间自动双向同步，不包含 WebDAV 密码、流量历史与本地快照')
 })
@@ -791,6 +801,7 @@ async function onFile(event: Event) {
 function startEditAccount() {
   form.value = { ...savedAccount.value }
   testError.value = null
+  uploaded.value = null
   showPassword.value = false
   editingAccount.value = true
 }
@@ -808,6 +819,7 @@ async function refreshList() {
   try {
     const items = await store.backend.listRemoteBackups()
     remote.value = items
+    if (items.length <= RECENT_BACKUPS) showAllRemote.value = false
     listed.value = true
     for (const item of items) {
       if (item.encrypted && !encryptedRemote.value[item.name]) {
@@ -870,6 +882,7 @@ async function confirmClearAccount(withCloud = false) {
     encryptedRemote.value = {}
     saveCachedEncryptedNames({})
     listed.value = false
+    showAllRemote.value = false
     listError.value = null
     dialog.value = null
     store.toast(withCloud ? t('backup.webdav.clearedWithCloud') : t('backup.webdav.cleared'), 'success')
@@ -1052,15 +1065,17 @@ async function restorePreviousWebdav(previous: WebdavSettings) {
 }
 
 async function onTest() {
-  if (testing.value) return
+  if (testing.value || !canTest.value) return
   testing.value = true
   testError.value = null
   const previous = { ...savedAccount.value }
   try {
     const saved = await store.backend.setWebdav(form.value.url, form.value.username, form.value.password)
     form.value.folder = saved.folder
+    if (!previous.available) savedAccount.value = { ...saved }
     const result = await store.backend.testWebdav()
     if (result.available) {
+      if (previous.url !== form.value.url || previous.username !== form.value.username) showAllRemote.value = false
       savedAccount.value = { ...form.value, folder: saved.folder, available: true }
       available.value = true
       testError.value = null
@@ -1090,10 +1105,11 @@ async function onTest() {
 }
 
 async function onUpload() {
-  if (uploading.value || !available.value || (editingAccount.value && draftDirty.value)) return
+  if (uploading.value || !available.value || editingAccount.value) return
   const resolved = resolveWritePassphrase('webdav')
   if (!resolved.ok) return
   uploading.value = true
+  uploaded.value = null
   testError.value = null
   try {
     const name = await store.backend.uploadBackup(resolved.passphrase)
@@ -1226,18 +1242,17 @@ async function submitDecrypt() {
 
 async function confirmRestore() {
   const target = pending.value
-  if (!target || restoring.value) return
-  if (restoreMode.value === 'selective' && restoreCategories.value.length === 0) return
+  if (!target || restoring.value || (target.kind === 'remote' && syncBusy.value)) return
+  if (restoreMode.value === 'selective' && (pendingDiffLoading.value || restoreCategoryError.value)) return
   restoring.value = true
   try {
     const categories = restoreMode.value === 'selective' ? [...restoreCategories.value] : undefined
     const profileConflict = restoreMode.value === 'selective' ? restoreProfileConflict.value : undefined
     if (target.kind === 'local') {
-      if (categories) {
-        await store.restoreBackup(target.text, target.passphrase, categories, profileConflict)
-      } else {
-        await store.restoreBackup(target.text, target.passphrase)
-      }
+      const restored = categories
+        ? await store.restoreBackup(target.text, target.passphrase, categories, profileConflict)
+        : await store.restoreBackup(target.text, target.passphrase)
+      if (!restored) return
     } else {
       const restored = await store.restoreRemoteBackup(target.name, target.passphrase, categories, profileConflict)
       if (!restored) return
@@ -1280,32 +1295,32 @@ function backupTitle(item: RemoteBackup): string {
 <template>
   <div class="settings-cols">
     <div class="settings-col">
-      <SettingsSection :title="t('backup.local.title')" data-testid="backup-settings">
-        <SettingsRow :title="t('backup.export')" :description="t('backup.local.detail')" setting="backup-file">
+      <SettingsSection :aria-label="t('backup.local.title')" data-testid="backup-settings">
+        <div class="srow backup-file-actions" data-setting="backup-file">
           <button
             type="button"
-            class="btn sm backup-row-btn"
+            class="btn sm tonal"
+            :title="t('backup.local.detail')"
             data-testid="backup-export"
             :disabled="exporting"
             @click="onExport"
           >
             <span v-if="exporting" class="spinner xs" aria-hidden="true" />
-            <Icon v-else name="download" :size="15" />{{ exporting ? t('backup.exporting') : t('backup.exportShort') }}
+            <Icon v-else name="download" :size="15" />{{ exporting ? t('backup.exporting') : t('backup.export') }}
           </button>
-        </SettingsRow>
-        <SettingsRow :title="t('backup.importTitle')" :description="t('backup.importDetail')">
           <button
             type="button"
-            class="btn sm backup-row-btn"
+            class="btn sm"
+            :title="t('backup.importDetail')"
             data-testid="backup-import"
             :disabled="restoring"
             @click="pickFile"
           >
-            <Icon name="upload" :size="15" />{{ t('backup.importShort') }}
+            <Icon name="upload" :size="15" />{{ t('backup.importTitle') }}
           </button>
-        </SettingsRow>
+        </div>
         <SettingsRow
-          :title="t('backup.encrypt.toggle')"
+          :title="tr('备份加密')"
           :description="t('backup.encrypt.hint')"
           data-testid="backup-encrypt-row"
         >
@@ -1365,9 +1380,9 @@ function backupTitle(item: RemoteBackup): string {
           </p>
         </div>
         <div v-if="exported || localError" class="srow srow-info backup-feedback-row">
-          <div v-if="exported" class="backup-banner ok small" data-testid="backup-exported">
+          <div v-if="exported" class="backup-banner ok small" role="status" data-testid="backup-exported">
             <Icon name="check" :size="14" />
-            <span class="ellipsis" :title="exported">{{ t('backup.exported', { path: exported }) }}</span>
+            <span class="backup-detail-value">{{ t('backup.exported', { path: exported }) }}</span>
             <button
               type="button"
               class="icon-btn xs"
@@ -1401,48 +1416,51 @@ function backupTitle(item: RemoteBackup): string {
       />
     </div>
     <div class="settings-col">
-      <SettingsSection title="WebDAV" :description="t('backup.webdav.detail')" data-testid="backup-webdav">
+      <SettingsSection title="WebDAV" data-testid="backup-webdav">
         <template #action>
           <span
-            class="plain-tag backup-status"
+            class="sr-only"
             aria-live="polite"
             data-testid="webdav-status"
           >{{ available ? t('backup.webdav.available') : t('backup.webdav.unavailable') }}</span>
+          <button
+            v-if="available && !editingAccount"
+            type="button"
+            class="btn ghost sm backup-edit"
+            data-testid="webdav-edit"
+            :disabled="uploading"
+            @click="startEditAccount"
+          >{{ t('backup.webdav.edit') }}</button>
         </template>
 
         <!-- Verified & collapsed: compact account summary + primary upload action above the fold. -->
         <div v-if="available && !editingAccount" class="srow backup-account-bar" data-setting="webdav" data-testid="webdav-summary">
-          <span class="backup-row-icon accent" aria-hidden="true"><Icon name="globe" :size="15" /></span>
-          <div class="srow-main">
-            <span class="srow-title ellipsis" :title="savedAccount.url">{{ endpointLabel }}</span>
-            <span v-if="savedAccount.username" class="srow-desc ellipsis">{{ savedAccount.username }}</span>
-          </div>
-          <div class="backup-summary-actions">
+          <button
+            type="button"
+            class="backup-account-details"
+            data-testid="webdav-details"
+            :title="t('backup.webdav.details')"
+            @click="openAccountDetails"
+          >
+            <span class="srow-main">
+              <span class="srow-title ellipsis" :title="endpointLabel">{{ endpointLabel }}</span>
+              <span v-if="savedAccount.username" class="srow-desc ellipsis">{{ savedAccount.username }}</span>
+              <span class="sr-only">{{ t('backup.webdav.details') }}</span>
+            </span>
+            <Icon name="chevron-right" :size="14" class="srow-chevron" />
+          </button>
+          <div class="backup-account-actions">
             <button
               type="button"
               class="btn sm"
-              data-testid="webdav-details"
-              @click="openAccountDetails"
-            >
-              <Icon name="info" :size="14" />{{ t('backup.webdav.details') }}
-            </button>
-            <button
-              type="button"
-              class="btn sm"
-              data-testid="webdav-edit"
-              @click="startEditAccount"
-            >
-              <Icon name="edit" :size="14" />{{ t('backup.webdav.edit') }}
-            </button>
-            <button
-              type="button"
-              class="btn sm primary"
+              :class="sync.phase === 'conflict' ? 'tonal' : 'primary'"
               data-testid="webdav-upload"
-              :disabled="uploading"
+              :aria-label="uploading ? t('backup.webdav.uploading') : t('backup.webdav.upload')"
+              :disabled="uploading || testing"
               @click="onUpload"
             >
               <span v-if="uploading" class="spinner xs" aria-hidden="true" />
-              <Icon v-else name="upload" :size="15" />{{ uploading ? t('backup.webdav.uploading') : t('backup.webdav.upload') }}
+              <Icon v-else name="upload" :size="15" />{{ uploading ? t('backup.webdav.uploading') : compact ? tr('上传') : t('backup.webdav.upload') }}
             </button>
           </div>
         </div>
@@ -1453,6 +1471,7 @@ function backupTitle(item: RemoteBackup): string {
             <span>{{ t('backup.webdav.url') }}</span>
             <input
               v-model.trim="form.url"
+              :disabled="testing"
               class="input"
               type="url"
               inputmode="url"
@@ -1468,6 +1487,7 @@ function backupTitle(item: RemoteBackup): string {
             <span>{{ t('backup.webdav.username') }}</span>
             <input
               v-model.trim="form.username"
+              :disabled="testing"
               class="input"
               type="text"
               spellcheck="false"
@@ -1482,6 +1502,7 @@ function backupTitle(item: RemoteBackup): string {
             <div class="input-with-action">
               <input
                 v-model="form.password"
+                :disabled="testing"
                 class="input"
                 :type="showPassword ? 'text' : 'password'"
                 autocomplete="current-password"
@@ -1506,10 +1527,7 @@ function backupTitle(item: RemoteBackup): string {
               <p v-if="testError" class="field-error small" role="alert" data-testid="webdav-error">
                 <Icon name="alert" :size="14" /><span>{{ testError }}</span>
               </p>
-              <p v-else-if="uploaded" class="backup-note ok small" data-testid="webdav-uploaded">
-                <Icon name="check" :size="14" /><span class="ellipsis">{{ t('backup.webdav.uploaded', { name: uploaded }) }}</span>
-              </p>
-              <p v-else-if="available && draftDirty" class="muted small">{{ tr('账号已修改，点击「测试连接」验证并保存，或取消修改') }}</p>
+              <p v-else-if="available && draftDirty" class="muted small">{{ tr('测试通过后保存修改') }}</p>
               <p v-else-if="!available" class="muted small">{{ t('backup.webdav.needTest') }}</p>
             </div>
             <div class="backup-actions">
@@ -1518,6 +1536,7 @@ function backupTitle(item: RemoteBackup): string {
                 type="button"
                 class="btn ghost sm danger-text"
                 data-testid="webdav-clear"
+                :disabled="testing"
                 @click="askClearAccount"
               >
                 <Icon name="trash" :size="14" />{{ t('backup.webdav.clear') }}
@@ -1527,37 +1546,26 @@ function backupTitle(item: RemoteBackup): string {
                 type="button"
                 class="btn ghost sm"
                 data-testid="webdav-collapse"
+                :disabled="testing"
                 @click="cancelEditAccount"
               >
                 {{ draftDirty ? tr('取消修改') : t('backup.webdav.done') }}
               </button>
               <button
-                type="button"
-                class="btn sm"
+                type="submit"
+                class="btn sm tonal"
                 data-testid="webdav-test"
                 :disabled="testing || !canTest"
-                @click="onTest"
               >
                 <span v-if="testing" class="spinner xs" aria-hidden="true" />
                 {{ testing ? t('backup.webdav.testing') : t('backup.webdav.test') }}
-              </button>
-              <button
-                type="button"
-                class="btn sm"
-                :class="{ primary: available && !draftDirty }"
-                data-testid="webdav-upload"
-                :disabled="!available || draftDirty || uploading"
-                @click="onUpload"
-              >
-                <span v-if="uploading" class="spinner xs" aria-hidden="true" />
-                <Icon v-else name="upload" :size="15" />{{ uploading ? t('backup.webdav.uploading') : t('backup.webdav.upload') }}
               </button>
             </div>
           </div>
         </form>
 
-        <!-- Inline status banner when summary bar is collapsed and user uploads or hits an error. -->
-        <div v-if="available && !editingAccount && (testError || uploaded)" class="srow srow-info backup-feedback-row" aria-live="polite">
+        <!-- Keep the upload receipt even if the server hasn't listed the new file yet. -->
+        <div v-if="available && !editingAccount && (testError || uploadMissingFromList)" class="srow srow-info backup-feedback-row" aria-live="polite">
           <p v-if="testError" class="field-error small backup-note" role="alert" data-testid="webdav-error">
             <Icon name="alert" :size="14" /><span>{{ testError }}</span>
           </p>
@@ -1567,12 +1575,12 @@ function backupTitle(item: RemoteBackup): string {
           </div>
         </div>
 
-        <div v-if="available && !encryptEnabled" class="srow srow-info backup-feedback-row">
+        <div v-if="available && !editingAccount && !encryptEnabled" class="srow srow-info backup-feedback-row">
           <p class="backup-note warn small" data-testid="webdav-plain-warning">
             <Icon name="alert" :size="14" /><span>{{ t('backup.encrypt.plainWarning') }}</span>
           </p>
         </div>
-        <div v-else-if="available && encryptEnabled" class="srow srow-info backup-feedback-row" data-testid="webdav-encrypt-status">
+        <div v-else-if="available && !editingAccount && encryptEnabled" class="srow srow-info backup-feedback-row" data-testid="webdav-encrypt-status">
           <div v-if="webdavEncryptError || encryptValidationError" class="backup-encrypt-inline">
             <p class="field-error small backup-note grow" role="alert" data-testid="webdav-encrypt-error">
               <Icon name="alert" :size="14" /><span>{{ webdavEncryptError || encryptValidationError }}</span>
@@ -1596,17 +1604,27 @@ function backupTitle(item: RemoteBackup): string {
         <template v-if="available || listed">
           <div class="srow backup-cloud-head">
             <div class="srow-main">
-              <span class="srow-title">
+              <button
+                v-if="remote.length > RECENT_BACKUPS"
+                type="button"
+                class="srow-title backup-list-toggle"
+                data-testid="webdav-show-all"
+                :aria-expanded="showAllRemote"
+                aria-controls="webdav-list"
+                @click="showAllRemote = !showAllRemote"
+              >
                 {{ t('backup.webdav.list') }}
-                <span v-if="listed && remote.length" class="backup-count">{{ remote.length }}</span>
-              </span>
+                <span class="backup-count">{{ remote.length }}</span>
+                <Icon name="chevron-down" :size="14" />
+              </button>
+              <span v-else class="srow-title">{{ t('backup.webdav.list') }}</span>
             </div>
             <button
               v-if="listed && remote.length"
               type="button"
               class="icon-btn sm danger-text"
               data-testid="webdav-delete-all"
-              :disabled="!available || listing"
+              :disabled="!available || listing || testing || uploading"
               :title="t('backup.webdav.deleteAll')"
               :aria-label="t('backup.webdav.deleteAll')"
               @click="askDeleteAll"
@@ -1617,7 +1635,7 @@ function backupTitle(item: RemoteBackup): string {
               type="button"
               class="icon-btn sm"
               data-testid="webdav-refresh"
-              :disabled="!available || listing"
+              :disabled="!available || listing || testing || uploading"
               :title="t('backup.webdav.refresh')"
               :aria-label="t('backup.webdav.refresh')"
               @click="refreshList"
@@ -1632,63 +1650,50 @@ function backupTitle(item: RemoteBackup): string {
             <span class="spinner xs" aria-hidden="true" />
             <span>{{ t('backup.webdav.loading') }}</span>
           </div>
-          <ul v-else-if="listed" class="backup-list" data-testid="webdav-list">
+          <ul v-else-if="listed && !listError" id="webdav-list" class="backup-list" data-testid="webdav-list">
             <li v-if="!remote.length" class="srow backup-empty">
               <div class="srow-main">
                 <span class="muted small">{{ t('backup.webdav.empty') }}</span>
-                <span class="backup-empty-hint">{{ t('backup.webdav.emptyHint') }}</span>
               </div>
             </li>
-            <li v-for="(item, index) in remote" :key="item.name" class="srow backup-row" data-testid="webdav-item">
-              <div class="backup-row-head">
-                <span class="backup-row-icon" :class="{ latest: index === 0 }" aria-hidden="true">
-                  <Icon :name="isRemoteEncrypted(item) ? 'lock' : 'file'" :size="15" />
-                </span>
-                <div class="srow-main">
-                  <span class="srow-title backup-item-title" :title="item.name">
+            <li v-for="(item, index) in visibleRemote" :key="item.name" class="srow backup-row" data-testid="webdav-item">
+              <button
+                type="button"
+                class="backup-row-head"
+                data-testid="webdav-item-details"
+                :disabled="testing"
+                :title="t('backup.webdav.backupDetails') + ' · ' + item.name"
+                @click="openBackupDetails(item)"
+              >
+                <span class="srow-main">
+                  <span class="srow-title backup-item-title">
+                    <Icon v-if="isRemoteEncrypted(item)" name="lock" :size="13" />
                     <span class="ellipsis">{{ backupTitle(item) }}</span>
-                    <span v-if="index === 0" class="srow-badge">{{ t('backup.webdav.latest') }}</span>
-                    <span v-if="isRemoteEncrypted(item)" class="srow-badge accent" data-testid="webdav-item-encrypted">{{ t('backup.encrypt.badge') }}</span>
+                    <span v-if="item.name === uploaded" class="backup-uploaded" role="status" data-testid="webdav-uploaded">
+                      <Icon name="check" :size="14" />
+                      <span class="sr-only">{{ t('backup.webdav.uploaded', { name: item.name }) }}</span>
+                    </span>
+                    <span v-if="index === 0" class="backup-count">{{ t('backup.webdav.latest') }}</span>
+                    <span v-if="isRemoteEncrypted(item)" class="sr-only" data-testid="webdav-item-encrypted">{{ t('backup.encrypt.badge') }}</span>
                   </span>
-                  <span class="srow-desc backup-item-meta" :title="item.name">
+                  <span class="srow-desc backup-item-meta">
                     <template v-if="item.modified">
                       <span>{{ formatModified(item.modified) }}</span>
                       <span v-if="!compact && formatExactTime(item.modified)" class="backup-item-exact"> · {{ formatExactTime(item.modified) }}</span>
                     </template>
-                    <template v-if="item.size != null">
-                      <template v-if="item.modified"> · </template>{{ formatSize(item.size) }}
-                    </template>
+                    <span v-if="item.size != null">{{ item.modified ? ' · ' : '' }}{{ formatSize(item.size) }}</span>
                   </span>
-                </div>
-              </div>
+                  <span class="sr-only">{{ t('backup.webdav.backupDetails') }} {{ item.name }}</span>
+                </span>
+                <Icon name="chevron-right" :size="14" class="srow-chevron" />
+              </button>
               <div class="backup-row-actions">
-                <div class="backup-row-tools">
-                  <button
-                    type="button"
-                    class="icon-btn sm"
-                    data-testid="webdav-item-details"
-                    :title="t('backup.webdav.backupDetails')"
-                    :aria-label="t('backup.webdav.backupDetails')"
-                    @click="openBackupDetails(item)"
-                  >
-                    <Icon name="info" :size="14" />
-                  </button>
-                  <button
-                    type="button"
-                    class="icon-btn sm danger-text"
-                    data-testid="webdav-item-delete"
-                    :title="t('backup.webdav.deleteBackup')"
-                    :aria-label="t('backup.webdav.deleteBackup')"
-                    @click="askDeleteBackup(item)"
-                  >
-                    <Icon name="trash" :size="14" />
-                  </button>
-                </div>
                 <button
                   type="button"
                   class="btn sm backup-row-btn"
                   data-testid="webdav-restore"
-                  :disabled="probingRestoreName === item.name || restoring || syncBusy"
+                  :aria-label="t('backup.webdav.restore') + ' ' + item.name"
+                  :disabled="Boolean(probingRestoreName) || restoring || testing || syncBusy"
                   @click="askRestore({ kind: 'remote', name: item.name, device: item.device, modified: item.modified, size: item.size, encrypted: isRemoteEncrypted(item) })"
                 >
                   <span v-if="probingRestoreName === item.name" class="spinner xs" aria-hidden="true" />
@@ -1701,25 +1706,24 @@ function backupTitle(item: RemoteBackup): string {
       </SettingsSection>
 
       <SettingsSection
-        :title="tr('WebDAV 自动云同步')"
-        :description="tr('定时双向同步配置、覆写库、规则与收藏，双端冲突自动暂停保护')"
+        :aria-label="tr('WebDAV 自动云同步')"
         data-testid="webdav-auto-sync-section"
       >
-        <template #action>
-          <span
-            class="backup-status"
-            :class="syncPhaseClass ? ['tag', syncPhaseClass] : 'plain-tag'"
-            aria-live="polite"
-            data-testid="webdav-sync-phase"
-          >{{ syncPhaseLabel }}</span>
-        </template>
-
         <SettingsRow
-          :title="tr('启用 WebDAV 自动同步')"
+          :title="tr('WebDAV 自动同步')"
           :description="syncMasterDescription"
           setting="webdav-auto-sync"
           data-testid="webdav-auto-sync-row"
         >
+          <span
+            class="small muted"
+            :class="{
+              'sr-only': (!sync.enabled && sync.phase === 'idle') || Boolean(sync.conflict || sync.last_error),
+              'field-error': sync.phase === 'error',
+            }"
+            aria-live="polite"
+            data-testid="webdav-sync-phase"
+          >{{ syncPhaseLabel }}</span>
           <Toggle
             :model-value="sync.enabled"
             :disabled="(!available && !sync.enabled) || syncBusy"
@@ -1759,23 +1763,13 @@ function backupTitle(item: RemoteBackup): string {
 
         <template v-if="sync.enabled">
           <SettingsRow
-            :title="tr('立即双向同步')"
-            :description="sync.local_dirty ? tr('检测到本机有未同步更改') : tr('立即比对本机与云端状态并执行同步')"
+            :title="sync.local_dirty ? tr('检测到本机有未同步更改') : tr('双向同步')"
             data-testid="webdav-sync-actions-row"
           >
             <div class="backup-summary-actions">
               <button
-                v-if="sync.phase === 'conflict' && sync.conflict"
                 type="button"
                 class="btn sm"
-                data-testid="webdav-sync-resolve-btn"
-                @click="openConflictModal"
-              >
-                {{ tr('处理冲突') }}
-              </button>
-              <button
-                type="button"
-                class="btn sm primary"
                 :disabled="!available || syncBusy || restoring"
                 data-testid="webdav-sync-now"
                 @click="onTriggerSyncNow"
@@ -1798,9 +1792,6 @@ function backupTitle(item: RemoteBackup): string {
               data-testid="webdav-sync-options-summary"
               @click="onSyncOptionsSummaryClick"
             >
-              <span class="sgroup-fold-icon" aria-hidden="true">
-                <Icon name="sliders" :size="15" />
-              </span>
               <div class="srow-main">
                 <span class="srow-title">{{ tr('同步选项') }}</span>
                 <span class="srow-desc">{{ syncOptionsSummary }}</span>
@@ -1929,40 +1920,23 @@ function backupTitle(item: RemoteBackup): string {
 
   <Modal
     :open="conflictModalOpen && Boolean(sync.conflict)"
-    :title="tr('解决 WebDAV 同步冲突')"
-    :subtitle="tr('本机与云端同时发生变更，请选择保留哪一侧版本')"
+    :title="tr('同步冲突')"
     :before-close="() => !syncBusy"
     @close="closeConflictModal"
   >
     <div v-if="sync.conflict" class="backup-confirm" data-testid="webdav-sync-conflict-modal">
-      <p class="small">{{ tr('为避免覆盖未同步更改，自动同步已暂停。请选择以本机版本覆盖云端，或采用云端版本。') }}</p>
-      <dl class="backup-detail-list">
-        <div>
-          <dt>{{ tr('云端设备') }}</dt>
-          <dd data-testid="webdav-conflict-device">{{ sync.conflict.remote_device || '—' }}</dd>
-        </div>
-        <div>
-          <dt>{{ tr('云端版本') }}</dt>
-          <dd class="mono" data-testid="webdav-conflict-rev">r{{ sync.conflict.remote_rev }}</dd>
-        </div>
-        <div>
-          <dt>{{ tr('云端文件') }}</dt>
-          <dd>
-            <span class="mono backup-detail-value">{{ sync.conflict.remote_file }}</span>
-            <span v-if="sync.conflict.remote_encrypted" class="srow-badge accent">{{ t('backup.encrypt.badge') }}</span>
-          </dd>
-        </div>
-        <div>
-          <dt>{{ tr('更新时间') }}</dt>
-          <dd>{{ formatCreated(sync.conflict.remote_updated_ms) }}</dd>
-        </div>
-        <div>
-          <dt>{{ tr('内容指纹') }}</dt>
-          <dd class="mono small">
-            {{ tr('本机') }} {{ sync.conflict.local_hash.slice(0, 8) }} · {{ tr('云端') }} {{ sync.conflict.remote_hash.slice(0, 8) }}
-          </dd>
-        </div>
-      </dl>
+      <p class="small">{{ tr('本机与云端均已修改，同步已暂停。请选择要保留的版本。') }}</p>
+      <div class="backup-confirm-head small">
+        <span class="muted">{{ tr('云端设备') }}</span>
+        <strong data-testid="webdav-conflict-device">{{ sync.conflict.remote_device || '—' }}</strong>
+        <span class="mono" data-testid="webdav-conflict-rev">
+          <span class="sr-only">{{ tr('云端版本') }}</span>r{{ sync.conflict.remote_rev }}
+        </span>
+        <span class="muted">
+          <span class="sr-only">{{ tr('更新时间') }}</span>{{ formatCreated(sync.conflict.remote_updated_ms) }}
+        </span>
+        <span v-if="sync.conflict.remote_encrypted">{{ t('backup.encrypt.badge') }}</span>
+      </div>
 
       <div v-if="sync.conflict.diff" class="backup-diff-box" data-testid="webdav-conflict-diff">
         <div class="backup-diff-head">
@@ -1971,14 +1945,17 @@ function backupTitle(item: RemoteBackup): string {
             type="button"
             class="btn ghost sm"
             data-testid="webdav-conflict-toggle-merge"
+            :aria-expanded="conflictMergeOpen"
+            :disabled="syncBusy"
             @click="conflictMergeOpen = !conflictMergeOpen"
           >
-            {{ tr('按分类合并') }}
+            {{ conflictMergeOpen ? tr('取消合并') : tr('按分类合并') }}
           </button>
         </div>
-        <ul class="backup-diff-list">
+        <p v-if="!sync.conflict.diff.has_changes && !conflictDiffRows.length" class="muted small">{{ tr('所有分类均无变更') }}</p>
+        <ul v-else class="backup-diff-list">
           <li
-            v-for="cat in sync.conflict.diff.categories"
+            v-for="cat in conflictDiffRows"
             :key="cat.category"
             class="backup-diff-row"
             :data-testid="`webdav-conflict-diff-${cat.category}`"
@@ -1995,6 +1972,8 @@ function backupTitle(item: RemoteBackup): string {
                 type="button"
                 class="chip-btn"
                 :class="{ active: conflictMergeChoices[cat.category] === 'local' }"
+                :aria-pressed="conflictMergeChoices[cat.category] === 'local'"
+                :disabled="syncBusy"
                 :data-testid="`conflict-cat-${cat.category}-local`"
                 @click="setConflictCategorySource(cat.category, 'local')"
               >{{ tr('保留本机') }}</button>
@@ -2002,6 +1981,8 @@ function backupTitle(item: RemoteBackup): string {
                 type="button"
                 class="chip-btn"
                 :class="{ active: conflictMergeChoices[cat.category] === 'remote' }"
+                :aria-pressed="conflictMergeChoices[cat.category] === 'remote'"
+                :disabled="syncBusy"
                 :data-testid="`conflict-cat-${cat.category}-remote`"
                 @click="setConflictCategorySource(cat.category, 'remote')"
               >{{ tr('采用云端') }}</button>
@@ -2019,6 +2000,8 @@ function backupTitle(item: RemoteBackup): string {
               type="button"
               class="chip-btn"
               :class="{ active: conflictProfilePolicy === 'overwrite' }"
+              :aria-pressed="conflictProfilePolicy === 'overwrite'"
+              :disabled="syncBusy"
               data-testid="conflict-policy-overwrite"
               @click="conflictProfilePolicy = 'overwrite'"
             >{{ tr('覆盖同名配置') }}</button>
@@ -2026,12 +2009,20 @@ function backupTitle(item: RemoteBackup): string {
               type="button"
               class="chip-btn"
               :class="{ active: conflictProfilePolicy === 'keep_copy' }"
+              :aria-pressed="conflictProfilePolicy === 'keep_copy'"
+              :disabled="syncBusy"
               data-testid="conflict-policy-keep-copy"
               @click="conflictProfilePolicy = 'keep_copy'"
             >{{ tr('保留本机并另存副本') }}</button>
           </div>
         </div>
       </div>
+
+      <details class="backup-file-info small">
+        <summary>{{ tr('云端文件和内容指纹') }}</summary>
+        <p class="mono backup-detail-value">{{ sync.conflict.remote_file }}</p>
+        <p class="mono">{{ tr('本机') }} {{ sync.conflict.local_hash.slice(0, 8) }} · {{ tr('云端') }} {{ sync.conflict.remote_hash.slice(0, 8) }}</p>
+      </details>
 
       <label
         v-if="showConflictPassphraseField"
@@ -2069,7 +2060,8 @@ function backupTitle(item: RemoteBackup): string {
       </p>
     </div>
     <template #footer>
-      <button type="button" class="btn ghost" :disabled="syncBusy" @click="closeConflictModal">
+      <button type="button" class="btn ghost"
+ :disabled="syncBusy" @click="closeConflictModal">
         {{ t('backup.confirm.cancel') }}
       </button>
       <span class="grow" />
@@ -2162,7 +2154,7 @@ function backupTitle(item: RemoteBackup): string {
       <div>
         <dt>{{ t('backup.webdav.state') }}</dt>
         <dd>
-          <span class="plain-tag">{{ available ? t('backup.webdav.available') : t('backup.webdav.unavailable') }}</span>
+          {{ available ? t('backup.webdav.available') : t('backup.webdav.unavailable') }}
         </dd>
       </div>
       <div v-if="listed">
@@ -2178,7 +2170,6 @@ function backupTitle(item: RemoteBackup): string {
       <button type="button" class="btn" data-testid="webdav-detail-edit" @click="editFromDetails">
         <Icon name="edit" :size="14" />{{ t('backup.webdav.edit') }}
       </button>
-      <button type="button" class="btn primary" @click="closeDialog">{{ t('backup.webdav.close') }}</button>
     </template>
   </Modal>
 
@@ -2197,7 +2188,8 @@ function backupTitle(item: RemoteBackup): string {
       </p>
     </div>
     <template #footer>
-      <button type="button" class="btn ghost" :disabled="dialogBusy" @click="closeDialog">{{ t('backup.confirm.cancel') }}</button>
+      <button type="button" class="btn ghost"
+ :disabled="dialogBusy" @click="closeDialog">{{ t('backup.confirm.cancel') }}</button>
       <span class="grow" />
       <button
         v-if="savedAccount.folder"
@@ -2209,7 +2201,8 @@ function backupTitle(item: RemoteBackup): string {
       >
         {{ t('backup.webdav.clearWithCloud') }}
       </button>
-      <button type="button" class="btn" data-testid="webdav-clear-confirm" :disabled="dialogBusy" @click="confirmClearAccount(false)">
+      <button type="button" class="btn" data-testid="webdav-clear-confirm"
+ :disabled="dialogBusy" @click="confirmClearAccount(false)">
         <span v-if="dialogBusy" class="spinner xs" aria-hidden="true" />{{ t('backup.webdav.clearOnly') }}
       </button>
     </template>
@@ -2300,8 +2293,7 @@ function backupTitle(item: RemoteBackup): string {
           <ul class="backup-profile-list" data-testid="webdav-detail-profiles">
             <li v-if="!dialog.detail.profiles.length" class="muted small">{{ t('backup.webdav.noProfiles') }}</li>
             <li v-for="(entry, index) in dialog.detail.profiles" :key="index" class="small">
-              <Icon :name="entry.kind === 'subscription' ? 'globe' : 'file'" :size="13" />
-              <span class="ellipsis">{{ entry.name }}</span>
+              <span class="backup-detail-value grow">{{ entry.name }}</span>
               <span class="muted">{{ entry.kind === 'subscription' ? t('backup.webdav.kindSubscription') : t('backup.webdav.kindLocal') }}</span>
               <span v-if="entry.active" class="srow-badge">{{ t('backup.webdav.activeProfile') }}</span>
             </li>
@@ -2315,7 +2307,6 @@ function backupTitle(item: RemoteBackup): string {
           <Icon name="trash" :size="14" />{{ t('backup.webdav.delete') }}
         </button>
         <span class="grow" />
-        <button type="button" class="btn ghost" @click="closeDialog">{{ t('backup.webdav.close') }}</button>
         <button
           type="button"
           class="btn primary"
@@ -2339,7 +2330,7 @@ function backupTitle(item: RemoteBackup): string {
       <p>{{ t('backup.webdav.deleteBody') }}</p>
       <div class="backup-confirm-card" data-testid="webdav-delete-file">
         <p class="backup-confirm-file small">
-          <Icon name="file" :size="14" /><span class="ellipsis mono" :title="dialog.item.name">{{ dialog.item.name }}</span>
+          <span class="backup-detail-value mono" :title="dialog.item.name">{{ dialog.item.name }}</span>
         </p>
       </div>
       <p v-if="dialog.error" class="field-error small backup-note" role="alert" data-testid="webdav-delete-error">
@@ -2347,8 +2338,10 @@ function backupTitle(item: RemoteBackup): string {
       </p>
     </div>
     <template #footer>
-      <button type="button" class="btn ghost" :disabled="dialogBusy" @click="closeDialog">{{ t('backup.confirm.cancel') }}</button>
-      <button type="button" class="btn danger" data-testid="webdav-delete-confirm" :disabled="dialogBusy" @click="confirmDeleteBackup">
+      <button type="button" class="btn ghost"
+ :disabled="dialogBusy" @click="closeDialog">{{ t('backup.confirm.cancel') }}</button>
+      <button type="button" class="btn danger" data-testid="webdav-delete-confirm"
+ :disabled="dialogBusy" @click="confirmDeleteBackup">
         <span v-if="dialogBusy" class="spinner xs" aria-hidden="true" />{{ dialogBusy ? t('backup.webdav.deleting') : t('backup.webdav.delete') }}
       </button>
     </template>
@@ -2373,8 +2366,10 @@ function backupTitle(item: RemoteBackup): string {
       </p>
     </div>
     <template #footer>
-      <button type="button" class="btn ghost" :disabled="dialogBusy" @click="closeDialog">{{ t('backup.confirm.cancel') }}</button>
-      <button type="button" class="btn danger" data-testid="webdav-delete-all-confirm" :disabled="dialogBusy" @click="confirmDeleteAll">
+      <button type="button" class="btn ghost"
+ :disabled="dialogBusy" @click="closeDialog">{{ t('backup.confirm.cancel') }}</button>
+      <button type="button" class="btn danger" data-testid="webdav-delete-all-confirm"
+ :disabled="dialogBusy" @click="confirmDeleteAll">
         <span v-if="dialogBusy" class="spinner xs" aria-hidden="true" />{{ dialogBusy ? t('backup.webdav.deleting') : t('backup.webdav.deleteAll') }}
       </button>
     </template>
@@ -2392,10 +2387,10 @@ function backupTitle(item: RemoteBackup): string {
         <div class="backup-confirm-head small">
           <span class="srow-badge">{{ decryptPrompt.kind === 'remote' ? t('backup.confirm.sourceRemote') : t('backup.confirm.sourceLocal') }}</span>
           <span class="srow-badge accent">{{ t('backup.encrypt.badge') }}</span>
-          <span v-if="decryptPrompt.detail?.device" class="backup-confirm-device ellipsis">{{ decryptPrompt.detail.device }}</span>
+          <span v-if="decryptPrompt.detail?.device" class="backup-confirm-device">{{ decryptPrompt.detail.device }}</span>
         </div>
         <p class="backup-confirm-file small">
-          <Icon name="file" :size="14" /><span class="ellipsis mono" :title="decryptPrompt.name">{{ t('backup.confirm.file', { name: decryptPrompt.name }) }}</span>
+          <span class="backup-detail-value mono" :title="decryptPrompt.name">{{ t('backup.confirm.file', { name: decryptPrompt.name }) }}</span>
         </p>
       </div>
       <label class="field">
@@ -2425,7 +2420,8 @@ function backupTitle(item: RemoteBackup): string {
       </p>
     </form>
     <template #footer>
-      <button type="button" class="btn ghost" data-testid="backup-decrypt-cancel" :disabled="decrypting" @click="closeDecryptPrompt">
+      <button type="button" class="btn ghost" data-testid="backup-decrypt-cancel"
+ :disabled="decrypting" @click="closeDecryptPrompt">
         {{ t('backup.confirm.cancel') }}
       </button>
       <button
@@ -2443,17 +2439,19 @@ function backupTitle(item: RemoteBackup): string {
 
   <Modal :open="Boolean(pending)" :title="t('backup.confirm.title')" :before-close="() => !restoring" @close="pending = null">
     <div v-if="pending" class="backup-confirm">
-      <p>{{ t('backup.confirm.body') }}</p>
+      <p aria-live="polite" data-testid="backup-confirm-scope">
+        {{ restoreMode === 'full' ? t('backup.confirm.body') : tr('只恢复所选分类。已连接时会重新连接。') }}
+      </p>
       <div class="backup-confirm-card" data-testid="backup-confirm-file">
         <div class="backup-confirm-head small">
           <span class="srow-badge">{{ pending.kind === 'remote' ? t('backup.confirm.sourceRemote') : t('backup.confirm.sourceLocal') }}</span>
           <span v-if="pending.encrypted" class="srow-badge accent" data-testid="backup-confirm-encrypted">{{ t('backup.encrypt.badge') }}</span>
-          <span v-if="pending.kind === 'remote' && pending.device" class="backup-confirm-device ellipsis">{{ pending.device }}</span>
+          <span v-if="pending.kind === 'remote' && pending.device" class="backup-confirm-device">{{ pending.device }}</span>
           <span v-if="pending.kind === 'remote' && pending.modified" class="muted">{{ formatModified(pending.modified) }}</span>
           <span v-if="pending.kind === 'remote' && pending.size != null" class="muted">{{ formatSize(pending.size) }}</span>
         </div>
         <p class="backup-confirm-file small">
-          <Icon name="file" :size="14" /><span class="ellipsis mono" :title="pending.name">{{ t('backup.confirm.file', { name: pending.name }) }}</span>
+          <span class="backup-detail-value mono" :title="pending.name">{{ t('backup.confirm.file', { name: pending.name }) }}</span>
         </p>
         <p v-if="pending.detail?.profiles.length" class="muted small" data-testid="backup-confirm-profiles">
           {{ t('backup.webdav.profiles', { count: pending.detail.profiles.length }) }}: {{ pending.detail.profiles.map((p) => p.name).join('、') }}
@@ -2465,6 +2463,8 @@ function backupTitle(item: RemoteBackup): string {
           type="button"
           class="chip-btn"
           :class="{ active: restoreMode === 'full' }"
+          :aria-pressed="restoreMode === 'full'"
+          :disabled="restoring"
           data-testid="backup-restore-mode-full"
           @click="restoreMode = 'full'"
         >{{ tr('全量恢复') }}</button>
@@ -2472,6 +2472,8 @@ function backupTitle(item: RemoteBackup): string {
           type="button"
           class="chip-btn"
           :class="{ active: restoreMode === 'selective' }"
+          :aria-pressed="restoreMode === 'selective'"
+          :disabled="restoring"
           data-testid="backup-restore-mode-selective"
           @click="restoreMode = 'selective'"
         >{{ tr('按项选择恢复') }}</button>
@@ -2486,9 +2488,12 @@ function backupTitle(item: RemoteBackup): string {
           <p v-if="pendingDiffError" class="field-error small" role="alert" data-testid="backup-restore-diff-error">
             <Icon name="alert" :size="13" /><span>{{ pendingDiffError }}</span>
           </p>
-          <ul v-if="pendingDiff || restoreMode === 'selective'" class="backup-diff-list">
+          <p v-if="pendingDiff && !pendingDiff.has_changes && !restoreDiffRows.length" class="muted small">
+            {{ tr('所有分类均无变更') }}
+          </p>
+          <ul v-else-if="restoreDiffRows.length" class="backup-diff-list">
             <li
-              v-for="cat in BACKUP_CATEGORIES"
+              v-for="{ category: cat, diff } in restoreDiffRows"
               :key="cat"
               class="backup-diff-row"
               :data-testid="`backup-restore-cat-${cat}`"
@@ -2496,6 +2501,7 @@ function backupTitle(item: RemoteBackup): string {
               <label v-if="restoreMode === 'selective'" class="backup-cat-check">
                 <input
                   type="checkbox"
+                  :disabled="restoring"
                   :checked="restoreCategories.includes(cat)"
                   :data-testid="`restore-category-${cat}`"
                   @change="toggleRestoreCategory(cat)"
@@ -2503,12 +2509,12 @@ function backupTitle(item: RemoteBackup): string {
                 <span class="small strong">{{ categoryLabel(cat) }}</span>
               </label>
               <span v-else class="small strong">{{ categoryLabel(cat) }}</span>
-              <div class="backup-diff-main">
-                <span v-if="diffForCategory(pendingDiff, cat)" class="muted small">
-                  {{ categoryDiffSummaryText(diffForCategory(pendingDiff, cat)!) }}
+              <div v-if="diff" class="backup-diff-main">
+                <span class="muted small">
+                  {{ categoryDiffSummaryText(diff) }}
                 </span>
-                <span v-if="diffForCategory(pendingDiff, cat)?.name_conflicts.length" class="small backup-diff-conflict">
-                  {{ tr('同名冲突：{0}', { 0: diffForCategory(pendingDiff, cat)!.name_conflicts.join('、') }) }}
+                <span v-if="diff.name_conflicts.length" class="small backup-diff-conflict">
+                  {{ tr('同名冲突：{0}', { 0: diff.name_conflicts.join('、') }) }}
                 </span>
               </div>
             </li>
@@ -2524,6 +2530,8 @@ function backupTitle(item: RemoteBackup): string {
                 type="button"
                 class="chip-btn"
                 :class="{ active: restoreProfileConflict === 'overwrite' }"
+                :aria-pressed="restoreProfileConflict === 'overwrite'"
+                :disabled="restoring"
                 data-testid="restore-policy-overwrite"
                 @click="restoreProfileConflict = 'overwrite'"
               >{{ tr('覆盖同名配置') }}</button>
@@ -2531,6 +2539,8 @@ function backupTitle(item: RemoteBackup): string {
                 type="button"
                 class="chip-btn"
                 :class="{ active: restoreProfileConflict === 'keep_copy' }"
+                :aria-pressed="restoreProfileConflict === 'keep_copy'"
+                :disabled="restoring"
                 data-testid="restore-policy-keep-copy"
                 @click="restoreProfileConflict = 'keep_copy'"
               >{{ tr('保留本机并另存副本') }}</button>
@@ -2550,18 +2560,19 @@ function backupTitle(item: RemoteBackup): string {
       </p>
     </div>
     <template #footer>
-      <button type="button" class="btn ghost" data-testid="backup-confirm-cancel" :disabled="restoring" @click="pending = null">
+      <button type="button" class="btn ghost" data-testid="backup-confirm-cancel"
+ :disabled="restoring" @click="pending = null">
         {{ t('backup.confirm.cancel') }}
       </button>
       <button
         type="button"
         class="btn danger"
         data-testid="backup-confirm-restore"
-        :disabled="restoring || (pending?.kind === 'remote' && syncBusy) || Boolean(restoreCategoryError)"
+        :disabled="restoring || (pending?.kind === 'remote' && syncBusy) || (restoreMode === 'selective' && pendingDiffLoading) || Boolean(restoreCategoryError)"
         @click="confirmRestore"
       >
         <span v-if="restoring" class="spinner xs" aria-hidden="true" />
-        {{ restoring ? t('backup.importing') : t('backup.confirm.restore') }}
+        {{ restoring ? t('backup.importing') : restoreMode === 'selective' ? tr('恢复所选项') : t('backup.confirm.restore') }}
       </button>
     </template>
   </Modal>
@@ -2572,18 +2583,46 @@ function backupTitle(item: RemoteBackup): string {
   min-width: 72px;
   justify-content: center;
 }
-.backup-status {
-  display: inline-flex;
+.backup-file-actions {
+  gap: 8px;
+  padding-bottom: 4px;
+}
+.backup-file-actions .btn {
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: normal;
+}
+.backup-account-bar,
+.backup-row {
+  gap: 8px;
+}
+.backup-account-details,
+.backup-row-head {
+  display: flex;
   align-items: center;
-  gap: 6px;
-  align-self: center;
-  flex: none;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  text-align: left;
 }
-.backup-account-bar {
-  flex-wrap: wrap;
-  gap: 12px;
-  min-height: 62px;
+.backup-account-details .srow-title {
+  display: block;
 }
+.backup-edit {
+  margin: -8px -8px -6px 0;
+  color: var(--accent);
+}
+.backup-list-toggle {
+  align-self: flex-start;
+}
+.backup-list-toggle[aria-expanded='true'] > svg {
+  transform: rotate(180deg);
+}
+.backup-account-details:hover .srow-title,
+.backup-row-head:hover .srow-title {
+  color: var(--accent);
+}
+.backup-account-actions,
 .backup-summary-actions {
   display: flex;
   align-items: center;
@@ -2609,8 +2648,8 @@ function backupTitle(item: RemoteBackup): string {
   grid-column: 1 / -1;
 }
 .backup-feedback-row {
-  padding-top: 8px;
-  padding-bottom: 10px;
+  min-height: 0;
+  padding-block: 4px 8px;
 }
 .backup-banner {
   display: flex;
@@ -2642,15 +2681,10 @@ function backupTitle(item: RemoteBackup): string {
 .backup-note > span {
   flex: 1;
   min-width: 0;
-}
-.backup-note.ok {
-  color: var(--good-ink);
+  overflow-wrap: anywhere;
 }
 .backup-note.warn {
   display: flex;
-  padding: 9px 11px;
-  border-radius: var(--radius-control);
-  background: var(--fair-soft);
   color: var(--fair-ink);
 }
 .backup-toolbar {
@@ -2664,6 +2698,20 @@ function backupTitle(item: RemoteBackup): string {
   min-height: 46px;
   padding-top: 8px;
   padding-bottom: 8px;
+}
+.backup-file-info {
+  color: var(--text-2);
+}
+.backup-file-info summary {
+  cursor: pointer;
+  padding-block: 6px;
+}
+.backup-file-info p {
+  margin: 4px 0;
+}
+.backup-uploaded {
+  display: inline-flex;
+  color: var(--good-ink);
 }
 .backup-count {
   color: var(--text-3);
@@ -2680,30 +2728,10 @@ function backupTitle(item: RemoteBackup): string {
 .backup-empty {
   min-height: 56px;
 }
-.backup-empty-hint {
-  font-size: var(--text-xs);
-  color: var(--text-3);
-}
 .backup-list {
   list-style: none;
   margin: 0;
   padding: 0;
-}
-.backup-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  transition: background var(--dur-fast) var(--ease);
-}
-.backup-row:hover {
-  background: var(--hover);
-}
-.backup-row-head {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex: 1;
-  min-width: 0;
 }
 .backup-row-actions {
   display: flex;
@@ -2718,12 +2746,7 @@ function backupTitle(item: RemoteBackup): string {
   width: 100%;
   flex-wrap: wrap;
 }
-.backup-row-icon {
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  color: var(--text-2);
+.backup-item-title > :is(svg, .backup-count) {
   flex: none;
 }
 .backup-item-title {
@@ -2739,12 +2762,6 @@ function backupTitle(item: RemoteBackup): string {
   flex-wrap: wrap;
   gap: 0 2px;
   font-variant-numeric: tabular-nums;
-}
-.backup-row-tools {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
 }
 .backup-detail-list {
   display: grid;
@@ -2762,6 +2779,7 @@ function backupTitle(item: RemoteBackup): string {
   font-size: var(--text-xs);
 }
 .backup-detail-list dd {
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2789,13 +2807,8 @@ function backupTitle(item: RemoteBackup): string {
   gap: 6px;
   min-width: 0;
 }
-.backup-profile-list > li > svg {
-  flex: none;
-}
-.backup-profile-list > li > .ellipsis {
-  min-width: 0;
-}
 .backup-confirm {
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -2844,49 +2857,82 @@ function backupTitle(item: RemoteBackup): string {
   gap: 8px;
   margin-top: 8px;
 }
-.tag.warn {
-  background: var(--fair-soft);
-  color: var(--fair-ink);
+.backup-file-actions .btn,
+.backup-toolbar .btn,
+.backup-account-actions .btn {
+  overflow-wrap: anywhere;
 }
-.tag.bad {
-  background: var(--poor-soft);
-  color: var(--poor-ink);
+@media (max-width: 759px), (pointer: coarse) {
+  .backup-edit,
+  .backup-list-toggle,
+  .backup-file-actions .btn.sm,
+  .backup-actions .btn.sm,
+  .backup-account-details,
+  .backup-row-head,
+  .backup-account-actions .btn.sm,
+  .backup-row-actions .btn.sm,
+  .backup-merge-choice .chip-btn,
+  .backup-restore-mode-bar .chip-btn,
+  .backup-cat-check {
+    min-height: 44px;
+  }
+  .backup-cloud-head .icon-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 @media (max-width: 560px) {
   .backup-grid {
     grid-template-columns: minmax(0, 1fr);
   }
-  .backup-summary-actions {
-    width: 100%;
-    justify-content: flex-end;
-    padding-top: 2px;
-  }
-  .backup-summary-actions > .btn {
-    flex: 1;
-    justify-content: center;
-  }
   .backup-actions {
     width: 100%;
   }
-  .backup-actions > .btn {
-    flex: 1;
-    justify-content: center;
+  .backup-actions .btn {
+    padding-inline: 8px;
+    white-space: normal;
   }
+  .backup-file-actions .btn {
+    flex: 1;
+    padding-inline: 4px;
+  }
+  .backup-toolbar > .grow {
+    flex-basis: 100%;
+  }
+  .backup-toolbar > .grow:empty,
   .backup-item-exact {
     display: none;
   }
-  .backup-row {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 10px;
-  }
+  .backup-account-actions,
   .backup-row-actions {
-    width: 100%;
-    justify-content: space-between;
-  padding-left: 36px;
+    gap: 2px;
+  }
+  .backup-account-actions .btn,
+  .backup-row-actions .btn {
+    padding-inline: 8px;
+  }
+  .backup-cloud-head .icon-btn,
+  .backup-list-toggle {
+    margin-block: -4px;
+  }
+  .backup-row,
+  .backup-account-bar,
+  .backup-cloud-head {
+    gap: 4px;
+    padding-block: 6px;
+  }
 }
-  .backup-row-actions .backup-row-btn {
-    min-width: 84px;
+@media (max-width: 380px) {
+  .backup-account-details .srow-title {
+    font-size: var(--text-md);
+  }
+  .backup-file-actions .btn > svg,
+  .backup-account-actions .btn > svg {
+    display: none;
+  }
+  .backup-detail-list > div {
+    grid-template-columns: 76px minmax(0, 1fr);
+    gap: 8px;
   }
 }
 .backup-restore-mode-bar {
@@ -2918,21 +2964,15 @@ function backupTitle(item: RemoteBackup): string {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 12px;
+  gap: 2px 12px;
   flex-wrap: wrap;
-  padding-top: 6px;
-  border-top: 1px solid var(--separator);
-}
-.backup-diff-row:first-child {
-  padding-top: 0;
-  border-top: 0;
 }
 .backup-diff-main {
   display: flex;
   flex-direction: column;
   gap: 2px;
   min-width: 0;
-  flex: 1 1 160px;
+  flex: 1 1 104px;
 }
 .backup-cat-check {
   display: inline-flex;
@@ -2957,6 +2997,6 @@ function backupTitle(item: RemoteBackup): string {
   gap: 8px;
   flex-wrap: wrap;
   padding-top: 8px;
-  border-top: 1px solid var(--separator);
+  padding-bottom: 4px;
 }
 </style>

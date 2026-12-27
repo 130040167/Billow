@@ -127,25 +127,13 @@ watch(
   { immediate: true },
 )
 const troubleshootingMounted = ref(false)
-const troubleshootingRef = ref<{ open: (run?: boolean) => void } | null>(null)
 watch(
   () => store.troubleshootingRequest.value,
-  (req) => {
-    if (!req) return
-    troubleshootingMounted.value = true
-    if (troubleshootingRef.value) {
-      troubleshootingRef.value.open(req.start)
-      store.clearTroubleshooting()
-    }
+  (request) => {
+    if (request) troubleshootingMounted.value = true
   },
   { immediate: true },
 )
-watch(troubleshootingRef, (panel) => {
-  if (panel && store.troubleshootingRequest.value) {
-    panel.open(store.troubleshootingRequest.value.start)
-    store.clearTroubleshooting()
-  }
-})
 
 const width = ref(props.width ?? (typeof window !== 'undefined' ? window.innerWidth : 1024))
 const height = ref(typeof window !== 'undefined' ? window.innerHeight : 768)
@@ -153,8 +141,10 @@ const height = ref(typeof window !== 'undefined' ? window.innerHeight : 768)
 const compact = computed(() =>
   width.value < 760 || ((store.isAndroid.value || store.isIos.value) && height.value < 760),
 )
-// The sidebar status card (desktop) or Home's connect card (phone) already shows a successful connect.
-store.setConnectStatusVisible(() => !compact.value || store.page.value === 'home')
+// These surfaces already announce the connection state.
+store.setConnectStatusVisible(() =>
+  !compact.value || store.page.value === 'home' || (store.page.value === 'settings' && store.settingsTab.value === 'kernel'),
+)
 const SIDEBAR_STORAGE_KEY = 'billow.sidebarCollapsed'
 function readSidebarCollapsed(): boolean {
   try {
@@ -207,6 +197,13 @@ const settingsPage = PAGES.find((page) => page.id === 'settings')!
 /** Sidebar order doubles as the mod+1 … mod+8 order. */
 const sidebarPages = navGroups.flatMap((group) => group.pages)
 const settingsKey = shortcutKeyLabel(getShortcut('settings').combo)
+const settingsUpdate = computed(() => {
+  if (store.page.value === 'settings' || !store.appUpdate.needsAction.value) return ''
+  return store.appUpdate.status.value === 'ready' ? tr('重启') : tr('更新')
+})
+const settingsNavLabel = computed(() =>
+  sidebarCollapsed.value && settingsUpdate.value ? [settingsPage.label, settingsUpdate.value].join(' · ') : settingsPage.label,
+)
 
 function pageKeyLabel(id: PageId): string | null {
   const combo = pageShortcutCombo(sidebarPages.findIndex((page) => page.id === id))
@@ -236,6 +233,8 @@ const showBack = computed(
   () => compact.value && (TOOL_PAGES.includes(store.page.value) || hasConnectionReturn.value || hasRuleReturn.value),
 )
 provide('mobileBackBar', showBack)
+const mobileBackActions = ref<HTMLElement | null>(null)
+provide('mobileBackActions', mobileBackActions)
 /** Desktop shows a contextual return bar only when drilling from connection detail or rules into another page (R4, R5). */
 const showDesktopConnectionReturn = computed(() => !compact.value && hasConnectionReturn.value)
 const showDesktopRuleReturn = computed(() => !compact.value && !hasConnectionReturn.value && hasRuleReturn.value)
@@ -257,6 +256,8 @@ const backTitle = computed(() => PAGES.find((page) => page.id === store.page.val
 const largeTitlePage = computed(() => {
   if (!compact.value || showBack.value) return false
   const page = store.page.value
+  // The sticky proxy search owns this space. A second title would cover the field.
+  if (page === 'proxies') return false
   if (page === 'settings') return store.settingsTab.value === 'home'
   return mobilePages.some((item) => item.id === page)
 })
@@ -1148,8 +1149,8 @@ defineExpose({ store })
         @click="paletteOpen = true"
       >
         <Icon name="search" :size="15" />
-        <span class="side-search-label">{{ tr('搜索与命令') }}</span>
-        <kbd class="palette-kbd">{{ paletteKey }}</kbd>
+        <span class="side-search-label">{{ tr('搜索') }}</span>
+        <kbd class="palette-kbd" aria-hidden="true">{{ paletteKey }}</kbd>
       </button>
       <nav class="nav" :aria-label="tr('主导航')">
         <div
@@ -1183,14 +1184,14 @@ defineExpose({ store })
           class="nav-item"
           :class="{ active: store.page.value === settingsPage.id }"
           :aria-current="store.page.value === settingsPage.id ? 'page' : undefined"
-          :aria-label="sidebarCollapsed ? settingsPage.label : undefined"
-          :title="`${settingsPage.label}${sidebarCollapsed && store.appUpdate.offer.value ? tr('（有更新）') : ''} (${settingsKey})`"
+          :aria-label="sidebarCollapsed ? settingsNavLabel : undefined"
+          :title="settingsNavLabel + ' (' + settingsKey + ')'"
           :data-page="settingsPage.id"
           @click="store.go(settingsPage.id)"
         >
           <Icon navigation :name="settingsPage.icon" :size="20" :stroke="store.page.value === settingsPage.id ? 2.0 : 1.75" />
           <span class="nav-item-label">{{ settingsPage.label }}</span>
-          <span v-if="store.appUpdate.offer.value" class="tag nav-update-tag">{{ tr('更新') }}</span>
+          <span v-if="settingsUpdate" class="plain-tag nav-update-tag">{{ settingsUpdate }}</span>
         </button>
         <button
           v-if="canWebLogout"
@@ -1258,10 +1259,10 @@ defineExpose({ store })
           @click="goBack"
         >
           <Icon name="chevron-left" :size="19" :stroke="2.2" />
-          <span>{{ backLabel }}</span>
+          <span class="ellipsis">{{ backLabel }}</span>
         </button>
         <span v-if="backTitle" class="back-bar-title ellipsis" aria-hidden="true">{{ backTitle }}</span>
-        <div id="mobile-back-actions" class="back-bar-actions" data-testid="mobile-back-actions" />
+        <div id="mobile-back-actions" ref="mobileBackActions" class="back-bar-actions" data-testid="mobile-back-actions" />
       </div>
       <div v-else-if="showDesktopConnectionReturn" class="back-bar context-return-bar">
         <button type="button" class="back-btn" data-testid="connection-return" @click="goBack">
@@ -1427,10 +1428,7 @@ defineExpose({ store })
       @close="store.closeBandwidthTest()"
     />
 
-    <TroubleshootingPanel
-      v-if="troubleshootingMounted"
-      ref="troubleshootingRef"
-    />
+    <TroubleshootingPanel v-if="troubleshootingMounted" />
 
     <ExitIpSheet
       v-if="store.exitIpSheetOpen.value"

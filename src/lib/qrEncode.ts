@@ -60,3 +60,22 @@ export async function encodeQrMatrix(
     version: result.version,
   }
 }
+
+/** Merge adjacent dark modules in each row into a single SVG path. */
+export function matrixToSvgPath(matrix: boolean[][]): string {
+  const parts: string[] = []
+  for (let y = 0; y < matrix.length; y += 1) {
+    const row = matrix[y]!
+    let x = 0
+    while (x < row.length) {
+      if (!row[x]) {
+        x += 1
+        continue
+      }
+      const start = x
+      while (x < row.length && row[x]) x += 1
+      parts.push(`M${start} ${y}h${x - start}v1h-${x - start}z`)
+    }
+  }
+  return parts.join('')
+}

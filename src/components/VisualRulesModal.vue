@@ -88,6 +88,7 @@ const formOpen = computed(() => activePanel.value === 'form')
 const batchOpen = computed(() => activePanel.value === 'batch')
 const presetsOpen = computed(() => activePanel.value === 'presets')
 const previewOpen = computed(() => activePanel.value === 'preview')
+const emptyState = computed(() => !draftRules.value.length && activePanel.value === 'none')
 
 // Search & filter state
 const searchQuery = ref('')
@@ -345,6 +346,11 @@ function serializeRules(list: readonly VisualRule[]): string {
 }
 
 const currentDraftSignature = computed(() => serializeRules(draftRules.value))
+
+const canSave = computed(() =>
+  !(batchOpen.value && batchText.value.trim()) &&
+  (currentDraftSignature.value !== initialSnapshot.value || (formOpen.value && Boolean(formValue.value.trim()))),
+)
 
 const isDirty = computed(
   () =>
@@ -1253,8 +1259,8 @@ async function saveAll() {
 <template>
   <Modal
     :open="open"
-    wide
-    detent="tall"
+    :wide="!emptyState"
+    :detent="emptyState ? 'auto' : 'tall'"
     :title="tr('可视化分流规则')"
     :subtitle="modalSubtitle"
     :before-close="beforeClose"
@@ -1284,8 +1290,9 @@ async function saveAll() {
       </div>
 
       <!-- Primary Toolbar: search + quiet panel triggers + single primary CTA -->
-      <div class="vr-toolbar" data-testid="visual-rules-toolbar">
-        <div class="search vr-search">
+      <div class="vr-toolbar" :class="{ 'vr-start': emptyState }" data-testid="visual-rules-toolbar">
+        <strong v-if="emptyState" data-testid="visual-rules-empty">{{ tr('还没有可视化分流规则') }}</strong>
+        <div v-if="draftRules.length" class="search vr-search">
           <Icon name="search" :size="14" />
           <input
             v-model="searchQuery"
@@ -1306,6 +1313,17 @@ async function saveAll() {
         </div>
 
         <div class="vr-toolbar-actions">
+          <button
+            type="button"
+            class="btn sm"
+            :class="{ 'ghost active': formOpen, primary: emptyState && !canSave }"
+            :aria-expanded="formOpen"
+            data-testid="visual-rules-add-toggle"
+            @click="openNewRuleForm"
+          >
+            <Icon name="plus" :size="14" />
+            <span>{{ tr('添加规则') }}</span>
+          </button>
           <button
             type="button"
             class="btn ghost sm"
@@ -1329,6 +1347,7 @@ async function saveAll() {
             <span>{{ tr('常用模板') }}</span>
           </button>
           <button
+            v-if="draftRules.length"
             type="button"
             class="btn ghost sm"
             :class="{ active: previewOpen }"
@@ -1338,17 +1357,6 @@ async function saveAll() {
           >
             <Icon name="code" :size="14" />
             <span>{{ previewOpen ? tr('收起预览') : tr('预览规则') }}</span>
-          </button>
-          <button
-            type="button"
-            class="btn sm"
-            :class="{ 'ghost active': formOpen }"
-            :aria-expanded="formOpen"
-            data-testid="visual-rules-add-toggle"
-            @click="openNewRuleForm"
-          >
-            <Icon name="plus" :size="14" />
-            <span>{{ tr('添加规则') }}</span>
           </button>
         </div>
       </div>
@@ -1948,41 +1956,8 @@ async function saveAll() {
         </div>
       </div>
 
-      <!-- Empty State: no rules at all -->
-      <div v-if="!draftRules.length" class="vr-empty" data-testid="visual-rules-empty">
-        <Icon name="route" :size="22" class="muted" />
-        <strong>{{ tr('还没有可视化分流规则') }}</strong>
-        <p class="muted small">{{ tr('可逐条添加、批量粘贴导入，或从常用模板一键开始。') }}</p>
-        <div v-if="activePanel === 'none'" class="vr-empty-actions">
-          <button
-            type="button"
-            class="btn sm"
-            data-testid="visual-rules-empty-add"
-            @click="openNewRuleForm"
-          >
-            <Icon name="plus" :size="14" />{{ tr('添加规则') }}
-          </button>
-          <button
-            type="button"
-            class="btn ghost sm"
-            data-testid="visual-rules-empty-batch"
-            @click="toggleBatch"
-          >
-            <Icon name="clipboard" :size="14" />{{ tr('批量导入') }}
-          </button>
-          <button
-            type="button"
-            class="btn ghost sm"
-            data-testid="visual-rules-empty-presets"
-            @click="togglePresets"
-          >
-            <Icon name="sparkles" :size="14" />{{ tr('常用模板') }}
-          </button>
-        </div>
-      </div>
-
       <!-- Empty State: filtered out -->
-      <div v-else-if="!visibleRules.length" class="vr-empty" data-testid="visual-rules-filter-empty">
+      <div v-if="draftRules.length && !visibleRules.length" class="vr-empty" data-testid="visual-rules-filter-empty">
         <Icon name="search" :size="20" class="muted" />
         <strong>{{ tr('没有匹配当前筛选条件的规则') }}</strong>
         <button
@@ -1995,7 +1970,7 @@ async function saveAll() {
       </div>
 
       <!-- Semantic Rules List -->
-      <ul v-else class="vr-list" data-testid="visual-rules-list">
+      <ul v-else-if="draftRules.length" class="vr-list" data-testid="visual-rules-list">
         <li
           v-for="({ rule, index }) in visibleRules"
           :key="`${rule.id}-${index}`"
@@ -2141,7 +2116,7 @@ async function saveAll() {
       </ul>
     </div>
 
-    <template #footer>
+    <template v-if="canSave" #footer>
       <span class="muted small grow">
         {{ tr('启用 {0} / 共 {1} 条', { 0: draftRules.filter((r) => r.enabled).length, 1: draftRules.length }) }}
       </span>
@@ -2651,16 +2626,30 @@ async function saveAll() {
   text-align: center;
 }
 
-.vr-empty p {
-  margin: 0;
+.vr-start {
+  flex-direction: column;
+  gap: 16px;
+  padding: 18px 0;
 }
 
-.vr-empty-actions {
-  display: flex;
-  flex-wrap: wrap;
+.vr-start .vr-toolbar-actions {
   justify-content: center;
-  gap: 8px;
-  margin-top: 6px;
+}
+
+.vr-start strong {
+  text-align: center;
+  font-weight: 520;
+  color: var(--text-2);
+}
+
+@media (max-width: 399px) {
+  .vr-toolbar-actions .btn.sm {
+    padding-inline: 7px;
+  }
+
+  .vr-toolbar-actions .ghost :deep(svg) {
+    display: none;
+  }
 }
 
 /* Semantic rule rows */
@@ -2668,9 +2657,9 @@ async function saveAll() {
   list-style: none;
   margin: 0;
   padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  border: 1px solid var(--table-frame);
+  border-radius: var(--radius-control);
+  background: var(--surface);
 }
 
 .vr-row {
@@ -2679,10 +2668,10 @@ async function saveAll() {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 10px 0;
+  padding: 10px;
 }
 .vr-row + .vr-row {
-  border-top: 1px solid var(--separator);
+  border-top: 1px solid var(--table-row);
 }
 
 .vr-row:has(.menu) {
@@ -2756,9 +2745,6 @@ async function saveAll() {
   white-space: nowrap;
   color: var(--text);
 }
-
-
-
 
 .vr-policy-badge.tone-warn {
   background: var(--fair-soft);

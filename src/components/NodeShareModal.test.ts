@@ -139,12 +139,26 @@ describe('NodeShareModal (R7, R10)', () => {
     const uriBox = find('[data-testid="node-share-uri"]')
     expect(uriBox.textContent).toContain('anytls://')
     expect(uriBox.textContent).toContain('relay.example.com:443')
+    expect(uriBox.textContent).not.toContain('secret-pass')
+    find<HTMLButtonElement>('[data-testid="node-share-toggle-yaml"]').click()
+    await flushPromises()
+    expect(find('[data-testid="node-share-yaml"]').textContent).not.toContain('secret-pass')
     expect(document.querySelector('[data-testid="node-share-fallback"]')).toBeNull()
 
     find<HTMLButtonElement>('[data-testid="node-share-copy-uri"]').click()
     await flushPromises()
-    expect(writeText).toHaveBeenCalledWith(uriBox.textContent?.trim())
+    const copied = writeText.mock.calls[0]![0] as string
+    expect(copied).toContain('anytls://secret-pass@relay.example.com:443')
     expect(store.toasts.value.some((toast) => toast.text.includes('已复制节点分享链接'))).toBe(true)
+
+    const reveal = find<HTMLButtonElement>('[data-testid="node-share-toggle-secrets"]')
+    reveal.click()
+    await flushPromises()
+    expect(uriBox.textContent?.trim()).toBe(copied)
+    expect(find('[data-testid="node-share-yaml"]').textContent).toContain('secret-pass')
+    reveal.click()
+    await flushPromises()
+    expect(uriBox.textContent).not.toContain('secret-pass')
 
     find<HTMLButtonElement>('[data-testid="node-share-copy-yaml"]').click()
     await flushPromises()
@@ -228,7 +242,8 @@ describe('NodeShareModal (R7, R10)', () => {
     expect(find('[data-testid="node-share-uri"]').textContent).toContain('trojan://')
     find<HTMLButtonElement>('[data-testid="node-share-copy-uri"]').click()
     await flushPromises()
-    expect(writeText).toHaveBeenCalledWith(find('[data-testid="node-share-uri"]').textContent?.trim())
+    expect(find('[data-testid="node-share-uri"]').textContent).not.toContain('secret@')
+    expect(writeText).toHaveBeenCalledWith('trojan://secret@tr.example.com:443#Trojan-HK')
   })
 
   it('supports QR image save/copy, on-demand YAML toggle, chained proxy note, and error retry (T6)', async () => {
@@ -374,6 +389,9 @@ describe('NodeShareModal (R7, R10)', () => {
     expect(find('[data-testid="node-detail-basic"]').textContent).toContain('标签UDP · WS')
     expect(find('[data-testid="node-detail-insecure"]').textContent).toContain('安全风险')
     expect(find('[data-testid="node-detail-stripped"]').textContent).toContain('dialer-proxy')
+    expect(find<HTMLDetailsElement>('[data-testid="node-detail-fields"]').open).toBe(false)
+    expect(find('[data-testid="node-detail-fields"] summary').textContent).toContain('完整参数')
+    expect(find('[data-testid="node-share-toggle-secrets"]').getAttribute('aria-label')).toBe('显示敏感字段')
 
     // Sensitive fields and URI userinfo are masked by default
     expect(find('[data-testid="node-field-uuid"]').textContent?.trim()).toBe('••••••••')

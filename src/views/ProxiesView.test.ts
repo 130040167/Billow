@@ -15,6 +15,7 @@ afterEach(() => {
   document.body.innerHTML = ''
   localStorage.clear()
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
 
 function group(name: string, now: string, nodes: [string, number | null, boolean?][]): NodeGroup {
@@ -70,6 +71,114 @@ async function openMore(wrapper: Awaited<ReturnType<typeof mountProxies>>['wrapp
   await flushPromises()
 }
 
+describe('proxy group navigation', () => {
+  async function mountStrip(compact = false) {
+    let measure!: () => void
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private callback: () => void) {}
+      observe(element: Element) {
+        if (element.classList.contains('group-pills-track')) measure = this.callback
+      }
+      unobserve() {}
+      disconnect() {}
+    })
+    const { wrapper, store } = await mountProxies(compact)
+    const bar = wrapper.get('[data-testid="group-jump-bar"]')
+    const track = bar.get('.group-pills-track')
+    const row = wrapper.get('.proxy-group-nav-row')
+    async function resize(content: number, width: number) {
+      Object.defineProperty(track.element, 'scrollWidth', { configurable: true, value: content })
+      Object.defineProperty(row.element, 'clientWidth', { configurable: true, value: width })
+      measure()
+      await flushPromises()
+    }
+    return { wrapper, store, bar, resize }
+  }
+
+  it('shows the jump menu only when the names exceed the whole available width', async () => {
+    const { wrapper, resize } = await mountStrip()
+    const trigger = () => wrapper.find('[data-testid="group-jump-all"]')
+    await resize(320, 330)
+    expect(trigger().exists()).toBe(false)
+    await resize(360, 330)
+    expect(trigger().text()).toBe('全部')
+    await trigger().trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[role="listbox"]')).not.toBeNull()
+    await resize(360, 361)
+    expect(trigger().exists()).toBe(false)
+    expect(document.querySelector('[role="listbox"]')).toBeNull()
+    expect(closeTopLayer()).toBe(false)
+  })
+
+  it.each([false, true])('jumps by group name without replacing the node filter or exposing hidden groups (compact %s)', async (compact) => {
+    const { wrapper, store, bar, resize } = await mountStrip(compact)
+    const names = Array.from({ length: 48 }, (_, i) => '🇸🇬 新加坡实验性 IEPL 专线 · 流媒体加速 ' + String(i + 1).padStart(2, '0'))
+    const catalog = names.map((name) => group(name, '香港 01', [['香港 01', 30], ['东京 01', 60]]))
+    const hidden = { ...catalog[0]!, name: '隐藏分组', hidden: true }
+    const auto = { ...catalog[0]!, name: '自动选择', kind: 'auto' as const, group_type: 'url-test' }
+    store.snapshot.value = { ...store.snapshot.value, node_catalog: [...catalog, hidden, auto] }
+    await flushPromises()
+    const nodeSearch = wrapper.get('[data-testid="node-search"]')
+    await nodeSearch.setValue('香港')
+    await flushPromises()
+    await resize(3800, 340)
+    expect(bar.findAll('.group-pill')).toHaveLength(48)
+    expect(bar.findAll('[aria-current]')).toHaveLength(1)
+    const trigger = wrapper.get('[data-testid="group-jump-all"]')
+    const target = wrapper.get(`[data-group-card="${names[46]}"]`)
+    const scrollCard = vi.fn()
+    const scrollTab = vi.fn()
+    Object.defineProperty(target.element, 'scrollIntoView', { value: scrollCard })
+    Object.defineProperty(bar.findAll('button')[46]!.element, 'scrollIntoView', { value: scrollTab })
+    await trigger.trigger('click')
+    await flushPromises()
+    expect(document.querySelectorAll('[role="option"]')).toHaveLength(48)
+    const field = new DOMWrapper(document.querySelector<HTMLInputElement>('input[role="combobox"]')!)
+    expect(field.attributes('placeholder')).toBe('搜索分组')
+    await field.setValue('加速 47')
+    await flushPromises()
+    const matches = document.querySelectorAll<HTMLElement>('[role="option"]')
+    expect(matches).toHaveLength(1)
+    expect(matches[0]!.dataset.optionValue).toBe(names[46])
+    expect(matches[0]!.querySelector('mark')?.textContent).toBe('加速 47')
+    await field.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+    expect((nodeSearch.element as HTMLInputElement).value).toBe('香港')
+    expect(bar.get('[aria-current] .node-name-tail').text()).toBe('47')
+    // A second scrollIntoView on a tab would cancel the main page's scroll.
+    expect(scrollCard).toHaveBeenCalledWith({ block: 'start', behavior: 'instant' })
+    expect(scrollTab).not.toHaveBeenCalled()
+    expect(target.get('.group-name strong').text()).toBe(names[46])
+    expect(target.get('.group-name .node-name-tail').text()).toBe('47')
+    await nodeSearch.setValue('')
+    await flushPromises()
+    expect(target.classes()).toContain('open')
+    await trigger.trigger('click')
+    await flushPromises()
+    document.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')!.click()
+    await flushPromises()
+    expect(scrollCard).toHaveBeenCalledTimes(2)
+  })
+
+  it('moves keyboard focus across the strip without expanding a group until activation', async () => {
+    const { bar, resize } = await mountStrip()
+    await resize(800, 320)
+    const jumps = bar.findAll('button')
+    expect(jumps.map((item) => item.attributes('tabindex'))).toEqual(['0', '-1', '-1'])
+    await jumps[0]!.trigger('keydown', { key: 'End' })
+    expect(document.activeElement).toBe(jumps[2]!.element)
+    expect(jumps[2]!.attributes('aria-expanded')).toBe('false')
+    await jumps[2]!.trigger('keydown', { key: 'ArrowLeft' })
+    expect(document.activeElement).toBe(jumps[1]!.element)
+    await jumps[1]!.trigger('click')
+    expect(jumps[0]!.attributes('aria-expanded')).toBe('true')
+    expect(bar.findAll('[aria-current]')).toHaveLength(1)
+    expect(bar.get('[aria-current]').element).toBe(jumps[1]!.element)
+  })
+})
+
 describe('ProxiesView native layout', () => {
   it('summarises each group in one header row: icon, name, current node · latency, test and expand', async () => {
     const { wrapper } = await mountProxies()
@@ -92,8 +201,8 @@ describe('ProxiesView native layout', () => {
   it('refreshes a chained group header when the nested group entry measurement arrives', async () => {
     const { wrapper, store } = await mountProxies()
     const available = group('Available', '自建落地', [['自建落地', null]])
-    const landing = group('自建落地', '香港|nnr', [['香港|nnr', 305]])
-    landing.nodes[0]!.dialer_proxy = '【KLM】 HK Hong Kong 01'
+    const landing = group('自建落地', '香港|exit-01', [['香港|exit-01', 305]])
+    landing.nodes[0]!.dialer_proxy = '【AAA】 HK Hong Kong 01'
     store.snapshot.value = {
       ...store.snapshot.value,
       node_catalog: [available, landing],
@@ -124,14 +233,24 @@ describe('ProxiesView native layout', () => {
     expect(delay().text()).toBe('48 ms')
   })
 
-  it('floats the idle star and zap over the card on hover or keyboard focus, without taking room from the name', () => {
+  it('keeps the idle star and zap in the action row as hover or keyboard focus reveals them', async () => {
+    const { wrapper, store } = await mountProxies()
+    const card = wrapper.get('[data-node="德国 01"]')
+    expect(wrapper.get('.nodes').classes()).toContain('stacked')
+    expect(card.get('.node-select .node-name').text()).toBe('德国 01')
+    expect(card.findAll('button').map((button) => button.classes()[0])).toEqual(['node-select', 'icon-btn', 'delay'])
+    expect(card.get('.node-fav').attributes('tabindex')).toBeUndefined()
+    expect(card.get('.delay').classes()).toContain('untested')
+    store.testResults.value['德国 01'] = { delay: 128, failed: false }
+    await flushPromises()
+    expect(card.get('.delay').text()).toBe('128 ms')
+    expect(card.get('.delay').classes()).not.toContain('untested')
     const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
-    const hover = proxiesVue.slice(proxiesVue.indexOf('@media (hover: hover) {\n  .page.proxies .node-select'))
+    const hover = proxiesVue.slice(proxiesVue.indexOf('@media (hover: hover) {\n  .page.proxies .node .node-fav'))
     const block = hover.slice(0, hover.indexOf('\n}\n'))
     expect(block).toMatch(/\.node-fav:not\(\.active\),\s*\.page\.proxies \.node \.delay\.untested:not\(\.busy\)\s*\{[^}]*opacity:\s*0;/)
-    expect(block).toMatch(/\.node:is\(:hover, :has\(:focus-visible\)\) \.delay\.untested:not\(\.busy\)\s*\{[^}]*opacity:\s*1;/)
-    expect(block).toMatch(/\.node-fav:not\(\.active\)\s*\{\s*margin-left:\s*-32px;/)
-    expect(block).toMatch(/\.delay\.untested:not\(\.busy\)\s*\{\s*margin-left:\s*-36px;/)
+    expect(block).toMatch(/\.node:is\(:hover, :focus-within\) \.delay\.untested:not\(\.busy\)\s*\{[^}]*opacity:\s*1;/)
+    expect(block).not.toMatch(/margin[^:]*:\s*-/)
     // Only untested slots fade; measured tones (good/fair/poor/fail) are never hidden, and the button is never removed from the tab order.
     expect(block).not.toMatch(/\.delay(?!\.untested)[^{]*\{[^}]*opacity:\s*0;/)
     expect(block).not.toMatch(/visibility|display:\s*none|tabindex/)
@@ -139,7 +258,7 @@ describe('ProxiesView native layout', () => {
 
   it('splits a node name before its number and keeps it whole in its text, title, label and highlights', async () => {
     const { wrapper, store } = await mountProxies()
-    const names = ['【KLM】🇭🇰 Hong Kong IEPL Line 01', '【KLM】🇭🇰 Hong Kong IEPL Line 02']
+    const names = ['【AAA】🇭🇰 Hong Kong IEPL Line 01', '【AAA】🇭🇰 Hong Kong IEPL Line 02']
     const [group] = store.snapshot.value.node_catalog
     store.snapshot.value = {
       ...store.snapshot.value,
@@ -157,6 +276,107 @@ describe('ProxiesView native layout', () => {
     await flushPromises()
     expect(card().findAll('mark').map((mark) => mark.text())).toEqual(['IEPL Line'])
     expect(card().get('.node-name').element.textContent).toBe(names[1])
+  })
+
+  it('treats brackets as ordinary name text on a card and its automatic target', async () => {
+    const { wrapper, store } = await mountProxies(true)
+    const bare = '🇸🇬 新加坡实验性 IEPL 专线 1'
+    const tagged = '【AAA】🇸🇬 新加坡实验性 IEPL 专线 2'
+    const auto = group('自动选择', tagged, [[bare, 180], [tagged, 55]])
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      node_catalog: [
+        group('节点选择', bare, [['自动选择', 55], [bare, 180], [tagged, 55]]),
+        { ...auto, kind: 'auto', group_type: 'url-test' },
+      ],
+    }
+    await flushPromises()
+    const grid = wrapper.get('[data-group-card="节点选择"] .nodes')
+    expect(grid.classes()).toContain('stacked')
+    expect(grid.get(`[data-node="${bare}"] .node-name`).text()).toBe(bare)
+    for (const caption of [grid.get(`[data-node="${tagged}"] .node-name`), grid.get('.node-via-target')]) {
+      expect(caption.get('.node-name-head').text()).toContain('【AAA】🇸🇬')
+      expect(caption.get('.node-name-tail').text()).toContain('专线 2')
+      expect(caption.text()).toContain(tagged)
+    }
+    await wrapper.get('[data-testid="node-search"]').setValue('AAA】🇸🇬 专线 2')
+    await flushPromises()
+    const hits = wrapper.get('[data-group-card="节点选择"]').findAll('.node')
+    expect(hits).toHaveLength(1)
+    expect(hits[0]!.get('.node-name').attributes('title')).toBe(tagged)
+    expect(hits[0]!.get('.node-name-head mark').text()).toBe('AAA】🇸🇬')
+  })
+
+  it('shows and searches only controller-reported sources and keeps the full node name for actions', async () => {
+    const { wrapper, store } = await mountProxies(true)
+    const local = '【AAA】🇸🇬 新加坡实验性 IEPL 专线 1'
+    const plain = '🇸🇬 新加坡实验性 IEPL 专线 2'
+    const remote = '【AAA】🇸🇬 新加坡实验性 IEPL 专线 3 · Premium Streaming · Dedicated Line'
+    const selection = group('节点选择', local, [[local, 120], [plain, 80], [remote, 95]])
+    selection.nodes[1]!.provider_name = 'AAA'
+    selection.nodes[2]!.provider_name = 'SAMPLE'
+    store.snapshot.value = { ...store.snapshot.value, node_catalog: [selection] }
+    await flushPromises()
+
+    const row = (name: string) => wrapper.get(`[data-node="${name}"]`)
+    expect(row(local).find('.node-provider').exists()).toBe(false)
+    expect(row(local).get('.node-meta').text()).toBe('VLESS')
+    expect(row(plain).get('.node-provider').text()).toBe('AAA')
+    expect(row(plain).get('.node-meta').attributes('title')).toBe('AAA · VLESS · UDP')
+    expect(row(remote).get('.node-provider').text()).toBe('SAMPLE')
+    expect(row(remote).get('.node-name').attributes('title')).toBe(remote)
+    expect(row(remote).get('.node-select').attributes('aria-label')).toBe(`${remote}, SAMPLE · VLESS · UDP`)
+
+    await wrapper.get('[data-testid="node-search"]').setValue('sample 专线')
+    await flushPromises()
+    expect(wrapper.findAll('.node')).toHaveLength(1)
+    expect(row(remote).get('.node-provider mark').text()).toBe('SAMPLE')
+    const copy = vi.spyOn(store, 'copyText').mockResolvedValue(true)
+    await row(remote).get('.node-more').trigger('click')
+    await flushPromises()
+    document.querySelector<HTMLButtonElement>('[data-testid="mobile-sheet-copy"]')!.click()
+    await flushPromises()
+    expect(copy).toHaveBeenCalledWith(remote, expect.any(String))
+    const select = vi.spyOn(store, 'selectNode').mockResolvedValue(undefined)
+    await row(remote).get('.node-select').trigger('click')
+    expect(select).toHaveBeenCalledWith('节点选择', remote)
+  })
+
+  it('keeps a tested favourite identifiable in the two-column phone view and restores the source in the default view', async () => {
+    localStorage.setItem('billow:proxy-view', JSON.stringify('dense'))
+    const { wrapper, store } = await mountProxies(true)
+    const first = '🇯🇵 日本实验性 IEPL 专线 11 | x1.5 | Netflix'
+    const other = '🇯🇵 日本实验性 IEPL 专线 21 | x1.5 | Netflix'
+    const selection = group('节点选择', first, [[first, null], [other, null]])
+    selection.nodes[0]!.provider_name = 'AAA'
+    store.snapshot.value = { ...store.snapshot.value, node_catalog: [selection] }
+    store.toggleFavoriteNode('节点选择', first)
+    await flushPromises()
+    const row = () => wrapper.get(`[data-node="${first}"]`)
+    expect(wrapper.get('.nodes').classes()).toEqual(expect.arrayContaining(['dense', 'stacked']))
+    expect(row().get('.node-provider').text()).toBe('AAA')
+    expect(row().get('.node-name').element.textContent).toBe(first)
+    expect(row().get('.node-name-tail').text()).toContain('11')
+    expect(row().get('.node-name .sr-only').text()).toBe('| x1.5 | Netflix')
+
+    store.testResults.value[first] = { delay: 1290, failed: false }
+    await flushPromises()
+    expect(row().get('.delay').text()).toBe('1290 ms')
+    expect(row().get('.node-fav').attributes('aria-pressed')).toBe('true')
+    expect(row().get('.node-name-tail').text()).toContain('11')
+    expect(row().get('.node-select').attributes('aria-label')).toContain(`${first}, AAA · VLESS`)
+    await row().get('.node-more').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="mobile-node-sheet"]')?.closest('.modal')?.textContent).toContain('AAA · VLESS')
+    document.querySelector<HTMLButtonElement>('[data-testid="mobile-sheet-favorite"]')!.click()
+    await flushPromises()
+    await openMore(wrapper)
+    document.querySelector<HTMLButtonElement>('[data-testid="toggle-dense"]')!.click()
+    await flushPromises()
+    expect(wrapper.get('.nodes').classes()).not.toContain('dense')
+    expect(row().get('.node-provider').text()).toBe('AAA')
+    expect(row().get('.node-type').text()).toBe('VLESS')
+    expect(row().get('.node-name').element.textContent).toBe(first)
   })
 
   it('reads the visible state of smart groups and auto entries out with the node name', async () => {
@@ -451,8 +671,9 @@ describe('ProxiesView native layout', () => {
     const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
     expect(proxiesVue).not.toContain('var(--hero-glow)')
     expect(proxiesVue).toMatch(/\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.group-name\s*\{[^}]*max-width:\s*52%;/)
-    // Nodes are borderless rows: the selected one is a light tint plus the check mark.
-    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node \{[^}]*border: 0;[^}]*background: transparent;/)
+    // Cards have their own edges. Stacked rows share the group's edge and an inset divider.
+    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node \{[^}]*border: 1px solid var\(--card-border\);/)
+    expect(proxiesVue).toMatch(/\.nodes\.list \.node \+ \.node,[^{}]*\{[^}]*inset 0 1px var\(--separator\)/)
     expect(proxiesVue).toMatch(/\n\.page\.proxies \.node\.selected \{[^}]*--node-tint: var\(--accent-tint\);[^}]*background: var\(--node-tint\);/)
     expect(proxiesVue).not.toMatch(/\.node\.selected::before/)
     // Compact interactive controls expand effective touch hit areas without breaking ProxyNodeGrid NODE_ROW height.
@@ -466,6 +687,7 @@ describe('ProxiesView native layout', () => {
     expect(proxiesVue).not.toMatch(/\.compact\s+\.page\.proxies\s+\.group-head:has\(\.group-unfix\)\s+\.group-retest-failed/)
     expect(proxiesVue).not.toMatch(/\.compact\s+\.page\.proxies\s+\.group-head:has\(\.group-unfix\)\s+\.group-fastest/)
     expect(proxiesVue).toMatch(/\.page\.proxies\s+\.proxies-toolbar\s*\{[^}]*background:\s*var\(--bg\);/)
+    expect(proxiesVue).toMatch(/\.compact \.page\.proxies \.proxies-toolbar\s*\{[^}]*background:\s*var\(--bg\);/)
   })
 
   it('omits redundant total count badge on compact mobile once health stats are shown', async () => {
@@ -491,11 +713,32 @@ describe('ProxiesView focused rows (R3)', () => {
     expect(row.get('.node-select').attributes('aria-label')).toBe(`日本 01, ${full}`)
   })
 
-  it('counts nodes only in the group jump bar', async () => {
+  it('keeps counts in the accessible names and titles without crowding the group navigation', async () => {
     const { wrapper } = await mountProxies()
-    expect(wrapper.get('.page-head p').text()).toBe('3 个代理组')
-    expect(wrapper.find('.group-count').exists()).toBe(false)
-    expect(wrapper.findAll('.group-pill-count').map((item) => item.text())).toEqual(['5', '2', '1'])
+    expect(wrapper.find('.page-head p').exists()).toBe(false)
+    expect(wrapper.get('.page-head h1 .sr-only').text()).toBe('3 个代理组')
+    expect(wrapper.find('.group-count, .group-pill-count').exists()).toBe(false)
+    const jumps = wrapper.findAll('.group-pill')
+    expect(jumps.map((item) => item.get('.sr-only').text())).toEqual(['5 个节点', '2 个节点', '1 个节点'])
+    expect(jumps[0]!.attributes('title')).toBe('节点选择 · 5 个节点')
+    expect(jumps[1]!.attributes('aria-expanded')).toBe('false')
+    await jumps[1]!.trigger('click')
+    expect(jumps[1]!.attributes('aria-expanded')).toBe('true')
+  })
+
+  it('marks groups with long names and avoids repeating DIRECT on the protocol line', async () => {
+    const { wrapper, store } = await mountProxies()
+    expect(wrapper.get('.nodes').classes()).not.toContain('long-names')
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      node_catalog: [group('节点选择', 'DIRECT', [['DIRECT', null], ['🇭🇰 Hong Kong 01 | x1.5', 42]])],
+    }
+    store.snapshot.value.node_catalog[0]!.nodes[0]!.node_type = 'direct'
+    await flushPromises()
+    expect(wrapper.get('.nodes').classes()).toContain('long-names')
+    const direct = wrapper.get('[data-node="DIRECT"]')
+    expect(direct.get('.node-select').attributes('aria-label')).toBe('DIRECT, UDP')
+    expect(direct.find('.node-meta').exists()).toBe(false)
   })
 
   it('lists locating first in ··· and disables it with a reason when nothing is selected', async () => {

@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { splitNodePrefix } from '../lib/format'
+import { splitNodeName } from '../lib/ui/nodeName'
 import { tr } from '../lib/i18n'
 import Icon from './Icon.vue'
+import NodeNameParts from './NodeNameParts.vue'
 
 /**
  * Exit-first proxy chain display:
@@ -41,7 +42,7 @@ function isRelayServer(hop: string, index: number): boolean {
 }
 
 const exit = computed(() => props.hops[props.hops.length - 1] ?? '')
-const exitParts = computed(() => splitNodePrefix(exit.value))
+const exitParts = computed(() => splitNodeName(exit.value || '—'))
 const relayServers = computed(() =>
   props.hops.filter((hop, index) => isRelayServer(hop, index)),
 )
@@ -72,6 +73,7 @@ const canExpand = computed(
     props.hops.length > 1 &&
     (Boolean(props.expandable) || hasRelay.value || hidden.value > 0 || Boolean(props.fold)),
 )
+const interactive = computed(() => props.expandable && canExpand.value)
 
 const rootEl = ref<HTMLElement | null>(null)
 const detailEl = ref<HTMLElement | null>(null)
@@ -128,8 +130,7 @@ function toggleExpanded(event: Event) {
 }
 
 function onChainClick(event: Event) {
-  if (!props.expandable || !canExpand.value) return
-  toggleExpanded(event)
+  if (interactive.value) toggleExpanded(event)
 }
 
 function onOutsidePointerDown(event: Event) {
@@ -215,11 +216,16 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
   <span ref="rootEl" v-else :class="[fold ? 'chain-box' : 'chain-wrap', { 'chain-expanded': expanded }]">
     <span
       class="chain"
-      :class="{ 'is-chained': hasRelay, 'chain-expandable': Boolean(expandable && canExpand) }"
+      :class="{ 'is-chained': hasRelay, 'chain-expandable': interactive }"
       :title="full || undefined"
+      :role="interactive ? 'button' : undefined"
+      :tabindex="interactive ? 0 : undefined"
+      :aria-label="interactive ? full : undefined"
       :aria-expanded="canExpand ? expanded : undefined"
       data-testid="chain-path"
       @click="onChainClick"
+      @keydown.enter="onChainClick"
+      @keydown.space="onChainClick"
     >
       <template v-if="via">
         <span class="chain-via">{{ via }}</span>
@@ -232,7 +238,7 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
           @click="toggleExpanded"
         >+{{ hidden }}</span>
         <span
-          v-if="fold && !hasRelay"
+          v-if="fold && !hasRelay && (!expandable || hops.length > 2)"
           class="chain-count mono chain-trigger"
           :title="tr('点击查看完整链路')"
           data-testid="chain-expand-trigger"
@@ -259,7 +265,7 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
         <span class="chain-relay" data-testid="chain-relay">{{ lastRelay }}</span>
         <span class="chain-relay-arrow" aria-hidden="true">→</span>
       </template>
-      <span class="chain-exit"><template v-if="exitParts.prefix"><span class="chain-exit-prefix">{{ exitParts.prefix }}</span>{{ exitParts.rest }}</template><template v-else>{{ exit || '—' }}</template></span>
+      <span class="chain-exit"><NodeNameParts :parts="exitParts" /></span>
     </span>
     <Teleport to="body">
       <div

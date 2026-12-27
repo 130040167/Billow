@@ -7,6 +7,7 @@ const intlLocale = { en: 'en-US', 'zh-CN': 'zh-CN' } as const
 const numbers: Record<Locale, Intl.NumberFormat[]> = { en: [], 'zh-CN': [] }
 const collators: Partial<Record<Locale, Intl.Collator>> = {}
 const dates: Partial<Record<Locale, Intl.DateTimeFormat>> = {}
+const relativeTime: Partial<Record<'long' | 'narrow', Intl.RelativeTimeFormat>> = {}
 
 /** Numbers follow the selected language (R42): grouping and decimal separators. */
 export function formatNumber(value: number, digits = 0): string {
@@ -73,22 +74,30 @@ export function formatClock(ms: number): string {
 }
 
 /** "刚刚", "5 分钟前", "3 小时前", "2 天前", or a date for older times. */
-export function formatRelative(ms: number | null | undefined, now = Date.now()): string {
+export function formatRelative(ms: number | null | undefined, now = Date.now(), style: 'long' | 'narrow' = 'long'): string {
   if (!ms) return tr('从未')
   const diff = Math.max(0, now - ms)
   const minute = 60_000
   const hour = 60 * minute
   const day = 24 * hour
   if (diff < minute) return tr('刚刚')
+  if (diff >= 30 * day) return formatDate(Math.floor(ms / 1000))
+  if (locale.value === 'en') {
+    const formatter = relativeTime[style] ??= new Intl.RelativeTimeFormat(intlLocale.en, { style })
+    if (diff < hour) return formatter.format(-Math.floor(diff / minute), 'minute')
+    if (diff < day) return formatter.format(-Math.floor(diff / hour), 'hour')
+    return formatter.format(-Math.floor(diff / day), 'day')
+  }
   if (diff < hour) return tr('{0} 分钟前', { 0: Math.floor(diff / minute) })
   if (diff < day) return tr('{0} 小时前', { 0: Math.floor(diff / hour) })
-  if (diff < 30 * day) return tr('{0} 天前', { 0: Math.floor(diff / day) })
-  return formatDate(Math.floor(ms / 1000))
+  return tr('{0} 天前', { 0: Math.floor(diff / day) })
 }
 
 /** Days left until a unix-seconds expiry; negative when already expired. */
 export function daysLeft(expireSeconds: number, now = Date.now()): number {
-  return Math.ceil((expireSeconds * 1000 - now) / 86_400_000)
+  // Rounding up an expiry earlier today gives -0, which reads as still valid.
+  const days = (expireSeconds * 1000 - now) / 86_400_000
+  return days > 0 ? Math.ceil(days) : Math.min(-1, Math.floor(days))
 }
 
 export function formatDuration(fromIso: string, now = Date.now()): string {
@@ -146,6 +155,12 @@ export function protocolLabel(type: string): string {
   const key = type.trim().toLowerCase()
   if (!key) return ''
   return outboundKeyword(key) ?? PROTOCOL_LABELS[key] ?? type
+}
+
+/** Built-in targets such as DIRECT can already be named after their protocol. */
+export function rowProtocol(node: NodeItem): string {
+  const label = protocolLabel(node.node_type)
+  return label === node.name ? '' : label
 }
 
 /** Label plus the search-only aliases, for matching a node or group by its type. */
@@ -471,7 +486,7 @@ const INFO_NODE_PATTERNS = [
 
 /**
  * Subscriptions often smuggle quota and expiry text in as fake nodes
- * ("Traffic Reset: 17 Days Left", "4.49 GB | 500 GB"). They are not servers, so
+ * ("Traffic Reset: 7 Days Left", "1.80 GB | 200 GB"). They are not servers, so
  * the proxy page lifts them into an info line instead of the node grid.
  */
 export function isInfoNode(name: string): boolean {
@@ -486,7 +501,7 @@ export interface SubscriptionInfo {
   others: string[]
 }
 
-/** A size such as `16.47 GB`, `1,024 MB` or `4 GiB`. */
+/** A size such as `32.25 GB`, `1,024 MB` or `4 GiB`. */
 const SIZE = String.raw`((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*([KMGTP]i?B|B)`
 const UNIT_POWER: Record<string, number> = { B: 0, K: 1, M: 2, G: 3, T: 4, P: 5 }
 
@@ -588,15 +603,6 @@ export function groupTypeLabel(group: { group_type: string; kind: string }): str
  */
 export function autoTypeLabel(group: { group_type: string; kind: string }): string {
   return group.kind === 'manual' ? '' : groupTypeLabel(group)
-}
-
-/**
- * Airport names often lead with a provider tag such as 【KLM】 or [LOCAL]. Splitting it off
- * lets the UI dim the tag so the region and line number stay readable.
- */
-export function splitNodePrefix(name: string): { prefix: string; rest: string } {
-  const match = /^(\s*[【[][^】\]]{1,16}[】\]]\s*)(\S.*)$/u.exec(name)
-  return match ? { prefix: match[1]!, rest: match[2]! } : { prefix: '', rest: name }
 }
 
 export function usagePercent(used: number | null, total: number | null): number | null {

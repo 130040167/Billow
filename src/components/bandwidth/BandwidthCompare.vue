@@ -38,7 +38,7 @@ function verdict(row: ComparisonRow): string {
         </dd>
       </div>
     </dl>
-    <table>
+    <table class="report-table">
       <thead>
         <tr>
           <th scope="col"><span class="sr-only">{{ tr('指标') }}</span></th>
@@ -100,8 +100,6 @@ dd strong {
 }
 
 table {
-  width: 100%;
-  border-collapse: collapse;
   table-layout: fixed;
   font-size: var(--text-md);
   font-variant-numeric: tabular-nums;
@@ -110,26 +108,25 @@ table {
 th,
 td {
   padding: 8px 6px;
-  border-top: 1px solid var(--separator);
+  overflow-wrap: anywhere;
   text-align: right;
   vertical-align: top;
 }
 
 th:first-child {
   width: 29%;
-  padding-left: 0;
+  padding-left: 10px;
   text-align: left;
 }
 
 th:last-child,
 td:last-child {
-  padding-right: 0;
+  padding-right: 10px;
 }
 
 thead th {
-  border-top: 0;
   font-size: var(--text-xs);
-  font-weight: 500;
+  font-weight: 600;
 }
 
 .verdict,

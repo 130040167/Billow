@@ -269,7 +269,8 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
     expect(labOption).not.toBeNull()
     labOption!.click()
     await flushPromises()
-    expect(wrapper.get('[data-testid="tailscale-selected-node"]').text()).toContain('lab')
+    expect(wrapper.get('[data-testid="tailscale-selected-node"]').text()).toContain('Lab')
+    expect(wrapper.get('[data-testid="tailscale-overview"] .srow-desc').text()).toContain('lab')
 
     await wrapper.get('[data-testid="tailscale-edit-node"]').trigger('click')
     await flushPromises()
@@ -301,7 +302,7 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
     const origin = 'https://login.tailscale.com'
     expect(request).not.toHaveBeenCalled()
 
-    await wrapper.get('[data-testid="tailscale-start"]').trigger('click')
+    await wrapper.get('[data-testid="tailscale-hero-primary"]').trigger('click')
     await flushPromises()
     expect(request).toHaveBeenCalledWith('Office', false, undefined)
     expect(wrapper.get('[data-testid="tailscale-login-origin"]').text()).toBe(origin)
@@ -310,7 +311,8 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
     await flushPromises()
     expect(request).toHaveBeenLastCalledWith('Office', false, origin)
 
-    await wrapper.get('[data-testid="tailscale-check"]').trigger('click')
+    expect(wrapper.findAll('button').filter((button) => button.text() === '确认授权')).toHaveLength(1)
+    await wrapper.get('[data-testid="tailscale-hero-primary"]').trigger('click')
     await vi.waitFor(() => expect(wrapper.get('[data-testid="tailscale-overview-badge"]').text()).toBe('已在线'))
 
     store.snapshot.value = { ...store.snapshot.value, active_id: 'another-profile' }
@@ -328,17 +330,88 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
       .mockResolvedValueOnce({ status: 'pending', origin, auth_url: 'javascript:alert(1)' })
       .mockResolvedValueOnce({ status: 'pending', origin, auth_url: link })
 
-    await wrapper.get('[data-testid="tailscale-start"]').trigger('click')
+    await wrapper.get('[data-testid="tailscale-hero-primary"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="tailscale-open"]').exists()).toBe(false)
 
-    await wrapper.get('[data-testid="tailscale-start"]').trigger('click')
+    await wrapper.get('[data-testid="tailscale-hero-primary"]').trigger('click')
     await flushPromises()
     expect(wrapper.html()).not.toContain('/register/private')
     expect(open).not.toHaveBeenCalled()
 
     await wrapper.get('[data-testid="tailscale-open"]').trigger('click')
     expect(open).toHaveBeenCalledWith(link, '_blank', 'noopener,noreferrer')
+  })
+
+  it('checks the HTTP origin, warns before a browser login and never displays its registration token', async () => {
+    const { wrapper, store } = await setupRustOnline(true, false)
+    const request = vi.spyOn(store, 'tailscaleLogin')
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    const origin = 'http://headscale.example.org:8080'
+    const link = origin + '/register/private'
+    for (const badLink of [
+      'http://headscale.example.org:80/register/private',
+      'http://user@headscale.example.org:8080/register/private',
+      'http://@headscale.example.org:8080/register/private',
+      'http:///headscale.example.org:8080/register/private',
+      'http://headscale.example.org:8080.attacker.test/register/private',
+      origin + '/register/' + 'a'.repeat(4096),
+      'https://headscale.example.org:8080/register/private',
+      link + '#secret',
+    ]) {
+      request.mockResolvedValueOnce({ status: 'pending', origin, auth_url: badLink })
+      await wrapper.get('[data-testid="tailscale-hero-primary"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="tailscale-open"]').exists()).toBe(false)
+      expect(wrapper.html()).not.toContain('/register/private')
+    }
+    request.mockResolvedValueOnce({ status: 'pending', origin, auth_url: link })
+    await wrapper.get('[data-testid="tailscale-hero-primary"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="tailscale-login-origin"]').text()).toBe(origin)
+    expect(wrapper.get('[data-testid="tailscale-http-warning"]').text()).toContain('可信网络')
+    expect(wrapper.html()).not.toContain('/register/private')
+    expect(open).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="tailscale-open"]').trigger('click')
+    expect(open).toHaveBeenCalledWith(link, '_blank', 'noopener,noreferrer')
+  })
+
+  it('accepts a normalized HTTP registration link when the server spells out the default port', async () => {
+    const { wrapper, store } = await setupRustOnline(true, false)
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    vi.spyOn(store, 'tailscaleLogin').mockResolvedValueOnce({
+      status: 'pending',
+      origin: 'http://headscale.local',
+      auth_url: 'HTTP://Headscale.local:80/register/private',
+    })
+    await wrapper.get('[data-testid="tailscale-hero-primary"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="tailscale-login-origin"]').text()).toBe('http://headscale.local')
+    expect(wrapper.html()).not.toContain('/register/private')
+    expect(open).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="tailscale-open"]').trigger('click')
+    expect(open).toHaveBeenCalledWith('http://headscale.local/register/private', '_blank', 'noopener,noreferrer')
+  })
+
+  it('retires the pending browser link when a status refresh finds the node online', async () => {
+    const { wrapper, store, backend } = await setupRustOnline(true, false)
+    const status = await backend.tailscaleStatus('Office')
+    const login = vi.spyOn(store, 'tailscaleLogin').mockResolvedValueOnce({
+      status: 'pending',
+      origin: 'http://headscale.local',
+      auth_url: 'http://headscale.local/register/private',
+    })
+    await wrapper.get('[data-testid="tailscale-hero-primary"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="tailscale-open"]').exists()).toBe(true)
+    vi.spyOn(backend, 'tailscaleStatus').mockResolvedValueOnce({ ...status, phase: 'online' })
+    await wrapper.get('[data-testid="tailscale-refresh-status"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="tailscale-overview-badge"]').text()).toBe('已在线')
+    expect(wrapper.find('[data-testid="tailscale-login-origin"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="tailscale-open"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="tailscale-http-warning"]').exists()).toBe(false)
+    expect(login).toHaveBeenCalledTimes(1)
   })
 
   it('ignores a late login response after switching away to coexistence mode', async () => {
@@ -351,24 +424,27 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
           resolve = () => done({ status: 'pending', origin: 'https://stale.example.org' })
         }),
     )
-    await wrapper.get('[data-testid="tailscale-start"]').trigger('click')
+    await wrapper.get('[data-testid="tailscale-hero-primary"]').trigger('click')
     await wrapper.get('[data-testid="tailscale-mode-switch"] [data-value="client"]').trigger('click')
     resolve()
     await flushPromises()
     await wrapper.get('[data-testid="tailscale-mode-switch"] [data-value="outbound"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).not.toContain('stale.example.org')
-    expect(wrapper.get('[data-testid="tailscale-start"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="tailscale-hero-primary"]').attributes('disabled')).toBeUndefined()
   })
 
   it('displays live Rust self status, filters peers, copies IPs, toggles exit node, runs in-place ping, and resets identity after secondary confirmation', async () => {
     const { wrapper, store } = await setupRustOnline(false, true)
-    await vi.waitFor(() => expect(wrapper.get('[data-testid="tailscale-phase"]').text()).toBe('已在线'))
+    await vi.waitFor(() => expect(wrapper.get('[data-testid="tailscale-overview-badge"]').text()).toBe('已在线'))
 
     // Self status details
     const selfSection = wrapper.get('[data-testid="tailscale-self-status"]')
     expect(selfSection.text()).toContain('100.64.0.10')
     expect(selfSection.text()).toContain('billow-dev.taildemo.ts.net')
+    expect(wrapper.get('[data-testid="tailscale-overview"]').text()).not.toContain('密钥认证')
+    expect(selfSection.get('details').text()).toContain('密钥认证')
+    await selfSection.get('summary').trigger('click')
     expect(selfSection.text()).toContain('Hong Kong')
 
     // Copy self IP
@@ -382,6 +458,14 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
     expect(wrapper.get('[data-peer="tokyo-exit"] [data-testid="tailscale-peer-path"]').text()).toBe('P2P 直连')
     expect(wrapper.get('[data-peer="home-mac"] [data-testid="tailscale-peer-path"]').text()).toBe('DERP 中继')
 
+    // The common address is directly available, and additional addresses are one click away.
+    const office = wrapper.get('[data-peer="office-nas"]')
+    expect(office.findAll('[data-testid="tailscale-copy-ip"]')).toHaveLength(1)
+    await office.get('.tail-peer-head').trigger('click')
+    expect(office.findAll('[data-testid="tailscale-copy-ip"]')).toHaveLength(2)
+    await office.get('.tail-peer-head').trigger('click')
+    expect(office.find('[data-testid="tailscale-copy-dns"]').exists()).toBe(false)
+
     // Filter by exit nodes & search
     await wrapper.get('[data-testid="tailscale-peer-filter"] [data-value="exit"]').trigger('click')
     expect(wrapper.findAll('[data-testid="tailscale-peer-row"]')).toHaveLength(1)
@@ -394,15 +478,32 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
 
     // Clear filter and search for office-nas
     await wrapper.get('[data-testid="tailscale-peer-filter"] [data-value="all"]').trigger('click')
+    await wrapper.get('[data-testid="tailscale-peer-search"]').setValue('office-nas')
+    expect(wrapper.get('[data-peer="office-nas"] .tail-peer-head').attributes('aria-expanded')).toBe('false')
+    await wrapper.get('[data-testid="tailscale-peer-search"]').setValue('office-nas.taildemo')
+    expect(wrapper.get('[data-peer="office-nas"] .tail-peer-head').attributes('aria-expanded')).toBe('true')
     await wrapper.get('[data-testid="tailscale-peer-search"]').setValue('10.10.0.0/24')
     expect(wrapper.findAll('[data-testid="tailscale-peer-row"]')).toHaveLength(1)
     expect(wrapper.get('[data-testid="tailscale-peer-row"]').attributes('data-peer')).toBe('office-nas')
+    const peerRow = wrapper.get('[data-peer="office-nas"]')
+    expect(peerRow.get('.tail-peer-head').attributes('aria-expanded')).toBe('true')
+    expect(peerRow.text()).toContain('10.10.0.0/24')
+    await peerRow.get('[data-testid="tailscale-copy-dns"]').trigger('click')
+    expect(copySpy).toHaveBeenCalledWith('office-nas.taildemo.ts.net', expect.any(String))
 
-    // In-place ping: reachable peer
+    // A peer check leaves any partially typed manual target alone.
+    expect(wrapper.find('[data-testid="tailscale-ping-input"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="tailscale-manual-ping"]').trigger('click')
+    await flushPromises()
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="tailscale-ping-input"]').element)
+    await wrapper.get('[data-testid="tailscale-ping-input"]').setValue('backup-box')
     await wrapper.get('[data-peer-ping="office-nas"]').trigger('click')
     await vi.waitFor(() => expect(wrapper.find('[data-testid="tailscale-ping-result"]').exists()).toBe(true))
-    expect(wrapper.get('[data-testid="tailscale-ping-result"]').text()).toContain('100.64.0.21')
+    expect(peerRow.text().match(/100\.64\.0\.21/g)).toHaveLength(1)
+    expect(peerRow.text().match(/局域网直连/g)).toHaveLength(1)
     expect(wrapper.get('[data-testid="tailscale-ping-result"]').text()).toContain('局域网直连')
+    expect(peerRow.find('[data-testid="tailscale-ping-result"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="tailscale-ping-input"]').element as HTMLInputElement).value).toBe('backup-box')
 
     // Manual ping: offline peer -> clear failure message
     await wrapper.get('[data-testid="tailscale-ping-input"]').setValue('backup-box')
@@ -415,21 +516,102 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
     await wrapper.get('[data-testid="tailscale-logout-open"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="tailscale-logout-modal"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="tailscale-logout-modal"]').text()).toContain('控制服务器会保留设备记录')
     expect(logoutSpy).not.toHaveBeenCalled()
 
     await wrapper.get('[data-testid="tailscale-logout-confirm"]').trigger('click')
     await vi.waitFor(() => expect(logoutSpy).toHaveBeenCalledWith('Office'))
-    await vi.waitFor(() => expect(wrapper.get('[data-testid="tailscale-phase"]').text()).toBe('未授权'))
+    await vi.waitFor(() => expect(wrapper.get('[data-testid="tailscale-overview-badge"]').text()).toBe('未授权'))
+    expect(wrapper.find('[data-testid="tailscale-self-status"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="tailscale-logout-open"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="tailscale-manual-ping"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="tailscale-refresh-status"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="tailscale-hero-primary"]').text()).toBe('登录或检查授权')
+  })
+
+  it('dismisses an open identity reset when switching profiles', async () => {
+    const { wrapper, store } = await setupRustOnline(false, true)
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="tailscale-logout-open"]').exists()).toBe(true))
+    const reset = vi.spyOn(store, 'tailscaleLogout')
+    await wrapper.get('[data-testid="tailscale-logout-open"]').trigger('click')
+    expect(wrapper.find('[data-testid="tailscale-logout-confirm"]').exists()).toBe(true)
+    store.snapshot.value = { ...store.snapshot.value, active_id: 'another-profile' }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="tailscale-logout-confirm"]').exists()).toBe(false)
+    expect(reset).not.toHaveBeenCalled()
+  })
+
+  it('reflects a lazy session after saving routing and refreshes on return without starting a login', async () => {
+    const { wrapper, store, backend } = await setupRustOnline(false, true)
+    const status = await backend.tailscaleStatus('Office')
+    const read = vi.spyOn(backend, 'tailscaleStatus').mockResolvedValueOnce({ ...status, phase: 'authorized', peers: [] })
+    const login = vi.spyOn(backend, 'tailscaleLogin')
+    await wrapper.get('[data-testid="tailscale-routing-toggle"]').trigger('click')
+    const phase = () => wrapper.get('[data-testid="tailscale-overview-badge"]').text()
+    await vi.waitFor(() => expect(phase()).toBe('已授权待连接'))
+    expect(store.snapshot.value.settings.tailscale_routing.enabled).toBe(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.waitFor(() => expect(phase()).toBe('已在线'))
+    expect(login).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="tailscale-mode-switch"] [data-value="client"]').trigger('click')
+    read.mockClear()
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(read).not.toHaveBeenCalled()
+  })
+
+  it('offers the Headscale device DNS suffix when an older kernel reports the control IP as its domain', async () => {
+    const { wrapper, store, backend } = await setupRustOnline(false, true)
+    const status = await backend.tailscaleStatus('Office')
+    status.self_node.dns_name = 'laptop.billow.test.'
+    status.self_node.tailnet = '192.168.1.20'
+    vi.spyOn(backend, 'tailscaleStatus').mockResolvedValue(status)
+    await wrapper.get('[data-testid="tailscale-refresh-status"]').trigger('click')
+    await vi.waitFor(() => expect(wrapper.get('[data-testid="tailscale-refresh-status"]').attributes('disabled')).toBeUndefined())
+    await wrapper.get('[data-testid="tailscale-routing-toggle"]').trigger('click')
+    await vi.waitFor(() => expect(store.snapshot.value.settings.tailscale_routing.enabled).toBe(true))
+    await vi.waitFor(() => expect(wrapper.get('[data-testid="tailscale-fill-domain"]').text()).toContain('billow.test'))
+    await wrapper.get('[data-testid="tailscale-fill-domain"]').trigger('click')
+    await vi.waitFor(() => expect(store.snapshot.value.settings.tailscale_routing.tailnet_domain).toBe('billow.test'))
+  })
+
+  it('keeps the domain and subnet suggestions through a lazy reload only for the same device', async () => {
+    const { wrapper, store, backend } = await setupRustOnline(false, true)
+    const status = await backend.tailscaleStatus('Office')
+    status.self_node.dns_name = 'device.billow.test.'
+    status.self_node.tailnet = '192.168.1.20'
+    const read = vi.spyOn(backend, 'tailscaleStatus').mockResolvedValue(status)
+    const login = vi.spyOn(backend, 'tailscaleLogin')
+    await store.tailscaleStatus('Office')
+    read.mockResolvedValue({
+      ...status,
+      phase: 'authorized',
+      self_node: { ...status.self_node, dns_name: null, tailnet: null, ips: [] },
+      peers: [],
+    })
+    await wrapper.get('[data-testid="tailscale-routing-toggle"]').trigger('click')
+    await vi.waitFor(() => expect(wrapper.get('[data-testid="tailscale-overview-badge"]').text()).toBe('已授权待连接'))
+    expect(wrapper.get('[data-testid="tailscale-fill-domain"]').text()).toContain('billow.test')
+    expect(wrapper.get('[data-testid="tailscale-approved-subnets"]').text()).toContain('上次连接时的子网')
+    expect(wrapper.find('[data-testid="tailscale-self-ip"]').exists()).toBe(false)
+    await wrapper.get('[data-subnet="10.10.0.0/24"]').trigger('click')
+    await vi.waitFor(() => expect(store.snapshot.value.settings.tailscale_routing.routes).toContain('10.10.0.0/24'))
+    expect(wrapper.get('[data-testid="tailscale-fill-domain"]').text()).toContain('billow.test')
+    expect(login).not.toHaveBeenCalled()
+    store.snapshot.value = { ...store.snapshot.value, active_id: 'another-profile' }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="tailscale-fill-domain"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="tailscale-approved-subnets"]').exists()).toBe(false)
   })
 
   it('orchestrates managed Tailnet routing & MagicDNS with approved subnet quick-select, rule preview and one-click fix', async () => {
     const { wrapper, store } = await setupRustOnline(false, true)
-    await vi.waitFor(() => expect(wrapper.get('[data-testid="tailscale-phase"]').text()).toBe('已在线'))
+    await vi.waitFor(() => expect(wrapper.get('[data-testid="tailscale-overview-badge"]').text()).toBe('已在线'))
 
     // Enable managed routing
     await wrapper.get('[data-testid="tailscale-routing-toggle"]').trigger('click')
     await vi.waitFor(() => expect(store.snapshot.value.settings.tailscale_routing.enabled).toBe(true))
     expect(wrapper.get('[data-testid="tailscale-routing-status"]').text()).toContain('托管分流已生效')
+    await wrapper.get('[data-testid="tailscale-routing-preview"] summary').trigger('click')
     expect(wrapper.get('[data-testid="tailscale-routing-preview"]').text()).toContain('IP-CIDR,100.64.0.0/10,Office,no-resolve')
     expect(wrapper.get('[data-testid="tailscale-routing-preview"]').text()).toContain('+.ts.net -> tailscale://Office')
 
@@ -437,6 +619,8 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
     const subnetChip = wrapper.get('[data-subnet="10.10.0.0/24"]')
     await subnetChip.trigger('click')
     await vi.waitFor(() => expect(store.snapshot.value.settings.tailscale_routing.routes).toContain('10.10.0.0/24'))
+    expect(subnetChip.attributes('aria-pressed')).toBe('true')
+    expect(wrapper.find('[data-remove-route="10.10.0.0/24"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="tailscale-routing-preview"]').text()).toContain('IP-CIDR,10.10.0.0/24,Office,no-resolve')
 
     // Fill detected Tailnet domain in one click
@@ -494,6 +678,7 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
     expect(badge()).toBe('待接入')
     expect(hero().text()).toBe('叠加到当前订阅')
     expect(solidCount()).toBe(1)
+    await wrapper.get('[data-testid="tailscale-stage-checklist"] summary').trigger('click')
     expect(wrapper.get('[data-testid="tailscale-stage-checklist"] [aria-current="step"]').attributes('data-step')).toBe('runtime')
 
     await hero().trigger('click')
@@ -585,9 +770,8 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
     store.tailscaleStatuses.value = { ...store.tailscaleStatuses.value, Office: makeStatus('authorized') }
     await flushPromises()
     expect(wrapper.get('[data-testid="tailscale-overview-badge"]').text()).toBe('已授权待连接')
-    expect(wrapper.get('[data-testid="tailscale-phase"]').text()).toBe('已授权待连接')
     expect(wrapper.get('[data-testid="tailscale-hero-primary"]').text()).toBe('连接 Tailnet')
-    expect(wrapper.get('[data-testid="tailscale-connect"]').text()).toBe('连接 Tailnet')
+    expect(wrapper.findAll('button').filter((button) => button.text() === '连接 Tailnet')).toHaveLength(1)
     expect(wrapper.find('[data-testid="tailscale-refresh-status"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="tailscale-logout-open"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="tailscale-edit-node"]').exists()).toBe(true)
@@ -596,24 +780,23 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
     store.tailscaleStatuses.value = { ...store.tailscaleStatuses.value, Office: makeStatus('idle') }
     await flushPromises()
     expect(wrapper.get('[data-testid="tailscale-overview-badge"]').text()).toBe('已配置密钥 · 待连接')
-    expect(wrapper.get('[data-testid="tailscale-phase"]').text()).toBe('已配置密钥 · 待连接')
     expect(wrapper.get('[data-testid="tailscale-hero-primary"]').text()).toBe('连接 Tailnet')
-    expect(wrapper.get('[data-testid="tailscale-connect"]').text()).toBe('连接 Tailnet')
+    expect(wrapper.findAll('button').filter((button) => button.text() === '连接 Tailnet')).toHaveLength(1)
 
     // 3) phase === 'connecting': shows 连接中 and read-only 刷新状态
     store.tailscaleStatuses.value = { ...store.tailscaleStatuses.value, Office: makeStatus('connecting') }
     await flushPromises()
     expect(wrapper.get('[data-testid="tailscale-overview-badge"]').text()).toBe('连接中')
-    expect(wrapper.get('[data-testid="tailscale-phase"]').text()).toBe('连接中')
     expect(wrapper.get('[data-testid="tailscale-hero-primary"]').text()).toBe('刷新状态')
-    expect(wrapper.find('[data-testid="tailscale-connect"]').exists()).toBe(false)
+    expect(wrapper.findAll('button').some((button) => button.text() === '连接 Tailnet')).toBe(false)
+    expect(wrapper.findAll('button').filter((button) => button.text() === '刷新状态')).toHaveLength(1)
 
     // 4) Clicking 连接 Tailnet from authorized triggers authorize('start') -> POST /tailscale/login and refreshes to online
     store.tailscaleStatuses.value = { ...store.tailscaleStatuses.value, Office: makeStatus('authorized') }
     await flushPromises()
     loginSpy.mockResolvedValueOnce({ status: 'authorized' })
     statusSpy.mockResolvedValueOnce(makeStatus('online'))
-    await wrapper.get('[data-testid="tailscale-connect"]').trigger('click')
+    await wrapper.get('[data-testid="tailscale-hero-primary"]').trigger('click')
     await vi.waitFor(() => expect(wrapper.get('[data-testid="tailscale-overview-badge"]').text()).toBe('已在线'))
     expect(loginSpy).toHaveBeenCalledWith('Office', false, undefined)
     expect(wrapper.get('[data-testid="tailscale-self-status"]').text()).toContain('100.64.0.10')
@@ -624,7 +807,6 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
     noKeyCtx.store.tailscaleStatuses.value = { ...noKeyCtx.store.tailscaleStatuses.value, Office: makeStatus('idle') }
     await flushPromises()
     expect(noKeyCtx.wrapper.get('[data-testid="tailscale-overview-badge"]').text()).toBe('待连接')
-    expect(noKeyCtx.wrapper.get('[data-testid="tailscale-phase"]').text()).toBe('待连接')
     expect(noKeyCtx.wrapper.get('[data-testid="tailscale-hero-primary"]').text()).toBe('连接 Tailnet')
   })
 
@@ -668,6 +850,7 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
 
   it('localizes real backend and native-kernel ping errors without leaking raw error codes or English diagnostics', async () => {
     const { wrapper, backend } = await setupRustOnline(false, true)
+    await wrapper.get('[data-testid="tailscale-manual-ping"]').trigger('click')
     const pingSpy = vi.spyOn(backend, 'tailscalePing')
 
     const kernelResultCases: Array<[string, string]> = [

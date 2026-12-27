@@ -1,10 +1,12 @@
 import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
+import { h } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createBackend } from '../lib/backend'
 import { createDemoBackend } from '../lib/demo'
 import { createStore, STORE } from '../lib/store'
 import type { ServiceProbeResult } from '../lib/types'
 import ToolsView from '../views/ToolsView.vue'
+import TroubleshootingPanel from './TroubleshootingPanel.vue'
 
 const cleanups: (() => void)[] = []
 const body = () => new DOMWrapper(document.body)
@@ -30,7 +32,10 @@ function setup() {
     logs: [{ message: '/home/secret/client', time_ms: 0, level: 'error' }],
   }
   const mountTools = () => {
-    const wrapper = mount(ToolsView, { attachTo: document.body, global: { provide: { [STORE]: store } } })
+    const wrapper = mount({ render: () => [h(ToolsView), h(TroubleshootingPanel)] }, {
+      attachTo: document.body,
+      global: { provide: { [STORE]: store } },
+    })
     cleanups.push(() => wrapper.unmount())
     return wrapper
   }

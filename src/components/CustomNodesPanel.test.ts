@@ -122,7 +122,8 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(store.hasCustomNodes.value).toBe(false)
     expect(document.querySelector('[data-testid="custom-nodes-panel"]')).toBeNull()
     const entry = find('[data-testid="custom-nodes-entry"]')
-    expect(entry.textContent).toContain('自建节点与落地')
+    expect(entry.querySelector('h2')?.textContent).toBe('自建节点')
+    expect(entry.querySelector('h2')?.title).toContain('订阅')
     expect(entry.querySelector('[data-testid="add-custom-node-entry"]')).not.toBeNull()
     expect(entry.querySelector('[data-testid="add-custom-node-manual"]')).not.toBeNull()
   })
@@ -409,6 +410,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await click('[data-testid="confirm-disable-custom-node"]')
     await waitDemo()
     expect(store.customNodes.value.nodes.find((n) => n.id === relayB!.id)?.enabled).toBe(false)
+    expect(find('.custom-hop-warning').textContent).toContain('前置已停用')
 
     // Deleting Relay-B via card overflow menu prompts with impacted chained node and landing rule
     await openCustomNodeMenuItem(relayB!.id, `delete-custom-node-${relayB!.id}`)
@@ -418,6 +420,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await click('[data-testid="confirm-delete-custom-node"]')
     await waitDemo()
     expect(store.customNodes.value.nodes.some((n) => n.id === relayB!.id)).toBe(false)
+    expect(find('.custom-hop-warning').textContent).toContain('前置已删除')
 
     // Editing Exit-A preserves the deleted dialer label instead of showing 未选择 and displays a warning
     await openCustomNodeMenuItem(exitA!.id, `edit-custom-node-${exitA!.id}`)
@@ -451,15 +454,17 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(find('[data-testid="home-failure"]').textContent).toContain('还没有启用的自建节点')
   })
 
-  it('supports 1-click inline chain toggle on node cards and 2-card route mode picker in import modal', async () => {
+  it('supports the inline chain toggle and selects direct or relay from one import control', async () => {
     const { store } = await setupProfiles()
 
     await click('[data-testid="add-custom-node-entry"]')
-    // Default in subscription mode is chained landing
-    expect(find('[data-testid="import-mode-chain"]').getAttribute('aria-checked')).toBe('true')
-    // Switch to direct via card click
-    await click('[data-testid="import-mode-direct"]')
-    expect(find('[data-testid="import-mode-direct"]').getAttribute('aria-checked')).toBe('true')
+    const dialer = find('[data-testid="custom-import-dialer"]')
+    expect(dialer.textContent).toContain('通过当前订阅中转')
+    expect(find('[data-testid="custom-node-import-input"]').getAttribute('aria-label')).toBe('导入节点链接')
+    expect(find('[data-testid="custom-import-qr-image"]').tagName).toBe('BUTTON')
+    await click('[data-testid="custom-import-dialer"]')
+    await click('[role="option"][data-option-value="direct"]')
+    expect(dialer.textContent).toContain('直连出口')
 
     await setInput(
       '[data-testid="custom-node-import-input"]',
@@ -493,6 +498,28 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await click('[data-testid="custom-import-clear"]')
     expect(find<HTMLTextAreaElement>('[data-testid="custom-node-import-input"]').value).toBe('')
     expect(find<HTMLButtonElement>('[data-testid="custom-node-import-confirm"]').disabled).toBe(true)
+  })
+
+  it('offers only filters that narrow the list and resets a route filter when it stops doing so', async () => {
+    const { store } = await setupProfiles()
+    await finishDemo(store.importCustomNodes('socks5://1.2.3.4:1080#A\nsocks5://1.2.3.5:1080#B', { kind: 'direct' }))
+    expect(document.querySelector('[data-testid="custom-filter-all"]')).toBeNull()
+    expect(document.querySelector('[data-testid="custom-filter-direct"]')).toBeNull()
+    expect(find('[data-page-search]').getAttribute('aria-label')).toContain('地址')
+    expect(find('.page-head [data-testid="test-all-custom-nodes"]')).toBeTruthy()
+    expect(find('.page-head [data-testid="open-custom-import"]')).toBeTruthy()
+    expect(find('[data-testid="custom-nodes-sort"]').getAttribute('aria-pressed')).toBe('false')
+    const node = store.customNodes.value.nodes[0]!
+    await click(`[data-testid="quick-chain-toggle-${node.id}"]`)
+    await waitDemo()
+    await click('[data-testid="custom-filter-direct"]')
+    expect(find('[data-testid="custom-filter-direct"]').getAttribute('aria-pressed')).toBe('true')
+    expect(document.querySelectorAll('[data-custom-node]')).toHaveLength(1)
+    await click('[data-testid^="quick-chain-toggle-"]')
+    await waitDemo()
+    expect(document.querySelectorAll('[data-custom-node]')).toHaveLength(2)
+    expect(document.querySelector('[data-testid="custom-filter-chain"]')).toBeNull()
+    expect(find('[data-custom-node]').getAttribute('draggable')).toBe('true')
   })
 
   it('switches cleanly between Subscriptions and Custom Nodes tabs, supports route filters, and allows turning off Custom Nodes', async () => {
@@ -1016,7 +1043,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
       firstProxy.click()
       await waitDemo(150)
       expect(document.querySelector('[data-testid="detail-update-proxy"]')).not.toBeNull()
-      await click('[data-testid="close-provider-detail"]')
+      await click('.modal-head .icon-btn[aria-label="关闭"]')
     }
 
     // 0-rule rule-set renders EmptyState instead of blank space
@@ -1032,7 +1059,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await click('[data-testid="open-provider-Google"]')
     await waitDemo(100)
     expect(document.querySelector('[data-testid="detail-rules-empty"]')).not.toBeNull()
-    await click('[data-testid="close-provider-detail"]')
+    await click('.modal-head .icon-btn[aria-label="关闭"]')
 
     // Large rule-set detail uses virtual scrolling without manual detail-show-more
     const bigRules = Array.from({ length: 1200 }, (_, i) => `DOMAIN-SUFFIX,site${i}.example.com`)
@@ -2137,7 +2164,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     const advanced = find<HTMLDetailsElement>('[data-testid="custom-node-ts-advanced"]')
     expect(advanced.tagName).toBe('DETAILS')
     expect(advanced.open).toBe(false)
-    for (const id of ['custom-node-ts-control-url', 'custom-node-ts-state-dir', 'custom-node-ts-ephemeral', 'edit-mode-chain']) {
+    for (const id of ['custom-node-ts-control-url', 'custom-node-ts-state-dir', 'custom-node-ts-ephemeral', 'custom-node-dialer']) {
       expect(advanced.querySelector(`[data-testid="${id}"]`), id).not.toBeNull()
     }
     const toggles = find('[data-testid="custom-node-ts-toggles"]')
@@ -2152,17 +2179,21 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     advanced.open = true
     await flushPromises()
 
-    // Invalid HTTPS control-url shows inline error and blocks save
+    // An invalid origin blocks save. Explicit HTTP gets a warning only.
     await setInput('[data-testid="custom-node-name"]', 'Office Tailnet')
     await setInput('[data-testid="custom-node-ts-hostname"]', 'work-mac')
-    await setInput('[data-testid="custom-node-ts-control-url"]', 'http://headscale.example.com')
+    await setInput('[data-testid="custom-node-ts-control-url"]', 'http://headscale.example.com/path')
     expect(find('[data-testid="custom-node-ts-control-url-error"]').textContent).toContain('HTTPS')
     await click('[data-testid="custom-node-save"]')
     await flushPromises()
     expect(find('[data-testid="custom-node-edit-error"]').textContent).toContain('HTTPS')
+    await setInput('[data-testid="custom-node-ts-control-url"]', 'http://headscale.example.com:8080')
+    expect(document.querySelector('[data-testid="custom-node-ts-control-url-error"]')).toBeNull()
+    expect(find('[data-testid="custom-node-ts-http-warning"]').textContent).toContain('可信网络')
 
     // Fix control-url to valid HTTPS, switch to auth-key mode, verify password mask & reveal toggle
     await setInput('[data-testid="custom-node-ts-control-url"]', 'https://headscale.example.com')
+    expect(document.querySelector('[data-testid="custom-node-ts-http-warning"]')).toBeNull()
     expect(document.querySelector('[data-testid="custom-node-ts-control-url-error"]')).toBeNull()
 
     await click('[data-testid="custom-node-ts-auth-mode"] [data-value="key"]')
@@ -2183,7 +2214,8 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await setInput('[data-testid="custom-node-ts-state-dir"]', 'ts-office')
 
     // Enable dialer-proxy chain and confirm Tailscale dialer privacy hint renders
-    await click('[data-testid="edit-mode-chain"]')
+    await click('[data-testid="custom-node-dialer"] button')
+    await click('[role="option"][data-option-value="profile_group:"]')
     expect(find('[data-testid="custom-node-ts-dialer-hint"]').textContent).toContain('前置代理')
 
     // Round-trip Form -> YAML -> Form before saving

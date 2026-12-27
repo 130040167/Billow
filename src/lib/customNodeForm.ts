@@ -1,3 +1,4 @@
+import { parseHttpUrl } from './httpUrl'
 import { tr } from './i18n'
 import type { SimpleProxyForm } from './types'
 
@@ -999,15 +1000,6 @@ export function serializeCustomNodeForm(
   return out.join('\n')
 }
 
-function isLoopbackHost(hostname: string): boolean {
-  const bare = hostname.replace(/^\[|\]$/g, '').toLowerCase()
-  if (bare === '::1' || bare === '0:0:0:0:0:0:0:1') return true
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare)
-  if (!ipv4) return false
-  const octets = ipv4.slice(1).map(Number)
-  return octets[0] === 127 && octets.every((n) => n >= 0 && n <= 255)
-}
-
 export function validateTailscaleHostname(raw: string): string | null {
   const hostname = raw.trim()
   if (!hostname) return null
@@ -1020,25 +1012,10 @@ export function validateTailscaleHostname(raw: string): string | null {
 export function validateTailscaleControlUrl(raw: string): string | null {
   const value = raw.trim()
   if (!value) return null
-  let url: URL
-  try {
-    url = new URL(value)
-  } catch {
-    return tr('控制服务器地址格式无效，请填写合法 HTTPS 源，例如 https://headscale.example.com')
-  }
-  const allowedScheme =
-    url.protocol === 'https:' || (url.protocol === 'http:' && isLoopbackHost(url.hostname))
-  if (
-    !allowedScheme ||
-    !url.hostname ||
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash ||
-    url.pathname !== '/' ||
-    url.port === '0'
-  ) {
-    return tr('控制服务器仅允许合法 HTTPS 源（不含路径、查询参数或凭据；仅本地回环测试允许 HTTP）')
+  if (!parseHttpUrl(value)) return tr('请输入 HTTP 或 HTTPS 地址，例如 https://headscale.example.com')
+  // Check the original text as URL parsing can discard an empty user or a path such as /a/..
+  if (!/^https?:\/\/[^/?#@]+\/?$/i.test(value)) {
+    return tr('只填写 HTTP 或 HTTPS 地址和可选端口，不含路径、参数或凭据')
   }
   return null
 }

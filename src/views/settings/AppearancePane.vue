@@ -29,25 +29,48 @@ const DENSITIES = computed<{ id: DensityPreference; label: string }[]>(() => [
 ])
 const densityDescription = computed(() =>
   densityPreference.value === 'auto'
-    ? tr('按屏幕分辨率、缩放倍率和窗口大小选择，当前为{0}', { 0: DENSITIES.value.find((item) => item.id === density.value)!.label })
+    ? tr('当前为{0}，随屏幕和窗口调整', { 0: DENSITIES.value.find((item) => item.id === density.value)!.label })
     : tr('固定使用所选密度，只保存在本机'),
 )
 const PALETTE_OPTIONS = computed(() =>
   PALETTE_LIST.map((meta) => ({
     id: meta.id,
     label: tr(meta.name),
-    accent: meta.light.accent,
-    darkAccent: meta.dark.accent,
-    chrome: meta.light.chrome,
-    surface: meta.light.surface,
-    darkChrome: meta.dark.chrome,
-    darkSurface: meta.dark.surface,
     grad: meta.light.grad,
     darkGrad: meta.dark.grad,
     brandTile: meta.light.brandTile,
     darkBrandTile: meta.dark.brandTile,
   })),
 )
+
+// A single tab stop for the color group. Arrow keys follow the visible order.
+function movePalette(event: KeyboardEvent, index: number) {
+  const options = PALETTE_OPTIONS.value
+  const count = options.length
+  let next: number
+  switch (event.key) {
+    case 'ArrowRight':
+    case 'ArrowDown':
+      next = (index + 1) % count
+      break
+    case 'ArrowLeft':
+    case 'ArrowUp':
+      next = (index + count - 1) % count
+      break
+    case 'Home':
+      next = 0
+      break
+    case 'End':
+      next = count - 1
+      break
+    default:
+      return
+  }
+  event.preventDefault()
+  void store.setPalette(options[next]!.id)
+  const group = (event.currentTarget as HTMLElement).parentElement
+  group?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[next]?.focus()
+}
 </script>
 
 <template>
@@ -73,21 +96,16 @@ const PALETTE_OPTIONS = computed(() =>
     >
       <div class="palette-picker" role="radiogroup" :aria-label="tr('配色方案')" data-testid="palette-picker">
         <button
-          v-for="item in PALETTE_OPTIONS"
+          v-for="(item, index) in PALETTE_OPTIONS"
           :key="item.id"
           type="button"
           role="radio"
           class="palette-chip"
           :class="{ active: store.palette.value === item.id }"
           :aria-checked="store.palette.value === item.id"
+          :tabindex="store.palette.value === item.id ? 0 : -1"
           :data-value="item.id"
           :style="{
-            '--pv-accent': item.accent,
-            '--pv-dark-accent': item.darkAccent,
-            '--pv-chrome': item.chrome,
-            '--pv-surface': item.surface,
-            '--pv-dark-chrome': item.darkChrome,
-            '--pv-dark-surface': item.darkSurface,
             '--pv-grad-a': item.grad[0],
             '--pv-grad-b': item.grad[1],
             '--pv-dark-grad-a': item.darkGrad[0],
@@ -98,25 +116,12 @@ const PALETTE_OPTIONS = computed(() =>
             '--pv-dark-brand-c': item.darkBrandTile[2],
           }"
           @click="store.setPalette(item.id)"
+          @keydown="movePalette($event, index)"
         >
           <span class="palette-preview" aria-hidden="true">
-            <span class="palette-pv-side">
-              <span class="palette-pv-dot" />
-              <span class="palette-pv-bar" />
-              <span class="palette-pv-bar short" />
-            </span>
-            <span class="palette-pv-main">
-              <span class="palette-pv-pill" />
-              <span class="palette-pv-lines"><i /><i /></span>
-            </span>
-            <span v-if="store.palette.value === item.id" class="palette-check">
-              <Icon name="check" :size="10" :stroke="2.8" />
-            </span>
+            <Icon v-if="store.palette.value === item.id" name="check" :size="21" :stroke="2.8" />
           </span>
-          <span class="palette-label">
-            <span class="palette-swatch-dot" aria-hidden="true" />
-            <span class="palette-label-text">{{ item.label }}</span>
-          </span>
+          <span class="palette-label">{{ item.label }}</span>
         </button>
       </div>
     </SettingsRow>

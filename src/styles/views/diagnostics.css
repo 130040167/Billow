@@ -11,9 +11,30 @@
   letter-spacing: 0.04em;
   color: var(--text-3);
 }
+.report-table,
 .diag-mono-table {
   width: 100%;
-  border-collapse: collapse;
+  border: 1px solid var(--table-frame);
+  border-radius: var(--radius-control);
+  border-collapse: separate;
+  border-spacing: 0;
+  overflow: hidden;
+  background: var(--surface);
+}
+.report-table thead th,
+.diag-mono-table thead th {
+  background: var(--table-head);
+  border-bottom: 1px solid var(--table-frame);
+}
+.report-table :is(th, td) + :is(th, td),
+.diag-mono-table :is(th, td) + :is(th, td) {
+  border-inline-start: 1px solid var(--table-column);
+}
+.report-table tbody tr + tr > :is(th, td),
+.diag-mono-table tbody tr + tr > :is(th, td) {
+  border-top: 1px solid var(--table-row);
+}
+.diag-mono-table {
   font-family: var(--mono);
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
@@ -21,13 +42,8 @@
 .diag-mono-table th,
 .diag-mono-table td {
   padding: 6px 8px;
-  border-top: 1px solid var(--separator);
   text-align: left;
   vertical-align: top;
-}
-.diag-mono-table tr:first-child th,
-.diag-mono-table tr:first-child td {
-  border-top: 0;
 }
 
 /* ───────────── Network Diagnostics Center ───────────── */
@@ -134,10 +150,9 @@
   min-width: 0;
 }
 .netcheck-offline {
-  padding: 10px 12px;
-  border-radius: var(--radius-control);
-  background: var(--accent-soft);
-  color: var(--text);
+  flex-wrap: nowrap;
+  padding-block: 6px;
+  color: var(--text-2);
 }
 .netcheck-offline .icon {
   flex: none;
