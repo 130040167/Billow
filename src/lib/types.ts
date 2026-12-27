@@ -265,6 +265,42 @@ export interface DesktopProcessList {
   processes: DesktopProcessEntry[]
 }
 
+export interface DesktopInstalledApp {
+  name: string
+  process_name: string
+  path: string | null
+  app_id: string | null
+  icon: string | null
+  protected: boolean
+}
+
+export interface DesktopInstalledAppList {
+  supported: boolean
+  reason: string | null
+  cached: boolean
+  apps: DesktopInstalledApp[]
+}
+
+export interface ExternalControllerSettings {
+  enabled: boolean
+  bind: string
+  port: number
+  secret: string
+  cors_allow_origins: string[]
+  cors_allow_private_network: boolean
+}
+
+export function defaultExternalController(): ExternalControllerSettings {
+  return {
+    enabled: false,
+    bind: '127.0.0.1',
+    port: 9090,
+    secret: '',
+    cors_allow_origins: ['*'],
+    cors_allow_private_network: true,
+  }
+}
+
 export interface LinuxSystemProxyStatus {
   desktop: string
   wm_name: string | null
@@ -501,6 +537,8 @@ export interface KernelSettings {
   /** Device-local Kill Switch (R5); changed only through `set_kill_switch`. */
   kill_switch?: boolean
   kill_switch_allow_lan?: boolean
+  /** Optional external Clash/Mihomo controller API exposure (R12). */
+  external_controller?: ExternalControllerSettings
 }
 
 export type GeoSource = '' | 'github' | 'jsdelivr' | 'testingcf'
@@ -726,6 +764,82 @@ export function emptyVisualRulesState(): VisualRulesState {
   return { next_id: 1, rules: [] }
 }
 
+export type VisualRuleProviderBehavior = 'domain' | 'ipcidr' | 'classical'
+export type VisualRuleProviderFormat = 'yaml' | 'mrs' | 'text'
+
+export interface VisualRuleProvider {
+  id: string
+  enabled: boolean
+  name: string
+  url: string
+  behavior: VisualRuleProviderBehavior
+  format: VisualRuleProviderFormat
+  interval: number
+  policy: string
+  no_resolve: boolean
+  pack_id?: string | null
+  note: string
+}
+
+export interface VisualProxyProvider {
+  id: string
+  enabled: boolean
+  name: string
+  url: string
+  interval: number
+  health_check_enable: boolean
+  health_check_url: string
+  health_check_interval: number
+  filter: string
+  exclude_filter: string
+  override_prefix: string
+  target_groups: string[]
+  note: string
+}
+
+export interface VisualProvidersState {
+  next_rule_id: number
+  next_proxy_id: number
+  rule_providers: VisualRuleProvider[]
+  proxy_providers: VisualProxyProvider[]
+}
+
+export interface VisualProviderWarning {
+  provider_id: string
+  provider_name: string
+  kind: 'rule' | 'proxy'
+  reason: string
+}
+
+export interface CuratedRulePackProviderSpec {
+  name: string
+  url: string
+  behavior: VisualRuleProviderBehavior
+  format: VisualRuleProviderFormat
+  interval: number
+  no_resolve: boolean
+}
+
+export interface CuratedRulePack {
+  id: string
+  name: string
+  description: string
+  category: string
+  default_policy: string
+  upstream_repo: string
+  update_strategy: string
+  providers: CuratedRulePackProviderSpec[]
+}
+
+export function emptyVisualProvidersState(): VisualProvidersState {
+  return {
+    next_rule_id: 1,
+    next_proxy_id: 1,
+    rule_providers: [],
+    proxy_providers: [],
+  }
+}
+
 export function visualRuleSupportsNoResolve(ruleType: VisualRuleType): boolean {
   return (
     ruleType === 'IP-CIDR' ||
@@ -752,6 +866,7 @@ export type SnapshotTrigger =
   | 'yaml_edit'
   | 'override_save'
   | 'visual_rules_save'
+  | 'visual_providers_save'
   | 'auto_sync_pull'
   | 'manual_rollback'
   | 'manual_checkpoint'
@@ -2003,6 +2118,8 @@ export interface Snapshot {
   override_library: OverrideItemView[]
   visual_rules: VisualRulesState
   visual_rule_warnings: VisualRuleWarning[]
+  visual_providers: VisualProvidersState
+  visual_provider_warnings: VisualProviderWarning[]
   /** Managed Tailnet routing / MagicDNS effective status & diagnostics (R3, ADR-5). */
   tailscale_routing_state: TailscaleRoutingState
   /** The Kill Switch keeps the network closed after the kernel died (R5); absent while false. */
@@ -2688,6 +2805,7 @@ export function emptyKernelSettings(): KernelSettings {
     node_probe: false,
     kill_switch: false,
     kill_switch_allow_lan: false,
+    external_controller: defaultExternalController(),
   }
 }
 
@@ -2746,6 +2864,8 @@ export function emptySnapshot(): Snapshot {
     override_library: [],
     visual_rules: emptyVisualRulesState(),
     visual_rule_warnings: [],
+    visual_providers: emptyVisualProvidersState(),
+    visual_provider_warnings: [],
     tailscale_routing_state: defaultTailscaleRoutingState(),
   }
 }
@@ -2983,6 +3103,47 @@ export function normalizeDesktopProcessList(raw: unknown): DesktopProcessList {
   }
 }
 
+export function normalizeDesktopInstalledAppList(raw: unknown): DesktopInstalledAppList {
+  const value = obj(raw)
+  return {
+    supported: Boolean(value.supported),
+    reason: optStr(value.reason),
+    cached: Boolean(value.cached),
+    apps: list(value.apps)
+      .map((item) => {
+        const entry = obj(item)
+        const name = str(entry.name).trim()
+        const processName = str(entry.process_name).trim()
+        if (!name && !processName) return null
+        return {
+          name: name || processName,
+          process_name: processName || name,
+          path: optStr(entry.path),
+          app_id: optStr(entry.app_id),
+          icon: optStr(entry.icon),
+          protected: Boolean(entry.protected),
+        } satisfies DesktopInstalledApp
+      })
+      .filter((item): item is DesktopInstalledApp => item !== null),
+  }
+}
+
+export function normalizeExternalController(raw: unknown): ExternalControllerSettings {
+  const base = defaultExternalController()
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base
+  const value = obj(raw)
+  const portRaw = num(value.port)
+  const origins = strings(value.cors_allow_origins)
+  return {
+    enabled: value.enabled === true,
+    bind: str(value.bind).trim() || base.bind,
+    port: portRaw && portRaw >= 1 && portRaw <= 65535 ? Math.floor(portRaw) : base.port,
+    secret: str(value.secret),
+    cors_allow_origins: origins.length > 0 ? origins : base.cors_allow_origins,
+    cors_allow_private_network: value.cors_allow_private_network !== false,
+  }
+}
+
 export function normalizeLinuxSystemProxyStatus(raw: unknown): LinuxSystemProxyStatus | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const value = obj(raw)
@@ -3210,6 +3371,7 @@ function normalizeSettings(raw: unknown): KernelSettings {
     node_probe: value.node_probe === true,
     kill_switch: value.kill_switch === true,
     kill_switch_allow_lan: value.kill_switch_allow_lan === true,
+    external_controller: normalizeExternalController(value.external_controller),
   }
 }
 
@@ -3554,11 +3716,124 @@ export function normalizeVisualRulesPreview(raw: unknown): VisualRulesPreview {
   }
 }
 
+function normalizeProviderBehavior(raw: unknown): VisualRuleProviderBehavior {
+  const text = str(raw).trim().toLowerCase()
+  if (text === 'ipcidr' || text === 'classical') return text
+  return 'domain'
+}
+
+function normalizeProviderFormat(raw: unknown): VisualRuleProviderFormat {
+  const text = str(raw).trim().toLowerCase()
+  if (text === 'mrs' || text === 'text') return text
+  return 'yaml'
+}
+
+export function normalizeVisualRuleProvider(raw: unknown): VisualRuleProvider | null {
+  const value = obj(raw)
+  const name = str(value.name).trim()
+  if (!name) return null
+  return {
+    id: str(value.id).trim(),
+    enabled: value.enabled !== false,
+    name,
+    url: str(value.url).trim(),
+    behavior: normalizeProviderBehavior(value.behavior),
+    format: normalizeProviderFormat(value.format),
+    interval: num(value.interval) ?? 86400,
+    policy: str(value.policy).trim(),
+    no_resolve: value.no_resolve === true,
+    pack_id: optStr(value.pack_id),
+    note: str(value.note),
+  }
+}
+
+export function normalizeVisualProxyProvider(raw: unknown): VisualProxyProvider | null {
+  const value = obj(raw)
+  const name = str(value.name).trim()
+  if (!name) return null
+  return {
+    id: str(value.id).trim(),
+    enabled: value.enabled !== false,
+    name,
+    url: str(value.url).trim(),
+    interval: num(value.interval) ?? 3600,
+    health_check_enable: value.health_check_enable !== false,
+    health_check_url: str(value.health_check_url).trim() || 'https://www.gstatic.com/generate_204',
+    health_check_interval: num(value.health_check_interval) ?? 300,
+    filter: str(value.filter),
+    exclude_filter: str(value.exclude_filter),
+    override_prefix: str(value.override_prefix),
+    target_groups: strings(value.target_groups),
+    note: str(value.note),
+  }
+}
+
+export function normalizeVisualProvidersState(raw: unknown): VisualProvidersState {
+  if (!raw || typeof raw !== 'object') return emptyVisualProvidersState()
+  const value = obj(raw)
+  return {
+    next_rule_id: Math.max(1, num(value.next_rule_id) ?? 1),
+    next_proxy_id: Math.max(1, num(value.next_proxy_id) ?? 1),
+    rule_providers: list(value.rule_providers)
+      .map(normalizeVisualRuleProvider)
+      .filter((item): item is VisualRuleProvider => item !== null),
+    proxy_providers: list(value.proxy_providers)
+      .map(normalizeVisualProxyProvider)
+      .filter((item): item is VisualProxyProvider => item !== null),
+  }
+}
+
+export function normalizeVisualProviderWarning(raw: unknown): VisualProviderWarning | null {
+  const value = obj(raw)
+  const reason = str(value.reason).trim()
+  if (!reason) return null
+  return {
+    provider_id: str(value.provider_id),
+    provider_name: str(value.provider_name),
+    kind: str(value.kind) === 'proxy' ? 'proxy' : 'rule',
+    reason,
+  }
+}
+
+export function normalizeCuratedRulePack(raw: unknown): CuratedRulePack | null {
+  const value = obj(raw)
+  const id = str(value.id).trim()
+  const name = str(value.name).trim()
+  if (!id || !name) return null
+  const providers: CuratedRulePackProviderSpec[] = list(value.providers)
+    .map((item) => {
+      const entry = obj(item)
+      const pName = str(entry.name).trim()
+      const url = str(entry.url).trim()
+      if (!pName || !url) return null
+      return {
+        name: pName,
+        url,
+        behavior: normalizeProviderBehavior(entry.behavior),
+        format: normalizeProviderFormat(entry.format),
+        interval: num(entry.interval) ?? 86400,
+        no_resolve: entry.no_resolve === true,
+      } satisfies CuratedRulePackProviderSpec
+    })
+    .filter((item): item is CuratedRulePackProviderSpec => item !== null)
+  return {
+    id,
+    name,
+    description: str(value.description),
+    category: str(value.category),
+    default_policy: str(value.default_policy) || 'DIRECT',
+    upstream_repo: str(value.upstream_repo),
+    update_strategy: str(value.update_strategy),
+    providers,
+  }
+}
+
 const SNAPSHOT_TRIGGERS = new Set<SnapshotTrigger>([
   'subscription_update',
   'yaml_edit',
   'override_save',
   'visual_rules_save',
+  'visual_providers_save',
   'auto_sync_pull',
   'manual_rollback',
   'manual_checkpoint',
@@ -3966,6 +4241,10 @@ export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_
     visual_rule_warnings: list(source.visual_rule_warnings)
       .map(normalizeVisualRuleWarning)
       .filter((item): item is VisualRuleWarning => item !== null),
+    visual_providers: normalizeVisualProvidersState(source.visual_providers),
+    visual_provider_warnings: list(source.visual_provider_warnings)
+      .map(normalizeVisualProviderWarning)
+      .filter((item): item is VisualProviderWarning => item !== null),
     tailscale_routing_state: normalizeTailscaleRoutingState(source.tailscale_routing_state),
     // Omitted while false, like the backend payload (R5).
     ...(source.kill_switch_blocking === true && { kill_switch_blocking: true }),

@@ -440,4 +440,58 @@ describe('traffic RPCs on billow-server', () => {
     expect(view).toMatchObject({ kind: 'domain', links_since: '2026-12-20', folded_kinds: ['domain'], download: 0, nodes: [] })
     expect(view.apps[0]).toEqual({ name: 'curl', upload: 1, download: 0, proxy: 0, direct: 0 })
   })
+
+  it('wires T1 RPCs (restore_all_disabled_rules, list_desktop_installed_apps, visual providers, curated packs)', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ rules: [], error: null }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          supported: true,
+          cached: false,
+          apps: [{ name: 'Firefox', process_name: 'firefox', path: '/usr/bin/firefox', protected: false }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse([
+          {
+            id: 'ai',
+            name: 'AI 服务',
+            default_policy: 'PROXY',
+            providers: [{ name: 'billow-pack-ai', url: 'https://example.com/ai.mrs', behavior: 'domain', format: 'mrs' }],
+          },
+        ]),
+      )
+      .mockResolvedValueOnce(jsonResponse({ profiles: [], visual_providers: { next_rule_id: 2, next_proxy_id: 1, rule_providers: [], proxy_providers: [] } }))
+      .mockResolvedValueOnce(jsonResponse({ profiles: [], visual_providers: { next_rule_id: 2, next_proxy_id: 1, rule_providers: [{ id: 'vrp1', name: 'billow-pack-ai', url: 'https://example.com/ai.mrs', behavior: 'domain', format: 'mrs', policy: 'PROXY', pack_id: 'ai' }], proxy_providers: [] } }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const backend = createWebBackend()
+    const restored = await backend.restoreAllDisabledRules()
+    expect(restored).toEqual({ rules: [], disabled: [], error: null })
+
+    const apps = await backend.listDesktopInstalledApps(true)
+    expect(apps).toMatchObject({ supported: true, cached: false, apps: [{ name: 'Firefox', process_name: 'firefox' }] })
+
+    const packs = await backend.curatedRulePacks()
+    expect(packs).toHaveLength(1)
+    expect(packs[0]?.id).toBe('ai')
+
+    await backend.saveVisualProviders({ next_rule_id: 1, next_proxy_id: 1, rule_providers: [], proxy_providers: [] })
+    const applied = await backend.applyCuratedRulePack('ai', 'PROXY', true)
+    expect(applied.visual_providers.rule_providers).toHaveLength(1)
+
+    const calls = fetchMock.mock.calls.map(([url, init]) => [url, JSON.parse(String(init?.body))])
+    expect(calls).toEqual([
+      ['/api/rpc/restore_all_disabled_rules', {}],
+      ['/api/rpc/list_desktop_installed_apps', { forceRefresh: true }],
+      ['/api/rpc/curated_rule_packs', {}],
+      ['/api/rpc/save_visual_providers', { state: { next_rule_id: 1, next_proxy_id: 1, rule_providers: [], proxy_providers: [] } }],
+      ['/api/rpc/apply_curated_rule_pack', { packId: 'ai', policy: 'PROXY', enabled: true }],
+    ])
+
+    // Web mode readSystemClipboard never leaks remote server clipboard.
+    expect(await backend.readSystemClipboard()).toBe('')
+    expect(fetchMock).toHaveBeenCalledTimes(5)
+  })
 })

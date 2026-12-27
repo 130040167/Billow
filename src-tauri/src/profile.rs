@@ -38,6 +38,9 @@ use crate::snapshots::{
 use crate::takeover::{
     self, ClientPlatform, PlatformRelease, ProxyEndpoint, SystemProxy, TunGrant, VpnGrant,
 };
+use crate::visual_providers::{
+    self, CuratedRulePack, VisualProviderWarning, VisualProvidersState,
+};
 use crate::visual_rules::{
     self, VisualRule, VisualRuleWarning, VisualRulesPreview, VisualRulesState,
 };
@@ -635,10 +638,140 @@ pub struct KernelSettings {
     /// Device-local: private ranges stay reachable while the Kill Switch blocks.
     #[serde(default, skip_serializing_if = "is_false")]
     pub kill_switch_allow_lan: bool,
+    /// Optional external Clash/Mihomo controller API exposure (R12).
+    /// Disabled by default: forces loopback-only isolation.
+    #[serde(default, skip_serializing_if = "ExternalControllerSettings::is_default")]
+    pub external_controller: ExternalControllerSettings,
 }
 
 fn is_false(flag: &bool) -> bool {
     !*flag
+}
+
+/// Optional external Clash/Mihomo REST controller exposure (R12).
+///
+/// Default is disabled (`enabled: false`), enforcing loopback-only isolation.
+/// When enabled and bound to a non-loopback address (e.g. `0.0.0.0` or `::`),
+/// a non-empty `secret` is strictly required by backend validation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalControllerSettings {
+    pub enabled: bool,
+    pub bind: String,
+    pub port: u16,
+    pub secret: String,
+    pub cors_allow_origins: Vec<String>,
+    pub cors_allow_private_network: bool,
+}
+
+impl Default for ExternalControllerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: "127.0.0.1".to_string(),
+            port: 9090,
+            secret: String::new(),
+            cors_allow_origins: vec!["*".to_string()],
+            cors_allow_private_network: true,
+        }
+    }
+}
+
+impl ExternalControllerSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn cleaned_bind(raw: &str) -> String {
+        let mut s: String = raw
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control() && !ch.is_whitespace())
+            .take(64)
+            .collect();
+        if let Some(inner) = s.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+            s = inner.to_string();
+        }
+        if s.is_empty() {
+            "127.0.0.1".to_string()
+        } else if s == "*" {
+            "0.0.0.0".to_string()
+        } else if s.eq_ignore_ascii_case("localhost") {
+            "127.0.0.1".to_string()
+        } else {
+            s
+        }
+    }
+
+    pub fn is_loopback_bind(raw: &str) -> bool {
+        let bind = Self::cleaned_bind(raw);
+        if bind.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        bind.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+    }
+
+    pub fn formatted_listen_addr(&self) -> String {
+        let bind = Self::cleaned_bind(&self.bind);
+        let port = if self.port == 0 { 9090 } else { self.port };
+        if bind.contains(':') {
+            format!("[{bind}]:{port}")
+        } else {
+            format!("{bind}:{port}")
+        }
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.bind = Self::cleaned_bind(&self.bind);
+        if self.port == 0 {
+            self.port = 9090;
+        }
+        self.secret = self
+            .secret
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(256)
+            .collect();
+        let origins = clean_list(self.cors_allow_origins, 32);
+        self.cors_allow_origins = if origins.is_empty() {
+            vec!["*".to_string()]
+        } else {
+            origins
+        };
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let raw_bind = self.bind.trim();
+        let bind = if raw_bind.is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            Self::cleaned_bind(raw_bind)
+        };
+        let ip = bind
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| format!("外置控制接口监听地址「{}」无效", raw_bind))?;
+        if self.port == 0 {
+            return Err("外置控制接口端口必须在 1–65535 之间".to_string());
+        }
+        if !ip.to_canonical().is_loopback() && self.secret.trim().is_empty() {
+            return Err(
+                "外置控制接口绑定非回环地址时必须设置非空 Secret 密钥".to_string(),
+            );
+        }
+        if !ip.to_canonical().is_loopback() && !ip.is_unspecified() {
+            return Err(
+                "外置控制接口监听地址仅支持 127.0.0.1、::1、0.0.0.0 或 ::"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1747,6 +1880,10 @@ pub struct ProfileSnapshot {
     pub override_library: Vec<OverrideItemView>,
     pub visual_rules: VisualRulesState,
     pub visual_rule_warnings: Vec<VisualRuleWarning>,
+    #[serde(default)]
+    pub visual_providers: VisualProvidersState,
+    #[serde(default)]
+    pub visual_provider_warnings: Vec<VisualProviderWarning>,
     /// The Kill Switch holds the network closed after the kernel died (R5);
     /// omitted while false so the payload is unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2479,6 +2616,18 @@ fn reap_stale_unix_kernel(work_dir: &std::path::Path) {
     }
 }
 
+/// Keeps the running controller port/secret across hot reloads, while preserving
+/// an explicitly configured wildcard bind (`0.0.0.0` / `::`) when its port and
+/// secret already match the running controller (R12).
+fn preserve_controller_endpoint(config_yaml: &str, endpoint: &ControllerEndpoint) -> String {
+    if let Some(parsed) = nodes::controller_from_yaml(config_yaml) {
+        if parsed.port == endpoint.port && parsed.secret == endpoint.secret {
+            return config_yaml.to_string();
+        }
+    }
+    nodes::rewrite_controller_endpoint(config_yaml, endpoint)
+}
+
 /// If the configured loopback controller port is already held by another client, pick an open one.
 fn ensure_free_controller_port(yaml: &str) -> String {
     let Some(endpoint) = nodes::controller_from_yaml(yaml) else {
@@ -2622,6 +2771,7 @@ struct NodeRenderInputs {
     profiles: BTreeMap<String, NodeProfileInputs>,
     global_overrides: Vec<(String, String)>,
     visual_rules: Vec<VisualRule>,
+    visual_providers: VisualProvidersState,
     custom_nodes: Option<CustomNodesState>,
     mode: Option<&'static str>,
     engine: Engine,
@@ -3569,7 +3719,7 @@ impl ProcessRuntime {
             #[cfg(not(target_os = "android"))]
             if let Some(endpoint) = self.controller.clone() {
                 let _ = fs::create_dir_all(&self.work_dir);
-                let effective_yaml = nodes::rewrite_controller_endpoint(config_yaml, &endpoint);
+                let effective_yaml = preserve_controller_endpoint(config_yaml, &endpoint);
                 let config: Value = serde_yaml::from_str(&effective_yaml).unwrap_or(Value::Null);
                 let mixed = read_i64(&config, "mixed-port")
                     .and_then(|p| u16::try_from(p).ok())
@@ -4281,7 +4431,7 @@ impl KernelLaunch for ProcessRuntime {
         let Some(endpoint) = self.controller.clone() else {
             return Err(KERNEL_DOWN.to_string());
         };
-        let effective_yaml = nodes::rewrite_controller_endpoint(config_yaml, &endpoint);
+        let effective_yaml = preserve_controller_endpoint(config_yaml, &endpoint);
         match self.engine {
             Engine::Rust => nodes::put_rust_config(&endpoint, &effective_yaml)?,
             #[cfg(target_os = "android")]
@@ -4522,6 +4672,8 @@ struct DiskState<'a> {
     override_library: OverrideLibraryState,
     #[serde(default)]
     visual_rules: VisualRulesState,
+    #[serde(default)]
+    visual_providers: VisualProvidersState,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -4602,6 +4754,8 @@ pub struct ProfileBackup {
     pub override_library: OverrideLibraryState,
     #[serde(default)]
     pub visual_rules: VisualRulesState,
+    #[serde(default)]
+    pub visual_providers: VisualProvidersState,
 }
 
 /// One configuration entry in a backup: subscription URL, YAML, 覆写 and the age
@@ -4786,6 +4940,7 @@ pub struct ProfileBook {
     custom_fixed: BTreeMap<String, String>,
     override_library: OverrideLibraryState,
     visual_rules: VisualRulesState,
+    visual_providers: VisualProvidersState,
     snapshots: SnapshotStore,
     /// Mirrors the `insecure_node_marks` app preference (R4); node items carry
     /// their insecure reasons only while it is on.
@@ -4857,6 +5012,7 @@ struct BookRestorePoint {
     custom_fixed: BTreeMap<String, String>,
     override_library: OverrideLibraryState,
     visual_rules: VisualRulesState,
+    visual_providers: VisualProvidersState,
 }
 
 impl ProfileBook {
@@ -4936,6 +5092,7 @@ impl ProfileBook {
             custom_fixed: BTreeMap::new(),
             override_library: OverrideLibraryState::default(),
             visual_rules: VisualRulesState::default(),
+            visual_providers: VisualProvidersState::default(),
             snapshots: SnapshotStore::new(snapshots_dir),
             insecure_marks: false,
             kill_switch_block: None,
@@ -5105,6 +5262,8 @@ impl ProfileBook {
             override_library: self.override_library.views(),
             visual_rules: self.visual_rules.clone(),
             visual_rule_warnings: self.visual_rule_warnings(),
+            visual_providers: self.visual_providers.clone(),
+            visual_provider_warnings: self.visual_provider_warnings(),
             kill_switch_blocking: self.kill_switch_block.is_some(),
             linux_system_proxy,
             tailscale_routing_state: self.tailscale_routing_state(),
@@ -7679,6 +7838,8 @@ impl ProfileBook {
         self.override_library.normalize();
         self.visual_rules = disk.visual_rules;
         self.visual_rules.normalize();
+        self.visual_providers = disk.visual_providers;
+        self.visual_providers.normalize();
         let known = disk.active_id.as_deref() == Some(CUSTOM_PROFILE_ID)
             || self
                 .profiles
@@ -7827,6 +7988,7 @@ impl ProfileBook {
             custom_fixed: self.custom_fixed.clone(),
             override_library: self.override_library.clone(),
             visual_rules: self.visual_rules.clone(),
+            visual_providers: self.visual_providers.clone(),
             profiles: self
                 .profiles
                 .iter()
@@ -7912,6 +8074,7 @@ impl ProfileBook {
             custom_fixed: self.custom_fixed.clone(),
             override_library: self.override_library.backup_copy(),
             visual_rules: self.visual_rules.clone(),
+            visual_providers: self.visual_providers.clone(),
         }
     }
 
@@ -7989,6 +8152,7 @@ impl ProfileBook {
             custom_fixed: self.custom_fixed.clone(),
             override_library: self.override_library.clone(),
             visual_rules: self.visual_rules.clone(),
+            visual_providers: self.visual_providers.clone(),
         }
     }
 
@@ -8014,6 +8178,7 @@ impl ProfileBook {
         self.custom_fixed = point.custom_fixed;
         self.override_library = point.override_library;
         self.visual_rules = point.visual_rules;
+        self.visual_providers = point.visual_providers;
         self.invalidate_all_node_metadata();
         nodes::set_probe(&self.settings.test_url, self.settings.test_timeout_ms_or_default());
     }
@@ -8097,6 +8262,8 @@ impl ProfileBook {
         self.override_library.normalize();
         self.visual_rules = state.visual_rules;
         self.visual_rules.normalize();
+        self.visual_providers = state.visual_providers;
+        self.visual_providers.normalize();
         let known = state.active_id.as_deref() == Some(CUSTOM_PROFILE_ID)
             || state
                 .active_id
@@ -8894,6 +9061,7 @@ impl ProfileBook {
                 profiles,
                 global_overrides,
                 visual_rules,
+                visual_providers: self.visual_providers.clone(),
                 custom_nodes,
                 mode: self.mode.as_deref().and_then(normalize_outbound),
                 engine: self.engine,
@@ -9388,6 +9556,7 @@ impl KernelSettings {
         self.tun = self.tun.normalized();
         self.desktop_app_split = self.desktop_app_split.normalized();
         self.tailscale_routing = self.tailscale_routing.normalized();
+        self.external_controller = self.external_controller.normalized();
         self.geodata_loader = self
             .geodata_loader
             .map(|loader| loader.trim().to_ascii_lowercase())
@@ -9443,6 +9612,7 @@ impl KernelSettings {
         self.dns.validate(self.dns_override)?;
         self.desktop_app_split.validate()?;
         self.tailscale_routing.validate()?;
+        self.external_controller.validate()?;
         for (label, items) in [
             ("HTTP 嗅探端口", &self.sniff_ports.http),
             ("TLS 嗅探端口", &self.sniff_ports.tls),
@@ -9466,6 +9636,10 @@ impl KernelSettings {
             ("HTTP 端口", self.http_port),
             ("redir 端口", self.redir_port),
             ("tproxy 端口", self.tproxy_port),
+            (
+                "外置控制端口",
+                self.external_controller.enabled.then_some(self.external_controller.port),
+            ),
         ] {
             let Some(port) = port.map(i64::from).filter(|port| *port > 0) else { continue };
             if let Some((other, _)) = taken.iter().find(|(_, used)| *used == port) {
@@ -9592,6 +9766,98 @@ fn inbound_patch_value(config: &Value, field: &str) -> Result<serde_json::Value,
     }
 }
 
+fn parse_controller_host_port(raw: &str) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = tail.strip_prefix(':')?.parse::<u16>().ok()?;
+        Some((host.to_string(), port))
+    } else if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        let port = port_str.parse::<u16>().ok()?;
+        Some((host.to_string(), port))
+    } else {
+        None
+    }
+}
+
+/// Enforces R12 external controller policy on desktop/server configs:
+/// - When disabled (default), forces any subscription-supplied non-loopback
+///   `external-controller` back to `127.0.0.1` and strips non-loopback TLS.
+/// - When enabled, injects configured `external-controller`, `secret`, and
+///   `external-controller-cors` compatible with both Mihomo and Billow Rust.
+fn apply_external_controller_policy(
+    map: &mut serde_yaml::Mapping,
+    settings: &ExternalControllerSettings,
+) {
+    let key = |name: &str| Value::String(name.to_string());
+    if settings.enabled {
+        let ec = settings.clone().normalized();
+        map.insert(
+            key("external-controller"),
+            Value::String(ec.formatted_listen_addr()),
+        );
+        if ec.secret.is_empty() {
+            map.remove(key("secret"));
+        } else {
+            map.insert(key("secret"), Value::String(ec.secret));
+        }
+        let mut cors = serde_yaml::Mapping::new();
+        cors.insert(
+            key("allow-origins"),
+            Value::Sequence(ec.cors_allow_origins.into_iter().map(Value::String).collect()),
+        );
+        cors.insert(
+            key("allow-private-network"),
+            Value::Bool(ec.cors_allow_private_network),
+        );
+        map.insert(key("external-controller-cors"), Value::Mapping(cors));
+    } else {
+        if let Some(raw) = map
+            .get(key("external-controller"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                match parse_controller_host_port(trimmed) {
+                    Some((host, _port))
+                        if !host.is_empty()
+                            && ExternalControllerSettings::is_loopback_bind(&host) => {}
+                    Some((_, port)) => {
+                        let safe_port = if port > 0 { port } else { 9090 };
+                        map.insert(
+                            key("external-controller"),
+                            Value::String(format!("127.0.0.1:{safe_port}")),
+                        );
+                    }
+                    None => {
+                        map.insert(
+                            key("external-controller"),
+                            Value::String("127.0.0.1:9090".to_string()),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(raw_tls) = map
+            .get(key("external-controller-tls"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            let trimmed = raw_tls.trim();
+            let is_loopback = parse_controller_host_port(trimmed).is_some_and(|(host, _)| {
+                !host.is_empty() && ExternalControllerSettings::is_loopback_bind(&host)
+            });
+            if !trimmed.is_empty() && !is_loopback {
+                map.remove(key("external-controller-tls"));
+            }
+        }
+    }
+}
+
 fn apply_settings(
     yaml: &str,
     settings: &KernelSettings,
@@ -9679,6 +9945,7 @@ fn apply_settings_for_platform(
             }
             None => {}
         }
+        apply_external_controller_policy(map, &settings.external_controller);
     }
     if !desktop {
         // Keep the user-facing mixed port (normally 7890) for apps such as Telegram.
@@ -12027,6 +12294,10 @@ impl ProfileBook {
         vpn: &mut dyn VpnGrant,
     ) -> ProfileSnapshot {
         let previous = std::mem::replace(&mut self.settings, settings);
+        let controller_changed = previous.external_controller != self.settings.external_controller;
+        if controller_changed {
+            self.force_launch = true;
+        }
         let tun_on = self.takeover.tun;
         let reason = |error| match error {
             StartError::Idle(message) | StartError::Failed(message) => message,
@@ -12050,6 +12321,9 @@ impl ProfileBook {
             }
             Err(mut error) => {
                 self.settings = previous;
+                if controller_changed {
+                    self.force_launch = true;
+                }
                 if (applied || !kernel.running())
                     && let Err(restore) = self.reload(kernel, tun_on, None).map_err(reason)
                 {
@@ -12288,7 +12562,8 @@ impl ProfileBook {
         };
         // The mixed-port clash is only checked when a listener port changes, so a port that
         // collides after a profile switch never blocks unrelated saves (the kernel still reports the bind).
-        let ports_changed = settings.listener_ports() != self.settings.listener_ports();
+        let ports_changed = settings.listener_ports() != self.settings.listener_ports()
+            || settings.external_controller != self.settings.external_controller;
         let mixed = if ports_changed {
             let config = self.config_values();
             Some(
@@ -13186,6 +13461,38 @@ impl ProfileBook {
         Ok(self.rules(kernel))
     }
 
+    /// Atomically clears all temporarily disabled rules with a single kernel
+    /// hot-reload; restores the entire previous set if the reload fails (R6).
+    pub fn restore_all_disabled_rules(
+        &mut self,
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<RulesSnapshot, String> {
+        self.sync_runtime(kernel);
+        if !self.kernel_running {
+            return Err(KERNEL_DOWN.to_string());
+        }
+        if self.disabled_rules.is_empty() {
+            return Ok(self.rules(kernel));
+        }
+        let previous = self.disabled_rules.clone();
+        self.disabled_rules.clear();
+        let tun = self.takeover.tun;
+        let outcome = match self.runtime_base.clone() {
+            Some(base) => diagnostics::filter_disabled_rules(&base, &self.disabled_rules)
+                .and_then(|yaml| kernel.reload_config(&yaml)),
+            None => match self.kernel_yaml(tun, None) {
+                Ok((base, _)) => diagnostics::filter_disabled_rules(&base, &self.disabled_rules)
+                    .and_then(|yaml| kernel.reload_config(&yaml)),
+                Err(StartError::Idle(message)) | Err(StartError::Failed(message)) => Err(message),
+            },
+        };
+        if let Err(message) = outcome {
+            self.disabled_rules = previous;
+            return Err(message);
+        }
+        Ok(self.rules(kernel))
+    }
+
     pub fn providers(&mut self, kernel: &mut dyn KernelLaunch) -> ProvidersSnapshot {
         let Some(endpoint) = kernel.controller() else {
             return ProvidersSnapshot { providers: Vec::new(), error: Some(KERNEL_DOWN.to_string()) };
@@ -14030,6 +14337,11 @@ impl ProfileBook {
         .map_err(|err| PrepareError::Override(err.display_reason()))?;
 
         let extra_targets = self.custom_extra_targets();
+        let vp = visual_providers::inject_visual_providers(
+            &mut base,
+            &self.visual_providers,
+            &extra_targets,
+        );
         let vr = visual_rules::inject_visual_rules(
             &mut base,
             &self.visual_rules,
@@ -14038,6 +14350,24 @@ impl ProfileBook {
         );
 
         let mut steps = chain.steps;
+        if vp.rule_providers_added > 0
+            || vp.proxy_providers_added > 0
+            || !vp.warnings.is_empty()
+        {
+            let skipped_reason = if vp.warnings.is_empty() {
+                None
+            } else {
+                Some(format!("{} 项规则集/代理集存在告警", vp.warnings.len()))
+            };
+            steps.push(OverrideStepTrace {
+                source_id: "visual_providers".to_string(),
+                name: "可视化规则集/代理集".to_string(),
+                kind: "visual_providers".to_string(),
+                logs: Vec::new(),
+                error: None,
+                skipped_reason,
+            });
+        }
         if !vr.injected_lines.is_empty() || !vr.warnings.is_empty() {
             let skipped_reason = if vr.warnings.is_empty() {
                 None
@@ -14071,6 +14401,7 @@ impl ProfileBook {
     fn prepare_standalone_with_visual_rules(&self) -> Result<(String, Vec<VisualRuleWarning>), String> {
         let standalone = custom_nodes::generate_standalone_yaml(&self.custom_nodes)?;
         let mut doc = parse_yaml(&standalone.yaml).map_err(|_| content_error())?;
+        let _ = visual_providers::inject_visual_providers(&mut doc, &self.visual_providers, &[]);
         let vr = visual_rules::inject_visual_rules(&mut doc, &self.visual_rules, None, &[]);
         let yaml = serde_yaml::to_string(&doc).map_err(|_| content_error())?;
         Ok((yaml, vr.warnings))
@@ -14736,6 +15067,79 @@ impl ProfileBook {
         }
     }
 
+    // ── Visual rule-providers / proxy-providers & curated packs (R9) ──
+
+    pub fn curated_rule_packs(&self) -> Vec<CuratedRulePack> {
+        visual_providers::curated_rule_packs()
+    }
+
+    pub fn save_visual_providers(
+        &mut self,
+        state: VisualProvidersState,
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<ProfileSnapshot, String> {
+        let mut allocator = self.visual_providers.clone();
+        let normalized = visual_providers::validate_and_normalize_state(state, &mut allocator)?;
+        if self.visual_providers != normalized {
+            self.capture_rules_and_overrides_snapshot(SnapshotTrigger::VisualProvidersSave);
+        }
+        self.mutate_pipeline_state(kernel, |book| {
+            book.visual_providers = normalized;
+            book.visual_providers.normalize();
+            Ok(())
+        })
+    }
+
+    pub fn apply_curated_rule_pack(
+        &mut self,
+        pack_id: &str,
+        policy: &str,
+        enabled: bool,
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<ProfileSnapshot, String> {
+        let next = visual_providers::apply_curated_rule_pack_to_state(
+            &self.visual_providers,
+            pack_id,
+            policy,
+            enabled,
+        )?;
+        self.save_visual_providers(next, kernel)
+    }
+
+    pub fn visual_provider_warnings(&self) -> Vec<VisualProviderWarning> {
+        self.visual_provider_warnings_for(self.active_id.as_deref())
+    }
+
+    pub fn visual_provider_warnings_for(&self, profile_id: Option<&str>) -> Vec<VisualProviderWarning> {
+        if self.visual_providers.is_empty() {
+            return Vec::new();
+        }
+        match profile_id {
+            Some(CUSTOM_PROFILE_ID) => {
+                let Ok(standalone) = custom_nodes::generate_standalone_yaml(&self.custom_nodes) else {
+                    return Vec::new();
+                };
+                let Ok(doc) = parse_yaml(&standalone.yaml) else {
+                    return Vec::new();
+                };
+                visual_providers::evaluate_provider_warnings(&doc, &self.visual_providers, &[])
+            }
+            Some(pid) => {
+                let Some(profile) = self.profiles.iter().find(|p| p.id == pid) else {
+                    return Vec::new();
+                };
+                if profile.content.trim().is_empty() {
+                    return Vec::new();
+                }
+                let doc =
+                    document_value_with(profile, &self.override_library).unwrap_or(Value::Null);
+                let extra = self.custom_extra_targets();
+                visual_providers::evaluate_provider_warnings(&doc, &self.visual_providers, &extra)
+            }
+            None => Vec::new(),
+        }
+    }
+
     // ── Bounded local snapshots & reversible rollback (R3) ──
 
     fn capture_profile_snapshot(&self, index: usize, trigger: SnapshotTrigger) -> Option<SnapshotMeta> {
@@ -14782,13 +15186,23 @@ impl ProfileBook {
         let payload = SnapshotPayload::RulesAndOverrides {
             override_library: self.override_library.clone(),
             visual_rules: self.visual_rules.clone(),
+            visual_providers: self.visual_providers.clone(),
             profile_override_ids,
         };
-        let summary = format!(
-            "{} 条覆写 · {} 条规则",
-            self.override_library.items.len(),
-            self.visual_rules.rules.len()
-        );
+        let summary = if self.visual_providers.is_empty() {
+            format!(
+                "{} 条覆写 · {} 条规则",
+                self.override_library.items.len(),
+                self.visual_rules.rules.len()
+            )
+        } else {
+            format!(
+                "{} 条覆写 · {} 条规则 · {} 项提供者",
+                self.override_library.items.len(),
+                self.visual_rules.rules.len(),
+                self.visual_providers.total_count()
+            )
+        };
         match self.snapshots.capture(
             trigger,
             SnapshotScope::Workspace,
@@ -14932,6 +15346,7 @@ impl ProfileBook {
                 let payload = SnapshotPayload::RulesAndOverrides {
                     override_library: self.override_library.clone(),
                     visual_rules: self.visual_rules.clone(),
+                    visual_providers: self.visual_providers.clone(),
                     profile_override_ids,
                 };
                 self.snapshots.capture(
@@ -15207,9 +15622,14 @@ impl ProfileBook {
             }
         }
 
-        // Stage 5: Visual routing rules
+        // Stage 5: Visual routing rules (and visual providers)
         if error_stage.is_none() {
             let extra_targets = self.custom_extra_targets();
+            let _ = visual_providers::inject_visual_providers(
+                &mut doc,
+                &self.visual_providers,
+                &extra_targets,
+            );
             let vr = visual_rules::inject_visual_rules(
                 &mut doc,
                 &self.visual_rules,
@@ -15308,11 +15728,13 @@ impl ProfileBook {
             SnapshotPayload::RulesAndOverrides {
                 override_library,
                 visual_rules,
+                visual_providers,
                 profile_override_ids,
             } => {
                 let snap = snapshots::render_rules_and_overrides_diff_text(
                     &override_library,
                     &visual_rules,
+                    &visual_providers,
                     &profile_override_ids,
                 );
                 let curr_links: BTreeMap<String, Vec<String>> = self
@@ -15324,6 +15746,7 @@ impl ProfileBook {
                 let curr = snapshots::render_rules_and_overrides_diff_text(
                     &self.override_library,
                     &self.visual_rules,
+                    &self.visual_providers,
                     &curr_links,
                 );
                 (snap, curr)
@@ -15393,6 +15816,7 @@ impl ProfileBook {
             SnapshotPayload::RulesAndOverrides {
                 override_library,
                 visual_rules,
+                visual_providers,
                 profile_override_ids,
             } => {
                 self.capture_rules_and_overrides_snapshot(SnapshotTrigger::ManualRollback);
@@ -15401,6 +15825,8 @@ impl ProfileBook {
                     book.override_library.normalize();
                     book.visual_rules = visual_rules;
                     book.visual_rules.normalize();
+                    book.visual_providers = visual_providers;
+                    book.visual_providers.normalize();
                     for profile in &mut book.profiles {
                         if let Some(ids) = profile_override_ids.get(&profile.id) {
                             profile.override_ids = ids
@@ -31452,5 +31878,235 @@ rules:
             book2.runtime_catalog.now.get("Proxy").map(String::as_str),
             Some("JP 01")
         );
+    }
+
+    #[test]
+    fn restore_all_disabled_rules_is_atomic_single_reload_and_rolls_back_on_failure() {
+        struct CountingReloadKernel {
+            running: bool,
+            fail_reload: bool,
+            reload_calls: usize,
+            last_yaml: Option<String>,
+        }
+        impl KernelLaunch for CountingReloadKernel {
+            fn start_or_reload(&mut self, config_yaml: &str) -> Result<(), String> {
+                self.running = true;
+                self.last_yaml = Some(config_yaml.to_string());
+                Ok(())
+            }
+            fn running(&mut self) -> bool {
+                self.running
+            }
+            fn reload_config(&mut self, config_yaml: &str) -> Result<(), String> {
+                self.reload_calls += 1;
+                if self.fail_reload {
+                    return Err("simulated reload failure".to_string());
+                }
+                self.last_yaml = Some(config_yaml.to_string());
+                Ok(())
+            }
+            fn stop_kernel(&mut self) {
+                self.running = false;
+            }
+        }
+
+        let dir = temp_dir("restore-all-disabled-rules");
+        let mut book = ProfileBook::open(&dir.0);
+        let yaml = "mixed-port: 7890\nrules:\n  - DOMAIN,a.example,DIRECT\n  - DOMAIN,b.example,REJECT\n  - MATCH,DIRECT\n";
+        let id = book.add_local("rules.yaml", yaml).profiles[0].id.clone();
+        let mut kernel = CountingReloadKernel {
+            running: false,
+            fail_reload: false,
+            reload_calls: 0,
+            last_yaml: None,
+        };
+        book.enable(&id, &RejectSource, &mut kernel);
+        book.runtime_base = Some(yaml.to_string());
+        book.kernel_running = true;
+
+        let keys: Vec<String> = book.active_config_rules().into_iter().take(2).map(|r| r.key).collect();
+        assert_eq!(keys.len(), 2);
+        for key in &keys {
+            book.set_rule_disabled(RuleToggle { key: key.clone(), disabled: true }, &mut kernel).unwrap();
+        }
+        assert_eq!(book.disabled_rules.len(), 2);
+
+        // Failing atomic restore must roll back all disabled keys intact.
+        kernel.reload_calls = 0;
+        kernel.fail_reload = true;
+        let err = book.restore_all_disabled_rules(&mut kernel).unwrap_err();
+        assert!(err.contains("simulated reload failure"));
+        assert_eq!(kernel.reload_calls, 1);
+        assert_eq!(book.disabled_rules.len(), 2);
+
+        // Successful atomic restore clears all disabled keys with a single reload_config call.
+        kernel.reload_calls = 0;
+        kernel.fail_reload = false;
+        let snap = book.restore_all_disabled_rules(&mut kernel).unwrap();
+        assert_eq!(kernel.reload_calls, 1);
+        assert!(book.disabled_rules.is_empty());
+        assert!(snap.rules.iter().all(|r| !r.disabled));
+
+        // Second call when already empty performs zero reloads.
+        let _ = book.restore_all_disabled_rules(&mut kernel).unwrap();
+        assert_eq!(kernel.reload_calls, 1);
+    }
+
+    #[test]
+    fn visual_providers_persist_across_subscription_refresh_and_support_snapshot_rollback() {
+        struct StaticSource(&'static str);
+        impl SubscriptionSource for StaticSource {
+            fn fetch(&self, _url: &str) -> Result<FetchedSubscription, String> {
+                Ok(FetchedSubscription {
+                    content: self.0.to_string(),
+                    userinfo: None,
+                })
+            }
+        }
+
+        let dir = temp_dir("visual-providers-lifecycle");
+        let mut book = ProfileBook::open(&dir.0);
+        let sub_v1 = "mixed-port: 7890\nproxies:\n  - {name: HK-1, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [HK-1, DIRECT]}\nrules:\n  - MATCH,PROXY\n";
+        let sub_v2 = "mixed-port: 7890\nproxies:\n  - {name: JP-1, type: ss, server: 2.2.2.2, port: 443, cipher: aes-128-gcm, password: p}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [JP-1, DIRECT]}\nrules:\n  - MATCH,PROXY\n";
+        let mut kernel = FakeKernel { running: None, fail: false, calls: 0 };
+        let id = book
+            .add_subscription("https://example.com/sub.yaml")
+            .profiles[0]
+            .id
+            .clone();
+        book.enable(&id, &StaticSource(sub_v1), &mut kernel);
+
+        // Invalid URL is rejected on save.
+        let bad = VisualProvidersState {
+            rule_providers: vec![visual_providers::VisualRuleProvider {
+                name: "Bad".into(),
+                url: "file:///etc/passwd".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(book.save_visual_providers(bad, &mut kernel).is_err());
+
+        // Apply curated rule pack (AI -> PROXY) and verify effective config.
+        let snap = book
+            .apply_curated_rule_pack("ai", "PROXY", true, &mut kernel)
+            .unwrap();
+        assert_eq!(snap.visual_providers.rule_providers.len(), 1);
+        let eff = book.effective_config().unwrap();
+        assert!(eff.contains("billow-pack-ai"));
+        assert!(eff.contains("RULE-SET,billow-pack-ai,PROXY"));
+
+        // Subscription refresh updates nodes to JP-1 while preserving visual providers!
+        let _ = book.update(&id, &StaticSource(sub_v2), &mut kernel);
+        let eff_after_refresh = book.effective_config().unwrap();
+        assert!(eff_after_refresh.contains("JP-1"));
+        assert!(eff_after_refresh.contains("billow-pack-ai"));
+        assert!(eff_after_refresh.contains("RULE-SET,billow-pack-ai,PROXY"));
+
+        // Snapshot was captured before visual providers save; rolling back clears the pack.
+        let snaps = book.list_snapshots(Some("workspace"));
+        let vp_snap = snaps
+            .iter()
+            .find(|m| m.trigger == SnapshotTrigger::VisualProvidersSave)
+            .expect("VisualProvidersSave snapshot recorded");
+        let rolled = book
+            .rollback_snapshot(&vp_snap.id, &StaticSource(sub_v2), &mut kernel)
+            .unwrap();
+        assert!(rolled.visual_providers.rule_providers.is_empty());
+        assert!(!book.effective_config().unwrap().contains("billow-pack-ai"));
+    }
+
+    #[test]
+    fn external_controller_enforces_loopback_secret_and_triggers_force_restart() {
+        struct ForceRecordingKernel {
+            running: bool,
+            launches: Vec<(String, bool)>,
+        }
+        impl KernelLaunch for ForceRecordingKernel {
+            fn start_or_reload(&mut self, config_yaml: &str) -> Result<(), String> {
+                self.start_or_reload_with(config_yaml, false)
+            }
+            fn start_or_reload_with(&mut self, config_yaml: &str, force: bool) -> Result<(), String> {
+                self.running = true;
+                self.launches.push((config_yaml.to_string(), force));
+                Ok(())
+            }
+            fn running(&mut self) -> bool {
+                self.running
+            }
+            fn stop_kernel(&mut self) {
+                self.running = false;
+            }
+        }
+
+        // Default off forces subscription's 0.0.0.0 external-controller back to 127.0.0.1.
+        let sub = "mixed-port: 7890\nexternal-controller: 0.0.0.0:9095\nexternal-controller-tls: 0.0.0.0:9443\nrules:\n  - MATCH,DIRECT\n";
+        let (isolated, _) = apply_settings(sub, &KernelSettings::default(), true).unwrap();
+        let parsed: Value = serde_yaml::from_str(&isolated).unwrap();
+        assert_eq!(read_string(&parsed, "external-controller").as_deref(), Some("127.0.0.1:9095"));
+        assert!(parsed.get("external-controller-tls").is_none());
+
+        // Non-loopback bind with empty secret is hard-rejected.
+        let bad_ec = KernelSettings {
+            external_controller: ExternalControllerSettings {
+                enabled: true,
+                bind: "0.0.0.0".into(),
+                port: 9090,
+                secret: "   ".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(bad_ec.validate(Some(7890)).is_err());
+
+        // Enabled with 0.0.0.0 + non-empty secret injects endpoint, secret, and CORS.
+        let good_ec = KernelSettings {
+            external_controller: ExternalControllerSettings {
+                enabled: true,
+                bind: "0.0.0.0".into(),
+                port: 9091,
+                secret: "s3cr3t".into(),
+                cors_allow_origins: vec!["https://board.zash.run.place".into()],
+                cors_allow_private_network: true,
+            },
+            ..Default::default()
+        };
+        assert!(good_ec.validate(Some(7890)).is_ok());
+        let (exposed, _) = apply_settings(sub, &good_ec, true).unwrap();
+        let exp_doc: Value = serde_yaml::from_str(&exposed).unwrap();
+        assert_eq!(read_string(&exp_doc, "external-controller").as_deref(), Some("0.0.0.0:9091"));
+        assert_eq!(read_string(&exp_doc, "secret").as_deref(), Some("s3cr3t"));
+        assert_eq!(
+            exp_doc["external-controller-cors"]["allow-origins"][0].as_str(),
+            Some("https://board.zash.run.place")
+        );
+        assert_eq!(
+            exp_doc["external-controller-cors"]["allow-private-network"].as_bool(),
+            Some(true)
+        );
+
+        // Changing external_controller while running triggers force_launch = true.
+        let dir = temp_dir("ext-ctrl-restart");
+        let mut book = ProfileBook::open(&dir.0);
+        let id = book.add_local("local.yaml", sub).profiles[0].id.clone();
+        let mut kernel = ForceRecordingKernel { running: false, launches: Vec::new() };
+        let mut proxy = MemoryProxy::default();
+        let mut tun = MemoryTun::default();
+        let mut vpn = MemoryVpn::default();
+        book.enable(&id, &RejectSource, &mut kernel);
+        assert_eq!(kernel.launches.len(), 1);
+
+        let snap = book.save_settings(good_ec, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(snap.input_error.is_none(), "{:?}", snap.input_error);
+        assert_eq!(kernel.launches.len(), 2);
+        assert!(kernel.launches[1].1, "external_controller change must trigger force=true restart");
+
+        // Unrelated live setting change does not set force=true.
+        let mut next = book.settings.clone();
+        next.log_level = Some("debug".into());
+        let snap2 = book.save_settings(next, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(snap2.input_error.is_none());
+        assert_eq!(kernel.launches.len(), 3);
+        assert!(!kernel.launches[2].1, "non-controller setting change should hot-reload");
     }
 }

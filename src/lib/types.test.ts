@@ -13,8 +13,11 @@ import {
   bandwidthCapability,
   normalizeBandwidthTestProgress,
   normalizeBandwidthTestResult,
+  normalizeCuratedRulePack,
   normalizeCustomNodesImportResult,
+  normalizeDesktopInstalledAppList,
   normalizeDesktopProcessList,
+  normalizeExternalController,
   normalizeDnsCompareResult,
   normalizeDnsQueryResult,
   normalizeFullOverridePreview,
@@ -36,6 +39,8 @@ import {
   normalizeSyncStatus,
   normalizeTrafficDetail,
   normalizeTrafficHistory,
+  normalizeVisualProvidersState,
+  normalizeVisualProviderWarning,
   normalizeVisualRulesPreview,
   normalizeWifiSceneStatus,
   normalizeWinServiceStatus,
@@ -1167,5 +1172,128 @@ describe('T7 competitive parity contracts (R1–R9)', () => {
     for (const source of ['hetzner', 'cachefly', 'custom', null]) {
       expect(bandwidthCapability(source)).toEqual({ upload: false, latency: false })
     }
+  })
+
+  it('normalizes installed desktop apps, external controller, and visual providers contracts (T1)', () => {
+    expect(
+      normalizeDesktopInstalledAppList({
+        supported: true,
+        cached: true,
+        apps: [
+          { name: 'Google Chrome', process_name: 'Google Chrome', path: '/Applications/Google Chrome.app', app_id: 'com.google.Chrome', protected: false },
+          { name: '', process_name: 'firefox' },
+          { name: '', process_name: '' },
+        ],
+      }),
+    ).toEqual({
+      supported: true,
+      reason: null,
+      cached: true,
+      apps: [
+        {
+          name: 'Google Chrome',
+          process_name: 'Google Chrome',
+          path: '/Applications/Google Chrome.app',
+          app_id: 'com.google.Chrome',
+          icon: null,
+          protected: false,
+        },
+        {
+          name: 'firefox',
+          process_name: 'firefox',
+          path: null,
+          app_id: null,
+          icon: null,
+          protected: false,
+        },
+      ],
+    })
+
+    expect(normalizeExternalController(null)).toEqual({
+      enabled: false,
+      bind: '127.0.0.1',
+      port: 9090,
+      secret: '',
+      cors_allow_origins: ['*'],
+      cors_allow_private_network: true,
+    })
+    expect(
+      normalizeExternalController({
+        enabled: true,
+        bind: '0.0.0.0',
+        port: 9091,
+        secret: 's3cr3t',
+        cors_allow_origins: ['https://board.zash.run.place'],
+        cors_allow_private_network: false,
+      }),
+    ).toEqual({
+      enabled: true,
+      bind: '0.0.0.0',
+      port: 9091,
+      secret: 's3cr3t',
+      cors_allow_origins: ['https://board.zash.run.place'],
+      cors_allow_private_network: false,
+    })
+
+    const vp = normalizeVisualProvidersState({
+      next_rule_id: 3,
+      next_proxy_id: 2,
+      rule_providers: [
+        {
+          id: 'vrp1',
+          name: 'billow-pack-ai',
+          url: 'https://example.com/ai.mrs',
+          behavior: 'domain',
+          format: 'mrs',
+          interval: 86400,
+          policy: 'PROXY',
+          pack_id: 'ai',
+        },
+      ],
+      proxy_providers: [
+        {
+          id: 'vpp1',
+          name: 'SubA',
+          url: 'https://example.com/sub.yaml',
+          target_groups: ['PROXY'],
+        },
+      ],
+    })
+    expect(vp.rule_providers).toHaveLength(1)
+    expect(vp.rule_providers[0]).toMatchObject({ id: 'vrp1', format: 'mrs', pack_id: 'ai', policy: 'PROXY' })
+    expect(vp.proxy_providers[0]).toMatchObject({
+      id: 'vpp1',
+      name: 'SubA',
+      health_check_enable: true,
+      target_groups: ['PROXY'],
+    })
+
+    expect(
+      normalizeVisualProviderWarning({
+        provider_id: 'vrp1',
+        provider_name: 'Bad',
+        kind: 'rule',
+        reason: 'invalid url',
+      }),
+    ).toEqual({ provider_id: 'vrp1', provider_name: 'Bad', kind: 'rule', reason: 'invalid url' })
+
+    expect(
+      normalizeCuratedRulePack({
+        id: 'ai',
+        name: 'AI 服务',
+        default_policy: 'PROXY',
+        providers: [{ name: 'billow-pack-ai', url: 'https://example.com/ai.mrs', behavior: 'domain', format: 'mrs' }],
+      }),
+    ).toMatchObject({ id: 'ai', name: 'AI 服务', default_policy: 'PROXY' })
+
+    const snap = normalizeSnapshot({
+      settings: { external_controller: { enabled: true, bind: '127.0.0.1', port: 9099 } },
+      visual_providers: vp,
+      visual_provider_warnings: [{ provider_id: 'vrp1', provider_name: 'Bad', kind: 'rule', reason: 'warn' }],
+    })
+    expect(snap.settings.external_controller).toMatchObject({ enabled: true, port: 9099 })
+    expect(snap.visual_providers.rule_providers).toHaveLength(1)
+    expect(snap.visual_provider_warnings).toHaveLength(1)
+    expect(normalizeSnapshotMeta({ id: 's1', trigger: 'visual_providers_save', scope: { kind: 'workspace' } })?.trigger).toBe('visual_providers_save')
   })
 })

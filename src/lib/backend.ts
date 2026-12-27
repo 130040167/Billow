@@ -4,9 +4,11 @@ import {
   normalizeBandwidthTestProgress,
   normalizeBandwidthTestResult,
   normalizeConfigOverview,
+  normalizeCuratedRulePack,
   normalizeCustomNodeDelayResult,
   normalizeCustomNodeShare,
   normalizeCustomNodesImportResult,
+  normalizeDesktopInstalledAppList,
   normalizeDesktopProcessList,
   normalizeDnsCompareResult,
   normalizeDnsQueryResult,
@@ -51,10 +53,12 @@ import {
   type BandwidthTestProgress,
   type BandwidthTestResult,
   type ConfigOverview,
+  type CuratedRulePack,
   type CustomNodeDelayResult,
   type CustomNodeShare,
   type CustomNodesImportResult,
   type DesktopAppSplit,
+  type DesktopInstalledAppList,
   type DesktopProcessList,
   type DialerTarget,
   type DnsCompareResult,
@@ -120,6 +124,7 @@ import {
   type ServiceProbeItemEvent,
   type ServiceProbeResult,
   type UwpApp,
+  type VisualProvidersState,
   type VisualRule,
   type VisualRulesPreview,
   type WebdavSettings,
@@ -278,6 +283,13 @@ export interface Backend {
   /** Preview compiled rule lines and missing-target warnings for a profile (R2). */
   previewVisualRules(profileId: string | null, rules: VisualRule[]): Promise<VisualRulesPreview>
 
+  /** List built-in curated rule packs (R9). */
+  curatedRulePacks(): Promise<CuratedRulePack[]>
+  /** Persist visual rule-providers and proxy-providers with validation (R9). */
+  saveVisualProviders(state: VisualProvidersState): Promise<Snapshot>
+  /** Install, update, or remove a built-in curated rule pack with a routing policy (R9). */
+  applyCuratedRulePack(packId: string, policy: string, enabled: boolean): Promise<Snapshot>
+
   /** List bounded local configuration snapshots (optionally filtered by profile id) (R3). */
   listSnapshots(profileId?: string | null): Promise<SnapshotMeta[]>
   /** Create an explicit manual checkpoint snapshot with optional note (R3). */
@@ -337,8 +349,12 @@ export interface Backend {
   setAppRules(mode: AppMode, packages: string[]): Promise<Snapshot>
   /** Enumerate running desktop processes for per-app split routing (R6). */
   listDesktopProcesses(): Promise<DesktopProcessList>
+  /** Scan installed desktop applications with async caching & graceful degradation (R8). */
+  listDesktopInstalledApps(forceRefresh?: boolean): Promise<DesktopInstalledAppList>
   /** Save and apply desktop per-app / per-process split routing rules (R6). */
   setDesktopAppSplit(split: DesktopAppSplit): Promise<Snapshot>
+  /** Read text from the native system clipboard (WKWebView fallback, R4/R8). */
+  readSystemClipboard(): Promise<string>
   /** Read-only parameter details and share URI for any subscription, provider, or custom node (R2). */
   nodeDetail(name: string): Promise<NodeDetailView>
 
@@ -444,6 +460,8 @@ export interface Backend {
 
   rules(): Promise<RulesSnapshot>
   setRuleDisabled(key: string, disabled: boolean): Promise<RulesSnapshot>
+  /** Atomically re-enable all temporarily disabled rules with a single kernel hot reload (R6). */
+  restoreAllDisabledRules(): Promise<RulesSnapshot>
   /** Read-only static rule match evaluation against live rules and cached rule-sets. */
   matchRule(input: RuleMatchInput): Promise<RuleMatchResult>
   providers(): Promise<ProvidersResult>
@@ -963,6 +981,16 @@ function createRpcBackend(transport: RpcTransport): Backend {
         await call<unknown>('preview_visual_rules', { profileId: profileId ?? null, rules }),
       ),
 
+    curatedRulePacks: async () => {
+      const raw = await call<unknown>('curated_rule_packs')
+      return Array.isArray(raw)
+        ? raw.map(normalizeCuratedRulePack).filter((item): item is CuratedRulePack => item !== null)
+        : []
+    },
+    saveVisualProviders: (state) => snap('save_visual_providers', { state }),
+    applyCuratedRulePack: (packId, policy, enabled) =>
+      snap('apply_curated_rule_pack', { packId, policy, enabled }),
+
     listSnapshots: async (profileId) => {
       const raw = await call<unknown>('list_snapshots', { profileId: profileId ?? null })
       return Array.isArray(raw)
@@ -1041,7 +1069,17 @@ function createRpcBackend(transport: RpcTransport): Backend {
     setAppRules: (mode, packages) => snap('set_app_rules', { mode, packages }),
     listDesktopProcesses: async () =>
       normalizeDesktopProcessList(await call<unknown>('list_desktop_processes')),
+    listDesktopInstalledApps: async (forceRefresh) =>
+      normalizeDesktopInstalledAppList(
+        await call<unknown>('list_desktop_installed_apps', {
+          forceRefresh: forceRefresh ?? false,
+        }),
+      ),
     setDesktopAppSplit: (split) => snap('set_desktop_app_split', { split }),
+    readSystemClipboard: async () => {
+      const raw = await call<unknown>('read_system_clipboard')
+      return typeof raw === 'string' ? raw : ''
+    },
     nodeDetail: async (name) =>
       normalizeNodeDetailView(await call<unknown>('node_detail', { name })),
 
@@ -1187,6 +1225,7 @@ function createRpcBackend(transport: RpcTransport): Backend {
     rules: () => rules('kernel_rules'),
     setRuleDisabled: (key, disabled) =>
       rules('set_rule_disabled', { command: { key, disabled } }),
+    restoreAllDisabledRules: () => rules('restore_all_disabled_rules'),
     matchRule: async (input) =>
       normalizeRuleMatchResult(
         await call<unknown>('match_rule', {
@@ -1454,7 +1493,7 @@ export function createWebBackend(options?: WebBackendOptions): Backend {
     }
   }
 
-  return createRpcBackend({
+  const rpc = createRpcBackend({
     call,
     listen,
     async upgradeGeo(keys, jsdelivrOnce, onProgress) {
@@ -1470,6 +1509,19 @@ export function createWebBackend(options?: WebBackendOptions): Backend {
       }
     },
   })
+  return {
+    ...rpc,
+    async readSystemClipboard() {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+        try {
+          return await navigator.clipboard.readText()
+        } catch {
+          return ''
+        }
+      }
+      return ''
+    },
+  }
 }
 
 /** Browser previews can pick the demo shape: `?platform=macos|ios|android|windows|linux` and `?demo=android|ios|empty|many|long|same-prefix`, comma-separated. Traffic stats: `traffic` (75 days, link data for part of them), `traffic-busy` (100 apps, 300 domains) and `traffic-fail` (every read fails). Speed test: `bandwidth-slow` (stays long enough in each phase to look at), `bandwidth-upload-fail` and `bandwidth-fail`. Diagnostics: `diagnostics-fail` (DNS, exit, services and leak checks get no answer). */

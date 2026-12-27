@@ -53,6 +53,8 @@ mod traffic_links;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "../../src-tauri/src/unix_probe.rs"]
 mod unix_probe;
+#[path = "../../src-tauri/src/visual_providers.rs"]
+mod visual_providers;
 #[path = "../../src-tauri/src/visual_rules.rs"]
 mod visual_rules;
 

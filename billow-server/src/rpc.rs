@@ -31,6 +31,7 @@ use crate::shell::{
 use crate::sync::{self, SyncContext, SyncTransport, WebDavSyncTransport};
 use crate::takeover::{self, HostTun, HostVpn, MemoryProxy};
 use crate::traffic_history::TrafficHistory;
+use crate::visual_providers::VisualProvidersState;
 use crate::visual_rules::VisualRule;
 
 #[derive(Debug, Clone)]
@@ -1529,6 +1530,37 @@ impl ServerState {
                     .preview_visual_rules(pid, &rules)?;
                 to_json(prev)
             }
+            "curated_rule_packs" => {
+                let packs = self
+                    .session
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .book
+                    .curated_rule_packs();
+                to_json(packs)
+            }
+            "save_visual_providers" => {
+                let state: VisualProvidersState = parse_field(&args, &["state"])?;
+                let snap = {
+                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                    let Session { book, runtime, .. } = &mut *s;
+                    book.save_visual_providers(state, runtime)?
+                };
+                self.emit_snapshot(&snap);
+                to_json(snap)
+            }
+            "apply_curated_rule_pack" => {
+                let pack_id = req_str(&args, &["packId", "pack_id"])?;
+                let policy = opt_str(&args, &["policy"]).unwrap_or("");
+                let enabled = opt_bool(&args, &["enabled"]).unwrap_or(true);
+                let snap = {
+                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                    let Session { book, runtime, .. } = &mut *s;
+                    book.apply_curated_rule_pack(pack_id, policy, enabled, runtime)?
+                };
+                self.emit_snapshot(&snap);
+                to_json(snap)
+            }
             "list_snapshots" => {
                 let pid = opt_str(&args, &["profileId", "profile_id"]);
                 let list = self
@@ -1674,6 +1706,14 @@ impl ServerState {
                     let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
                     let Session { book, runtime, .. } = &mut *s;
                     book.set_rule_disabled(toggle, runtime)?
+                };
+                to_json(rules)
+            }
+            "restore_all_disabled_rules" => {
+                let rules = {
+                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                    let Session { book, runtime, .. } = &mut *s;
+                    book.restore_all_disabled_rules(runtime)?
                 };
                 to_json(rules)
             }
@@ -2162,6 +2202,24 @@ impl ServerState {
                 let refs: Vec<&Path> = extras.iter().map(PathBuf::as_path).collect();
                 to_json(takeover::desktop_process::list_desktop_processes(false, &refs))
             }
+            "list_desktop_installed_apps" => {
+                let force_refresh =
+                    opt_bool(&args, &["forceRefresh", "force_refresh"]).unwrap_or(false);
+                let mut extras: Vec<PathBuf> = Vec::new();
+                if let Some(p) = find_binary(&self.data_dir, &["mihomo", "billow-mihomo"]) {
+                    extras.push(p);
+                }
+                if let Some(p) = find_binary(&self.data_dir, &["billow-kernel", "billow-rust-kernel"]) {
+                    extras.push(p);
+                }
+                let refs: Vec<&Path> = extras.iter().map(PathBuf::as_path).collect();
+                to_json(takeover::desktop_process::list_desktop_installed_apps(
+                    false,
+                    force_refresh,
+                    &refs,
+                ))
+            }
+            "read_system_clipboard" => Ok(json!("")),
             "set_desktop_app_split" => {
                 let split: DesktopAppSplit = parse_field(&args, &["split"])?;
                 let snap = {

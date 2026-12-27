@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { demoOptionsFromUrl } from './backend'
 import { createDemoBackend } from './demo'
+import { createStore } from './store'
+import { emptyKernelSettings } from './types'
 
 afterEach(() => vi.useRealTimers())
 
@@ -28,5 +30,112 @@ describe('demo diagnostics that all fail', () => {
     expect(services).toEqual(expect.not.arrayContaining([expect.not.objectContaining({ status: 'failed' })]))
     const leak = await run(backend.leakTest(null))
     expect(leak).toMatchObject({ dns: { status: 'incomplete' }, ipv6: { status: 'incomplete' }, webrtc: { status: 'incomplete' } })
+  })
+})
+
+describe('T1 demo & store contracts (R6, R8, R9, R12)', () => {
+  it('atomically restores all disabled rules in one call', async () => {
+    const backend = createDemoBackend()
+    await backend.connect()
+    const initial = await backend.rules()
+    const disableable = initial.rules.filter((r) => r.key).slice(0, 2)
+    expect(disableable.length).toBeGreaterThanOrEqual(2)
+    for (const r of disableable) {
+      await backend.setRuleDisabled(r.key!, true)
+    }
+    const afterDisable = await backend.rules()
+    expect(afterDisable.rules.filter((r) => r.disabled).length).toBe(2)
+
+    const restored = await backend.restoreAllDisabledRules()
+    expect(restored.rules.filter((r) => r.disabled)).toHaveLength(0)
+  })
+
+  it('scans installed desktop apps with cache and degrades cleanly on mobile', async () => {
+    const desktop = createDemoBackend({ platform: 'desktop', os: 'macos' })
+    const first = await desktop.listDesktopInstalledApps()
+    expect(first.supported).toBe(true)
+    expect(first.cached).toBe(false)
+    expect(first.apps.some((a) => a.protected)).toBe(true)
+
+    const second = await desktop.listDesktopInstalledApps()
+    expect(second.cached).toBe(true)
+
+    const refreshed = await desktop.listDesktopInstalledApps(true)
+    expect(refreshed.cached).toBe(false)
+
+    const android = createDemoBackend({ platform: 'android' })
+    expect(await android.listDesktopInstalledApps()).toEqual({
+      supported: false,
+      reason: 'platform',
+      cached: false,
+      apps: [],
+    })
+  })
+
+  it('validates visual providers, applies/removes curated packs with snapshot rollback, and rejects non-loopback empty secret', async () => {
+    const backend = createDemoBackend()
+    const packs = await backend.curatedRulePacks()
+    expect(packs.map((p) => p.id)).toEqual(['adblock', 'ai', 'streaming', 'apple_microsoft', 'cn_direct'])
+
+    await expect(
+      backend.saveVisualProviders({
+        next_rule_id: 1,
+        next_proxy_id: 1,
+        rule_providers: [
+          {
+            id: '',
+            enabled: true,
+            name: 'Broken',
+            url: 'ftp://invalid.example/rules.yaml',
+            behavior: 'domain',
+            format: 'yaml',
+            interval: 86400,
+            policy: 'DIRECT',
+            no_resolve: false,
+            note: '',
+          },
+        ],
+        proxy_providers: [],
+      }),
+    ).rejects.toThrow()
+
+    const applied = await backend.applyCuratedRulePack('ai', 'PROXY', true)
+    expect(applied.visual_providers.rule_providers).toHaveLength(1)
+
+    const snaps = await backend.listSnapshots('workspace')
+    const vpSnap = snaps.find((s) => s.trigger === 'visual_providers_save')
+    expect(vpSnap).toBeTruthy()
+    const rolled = await backend.rollbackSnapshot(vpSnap!.id)
+    expect(rolled.visual_providers.rule_providers).toHaveLength(0)
+
+    const badSettings = {
+      ...emptyKernelSettings(),
+      external_controller: {
+        enabled: true,
+        bind: '0.0.0.0',
+        port: 9090,
+        secret: '',
+        cors_allow_origins: ['*'],
+        cors_allow_private_network: true,
+      },
+    }
+    const rejected = await backend.saveSettings(badSettings)
+    expect(rejected.input_error).toContain('Secret')
+  })
+
+  it('store.ensureNodeProbe enables node_probe once and short-circuits when already enabled', async () => {
+    const backend = createDemoBackend()
+    const spy = vi.spyOn(backend, 'saveSettings')
+    const store = createStore(backend)
+    await store.start()
+    expect(store.snapshot.value.settings.node_probe).toBe(false)
+
+    expect(await store.ensureNodeProbe()).toBe(true)
+    expect(store.snapshot.value.settings.node_probe).toBe(true)
+    expect(spy).toHaveBeenCalledTimes(1)
+
+    // Calling again when already enabled is a no-op.
+    expect(await store.ensureNodeProbe()).toBe(true)
+    expect(spy).toHaveBeenCalledTimes(1)
   })
 })

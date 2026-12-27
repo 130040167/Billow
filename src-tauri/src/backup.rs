@@ -1093,12 +1093,14 @@ fn diff_visual_rules_category(local: &ProfileBackup, incoming: &ProfileBackup) -
     let order_changed = !added.is_empty()
         || !modified.is_empty()
         || !removed.is_empty()
-        || local.visual_rules.rules != incoming.visual_rules.rules;
+        || local.visual_rules.rules != incoming.visual_rules.rules
+        || local.visual_providers.rule_providers != incoming.visual_providers.rule_providers
+        || local.visual_providers.proxy_providers != incoming.visual_providers.proxy_providers;
     CategoryDiff {
         category: BackupCategory::VisualRules,
         changed: order_changed,
-        local_count: local.visual_rules.rules.len(),
-        remote_count: incoming.visual_rules.rules.len(),
+        local_count: local.visual_rules.rules.len() + local.visual_providers.total_count(),
+        remote_count: incoming.visual_rules.rules.len() + incoming.visual_providers.total_count(),
         added,
         modified,
         removed,
@@ -1453,6 +1455,7 @@ pub fn apply_selected_categories(
             }
         }
         merged.profiles.visual_rules = vr;
+        merged.profiles.visual_providers = aligned_incoming.profiles.visual_providers.clone();
     }
 
     if selected.contains(&BackupCategory::CustomNodes) {
@@ -1514,6 +1517,8 @@ pub struct BackupDetail {
     #[serde(default)]
     pub visual_rule_count: usize,
     #[serde(default)]
+    pub visual_provider_count: usize,
+    #[serde(default)]
     pub custom_node_count: usize,
 }
 
@@ -1521,6 +1526,7 @@ fn detail_of_file(name: &str, size: u64, encrypted: bool, file: BackupFile) -> B
     let active = file.profiles.active_id.as_deref();
     let override_count = file.profiles.override_library.items.len();
     let visual_rule_count = file.profiles.visual_rules.rules.len();
+    let visual_provider_count = file.profiles.visual_providers.total_count();
     let custom_node_count = file.profiles.custom_nodes.nodes.len();
     BackupDetail {
         name: name.to_string(),
@@ -1542,6 +1548,7 @@ fn detail_of_file(name: &str, size: u64, encrypted: bool, file: BackupFile) -> B
             .collect(),
         override_count,
         visual_rule_count,
+        visual_provider_count,
         custom_node_count,
     }
 }
@@ -1581,6 +1588,7 @@ pub fn describe_with_passphrase(
                 profiles: Vec::new(),
                 override_count: 0,
                 visual_rule_count: 0,
+                visual_provider_count: 0,
                 custom_node_count: 0,
             }),
         },

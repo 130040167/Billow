@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::i18n::{self, Key};
 use crate::override_library::{OverrideLibraryState, sha256_hex};
 use crate::profile::ProfileBackup;
+use crate::visual_providers::VisualProvidersState;
 use crate::visual_rules::{VisualRule, VisualRulesState};
 
 pub const MAX_PROFILE_SNAPSHOTS: usize = 15;
@@ -33,6 +34,7 @@ pub enum SnapshotTrigger {
     YamlEdit,
     OverrideSave,
     VisualRulesSave,
+    VisualProvidersSave,
     AutoSyncPull,
     ManualRollback,
     ManualCheckpoint,
@@ -112,6 +114,8 @@ pub enum SnapshotPayload {
         override_library: OverrideLibraryState,
         #[serde(default)]
         visual_rules: VisualRulesState,
+        #[serde(default)]
+        visual_providers: VisualProvidersState,
         #[serde(default)]
         profile_override_ids: BTreeMap<String, Vec<String>>,
     },
@@ -447,10 +451,12 @@ pub fn render_profile_diff_text(
     out
 }
 
-/// Renders a deterministic diff view for workspace override-library & visual-rules snapshots.
+/// Renders a deterministic diff view for workspace override-library, visual-rules,
+/// and visual-providers snapshots.
 pub fn render_rules_and_overrides_diff_text(
     library: &OverrideLibraryState,
     visual_rules: &VisualRulesState,
+    visual_providers: &VisualProvidersState,
     profile_override_ids: &BTreeMap<String, Vec<String>>,
 ) -> String {
     let mut out = String::new();
@@ -489,6 +495,29 @@ pub fn render_rules_and_overrides_diff_text(
             rule.format_rule_line()
         ));
     }
+    if !visual_providers.is_empty() {
+        out.push_str("\n# --- visual-providers ---\n");
+        for rp in &visual_providers.rule_providers {
+            let state = if rp.enabled { "on" } else { "off" };
+            let policy = if rp.policy.trim().is_empty() {
+                "-"
+            } else {
+                rp.policy.trim()
+            };
+            out.push_str(&format!(
+                "[{state}][rule] {} ({}/{}) {} -> {}\n",
+                rp.name,
+                rp.behavior.as_str(),
+                rp.format.as_str(),
+                rp.url,
+                policy
+            ));
+        }
+        for pp in &visual_providers.proxy_providers {
+            let state = if pp.enabled { "on" } else { "off" };
+            out.push_str(&format!("[{state}][proxy] {} {}\n", pp.name, pp.url));
+        }
+    }
     out
 }
 
@@ -522,6 +551,7 @@ pub fn render_workspace_backup_diff_text(backup: &ProfileBackup) -> String {
     out.push_str(&render_rules_and_overrides_diff_text(
         &backup.override_library,
         &backup.visual_rules,
+        &backup.visual_providers,
         &BTreeMap::new(),
     ));
     out
@@ -646,6 +676,7 @@ mod tests {
             let payload = SnapshotPayload::RulesAndOverrides {
                 override_library: lib,
                 visual_rules: VisualRulesState::default(),
+                visual_providers: VisualProvidersState::default(),
                 profile_override_ids: BTreeMap::new(),
             };
             store

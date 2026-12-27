@@ -172,6 +172,8 @@ function triggerLabel(trigger: SnapshotTrigger): string {
       return tr('保存覆写前')
     case 'visual_rules_save':
       return tr('保存分流规则前')
+    case 'visual_providers_save':
+      return tr('保存规则集/代理集前')
     case 'auto_sync_pull':
       return tr('自动同步拉取前')
     case 'manual_rollback':

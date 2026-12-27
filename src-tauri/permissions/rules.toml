@@ -4,6 +4,11 @@ description = "Temporarily enables or disables an existing rule in the active pr
 commands.allow = ["set_rule_disabled"]
 
 [[permission]]
+identifier = "allow-restore-all-disabled-rules"
+description = "Atomically re-enables all temporarily disabled rules in the active profile."
+commands.allow = ["restore_all_disabled_rules"]
+
+[[permission]]
 identifier = "allow-save-visual-rules"
 description = "Enables the save_visual_rules command without any pre-configured scope."
 commands.allow = ["save_visual_rules"]
@@ -17,3 +22,18 @@ commands.allow = ["add_visual_rule"]
 identifier = "allow-preview-visual-rules"
 description = "Enables the preview_visual_rules command without any pre-configured scope."
 commands.allow = ["preview_visual_rules"]
+
+[[permission]]
+identifier = "allow-curated-rule-packs"
+description = "Enables the curated_rule_packs command without any pre-configured scope."
+commands.allow = ["curated_rule_packs"]
+
+[[permission]]
+identifier = "allow-save-visual-providers"
+description = "Enables the save_visual_providers command without any pre-configured scope."
+commands.allow = ["save_visual_providers"]
+
+[[permission]]
+identifier = "allow-apply-curated-rule-pack"
+description = "Enables the apply_curated_rule_pack command without any pre-configured scope."
+commands.allow = ["apply_curated_rule_pack"]

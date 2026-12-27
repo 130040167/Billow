@@ -1,5 +1,5 @@
 import { computed, inject, reactive, ref, shallowRef, watch, type InjectionKey } from 'vue'
-import { inTauri, type Backend, type NodeTestEvent } from './backend'
+import { inTauri, type Backend, type NodeTestEvent, type RulesSnapshot } from './backend'
 import { createAppUpdater, nativeUpdateDriver } from './appUpdate'
 import { createNodeIndex, formatKernelVersion, hostOf } from './format'
 import { applyLocale, normalizeLanguage, normalizeLocale, t, tr } from './i18n'
@@ -51,10 +51,12 @@ import {
   type BandwidthTestResult,
   type ClosedConnectionRow,
   type ConnectionRow,
+  type CuratedRulePack,
   type CustomNodeDelayResult,
   type CustomNodeShare,
   type CustomNodesImportResult,
   type DesktopAppSplit,
+  type DesktopInstalledAppList,
   type DesktopProcessList,
   type DialerTarget,
   type DnsCompareResult,
@@ -106,6 +108,7 @@ import {
   type LeakTestItemEvent,
   type ServiceProbeItemEvent,
   type ServiceProbeResult,
+  type VisualProvidersState,
   type VisualRule,
   type VisualRulesPreview,
   type WifiSceneSettings,
@@ -3418,8 +3421,12 @@ export function createStore(backend: Backend) {
     include: (pkg: string) => act(null, () => backend.include(pkg)),
     setAppRules: (mode: AppMode, packages: string[]) => act('apps', () => backend.setAppRules(mode, packages)),
     listDesktopProcesses: (): Promise<DesktopProcessList> => backend.listDesktopProcesses(),
+    listDesktopInstalledApps: (forceRefresh = false): Promise<DesktopInstalledAppList> =>
+      backend.listDesktopInstalledApps(forceRefresh),
     setDesktopAppSplit: (split: DesktopAppSplit) =>
       act('desktopAppSplit', () => backend.setDesktopAppSplit(split), tr('分应用分流设置已保存')),
+    readSystemClipboard: (): Promise<string> => backend.readSystemClipboard(),
+    restoreAllDisabledRules: (): Promise<RulesSnapshot> => backend.restoreAllDisabledRules(),
     nodeDetail: (name: string): Promise<NodeDetailView> => backend.nodeDetail(name),
 
     addSubscription: (url: string) => act('add', () => backend.addSubscription(url)),
@@ -3494,6 +3501,17 @@ export function createStore(backend: Backend) {
       act('visualRules:add', () => backend.addVisualRule(rule, prepend), tr('已添加分流规则')),
     previewVisualRules: (profileId: string | null, rules: VisualRule[]): Promise<VisualRulesPreview> =>
       backend.previewVisualRules(profileId, rules),
+
+    /** Visual rule-providers / proxy-providers & curated packs (R9). */
+    curatedRulePacks: (): Promise<CuratedRulePack[]> => backend.curatedRulePacks(),
+    saveVisualProviders: (state: VisualProvidersState) =>
+      act('visualProviders:save', () => backend.saveVisualProviders(state), tr('已保存规则集与代理集')),
+    applyCuratedRulePack: (packId: string, policy: string, enabled: boolean) =>
+      act(
+        `visualProviders:pack:${packId}`,
+        () => backend.applyCuratedRulePack(packId, policy, enabled),
+        enabled ? tr('已启用精选规则包') : tr('已移除精选规则包'),
+      ),
 
     /** Bounded local snapshots & reversible rollback (R3). */
     listSnapshots: (profileId?: string | null): Promise<SnapshotMeta[]> =>
@@ -4187,6 +4205,16 @@ export function createStore(backend: Backend) {
         ? null
         : lastRunError.value ?? tr('设置没有保存，请重试')
       return result
+    },
+    /** Enables device-local `node_probe` in place and reloads the kernel when not yet enabled (R8). */
+    async ensureNodeProbe(): Promise<boolean> {
+      if (snapshot.value.settings.node_probe) return true
+      const result = await act(
+        'settings',
+        () => backend.saveSettings({ ...snapshot.value.settings, node_probe: true }),
+        tr('已开启节点探针'),
+      )
+      return Boolean(result && result.settings.node_probe && !result.input_error)
     },
     settingsSaveError,
     settingsSaveErrorInline,

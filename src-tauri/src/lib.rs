@@ -46,6 +46,7 @@ mod traffic_history;
 mod traffic_insights;
 mod traffic_links;
 mod resources;
+mod visual_providers;
 mod visual_rules;
 mod wifi_scene;
 #[cfg(target_os = "windows")]
@@ -2294,6 +2295,45 @@ fn preview_visual_rules(
     })
 }
 
+// ─────────────────────── 可视化规则集/代理集与精选规则包 (R9) ───────────────────────
+
+#[tauri::command(async)]
+fn curated_rule_packs(app: AppHandle) -> Vec<visual_providers::CuratedRulePack> {
+    with_profile(&app, |session| session.book.curated_rule_packs())
+}
+
+#[tauri::command(async)]
+fn save_visual_providers(
+    app: AppHandle,
+    state: visual_providers::VisualProvidersState,
+) -> Result<ProfileSnapshot, String> {
+    let snapshot = with_session_result(&app, |session| {
+        let ProfileSession { book, runtime, .. } = session;
+        book.save_visual_providers(state, runtime)
+    })?;
+    refresh_tray(&app, &snapshot);
+    publish_android(&app);
+    notify_sync_local_change(&app);
+    Ok(snapshot)
+}
+
+#[tauri::command(async)]
+fn apply_curated_rule_pack(
+    app: AppHandle,
+    pack_id: String,
+    policy: String,
+    enabled: bool,
+) -> Result<ProfileSnapshot, String> {
+    let snapshot = with_session_result(&app, |session| {
+        let ProfileSession { book, runtime, .. } = session;
+        book.apply_curated_rule_pack(&pack_id, &policy, enabled, runtime)
+    })?;
+    refresh_tray(&app, &snapshot);
+    publish_android(&app);
+    notify_sync_local_change(&app);
+    Ok(snapshot)
+}
+
 // ─────────────────────── 本地自动快照与回滚 (R3) ───────────────────────
 
 #[tauri::command(async)]
@@ -2874,6 +2914,33 @@ fn list_desktop_processes(app: AppHandle) -> takeover::desktop_process::DesktopP
         extras.push(path.as_path());
     }
     takeover::desktop_process::list_desktop_processes(ios_vpn::mac_packet_tunnel(), &extras)
+}
+
+#[tauri::command]
+async fn list_desktop_installed_apps(
+    app: AppHandle,
+    force_refresh: Option<bool>,
+) -> takeover::desktop_process::DesktopInstalledAppList {
+    let (mihomo, rust) = engine_paths(&app);
+    let packet_tunnel = ios_vpn::mac_packet_tunnel();
+    let force = force_refresh.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut extras: Vec<&std::path::Path> = Vec::new();
+        if let Some(ref path) = mihomo {
+            extras.push(path.as_path());
+        }
+        if let Some(ref path) = rust {
+            extras.push(path.as_path());
+        }
+        takeover::desktop_process::list_desktop_installed_apps(packet_tunnel, force, &extras)
+    })
+    .await
+    .unwrap_or(takeover::desktop_process::DesktopInstalledAppList {
+        supported: false,
+        reason: Some("error".to_string()),
+        cached: false,
+        apps: Vec::new(),
+    })
 }
 
 #[tauri::command(async)]
@@ -4331,6 +4398,15 @@ fn set_rule_disabled(app: AppHandle, command: RuleToggle) -> Result<RulesSnapsho
     with_session_raw(&app, |session| {
         let ProfileSession { book, runtime, .. } = session;
         book.set_rule_disabled(command, runtime)
+    })
+}
+
+/// Atomically restores all temporarily disabled rules with a single kernel hot reload (R6).
+#[tauri::command(async)]
+fn restore_all_disabled_rules(app: AppHandle) -> Result<RulesSnapshot, String> {
+    with_session_raw(&app, |session| {
+        let ProfileSession { book, runtime, .. } = session;
+        book.restore_all_disabled_rules(runtime)
     })
 }
 
@@ -6542,6 +6618,92 @@ fn notify_tray(app: &AppHandle, message: &str) {
         .title(i18n::tr(i18n::Key::TrayNotifyTitle))
         .body(message)
         .show();
+}
+
+#[tauri::command(async)]
+fn read_system_clipboard() -> Result<String, String> {
+    read_system_clipboard_text()
+}
+
+fn read_system_clipboard_text() -> Result<String, String> {
+    #[cfg(desktop)]
+    {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+
+        let try_cmd = |program: &str, args: &[&str]| -> Result<String, String> {
+            let mut cmd = Command::new(program);
+            cmd.args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let mut child = cmd.spawn().map_err(|err| err.to_string())?;
+            let mut buf = Vec::new();
+            if let Some(stdout) = child.stdout.take() {
+                stdout
+                    .take((MAX_CLIPBOARD_BYTES + 1) as u64)
+                    .read_to_end(&mut buf)
+                    .map_err(|err| err.to_string())?;
+            }
+            let status = child.wait().map_err(|err| err.to_string())?;
+            if !status.success() {
+                return Err(format!("{program} exited with {status}"));
+            }
+            if buf.len() > MAX_CLIPBOARD_BYTES {
+                buf.truncate(MAX_CLIPBOARD_BYTES);
+            }
+            Ok(String::from_utf8_lossy(&buf).into_owned())
+        };
+
+        #[cfg(target_os = "macos")]
+        {
+            return try_cmd("pbpaste", &[]);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            return try_cmd(
+                "powershell",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
+                ],
+            );
+        }
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        {
+            let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                candidates.push(("wl-paste", &["--no-newline"]));
+            }
+            candidates.push(("xclip", &["-o", "-selection", "clipboard"]));
+            candidates.push(("xsel", &["--clipboard", "--output"]));
+            if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                candidates.push(("wl-paste", &["--no-newline"]));
+            }
+            let mut last_err = "未找到可用的剪贴板工具（wl-paste / xclip / xsel）".to_string();
+            for (prog, args) in candidates {
+                match try_cmd(prog, args) {
+                    Ok(text) => return Ok(text),
+                    Err(err) => last_err = err,
+                }
+            }
+            return Err(last_err);
+        }
+    }
+    #[cfg(not(desktop))]
+    {
+        Err("当前平台不支持原生剪贴板读取".to_string())
+    }
 }
 
 #[cfg(desktop)]
@@ -9572,6 +9734,9 @@ pub fn run() {
             save_visual_rules,
             add_visual_rule,
             preview_visual_rules,
+            curated_rule_packs,
+            save_visual_providers,
+            apply_curated_rule_pack,
             list_snapshots,
             create_manual_snapshot,
             snapshot_diff,
@@ -9614,7 +9779,9 @@ pub fn run() {
             resync_composite_profile,
             node_detail,
             list_desktop_processes,
+            list_desktop_installed_apps,
             set_desktop_app_split,
+            read_system_clipboard,
             rename_profile,
             set_profile_source,
             set_profile_user_agent,
@@ -9643,6 +9810,7 @@ pub fn run() {
             kernel_rules,
             match_rule,
             set_rule_disabled,
+            restore_all_disabled_rules,
             clear_logs,
             export_logs,
             export_backup,
@@ -11285,6 +11453,12 @@ rules:
             "save_visual_rules",
             "add_visual_rule",
             "preview_visual_rules",
+            "curated_rule_packs",
+            "save_visual_providers",
+            "apply_curated_rule_pack",
+            "restore_all_disabled_rules",
+            "read_system_clipboard",
+            "list_desktop_installed_apps",
             "list_snapshots",
             "snapshot_diff",
             "rollback_snapshot",

@@ -31,6 +31,7 @@ import {
   emptyConfigValues,
   emptyCustomNodesState,
   emptyKernelSettings,
+  emptyVisualProvidersState,
   emptyVisualRulesState,
   formatVisualRuleLine,
   isCidrEntry,
@@ -41,10 +42,12 @@ import {
   normalizeCompositeConfig,
   normalizeCustomNodesState,
   normalizeDesktopAppSplit,
+  normalizeExternalController,
   normalizeOverrideItemView,
   normalizePalette,
   normalizeRuntimeLogLevel,
   normalizeTailscaleRouting,
+  normalizeVisualProvidersState,
   normalizeVisualRulesState,
   shiftDateKey,
   visualRuleSupportsNoResolve,
@@ -59,11 +62,14 @@ import {
   type BandwidthUpload,
   type CategoryDiff,
   type CompositeConfig,
+  type CuratedRulePack,
   type CustomNode,
   type CustomNodeDelayResult,
   type CustomNodeShare,
   type CustomNodeWarning,
   type DesktopAppSplit,
+  type DesktopInstalledApp,
+  type DesktopInstalledAppList,
   type DesktopProcessList,
   type DialerTarget,
   type DnsCompareResult,
@@ -143,6 +149,7 @@ import {
   type TrafficHistoryView,
   type TrafficRange,
   type UwpApp,
+  type VisualProvidersState,
   type VisualRule,
   type VisualRuleWarning,
   type VisualRulesPreview,
@@ -701,8 +708,176 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     workspacePayload?: {
       override_items: DemoOverrideRecord[]
       visual_rules: Snapshot['visual_rules']
+      visual_providers: Snapshot['visual_providers']
       profile_override_ids: Record<string, string[]>
     }
+  }
+  let installedAppsCached = false
+  const DEMO_CURATED_PACKS: CuratedRulePack[] = [
+    {
+      id: 'adblock',
+      name: '广告拦截',
+      description: '拦截常见广告、追踪器与恶意弹窗域名',
+      category: 'adblock',
+      default_policy: 'REJECT',
+      upstream_repo: 'https://github.com/MetaCubeX/meta-rules-dat',
+      update_strategy: '每 24 小时自动更新（MRS 二进制规则集）',
+      providers: [
+        {
+          name: 'billow-pack-ads',
+          url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ads-all.mrs',
+          behavior: 'domain',
+          format: 'mrs',
+          interval: 86400,
+          no_resolve: false,
+        },
+      ],
+    },
+    {
+      id: 'ai',
+      name: 'AI 服务',
+      description: 'OpenAI、Claude、Gemini、Perplexity 等海外 AI 服务域名',
+      category: 'ai',
+      default_policy: 'PROXY',
+      upstream_repo: 'https://github.com/MetaCubeX/meta-rules-dat',
+      update_strategy: '每 24 小时自动更新（MRS 二进制规则集）',
+      providers: [
+        {
+          name: 'billow-pack-ai',
+          url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ai-!cn.mrs',
+          behavior: 'domain',
+          format: 'mrs',
+          interval: 86400,
+          no_resolve: false,
+        },
+      ],
+    },
+    {
+      id: 'streaming',
+      name: '常见流媒体',
+      description: 'Netflix、YouTube、Disney+ 等主流海外流媒体平台',
+      category: 'streaming',
+      default_policy: 'PROXY',
+      upstream_repo: 'https://github.com/MetaCubeX/meta-rules-dat',
+      update_strategy: '每 24 小时自动更新（MRS 二进制规则集）',
+      providers: [
+        {
+          name: 'billow-pack-netflix',
+          url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/netflix.mrs',
+          behavior: 'domain',
+          format: 'mrs',
+          interval: 86400,
+          no_resolve: false,
+        },
+        {
+          name: 'billow-pack-youtube',
+          url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/youtube.mrs',
+          behavior: 'domain',
+          format: 'mrs',
+          interval: 86400,
+          no_resolve: false,
+        },
+        {
+          name: 'billow-pack-disney',
+          url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/disney.mrs',
+          behavior: 'domain',
+          format: 'mrs',
+          interval: 86400,
+          no_resolve: false,
+        },
+      ],
+    },
+    {
+      id: 'apple_microsoft',
+      name: 'Apple / Microsoft',
+      description: 'Apple iCloud/App Store 与 Microsoft 常见服务域名',
+      category: 'apple',
+      default_policy: 'DIRECT',
+      upstream_repo: 'https://github.com/MetaCubeX/meta-rules-dat',
+      update_strategy: '每 24 小时自动更新（MRS 二进制规则集）',
+      providers: [
+        {
+          name: 'billow-pack-apple',
+          url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/apple.mrs',
+          behavior: 'domain',
+          format: 'mrs',
+          interval: 86400,
+          no_resolve: false,
+        },
+        {
+          name: 'billow-pack-microsoft',
+          url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/microsoft.mrs',
+          behavior: 'domain',
+          format: 'mrs',
+          interval: 86400,
+          no_resolve: false,
+        },
+      ],
+    },
+    {
+      id: 'cn_direct',
+      name: '国内直连',
+      description: '中国大陆常用域名与 IP 段直连分流',
+      category: 'direct',
+      default_policy: 'DIRECT',
+      upstream_repo: 'https://github.com/MetaCubeX/meta-rules-dat',
+      update_strategy: '每 24 小时自动更新（MRS 二进制规则集）',
+      providers: [
+        {
+          name: 'billow-pack-cn-domain',
+          url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.mrs',
+          behavior: 'domain',
+          format: 'mrs',
+          interval: 86400,
+          no_resolve: false,
+        },
+        {
+          name: 'billow-pack-cn-ip',
+          url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.mrs',
+          behavior: 'ipcidr',
+          format: 'mrs',
+          interval: 86400,
+          no_resolve: true,
+        },
+      ],
+    },
+  ]
+
+  function validateDemoVisualProviders(incoming: VisualProvidersState): VisualProvidersState {
+    const normalized = normalizeVisualProvidersState(incoming)
+    let nextRuleId = Math.max(state.visual_providers.next_rule_id, normalized.next_rule_id, 1)
+    let nextProxyId = Math.max(state.visual_providers.next_proxy_id, normalized.next_proxy_id, 1)
+    const seenRuleNames = new Set<string>()
+    const rule_providers = normalized.rule_providers.map((item) => {
+      const name = item.name.trim()
+      if (!name || /[\r\n,]/.test(name)) throw new Error(`规则集名称「${name}」无效`)
+      const key = name.toLowerCase()
+      if (seenRuleNames.has(key)) throw new Error(`规则集名称「${name}」重复，请使用唯一名称`)
+      seenRuleNames.add(key)
+      if (!parseHttpUrl(item.url.trim())) {
+        throw new Error(`规则集「${name}」的 URL「${item.url}」无效，请填写合法的 http(s) 链接`)
+      }
+      const id = item.id.trim() || `vrp${nextRuleId++}`
+      return { ...item, id, name, url: item.url.trim() }
+    })
+    const seenProxyNames = new Set<string>()
+    const proxy_providers = normalized.proxy_providers.map((item) => {
+      const name = item.name.trim()
+      if (!name || /[\r\n,]/.test(name)) throw new Error(`代理集名称「${name}」无效`)
+      if (name.toLowerCase() === 'default') throw new Error('代理集名称不能使用保留名 default')
+      const key = name.toLowerCase()
+      if (seenProxyNames.has(key)) throw new Error(`代理集名称「${name}」重复，请使用唯一名称`)
+      seenProxyNames.add(key)
+      if (!parseHttpUrl(item.url.trim())) {
+        throw new Error(`代理集「${name}」的 URL「${item.url}」无效，请填写合法的 http(s) 链接`)
+      }
+      if (item.health_check_enable && item.health_check_url.trim() && !parseHttpUrl(item.health_check_url.trim())) {
+        throw new Error(`代理集「${name}」的健康检查 URL 无效`)
+      }
+      const id = item.id.trim() || `vpp${nextProxyId++}`
+      return { ...item, id, name, url: item.url.trim() }
+    })
+    return { next_rule_id: nextRuleId, next_proxy_id: nextProxyId, rule_providers, proxy_providers }
   }
   let nextSnapshotId = 1
   let demoSnapshots: DemoSnapshotRecord[] = []
@@ -1974,7 +2149,22 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     const vrLines = state.visual_rules.rules.map(
       (rule) => `${rule.enabled ? '+' : '-'} ${formatVisualRuleLine(rule)}`,
     )
-    return ['# overrides', ...ovLines, '', '# visual-rules', ...vrLines].join('\n')
+    const vpLines = [
+      ...state.visual_providers.rule_providers.map(
+        (rp) => `${rp.enabled ? '+' : '-'} [rule] ${rp.name} ${rp.url} -> ${rp.policy || '-'}`,
+      ),
+      ...state.visual_providers.proxy_providers.map(
+        (pp) => `${pp.enabled ? '+' : '-'} [proxy] ${pp.name} ${pp.url}`,
+      ),
+    ]
+    return [
+      '# overrides',
+      ...ovLines,
+      '',
+      '# visual-rules',
+      ...vrLines,
+      ...(vpLines.length ? ['', '# visual-providers', ...vpLines] : []),
+    ].join('\n')
   }
 
   function enforceDemoSnapshotCap(key: string, maxCount: number) {
@@ -2068,6 +2258,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       workspacePayload: {
         override_items: structuredClone(overrideItems),
         visual_rules: structuredClone(state.visual_rules),
+        visual_providers: structuredClone(state.visual_providers),
         profile_override_ids: Object.fromEntries(
           state.profiles.map((p) => [p.id, [...(p.override_ids ?? [])]]),
         ),
@@ -3053,6 +3244,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       state.visual_rules = profiles.visual_rules
         ? normalizeVisualRulesState(profiles.visual_rules)
         : emptyVisualRulesState()
+      state.visual_providers = profiles.visual_providers
+        ? normalizeVisualProvidersState(profiles.visual_providers)
+        : emptyVisualProvidersState()
     }
     if (selected.has('app_settings')) {
       state.settings = { ...emptyKernelSettings(), ...(profiles.settings as KernelSettings) }
@@ -4727,6 +4921,64 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       const cleaned = validateDemoVisualRules(rulesList)
       return compileVisualRulesForProfile(profileId ?? state.active_id, cleaned)
     },
+    async curatedRulePacks(): Promise<CuratedRulePack[]> {
+      return structuredClone(DEMO_CURATED_PACKS)
+    },
+    async saveVisualProviders(nextState: VisualProvidersState) {
+      const cleaned = validateDemoVisualProviders(nextState)
+      captureWorkspaceSnapshot('visual_providers_save')
+      state.visual_providers = cleaned
+      markSyncDirty()
+      return done(60)
+    },
+    async applyCuratedRulePack(packId: string, policy: string, enabled: boolean) {
+      const pack = DEMO_CURATED_PACKS.find((p) => p.id === packId.trim())
+      if (!pack) throw new Error(`未找到精选规则包「${packId}」`)
+      const next = structuredClone(state.visual_providers)
+      if (!enabled) {
+        const namesSet = new Set(pack.providers.map((p) => p.name.toLowerCase()))
+        next.rule_providers = next.rule_providers.filter(
+          (item) => item.pack_id !== pack.id && !namesSet.has(item.name.toLowerCase()),
+        )
+      } else {
+        const chosenPolicy = policy.trim() || pack.default_policy
+        for (const spec of pack.providers) {
+          const existing = next.rule_providers.find(
+            (item) => item.name.toLowerCase() === spec.name.toLowerCase(),
+          )
+          if (existing) {
+            existing.enabled = true
+            existing.url = spec.url
+            existing.behavior = spec.behavior
+            existing.format = spec.format
+            existing.interval = spec.interval
+            existing.policy = chosenPolicy
+            existing.no_resolve = spec.no_resolve
+            existing.pack_id = pack.id
+            existing.note = pack.name
+          } else {
+            next.rule_providers.push({
+              id: `vrp${next.next_rule_id++}`,
+              enabled: true,
+              name: spec.name,
+              url: spec.url,
+              behavior: spec.behavior,
+              format: spec.format,
+              interval: spec.interval,
+              policy: chosenPolicy,
+              no_resolve: spec.no_resolve,
+              pack_id: pack.id,
+              note: pack.name,
+            })
+          }
+        }
+      }
+      const cleaned = validateDemoVisualProviders(next)
+      captureWorkspaceSnapshot('visual_providers_save')
+      state.visual_providers = cleaned
+      markSyncDirty()
+      return done(60)
+    },
     async listSnapshots(profileId) {
       const filter = profileId?.trim() || null
       return demoSnapshots
@@ -4791,6 +5043,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         captureWorkspaceSnapshot('manual_rollback')
         overrideItems = structuredClone(payload.override_items)
         state.visual_rules = structuredClone(payload.visual_rules)
+        state.visual_providers = structuredClone(payload.visual_providers)
         for (const p of state.profiles) {
           if (payload.profile_override_ids[p.id]) {
             p.override_ids = [...payload.profile_override_ids[p.id]!]
@@ -5241,6 +5494,69 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         ],
       }
     },
+    async listDesktopInstalledApps(forceRefresh = false): Promise<DesktopInstalledAppList> {
+      if (state.platform === 'android' || app.platform === 'ios') {
+        return { supported: false, reason: 'platform', cached: false, apps: [] }
+      }
+      if (state.packet_tunnel) {
+        return { supported: false, reason: 'sandbox', cached: false, apps: [] }
+      }
+      const wasCached = installedAppsCached && !forceRefresh
+      installedAppsCached = true
+      const apps: DesktopInstalledApp[] = [
+        {
+          name: 'Billow',
+          process_name: 'Billow',
+          path: '/Applications/Billow.app/Contents/MacOS/Billow',
+          app_id: 'com.billow.app',
+          icon: null,
+          protected: true,
+        },
+        {
+          name: 'Firefox',
+          process_name: 'firefox',
+          path: '/Applications/Firefox.app/Contents/MacOS/firefox',
+          app_id: 'org.mozilla.firefox',
+          icon: null,
+          protected: false,
+        },
+        {
+          name: 'Google Chrome',
+          process_name: 'Google Chrome',
+          path: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+          app_id: 'com.google.Chrome',
+          icon: null,
+          protected: false,
+        },
+        {
+          name: 'Telegram',
+          process_name: 'Telegram',
+          path: '/Applications/Telegram.app/Contents/MacOS/Telegram',
+          app_id: 'ru.keepcoder.Telegram',
+          icon: null,
+          protected: false,
+        },
+        {
+          name: 'Visual Studio Code',
+          process_name: 'Electron',
+          path: '/Applications/Visual Studio Code.app/Contents/MacOS/Electron',
+          app_id: 'com.microsoft.VSCode',
+          icon: null,
+          protected: false,
+        },
+      ]
+      return { supported: true, reason: null, cached: wasCached, apps }
+    },
+    async readSystemClipboard(): Promise<string> {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+        try {
+          return await navigator.clipboard.readText()
+        } catch {
+          return ''
+        }
+      }
+      return ''
+    },
     async setDesktopAppSplit(split: DesktopAppSplit) {
       if (state.platform === 'android' || app.platform === 'ios' || state.packet_tunnel) {
         throw new Error('当前运行模式不支持桌面分应用 / 分进程分流')
@@ -5636,6 +5952,13 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       if (!ruleKeyList.includes(key)) throw new Error('没有这条规则')
       if (disabled) disabledRules.add(key)
       else disabledRules.delete(key)
+      const result = rulesSnapshot()
+      return options.latin ? latinize(result) : result
+    },
+    async restoreAllDisabledRules() {
+      await wait(120)
+      if (!state.kernel_running) throw new Error('内核没有运行')
+      disabledRules.clear()
       const result = rulesSnapshot()
       return options.latin ? latinize(result) : result
     },
@@ -6067,12 +6390,33 @@ function demoSettingsError(s: KernelSettings, mixed: number): string | null {
     if (bad) return `${label}中的「${bad.trim()}」无效，请填 1–65535 的端口或“起-止”范围`
   }
   if (s.interface_name && /\s/.test(s.interface_name.trim())) return '出口网卡名称不能包含空格'
+  const ec = s.external_controller ? normalizeExternalController(s.external_controller) : null
+  if (ec?.enabled) {
+    const rawBind = (s.external_controller?.bind ?? '').trim() || '127.0.0.1'
+    const bind = rawBind === '*' ? '0.0.0.0' : rawBind.replace(/^\[|\]$/g, '')
+    const isLoopback = bind === '127.0.0.1' || bind === '::1' || bind.toLowerCase() === 'localhost'
+    const isWildcard = bind === '0.0.0.0' || bind === '::'
+    const validIpLike = isLoopback || isWildcard || /^\d{1,3}(\.\d{1,3}){3}$/.test(bind) || bind.includes(':')
+    if (!validIpLike) {
+      return `外置控制接口监听地址「${rawBind}」无效`
+    }
+    if (!s.external_controller?.port || s.external_controller.port < 1 || s.external_controller.port > 65535) {
+      return '外置控制接口端口必须在 1–65535 之间'
+    }
+    if (!isLoopback && !(s.external_controller?.secret ?? '').trim()) {
+      return '外置控制接口绑定非回环地址时必须设置非空 Secret 密钥'
+    }
+    if (!isLoopback && !isWildcard) {
+      return '外置控制接口监听地址仅支持 127.0.0.1、::1、0.0.0.0 或 ::'
+    }
+  }
   const taken: [string, number][] = mixed > 0 ? [['混合端口', mixed]] : []
   const ports: [string, number | null | undefined][] = [
     ['SOCKS 端口', s.socks_port],
     ['HTTP 端口', s.http_port],
     ['redir 端口', s.redir_port],
     ['tproxy 端口', s.tproxy_port],
+    ['外置控制端口', ec?.enabled ? s.external_controller?.port : null],
   ]
   for (const [label, port] of ports) {
     if (!port) continue
