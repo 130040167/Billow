@@ -1115,15 +1115,21 @@ const nodeMetadata = computed(() => {
 
 <template>
   <div ref="workspaceEl" class="tail-workspace" data-testid="tailscale-workspace">
-    <div class="tail-mode-bar" data-setting="tailscale" data-testid="tailscale-mode-switch">
-      <Segmented
-        v-model="mode"
-        :block="compact"
-        :size="compact ? undefined : 'sm'"
-        :options="modeOptions"
+    <div class="tail-mode-bar settings-subtabs" role="tablist" :aria-label="tr('Tailscale 使用模式')" data-setting="tailscale" data-testid="tailscale-mode-switch">
+      <button
+        v-for="opt in modeOptions"
+        :key="opt.id"
+        type="button"
+        role="tab"
+        class="settings-subtab"
+        :class="{ active: mode === opt.id }"
+        :aria-selected="mode === opt.id"
+        :data-value="opt.id"
         :disabled="busy"
-        :label="tr('Tailscale 使用模式')"
-      />
+        @click="mode = opt.id"
+      >
+        <span class="settings-subtab-label">{{ opt.label }}</span>
+      </button>
     </div>
 
     <div
@@ -1770,14 +1776,18 @@ const nodeMetadata = computed(() => {
                     <Icon name="x" :size="12" />
                   </button>
                 </label>
-                <Segmented
-                  v-model="peerFilter"
-                  :options="peerFilterOptions"
-                  :block="compact"
-                  size="sm"
-                  :label="tr('筛选 Peer')"
-                  data-testid="tailscale-peer-filter"
-                />
+                <div class="tail-peer-chips" role="group" :aria-label="tr('筛选 Peer')" data-testid="tailscale-peer-filter">
+                  <button
+                    v-for="opt in peerFilterOptions"
+                    :key="opt.id"
+                    type="button"
+                    class="chip-btn"
+                    :class="{ active: peerFilter === opt.id }"
+                    :aria-pressed="peerFilter === opt.id"
+                    :data-value="opt.id"
+                    @click="peerFilter = opt.id"
+                  >{{ opt.label }}</button>
+                </div>
               </div>
 
               <div v-if="!filteredPeers.length" class="srow srow-info">
@@ -2013,3 +2023,11 @@ const nodeMetadata = computed(() => {
     </Modal>
   </div>
 </template>
+
+<style scoped>
+.tail-peer-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+</style>

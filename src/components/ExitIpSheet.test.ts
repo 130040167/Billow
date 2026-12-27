@@ -150,4 +150,21 @@ describe('ExitIpSheet (R7)', () => {
     expect(store.exitIpSheetOpen.value).toBe(false)
     expect(store.bandwidthTestRequest.value).toMatchObject({ node: null })
   })
+
+  it('toggles exit IP purity details in place and refreshes immediately (R8)', async () => {
+    const { wrapper, store, backend } = await mountApp()
+    const exitSpy = vi.spyOn(backend, 'exitIp')
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    store.openExitIpSheet()
+    await settle(600)
+    expect(exitSpy).toHaveBeenCalledTimes(1)
+    expect(body().find('[data-testid="exit-ip-sheet-details"]').exists()).toBe(false)
+
+    await body().get('[data-testid="exit-ip-sheet-details-toggle"]').trigger('click')
+    await settle(600)
+    expect(store.app.value?.exit_ip_details).toBe(true)
+    expect(exitSpy).toHaveBeenCalledTimes(2)
+    expect(body().find('[data-testid="exit-ip-sheet-details"]').exists()).toBe(true)
+  })
 })

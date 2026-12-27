@@ -2,13 +2,16 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { parseHttpUrl } from '../../lib/httpUrl'
 import Icon from '../../components/Icon.vue'
+import Segmented from '../../components/Segmented.vue'
 import Toggle from '../../components/Toggle.vue'
+import EditorDialog from '../../components/settings/EditorDialog.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
 import { tr } from '../../lib/i18n'
 import { useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
 import { subscriptionUserAgent } from '../../lib/subscription'
+import type { NodeTestMode } from '../../lib/types'
 
 defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -22,20 +25,129 @@ function effective(key: 'unified_delay'): boolean {
   return current.value[key] ?? config.value[key] ?? false
 }
 
-// ── Delay test: URL and timeout save on blur / Enter / unmount with validation.
+// ── Delay test: mode, concurrency, URL, timeout and per-group URL overrides (R10).
+const TEST_MODES = computed<{ id: NodeTestMode; label: string }[]>(() => [
+  { id: 'http', label: 'HTTP' },
+  { id: 'tcping', label: 'TCPing' },
+  { id: 'http_fallback_tcping', label: tr('HTTP 回退 TCPing') },
+])
+const TEST_MODE_HINTS = computed<Record<NodeTestMode, string>>(() => ({
+  http: tr('向测速地址发起 HTTP 请求测量端到端延迟（默认）'),
+  tcping: tr('直接测量到节点端口的 TCP 握手延迟，适合 HTTP 测速受限时'),
+  http_fallback_tcping: tr('优先使用 HTTP 测速，失败时自动回退到 TCPing 握手测速'),
+}))
+const currentTestMode = computed<NodeTestMode>(() => current.value.test_mode ?? 'http')
+
 const testUrl = ref(settings.value.test_url)
 const timeout = ref(settings.value.test_timeout_ms ? String(settings.value.test_timeout_ms) : '')
-const probeFocused = ref<'url' | 'timeout' | null>(null)
+const concurrency = ref(settings.value.test_concurrency ? String(settings.value.test_concurrency) : '')
+const probeFocused = ref<'url' | 'timeout' | 'concurrency' | null>(null)
 const testUrlError = ref<string | null>(null)
 const timeoutError = ref<string | null>(null)
+const concurrencyError = ref<string | null>(null)
 watch(() => settings.value.test_url, (value) => {
   if (probeFocused.value !== 'url' && !testUrlError.value) testUrl.value = value
 })
 watch(() => settings.value.test_timeout_ms, (value) => {
   if (probeFocused.value !== 'timeout' && !timeoutError.value) timeout.value = value ? String(value) : ''
 })
+watch(() => settings.value.test_concurrency, (value) => {
+  if (probeFocused.value !== 'concurrency' && !concurrencyError.value) concurrency.value = value ? String(value) : ''
+})
 const testUrlDirty = computed(() => testUrl.value.trim() !== current.value.test_url)
 const timeoutDirty = computed(() => timeout.value.trim() !== (current.value.test_timeout_ms ? String(current.value.test_timeout_ms) : ''))
+const concurrencyDirty = computed(
+  () => concurrency.value.trim() !== (current.value.test_concurrency ? String(current.value.test_concurrency) : ''),
+)
+
+function commitConcurrency(unmounting = false) {
+  probeFocused.value = null
+  const raw = concurrency.value.trim()
+  const value = raw ? Number(raw) : 0
+  if (raw && (!/^\d+$/.test(raw) || !Number.isInteger(value) || value < 1 || value > 32)) {
+    const msg = tr('测速并发数必须是 1–32 的整数，留空使用默认值 16')
+    concurrencyError.value = msg
+    if (unmounting) store.toast(msg, 'error')
+    return
+  }
+  concurrencyError.value = null
+  concurrency.value = value ? String(value) : ''
+  if (value !== (current.value.test_concurrency ?? 0)) void save({ test_concurrency: value }, { quiet: false })
+}
+
+// ── Per-group test URL overrides (R10).
+const groupUrlsOpen = ref(false)
+const groupUrlRows = ref<{ group: string; url: string }[]>([])
+const newGroupName = ref('')
+const newGroupUrl = ref('')
+const groupUrlError = ref<string | null>(null)
+const savedGroupUrls = computed<Record<string, string>>(() => current.value.group_test_urls ?? {})
+const groupUrlCount = computed(() => Object.keys(savedGroupUrls.value).length)
+const availableGroupNames = computed(() =>
+  store.nodeCatalog.value.map((g) => g.name).filter((name) => name && name !== 'GLOBAL'),
+)
+function openGroupUrls() {
+  groupUrlRows.value = Object.entries(savedGroupUrls.value).map(([group, url]) => ({ group, url }))
+  newGroupName.value = ''
+  newGroupUrl.value = ''
+  groupUrlError.value = null
+  groupUrlsOpen.value = true
+}
+function addGroupUrlRow() {
+  const group = newGroupName.value.trim()
+  const url = newGroupUrl.value.trim()
+  if (!group) {
+    groupUrlError.value = tr('请选择或输入代理组名称')
+    return
+  }
+  if (!url || !parseHttpUrl(url)) {
+    groupUrlError.value = tr('测速地址必须是有效的 http:// 或 https:// 网址')
+    return
+  }
+  groupUrlError.value = null
+  const existing = groupUrlRows.value.find((row) => row.group === group)
+  if (existing) existing.url = url
+  else groupUrlRows.value.push({ group, url })
+  newGroupName.value = ''
+  newGroupUrl.value = ''
+}
+function buildGroupUrlsDraft(): Record<string, string> | null {
+  const pending = newGroupName.value.trim() || newGroupUrl.value.trim()
+    ? [{ group: newGroupName.value.trim(), url: newGroupUrl.value.trim() }]
+    : []
+  const out: Record<string, string> = {}
+  for (const row of [...groupUrlRows.value, ...pending]) {
+    const g = row.group.trim()
+    const u = row.url.trim()
+    if (!g && !u) continue
+    if (!g) {
+      groupUrlError.value = tr('代理组名称不能为空')
+      return null
+    }
+    if (!parseHttpUrl(u)) {
+      groupUrlError.value = tr('「{0}」的测速地址必须是有效的 http:// 或 https:// 网址', { 0: g })
+      return null
+    }
+    out[g] = u
+  }
+  return out
+}
+const groupUrlsDirty = computed(() => {
+  if (newGroupName.value.trim() || newGroupUrl.value.trim()) return true
+  const currentMap: Record<string, string> = {}
+  for (const row of groupUrlRows.value) {
+    if (row.group.trim() && row.url.trim()) currentMap[row.group.trim()] = row.url.trim()
+  }
+  return JSON.stringify(currentMap) !== JSON.stringify(savedGroupUrls.value)
+})
+async function saveGroupUrls() {
+  const built = buildGroupUrlsDraft()
+  if (!built) return
+  groupUrlError.value = null
+  if (await save({ group_test_urls: built }, { quiet: false })) {
+    groupUrlsOpen.value = false
+  }
+}
 
 function commitTestUrl(unmounting = false) {
   probeFocused.value = null
@@ -94,6 +206,7 @@ function commitUa(unmounting = false) {
 onBeforeUnmount(() => {
   if (testUrlDirty.value) commitTestUrl(true)
   if (timeoutDirty.value) commitTimeout(true)
+  if (concurrencyDirty.value) commitConcurrency(true)
   if (uaDirty.value) commitUa(true)
 })
 
@@ -122,6 +235,23 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
             :label="tr('切换节点后重连')"
             data-testid="close-on-node-switch"
             @update:model-value="(on) => save({ close_connections_on_switch: on })"
+          />
+        </SettingsRow>
+        <SettingsRow
+          :title="tr('延迟测速模式')"
+          :description="TEST_MODE_HINTS[currentTestMode]"
+          setting="test-mode"
+          stacked
+          data-testid="test-mode-row"
+        >
+          <Segmented
+            :model-value="currentTestMode"
+            :options="TEST_MODES"
+            size="sm"
+            :disabled="busy"
+            :label="tr('延迟测速模式')"
+            data-testid="test-mode-select"
+            @update:model-value="(mode) => save({ test_mode: mode }, { quiet: false })"
           />
         </SettingsRow>
         <SettingsRow :title="tr('测速地址')" setting="test-url" stacked>
@@ -188,6 +318,51 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
             >{{ tr('保存') }}</button>
           </div>
         </SettingsRow>
+        <SettingsRow
+          :title="tr('测速并发数')"
+          :description="tr('同时测速的节点数（1–32），留空默认 16')"
+          setting="test-concurrency"
+        >
+          <template #below>
+            <span v-if="concurrencyError" id="test-concurrency-error" class="field-error small" role="alert" data-testid="test-concurrency-error">
+              <Icon name="alert" :size="13" />{{ concurrencyError }}
+            </span>
+          </template>
+          <div class="inline-field">
+            <input
+              v-model="concurrency"
+              class="input sm mono srow-input short"
+              inputmode="numeric"
+              placeholder="16"
+              :aria-label="tr('测速并发数')"
+              :aria-invalid="concurrencyError ? 'true' : undefined"
+              :aria-describedby="concurrencyError ? 'test-concurrency-error' : undefined"
+              data-testid="test-concurrency-input"
+              @focus="probeFocused = 'concurrency'"
+              @input="concurrencyError = null"
+              @blur="commitConcurrency()"
+              @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+            />
+            <button
+              v-if="concurrencyDirty || concurrencyError"
+              type="button"
+              class="btn primary sm"
+              :disabled="busy"
+              data-testid="save-test-concurrency"
+              @mousedown.prevent
+              @click="commitConcurrency()"
+            >{{ tr('保存') }}</button>
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          nav
+          :title="tr('单代理组测速地址')"
+          :description="tr('为特定流媒体或 AI 代理组覆盖全局测速 URL')"
+          :value="groupUrlCount ? tr('{0} 组', { 0: groupUrlCount }) : tr('跟随全局')"
+          setting="group-test-urls"
+          data-testid="open-group-test-urls"
+          @open="openGroupUrls"
+        />
         <SettingsRow
           :title="tr('订阅 User-Agent')"
           :description="tr('留空使用默认值，单个订阅可单独设置')"
@@ -279,6 +454,74 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
       </SettingsSection>
     </div>
   </div>
+
+  <EditorDialog
+    :open="groupUrlsOpen"
+    :title="tr('单代理组测速地址')"
+    :subtitle="tr('覆盖指定代理组的 HTTP 测速地址，留空或移除则恢复全局测速地址')"
+    wide
+    :dirty="groupUrlsDirty"
+    :saving="busy"
+    save-testid="save-group-test-urls"
+    @save="saveGroupUrls"
+    @close="groupUrlsOpen = false"
+  >
+    <div class="kv-editor" data-testid="group-test-urls-editor">
+      <div class="kv-add-row">
+        <input
+          v-model="newGroupName"
+          class="input sm kv-key"
+          list="billow-group-test-url-names"
+          spellcheck="false"
+          :placeholder="tr('代理组名称')"
+          :aria-label="tr('代理组名称')"
+          data-testid="group-url-name-input"
+        />
+        <datalist id="billow-group-test-url-names">
+          <option v-for="g in availableGroupNames" :key="g" :value="g" />
+        </datalist>
+        <input
+          v-model="newGroupUrl"
+          class="input sm mono grow"
+          type="url"
+          spellcheck="false"
+          placeholder="https://www.gstatic.com/generate_204"
+          :aria-label="tr('测速地址')"
+          data-testid="group-url-value-input"
+          @keydown.enter.prevent="addGroupUrlRow"
+        />
+        <button
+          type="button"
+          class="btn sm"
+          :disabled="!newGroupName.trim() || !newGroupUrl.trim()"
+          data-testid="add-group-url-btn"
+          @click="addGroupUrlRow"
+        >
+          <Icon name="plus" :size="14" />{{ tr('添加') }}
+        </button>
+      </div>
+      <p v-if="groupUrlError" class="field-error small" role="alert" data-testid="group-url-error">
+        <Icon name="alert" :size="13" /><span>{{ groupUrlError }}</span>
+      </p>
+      <div v-if="groupUrlRows.length" class="kv-list" data-testid="group-url-list">
+        <div v-for="(row, index) in groupUrlRows" :key="index" class="kv-row">
+          <input v-model="row.group" class="input sm kv-key" :aria-label="tr('代理组名称')" />
+          <input v-model="row.url" class="input sm mono grow" type="url" spellcheck="false" :aria-label="tr('测速地址')" />
+          <button
+            type="button"
+            class="icon-btn sm"
+            :title="tr('删除')"
+            :aria-label="tr('删除')"
+            :data-testid="`remove-group-url-${index}`"
+            @click="groupUrlRows.splice(index, 1)"
+          >
+            <Icon name="x" :size="14" />
+          </button>
+        </div>
+      </div>
+      <p v-else class="muted small">{{ tr('尚未配置单代理组测速地址，所有代理组均使用全局测速地址') }}</p>
+    </div>
+  </EditorDialog>
 </template>
 
 <style scoped>

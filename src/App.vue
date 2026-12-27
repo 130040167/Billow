@@ -189,13 +189,25 @@ const views = {
 } as const
 const view = computed(() => views[store.page.value])
 const mobilePages = PAGES.filter((page) => page.mobile)
-const navGroups = [
-  { id: 'core', get label() { return tr('核心') }, pages: PAGES.filter((page) => page.group === 'core') },
-  { id: 'tools', get label() { return tr('工具') }, pages: PAGES.filter((page) => page.group === 'tools') },
-]
+const desktopAppSplitNav = computed(
+  () => !isWebServerMode.value && !store.isAndroid.value && !store.isIos.value && !snap.value.packet_tunnel,
+)
+const navGroups = computed(() => [
+  { id: 'core', label: tr('核心'), pages: PAGES.filter((page) => page.group === 'core') },
+  {
+    id: 'tools',
+    label: tr('工具'),
+    pages: [
+      ...PAGES.filter((page) => page.group === 'tools'),
+      ...(desktopAppSplitNav.value
+        ? [{ id: 'apps' as const, label: tr('应用分流'), icon: 'apps', group: 'tools' as const, mobile: false }]
+        : []),
+    ],
+  },
+])
 const settingsPage = PAGES.find((page) => page.id === 'settings')!
-/** Sidebar order doubles as the mod+1 … mod+8 order. */
-const sidebarPages = navGroups.flatMap((group) => group.pages)
+/** Sidebar order doubles as the mod+1 … mod+8 order (first 8 items). */
+const sidebarPages = PAGES.filter((page) => page.group === 'core' || page.group === 'tools')
 const settingsKey = shortcutKeyLabel(getShortcut('settings').combo)
 const settingsUpdate = computed(() => {
   if (store.page.value === 'settings' || !store.appUpdate.needsAction.value) return ''
@@ -413,8 +425,12 @@ function onTrayNavigate(target: string) {
   store.go(resolvePage(target))
 }
 
-function onPaletteSettings(tab: string, focus?: string) {
+async function onPaletteSettings(tab: string, focus?: string) {
   paletteOpen.value = false
+  if (tab === 'tailscale' && !store.tailscaleFeatureEnabled.value) {
+    await store.setTailscaleFeatureEnabled(true, { silent: true })
+    store.toast(tr('已开启 Tailscale 并进入设置'), 'info')
+  }
   store.openSettings(tab as SettingsTab, focus)
 }
 
@@ -1381,6 +1397,11 @@ defineExpose({ store })
       :packet-tunnel="store.snapshot.value.packet_tunnel"
       :offline-node-test="snap.offline_node_test"
       :platform="store.isIos.value ? 'ios' : isAndroid ? 'android' : 'desktop'"
+      :os="store.isMac.value ? 'macos' : store.isLinux.value ? 'linux' : store.app.value?.platform === 'windows' ? 'windows' : null"
+      :edition="store.app.value?.edition ?? null"
+      :debug-logging="(snap.settings.log_level ?? snap.config_values.log_level ?? 'info') === 'debug'"
+      :tailscale-enabled="store.tailscaleFeatureEnabled.value"
+      :custom-nodes-enabled="store.customNodesFeatureEnabled.value"
       :connected="store.connected.value"
       :kernel-running="snap.kernel_running"
       :has-profiles="store.hasProfiles.value"

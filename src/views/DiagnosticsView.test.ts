@@ -52,13 +52,14 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-const TOOLS = ['troubleshoot', 'dns-query', 'exit-ip', 'service-check', 'leak-test', 'bandwidth-test']
+const TOOLS = ['troubleshoot', 'dns-query', 'exit-ip', 'service-check', 'leak-test', 'bandwidth-test', 'traffic-stats']
 
-describe('Diagnostics page on desktop (R2)', () => {
-  it('opens from the last tools entry of the sidebar, expanded or collapsed', async () => {
+describe('Diagnostics page on desktop (R2, R7)', () => {
+  it('opens from the sidebar tools group (with desktop apps workspace beside it), expanded or collapsed', async () => {
     const { wrapper, store } = await mountApp()
     const entries = wrapper.findAll('.nav-group-tools [data-page]').map((item) => item.attributes('data-page'))
-    expect(entries.at(-1)).toBe('diagnostics')
+    expect(entries).toContain('diagnostics')
+    expect(entries).toContain('apps')
     await wrapper.get('[data-testid="sidebar-toggle"]').trigger('click')
     const entry = wrapper.get('.sidebar [data-page="diagnostics"]')
     expect(entry.attributes('aria-label')).toBe('诊断')
@@ -78,29 +79,45 @@ describe('Diagnostics page on desktop (R2)', () => {
     expect(store.page.value).toBe('diagnostics')
   })
 
-  it('opens all six tools and says offline which ones need a connection', async () => {
+  it('embeds all seven tools inline in the desktop workbench including traffic stats (R7)', async () => {
     const { wrapper, store } = await mountPage()
+    expect(wrapper.find('[data-testid="diagnostics-workbench"]').exists()).toBe(true)
     expect(wrapper.findAll('[data-testid="tool-grid"] button').map((row) => row.attributes('data-testid'))).toEqual(
       TOOLS.map((id) => `tool-${id}`),
     )
-    expect(wrapper.get('[data-testid="tools-offline"]').text()).toContain('需连接后使用')
+    // Default tool is inline troubleshooting without popping a modal.
+    await vi.dynamicImportSettled()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="troubleshooting"]').exists()).toBe(true)
+    expect(document.body.querySelector('.modal')).toBeNull()
 
     void store.connect()
     await settle(1500)
-    expect(wrapper.find('[data-testid="tools-offline"]').exists()).toBe(false)
-    const open = (id: string) => wrapper.get(`[data-testid="tool-${id}"]`).trigger('click')
-    await open('dns-query')
-    expect(store.dnsQueryOpen.value).toBe(true)
-    await open('exit-ip')
-    expect(store.exitIpSheetOpen.value).toBe(true)
-    await open('service-check')
-    expect(store.networkCheck.value?.tab).toBe('services')
-    await open('leak-test')
-    expect(store.networkCheck.value?.tab).toBe('leak')
-    await open('bandwidth-test')
-    expect(store.bandwidthTestRequest.value).not.toBeNull()
-    await open('troubleshoot')
-    expect(store.troubleshootingRequest.value?.start).toBe(false)
+    const select = async (id: string) => {
+      await wrapper.get(`[data-testid="tool-${id}"]`).trigger('click')
+      await vi.dynamicImportSettled()
+      await flushPromises()
+    }
+    await select('dns-query')
+    expect(wrapper.find('[data-testid="dns-query-form"]').exists()).toBe(true)
+    expect(store.dnsQueryOpen.value).toBe(false)
+
+    await select('exit-ip')
+    expect(wrapper.find('[data-testid="exit-ip-sheet"]').exists()).toBe(true)
+    expect(store.exitIpSheetOpen.value).toBe(false)
+
+    await select('service-check')
+    expect(wrapper.find('[data-testid="network-check-services"]').exists()).toBe(true)
+
+    await select('leak-test')
+    expect(wrapper.find('[data-testid="network-check-leak"]').exists()).toBe(true)
+
+    await select('bandwidth-test')
+    expect(wrapper.find('[data-testid="bandwidth-test-dialog"]').exists()).toBe(true)
+
+    await select('traffic-stats')
+    expect(wrapper.find('[data-testid="traffic-stats"]').exists()).toBe(true)
+    expect(store.trafficStatsOpen.value).toBe(false)
   })
 
   it('opens the shared troubleshooting panel from Diagnostics without starting checks', async () => {
@@ -113,13 +130,11 @@ describe('Diagnostics page on desktop (R2)', () => {
     expect(document.querySelector('[data-testid="troubleshooting"]')).not.toBeNull()
   })
 
-  it('shows the speed test that just finished, keeps its age current and marks it after a node switch', async () => {
+  it('shows the speed test that just finished in the rail, keeps its age current and marks it after a node switch', async () => {
     const { wrapper, store, backend } = await mountPage()
     void store.connect()
     await settle(1500)
     const requests = (['bandwidthTest', 'serviceProbe', 'exitIp'] as const).map((name) => vi.spyOn(backend, name))
-    const recent = () => wrapper.get('[data-testid="tool-bandwidth-recent"]').text().replace(/\u00a0/g, ' ')
-    expect(recent()).toBe('下载与上传速度')
     await settle(1000)
     for (const request of requests) expect(request).not.toHaveBeenCalled()
 
@@ -127,12 +142,13 @@ describe('Diagnostics page on desktop (R2)', () => {
     const dialog = mount(BandwidthTestDialog, { attachTo: document.body, global: { provide: { [STORE]: store } } })
     cleanups.push(() => dialog.unmount())
     await settle(1500)
-    expect(recent()).toMatch(/^↓ [\d.,]+ ↑ [\d.,]+ Mbps · 刚刚$/)
+    const bwBtn = () => wrapper.get('[data-testid="tool-bandwidth-test"]').text().replace(/\u00a0/g, ' ')
+    expect(bwBtn()).toMatch(/↓ [\d.,]+ ↑ [\d.,]+ Mbps · 刚刚/)
     await settle(3 * 60_000)
-    expect(recent()).toContain('3 分钟前')
+    expect(bwBtn()).toContain('3 分钟前')
     void store.selectNode('节点选择', '日本 01')
     await settle(800)
-    expect(wrapper.get('[data-testid="tool-bandwidth-tag"]').text()).toBe('可能已过期')
+    expect(bwBtn()).toContain('可能已过期')
   })
 })
 

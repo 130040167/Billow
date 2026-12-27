@@ -1,17 +1,86 @@
 <script lang="ts">
-import { ref as sharedRef } from 'vue'
+import { reactive } from 'vue'
+import type { BandwidthRun } from '../lib/bandwidthSummary'
+import type { Store } from '../lib/store'
+import type {
+  BandwidthBatchItemResult,
+  BandwidthBatchProgress,
+  BandwidthBatchResult,
+  BandwidthTestProgress,
+} from '../lib/types'
+import type { RateSample } from './bandwidth/RateCurve.vue'
 
-/** A run that closing the dialog stopped, so the next opening can say so. */
-const stoppedByClosing = sharedRef(false)
+type SinglePlan = Omit<BandwidthRun, 'at' | 'result'>
+
+interface SingleOutcome {
+  plan: SinglePlan
+  at: number
+  /** Null when nothing was measured. */
+  run: BandwidthRun | null
+  /** Set once it is in the history. */
+  id: string | null
+  error: string | null
+  disconnected: boolean
+}
+
+interface BandwidthSession {
+  // Single-target run state (persists across dialog close / tab switch so tests continue in background)
+  live: SinglePlan | null
+  outcome: SingleOutcome | null
+  progress: BandwidthTestProgress | null
+  samples: { download: RateSample[]; upload: RateSample[] }
+  stopping: boolean
+  activeRunId: number | null
+  connectionLost: boolean
+  offProgress: (() => void) | null
+
+  // Batch queue run state (R10)
+  batchRunning: boolean
+  batchStopping: boolean
+  batchNodes: string[]
+  batchProgress: BandwidthBatchProgress | null
+  batchItems: BandwidthBatchItemResult[]
+  batchResult: BandwidthBatchResult | null
+  batchError: string | null
+  offBatchProgress: (() => void) | null
+}
+
+const sessions = new WeakMap<Store, BandwidthSession>()
+
+function sessionOf(store: Store): BandwidthSession {
+  let state = sessions.get(store)
+  if (!state) {
+    state = reactive<BandwidthSession>({
+      live: null,
+      outcome: null,
+      progress: null,
+      samples: { download: [], upload: [] },
+      stopping: false,
+      activeRunId: null,
+      connectionLost: false,
+      offProgress: null,
+      batchRunning: false,
+      batchStopping: false,
+      batchNodes: [],
+      batchProgress: null,
+      batchItems: [],
+      batchResult: null,
+      batchError: null,
+      offBatchProgress: null,
+    }) as BandwidthSession
+    sessions.set(store, state)
+  }
+  return state
+}
 </script>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, defineComponent, h, nextTick, onMounted, ref, watch } from 'vue'
 import BandwidthCompare from './bandwidth/BandwidthCompare.vue'
 import BandwidthFiguresPanel from './bandwidth/BandwidthFiguresPanel.vue'
 import BandwidthHistory from './bandwidth/BandwidthHistory.vue'
 import PageHead from './bandwidth/PageHead.vue'
-import RateCurve, { type RateSample } from './bandwidth/RateCurve.vue'
+import RateCurve from './bandwidth/RateCurve.vue'
 import { useDialogPages } from './bandwidth/pages'
 import { outdated, resultSignature } from './network-check/recent'
 import { clock } from './network-check/services'
@@ -32,10 +101,9 @@ import {
   runTime,
   sourceName,
   targetName,
-  type BandwidthRun,
 } from '../lib/bandwidthSummary'
-import { isInfoNode } from '../lib/format'
-import { tr } from '../lib/i18n'
+import { formatBytes, isInfoNode } from '../lib/format'
+import { locale, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import {
   addBandwidthResult,
@@ -50,26 +118,60 @@ import {
   bandwidthCapability,
   DEFAULT_BANDWIDTH_MAX_BYTES,
   DEFAULT_BANDWIDTH_MAX_DURATION_MS,
+  DEFAULT_BATCH_BANDWIDTH_MAX_BYTES,
+  DEFAULT_BATCH_BANDWIDTH_MAX_DURATION_MS,
+  DEFAULT_BATCH_BANDWIDTH_TOTAL_MAX_BYTES,
   type BandwidthPhase,
-  type BandwidthTestProgress,
+  type BandwidthTestProgress as BtProgress,
   type BandwidthTestResult,
 } from '../lib/types'
 
 /**
- * Speed test (R4-R6): target, start button and result first, everything else
- * folded away. Only a click starts a run, and closing the dialog stops it.
+ * Speed test (R4-R7, R10): supports single-target test and sequential batch
+ * node bandwidth queue. Closing the dialog or switching workbench tabs lets an
+ * active test continue in the background unless explicitly cancelled.
  */
-const emit = defineEmits<{ close: [] }>()
+const props = withDefaults(defineProps<{ embedded?: boolean }>(), { embedded: false })
+const emit = defineEmits<{ close: []; openServiceCheck: [] }>()
 const store = useStore()
+const bi = (zh: string, en: string) => (locale.value === 'en' ? en : zh)
+const session = sessionOf(store)
 const root = ref<HTMLElement | null>(null)
 const compact = typeof document !== 'undefined' && document.documentElement.classList.contains('compact')
 
+const PanelShell = defineComponent({
+  setup(_, { slots }) {
+    return () =>
+      props.embedded
+        ? h('div', { class: 'diag-embed-shell' }, slots.default?.())
+        : h(
+            Modal,
+            {
+              title: tr('带宽测速'),
+              wide: true,
+              detent: running.value || session.batchRunning || mode.value === 'batch' ? 'tall' : 'auto',
+              onClose: () => emit('close'),
+            },
+            slots,
+          )
+  },
+})
+
+// ── Mode: single target vs batch queue (R10) ──
+type TestMode = 'single' | 'batch'
+const request = computed(() => store.bandwidthTestRequest.value)
+const initialBatchNodes = request.value?.nodes?.length ? [...request.value.nodes] : []
+const mode = ref<TestMode>(initialBatchNodes.length || session.batchRunning ? 'batch' : 'single')
+const modeOptions = computed<{ id: TestMode; label: string }[]>(() => [
+  { id: 'single', label: bi('单目标测速', 'Single Target') },
+  { id: 'batch', label: bi('批量节点测速', 'Batch Nodes') },
+])
+
 // ── Target ──
 const BUILTIN_POLICIES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE', 'COMPATIBLE'])
-const request = computed(() => store.bandwidthTestRequest.value)
 /** Empty: the current exit. */
-const target = ref(request.value?.node ?? '')
-const targetLabel = ref(request.value?.label ?? null)
+const target = ref(session.live?.node ?? request.value?.node ?? '')
+const targetLabel = ref(session.live?.label ?? request.value?.label ?? null)
 
 const nodes = computed(() => {
   const catalog = store.nodeCatalog.value
@@ -82,6 +184,20 @@ const nodes = computed(() => {
   }
   return names
 })
+const selectableNodeList = computed(() => [...nodes.value])
+const selectableGroups = computed(() =>
+  store.nodeCatalog.value
+    .filter((group) => !group.hidden && group.name !== 'GLOBAL')
+    .map((group) => ({
+      name: group.name,
+      kind: group.kind,
+      nodes: group.nodes
+        .map((n) => n.name)
+        .filter((name) => nodes.value.has(name)),
+    }))
+    .filter((group) => group.nodes.length > 0),
+)
+
 /** Unknown while there is no catalog to look in. */
 function nodeGone(name: string | null): boolean {
   if (!name || !nodes.value.size) return false
@@ -137,7 +253,8 @@ const cost = computed(() => {
 // ── Readiness ──
 const connected = computed(() => store.snapshot.value.connected)
 const nodeProbe = computed(() => Boolean(store.snapshot.value.settings?.node_probe))
-/** What stands in the way of a run, with the way out next to it. */
+const enablingProbe = ref(false)
+/** What stands in the way of a single run, with the way out next to it. */
 const blocker = computed(() => {
   if (!connected.value) {
     return store.hasProfiles.value
@@ -146,17 +263,31 @@ const blocker = computed(() => {
   }
   if (nodeGone(target.value)) return { id: 'missing', text: tr('当前配置中没有这个节点'), action: tr('改测当前出口') }
   if (target.value && !nodeProbe.value) {
-    return { id: 'probe', text: tr('测指定节点需要先开启「允许按节点检测」，重新连接后生效，不会改变当前选择'), action: tr('去开启') }
+    return { id: 'probe', text: tr('测指定节点需要先开启「允许按节点检测」，开启后不会改变当前选择'), action: tr('开启节点探针并继续') }
   }
   return null
 })
-function resolveBlocker() {
+async function resolveBlocker() {
   if (blocker.value?.id === 'missing') chooseTarget('')
-  else if (blocker.value?.id === 'probe') openProbeSetting()
-  else if (store.hasProfiles.value) void store.connect()
-  else {
+  else if (blocker.value?.id === 'probe') {
+    await enableNodeProbeInPlace(true)
+  } else if (store.hasProfiles.value) {
+    void store.connect()
+  } else {
     emit('close')
     store.go('profiles')
+  }
+}
+async function enableNodeProbeInPlace(autoStartSingle = false) {
+  if (enablingProbe.value) return
+  enablingProbe.value = true
+  try {
+    const ok = await store.ensureNodeProbe()
+    if (ok && autoStartSingle && !running.value && !blocker.value) {
+      void start()
+    }
+  } finally {
+    enablingProbe.value = false
   }
 }
 function openProbeSetting() {
@@ -164,35 +295,10 @@ function openProbeSetting() {
   store.openSettings('nodes', 'node-probe')
 }
 
-// ── Running ──
-type Plan = Omit<BandwidthRun, 'at' | 'result'>
-interface Outcome {
-  plan: Plan
-  at: number
-  /** Null when nothing was measured. */
-  run: BandwidthRun | null
-  /** Set once it is in the history. */
-  id: string | null
-  error: string | null
-  disconnected: boolean
-}
-const live = shallowRef<Plan | null>(null)
-const outcome = shallowRef<Outcome | null>(null)
-const progress = shallowRef<BandwidthTestProgress | null>(null)
-const samples = ref<{ download: RateSample[]; upload: RateSample[] }>({ download: [], upload: [] })
-const stopping = ref(false)
-const running = computed(() => live.value !== null)
-/** Shown until the next run: the last opening ended a run by closing. */
-const closedEarly = ref(stoppedByClosing.value)
-stoppedByClosing.value = false
-
-let activeRunId: number | null = null
-let offProgress: (() => void) | null = null
-let connectionLost = false
-let disposed = false
-
+// ── Single Running (backed by sessionOf(store) for background continuation) ──
+const running = computed(() => session.live !== null)
 const phases = computed<BandwidthPhase[]>(() => {
-  const plan = live.value
+  const plan = session.live
   if (!plan) return []
   return [
     ...(bandwidthCapability(plan.source_id).latency ? ['latency' as const] : []),
@@ -201,34 +307,34 @@ const phases = computed<BandwidthPhase[]>(() => {
   ]
 })
 
-function phaseShare(event: BandwidthTestProgress): number {
+function phaseShare(event: BtProgress): number {
   const bytes = event.phase === 'download' ? event.bytes_received : event.phase === 'upload' ? event.upload?.bytes_sent ?? 0 : 0
   return Math.min(1, Math.max(bytes / (event.phase_max_bytes || 1), event.phase === 'latency' ? 0 : event.phase_elapsed_ms / (event.max_duration_ms || 1)))
 }
 const percent = computed(() => {
-  const event = progress.value
+  const event = session.progress
   if (!event || !phases.value.length) return 0
   const done = Math.max(0, phases.value.indexOf(event.phase))
   return Math.round(((done + phaseShare(event)) / phases.value.length) * 100)
 })
 const phaseText = computed(() => {
-  if (stopping.value) return tr('正在取消…')
-  const phase = progress.value?.phase
+  if (session.stopping) return tr('正在取消…')
+  const phase = session.progress?.phase
   if (!phase) return tr('正在连接测速源…')
   const name = { latency: tr('正在测延迟'), download: tr('正在测下载'), upload: tr('正在测上传') }[phase]
   return phases.value.length > 1 ? `${name} · ${phases.value.indexOf(phase) + 1}/${phases.value.length}` : name
 })
 
-function onProgress(event: BandwidthTestProgress) {
-  progress.value = event
+function onProgress(event: BtProgress) {
+  session.progress = event
   if (event.phase === 'latency' || event.done) return
   const bps = event.phase === 'download' ? event.current_bps : event.upload_current_bps
-  if (bps > 0) samples.value[event.phase].push({ at: phaseShare(event), elapsedMs: event.phase_elapsed_ms, bps })
+  if (bps > 0) session.samples[event.phase].push({ at: phaseShare(event), elapsedMs: event.phase_elapsed_ms, bps })
 }
 
 /** What had been measured when a run ended without a result of its own. */
 function partialResult(): BandwidthTestResult | null {
-  const event = progress.value
+  const event = session.progress
   return event && event.total_bytes > 0 ? { ...event, stop_reason: 'cancelled' } : null
 }
 
@@ -243,7 +349,7 @@ async function start() {
       return
     }
   }
-  const plan: Plan = {
+  const plan: SinglePlan = {
     node: target.value || null,
     label: targetLabel.value,
     source_id: sourceId.value,
@@ -254,19 +360,19 @@ async function start() {
   }
   const custom = plan.source_id === 'custom'
   const runId = store.nextBandwidthRunId()
-  activeRunId = runId
-  live.value = plan
-  outcome.value = null
-  progress.value = null
-  samples.value = { download: [], upload: [] }
-  stopping.value = false
-  closedEarly.value = false
-  connectionLost = false
+  session.activeRunId = runId
+  session.live = plan
+  session.outcome = null
+  session.progress = null
+  session.samples = { download: [], upload: [] }
+  session.stopping = false
+  session.connectionLost = false
   optionsOpen.value = false
+  session.offProgress?.()
   const detach = store.onBandwidthTestProgress((event) => {
-    if (!disposed && activeRunId === runId) onProgress(event)
+    if (session.activeRunId === runId) onProgress(event)
   }, runId)
-  offProgress = detach
+  session.offProgress = detach
 
   let result: BandwidthTestResult | null = null
   let error: string | null = null
@@ -284,27 +390,26 @@ async function start() {
     error = reason instanceof Error ? reason.message : String(reason)
   } finally {
     detach()
-    if (offProgress === detach) offProgress = null
+    if (session.offProgress === detach) session.offProgress = null
   }
 
   const at = Date.now()
-  // Closing cancelled it, even when it finished before the cancel got there.
-  if (disposed || activeRunId !== runId) return
-  if (connectionLost || stopping.value) {
+  if (session.activeRunId !== runId) return
+  if (session.connectionLost || session.stopping) {
     result = result ? { ...result, stop_reason: 'cancelled' } : partialResult()
     error = null
   }
   const run = result && { ...plan, at, result }
-  outcome.value = {
+  session.outcome = {
     plan,
     at,
     run,
     id: run ? record(run) : null,
     error,
-    disconnected: connectionLost,
+    disconnected: session.connectionLost,
   }
-  live.value = null
-  stopping.value = false
+  session.live = null
+  session.stopping = false
 }
 
 /** Only runs that measured something are kept; cancelled ones are refused by the history itself. */
@@ -315,44 +420,210 @@ function record(run: BandwidthRun): string | null {
 }
 
 function stop() {
-  if (!running.value || stopping.value) return
-  stopping.value = true
+  if (!running.value || session.stopping) return
+  session.stopping = true
   void store.cancelBandwidthTest()
 }
 
+function continueInBackground() {
+  emit('close')
+}
+
 watch(connected, (on) => {
-  if (on || !running.value) return
-  connectionLost = true
-  stop()
+  if (on) return
+  if (running.value) {
+    session.connectionLost = true
+    stop()
+  }
+  if (session.batchRunning) {
+    stopBatch()
+  }
 })
+
+// ── Batch Queue Bandwidth Test (R10) ──
+const selectedBatchNodes = ref<string[]>(
+  initialBatchNodes.length ? [...initialBatchNodes] : [...session.batchNodes],
+)
+const batchGroupFilter = ref<string>('')
+const batchMaxBytes = ref(String(DEFAULT_BATCH_BANDWIDTH_MAX_BYTES))
+const batchMaxDuration = ref(String(DEFAULT_BATCH_BANDWIDTH_MAX_DURATION_MS))
+const batchTotalBudget = ref(String(DEFAULT_BATCH_BANDWIDTH_TOTAL_MAX_BYTES))
+
+const batchGroupOptions = computed<SelectOption[]>(() => [
+  { value: '', label: tr('按代理组快速填充…') },
+  ...selectableGroups.value.map((g) => ({ value: g.name, label: `${g.name} (${g.nodes.length})` })),
+])
+
+function pickBatchGroup(groupName: string | number) {
+  const name = String(groupName)
+  batchGroupFilter.value = name
+  const group = selectableGroups.value.find((g) => g.name === name)
+  if (group) {
+    selectedBatchNodes.value = [...group.nodes]
+  }
+}
+
+function toggleBatchNode(name: string) {
+  if (session.batchRunning) return
+  if (selectedBatchNodes.value.includes(name)) {
+    selectedBatchNodes.value = selectedBatchNodes.value.filter((n) => n !== name)
+  } else {
+    selectedBatchNodes.value = [...selectedBatchNodes.value, name]
+  }
+}
+
+const batchPercent = computed(() => {
+  const p = session.batchProgress
+  if (!p || !p.total) return 0
+  return Math.min(100, Math.round((p.completed / p.total) * 100))
+})
+
+const sortedBatchItems = computed(() => {
+  const list = session.batchResult?.items ?? session.batchItems
+  return [...list].sort((a, b) => {
+    const aDone = a.status === 'done' ? 1 : 0
+    const bDone = b.status === 'done' ? 1 : 0
+    if (aDone !== bDone) return bDone - aDone
+    return b.avg_bps - a.avg_bps
+  })
+})
+
+async function startBatch() {
+  if (session.batchRunning || !connected.value || !selectedBatchNodes.value.length) return
+  if (!nodeProbe.value) {
+    const ok = await store.ensureNodeProbe()
+    if (!ok) return
+  }
+  const queue = [...selectedBatchNodes.value]
+  session.batchNodes = queue
+  session.batchRunning = true
+  session.batchStopping = false
+  session.batchError = null
+  session.batchResult = null
+  session.batchItems = []
+  session.batchProgress = {
+    run_id: null,
+    batch_id: null,
+    completed: 0,
+    total: queue.length,
+    current_node: queue[0] ?? null,
+    current_bps: 0,
+    total_bytes: 0,
+    max_total_bytes: Number(batchTotalBudget.value),
+    latest_item: null,
+    done: false,
+    cancelled: false,
+  }
+  const runId = store.nextBandwidthRunId()
+  session.offBatchProgress?.()
+  const detach = store.onBandwidthBatchProgress((event) => {
+    session.batchProgress = event
+    if (event.latest_item) {
+      const idx = session.batchItems.findIndex((it) => it.node === event.latest_item!.node)
+      if (idx >= 0) session.batchItems[idx] = event.latest_item
+      else session.batchItems = [...session.batchItems, event.latest_item]
+    }
+  }, runId)
+  session.offBatchProgress = detach
+
+  try {
+    const result = await store.bandwidthTestBatch({
+      nodes: queue,
+      sourceId: sourceId.value === 'custom' ? null : sourceId.value,
+      customUrl: sourceId.value === 'custom' ? customUrl.value.trim() : null,
+      downloadOnly: true,
+      maxDurationMs: Number(batchMaxDuration.value),
+      maxBytes: Number(batchMaxBytes.value),
+      maxTotalBytes: Number(batchTotalBudget.value),
+      runId,
+    })
+    session.batchResult = result
+    session.batchItems = result.items
+  } catch (err) {
+    session.batchError = err instanceof Error ? err.message : String(err)
+  } finally {
+    detach()
+    if (session.offBatchProgress === detach) session.offBatchProgress = null
+    session.batchRunning = false
+    session.batchStopping = false
+  }
+}
+
+function stopBatch() {
+  if (!session.batchRunning || session.batchStopping) return
+  session.batchStopping = true
+  void store.cancelBandwidthTestBatch()
+}
+
+async function selectBatchWinner(nodeName: string) {
+  const preferred = batchGroupFilter.value
+    ? store.nodeCatalog.value.find((g) => g.name === batchGroupFilter.value && g.nodes.some((n) => n.name === nodeName))
+    : null
+  const group =
+    preferred ??
+    store.nodeCatalog.value.find(
+      (g) => !g.hidden && g.kind === 'manual' && g.nodes.some((n) => n.name === nodeName),
+    ) ??
+    store.nodeCatalog.value.find((g) => !g.hidden && g.nodes.some((n) => n.name === nodeName))
+  if (!group) {
+    store.toast(tr('未找到包含节点「{0}」的策略组', { 0: nodeName }), 'info')
+    return
+  }
+  const ok = await store.selectNode(group.name, nodeName)
+  if (ok) {
+    store.toast(tr('已切换「{0}」至 {1}', { 0: group.name, 1: nodeName }), 'success')
+  }
+}
+
+function batchStatusLabel(status: BandwidthBatchItemResult['status']): string {
+  switch (status) {
+    case 'done':
+      return tr('完成')
+    case 'running':
+      return tr('测速中')
+    case 'pending':
+      return tr('等待中')
+    case 'cancelled':
+      return tr('已取消')
+    case 'skipped':
+      return tr('已跳过')
+    default:
+      return tr('失败')
+  }
+}
 
 /** Opened again for another target while on screen. */
 watch(
   () => request.value?.id,
   (id) => {
     if (id == null) return
-    if (running.value) void store.cancelBandwidthTest()
-    activeRunId = null
-    live.value = null
-    outcome.value = null
-    stopping.value = false
     pages.leaveAll()
+    if (request.value?.nodes?.length) {
+      mode.value = 'batch'
+      selectedBatchNodes.value = [...request.value.nodes]
+      if (request.value.start && !session.batchRunning) void startBatch()
+      return
+    }
+    mode.value = 'single'
+    if (running.value) void store.cancelBandwidthTest()
+    session.activeRunId = null
+    session.live = null
+    session.outcome = null
+    session.stopping = false
     target.value = request.value?.node ?? ''
     targetLabel.value = request.value?.label ?? null
     if (request.value?.start) void start()
   },
 )
-onMounted(() => {
-  if (request.value?.start) void start()
-})
 
-onBeforeUnmount(() => {
-  disposed = true
-  offProgress?.()
-  offProgress = null
-  if (!running.value) return
-  stoppedByClosing.value = true
-  void store.cancelBandwidthTest()
+onMounted(() => {
+  if (request.value?.nodes?.length) {
+    mode.value = 'batch'
+    selectedBatchNodes.value = [...request.value.nodes]
+    if (request.value.start && !session.batchRunning) void startBatch()
+  } else if (request.value?.start && !running.value) {
+    void start()
+  }
 })
 
 // ── Result on screen ──
@@ -366,11 +637,11 @@ const unitOptions = [
 ]
 const history = computed(() => bandwidthHistory.read())
 /** This opening's run, or the newest saved one. */
-const shownRun = computed<BandwidthRun | null>(() => (outcome.value ? outcome.value.run : history.value[0] ?? null))
-const shownPlan = computed(() => live.value ?? outcome.value?.plan ?? shownRun.value)
+const shownRun = computed<BandwidthRun | null>(() => (session.outcome ? session.outcome.run : history.value[0] ?? null))
+const shownPlan = computed(() => session.live ?? session.outcome?.plan ?? shownRun.value)
 const status = computed(() => {
-  if (outcome.value && !outcome.value.run) {
-    return outcome.value.error === null
+  if (session.outcome && !session.outcome.run) {
+    return session.outcome.error === null
       ? { id: 'cancelled', tone: '', text: tr('已取消') }
       : { id: 'failed', tone: 'danger', text: tr('失败') }
   }
@@ -385,23 +656,27 @@ function runStatus(run: BandwidthRun) {
     cancelled: { id, tone: '', text: tr('已取消，未完成') },
   }[id]
 }
-const runMeta = (run: Plan & { at?: number }) =>
+const runMeta = (run: SinglePlan & { at?: number }) =>
   [...(run.at ? [clock(run.at)] : []), targetName(run), sourceName(run.source_id)].join(' · ')
 const shownMeta = computed(() => {
-  if (live.value) return runMeta(live.value)
-  if (outcome.value) return runMeta(outcome.value.plan)
+  if (session.live) return runMeta(session.live)
+  if (session.outcome) return runMeta(session.outcome.plan)
   return shownRun.value ? `${tr('上次结果')} · ${runMeta(shownRun.value)}` : ''
 })
 
 /** A saved result of another exit, or of a node from another profile. */
 const shownStale = computed(() => {
-  const run = running.value || outcome.value ? null : shownRun.value
+  const run = running.value ? null : shownRun.value
   if (!run || !outdated(store, run.signature, resultSignature(store, run.node))) return ''
   return run.node ? tr('配置已变化，结果可能已过期') : tr('出口已变化，结果可能已过期')
 })
 
 /** The service check of the same target; this dialog gives way to it. */
 function openServiceCheck() {
+  if (props.embedded) {
+    emit('openServiceCheck')
+    return
+  }
   const node = target.value
   const label = targetLabel.value ?? node
   emit('close')
@@ -410,7 +685,7 @@ function openServiceCheck() {
 
 /** The source did not deliver: offer another one right there. */
 const failure = computed(() => {
-  const ended = outcome.value
+  const ended = session.outcome
   if (!ended || status.value?.id === 'cancelled') return null
   const download = ended.run?.result.download_error ?? null
   const reason = ended.error ?? download
@@ -431,16 +706,16 @@ function focusStart() {
   void nextTick(() => root.value?.querySelector<HTMLElement>('[data-page-home]')?.focus({ preventScroll: true }))
 }
 const startLabel = computed(() => {
-  if (stopping.value) return tr('正在取消…')
+  if (session.stopping) return tr('正在取消…')
   if (running.value) return tr('取消测速')
   if (status.value?.id === 'failed') return tr('重试')
-  return outcome.value ? tr('重新测速') : tr('开始测速')
+  return session.outcome ? tr('重新测速') : tr('开始测速')
 })
 
 /** Phase changes and the outcome; never the running rate. */
 const announcement = computed(() => {
   if (running.value) return phaseText.value
-  const ended = outcome.value
+  const ended = session.outcome
   if (!ended) return ''
   if (ended.disconnected) return tr('连接已断开，测速已停止')
   if (!ended.run) return ended.error === null ? tr('已取消') : tr('测速失败：{0}', { 0: failureText(ended.error) })
@@ -494,7 +769,6 @@ async function retest(run: BandwidthHistoryEntry) {
   const body = root.value?.closest<HTMLElement>('.modal-body')
   if (body) body.scrollTop = 0
   if (run.source_id === 'custom') {
-    // The saved address has no query, so it may not be the one that was tested.
     customUrl.value = run.result.url
     urlError.value = null
     optionsOpen.value = true
@@ -507,8 +781,7 @@ async function retest(run: BandwidthHistoryEntry) {
 }
 function remove(id: string) {
   removeBandwidthResult(id)
-  if (outcome.value?.id === id) outcome.value = null
-  // The list goes along with its last row.
+  if (session.outcome?.id === id) session.outcome = null
   if (history.value.length) void pages.leave()
   else {
     pages.leaveAll()
@@ -518,66 +791,236 @@ function remove(id: string) {
 function clearHistory() {
   confirmingClear.value = false
   bandwidthHistory.write([])
-  if (outcome.value?.id) outcome.value = null
+  if (session.outcome?.id) session.outcome = null
   pages.leaveAll()
   focusStart()
 }
 </script>
 
 <template>
-  <Modal :title="tr('带宽测速')" wide :detent="running ? 'tall' : 'auto'" @close="emit('close')">
+  <PanelShell>
     <div ref="root" class="bandwidth" data-testid="bandwidth-test-dialog">
       <p class="sr-only" role="status" data-testid="bandwidth-announcement">{{ announcement }}</p>
 
       <div v-show="!page" class="bw-page">
-        <div class="bw-launch">
-          <div class="bw-target" data-testid="bandwidth-target">
-            <span class="small muted">{{ tr('测速目标') }}</span>
-            <SelectField
-              :model-value="target"
-              :options="targetOptions"
-              :label="tr('测速目标')"
-              :sheet="compact"
-              :disabled="running"
-              data-testid="bandwidth-target-select"
-              @update:model-value="chooseTarget"
-            />
+        <Segmented
+          v-model="mode"
+          :options="modeOptions"
+          size="sm"
+          block
+          :label="bi('测速模式', 'Test Mode')"
+          data-testid="bandwidth-mode"
+        />
+
+        <!-- ═══════════════════ Batch Node Queue Mode (R10) ═══════════════════ -->
+        <template v-if="mode === 'batch'">
+          <div class="bw-batch" data-testid="bandwidth-batch-panel">
+            <div class="bw-batch-toolbar">
+              <SelectField
+                v-if="selectableGroups.length"
+                :model-value="batchGroupFilter"
+                :options="batchGroupOptions"
+                :sheet="compact"
+                size="sm"
+                :disabled="session.batchRunning"
+                :label="tr('按代理组填充')"
+                data-testid="bandwidth-batch-group"
+                @update:model-value="pickBatchGroup"
+              />
+              <span class="small muted grow" data-testid="bandwidth-batch-count">
+                {{ tr('已选 {0} 个节点', { 0: selectedBatchNodes.length }) }}
+              </span>
+              <Segmented v-model="unit" :options="unitOptions" :label="tr('速率单位')" size="sm" data-testid="bandwidth-batch-unit" />
+            </div>
+
+            <div v-if="!session.batchRunning && selectableNodeList.length" class="bw-batch-picker" data-testid="bandwidth-batch-picker">
+              <button
+                v-for="name in selectableNodeList"
+                :key="name"
+                type="button"
+                class="chip-btn bw-batch-chip"
+                :class="{ active: selectedBatchNodes.includes(name) }"
+                :aria-pressed="selectedBatchNodes.includes(name)"
+                :data-node="name"
+                @click="toggleBatchNode(name)"
+              >
+                <Icon v-if="selectedBatchNodes.includes(name)" name="check" :size="12" />
+                <span class="ellipsis">{{ name }}</span>
+              </button>
+            </div>
+
+            <div v-if="!connected" class="bw-blocker" data-testid="bandwidth-batch-offline">
+              <span class="small">{{ tr('还没有连接，连接后才能批量测速') }}</span>
+              <button type="button" class="btn primary sm" :disabled="store.connecting.value" @click="store.connect()">
+                {{ tr('立即连接') }}
+              </button>
+            </div>
+
+            <div v-else-if="!nodeProbe" class="bw-blocker" data-testid="bandwidth-batch-probe">
+              <span class="small">{{ tr('批量测速需要开启「允许按节点检测」，开启后不会改变当前选中节点') }}</span>
+              <button
+                type="button"
+                class="btn primary sm"
+                :disabled="enablingProbe"
+                data-testid="bandwidth-batch-enable-probe"
+                @click="enableNodeProbeInPlace(false)"
+              >
+                <span v-if="enablingProbe" class="spinner xs" aria-hidden="true" />
+                {{ tr('开启节点探针并继续') }}
+              </button>
+            </div>
+
+            <div class="bw-batch-actions">
+              <button
+                v-if="!session.batchRunning"
+                type="button"
+                class="btn primary"
+                :disabled="!connected || !selectedBatchNodes.length || enablingProbe"
+                data-testid="bandwidth-batch-start"
+                @click="startBatch"
+              >
+                <Icon name="play" :size="14" />{{ tr('开始批量测速') }}
+              </button>
+              <template v-else>
+                <button
+                  type="button"
+                  class="btn"
+                  :disabled="session.batchStopping"
+                  data-testid="bandwidth-batch-cancel"
+                  @click="stopBatch"
+                >
+                  <Icon name="stop" :size="14" />{{ session.batchStopping ? tr('正在取消…') : tr('取消队列') }}
+                </button>
+                <button
+                  v-if="!embedded"
+                  type="button"
+                  class="btn ghost"
+                  data-testid="bandwidth-background"
+                  @click="continueInBackground"
+                >
+                  {{ tr('后台继续') }}
+                </button>
+              </template>
+              <span class="small muted">
+                {{ tr('单节点上限 {0} / {1} 秒 · 总上限 {2}', { 0: formatBytesCap(Number(batchMaxBytes)), 1: Number(batchMaxDuration) / 1000, 2: formatBytesCap(Number(batchTotalBudget)) }) }}
+              </span>
+            </div>
+
+            <div v-if="session.batchProgress && (session.batchRunning || session.batchResult)" class="diag-progress" data-testid="bandwidth-batch-progress">
+              <div class="diag-progress-meta">
+                <span class="ellipsis">
+                  <template v-if="session.batchRunning && session.batchProgress.current_node">
+                    {{ tr('正在测速：{0}', { 0: session.batchProgress.current_node }) }}
+                    <template v-if="session.batchProgress.current_bps > 0">
+                      · {{ rateText(session.batchProgress.current_bps, unit) }}
+                    </template>
+                  </template>
+                  <template v-else-if="session.batchResult?.cancelled">{{ tr('批量测速已取消') }}</template>
+                  <template v-else-if="session.batchResult?.budget_exhausted">{{ tr('已达总流量上限，其余节点已跳过') }}</template>
+                  <template v-else>{{ tr('批量测速已完成') }}</template>
+                </span>
+                <span class="diag-progress-count">
+                  {{ session.batchProgress.completed }} / {{ session.batchProgress.total }} · {{ formatBytes(session.batchProgress.total_bytes) }}
+                </span>
+              </div>
+              <div class="diag-progress-track" role="progressbar" :aria-valuenow="batchPercent" aria-valuemin="0" aria-valuemax="100">
+                <div class="diag-progress-fill" :style="{ width: `${batchPercent}%` }" />
+              </div>
+            </div>
+
+            <p v-if="session.batchError" class="field-error small" role="alert" data-testid="bandwidth-batch-error">
+              <Icon name="alert" :size="14" /><span>{{ session.batchError }}</span>
+            </p>
+
+            <table v-if="sortedBatchItems.length" class="report-table small bw-batch-table" data-testid="bandwidth-batch-results">
+              <thead>
+                <tr>
+                  <th>{{ tr('节点') }}</th>
+                  <th class="num">{{ tr('平均下行') }}</th>
+                  <th class="num">{{ tr('峰值') }}</th>
+                  <th class="num">{{ tr('延迟') }}</th>
+                  <th class="num">{{ tr('操作') }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="item in sortedBatchItems" :key="item.node" data-testid="bandwidth-batch-row" :data-node="item.node">
+                  <td class="ellipsis">{{ item.node }}</td>
+                  <td class="mono num">{{ item.status === 'done' ? rateText(item.avg_bps, unit) : batchStatusLabel(item.status) }}</td>
+                  <td class="mono num">{{ item.status === 'done' ? rateText(item.peak_bps, unit) : '—' }}</td>
+                  <td class="mono num">{{ item.idle_latency_ms != null ? `${Math.round(item.idle_latency_ms)} ms` : '—' }}</td>
+                  <td class="num">
+                    <button
+                      v-if="item.status === 'done'"
+                      type="button"
+                      class="link-btn small"
+                      data-testid="bandwidth-batch-select"
+                      @click="selectBatchWinner(item.node)"
+                    >{{ tr('选用') }}</button>
+                    <span v-else class="muted small">{{ item.error ? tr(item.error) : '' }}</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
           </div>
-          <!-- One button for both, so the keyboard focus stays on it. -->
-          <button
-            v-if="!blocker || running"
-            type="button"
-            class="btn bw-start"
-            :class="{ primary: !running }"
-            :disabled="stopping"
-            data-page-home
-            :data-testid="running ? 'bandwidth-stop' : 'bandwidth-start'"
-            @click="running ? stop() : start()"
-          >
-            <Icon :name="running ? 'stop' : 'play'" :size="14" />{{ startLabel }}
-          </button>
-          <p v-if="!blocker || running" class="bw-cost small muted" data-testid="bandwidth-cost">{{ cost }}</p>
-        </div>
+        </template>
 
-        <div v-if="blocker && !running" class="bw-blocker" :data-testid="`bandwidth-${blocker.id}`">
-          <span class="small">{{ blocker.text }}</span>
-          <button
-            type="button"
-            class="btn primary"
-            :disabled="blocker.id === 'offline' && store.connecting.value"
-            data-page-home
-            data-testid="bandwidth-resolve"
-            @click="resolveBlocker"
-          >
-            <span v-if="blocker.id === 'offline' && store.connecting.value" class="spinner xs" aria-hidden="true" />{{ blocker.action }}
-          </button>
-        </div>
+        <!-- ═══════════════════ Single Target Mode ═══════════════════ -->
+        <template v-else>
+          <div class="bw-launch">
+            <div class="bw-target" data-testid="bandwidth-target">
+              <span class="small muted">{{ tr('测速目标') }}</span>
+              <SelectField
+                :model-value="target"
+                :options="targetOptions"
+                :label="tr('测速目标')"
+                :sheet="compact"
+                :disabled="running"
+                data-testid="bandwidth-target-select"
+                @update:model-value="chooseTarget"
+              />
+            </div>
+            <div class="bw-launch-btns">
+              <!-- One button for both, so the keyboard focus stays on it. -->
+              <button
+                v-if="!blocker || running"
+                type="button"
+                class="btn bw-start"
+                :class="{ primary: !running }"
+                :disabled="session.stopping"
+                data-page-home
+                :data-testid="running ? 'bandwidth-stop' : 'bandwidth-start'"
+                @click="running ? stop() : start()"
+              >
+                <Icon :name="running ? 'stop' : 'play'" :size="14" />{{ startLabel }}
+              </button>
+              <button
+                v-if="running && !embedded"
+                type="button"
+                class="btn ghost"
+                data-testid="bandwidth-background"
+                @click="continueInBackground"
+              >
+                {{ tr('后台继续') }}
+              </button>
+            </div>
+            <p v-if="!blocker || running" class="bw-cost small muted" data-testid="bandwidth-cost">{{ cost }}</p>
+          </div>
 
-        <section v-if="shownPlan || closedEarly" class="bw-result" :aria-label="tr('测速结果')" data-testid="bandwidth-result">
-          <p v-if="closedEarly && !running" class="bw-note small muted" data-testid="bandwidth-closed-early">
-            <Icon name="info" :size="14" /><span>{{ tr('上次测速在关闭窗口时已取消，没有保存结果') }}</span>
-          </p>
-          <template v-if="shownPlan">
+          <div v-if="blocker && !running" class="bw-blocker" :data-testid="`bandwidth-${blocker.id}`">
+            <span class="small">{{ blocker.text }}</span>
+            <button
+              type="button"
+              class="btn primary"
+              :disabled="(blocker.id === 'offline' && store.connecting.value) || enablingProbe"
+              data-page-home
+              data-testid="bandwidth-resolve"
+              @click="resolveBlocker"
+            >
+              <span v-if="(blocker.id === 'offline' && store.connecting.value) || enablingProbe" class="spinner xs" aria-hidden="true" />{{ blocker.action }}
+            </button>
+          </div>
+
+          <section v-if="shownPlan" class="bw-result" :aria-label="tr('测速结果')" data-testid="bandwidth-result">
             <header class="bw-result-head">
               <div class="bw-result-state">
                 <span v-if="running" class="bw-phase" data-testid="bandwidth-phase"><span class="spinner xs" aria-hidden="true" />{{ phaseText }}</span>
@@ -596,7 +1039,7 @@ function clearHistory() {
               <div class="diag-progress-fill" :style="{ width: `${percent}%` }" />
             </div>
 
-            <p v-if="!running && outcome?.disconnected" class="bw-note small" data-testid="bandwidth-disconnected">
+            <p v-if="!running && session.outcome?.disconnected" class="bw-note small" data-testid="bandwidth-disconnected">
               <Icon name="info" :size="14" /><span>{{ tr('连接已断开，测速已停止') }}</span>
             </p>
             <div v-if="!running && failure" class="bw-failure small" data-testid="bandwidth-failure">
@@ -607,84 +1050,84 @@ function clearHistory() {
               </button>
             </div>
 
-            <BandwidthFiguresPanel v-if="running || shownRun" :plan="shownPlan" :run="running ? null : shownRun" :progress="progress" :unit="unit">
+            <BandwidthFiguresPanel v-if="running || shownRun" :plan="shownPlan" :run="running ? null : shownRun" :progress="session.progress" :unit="unit">
               <RateCurve
-                v-if="running || (outcome && (samples.download.length || samples.upload.length))"
-                :download="samples.download"
-                :upload="plansUpload(shownPlan) ? samples.upload : null"
+                v-if="running || (session.outcome && (session.samples.download.length || session.samples.upload.length))"
+                :download="session.samples.download"
+                :upload="plansUpload(shownPlan) ? session.samples.upload : null"
                 :running="running"
               />
             </BandwidthFiguresPanel>
-          </template>
-        </section>
+          </section>
 
-        <div class="bw-more">
-          <button
-            type="button"
-            class="bw-row"
-            :aria-expanded="optionsOpen"
-            :disabled="running"
-            data-testid="bandwidth-options-toggle"
-            @click="optionsOpen = !optionsOpen"
-          >
-            <span>{{ tr('测速选项') }}</span>
-            <span v-if="!optionsOpen" class="small muted bw-row-value" data-testid="bandwidth-options-summary">{{ optionsSummary }}</span>
-            <Icon name="chevron-down" :size="15" :class="{ flipped: optionsOpen }" />
-          </button>
-          <div v-if="optionsOpen" class="bw-options" data-testid="bandwidth-options">
-            <div class="bw-field">
-              <span class="small muted">{{ tr('测速源') }}</span>
-              <Segmented v-model="sourceId" :options="sourceOptions" size="sm" scrollable :label="tr('测速源')" data-testid="bandwidth-source" @update:model-value="urlError = null" />
-              <template v-if="sourceId === 'custom'">
-                <input
-                  v-model="customUrl"
-                  class="input"
-                  type="url"
-                  spellcheck="false"
-                  autocomplete="off"
-                  placeholder="https://example.com/100mb.bin"
-                  :aria-label="tr('自定义测速地址')"
-                  :aria-invalid="Boolean(urlError)"
-                  aria-describedby="bandwidth-url-note"
-                  data-testid="bandwidth-custom-url"
-                  @input="urlError = null"
-                />
-                <p v-if="urlError" id="bandwidth-url-note" class="field-error" role="alert" data-testid="bandwidth-url-error"><Icon name="alert" :size="13" /><span>{{ urlError }}</span></p>
-                <p v-else id="bandwidth-url-note" class="small muted">{{ tr('支持 HTTP 和 HTTPS，历史记录不保存地址参数') }}</p>
-              </template>
+          <div class="bw-more">
+            <button
+              type="button"
+              class="bw-row"
+              :aria-expanded="optionsOpen"
+              :disabled="running"
+              data-testid="bandwidth-options-toggle"
+              @click="optionsOpen = !optionsOpen"
+            >
+              <span>{{ tr('测速选项') }}</span>
+              <span v-if="!optionsOpen" class="small muted bw-row-value" data-testid="bandwidth-options-summary">{{ optionsSummary }}</span>
+              <Icon name="chevron-down" :size="15" :class="{ flipped: optionsOpen }" />
+            </button>
+            <div v-if="optionsOpen" class="bw-options" data-testid="bandwidth-options">
+              <div class="bw-field">
+                <span class="small muted">{{ tr('测速源') }}</span>
+                <Segmented v-model="sourceId" :options="sourceOptions" size="sm" scrollable :label="tr('测速源')" data-testid="bandwidth-source" @update:model-value="urlError = null" />
+                <template v-if="sourceId === 'custom'">
+                  <input
+                    v-model="customUrl"
+                    class="input"
+                    type="url"
+                    spellcheck="false"
+                    autocomplete="off"
+                    placeholder="https://example.com/100mb.bin"
+                    :aria-label="tr('自定义测速地址')"
+                    :aria-invalid="Boolean(urlError)"
+                    aria-describedby="bandwidth-url-note"
+                    data-testid="bandwidth-custom-url"
+                    @input="urlError = null"
+                  />
+                  <p v-if="urlError" id="bandwidth-url-note" class="field-error" role="alert" data-testid="bandwidth-url-error"><Icon name="alert" :size="13" /><span>{{ urlError }}</span></p>
+                  <p v-else id="bandwidth-url-note" class="small muted">{{ tr('支持 HTTP 和 HTTPS，历史记录不保存地址参数') }}</p>
+                </template>
+              </div>
+              <div v-if="capability.upload" class="bw-field">
+                <span class="small muted">{{ tr('测速项目') }}</span>
+                <Segmented v-model="items" :options="itemOptions" size="sm" :label="tr('测速项目')" data-testid="bandwidth-items" />
+              </div>
+              <div class="bw-field">
+                <span class="small muted">{{ tr('流量上限') }}</span>
+                <Segmented v-model="maxBytesKey" :options="byteOptions" size="sm" :label="tr('流量上限')" data-testid="bandwidth-max-bytes" />
+              </div>
+              <div class="bw-field">
+                <span class="small muted">{{ tr('每阶段时长上限') }}</span>
+                <Segmented v-model="maxDurationKey" :options="durationOptions" size="sm" :label="tr('每阶段时长上限')" data-testid="bandwidth-max-duration" />
+              </div>
             </div>
-            <div v-if="capability.upload" class="bw-field">
-              <span class="small muted">{{ tr('测速项目') }}</span>
-              <Segmented v-model="items" :options="itemOptions" size="sm" :label="tr('测速项目')" data-testid="bandwidth-items" />
-            </div>
-            <div class="bw-field">
-              <span class="small muted">{{ tr('流量上限') }}</span>
-              <Segmented v-model="maxBytesKey" :options="byteOptions" size="sm" :label="tr('流量上限')" data-testid="bandwidth-max-bytes" />
-            </div>
-            <div class="bw-field">
-              <span class="small muted">{{ tr('每阶段时长上限') }}</span>
-              <Segmented v-model="maxDurationKey" :options="durationOptions" size="sm" :label="tr('每阶段时长上限')" data-testid="bandwidth-max-duration" />
-            </div>
+            <button
+              v-if="history.length"
+              type="button"
+              class="bw-row"
+              :disabled="running"
+              data-page-link="history"
+              data-testid="bandwidth-open-history"
+              @click="pages.open({ kind: 'history' }, 'history')"
+            >
+              <span>{{ tr('历史记录') }}</span>
+              <span class="small muted bw-row-value">{{ history.length === 1 ? tr('1 条') : tr('{0} 条', { 0: history.length }) }}</span>
+              <Icon name="chevron-right" :size="15" />
+            </button>
+            <button type="button" class="bw-row" :disabled="running" data-testid="bandwidth-open-check" @click="openServiceCheck">
+              <span>{{ tr('服务可用性检测') }}</span>
+              <span class="small muted bw-row-value ellipsis">{{ target ? targetLabel ?? target : tr('当前出口') }}</span>
+              <Icon name="chevron-right" :size="15" />
+            </button>
           </div>
-          <button
-            v-if="history.length"
-            type="button"
-            class="bw-row"
-            :disabled="running"
-            data-page-link="history"
-            data-testid="bandwidth-open-history"
-            @click="pages.open({ kind: 'history' }, 'history')"
-          >
-            <span>{{ tr('历史记录') }}</span>
-            <span class="small muted bw-row-value">{{ history.length === 1 ? tr('1 条') : tr('{0} 条', { 0: history.length }) }}</span>
-            <Icon name="chevron-right" :size="15" />
-          </button>
-          <button type="button" class="bw-row" :disabled="running" data-testid="bandwidth-open-check" @click="openServiceCheck">
-            <span>{{ tr('服务可用性检测') }}</span>
-            <span class="small muted bw-row-value ellipsis">{{ target ? targetLabel ?? target : tr('当前出口') }}</span>
-            <Icon name="chevron-right" :size="15" />
-          </button>
-        </div>
+        </template>
       </div>
 
       <BandwidthHistory
@@ -718,7 +1161,7 @@ function clearHistory() {
         </div>
       </section>
     </div>
-  </Modal>
+  </PanelShell>
 
   <Modal :open="confirmingClear" :title="tr('清空测速历史')" @close="confirmingClear = false">
     <p class="small">{{ tr('将删除本机保存的全部测速结果，无法恢复。') }}</p>
@@ -753,6 +1196,12 @@ function clearHistory() {
   gap: 10px;
 }
 
+.bw-launch-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .bw-target {
   display: flex;
   flex-direction: column;
@@ -776,6 +1225,43 @@ function clearHistory() {
   padding: 12px 14px;
   border-radius: var(--radius-card);
   background: var(--surface-2);
+}
+
+.bw-batch {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.bw-batch-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.bw-batch-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 156px;
+  overflow-y: auto;
+  padding: 2px 0;
+}
+
+.bw-batch-chip {
+  max-width: 240px;
+}
+
+.bw-batch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.bw-batch-table {
+  width: 100%;
 }
 
 .bw-result {

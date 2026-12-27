@@ -27,7 +27,7 @@ const DESKTOP_TAKEOVER_ONLY = [
   'tun-device', 'tun-route-include', 'kill-switch', 'uwp', 'win-service', 'tun-linux-auth',
 ]
 const APPLE_TUNNEL_SHARED = ['tun-dns-hijack', 'tun-mtu', 'tun-route-exclude']
-const DESKTOP_ONLY = ['shortcuts', 'density', 'autostart', 'silent-start', 'close-to-tray', 'release-ui', 'tray-speed', 'extra-ports', 'keep-alive', 'process-mode', 'desktop-app-split']
+const DESKTOP_ONLY = ['shortcuts', 'density', 'autostart', 'silent-start', 'close-to-tray', 'release-ui', 'tray-speed', 'extra-ports', 'keep-alive', 'process-mode', 'desktop-app-split', 'external-controller']
 
 /** Rows hidden per platform: Android hides all TUN/desktop rows, while iOS and macOS Packet Tunnel expose Apple tunnel tuning (R6). */
 const HIDDEN_BY_PLATFORM: Record<string, string[]> = {
@@ -67,8 +67,8 @@ const LEGACY_ROW_IDS = (
   'webdav-auto-sync app-update data-dir about'
 ).split(' ')
 
-describe('settings catalog (seven categories & opt-in Tailscale)', () => {
-  it('has the ADR-1 categories in three groups owning all twelve panes, hiding Tailscale when disabled', () => {
+describe('settings catalog (categories & opt-in Tailscale)', () => {
+  it('has the streamlined categories in three groups owning all twelve panes, hiding Tailscale when disabled', () => {
     expect(SETTINGS_CATEGORIES.map((category) => [category.id, category.label(), category.group, [...category.panes]])).toEqual([
       ['general', '通用', 'app', ['general']],
       ['appearance', '外观与首页', 'app', ['appearance', 'stats']],
@@ -77,22 +77,30 @@ describe('settings catalog (seven categories & opt-in Tailscale)', () => {
       ['nodes', '节点与订阅', 'connection', ['nodes']],
       ['tailscale', 'Tailscale', 'connection', ['tailscale']],
       ['kernel', '内核', 'system', ['kernel']],
-      ['backup', '备份与关于', 'system', ['backup', 'about']],
+      ['backup', '备份与同步', 'system', ['backup']],
+      ['about', '关于', 'system', ['about']],
     ])
+    expect(SETTINGS_CATEGORIES.find((c) => c.id === 'appearance')?.layout).toBe('stack')
     expect(SETTINGS_PANES).toHaveLength(12)
 
     const grouped = (ctx: PlatformContext) => groupedCategories(ctx).map((group) => [group.id, group.items.map((item) => item.id)])
-    const rest = [['app', ['general', 'appearance']], ['system', ['kernel', 'backup']]]
+    const rest = [['app', ['general', 'appearance']], ['system', ['kernel', 'backup', 'about']]]
     expect(grouped({ ...CONTEXTS.mac!, tailscaleEnabled: false })).toEqual([['connection', ['proxy', 'network', 'nodes']], ...rest])
     expect(grouped(CONTEXTS.mac!)).toEqual([['connection', ['proxy', 'network', 'nodes', 'tailscale']], ...rest])
     expect(grouped({ ...CONTEXTS.android!, tailscaleEnabled: false })).toEqual([['connection', ['network', 'nodes']], ...rest])
     expect(grouped(CONTEXTS.android!)).toEqual([['connection', ['network', 'nodes', 'tailscale']], ...rest])
   })
 
-  it('keeps all 103 earlier row ids and only adds the density row', () => {
+  it('keeps all 103 earlier row ids and adds density, R10 test controls and R12 external controller', () => {
     expect(LEGACY_ROW_IDS).toHaveLength(103)
     const ids = SETTINGS_INDEX.map((entry) => entry.id)
-    expect(ids.filter((id) => !LEGACY_ROW_IDS.includes(id))).toEqual(['density'])
+    expect(ids.filter((id) => !LEGACY_ROW_IDS.includes(id))).toEqual([
+      'density',
+      'test-mode',
+      'test-concurrency',
+      'group-test-urls',
+      'external-controller',
+    ])
     expect(LEGACY_ROW_IDS.filter((id) => !ids.includes(id))).toEqual([])
   })
 
@@ -164,7 +172,17 @@ describe('settings catalog (seven categories & opt-in Tailscale)', () => {
     expect(categoryOf('dns').id).toBe('network')
     expect(categoryOf('nodes').id).toBe('nodes')
     expect(categoryOf('backup').id).toBe('backup')
-    expect(categoryOf('about').id).toBe('backup')
+    expect(categoryOf('about').id).toBe('about')
+  })
+
+  it('indexes R10 test controls, R11 network scene rules, and R12 external controller', () => {
+    const ids = (query: string, ctx: PlatformContext = CONTEXTS.mac!) => searchSettings(query, ctx).map((entry) => entry.id)
+    expect(ids('TCPing')).toContain('test-mode')
+    expect(ids('并发')).toContain('test-concurrency')
+    expect(ids('单代理组')).toContain('group-test-urls')
+    expect(ids('Zashboard')).toContain('external-controller')
+    expect(ids('Zashboard', CONTEXTS.android!)).toEqual([])
+    expect(ids('Zashboard', { ...CONTEXTS.android!, server: true })).toContain('external-controller')
   })
 
   it('finds rows by their new category name', () => {

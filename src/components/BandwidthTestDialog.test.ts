@@ -205,22 +205,26 @@ describe('BandwidthTestDialog', () => {
     expect(bandwidthHistory.read()).toHaveLength(0)
   })
 
-  it('stops when closed and says so on the next opening', async () => {
-    const { backend, store } = await setup()
+  it('continues running in the background when closed and keeps the result on reopen (R7)', async () => {
+    const { backend, store } = await setup(true, { bandwidth: 'slow' })
     const cancel = vi.spyOn(backend, 'cancelBandwidthTest')
     const wrapper = await openDialog(store)
     await click('bandwidth-start')
+    expect(el('bandwidth-background')).not.toBeNull()
+    await click('bandwidth-background')
+    expect(wrapper.emitted('close')).toBeTruthy()
     wrapper.unmount()
     mounted.pop()
-    await settle(300)
-    expect(cancel).toHaveBeenCalled()
-    expect(bandwidthHistory.read()).toHaveLength(0)
+    expect(cancel).not.toHaveBeenCalled()
+
+    // Reopen while still running: live progress is preserved without cancelling.
     const again = await openDialog(store)
-    expect(text('bandwidth-closed-early')).toContain('已取消')
+    expect(el('bandwidth-stop')).not.toBeNull()
+    await settle(6000)
+    expect(el('bandwidth-status')!.dataset.state).toBe('complete')
+    expect(bandwidthHistory.read()).toHaveLength(1)
     again.unmount()
     mounted.pop()
-    await openDialog(store)
-    expect(el('bandwidth-closed-early')).toBeNull()
   })
 
   /** The backend knows nothing of a run for its first 500 ms, so a cancel in that time hits nothing. */
@@ -253,14 +257,13 @@ describe('BandwidthTestDialog', () => {
     expect(cancel).toHaveBeenCalledTimes(1)
   })
 
-  it('cancels a late registered run after closing without holding up or hitting the next run', async () => {
+  it('cancels a late registered run explicitly without holding up or hitting the next run', async () => {
     const { backend, store } = await setup(true)
     const { run, cancel } = registerLate(backend)
-    const wrapper = await openDialog(store)
-    await click('bandwidth-start')
-    wrapper.unmount()
-    mounted.pop()
     await openDialog(store)
+    await click('bandwidth-start')
+    await click('bandwidth-stop')
+    await settle(800)
     await click('bandwidth-start')
     expect(run).toHaveBeenCalledTimes(2)
     await settle(2000)
@@ -352,15 +355,37 @@ describe('BandwidthTestDialog', () => {
     expect(bandwidthHistory.read()[0]).toMatchObject({ node: '日本 01', label: '日本 01' })
   })
 
-  it('explains node checks being off and leads to the setting', async () => {
+  it('explains node checks being off and enables node_probe in place (R8)', async () => {
     const { store } = await setup()
-    const wrapper = await openDialog(store, { node: '日本 01', label: '日本 01' })
+    const ensureProbe = vi.spyOn(store, 'ensureNodeProbe')
+    await openDialog(store, { node: '日本 01', label: '日本 01' })
     expect(text('bandwidth-target')).toContain('日本 01')
     expect(text('bandwidth-probe')).toContain('允许按节点检测')
     expect(el('bandwidth-start')).toBeNull()
     await click('bandwidth-resolve')
-    expect(store.settingsFocus.value).toBe('node-probe')
-    expect(wrapper.emitted('close')).toBeTruthy()
+    await settle(600)
+    expect(ensureProbe).toHaveBeenCalledTimes(1)
+    expect(store.snapshot.value.settings.node_probe).toBe(true)
+  })
+
+  it('runs a sequential batch node bandwidth queue, sorts results and selects winner (R10)', async () => {
+    const { backend, store } = await setup()
+    void store.saveSettings({ node_probe: true })
+    await settle(300)
+    const selectNode = vi.spyOn(backend, 'selectNode')
+    await openDialog(store, { nodes: ['香港 01', '日本 01', '新加坡 01'], label: '节点选择' })
+    expect(el('bandwidth-batch-panel')).not.toBeNull()
+    expect(text('bandwidth-batch-count')).toContain('3')
+
+    await click('bandwidth-batch-start')
+    await settle(4000)
+    const rows = [...document.body.querySelectorAll<HTMLElement>('[data-testid="bandwidth-batch-row"]')]
+    expect(rows.length).toBe(3)
+    const selectBtn = rows[0]!.querySelector<HTMLButtonElement>('[data-testid="bandwidth-batch-select"]')!
+    expect(selectBtn).not.toBeNull()
+    selectBtn.click()
+    await settle(200)
+    expect(selectNode).toHaveBeenCalled()
   })
 
   it('checks a custom address before anything is sent', async () => {

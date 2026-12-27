@@ -36,6 +36,9 @@ const NON_KERNEL_RELOAD_KEYS = new Set<keyof KernelSettings>([
   'subscription_user_agent',
   'test_url',
   'test_timeout_ms',
+  'test_mode',
+  'test_concurrency',
+  'group_test_urls',
   'system_proxy',
 ])
 

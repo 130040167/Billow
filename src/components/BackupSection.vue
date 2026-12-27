@@ -1320,8 +1320,8 @@ function backupTitle(item: RemoteBackup): string {
           </button>
         </div>
         <SettingsRow
-          :title="tr('备份加密')"
-          :description="t('backup.encrypt.hint')"
+          :title="tr('手动备份加密')"
+          :description="tr('同时作用于「本地导出」与「WebDAV 手动上传」；口令仅在本次会话内存中使用，与自动同步口令相互独立')"
           data-testid="backup-encrypt-row"
         >
           <Toggle
@@ -1576,9 +1576,14 @@ function backupTitle(item: RemoteBackup): string {
         </div>
 
         <div v-if="available && !editingAccount && !encryptEnabled" class="srow srow-info backup-feedback-row">
-          <p class="backup-note warn small" data-testid="webdav-plain-warning">
-            <Icon name="alert" :size="14" /><span>{{ t('backup.encrypt.plainWarning') }}</span>
-          </p>
+          <div class="backup-encrypt-inline">
+            <p class="backup-note warn small grow" data-testid="webdav-plain-warning">
+              <Icon name="alert" :size="14" /><span>{{ t('backup.encrypt.plainWarning') }} {{ tr('（受「手动备份加密」开关控制）') }}</span>
+            </p>
+            <button type="button" class="btn ghost sm" data-testid="webdav-enable-encrypt" @click="onToggleEncrypt(true)">
+              <Icon name="lock" :size="13" />{{ tr('开启加密') }}
+            </button>
+          </div>
         </div>
         <div v-else-if="available && !editingAccount && encryptEnabled" class="srow srow-info backup-feedback-row" data-testid="webdav-encrypt-status">
           <div v-if="webdavEncryptError || encryptValidationError" class="backup-encrypt-inline">
@@ -1592,7 +1597,7 @@ function backupTitle(item: RemoteBackup): string {
           <div v-else class="backup-encrypt-inline">
             <p class="backup-note small muted grow">
               <Icon name="lock" :size="14" />
-              <span>{{ encryptPassphraseReady ? tr('已开启备份加密，上传时将使用上方口令加密') : tr('已开启备份加密，请先在上方填写并确认口令') }}</span>
+              <span>{{ encryptPassphraseReady ? tr('手动上传已启用加密（共用「手动备份加密」口令，与自动同步口令独立）') : tr('手动上传已启用加密，请先在「手动备份加密」处填写并确认口令') }}</span>
             </p>
             <button v-if="!encryptPassphraseReady" type="button" class="btn ghost sm" data-testid="webdav-focus-passphrase" @click="focusPassphraseInput">
               {{ tr('填写口令') }}
@@ -1839,7 +1844,7 @@ function backupTitle(item: RemoteBackup): string {
 
             <SettingsRow
               :title="tr('加密自动同步')"
-              :description="secretStoreDescription"
+              :description="`${secretStoreDescription} · ${tr('独立于手动备份加密口令')}`"
               :badge="secretStoreBadge"
               :stacked="compact"
               data-testid="webdav-sync-encrypt-row"

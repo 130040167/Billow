@@ -366,10 +366,10 @@ const uwpOpen = ref(false)
             </div>
           </SettingsRow>
         </SettingsSection>
-
-        <ResetSection name="proxy" :title="tr('恢复系统代理默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetProxy" />
       </div>
     </div>
+
+    <ResetSection name="proxy" :title="tr('恢复系统代理默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetProxy" />
 
     <EditorDialog
       :open="pacOpen"
@@ -499,7 +499,7 @@ const uwpOpen = ref(false)
   padding: 7px 10px;
   border-radius: var(--radius-control);
   background: var(--sunken);
-  border: 1px solid var(--border);
+  border: 0;
   overflow-wrap: anywhere;
   user-select: text;
 }

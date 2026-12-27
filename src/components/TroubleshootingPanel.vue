@@ -31,7 +31,7 @@ function progressOf(store: Store): Progress {
 </script>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineComponent, h, onBeforeUnmount, ref, watch } from 'vue'
 import { formatClock } from '../lib/format'
 import { tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
@@ -59,12 +59,34 @@ import { useRunFocus } from './network-check/keepFocus'
  * state as soon as it opens; one click then checks DNS, the exit and the
  * services. It never switches nodes or changes settings.
  */
+const props = withDefaults(defineProps<{ embedded?: boolean }>(), { embedded: false })
 const store = useStore()
 const server = useServerMode()
 const snap = store.snapshot
 const state = progressOf(store)
-const opened = ref(false)
+const opened = ref(props.embedded)
 const root = ref<HTMLElement | null>(null)
+
+const PanelShell = defineComponent({
+  setup(_, { slots }) {
+    return () =>
+      props.embedded
+        ? h('div', { class: 'diag-embed-shell' }, [
+            slots.default?.(),
+            slots.footer ? h('footer', { class: 'diag-embed-footer' }, slots.footer()) : null,
+          ])
+        : h(
+            Modal,
+            {
+              open: opened.value,
+              title: tr('连接排障'),
+              detent: 'medium',
+              onClose: () => close(),
+            },
+            slots,
+          )
+  },
+})
 useRunFocus(root, () => state.running !== null)
 const inputError = ref('')
 
@@ -185,7 +207,7 @@ watch(canProbe, (ready) => {
 
 function close() {
   cancel()
-  opened.value = false
+  if (!props.embedded) opened.value = false
 }
 
 // Consume the initial request after the async chunk has loaded, then subsequent
@@ -247,7 +269,7 @@ function copy() {
 </script>
 
 <template>
-  <Modal :open="opened" :title="tr('连接排障')" detent="medium" @close="close">
+  <PanelShell>
     <div ref="root" class="checks" data-testid="troubleshooting">
       <div class="conclusion" :class="report.conclusion.status" :data-status="report.conclusion.status" role="status" data-testid="trouble-conclusion">
         <span v-if="state.running" class="spinner sm" aria-hidden="true" />
@@ -291,7 +313,7 @@ function copy() {
         {{ hasFindings ? tr('重新检查') : tr('开始检查') }}
       </button>
     </template>
-  </Modal>
+  </PanelShell>
 </template>
 
 <style scoped>

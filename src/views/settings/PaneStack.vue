@@ -130,7 +130,7 @@ const PANES: Record<CategoryId, Component> = {
       <component :is="PANES[currentSubPane]" :compact="compact" />
     </div>
   </div>
-  <div v-else class="settings-pane settings-flat-stack">
+  <div v-else class="settings-pane settings-flat-stack" data-testid="settings-flat-stack">
     <div v-for="id in panes" :key="id" class="settings-pane-block" :data-pane="id">
       <header class="sgroup-head settings-stack-head">
         <h3>{{ paneOf(id).label() }}</h3>
@@ -139,3 +139,20 @@ const PANES: Record<CategoryId, Component> = {
     </div>
   </div>
 </template>
+
+<style scoped>
+.settings-flat-stack {
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--group-gap) + 6px);
+}
+.settings-pane-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.settings-stack-head {
+  padding-inline: 2px;
+}
+</style>

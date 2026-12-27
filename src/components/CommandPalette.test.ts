@@ -191,9 +191,11 @@ describe('CommandPalette', () => {
     online.wrapper.unmount()
   })
 
-  it('offers the service and leak checks while disconnected so the dialog can explain itself (R1, R2)', async () => {
+  it('offers the service and leak checks via search while disconnected so the dialog can explain itself (R1, R2)', async () => {
     const { wrapper } = mountPalette({ connected: false })
     await settle()
+    search('>检测')
+    await nextTick()
     const service = option('action:service-check')
     const leak = option('action:leak-test')
     expect(service?.textContent).toContain('服务可用性检测')
@@ -218,6 +220,8 @@ describe('CommandPalette', () => {
 
       await wrapper.find('[data-testid="open-palette"]').trigger('click')
       await flushPromises()
+      search('>泄漏')
+      await nextTick()
       option('action:leak-test')?.click()
       await nextTick()
       await vi.dynamicImportSettled()
@@ -251,10 +255,9 @@ describe('CommandPalette', () => {
     expect(document.activeElement).toBe(trigger)
   })
 
-  it('lists Tailscale and opens its workspace category directly (R6)', async () => {
+  it('lists Tailscale via search and opens its workspace category directly (R6, R8)', async () => {
     const { wrapper } = mountPalette()
     await settle()
-    expect(option('setting:tailscale')).not.toBeNull()
     search('Tailscale')
     await nextTick()
     expect(option('setting:tailscale')).not.toBeNull()
@@ -266,6 +269,8 @@ describe('CommandPalette', () => {
   it('names routing rules and snapshots the same as the Profiles entries, in both languages (R1)', async () => {
     const { wrapper } = mountPalette()
     await settle()
+    search('>')
+    await nextTick()
     const label = (key: string) => option(key)?.querySelector('.palette-label')?.textContent?.trim() ?? ''
     expect(label('action:visual-rules')).toContain('分流规则')
     expect(label('action:visual-rules')).not.toContain('可视化规则')
@@ -284,6 +289,8 @@ describe('CommandPalette', () => {
     try {
       const { wrapper: en } = mountPalette()
       await settle()
+      search('>')
+      await nextTick()
       expect(label('action:visual-rules')).toContain('Routing rules')
       expect(label('action:snapshots')).toContain('Snapshots')
       expect(label('action:snapshots')).not.toContain('Rollback')
@@ -293,13 +300,61 @@ describe('CommandPalette', () => {
     }
   })
 
+  it('searches fine-grained SETTINGS_INDEX rows with focus id and supports >/@/# prefixes (R7)', async () => {
+    const { wrapper } = mountPalette({
+      nodeCatalog: [
+        {
+          name: '节点选择',
+          kind: 'manual',
+          now: '香港 01',
+          sort: 'default',
+          group_type: 'select',
+          icon: null,
+          nodes: [{ name: '香港 01', delay_ms: 42, failed: false, selected: true, node_type: 'vless', tags: [] }],
+        },
+      ],
+    })
+    await settle()
+    // Empty query stays concise instead of dumping 55+ rows at once.
+    expect(document.body.querySelectorAll('.palette-option').length).toBeLessThan(35)
+
+    // Fine-grained SETTINGS_INDEX lookup with focus id.
+    search('#Kill Switch')
+    await nextTick()
+    const ks = option('setting-row:kill-switch')
+    expect(ks).not.toBeNull()
+    ks!.click()
+    expect(wrapper.emitted('open-settings')).toEqual([['tun', 'kill-switch']])
+
+    // Prefix @ filters to proxy groups & nodes only.
+    search('@香港')
+    await nextTick()
+    expect(option('node:节点选择:香港 01')).not.toBeNull()
+    expect(option('page:home')).toBeNull()
+
+    // Prefix > filters to actions only.
+    search('>日志')
+    await nextTick()
+    expect(option('action:open-logs')).not.toBeNull()
+    expect(option('page:logs')).toBeNull()
+    wrapper.unmount()
+
+    // Respects feature toggles (customNodesEnabled=false hides custom-nodes action).
+    const gated = mountPalette({ customNodesEnabled: false, tailscaleEnabled: false })
+    await settle()
+    search('>自建')
+    await nextTick()
+    expect(option('action:custom-nodes')).toBeNull()
+    gated.wrapper.unmount()
+  })
+
   it('opens a settings category through its own event', async () => {
     const { wrapper } = mountPalette()
     await settle()
     search('Fake-IP')
     await nextTick()
     press(document.body.querySelector('.palette-search input') ?? document, 'Enter')
-    expect(wrapper.emitted('open-settings')).toEqual([['dns']])
+    expect(wrapper.emitted('open-settings')?.[0]?.[0]).toBe('dns')
     wrapper.unmount()
   })
 
@@ -313,6 +368,8 @@ describe('CommandPalette', () => {
     expect(option('page:proxies')?.textContent).toContain('当前')
     expect(option('action:mode-rule')?.textContent).toContain('当前')
     expect(option('action:mode-global')?.textContent).toContain('Global')
+    search('>')
+    await nextTick()
     expect(option('action:copy-proxy-env')).not.toBeNull()
     expect(option('action:open-shortcuts')).not.toBeNull()
 
@@ -328,6 +385,8 @@ describe('CommandPalette', () => {
 
     const android = mountPalette({ platform: 'android' })
     await settle()
+    search('>')
+    await nextTick()
     expect(option('action:copy-proxy-env')).toBeNull()
     expect(option('action:open-shortcuts')).toBeNull()
     expect(option('action:toggle-system-proxy')).toBeNull()
@@ -403,10 +462,10 @@ describe('CommandPalette', () => {
     expect(option('action:toggle-system-proxy')?.textContent).toContain('关闭系统代理')
     expect(option('action:toggle-tun')?.textContent).toContain('开启 TUN 模式')
 
-    const input = search('备用')
+    search('备用')
     await nextTick()
     expect(option('profile:p2')).not.toBeNull()
-    press(input, 'Enter')
+    option('profile:p2')?.click()
     expect(wrapper.emitted('select-profile')).toEqual([['p2']])
 
     search('日本 02')
@@ -559,25 +618,34 @@ describe('CommandPalette', () => {
     blocked.wrapper.unmount()
   })
 
-  it('filters out the Android-only apps page on desktop and iOS, and hides toggle-sidebar in compact mode', async () => {
+  it('exposes apps workspace on desktop and Android while filtering it out on iOS and server mode, and hides toggle-sidebar in compact mode', async () => {
     localStorage.setItem('billow:palette-recent', JSON.stringify([{ kind: 'page', id: 'apps' }]))
 
     const desktop = mountPalette({ platform: 'desktop', compact: false })
     await settle()
-    expect(option('page:apps')).toBeNull()
-    expect(option('recent:page:apps')).toBeNull()
+    expect(option('page:apps')).not.toBeNull()
+    search('>')
+    await nextTick()
     expect(option('action:toggle-sidebar')).not.toBeNull()
     desktop.wrapper.unmount()
 
     const narrowDesktop = mountPalette({ platform: 'desktop', compact: true })
     await settle()
-    expect(option('page:apps')).toBeNull()
+    search('>')
+    await nextTick()
     expect(option('action:toggle-sidebar')).toBeNull()
     narrowDesktop.wrapper.unmount()
+
+    const server = mountPalette({ platform: 'desktop', serverMode: true })
+    await settle()
+    expect(option('page:apps')).toBeNull()
+    expect(option('recent:page:apps')).toBeNull()
+    server.wrapper.unmount()
 
     const ios = mountPalette({ platform: 'ios', compact: true })
     await settle()
     expect(option('page:apps')).toBeNull()
+    expect(option('recent:page:apps')).toBeNull()
     ios.wrapper.unmount()
 
     const android = mountPalette({ platform: 'android', compact: true })
@@ -633,6 +701,8 @@ describe('CommandPalette', () => {
 
     const { wrapper } = mountPalette({ connected: true, nodeCatalog: catalog })
     await settle()
+    search('>')
+    await nextTick()
 
     const expectedActions = [
       'visual-rules',
@@ -670,6 +740,8 @@ describe('CommandPalette', () => {
     // iOS cannot start a local probe kernel, so disconnected keeps the clear reason.
     const offlineIos = mountPalette({ connected: false, nodeCatalog: catalog, platform: 'ios' })
     await settle()
+    search('>')
+    await nextTick()
     const offlineTestGroup = option('action:test-active-group')
     expect(offlineTestGroup?.getAttribute('aria-disabled')).toBe('true')
     expect(offlineTestGroup?.textContent).toContain('连接后可测速')
@@ -680,6 +752,8 @@ describe('CommandPalette', () => {
     // Desktop/Android probe offline, so the action stays available.
     const offline = mountPalette({ connected: false, nodeCatalog: catalog })
     await settle()
+    search('>')
+    await nextTick()
     expect(option('action:test-active-group')?.getAttribute('aria-disabled')).not.toBe('true')
     offline.wrapper.unmount()
   })
@@ -735,6 +809,8 @@ describe('App command palette Ctrl+K toggle', () => {
     const run = async (id: string, ms = 100) => {
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))
       await settle()
+      search('>')
+      await nextTick()
       option(`action:${id}`)!.click()
       await vi.advanceTimersByTimeAsync(ms)
       await vi.dynamicImportSettled()

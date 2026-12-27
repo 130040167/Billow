@@ -1,24 +1,45 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, defineComponent, h, onBeforeUnmount, ref } from 'vue'
 import { t, tr } from '../lib/i18n'
 import { ipRiskLabel, ipTypeLabel } from '../lib/i18n/diagnostics'
 import { formatClock } from '../lib/format'
 import { useStore } from '../lib/store'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
+import Toggle from './Toggle.vue'
 import ConnectButton from './network-check/ConnectButton.vue'
 
 /**
- * In-place exit IP sheet (R7). Opens over the current page from Tools, the
- * command palette or the home row; it never navigates. It reuses the store's
- * exit IP state, so the home card and this sheet always agree.
+ * In-place exit IP sheet (R7, R8). Opens over the current page from Tools, the
+ * command palette or the home row; or embeds directly inside desktop Diagnostics.
  */
-const emit = defineEmits<{ close: [] }>()
+const props = withDefaults(defineProps<{ embedded?: boolean }>(), { embedded: false })
+const emit = defineEmits<{ close: []; openTool: [tool: 'service-check' | 'bandwidth-test'] }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 const info = computed(() => store.exitIp.value)
 const connected = computed(() => snap.value.connected)
 const detailsOn = computed(() => Boolean(store.app.value?.exit_ip_details))
+const detailsBusy = computed(() => Boolean(store.busy['pref:exitIpDetails']))
+
+const PanelShell = defineComponent({
+  setup(_, { slots }) {
+    return () =>
+      props.embedded
+        ? h('div', { class: 'diag-embed-shell' }, [
+            slots.default?.(),
+            slots.footer ? h('footer', { class: 'diag-embed-footer' }, slots.footer()) : null,
+          ])
+        : h(Modal, { open: true, title: t('exitIp.title'), detent: 'auto', onClose: () => emit('close') }, slots)
+  },
+})
+
+async function onToggleDetails(on: boolean) {
+  await store.setExitIpDetails(on)
+  if (on && connected.value && !store.exitIpBusy.value) {
+    void store.queryExitIp({ manual: true })
+  }
+}
 
 /** Regional indicator pair for an ISO country code; drawn by the system font, no network asset. */
 function countryFlag(code: string | undefined): string {
@@ -71,14 +92,18 @@ function requery() {
 }
 
 /** The other checks of this same exit; the sheet gives way to them. */
-function openTool(open: () => void) {
+function openTool(tool: 'service-check' | 'bandwidth-test', open: () => void) {
+  if (props.embedded) {
+    emit('openTool', tool)
+    return
+  }
   emit('close')
   open()
 }
 </script>
 
 <template>
-  <Modal :open="true" :title="t('exitIp.title')" detent="auto" @close="emit('close')">
+  <PanelShell>
     <div class="exit-sheet" data-testid="exit-ip-sheet">
       <template v-if="!connected">
         <div class="exit-sheet-offline" data-testid="exit-ip-sheet-offline">
@@ -132,11 +157,21 @@ function openTool(open: () => void) {
         <p v-if="store.exitIpError.value" class="field-error small exit-sheet-error" role="alert" data-testid="exit-ip-sheet-error">
           <Icon name="alert" :size="13" />{{ tr(store.exitIpError.value) }}
         </p>
+        <div v-if="store.app.value" class="exit-sheet-details-toggle" data-testid="exit-ip-details-inline">
+          <span class="small muted">{{ tr('显示 IP 类型与纯净度详情') }}</span>
+          <Toggle
+            :model-value="detailsOn"
+            :busy="detailsBusy"
+            :label="tr('显示 IP 类型与纯净度详情')"
+            data-testid="exit-ip-sheet-details-toggle"
+            @update:model-value="onToggleDetails"
+          />
+        </div>
         <div class="exit-sheet-next">
-          <button type="button" class="btn ghost sm" data-testid="exit-ip-sheet-check" @click="openTool(() => store.openNetworkCheck('services'))">
+          <button type="button" class="btn ghost sm" data-testid="exit-ip-sheet-check" @click="openTool('service-check', () => store.openNetworkCheck('services'))">
             <Icon name="shield" :size="14" />{{ tr('网络检测') }}
           </button>
-          <button type="button" class="btn ghost sm" data-testid="exit-ip-sheet-bandwidth" @click="openTool(() => store.openBandwidthTest())">
+          <button type="button" class="btn ghost sm" data-testid="exit-ip-sheet-bandwidth" @click="openTool('bandwidth-test', () => store.openBandwidthTest())">
             <Icon name="url-test" :size="14" />{{ tr('带宽测速') }}
           </button>
         </div>
@@ -165,7 +200,7 @@ function openTool(open: () => void) {
         {{ store.exitIpBusy.value ? t('exitIp.querying') : info ? tr('重新查询') : store.exitIpError.value ? t('exitIp.retry') : t('exitIp.query') }}
       </button>
     </template>
-  </Modal>
+  </PanelShell>
 </template>
 
 <style scoped>
@@ -303,6 +338,29 @@ function openTool(open: () => void) {
   flex-wrap: wrap;
   justify-content: center;
   gap: 8px;
+}
+.exit-sheet-details-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--separator);
+}
+.diag-embed-shell {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.diag-embed-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--separator);
 }
 .exit-sheet-loading {
   display: flex;

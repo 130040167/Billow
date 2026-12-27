@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineComponent, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
@@ -48,11 +48,46 @@ import { PROBE_SERVICES, type ExitIpInfo, type LeakCheck, type LeakCheckId } fro
  * nodes, and the DNS / IPv6 / WebRTC leak test. The last result of a target is
  * shown again on open; only a target without one is checked right away.
  */
-const emit = defineEmits<{ close: [] }>()
+const props = withDefaults(
+  defineProps<{
+    embedded?: boolean
+    initialTab?: NetworkCheckTab
+    hideTabs?: boolean
+  }>(),
+  { embedded: false, hideTabs: false },
+)
+const emit = defineEmits<{ close: []; openBandwidth: [node: string | null] }>()
 const store = useStore()
 
 const request = computed(() => store.networkCheck.value)
-const tab = ref<NetworkCheckTab>(request.value?.tab ?? 'services')
+const tab = ref<NetworkCheckTab>(props.initialTab ?? request.value?.tab ?? 'services')
+watch(
+  () => props.initialTab,
+  (next) => {
+    if (next) tab.value = next
+  },
+)
+
+const PanelShell = defineComponent({
+  setup(_, { slots }) {
+    return () =>
+      props.embedded
+        ? h('div', { class: 'diag-embed-shell' }, [
+            slots.default?.(),
+            slots.footer ? h('footer', { class: 'diag-embed-footer' }, slots.footer()) : null,
+          ])
+        : h(
+            Modal,
+            {
+              title: title.value,
+              wide: needsResultsSpace.value,
+              detent: needsResultsSpace.value ? 'tall' : 'auto',
+              onClose: () => close(),
+            },
+            slots,
+          )
+  },
+})
 const snap = store.snapshot
 const connected = computed(() => snap.value.connected)
 const nodes = computed(() => request.value?.nodes ?? [])
@@ -612,6 +647,10 @@ const pickable = computed(() => level.value?.node ?? (nodes.value.length === 1 ?
 const speedTarget = computed(() => pickable.value ?? (nodes.value.length ? undefined : null))
 function openSpeedTest() {
   const node = speedTarget.value
+  if (props.embedded) {
+    emit('openBandwidth', node ?? null)
+    return
+  }
   close()
   store.openBandwidthTest({ node, label: node })
 }
@@ -740,7 +779,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Modal :title="title" :wide="needsResultsSpace" :detent="needsResultsSpace ? 'tall' : 'auto'" @close="close">
+  <PanelShell>
     <div ref="root" class="netcheck" data-testid="network-check">
       <header v-if="level" class="netcheck-level">
         <button type="button" class="icon-btn" :aria-label="tr('返回')" :title="tr('返回')" data-page-back data-testid="network-check-back" @click="pages.back">
@@ -776,7 +815,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <Segmented v-if="!nodes.length" v-model="tab" :options="tabs" size="sm" block :label="tr('检测项目')" data-testid="network-check-tabs" />
+        <Segmented v-if="!nodes.length && !hideTabs" v-model="tab" :options="tabs" size="sm" block :label="tr('检测项目')" data-testid="network-check-tabs" />
 
         <div v-if="!connected" class="netcheck-offline" role="status" data-testid="network-check-offline">
           <Icon name="shield-alert" :size="18" />
@@ -941,5 +980,5 @@ onBeforeUnmount(() => {
       >{{ leakStarted || leakError ? tr('重新检测') : tr('开始检测') }}</button>
       <ConnectButton v-if="!connected" data-testid="network-check-connect" @leave="close" />
     </template>
-  </Modal>
+  </PanelShell>
 </template>

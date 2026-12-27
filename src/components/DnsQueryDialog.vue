@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineComponent, h, inject, onBeforeUnmount, ref, watch } from 'vue'
 import { tr } from '../lib/i18n'
 import { STORE, type DnsHistoryItem } from '../lib/store'
 import {
@@ -33,11 +33,33 @@ const props = withDefaults(
     initialName?: string | null
     /** Phones pick the record type from a bottom sheet and wrap controls cleanly. */
     compact?: boolean
+    /** Render inline inside desktop Diagnostics workbench without Modal shell (R7). */
+    embedded?: boolean
   }>(),
-  { open: true },
+  { open: true, embedded: false },
 )
 const emit = defineEmits<{ close: []; testRule: [target: string] }>()
 const store = inject(STORE, null)
+
+const PanelShell = defineComponent({
+  setup(_, { slots }) {
+    return () =>
+      props.embedded
+        ? h('div', { class: 'diag-embed-shell' }, slots.default?.())
+        : h(
+            Modal,
+            {
+              open: props.open,
+              title: tr('DNS 查询'),
+              subtitle: tr('使用内核当前生效的 DNS 配置解析'),
+              wide: mode.value === 'compare',
+              initialFocus: initialFocusTarget,
+              onClose: () => emit('close'),
+            },
+            slots,
+          )
+  },
+})
 
 const DNS_RCODES: Record<number, string> = {
   0: 'NOERROR',
@@ -130,10 +152,58 @@ const typeOptions = ['A', 'AAAA', DNS_ADDRESS_PAIR, ...DNS_QUERY_TYPES.filter((t
   (type) => ({ value: type, label: choiceLabel(type as DnsQueryChoice) }),
 )
 const blockedReason = computed(() => {
-  if (mode.value === 'compare') return null
-  return props.running ? null : tr('内核没有运行，连接后才能查询')
+  if (props.running) return null
+  if (mode.value === 'compare') {
+    return tr('当前未连接内核，对照模式中的代理 / 内核解析将不可用；连接后可完整对照')
+  }
+  return tr('内核没有运行，连接后才能查询')
 })
 const available = computed(() => (mode.value === 'compare' ? Boolean(compareFn.value) : props.running))
+
+/** Compact 2-column merged comparison when A+AAAA both return compare results (R7). */
+const mergedAddressCompare = computed(() => {
+  if (mode.value !== 'compare' || entries.value.length !== 2) return null
+  const [aEntry, aaaaEntry] = entries.value
+  if (!aEntry?.compare || !aaaaEntry?.compare || aEntry.failure || aaaaEntry.failure) return null
+  const combine = (side: 'direct' | 'proxy') => {
+    const aRes = aEntry.compare![side]
+    const aaaaRes = aaaaEntry.compare![side]
+    const answers = [
+      ...aRes.answers.map((answer) => ({
+        ...answer,
+        qtype: aEntry.qtype,
+        diff: isDiff(aEntry, { id: side, title: '', server: '', result: aRes }, answer.value),
+      })),
+      ...aaaaRes.answers.map((answer) => ({
+        ...answer,
+        qtype: aaaaEntry.qtype,
+        diff: isDiff(aaaaEntry, { id: side, title: '', server: '', result: aaaaRes }, answer.value),
+      })),
+    ]
+    const elapsedMs = Math.max(aRes.elapsed_ms, aaaaRes.elapsed_ms)
+    const errors = [aRes.error, aaaaRes.error].filter((e): e is string => Boolean(e))
+    return { answers, elapsedMs, error: errors[0] ?? null }
+  }
+  const vA = compareVerdict(aEntry.compare)
+  const v4 = compareVerdict(aaaaEntry.compare)
+  const verdict =
+    vA.tone === 'danger' || v4.tone === 'danger'
+      ? vA.tone === 'danger' ? vA : v4
+      : vA.tone === 'warn' || v4.tone === 'warn'
+        ? vA.tone === 'warn' ? vA : v4
+        : vA
+  return {
+    directServer: aEntry.compare.direct_server || aaaaEntry.compare.direct_server,
+    fakeIp: aEntry.compare.fake_ip_detected || aaaaEntry.compare.fake_ip_detected,
+    verdict,
+    summary:
+      aEntry.compare.differs || aaaaEntry.compare.differs
+        ? tr('A / AAAA 对照存在差异')
+        : tr('A / AAAA 对照结果一致'),
+    direct: combine('direct'),
+    proxy: combine('proxy'),
+  }
+})
 const history = computed<DnsHistoryItem[]>(() =>
   store ? store.dnsQueryHistory.value : localHistory.value,
 )
@@ -374,7 +444,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Modal :open="open" :title="tr('DNS 查询')" :subtitle="tr('使用内核当前生效的 DNS 配置解析')" :wide="mode === 'compare'" :initial-focus="initialFocusTarget" @close="emit('close')">
+  <PanelShell>
     <form class="dns-query" data-testid="dns-query-form" @submit.prevent="submit">
       <Segmented
         v-if="compareFn"
@@ -430,7 +500,7 @@ onBeforeUnmount(() => {
         />
       </div>
       <div v-if="blockedReason" class="dns-blocked">
-        <p class="muted small" role="status" data-testid="dns-query-blocked"><Icon name="info" :size="13" /> {{ blockedReason }}</p>
+        <p class="muted small" role="status" :data-testid="mode === 'compare' ? 'dns-compare-offline' : 'dns-query-blocked'"><Icon name="info" :size="13" /> {{ blockedReason }}</p>
         <ConnectButton v-if="store" class="sm" data-testid="dns-query-connect" @leave="emit('close')" />
       </div>
       <p v-if="inputError" class="field-error small" role="alert" data-testid="dns-query-input-error">
@@ -458,7 +528,84 @@ onBeforeUnmount(() => {
       </div>
 
       <section
+        v-if="mergedAddressCompare"
+        class="dns-query-result"
+        data-qtype="A+AAAA"
+        data-testid="dns-compare-merged"
+      >
+        <div class="dns-conclusion">
+          <span :class="mergedAddressCompare.verdict.tone ? ['tag', mergedAddressCompare.verdict.tone] : 'plain-tag'" :data-testid="mergedAddressCompare.verdict.testid">{{ mergedAddressCompare.verdict.label }}</span>
+          <span v-if="mergedAddressCompare.fakeIp" class="plain-tag" data-testid="dns-compare-fakeip">{{ tr('命中 FakeIP') }}</span>
+          <span class="small">A + AAAA · {{ mergedAddressCompare.summary }}</span>
+        </div>
+        <div class="dns-compare-grid" :class="{ compact }">
+          <div
+            v-for="side in [
+              { id: 'direct' as const, title: tr('直连解析'), server: mergedAddressCompare.directServer, data: mergedAddressCompare.direct },
+              { id: 'proxy' as const, title: tr('代理 / 内核解析'), server: '', data: mergedAddressCompare.proxy },
+            ]"
+            :key="side.id"
+            class="dns-compare-pane"
+            :data-testid="`dns-compare-${side.id}`"
+          >
+            <header class="dns-compare-pane-head">
+              <strong class="small">{{ side.title }}</strong>
+              <span v-if="side.server" class="muted small mono ellipsis" :title="side.server">{{ side.server }}</span>
+              <span class="muted small mono dns-compare-ms">{{ side.data.elapsedMs }} ms</span>
+            </header>
+            <table v-if="side.data.answers.length" class="report-table dns-query-table small">
+              <thead>
+                <tr>
+                  <th>{{ tr('类型') }}</th>
+                  <th>{{ tr('值') }}</th>
+                  <th class="num">TTL</th>
+                  <th><span class="sr-only">{{ tr('复制') }}</span></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="(answer, index) in side.data.answers"
+                  :key="`${answer.type}-${index}`"
+                  :class="{ 'is-diff': answer.diff }"
+                  :data-testid="`dns-compare-${side.id}-answer`"
+                >
+                  <td class="mono">{{ answer.type }}</td>
+                  <td class="mono value">
+                    {{ answer.value }}
+                    <span v-if="answer.diff" class="dns-only">{{ tr('仅此侧') }}</span>
+                  </td>
+                  <td class="mono num">{{ answer.ttl }} {{ tr('秒') }}</td>
+                  <td class="dns-copy">
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      :aria-label="`${tr('复制')} ${answer.value}`"
+                      data-testid="dns-copy-value"
+                      @click="copy(answer.value, `merged-${side.id}-${index}`, tr('已复制'))"
+                    >
+                      <Icon :name="copied === `merged-${side.id}-${index}` ? 'check' : 'copy'" :size="13" />
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <p v-else-if="side.data.error" class="field-error small" role="alert" data-testid="dns-query-error">
+              <Icon name="alert" :size="13" /> {{ tr(side.data.error) }}
+            </p>
+            <p v-else class="dns-query-empty muted small" data-testid="dns-query-empty">
+              <Icon name="info" :size="14" />
+              <span>{{ tr('查询成功（NOERROR），但没有返回 A / AAAA 记录。') }}</span>
+            </p>
+          </div>
+        </div>
+        <p v-if="mergedAddressCompare.fakeIp" class="muted small dns-note" data-testid="dns-fakeip-note">
+          {{ tr('FakeIP 是内核分配的虚拟地址，连接时再按域名解析真实地址，属正常现象。') }}
+        </p>
+      </section>
+
+      <section
         v-for="entry in entries"
+        v-else
         :key="entry.qtype"
         class="dns-query-result"
         :data-qtype="entry.qtype"
@@ -575,7 +722,6 @@ onBeforeUnmount(() => {
           <span class="dns-history-type mono muted">{{ choiceLabel(item.qtype) }}</span>
         </button>
       </div>
-      <p v-if="historyOpen" class="muted small dns-note">{{ tr('会话历史仅存于内存，重启后自动清空') }}</p>
     </section>
     <section v-else-if="!entries.length && !pending && available" class="dns-history" data-testid="dns-suggestions">
       <span class="muted small">{{ tr('常用域名') }}</span>
@@ -590,7 +736,7 @@ onBeforeUnmount(() => {
         ><span class="mono">{{ item }}</span></button>
       </div>
     </section>
-  </Modal>
+  </PanelShell>
 </template>
 
 <style scoped>

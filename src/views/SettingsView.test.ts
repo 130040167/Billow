@@ -35,9 +35,7 @@ describe('SettingsView & panes (T7)', () => {
       expect(kernel.text()).toContain('Rust 0.1.3')
       expect(kernel.text()).not.toContain('Mihomo')
 
-      await wrapper.get('[data-testid="open-backup"]').trigger('click')
-      await flushPromises()
-      await wrapper.get('[data-testid="subtab-about"]').trigger('click')
+      await wrapper.get('[data-testid="open-about"]').trigger('click')
       await flushPromises()
       const about = wrapper.get('[data-testid="settings-about"]')
       expect(about.text()).toContain('Billow Rust')
@@ -68,9 +66,7 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
       expect(wrapper.find('.settings-phone-head p').exists()).toBe(false)
 
-      await wrapper.get('[data-testid="open-backup"]').trigger('click')
-      await flushPromises()
-      await wrapper.get('[data-testid="subtab-about"]').trigger('click')
+      await wrapper.get('[data-testid="open-about"]').trigger('click')
       await flushPromises()
       const versions = wrapper.get('[data-testid="settings-about"] .about-hero-versions').text()
       expect(versions).toBe('v0.1.5')
@@ -196,12 +192,10 @@ describe('SettingsView & panes (T7)', () => {
     try {
       store.start()
       await flushPromises()
-      await wrapper.get('[data-testid="open-backup"]').trigger('click')
-      await flushPromises()
-      await wrapper.get('[data-testid="subtab-about"]').trigger('click')
+      await wrapper.get('[data-testid="open-about"]').trigger('click')
       await flushPromises()
 
-      // About lives as its own sub-tab under 备份与关于, separate from Backup.
+      // About lives as its own top-level category, separate from Backup (R7).
       expect(wrapper.findAll('.settings-pane').map((el) => el.attributes('data-pane'))).toEqual(['about'])
       expect(wrapper.find('[data-setting="backup-file"]').exists()).toBe(false)
 
@@ -802,11 +796,11 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
       expect(wrapper.find('[data-testid="wifi-ssid-item"][data-ssid="Office-WiFi"]').exists()).toBe(false)
 
-      // Turning off collapses back to single row and shows saved SSID count badge.
+      // Turning off collapses back to single row and shows saved rule count badge.
       await wrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
       await flushPromises()
       expect(wrapper.find('[data-testid="wifi-scene-ssids"]').exists()).toBe(false)
-      expect(wrapper.get('[data-testid="wifi-scene-row"]').text()).toContain('已保存 2 个')
+      expect(wrapper.get('[data-testid="wifi-scene-row"]').text()).toContain('已保存 1 条规则')
 
       // Enable allow_lan and open LAN proxy QR code modal on the same page.
       await wrapper.get('[data-setting="allow-lan"] [role="switch"]').trigger('click')
@@ -872,9 +866,7 @@ describe('SettingsView & panes (T7)', () => {
     try {
       deskStore.start()
       await flushPromises()
-      await deskWrapper.get('[data-testid="open-backup"]').trigger('click')
-      await flushPromises()
-      await deskWrapper.get('[data-testid="subtab-about"]').trigger('click')
+      await deskWrapper.get('[data-testid="open-about"]').trigger('click')
       await flushPromises()
 
       expect(deskWrapper.get('[data-testid="data-dir-row"]').attributes('data-setting')).toBe('data-dir')
@@ -930,9 +922,7 @@ describe('SettingsView & panes (T7)', () => {
       // AboutPane on Android shows copy-data-dir without desktop open-data-dir.
       await mobileWrapper.get('[data-testid="settings-back"]').trigger('click')
       await flushPromises()
-      await mobileWrapper.get('[data-testid="open-backup"]').trigger('click')
-      await flushPromises()
-      await mobileWrapper.get('[data-testid="subtab-about"]').trigger('click')
+      await mobileWrapper.get('[data-testid="open-about"]').trigger('click')
       await flushPromises()
       expect(mobileWrapper.find('[data-testid="open-data-dir"]').exists()).toBe(false)
       expect(mobileWrapper.find('[data-testid="copy-data-dir"]').exists()).toBe(true)
@@ -960,25 +950,21 @@ describe('SettingsView & panes (T7)', () => {
       const nav = wrapper.get('[data-testid="settings-tabs"]')
       expect(nav.element.tagName).toBe('NAV')
       expect(nav.classes()).toContain('settings-nav-bar')
-      const desktopTabs = nav.findAll('.settings-tab').map((el) => el.attributes('data-value'))
-      expect(desktopTabs).toEqual(['general', 'appearance', 'proxy', 'network', 'nodes', 'kernel', 'backup'])
-      expect(nav.findAll('.settings-tab').map((el) => el.text())).toEqual([
-        '通用', '外观与首页', '代理与接管', '网络与 DNS', '节点与订阅', '内核', '备份与关于',
+      const desktopTabs = nav.findAll('.settings-tab[data-value]').map((el) => el.attributes('data-value'))
+      expect(desktopTabs).toEqual(['general', 'appearance', 'proxy', 'network', 'nodes', 'kernel', 'backup', 'about'])
+      expect(nav.findAll('.settings-tab[data-value]').map((el) => el.text())).toEqual([
+        '通用', '外观与首页', '代理与接管', '网络与 DNS', '节点与订阅', '内核', '备份与同步', '关于',
       ])
       expect(wrapper.find('[data-testid="open-behavior"]').exists()).toBe(false)
       expect(wrapper.get('[data-testid="open-general"]').attributes('aria-current')).toBe('page')
       expect(nav.find('[data-testid="settings-overview"]').exists()).toBe(false)
 
-      // Appearance & Home hosts Appearance / Home & Stats as level-2 sub-tabs; General is a single page.
+      // Appearance & Home merges Appearance + Home & Stats onto a single flat scrollable stack (R7).
       expect(wrapper.find('[data-testid="settings-subtabs"]').exists()).toBe(false)
       await wrapper.get('[data-testid="open-appearance"]').trigger('click')
       await flushPromises()
-      expect(wrapper.findAll('[data-testid="settings-subtabs"] [role="tab"]').map((el) => el.attributes('data-subtab'))).toEqual([
-        'appearance', 'stats',
-      ])
+      expect(wrapper.find('[data-testid="settings-subtabs"]').exists()).toBe(false)
       expect(wrapper.find('[data-pane="appearance"]').exists()).toBe(true)
-      await wrapper.get('[data-testid="subtab-stats"]').trigger('click')
-      await flushPromises()
       expect(wrapper.find('[data-pane="stats"]').exists()).toBe(true)
 
       // Network & DNS hosts Network / DNS & Sniffing; nodes have their own category.
@@ -992,16 +978,12 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.find('.settings-category-head').exists()).toBe(false)
       expect(wrapper.findAll('.settings-pane .sgroup-head h3').map((el) => el.text())).not.toContain('节点与订阅')
 
-      // App update badge surfaces on both the top 备份与关于 tab and the 关于 sub-tab.
+      // App update badge surfaces on the standalone 关于 category tab (R7).
       store.appUpdate.offer.value = { version: '9.9.9', notes: '', url: '', pubDate: null, asset: null } as never
       await flushPromises()
-      expect(wrapper.get('[data-testid="open-backup"]').text()).toContain('更新')
-      await wrapper.get('[data-testid="open-backup"]').trigger('click')
+      expect(wrapper.get('[data-testid="open-about"]').text()).toContain('更新')
+      await wrapper.get('[data-testid="open-about"]').trigger('click')
       await flushPromises()
-      expect(wrapper.get('[data-testid="pane-status-about"]').text()).toBe('更新')
-      await wrapper.get('[data-testid="subtab-about"]').trigger('click')
-      await flushPromises()
-      expect(wrapper.find('[data-testid="pane-status-about"]').exists()).toBe(false)
       expect(wrapper.get('[data-testid="app-update-check-row"]').text()).toContain('9.9.9')
       store.appUpdate.offer.value = null
       await flushPromises()
@@ -1095,7 +1077,8 @@ describe('SettingsView & panes (T7)', () => {
       await new Promise((resolve) => requestAnimationFrame(resolve))
       await flushPromises()
       expect(wrapper.get('[data-testid="open-appearance"]').classes()).toContain('active')
-      expect(wrapper.get('[data-testid="subtab-appearance"]').attributes('aria-selected')).toBe('true')
+      // Searching a theme/palette item lands directly on the merged Appearance & Home stack.
+      expect(wrapper.find('[data-pane="appearance"]').exists()).toBe(true)
       expect(wrapper.get('[data-setting="palette"]').classes()).toContain('srow-flash')
     } finally {
       wrapper.unmount()
@@ -1119,7 +1102,7 @@ describe('SettingsView & panes (T7)', () => {
         ['open-tools'],
         ['open-network', 'open-nodes', 'open-apps'],
         ['open-general', 'open-appearance'],
-        ['open-kernel', 'open-backup'],
+        ['open-kernel', 'open-backup', 'open-about'],
       ])
       expect(androidWrapper.find('[data-testid="open-proxy"]').exists()).toBe(false)
       expect(androidWrapper.find('[data-testid="open-tailscale"]').exists()).toBe(false)
@@ -1356,7 +1339,7 @@ describe('SettingsView & panes (T7)', () => {
       }
       store.appUpdate.offer.value = { version: '9.9.9', notes: '', url: '', pubDate: null, asset: null } as never
       await flushPromises()
-      expect(wrapper.get('[data-testid="open-backup"] .srow-value').text()).toContain('更新')
+      expect(wrapper.get('[data-testid="open-about"] .srow-value').text()).toContain('更新')
       store.appUpdate.offer.value = null
 
       // Tool pages and traffic stats are one tap away on the root.
@@ -1403,14 +1386,14 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
       expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(false)
 
-      // Search from the root reaches a row on a sub page and highlights it.
+      // Search from the root reaches a row on a sub page and highlights it (merged appearance stack).
       await wrapper.get('[data-testid="settings-search"]').setValue('配色')
       await wrapper.get('[data-result="palette"]').trigger('click')
       await new Promise((resolve) => requestAnimationFrame(resolve))
       await flushPromises()
       expect(store.settingsTab.value).toBe('appearance')
       expect(wrapper.get('.settings-subhead h1').text()).toBe('外观与首页')
-      expect(wrapper.get('[data-testid="subtab-appearance"]').attributes('aria-selected')).toBe('true')
+      expect(wrapper.find('[data-testid="settings-subtabs"]').exists()).toBe(false)
       expect(wrapper.get('[data-setting="palette"]').classes()).toContain('srow-flash')
 
       // The VPN Kill Switch keeps its place in the Ports & LAN advanced fold (R10.1), with a plain name.
@@ -1659,7 +1642,7 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('configures desktop per-app/per-process split routing with running process picker, protection, and manual entry (R6)', async () => {
+  it('exposes desktop app split summary in TunPane and opens the dedicated AppsView workspace (R8)', async () => {
     const backend = createDemoBackend({ os: 'macos' })
     const splitSpy = vi.spyOn(backend, 'setDesktopAppSplit')
     const store = createStore(backend)
@@ -1675,50 +1658,15 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
 
       expect(wrapper.find('[data-testid="desktop-app-split-section"]').exists()).toBe(true)
+      // Cramped 220px inline picker is gone; TunPane links to the independent AppsView workspace.
+      expect(wrapper.find('[data-testid="desktop-app-split-picker"]').exists()).toBe(false)
       await wrapper.get('[data-testid="desktop-app-split-toggle"]').trigger('click')
       await vi.waitFor(() => {
         expect(splitSpy).toHaveBeenCalledWith(expect.objectContaining({ enabled: true, mode: 'exclude' }))
-        expect(wrapper.find('[data-testid="desktop-app-split-picker"]').exists()).toBe(true)
       })
-
-      // Protected processes (Billow / mihomo) are marked and disabled.
-      const billowBtn = wrapper.get('[data-testid="desktop-process-Billow"]')
-      expect(billowBtn.attributes('disabled')).toBeDefined()
-      expect(billowBtn.text()).toContain('已保护')
-
-      // A single field searches by name or path and also accepts manual entries.
-      const manualInput = wrapper.get('[data-testid="desktop-app-split-manual-input"]')
-      expect(wrapper.findAll('[data-testid="desktop-app-split-editor"] input')).toHaveLength(1)
-      for (const value of ['Billow', '/usr/local/bin/mihomo']) {
-        await manualInput.setValue(value)
-        expect(wrapper.get('[data-testid="desktop-app-split-add"]').attributes('disabled')).toBeDefined()
-        await wrapper.get('.app-split-manual').trigger('submit')
-        expect(splitSpy).toHaveBeenCalledTimes(1)
-      }
-      await manualInput.setValue('fire')
-      expect(wrapper.find('[data-testid="desktop-process-Code"]').exists()).toBe(false)
-      await wrapper.get('[data-testid="desktop-process-Firefox"]').trigger('click')
-      await vi.waitFor(() => {
-        expect(store.snapshot.value.settings.desktop_app_split.processes).toContain('Firefox')
-      })
-
-      // Manual input validates invalid characters and adds valid process path.
-      await manualInput.setValue('bad,name')
-      await wrapper.get('.app-split-manual').trigger('submit')
+      await wrapper.get('[data-testid="desktop-app-split-open"]').trigger('click')
       await flushPromises()
-      expect(wrapper.get('[data-testid="desktop-app-split-manual-error"]').text()).toContain('逗号')
-
-      await manualInput.setValue('/usr/local/bin/mytool')
-      await wrapper.get('.app-split-manual').trigger('submit')
-      await vi.waitFor(() => {
-        expect(store.snapshot.value.settings.desktop_app_split.processes).toContain('/usr/local/bin/mytool')
-      })
-
-      // Switching mode to include updates backend.
-      await wrapper.get('[data-testid="desktop-app-split-mode"] [data-value="include"]').trigger('click')
-      await vi.waitFor(() => {
-        expect(store.snapshot.value.settings.desktop_app_split.mode).toBe('include')
-      })
+      expect(store.page.value).toBe('apps')
     } finally {
       wrapper.unmount()
       store.stop()
@@ -1939,20 +1887,15 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.find('[data-testid="open-tailscale"]').exists()).toBe(false)
       expect(wrapper.get('[data-testid="tailscale-feature-toggle"]').attributes('aria-checked')).toBe('false')
 
-      // Searching MagicDNS / Tailscale while disabled redirects to and flashes the tailscale-feature switch with guidance.
+      // Searching MagicDNS / Tailscale while disabled auto-enables Tailscale and opens its workspace in one step (R8).
       await wrapper.get('[data-testid="settings-search"]').setValue('MagicDNS')
       await wrapper.get('[data-result="tailscale-routing"]').trigger('click')
       await new Promise((resolve) => requestAnimationFrame(resolve))
       await flushPromises()
-      expect(store.settingsTab.value).toBe('general')
-      expect(wrapper.get('[data-setting="tailscale-feature"]').classes()).toContain('srow-flash')
-      expect(store.toasts.value.some((toast) => toast.text.includes('Tailscale'))).toBe(true)
-
-      // Enable Tailscale toggle -> its tab appears immediately.
-      await wrapper.get('[data-testid="tailscale-feature-toggle"]').trigger('click')
-      await flushPromises()
       expect(store.tailscaleFeatureEnabled.value).toBe(true)
+      expect(store.settingsTab.value).toBe('tailscale')
       expect(wrapper.find('[data-testid="open-tailscale"]').exists()).toBe(true)
+      expect(wrapper.get('[data-setting="tailscale-routing"]').classes()).toContain('srow-flash')
 
       // Network & DNS keeps its two pages.
       await wrapper.get('[data-testid="open-network"]').trigger('click')
@@ -2182,6 +2125,209 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.get('.scroll-tabs').classes()).toContain('overflow-right')
     } finally {
       globalThis.ResizeObserver = OrigResizeObserver
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('configures R10 test mode, concurrency, and per-group URLs in NodesPane without triggering kernel reload', async () => {
+    const { classifySettingsEffect } = await import('../lib/settings/save')
+    const backend = createDemoBackend({ os: 'macos' })
+    const saveSpy = vi.spyOn(backend, 'saveSettings')
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      await store.connect()
+      await flushPromises()
+
+      // Verify NON_KERNEL_RELOAD_KEYS classifies R10 probe prefs as immediate (no kernel reload).
+      expect(classifySettingsEffect({ test_mode: 'tcping' }, store.snapshot.value)).toBe('immediate')
+      expect(classifySettingsEffect({ test_concurrency: 8 }, store.snapshot.value)).toBe('immediate')
+      expect(classifySettingsEffect({ group_test_urls: { '节点选择': 'https://example.com' } }, store.snapshot.value)).toBe('immediate')
+
+      await wrapper.get('[data-testid="open-nodes"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="test-mode-select"] [data-value="http_fallback_tcping"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(saveSpy).toHaveBeenCalledWith(expect.objectContaining({ test_mode: 'http_fallback_tcping' }))
+        expect(store.busy.settings).toBeFalsy()
+      })
+
+      const conc = wrapper.get('[data-testid="test-concurrency-input"]')
+      await conc.trigger('focus')
+      await conc.setValue('12')
+      await conc.trigger('blur')
+      await vi.waitFor(() => {
+        expect(saveSpy).toHaveBeenCalledWith(expect.objectContaining({ test_concurrency: 12 }))
+        expect(store.busy.settings).toBeFalsy()
+      })
+
+      await wrapper.get('[data-testid="open-group-test-urls"]').trigger('click')
+      await flushPromises()
+      const nameInput = document.body.querySelector<HTMLInputElement>('[data-testid="group-url-name-input"]')!
+      const urlInput = document.body.querySelector<HTMLInputElement>('[data-testid="group-url-value-input"]')!
+      nameInput.value = '节点选择'
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }))
+      urlInput.value = 'https://cp.cloudflare.com/generate_204'
+      urlInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await flushPromises()
+      document.body.querySelector<HTMLButtonElement>('[data-testid="save-group-test-urls"]')!.click()
+      await vi.waitFor(() => {
+        expect(saveSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            group_test_urls: { '节点选择': 'https://cp.cloudflare.com/generate_204' },
+          }),
+        )
+      })
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('supports R11 ordered multi-rule scenes, explicit rules:[] on last deletion, and iOS limitation notes', async () => {
+    const backend = createDemoBackend({ os: 'macos' })
+    const setWifiSpy = vi.spyOn(backend, 'setWifiSceneSettings')
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      await wrapper.get('[data-testid="open-network"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
+      await flushPromises()
+
+      // Create a custom ordered scene rule.
+      await wrapper.get('[data-testid="wifi-scene-rule-add"]').trigger('click')
+      await flushPromises()
+      const nameEl = document.body.querySelector<HTMLInputElement>('[data-testid="scene-rule-name"]')!
+      const ssidEl = document.body.querySelector<HTMLInputElement>('[data-testid="scene-rule-ssid-input"]')!
+      nameEl.value = '公司网络'
+      nameEl.dispatchEvent(new Event('input', { bubbles: true }))
+      ssidEl.value = 'Corp-WiFi'
+      ssidEl.dispatchEvent(new Event('input', { bubbles: true }))
+      document.body.querySelector<HTMLButtonElement>('[data-testid="wifi-scene-rule-save"]')!.click()
+      await flushPromises()
+      expect(wrapper.findAll('[data-testid="wifi-scene-rule-item"]')).toHaveLength(1)
+
+      // Deleting the last rule explicitly passes `rules: []`.
+      setWifiSpy.mockClear()
+      await wrapper.get('[data-testid="wifi-scene-rule-delete"]').trigger('click')
+      await flushPromises()
+      expect(setWifiSpy).toHaveBeenCalledWith(expect.objectContaining({ rules: [] }))
+      expect(wrapper.findAll('[data-testid="wifi-scene-rule-item"]')).toHaveLength(0)
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+
+    // iOS faithfully displays platform limitation_note and hides multi-rule editor.
+    const iosBackend = createDemoBackend({ os: 'ios' })
+    const iosStore = createStore(iosBackend)
+    const iosWrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: true },
+      global: { provide: { [STORE]: iosStore } },
+    })
+    try {
+      iosStore.start()
+      await flushPromises()
+      await iosWrapper.get('[data-testid="open-network"]').trigger('click')
+      await flushPromises()
+      await iosWrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
+      await flushPromises()
+      expect(iosWrapper.find('[data-testid="wifi-scene-rules"]').exists()).toBe(false)
+      expect(iosWrapper.get('[data-testid="wifi-scene-limitation"]').text()).toContain('NEOnDemandRule')
+    } finally {
+      iosWrapper.unmount()
+      iosStore.stop()
+    }
+  })
+
+  it('enforces R12 external controller LAN secret validation and copies Zashboard link in KernelPane', async () => {
+    const backend = createDemoBackend({ os: 'macos' })
+    const store = createStore(backend)
+    const copySpy = vi.spyOn(store, 'copyText').mockResolvedValue(true)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      await wrapper.get('[data-testid="open-kernel"]').trigger('click')
+      await flushPromises()
+
+      // Default off.
+      expect(wrapper.find('[data-testid="external-controller-editor"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="external-controller-toggle"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="external-controller-editor"]').exists()).toBe(true)
+        expect(store.busy.settings).toBeFalsy()
+      })
+
+      // Switching to 0.0.0.0 without Secret shows LAN warning and blocks saving with empty secret.
+      await wrapper.get('[data-testid="external-controller-bind"] [data-value="0.0.0.0"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="external-controller-lan-warning"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="external-controller-save"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="external-controller-error"]').text()).toContain('Secret')
+
+      // Generate secret, save, and copy Zashboard quick-connect link.
+      await wrapper.get('[data-testid="external-controller-generate-secret"]').trigger('click')
+      await wrapper.get('[data-testid="external-controller-save"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(store.snapshot.value.settings.external_controller?.bind).toBe('0.0.0.0')
+        expect(store.snapshot.value.settings.external_controller?.secret.length).toBeGreaterThan(0)
+      })
+
+      await wrapper.get('[data-testid="external-controller-copy-zashboard"]').trigger('click')
+      expect(copySpy).toHaveBeenCalledWith(expect.stringContaining('board.zash.run.place'), expect.any(String))
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('splits DnsPane advanced fold into semantic groups and removes command-box borders in ProxyPane/TunPane (R1, R7)', async () => {
+    const backend = createDemoBackend({ os: 'macos' })
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      store.openSettings('dns')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="dns-adv-group-upstream"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="dns-adv-group-fakeip"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="dns-adv-group-hosts"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="dns-adv-group-cache"]').exists()).toBe(true)
+      // ResetSection sits directly under .pane-root outside .settings-cols.
+      expect(wrapper.find('.settings-cols [data-testid="reset-dns"]').exists()).toBe(false)
+      expect(wrapper.find('.pane-root [data-testid="reset-dns"]').exists()).toBe(true)
+
+      const proxySrc = readFileSync(join(__dirname, 'settings/ProxyPane.vue'), 'utf8')
+      const tunSrc = readFileSync(join(__dirname, 'settings/TunPane.vue'), 'utf8')
+      expect(proxySrc).toMatch(/\.linux-wm-cmd\s*\{[^}]*border:\s*0;/)
+      expect(tunSrc).toMatch(/\.linux-tun-cmd\s*\{[^}]*border:\s*0;/)
+    } finally {
       wrapper.unmount()
       store.stop()
     }

@@ -5,6 +5,7 @@ import Icon from '../../components/Icon.vue'
 import Modal from '../../components/Modal.vue'
 import Segmented from '../../components/Segmented.vue'
 import SelectField from '../../components/SelectField.vue'
+import Toggle from '../../components/Toggle.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
 import { t, tr } from '../../lib/i18n'
@@ -12,7 +13,15 @@ import { formatBytes, formatKernelVersion } from '../../lib/format'
 import { useSettingsSave } from '../../lib/settings/save'
 import { useServerMode } from '../../lib/webSession'
 import { useStore } from '../../lib/store'
-import { emptySniffPorts, RUNTIME_LOG_LEVELS, type KernelChannel, type KernelEngine, type RuntimeLogLevel } from '../../lib/types'
+import {
+  defaultExternalController,
+  emptySniffPorts,
+  RUNTIME_LOG_LEVELS,
+  type ExternalControllerSettings,
+  type KernelChannel,
+  type KernelEngine,
+  type RuntimeLogLevel,
+} from '../../lib/types'
 
 defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -26,6 +35,130 @@ const serverEngines = [
   { id: 'rust', label: 'Rust' },
 ] as const
 const isMobile = computed(() => store.isAndroid.value || store.isIos.value)
+const showExternalController = computed(() => !isMobile.value || serverMode.value)
+
+// ── External Controller API (R12): default off with loopback isolation & mandatory secret for LAN.
+const extCtrl = computed<ExternalControllerSettings>(
+  () => current.value.external_controller ?? defaultExternalController(),
+)
+const extBind = ref(extCtrl.value.bind || '127.0.0.1')
+const extPort = ref(String(extCtrl.value.port || 9090))
+const extSecret = ref(extCtrl.value.secret || '')
+const extSecretVisible = ref(false)
+const extError = ref<string | null>(null)
+const extFocused = ref(false)
+
+watch(
+  extCtrl,
+  (next) => {
+    if (extFocused.value) return
+    extBind.value = next.bind || '127.0.0.1'
+    extPort.value = String(next.port || 9090)
+    extSecret.value = next.secret || ''
+  },
+  { deep: true },
+)
+
+const EXT_BIND_OPTIONS = computed(() => [
+  { id: '127.0.0.1', label: tr('仅本机（127.0.0.1）') },
+  { id: '0.0.0.0', label: tr('局域网（0.0.0.0）') },
+])
+
+function isLoopbackBind(addr: string): boolean {
+  const cleaned = addr.trim().toLowerCase()
+  return !cleaned || cleaned === '127.0.0.1' || cleaned === 'localhost' || cleaned === '::1' || cleaned === '[::1]'
+}
+
+const extIsLan = computed(() => !isLoopbackBind(extBind.value))
+const extDirty = computed(
+  () =>
+    extBind.value.trim() !== (extCtrl.value.bind || '127.0.0.1') ||
+    extPort.value.trim() !== String(extCtrl.value.port || 9090) ||
+    extSecret.value !== (extCtrl.value.secret || ''),
+)
+
+function generateExtSecret() {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+  const bytes = new Uint8Array(24)
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes)
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256)
+  }
+  extSecret.value = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('')
+  extSecretVisible.value = true
+  extError.value = null
+}
+
+function validateExtController(enabled: boolean): ExternalControllerSettings | null {
+  const bind = extBind.value.trim() || '127.0.0.1'
+  const rawPort = extPort.value.trim()
+  const port = Number(rawPort)
+  if (!/^\d+$/.test(rawPort) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    extError.value = tr('端口必须是 1–65535 的整数')
+    return null
+  }
+  const secret = extSecret.value.trim()
+  if (enabled && !isLoopbackBind(bind) && !secret) {
+    extError.value = tr('开放至局域网（非 127.0.0.1）时必须设置非空密钥 Secret')
+    return null
+  }
+  extError.value = null
+  return {
+    ...extCtrl.value,
+    enabled,
+    bind,
+    port,
+    secret,
+  }
+}
+
+async function toggleExternalController(enabled: boolean) {
+  const payload = validateExtController(enabled)
+  if (!payload) return
+  await save({ external_controller: payload }, { quiet: false })
+}
+
+async function saveExternalController() {
+  const payload = validateExtController(extCtrl.value.enabled)
+  if (!payload) return
+  await save({ external_controller: payload }, { quiet: false })
+}
+
+const extApiHost = computed(() => (extIsLan.value ? '127.0.0.1' : extCtrl.value.bind || '127.0.0.1'))
+const extApiUrl = computed(() => `http://${extApiHost.value}:${extCtrl.value.port || 9090}`)
+const zashboardUrl = computed(() => {
+  const params = new URLSearchParams({
+    http: 'true',
+    hostname: extApiHost.value,
+    port: String(extCtrl.value.port || 9090),
+    ...(extCtrl.value.secret ? { secret: extCtrl.value.secret } : {}),
+  })
+  return `https://board.zash.run.place/#/setup?${params.toString()}`
+})
+const metacubexdUrl = computed(() => {
+  const params = new URLSearchParams({
+    http: 'true',
+    hostname: extApiHost.value,
+    port: String(extCtrl.value.port || 9090),
+    ...(extCtrl.value.secret ? { secret: extCtrl.value.secret } : {}),
+  })
+  return `https://metacubex.github.io/metacubexd/#/setup?${params.toString()}`
+})
+
+async function copyExtApi() {
+  await store.copyText(extApiUrl.value, tr('已复制外置控制 API 地址'))
+}
+async function copyExtSecret() {
+  if (!extCtrl.value.secret) return
+  await store.copyText(extCtrl.value.secret, tr('已复制控制接口密钥'))
+}
+async function copyZashboardLink() {
+  await store.copyText(zashboardUrl.value, tr('已复制 Zashboard 快捷连接链接'))
+}
+async function copyMetaCubeXdLink() {
+  await store.copyText(metacubexdUrl.value, tr('已复制 MetaCubeXD 快捷连接链接'))
+}
 const activeEngine = computed<KernelEngine>(() => edition.value ?? snap.value.engine)
 const canUpdateMihomo = computed(() => !store.isIos.value && edition.value !== 'rust')
 const visibleIosEngines = computed(() => {
@@ -317,6 +450,133 @@ function resetOverrides() {
           />
         </SettingsRow>
       </SettingsSection>
+
+      <SettingsSection v-if="showExternalController" :aria-label="tr('外置控制接口')" data-testid="external-controller-section">
+        <SettingsRow
+          :title="tr('外置控制接口')"
+          :description="extCtrl.enabled ? tr('已开放控制端点（变更监听地址或端口需重启内核）') : tr('默认关闭且仅限内部回环；开启后可接入 Zashboard / MetaCubeXD 等面板')"
+          setting="external-controller"
+          data-testid="external-controller-row"
+        >
+          <Toggle
+            :model-value="extCtrl.enabled"
+            :busy="Boolean(store.busy.settings)"
+            :label="tr('启用外置控制接口')"
+            data-testid="external-controller-toggle"
+            @update:model-value="toggleExternalController"
+          />
+        </SettingsRow>
+
+        <template v-if="extCtrl.enabled">
+          <div class="srow srow-form ext-ctrl-form" data-testid="external-controller-editor">
+            <div class="ext-ctrl-field">
+              <span class="small muted">{{ tr('监听地址') }}</span>
+              <Segmented
+                :model-value="extIsLan ? '0.0.0.0' : '127.0.0.1'"
+                :options="EXT_BIND_OPTIONS"
+                size="sm"
+                :label="tr('外置控制监听地址')"
+                data-testid="external-controller-bind"
+                @update:model-value="(val) => { extBind = String(val); extError = null }"
+              />
+            </div>
+
+            <p v-if="extIsLan" class="ext-ctrl-warn small" role="note" data-testid="external-controller-lan-warning">
+              <Icon name="alert" :size="14" />
+              <span>{{ tr('绑定 0.0.0.0 会向局域网暴露控制 API，必须设置强密钥 Secret 以防止未授权访问。') }}</span>
+            </p>
+
+            <div class="ext-ctrl-grid">
+              <label class="field">
+                <span>{{ tr('端口') }}</span>
+                <input
+                  v-model="extPort"
+                  class="input sm mono"
+                  inputmode="numeric"
+                  placeholder="9090"
+                  :aria-label="tr('外置控制端口')"
+                  data-testid="external-controller-port"
+                  @focus="extFocused = true"
+                  @blur="extFocused = false"
+                  @input="extError = null"
+                />
+              </label>
+
+              <label class="field grow">
+                <span>{{ tr('访问密钥（Secret）') }}</span>
+                <div class="inline-field">
+                  <div class="input-with-action grow">
+                    <input
+                      v-model="extSecret"
+                      class="input sm mono"
+                      :type="extSecretVisible ? 'text' : 'password'"
+                      autocomplete="new-password"
+                      spellcheck="false"
+                      :placeholder="extIsLan ? tr('局域网监听必填') : tr('推荐设置密钥')"
+                      :aria-label="tr('访问密钥')"
+                      data-testid="external-controller-secret"
+                      @focus="extFocused = true"
+                      @blur="extFocused = false"
+                      @input="extError = null"
+                    />
+                    <button
+                      type="button"
+                      class="icon-btn xs"
+                      :aria-label="extSecretVisible ? tr('隐藏密钥') : tr('显示密钥')"
+                      @click="extSecretVisible = !extSecretVisible"
+                    >
+                      <Icon :name="extSecretVisible ? 'eye-off' : 'eye'" :size="14" />
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn ghost sm"
+                    data-testid="external-controller-generate-secret"
+                    @click="generateExtSecret"
+                  >
+                    {{ tr('生成') }}
+                  </button>
+                </div>
+              </label>
+            </div>
+
+            <p v-if="extError" class="field-error small" role="alert" data-testid="external-controller-error">
+              <Icon name="alert" :size="13" /><span>{{ extError }}</span>
+            </p>
+
+            <div class="ext-ctrl-actions">
+              <button
+                v-if="extDirty"
+                type="button"
+                class="btn primary sm"
+                :disabled="Boolean(store.busy.settings)"
+                data-testid="external-controller-save"
+                @click="saveExternalController"
+              >
+                {{ tr('保存配置') }}
+              </button>
+              <button type="button" class="btn ghost sm" data-testid="external-controller-copy-api" @click="copyExtApi">
+                <Icon name="copy" :size="13" />{{ tr('复制 API 地址') }}
+              </button>
+              <button
+                v-if="extCtrl.secret"
+                type="button"
+                class="btn ghost sm"
+                data-testid="external-controller-copy-secret"
+                @click="copyExtSecret"
+              >
+                <Icon name="copy" :size="13" />{{ tr('复制 Secret') }}
+              </button>
+              <button type="button" class="btn tonal sm" data-testid="external-controller-copy-zashboard" @click="copyZashboardLink">
+                <Icon name="copy" :size="13" />{{ tr('复制 Zashboard 链接') }}
+              </button>
+              <button type="button" class="btn ghost sm" data-testid="external-controller-copy-metacubexd" @click="copyMetaCubeXdLink">
+                <Icon name="copy" :size="13" />MetaCubeXD
+              </button>
+            </div>
+          </div>
+        </template>
+      </SettingsSection>
     </div>
     <div class="settings-col">
       <SettingsSection>
@@ -418,3 +678,42 @@ function resetOverrides() {
     </template>
   </Modal>
 </template>
+
+<style scoped>
+.ext-ctrl-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ext-ctrl-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+.ext-ctrl-warn {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  color: var(--fair-ink);
+}
+.ext-ctrl-warn > svg {
+  flex: none;
+  margin-top: 2px;
+}
+.ext-ctrl-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.ext-ctrl-grid > .field:first-child {
+  width: 110px;
+}
+.ext-ctrl-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+</style>

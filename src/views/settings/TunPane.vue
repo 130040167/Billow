@@ -9,7 +9,7 @@ import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
 import ResetSection from './ResetSection.vue'
 import KillSwitchRow from './KillSwitchRow.vue'
-import { locale, tr } from '../../lib/i18n'
+import { tr } from '../../lib/i18n'
 import { serviceFailure, serviceFailureText, serviceProgressText } from '../../lib/serviceRepair'
 import { listSummary, useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
@@ -18,15 +18,12 @@ import {
   defaultTun,
   isCidrEntry,
   type DesktopAppSplit,
-  type DesktopAppSplitMode,
-  type DesktopProcessList,
   type LinuxTunStatus,
   type TunSettings,
 } from '../../lib/types'
 
 defineProps<{ compact?: boolean }>()
 const store = useStore()
-const bi = (zh: string, en: string) => (locale.value === 'en' ? en : zh)
 const { current, save } = useSettingsSave()
 const snap = computed(() => store.snapshot.value)
 const tun = computed(() => current.value.tun)
@@ -39,69 +36,31 @@ function saveTun(patch: Partial<TunSettings>) {
   return save({ tun: { ...tun.value, ...patch } })
 }
 
-// ── Desktop per-app / per-process split routing (R6)
+// ── Desktop per-app / per-process split routing summary (R8: full editor moved to dedicated AppsView workspace)
 const desktopSplit = computed<DesktopAppSplit>(() => current.value.desktop_app_split ?? defaultDesktopAppSplit())
 const desktopSplitBusy = computed(() => Boolean(store.busy.desktopAppSplit) || busy.value)
-const processList = ref<DesktopProcessList | null>(null)
-const processLoading = ref(false)
-const processError = ref<string | null>(null)
-const processQuery = ref('')
-const manualProcessError = ref<string | null>(null)
-
-const SPLIT_MODES = computed<{ id: DesktopAppSplitMode; label: string }[]>(() => [
-  { id: 'exclude', label: tr('绕过选中应用') },
-  { id: 'include', label: tr('仅代理选中应用') },
-])
 
 const splitSupported = computed(() => {
   if (!showDesktopAppSplit.value) return false
   if (snap.value.packet_tunnel) return false
-  if (processList.value && !processList.value.supported) return false
   return true
 })
 
 const splitUnsupportedMessage = computed(() => {
-  if (snap.value.packet_tunnel || processList.value?.reason === 'sandbox') {
+  if (snap.value.packet_tunnel) {
     return tr('当前模式（macOS Packet Tunnel 沙盒）不支持按进程识别与分流')
   }
   return tr('当前平台不支持桌面进程分流')
 })
 
-const filteredProcesses = computed(() => {
-  const list = processList.value?.processes ?? []
-  const q = processQuery.value.trim().toLowerCase()
-  if (!q) return list
-  return list.filter(
-    (entry) => entry.name.toLowerCase().includes(q) || (entry.path ?? '').toLowerCase().includes(q),
-  )
+const splitSummaryValue = computed(() => {
+  if (!desktopSplit.value.enabled) return tr('已关闭')
+  const count = desktopSplit.value.processes.length
+  if (!count) return desktopSplit.value.mode === 'include' ? tr('仅代理（未选）') : tr('绕过（未选）')
+  return desktopSplit.value.mode === 'include'
+    ? tr('仅代理 {0} 项', { 0: count })
+    : tr('绕过 {0} 项', { 0: count })
 })
-
-// The same input filters running processes and accepts an exact name or path.
-// A protected process must remain unavailable when typed in full as well.
-const protectedInput = computed(() => {
-  const value = processQuery.value.trim().toLowerCase()
-  return Boolean(value && processList.value?.processes.some((proc) =>
-    proc.protected && (proc.name.toLowerCase() === value || proc.path?.toLowerCase() === value),
-  ))
-})
-const selectedProcessSet = computed(() => new Set(desktopSplit.value.processes.map((item) => item.toLowerCase())))
-
-function isProcessSelected(name: string): boolean {
-  return selectedProcessSet.value.has(name.toLowerCase())
-}
-
-async function refreshDesktopProcesses() {
-  if (!showDesktopAppSplit.value || processLoading.value) return
-  processLoading.value = true
-  processError.value = null
-  try {
-    processList.value = await store.listDesktopProcesses()
-  } catch (error) {
-    processError.value = error instanceof Error ? error.message : String(error)
-  } finally {
-    processLoading.value = false
-  }
-}
 
 async function updateDesktopSplit(patch: Partial<DesktopAppSplit>) {
   if (!splitSupported.value) return
@@ -117,54 +76,11 @@ async function updateDesktopSplit(patch: Partial<DesktopAppSplit>) {
 function toggleDesktopSplitEnabled(enabled: boolean) {
   if (!splitSupported.value) return
   void updateDesktopSplit({ enabled })
-  if (enabled && !processList.value) void refreshDesktopProcesses()
 }
 
-function toggleDiscoveredProcess(name: string, isProtected: boolean) {
-  if (isProtected || desktopSplitBusy.value) return
-  const lower = name.toLowerCase()
-  const next = isProcessSelected(name)
-    ? desktopSplit.value.processes.filter((item) => item.toLowerCase() !== lower)
-    : [...desktopSplit.value.processes, name]
-  void updateDesktopSplit({ processes: next })
+function openDesktopAppSplitWorkspace() {
+  store.go('apps')
 }
-
-function addManualProcess() {
-  if (desktopSplitBusy.value || protectedInput.value) return
-  const value = processQuery.value.trim()
-  if (!value) {
-    manualProcessError.value = tr('手动输入进程名或完整路径')
-    return
-  }
-  if (/[,()\r\n]/.test(value)) {
-    manualProcessError.value = bi('进程名称或路径不能包含逗号或括号', 'Process name or path cannot contain commas or parentheses')
-    return
-  }
-  if (isProcessSelected(value)) {
-    processQuery.value = ''
-    manualProcessError.value = null
-    return
-  }
-  manualProcessError.value = null
-  processQuery.value = ''
-  void updateDesktopSplit({ processes: [...desktopSplit.value.processes, value] })
-}
-
-function removeSplitProcess(target: string) {
-  if (desktopSplitBusy.value) return
-  const next = desktopSplit.value.processes.filter((item) => item !== target)
-  void updateDesktopSplit({ processes: next })
-}
-
-watch(
-  () => [showDesktopAppSplit.value, desktopSplit.value.enabled, snap.value.packet_tunnel] as const,
-  ([visible, enabled, packetTunnel]) => {
-    if (visible && enabled && !packetTunnel && !processList.value) {
-      void refreshDesktopProcesses()
-    }
-  },
-  { immediate: true },
-)
 
 const STACKS = computed(() => [
   { id: '' as TunSettings['stack'], label: tr('默认') },
@@ -939,23 +855,20 @@ watch(
         </SettingsSection>
 
         </template>
-
-        <!-- Right below the groups it resets; the protections and split routing after it are not touched. -->
-        <ResetSection name="tun" :title="tr('恢复 TUN 默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetTun" />
       </div>
       <div class="settings-col">
         <SettingsSection v-if="!isAppleTunnel" :title="tr('断网保护')" data-testid="kill-switch-section">
           <KillSwitchRow setting="kill-switch" />
         </SettingsSection>
 
-        <!-- Desktop per-app / per-process split routing (R6) -->
+        <!-- Desktop per-app / per-process split routing entry (R8: full editor lives in dedicated AppsView workspace) -->
         <SettingsSection
           v-if="showDesktopAppSplit"
           data-testid="desktop-app-split-section"
         >
           <SettingsRow
-            :title="tr('分应用 / 分进程分流')"
-            :description="splitSupported ? tr('自动排除 Billow 和内核进程，避免回环') : undefined"
+            :title="tr('应用分流')"
+            :description="splitSupported ? tr('按已安装应用、运行中进程或路径分流；自动排除 Billow 和内核进程') : undefined"
             setting="desktop-app-split"
             data-testid="desktop-app-split-row"
           >
@@ -973,118 +886,26 @@ watch(
             <Toggle
               :model-value="splitSupported && desktopSplit.enabled"
               :disabled="!splitSupported || desktopSplitBusy"
-              :label="tr('分应用 / 分进程分流')"
+              :label="tr('应用分流')"
               data-testid="desktop-app-split-toggle"
               @update:model-value="toggleDesktopSplitEnabled"
             />
           </SettingsRow>
-
-          <template v-if="splitSupported && desktopSplit.enabled">
-            <div class="srow srow-info app-split-panel" data-testid="desktop-app-split-editor">
-              <Segmented
-                :model-value="desktopSplit.mode"
-                :options="SPLIT_MODES"
-                size="sm"
-                :label="bi('分流模式', 'Split mode')"
-                :disabled="desktopSplitBusy"
-                data-testid="desktop-app-split-mode"
-                @update:model-value="(mode) => updateDesktopSplit({ mode })"
-              />
-              <div v-if="desktopSplit.processes.length" class="app-split-selected" data-testid="desktop-app-split-list">
-                <span
-                  v-for="proc in desktopSplit.processes"
-                  :key="proc"
-                  class="chip app-split-chip"
-                  data-testid="desktop-app-split-item"
-                  :data-process="proc"
-                >
-                  <span class="mono small ellipsis" :title="proc">{{ proc }}</span>
-                  <button
-                    type="button"
-                    class="icon-btn xs"
-                    :disabled="desktopSplitBusy"
-                    :aria-label="tr('删除 {0}', { 0: proc })"
-                    data-testid="desktop-app-split-remove"
-                    @click="removeSplitProcess(proc)"
-                  >
-                    <Icon name="x" :size="12" />
-                  </button>
-                </span>
-              </div>
-
-              <form class="app-split-manual" @submit.prevent="addManualProcess">
-                <input
-                  v-model="processQuery"
-                  class="input sm mono grow"
-                  type="search"
-                  spellcheck="false"
-                  :placeholder="tr('搜索进程或输入完整路径')"
-                  :aria-label="tr('搜索进程或输入完整路径')"
-                  :aria-invalid="manualProcessError ? 'true' : undefined"
-                  :aria-describedby="manualProcessError ? 'process-input-error' : undefined"
-                  :disabled="desktopSplitBusy"
-                  data-testid="desktop-app-split-manual-input"
-                  @input="manualProcessError = null"
-                />
-                <button
-                  type="submit"
-                  class="btn sm"
-                  :disabled="desktopSplitBusy || !processQuery.trim() || protectedInput || isProcessSelected(processQuery.trim())"
-                  data-testid="desktop-app-split-add"
-                >{{ tr('添加进程') }}</button>
-                <button
-                  type="button"
-                  class="icon-btn sm"
-                  :title="tr('刷新进程列表')"
-                  :aria-label="tr('刷新进程列表')"
-                  :disabled="processLoading || desktopSplitBusy"
-                  data-testid="desktop-app-split-refresh"
-                  @click="refreshDesktopProcesses"
-                >
-                  <Icon name="refresh" :size="15" :class="{ spin: processLoading }" />
-                </button>
-              </form>
-              <p v-if="manualProcessError" id="process-input-error" class="field-error small" role="alert" data-testid="desktop-app-split-manual-error">
-                <Icon name="alert" :size="13" /><span>{{ manualProcessError }}</span>
-              </p>
-
-              <div class="app-split-picker" data-testid="desktop-app-split-picker">
-                <p v-if="processError" class="field-error small" role="alert">
-                  <Icon name="alert" :size="13" /><span>{{ processError }}</span>
-                </p>
-                <ul v-else-if="filteredProcesses.length" class="app-split-proc-list" :aria-label="tr('选择运行中进程')">
-                  <li
-                    v-for="proc in filteredProcesses"
-                    :key="`${proc.name}|${proc.path ?? ''}`"
-                    class="app-split-proc-row"
-                  >
-                    <button
-                      type="button"
-                      class="app-split-proc-btn"
-                      :class="{ selected: isProcessSelected(proc.name), protected: proc.protected }"
-                      :disabled="proc.protected || desktopSplitBusy"
-                      :aria-pressed="isProcessSelected(proc.name)"
-                      :data-testid="`desktop-process-${proc.name}`"
-                      @click="toggleDiscoveredProcess(proc.name, proc.protected)"
-                    >
-                      <Icon v-if="isProcessSelected(proc.name)" name="check" :size="15" />
-                      <span class="app-split-proc-main">
-                        <span class="mono small ellipsis" :title="proc.name">{{ proc.name }}</span>
-                        <span v-if="proc.path" class="muted small ellipsis app-split-proc-path" :title="proc.path">{{ proc.path }}</span>
-                      </span>
-                      <span v-if="proc.protected" class="srow-badge" data-testid="desktop-process-protected">{{ tr('已保护') }}</span>
-                    </button>
-                  </li>
-                </ul>
-                <p v-else class="muted small">
-                  {{ processLoading ? tr('正在读取…') : bi('未找到匹配的运行中进程', 'No matching running processes found') }}
-                </p>
-              </div>
-            </div>
-          </template>
+          <SettingsRow
+            v-if="splitSupported"
+            nav
+            :title="tr('管理应用分流')"
+            :description="tr('在独立工作区选择已安装应用、运行中进程或手动添加路径规则')"
+            :value="splitSummaryValue"
+            data-testid="desktop-app-split-open"
+            @open="openDesktopAppSplitWorkspace"
+          />
         </SettingsSection>
       </div>
     </div>
+
+    <!-- Anchored uniformly at the bottom of the pane (R7). -->
+    <ResetSection name="tun" :title="tr('恢复 TUN 默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetTun" />
 
     <ListEditorDialog
       :open="Boolean(editor)"
@@ -1126,7 +947,7 @@ watch(
   padding: 6px 8px;
   border-radius: var(--radius-control);
   background: var(--sunken);
-  border: 1px solid var(--border);
+  border: 0;
   overflow-wrap: anywhere;
   user-select: text;
 }

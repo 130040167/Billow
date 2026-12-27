@@ -604,6 +604,7 @@ async function resetDns() {
           :summary="dnsAdvancedSummary"
           data-testid="dns-advanced"
         >
+          <div class="dns-adv-subhead" data-testid="dns-adv-group-upstream">{{ tr('上游与回退') }}</div>
           <SettingsRow
             v-for="list in SECONDARY_SERVER_LISTS"
             :key="list.key"
@@ -650,27 +651,9 @@ async function resetDns() {
               @update:model-value="(on) => saveDns({ direct_nameserver_follow_policy: on })"
             />
           </SettingsRow>
-          <SettingsRow :title="tr('使用 hosts')" setting="dns-use-hosts">
-            <Toggle :model-value="dns.use_hosts" :label="tr('使用 hosts')" :disabled="busy" @update:model-value="(on) => saveDns({ use_hosts: on })" />
-          </SettingsRow>
-          <SettingsRow :title="tr('读取系统 Hosts')" setting="dns-system-hosts">
-            <Toggle
-              :model-value="dns.use_system_hosts"
-              :label="tr('读取系统 Hosts')"
-              :disabled="busy"
-              data-testid="dns-system-hosts"
-              @update:model-value="(on) => saveDns({ use_system_hosts: on })"
-            />
-          </SettingsRow>
-          <SettingsRow
-            nav
-            :title="tr('自定义 Hosts')"
-            :value="hostsCount ? tr('{0} 条', { 0: hostsCount }) : tr('未设置')"
-            setting="dns-hosts"
-            data-testid="open-dns-hosts"
-            @open="openKv('hosts')"
-          />
+
           <template v-if="dns.enhanced_mode === 'fake-ip'">
+            <div class="dns-adv-subhead" data-testid="dns-adv-group-fakeip">Fake-IP</div>
             <SettingsRow :title="tr('Fake-IP 地址段')" :description="tr('虚拟地址池，不要与本地网络冲突')" setting="dns-fake-ip-range" :stacked="compact">
               <template #below>
                 <span v-if="rangeError" id="dns-range-error" class="field-error small" role="alert" data-testid="dns-range-error">
@@ -759,6 +742,30 @@ async function resetDns() {
               @open="openList(FAKE_IP_FILTER)"
             />
           </template>
+
+          <div class="dns-adv-subhead" data-testid="dns-adv-group-hosts">Hosts</div>
+          <SettingsRow :title="tr('使用 hosts')" setting="dns-use-hosts">
+            <Toggle :model-value="dns.use_hosts" :label="tr('使用 hosts')" :disabled="busy" @update:model-value="(on) => saveDns({ use_hosts: on })" />
+          </SettingsRow>
+          <SettingsRow :title="tr('读取系统 Hosts')" setting="dns-system-hosts">
+            <Toggle
+              :model-value="dns.use_system_hosts"
+              :label="tr('读取系统 Hosts')"
+              :disabled="busy"
+              data-testid="dns-system-hosts"
+              @update:model-value="(on) => saveDns({ use_system_hosts: on })"
+            />
+          </SettingsRow>
+          <SettingsRow
+            nav
+            :title="tr('自定义 Hosts')"
+            :value="hostsCount ? tr('{0} 条', { 0: hostsCount }) : tr('未设置')"
+            setting="dns-hosts"
+            data-testid="open-dns-hosts"
+            @open="openKv('hosts')"
+          />
+
+          <div class="dns-adv-subhead" data-testid="dns-adv-group-cache">{{ tr('缓存与监听') }}</div>
           <SettingsRow :title="tr('DNS 监听地址')" :description="tr('留空则只在内核内部处理，例如 127.0.0.1:1053')" setting="dns-listen" :stacked="compact">
             <template #below>
               <span v-if="listenError" id="dns-listen-error" class="field-error small" role="alert" data-testid="dns-listen-error">
@@ -810,8 +817,6 @@ async function resetDns() {
           </SettingsRow>
         </SettingsSection>
         </div>
-
-        <ResetSection name="dns" :title="tr('恢复 DNS 默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetDns" />
       </div>
       <div class="settings-col">
         <!-- Sniffing feeds domain-based rules the same way DNS does, so it lives on this page (R7). -->
@@ -828,6 +833,8 @@ async function resetDns() {
         </SettingsSection>
       </div>
     </div>
+
+    <ResetSection name="dns" :title="tr('恢复 DNS 默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetDns" />
 
     <ListEditorDialog
       :open="Boolean(activeList)"
@@ -1057,6 +1064,16 @@ async function resetDns() {
   display: flex;
   flex-direction: column;
   gap: var(--group-gap);
+}
+.dns-adv-subhead {
+  padding: 12px var(--row-pad-x) 4px;
+  font-size: var(--text-xs);
+  font-weight: 640;
+  color: var(--text-3);
+  letter-spacing: 0.02em;
+}
+.dns-adv-subhead:not(:first-of-type) {
+  border-top: 1px solid var(--separator);
 }
 .kv-toolbar {
   display: flex;

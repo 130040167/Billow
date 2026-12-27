@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import DailyBars from './DailyBars.vue'
 import EmptyState from './EmptyState.vue'
 import Icon from './Icon.vue'
@@ -53,9 +53,28 @@ import { useServerMode } from '../lib/webSession'
  * screen stays until the next range has arrived. Drill-downs are layers of the
  * same dialog, so Escape and the system back gesture leave them one at a time.
  */
+const props = withDefaults(defineProps<{ embedded?: boolean }>(), { embedded: false })
 const emit = defineEmits<{ close: [] }>()
 const store = useStore()
 const serverMode = useServerMode()
+
+const PanelShell = defineComponent({
+  setup(_, { slots }) {
+    return () =>
+      props.embedded
+        ? h('div', { class: 'diag-embed-shell' }, slots.default?.())
+        : h(
+            Modal,
+            {
+              title: t('traffic.title'),
+              wide: showHistory.value,
+              detent: showHistory.value ? 'tall' : 'auto',
+              onClose: () => emit('close'),
+            },
+            slots,
+          )
+  },
+})
 
 /** How often the running period is read again while the dialog is visible. */
 const REFRESH_MS = 10_000
@@ -639,7 +658,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Modal :title="t('traffic.title')" :wide="showHistory" :detent="showHistory ? 'tall' : 'auto'" @close="emit('close')">
+  <PanelShell>
     <div ref="root" class="traffic-stats" data-testid="traffic-stats">
       <EmptyState v-if="!shown && loadError" variant="error" :title="tr('没有读到流量统计')" :description="tr(loadError)" data-testid="traffic-error">
         <template #action>
@@ -861,7 +880,7 @@ onBeforeUnmount(() => {
         />
       </template>
     </div>
-  </Modal>
+  </PanelShell>
 
   <Modal :open="confirmingClear === 'all'" :title="t('traffic.clear')" detent="auto" @close="confirmingClear = false">
     <p class="small" data-testid="traffic-clear-confirm-box">{{ tr('将清除全部日期的流量历史，以及流量洞察的应用、域名和关联记录，不限于当前查看的范围。清除后无法恢复。') }}</p>

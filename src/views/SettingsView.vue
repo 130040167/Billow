@@ -170,7 +170,7 @@ function summary(id: CategoryId): string {
       if (ready === false) return tr('未安装')
       return version ? label + ' ' + version : label
     }
-    case 'backup':
+    case 'about':
       if (store.appUpdate.status.value === 'ready') return tr('更新已就绪')
       return store.appUpdate.needsAction.value ? tr('有可用更新') : ''
     default:
@@ -235,7 +235,7 @@ const resultGroups = computed(() => {
   }
   return groups
 })
-function pick(entry: SettingsEntry) {
+async function pick(entry: SettingsEntry) {
   query.value = ''
   subSearchOpen.value = false
   if (entry.opensNetworkCheck) {
@@ -243,10 +243,8 @@ function pick(entry: SettingsEntry) {
     return
   }
   if (!store.tailscaleFeatureEnabled.value && entry.tab === 'tailscale') {
-    store.settingsTab.value = 'general'
-    store.settingsFocus.value = 'tailscale-feature'
-    store.toast(entry.requires?.hint() ?? tr('请先开启「Tailscale」'), 'info')
-    return
+    await store.setTailscaleFeatureEnabled(true, { silent: true })
+    store.toast(tr('已开启 Tailscale 并进入设置'), 'info')
   }
   store.settingsTab.value = entry.tab
   store.settingsFocus.value = entry.id
@@ -478,7 +476,7 @@ const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
         >
           <Icon navigation :name="category.icon" :size="15" />
           <span class="settings-tab-label">{{ category.label() }}</span>
-          <span v-if="category.id === 'backup' && (searching || active.id !== 'backup') && store.appUpdate.needsAction.value" class="settings-update">
+          <span v-if="category.id === 'about' && (searching || active.id !== 'about') && store.appUpdate.needsAction.value" class="settings-update">
             {{ store.appUpdate.status.value === 'ready' ? tr('重启') : tr('更新') }}
           </span>
           <span
@@ -490,13 +488,14 @@ const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
         </button>
       </template>
       <button
-        v-if="store.isAndroid.value"
+        v-if="store.isAndroid.value || (!store.isIos.value && !webSession?.isServerMode.value)"
         type="button"
         class="settings-tab"
         data-testid="open-apps"
         @click="store.go('apps')"
       >
-        <span class="settings-tab-label">{{ tr('应用访问控制') }}</span>
+        <Icon navigation name="apps" :size="15" />
+        <span class="settings-tab-label">{{ store.isAndroid.value ? tr('应用访问控制') : tr('应用分流') }}</span>
       </button>
     </ScrollTabs>
 
@@ -552,7 +551,7 @@ const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
               <span
                 v-if="summary(category.id)"
                 class="srow-value"
-                :class="{ 'settings-update': category.id === 'backup', 'settings-alert': (category.id === 'kernel' && kernel.ready === false) || categoryState(category.id)?.warn }"
+                :class="{ 'settings-update': category.id === 'about', 'settings-alert': (category.id === 'kernel' && kernel.ready === false) || categoryState(category.id)?.warn }"
               >{{ summary(category.id) }}</span>
               <Icon name="chevron-right" :size="16" class="srow-chevron" />
             </button>

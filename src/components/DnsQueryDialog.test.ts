@@ -697,4 +697,44 @@ describe('DnsQueryDialog', () => {
     await flushPromises()
     expect(writeText).toHaveBeenCalledWith('198.18.0.9')
   })
+
+  it('shows offline notice in compare mode and merges A+AAAA comparison into a compact 2-column table (R7)', async () => {
+    const compare = vi.fn(async (name: string, qtype: DnsQueryType) => ({
+      name,
+      qtype,
+      direct: {
+        name,
+        qtype,
+        status: 0,
+        answers: [{ type: qtype, value: qtype === 'A' ? '1.2.3.4' : '2001:db8::1', ttl: 60 }],
+        elapsed_ms: 12,
+        error: null,
+      },
+      proxy: {
+        name,
+        qtype,
+        status: 0,
+        answers: [{ type: qtype, value: qtype === 'A' ? '5.6.7.8' : '2001:db8::2', ttl: 60 }],
+        elapsed_ms: 18,
+        error: null,
+      },
+      direct_server: '223.5.5.5:53',
+      differs: true,
+      fake_ip_detected: false,
+    }))
+    const query = vi.fn(answering())
+    mount(DnsQueryDialog, { attachTo: body(), props: { open: true, running: false, query, compare } })
+    await flushPromises()
+    find('[data-testid="dns-query-mode"] [data-value="compare"]')!.click()
+    await flushPromises()
+    expect(find('[data-testid="dns-compare-offline"]')).not.toBeNull()
+
+    await typeName('example.com')
+    await pickType('A+AAAA')
+    await flushPromises()
+    // Single compact merged comparison block with 2 tables (Direct + Proxy) instead of 4 stacked tables.
+    expect(find('[data-testid="dns-compare-merged"]')).not.toBeNull()
+    expect(document.body.querySelectorAll('.dns-query-table')).toHaveLength(2)
+    expect(document.body.textContent).not.toContain('重启后自动清空')
+  })
 })

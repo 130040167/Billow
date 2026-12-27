@@ -303,27 +303,19 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
   it.each([
     ['desktop', false],
     ['phone', true],
-  ])('keeps the kernel output level in ··· on %s, shows its value and leaves the view filter alone', async (_label, compact) => {
+  ])('exposes the kernel output level directly in the toolbar on %s and leaves the view filter alone (R6)', async (_label, compact) => {
     const { wrapper, store } = await mountPage(LogsView, { connected: true, compact })
-    expect(wrapper.get('.page-toolbar').text()).not.toContain('内核输出级别')
     await wrapper.get('.log-level-filter [data-value="info"]').trigger('click')
     const setLevel = vi.spyOn(store, 'setRuntimeLogLevel')
-    const openMenu = async () => {
-      await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
-      await flushPromises()
-      return document.body.querySelector<HTMLElement>('[data-testid="runtime-log-level-menu"]')!
-    }
-    const entry = await openMenu()
-    expect(entry.textContent).toContain('内核输出级别')
-    expect(entry.querySelector('.menu-badge')!.textContent).toBe('信息')
-    expect(document.body.querySelector('[role="menu"]')!.textContent).toContain('非筛选')
-    entry.click()
+    const select = wrapper.get('[data-testid="runtime-log-level-select"]')
+    expect(select.text()).toContain('信息')
+    await select.trigger('click')
     await flushPromises()
-    document.body.querySelector<HTMLElement>('[data-testid="runtime-log-level-option-warning"]')!.click()
+    document.body.querySelector<HTMLElement>('[data-option-value="warning"]')!.click()
     await settle(400)
     expect(setLevel).toHaveBeenCalledWith('warning')
-    expect(wrapper.get('.log-level-filter .segment.active').attributes('data-value')).toBe('info')
-    expect((await openMenu()).querySelector('.menu-badge')!.textContent).toBe('警告')
+    expect(wrapper.get('.log-level-filter [data-value="info"]').classes()).toContain('active')
+    expect(wrapper.get('[data-testid="runtime-log-level-select"]').text()).toContain('警告')
   })
 
   it('shows rule types, policies and log levels as text and colors only warnings and errors', async () => {
@@ -555,4 +547,41 @@ describe('Clash keywords keep their config spelling (R3)', () => {
       expect(copy.mock.calls[0]![0]).toContain('规则: IP-CIDR6 (2001:db8::/32)')
     })
   }
+})
+
+describe('AppsView desktop split workspace and Android anti-misclick (R7, R8)', () => {
+  it('provides an independent desktop app/process split workspace with installed apps and manual entry (R8)', async () => {
+    const { wrapper, backend } = await mountPage(AppsView, { connected: true, os: 'macos' })
+    const setSplit = vi.spyOn(backend, 'setDesktopAppSplit')
+    expect(wrapper.find('[data-testid="desktop-apps-workspace"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="desktop-app-split-scope"]').text()).toContain('TUN')
+
+    await wrapper.get('[data-testid="desktop-app-split-manual-input"]').setValue('curl')
+    await wrapper.get('[data-testid="desktop-app-split-add"]').trigger('submit')
+    await settle(200)
+    expect(setSplit).toHaveBeenCalledWith(expect.objectContaining({ enabled: true, processes: ['curl'] }))
+    expect(wrapper.find('[data-testid="desktop-app-split-item"][data-process="curl"]').exists()).toBe(true)
+
+    // Switch to installed apps tab (async cached scan)
+    await wrapper.get('[data-testid="desktop-app-split-source"] [data-value="installed"]').trigger('click')
+    await settle(200)
+    expect(wrapper.find('[data-testid="desktop-installed-apps-picker"]').exists()).toBe(true)
+  })
+
+  it('previews Android mode switches without immediately restarting VPN and offers quick presets (R7)', async () => {
+    const { wrapper, backend } = await mountPage(AppsView, { connected: true, os: 'android', compact: true })
+    const setRules = vi.spyOn(backend, 'setAppRules')
+    expect(wrapper.find('[data-testid="apps-presets"]').exists()).toBe(true)
+
+    // Switching mode tab must NOT immediately call setAppRules
+    await wrapper.get('[data-testid="apps-mode"] [data-value="include"]').trigger('click')
+    await settle(100)
+    expect(setRules).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="apps-mode-apply-bar"]').exists()).toBe(true)
+
+    // Confirming applies the mode switch
+    await wrapper.get('[data-testid="apps-mode-apply"]').trigger('click')
+    await settle(100)
+    expect(setRules).toHaveBeenCalledWith('include', expect.any(Array))
+  })
 })

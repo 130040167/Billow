@@ -3,10 +3,11 @@ import { computed, defineComponent, nextTick, ref, useId, watch, type PropType }
 import { autoTypeLabel, delayText, groupTypeLabel, isInfoNode, listedGroups, protocolLabel, protocolSearchTerms } from '../lib/format'
 import { t, tr } from '../lib/i18n'
 import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
+import { categoryOf, paneOf, searchSettings, SETTINGS_INDEX, type PlatformContext } from '../lib/settings/catalog'
 import { getFocusable, useFocusTrap } from '../lib/ui/focus'
 import { getShortcut, pageShortcutCombo, shortcutKeyLabel } from '../lib/ui/shortcuts'
 import { PAGES } from '../lib/store'
-import { DEFAULT_BANDWIDTH_MAX_BYTES, type NodeGroup, type ProfileItem } from '../lib/types'
+import { DEFAULT_BANDWIDTH_MAX_BYTES, type KernelEngine, type NodeGroup, type ProfileItem } from '../lib/types'
 import Icon from './Icon.vue'
 
 export interface PalettePage {
@@ -58,10 +59,21 @@ const props = withDefaults(
     /** Backend capability: a temporary probe kernel can test latency while disconnected. Null keeps the platform fallback. */
     offlineNodeTest?: boolean | null
     platform?: 'desktop' | 'android' | 'ios'
+    /** Feature visibility flags (R7, R8): hide disabled features from cluttering default results. */
+    tailscaleEnabled?: boolean
+    customNodesEnabled?: boolean
+    edition?: KernelEngine | null
+    debugLogging?: boolean
+    os?: 'macos' | 'windows' | 'linux' | null
   }>(),
   {
     open: true,
     offlineNodeTest: null,
+    tailscaleEnabled: true,
+    customNodesEnabled: true,
+    edition: null,
+    debugLogging: undefined,
+    os: null,
     pages: () =>
       PAGES.map((page) => ({ id: page.id, get label() { return page.label }, icon: page.icon })),
     settings: () => [
@@ -106,6 +118,10 @@ interface PaletteEntry {
   key: string
   kind: EntryKind
   id: string
+  /** Optional `data-setting` id to scroll to and highlight when opening settings (R7). */
+  focusId?: string
+  /** Settings catalog entries that launch NetworkCheckDialog directly instead of a settings row. */
+  opensNetworkCheck?: 'services' | 'leak'
   groupName?: string
   label: string
   icon?: string
@@ -124,16 +140,36 @@ const active = ref(0)
 const paletteKey = shortcutKeyLabel(getShortcut('palette').combo)
 const availablePages = computed(() =>
   props.pages.filter((page) => {
-    if (page.id === 'apps') return props.platform === 'android'
+    if (page.id === 'apps') {
+      if (props.platform === 'android') return true
+      // Desktop exposes the dedicated App Split workspace unless in server mode or packet tunnel sandbox (R8).
+      return props.platform === 'desktop' && !props.serverMode && !props.packetTunnel
+    }
     // Phones open these tools from Settings; the page exists only beside the sidebar.
     if (page.id === 'diagnostics') return !props.compact
     return true
   }),
 )
+const platformCtx = computed<PlatformContext>(() => ({
+  server: Boolean(props.serverMode),
+  android: props.platform === 'android',
+  ios: props.platform === 'ios',
+  packetTunnel: Boolean(props.packetTunnel),
+  windows: props.os === 'windows',
+  linux: props.os === 'linux',
+  mac: props.os === 'macos' || (props.platform === 'desktop' && !props.os),
+  compact: Boolean(props.compact),
+  edition: props.edition ?? null,
+  debugLogging: props.debugLogging,
+  tailscaleEnabled: Boolean(props.tailscaleEnabled),
+}))
 const settings = computed(() =>
-  props.settings.filter(
-    (item) => !(props.serverMode && item.id === 'proxy') && !((props.platform !== 'desktop' || props.packetTunnel) && (item.id === 'tun' || item.id === 'proxy')),
-  ),
+  props.settings.filter((item) => {
+    if (props.serverMode && item.id === 'proxy') return false
+    if ((props.platform !== 'desktop' || props.packetTunnel) && (item.id === 'tun' || item.id === 'proxy')) return false
+    if (!props.tailscaleEnabled && item.id === 'tailscale') return false
+    return true
+  }),
 )
 
 /** Config `hidden: true` groups are not offered here (R29). */
@@ -191,7 +227,9 @@ const defaultActions = computed<PaletteAction[]>(() => [
   { id: 'visual-rules', get label() { return tr('分流规则') }, icon: 'route', get hint() { return tr('可视化分流规则') } },
   { id: 'override-library', get label() { return tr('覆写库') }, icon: 'layers', hint: 'YAML / JS' },
   { id: 'snapshots', get label() { return tr('快照') }, icon: 'clock', get hint() { return tr('配置快照与回滚') } },
-  { id: 'custom-nodes', get label() { return tr('自建节点') }, icon: 'server', hint: 'VLESS / Trojan / SS' },
+  ...(props.customNodesEnabled === false
+    ? []
+    : [{ id: 'custom-nodes', get label() { return tr('自建节点') }, icon: 'server', hint: 'VLESS / Trojan / SS' }]),
   { id: 'rule-matcher', get label() { return tr('打开规则测试') }, icon: 'locate', hint: 'Rule Matcher' },
   {
     id: 'mode-rule',
@@ -308,8 +346,35 @@ const defaultActions = computed<PaletteAction[]>(() => [
   { id: 'open-logs', get label() { return tr('打开日志') }, icon: 'terminal' },
 ])
 
-const normalized = computed(() => query.value.trim().toLowerCase())
-const queryTokens = computed(() => splitQueryTokens(query.value))
+type PrefixScope = 'all' | 'action' | 'proxy' | 'setting'
+const parsedQuery = computed<{ scope: PrefixScope; text: string }>(() => {
+  const raw = query.value.trim()
+  if (raw.startsWith('>')) return { scope: 'action', text: raw.slice(1).trim() }
+  if (raw.startsWith('@')) return { scope: 'proxy', text: raw.slice(1).trim() }
+  if (raw.startsWith('#')) return { scope: 'setting', text: raw.slice(1).trim() }
+  return { scope: 'all', text: raw }
+})
+const prefixScope = computed(() => parsedQuery.value.scope)
+const cleanQuery = computed(() => parsedQuery.value.text)
+const normalized = computed(() => cleanQuery.value.toLowerCase())
+const queryTokens = computed(() => splitQueryTokens(cleanQuery.value))
+
+/** Concise high-frequency actions shown in the empty-query preview (R7). */
+const PREVIEW_ACTION_IDS = new Set([
+  'connect',
+  'disconnect',
+  'test-all',
+  'mode-rule',
+  'mode-global',
+  'toggle-system-proxy',
+  'toggle-tun',
+  'dns-query',
+  'traffic-stats',
+  'query-exit-ip',
+  'troubleshooting',
+])
+/** Concise settings categories shown in the empty-query preview (R7). */
+const PREVIEW_SETTING_IDS = new Set(['general', 'proxy', 'tun', 'network', 'dns', 'kernel'])
 
 const sidebarPageIds = PAGES.filter((page) => page.group === 'core' || page.group === 'tools').map((page) => page.id)
 function pageKeyHint(id: string): string | undefined {
@@ -436,6 +501,9 @@ const paletteResult = computed(() => {
     return { id: kind, label: title, entries }
   }
 
+  const scope = prefixScope.value
+  const isEmptyAll = scope === 'all' && !normalized.value
+
   const actionItems = (props.actions ?? defaultActions.value).filter(
     (item) => !(props.serverMode && ['toggle-system-proxy', 'copy-proxy-env'].includes(item.id))
       && !DESTRUCTIVE_ACTION.test(`${item.id} ${item.label}`),
@@ -450,8 +518,9 @@ const paletteResult = computed(() => {
   const quickEntries: PaletteEntry[] = []
   const profileEntries: PaletteEntry[] = []
   const proxyEntries: PaletteEntry[] = []
+  const fineSettingEntries: PaletteEntry[] = []
 
-  if (!normalized.value) {
+  if (isEmptyAll) {
     for (const rec of recentRecords.value) {
       const recentKey = `recent:${rec.kind}:${rec.id}${rec.groupName ? `:${rec.groupName}` : ''}`
       if (rec.kind === 'page') {
@@ -572,101 +641,164 @@ const paletteResult = computed(() => {
       })
     }
   } else {
-    for (const item of props.profiles) {
-      const itemHint = item.current ? tr('当前') : item.proxy_count ? tr('{0} 个节点', { 0: item.proxy_count }) : undefined
-      if (!matches(item.name, itemHint)) continue
-      profileEntries.push({
-        key: `profile:${item.id}`,
-        kind: 'profile',
-        id: item.id,
-        label: item.name,
-        icon: item.kind === 'local' ? 'file' : 'link',
-        hint: itemHint,
-        index: 0,
-      })
-    }
-
-    for (const group of visibleGroups) {
-      if (!matches(group.name, [groupTypeLabel(group), ...protocolSearchTerms(group.group_type)].join(' '))) continue
-      proxyEntries.push({
-        key: `group:${group.name}`,
-        kind: 'group',
-        id: group.name,
-        label: group.name,
-        icon: 'route',
-        hint: groupHint(group),
-        index: 0,
-      })
-    }
-
-    const primary = primaryManualGroup.value
-    // url-test / fallback come after select groups: picking there fixes the node (R28).
-    const manualGroups = [
-      ...(primary && primary.kind === 'manual' ? [primary] : []),
-      ...visibleGroups.filter((group) => group.kind === 'manual' && group.name !== primary?.name),
-      ...visibleGroups.filter((group) => group.pinnable),
-    ]
-    let added = 0
-    for (const targetGroup of manualGroups) {
-      for (const node of targetGroup.nodes) {
-        if (groupNames.has(node.name) || isInfoNode(node.name)) continue
-        const proto = protocolLabel(node.node_type)
-        const tagText = [targetGroup.name, ...protocolSearchTerms(node.node_type), ...node.tags].filter(Boolean).join(' ')
-        if (!matches(node.name, tagText)) continue
-        if (added >= MAX_NODE_RESULTS) {
-          nodeOverflowCount += 1
-          continue
-        }
-        const delay = props.connected ? delayText(node.delay_ms, node.failed) : ''
-        const pinned = targetGroup.pinnable && targetGroup.fixed === node.name
-        const pinOffline = targetGroup.pinnable && !props.kernelRunning
-        proxyEntries.push({
-          key: `node:${targetGroup.name}:${node.name}`,
-          kind: 'node',
-          id: node.name,
-          groupName: targetGroup.name,
-          label: node.name,
-          icon: 'globe',
-          hint: [targetGroup.name, pinned ? tr('已固定') : node.selected ? tr('当前') : delay || proto].filter(Boolean).join(' · '),
-          disabled: pinOffline || undefined,
-          reason: pinOffline ? tr('内核没有运行') : undefined,
+    if (scope === 'all') {
+      for (const item of props.profiles) {
+        const itemHint = item.current ? tr('当前') : item.proxy_count ? tr('{0} 个节点', { 0: item.proxy_count }) : undefined
+        if (!matches(item.name, itemHint)) continue
+        profileEntries.push({
+          key: `profile:${item.id}`,
+          kind: 'profile',
+          id: item.id,
+          label: item.name,
+          icon: item.kind === 'local' ? 'file' : 'link',
+          hint: itemHint,
           index: 0,
         })
-        added += 1
+      }
+    }
+
+    if (scope === 'all' || scope === 'proxy') {
+      for (const group of visibleGroups) {
+        if (normalized.value && !matches(group.name, [groupTypeLabel(group), ...protocolSearchTerms(group.group_type)].join(' '))) continue
+        proxyEntries.push({
+          key: `group:${group.name}`,
+          kind: 'group',
+          id: group.name,
+          label: group.name,
+          icon: 'route',
+          hint: groupHint(group),
+          index: 0,
+        })
+      }
+
+      const primary = primaryManualGroup.value
+      // url-test / fallback come after select groups: picking there fixes the node (R28).
+      const manualGroups = [
+        ...(primary && primary.kind === 'manual' ? [primary] : []),
+        ...visibleGroups.filter((group) => group.kind === 'manual' && group.name !== primary?.name),
+        ...visibleGroups.filter((group) => group.pinnable),
+      ]
+      let added = 0
+      for (const targetGroup of manualGroups) {
+        for (const node of targetGroup.nodes) {
+          if (groupNames.has(node.name) || isInfoNode(node.name)) continue
+          const proto = protocolLabel(node.node_type)
+          const tagText = [targetGroup.name, ...protocolSearchTerms(node.node_type), ...node.tags].filter(Boolean).join(' ')
+          if (normalized.value && !matches(node.name, tagText)) continue
+          if (added >= MAX_NODE_RESULTS) {
+            nodeOverflowCount += 1
+            continue
+          }
+          const delay = props.connected ? delayText(node.delay_ms, node.failed) : ''
+          const pinned = targetGroup.pinnable && targetGroup.fixed === node.name
+          const pinOffline = targetGroup.pinnable && !props.kernelRunning
+          proxyEntries.push({
+            key: `node:${targetGroup.name}:${node.name}`,
+            kind: 'node',
+            id: node.name,
+            groupName: targetGroup.name,
+            label: node.name,
+            icon: 'globe',
+            hint: [targetGroup.name, pinned ? tr('已固定') : node.selected ? tr('当前') : delay || proto].filter(Boolean).join(' · '),
+            disabled: pinOffline || undefined,
+            reason: pinOffline ? tr('内核没有运行') : undefined,
+            index: 0,
+          })
+          added += 1
+        }
+      }
+    }
+
+    if (scope === 'all' || scope === 'setting') {
+      const ctx = platformCtx.value
+      const catalogHits = normalized.value
+        ? searchSettings(cleanQuery.value, ctx)
+        : SETTINGS_INDEX.filter((entry) => {
+            const pane = paneOf(entry.tab)
+            if (pane.when && !pane.when(ctx)) return false
+            if (entry.when && !entry.when(ctx)) return false
+            if (!props.tailscaleEnabled && entry.tab === 'tailscale') return false
+            return true
+          }).slice(0, 24)
+      for (const entry of catalogHits) {
+        // Avoid shadowing direct diagnostic actions (e.g. `dns-query`) when searching across all scopes.
+        if (scope === 'all' && (entry.id === 'dns-query' || entry.opensNetworkCheck)) continue
+        const cat = categoryOf(entry.tab)
+        const desc = entry.description?.() ?? ''
+        fineSettingEntries.push({
+          key: `setting-row:${entry.id}`,
+          kind: 'setting',
+          id: entry.tab,
+          focusId: entry.id,
+          opensNetworkCheck: entry.opensNetworkCheck,
+          label: entry.title(),
+          icon: cat.icon,
+          hint: desc ? `${cat.label()} · ${desc}` : cat.label(),
+          index: 0,
+        })
       }
     }
   }
 
+  const pageSection =
+    scope === 'all'
+      ? build(
+          'page',
+          tr('页面'),
+          availablePages.value,
+          (item) => item.icon,
+          (item) => (props.currentPage && item.id === props.currentPage ? tr('当前') : pageKeyHint(item.id)),
+          () => false,
+          () => undefined,
+        )
+      : { id: 'page', label: tr('页面'), entries: [] }
+
+  const settingCategories =
+    scope === 'all' || scope === 'setting'
+      ? build(
+          'setting',
+          tr('设置'),
+          isEmptyAll ? settings.value.filter((item) => PREVIEW_SETTING_IDS.has(item.id)) : settings.value,
+          (item) => item.icon,
+          (item) => item.description,
+          () => false,
+          () => undefined,
+        )
+      : { id: 'setting', label: tr('设置'), entries: [] }
+
+  // Combine coarse setting categories with fine-grained SETTINGS_INDEX matches (R7).
+  const mergedSettingEntries = [...settingCategories.entries, ...fineSettingEntries]
+
+  const shownActions = isEmptyAll && !props.actions
+    ? actionItems.filter((item) => PREVIEW_ACTION_IDS.has(item.id))
+    : actionItems
+
+  const actionSection =
+    scope === 'all' || scope === 'action'
+      ? build(
+          'action',
+          isEmptyAll ? tr('常用动作') : tr('动作'),
+          shownActions,
+          (item) => item.icon,
+          (item) => item.hint,
+          (item) => Boolean(item.disabled),
+          (item) => item.reason,
+        )
+      : { id: 'action', label: tr('动作'), entries: [] }
+
   const sections = [
     { id: 'recent', get label() { return tr('最近使用') }, entries: recentEntries },
     { id: 'quick', get label() { return tr('快捷访问') }, entries: quickEntries },
-    build(
-      'page',
-      tr('页面'),
-      availablePages.value,
-      (item) => item.icon,
-      (item) => (props.currentPage && item.id === props.currentPage ? tr('当前') : pageKeyHint(item.id)),
-      () => false,
-      () => undefined,
-    ),
-    build(
-      'setting',
-      tr('设置'),
-      settings.value,
-      (item) => item.icon,
-      (item) => item.description,
-      () => false,
-      () => undefined,
-    ),
-    build(
-      'action',
-      tr('动作'),
-      actionItems,
-      (item) => item.icon,
-      (item) => item.hint,
-      (item) => Boolean(item.disabled),
-      (item) => item.reason,
-    ),
+    pageSection,
+    ...(isEmptyAll
+      ? [
+          { id: 'setting', label: tr('设置'), entries: mergedSettingEntries },
+          actionSection,
+        ]
+      : [
+          actionSection,
+          { id: 'setting', label: tr('设置'), entries: mergedSettingEntries },
+        ]),
     { id: 'profile', get label() { return tr('配置') }, entries: profileEntries },
     { id: 'proxy', get label() { return tr('代理组与节点') }, entries: proxyEntries },
   ].filter((group) => group.entries.length > 0)
@@ -722,10 +854,14 @@ function onKeydown(event: KeyboardEvent) {
 
 function choose(entry: PaletteEntry) {
   if (entry.disabled) return
-  recordRecent(entry)
-  if (entry.kind === 'page') emit('navigate', entry.id)
-  else if (entry.kind === 'setting') emit('open-settings', entry.id)
-  else if (entry.kind === 'profile') emit('select-profile', entry.id)
+  if (!entry.focusId) recordRecent(entry)
+  if (entry.opensNetworkCheck) {
+    emit('action', entry.opensNetworkCheck === 'services' ? 'service-check' : 'leak-test')
+  } else if (entry.kind === 'page') emit('navigate', entry.id)
+  else if (entry.kind === 'setting') {
+    if (entry.focusId) emit('open-settings', entry.id, entry.focusId)
+    else emit('open-settings', entry.id)
+  } else if (entry.kind === 'profile') emit('select-profile', entry.id)
   else if (entry.kind === 'group') emit('open-group', entry.id)
   else if (entry.kind === 'node' && entry.groupName) emit('select-node', entry.groupName, entry.id)
   else emit('action', entry.id)
@@ -817,7 +953,7 @@ function resolveInitialFocus(): HTMLElement | null {
               :aria-controls="listId"
               :aria-activedescendant="activeEntry?.key"
               :aria-label="tr('搜索命令')"
-              :placeholder="tr('搜索页面、设置、节点或动作')"
+              :placeholder="tr('搜索页面、设置、节点或动作（> 动作 / @ 节点 / # 设置）')"
               autocomplete="off"
               spellcheck="false"
               @input="active = 0"
@@ -858,7 +994,7 @@ function resolveInitialFocus(): HTMLElement | null {
               >
                 <Icon v-if="entry.icon" :name="entry.icon" :size="16" />
                 <span class="palette-label">
-                  <template v-for="(part, idx) in highlightTokens(entry.label, query)" :key="idx">
+                  <template v-for="(part, idx) in highlightTokens(entry.label, cleanQuery)" :key="idx">
                     <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
                   </template>
                 </span>
@@ -882,6 +1018,7 @@ function resolveInitialFocus(): HTMLElement | null {
           <footer class="palette-foot">
             <span>{{ tr('↑↓ 选择') }}</span>
             <span>{{ tr('Enter 执行') }}</span>
+            <span>{{ tr('> 动作 · @ 节点 · # 设置') }}</span>
             <span>{{ tr('Esc 关闭') }}</span>
           </footer>
         </section>

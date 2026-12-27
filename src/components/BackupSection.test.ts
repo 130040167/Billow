@@ -1184,4 +1184,21 @@ describe('BackupSection', () => {
     })
     expect(find('[data-testid="backup-restore-diff-error"]').textContent).toContain('差异预览读取失败')
   })
+
+  it('clarifies manual backup vs auto-sync encryption scope and offers quick enable on WebDAV (R7)', async () => {
+    await setup()
+    expect(find('[data-testid="backup-encrypt-row"]').textContent).toContain('本地导出')
+    expect(find('[data-testid="backup-encrypt-row"]').textContent).toContain('WebDAV 手动上传')
+    expect(find('[data-testid="backup-encrypt-row"]').textContent).toContain('自动同步')
+
+    await type('webdav-url', 'https://dav.example.com/billow')
+    await type('webdav-username', 'me')
+    await type('webdav-password', 'pw')
+    await click('webdav-test')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="webdav-enable-encrypt"]')).not.toBeNull()
+    })
+    await click('webdav-enable-encrypt')
+    expect(document.querySelector('[data-testid="backup-encrypt-fields"]')).not.toBeNull()
+  })
 })
