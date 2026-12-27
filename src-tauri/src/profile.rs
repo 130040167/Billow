@@ -12627,7 +12627,8 @@ impl ProfileBook {
     /// Only process engines with a local controller are supported; iOS packet
     /// tunnel and the Mac extension keep their existing connect-first behavior.
     pub(crate) fn supports_offline_node_test(&self) -> bool {
-        matches!(self.platform, ClientPlatform::Desktop | ClientPlatform::Android)
+        // The web server dispatches tests directly to an existing controller.
+        !self.headless && matches!(self.platform, ClientPlatform::Desktop | ClientPlatform::Android)
     }
 
     /// YAML for a throwaway latency-probe kernel: the target profile's config
@@ -12692,18 +12693,10 @@ impl ProfileBook {
             Value::String("external-controller".to_string()),
             Value::String(format!("127.0.0.1:{port}")),
         );
-        let secret = {
-            use std::hash::{BuildHasher, Hasher};
-            let state = std::collections::hash_map::RandomState::new();
-            let mut first = state.build_hasher();
-            first.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
-            first.write_u32(std::process::id());
-            let high = first.finish();
-            let mut second = state.build_hasher();
-            second.write_u64(high);
-            second.write_u32(port as u32);
-            format!("{high:016x}{:016x}", second.finish())
-        };
+        let mut token = [0u8; 32];
+        rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut token)
+            .map_err(|err| format!("无法初始化离线测速：{err}"))?;
+        let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
         map.insert(Value::String("secret".to_string()), Value::String(secret));
         serde_yaml::to_string(&value).map_err(|_| content_error())
     }
@@ -28388,7 +28381,7 @@ rules:
         assert!(controller.starts_with("127.0.0.1:"), "{controller}");
         assert_ne!(controller, "0.0.0.0:9090");
         let secret = probe["secret"].as_str().unwrap();
-        assert!(!secret.is_empty(), "probe controller must keep authentication enabled");
+        assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(secret).unwrap().len(), 32);
         for key in [
             "external-controller-tls",
             "external-controller-unix",
@@ -28449,6 +28442,9 @@ rules:
             book.set_platform(platform);
             assert_eq!(book.snapshot().offline_node_test, expected, "{platform:?}");
         }
+        book.set_platform(ClientPlatform::Desktop);
+        book.configure_server(None, None);
+        assert!(!book.snapshot().offline_node_test);
     }
 
     struct FakeRemoteText {

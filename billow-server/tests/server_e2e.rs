@@ -320,6 +320,14 @@ fn rpc(addr: SocketAddr, command: &str, args: Value) -> Value {
 }
 
 #[test]
+fn web_panel_requires_a_running_kernel_for_node_tests() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_guard, addr) = start_panel(dir.path(), &[]);
+    let state = rpc(addr, "profile_state", Value::Null);
+    assert_eq!(state["offline_node_test"], false);
+}
+
+#[test]
 fn lan_preferences_survive_restart_and_explicit_flags_override_them() {
     let dir = tempfile::tempdir().unwrap();
     let (guard, addr) = start_panel(dir.path(), &[]);
