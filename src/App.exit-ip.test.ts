@@ -229,26 +229,30 @@ describe('Exit IP lookup (R40)', () => {
     expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(false)
 
     store.go('diagnostics')
+    await vi.dynamicImportSettled()
     await flushPromises()
     expect(exitSpy).not.toHaveBeenCalled()
     await wrapper.get('[data-testid="tool-exit-ip"]').trigger('click')
+    await vi.dynamicImportSettled()
+    await flushPromises()
+    expect(exitSpy).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="exit-ip-sheet-refresh"]').trigger('click')
     await settle(600)
     expect(exitSpy).toHaveBeenCalledTimes(1)
-    expect(store.exitIpSheetOpen.value).toBe(true)
+    expect(wrapper.get('[data-testid="diagnostics-stage"]').text()).toContain('203.0.113.42')
     expect(wrapper.get('[data-testid="tool-exit-ip"]').text()).toContain('203.0.113.42')
 
     // Switching nodes marks it stale without an automatic query, and Home still shows nothing.
     void store.selectNode('节点选择', '日本 01')
     await settle(800)
-    expect(wrapper.get('[data-testid="tool-exit-ip-tag"]').text()).toBe('可能已过期')
-    store.closeExitIpSheet()
+    expect(wrapper.get('[data-testid="tool-exit-ip"]').text()).toContain('可能已过期')
     store.go('home')
     await settle(300)
     expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(false)
     expect(exitSpy).toHaveBeenCalledTimes(1)
   })
 
-  it('puts exit IP and traffic history together under 首页与统计 on desktop', async () => {
+  it('puts exit IP and traffic history together under 外观与首页 on desktop', async () => {
     const { wrapper } = await mountApp()
     const store = storeOf(wrapper)
     store.openSettings('stats')
@@ -257,7 +261,8 @@ describe('Exit IP lookup (R40)', () => {
     const network = wrapper.find('[data-testid="settings-network"]')
     expect(network.exists()).toBe(true)
     expect(wrapper.find('[data-testid="settings-tabs"] [aria-current="page"]').attributes('data-value')).toBe('appearance')
-    expect(wrapper.find('[data-testid="subtab-stats"]').attributes('aria-selected')).toBe('true')
+    // R7 merges appearance + stats into a single scrolling page with no redundant subtab.
+    expect(wrapper.find('[data-testid="subtab-stats"]').exists()).toBe(false)
     expect(wrapper.find('.settings-content').text()).toContain('首页与统计')
     const setting = network.find('[data-testid="auto-exit-ip-setting"]')
     expect(setting.text()).toContain('ip.sb')
@@ -282,8 +287,8 @@ describe('Exit IP lookup (R40)', () => {
     expect(wrapper.find('[data-testid="settings-network"]').exists()).toBe(false)
     await wrapper.find('[data-testid="open-appearance"]').trigger('click')
     await flushPromises()
-    await wrapper.find('[data-testid="subtab-stats"]').trigger('click')
-    await flushPromises()
+    // R7 merges appearance + stats into one scrolling page on phone too.
+    expect(wrapper.find('[data-testid="subtab-stats"]').exists()).toBe(false)
 
     const network = wrapper.find('[data-testid="settings-network"]')
     expect(network.exists()).toBe(true)

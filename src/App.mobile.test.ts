@@ -272,12 +272,10 @@ describe('phone layout', () => {
     expect(row.find('.srow-badge').exists()).toBe(false)
     expect(wrapper.get('[data-setting="test-timeout"] .srow-title').text()).toContain('毫秒')
 
-    // Update status sits in the about sub-tab under Backup & About.
+    // Update status sits in the independent About section (R7).
     await wrapper.find('[data-testid="settings-back"]').trigger('click')
     await flushPromises()
-    await wrapper.find('[data-testid="open-backup"]').trigger('click')
-    await flushPromises()
-    await wrapper.find('[data-testid="subtab-about"]').trigger('click')
+    await wrapper.find('[data-testid="open-about"]').trigger('click')
     await flushPromises()
     const about = wrapper.find('[data-testid="settings-about"]')
     expect(about.exists()).toBe(true)
@@ -555,9 +553,10 @@ describe('phone layout', () => {
     await flushPromises()
     const head = wrapper.get('[data-group-card="节点选择"] .group-head')
     const buttons = head.findAll('button')
-    // Toggle, pin to Home, and test.
-    expect(buttons).toHaveLength(3)
+    // Toggle, pin to Home, test, and group more-actions menu (R3).
+    expect(buttons).toHaveLength(4)
     expect(head.find('[data-testid="proxies-pin-group-节点选择"]').exists()).toBe(true)
+    expect(head.find('[data-testid="group-more-节点选择"]').exists()).toBe(true)
     for (const button of buttons) expect(button.findAll('button')).toHaveLength(0)
     expect(head.find('.group-toggle .group-icon').exists()).toBe(true)
     expect(head.find('.group-toggle .group-name strong').exists()).toBe(true)

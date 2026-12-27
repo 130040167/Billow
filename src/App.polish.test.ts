@@ -49,14 +49,19 @@ afterEach(() => {
 describe('UI/UX polish', () => {
   it('shows only measured delays and failures in home group rows', async () => {
     const { wrapper } = await mountApp()
-    const card = () => wrapper.find('[data-testid="groups-card"] [data-group="节点选择"]')
+    // R2: 节点选择 is the primary exit in hero-node-pill and is not duplicated in groups-card.
+    const primary = () => wrapper.find('[data-testid="hero-node-pill"]')
+    const card = () => wrapper.find('[data-testid="groups-card"] [data-group="流媒体"]')
+    expect(wrapper.find('[data-testid="groups-card"] [data-group="节点选择"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="groups-card"] [data-group="自动选择"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="groups-card"]').text()).not.toMatch(/select|url-test|fallback/)
     // Disconnected and untested rows never show a latency placeholder.
+    expect(primary().find('.home-node-delay').exists()).toBe(false)
     expect(card().find('[data-testid="home-group-delay"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="groups-card"] [data-testid="home-group-delay"]')).toHaveLength(0)
 
     await connect(wrapper)
+    expect(primary().find('.home-node-delay').exists()).toBe(false)
     expect(card().find('[data-testid="home-group-delay"]').exists()).toBe(false)
     const store = storeOf(wrapper)
     void store.testAll()
@@ -67,7 +72,7 @@ describe('UI/UX polish', () => {
     const result = store.testResults.value[now]
     const delay = result ? result.delay : node.delay_ms
     const failed = result ? result.failed : node.failed
-    const text = card().find('[data-testid="home-group-delay"]').text()
+    const text = primary().find('.home-node-delay').text()
     expect(text).toBe(failed ? '超时' : `${delay} ms`)
 
     // DIRECT targets have no latency to show (listed after expanding past the first five groups).
@@ -108,43 +113,31 @@ describe('UI/UX polish', () => {
     expect(wrapper.find('[data-testid="chart-collecting"]').exists()).toBe(false)
   })
 
-  it('R3: desktop proxy view controls live cleanly in toolbar and proxies-more menu with checked state', async () => {
+  it('R3: desktop proxy view controls live directly in toolbar with pressed/checked state', async () => {
     const { wrapper } = await mountApp()
     await openPage(wrapper, 'proxies')
-    expect(wrapper.find('[data-testid="locate-active-node"]').exists()).toBe(false)
-
-    const openMore = async () => {
-      await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
-      await flushPromises()
-    }
-
-    // Card and list view items live inside proxies-more menu with aria-checked state.
-    await openMore()
-    // Locating is the first entry (R3).
-    expect(wrapper.get('[role="menu"] [role="menuitem"]').attributes('data-testid')).toBe('locate-active-node')
+    // R3 promotes locate, expand/collapse all, and card/list view toggles directly to the desktop toolbar.
+    expect(wrapper.find('.proxies-toolbar [data-testid="locate-active-node"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="node-view-card"]').attributes('aria-checked')).toBe('true')
     expect(wrapper.get('[data-testid="node-view-list"]').attributes('aria-checked')).toBe('false')
     await wrapper.get('[data-testid="node-view-list"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('.nodes').classes()).toContain('list')
 
-    await openMore()
     expect(wrapper.get('[data-testid="node-view-list"]').attributes('aria-checked')).toBe('true')
     await wrapper.get('[data-testid="node-view-card"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('.nodes').classes()).not.toContain('list')
 
-    await openMore()
-    if (wrapper.get('[data-testid="toggle-all"]').text().includes('展开全部')) {
-      await wrapper.get('[data-testid="toggle-all"]').trigger('click')
+    const toggleAll = () => wrapper.get('.proxies-toolbar [data-testid="toggle-all"]')
+    if ((toggleAll().attributes('aria-label') ?? '').includes('展开全部')) {
+      await toggleAll().trigger('click')
       await flushPromises()
-      await openMore()
     }
-    expect(wrapper.get('[data-testid="toggle-all"]').text()).toContain('收起全部')
-    await wrapper.get('[data-testid="toggle-all"]').trigger('click')
+    expect(toggleAll().attributes('aria-label')).toContain('收起全部')
+    await toggleAll().trigger('click')
     await flushPromises()
-    await openMore()
-    expect(wrapper.get('[data-testid="toggle-all"]').text()).toContain('展开全部')
+    expect(toggleAll().attributes('aria-label')).toContain('展开全部')
   })
 
   it('R12: phones offer locate and view/expand controls in the proxies-more menu', async () => {
@@ -201,12 +194,12 @@ describe('UI/UX polish', () => {
     expect(wrapper.find('[data-group-card="自动选择"] [data-testid="group-strategy"]').text()).toContain('延迟最低')
     expect(wrapper.find('[data-group-card="自动选择"] [data-testid="node-rank"]').exists()).toBe(false)
 
-    // Choosing an auto entry makes home name the real server behind it.
+    // Choosing an auto entry makes home name the real server behind it (shown in primary hero-node-pill per R2).
     await wrapper.find('[data-group-card="节点选择"] [data-testid="node-select-自动选择"]').trigger('click')
     await settle(500)
     await openPage(wrapper, 'home')
     const autoNow = store.snapshot.value.node_catalog.find((group) => group.name === '自动选择')!.now
-    const now = wrapper.find('[data-group="节点选择"] [data-testid="home-group-now"]')
+    const now = wrapper.find('[data-testid="hero-node-pill"]')
     expect(now.find('.chain-via').text()).toBe('自动选择')
     expect(now.find('.chain-exit').text()).toBe(autoNow)
     expect(now.find('.chain').attributes('title')).toBe(`自动选择 → ${autoNow}`)
@@ -336,10 +329,12 @@ describe('UI/UX polish', () => {
     await more.trigger('click')
 
     // The header buttons own sorting; the duplicate switch is phone-only.
+    // R5 adds sortable Download and Upload byte columns (5 sortable headers total).
     expect(wrapper.find('[data-testid="connection-sort"]').exists()).toBe(false)
     const sortable = wrapper.findAll('.conn-table th[aria-sort]')
-    expect(sortable).toHaveLength(3)
-    expect(wrapper.findAll('.conn-table th').map((th) => th.text()).join()).not.toMatch(/下载|上传/)
+    expect(sortable).toHaveLength(5)
+    expect(wrapper.findAll('.conn-table th').map((th) => th.text()).join()).toContain('下载')
+    expect(wrapper.findAll('.conn-table th').map((th) => th.text()).join()).toContain('上传')
     const host = sortable[0]!
     await host.find('button').trigger('click')
     expect(host.attributes('aria-sort')).toBe('ascending')
@@ -373,7 +368,7 @@ describe('UI/UX polish', () => {
 
     await connect(wrapper)
     const button = () => wrapper.find('[data-testid="home-test-all"]')
-    const delay = () => wrapper.get('[data-testid="groups-card"] [data-group="节点选择"]').find('[data-testid="home-group-delay"]')
+    const delay = () => wrapper.get('[data-testid="hero-node-pill"]').find('.home-node-delay')
     expect(button().text()).toBe('测速')
     expect(delay().exists()).toBe(false)
 
@@ -453,7 +448,9 @@ describe('UI/UX polish', () => {
     await body().get('[data-menu-item="toggle"]').trigger('click')
     await settle(300)
     const disabled = wrapper.get('[data-rule-disabled="true"]')
-    expect(disabled.text()).toContain('重启后恢复')
+    // R1/R6 removes repetitive inline "临时，重启后恢复" copy; keeps concise 已禁用 badge with tooltip.
+    expect(disabled.find('[data-testid="rule-off-tag"]').text()).toBe('已禁用')
+    expect(disabled.find('[data-testid="rule-off-tag"]').attributes('title')).toContain('重启后恢复')
     const restore = disabled.get('[data-testid="rule-toggle"]')
     expect(restore.attributes('aria-label')).toContain('启用规则')
     await restore.trigger('click')
@@ -835,7 +832,7 @@ describe('UI/UX polish', () => {
       // Phone Home shows at most three capsules (no expand row), so pin both groups to bring them onto Home.
       storeOf(wrapper).setHomePinnedGroups(['节点选择', '漏网之鱼'])
       await flushPromises()
-      const primaryDelay = wrapper.find('[data-group="节点选择"] [data-testid="home-group-delay"]').text()
+      const primaryDelay = wrapper.find('[data-testid="hero-node-pill"] .home-node-delay').text()
       const nestedCard = wrapper.find('[data-group="漏网之鱼"]')
       expect(primaryDelay).toMatch(/^\d+ ms$/)
       expect(nestedCard.find('[data-testid="home-group-delay"]').text()).toBe(primaryDelay)
@@ -1044,8 +1041,9 @@ describe('UI/UX polish', () => {
       await flushPromises()
 
       expect(document.documentElement.getAttribute('data-col-resizing')).toBeNull()
-      expect(hostCol()).toContain('396px')
-      expect(JSON.parse(localStorage.getItem('billow:cols:connections') ?? '{}').host).toBe(396)
+      // Host column default width is 230px (R5 adds download/upload columns), +140px drag = 370px.
+      expect(hostCol()).toContain('370px')
+      expect(JSON.parse(localStorage.getItem('billow:cols:connections') ?? '{}').host).toBe(370)
 
       // Double-click resets the column back to its default (fluid) layout.
       await resizer.trigger('dblclick')
@@ -1123,8 +1121,7 @@ describe('UI/UX polish', () => {
       }
       await openPage(wrapper, 'profiles')
       await settle(200)
-      await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
-      await flushPromises()
+      // R4 promotes update-all-profiles directly to the top bar.
       await wrapper.get('[data-testid="update-all-profiles"]').trigger('click')
       await settle(2500)
       await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
@@ -1193,6 +1190,8 @@ describe('UI/UX polish', () => {
       expect(store.snapshot.value.node_catalog.find((g) => g.name === 'OpenAI')!.now).toBe('美国 02')
 
       await wrapper.find('[data-testid="open-palette"]').trigger('click')
+      await flushPromises()
+      await body().find('.palette-search input').setValue('>DNS')
       await flushPromises()
       await body().find('[data-command="action:flush-dns"]').trigger('click')
       await settle(300)
@@ -1646,8 +1645,8 @@ describe('UI/UX polish', () => {
       }
       expect(wrapper.find('[data-testid="proxy-region-filters"]').exists()).toBe(true)
 
-      // Explicit close button inside the drawer collapses quick filters while keeping group jump visible
-      await wrapper.find('[data-testid="close-proxy-filters"]').trigger('click')
+      // Toggling the filter button collapses quick filters while keeping group jump visible
+      await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
       await flushPromises()
       expect(wrapper.find('[data-testid="proxy-quick-filters"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
@@ -1799,21 +1798,18 @@ describe('UI/UX polish', () => {
       await wrapper.find('[data-testid="clear-search"]').trigger('click')
       await flushPromises()
 
-      // Desktop toolbar stays single-row with search and filter toggle; locate and expand/collapse all live in proxies-more menu.
+      // R3 surfaces locate, expand/collapse all, and view toggles directly in the desktop toolbar.
       expect(wrapper.find('.proxies-toolbar [data-testid="toggle-proxy-filters"]').exists()).toBe(true)
-      expect(wrapper.find('.proxies-toolbar [data-testid="locate-active-node"]').exists()).toBe(false)
-      await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
-      await flushPromises()
-      expect(wrapper.find('[data-testid="toggle-all"]').exists()).toBe(true)
-      await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
-      await flushPromises()
+      expect(wrapper.find('.proxies-toolbar [data-testid="locate-active-node"]').exists()).toBe(true)
+      expect(wrapper.find('.proxies-toolbar [data-testid="toggle-all"]').exists()).toBe(true)
 
-      // Group header places .group-chevron at the far right after group-test, and clicking it toggles expansion.
+      // Group header places .group-chevron at the far right inside .group-head-controls after group-test, and clicking it toggles expansion.
       const mediaHead = wrapper.find('[data-group-card="流媒体"] .group-head')
-      const children = [...mediaHead.element.children]
+      const controls = mediaHead.find('.group-head-controls')
+      const children = [...controls.element.children]
       const testIdx = children.findIndex((el) => el.getAttribute('data-testid') === 'test-group-流媒体')
       const chevronIdx = children.findIndex((el) => el.classList.contains('group-chevron'))
-      expect(testIdx).toBeGreaterThan(0)
+      expect(testIdx).toBeGreaterThan(-1)
       expect(chevronIdx).toBeGreaterThan(testIdx)
 
       const wasOpen = wrapper.find('[data-group-card="流媒体"]').classes().includes('open')
@@ -1848,6 +1844,11 @@ describe('UI/UX polish', () => {
 
       const pureCard = wrapper.find(`[data-group-card="${pureGroupName}"]`)
       expect(pureCard.find('.group-count').exists()).toBe(false)
+      // R3 keeps health stats shown on demand when the group is expanded.
+      if (!pureCard.classes().includes('open')) {
+        await pureCard.find(`[data-testid="group-toggle-${pureGroupName}"]`).trigger('click')
+        await flushPromises()
+      }
       expect(pureCard.find('.group-health').text()).toBe('可用 1/2')
     })
   })

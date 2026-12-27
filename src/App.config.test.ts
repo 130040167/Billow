@@ -129,6 +129,8 @@ describe('effective config viewer', () => {
     const { wrapper } = await mountApp()
     await wrapper.find('[data-testid="open-palette"]').trigger('click')
     await flushPromises()
+    await body().find('.palette input').setValue('>生效配置')
+    await flushPromises()
     await body().find('[data-command="action:open-config"]').trigger('click')
     await settle(300)
     expect(body().find('[data-testid="config-overview"]').exists()).toBe(true)
@@ -164,12 +166,8 @@ describe('LAN sharing', () => {
     await settle(400)
     expect(wrapper.find('[data-testid="lan-address"]').text()).toBe('192.168.1.23:7890')
     expect(wrapper.find('[data-testid="lan-refresh"]').exists()).toBe(true)
-    const guide = wrapper.find('[data-testid="lan-guide"]')
-    expect(guide.exists()).toBe(true)
-    expect(guide.text()).toContain('使用步骤（含手机热点共享）')
-    expect(guide.text()).toContain('192.168.1.23')
-    expect(guide.text()).toContain('7890')
-    expect(guide.text()).toContain('未 Root 设备')
+    // R1 removes the redundant 3-step hotspot guide from settings.
+    expect(wrapper.find('[data-testid="lan-guide"]').exists()).toBe(false)
   })
 
   it('R23: refreshing LAN address picks up newly enabled hotspot IP', async () => {
@@ -185,7 +183,6 @@ describe('LAN sharing', () => {
     await wrapper.find('[data-testid="lan-refresh"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="lan-address"]').text()).toBe('192.168.43.1:7890')
-    expect(wrapper.find('[data-testid="lan-guide"]').text()).toContain('192.168.43.1')
   })
 
   it('R23: saves a user and an allow-list, and refuses half-filled or unreadable input', async () => {

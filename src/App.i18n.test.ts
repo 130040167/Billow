@@ -76,13 +76,14 @@ describe('R42 language setting', () => {
   it('keeps the English pages, settings and DNS dialog free of untranslated text', async () => {
     const wrapper = await mountApp(createDemoBackend({ latin: true, systemLocale: 'en' }))
     const store = (wrapper.vm as unknown as { store: any }).store
-    const pages = ['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'settings']
+    const pages = ['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'apps', 'settings']
     for (const page of pages) {
       store.go(page)
+      await vi.dynamicImportSettled()
       await settle(80)
       expectEnglish(`page ${page}`)
     }
-    for (const tab of ['general', 'appearance', 'stats', 'proxy', 'kernel', 'tun', 'network', 'nodes', 'behavior', 'backup', 'about', 'dns']) {
+    for (const tab of ['general', 'appearance', 'proxy', 'kernel', 'tun', 'network', 'nodes', 'behavior', 'backup', 'about', 'dns']) {
       store.go('settings')
       store.settingsTab.value = tab
       await settle(80)
@@ -210,10 +211,20 @@ describe('R42 language setting', () => {
     expectEnglish('DNS answer')
     await close()
 
-    // The entries now carry their last result.
+    // Check Resources curated packs modal in English (R9)
+    store.go('resources')
+    await settle(80)
+    await wrapper.get('[data-testid="open-curated-packs"]').trigger('click')
+    await settle(80)
+    expectEnglish('Curated Rule Packs modal')
+    document.body.querySelector<HTMLElement>('.modal-close')?.click()
+    await settle(40)
+
+    // The entries now carry their last result in the desktop diagnostics workbench (R7).
     store.go('diagnostics')
+    await vi.dynamicImportSettled()
     await settle(200)
-    expect(document.body.querySelector('[data-testid="tool-bandwidth-recent"]')!.textContent).toContain('Mbps')
+    expect(document.body.querySelector('[data-testid="tool-bandwidth-test"]')!.textContent).toContain('Mbps')
     expectEnglish('Diagnostics with last results')
   })
 

@@ -44,7 +44,7 @@ describe('settings catalog', () => {
   it('indexes every row under a pane that exists, and shows every pane on some page', () => {
     const ids = new Set(SETTINGS_PANES.map((pane) => pane.id))
     expect(SETTINGS_CATEGORIES.map((category) => category.id)).toEqual([
-      'general', 'appearance', 'proxy', 'network', 'nodes', 'tailscale', 'kernel', 'backup',
+      'general', 'appearance', 'proxy', 'network', 'nodes', 'tailscale', 'kernel', 'backup', 'about',
     ])
     expect(new Set(SETTINGS_CATEGORIES.flatMap((category) => category.panes))).toEqual(ids)
     for (const entry of SETTINGS_INDEX) expect(ids.has(entry.tab)).toBe(true)
@@ -69,7 +69,8 @@ describe('settings catalog', () => {
 describe('settings page', () => {
   it('uses single-color icons for desktop navigation and power while retaining accessible labels', async () => {
     const { wrapper } = await mountApp()
-    expect(wrapper.findAll('.sidebar .nav-item .nav-icon')).toHaveLength(9)
+    // 10 desktop sidebar entries: 4 core + 5 tools (including standalone Apps routing per R8) + settings.
+    expect(wrapper.findAll('.sidebar .nav-item .nav-icon')).toHaveLength(10)
     expect(wrapper.get('.sidebar [aria-current="page"]').text()).toContain('首页')
     expect(wrapper.get('[data-testid="side-power"]').attributes('aria-label')).toBe('连接')
     for (const action of ['side-power', 'power']) {
@@ -89,9 +90,8 @@ describe('settings page', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="open-apps"]').exists()).toBe(false)
     expect(wrapper.get('[data-tool="connections"]').text()).toBe('连接')
-    await wrapper.get('[data-testid="open-backup"]').trigger('click')
-    await flushPromises()
-    await wrapper.get('[data-testid="subtab-about"]').trigger('click')
+    // R7 gives About its own independent root entry instead of nesting under Backup.
+    await wrapper.get('[data-testid="open-about"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="settings-about"]').text()).toContain('GPL-3.0')
   })
@@ -106,7 +106,7 @@ describe('settings page', () => {
     expect(wrapper.find('[data-setting="close-to-tray"]').exists()).toBe(true)
   })
 
-  it('opens on 通用 with seven categories in one row, and switches multi-pane categories cleanly', async () => {
+  it('opens on 通用 with consolidated categories in one row, and switches multi-pane categories cleanly', async () => {
     const { wrapper } = await mountApp()
     storeOf(wrapper).go('settings')
     await flushPromises()
@@ -115,16 +115,16 @@ describe('settings page', () => {
     const tabs = wrapper.find('[data-testid="settings-tabs"]')
     expect(tabs.classes()).toContain('settings-nav-bar')
     expect(tabs.findAll('.settings-tab').map((item) => item.text())).toEqual([
-      '通用', '外观与首页', '代理与接管', '网络与 DNS', '节点与订阅', '内核', '备份与关于',
+      '通用', '外观与首页', '代理与接管', '网络与 DNS', '节点与订阅', '内核', '备份与同步', '关于', '应用分流',
     ])
     expect(tabs.find('[aria-current="page"]').attributes('data-value')).toBe('general')
     expect(wrapper.find('[data-testid="settings-subtabs"]').exists()).toBe(false)
     await tabs.find('[data-value="appearance"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-pane="appearance"]').exists()).toBe(true)
-    await wrapper.find('[data-testid="subtab-stats"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-pane="stats"]').exists()).toBe(true)
+    // R7 merges appearance + stats into one scrolling page with no redundant subtab.
+    expect(wrapper.find('[data-testid="subtab-stats"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="settings-network"]').exists()).toBe(true)
     await tabs.find('[data-value="proxy"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="subtab-proxy"]').attributes('aria-selected')).toBe('true')
@@ -149,37 +149,30 @@ describe('settings page', () => {
     expect(wrapper.find('[data-pane="kernel"]').exists()).toBe(true)
     await tabs.find('[data-value="backup"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="subtab-backup"]').attributes('aria-selected')).toBe('true')
+    expect(wrapper.find('[data-testid="subtab-about"]').exists()).toBe(false)
     expect(wrapper.find('[data-pane="backup"]').exists()).toBe(true)
-    await wrapper.find('[data-testid="subtab-about"]').trigger('click')
+    await tabs.find('[data-value="about"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="subtab-about"]').attributes('aria-selected')).toBe('true')
     expect(wrapper.find('[data-pane="about"]').exists()).toBe(true)
   })
 
-  it('redirects palette Tailscale jump to the feature toggle when off, and reaches Tailscale in two levels once enabled (R6, R8)', async () => {
+  it('hides Tailscale in default palette preview when off, and enables + opens Tailscale in one step when searched (R7, R8)', async () => {
     const { wrapper } = await mountApp()
     const store = storeOf(wrapper)
-    // Default off: palette jump lands on General -> Features and highlights tailscale-feature.
+    // Default off: hidden from empty preview to avoid clutter (R7), but searchable for one-step enable (R8).
     await wrapper.get('[data-testid="open-palette"]').trigger('click')
     await settle(100)
-    const item = document.body.querySelector<HTMLElement>('[data-command="setting:tailscale"]')
+    expect(document.body.querySelector('[data-command="setting:tailscale"]')).toBeNull()
+
+    const input = document.body.querySelector<HTMLInputElement>('.palette input')!
+    input.value = 'Tailscale'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await settle(100)
+    const item = document.body.querySelector<HTMLElement>('[data-command="setting-row:tailscale"]')
     expect(item).not.toBeNull()
     item!.click()
     await settle(100)
-    expect(store.page.value).toBe('settings')
-    expect(store.settingsTab.value).toBe('general')
-    expect(wrapper.find('[data-testid="open-tailscale"]').exists()).toBe(false)
-    expect(wrapper.get('[data-setting="tailscale-feature"]').classes()).toContain('srow-flash')
-
-    // Enable Tailscale toggle -> the Tailscale tab appears and palette opens Tailscale workspace in two levels.
-    await wrapper.get('[data-testid="tailscale-feature-toggle"]').trigger('click')
-    await settle(100)
-    expect(wrapper.find('[data-testid="open-tailscale"]').exists()).toBe(true)
-    await wrapper.get('[data-testid="open-palette"]').trigger('click')
-    await settle(100)
-    document.body.querySelector<HTMLElement>('[data-command="setting:tailscale"]')!.click()
-    await settle(100)
+    expect(store.tailscaleFeatureEnabled.value).toBe(true)
     expect(store.page.value).toBe('settings')
     expect(store.settingsTab.value).toBe('tailscale')
     expect(wrapper.get('[data-testid="open-tailscale"]').attributes('aria-current')).toBe('page')
@@ -325,8 +318,8 @@ describe('settings page', () => {
     expect(wrapper.find('[data-group="tools"] [data-testid="open-tools"]').exists()).toBe(true)
     expect(wrapper.find('.settings-root').text().match(/诊断工具/g)).toHaveLength(1)
     expect(wrapper.find('.settings-foot').exists()).toBe(false)
-    // Six mobile categories (Tailscale off), per-app access, diagnostics and traffic stats, all single-line rows.
-    expect(wrapper.findAll('.srow-cat')).toHaveLength(9)
+    // Seven mobile categories (Tailscale off, About independent per R7), per-app access, diagnostics and traffic stats.
+    expect(wrapper.findAll('.srow-cat')).toHaveLength(10)
     expect(wrapper.findAll('.settings-root .srow-cat .srow-desc')).toHaveLength(0)
     await wrapper.find('[data-testid="open-tools"]').trigger('click')
     await flushPromises()
@@ -395,7 +388,7 @@ describe('settings page', () => {
     await nav.trigger('keydown', { key: 'ArrowRight' })
     expect(document.activeElement).toBe(nav.find('[data-value="appearance"]').element)
     await nav.trigger('keydown', { key: 'End' })
-    expect(document.activeElement).toBe(nav.find('[data-value="backup"]').element)
+    expect(document.activeElement).toBe(nav.find('[data-testid="open-apps"]').element)
     // Focus alone does not switch the page; a click does.
     expect(store.settingsTab.value).not.toBe('backup')
     await nav.find('[data-value="backup"]').trigger('click')
@@ -502,9 +495,10 @@ describe('settings page', () => {
     store.openSettings('tun')
     await settle(100)
     expect(wrapper.get('[data-testid="reset-tun"]').text()).toBe('恢复 TUN 默认设置')
+    // R7 anchors ResetSection at the bottom of the whole settings pane.
     expect(before('[data-testid="tun-advanced"]', '[data-testid="reset-tun"]')).toBe(true)
-    expect(before('[data-testid="reset-tun"]', '[data-setting="kill-switch"]')).toBe(true)
     expect(before('[data-setting="kill-switch"]', '[data-setting="desktop-app-split"]')).toBe(true)
+    expect(before('[data-setting="desktop-app-split"]', '[data-testid="reset-tun"]')).toBe(true)
     let [resets, keeps] = await scope('tun')
     expect(resets).toContain('网卡名称')
     expect(resets).toContain('协议栈')
@@ -523,7 +517,7 @@ describe('settings page', () => {
     store.openSettings('dns')
     await settle(100)
     expect(before('[data-testid="dns-advanced"]', '[data-testid="reset-dns"]')).toBe(true)
-    expect(before('[data-testid="reset-dns"]', '[data-setting="sniffer"]')).toBe(true)
+    expect(before('[data-setting="sniffer"]', '[data-testid="reset-dns"]')).toBe(true)
     ;[resets, keeps] = await scope('dns')
     expect(resets).toContain('Hosts')
     expect(keeps).toContain('域名嗅探')

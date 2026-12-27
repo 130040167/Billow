@@ -76,7 +76,9 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       const enableSpy = vi.spyOn(backend, 'enable').mockImplementationOnce(() => gate.promise)
 
       expect(storeOf(wrapper).current.value?.id).toBe('p1')
-      await wrapper.find('[data-testid="mobile-profile-trigger"]').trigger('click')
+      // R2: desktop Home uses a single profile switch entry inside the profile card.
+      expect(wrapper.find('[data-testid="mobile-profile-trigger"]').exists()).toBe(false)
+      await wrapper.find('[data-testid="home-profile-switch"]').trigger('click')
       await flushPromises()
 
       const rowA = () => body().find('[data-testid="sheet-profile-p1"]')
@@ -109,12 +111,11 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       await settle(100)
 
       expect(body().find('[data-testid="home-profile-sheet"]').exists()).toBe(false)
-      expect(wrapper.find('[data-testid="mobile-profile-trigger"]').text()).toContain('备用机场')
       expect(wrapper.find('[data-testid="profile-card"]').text()).toContain('备用机场')
 
       // Reopen sheet: B is now the current item; clicking B again does not re-enable or show waiting state.
       enableSpy.mockClear()
-      await wrapper.find('[data-testid="mobile-profile-trigger"]').trigger('click')
+      await wrapper.find('[data-testid="home-profile-switch"]').trigger('click')
       await flushPromises()
       expect(rowB().attributes('aria-current')).toBe('true')
       expect(rowB().text()).toContain('使用中')
@@ -146,7 +147,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
         return origEnable(id)
       })
 
-      await wrapper.find('[data-testid="mobile-profile-trigger"]').trigger('click')
+      await wrapper.find('[data-testid="home-profile-switch"]').trigger('click')
       await flushPromises()
       await body().find('[data-testid="sheet-profile-p2"]').trigger('click')
       await settle(100)
@@ -167,7 +168,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       expect(enableSpy).toHaveBeenCalledTimes(2)
       expect(body().find('[data-testid="home-profile-sheet"]').exists()).toBe(false)
       expect(storeOf(wrapper).current.value?.id).toBe('p2')
-      expect(wrapper.find('[data-testid="mobile-profile-trigger"]').text()).toContain('备用机场')
+      expect(wrapper.find('[data-testid="profile-card"]').text()).toContain('备用机场')
     })
   })
 
@@ -638,7 +639,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       expect(desktop.wrapper.find('[data-testid="home-status"]').classes()).toContain('bare')
       expect(desktop.wrapper.find('[data-testid="hero-eyebrow"]').text()).toContain('未接管系统流量')
       expect(desktop.wrapper.find('[data-testid="takeover-hint"]').text()).toContain('未接管系统流量')
-      expect(desktop.wrapper.find('[data-testid="mobile-profile-trigger"]').text()).toContain('星河云')
+      expect(desktop.wrapper.find('[data-testid="profile-card"]').text()).toContain('星河云')
 
       // Android reflects actual VPN takeover status in the hero.
       const android = await mountApp({ platform: 'android' }, 390)
@@ -669,7 +670,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
         expect(document.documentElement.getAttribute('data-theme')).toBe(theme)
 
         // 1. Open switcher from focused trigger -> switch profile -> focus returns to trigger.
-        const trigger = wrapper.find('[data-testid="mobile-profile-trigger"]')
+        const trigger = wrapper.find('[data-testid="home-profile-switch"]')
         ;(trigger.element as HTMLElement).focus()
         expect(document.activeElement).toBe(trigger.element)
         await trigger.trigger('click')

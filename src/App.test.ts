@@ -193,7 +193,7 @@ describe('App', () => {
   it('shows the sidebar with every page on desktop and a tab bar on narrow screens', async () => {
     const { wrapper } = await mountApp()
     const pages = wrapper.findAll('.sidebar [data-page]').map((item) => item.attributes('data-page'))
-    expect(pages).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'settings'])
+    expect(pages).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'apps', 'settings'])
     expect(wrapper.find('.tabbar').exists()).toBe(false)
     wrapper.unmount()
 
@@ -341,9 +341,13 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="hero-eyebrow"]').text()).toBe('VPN 已接管设备流量')
     expect(wrapper.find('[data-testid="takeover-card"]').exists()).toBe(false)
     await openPalette()
+    await searchPalette('>侧边栏')
     expect(paletteOption('action:toggle-sidebar')).not.toBeNull()
+    await searchPalette('TUN')
     expect(paletteOption('setting:tun')).toBeNull()
+    await searchPalette('>系统代理')
     expect(paletteOption('action:toggle-system-proxy')).toBeNull()
+    await searchPalette('#进程')
     expect(paletteOption('setting:process-mode')).toBeNull()
     // The extension sandbox cannot attribute flows to apps.
     storeOf(wrapper).openSettings('dns')
@@ -688,8 +692,9 @@ describe('App', () => {
     expect(first).toContain('星河云')
     expect(first).toContain('sub.example.com')
     expect(first).toContain('86.4 GB / 200 GB')
-    // Node count, update times and schedule open with the card's ··· (R4).
-    expect(first).not.toContain('节点')
+    // R4 surfaces key metadata (node count, updated time, schedule) directly on each profile card.
+    expect(first).toContain('节点')
+    expect(first).toContain('更新于')
     for (const card of cards) {
       expect(card.find('[aria-label="更多操作"]').exists()).toBe(true)
     }
@@ -738,8 +743,13 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="apps-saving"]').exists()).toBe(false)
     await wrapper.get('[data-testid="apps-selected-filter"]').trigger('click')
 
-    // The allowlist keeps its own (empty) list and says what an empty allowlist means.
+    // R7: switching the mode tab previews the allowlist draft without restarting VPN until applied.
+    const callsBeforeSwitch = save.mock.calls.length
     await wrapper.find('[data-testid="apps-mode"] [data-value="include"]').trigger('click')
+    await settle(300)
+    expect(save).toHaveBeenCalledTimes(callsBeforeSwitch)
+    expect(wrapper.find('[data-testid="apps-mode-apply-bar"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="apps-mode-apply"]').trigger('click')
     await settle(300)
     expect(save).toHaveBeenLastCalledWith('include', [])
     expect(wrapper.find('[data-testid="apps-summary"]').text()).toContain('所有应用都经过 VPN')
@@ -757,6 +767,8 @@ describe('App', () => {
     await wrapper.get('.tabbar [data-page="settings"]').trigger('click')
     await wrapper.get('[data-testid="open-apps"]').trigger('click')
     await wrapper.get('[data-testid="apps-mode"] [data-value="include"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="apps-mode-apply"]').trigger('click')
     await settle(350)
     await wrapper.get('[data-testid="page-back"]').trigger('click')
     await flushPromises()
@@ -784,6 +796,10 @@ describe('App', () => {
     finish()
     await settle(1000)
     expect(save).toHaveBeenNthCalledWith(2, 'exclude', ['com.tencent.mm', 'org.telegram.messenger', 'tv.danmaku.bili'])
+    // R7: mode preview stayed pending while exclude save completed; confirming now applies include mode.
+    expect(wrapper.find('[data-testid="apps-mode-apply-bar"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="apps-mode-apply"]').trigger('click')
+    await settle(400)
     expect(save).toHaveBeenLastCalledWith('include', [])
     expect(storeOf(wrapper).snapshot.value.app_mode).toBe('include')
     expect(storeOf(wrapper).snapshot.value.excluded).toContain('tv.danmaku.bili')
@@ -840,8 +856,8 @@ describe('App', () => {
     await wrapper.find('.tabbar [data-page="settings"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="settings-tabs"]').exists()).toBe(false)
-    // Seven categories (Tailscale is opt-in and off by default) + diagnostics and traffic stats.
-    expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(9)
+    // Eight categories (About independent per R7, Tailscale off by default) + diagnostics and traffic stats.
+    expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(10)
     expect(wrapper.find('[data-testid="open-network"]').text()).toContain('端口 7890')
     await wrapper.find('[data-testid="open-network"]').trigger('click')
     await flushPromises()
@@ -907,12 +923,13 @@ describe('App', () => {
     // The groups are named for screen readers only.
     const groups = wrapper.findAll('.sidebar [role="group"]')
     expect(groups.map((group) => group.attributes('aria-label'))).toEqual(['核心', '工具'])
-    expect(groups.map((group) => group.findAll('[data-page]').length)).toEqual([4, 4])
+    // R8 adds standalone desktop Apps routing to the tools group.
+    expect(groups.map((group) => group.findAll('[data-page]').length)).toEqual([4, 5])
     expect(wrapper.get('.sidebar').text()).not.toMatch(/核心|工具/)
     expect(wrapper.find('.side-foot [data-page="settings"]').exists()).toBe(true)
     expect(wrapper.find('.nav [data-page="settings"]').exists()).toBe(false)
     const order = wrapper.findAll('.sidebar [data-page]').map((item) => item.attributes('data-page'))
-    expect(order).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'settings'])
+    expect(order).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'apps', 'settings'])
     expect(order[order.length - 1]).toBe('settings')
   })
 
@@ -976,8 +993,10 @@ describe('App', () => {
     const { wrapper } = await mountApp({ platform: 'android' }, 1200)
     await openPalette()
     expect(paletteOption('page:logs')).not.toBeNull()
+    await searchPalette('#')
     expect(paletteOption('setting:dns')).not.toBeNull()
     expect(paletteOption('setting:tun')).toBeNull()
+    await searchPalette('>')
     for (const id of ['connect', 'disconnect', 'test-all', 'refresh-profiles', 'add-profile', 'toggle-theme', 'open-logs']) {
       expect(paletteOption(`action:${id}`)).not.toBeNull()
     }
@@ -1104,7 +1123,8 @@ describe('App', () => {
 
     await wrapper.find('.sidebar [data-page="home"]').trigger('click')
     await flushPromises()
-    await wrapper.find('[data-testid="groups-card"] [data-group="节点选择"]').trigger('click')
+    // R2: 节点选择 is the primary exit in hero-node-pill (not duplicated in groups-card).
+    await wrapper.find('[data-testid="hero-node-pill"]').trigger('click')
     await flushPromises()
     expect(document.body.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
     document.body.querySelector<HTMLElement>('[data-testid="node-picker-open-proxies"]')?.click()
@@ -1551,10 +1571,10 @@ describe('App', () => {
     }
     try {
       const { wrapper } = await mountApp({}, 390)
-      // Compact Home shows at most 3 focused groups (pinned first, no expand row); pin OpenAI so it sits in the 3-group list.
+      // Compact Home promotes the first pinned group (OpenAI) into hero-node-pill without duplicating in groups-card (R2).
       storeOf(wrapper).setHomePinnedGroups(['OpenAI'])
       await flushPromises()
-      await wrapper.find('[data-testid="groups-card"] [data-group="OpenAI"]').trigger('click')
+      await wrapper.find('[data-testid="hero-node-pill"]').trigger('click')
       await flushPromises()
       expect(document.body.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
       document.body.querySelector<HTMLElement>('[data-testid="node-picker-open-proxies"]')?.click()
@@ -1736,7 +1756,8 @@ describe('App', () => {
     expect(homeTile('自动选择').find('[data-testid="home-group-now"]').text()).toContain('日本 01')
     expect(homeTile('故障转移').exists()).toBe(true)
     expect(homeTile('故障转移').find('[data-testid="home-group-fixed"]').exists()).toBe(false)
-    expect(homeTile('节点选择').find('[data-testid="home-group-fixed"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="hero-node-pill"]').text()).toContain('节点选择')
+    expect(wrapper.find('[data-testid="hero-node-pill"]').find('[data-testid="home-group-fixed"]').exists()).toBe(false)
     await homeTile('自动选择').trigger('click')
     await flushPromises()
     expect(document.body.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
@@ -1776,7 +1797,10 @@ describe('App', () => {
     await settle(500)
     expect((await pending).counts['proxy-groups']).toBe(7)
 
-    await wrapper.find('[data-testid="home-groups-expand"]').trigger('click')
+    if (wrapper.find('[data-testid="home-groups-expand"]').exists()) {
+      await wrapper.find('[data-testid="home-groups-expand"]').trigger('click')
+    }
+    expect(wrapper.find('[data-testid="hero-node-pill"] .home-node-group').text()).not.toBe('节点选择')
     expect(wrapper.find('[data-testid="groups-card"] [data-group="节点选择"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="groups-card"] [data-group="漏网之鱼"]').exists()).toBe(true)
 
@@ -2573,7 +2597,9 @@ describe('App', () => {
       .findAll('[data-testid="rule-row"]')
       .find((item) => item.attributes('data-rule-key') === key)!
     expect(disabled.classes()).toContain('disabled')
-    expect(disabled.text()).toContain('临时，重启后恢复')
+    // R1/R6 removes repetitive inline static hint; keeps concise 已禁用 badge with tooltip.
+    expect(disabled.find('[data-testid="rule-off-tag"]').text()).toBe('已禁用')
+    expect(disabled.find('[data-testid="rule-off-tag"]').attributes('title')).toContain('重启后恢复')
     expect(disabled.find('[data-testid="rule-toggle"]').text()).toBe('启用')
 
     await wrapper
@@ -3199,6 +3225,7 @@ describe('App', () => {
     await flushPromises()
     await nextTick()
     expect(paletteInput()).not.toBeNull()
+    await searchPalette('>直连')
     paletteOption('action:mode-direct')?.click()
     await settle(200)
     expect(setMode).toHaveBeenCalledWith('direct')
@@ -3698,21 +3725,23 @@ describe('App', () => {
     expect(store.theme.value).toBe('system')
     await wrapper.get('[data-testid="open-palette"]').trigger('click')
     await flushPromises()
+    await searchPalette('>主题')
     bodyClick('[data-command="action:toggle-theme"]')
     await flushPromises()
     expect(store.theme.value).toBe('light')
     expect(document.documentElement.getAttribute('data-theme')).toBe('light')
     await wrapper.get('[data-testid="open-palette"]').trigger('click')
     await flushPromises()
+    await searchPalette('>主题')
     bodyClick('[data-command="action:toggle-theme"]')
     await flushPromises()
     expect(store.theme.value).toBe('dark')
     expect(document.documentElement.getAttribute('data-theme')).toBe('dark')
 
-    // Desktop Home quick profile switch sheet without leaving Home
-    const profilePill = wrapper.find('[data-testid="mobile-profile-trigger"]')
-    expect(profilePill.exists()).toBe(true)
-    await profilePill.trigger('click')
+    // Desktop Home quick profile switch sheet via single profile switch entry (R2)
+    const profileSwitch = wrapper.find('[data-testid="home-profile-switch"]')
+    expect(profileSwitch.exists()).toBe(true)
+    await profileSwitch.trigger('click')
     await flushPromises()
     expect(document.body.querySelector('[data-testid="home-profile-sheet"]')).not.toBeNull()
     document.body.querySelector<HTMLElement>('[data-testid="sheet-profile-p2"]')?.click()
@@ -3751,12 +3780,11 @@ describe('App', () => {
     // Rule mode: GLOBAL is hidden from Home groups card
     expect(wrapper.find('[data-testid="groups-card"] [data-group="GLOBAL"]').exists()).toBe(false)
 
-    // Switch to global mode on Home: hero node capsule and first group tile point to GLOBAL
+    // Switch to global mode on Home: hero node capsule points to GLOBAL without duplicating it in groups-card (R2).
     await wrapper.find('[data-testid="mode-segmented"] [data-value="global"]').trigger('click')
     await settle(200)
     expect(wrapper.find('[data-testid="hero-node-pill"]').text()).toContain('GLOBAL')
-    const homeGroups = wrapper.findAll('[data-testid="groups-card"] [data-group]')
-    expect(homeGroups[0]?.attributes('data-group')).toBe('GLOBAL')
+    expect(wrapper.find('[data-testid="groups-card"] [data-group="GLOBAL"]').exists()).toBe(false)
 
     // Pick a GLOBAL node from Home's in-place node picker
     await wrapper.find('[data-testid="hero-node-pill"]').trigger('click')
@@ -3975,6 +4003,6 @@ describe('App', () => {
     expect(document.body.querySelector('[data-testid="troubleshooting"]')).not.toBeNull()
 
     const pages = wrapper.findAll('.sidebar [data-page]').map((item) => item.attributes('data-page'))
-    expect(pages).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'settings'])
+    expect(pages).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'apps', 'settings'])
   })
 })

@@ -738,32 +738,29 @@ describe('Core workflow polish (R3–R4)', () => {
       expect(storeOf(filledApp.wrapper).snapshot.value.active_id).toBe(prevActive)
     })
 
-    it('runs update-all from the page menu, disables it while running and keeps retry-failed afterwards', async () => {
+    it('runs update-all from the top bar, disables it while running and keeps retry-failed afterwards', async () => {
       const { wrapper } = await mountApp({ failRefreshId: 'p2' })
       await openPage(wrapper, 'profiles')
       const toggleMenu = async () => {
         await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
         await flushPromises()
       }
+      // R4 promotes 全部更新 to a first-class top bar button.
       const updateAll = () => wrapper.get('[data-testid="update-all-profiles"]')
 
-      await toggleMenu()
       expect(updateAll().text()).toBe('全部更新')
       await updateAll().trigger('click')
       await settle(50)
-      await toggleMenu()
       expect(updateAll().text()).toContain('正在更新 1/2')
-      expect(updateAll().attributes('aria-disabled')).toBe('true')
-      await toggleMenu()
+      expect(updateAll().attributes('disabled')).toBeDefined()
 
       await settle(2200)
       expect(wrapper.get('[data-testid="profiles-refresh-banner"]').text()).toContain('1 个订阅失败')
       expect(wrapper.find('[data-testid="refresh-banner-retry"]').exists()).toBe(true)
-      expect(wrapper.get('[data-testid="profiles-more-badge"]').text()).toBe('1')
       await toggleMenu()
       expect(wrapper.find('[data-testid="retry-failed-profiles"]').exists()).toBe(true)
       expect(updateAll().text()).toBe('全部更新')
-      expect(updateAll().attributes('aria-disabled')).toBeUndefined()
+      expect(updateAll().attributes('disabled')).toBeUndefined()
     })
 
     it('supports keyboard focus/Enter/Space activation and desktop ContextMenu on profile cards', async () => {
@@ -900,9 +897,11 @@ describe('Core workflow polish (R5–R6)', () => {
       expect(wrapper.find('.sidebar').classes()).toContain('collapsed')
       expect(wrapper.find('[data-testid="sidebar-theme-toggle"]').exists()).toBe(false)
 
-      // Theme switching remains available via CommandPalette action:toggle-theme
+      // Theme switching remains available via CommandPalette action:toggle-theme (searchable with > prefix per R7)
       expect(store.theme.value).toBe('system')
       await wrapper.find('[data-testid="open-palette"]').trigger('click')
+      await flushPromises()
+      await body().find('.palette input').setValue('>主题')
       await flushPromises()
       await body().find('[data-command="action:toggle-theme"]').trigger('click')
       await flushPromises()
@@ -910,6 +909,8 @@ describe('Core workflow polish (R5–R6)', () => {
       expect(document.documentElement.getAttribute('data-theme')).toBe('light')
 
       await wrapper.find('[data-testid="open-palette"]').trigger('click')
+      await flushPromises()
+      await body().find('.palette input').setValue('>主题')
       await flushPromises()
       await body().find('[data-command="action:toggle-theme"]').trigger('click')
       await flushPromises()
@@ -1106,7 +1107,7 @@ describe('T3: Home takeover, profile sheet search/refresh, group pinning & NodeP
     const { wrapper, backend } = await mountApp({ failRefreshId: 'p2' })
     const refreshSpy = vi.spyOn(backend, 'refresh')
 
-    await wrapper.find('[data-testid="mobile-profile-trigger"]').trigger('click')
+    await wrapper.find('[data-testid="home-profile-switch"]').trigger('click')
     await flushPromises()
 
     // Search input appears when multiple profiles exist
@@ -1174,25 +1175,29 @@ describe('T3: Home takeover, profile sheet search/refresh, group pinning & NodeP
     localStorage.setItem('billow:home-pinned-groups', JSON.stringify(['已删除的失效组', '流媒体']))
 
     const { wrapper, backend } = await mountApp()
+    const store = storeOf(wrapper)
     const groupOrder = () =>
       wrapper.findAll('[data-testid="groups-card"] [data-group]').map((el) => el.attributes('data-group'))
 
-    // Valid pinned group moves to front; stale name is ignored cleanly
-    expect(groupOrder()[0]).toBe('流媒体')
-    expect(wrapper.find('[data-testid="pin-group-流媒体"]').attributes('aria-pressed')).toBe('true')
+    // Valid pinned group is promoted to the primary exit slot without duplicating in groups-card (R2); stale name is ignored cleanly.
+    expect(wrapper.find('[data-testid="hero-node-pill"]').text()).toContain('流媒体')
+    expect(groupOrder()).not.toContain('流媒体')
+    expect(store.isHomeGroupPinned('流媒体')).toBe(true)
 
-    // Pin another group without opening NodePickerModal
+    // Pin another group without opening NodePickerModal -> appears first in groups-card (second overall after primary 流媒体)
     await wrapper.find('[data-testid="pin-group-自动选择"]').trigger('click')
     await flushPromises()
     expect(body().find('[data-testid="home-node-picker"]').exists()).toBe(false)
-    expect(groupOrder().slice(0, 2)).toEqual(['流媒体', '自动选择'])
+    expect(wrapper.find('[data-testid="hero-node-pill"]').text()).toContain('流媒体')
+    expect(groupOrder()[0]).toBe('自动选择')
     expect(JSON.parse(localStorage.getItem('billow:home-pinned-groups') ?? '[]')).toContain('自动选择')
 
-    // Unpin 流媒体 -> 自动选择 becomes first
-    await wrapper.find('[data-testid="pin-group-流媒体"]').trigger('click')
+    // Unpin 流媒体 -> 自动选择 becomes the primary exit group
+    await store.toggleHomePinnedGroup('流媒体')
     await flushPromises()
-    expect(wrapper.find('[data-testid="pin-group-流媒体"]').attributes('aria-pressed')).toBe('false')
-    expect(groupOrder()[0]).toBe('自动选择')
+    expect(store.isHomeGroupPinned('流媒体')).toBe(false)
+    expect(wrapper.find('[data-testid="hero-node-pill"]').text()).toContain('自动选择')
+    expect(groupOrder()).not.toContain('自动选择')
     expect(JSON.parse(localStorage.getItem('billow:home-pinned-groups') ?? '[]')).not.toContain('流媒体')
 
     // Remount against the same backend preserves pinned order from ShellState
@@ -1200,10 +1205,7 @@ describe('T3: Home takeover, profile sheet search/refresh, group pinning & NodeP
     const remounted = mount(App, { props: { backend, width: 1200 }, attachTo: document.body })
     mounted.push(remounted)
     await settle(50)
-    const remountOrder = remounted
-      .findAll('[data-testid="groups-card"] [data-group]')
-      .map((el) => el.attributes('data-group'))
-    expect(remountOrder[0]).toBe('自动选择')
+    expect(remounted.find('[data-testid="hero-node-pill"]').text()).toContain('自动选择')
   })
 
   it('R2: supports NodePickerModal delay sort, persisted hide-failed with reset, and inline single-node latency test', async () => {

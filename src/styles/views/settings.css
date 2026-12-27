@@ -543,8 +543,7 @@ button.lan-endpoint:hover,
   text-decoration: underline;
   text-underline-offset: 3px;
 }
-.settings-phone .lan-addresses button,
-.settings-phone .lan-guide-summary {
+.settings-phone .lan-addresses button {
   min-height: var(--touch-min);
 }
 .settings-phone .lan-addresses .icon-btn {
@@ -556,47 +555,6 @@ button.lan-endpoint:hover,
 .lan-refresh:disabled {
   opacity: 0.6;
   cursor: wait;
-}
-.lan-guide {
-  margin-top: 2px;
-  font-size: var(--text-xs);
-  color: var(--text-2);
-}
-.lan-guide-summary {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 0;
-  cursor: pointer;
-  list-style: none;
-  color: var(--text-2);
-  font-weight: 540;
-  user-select: none;
-}
-.lan-guide-summary::-webkit-details-marker {
-  display: none;
-}
-.lan-guide-summary:hover {
-  color: var(--text);
-}
-.lan-guide-chevron {
-  margin-left: auto;
-  transition: transform var(--dur-fast) var(--ease);
-}
-.lan-guide[open] .lan-guide-chevron {
-  transform: rotate(180deg);
-}
-.lan-guide-steps {
-  margin: 0;
-  padding: 2px 0 8px 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.lan-guide-note {
-  margin: 0;
-  padding: 0 0 4px;
-  color: var(--text-3);
 }
 .port-field-wrap {
   display: flex;
