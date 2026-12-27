@@ -33,6 +33,9 @@ const store = useStore()
 const grids = new Map<string, InstanceType<typeof ProxyNodeGrid>>()
 const snap = computed(() => store.snapshot.value)
 const kernelRunning = computed(() => snap.value.kernel_running)
+/** Backend capability: a temporary probe kernel can test latency while disconnected (desktop / Android). */
+const offlineProbe = computed(() => snap.value.offline_node_test)
+const canTest = computed(() => kernelRunning.value || offlineProbe.value)
 const catalog = store.nodeCatalog
 /** Config `hidden: true` groups stay out of every list; chains still resolve through `catalog` (R29). */
 const listed = computed(() => listedGroups(catalog.value))
@@ -1094,8 +1097,8 @@ function openNodeMenu(x: number, y: number, group: NodeGroup, node: NodeItem) {
     id: 'test',
     label: tr('测试延迟'),
     icon: 'zap',
-    disabled: !kernelRunning.value || testBusy,
-    reason: !kernelRunning.value ? tr('未连接') : testBusy ? tr('测速中') : undefined,
+    disabled: !canTest.value || testBusy,
+    reason: !canTest.value ? tr('未连接') : testBusy ? tr('测速中') : undefined,
   })
   const favorited = store.isFavoriteNode(group.name, node.name)
   items.push({
@@ -1439,7 +1442,7 @@ const proxiesMoreItems = computed<MenuItem[]>(() => {
       testId: 'locate-active-node',
     })
   }
-  if (kernelRunning.value && failedNodeCount.value > 0) {
+  if (canTest.value && failedNodeCount.value > 0) {
     items.push({
       id: 'retest-failed',
       label: tr('重测超时'),
@@ -1690,11 +1693,11 @@ onBeforeUnmount(() => {
           aria-live="polite"
         >{{ tr('已测') }} {{ store.testProgress.value.tested }}/{{ store.testProgress.value.total }}</span>
         <span
-          v-if="!kernelRunning && snap.node_catalog.length"
+          v-if="!kernelRunning && offlineProbe && snap.node_catalog.length"
           id="proxy-test-hint"
           class="test-hint sr-only"
           data-testid="test-hint"
-        > {{ tr('连接后可测速') }} </span>
+        > {{ tr('未连接时测速会临时启动探测内核，完成后自动停止，不会建立连接。') }} </span>
         <button
           v-if="store.testing.value"
           type="button"
@@ -1709,12 +1712,12 @@ onBeforeUnmount(() => {
         <!-- Without groups there is nothing to test; the empty state below owns the next step.
              Disconnected, the connect bar's 「立即连接」 is the only primary action. -->
         <button
-          v-else-if="snap.node_catalog.length && kernelRunning"
+          v-else-if="canTest && snap.node_catalog.length"
           type="button"
-          class="btn primary sm"
-          :disabled="!kernelRunning"
-          :aria-describedby="kernelRunning ? undefined : 'proxy-test-hint'"
-          :title="kernelRunning ? tr('测试全部节点延迟') : tr('连接后才能测速')"
+          class="btn sm"
+          :class="kernelRunning ? 'primary' : 'ghost'"
+          :aria-describedby="!kernelRunning && offlineProbe ? 'proxy-test-hint' : undefined"
+          :title="tr('测试全部节点延迟')"
           data-testid="test-all"
           @click="store.testAll()"
         >
@@ -1775,7 +1778,9 @@ onBeforeUnmount(() => {
       class="proxies-connect-bar"
       data-testid="proxies-connect-bar"
     >
-      <span class="proxies-connect-text small">{{ tr('当前未连接，连接后即可测速与实时生效') }}</span>
+      <span class="proxies-connect-text small">
+        {{ !kernelRunning && !offlineProbe ? tr('当前未连接，连接后即可测速与实时生效') : tr('当前未连接，测速可用；连接后切换与固定节点才会实时生效') }}
+      </span>
       <button
         type="button"
         class="btn primary sm"
@@ -2215,7 +2220,7 @@ onBeforeUnmount(() => {
           @click="hideFailed = false"
         >{{ tr('显示超时节点') }}</button>
         <button
-          v-if="kernelRunning && !store.testing.value"
+          v-if="canTest && !store.testing.value"
           type="button"
           class="btn ghost sm"
           data-testid="retest-failed-empty"
@@ -2250,7 +2255,7 @@ onBeforeUnmount(() => {
     <section
       v-for="(group, index) in groups"
       :key="group.name"
-      v-memo="[group, autoNowKey, isOpen(group.name), view, compact, hideFailed, showAutoGroups, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, kernelRunning, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupStats.get(group.name), busyKeys, store.isHomeGroupPinned(group.name)]"
+      v-memo="[group, autoNowKey, isOpen(group.name), view, compact, hideFailed, showAutoGroups, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, kernelRunning, offlineProbe, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupStats.get(group.name), busyKeys, store.isHomeGroupPinned(group.name)]"
       class="card group"
       :class="{ open: isOpen(group.name), located: store.focusGroup.value === group.name }"
       :data-group-card="group.name"
@@ -2289,12 +2294,12 @@ onBeforeUnmount(() => {
           </span>
         </button>
         <div
-          v-if="isOpen(group.name) && ((kernelRunning && groupFailedCount(group) > 0) || fastestCandidate(group) || group.fixed)"
+          v-if="isOpen(group.name) && ((canTest && groupFailedCount(group) > 0) || fastestCandidate(group) || group.fixed)"
           class="group-pill-actions"
           :data-testid="`group-pill-actions-${group.name}`"
         >
           <button
-            v-if="kernelRunning && groupFailedCount(group) > 0"
+            v-if="canTest && groupFailedCount(group) > 0"
             type="button"
             class="btn ghost sm group-retest-failed"
             :disabled="store.testing.value"
@@ -2347,9 +2352,9 @@ onBeforeUnmount(() => {
           type="button"
           class="icon-btn group-test"
           :aria-label="tr('测速 {0}', { 0: group.name })"
-          :aria-describedby="kernelRunning ? undefined : 'proxy-test-hint'"
-          :title="kernelRunning ? tr('测试该组延迟') : tr('连接后才能测速')"
-          :disabled="!kernelRunning || store.testing.value"
+          :aria-describedby="!kernelRunning && offlineProbe ? 'proxy-test-hint' : undefined"
+          :title="canTest ? tr('测试该组延迟') : tr('连接后才能测速')"
+          :disabled="!canTest || store.testing.value"
           :aria-busy="store.activeTest.value?.group === group.name || undefined"
           :data-testid="`test-group-${group.name}`"
           @click="store.testGroup(group.name)"
@@ -2552,10 +2557,10 @@ onBeforeUnmount(() => {
               class="delay"
               :class="[nodeTone(node), { busy: store.pendingTests.value.has(node.name), untested: !nodeDelay(node) }]"
               :aria-label="tr('测速 {0}', { 0: node.name })"
-              :aria-describedby="kernelRunning ? undefined : 'proxy-test-hint'"
-              :disabled="!kernelRunning || store.testing.value"
+              :aria-describedby="!kernelRunning && offlineProbe ? 'proxy-test-hint' : undefined"
+              :disabled="!canTest || store.testing.value"
               :aria-busy="store.pendingTests.value.has(node.name) || undefined"
-              :title="kernelRunning ? tr('测试延迟') : tr('连接后才能测速')"
+              :title="canTest ? tr('测试延迟') : tr('连接后才能测速')"
               :data-testid="`test-node-${node.name}`"
               @click="store.testNode(node.name)"
             >
@@ -2613,13 +2618,13 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="mobile-node-action"
-          :disabled="!kernelRunning || store.testing.value || store.pendingTests.value.has(mobileSheetTarget.node.name)"
+          :disabled="!canTest || store.testing.value || store.pendingTests.value.has(mobileSheetTarget.node.name)"
           data-testid="mobile-sheet-test"
           @click="runMobileSheetAction('test')"
         >
           <Icon name="zap" :size="16" />
           <span class="grow">{{ tr('单节点测速') }}</span>
-          <span v-if="!kernelRunning" class="muted small">{{ tr('未连接') }}</span>
+          <span v-if="!canTest" class="muted small">{{ tr('未连接') }}</span>
         </button>
         <button
           v-if="isFilterableProxyNode(mobileSheetTarget.node)"
