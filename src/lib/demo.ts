@@ -2326,12 +2326,13 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       .map((s) => s.trim())
       .filter((s) => s.length > 0 && !seen.has(s) && (seen.add(s), true))
     const action = next.action === 'disconnect' ? 'disconnect' : 'direct'
-    let rules: SceneRule[] = Array.isArray(next.rules)
-      ? next.rules
+    const hasExplicitRules = Array.isArray(next.rules)
+    let rules: SceneRule[] = hasExplicitRules
+      ? next.rules!
           .map((item, idx) => normalizeSceneRule(item, idx))
           .filter((item): item is SceneRule => item !== null)
       : []
-    if (rules.length === 0 && trusted_ssids.length > 0) {
+    if (!hasExplicitRules && trusted_ssids.length > 0) {
       rules = [
         {
           id: 'legacy-trusted-wifi',
@@ -2343,16 +2344,13 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         },
       ]
     }
-    const mirrored =
-      rules.length > 0
-        ? Array.from(
-            new Set(
-              rules
-                .filter((r) => r.enabled && r.condition === 'wifi_ssid')
-                .flatMap((r) => r.ssids),
-            ),
-          )
-        : trusted_ssids
+    const mirrored = Array.from(
+      new Set(
+        rules
+          .filter((r) => r.enabled && r.condition === 'wifi_ssid')
+          .flatMap((r) => r.ssids),
+      ),
+    )
     return {
       enabled: Boolean(next.enabled),
       trusted_ssids: mirrored,

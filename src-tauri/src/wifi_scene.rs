@@ -14,7 +14,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,10 @@ pub struct PreTrustState {
     pub mode: String,
     pub active_profile_id: Option<String>,
     pub selected_nodes: BTreeMap<String, String>,
+    /// All proxy groups mutated by any rule during the current engaged scene
+    /// session, so intermediate rules (including `disconnect`) never lose track
+    /// of groups that must be restored on rule switch or scene exit.
+    pub touched_groups: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,11 +142,7 @@ impl WifiSceneCapabilities {
     pub fn for_platform(platform_mode: &str) -> Self {
         match platform_mode {
             "ios_on_demand" => Self {
-                conditions: vec![
-                    SceneConditionKind::WifiSsid,
-                    SceneConditionKind::Cellular,
-                    SceneConditionKind::DefaultFallback,
-                ],
+                conditions: vec![SceneConditionKind::WifiSsid],
                 background_full_actions: false,
                 background_actions: vec!["disconnect".to_string()],
                 limitation_note: Some(crate::ios_vpn::IOS_SCENE_CAPABILITY_NOTE.to_string()),
@@ -797,13 +797,13 @@ impl WifiSceneMachine {
                         return WifiSceneEffect::None;
                     }
                 }
-                let previous_engaged = self.engaged.clone();
                 if self.pre_trust.is_none() {
                     self.pre_trust = Some(PreTrustState {
                         was_connected: state.is_connected,
                         mode: state.mode.clone(),
                         active_profile_id: state.active_profile_id.clone(),
                         selected_nodes: state.selected_nodes.clone(),
+                        touched_groups: BTreeSet::new(),
                     });
                 }
                 self.engaged = Some(EngagedScene {
@@ -826,28 +826,27 @@ impl WifiSceneMachine {
                 let pre = self.pre_trust.as_ref();
                 let reconnect = !state.is_connected && pre.is_some_and(|p| p.was_connected);
 
-                let desired_profile = rule.actions.profile_id.clone().or_else(|| {
-                    previous_engaged
-                        .as_ref()
-                        .and_then(|prev| prev.actions.profile_id.as_ref())
-                        .and_then(|_| pre.and_then(|p| p.active_profile_id.clone()))
-                });
+                let desired_profile = rule
+                    .actions
+                    .profile_id
+                    .clone()
+                    .or_else(|| pre.and_then(|p| p.active_profile_id.clone()));
                 let profile_id = desired_profile
                     .filter(|target| state.active_profile_id.as_deref() != Some(target.as_str()));
 
-                let desired_mode = rule.actions.mode.clone().or_else(|| {
-                    previous_engaged
-                        .as_ref()
-                        .and_then(|prev| prev.actions.mode.as_ref())
-                        .and_then(|_| pre.map(|p| p.mode.clone()).filter(|m| !m.is_empty()))
-                });
+                let desired_mode = rule
+                    .actions
+                    .mode
+                    .clone()
+                    .or_else(|| pre.map(|p| p.mode.clone()).filter(|m| !m.is_empty()));
                 let mode = desired_mode.filter(|target| {
                     reconnect || !target.eq_ignore_ascii_case(&state.mode)
                 });
 
                 let mut node_selections: Vec<SceneNodeSelection> = Vec::new();
                 for sel in &rule.actions.node_selections {
-                    let unchanged = profile_id.is_none()
+                    let unchanged = !reconnect
+                        && profile_id.is_none()
                         && state
                             .selected_nodes
                             .get(&sel.group)
@@ -856,29 +855,35 @@ impl WifiSceneMachine {
                         node_selections.push(sel.clone());
                     }
                 }
-                if let (Some(prev), Some(pre)) = (previous_engaged.as_ref(), pre) {
-                    for prev_sel in &prev.actions.node_selections {
+                if let Some(pre) = pre {
+                    for group in &pre.touched_groups {
                         if rule
                             .actions
                             .node_selections
                             .iter()
-                            .any(|s| s.group == prev_sel.group)
+                            .any(|s| &s.group == group)
                         {
                             continue;
                         }
-                        if let Some(orig) = pre.selected_nodes.get(&prev_sel.group) {
-                            let unchanged = profile_id.is_none()
+                        if let Some(orig) = pre.selected_nodes.get(group) {
+                            let unchanged = !reconnect
+                                && profile_id.is_none()
                                 && state
                                     .selected_nodes
-                                    .get(&prev_sel.group)
+                                    .get(group)
                                     .is_some_and(|cur| cur == orig);
                             if !unchanged {
                                 node_selections.push(SceneNodeSelection {
-                                    group: prev_sel.group.clone(),
+                                    group: group.clone(),
                                     node: orig.clone(),
                                 });
                             }
                         }
+                    }
+                }
+                if let Some(pre) = self.pre_trust.as_mut() {
+                    for sel in &rule.actions.node_selections {
+                        pre.touched_groups.insert(sel.group.clone());
                     }
                 }
 
@@ -906,7 +911,7 @@ impl WifiSceneMachine {
             }
             None => {
                 self.manually_overridden_key = None;
-                let Some(prev) = self.engaged.take() else {
+                let Some(_prev) = self.engaged.take() else {
                     return WifiSceneEffect::None;
                 };
                 let Some(pre) = self.pre_trust.take() else {
@@ -927,13 +932,14 @@ impl WifiSceneMachine {
                     None
                 };
                 let mut node_selections: Vec<SceneNodeSelection> = Vec::new();
-                for sel in &prev.actions.node_selections {
-                    if let Some(orig) = pre.selected_nodes.get(&sel.group) {
-                        if profile_id.is_some()
-                            || state.selected_nodes.get(&sel.group) != Some(orig)
+                for group in &pre.touched_groups {
+                    if let Some(orig) = pre.selected_nodes.get(group) {
+                        if reconnect
+                            || profile_id.is_some()
+                            || state.selected_nodes.get(group) != Some(orig)
                         {
                             node_selections.push(SceneNodeSelection {
-                                group: sel.group.clone(),
+                                group: group.clone(),
                                 node: orig.clone(),
                             });
                         }
@@ -2167,10 +2173,188 @@ mod tests {
             WifiSceneEffect::None
         );
 
-        // 6) iOS capabilities clearly document background NEOnDemandRule boundary.
+        // 6) iOS capabilities clearly document native NEOnDemandRule-only boundary.
         let ios_caps = WifiSceneCapabilities::for_platform("ios_on_demand");
+        assert_eq!(ios_caps.conditions, vec![SceneConditionKind::WifiSsid]);
         assert!(!ios_caps.background_full_actions);
         assert_eq!(ios_caps.background_actions, vec!["disconnect"]);
-        assert!(ios_caps.limitation_note.as_deref().is_some_and(|n| n.contains("NEOnDemandRule")));
+        assert!(ios_caps.limitation_note.as_deref().is_some_and(|n| {
+            n.contains("NEOnDemandRule") && !n.contains("前台支持全部")
+        }));
+    }
+
+    #[test]
+    fn transitioning_through_disconnect_rule_restores_all_touched_groups_and_original_profile() {
+        let rules = vec![
+            SceneRule {
+                id: "rule-a".into(),
+                name: "公司".into(),
+                enabled: true,
+                condition: SceneConditionKind::WifiSsid,
+                ssids: vec!["OfficeWiFi".into()],
+                actions: SceneRuleActions {
+                    profile_id: Some("p-work".into()),
+                    node_selections: vec![
+                        SceneNodeSelection {
+                            group: "Proxy".into(),
+                            node: "SG-01".into(),
+                        },
+                        SceneNodeSelection {
+                            group: "AI".into(),
+                            node: "UK-01".into(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            },
+            SceneRule {
+                id: "rule-b".into(),
+                name: "断开".into(),
+                enabled: true,
+                condition: SceneConditionKind::WifiSsid,
+                ssids: vec!["TrustedHome".into()],
+                actions: SceneRuleActions {
+                    disconnect: true,
+                    ..Default::default()
+                },
+            },
+            SceneRule {
+                id: "rule-c".into(),
+                name: "仅切模式".into(),
+                enabled: true,
+                condition: SceneConditionKind::WifiSsid,
+                ssids: vec!["HotelWiFi".into()],
+                actions: SceneRuleActions {
+                    mode: Some("global".into()),
+                    ..Default::default()
+                },
+            },
+        ];
+
+        let initial = SceneCurrentState {
+            is_connected: true,
+            mode: "rule".into(),
+            active_profile_id: Some("p-main".into()),
+            selected_nodes: [
+                ("Proxy".into(), "JP-01".into()),
+                ("AI".into(), "US-01".into()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let after_a = SceneCurrentState {
+            is_connected: true,
+            mode: "rule".into(),
+            active_profile_id: Some("p-work".into()),
+            selected_nodes: [
+                ("Proxy".into(), "SG-01".into()),
+                ("AI".into(), "UK-01".into()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let after_b_disconnected = SceneCurrentState {
+            is_connected: false,
+            ..after_a.clone()
+        };
+        let t0 = Instant::now();
+
+        // Case 1: Rule A -> Rule B (disconnect) -> leave to unmatched Wi-Fi restores p-main,
+        // reconnects in "rule" mode, and restores ALL touched groups (AI + Proxy).
+        let mut m1 = WifiSceneMachine::with_debounce(
+            WifiSceneSettings {
+                enabled: true,
+                rules: rules.clone(),
+                ..Default::default()
+            },
+            Duration::ZERO,
+        );
+        let eff_a = m1.observe_state(
+            Some("OfficeWiFi"),
+            SceneNetworkKind::Wifi,
+            PermissionState::Granted,
+            t0,
+            &initial,
+        );
+        assert!(matches!(eff_a, WifiSceneEffect::ApplyScene { profile_id: Some(ref p), .. } if p == "p-work"));
+
+        let eff_b = m1.observe_state(
+            Some("TrustedHome"),
+            SceneNetworkKind::Wifi,
+            PermissionState::Granted,
+            t0 + Duration::from_secs(5),
+            &after_a,
+        );
+        assert!(matches!(eff_b, WifiSceneEffect::Disconnect { .. }));
+
+        let eff_leave = m1.observe_state(
+            Some("CafeWiFi"),
+            SceneNetworkKind::Wifi,
+            PermissionState::Granted,
+            t0 + Duration::from_secs(10),
+            &after_b_disconnected,
+        );
+        assert!(matches!(
+            eff_leave,
+            WifiSceneEffect::ApplyScene {
+                reconnect: true,
+                profile_id: Some(ref pid),
+                mode: Some(ref m),
+                ref node_selections,
+                ..
+            } if pid == "p-main"
+                && m == "rule"
+                && node_selections == &vec![
+                    SceneNodeSelection { group: "AI".into(), node: "US-01".into() },
+                    SceneNodeSelection { group: "Proxy".into(), node: "JP-01".into() },
+                ]
+        ));
+
+        // Case 2: Rule A -> Rule B (disconnect) -> Rule C (mode-only) restores p-main
+        // and original touched groups while reconnecting in Rule C's "global" mode.
+        let mut m2 = WifiSceneMachine::with_debounce(
+            WifiSceneSettings {
+                enabled: true,
+                rules,
+                ..Default::default()
+            },
+            Duration::ZERO,
+        );
+        let _ = m2.observe_state(
+            Some("OfficeWiFi"),
+            SceneNetworkKind::Wifi,
+            PermissionState::Granted,
+            t0,
+            &initial,
+        );
+        let _ = m2.observe_state(
+            Some("TrustedHome"),
+            SceneNetworkKind::Wifi,
+            PermissionState::Granted,
+            t0 + Duration::from_secs(5),
+            &after_a,
+        );
+        let eff_c = m2.observe_state(
+            Some("HotelWiFi"),
+            SceneNetworkKind::Wifi,
+            PermissionState::Granted,
+            t0 + Duration::from_secs(10),
+            &after_b_disconnected,
+        );
+        assert!(matches!(
+            eff_c,
+            WifiSceneEffect::ApplyScene {
+                reconnect: true,
+                profile_id: Some(ref pid),
+                mode: Some(ref m),
+                ref node_selections,
+                ..
+            } if pid == "p-main"
+                && m == "global"
+                && node_selections == &vec![
+                    SceneNodeSelection { group: "AI".into(), node: "US-01".into() },
+                    SceneNodeSelection { group: "Proxy".into(), node: "JP-01".into() },
+                ]
+        ));
     }
 }

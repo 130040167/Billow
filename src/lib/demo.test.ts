@@ -265,8 +265,22 @@ describe('T1 demo & store contracts (R6, R8, R9, R12)', () => {
     expect(status?.active).toBe(true)
     expect(status?.active_rule_id).toBe('office-rule')
     expect(status?.active_rule_name).toBe('公司规则')
+    expect(status?.trusted_ssids).toEqual(['OfficeWiFi'])
     expect(status?.capabilities?.background_full_actions).toBe(true)
     expect(store.snapshot.value.mode).toBe('global')
+
+    // Deleting the last rule by passing explicit `rules: []` while spreading stale
+    // `trusted_ssids` must NOT resurrect `legacy-trusted-wifi`, and must restore prior mode.
+    const cleared = await store.saveWifiSceneSettings({
+      enabled: true,
+      trusted_ssids: status?.trusted_ssids ?? ['OfficeWiFi'],
+      action: 'direct',
+      rules: [],
+    })
+    expect(cleared?.rules).toEqual([])
+    expect(cleared?.trusted_ssids).toEqual([])
+    expect(cleared?.active).toBe(false)
+    expect(store.snapshot.value.mode).toBe('rule')
     store.stop()
   })
 })

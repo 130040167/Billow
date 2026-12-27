@@ -1102,12 +1102,15 @@ pub async fn ios_vpn_prune(keeping: Vec<String>) -> Result<(), IosVpnError> {
     .await
 }
 
-/// Explicit iOS background capability boundary for Wi-Fi scene rules (R11).
-/// Foreground execution supports all rule actions; background execution relies
-/// on `NEOnDemandRule` which only supports Wi-Fi SSID disconnect/connect triggers.
+/// Explicit iOS capability boundary for Wi-Fi scene rules (R11).
+/// The ad-hoc signed iOS IPA intentionally omits `wifi-info` and CoreLocation
+/// entitlements so users can re-sign with Network Extensions + App Groups
+/// profiles; iOS therefore relies solely on native `NEOnDemandRule` Wi-Fi SSID
+/// disconnect/reconnect triggers and does not read SSIDs in-app to switch
+/// profiles, modes, or proxy group nodes.
 #[allow(dead_code)]
 pub const IOS_SCENE_CAPABILITY_NOTE: &str =
-    "iOS 应用前台支持全部规则动作；后台受系统 NEOnDemandRule 限制，仅同步信任 Wi-Fi 的连接/直连/断开触发条件，无法在后台切换订阅配置或单个代理组节点。";
+    "iOS 版为免去定位与 Wi-Fi 额外签名权限（便于仅用 Network Extensions + App Groups 重签），仅通过系统原生 NEOnDemandRule 支持按指定 Wi-Fi SSID 自动断开或离开后重连，不支持在应用内按网络条件自动切换订阅配置、出站模式或代理组节点。";
 
 /// Derives the ordered, deduplicated SSID list eligible for iOS native
 /// `NEOnDemandRule` background disconnect/bypass from `WifiSceneSettings` (R11).
@@ -2125,5 +2128,32 @@ mod tests {
         assert_eq!(sent["command"], "setOnDemand");
         assert_eq!(sent["trustedSsids"], serde_json::json!(["Home-5G", "Dorm"]));
         assert!(IOS_SCENE_CAPABILITY_NOTE.contains("NEOnDemandRule"));
+        assert!(!IOS_SCENE_CAPABILITY_NOTE.contains("前台支持全部"));
+
+        // Non-background-eligible Wi-Fi rules still mirror into `trusted_ssids`,
+        // but `ios_on_demand_ssids` must be empty so startup/sync clears stale rules.
+        let non_bg_only = WifiSceneSettings {
+            enabled: true,
+            rules: vec![SceneRule {
+                id: "office-only".into(),
+                name: "Office".into(),
+                enabled: true,
+                condition: SceneConditionKind::WifiSsid,
+                ssids: vec!["Office-WiFi".into()],
+                actions: SceneRuleActions {
+                    profile_id: Some("p-work".into()),
+                    mode: Some("rule".into()),
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(non_bg_only.trusted_ssids, vec!["Office-WiFi"]);
+        assert!(ios_on_demand_ssids(&non_bg_only).is_empty());
+        let clear_mock = Mock::new(r#"{"ok":true,"data":{"enabled":false,"trustedSsids":[]}}"#);
+        let cleared = sync_scene_on_demand_with(&clear_mock, &non_bg_only, Some("rust")).unwrap();
+        assert!(!cleared.enabled);
+        assert!(cleared.trusted_ssids.is_empty());
     }
 }

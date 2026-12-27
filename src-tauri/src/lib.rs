@@ -8654,7 +8654,7 @@ fn prepare_wifi_scene(app: &tauri::App) {
         std::thread::spawn(move || {
             // Respect a prior manual disconnect on iOS: only clear stale rules
             // when disabled/empty, or sync when the tunnel is already connected.
-            if !settings.enabled || settings.trusted_ssids.is_empty() {
+            if !settings.enabled || ios_vpn::ios_on_demand_ssids(&settings).is_empty() {
                 let _ = wifi_scene::sync_ios_on_demand(&settings, None);
             } else if ios_vpn::engine_states()
                 .ok()

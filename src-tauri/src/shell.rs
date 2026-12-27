@@ -134,8 +134,7 @@ impl Default for SceneRule {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct WifiSceneSettings {
     pub enabled: bool,
     /// Legacy trusted SSIDs; kept for seamless migration & backward compatibility.
@@ -143,8 +142,47 @@ pub struct WifiSceneSettings {
     /// Legacy action; kept for seamless migration & backward compatibility.
     pub action: WifiSceneAction,
     /// Ordered multi-rule scene list evaluated top-to-bottom (R11).
-    #[serde(default)]
     pub rules: Vec<SceneRule>,
+    /// Distinguishes v2 payloads that explicitly supply `rules` (including
+    /// `rules: []`) from legacy payloads that omit `rules` entirely.
+    #[serde(skip)]
+    pub rules_explicit: bool,
+}
+
+impl PartialEq for WifiSceneSettings {
+    fn eq(&self, other: &Self) -> bool {
+        self.enabled == other.enabled
+            && self.trusted_ssids == other.trusted_ssids
+            && self.action == other.action
+            && self.rules == other.rules
+    }
+}
+
+impl Eq for WifiSceneSettings {}
+
+impl<'de> Deserialize<'de> for WifiSceneSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct RawWifiSceneSettings {
+            enabled: bool,
+            trusted_ssids: Vec<String>,
+            action: WifiSceneAction,
+            rules: Option<Vec<SceneRule>>,
+        }
+        let raw = RawWifiSceneSettings::deserialize(deserializer)?;
+        let rules_explicit = raw.rules.is_some();
+        Ok(Self {
+            enabled: raw.enabled,
+            trusted_ssids: raw.trusted_ssids,
+            action: raw.action,
+            rules: raw.rules.unwrap_or_default(),
+            rules_explicit,
+        })
+    }
 }
 
 fn clean_ssid_list(items: Vec<String>) -> Vec<String> {
@@ -161,9 +199,12 @@ impl WifiSceneSettings {
     pub fn normalized(mut self) -> Self {
         self.trusted_ssids = clean_ssid_list(self.trusted_ssids);
 
-        // Seamless migration: legacy `trusted_ssids` + `action` with no `rules`
-        // converts into an equivalent ordered `WifiSsid` scene rule (R11).
-        if self.rules.is_empty() && !self.trusted_ssids.is_empty() {
+        // Seamless migration: only legacy payloads where `rules` was omitted
+        // (`!rules_explicit`) convert `trusted_ssids` + `action` into an
+        // equivalent ordered `WifiSsid` scene rule (R11). Explicit `rules: []`
+        // clears both `rules` and mirrored `trusted_ssids` without resurrecting
+        // a legacy rule.
+        if !self.rules_explicit && self.rules.is_empty() && !self.trusted_ssids.is_empty() {
             let actions = match self.action {
                 WifiSceneAction::Direct => SceneRuleActions {
                     mode: Some("direct".to_string()),
@@ -211,29 +252,28 @@ impl WifiSceneSettings {
         }
         self.rules = clean_rules;
 
-        // Keep legacy `trusted_ssids` mirrored from enabled Wi-Fi rules when rules exist
-        // so legacy readers and iOS status views remain consistent.
-        if !self.rules.is_empty() {
-            let mut mirrored = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            for rule in &self.rules {
-                if !rule.enabled || rule.condition != SceneConditionKind::WifiSsid {
-                    continue;
-                }
-                for ssid in &rule.ssids {
-                    if seen.insert(ssid.clone()) {
-                        mirrored.push(ssid.clone());
-                        if mirrored.len() >= MAX_TRUSTED_SSIDS {
-                            break;
-                        }
+        // Keep legacy `trusted_ssids` mirrored from enabled Wi-Fi rules.
+        // When `rules` is explicitly empty, this clears stale mirrored SSIDs.
+        let mut mirrored = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for rule in &self.rules {
+            if !rule.enabled || rule.condition != SceneConditionKind::WifiSsid {
+                continue;
+            }
+            for ssid in &rule.ssids {
+                if seen.insert(ssid.clone()) {
+                    mirrored.push(ssid.clone());
+                    if mirrored.len() >= MAX_TRUSTED_SSIDS {
+                        break;
                     }
                 }
-                if mirrored.len() >= MAX_TRUSTED_SSIDS {
-                    break;
-                }
             }
-            self.trusted_ssids = mirrored;
+            if mirrored.len() >= MAX_TRUSTED_SSIDS {
+                break;
+            }
         }
+        self.trusted_ssids = mirrored;
+        self.rules_explicit = true;
         self
     }
 
@@ -1139,6 +1179,26 @@ mod tests {
         assert_eq!(legacy.rules[0].actions.mode.as_deref(), Some("direct"));
         assert!(!legacy.rules[0].actions.disconnect);
 
+        // Explicit `rules: []` clears rules and mirrored `trusted_ssids` without
+        // resurrecting `legacy-trusted-wifi`.
+        let cleared: WifiSceneSettings = serde_json::from_str::<WifiSceneSettings>(
+            r#"{"enabled":true,"trusted_ssids":["Home"],"action":"direct","rules":[]}"#,
+        )
+        .unwrap()
+        .normalized();
+        assert!(cleared.rules.is_empty());
+        assert!(cleared.trusted_ssids.is_empty());
+        assert_eq!(
+            cleared,
+            WifiSceneSettings {
+                enabled: true,
+                trusted_ssids: vec![],
+                action: WifiSceneAction::Direct,
+                rules: vec![],
+                ..Default::default()
+            }
+        );
+
         // Multi-rule normalization cleans modes, strips SSIDs on non-Wi-Fi rules, dedups IDs.
         let multi = WifiSceneSettings {
             enabled: true,
@@ -1174,6 +1234,7 @@ mod tests {
                     },
                 },
             ],
+            ..Default::default()
         }
         .normalized();
         assert_eq!(multi.rules.len(), 2);

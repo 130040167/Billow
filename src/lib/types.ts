@@ -1000,11 +1000,11 @@ export function defaultWifiSceneCapabilities(
 ): WifiSceneCapabilities {
   if (platformMode === 'ios_on_demand') {
     return {
-      conditions: ['wifi_ssid', 'cellular', 'default_fallback'],
+      conditions: ['wifi_ssid'],
       background_full_actions: false,
       background_actions: ['disconnect'],
       limitation_note:
-        'iOS 应用前台支持全部规则动作；后台受系统 NEOnDemandRule 限制，仅同步信任 Wi-Fi 的连接/直连/断开触发条件，无法在后台切换订阅配置或单个代理组节点。',
+        'iOS 版为免去定位与 Wi-Fi 额外签名权限（便于仅用 Network Extensions + App Groups 重签），仅通过系统原生 NEOnDemandRule 支持按指定 Wi-Fi SSID 自动断开或离开后重连，不支持在应用内按网络条件自动切换订阅配置、出站模式或代理组节点。',
     }
   }
   if (platformMode === 'android') {
@@ -4205,17 +4205,20 @@ export function normalizeWifiSceneStatus(raw: unknown): WifiSceneStatus {
   const kindRaw = str(value.current_network_kind, 'unknown').toLowerCase() as SceneNetworkKind
   const platformMode = str(value.platform_mode, 'desktop')
   const action: WifiSceneAction = value.action === 'disconnect' ? 'disconnect' : 'direct'
-  const trustedSsids = Array.from(
+  let trustedSsids = Array.from(
     new Set(
       strings(value.trusted_ssids)
         .map((item) => item.trim())
         .filter(Boolean),
     ),
   )
-  let rules = list(value.rules)
-    .map((item, idx) => normalizeSceneRule(item, idx))
-    .filter((item): item is SceneRule => item !== null)
-  if (rules.length === 0 && trustedSsids.length > 0) {
+  const hasExplicitRules = Array.isArray(value.rules)
+  let rules = hasExplicitRules
+    ? (value.rules as unknown[])
+        .map((item, idx) => normalizeSceneRule(item, idx))
+        .filter((item): item is SceneRule => item !== null)
+    : []
+  if (!hasExplicitRules && trustedSsids.length > 0) {
     rules = [
       {
         id: 'legacy-trusted-wifi',
@@ -4226,6 +4229,8 @@ export function normalizeWifiSceneStatus(raw: unknown): WifiSceneStatus {
         actions: action === 'disconnect' ? { disconnect: true } : { mode: 'direct', disconnect: false },
       },
     ]
+  } else if (hasExplicitRules && rules.length === 0) {
+    trustedSsids = []
   }
   const rawCaps = obj(value.capabilities)
   const defaultCaps = defaultWifiSceneCapabilities(platformMode)

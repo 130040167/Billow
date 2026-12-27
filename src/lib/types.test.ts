@@ -1379,7 +1379,22 @@ describe('T7 competitive parity contracts (R1–R9)', () => {
       ssids: ['Home'],
       actions: { disconnect: true },
     })
+    expect(legacyWifi.capabilities?.conditions).toEqual(['wifi_ssid'])
     expect(legacyWifi.capabilities?.background_full_actions).toBe(false)
+    expect(legacyWifi.capabilities?.background_actions).toEqual(['disconnect'])
     expect(legacyWifi.capabilities?.limitation_note).toContain('NEOnDemandRule')
+    expect(legacyWifi.capabilities?.limitation_note).not.toContain('前台支持全部')
+
+    // Explicit `rules: []` clears rules and mirrored trusted_ssids without resurrecting legacy-trusted-wifi.
+    const clearedWifi = normalizeWifiSceneStatus({
+      enabled: true,
+      trusted_ssids: ['Home'],
+      action: 'disconnect',
+      rules: [],
+      permission: 'granted',
+      platform_mode: 'desktop',
+    })
+    expect(clearedWifi.rules).toEqual([])
+    expect(clearedWifi.trusted_ssids).toEqual([])
   })
 })
