@@ -691,9 +691,10 @@ The built-in `localhost -> 127.0.0.1` exists even without a `hosts` block.
   capacity and eviction policy. Concurrent requests for the same upstream name
   share a lookup. An expired address remains usable while a refresh runs.
   With IPv6 enabled globally, a named upstream can be reached over IPv6 even
-  when `dns.ipv6` disables AAAA responses to clients. HTTPS
-  negotiates HTTP/2 or HTTP/1.1 over the selected TCP route. `#h3=true`
-  selects HTTP/3. With `prefer-h3: true`, a direct, named or rule-routed
+  when `dns.ipv6` disables AAAA responses to clients. Explicit `http://`
+  upstreams use plain HTTP/1.1 even with `prefer-h3: true` or `#h3=true`.
+  HTTPS negotiates HTTP/2 or HTTP/1.1 over the selected TCP route. On HTTPS
+  upstreams, `#h3=true` selects HTTP/3. With `prefer-h3: true`, a direct, named or rule-routed
   HTTPS upstream can negotiate TCP/TLS and QUIC concurrently. Each transport
   follows its own egress policy. The first usable session carries the DNS GET
   with a zero transaction ID. Handshakes carry no DNS query.
@@ -1755,8 +1756,12 @@ rules:
   order. `exit-node-allow-lan-access: true` allows on-link private IP literals
   through the physical interface when an exit route exists. Peer and approved
   subnet routes take precedence. Unroutable destinations fail closed.
-- `control-url` defaults to `https://controlplane.tailscale.com`. Use an HTTPS
-  origin for custom control. Plain HTTP is restricted to loopback fixtures.
+- `control-url` defaults to `https://controlplane.tailscale.com`. Prefer an HTTPS
+  origin for custom control. Self-hosted servers also accept an explicit HTTP
+  origin with a hostname or IP address and optional port. Use HTTP only on
+  trusted networks. It provides no TLS authentication of the server during
+  initial key discovery or browser registration. Registration links must
+  match the configured custom origin, including scheme and port.
   `state-dir` defaults to `tailscale` relative to the configuration directory.
   The device key file is scoped to the proxy name, control origin and auth
   key. Keep the same settings across restarts. The file contains private

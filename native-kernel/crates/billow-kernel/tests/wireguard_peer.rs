@@ -166,6 +166,60 @@ async fn handshake_and_icmp_round_trip_through_the_locked_peer() {
     assert_eq!(&buffer[..length][28..], b"second");
 }
 
+#[tokio::test]
+#[ignore]
+async fn a_late_handshake_reply_does_not_break_a_retry() {
+    let Some(peer) = start_peer(&client_public_key()) else {
+        return skip("a_late_handshake_reply_does_not_break_a_retry");
+    };
+    let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = relay.local_addr().unwrap();
+    // A peer may answer through an old path while the client is verifying a
+    // new one. Hold the first reply until a second one arrives, then deliver
+    // both in order. No packet contents are modified.
+    let forward = async {
+        let mut buf = [0; 2048];
+        let mut client = None;
+        let mut delayed: Option<Vec<u8>> = None;
+        loop {
+            let (n, from) = relay.recv_from(&mut buf).await.unwrap();
+            if from != peer.endpoint {
+                client = Some(from);
+                relay.send_to(&buf[..n], peer.endpoint).await.unwrap();
+                continue;
+            }
+            let dest = client.unwrap();
+            if buf[..n].starts_with(&[2, 0, 0, 0]) {
+                let Some(first) = delayed.take() else {
+                    delayed = Some(buf[..n].to_vec());
+                    continue;
+                };
+                relay.send_to(&first, dest).await.unwrap();
+            }
+            relay.send_to(&buf[..n], dest).await.unwrap();
+        }
+    };
+    let exchange = async {
+        let mut tunnel = WireguardTunnel::connect_endpoint(
+            CLIENT_PRIVATE,
+            WireguardPeer::from_base64(endpoint, &peer.public_key, None, [0; 3]).unwrap(),
+            1420,
+            0,
+            Duration::from_secs(4),
+        )
+        .await
+        .expect("handshake after a missed reply");
+        tunnel.send_packet(&icmp_echo(77, 1, b"retry")).await.unwrap();
+        let mut buf = [0; 1500];
+        let n = tunnel.recv_packet(&mut buf).await.unwrap();
+        assert_eq!(&buf[28..n], b"retry");
+    };
+    tokio::select! {
+        _ = forward => unreachable!(),
+        done = tokio::time::timeout(Duration::from_secs(6), exchange) => done.expect("echo after retry"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn wrong_peer_public_key_fails_the_handshake() {

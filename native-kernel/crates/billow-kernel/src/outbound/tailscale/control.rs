@@ -1,10 +1,10 @@
 //! One authenticated HTTP/2 connection per device. Only public node keys are sent
 //! on the map stream. Authentication keys are used for initial registration only.
-use super::{open_transport, TailscaleControl, TailscaleError};
+use super::{TailscaleControl, TailscaleError, open_transport};
 use crate::outbound::tls::ClientTls;
 use crate::proxies::{Proxy, TailscaleOutbound};
 use bytes::{Buf, Bytes, BytesMut};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{io, net::SocketAddr, time::Duration};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio_util::task::AbortOnDropHandle;
@@ -162,32 +162,17 @@ pub(super) enum Registration {
 // AuthURL is a capability. Never log it, accept credentials in the authority,
 // or let a subscription redirect an official sign-in to a different site.
 fn valid_login(control: &str, link: &str) -> bool {
-    if link.len() > 4096
-        || link.contains(['\\', '#'])
-        || link.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return false;
-    }
-    let Ok(url) = url::Url::parse(link) else {
+    let Some(url) = crate::http_url::registration_url(link) else {
         return false;
     };
+    // Compare parsed origins. Headscale may include the default port (:80 or
+    // :443) in its registration URL even when the configuration omits it.
     let origin = url.origin().ascii_serialization();
-    let allowed = if control == DEFAULT_URL {
+    if control == DEFAULT_URL {
         origin == "https://login.tailscale.com"
     } else {
         origin == control
-            && (url.scheme() == "https"
-                || (url.scheme() == "http"
-                    && url.host_str().is_some_and(|h| {
-                        h.trim_matches(['[', ']'])
-                            .parse::<std::net::IpAddr>()
-                            .is_ok_and(|ip| ip.is_loopback())
-                    })))
-    };
-    allowed
-        && link
-            .strip_prefix(&origin)
-            .is_some_and(|path| path.starts_with('/'))
+    }
 }
 
 pub(super) async fn register(
@@ -342,9 +327,36 @@ mod login_tests {
             custom,
             "https://headscale.example/register/device"
         ));
-        assert!(!valid_login(
+        for origin in [
+            "http://127.0.0.1:8080",
+            "http://192.168.1.20:8080",
             "http://headscale.example",
-            "http://headscale.example/a"
+            "http://[2001:db8::1]:8080",
+        ] {
+            assert!(valid_login(origin, &format!("{origin}/register/device")));
+            assert!(!valid_login(
+                origin,
+                "http://192.168.1.20:8000/register/device"
+            ));
+        }
+        assert!(valid_login(
+            "http://headscale.example",
+            "http://Headscale.example:80/register/device"
+        ));
+        for link in [
+            "http://headscale.example:8080/register/device",
+            "http://headscale.example.attacker.test/register/device",
+            "http://user@headscale.example/register/device",
+            "http://@headscale.example/register/device",
+            "http:///headscale.example/register/device",
+            "http://headscale.example:0/register/device",
+            "https://headscale.example/register/device",
+        ] {
+            assert!(!valid_login("http://headscale.example", link));
+        }
+        assert!(!valid_login(
+            "https://headscale.example",
+            "http://headscale.example/register/device"
         ));
     }
 }

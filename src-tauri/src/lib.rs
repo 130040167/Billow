@@ -20,6 +20,9 @@ mod engine;
 #[cfg(target_os = "windows")]
 mod elevation;
 mod hotkeys;
+#[path = "../../native-kernel/crates/billow-kernel/src/http_url.rs"]
+#[allow(dead_code)]
+mod http_url;
 mod i18n;
 mod ios_vpn;
 mod kernel;
@@ -10672,7 +10675,7 @@ rules:
 
     #[test]
     fn slow_offline_provider_allows_concurrent_session_access_and_cancellation() {
-        use std::io::Read;
+        use std::io::{BufRead, BufReader};
         use std::time::{Duration, Instant};
         let dir = tempfile::tempdir().unwrap();
         let mut book = ProfileBook::open(dir.path());
@@ -10703,7 +10706,7 @@ rules: ['MATCH,Airport']
                 }, |_| unreachable!(),
             ));
             let deadline = Instant::now() + Duration::from_secs(3);
-            let mut stream = loop {
+            let stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -10713,10 +10716,13 @@ rules: ['MATCH,Airport']
                     Err(err) => panic!("{err}"),
                 }
             };
+            // An accepted socket can inherit the listener's nonblocking mode.
+            // Wait for the request line before testing the in-flight cancellation.
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut bytes = [0; 1024];
-            let count = stream.read(&mut bytes).unwrap();
-            assert!(String::from_utf8_lossy(&bytes[..count]).contains("/providers/proxies"));
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            assert!(line.contains("/providers/proxies"));
             // No HTTP response yet. Both UI reads and tile mutations need this lock.
             {
                 let mut session = store.session.try_lock().expect("provider wait held session");

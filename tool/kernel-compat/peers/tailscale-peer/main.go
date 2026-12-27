@@ -245,7 +245,8 @@ func main() {
 		return
 	}
 	var network *testNetwork
-	if *mode == "tailnet" || *mode == "tailnet-direct" || *mode == "tailnet-wrong-pong" || *mode == "tailnet-p2p" || *mode == "tailnet-p2p-blocked" {
+	switch *mode {
+	case "tailnet", "tailnet-direct", "tailnet-lan-only", "tailnet-wrong-pong", "tailnet-p2p", "tailnet-p2p-blocked":
 		network = &testNetwork{port: make(chan int), stunReady: make(chan int), mode: *mode}
 		go derp("127.0.0.1:0", network)
 		network.derpPort = <-network.port

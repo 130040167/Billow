@@ -300,6 +300,10 @@ func (n *testNetwork) forward(conn net.Conn, client [32]byte) {
 				n.handleDerpDisco(payload, sendDerp)
 				continue
 			}
+			if n.mode == "tailnet-lan-only" {
+				// The relay can carry Disco, but no WireGuard traffic reaches the peer.
+				continue
+			}
 			if (n.mode == "tailnet-direct" || n.mode == "tailnet-p2p") && payload[0] == 4 {
 				// The relay carries handshakes & Disco only. Data must use direct UDP.
 				continue
@@ -369,7 +373,7 @@ func (n *testNetwork) handleDerpDisco(packet []byte, sendDerp func([]byte) error
 }
 
 // Independently decode Rust Disco messages with the pinned Go implementation.
-// Bridge only transport packets from the authenticated source to wireguard-go.
+// Bridge packets from the authenticated source to wireguard-go.
 func (n *testNetwork) direct(lan *net.UDPConn, secret tskey.DiscoPrivate, client tskey.DiscoPublic) {
 	n.mu.Lock()
 	endpoint, node := n.endpoint, n.client
@@ -409,7 +413,7 @@ func (n *testNetwork) direct(lan *net.UDPConn, secret tskey.DiscoPrivate, client
 			}
 			reply := append(secret.Public().AppendTo([]byte(disco.Magic)), shared.Seal(pong.AppendMarshal(nil))...)
 			lan.WriteToUDP(reply, addr)
-			if src == nil && (n.mode == "tailnet-direct" || n.mode == "tailnet-p2p") {
+			if src == nil && (n.mode == "tailnet-direct" || n.mode == "tailnet-p2p" || n.mode == "tailnet-lan-only") {
 				src = addr
 				go func(dest *net.UDPAddr) {
 					data := make([]byte, 2048)
@@ -422,7 +426,7 @@ func (n *testNetwork) direct(lan *net.UDPConn, secret tskey.DiscoPrivate, client
 					}
 				}(src)
 			}
-		} else if src != nil && src.AddrPort() == addr.AddrPort() && size > 0 && packet[0] == 4 {
+		} else if src != nil && src.AddrPort() == addr.AddrPort() && size > 0 && (packet[0] == 4 || n.mode == "tailnet-lan-only") {
 			wg.Write(packet)
 		}
 	}

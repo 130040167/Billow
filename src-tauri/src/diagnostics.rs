@@ -3798,7 +3798,7 @@ fn system_direct_dns_servers() -> Vec<SocketAddr> {
 }
 
 /// Resolves `name` directly via UDP or DoH (explicitly bypassing any system/app proxy).
-/// Accepts an optional `server` (`ip`, `ip:port`, or `https://.../dns-query`).
+/// Accepts an optional `server` (`ip`, `ip:port`, or an HTTP(S) DNS endpoint).
 pub fn dns_query_direct(
     name: &str,
     qtype: &str,
@@ -3831,7 +3831,7 @@ fn dns_query_direct_with_label(
     result.qtype = clean_type.to_string();
 
     if let Some(custom) = server.map(str::trim).filter(|s| !s.is_empty()) {
-        if custom.starts_with("https://") || custom.starts_with("http://") {
+        if crate::http_url::parse(custom).is_some() {
             return (
                 dns_query_doh_raw(custom, &clean_name, clean_type, timeout),
                 custom.to_string(),
@@ -7552,7 +7552,7 @@ rules:
         let doh_res = dns_query_direct(
             "cloudflare.com",
             "A",
-            Some(&format!("http://{doh_addr}/dns-query")),
+            Some(&format!("HTTP://{doh_addr}/dns-query")),
             Duration::from_secs(2),
         );
         doh_server.join().unwrap();

@@ -5,6 +5,29 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use super::BoxStream;
 
+/// Shared by automatic health checks and manual delay tests.
+pub(crate) struct ProbeUrl {
+    pub host: String,
+    pub tls: bool,
+    pub port: u16,
+    pub path: String,
+}
+
+impl ProbeUrl {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let url = crate::http_url::parse(raw)?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return None;
+        }
+        Some(Self {
+            host: url.host_str()?.trim_matches(['[', ']']).to_string(),
+            tls: url.scheme() == "https",
+            port: url.port_or_known_default()?,
+            path: url[url::Position::BeforePath..url::Position::AfterQuery].to_string(),
+        })
+    }
+}
+
 pub(crate) struct Measurement {
     pub status: u16,
     pub delay: u16,
@@ -153,6 +176,27 @@ mod probe_tests {
             .unwrap();
             assert_eq!(result.status, if requests == 2 { 202 } else { 204 });
             assert_eq!(result.received, server.await.unwrap());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProbeUrl;
+
+    #[test]
+    fn probes_preserve_the_query_and_omit_the_fragment() {
+        for (raw, host, tls, port, path) in [
+            ("HTTP://Nas?health=1#info", "nas", false, 80, "/?health=1"),
+            ("http://[fd00::123]:8080/a%2Fb?q=a+b", "fd00::123", false, 8080, "/a%2Fb?q=a+b"),
+            ("Https://proxy.local", "proxy.local", true, 443, "/"),
+            ("http://100.64.0.5/health", "100.64.0.5", false, 80, "/health"),
+        ] {
+            let parsed = ProbeUrl::parse(raw).unwrap();
+            assert_eq!((parsed.host.as_str(), parsed.tls, parsed.port, parsed.path.as_str()), (host, tls, port, path));
+        }
+        for invalid in ["ftp://nas/", "http://[::1]:bad", "http:///path", "http://nas:65536/"] {
+            assert!(ProbeUrl::parse(invalid).is_none());
         }
     }
 }

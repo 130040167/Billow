@@ -286,11 +286,14 @@ impl Datagram {
         match self {
             Self::Udp(socket) => socket.send(message).await,
             Self::Relay { key, tx, direct, .. } => {
-                // Discovery runs alongside the relay. Handshakes always have
-                // a working return path, even while the LAN path is changing.
-                if message.first() == Some(&MESSAGE_TRANSPORT_DATA)
-                    && direct.as_ref().is_some_and(|path| path.try_send(message))
-                {
+                // Discovery may have verified a direct path since the previous
+                // attempt. Use it for the initial handshake and rekeys as well.
+                if direct.as_ref().is_some_and(|path| path.try_send(message)) {
+                    if message.first() == Some(&MESSAGE_HANDSHAKE_INITIATION) {
+                        // Keep DERP as a fallback while the endpoint is changing.
+                        // A congested relay must not stall a working direct path.
+                        let _ = tx.try_send((*key, message.to_vec()));
+                    }
                     return Ok(message.len());
                 }
                 tx.send((*key, message.to_vec()))
@@ -494,36 +497,43 @@ impl WireguardTunnel {
         self.handshake().await
     }
 
-    async fn handshake(&mut self) -> Result<(), WireguardError> {        let mut initiation =
-            InitiatorHandshake::new(&self.local_static, self.peer.public_key);
+    fn next_initiation(&mut self, cookie: Option<[u8; 16]>) -> (Vec<u8>, InitiatorState) {
+        let mut initiation = InitiatorHandshake::new(&self.local_static, self.peer.public_key);
         self.local_index = random_u32();
         initiation.sender_index = self.local_index;
-        let (message, state) = initiation.into_message(self.peer.preshared_key);
+        let (mut message, state) = initiation.into_message(self.peer.preshared_key);
+        if let Some(cookie) = cookie {
+            write_mac2(&mut message, &cookie);
+        }
+        (message, state)
+    }
+
+    async fn handshake(&mut self) -> Result<(), WireguardError> {
+        let mut cookie = None;
+        let (mut message, mut state) = self.next_initiation(cookie);
         self.last_sent = Instant::now();
         self.send_message(&message).await?;
 
         let deadline = Instant::now() + self.handshake_timeout;
-        let mut cookie: Option<[u8; 16]> = None;
-        let mut retry_at = Instant::now() + Duration::from_secs(1);
+        let mut retry_delay = Duration::from_secs(1);
+        let mut retry_at = Instant::now() + retry_delay;
         loop {
             let now = Instant::now();
             if now >= deadline {
                 return Err(WireguardError::Timeout(self.handshake_timeout));
             }
-            let wait = (deadline - now).min(retry_at.saturating_duration_since(now));
+            if now >= retry_at {
+                // The peer may have accepted the initiation and lost its reply.
+                // A duplicate is then ignored. Start a fresh attempt and give
+                // slow relay paths more time, within the original deadline.
+                (message, state) = self.next_initiation(cookie);
+                self.send_message(&message).await?;
+                retry_delay = (retry_delay * 2).min(Duration::from_secs(5));
+                retry_at = Instant::now() + retry_delay;
+                continue;
+            }
+            let wait = deadline.min(retry_at) - now;
             match tokio::time::timeout(wait, self.recv_datagram()).await {
-                Err(_) if Instant::now() >= retry_at => {
-                    // Retransmit the same initiation (WireGuard handshakes are
-                    // idempotent for the responder until it answers).
-                    if let Some(cookie) = cookie {
-                        let mut resent = message.clone();
-                        write_mac2(&mut resent, &cookie);
-                        self.send_message(&resent).await?;
-                    } else {
-                        self.send_message(&message).await?;
-                    }
-                    retry_at = Instant::now() + Duration::from_secs(1);
-                }
                 Err(_) => continue,
                 Ok(Err(error)) => return Err(error),
                 Ok(Ok(datagram)) => {
@@ -538,6 +548,11 @@ impl WireguardTunnel {
                                     datagram.len()
                                 )));
                             }
+                            // A late reply from an earlier path belongs to an
+                            // older attempt and cannot complete the current one.
+                            if datagram[8..12] != self.local_index.to_le_bytes() {
+                                continue;
+                            }
                             let keys = state.consume_response(&datagram, self.local_index)?;
                             self.peer_index = keys.peer_index;
                             self.send_key = keys.send_key;
@@ -548,7 +563,9 @@ impl WireguardTunnel {
                             return Ok(());
                         }
                         MESSAGE_COOKIE_REPLY => {
-                            if datagram.len() != COOKIE_REPLY_LEN {
+                            if datagram.len() != COOKIE_REPLY_LEN
+                                || datagram[4..8] != self.local_index.to_le_bytes()
+                            {
                                 continue;
                             }
                             let Some(decoded) =
@@ -560,7 +577,7 @@ impl WireguardTunnel {
                             let mut resent = message.clone();
                             write_mac2(&mut resent, &decoded);
                             self.send_message(&resent).await?;
-                            retry_at = Instant::now() + Duration::from_secs(1);
+                            retry_at = Instant::now() + retry_delay;
                         }
                         _ => continue,
                     }

@@ -451,6 +451,18 @@ rules:
 }
 
 #[test]
+fn http_provider_urls_allow_local_hosts_and_ipv6() {
+    for url in ["HTTP://nas:8080/list.yaml?sig=a%2Fb", "http://[fd00::1]/sub"] {
+        let yaml = format!("mixed-port: 1\nproxy-providers:\n  sub: {{type: http, url: '{url}'}}\nrules: ['MATCH,DIRECT']\n");
+        let loaded = load_config(&yaml, "test.yaml").unwrap();
+        assert!(matches!(
+            &loaded.config.proxy_providers[0].vehicle,
+            billow_kernel::config::ProviderVehicle::Http { url: actual, .. } if actual == url
+        ));
+    }
+}
+
+#[test]
 fn proxy_providers_parse_filters_and_health_checks() {
     let yaml = r#"
 mixed-port: 1
@@ -2189,6 +2201,43 @@ fn openvpn_accepts_the_pinned_shapes_and_names_its_gaps() {
 }
 
 #[test]
+fn tailscale_control_accepts_explicit_http_and_https_origins() {
+    let check = |origin: &str| {
+        proxy_err(&format!(
+            "proxies:\n  - {{name: m, type: tailscale, control-url: '{origin}'}}\nrules: ['MATCH,m']\n"
+        ))
+    };
+    for origin in [
+        "http://headscale",
+        "HTTP://Headscale.example:80/",
+        "http://控制.测试:8080",
+        "http://192.168.1.20:8080",
+        "http://headscale.example",
+        "http://router.local:8080/",
+        "http://[2001:db8::1]:8080",
+        "https://headscale.example",
+    ] {
+        assert_eq!(check(origin), "ok", "{origin}");
+    }
+    for origin in [
+        "ftp://headscale.example",
+        "http://10.0.0.1:0",
+        "http://10.0.0.1:/",
+        "http://headscale:65536",
+        "http://user:pass@10.0.0.1",
+        "http://@10.0.0.1",
+        "http://10.0.0.1/login",
+        "http://10.0.0.1/../",
+        "http://10.0.0.1?x=1",
+        "http://10.0.0.1/#abc",
+        "http:headscale.example",
+        "http:///headscale.example",
+    ] {
+        assert_ne!(check(origin), "ok", "{origin}");
+    }
+}
+
+#[test]
 fn mesh_control_planes_load_the_pinned_shapes() {
     // These exact shapes pass `mihomo -t` for v1.19.34 (see
     // tool/kernel-compat/evidence/t16-mesh-parity.log). T19 implements the
@@ -2209,7 +2258,7 @@ fn mesh_control_planes_load_the_pinned_shapes() {
     let yaml = "mixed-port: 1\nproxies:\n  - {name: m, type: tailscale, auth-key: tskey-private, hostname: office, udp: true, ephemeral: true, state-dir: office/device, accept-routes: true, exit-node: home, exit-node-allow-lan-access: true}\nrules: ['MATCH,m']\n";
     let config = load_config(yaml, "t.yaml").unwrap().config;
     assert!(!format!("{:?}",config.proxies[0]).contains("tskey-private"));
-    for invalid in ["state-dir: ../escape", "state-dir: /tmp", "control-url: http://example.com", "control-url: https://user:pass@example.org"] {
+    for invalid in ["state-dir: ../escape", "state-dir: /tmp", "control-url: file:///tmp", "control-url: https://user:pass@example.org"] {
         assert!(load_config(&yaml.replace("state-dir: office/device",invalid),"t.yaml").is_err());
     }
     for (yaml, needle) in [

@@ -324,7 +324,7 @@ impl Cache {
                 return (None, epoch);
             };
             let remaining = entry.expires.duration_since(now).ok();
-            if remaining.is_none() && !allow_stale {
+            if remaining.is_none() && (!allow_stale || entry.message.from_tailnet) {
                 return (None, epoch);
             }
             (entry.message.clone(), remaining, epoch)
@@ -443,6 +443,24 @@ mod tests {
         ));
         assert_eq!(resolve("new.test").await.unwrap().message.rcode, 0);
         kernel.stop().unwrap();
+    }
+
+    #[test]
+    fn expired_tailnet_answers_never_send_the_first_client_to_a_previous_peer() {
+        let cache = Cache::new(2, "lru");
+        let key = ("peer.billow.test".to_owned(), TYPE_A, Resolver::Main);
+        let question = Question { name: key.0.clone(), qtype: TYPE_A };
+        let mut message = super::super::fake_answer(0, &question, [100, 64, 0, 1].into(), 30);
+        message.from_tailnet = true;
+        cache.put(key.clone(), 0, Arc::new(message));
+        assert!(cache.lookup(&key, true).0.is_some());
+        {
+            let mut state = cache.state.lock().unwrap();
+            let Entries::Lru(entries) = &mut state.entries else { unreachable!() };
+            entries.get_mut(&key).unwrap().expires = UNIX_EPOCH;
+        }
+        assert!(cache.lookup(&key, true).0.is_none());
+        assert!(cache.lookup(&key, false).0.is_none());
     }
 
     #[test]

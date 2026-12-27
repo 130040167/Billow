@@ -490,7 +490,7 @@ fn clean_http_url(raw: &str) -> String {
         .filter(|ch| !ch.is_control() && !ch.is_whitespace())
         .take(1000)
         .collect();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if crate::http_url::parse(&trimmed).is_some() {
         trimmed
     } else {
         String::new()
@@ -1281,6 +1281,8 @@ impl DnsImpact {
             return true;
         }
         let (scheme, address) = raw.split_once("://").unwrap_or(("udp", raw));
+        let scheme = scheme.to_ascii_lowercase();
+        let scheme = scheme.as_str();
         if scheme == "dhcp" {
             return cfg!(any(target_os = "linux", target_os = "macos", windows))
                 && !address.is_empty() && !address.contains(['/', '#', '\0'])
@@ -1320,18 +1322,13 @@ impl DnsImpact {
         if !matches!(scheme, "udp" | "tcp" | "tls" | "http" | "https" | "quic") {
             return false;
         }
-        let mut h3 = false;
-        for (key, value) in percent_decode(fragment).split('&').filter_map(|p| p.split_once('=')) {
-            if key == "h3" {
-                h3 = value == "true";
-            } else if key.starts_with("disable-qtype-")
+        // An explicit HTTP upstream takes precedence over a preference for H3.
+        for (key, _) in percent_decode(fragment).split('&').filter_map(|p| p.split_once('=')) {
+            if key.starts_with("disable-qtype-")
                 && key.trim_start_matches("disable-qtype-").parse::<u16>().is_err()
             {
                 return false;
             }
-        }
-        if scheme == "http" && h3 {
-            return false;
         }
         let authority = address.split('/').next().unwrap_or_default();
         if let Some(rest) = authority.strip_prefix('[') {
@@ -9251,6 +9248,7 @@ impl ProfileBook {
             selected,
             node_type: runtime.kind.or_else(|| configured.map(|info| info.kind.as_str()))
                 .unwrap_or_default().to_owned(),
+            provider_name: runtime.provider_name.map(str::to_owned),
             tags,
             dialer_proxy: dialer_proxy.map(str::to_owned),
             insecure: configured
@@ -9379,9 +9377,7 @@ impl KernelSettings {
             .map(|mode| mode.trim().to_ascii_lowercase())
             .filter(|mode| matches!(mode.as_str(), "always" | "strict" | "off"));
         self.test_url = self.test_url.trim().chars().take(500).collect();
-        if !self.test_url.is_empty()
-            && !(self.test_url.starts_with("http://") || self.test_url.starts_with("https://"))
-        {
+        if !self.test_url.is_empty() && crate::http_url::parse(&self.test_url).is_none() {
             self.test_url.clear();
         }
         if self.test_timeout_ms != 0 {
@@ -15987,25 +15983,7 @@ fn parse_install_link(raw: &str) -> Result<(String, Option<String>), String> {
 
 fn validate_subscription_url(url: &str) -> Result<String, String> {
     let url = url.trim();
-    let lower = url.to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
-        return Err(url_error());
-    }
-    if url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
-        return Err(url_error());
-    }
-    let host = url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or("")
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
-    let host = host.rsplit('@').next().unwrap_or(host);
-    let host = host.split(':').next().unwrap_or(host);
-    if host.is_empty() || !host.contains('.') && host != "localhost" {
-        return Err(url_error());
-    }
+    crate::http_url::parse(url).ok_or_else(url_error)?;
     Ok(url.to_string())
 }
 
@@ -16042,15 +16020,9 @@ fn percent_decode(input: &str) -> String {
 }
 
 fn subscription_name(url: &str) -> String {
-    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.rsplit('@').next().unwrap_or(host);
-    let host = host.split(':').next().unwrap_or(host);
-    if host.is_empty() {
-        "订阅".to_string()
-    } else {
-        host.to_string()
-    }
+    crate::http_url::parse(url)
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "订阅".to_string())
 }
 
 fn clean_name(name: &str, fallback: &str) -> String {
@@ -19383,6 +19355,42 @@ rules:\n  - MATCH,pick\n",
     }
 
     #[test]
+    fn accepts_http_services_on_the_lan_and_tailnet_without_rewriting_links() {
+        let dir = temp_dir("http-services");
+        let mut book = ProfileBook::open(&dir.0);
+        let v6 = "http://[fd7a:115c:a1e0::42]:8080/sub";
+        let added = book.add_subscription(v6);
+        assert_eq!(added.input_error, None);
+        assert_eq!(added.profiles[0].name, "[fd7a:115c:a1e0::42]");
+        let id = &added.profiles[0].id;
+        for raw in [
+            "HTTP://nas:8080/sub?sig=A%2FB+Cd", "http://100.64.0.2/", v6,
+            "HtTp://路由器:9000/节点", "hTTPs://local-service/file",
+        ] {
+            let edited = book.set_profile_source(id, raw);
+            assert_eq!(edited.input_error, None);
+            assert_eq!(edited.profiles[0].source, raw);
+            assert_eq!(override_library::validate_remote_override_url(raw).unwrap(), raw);
+            let settings = KernelSettings {
+                test_url: raw.to_string(),
+                geo_urls: GeoUrls { mmdb: raw.to_string(), ..Default::default() },
+                ..Default::default()
+            }.normalized();
+            assert_eq!(settings.test_url, raw);
+            assert_eq!(settings.geo_urls.mmdb, raw);
+        }
+        let staged = book.stage_install_link("billow://install-config?url=http%3A%2F%2Frouter%2Fsub");
+        assert_eq!(staged.pending_url.as_deref(), Some("http://router/sub"));
+        for bad in [
+            "file:///tmp/file", "http:///path", "http://[::1", "http://host:0/path",
+            "http://nas:65536/file", "http://nas:bad", "http://bad host", "http:host/a://b",
+        ] {
+            assert!(validate_subscription_url(bad).is_err());
+            assert!(override_library::validate_remote_override_url(bad).is_err());
+        }
+    }
+
+    #[test]
     fn duplicate_subscription_urls_are_rejected_without_adding() {
         let dir = temp_dir("duplicate");
         let mut book = ProfileBook::open(&dir.0);
@@ -19800,7 +19808,7 @@ rules:\n  - MATCH,pick\n",
             default_user_agent: default_subscription_user_agent(Some("v1.19.34")),
         };
         let url = format!("http://{address}/subscription");
-        client.fetch(&url).unwrap();
+        client.fetch(&format!("HTTP://{address}/subscription")).unwrap();
         client.fetch_with_user_agent(&url, "other-client/2").unwrap();
         client.fetch_with_user_agent(&url, " ").unwrap();
         assert_eq!(server.join().unwrap(), ["clash.meta/v1.19.34", "other-client/2", "clash.meta/v1.19.34"]);
@@ -20372,13 +20380,16 @@ rules:\n  - MATCH,pick\n",
         let mut kernel = node_kernel();
         kernel.catalog = nodes::runtime_catalog(&serde_json::json!({"proxies": {
             "Available": {"all":["HK", "JP"], "now":"JP", "type":"Selector"},
-            "HK":{"type":"Shadowsocks"}, "JP":{"type":"VLESS"}
+            "HK":{"type":"Shadowsocks"}, "JP":{"type":"VLESS", "provider-name":"AAA"}
         }})).unwrap();
         let ready = book.enable("p1", &RejectSource, &mut kernel);
         assert_eq!(ready.node_catalog[0].nodes.len(), 2);
         assert_eq!(ready.node_catalog[0].now, "JP");
         assert!(ready.node_catalog[0].nodes[1].selected);
         assert_eq!(ready.node_catalog[0].nodes[1].node_type, "VLESS");
+        let nodes = serde_json::to_value(&ready.node_catalog[0].nodes).unwrap();
+        assert!(nodes[0].get("provider_name").is_none());
+        assert_eq!(nodes[1]["provider_name"], "AAA");
         let selected = book.select_node("Available", "HK", &mut kernel);
         assert!(selected.nodes_error.is_none());
         assert_eq!(selected.node_catalog[0].now, "HK");
@@ -22675,7 +22686,6 @@ proxy-groups:
             "dns: {nameserver: ['rcode://refused/%za']}",
             "dns: {nameserver: ['rcode://refused#abc%']}",
             "dns: {proxy-server-nameserver-policy: {example: ['system://host']}}",
-            "dns: {nameserver: ['http://dns.test/dns-query#h3=true']}",
             "dns: {nameserver: ['https://dns.test#disable-qtype-x=true']}",
             "dns: {nameserver: ['quic://dns.test#%xy']}",
             "dns: {enable: invalid, nameserver: [1.1.1.1]}",
@@ -22772,6 +22782,8 @@ proxy-groups:
             "dns: {listen: '[::1]:1053', fake-ip-filter: '+.test'}",
             "dns: {enable: true, listen: '0.0.0.0:1053', default-nameserver: [system, 'system://', 'dhcp://system']}",
             "dns: {enable: true, default-nameserver: ['1.1.1.1:53', 'tls://[::1]:853', 'https://1.1.1.1/dns-query#group']}",
+            "dns: {nameserver: ['http://dns.test/dns-query#h3=true']}",
+            "dns: {prefer-h3: true, default-nameserver: ['HTTP://[fd00::42]:8053/dns-query'], nameserver: ['Http://router/query#h3=true']}",
             "dns: {enable: false, default-nameserver: [resolver.test]}",
             "dns: {nameserver: ['::1', 'tls://[::1]:853', 'tcp://foo:53', 'quic://bar', 'rcode://refused', 'system']}",
             "dns: {nameserver: ['rcode://a%20b@refused/path?abc#group', 'RCODE://name_error', 'rcode://user:pw@success']}",

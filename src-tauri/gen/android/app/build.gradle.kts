@@ -25,7 +25,6 @@ android {
     compileSdk = 36
     namespace = "app.billow.client"
     defaultConfig {
-        manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = if (rustEdition) "app.billow.client.rust" else "app.billow.client"
         manifestPlaceholders["billowEditionLabel"] = if (rustEdition) "Billow Rust" else "Billow"
         minSdk = 24
@@ -54,7 +53,6 @@ android {
     buildTypes {
         getByName("debug") {
             applicationIdSuffix = ".debug"
-            manifestPlaceholders["usesCleartextTraffic"] = "true"
             isDebuggable = true
             isJniDebuggable = true
             isMinifyEnabled = false

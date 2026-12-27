@@ -45,6 +45,7 @@ pub mod engine;
 mod network_lifecycle;
 pub mod geodata;
 pub mod groups;
+mod http_url;
 pub mod identity;
 pub mod inbound;
 mod inbound_tcp;

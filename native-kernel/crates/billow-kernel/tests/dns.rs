@@ -2082,6 +2082,24 @@ async fn dns_flush_retires_tcp_streams_and_resume_restarts_pending_queries() {
     kernel.stop().unwrap();
 }
 
+#[test]
+fn nameserver_addresses_preserve_http_and_bracket_ipv6() {
+    let yaml = dns_block(
+        "'HTTP://dns.home/query', 'http://[fd00::2]:5353/dns-query', 'https://[fd00::2]/query'",
+        "  prefer-h3: true\n",
+    );
+    let dns = load_config(&yaml, "dns.yaml").unwrap().config.dns;
+    let addresses: Vec<_> = dns.nameserver.iter().map(|server| server.address()).collect();
+    assert_eq!(
+        addresses,
+        [
+            "http://dns.home:80/query",
+            "http://[fd00::2]:5353/dns-query",
+            "https://[fd00::2]:443/query",
+        ]
+    );
+}
+
 #[tokio::test]
 async fn plain_http_doh_transport() {
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -2111,7 +2129,10 @@ async fn plain_http_doh_transport() {
     let port = listener.local_addr().unwrap().port();
     let yaml = format!(
         "mixed-port: 0\n{}",
-        dns_block(&format!("http://127.0.0.1:{port}/dns-query"), "")
+        dns_block(
+            &format!("'http://127.0.0.1:{port}/dns-query#h3=true'"),
+            "  prefer-h3: true\n",
+        )
     );
     let mut kernel = start_kernel(&yaml);
     let dns = kernel.dns().unwrap();

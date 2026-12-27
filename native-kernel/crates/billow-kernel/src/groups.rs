@@ -2445,7 +2445,7 @@ impl GroupRegistry {
             return (false, 0);
         }
         let history = self.adapter_probe_history(&member.name, &member.reference);
-        let parsed = match ParsedUrl::parse(url) {
+        let parsed = match outbound::http_probe::ProbeUrl::parse(url) {
             Some(parsed) => parsed,
             None => {
                 self.record_probe(epoch, history, url, 0, false, configured);
@@ -3087,54 +3087,6 @@ impl GroupRegistry {
     /// Base directory of this instance (provider paths); kept for diagnostics.
     pub fn base_dir(&self) -> &Path {
         &self.base_dir
-    }
-}
-
-struct ParsedUrl {
-    tls: bool,
-    host: String,
-    port: u16,
-    path: String,
-}
-
-impl ParsedUrl {
-    fn parse(url: &str) -> Option<ParsedUrl> {
-        let (tls, rest) = if let Some(rest) = url.strip_prefix("https://") {
-            (true, rest)
-        } else if let Some(rest) = url.strip_prefix("http://") {
-            (false, rest)
-        } else {
-            return None;
-        };
-        let (authority, path) = match rest.find('/') {
-            Some(index) => (&rest[..index], &rest[index..]),
-            None => (rest, "/"),
-        };
-        if authority.is_empty() {
-            return None;
-        }
-        let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
-            let end = stripped.find(']')?;
-            let host = stripped[..end].to_string();
-            let port = stripped[end + 1..]
-                .strip_prefix(':')
-                .and_then(|port| port.parse().ok())
-                .unwrap_or(if tls { 443 } else { 80 });
-            (host, port)
-        } else {
-            match authority.rsplit_once(':') {
-                Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => {
-                    (host.to_string(), port.parse().ok()?)
-                }
-                _ => (authority.to_string(), if tls { 443 } else { 80 }),
-            }
-        };
-        Some(ParsedUrl {
-            tls,
-            host,
-            port,
-            path: path.to_string(),
-        })
     }
 }
 

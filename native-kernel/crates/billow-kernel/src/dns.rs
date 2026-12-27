@@ -182,7 +182,7 @@ pub struct NameServer {
     /// Host name or literal IP (no brackets); DoH keeps its path separately.
     pub host: String,
     pub port: u16,
-    /// DoH request path (`https://host/path`).
+    /// Request path for HTTP and HTTPS DNS servers.
     pub path: String,
     /// `#key=value` parameters, pinned `NameServer.Params`.
     pub params: BTreeMap<String, String>,
@@ -197,15 +197,26 @@ pub struct NameServer {
 }
 
 impl NameServer {
+    fn authority(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
     /// Pinned `NameServer.Address()`-style label used in logs and errors.
     pub fn address(&self) -> String {
         match self.net {
-            NameServerNet::Https => format!("https://{}:{}{}", self.host, self.port, self.path),
+            NameServerNet::Https => {
+                let scheme = if self.plain_http { "http" } else { "https" };
+                format!("{scheme}://{}{}", self.authority(), self.path)
+            }
             NameServerNet::Rcode(_) => format!("rcode://{}", self.host),
             NameServerNet::System => "system://".to_string(),
             NameServerNet::Tailscale => format!("tailscale://{}", self.host),
             NameServerNet::Dhcp => format!("dhcp://{}", self.host),
-            other => format!("{}://{}:{}", other.scheme(), self.host, self.port),
+            other => format!("{}://{}", other.scheme(), self.authority()),
         }
     }
 
@@ -745,6 +756,8 @@ pub(crate) fn parse_nameserver(
     let (scheme, rest) = with_scheme
         .split_once("://")
         .expect("scheme inserted above");
+    let scheme = scheme.to_ascii_lowercase();
+    let scheme = scheme.as_str();
     if matches!(scheme, "ts" | "tailscale") {
         let name = unescape_url_component(rest)
             .map_err(|()| ConfigError::InvalidValue(format!("{at}: invalid Tailscale proxy name")))?;
@@ -841,9 +854,6 @@ pub(crate) fn parse_nameserver(
                 "{at}: '{key}' does not name a DNS qtype"
             )));
         }
-    }
-    if scheme == "http" && params.get("h3").is_some_and(|value| value == "true") {
-        return Err(ConfigError::InvalidValue(format!("{at}: h3=true requires https://")));
     }
     Ok(NameServer {
         net,
@@ -1551,6 +1561,9 @@ struct Message {
     id: u16,
     flags: u16,
     rcode: u8,
+    // Internal provenance only. A reassigned MagicDNS name can point to
+    // another machine, so the first query after expiry must also refresh.
+    from_tailnet: bool,
     question: Option<Question>,
     answers: Vec<Record>,
     authority: Vec<Record>,
@@ -1582,6 +1595,7 @@ impl Message {
             id,
             flags: FLAG_RD | FLAG_RA,
             rcode: 0,
+            from_tailnet: false,
             question: Some(question.clone()),
             answers: Vec::new(),
             authority: Vec::new(),
@@ -1664,6 +1678,7 @@ fn parse_message(raw: &[u8]) -> Result<Message, String> {
         id,
         flags,
         rcode,
+        from_tailnet: false,
         question,
         answers,
         authority,
@@ -4600,7 +4615,9 @@ impl ExchangeContext {
                     self.exchange_doh(server, &self.stream_target(server).await?, raw).await
                 }
             }?;
-            parse_message(&reply)
+            let mut message = parse_message(&reply)?;
+            message.from_tailnet = server.net == NameServerNet::Tailscale;
+            Ok(message)
         })
     }
 

@@ -30,7 +30,7 @@
         android:icon="@mipmap/ic_launcher"
         android:label="${billowEditionLabel}"
         android:theme="@style/Theme.billow"
-        android:usesCleartextTraffic="${usesCleartextTraffic}">
+        android:networkSecurityConfig="@xml/network_security_config">
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
             android:launchMode="singleTask"

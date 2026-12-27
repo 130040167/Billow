@@ -383,7 +383,7 @@ pub fn validate_remote_override_url(raw: &str) -> Result<String, String> {
     {
         return Err("远程覆写 URL 格式无效".to_string());
     }
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+    if crate::http_url::parse(trimmed).is_none() {
         return Err("远程覆写 URL 需要以 http:// 或 https:// 开头".to_string());
     }
     Ok(trimmed.to_string())

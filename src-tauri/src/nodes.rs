@@ -114,6 +114,7 @@ pub struct RuntimeCatalog {
     types: BTreeMap<String, String>,
     tags: BTreeMap<String, Vec<&'static str>>,
     dialers: BTreeMap<String, String>,
+    provider_names: BTreeMap<String, String>,
     providers: ProviderCatalog,
     /// Node pinned on a `url-test` / `fallback` group; absent or empty means automatic.
     pub fixed: BTreeMap<String, String>,
@@ -139,6 +140,8 @@ impl RuntimeCatalog {
                 .or_else(|| self.tags.get(name)).map_or(&[], Vec::as_slice),
             dialer: remote.and_then(|item| item.dialer.as_deref())
                 .or_else(|| self.dialers.get(name).map(String::as_str)),
+            provider_name: self.provider_names.get(name).map(String::as_str)
+                .or_else(|| remote.and_then(|item| item.provider_name.as_deref())),
         }
     }
 
@@ -160,12 +163,14 @@ struct RuntimeProxy {
     kind: Option<String>,
     tags: Vec<&'static str>,
     dialer: Option<String>,
+    provider_name: Option<String>,
 }
 
 pub struct RuntimeProxyView<'a> {
     pub kind: Option<&'a str>,
     pub tags: &'a [&'static str],
     pub dialer: Option<&'a str>,
+    pub provider_name: Option<&'a str>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -208,6 +213,8 @@ struct ControllerProxy {
     mptcp: Option<bool>,
     #[serde(rename = "dialer-proxy")]
     dialer_proxy: Option<String>,
+    #[serde(rename = "provider-name")]
+    provider_name: Option<String>,
     fixed: Option<String>,
     hidden: Option<bool>,
 }
@@ -216,7 +223,7 @@ struct ControllerProxy {
 struct ProviderCatalogResponse { providers: BTreeMap<String, ProviderNodes> }
 
 #[derive(Deserialize)]
-struct ProviderNodes { proxies: Vec<ControllerProxy> }
+struct ProviderNodes { proxies: Option<Vec<ControllerProxy>> }
 
 #[derive(Deserialize)]
 struct ProviderCountsResponse { providers: BTreeMap<String, ProviderCountNodes> }
@@ -377,12 +384,16 @@ fn providers_from_reader(reader: impl Read) -> Result<ProviderCatalog, String> {
     let mut proxies = BTreeMap::new();
     for (provider, nodes) in response.providers {
         let provider: Arc<str> = provider.into();
-        for mut item in nodes.proxies {
+        for mut item in nodes.proxies.unwrap_or_default() {
             let Some(name) = item.name.take() else { continue; };
-            proxies.entry(name).or_insert_with(|| ProviderProxy {
-                provider: provider.clone(),
-                metadata: item.take_metadata(),
-            });
+            let metadata = item.take_metadata();
+            proxies.entry(name).and_modify(|existing: &mut ProviderProxy| {
+                // A duplicate name from different sources has no unambiguous label.
+                // Keep the original health-check route and protocol selection.
+                if existing.metadata.provider_name != metadata.provider_name {
+                    existing.metadata.provider_name = None;
+                }
+            }).or_insert_with(|| ProviderProxy { provider: provider.clone(), metadata });
         }
     }
     Ok(ProviderCatalog((!proxies.is_empty()).then(|| Arc::new(proxies))))
@@ -399,7 +410,10 @@ impl ControllerProxy {
         if dialer.is_some() {
             tags.push(CHAINED_TAG);
         }
-        RuntimeProxy { kind: self.kind.take(), tags, dialer }
+        // The controller also emits synthetic providers for inline groups.
+        // Only an adapter's own provider-name identifies its source.
+        let provider_name = self.provider_name.take().filter(|value| !value.trim().is_empty());
+        RuntimeProxy { kind: self.kind.take(), tags, dialer, provider_name }
     }
 }
 
@@ -416,7 +430,7 @@ fn catalog_from_reader(reader: impl Read) -> Result<RuntimeCatalog, String> {
         if let Some(all) = item.all.as_mut() {
             all.retain(|member| !is_probe_group(member));
         }
-        let RuntimeProxy { kind, tags, dialer } = item.take_metadata();
+        let RuntimeProxy { kind, tags, dialer, provider_name } = item.take_metadata();
         if let Some(kind) = kind {
             catalog.types.insert(name.clone(), kind);
         }
@@ -425,6 +439,9 @@ fn catalog_from_reader(reader: impl Read) -> Result<RuntimeCatalog, String> {
         }
         if let Some(dialer) = dialer {
             catalog.dialers.insert(name.clone(), dialer);
+        }
+        if let Some(provider_name) = provider_name {
+            catalog.provider_names.insert(name.clone(), provider_name);
         }
         if let Some(all) = item.all {
             catalog.members.insert(name.clone(), all);
@@ -529,6 +546,9 @@ pub struct NodeItemView {
     pub failed: bool,
     pub selected: bool,
     pub node_type: String,
+    /// Controller metadata, independent of any tag in the node name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
     /// Capability tags in display order (UDP, Reality/TLS, transport, …); see `proxy_tags`.
     #[serde(default)]
     pub tags: Vec<String>,
@@ -1916,14 +1936,10 @@ pub fn tailscale_login(endpoint: Option<&ControllerEndpoint>, node: &str, check:
     match (reply.status.as_str(), reply.auth_url) {
         ("authorized", None) => Ok(TailscaleLogin::Authorized),
         ("pending", Some(link)) => {
-            let url = url::Url::parse(&link).map_err(|_| "login_failed")?;
+            // Keep the URL and the displayed origin in the same canonical form.
+            let url = crate::http_url::registration_url(&link).ok_or("login_failed")?;
             let origin = url.origin().ascii_serialization();
-            if url.scheme() != "https" || !link.starts_with(&format!("{origin}/"))
-                || link.contains(['\\', '#']) || link.chars().any(|c| c.is_control() || c.is_whitespace())
-            {
-                return Err("login_failed".into());
-            }
-            Ok(TailscaleLogin::Pending { origin, auth_url: Some(link) })
+            Ok(TailscaleLogin::Pending { origin, auth_url: Some(url.into()) })
         }
         _ => Err("login_failed".into()),
     }
@@ -2875,9 +2891,30 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
+    fn tailscale_login_accepts_explicit_http_origins_and_rejects_unsafe_links() {
+        for origin in [
+            "http://127.0.0.1", "http://[::1]", "http://[2001:db8::1]:8000",
+            "http://192.168.1.2:8080", "http://headscale.example", "https://headscale.example",
+        ] {
+            let url = crate::http_url::registration_url(&format!("{origin}/register/device")).unwrap();
+            assert_eq!(url.origin().ascii_serialization(), origin);
+        }
+        for link in [
+            "http://192.168.1.2@10.0.0.1/register/device",
+            "http://192.168.1.2:0/register/device",
+            "ftp://control.test/register/device",
+            "javascript:alert(1)",
+            "http://10.1.1.1/a/device#secret",
+        ] {
+            assert_eq!(crate::http_url::registration_url(link), None);
+        }
+    }
+
+    #[test]
     fn tailscale_login_keeps_credentials_out_of_paths_and_errors() {
         let (port, server) = serve(vec![
             http_response("200 OK", r#"{"status":"pending","auth_url":"https://login.tailscale.com/a/demo"}"#),
+            http_response("200 OK", r#"{"status":"pending","auth_url":"http://Headscale.local:80/register/demo"}"#),
             http_response("200 OK", r#"{"status":"pending","auth_url":"file:///tmp/private"}"#),
             http_response("502 Bad Gateway", "private"),
             http_response("200 OK", r#"{"status":"authorized"}"#),
@@ -2885,6 +2922,8 @@ mod tests {
         let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: "secret".into() };
         let login = |check| tailscale_login(Some(&endpoint), "A/B", check);
         assert!(matches!(login(false), Ok(TailscaleLogin::Pending { origin, .. }) if origin == "https://login.tailscale.com"));
+        assert!(matches!(login(true), Ok(TailscaleLogin::Pending { origin, auth_url: Some(url) })
+            if origin == "http://headscale.local" && url == "http://headscale.local/register/demo"));
         for _ in 0..2 {
             assert_eq!(login(true).err().as_deref(), Some("login_failed"));
         }
@@ -3012,6 +3051,37 @@ proxies:
         assert!(!raw.contains("tskey-auth-super-secret-xyz"), "{raw}");
         assert!(raw.contains("••••"), "{raw}");
         assert!(raw.contains("https://hs.example.org"), "{raw}");
+    }
+
+    #[test]
+    fn node_sources_come_from_controller_metadata_independently_of_name_and_group() {
+        let mut catalog = runtime_catalog(&serde_json::json!({"proxies": {
+            "【AAA】Local": {"type": "Socks5", "provider-name": ""},
+            "Explicit": {"type": "Socks5", "provider-name": "File"},
+            "Old": {"type": "Socks5"},
+            "Blank": {"type": "Socks5", "provider-name": "   "}
+        }})).unwrap();
+        let response = serde_json::json!({"providers": {
+            "default": {"proxies": [{"name": "【AAA】Local", "provider-name": ""}]},
+            "Loading": {"proxies": null},
+            "SAMPLE": {"proxies": [
+                {"name": "【AAA】Local", "provider-name": "SAMPLE"},
+                {"name": "【AAA】Remote", "provider-name": "SAMPLE"},
+                {"name": "Shared", "provider-name": "SAMPLE"}
+            ]},
+            "AAA": {"proxies": [
+                {"name": "🇸🇬 新加坡实验性 IEPL 专线 1", "provider-name": "AAA"},
+                {"name": "Shared", "provider-name": "AAA"}
+            ]}
+        }});
+        let providers = providers_from_reader(serde_json::to_vec(&response).unwrap().as_slice()).unwrap();
+        catalog.set_provider_catalog(&providers);
+        assert_eq!(catalog.proxy("Explicit").provider_name, Some("File"));
+        assert_eq!(catalog.proxy("【AAA】Remote").provider_name, Some("SAMPLE"));
+        assert_eq!(catalog.proxy("🇸🇬 新加坡实验性 IEPL 专线 1").provider_name, Some("AAA"));
+        for name in ["【AAA】Local", "Old", "Blank", "Shared"] {
+            assert_eq!(catalog.proxy(name).provider_name, None);
+        }
     }
 
     #[test]

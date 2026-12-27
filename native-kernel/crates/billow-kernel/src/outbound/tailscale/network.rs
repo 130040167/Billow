@@ -61,6 +61,11 @@ fn name(s: &str) -> String {
     s.trim_end_matches('.').to_ascii_lowercase()
 }
 
+fn dns_domain(domain: &str) -> Option<String> {
+    let domain = name(domain);
+    (!domain.is_empty() && domain.parse::<IpAddr>().is_err()).then_some(domain)
+}
+
 fn expiry(value: &Value) -> io::Result<Option<SystemTime>> {
     match value.as_str() {
         None | Some("0001-01-01T00:00:00Z") => Ok(None),
@@ -233,16 +238,14 @@ impl Network {
             self.dns = v["DNSConfig"].clone();
         }
         if let Some(domain) = v["Domain"].as_str().filter(|s| !s.is_empty()) {
-            self.tailnet = Some(name(domain));
-        } else if self.tailnet.is_none() {
-            if let Some(domain) = self.dns["Domains"]
+            self.tailnet = dns_domain(domain);
+        }
+        if self.tailnet.is_none() {
+            self.tailnet = self.dns["Domains"]
                 .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                self.tailnet = Some(name(domain));
-            }
+                .into_iter()
+                .flatten()
+                .find_map(|item| dns_domain(item.as_str()?));
         }
         if !v["Node"].is_null() {
             let node = &v["Node"];
@@ -262,15 +265,7 @@ impl Network {
                 Some(s) => Some(s.to_string()),
             };
             if let Some(dns_name) = node["Name"].as_str().filter(|s| !s.is_empty()) {
-                let normalized = name(dns_name);
-                if self.tailnet.is_none() {
-                    if let Some((_, suffix)) = normalized.split_once('.') {
-                        if !suffix.is_empty() {
-                            self.tailnet = Some(suffix.to_string());
-                        }
-                    }
-                }
-                self.self_dns_name = Some(normalized);
+                self.self_dns_name = Some(name(dns_name));
             }
             if let Some(hostname) = node["Hostinfo"]["Hostname"]
                 .as_str()
@@ -530,15 +525,17 @@ impl Network {
     }
 
     pub fn inferred_tailnet(&self) -> Option<String> {
-        if let Some(domain) = &self.tailnet {
-            return Some(domain.clone());
-        }
+        // Headscale may put its control host in Domain. MagicDNS uses the
+        // suffix of the node's own FQDN, even after incremental map updates.
         if let Some(dns_name) = &self.self_dns_name {
             if let Some((_, suffix)) = dns_name.split_once('.') {
                 if !suffix.is_empty() {
                     return Some(suffix.to_string());
                 }
             }
+        }
+        if let Some(domain) = &self.tailnet {
+            return Some(domain.clone());
         }
         for peer in self.peers.values() {
             if let Some((_, suffix)) = peer.name.split_once('.') {
@@ -792,6 +789,38 @@ mod tests {
         assert_eq!(net.resolvers("example.com")[0].to_string(), "100.64.0.2:53");
         assert!(net.resolvers("absent").is_empty());
         assert!(net.resolvers("absent.hq.ts.net").is_empty());
+    }
+
+    #[test]
+    fn headscale_uses_the_magic_dns_suffix_instead_of_its_control_host() {
+        let mut net = Network::default();
+        net.update(
+            &json!({
+                "Domain": "192.168.1.20",
+                "Node": {"Key": node(1), "Addresses": ["100.64.0.3/32"]},
+            }),
+            [1; 32],
+        )
+        .unwrap();
+        assert_eq!(net.inferred_tailnet(), None);
+        net.update(
+            &json!({"DNSConfig": {"Domains": ["192.168.1.20.", "Lan.test."]}}),
+            [1; 32],
+        )
+        .unwrap();
+        assert_eq!(net.inferred_tailnet().as_deref(), Some("lan.test"));
+        net.update(
+            &json!({
+                "Domain": "192.168.1.20",
+                "Node": {"Key": node(1), "Name": "laptop.Billow.test.", "Addresses": ["100.64.0.3/32"]},
+            }),
+            [1; 32],
+        )
+        .unwrap();
+        assert_eq!(net.inferred_tailnet().as_deref(), Some("billow.test"));
+        net.update(&json!({"Domain": "control.example.org"}), [1; 32])
+            .unwrap();
+        assert_eq!(net.inferred_tailnet().as_deref(), Some("billow.test"));
     }
 
     #[test]

@@ -3518,14 +3518,17 @@ fn vmess_over_mekya_reaches_the_receiving_side_through_mihomo() {
         let payload: Vec<u8> = (0..TRANSFER_SIZE).map(|i| (i % 251) as u8).collect();
         let udp = UdpEcho::start();
         for (case, server, port, alpn, pool, repetitions) in [
+            ("h2c", "::1", plain.port(), "[]", 0, 1),
             ("h2", "::1", port, "[h2]", 0, 1),
             ("explicit-http1", "::1", port, "[http/1.1]", 0, 1),
             ("fallback-http1", "127.0.0.1", front.port, "[]", 0, 1),
             ("h2-pooled", "127.0.0.1", h2_front.port, "[]", 2, 3),
         ] {
             let chain = if case == "h2-pooled" { ", dialer-proxy: hop" } else { "" };
+            let tls = case != "h2c";
+            let url = if tls { "" } else { ", url: 'http://[::1]/'" };
             let mut config = format!(
-                "  - {{name: p0, type: vmess, server: '{server}', port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, tls: true, skip-cert-verify: true, alpn: {alpn}, network: mekya, mekya-opts: {{h2-pool-size: {pool}}}{chain}}}\n"
+                "  - {{name: p0, type: vmess, server: '{server}', port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, tls: {tls}, skip-cert-verify: true, alpn: {alpn}, network: mekya, mekya-opts: {{h2-pool-size: {pool}{url}}}{chain}}}\n"
             );
             if !chain.is_empty() {
                 config.push_str(&format!(

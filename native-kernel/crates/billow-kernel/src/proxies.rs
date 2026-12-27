@@ -3067,29 +3067,14 @@ fn parse_tailscale(entry: &mut Entry<'_>) -> Result<TailscaleOutbound, ConfigErr
         .string("auth-key")?
         .filter(|v| !v.is_empty())
         .map(Secret::new);
-    let mut control_url = entry.string("control-url")?.filter(|v| !v.is_empty());
-    if let Some(value) = &control_url {
-        let url = url::Url::parse(value).map_err(|_| entry.invalid("invalid 'control-url'"))?;
-        let local = url.host_str().is_some_and(|h| {
-            h.trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-        });
-        if !(url.scheme() == "https" || (url.scheme() == "http" && local))
-            || url.host().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || url.path() != "/"
-            || url.port() == Some(0)
-        {
-            return Err(
-                entry.invalid("'control-url' must be an HTTPS origin (HTTP only on loopback)")
-            );
-        }
-        control_url = Some(url.origin().ascii_serialization());
-    }
+    let control_url = entry
+        .string("control-url")?
+        .filter(|v| !v.is_empty())
+        .map(|value| {
+            crate::http_url::control_origin(&value)
+                .ok_or_else(|| entry.invalid("'control-url' must be an HTTP or HTTPS origin"))
+        })
+        .transpose()?;
     let state_dir = entry
         .string("state-dir")?
         .filter(|v| !v.is_empty())

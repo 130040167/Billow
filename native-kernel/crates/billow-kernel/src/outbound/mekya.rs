@@ -82,10 +82,12 @@ fn uri_for(url: &str, server: &str, port: u16) -> io::Result<Uri> {
     let uri: Uri = url.parse().map_err(|error| {
         io::Error::new(io::ErrorKind::InvalidInput, format!("mekya url: {error}"))
     })?;
-    if uri.scheme_str() != Some("https") {
+    // The VMess TLS setting controls the carrier. The URL sets the request
+    // scheme and authority, including plain HTTP/2 (h2c) servers.
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "mekya: the url scheme must be https",
+            "mekya: the url scheme must be http or https",
         ));
     }
     if uri.authority().is_none() {
@@ -585,5 +587,8 @@ mod tests {
         assert_eq!(ipv6.path(), "/");
         let custom = uri_for("//peer.example:8443/mekya", "::1", 443).unwrap();
         assert_eq!(custom, "https://peer.example:8443/mekya");
+        let plain = uri_for("http://peer.example:8080/mekya", "::1", 80).unwrap();
+        assert_eq!(plain, "http://peer.example:8080/mekya");
+        assert!(uri_for("ftp://peer.example/mekya", "::1", 80).is_err());
     }
 }

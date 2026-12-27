@@ -496,14 +496,20 @@ fn selection_delay_and_patch() {
     let target_addr = target.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         if let Ok((mut stream, _)) = target.accept() {
-            let mut buffer = [0u8; 1024];
-            let _ = stream.read(&mut buffer);
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "HEAD /?health=1 HTTP/1.1\r\n");
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+            }
             let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
         }
     });
     let response = harness.authed(
         "GET",
-        &format!("/proxies/DIRECT/delay?timeout=2000&url=http://{target_addr}/"),
+        &format!("/proxies/DIRECT/delay?timeout=2000&url=HTTP://{target_addr}%3Fhealth%3D1%23local"),
         "",
         skill,
     );

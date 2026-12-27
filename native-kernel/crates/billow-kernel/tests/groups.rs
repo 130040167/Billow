@@ -552,7 +552,7 @@ async fn url_test_probes_at_startup_with_default_lazy() {
         status: 204,
     });
     let port = free_port();
-    let url = format!("http://127.0.0.1:{}/generate_204", echo.port);
+    let url = format!("HTTP://127.0.0.1:{}?health=1", echo.port);
     let yaml = config_with(
         port,
         &format!(

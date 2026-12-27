@@ -40,7 +40,11 @@ pub(super) enum Http3Mode {
 
 impl NameServer {
     pub(super) fn http3_mode(&self) -> Http3Mode {
-        if self.param("h3") == Some("true") {
+        // An explicit http:// server always uses plain HTTP/1.1, even if
+        // the profile sets HTTP/3 preferences for all of its resolvers.
+        if self.plain_http {
+            Http3Mode::Disabled
+        } else if self.param("h3") == Some("true") {
             Http3Mode::Require
         } else if self.prefer_h3 {
             Http3Mode::Prefer
@@ -162,9 +166,6 @@ impl ExchangeContext {
     }
 
     async fn negotiate_doh(&self, server: &NameServer, target: &StreamTarget<'_>) -> Result<Negotiated, String> {
-        if server.plain_http {
-            return self.negotiate_tcp(server, target).await;
-        }
         match server.http3_mode() {
             Http3Mode::Disabled => self.negotiate_tcp(server, target).await,
             Http3Mode::Require => self.negotiate_h3(server, target).await,
@@ -204,7 +205,7 @@ impl ExchangeContext {
                 // may dial concurrently while that stream is checked out.
                 drop(state);
                 let conn = match self.negotiate_tcp(server, target).await {
-                    Err(_) if !server.plain_http && server.http3_mode() == Http3Mode::Prefer => {
+                    Err(_) if server.http3_mode() == Http3Mode::Prefer => {
                         self.negotiate_h3(server, target).await
                     }
                     result => result,
@@ -237,11 +238,7 @@ impl ExchangeContext {
         target: &StreamTarget<'_>,
         raw: &[u8],
     ) -> Result<Vec<u8>, String> {
-        let authority = if server.host.contains(':') {
-            format!("[{}]:{}", server.host, server.port)
-        } else {
-            format!("{}:{}", server.host, server.port)
-        };
+        let authority = server.authority();
         let path = doh_request_path(server, raw);
         // Routed upstreams must consult the current rule/group selection for
         // each exchange. An unpooled slot releases its driver with the query.

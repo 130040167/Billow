@@ -25,7 +25,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex as StdMutex, RwLock,
+        Arc, Mutex as StdMutex, RwLock, Weak,
     },
     time::{Duration, Instant},
 };
@@ -401,17 +401,13 @@ impl UdpMux {
             _tasks: RwLock::default(),
         });
         let mut tasks = Vec::new();
-        if let Some(sock) = v4 {
-            let m = mux.clone();
-            tasks.push(AbortOnDropHandle::new(tokio::spawn(outbound::inherit_egress(
-                async move { m.run_reader(sock).await },
-            ))));
-        }
-        if let Some(sock) = v6 {
-            let m = mux.clone();
-            tasks.push(AbortOnDropHandle::new(tokio::spawn(outbound::inherit_egress(
-                async move { m.run_reader(sock).await },
-            ))));
+        // The mux owns the task handles. Readers must not keep it alive
+        // while blocked on recv_from after logout or a network change.
+        for socket in [v4, v6].into_iter().flatten() {
+            let reader = Self::run_reader(Arc::downgrade(&mux), socket);
+            tasks.push(AbortOnDropHandle::new(tokio::spawn(
+                outbound::inherit_egress(reader),
+            )));
         }
         *mux._tasks.write().unwrap() = tasks;
         Some(mux)
@@ -527,17 +523,14 @@ impl UdpMux {
         Some(mapped)
     }
 
-    async fn run_reader(self: Arc<Self>, socket: Arc<UdpSocket>) {
+    async fn run_reader(owner: Weak<Self>, socket: Arc<UdpSocket>) {
         let mut buf = [0u8; 2048];
-        loop {
-            let (n, from) = match socket.recv_from(&mut buf).await {
-                Ok(v) => v,
-                Err(_) => break,
-            };
+        while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            let Some(mux) = owner.upgrade() else { break };
             let packet = &buf[..n];
             if stun::is_stun_packet(packet) {
                 if let Some(txid) = stun::txid(packet) {
-                    let waiter = self.stun_waiters.lock().unwrap().remove(&txid);
+                    let waiter = mux.stun_waiters.lock().unwrap().remove(&txid);
                     if let Some(waiter) = waiter {
                         if let Some(mapped) = stun::parse_binding_response(packet, &txid) {
                             let _ = waiter.send(mapped);
@@ -547,18 +540,20 @@ impl UdpMux {
                 continue;
             }
             if packet.starts_with(DISCO_MAGIC) && packet.len() >= DISCO_MAGIC.len() + 32 + 40 {
-                self.handle_udp_disco(&socket, from, packet);
+                mux.handle_udp_disco(&socket, from, packet);
                 continue;
             }
-            if matches!(packet.get(0..4), Some([4, 0, 0, 0])) {
-                let target = self
+            // A verified peer can return handshake responses and cookie
+            // replies directly, even if the request also went through DERP.
+            if matches!(packet.get(0..4), Some([2..=4, 0, 0, 0])) {
+                let target = mux
                     .wg_routes
                     .read()
                     .unwrap()
                     .get(&from)
                     .map(|(k, tx)| (*k, tx.clone()));
                 if let Some((peer_key, tx)) = target {
-                    if let Some(peer) = self.peers.read().unwrap().get(&peer_key) {
+                    if let Some(peer) = mux.peers.read().unwrap().get(&peer_key) {
                         peer.touch_traffic();
                     }
                     let _ = tx.try_send(packet.to_vec());
@@ -1020,6 +1015,7 @@ impl Direct {
                 }
 
                 // Keepalive loop while a verified direct path is active.
+                let mut went_idle = false;
                 loop {
                     let active = { probe_ctrl.active.read().unwrap().clone() };
                     let Some(active) = active else {
@@ -1083,6 +1079,7 @@ impl Direct {
                     // fresh traffic or an incoming CallMeMaybe arrives.
                     let _ = probe_ctrl.traffic_notify.notified().now_or_never();
                     if probe_ctrl.idle_duration() >= keepalive_interval * 3 {
+                        went_idle = true;
                         probe_ctrl.clear_active(&probe_mux.wg_routes);
                         break;
                     }
@@ -1115,7 +1112,8 @@ impl Direct {
                     }
                 }
 
-                // Backoff before re-probing, or wake immediately on incoming CallMeMaybe / traffic.
+                // Back off after failed probes. An idle, previously verified
+                // path should start discovery as soon as traffic resumes.
                 tokio::select! {
                     _ = probe_ctrl.probe_notify.notified() => {
                         if probe_ctrl.cmm_endpoints.lock().unwrap().is_empty() {
@@ -1123,7 +1121,9 @@ impl Direct {
                         }
                     }
                     _ = async {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        if !went_idle {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
                         probe_ctrl.traffic_notify.notified().await;
                     } => {}
                 }
@@ -1200,6 +1200,31 @@ fn peer_endpoint_allowed(mux: &UdpMux, ctrl: &PeerDirectControl, addr: SocketAdd
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropping_a_session_releases_its_udp_readers_without_more_traffic() {
+        let mux = UdpMux::new(
+            [8; 32],
+            public([7; 32]),
+            Arc::new(RwLock::new(Network::default())),
+            Vec::new(),
+            true,
+            &DialerOptions::default(),
+        )
+        .expect("local UDP multiplexer");
+        let socket = Arc::downgrade(mux.v4.as_ref().expect("loopback socket"));
+        let reader = Arc::downgrade(&mux);
+        tokio::task::yield_now().await;
+        drop(mux);
+        assert!(reader.upgrade().is_none(), "idle readers kept the session alive");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while socket.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reader still holds the UDP socket");
+    }
 
     #[test]
     fn disco_candidates_classify_lan_p2p_and_reject_invalid() {
@@ -1547,6 +1572,17 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+
+        // 5. New traffic immediately after going idle must wake discovery.
+        // The first reply may already be on the direct path.
+        assert!(!direct.try_send(&[1, 0, 0, 0]));
+        tokio::time::timeout(Duration::from_millis(900), async {
+            while mux.peer_snapshot(&peer_node_pub).unwrap().active_endpoint != Some(remote_addr) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("traffic did not wake the idle direct path");
 
         drop(direct);
         drop(responder);

@@ -2657,44 +2657,6 @@ enum DelayError {
     Failed(String),
 }
 
-fn parse_url(raw: &str) -> Option<(String, bool, u16, String)> {
-    let (scheme, rest) = raw.split_once("://")?;
-    let scheme_lower = scheme.to_ascii_lowercase();
-    let https = match scheme_lower.as_str() {
-        "http" => false,
-        "https" => true,
-        _ => return None,
-    };
-    let (authority, path) = match rest.find('/') {
-        Some(index) => (&rest[..index], &rest[index..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = if authority.starts_with('[') {
-        let end = authority.find(']')?;
-        let host = authority[1..end].to_string();
-        let port = authority[end + 1..]
-            .strip_prefix(':')
-            .and_then(|port| port.parse().ok())
-            .unwrap_or(if https { 443 } else { 80 });
-        (host, port)
-    } else {
-        match authority.rsplit_once(':') {
-            Some((host, port)) => (
-                host.to_string(),
-                port.parse().ok().unwrap_or(if https { 443 } else { 80 }),
-            ),
-            None => (
-                authority.to_string(),
-                if https { 443 } else { 80 },
-            ),
-        }
-    };
-    if host.is_empty() {
-        return None;
-    }
-    Some((host, https, port, path.to_string()))
-}
-
 fn expected_matches(spec: Option<&str>, status: u16) -> bool {
     let Some(spec) = spec.map(str::trim).filter(|spec| !spec.is_empty()) else {
         return true;
@@ -3039,7 +3001,8 @@ async fn measure_delay(
     tls: &Arc<crate::outbound::tls::ClientTls>,
 ) -> Result<crate::outbound::http_probe::Measurement, DelayError> {
     use crate::groups::{Builtin, MemberRef, Selected};
-    let Some((host, https, port, path)) = parse_url(url) else {
+    use crate::outbound::http_probe::ProbeUrl;
+    let Some(ProbeUrl { host, tls: https, port, path }) = ProbeUrl::parse(url) else {
         return Err(DelayError::Failed("unsupported url".to_string()));
     };
     let target = Target::new(&host, host.parse().ok()).with_port(port);

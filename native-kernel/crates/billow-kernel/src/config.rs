@@ -4037,7 +4037,7 @@ fn parse_provider_vehicle(
             let url = optional_string(fields, "url")?.ok_or_else(|| {
                 ConfigError::InvalidValue(format!("{location}: http provider needs a url"))
             })?;
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
+            if crate::http_url::parse(&url).is_none() {
                 return Err(ConfigError::InvalidValue(format!(
                     "{location}: provider url '{url}' must be http(s)"
                 )));

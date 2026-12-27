@@ -445,6 +445,12 @@ async fn tailscale_verified_disco_uses_lan_when_derp_only_carries_handshakes() {
 
 #[tokio::test]
 #[ignore]
+async fn tailscale_verified_lan_can_handshake_when_derp_carries_only_disco() {
+    tailnet_echo("tailnet-lan-only").await;
+}
+
+#[tokio::test]
+#[ignore]
 async fn tailscale_wrong_disco_transaction_keeps_tcp_and_udp_on_derp() {
     tailnet_echo("tailnet-wrong-pong").await;
 }

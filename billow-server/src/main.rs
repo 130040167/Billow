@@ -12,6 +12,8 @@ mod custom_nodes;
 mod diagnostics;
 #[path = "../../src-tauri/src/engine.rs"]
 mod engine;
+#[path = "../../native-kernel/crates/billow-kernel/src/http_url.rs"]
+mod http_url;
 #[path = "../../src-tauri/src/i18n.rs"]
 mod i18n;
 #[path = "../../src-tauri/src/kernel.rs"]

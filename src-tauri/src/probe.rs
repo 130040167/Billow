@@ -3266,158 +3266,108 @@ fn is_valid_public_tld(tld: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// Validate a custom HTTPS URL for bandwidth testing. Rejects non-HTTPS schemes,
-/// embedded credentials, whitespace/control chars, localhost/local domains,
-/// non-standard numeric/octal/hex IP shorthands, and non-public IP literals
-/// (loopback, private, link-local, CGNAT, FakeIP, ULA, IPv4-mapped IPv6, multicast).
+/// Custom downloads may use a user-selected LAN or tailnet server.
+/// Redirects to other origins are limited to public targets.
 #[allow(dead_code)]
 pub fn validate_bandwidth_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    validate_bandwidth_target(raw.trim(), None)
+}
+
+fn bandwidth_ip_allowed(ip: std::net::IpAddr, allow_lan: bool) -> bool {
+    if is_public_ip(&ip) {
+        return true;
+    }
+    allow_lan
+        && match ip {
+            std::net::IpAddr::V4(ip) => {
+                ip.is_private() || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]))
+            }
+            std::net::IpAddr::V6(ip) => ip.is_unique_local(),
+        }
+}
+
+fn validate_bandwidth_target(
+    raw: &str,
+    redirect_from: Option<&url::Url>,
+) -> Result<String, String> {
+    if raw.is_empty() {
         return Err("测速 URL 不能为空".to_string());
     }
-    if trimmed.len() > 2048 {
-        return Err("测速 URL 过长（上限 2048 字符）".to_string());
+    if raw.len() > 2048 {
+        return Err("测速 URL 过长（上限 2048 字节）".to_string());
     }
-    if trimmed
+    if raw
         .chars()
         .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\\')
     {
         return Err("测速 URL 包含空白或非法字符".to_string());
     }
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
-        return Err("测速 URL 必须以 https:// 开头".to_string());
-    };
-    if !scheme.eq_ignore_ascii_case("https") {
-        return Err("仅支持 HTTPS 测速 URL".to_string());
+    // Reject missing authorities and empty userinfo before the URL parser can
+    // normalize them. Use the same parser as the HTTP client for the host.
+    let invalid = || "请输入 HTTP 或 HTTPS 测速地址".to_string();
+    let (scheme, rest) = raw.split_once("://").ok_or_else(invalid)?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(invalid());
     }
-    let authority_end = rest
-        .find(['/', '?', '#'])
-        .unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if authority.is_empty() {
-        return Err("测速 URL 缺少主机名".to_string());
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.ends_with(':') {
+        return Err(invalid());
     }
     if authority.contains('@') {
         return Err("测速 URL 不能包含认证凭据".to_string());
     }
-
-    let (host, port_str, bracketed_ipv6) = if let Some(after_open) = authority.strip_prefix('[') {
-        let Some((ipv6, tail)) = after_open.split_once(']') else {
-            return Err("测速 URL 的 IPv6 地址格式无效".to_string());
-        };
-        let port = if tail.is_empty() {
-            None
-        } else if let Some(p) = tail.strip_prefix(':') {
-            Some(p)
-        } else {
-            return Err("测速 URL 的端口格式无效".to_string());
-        };
-        (ipv6, port, true)
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        if h.contains(':') {
-            return Err("测速 URL 的 IPv6 地址缺少方括号".to_string());
-        }
-        (h, Some(p), false)
-    } else {
-        (authority, None, false)
-    };
-
-    if let Some(port_text) = port_str {
-        let port = port_text
-            .parse::<u16>()
-            .ok()
-            .filter(|&p| p > 0)
-            .ok_or_else(|| "测速 URL 端口无效（需为 1~65535）".to_string())?;
-        let _ = port;
+    let url = url::Url::parse(raw).map_err(|_| invalid())?;
+    if url.port() == Some(0) {
+        return Err(invalid());
     }
-
-    let host = host.trim();
-    if host.is_empty() {
-        return Err("测速 URL 缺少主机名".to_string());
+    if redirect_from.is_some_and(|from| from.scheme() == "https" && url.scheme() == "http") {
+        return Err("HTTPS 测速地址不能重定向到 HTTP".to_string());
     }
-    if bracketed_ipv6 {
-        let ipv6 = host
-            .parse::<std::net::Ipv6Addr>()
-            .map_err(|_| "测速 URL 的 IPv6 地址格式无效".to_string())?;
-        if !is_public_ip(&std::net::IpAddr::V6(ipv6)) {
-            return Err("测速 URL 不能指向本地或私网 IP 地址".to_string());
-        }
-        return Ok(format!("https://{rest}"));
-    }
-
-    let lower_host = host.to_ascii_lowercase();
-    if lower_host == "localhost"
-        || lower_host.ends_with(".localhost")
-        || lower_host.ends_with(".local")
-        || lower_host.ends_with(".internal")
-        || lower_host.ends_with(".localdomain")
-        || lower_host.ends_with(".home.arpa")
-    {
-        return Err("测速 URL 不能指向本地或内网域名".to_string());
-    }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        if !is_public_ip(&ip) {
-            return Err("测速 URL 不能指向本地或私网 IP 地址".to_string());
-        }
-    } else {
-        // Basic public hostname check: at least two valid LDH labels and a valid
-        // public TLD (rejects numeric/octal/hex IPv4 shorthands like 127.1, 0177.0.0.1, 0x7f.0.0.1).
-        let labels: Vec<&str> = lower_host.split('.').collect();
-        if labels.len() < 2
-            || labels.iter().any(|label| {
-                label.is_empty()
-                    || label.len() > 63
-                    || label.starts_with('-')
-                    || label.ends_with('-')
-                    || !label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-            || !labels.last().copied().is_some_and(is_valid_public_tld)
-        {
-            return Err("测速 URL 主机名格式无效".to_string());
-        }
-    }
-
-    Ok(format!("https://{rest}"))
-}
-
-fn normalize_url_path(path: &str) -> String {
-    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
-    let mut segments: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
+    let allow_lan = redirect_from.is_none_or(|from| from.origin() == url.origin());
+    match url.host().ok_or_else(invalid)? {
+        url::Host::Domain(domain) => {
+            let host = domain.strip_suffix('.').unwrap_or(domain);
+            let local_suffixes = [".local", ".internal", ".localdomain", ".home.arpa"];
+            if host == "localhost"
+                || host.ends_with(".localhost")
+                || (!allow_lan
+                    && (!host.contains('.')
+                        || local_suffixes.iter().any(|suffix| host.ends_with(suffix))
+                        || !host.rsplit('.').next().is_some_and(is_valid_public_tld)))
+            {
+                return Err("该主机名不能用于测速".to_string());
             }
-            other => segments.push(other),
+            if host.len() > 253
+                || host.split('.').any(|label| {
+                    label.is_empty()
+                        || label.len() > 63
+                        || label.starts_with('-')
+                        || label.ends_with('-')
+                        || !label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+            {
+                return Err(invalid());
+            }
         }
+        url::Host::Ipv4(ip) => {
+            // A shorthand such as "10.1" can silently become a different IP.
+            if authority.split(':').next() != url.host_str()
+                || !bandwidth_ip_allowed(ip.into(), allow_lan)
+            {
+                return Err("该 IP 地址不能用于测速".to_string());
+            }
+        }
+        url::Host::Ipv6(ip) if !bandwidth_ip_allowed(ip.into(), allow_lan) => {
+            return Err("该 IP 地址不能用于测速".to_string());
+        }
+        url::Host::Ipv6(_) => {}
     }
-    if segments.is_empty() {
-        return "/".to_string();
+    if url.as_str().len() > 2048 {
+        return Err("测速 URL 过长（上限 2048 字节）".to_string());
     }
-    let mut out = format!("/{}", segments.join("/"));
-    if trailing_slash {
-        out.push('/');
-    }
-    out
-}
-
-fn has_url_scheme(value: &str) -> bool {
-    let Some(colon) = value.find(':') else {
-        return false;
-    };
-    let delim = value.find(['/', '?', '#']).unwrap_or(value.len());
-    if colon == 0 || colon >= delim {
-        return false;
-    }
-    let bytes = value[..colon].as_bytes();
-    bytes[0].is_ascii_alphabetic()
-        && bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    Ok(url.into())
 }
 
 fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, String> {
@@ -3425,45 +3375,27 @@ fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, Str
     if loc.is_empty() {
         return Err("重定向目标为空".to_string());
     }
-    let base = current_url.split('#').next().unwrap_or(current_url);
-    let Some((scheme, rest)) = base.split_once("://") else {
-        return Err("当前测速 URL 格式无效".to_string());
-    };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if authority.is_empty() {
-        return Err("当前测速 URL 缺少主机名".to_string());
+    let invalid = |_| "重定向地址无效".to_string();
+    if loc
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\\')
+    {
+        return Err("重定向地址无效".to_string());
     }
-    let lower_scheme = scheme.to_ascii_lowercase();
-    let origin = format!("{lower_scheme}://{authority}");
-    let after_authority = &rest[authority_end..];
-    let current_path = after_authority.split('?').next().unwrap_or("");
-
+    let base = url::Url::parse(current_url).map_err(invalid)?;
+    // Keep absolute authorities intact until they have been validated.
     let candidate = if loc.starts_with("//") {
-        format!("{lower_scheme}:{loc}")
-    } else if has_url_scheme(loc) {
+        format!("{}:{loc}", base.scheme())
+    } else if loc
+        .split(['/', '?', '#'])
+        .next()
+        .is_some_and(|head| head.contains(':'))
+    {
         loc.to_string()
-    } else if loc.starts_with('/') {
-        format!("{origin}{loc}")
-    } else if loc.starts_with('?') {
-        let base_path = if current_path.is_empty() { "/" } else { current_path };
-        format!("{origin}{base_path}{loc}")
-    } else if loc.starts_with('#') {
-        format!("{base}{loc}")
     } else {
-        let dir = match current_path.rfind('/') {
-            Some(idx) => &current_path[..=idx],
-            None => "/",
-        };
-        let (rel_path, suffix) = match loc.find(['?', '#']) {
-            Some(idx) => (&loc[..idx], &loc[idx..]),
-            None => (loc, ""),
-        };
-        let normalized = normalize_url_path(&format!("{dir}{rel_path}"));
-        format!("{origin}{normalized}{suffix}")
+        base.join(loc).map_err(invalid)?.into()
     };
-
-    validate_bandwidth_url(&candidate)
+    validate_bandwidth_target(&candidate, Some(&base))
 }
 
 /// Settings of one manual speed test run.
@@ -3542,7 +3474,7 @@ impl BandwidthTestConfig {
         (Duration::from_millis(max_duration_ms), max_bytes)
     }
 
-    /// Every address must be public HTTPS before anything is requested.
+    /// Validate all phases before making the first request.
     fn validated(&self) -> Result<Self, String> {
         let mut checked = self.clone();
         checked.url = validate_bandwidth_url(&self.url)?;
@@ -3812,7 +3744,7 @@ impl BandwidthTarget {
 }
 
 /// Run an on-demand bounded speed test through `proxy_url`.
-/// Validates every address as public HTTPS before making any network request.
+/// Validates every address before making any network request.
 #[allow(dead_code)]
 pub fn run_bandwidth_test(
     proxy_url: &str,
@@ -6503,7 +6435,7 @@ mod tests {
     // --- bandwidth speed test ----------------------------------------------
 
     #[test]
-    fn bandwidth_url_validation_accepts_public_https_and_rejects_unsafe_targets() {
+    fn bandwidth_url_validation_accepts_http_and_https_and_rejects_unsafe_targets() {
         for source in BANDWIDTH_SOURCES {
             assert!(
                 validate_bandwidth_url(source.url).is_ok(),
@@ -6519,7 +6451,9 @@ mod tests {
             assert_eq!(download_only.latency_url.as_deref(), source.latency_url);
         }
         assert_eq!(
-            BandwidthTestConfig::for_source(None, None, false).unwrap().url,
+            BandwidthTestConfig::for_source(None, None, false)
+                .unwrap()
+                .url,
             BANDWIDTH_SOURCES[0].url
         );
         assert!(BandwidthTestConfig::for_source(Some("unknown-source"), None, false).is_err());
@@ -6530,9 +6464,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(custom.url, "https://speed.example.com/10mb.bin?key=1");
-        assert_eq!((custom.sized_download, custom.upload_url, custom.latency_url), (false, None, None));
+        assert_eq!(
+            (custom.sized_download, custom.upload_url, custom.latency_url),
+            (false, None, None)
+        );
+        let lan = BandwidthTestConfig::for_source(None, Some(" HTTP://100.64.0.5:8080/test "), false)
+            .unwrap();
+        assert_eq!(lan.validated().unwrap().url, "http://100.64.0.5:8080/test");
+        assert_eq!(
+            (lan.sized_download, lan.upload_url, lan.latency_url),
+            (false, None, None)
+        );
 
         for valid in [
+            "http://speed.cloudflare.com/file.bin",
+            "http://192.168.1.1:9000/file.bin",
+            "http://10.0.0.1/file.bin",
+            "http://[fd7a:115c:a1e0::1]/file.bin",
+            "http://[2606:4700:4700::1111]/test.bin",
+            "http://speed.home.arpa/file.bin",
+            "http://intranet/file.bin",
+            "http://nas.office1/file.bin",
+            "http://本地.测试/file.bin",
+            "http://hs-peer.billow.test./file.bin",
+            "https://printer.local/file.bin",
+            "https://host.localdomain/file.bin",
+            "https://[fc00::1]/file.bin",
+            "https://192.168.1.1/file.bin",
             "https://speed.cloudflare.com/__down?bytes=1048576",
             "HTTPS://example.com:8443/path/file.bin",
             "https://1.1.1.1/test.bin",
@@ -6540,21 +6498,34 @@ mod tests {
             "https://[::ffff:1.1.1.1]/test.bin",
             "https://speed.xn--fiqs8s/test.bin",
         ] {
-            assert!(validate_bandwidth_url(valid).is_ok(), "should accept {valid}");
+            assert!(
+                validate_bandwidth_url(valid).is_ok(),
+                "should accept {valid}"
+            );
         }
 
         for invalid in [
             "",
             "   ",
-            "http://speed.cloudflare.com/file.bin",
+            "http://127.0.0.1/secret",
+            "http://169.254.169.254/metadata",
+            "http://[::1]/secret",
+            "http://user:pass@speed.example.com/file.bin",
+            "http://2130706433/file.bin",
+            "http://10.1/file.bin",
+            "http://167772161/file.bin",
+            "http://0x0a000001/file.bin",
+            "http://123456789012345678901234567890/file.bin",
+            "http://@test.internal/file.bin",
+            "http://localhost./file.bin",
+            "http://nas:/file.bin",
+            "http://nas:+80/file.bin",
+            "http://0x7f000001/file.bin",
             "ftp://example.com/file.bin",
             "file:///etc/passwd",
             "https://user:pass@example.com/file.bin",
             "https://localhost/file.bin",
             "https://sub.localhost/file.bin",
-            "https://printer.local/file.bin",
-            "https://host.localdomain/file.bin",
-            "https://router.home.arpa/file.bin",
             "https://127.0.0.1/file.bin",
             "https://127.1/file.bin",
             "https://127.0.1/file.bin",
@@ -6565,11 +6536,8 @@ mod tests {
             "https://0.0.0.1/file.bin",
             "https://224.0.0.1/file.bin",
             "https://240.0.0.1/file.bin",
-            "https://10.0.0.1/file.bin",
-            "https://192.168.1.1/file.bin",
             "https://198.18.0.1/file.bin",
             "https://[::1]/file.bin",
-            "https://[fc00::1]/file.bin",
             "https://[ff02::1]/file.bin",
             "https://[::ffff:127.0.0.1]/file.bin",
             "https://[::ffff:7f00:1]/file.bin",
@@ -6582,7 +6550,6 @@ mod tests {
             "https://[64:ff9b::127.0.0.1]/file.bin",
             "https://[example.com]/file.bin",
             "https://127.0.0.1\\@example.com/file.bin",
-            "https://intranet/file.bin",
             "https://example.com:0/file.bin",
             "https://example.com/has space",
         ] {
@@ -6593,6 +6560,27 @@ mod tests {
         }
 
         // Redirect Location resolution & safety re-validation.
+        let lan = "http://10.0.0.1:8000/start";
+        assert_eq!(
+            resolve_redirect_url(lan, "/test.bin").unwrap(),
+            "http://10.0.0.1:8000/test.bin"
+        );
+        assert_eq!(
+            resolve_redirect_url(lan, "http://cdn.example.com/test").unwrap(),
+            "http://cdn.example.com/test"
+        );
+        assert_eq!(
+            resolve_redirect_url(lan, "https://cdn.example.com/test").unwrap(),
+            "https://cdn.example.com/test"
+        );
+        for location in [
+            "//10.0.0.1:9000/admin",
+            "http://10.0.0.2/admin",
+            "http://router.local/",
+            "http://intranet/",
+        ] {
+            assert!(resolve_redirect_url(lan, location).is_err(), "{location}");
+        }
         let base = "https://speed.example.com:8443/a/b/file.bin?x=1";
         assert_eq!(
             resolve_redirect_url(base, "/cdn/big.bin?k=2").unwrap(),
@@ -6641,6 +6629,35 @@ mod tests {
     }
 
     #[test]
+    fn bandwidth_test_downloads_from_an_http_tailnet_server_after_a_relative_redirect() {
+        let (proxy, seen, _) = spawn_proxy(|line| {
+            if line.contains("/share/start?file=1") {
+                (
+                    "302 Found\r\nLocation: ../files/test.bin".into(),
+                    String::new(),
+                    Duration::ZERO,
+                )
+            } else {
+                ("200 OK".into(), "b".repeat(32 * 1024), Duration::ZERO)
+            }
+        });
+        let url = "http://100.64.0.1:18994/share/start?file=1";
+        let cfg = BandwidthTestConfig::for_source(None, Some(url), false).unwrap();
+        let cancel = AtomicBool::new(false);
+        let result = run_bandwidth_test(&proxy, &cfg, &cancel, &mut |_| {}).unwrap();
+        assert_eq!(result.stop_reason, BandwidthStopReason::Completed);
+        assert_eq!(result.bytes_received, 32 * 1024);
+        assert!(result.measured.upload.is_none());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].starts_with(&format!("GET {url} ")), "{seen:?}");
+        assert!(
+            seen[1].starts_with("GET http://100.64.0.1:18994/files/test.bin "),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
     fn bandwidth_test_blocks_unsafe_http_redirects_without_following() {
         for location in [
             "http://127.0.0.1:17690/proxies",
@@ -6681,7 +6698,7 @@ mod tests {
                 ..BandwidthTestConfig::default()
             };
             let cancel = AtomicBool::new(false);
-            let err = run_bandwidth_test_inner(&proxy, &cfg, &cancel, &mut |_| {}).unwrap_err();
+            let err = run_bandwidth_test(&proxy, &cfg, &cancel, &mut |_| {}).unwrap_err();
             assert!(!err.is_empty());
             assert_eq!(
                 requests.load(Ordering::SeqCst),
@@ -6737,7 +6754,7 @@ mod tests {
             ..BandwidthTestConfig::default()
         };
         let cancel = AtomicBool::new(false);
-        let res = run_bandwidth_test_inner(&proxy, &cfg, &cancel, &mut |_| {}).unwrap();
+        let res = run_bandwidth_test(&proxy, &cfg, &cancel, &mut |_| {}).unwrap();
         assert_eq!(res.stop_reason, BandwidthStopReason::Completed);
         assert_eq!(res.bytes_received, total as u64);
         assert!(res.peak_bps >= res.avg_bps);
@@ -6885,7 +6902,7 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         let mut updates = Vec::new();
-        let res = run_bandwidth_test_inner(&proxy_big, &cfg, &cancel, &mut |p| updates.push(p.clone())).unwrap();
+        let res = run_bandwidth_test(&proxy_big, &cfg, &cancel, &mut |p| updates.push(p.clone())).unwrap();
         assert_eq!(res.stop_reason, BandwidthStopReason::MaxBytes);
         assert_eq!(res.bytes_received, 64 * 1024);
         assert!(res.avg_bps > 0);
@@ -6909,7 +6926,7 @@ mod tests {
             node: None,
             ..BandwidthTestConfig::default()
         };
-        let slow_res = run_bandwidth_test_inner(&proxy_slow, &slow_cfg, &cancel, &mut |_| {}).unwrap();
+        let slow_res = run_bandwidth_test(&proxy_slow, &slow_cfg, &cancel, &mut |_| {}).unwrap();
         assert_eq!(slow_res.stop_reason, BandwidthStopReason::MaxDuration);
         assert!(slow_res.bytes_received > 0 && slow_res.bytes_received < slow_cfg.max_bytes);
 
@@ -6933,7 +6950,7 @@ mod tests {
             assert!(cancel_bandwidth_test(None));
         });
         let mut ids = BTreeSet::new();
-        let cancel_res = run_bandwidth_test_inner(&proxy_cancel, &cancel_cfg, &bw_flag, &mut |p| {
+        let cancel_res = run_bandwidth_test(&proxy_cancel, &cancel_cfg, &bw_flag, &mut |p| {
             ids.insert(serde_json::to_value(p).unwrap()["test_id"].as_str().map(str::to_string));
         })
         .unwrap();
@@ -6957,13 +6974,13 @@ mod tests {
             node: None,
             ..BandwidthTestConfig::default()
         };
-        let small_res = run_bandwidth_test_inner(&proxy_small, &small_cfg, &cancel, &mut |_| {}).unwrap();
+        let small_res = run_bandwidth_test(&proxy_small, &small_cfg, &cancel, &mut |_| {}).unwrap();
         assert_eq!(small_res.stop_reason, BandwidthStopReason::Completed);
         assert_eq!(small_res.bytes_received, 24 * 1024);
 
         // 5. Non-2xx status reports HTTP error.
         let proxy_err = spawn_streaming_proxy("404 Not Found", 0, 0, Duration::ZERO);
-        let err = run_bandwidth_test_inner(&proxy_err, &small_cfg, &cancel, &mut |_| {}).unwrap_err();
+        let err = run_bandwidth_test(&proxy_err, &small_cfg, &cancel, &mut |_| {}).unwrap_err();
         assert_eq!(err, "http_404");
     }
 
@@ -7656,16 +7673,20 @@ mod tests {
         let pool = ProbeSlotPool::new();
         let source = three_phase_config(512 * 1024);
         let cancel = AtomicBool::new(false);
-        assert!(run_node_bandwidth_test(&pool, &endpoint, &slots, "JP-01", &source, &cancel, &mut |_| {}).is_err());
+        let invalid = BandwidthTestConfig {
+            upload_url: Some("ftp://speed.invalid/__up".into()),
+            ..source.clone()
+        };
+        assert!(run_node_bandwidth_test(&pool, &endpoint, &slots, "JP-01", &invalid, &cancel, &mut |_| {}).is_err());
         assert!(controller_seen.lock().unwrap().is_empty(), "invalid addresses are refused first");
 
         let mut free_slots = Vec::new();
-        let result = run_node_bandwidth_test_inner(
+        let result = run_node_bandwidth_test(
             &pool,
             &endpoint,
             &slots,
             "JP-01",
-            source,
+            &source,
             &cancel,
             &mut |_| free_slots.push(pool.try_acquire(&slots).is_some()),
         )

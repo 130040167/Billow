@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Users supply their own HTTP origins, including proxy group icons in WebView. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

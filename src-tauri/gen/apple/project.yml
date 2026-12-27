@@ -99,7 +99,10 @@ targets:
         # networking enabled for the host and both extensions.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+          # The host WebView displays HTTP icons from user-provided profiles.
+          NSAllowsArbitraryLoadsInWebContent: true
         NSCameraUsageDescription: Billow uses the camera to scan subscription and node QR codes.
+        NSLocalNetworkUsageDescription: Billow connects to the proxies, Headscale servers, and download sources you choose on your local network.
     entitlements:
       path: billow_iOS/billow_iOS.entitlements
       # xcodegen writes this file from here on every generate.
