@@ -2941,6 +2941,7 @@ impl ProcessRuntime {
     }
 
     fn stop(&mut self) {
+        #[cfg(target_os = "android")]
         wifi_trace!("kernel stop begin child={:?}", self.child.as_ref().map(Child::id));
         self.halt_metrics();
         if self.tun_active {
@@ -3011,8 +3012,10 @@ impl ProcessRuntime {
             if matches!(child.try_wait(), Ok(None)) {
                 let _ = child.kill();
             }
+            #[cfg(target_os = "android")]
             wifi_trace!("kernel wait begin pid={}", child.id());
             let _exit = child.wait();
+            #[cfg(target_os = "android")]
             wifi_trace!("kernel wait end result={_exit:?}");
             #[cfg(all(unix, not(target_os = "android")))]
             remove_kernel_pid(&self.work_dir, child.id());
