@@ -293,8 +293,16 @@ fn real_binary_serves_embedded_spa_enforces_auth_and_runs_rpc() {
 }
 
 fn start_panel(dir: &std::path::Path, args: &[&str]) -> (ServerChild, SocketAddr) {
+    start_panel_with_binary(std::path::Path::new(env!("CARGO_BIN_EXE_billow-server")), dir, args)
+}
+
+fn start_panel_with_binary(
+    binary: &std::path::Path,
+    dir: &std::path::Path,
+    args: &[&str],
+) -> (ServerChild, SocketAddr) {
     spawn_server(
-        Command::new(env!("CARGO_BIN_EXE_billow-server"))
+        Command::new(binary)
             .env_remove("BILLOW_ALLOW_LAN")
             .env_remove("BILLOW_ENGINE")
             .env_remove("BILLOW_TUN")
@@ -621,7 +629,13 @@ fn start_connected_panel(dir: &std::path::Path) -> (ServerChild, SocketAddr, Tcp
     std::fs::write(&kernel, script).unwrap();
     std::fs::set_permissions(&kernel, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let (guard, addr) = start_panel(dir, &["--engine", "rust", "--rust-kernel-path", kernel.to_str().unwrap()]);
+    // The server discovers GEO beside its executable. A shared Cargo target
+    // can contain desktop assets whose extraction delays the stub connection.
+    let binary = dir.join("billow-server");
+    std::fs::copy(env!("CARGO_BIN_EXE_billow-server"), &binary).unwrap();
+    let (guard, addr) = start_panel_with_binary(
+        &binary, dir, &["--engine", "rust", "--rust-kernel-path", kernel.to_str().unwrap()],
+    );
     let content = format!("mixed-port: {port}\nproxies: []\nrules: [\"MATCH,DIRECT\"]\n");
     let added = rpc(addr, "add_local_profile", serde_json::json!({"name":"stub","content":content}));
     let mut settings = added["settings"].clone();
