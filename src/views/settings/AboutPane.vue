@@ -84,7 +84,6 @@ async function copyDataDir() {
           <div class="datadir-head">
             <div class="srow-main">
               <span class="srow-title">{{ tr('数据目录') }}</span>
-              <span class="srow-desc">{{ tr('存放订阅配置、覆写库、规则与本地快照') }}</span>
             </div>
             <div class="about-data-actions">
               <button

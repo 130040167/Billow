@@ -185,13 +185,7 @@ function openTool(open: () => void) {
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  padding: 20px 16px 16px;
-  border-radius: var(--radius-card);
-  background:
-    radial-gradient(88% 72% at 50% 0%, color-mix(in srgb, var(--accent) 10%, transparent) 0%, transparent 72%),
-    var(--surface-2);
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-highlight);
+  padding: 4px 0;
   text-align: center;
   min-width: 0;
 }
@@ -261,26 +255,26 @@ function openTool(open: () => void) {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 6px;
+  gap: 4px 12px;
   margin-top: 2px;
 }
 .exit-sheet-chip {
-  padding: 2px 9px;
-  border-radius: var(--radius-pill);
-  background: var(--sunken);
   color: var(--text-2);
   font-size: var(--type-caption);
   font-weight: 560;
 }
 .exit-sheet-chip.risk-low {
-  background: var(--good-soft);
   color: var(--good-ink);
 }
 .exit-sheet-chip.risk-medium {
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
   background: var(--fair-soft);
   color: var(--fair-ink);
 }
 .exit-sheet-chip.risk-high {
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
   background: var(--poor-soft);
   color: var(--poor-ink);
 }
@@ -292,7 +286,6 @@ function openTool(open: () => void) {
   padding: 4px 10px;
   border-radius: var(--radius-pill);
   background: var(--fair-soft);
-  border: 1px solid color-mix(in srgb, var(--fair) 26%, transparent);
   color: var(--fair-ink);
   font-size: var(--type-caption);
   font-weight: 580;
@@ -338,10 +331,7 @@ function openTool(open: () => void) {
   place-items: center;
   width: 48px;
   height: 48px;
-  border-radius: 14px;
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  color: var(--accent-ink);
+  color: var(--text-3);
 }
 .exit-sheet-offline-text {
   margin: 0;

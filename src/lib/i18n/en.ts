@@ -124,6 +124,9 @@ export const EN: Partial<Record<MessageKey, string>> = {
   'backup.encrypt.lockedDetail': 'Encrypted backup: profile list stays hidden until unlocked with the passphrase',
   'backup.encrypt.unlock': 'Unlock to view profiles',
 
+  // The action; the page of the same Chinese name is "Connections"
+  'action.connect': 'Connect',
+
   // Global shortcuts (R39)
   'settings.hotkey.title': 'Global shortcuts',
   'settings.hotkey.detail': 'Work even when the window is hidden; none are bound by default',

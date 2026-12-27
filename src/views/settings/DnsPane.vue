@@ -616,7 +616,7 @@ async function resetDns() {
             :key="list.key"
             nav
             :title="list.title()"
-            :description="list.hint()"
+            :description="list.key === 'proxy_server_nameserver' ? undefined : list.hint()"
             :value="listSummary(dns[list.key], list.empty())"
             :setting="list.setting"
             :data-testid="`open-${list.setting}`"
@@ -625,7 +625,6 @@ async function resetDns() {
           <SettingsRow
             nav
             :title="tr('节点域名解析策略')"
-            :description="tr('为特定节点域名指定解析服务器')"
             :value="proxyPolicyCount ? tr('{0} 条', { 0: proxyPolicyCount }) : tr('未设置')"
             setting="dns-proxy-nameserver-policy"
             data-testid="open-dns-proxy-nameserver-policy"
@@ -634,7 +633,6 @@ async function resetDns() {
           <SettingsRow
             nav
             :title="tr('备用 DNS 过滤')"
-            :description="tr('配置 fallback-filter（GeoIP、IP CIDR、域名与 GeoSite）')"
             :value="fallbackFilterSummary"
             setting="dns-fallback-filter"
             data-testid="open-dns-fallback-filter"
@@ -643,16 +641,15 @@ async function resetDns() {
           <SettingsRow
             nav
             :title="tr('域名解析策略')"
-            :description="tr('按域名或规则集指定上游 DNS，避免国内外分流污染')"
             :value="policyCount ? tr('{0} 条', { 0: policyCount }) : tr('未设置')"
             setting="dns-policy"
             data-testid="open-dns-policy"
             @open="openKv('policy')"
           />
-          <SettingsRow :title="tr('遵循分流规则')" :description="tr('DNS 查询也按分流规则走代理或直连（respect-rules）')" setting="dns-respect-rules">
+          <SettingsRow :title="tr('遵循分流规则')" setting="dns-respect-rules">
             <Toggle :model-value="dns.respect_rules" :label="tr('遵循分流规则')" :disabled="busy" @update:model-value="(on) => saveDns({ respect_rules: on })" />
           </SettingsRow>
-          <SettingsRow :title="tr('直连遵循解析策略')" :description="tr('直连出站解析域名时优先匹配解析策略')" setting="dns-direct-follow">
+          <SettingsRow :title="tr('直连遵循解析策略')" setting="dns-direct-follow">
             <Toggle
               :model-value="dns.direct_nameserver_follow_policy"
               :label="tr('直连遵循解析策略')"
@@ -661,10 +658,10 @@ async function resetDns() {
               @update:model-value="(on) => saveDns({ direct_nameserver_follow_policy: on })"
             />
           </SettingsRow>
-          <SettingsRow :title="tr('使用 hosts')" :description="tr('启用配置与自定义的静态域名映射（use-hosts）')" setting="dns-use-hosts">
+          <SettingsRow :title="tr('使用 hosts')" setting="dns-use-hosts">
             <Toggle :model-value="dns.use_hosts" :label="tr('使用 hosts')" :disabled="busy" @update:model-value="(on) => saveDns({ use_hosts: on })" />
           </SettingsRow>
-          <SettingsRow :title="tr('读取系统 Hosts')" :description="tr('同时读取系统的 hosts 文件（use-system-hosts）')" setting="dns-system-hosts">
+          <SettingsRow :title="tr('读取系统 Hosts')" setting="dns-system-hosts">
             <Toggle
               :model-value="dns.use_system_hosts"
               :label="tr('读取系统 Hosts')"
@@ -676,7 +673,6 @@ async function resetDns() {
           <SettingsRow
             nav
             :title="tr('自定义 Hosts')"
-            :description="tr('把域名固定解析到指定的 IP 或域名')"
             :value="hostsCount ? tr('{0} 条', { 0: hostsCount }) : tr('未设置')"
             setting="dns-hosts"
             data-testid="open-dns-hosts"
@@ -765,7 +761,6 @@ async function resetDns() {
             <SettingsRow
               nav
               :title="FAKE_IP_FILTER.title()"
-              :description="tr('不返回虚拟地址的域名，如 *.lan')"
               :value="listSummary(dns.fake_ip_filter, FAKE_IP_FILTER.empty())"
               setting="dns-fake-ip-filter"
               data-testid="open-dns-fake-ip-filter"
@@ -804,7 +799,7 @@ async function resetDns() {
               >{{ tr('保存') }}</button>
             </div>
           </SettingsRow>
-          <SettingsRow :title="tr('IPv6 解析')" :description="tr('允许返回 AAAA 记录')" setting="dns-ipv6">
+          <SettingsRow :title="tr('IPv6 解析')" setting="dns-ipv6">
             <Toggle :model-value="dns.ipv6" :label="tr('IPv6 解析')" :disabled="busy" @update:model-value="(on) => saveDns({ ipv6: on })" />
           </SettingsRow>
           <SettingsRow :title="tr('DoH 优先 HTTP/3')" :description="tr('加密 DNS 支持 QUIC 时优先使用 HTTP/3')" setting="dns-prefer-h3">
@@ -831,11 +826,11 @@ async function resetDns() {
         <SnifferSection />
 
         <SettingsSection :title="tr('工具')">
-          <SettingsRow nav :title="tr('DNS 查询')" :description="tr('用内核当前的 DNS 配置解析域名，查看记录与耗时')" setting="dns-query" data-testid="open-dns-query" @open="store.openDnsQuery()" />
+          <SettingsRow nav :title="tr('DNS 查询')" setting="dns-query" data-testid="open-dns-query" @open="store.openDnsQuery()" />
           <SettingsRow :title="tr('清除 FakeIP 缓存')" :description="tr('虚拟地址映射错乱、换节点后网站仍打不开时使用')" setting="dns-flush-fakeip">
             <button type="button" class="btn ghost sm" :disabled="!snap.kernel_running || store.busy['flush:fakeip']" @click="store.flushCache('fakeip')">{{ tr('清除') }}</button>
           </SettingsRow>
-          <SettingsRow :title="tr('清除 DNS 缓存')" :description="tr('让内核重新解析所有域名')" setting="dns-flush">
+          <SettingsRow :title="tr('清除 DNS 缓存')" setting="dns-flush">
             <button type="button" class="btn ghost sm" :disabled="!snap.kernel_running || store.busy['flush:dns']" @click="store.flushCache('dns')">{{ tr('清除') }}</button>
           </SettingsRow>
         </SettingsSection>

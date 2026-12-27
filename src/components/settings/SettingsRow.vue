@@ -21,10 +21,8 @@ withDefaults(
     disabled?: boolean
     nested?: boolean
     tone?: 'default' | 'danger'
-    /** Optional leading 28px rounded icon tile (grouped-list style). */
+    /** Optional leading icon (grouped-list style). */
     icon?: string
-    /** Tile tint: accent (default), good, fair, poor, violet, gray. */
-    iconTone?: 'accent' | 'good' | 'fair' | 'poor' | 'violet' | 'gray'
   }>(),
   { tone: 'default' },
 )
@@ -41,7 +39,7 @@ const emit = defineEmits<{ open: [] }>()
     :disabled="disabled"
     @click="emit('open')"
   >
-    <span v-if="icon" class="srow-icon" :class="`tone-${iconTone ?? 'accent'}`" aria-hidden="true"><Icon :name="icon" :size="16" /></span>
+    <span v-if="icon" class="srow-icon" aria-hidden="true"><Icon :name="icon" :size="16" /></span>
     <div class="srow-main">
       <span class="srow-title">{{ title }}<span v-if="badge" class="srow-badge">{{ badge }}</span></span>
       <span v-if="description || $slots.description" class="srow-desc"><slot name="description">{{ description }}</slot></span>
@@ -55,7 +53,7 @@ const emit = defineEmits<{ open: [] }>()
     :class="{ stacked, nested, disabled, danger: tone === 'danger', 'has-icon': Boolean(icon) }"
     :data-setting="setting"
   >
-    <span v-if="icon" class="srow-icon" :class="`tone-${iconTone ?? 'accent'}`" aria-hidden="true"><Icon :name="icon" :size="16" /></span>
+    <span v-if="icon" class="srow-icon" aria-hidden="true"><Icon :name="icon" :size="16" /></span>
     <div class="srow-main">
       <span class="srow-title">{{ title }}<span v-if="badge" class="srow-badge">{{ badge }}</span></span>
       <span v-if="description || $slots.description" class="srow-desc"><slot name="description">{{ description }}</slot></span>

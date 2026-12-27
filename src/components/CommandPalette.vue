@@ -120,7 +120,12 @@ const query = ref('')
 const active = ref(0)
 const paletteKey = shortcutKeyLabel(getShortcut('palette').combo)
 const availablePages = computed(() =>
-  props.pages.filter((page) => page.id !== 'apps' || props.platform === 'android'),
+  props.pages.filter((page) => {
+    if (page.id === 'apps') return props.platform === 'android'
+    // Phones open these tools from Settings; the page exists only beside the sidebar.
+    if (page.id === 'diagnostics') return !props.compact
+    return true
+  }),
 )
 const settings = computed(() =>
   props.settings.filter(
@@ -142,7 +147,7 @@ const primaryManualGroup = computed(() => {
 const defaultActions = computed<PaletteAction[]>(() => [
   {
     id: 'connect',
-    get label() { return tr('连接') },
+    get label() { return t('action.connect') },
     icon: 'power',
     disabled: props.connected,
     reason: props.connected ? tr('已连接') : undefined,

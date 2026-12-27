@@ -396,7 +396,7 @@ async function submit() {
           <input
             v-model="newDomain"
             type="text"
-            class="grow"
+            class="input grow"
             spellcheck="false"
             :placeholder="t('customNodes.rules.domainPlaceholder')"
             data-testid="landing-domain-input"
@@ -413,7 +413,7 @@ async function submit() {
           </div>
           <button
             type="submit"
-            class="btn primary sm"
+            class="btn tonal sm"
             :disabled="!newDomain.trim()"
             data-testid="landing-domain-add"
           >
@@ -436,7 +436,7 @@ async function submit() {
                 <input
                   v-model="editPattern"
                   type="text"
-                  class="grow mono"
+                  class="input grow mono"
                   spellcheck="false"
                   :placeholder="t('customNodes.rules.domainPlaceholder')"
                   :data-testid="`landing-rule-edit-input-${index}`"
@@ -453,7 +453,7 @@ async function submit() {
                 </div>
                 <button
                   type="button"
-                  class="btn primary sm"
+                  class="btn tonal sm"
                   :data-testid="`landing-rule-edit-save-${index}`"
                   @click="saveEditDomainRule(index)"
                 >
@@ -474,11 +474,9 @@ async function submit() {
                 <div class="custom-domain-main">
                   <span class="mono grow min0 ellipsis">{{ item.pattern }}</span>
                   <span
-                    class="tag sm"
-                    :class="{
-                      danger: targetStatus(item.target).issue === 'missing',
-                      warn: targetStatus(item.target).issue === 'disabled',
-                    }"
+                    :class="targetStatus(item.target).issue
+                      ? ['tag', targetStatus(item.target).issue === 'missing' ? 'danger' : 'warn']
+                      : 'plain-tag'"
                     :data-testid="`landing-rule-target-tag-${index}`"
                   >
                     {{ targetStatus(item.target).label }}

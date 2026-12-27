@@ -220,7 +220,7 @@ describe('GEO download URLs', () => {
     const resourcesVue = readFileSync(resolve(process.cwd(), 'src/views/ResourcesView.vue'), 'utf8')
     const toolsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/tools.css'), 'utf8')
     expect(resourcesVue).toMatch(/\.res-head-action\s*\{[^}]*color:\s*var\(--text-2\);/)
-    expect(toolsCss).toMatch(/\.geo-chips\s*\{[^}]*border-top:\s*1px solid var\(--separator\);/)
+    expect(toolsCss).not.toMatch(/\.geo-chips\s*\{[^}]*border/)
     expect(toolsCss).not.toMatch(/\.geo-chips li\s*\{[^}]*border-radius:\s*var\(--radius-pill\);/)
   })
 })

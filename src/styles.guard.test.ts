@@ -284,7 +284,6 @@ describe('design system & stylesheet guards', () => {
     const homeVue = readFileSync(join(__dirname, 'views', 'HomeView.vue'), 'utf8')
     expect(homeVue).toContain('home-control-center')
     expect(homeVue).toContain('home-telemetry')
-    expect(homeVue).toContain('home-tools-strip')
     expect(homeVue).not.toContain('home-mobile-soft.css')
 
     const toolsCss = readFileSync(join(__dirname, 'styles', 'views', 'tools.css'), 'utf8')
@@ -393,7 +392,7 @@ describe('design system & stylesheet guards', () => {
       [nodes, '.profiles-search', 'search-h'],
       [nodes, '.profiles-tab', 'control-h-sm'],
       [nodes, '.custom-node-search', 'search-h'],
-      [proxies, '.page.proxies .proxies-toolbar .locate-btn', 'control-h'],
+      [proxies, '.page.proxies .proxies-toolbar .options-btn', 'control-h'],
       [proxies, '.page.proxies .head-actions .menu-trigger', 'icon-btn'],
     ] as const) {
       const start = css.indexOf(`\n${selector} {`)
@@ -414,13 +413,9 @@ describe('design system & stylesheet guards', () => {
     expect(settings).toMatch(/@container main \(min-width: 1200px\)/)
   })
 
-  it('gives the home tool cards one row only where English labels fit, and audits their text', () => {
-    const home = readFileSync(join(__dirname, 'styles', 'views', 'home.css'), 'utf8')
+  it('audits control labels for cut text in tool/ui-shots.mjs', () => {
     const uiShots = readFileSync(join(__dirname, '..', 'tool', 'ui-shots.mjs'), 'utf8')
-    const fourAcross = [...home.matchAll(/@container main \(min-width: (\d+)px\) \{\s*\.home-tools-strip \{\s*grid-template-columns: repeat\(4,/g)]
-    expect(fourAcross.map((match) => Number(match[1]))).toEqual([1000])
-    expect(home.match(/repeat\(4,/g)).toHaveLength(1)
-    expect(uiShots).toMatch(/el\.matches\('[^']*\.home-tool-title, \.home-tool-sub/)
+    expect(uiShots).toMatch(/el\.matches\('\.btn, \.segment, [^']*\.nav-item-label/)
   })
 
   it('scopes AppearancePane .palette-label rules under .palette-chip so CommandPalette rows stay left-aligned', () => {
@@ -455,6 +450,7 @@ describe('design system & stylesheet guards', () => {
       'connections',
       'logs',
       'rules',
+      'resources',
       'settings',
       'settings-sub',
       'tools',
@@ -464,5 +460,78 @@ describe('design system & stylesheet guards', () => {
     ]) {
       expect(uiShots, `screen ${screen}`).toContain(`'${screen}'`)
     }
+    // `tools` is the Diagnostics page itself on desktop, not a stand-in.
+    expect(uiShots).toMatch(/tools: openTools,/)
+    expect(uiShots).toMatch(/desktop \? store\.go\('diagnostics'\) : store\.openSettings\('tools'\)/)
+  })
+})
+
+describe('restrained surfaces (R7, R9)', () => {
+  const css = sourceFiles(join(__dirname, 'styles'), ['.css']).map((file) => readFileSync(file, 'utf8')).join('\n')
+  const bodiesOf = (selector: string) =>
+    [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+      .filter(([, head]) => head!.split(',').some((part) => part.trim().endsWith(selector)))
+      .map(([, , body]) => body!)
+
+  it('draws page and row icons without a tile', () => {
+    for (const icon of ['.icon-pill', '.srow-icon', '.list-row-icon', '.cat-icon', '.sub-icon', '.group-icon', '.group-row-icon', '.home-node-badge', '.provider-glyph', '.geo-glyph', '.kernel-mark']) {
+      const bodies = bodiesOf(icon)
+      expect(bodies.length, icon).toBeGreaterThan(0)
+      for (const body of bodies) expect(body, icon).not.toMatch(/(^|[;\s])(background|border|box-shadow):/)
+    }
+  })
+
+  it('keeps informational counts and tags as plain text', () => {
+    for (const text of ['.plain-tag', '.count-pill', '.srow-badge', '.menu-badge', '.select-trigger-hint', '.chain-step-role', '.custom-proto-chip', '.diag-region-pill', '.chain-more', '.chain-relay-badge', '.chain-count']) {
+      const bodies = bodiesOf(text)
+      expect(bodies.length, text).toBeGreaterThan(0)
+      for (const body of bodies) expect(body, text).not.toMatch(/(^|[;\s])(background|border):/)
+    }
+  })
+
+  it('leaves figures, protocols and progress words unboxed in every stylesheet, whatever the load order', () => {
+    const rules = [css, ...vueFiles(__dirname).flatMap((file) =>
+      [...readFileSync(file, 'utf8').matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((match) => match[1]!))]
+      .flatMap((sheet) => [...sheet.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{};]+)\{([^{}]*)\}/g)])
+    // Any state or tone of the class counts, e.g. `.node-type.strategy` or `.chip-btn.active .proxy-quick-count`.
+    for (const name of [
+      'node-type', 'delay', 'home-node-delay', 'home-group-delay', 'node-picker-delay-static', 'custom-node-delay', 'node-rank',
+      'proxy-quick-count', 'dns-history-count', 'search-match-count', 'custom-stat-pill',
+      'node-picker-state', 'node-switching-state', 'profile-sheet-state', 'apps-saving',
+      'home-welcome-steps li', 'reset-scope li', 'custom-error-source', 'backup-banner', 'web-login-badge',
+      'chain-more', 'chain-relay-badge', 'chain-count', 'chain-trigger',
+    ]) {
+      const target = new RegExp(`\\.${name}(\\.[\\w-]+)*\\)?$`)
+      const own = rules.filter(([, head]) => head!.split(',').some((part) => target.test(part.trim())))
+      expect(own.length, name).toBeGreaterThan(0)
+      for (const [, head, body] of own) {
+        for (const [, value] of body!.matchAll(/(?:^|[;\s])(?:background(?:-color)?|border|box-shadow):\s*([^;]+)/g)) {
+          expect(value!.trim(), head!.trim()).toMatch(/^(transparent|none|0)$/)
+        }
+      }
+    }
+  })
+
+  it('badges only what needs attention and leaves the node picker summary unboxed', () => {
+    // Accent badges are reserved for something left to do: an update, unsaved or not yet applied changes.
+    const actionable = ["tr('更新')", "tr('待添加')", "tr('未保存')"]
+    const decorative = sourceFiles(__dirname, ['.vue']).flatMap((file) =>
+      [...readFileSync(file, 'utf8').matchAll(/<span\b[^\n]*? class="tag(?: [^"]*)?"[^\n]*/g)]
+        .map(([line]) => line)
+        .filter((line) => !/class="tag[^"]*\b(warn|danger)\b/.test(line) && !actionable.some((text) => line.includes(text)))
+        .map((line) => `${file}: ${line}`))
+    expect(decorative).toEqual([])
+    const summary = bodiesOf('.node-picker-summary')
+    expect(summary.length).toBeGreaterThan(0)
+    for (const body of summary) expect(body).not.toMatch(/(^|[;\s])(background|border|border-radius|padding):/)
+  })
+
+  it('sizes the phone resource filter by its labels so none spills out of its segment', () => {
+    const tools = readFileSync(join(__dirname, 'styles', 'views', 'tools.css'), 'utf8')
+    expect(tools).toMatch(/\.compact \.res-toolbar \.segmented\.block\s*\{[^}]*grid-auto-columns:\s*minmax\(max-content, 1fr\)/)
+  })
+
+  it('leaves the profiles header on one line at every desktop width', () => {
+    expect(css).not.toMatch(/\.page\.profiles \.page-head[^{}]*\{[^{}]*flex-(wrap: wrap|basis: 100%)/)
   })
 })

@@ -115,10 +115,10 @@ import {
 
 export { formatVisualRuleLine, visualRuleSupportsNoResolve }
 
-export type PageId = 'home' | 'proxies' | 'profiles' | 'connections' | 'rules' | 'resources' | 'logs' | 'settings' | 'apps'
+export type PageId = 'home' | 'proxies' | 'profiles' | 'connections' | 'rules' | 'resources' | 'logs' | 'diagnostics' | 'settings' | 'apps'
 /**
  * Settings panes. `home` is the phone's category list; `tools` is the phone's
- * Diagnostics sub-page; desktop shows the general page for both. `behavior` is
+ * Diagnostics sub-page, a page of its own on desktop; desktop Settings shows the general page for both. `behavior` is
  * the legacy name of `nodes` (节点与订阅) and stays accepted.
  */
 export type SettingsTab =
@@ -302,14 +302,18 @@ export const PAGES: { id: PageId; label: string; icon: string; mobile: boolean; 
   { id: 'rules', get label() { return tr('规则') }, icon: 'route', mobile: false, group: 'tools' },
   { id: 'resources', get label() { return tr('资源') }, icon: 'database', mobile: false, group: 'tools' },
   { id: 'logs', get label() { return tr('日志') }, icon: 'terminal', mobile: false, group: 'tools' },
+  // Desktop only: phones open the same tools from Settings → 诊断工具.
+  { id: 'diagnostics', get label() { return tr('诊断') }, icon: 'locate', mobile: false, group: 'tools' },
   { id: 'settings', get label() { return tr('设置') }, icon: 'settings', mobile: true, group: null },
   // Android only, opened from Settings; never in a nav bar.
   { id: 'apps', get label() { return tr('应用访问控制') }, icon: 'apps', mobile: false, group: null },
 ]
 
+/** Saved entries. Diagnostics is not restored: the backend keeps its own list and starts at Home instead. */
 export function resolvePage(value: string | null | undefined): PageId {
   if (value === 'nodes') return 'proxies'
   if (value === 'troubleshooting') return 'logs'
+  if (value === 'diagnostics') return 'home'
   return PAGES.some((page) => page.id === value) ? (value as PageId) : 'home'
 }
 
