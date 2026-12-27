@@ -1100,7 +1100,7 @@ html[data-keyboard] .compact .tabbar {
 }
 /* Give each group a single edge. Its rows share the surface. */
 .sgroup-card,
-.page > .card:not(.group),
+.page > .card:where(:not(.group):not(.table-card):not(.rule-scroll):not(.log-card)),
 .home-list,
 .profile,
 .custom-node-card {

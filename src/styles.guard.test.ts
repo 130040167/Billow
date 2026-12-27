@@ -604,10 +604,33 @@ describe('restrained surfaces (R7, R9)', () => {
     expect(overrideLibrary).not.toContain('--table-frame')
 
     // Zero box-in-box nesting across cards, grouped sections, modals, and proxy groups.
+    expect(base).toMatch(/\.page > \.card:where\(:not\(\.group\):not\(\.table-card\):not\(\.rule-scroll\):not\(\.log-card\)\)/)
+    expect(base).not.toMatch(/\.page > \.card:not\(/)
     expect(base).toMatch(/:is\(\.card, \.bento-card, \.sgroup-card, \.modal\) :is\(\.card, \.bento-card, \.sgroup-card\)\s*\{[^}]*border:\s*0;[^}]*box-shadow:\s*none;/s)
     expect(base).toMatch(/\.node-picker-list\s*\{[^}]*border:\s*0;/)
     expect(base).not.toContain('var(--table-frame)')
     expect(proxiesProfiles).toMatch(/\.page\.proxies > \.card\.group\s*\{[^}]*border:\s*0;[^}]*box-shadow:\s*none;/s)
+
+    // Verify base.css card-border selectors never match frameless table/rule/log/group containers in DOM.
+    const cardBorderMatch = base.match(/([^\n}]*\.page > \.card[^{]*)\{([^}]*)\}/)
+    expect(cardBorderMatch, 'base.css .page > .card border rule').not.toBeNull()
+    const cardBorderSelectors = splitTopLevel(cardBorderMatch![1]!)
+    const page = document.createElement('div')
+    page.className = 'page'
+    const cases: Array<{ className: string; shouldMatch: boolean }> = [
+      { className: 'card table-card conn-table', shouldMatch: false },
+      { className: 'card list-card rule-scroll', shouldMatch: false },
+      { className: 'card log-card', shouldMatch: false },
+      { className: 'card group', shouldMatch: false },
+      { className: 'card provider-card', shouldMatch: true },
+    ]
+    for (const { className, shouldMatch } of cases) {
+      const el = document.createElement('div')
+      el.className = className
+      page.appendChild(el)
+      const matched = cardBorderSelectors.some((sel) => el.matches(sel))
+      expect(matched, `base.css card border match for "${className}"`).toBe(shouldMatch)
+    }
 
     // Unified light border tier on home control card and search inputs.
     expect(home).toMatch(/\.home-connect\s*\{[^}]*border:\s*1px solid var\(--card-border\);/)
