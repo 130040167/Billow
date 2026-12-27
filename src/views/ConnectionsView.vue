@@ -11,7 +11,6 @@ import Menu, { type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import PageToolbar from '../components/PageToolbar.vue'
 import Segmented from '../components/Segmented.vue'
-import SelectField from '../components/SelectField.vue'
 import {
   compareText,
   connectionRules,
@@ -29,6 +28,7 @@ import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore, type ConnectionProtocolFilter, type ConnectionRouteFilter } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
 import { useDynamicVirtualList, type DynamicHeightUpdate } from '../lib/ui/dynamicVirtual'
+import { vDragScroll } from '../lib/ui/dragScroll'
 import { overlayDepth, registerLayer } from '../lib/ui/focus'
 import { densityRows } from '../lib/ui/density'
 import { useVirtualList } from '../lib/ui/virtual'
@@ -239,15 +239,13 @@ const connCols = useColumnResize('connections', [
   { id: 'rule', defaultWidth: 136, minWidth: 84, maxWidth: 480 },
   { id: 'chain', defaultWidth: 172, minWidth: 110, maxWidth: 640 },
   { id: 'speed', defaultWidth: 96, minWidth: 74, maxWidth: 220 },
-  { id: 'download', defaultWidth: 68, minWidth: 58, maxWidth: 180 },
-  { id: 'upload', defaultWidth: 68, minWidth: 58, maxWidth: 180 },
   { id: 'time', defaultWidth: 56, minWidth: 48, maxWidth: 180 },
 ], {
   measure: () => {
     const head = tableScroll.value
     if (!head) return {}
     return Object.fromEntries(
-      ['host', 'process', 'rule', 'chain', 'speed', 'download', 'upload', 'time'].map((id) => [
+      ['host', 'process', 'rule', 'chain', 'speed', 'time'].map((id) => [
         id,
         head.querySelector(`[data-testid="col-resize-${id}"]`)?.parentElement?.getBoundingClientRect().width ?? 0,
       ]),
@@ -257,10 +255,10 @@ const connCols = useColumnResize('connections', [
 
 /**
  * Until the user drags a divider, fluid column widths live on `<th>` (so hiding
- * `.col-up`/`.col-down`/`.col-process` via `@container` never shifts `<col>`
- * indices in WebKit) while the host column absorbs all remaining width.
+ * `.col-process` via `@container` never shifts `<col>` indices in WebKit) while
+ * the host column absorbs all remaining width.
  */
-const connColStyle = (id: 'host' | 'process' | 'rule' | 'chain' | 'speed' | 'download' | 'upload' | 'time') => {
+const connColStyle = (id: 'host' | 'process' | 'rule' | 'chain' | 'speed' | 'time') => {
   if (connCols.customized.value) return { width: `${connCols.widths[id]}px` }
   return undefined
 }
@@ -273,8 +271,6 @@ const connTableStyle = computed(() => {
     connCols.widths.rule +
     connCols.widths.chain +
     connCols.widths.speed +
-    connCols.widths.download +
-    connCols.widths.upload +
     connCols.widths.time +
     36
   return { '--conn-table-w': `${total}px` }
@@ -305,6 +301,24 @@ const viewModeOptions = computed<{ id: ViewMode; label: string }[]>(() => [
   { id: 'app', label: tr('按应用') },
   { id: 'domain', label: tr('按域名') },
 ])
+
+/** Phones narrower than the group scroll it sideways; a new choice, and an outbound filter in force, stay visible. */
+const scopeGroup = ref<HTMLElement | null>(null)
+function revealScope(testId: string) {
+  const group = scopeGroup.value
+  const active = group?.querySelector<HTMLElement>(`[data-testid="${testId}"] .segment.active`)
+  if (!group || !active) return
+  const edge = 24
+  const left = active.offsetLeft - edge
+  const right = active.offsetLeft + active.offsetWidth + edge
+  if (left < group.scrollLeft) group.scrollLeft = Math.max(0, left)
+  else if (right > group.scrollLeft + group.clientWidth) group.scrollLeft = right - group.clientWidth
+}
+watch(tab, () => {
+  revealScope('connection-tab')
+  if (routeFilter.value !== 'all') revealScope('connection-route-filter')
+}, { flush: 'post' })
+watch(routeFilter, () => revealScope('connection-route-filter'), { flush: 'post' })
 
 function toggleFiltersDrawer() {
   filtersOpen.value = !filtersOpen.value
@@ -528,6 +542,14 @@ function networkOf(row: ConnectionRow): string {
   return (row.network || 'tcp').trim().toLowerCase()
 }
 
+/**
+ * A filter choice with its count. Phones drop the counts so state and outbound fit one row
+ * (the summary line carries the total); the shared key keeps the wording the same either way.
+ */
+function countLabel(key: string, count: number): string {
+  return tr(key, { 0: props.compact || !count ? '' : count }).trim()
+}
+
 const routeCounts = computed(() => {
   const counts = { proxy: 0, direct: 0, reject: 0 }
   for (const row of sourceRows.value) {
@@ -538,9 +560,9 @@ const routeCounts = computed(() => {
 
 const routeOptions = computed<{ id: RouteFilter; label: string }[]>(() => [
   { id: 'all', label: tr('全部') },
-  { id: 'proxy', label: routeCounts.value.proxy ? tr('代理 {0}', { 0: routeCounts.value.proxy }) : tr('代理') },
-  { id: 'direct', label: routeCounts.value.direct ? tr('直连 {0}', { 0: routeCounts.value.direct }) : tr('直连') },
-  { id: 'reject', label: routeCounts.value.reject ? tr('拦截 {0}', { 0: routeCounts.value.reject }) : tr('拦截') },
+  { id: 'proxy', label: countLabel('代理 {0}', routeCounts.value.proxy) },
+  { id: 'direct', label: countLabel('直连 {0}', routeCounts.value.direct) },
+  { id: 'reject', label: countLabel('拦截 {0}', routeCounts.value.reject) },
 ])
 
 const protocolCounts = computed(() => {
@@ -637,7 +659,6 @@ const isFiltered = computed(
 const mobileSheetFilterCount = computed(
   () =>
     quickFilterCount.value +
-    (routeFilter.value !== 'all' ? 1 : 0) +
     (viewMode.value !== 'details' ? 1 : 0),
 )
 
@@ -661,17 +682,6 @@ const activeMobileFilterChips = computed<ActiveFilterChip[]>(() => {
       label: viewMode.value === 'app' ? tr('按应用') : tr('按域名'),
       clear: () => {
         viewMode.value = 'details'
-      },
-    })
-  }
-  if (routeFilter.value !== 'all') {
-    const routeLabel =
-      routeFilter.value === 'proxy' ? tr('代理') : routeFilter.value === 'direct' ? tr('直连') : tr('拦截')
-    chips.push({
-      id: 'route',
-      label: routeLabel,
-      clear: () => {
-        routeFilter.value = 'all'
       },
     })
   }
@@ -1343,17 +1353,9 @@ const hiddenRows = computed(() =>
   tab.value === 'active' ? Math.max(0, displayTotal.value - activeSourceRows.value.length) : 0,
 )
 
-/** Phone sort lives in a sheet next to the scope switch; the "按" prefix keeps the trigger self-explaining. */
-const sortOptions = computed(() =>
-  (tab.value === 'closed' ? CLOSED_SORTS : SORTS).map((item) => ({ value: item.id, label: tr('按{0}', { 0: item.label }) })),
-)
-const aggSortOptions = computed(() =>
-  (tab.value === 'closed' ? AGG_CLOSED_SORTS : AGG_SORTS).map((item) => ({ value: item.id, label: tr('按{0}', { 0: item.label }) })),
-)
-
 const tabOptions = computed<{ id: ConnTab; label: string }[]>(() => [
-  { id: 'active', label: tr('活动 {0}', { 0: displayTotal.value }) },
-  { id: 'closed', label: closedRows.value.length ? tr('已关闭 {0}', { 0: closedRows.value.length }) : tr('已关闭') },
+  { id: 'active', label: countLabel('活动 {0}', displayTotal.value) },
+  { id: 'closed', label: countLabel('已关闭 {0}', closedRows.value.length) },
 ])
 
 const showToolbar = computed(
@@ -2311,8 +2313,39 @@ async function exportCurrentView(format: 'csv' | 'json') {
   }
 }
 
+/** Sort choices, including the cumulative totals that have no column of their own; the badge names the current one. */
+const sortMenuItem = computed<MenuItem>(() => {
+  const grouped = viewMode.value !== 'details'
+  const closed = tab.value === 'closed'
+  const options: { id: string; label: string }[] = grouped
+    ? closed ? AGG_CLOSED_SORTS : AGG_SORTS
+    : closed ? CLOSED_SORTS : SORTS
+  const labelOf = (item: { id: string; label: string }) =>
+    item.id === 'download' ? tr('累计下载') : item.id === 'upload' ? tr('累计上传') : item.label
+  const key: string = grouped ? aggSortKey.value : sortKey.value
+  const arrow = (grouped ? aggSortDir.value : sortDir.value) === 'asc' ? '↑' : '↓'
+  const current = options.find((item) => item.id === key)
+  return {
+    id: 'sort',
+    label: tr('排序方式'),
+    icon: 'sort',
+    badge: current ? `${labelOf(current)} ${arrow}` : undefined,
+    testId: 'connection-sort-menu',
+    children: options.map((item) => ({
+      id: `sort:${item.id}`,
+      label: labelOf(item),
+      checked: item.id === key,
+      badge: item.id === key ? arrow : undefined,
+      testId: `connection-sort-option-${item.id}`,
+    })),
+  }
+})
+
 const moreItems = computed<MenuItem[]>(() => {
   const items: MenuItem[] = []
+  // The desktop grouped table sorts by every total from its headers; phone cards have none.
+  const sortable = props.compact || viewMode.value === 'details'
+  if (sortable) items.push(sortMenuItem.value)
   const noRowsReason = isFiltered.value
     ? tr('没有匹配的连接')
     : tab.value === 'closed'
@@ -2323,6 +2356,7 @@ const moreItems = computed<MenuItem[]>(() => {
       id: 'export-csv',
       label: tr('导出 CSV'),
       icon: 'download',
+      divider: sortable,
       disabled: !rows.value.length,
       reason: noRowsReason,
       testId: 'export-connections-csv',
@@ -2383,7 +2417,13 @@ const moreItems = computed<MenuItem[]>(() => {
 
 function onMore(item: MenuItem) {
   mobileMoreOpen.value = false
-  if (item.id === 'export-csv') void exportCurrentView('csv')
+  // Same as a column header: choosing the current key again reverses the order.
+  if (item.id.startsWith('sort:')) {
+    const key = item.id.slice('sort:'.length)
+    if (viewMode.value === 'details') toggleColumnSort(key as SortKey)
+    else toggleAggSort(key as AggregateSortKey)
+  }
+  else if (item.id === 'export-csv') void exportCurrentView('csv')
   else if (item.id === 'export-json') void exportCurrentView('json')
   else if (item.id === 'reset-cols') connCols.resetAll()
   else if (item.id === 'clear-closed') confirmClearClosed.value = true
@@ -2469,14 +2509,14 @@ function onMore(item: MenuItem) {
       <summary class="smart-events-summary">
         <Icon name="sparkles" :size="14" class="smart-events-icon" />
         <span class="smart-events-title">{{ tr('近期 Smart 诊断') }}</span>
-        <span class="tag sm mono">{{ snap.smart_events.length }}</span>
+        <span class="mono muted">{{ snap.smart_events.length }}</span>
         <Icon name="chevron-right" :size="14" class="smart-events-chevron muted" />
       </summary>
       <ul class="smart-events-list">
         <li v-for="(event, index) in snap.smart_events" :key="index" class="smart-event-item">
           <time class="smart-event-time mono">{{ formatClock(event.time_ms) }}</time>
           <span class="smart-event-text grow">{{ [event.group, event.member, smartDecisionLabel(event.reason, 'reason'), smartDecisionLabel(event.phase, 'phase')].filter(Boolean).join(' · ') }}</span>
-          <span v-if="event.count > 1" class="tag sm mono smart-event-count">× {{ event.count }}</span>
+          <span v-if="event.count > 1" class="mono muted smart-event-count">× {{ event.count }}</span>
         </li>
       </ul>
     </details>
@@ -2495,16 +2535,32 @@ function onMore(item: MenuItem) {
       @select="onMore"
     >
       <template v-if="showToolbar" #filters>
-        <Segmented
-          :model-value="tab"
-          :options="tabOptions"
-          size="sm"
-          :block="compact"
-          :label="tr('连接范围')"
-          class="conn-tab-seg"
-          data-testid="connection-tab"
-          @update:model-value="setTab"
-        />
+        <!-- One control group: the state and the outbound route filter the same list and combine freely. -->
+        <div
+          ref="scopeGroup"
+          v-drag-scroll
+          class="conn-scope"
+          role="group"
+          :aria-label="tr('状态与出站筛选')"
+          data-testid="connection-scope"
+        >
+          <Segmented
+            :model-value="tab"
+            :options="tabOptions"
+            size="sm"
+            :label="tr('连接范围')"
+            data-testid="connection-tab"
+            @update:model-value="setTab"
+          />
+          <span class="conn-scope-sep" aria-hidden="true" />
+          <Segmented
+            v-model="routeFilter"
+            :options="routeOptions"
+            size="sm"
+            :label="tr('出站分流筛选')"
+            data-testid="connection-route-filter"
+          />
+        </div>
         <Segmented
           v-if="!compact"
           v-model="viewMode"
@@ -2512,38 +2568,6 @@ function onMore(item: MenuItem) {
           size="sm"
           :label="tr('查看方式')"
           data-testid="connection-view-mode"
-        />
-        <Segmented
-          v-if="!compact"
-          v-model="routeFilter"
-          class="conn-route-filter"
-          :options="routeOptions"
-          size="sm"
-          :label="tr('出站分流筛选')"
-          data-testid="connection-route-filter"
-        />
-        <!-- The desktop table sorts from its column headers; phone cards pair sort with the single scope bar. -->
-        <SelectField
-          v-if="compact && viewMode === 'details'"
-          :model-value="sortKey"
-          :options="sortOptions"
-          sheet
-          size="sm"
-          :label="tr('排序方式')"
-          class="conn-sort"
-          data-testid="connection-sort"
-          @update:model-value="(key) => setSort(key as SortKey)"
-        />
-        <SelectField
-          v-else-if="compact"
-          :model-value="aggSortKey"
-          :options="aggSortOptions"
-          sheet
-          size="sm"
-          :label="tr('排序方式')"
-          class="conn-sort"
-          data-testid="connection-agg-sort"
-          @update:model-value="(key) => setAggSort(key as AggregateSortKey)"
         />
       </template>
       <template v-if="showToolbar && (hasFilterTrigger || (!compact && isFiltered))" #actions>
@@ -2929,7 +2953,7 @@ function onMore(item: MenuItem) {
         >
           <div class="conn-top">
             <strong class="ellipsis grow" :class="{ muted: item.unknown }">{{ item.label }}</strong>
-            <span class="tag sm mono">{{ tr('{0} 条连接', { 0: item.count }) }}</span>
+            <span class="small muted conn-agg-count">{{ tr('{0} 条连接', { 0: item.count }) }}</span>
             <button
               v-if="tab === 'active'"
               type="button"
@@ -2991,8 +3015,6 @@ function onMore(item: MenuItem) {
           <col class="col-rule" :style="connColStyle('rule')" />
           <col class="col-chain" :style="connColStyle('chain')" />
           <col class="col-speed" :style="connColStyle('speed')" />
-          <col class="col-down" :style="connColStyle('download')" />
-          <col class="col-up" :style="connColStyle('upload')" />
           <col class="col-time" :style="connColStyle('time')" />
           <col class="col-action" :style="connCols.customized.value ? { width: '36px' } : undefined" />
         </colgroup>
@@ -3071,36 +3093,6 @@ function onMore(item: MenuItem) {
                 @click.stop
               />
             </th>
-            <th class="num col-down" :aria-sort="ariaSortOf('download')">
-              <button type="button" class="th-sort num" :class="{ active: sortKey === 'download' }" @click="toggleColumnSort('download')"> {{ tr('下载') }} <Icon v-if="sortKey === 'download'" :name="sortDir === 'asc' ? 'up' : 'down'" :size="11" />
-              </button>
-              <span
-                class="col-resizer"
-                :class="{ active: connCols.resizingId.value === 'download' }"
-                role="separator"
-                aria-orientation="vertical"
-                :title="tr('拖拽调整列宽，双击恢复默认')"
-                data-testid="col-resize-download"
-                @pointerdown="connCols.startResize('download', $event)"
-                @dblclick="connCols.resetColumn('download', $event)"
-                @click.stop
-              />
-            </th>
-            <th class="num col-up" :aria-sort="ariaSortOf('upload')">
-              <button type="button" class="th-sort num" :class="{ active: sortKey === 'upload' }" @click="toggleColumnSort('upload')"> {{ tr('上传') }} <Icon v-if="sortKey === 'upload'" :name="sortDir === 'asc' ? 'up' : 'down'" :size="11" />
-              </button>
-              <span
-                class="col-resizer"
-                :class="{ active: connCols.resizingId.value === 'upload' }"
-                role="separator"
-                aria-orientation="vertical"
-                :title="tr('拖拽调整列宽，双击恢复默认')"
-                data-testid="col-resize-upload"
-                @pointerdown="connCols.startResize('upload', $event)"
-                @dblclick="connCols.resetColumn('upload', $event)"
-                @click.stop
-              />
-            </th>
             <th class="num col-time" :aria-sort="tab === 'active' ? ariaSortOf('time') : undefined">
               <button v-if="tab === 'active'" type="button" class="th-sort num" :class="{ active: sortKey === 'time' }" @click="toggleColumnSort('time')"> {{ tr('时长') }} <Icon v-if="sortKey === 'time'" :name="sortDir === 'asc' ? 'up' : 'down'" :size="11" />
               </button>
@@ -3122,7 +3114,7 @@ function onMore(item: MenuItem) {
         </thead>
         <tbody @pointerenter="onTablePointerEnter" @pointerleave="onTablePointerLeave">
           <tr v-if="table.offset.value" class="v-spacer" aria-hidden="true" :style="{ height: `${table.offset.value}px` }">
-            <td colspan="9" />
+            <td colspan="7" />
           </tr>
           <tr
             v-for="(row, index) in tableRows"
@@ -3140,7 +3132,7 @@ function onMore(item: MenuItem) {
           >
             <td>
               <div class="cell-host">
-                <span class="net" :class="row.network">{{ row.network.toUpperCase() || 'TCP' }}</span>
+                <span class="net">{{ row.network.toUpperCase() || 'TCP' }}</span>
                 <span class="ellipsis" :title="row.host || row.destination">
                   <HighlightText :text="row.host || row.destination" :query="query" />
                 </span>
@@ -3157,7 +3149,7 @@ function onMore(item: MenuItem) {
                 <HighlightText :text="kindOf(row)" :query="query" />
               </span><span v-if="row.rule_payload" class="rule-payload-inline"><HighlightText :text="payloadOf(row)" :query="query" /></span>
             </td>
-            <td><ChainPath :hops="hopsOf(row)" :groups="groupNames" pill fold /></td>
+            <td><ChainPath :hops="hopsOf(row)" :groups="groupNames" fold /></td>
             <td v-if="tab === 'closed'" class="num mono muted">{{ closedTimeText(row) }}</td>
             <td
               v-else
@@ -3172,8 +3164,6 @@ function onMore(item: MenuItem) {
               <span v-else-if="speedDisplay(row).hasDown" class="conn-rate-down">↓{{ speedDisplay(row).downText }}</span>
               <span v-else class="conn-rate-up">↑{{ speedDisplay(row).upText }}</span>
             </td>
-            <td class="num mono col-down">{{ formatBytes(row.download) }}</td>
-            <td class="num mono muted col-up">{{ formatBytes(row.upload) }}</td>
             <td class="num muted">{{ rowDuration(row) }}</td>
             <td class="num">
               <button
@@ -3191,7 +3181,7 @@ function onMore(item: MenuItem) {
             </td>
           </tr>
           <tr v-if="table.tail.value" class="v-spacer" aria-hidden="true" :style="{ height: `${table.tail.value}px` }">
-            <td colspan="9" />
+            <td colspan="7" />
           </tr>
         </tbody>
       </table>
@@ -3214,7 +3204,7 @@ function onMore(item: MenuItem) {
           @keydown.self.space.prevent="openDetail(row)"
         >
           <div class="conn-top">
-            <span class="net" :class="row.network">{{ row.network.toUpperCase() || 'TCP' }}</span>
+            <span class="net">{{ row.network.toUpperCase() || 'TCP' }}</span>
             <strong class="ellipsis grow conn-host">
               <HighlightText :text="row.host || row.destination" :query="query" />
             </strong>
@@ -3250,7 +3240,7 @@ function onMore(item: MenuItem) {
             >
               <HighlightText :text="kindOf(row)" :query="query" /><template v-if="row.rule_payload"><span class="conn-rule-sep">·</span><span class="mono"><HighlightText :text="payloadOf(row)" :query="query" /></span></template>
             </span>
-            <ChainPath :hops="hopsOf(row)" :groups="groupNames" pill fold />
+            <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold />
           </div>
           <div class="conn-meta conn-card-foot small muted" data-testid="connection-traffic">
             <span
@@ -3264,10 +3254,6 @@ function onMore(item: MenuItem) {
               </span>
               <span v-else-if="speedDisplay(row).hasDown" class="conn-rate-down">↓{{ speedDisplay(row).downText }}</span>
               <span v-else class="conn-rate-up">↑{{ speedDisplay(row).upText }}</span>
-            </span>
-            <span class="conn-bytes-inline mono">
-              <span>↓{{ formatBytes(row.download) }}</span>
-              <span>↑{{ formatBytes(row.upload) }}</span>
             </span>
             <span class="conn-foot-meta">
               <span v-if="row.process" class="ellipsis conn-process" :title="row.process">{{ processBasename(row.process) }}</span>
@@ -3322,7 +3308,7 @@ function onMore(item: MenuItem) {
           </dd>
           <dd v-else class="mono detail-val-row">
             <span>{{ entry.value }}</span>
-            <span v-if="entry.badge" class="tag sm" :title="tr('内核分配的虚拟映射地址')">{{ entry.badge }}</span>
+            <span v-if="entry.badge" class="plain-tag" :title="tr('内核分配的虚拟映射地址')">{{ entry.badge }}</span>
             <button
               v-if="entry.copyValue && entry.copyToast"
               type="button"
@@ -3419,7 +3405,7 @@ function onMore(item: MenuItem) {
               :title="tr('点击复制 {0}', { 0: item.rule })"
               @click="copyRule(item.rule)"
             >
-              <span class="tag sm">{{ item.label }}</span>
+              <span class="plain-tag">{{ item.label }}</span>
               <code class="mono ellipsis">{{ item.rule }}</code>
               <Icon name="copy" :size="13" class="muted" />
             </button>
@@ -3508,18 +3494,6 @@ function onMore(item: MenuItem) {
             data-testid="connection-view-mode"
           />
         </div>
-        <div class="conn-sheet-section">
-          <span class="conn-sheet-label">{{ tr('出站分流筛选') }}</span>
-          <Segmented
-            v-model="routeFilter"
-            class="conn-route-filter"
-            :options="routeOptions"
-            block
-            size="sm"
-            :label="tr('出站分流筛选')"
-            data-testid="connection-route-filter"
-          />
-        </div>
         <div
           v-if="protocolCounts.tcp > 0 || protocolFilter === 'tcp' || protocolCounts.udp > 0 || protocolFilter === 'udp' || tab === 'active'"
           class="conn-sheet-section"
@@ -3605,7 +3579,7 @@ function onMore(item: MenuItem) {
       </div>
       <template #footer>
         <button
-          v-if="hasQuickFilter || routeFilter !== 'all' || viewMode !== 'details'"
+          v-if="hasQuickFilter || viewMode !== 'details'"
           type="button"
           class="btn ghost"
           data-testid="reset-conn-quick-filters"
@@ -3696,15 +3670,6 @@ function onMore(item: MenuItem) {
   font-size: max(var(--font-min), 10.5px);
   letter-spacing: -0.02em;
 }
-.conn-list .conn-bytes-inline {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex: none;
-  white-space: nowrap;
-  font-size: max(var(--font-min), 10.5px);
-  letter-spacing: -0.02em;
-}
 .conn-list .conn-card-foot {
   flex-wrap: wrap;
   row-gap: 2px;
@@ -3763,6 +3728,10 @@ function onMore(item: MenuItem) {
 .conn-agg-total {
   color: var(--text);
 }
+.conn-agg-count {
+  flex: none;
+  white-space: nowrap;
+}
 .conn-agg-slice-notice {
   margin-bottom: var(--space-2);
 }
@@ -3791,7 +3760,7 @@ function onMore(item: MenuItem) {
   font-size: var(--text-xs);
 }
 /* The desktop tables are virtualized at the --conn-row-h pitch. Pin every data
-   row to it so live content (stacked ↓/↑ speeds, wrapping pills) can never grow
+   row to it so live content (stacked ↓/↑ speeds) can never grow
    a row; otherwise scrollHeight changes each poll and the list jumps while
    scrolling. Cells center their content inside the fixed height. */
 .conn-table tbody tr:not(.v-spacer) {

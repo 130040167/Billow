@@ -285,6 +285,130 @@ describe('ConnectionsView quick-add rules, >500 search & export (R1)', () => {
   })
 })
 
+describe('ConnectionsView text-only list (R5)', () => {
+  async function mountConnections(rows: ConnectionRow[], compact = false) {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    await store.start()
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: true,
+      kernel_running: true,
+      connections: rows,
+      connection_total: rows.length,
+    }
+    pollFixture(backend, store)
+    const wrapper = mount(ConnectionsView, {
+      attachTo: document.body,
+      props: { compact },
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+    return { wrapper, store }
+  }
+  const traffic = () => [
+    { ...makeConn('a', 'a.example'), download: 2_000, upload: 30 },
+    { ...makeConn('b', 'b.example'), download: 1_000, upload: 90, chains: ['DIRECT'], outbound: 'DIRECT' },
+    { ...makeConn('c', 'c.example'), download: 3_000, upload: 60, chains: ['REJECT'], outbound: 'REJECT' },
+  ]
+  type Page = Awaited<ReturnType<typeof mountConnections>>['wrapper']
+  const ids = (wrapper: Page) => wrapper.findAll('[data-testid="connection-row"]').map((row) => row.attributes('data-connection-id'))
+  async function sortBy(wrapper: Page, key: string) {
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+    await wrapper.get('[data-testid="connection-sort-menu"]').trigger('click')
+    await wrapper.get(`[data-testid="connection-sort-option-${key}"]`).trigger('click')
+    await flushPromises()
+  }
+
+  it('drops the total columns, keeps them in the detail and the grouped views, and sorts by them from ···', async () => {
+    const { wrapper } = await mountConnections(traffic())
+    expect(wrapper.findAll('.conn-table th').map((th) => th.text()).filter(Boolean)).toEqual(['主机', '进程', '规则', '代理链', '速度', '时长'])
+    expect(wrapper.find('.conn-table .tag, .conn-table .outbound-pill').exists()).toBe(false)
+
+    await sortBy(wrapper, 'download')
+    expect(ids(wrapper)).toEqual(['c', 'a', 'b'])
+    await sortBy(wrapper, 'download')
+    expect(ids(wrapper)).toEqual(['b', 'a', 'c'])
+    await sortBy(wrapper, 'upload')
+    expect(ids(wrapper)).toEqual(['b', 'c', 'a'])
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+    expect(wrapper.get('[data-testid="connection-sort-menu"] .menu-badge').text()).toBe('累计上传 ↓')
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+
+    await wrapper.get('[data-connection-id="c"]').trigger('click')
+    await flushPromises()
+    const stats = document.querySelector('[data-testid="detail-stats"]')!.textContent
+    expect(stats).toContain('下载')
+    expect(stats).toContain('上传')
+
+    await wrapper.get('[data-testid="connection-view-mode"] [data-value="app"]').trigger('click')
+    expect(wrapper.find('[data-testid="agg-sort-download"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="agg-sort-upload"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+    expect(wrapper.find('[data-testid="connection-sort-menu"]').exists()).toBe(false)
+  })
+
+  it.each([['desktop', false], ['phone', true]])('combines state and outbound in one group on %s', async (_label, compact) => {
+    const { wrapper, store } = await mountConnections(traffic().slice(0, 1), compact)
+    store.closedConnections.value = traffic().map((row) => ({ ...row, id: `old-${row.id}`, closed_at_ms: Date.now() }))
+    await flushPromises()
+    const group = wrapper.get('[data-testid="connection-scope"]')
+    expect(group.attributes('role')).toBe('group')
+    expect(ids(wrapper)).toEqual(['a'])
+    await group.get('[data-value="closed"]').trigger('click')
+    expect(ids(wrapper)).toHaveLength(3)
+    for (const [route, id] of [['reject', 'old-c'], ['direct', 'old-b'], ['proxy', 'old-a']]) {
+      await group.get(`[data-value="${route}"]`).trigger('click')
+      expect(ids(wrapper), route).toEqual([id])
+    }
+    await group.get('[data-value="active"]').trigger('click')
+    expect(ids(wrapper)).toEqual(['a'])
+  })
+
+  it('keeps the outbound filter in force and uncounted labels in the phone scope row while the state changes', async () => {
+    const { wrapper, store } = await mountConnections(traffic(), true)
+    store.closedConnections.value = traffic().map((row) => ({ ...row, id: `old-${row.id}`, closed_at_ms: Date.now() }))
+    await flushPromises()
+    const scope = wrapper.get('[data-testid="connection-scope"]')
+    // Counts live in the summary line, so all six choices fit one 390px row.
+    expect(scope.text()).not.toMatch(/\d/)
+    await scope.get('[data-value="reject"]').trigger('click')
+    for (const [state, id] of [['closed', 'old-c'], ['active', 'c']]) {
+      await scope.get(`[data-value="${state}"]`).trigger('click')
+      expect(scope.get('[data-testid="connection-route-filter"] .segment.active').attributes('data-value')).toBe('reject')
+      expect(ids(wrapper)).toEqual([id])
+    }
+    const css = readFileSync(`${process.cwd()}/src/styles/views/tools.css`, 'utf8')
+    expect(css).toMatch(/\.compact \.conn-toolbar \.conn-scope\s*\{[^}]*flex:\s*1 1 100%/)
+  })
+
+  it('sorts phone cards, grouped ones included, from ···', async () => {
+    const { wrapper } = await mountConnections(traffic(), true)
+    await sortBy(wrapper, 'upload')
+    expect(ids(wrapper)).toEqual(['b', 'c', 'a'])
+    await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+    await flushPromises()
+    document.querySelector<HTMLElement>('[data-testid="connection-view-mode"] [data-value="domain"]')!.click()
+    await flushPromises()
+    await sortBy(wrapper, 'upload')
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+    expect(wrapper.get('[data-testid="connection-sort-menu"] .menu-badge').text()).toBe('累计上传 ↓')
+  })
+
+  it('keeps column widths saved while the total columns still existed', async () => {
+    localStorage.setItem('billow:cols:connections', JSON.stringify({ host: 300, process: 100, rule: 140, chain: 180, speed: 100, download: 170, upload: 160, time: 60 }))
+    const { wrapper } = await mountConnections(traffic())
+    const cols = wrapper.findAll('.conn-table colgroup col')
+    expect(cols).toHaveLength(wrapper.findAll('.conn-table th').length)
+    expect(cols.map((col) => (col.element as HTMLElement).style.width)).toEqual(['300px', '100px', '140px', '180px', '100px', '60px', '36px'])
+    expect(wrapper.get('.conn-table table').attributes('style')).toContain('--conn-table-w: 916px')
+  })
+})
+
 describe('RulesView enhanced matcher & dual-edition hit counts (R4, R5)', () => {
   it('supports src_ip, network, optional DNS assist with resolution basis, rulesMatcherRequest, and hit sorting', async () => {
     const backend = createDemoBackend()

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDemoBackend } from '../lib/demo'
+import { applyLocale } from '../lib/i18n'
 import { createStore, STORE } from '../lib/store'
 import ProfilesView from './ProfilesView.vue'
 
@@ -46,6 +47,10 @@ function menuItem(id: string) {
   return document.querySelector<HTMLElement>(`[role="menu"] [data-menu-item="${id}"]`)
 }
 
+function menuInfo(id: string) {
+  return document.querySelector<HTMLElement>(`[role="menu"] [data-menu-info="${id}"]`)?.textContent?.trim()
+}
+
 describe('subscription failure recovery', () => {
   it('explains an invalid initial import and opens its editor without enabling it', async () => {
     const { wrapper, store } = await mountProfiles()
@@ -59,7 +64,10 @@ describe('subscription failure recovery', () => {
     await flushPromises()
     const card = wrapper.get('[data-profile="p2"]')
     expect(card.text()).toContain('尚无可用版本')
-    expect(card.text()).toContain('上次成功 从未')
+    await openMenu('p2')
+    expect(menuInfo('success')).toBe('上次成功 从未')
+    expect(menuInfo('attempt')).toContain('最近尝试')
+    await openMenu('p2')
     await card.get('[data-testid="recovery-edit"]').trigger('click')
     expect(document.querySelector('[data-testid="profile-edit-url"]')).not.toBeNull()
     expect(store.snapshot.value.active_id).toBe(originalId)
@@ -196,12 +204,17 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
 
     // An unreachable source turns the card to 更新失败 with an inline retry.
     const original = backend.refresh
-    backend.refresh = vi.fn(async () => {
-      throw new Error('订阅没有取回')
-    })
+    let fail!: (error: Error) => void
+    backend.refresh = vi.fn(() => new Promise<never>((_, reject) => { fail = reject }))
     void store.update('p2')
+    await flushPromises()
+    // Progress is a plain word; only states to handle are filled (R9).
+    expect(card().find('[data-testid="profile-status"]').attributes('data-status')).toBe('updating')
+    expect(card().find('[data-testid="profile-status"]').classes()).not.toContain('tag')
+    fail(new Error('订阅没有取回'))
     await settle(1500)
     expect(card().find('[data-testid="profile-status"]').attributes('data-status')).toBe('failed')
+    expect(card().find('[data-testid="profile-status"]').classes()).toEqual(expect.arrayContaining(['tag', 'danger']))
     expect(card().find('[data-testid="profile-status"]').text()).toBe('更新失败')
     backend.refresh = vi.fn(original)
     await card().find('[data-testid="retry-update"]').trigger('click')
@@ -209,57 +222,136 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     await settle(1500)
   })
 
-  it('puts override library, visual rules and snapshots in the desktop header tool area without duplicating them or their badges in ···', async () => {
+  it('keeps only ··· and 添加 in the header, with update-all, override library, rules and snapshots in ···', async () => {
     const { wrapper, store } = await mountProfiles()
-    const tools = wrapper.find('[data-testid="profiles-tools"]')
-    expect(tools.exists()).toBe(true)
-    // The tools live in the page header, not in a floating strip under the cards.
-    expect(wrapper.find('.page-head .head-actions [data-testid="profiles-tools"]').exists()).toBe(true)
-    expect(wrapper.findAll('[data-testid="profiles-tools"]')).toHaveLength(1)
-    expect(wrapper.find('.profiles-tools').exists()).toBe(false)
-    expect(tools.findAll('button').map((item) => item.attributes('data-testid'))).toEqual([
-      'profiles-tool-override-library',
-      'profiles-tool-visual-rules',
-      'profiles-tool-snapshots',
-    ])
-    expect(tools.findAll('button').map((item) => item.text())).toEqual(['覆写库', '分流规则', '快照'])
-    // Secondary buttons: the only solid primary in the header stays 添加.
-    for (const button of tools.findAll('button')) expect(button.classes()).not.toContain('primary')
+    expect(wrapper.findAll('.page-head .head-actions button').map((item) => item.attributes('data-testid'))).toEqual(['profiles-more-trigger', 'add-profile'])
     expect(wrapper.findAll('.page-head .btn.primary').map((item) => item.attributes('data-testid'))).toEqual(['add-profile'])
+    const more = wrapper.get('[data-testid="profiles-more-trigger"]')
 
-    // Enabling visual rules shows count only on the header tool button, never duplicated on the ··· button.
-    const saveTask = store.saveVisualRules([
-      {
-        id: 'vr-dedupe-1',
-        enabled: true,
-        scope: { kind: 'global' },
-        rule_type: 'DOMAIN-SUFFIX',
-        value: 'dedupe.example',
-        policy: 'DIRECT',
-        no_resolve: false,
-        note: '',
-      },
-    ])
+    // Enabled rules are only counted on their entry: the trigger is marked for problems alone.
+    const rule = { id: 'vr-1', enabled: true, scope: { kind: 'global' as const }, rule_type: 'DOMAIN-SUFFIX' as const, value: 'one.example', policy: 'DIRECT', no_resolve: false, note: '' }
+    const saveTask = store.saveVisualRules([rule])
     await settle(250)
     await saveTask
-    expect(tools.get('[data-testid="profiles-tool-visual-rules"] .profiles-tool-count').text()).toBe('1')
     expect(wrapper.find('[data-testid="profiles-more-badge"]').exists()).toBe(false)
+    await more.trigger('click')
+    await flushPromises()
+    const entries = Array.from(document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')).map((el) => el.dataset.testid)
+    expect(entries.slice(0, 5)).toEqual(['update-all-profiles', 'open-override-library', 'open-visual-rules', 'open-snapshots', 'open-create-composite'])
+    expect(document.querySelector('[data-testid="open-visual-rules"] .menu-badge')?.textContent).toBe('1')
 
-    await tools.find('[data-testid="profiles-tool-snapshots"]').trigger('click')
+    document.querySelector<HTMLElement>('[data-testid="open-snapshots"]')!.click()
     await vi.dynamicImportSettled()
     await settle(200)
     expect(document.querySelector('[data-testid="snapshots-modal"]')).not.toBeNull()
 
-    // Desktop ··· menu only hosts low-frequency actions without repeating the 3 header tools.
-    await wrapper.find('[data-testid="profiles-more-trigger"]').trigger('click')
+    // A rule that lost its policy group shows on the trigger, in its name and on the entry.
+    store.snapshot.value = { ...store.snapshot.value, visual_rule_warnings: [{ rule_id: 'vr-1', policy: 'Gone', reason: '目标策略不存在' }] }
     await flushPromises()
-    expect(document.querySelector('[data-testid="open-override-library"]')).toBeNull()
-    expect(document.querySelector('[data-testid="open-visual-rules"]')).toBeNull()
-    expect(document.querySelector('[data-testid="open-snapshots"]')).toBeNull()
-    expect(document.querySelector('[data-testid="open-create-composite"]')).not.toBeNull()
+    expect(wrapper.get('[data-testid="profiles-more-badge"]').text()).toBe('1')
+    expect(more.attributes('aria-label')).toBe('更多操作，1 项需要处理')
+    expect(wrapper.find('[data-testid="profiles-visual-rule-warnings"]').exists()).toBe(true)
   })
 
-  it('uses an adaptive single-card layout for 1 visible profile, readable labels at narrow desktop, and lightweight custom-nodes callout (R3)', async () => {
+  it('runs update-all from ··· and says so while it runs', async () => {
+    const { wrapper, store, backend } = await mountProfiles()
+    const refresh = vi.spyOn(backend, 'refresh')
+    await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+    await flushPromises()
+    document.querySelector<HTMLElement>('[data-testid="update-all-profiles"]')!.click()
+    await flushPromises()
+    expect(store.busy.refreshAll).toBe(true)
+    expect(wrapper.find('[data-testid="profiles-refresh-progress"]').exists()).toBe(true)
+    await settle(4000)
+    expect(refresh.mock.calls.map(([id]) => id)).toEqual(expect.arrayContaining(['p1', 'p2']))
+  })
+
+  it('shows only name, source, quota, expiry and state on a card, with the rest on top of its ··· menu', async () => {
+    const { wrapper, store } = await mountProfiles()
+    const task = store.saveOverride('p1', '+rules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n')
+    await settle(300)
+    await task
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      override_library: [{ id: 'lib-1', name: 'DNS', enabled: true, global: false }] as never,
+      profiles: store.snapshot.value.profiles.map((item) => (item.id === 'p1' ? { ...item, override_ids: ['lib-1'], interval_hours: 48 } : item)),
+    }
+    await flushPromises()
+    const card = wrapper.get('[data-profile="p1"]')
+    expect(card.find('.profile-foot').exists()).toBe(false)
+    expect(card.text()).not.toMatch(/上次成功|节点|覆写/)
+    expect(card.text()).toContain('86.4 GB / 200 GB')
+    expect(card.text()).toContain('到期')
+
+    // One visible mark for the profile in use, plus aria-current.
+    expect(card.attributes('aria-current')).toBe('true')
+    expect(wrapper.text().match(/使用中/g)).toHaveLength(1)
+    expect(card.findAll('.tag')).toHaveLength(0)
+
+    await openMenu('p1')
+    expect(menuInfo('success')).toMatch(/^上次成功 /)
+    expect(menuInfo('attempt')).toMatch(/^最近尝试 \d/)
+    expect(menuInfo('nodes')).toBe('节点数：19')
+    expect(menuInfo('interval')).toBe('自动更新：每 2 天')
+    expect(menuInfo('override')).toBe('已设置本配置覆写')
+    expect(menuInfo('override-library')).toBe('关联覆写库：1 条')
+    const menu = document.querySelector('[role="menu"]')!
+    const info = document.getElementById(menu.getAttribute('aria-describedby')!)!
+    expect(info.nextElementSibling?.textContent).toContain('编辑与配置')
+    expect(info.querySelector('button')).toBeNull()
+    await openMenu('p1')
+
+    await card.trigger('contextmenu', { clientX: 40, clientY: 40 })
+    await flushPromises()
+    expect(document.querySelector('[data-testid="context-menu"] [data-menu-info="nodes"]')?.textContent).toBe('节点数：19')
+  })
+
+  it('closes the right-click menu when its profile disappears in the background', async () => {
+    const { wrapper, store } = await mountProfiles()
+    const before = store.snapshot.value
+    const [kept, gone] = before.profiles
+    await wrapper.get(`[data-profile="${gone!.id}"]`).trigger('contextmenu', { clientX: 40, clientY: 40 })
+    await flushPromises()
+    expect(document.querySelector('[data-testid="context-menu"]')).not.toBeNull()
+
+    // Another profile's change leaves the menu alone.
+    store.snapshot.value = { ...before, profiles: before.profiles.map((item) => ({ ...item })) }
+    await flushPromises()
+    expect(document.querySelector('[data-testid="context-menu"]')).not.toBeNull()
+
+    store.snapshot.value = { ...before, profiles: before.profiles.filter((item) => item.id !== gone!.id) }
+    await flushPromises()
+    expect(document.querySelector('[data-testid="context-menu"]')).toBeNull()
+    expect(wrapper.find('.page-head').exists()).toBe(true)
+    expect(wrapper.find(`[data-profile="${kept!.id}"]`).exists()).toBe(true)
+    expect(wrapper.find(`[data-profile="${gone!.id}"]`).exists()).toBe(false)
+
+    // Coming back later does not reopen it.
+    store.snapshot.value = { ...before }
+    await flushPromises()
+    expect(wrapper.find(`[data-profile="${gone!.id}"]`).exists()).toBe(true)
+    expect(document.querySelector('[data-testid="context-menu"]')).toBeNull()
+  })
+
+  it('says the same facts in English', async () => {
+    try {
+      const { wrapper } = await mountProfiles()
+      applyLocale('en')
+      await flushPromises()
+      await openMenu('p1')
+      expect(menuInfo('nodes')).toBe('Nodes: 19')
+      expect(menuInfo('interval')).toBe('Auto update: Every 12 hours')
+      expect(document.querySelector('[data-testid="menu-info"]')!.textContent).not.toMatch(/[\u4e00-\u9fff]/)
+      await openMenu('p1')
+      await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+      await flushPromises()
+      expect(document.querySelector('[role="menu"]')!.textContent).not.toMatch(/[\u4e00-\u9fff]/)
+    } finally {
+      applyLocale('zh-CN')
+    }
+  })
+
+  it('uses an adaptive single-card layout for 1 visible profile, and lightweight custom-nodes callout (R3)', async () => {
     const { wrapper, store } = await mountProfiles()
     expect(wrapper.get('.profile-grid').classes()).not.toContain('single')
 
@@ -276,9 +368,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     const entry = wrapper.get('[data-testid="custom-nodes-entry"]')
     expect(entry.find('.custom-stat-pill').exists()).toBe(false)
 
-    const source = readFileSync(resolve(process.cwd(), 'src/views/ProfilesView.vue'), 'utf8')
     const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
-    expect(source).not.toMatch(/\.profiles-tool-label\s*\{[^}]*width:\s*1px/)
     expect(sharedCss).toMatch(/\.profile-grid\s*\{[^}]*minmax\(var\(--profile-min\),\s*1fr\)/s)
     expect(sharedCss).toMatch(/\.profile-grid\.single\s*\{[^}]*minmax\(0,\s*1fr\)/s)
     expect(sharedCss).not.toMatch(/\.custom-nodes-entry\s*\{[^}]*border:\s*1px dashed/s)
@@ -312,16 +402,13 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     })
     store.start()
     await settle(200)
-    expect(wrapper.find('[data-testid="profiles-tools"]').exists()).toBe(false)
     const add = wrapper.get('[data-testid="add-profile"]')
     expect(add.classes()).toContain('primary')
     expect(add.text()).toBe('')
     expect(add.attributes('aria-label')).toBe('添加')
-    const update = wrapper.get('[data-testid="update-all-profiles"]')
-    expect(update.text()).toBe('')
-    expect(update.attributes('aria-label')).toBe('全部更新')
     await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
     await flushPromises()
+    expect(document.querySelector('[data-testid="update-all-profiles"]')).not.toBeNull()
     expect(document.querySelector('[data-testid="open-override-library"]')).not.toBeNull()
     expect(document.querySelector('[data-testid="open-visual-rules"]')).not.toBeNull()
     expect(document.querySelector('[data-testid="open-snapshots"]')).not.toBeNull()
@@ -403,12 +490,11 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(document.querySelector('[data-testid="profile-advanced"]')).toBeNull()
   })
 
-  it('uses medium detent for the edit form, tall detent for YAML/override editors, and balanced quota/footer sections on subscription cards', async () => {
+  it('uses medium detent for the edit form, tall detent for YAML/override editors, and a quota section on subscription cards', async () => {
     const { wrapper, profile } = await mountProfiles()
     const card = wrapper.get(`[data-profile="${profile.id}"]`)
     expect(card.find('.usage .usage-bar').exists()).toBe(true)
     expect(card.find('.usage .usage-text').exists()).toBe(true)
-    expect(card.find('.profile-foot').exists()).toBe(true)
 
     await openMenu(profile.id)
     menuItem('edit')!.click()
@@ -429,10 +515,11 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head\)\s*\{[^}]*flex-wrap:\s*nowrap;/)
     expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head > \.min0\)\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;/)
     expect(source).not.toMatch(/:global\(\.compact \.page\.profiles \.page-head > \.min0\)\s*\{[^}]*flex:\s*1 1 100%;/)
-    // Residual --hero-glow wash is removed; active cards use one accent outline & compliant mobile tools.
+    // Residual --hero-glow wash is removed; the profile in use is marked by its label alone, without an outline.
     expect(source).not.toContain('var(--hero-glow)')
     expect(sharedCss).not.toContain('var(--hero-glow)')
-    expect(source).toMatch(/\.card\.profile\.current\s*\{[^}]*border-color:\s*color-mix\(in srgb, var\(--accent\)[^}]*box-shadow:\s*0 0 0 3px var\(--accent-tint\);/)
+    expect(source).not.toMatch(/\.card\.profile\.current\s*\{/)
+    expect(sharedCss).not.toMatch(/\.profile\.current[^{]*\{[^}]*(border|box-shadow|background)/)
     expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head \.head-actions \.btn\)\s*\{[^}]*min-width:\s*var\(--touch-min,\s*44px\);[^}]*min-height:\s*var\(--touch-min,\s*44px\);/)
     // Compact cards with a status badge hide the switch cue across all locales (including zh-CN); the badge-styled touch cue is gone, and compact header chrome stays tight with >=44px hit targets.
     expect(sharedCss).not.toContain('.profile-touch-cue')
@@ -690,7 +777,7 @@ describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions,
     const composite = store.snapshot.value.profiles.find((p) => p.kind === 'composite')!
     expect(composite).toBeDefined()
     const card = () => wrapper.get(`[data-profile="${composite.id}"]`)
-    expect(card().find('[data-testid="profile-composite-tag"]').exists()).toBe(true)
+    expect(card().get('[data-testid="profile-source"]').text()).toBe('组合配置')
 
     // Resync button on card
     const resyncSpy = vi.spyOn(backend, 'resyncCompositeProfile')
@@ -728,7 +815,9 @@ describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions,
     const originalContent = await backend.content(profile.id)
     const createSpy = vi.spyOn(backend, 'createManualSnapshot')
 
-    await wrapper.get('[data-testid="profiles-tool-snapshots"]').trigger('click')
+    await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="open-snapshots"]').trigger('click')
     await vi.dynamicImportSettled()
     await settle(200)
 

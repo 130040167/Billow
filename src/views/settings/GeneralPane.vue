@@ -88,7 +88,7 @@ function confirmDisableTailscaleAction() {
           />
         </SettingsRow>
         <template v-if="desktopWindow && app && app.autostart != null">
-          <SettingsRow :title="tr('开机自启')" :description="tr('登录系统后自动运行 Billow')" setting="autostart">
+          <SettingsRow :title="tr('开机自启')" setting="autostart">
             <Toggle :model-value="Boolean(app.autostart)" :busy="store.busy.autostart" :label="tr('开机自启')" @update:model-value="store.setAutostart" />
           </SettingsRow>
           <SettingsRow
@@ -134,7 +134,6 @@ function confirmDisableTailscaleAction() {
         <SettingsRow
           v-if="store.isMac.value"
           :title="t('settings.behavior.traySpeed')"
-          :description="t('settings.behavior.traySpeedDetail')"
           setting="tray-speed"
           data-testid="tray-speed-setting"
         >
@@ -203,7 +202,6 @@ function confirmDisableTailscaleAction() {
         <SettingsRow
           nav
           :title="tr('键盘快捷键')"
-          :description="isMobile ? tr('命令面板、搜索聚焦与快速清除') : tr('应用内快捷键与全局快捷键')"
           setting="shortcuts"
           data-testid="settings-shortcuts"
           @open="openShortcuts()"

@@ -519,6 +519,27 @@ describe('Menu', () => {
   })
 })
 
+describe('menu info block', () => {
+  it.each([['Menu', Menu], ['ContextMenu', ContextMenu]] as const)('%s shows read-only lines first and describes the menu with them', async (_, component) => {
+    const info = [{ id: 'success', text: '上次成功 2 小时前' }, { id: 'nodes', text: '节点数：19' }]
+    const wrapper = mount(component as typeof ContextMenu, { attachTo: document.body, props: { items, info, x: 10, y: 10 } })
+    await settle()
+    const menu = document.body.querySelector('[role="menu"]')!
+    const block = menu.firstElementChild!
+    expect(block.id).toBe(menu.getAttribute('aria-describedby'))
+    expect(Array.from(block.children).map((el) => el.textContent)).toEqual(info.map((line) => line.text))
+    // Arrow keys and initial focus only visit the actions.
+    expect(document.activeElement?.getAttribute('data-menu-item')).toBe('edit')
+    press(document.activeElement!, 'ArrowUp')
+    expect(document.activeElement?.getAttribute('data-menu-item')).toBe('delete')
+
+    await wrapper.setProps({ info: [] })
+    expect(menu.hasAttribute('aria-describedby')).toBe(false)
+    expect(menu.querySelector('.menu-info')).toBeNull()
+    wrapper.unmount()
+  })
+})
+
 describe('ContextMenu', () => {
   it('restores focus on Escape, exposes aria-describedby for disabled items, and updates default label on locale switch', async () => {
     applyLocale('en')

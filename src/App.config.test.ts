@@ -90,10 +90,10 @@ describe('effective config viewer', () => {
     const lan = body().find('.cfg-row[data-path="allow-lan"]')
     expect(lan.text()).toContain('开启')
     expect(lan.attributes('data-source')).toBe('billow')
-    expect(lan.find('.tag').attributes('title')).toBe('由 Billow 设置覆盖；配置中为 关闭')
+    expect(lan.find('.plain-tag').attributes('title')).toBe('由 Billow 设置覆盖；配置中为 关闭')
     // Values the profile sets itself carry no tag.
     expect(body().find('.cfg-row[data-path="log-level"]').attributes('data-source')).toBe('profile')
-    expect(body().find('.cfg-row[data-path="log-level"] .tag').exists()).toBe(false)
+    expect(body().find('.cfg-row[data-path="log-level"] .plain-tag').exists()).toBe(false)
     expect(body().text()).toContain('密码与密钥已隐藏')
 
     // The source filter narrows the list to what Billow changed.

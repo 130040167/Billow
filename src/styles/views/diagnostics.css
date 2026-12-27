@@ -44,11 +44,6 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 11px;
-  border-radius: var(--radius-control);
-  background: var(--card-bg);
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-highlight);
   min-width: 0;
 }
 .diag-exit-main {
@@ -216,7 +211,7 @@
 .diag-service-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
+  gap: 0 24px;
   list-style: none;
   margin: 0;
   padding: 0;
@@ -228,23 +223,8 @@
   gap: 5px;
   min-height: 56px;
   min-width: 0;
-  padding: 10px 12px;
-  border-radius: var(--radius-control);
-  background: var(--card-bg);
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-highlight);
-  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
-}
-.diag-service-card.is-pending {
-  background: var(--surface-2);
-  border-color: var(--card-border-subtle);
-}
-.diag-service-card.is-available {
-  border-color: color-mix(in srgb, var(--good) 24%, var(--card-border));
-}
-.diag-service-card.is-unavailable,
-.diag-service-card.is-failed {
-  border-color: color-mix(in srgb, var(--poor) 18%, var(--card-border));
+  padding: 10px 0;
+  border-bottom: 1px solid var(--separator);
 }
 .diag-service-top {
   display: flex;
@@ -269,13 +249,10 @@
   flex-shrink: 0;
 }
 .diag-region-pill {
-  padding: 1px 6px;
-  border-radius: var(--radius-xs);
-  background: var(--sunken);
-  color: var(--text-2);
+  color: var(--text-3);
   font-family: var(--mono);
   font-size: var(--text-xs);
-  font-weight: 620;
+  font-weight: 500;
   line-height: 1.5;
   flex-shrink: 0;
 }
@@ -313,29 +290,22 @@
   align-items: center;
   gap: 5px;
   flex-shrink: 0;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
   font-size: var(--text-xs);
   font-weight: 620;
   line-height: 1.45;
-  background: var(--sunken);
   color: var(--text-3);
   white-space: nowrap;
 }
 .netcheck-badge.good {
-  background: var(--good-soft);
   color: var(--good-ink);
 }
 .netcheck-badge.fair {
-  background: var(--fair-soft);
   color: var(--fair-ink);
 }
 .netcheck-badge.poor {
-  background: var(--poor-soft);
   color: var(--poor-ink);
 }
 .netcheck-badge.pending {
-  background: var(--sunken);
   color: var(--text-3);
 }
 
@@ -347,33 +317,26 @@
   padding: 14px 16px;
   border-radius: var(--radius-card);
   background: var(--surface-2);
-  border: 1px solid var(--card-border);
   color: var(--text);
   min-width: 0;
 }
 .leak-verdict.running {
   background: var(--accent-soft);
-  border-color: var(--accent-border);
 }
 .leak-verdict.good {
   background: var(--good-soft);
-  border-color: color-mix(in srgb, var(--good) 28%, transparent);
 }
 .leak-verdict.fair {
   background: var(--fair-soft);
-  border-color: color-mix(in srgb, var(--fair) 28%, transparent);
 }
 .leak-verdict.poor {
   background: var(--poor-soft);
-  border-color: color-mix(in srgb, var(--poor) 28%, transparent);
 }
 .leak-verdict-icon {
   display: grid;
   place-items: center;
-  width: 38px;
-  height: 38px;
-  border-radius: 11px;
-  background: color-mix(in srgb, var(--surface) 72%, transparent);
+  width: 24px;
+  height: 24px;
   color: var(--text-2);
   flex: none;
 }
@@ -412,7 +375,7 @@
 .diag-leak-grid {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 0;
   list-style: none;
   margin: 0;
   padding: 0;
@@ -421,22 +384,11 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 13px 15px;
-  border-radius: var(--radius-card);
-  background: var(--card-bg);
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-shadow), var(--card-highlight);
+  padding: 12px 0;
   min-width: 0;
 }
-.diag-leak-card.is-pending {
-  background: var(--surface-2);
-  border-color: var(--card-border-subtle);
-}
-.diag-leak-card.tone-poor {
-  border-color: color-mix(in srgb, var(--poor) 30%, var(--card-border));
-}
-.diag-leak-card.tone-good {
-  border-color: color-mix(in srgb, var(--good) 22%, var(--card-border));
+.diag-leak-card + .diag-leak-card {
+  border-top: 1px solid var(--separator);
 }
 .diag-leak-head {
   display: flex;
@@ -454,23 +406,18 @@
 .diag-leak-icon {
   display: grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  background: var(--surface-2);
+  width: 24px;
+  height: 24px;
   color: var(--text-2);
   flex: none;
 }
 .diag-leak-card.tone-good .diag-leak-icon {
-  background: var(--good-soft);
   color: var(--good-ink);
 }
 .diag-leak-card.tone-fair .diag-leak-icon {
-  background: var(--fair-soft);
   color: var(--fair-ink);
 }
 .diag-leak-card.tone-poor .diag-leak-icon {
-  background: var(--poor-soft);
   color: var(--poor-ink);
 }
 .diag-leak-name {
@@ -495,10 +442,7 @@
   display: grid;
   gap: 0;
   margin: 2px 0 0;
-  padding: 2px 10px;
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
-  border: 1px solid var(--card-border-subtle);
+  padding: 0;
   font-size: var(--text-xs);
 }
 .leak-evidence-row {
@@ -506,11 +450,7 @@
   grid-template-columns: minmax(90px, 118px) minmax(0, 1fr);
   gap: 6px 12px;
   align-items: baseline;
-  padding: 6px 0;
-  border-top: 1px solid var(--separator);
-}
-.leak-evidence-row:first-child {
-  border-top: 0;
+  padding: 4px 0;
 }
 .leak-evidence-row dt {
   color: var(--text-3);

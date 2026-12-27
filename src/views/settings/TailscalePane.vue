@@ -1288,7 +1288,7 @@ void props
                     <span v-if="!selectedEntry.enabled" class="tail-pill tone-warn">{{ tr('已停用') }}</span>
                     <span
                       v-else-if="selectedEntry.customNode && selectedEntry.customNode.dialer.kind !== 'direct'"
-                      class="tail-pill tone-accent"
+                      class="tail-pill"
                     >
                       {{ tr('前置代理') }}
                     </span>
@@ -1517,7 +1517,7 @@ void props
                     <span class="tail-pill" :class="`tone-${selfPhaseLabel.tone}`" data-testid="tailscale-phase">
                       {{ selfPhaseLabel.text }}
                     </span>
-                    <span v-if="liveStatus.self_node.via_dialer_proxy" class="tail-pill tone-accent">
+                    <span v-if="liveStatus.self_node.via_dialer_proxy" class="tail-pill">
                       {{ tr('经前置代理') }}
                     </span>
                   </span>
@@ -1997,7 +1997,7 @@ void props
                     </span>
                     <span v-if="peer.rtt_ms != null" class="muted small mono">{{ peer.rtt_ms }} ms</span>
                     <span v-if="peer.is_active_exit" class="tail-pill tone-good">{{ tr('当前出口') }}</span>
-                    <span v-else-if="peer.is_exit_node" class="tail-pill tone-accent">{{ tr('可用出口') }}</span>
+                    <span v-else-if="peer.is_exit_node" class="tail-pill">{{ tr('可用出口') }}</span>
                   </div>
 
                   <div class="tail-chips tail-mt-4">
@@ -2099,7 +2099,7 @@ void props
         data-testid="tailscale-coexistence-section"
       >
         <div v-if="!coexistenceEditable" class="srow srow-info tail-platform-guide" data-testid="tailscale-platform-guide">
-          <span class="srow-icon tone-accent" aria-hidden="true"><Icon name="info" :size="16" /></span>
+          <span class="srow-icon" aria-hidden="true"><Icon name="info" :size="16" /></span>
           <div class="srow-main">
             <span class="srow-title">{{ tr('当前平台受系统单 VPN 隧道限制') }}</span>
             <p class="srow-desc tail-guide-text">

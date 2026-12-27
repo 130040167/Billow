@@ -105,7 +105,6 @@ async function saveSniff() {
       nav
       nested
       :title="tr('嗅探选项')"
-      :description="tr('嗅探端口、强制与跳过的域名')"
       :value="sniffOverridden ? tr('已自定义') : tr('跟随配置')"
       setting="sniffer-options"
       data-testid="sniff-advanced"
