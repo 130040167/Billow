@@ -1,6 +1,8 @@
 import type { GeoBatch, GeoKey, GeoUpdate } from './geo'
 import {
   normalizeBackupDiffSummary,
+  normalizeBandwidthBatchProgress,
+  normalizeBandwidthBatchResult,
   normalizeBandwidthTestProgress,
   normalizeBandwidthTestResult,
   normalizeConfigOverview,
@@ -8,6 +10,7 @@ import {
   normalizeCustomNodeDelayResult,
   normalizeCustomNodeShare,
   normalizeCustomNodesImportResult,
+  normalizeDelayKind,
   normalizeDesktopInstalledAppList,
   normalizeDesktopProcessList,
   normalizeDnsCompareResult,
@@ -49,6 +52,9 @@ import {
   type AppInfo,
   type BackupCategory,
   type BackupDiffSummary,
+  type BandwidthBatchOptions,
+  type BandwidthBatchProgress,
+  type BandwidthBatchResult,
   type BandwidthTestOptions,
   type BandwidthTestProgress,
   type BandwidthTestResult,
@@ -57,6 +63,7 @@ import {
   type CustomNodeDelayResult,
   type CustomNodeShare,
   type CustomNodesImportResult,
+  type DelayKind,
   type DesktopAppSplit,
   type DesktopInstalledAppList,
   type DesktopProcessList,
@@ -157,6 +164,8 @@ export interface NodeTestEvent {
   total: number
   /** Backend test run sequence number used to discard late events from cancelled/prior runs (R3). */
   run_id?: number | null
+  /** How `delay` was measured (`http` or `tcping`, R10). */
+  delay_kind?: DelayKind | null
 }
 
 export type TailscaleLogin =
@@ -418,6 +427,12 @@ export interface Backend {
   cancelBandwidthTest(testId?: string | null): Promise<boolean>
   /** Progressive `bandwidth-test-progress` stream emitted during an active bandwidth test (R8). */
   onBandwidthTestProgress?(handler: (event: BandwidthTestProgress) => void): Promise<() => void>
+  /** Bounded sequential multi-node bandwidth speed-test queue (R10). */
+  bandwidthTestBatch?(options: BandwidthBatchOptions): Promise<BandwidthBatchResult>
+  /** Cancel an active multi-node bandwidth speed-test queue (R10). */
+  cancelBandwidthTestBatch?(batchId?: string | null): Promise<boolean>
+  /** Progressive `bandwidth-batch-progress` stream emitted during a batch bandwidth test (R10). */
+  onBandwidthBatchProgress?(handler: (event: BandwidthBatchProgress) => void): Promise<() => void>
   /**
    * DNS / IPv6 / WebRTC leak test (R2, R7.5), measured on every platform. Candidates
    * matter only under the desktop system proxy; `null` means no WebView WebRTC
@@ -567,13 +582,16 @@ export function normalizeNodeTest(raw: unknown): NodeTestEvent {
     typeof value.run_id === 'number' && Number.isFinite(value.run_id) && value.run_id >= 0
       ? value.run_id
       : null
+  const failed = Boolean(value.failed)
+  const delayKind = !failed && delay !== null ? normalizeDelayKind(value.delay_kind) : null
   return {
     node: typeof value.node === 'string' ? value.node : '',
     delay,
-    failed: Boolean(value.failed),
+    failed,
     tested: typeof value.tested === 'number' ? value.tested : 0,
     total: typeof value.total === 'number' ? value.total : 0,
     run_id: runId,
+    ...(delayKind ? { delay_kind: delayKind } : {}),
   }
 }
 
@@ -1182,6 +1200,28 @@ function createRpcBackend(transport: RpcTransport): Backend {
     onBandwidthTestProgress(handler) {
       return transport.listen('bandwidth-test-progress', (payload) => {
         const parsed = normalizeBandwidthTestProgress(payload)
+        if (parsed) handler(parsed)
+      })
+    },
+    bandwidthTestBatch: async (options) =>
+      normalizeBandwidthBatchResult(
+        await call<unknown>('bandwidth_test_batch', {
+          nodes: options.nodes,
+          sourceId: options.sourceId ?? null,
+          customUrl: options.customUrl ?? null,
+          downloadOnly: options.downloadOnly ?? true,
+          maxDurationMs: options.maxDurationMs ?? null,
+          maxBytes: options.maxBytes ?? null,
+          maxTotalBytes: options.maxTotalBytes ?? null,
+          ...(options.runId != null ? { runId: options.runId } : {}),
+          ...(options.batchId ? { batchId: options.batchId } : {}),
+        }),
+      ),
+    cancelBandwidthTestBatch: async (batchId) =>
+      Boolean(await call<unknown>('cancel_bandwidth_test_batch', batchId ? { batchId } : undefined)),
+    onBandwidthBatchProgress(handler) {
+      return transport.listen('bandwidth-batch-progress', (payload) => {
+        const parsed = normalizeBandwidthBatchProgress(payload)
         if (parsed) handler(parsed)
       })
     },

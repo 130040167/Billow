@@ -46,6 +46,9 @@ import {
   type AppInfo,
   type BackupCategory,
   type BackupDiffSummary,
+  type BandwidthBatchOptions,
+  type BandwidthBatchProgress,
+  type BandwidthBatchResult,
   type BandwidthTestOptions,
   type BandwidthTestProgress,
   type BandwidthTestResult,
@@ -55,6 +58,7 @@ import {
   type CustomNodeDelayResult,
   type CustomNodeShare,
   type CustomNodesImportResult,
+  type DelayKind,
   type DesktopAppSplit,
   type DesktopInstalledAppList,
   type DesktopProcessList,
@@ -202,10 +206,12 @@ export interface RulesMatcherRequest {
   resolveDns?: boolean
 }
 
-/** Cross-page launch signal for the lazily loaded BandwidthTestDialog (R8). */
+/** Cross-page launch signal for the lazily loaded BandwidthTestDialog (R8, R10). */
 export interface BandwidthTestRequest {
   id: number
   node: string | null
+  /** Optional multi-node batch list for sequential bandwidth testing (R10). */
+  nodes?: string[] | null
   label: string | null
   /** Start right away: the user chose "start", not just "open". */
   start: boolean
@@ -348,6 +354,7 @@ export type HomeAction =
 export interface NodeTestResult {
   delay: number | null
   failed: boolean
+  delay_kind?: DelayKind | null
 }
 
 /** Per-card subscription update state; lives in the store so it survives page switches (R27). */
@@ -730,6 +737,7 @@ export function createStore(backend: Backend) {
   let unlistenServiceProbeItem: (() => void) | null = null
   let unlistenLeakTestItem: (() => void) | null = null
   let unlistenBandwidthProgress: (() => void) | null = null
+  let unlistenBandwidthBatchProgress: (() => void) | null = null
   let pendingEntry: PageId | null = null
   let savingEntry = false
   const lastRunError = ref<string | null>(null)
@@ -1326,6 +1334,14 @@ export function createStore(backend: Backend) {
   const serviceProbeSubscribers = new Set<(event: ServiceProbeItemEvent) => void>()
   const leakTestSubscribers = new Set<(event: LeakTestItemEvent) => void>()
   const bandwidthProgressSubscribers = new Set<(event: BandwidthTestProgress) => void>()
+  const bandwidthBatchProgressSubscribers = new Set<(event: BandwidthBatchProgress) => void>()
+  let bandwidthBatchRun: {
+    batchId: string
+    sent: boolean
+    settled: boolean
+    done: Promise<void>
+    cancelling: Promise<boolean> | null
+  } | null = null
 
   /** Open ProfilesView and immediately open one of its sub-modals/panels (R3, R8). */
   function openProfilesAction(action: ProfilesActionKind, profileId?: string | null) {
@@ -1354,12 +1370,21 @@ export function createStore(backend: Backend) {
     rulesMatcherRequest.value = null
   }
 
-  /** Open the lazily loaded BandwidthTestDialog for the current exit or a specific node (R8). */
-  function openBandwidthTest(target?: { node?: string | null; label?: string | null; start?: boolean }) {
+  /** Open the lazily loaded BandwidthTestDialog for the current exit, one node, or a batch of nodes (R8, R10). */
+  function openBandwidthTest(target?: {
+    node?: string | null
+    nodes?: string[] | null
+    label?: string | null
+    start?: boolean
+  }) {
     const node = target?.node?.trim() || null
+    const nodes = Array.isArray(target?.nodes)
+      ? Array.from(new Set(target.nodes.map((n) => n.trim()).filter(Boolean)))
+      : null
     bandwidthTestRequest.value = {
       id: ++bandwidthRequestSeq,
       node,
+      ...(nodes && nodes.length > 0 ? { nodes } : {}),
       label: target?.label?.trim() || node,
       start: target?.start === true,
     }
@@ -1469,6 +1494,84 @@ export function createStore(backend: Backend) {
         return await Promise.race([backend.cancelBandwidthTest(run.testId), run.done.then(() => true)])
       } catch {
         await Promise.race([run.done, new Promise((resolve) => setTimeout(resolve, BANDWIDTH_CANCEL_RETRY_MS))])
+      }
+    }
+    return true
+  }
+
+  function dispatchBandwidthBatchProgress(event: BandwidthBatchProgress) {
+    if (event.batch_id !== null) {
+      if (event.batch_id !== bandwidthBatchRun?.batchId || bandwidthBatchRun.cancelling) return
+    }
+    bandwidthBatchProgressSubscribers.forEach((handler) => handler(event))
+  }
+
+  function onBandwidthBatchProgress(
+    handler: (event: BandwidthBatchProgress) => void,
+    expectedRunId?: number | null,
+  ): () => void {
+    const wrapped =
+      expectedRunId == null
+        ? handler
+        : (event: BandwidthBatchProgress) => {
+            if (event.run_id === expectedRunId) handler(event)
+          }
+    bandwidthBatchProgressSubscribers.add(wrapped)
+    return () => {
+      bandwidthBatchProgressSubscribers.delete(wrapped)
+    }
+  }
+
+  async function bandwidthTestBatch(options: BandwidthBatchOptions): Promise<BandwidthBatchResult> {
+    if (!backend.bandwidthTestBatch) {
+      throw new Error('当前环境不支持批量带宽测速')
+    }
+    const previous = bandwidthBatchRun
+    let settle = () => {}
+    const run: NonNullable<typeof bandwidthBatchRun> = {
+      batchId: options.batchId?.trim() || randomId(),
+      sent: false,
+      settled: false,
+      done: new Promise<void>((resolve) => {
+        settle = resolve
+      }),
+      cancelling: null,
+    }
+    bandwidthBatchRun = run
+    try {
+      if (previous?.cancelling) await previous.cancelling
+      if (run.cancelling) throw new Error('已取消')
+      run.sent = true
+      return await backend.bandwidthTestBatch({ ...options, batchId: run.batchId })
+    } finally {
+      run.settled = true
+      settle()
+      if (bandwidthBatchRun === run) bandwidthBatchRun = null
+    }
+  }
+
+  function cancelBandwidthTestBatch(): Promise<boolean> {
+    const run = bandwidthBatchRun
+    if (!run) return Promise.resolve(false)
+    run.cancelling ??= run.sent ? sendBandwidthBatchCancel(run) : run.done.then(() => true)
+    return run.cancelling
+  }
+
+  async function sendBandwidthBatchCancel(
+    run: NonNullable<typeof bandwidthBatchRun>,
+  ): Promise<boolean> {
+    if (!backend.cancelBandwidthTestBatch) return false
+    while (!run.settled) {
+      try {
+        return await Promise.race([
+          backend.cancelBandwidthTestBatch(run.batchId),
+          run.done.then(() => true),
+        ])
+      } catch {
+        await Promise.race([
+          run.done,
+          new Promise((resolve) => setTimeout(resolve, BANDWIDTH_CANCEL_RETRY_MS)),
+        ])
       }
     }
     return true
@@ -2058,7 +2161,11 @@ export function createStore(backend: Backend) {
     }
     if (event.node) {
       pendingTests.value.delete(event.node)
-      testResults.value[event.node] = { delay: event.delay, failed: event.failed }
+      testResults.value[event.node] = {
+        delay: event.delay,
+        failed: event.failed,
+        ...(event.delay_kind ? { delay_kind: event.delay_kind } : {}),
+      }
       testTimes.value[event.node] = Date.now()
     }
     testProgress.value = { tested: event.tested, total: event.total }
@@ -2716,6 +2823,21 @@ export function createStore(backend: Backend) {
       }
     }
     if (!isCurrent(session)) return
+    if (backend.onBandwidthBatchProgress) {
+      try {
+        const release = await backend.onBandwidthBatchProgress((event) => {
+          if (isCurrent(session)) dispatchBandwidthBatchProgress(event)
+        })
+        if (!isCurrent(session)) {
+          release()
+          return
+        }
+        unlistenBandwidthBatchProgress = release
+      } catch (error) {
+        console.error(error)
+      }
+    }
+    if (!isCurrent(session)) return
     document.addEventListener('visibilitychange', onVisibilityChange)
     if (typeof window !== 'undefined') {
       window.addEventListener('billow-ios-vpn-status', onIosNativeSync)
@@ -2770,9 +2892,12 @@ export function createStore(backend: Backend) {
     unlistenLeakTestItem = null
     unlistenBandwidthProgress?.()
     unlistenBandwidthProgress = null
+    unlistenBandwidthBatchProgress?.()
+    unlistenBandwidthBatchProgress = null
     serviceProbeSubscribers.clear()
     leakTestSubscribers.clear()
     bandwidthProgressSubscribers.clear()
+    bandwidthBatchProgressSubscribers.clear()
     activeServiceProbeRunId = null
     retiredServiceProbeRunId = 0
     activeLeakTestRunId = null
@@ -4103,11 +4228,14 @@ export function createStore(backend: Backend) {
     onServiceProbeItem,
     leakTest,
     onLeakTestItem,
-    /** On-demand bounded bandwidth test (R8). */
+    /** On-demand bounded bandwidth test (R8, R10). */
     nextBandwidthRunId,
     bandwidthTest,
     cancelBandwidthTest,
     onBandwidthTestProgress,
+    bandwidthTestBatch,
+    cancelBandwidthTestBatch,
+    onBandwidthBatchProgress,
     /** Default-off preferences (R3, R4, R7). */
     setExitIpDetails,
     setInsecureNodeMarks,

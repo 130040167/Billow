@@ -3677,6 +3677,419 @@ pub fn cancel_bandwidth_test(test_id: Option<&str>) -> bool {
     false
 }
 
+/// Safe batch bandwidth defaults (R10): shorter per-node duration and tighter
+/// byte caps so testing a group of nodes never drains a user's quota.
+#[allow(dead_code)]
+pub const DEFAULT_BATCH_BANDWIDTH_MAX_DURATION_MS: u64 = 6_000;
+#[allow(dead_code)]
+pub const DEFAULT_BATCH_BANDWIDTH_MAX_BYTES: u64 = 10 * 1024 * 1024;
+#[allow(dead_code)]
+pub const DEFAULT_BATCH_BANDWIDTH_TOTAL_MAX_BYTES: u64 = 200 * 1024 * 1024;
+#[allow(dead_code)]
+pub const MAX_BATCH_BANDWIDTH_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+#[allow(dead_code)]
+pub const MAX_BATCH_BANDWIDTH_NODES: usize = 64;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BandwidthBatchItemStatus {
+    Pending,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+    Skipped,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BandwidthBatchItemResult {
+    pub node: String,
+    pub status: BandwidthBatchItemStatus,
+    pub avg_bps: u64,
+    pub peak_bps: u64,
+    pub bytes_received: u64,
+    pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_latency_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<BandwidthStopReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BandwidthBatchProgress {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    pub completed: usize,
+    pub total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_node: Option<String>,
+    pub current_bps: u64,
+    pub total_bytes: u64,
+    pub max_total_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_item: Option<BandwidthBatchItemResult>,
+    pub done: bool,
+    pub cancelled: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BandwidthBatchResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    pub url: String,
+    pub total: usize,
+    pub completed: usize,
+    pub total_bytes: u64,
+    pub cancelled: bool,
+    pub budget_exhausted: bool,
+    pub items: Vec<BandwidthBatchItemResult>,
+}
+
+static BANDWIDTH_BATCH_CANCELS: Mutex<BandwidthCancels> =
+    Mutex::new(BandwidthCancels { active: None, early: VecDeque::new() });
+
+fn bandwidth_batch_cancels() -> std::sync::MutexGuard<'static, BandwidthCancels> {
+    BANDWIDTH_BATCH_CANCELS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[allow(dead_code)]
+pub fn begin_bandwidth_batch(batch_id: Option<&str>) -> Arc<AtomicBool> {
+    let id = bandwidth_test_id(batch_id);
+    let mut cancels = bandwidth_batch_cancels();
+    if let Some(index) = id.and_then(|id| cancels.early.iter().position(|early| early == id)) {
+        cancels.early.remove(index);
+        return Arc::new(AtomicBool::new(true));
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    if let Some((_, previous)) = cancels
+        .active
+        .replace((id.map(str::to_string), Arc::clone(&flag)))
+    {
+        previous.store(true, Ordering::SeqCst);
+    }
+    flag
+}
+
+#[allow(dead_code)]
+pub fn end_bandwidth_batch(flag: &Arc<AtomicBool>) {
+    let mut cancels = bandwidth_batch_cancels();
+    if cancels
+        .active
+        .as_ref()
+        .is_some_and(|(_, current)| Arc::ptr_eq(current, flag))
+    {
+        cancels.active = None;
+    }
+}
+
+#[allow(dead_code)]
+pub fn cancel_bandwidth_batch(batch_id: Option<&str>) -> bool {
+    let given = batch_id.is_some_and(|raw| !raw.trim().is_empty());
+    let id = bandwidth_test_id(batch_id);
+    if given && id.is_none() {
+        return false;
+    }
+    let mut cancels = bandwidth_batch_cancels();
+    if let Some((active, flag)) = cancels.active.as_ref() {
+        if id.is_none() || active.as_deref() == id {
+            flag.store(true, Ordering::SeqCst);
+            return true;
+        }
+    }
+    if let Some(id) = id {
+        if !cancels.early.iter().any(|early| early == id) {
+            if cancels.early.len() >= MAX_EARLY_BANDWIDTH_CANCELS {
+                cancels.early.pop_front();
+            }
+            cancels.early.push_back(id.to_string());
+        }
+    }
+    false
+}
+
+/// Runs a bounded sequential bandwidth speed-test queue over `nodes` using the
+/// hidden `BILLOW-PROBE*` slots, emitting `BandwidthBatchProgress` events and
+/// respecting both per-node caps and total batch traffic budget (R10).
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn run_bandwidth_test_batch(
+    pool: &ProbeSlotPool,
+    endpoint: &crate::nodes::ControllerEndpoint,
+    available_slots: &[ProbeSlot],
+    nodes: &[String],
+    config: &BandwidthTestConfig,
+    max_total_bytes: u64,
+    batch_id: Option<String>,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&BandwidthBatchProgress),
+) -> Result<BandwidthBatchResult, String> {
+    if available_slots.is_empty() {
+        return Err(crate::i18n::tr(crate::i18n::Key::BandwidthTestNoProbe).to_string());
+    }
+    let checked = config.validated()?;
+    let mut unique_nodes: Vec<String> = Vec::new();
+    for raw in nodes {
+        let name = raw.trim();
+        if !name.is_empty() && !unique_nodes.iter().any(|existing| existing == name) {
+            unique_nodes.push(name.to_string());
+            if unique_nodes.len() >= MAX_BATCH_BANDWIDTH_NODES {
+                break;
+            }
+        }
+    }
+    if unique_nodes.is_empty() {
+        return Err("请至少选择一个节点进行批量测速".to_string());
+    }
+
+    let (per_node_duration, per_node_bytes) = checked.clamped_limits();
+    let max_total_bytes = max_total_bytes.clamp(MIN_BANDWIDTH_MAX_BYTES, MAX_BATCH_BANDWIDTH_TOTAL_BYTES);
+    let total = unique_nodes.len();
+    let run_id = checked.run_id;
+    let mut items: Vec<BandwidthBatchItemResult> = Vec::with_capacity(total);
+    let mut completed = 0usize;
+    let mut total_bytes = 0u64;
+    let mut cancelled = false;
+    let mut budget_exhausted = false;
+
+    for (index, node) in unique_nodes.iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            for rest in &unique_nodes[index..] {
+                items.push(BandwidthBatchItemResult {
+                    node: rest.clone(),
+                    status: BandwidthBatchItemStatus::Cancelled,
+                    avg_bps: 0,
+                    peak_bps: 0,
+                    bytes_received: 0,
+                    elapsed_ms: 0,
+                    idle_latency_ms: None,
+                    stop_reason: Some(BandwidthStopReason::Cancelled),
+                    error: None,
+                });
+            }
+            break;
+        }
+        let remaining_budget = max_total_bytes.saturating_sub(total_bytes);
+        if remaining_budget < MIN_BANDWIDTH_MAX_BYTES {
+            budget_exhausted = true;
+            for rest in &unique_nodes[index..] {
+                items.push(BandwidthBatchItemResult {
+                    node: rest.clone(),
+                    status: BandwidthBatchItemStatus::Skipped,
+                    avg_bps: 0,
+                    peak_bps: 0,
+                    bytes_received: 0,
+                    elapsed_ms: 0,
+                    idle_latency_ms: None,
+                    stop_reason: None,
+                    error: Some("已达到批量测速总流量上限".to_string()),
+                });
+            }
+            break;
+        }
+
+        on_progress(&BandwidthBatchProgress {
+            run_id,
+            batch_id: batch_id.clone(),
+            completed,
+            total,
+            current_node: Some(node.clone()),
+            current_bps: 0,
+            total_bytes,
+            max_total_bytes,
+            latest_item: None,
+            done: false,
+            cancelled: false,
+        });
+
+        let node_config = BandwidthTestConfig {
+            max_duration: per_node_duration,
+            max_bytes: per_node_bytes.min(remaining_budget),
+            node: Some(node.clone()),
+            ..checked.clone()
+        };
+        let base_bytes = total_bytes;
+        let outcome = run_node_bandwidth_test_inner(
+            pool,
+            endpoint,
+            available_slots,
+            node,
+            node_config,
+            cancel,
+            &mut |p| {
+                if !p.done {
+                    on_progress(&BandwidthBatchProgress {
+                        run_id,
+                        batch_id: batch_id.clone(),
+                        completed,
+                        total,
+                        current_node: Some(node.clone()),
+                        current_bps: p.current_bps,
+                        total_bytes: base_bytes.saturating_add(p.measured.total_bytes),
+                        max_total_bytes,
+                        latest_item: None,
+                        done: false,
+                        cancelled: false,
+                    });
+                }
+            },
+        );
+
+        let item = match outcome {
+            Ok(res) => {
+                let used = res.measured.total_bytes.max(res.bytes_received);
+                total_bytes = total_bytes.saturating_add(used);
+                let is_cancelled = res.stop_reason == BandwidthStopReason::Cancelled
+                    || cancel.load(Ordering::SeqCst);
+                let (status, error) = if is_cancelled {
+                    cancelled = true;
+                    (BandwidthBatchItemStatus::Cancelled, None)
+                } else if res.bytes_received == 0 && res.measured.download_error.is_some() {
+                    (BandwidthBatchItemStatus::Failed, res.measured.download_error)
+                } else {
+                    (BandwidthBatchItemStatus::Done, None)
+                };
+                BandwidthBatchItemResult {
+                    node: node.clone(),
+                    status,
+                    avg_bps: res.avg_bps,
+                    peak_bps: res.peak_bps,
+                    bytes_received: res.bytes_received,
+                    elapsed_ms: res.elapsed_ms,
+                    idle_latency_ms: res.measured.idle_latency_ms,
+                    stop_reason: Some(res.stop_reason),
+                    error,
+                }
+            }
+            Err(err) => {
+                if cancel.load(Ordering::SeqCst) {
+                    cancelled = true;
+                    BandwidthBatchItemResult {
+                        node: node.clone(),
+                        status: BandwidthBatchItemStatus::Cancelled,
+                        avg_bps: 0,
+                        peak_bps: 0,
+                        bytes_received: 0,
+                        elapsed_ms: 0,
+                        idle_latency_ms: None,
+                        stop_reason: Some(BandwidthStopReason::Cancelled),
+                        error: None,
+                    }
+                } else {
+                    BandwidthBatchItemResult {
+                        node: node.clone(),
+                        status: BandwidthBatchItemStatus::Failed,
+                        avg_bps: 0,
+                        peak_bps: 0,
+                        bytes_received: 0,
+                        elapsed_ms: 0,
+                        idle_latency_ms: None,
+                        stop_reason: None,
+                        error: Some(err),
+                    }
+                }
+            }
+        };
+
+        if matches!(
+            item.status,
+            BandwidthBatchItemStatus::Done | BandwidthBatchItemStatus::Failed
+        ) {
+            completed += 1;
+        }
+        items.push(item.clone());
+
+        on_progress(&BandwidthBatchProgress {
+            run_id,
+            batch_id: batch_id.clone(),
+            completed,
+            total,
+            current_node: if cancelled { None } else { Some(node.clone()) },
+            current_bps: 0,
+            total_bytes,
+            max_total_bytes,
+            latest_item: Some(item),
+            done: false,
+            cancelled,
+        });
+
+        if cancelled {
+            for rest in &unique_nodes[index + 1..] {
+                items.push(BandwidthBatchItemResult {
+                    node: rest.clone(),
+                    status: BandwidthBatchItemStatus::Cancelled,
+                    avg_bps: 0,
+                    peak_bps: 0,
+                    bytes_received: 0,
+                    elapsed_ms: 0,
+                    idle_latency_ms: None,
+                    stop_reason: Some(BandwidthStopReason::Cancelled),
+                    error: None,
+                });
+            }
+            break;
+        }
+    }
+
+    // Sort results by real measured throughput descending (Done first, then Failed/Skipped/Cancelled).
+    let status_rank = |status: BandwidthBatchItemStatus| -> u8 {
+        match status {
+            BandwidthBatchItemStatus::Done => 0,
+            BandwidthBatchItemStatus::Failed => 1,
+            BandwidthBatchItemStatus::Skipped => 2,
+            BandwidthBatchItemStatus::Cancelled => 3,
+            BandwidthBatchItemStatus::Running => 4,
+            BandwidthBatchItemStatus::Pending => 5,
+        }
+    };
+    items.sort_by(|a, b| {
+        status_rank(a.status)
+            .cmp(&status_rank(b.status))
+            .then_with(|| b.avg_bps.cmp(&a.avg_bps))
+            .then_with(|| b.peak_bps.cmp(&a.peak_bps))
+            .then_with(|| {
+                let la = a.idle_latency_ms.unwrap_or(f64::INFINITY);
+                let lb = b.idle_latency_ms.unwrap_or(f64::INFINITY);
+                la.total_cmp(&lb)
+            })
+    });
+
+    on_progress(&BandwidthBatchProgress {
+        run_id,
+        batch_id: batch_id.clone(),
+        completed,
+        total,
+        current_node: None,
+        current_bps: 0,
+        total_bytes,
+        max_total_bytes,
+        latest_item: None,
+        done: true,
+        cancelled,
+    });
+
+    Ok(BandwidthBatchResult {
+        batch_id,
+        url: checked.url,
+        total,
+        completed,
+        total_bytes,
+        cancelled,
+        budget_exhausted,
+        items,
+    })
+}
+
 fn calc_bps(bytes: u64, elapsed_ms: u64) -> u64 {
     if bytes == 0 {
         return 0;
@@ -7708,5 +8121,84 @@ mod tests {
             choose(Some("JP-01"), Some(7890), Some(endpoint), slots),
             Ok(BandwidthTarget::Node { node, .. }) if node == "JP-01"
         ));
+    }
+
+    #[test]
+    fn bandwidth_test_batch_runs_sequential_queue_sorts_by_speed_enforces_budget_and_cancels() {
+        let (endpoint, _controller_seen) = spawn_controller_server();
+        let (proxy_port, _seen) = spawn_speed_proxy(|method, url| {
+            assert_eq!(method, "GET");
+            reply(200, requested_bytes(url).max(512 * 1024), 0)
+        });
+        let slots = vec![ProbeSlot {
+            group: crate::nodes::PROBE_GROUP.to_string(),
+            port: proxy_port,
+        }];
+        let pool = ProbeSlotPool::new();
+        let cfg = BandwidthTestConfig {
+            url: "http://speed.example/batch".into(),
+            max_duration: Duration::from_millis(2000),
+            max_bytes: 512 * 1024,
+            connect_timeout: Duration::from_secs(2),
+            progress_interval: Duration::from_millis(50),
+            run_id: Some(11),
+            ..BandwidthTestConfig::default()
+        };
+
+        // Empty node list & empty slots are rejected.
+        let no_cancel = AtomicBool::new(false);
+        assert!(run_bandwidth_test_batch(&pool, &endpoint, &slots, &[], &cfg, 2 * 1024 * 1024, None, &no_cancel, &mut |_| {}).is_err());
+        assert!(run_bandwidth_test_batch(&pool, &endpoint, &[], &["HK-01".into()], &cfg, 2 * 1024 * 1024, None, &no_cancel, &mut |_| {}).is_err());
+
+        // Sequential run with 3 nodes (with duplicate stripped) and tight total budget (520 KiB):
+        // first node finishes (512 KiB), remaining budget (8 KiB) < MIN_BANDWIDTH_MAX_BYTES (16 KiB) -> remaining nodes Skipped.
+        let mut events = Vec::new();
+        let budget_res = run_bandwidth_test_batch(
+            &pool,
+            &endpoint,
+            &slots,
+            &["HK-01".into(), "HK-01".into(), "JP-01".into(), "US-01".into()],
+            &cfg,
+            520 * 1024,
+            Some("batch-budget".into()),
+            &no_cancel,
+            &mut |p| events.push(p.clone()),
+        )
+        .unwrap();
+        assert_eq!(budget_res.total, 3);
+        assert_eq!(budget_res.completed, 1);
+        assert!(budget_res.budget_exhausted);
+        assert!(!budget_res.cancelled);
+        assert_eq!(budget_res.items.len(), 3);
+        assert_eq!(budget_res.items[0].status, BandwidthBatchItemStatus::Done);
+        assert_eq!(budget_res.items[1].status, BandwidthBatchItemStatus::Skipped);
+        assert_eq!(budget_res.items[2].status, BandwidthBatchItemStatus::Skipped);
+        assert!(events.last().is_some_and(|e| e.done && !e.cancelled));
+
+        // Pre-cancel via cancel_bandwidth_batch(Some(id)) marks all items Cancelled cleanly.
+        assert!(!cancel_bandwidth_batch(Some("early-batch-1")));
+        let pre_cancel = begin_bandwidth_batch(Some("early-batch-1"));
+        assert!(pre_cancel.load(Ordering::SeqCst));
+        let mut cancel_events = Vec::new();
+        let cancelled_res = run_bandwidth_test_batch(
+            &pool,
+            &endpoint,
+            &slots,
+            &["HK-01".into(), "JP-01".into()],
+            &cfg,
+            10 * 1024 * 1024,
+            Some("early-batch-1".into()),
+            &pre_cancel,
+            &mut |p| cancel_events.push(p.clone()),
+        )
+        .unwrap();
+        end_bandwidth_batch(&pre_cancel);
+        assert!(cancelled_res.cancelled);
+        assert_eq!(cancelled_res.completed, 0);
+        assert!(cancelled_res
+            .items
+            .iter()
+            .all(|item| item.status == BandwidthBatchItemStatus::Cancelled));
+        assert!(cancel_events.last().is_some_and(|e| e.done && e.cancelled));
     }
 }

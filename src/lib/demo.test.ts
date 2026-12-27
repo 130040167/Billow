@@ -195,4 +195,78 @@ describe('T1 demo & store contracts (R6, R8, R9, R12)', () => {
     expect(await store.ensureNodeProbe()).toBe(true)
     expect(spy).toHaveBeenCalledTimes(1)
   })
+
+  it('supports R10 tcping/fallback delay_kind, batch bandwidth queue + cancel, and R11 multi-rule wifi scene in demo/store', async () => {
+    const backend = createDemoBackend({ wifiCurrentSsid: 'OfficeWiFi', wifiPermission: 'granted' })
+    const store = createStore(backend)
+    await store.start()
+    await store.connect()
+    await store.ensureNodeProbe()
+
+    // 1) TCPing test mode emits delay_kind = 'tcping' on node-test events and snapshot items.
+    await store.saveSettings({
+      test_mode: 'tcping',
+      test_concurrency: 8,
+      group_test_urls: { '节点选择': 'https://custom.example/204' },
+    })
+    expect(store.snapshot.value.settings.test_mode).toBe('tcping')
+    expect(store.snapshot.value.settings.test_concurrency).toBe(8)
+    expect(store.snapshot.value.settings.group_test_urls).toEqual({ '节点选择': 'https://custom.example/204' })
+
+    const seenKinds: string[] = []
+    const offNodeTest = await backend.onNodeTest((ev) => {
+      if (ev.delay_kind) seenKinds.push(ev.delay_kind)
+    })
+    const tested = await backend.testAll()
+    offNodeTest()
+    expect(seenKinds.length).toBeGreaterThan(0)
+    expect(seenKinds.every((k) => k === 'tcping')).toBe(true)
+    const testedNodes = tested.node_catalog.flatMap((g) => g.nodes).filter((n) => n.delay_ms !== null)
+    expect(testedNodes.some((n) => n.delay_kind === 'tcping')).toBe(true)
+
+    // 2) Batch bandwidth queue via store streams progress and returns results sorted by avg_bps desc.
+    const progressEvents: { completed: number; total: number; done: boolean }[] = []
+    const offBatch = store.onBandwidthBatchProgress((ev) => {
+      progressEvents.push({ completed: ev.completed, total: ev.total, done: ev.done })
+    })
+    const batchRes = await store.bandwidthTestBatch({
+      nodes: ['香港 01', '日本 01', '新加坡 01'],
+      maxBytes: 2 * 1024 * 1024,
+      maxTotalBytes: 20 * 1024 * 1024,
+    })
+    offBatch()
+    expect(batchRes.total).toBe(3)
+    expect(batchRes.completed).toBe(3)
+    expect(batchRes.cancelled).toBe(false)
+    expect(batchRes.items[0]!.avg_bps).toBeGreaterThanOrEqual(batchRes.items[1]!.avg_bps)
+    expect(batchRes.items[1]!.avg_bps).toBeGreaterThanOrEqual(batchRes.items[2]!.avg_bps)
+    expect(progressEvents.some((e) => e.done)).toBe(true)
+
+    // 3) R11 multi-rule Wi-Fi scene switches mode & group node on matching SSID and restores on disable/unmatch.
+    const status = await store.saveWifiSceneSettings({
+      enabled: true,
+      trusted_ssids: [],
+      action: 'direct',
+      rules: [
+        {
+          id: 'office-rule',
+          name: '公司规则',
+          enabled: true,
+          condition: 'wifi_ssid',
+          ssids: ['OfficeWiFi'],
+          actions: {
+            mode: 'global',
+            node_selections: [{ group: '节点选择', node: '日本 01' }],
+            disconnect: false,
+          },
+        },
+      ],
+    })
+    expect(status?.active).toBe(true)
+    expect(status?.active_rule_id).toBe('office-rule')
+    expect(status?.active_rule_name).toBe('公司规则')
+    expect(status?.capabilities?.background_full_actions).toBe(true)
+    expect(store.snapshot.value.mode).toBe('global')
+    store.stop()
+  })
 })

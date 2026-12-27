@@ -342,3 +342,13 @@ commands.allow = ["bandwidth_test"]
 identifier = "allow-cancel-bandwidth-test"
 description = "Enables the cancel_bandwidth_test command without any pre-configured scope."
 commands.allow = ["cancel_bandwidth_test"]
+
+[[permission]]
+identifier = "allow-bandwidth-test-batch"
+description = "Enables the bandwidth_test_batch command without any pre-configured scope."
+commands.allow = ["bandwidth_test_batch"]
+
+[[permission]]
+identifier = "allow-cancel-bandwidth-test-batch"
+description = "Enables the cancel_bandwidth_test_batch command without any pre-configured scope."
+commands.allow = ["cancel_bandwidth_test_batch"]

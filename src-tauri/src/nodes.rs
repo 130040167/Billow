@@ -73,11 +73,99 @@ pub const UNFIX_FAILED: &str = "没有恢复自动选择";
 const CONTROLLER_PORT: u16 = 17690;
 const CONTROLLER_SECRET: &str = "billow-local";
 const DELAY_URL: &str = "http://www.gstatic.com/generate_204";
+pub const DEFAULT_TEST_CONCURRENCY: usize = 16;
+pub const MAX_TEST_CONCURRENCY: usize = 32;
+
+/// How a reported latency sample was measured (R10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DelayKind {
+    #[default]
+    Http,
+    Tcping,
+}
+
+/// Configured delay probe strategy (R10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeTestMode {
+    #[default]
+    Http,
+    Tcping,
+    HttpFallbackTcping,
+}
+
+impl NodeTestMode {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tcping" => Self::Tcping,
+            "http_fallback_tcping" => Self::HttpFallbackTcping,
+            _ => Self::Http,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Tcping => "tcping",
+            Self::HttpFallbackTcping => "http_fallback_tcping",
+        }
+    }
+}
+
+/// Per-run options for delay probing (R10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelayProbeOptions {
+    pub mode: NodeTestMode,
+    pub concurrency: usize,
+    pub timeout_ms: u64,
+    /// Optional URL override for the whole run (e.g. single-group custom URL).
+    pub url_override: Option<String>,
+    /// Optional per-node URL override when probing across multiple groups.
+    pub node_urls: BTreeMap<String, String>,
+    /// Resolved `(server, port)` targets for TCPing / HTTP-fallback-TCPing.
+    pub tcp_targets: BTreeMap<String, (String, u16)>,
+}
+
+impl Default for DelayProbeOptions {
+    fn default() -> Self {
+        Self {
+            mode: NodeTestMode::Http,
+            concurrency: probe_concurrency(),
+            timeout_ms: probe_timeout(),
+            url_override: None,
+            node_urls: BTreeMap::new(),
+            tcp_targets: BTreeMap::new(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeDelay {
     pub name: String,
     pub delay_ms: Option<u64>,
+    pub delay_kind: Option<DelayKind>,
+}
+
+impl NodeDelay {
+    #[allow(dead_code)]
+    pub fn http(name: impl Into<String>, delay_ms: Option<u64>) -> Self {
+        Self {
+            name: name.into(),
+            delay_ms,
+            delay_kind: delay_ms.map(|_| DelayKind::Http),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn tcping(name: impl Into<String>, delay_ms: Option<u64>) -> Self {
+        Self {
+            name: name.into(),
+            delay_ms,
+            delay_kind: delay_ms.map(|_| DelayKind::Tcping),
+        }
+    }
 }
 
 /// Progress payload for the `node-test` event emitted by a full test run.
@@ -90,6 +178,8 @@ pub struct NodeTestEvent {
     pub total: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay_kind: Option<DelayKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -543,6 +633,9 @@ pub fn merge_runtime_groups(mut groups: Vec<ParsedGroup>, runtime: &RuntimeCatal
 pub struct NodeItemView {
     pub name: String,
     pub delay_ms: Option<u64>,
+    /// How `delay_ms` was measured (`http` or `tcping`, R10); omitted when untested/failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_kind: Option<DelayKind>,
     pub failed: bool,
     pub selected: bool,
     pub node_type: String,
@@ -638,12 +731,25 @@ pub fn mark_auto_hidden(groups: &mut [NodeGroupView], streaks: &BTreeMap<String,
 
 static TEST_URL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 static TEST_TIMEOUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(5000);
+static TEST_CONCURRENCY: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(DEFAULT_TEST_CONCURRENCY);
 
 /// The delay probe URL and timeout chosen in settings. Empty keeps the default.
 pub fn set_probe(url: &str, timeout_ms: u64) {
     let mut guard = TEST_URL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     *guard = url.trim().to_string();
     TEST_TIMEOUT_MS.store(timeout_ms.clamp(1000, 30000), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Updates the global probe URL, timeout and concurrency defaults (R10).
+pub fn set_probe_config(url: &str, timeout_ms: u64, concurrency: usize) {
+    set_probe(url, timeout_ms);
+    let clamped = if concurrency == 0 {
+        DEFAULT_TEST_CONCURRENCY
+    } else {
+        concurrency.clamp(1, MAX_TEST_CONCURRENCY)
+    };
+    TEST_CONCURRENCY.store(clamped, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn probe_url() -> String {
@@ -657,6 +763,12 @@ fn probe_url() -> String {
 
 fn probe_timeout() -> u64 {
     TEST_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn probe_concurrency() -> usize {
+    TEST_CONCURRENCY
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .clamp(1, MAX_TEST_CONCURRENCY)
 }
 
 
@@ -1661,25 +1773,69 @@ pub fn fetch_provider_delays_cancellable(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     on_result: &mut dyn FnMut(&str, Option<u64>, bool),
 ) -> Result<Vec<NodeDelay>, String> {
-    if !loopback(&endpoint.host) || endpoint.port == 0 {
+    let options = DelayProbeOptions::default();
+    fetch_provider_delays_with_options(
+        Some(endpoint),
+        nodes,
+        catalog,
+        &options,
+        cancel,
+        &mut |name, delay, failed, _| on_result(name, delay, failed),
+    )
+}
+
+/// Probing engine supporting HTTP delay, TCPing handshake RTT, and HTTP with
+/// automatic TCPing fallback, honoring per-run concurrency and per-group URL
+/// overrides (R10). Works for both live controllers and offline TCPing.
+pub fn fetch_provider_delays_with_options(
+    endpoint: Option<&ControllerEndpoint>,
+    nodes: &[String],
+    catalog: &RuntimeCatalog,
+    options: &DelayProbeOptions,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_result: &mut dyn FnMut(&str, Option<u64>, bool, Option<DelayKind>),
+) -> Result<Vec<NodeDelay>, String> {
+    let valid_endpoint = endpoint.filter(|ep| loopback(&ep.host) && ep.port != 0);
+    if options.mode == NodeTestMode::Http && valid_endpoint.is_none() {
         return Err(KERNEL_DOWN.to_string());
     }
     if nodes.is_empty() {
         return Ok(Vec::new());
     }
-    let is_cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+    let is_cancelled =
+        || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
     if is_cancelled() {
         return Ok(Vec::new());
     }
+    let concurrency = if options.concurrency == 0 {
+        DEFAULT_TEST_CONCURRENCY
+    } else {
+        options.concurrency.clamp(1, MAX_TEST_CONCURRENCY)
+    };
+    let timeout_ms = if options.timeout_ms == 0 {
+        probe_timeout()
+    } else {
+        options.timeout_ms.clamp(100, 30000)
+    };
+    let default_url = options
+        .url_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(probe_url);
+
     // A fixed pool starts another probe as soon as one completes. A slow node
     // must not hold up the next batch of otherwise idle workers.
-    let mut results: Vec<Option<Result<u64, ProbeFail>>> = (0..nodes.len()).map(|_| None).collect();
+    let mut results: Vec<Option<Result<(u64, DelayKind), ProbeFail>>> =
+        (0..nodes.len()).map(|_| None).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
-        for _ in 0..nodes.len().min(16) {
+        for _ in 0..nodes.len().min(concurrency) {
             let sender = sender.clone();
             let next = &next;
+            let default_url = &default_url;
             scope.spawn(move || loop {
                 if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
                     break;
@@ -1689,7 +1845,40 @@ pub fn fetch_provider_delays_cancellable(
                 if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
                     break;
                 }
-                let outcome = delay_one(endpoint, name, catalog.provider_for(name));
+                let target_url = options
+                    .node_urls
+                    .get(name)
+                    .map(String::as_str)
+                    .filter(|u| !u.trim().is_empty())
+                    .unwrap_or(default_url.as_str());
+                let outcome = match options.mode {
+                    NodeTestMode::Http => {
+                        let ep = valid_endpoint.expect("checked above");
+                        delay_one_with_params(ep, name, catalog.provider_for(name), target_url, timeout_ms)
+                            .map(|ms| (ms, DelayKind::Http))
+                    }
+                    NodeTestMode::Tcping => tcping_target(options, name, timeout_ms, cancel)
+                        .map(|ms| (ms, DelayKind::Tcping))
+                        .ok_or(ProbeFail::Node),
+                    NodeTestMode::HttpFallbackTcping => match valid_endpoint {
+                        Some(ep) => match delay_one_with_params(
+                            ep,
+                            name,
+                            catalog.provider_for(name),
+                            target_url,
+                            timeout_ms,
+                        ) {
+                            Ok(ms) => Ok((ms, DelayKind::Http)),
+                            Err(ProbeFail::Node) => tcping_target(options, name, timeout_ms, cancel)
+                                .map(|ms| (ms, DelayKind::Tcping))
+                                .ok_or(ProbeFail::Node),
+                            Err(ProbeFail::Unavailable) => Err(ProbeFail::Unavailable),
+                        },
+                        None => tcping_target(options, name, timeout_ms, cancel)
+                            .map(|ms| (ms, DelayKind::Tcping))
+                            .ok_or(ProbeFail::Node),
+                    },
+                };
                 if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
                     break;
                 }
@@ -1703,8 +1892,11 @@ pub fn fetch_provider_delays_cancellable(
             if is_cancelled() {
                 continue;
             }
-            let delay = match &outcome { Ok(ms) => Some(*ms), Err(_) => None };
-            on_result(&nodes[index], delay, delay.is_none());
+            let (delay, delay_kind) = match &outcome {
+                Ok((ms, kind)) => (Some(*ms), Some(*kind)),
+                Err(_) => (None, None),
+            };
+            on_result(&nodes[index], delay, delay.is_none(), delay_kind);
             results[index] = Some(outcome);
         }
     });
@@ -1713,30 +1905,243 @@ pub fn fetch_provider_delays_cancellable(
             .iter()
             .zip(results)
             .filter_map(|(name, item)| {
-                item.map(|res| NodeDelay {
-                    name: name.clone(),
-                    delay_ms: res.ok(),
+                item.map(|res| {
+                    let (delay_ms, delay_kind) = match res {
+                        Ok((ms, kind)) => (Some(ms), Some(kind)),
+                        Err(_) => (None, None),
+                    };
+                    NodeDelay {
+                        name: name.clone(),
+                        delay_ms,
+                        delay_kind,
+                    }
                 })
             })
             .collect());
     }
-    let saw_controller = results
-        .iter()
-        .any(|item| !matches!(item, Some(Err(ProbeFail::Unavailable)) | None));
-    if !saw_controller {
-        return Err(KERNEL_DOWN.to_string());
+    if options.mode != NodeTestMode::Tcping && valid_endpoint.is_some() {
+        let saw_controller = results
+            .iter()
+            .any(|item| !matches!(item, Some(Err(ProbeFail::Unavailable)) | None));
+        if !saw_controller {
+            return Err(KERNEL_DOWN.to_string());
+        }
     }
     Ok(nodes
         .iter()
         .zip(results)
-        .map(|(name, item)| NodeDelay {
-            name: name.clone(),
-            delay_ms: match item {
-                Some(Ok(ms)) => Some(ms),
-                _ => None,
-            },
+        .map(|(name, item)| {
+            let (delay_ms, delay_kind) = match item {
+                Some(Ok((ms, kind))) => (Some(ms), Some(kind)),
+                _ => (None, None),
+            };
+            NodeDelay {
+                name: name.clone(),
+                delay_ms,
+                delay_kind,
+            }
         })
         .collect())
+}
+
+fn tcping_target(
+    options: &DelayProbeOptions,
+    name: &str,
+    timeout_ms: u64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<u64> {
+    let (server, port) = options.tcp_targets.get(name)?;
+    tcping_host_port(server, *port, Duration::from_millis(timeout_ms), cancel)
+}
+
+/// Measures TCP handshake RTT to `(server, port)` within `timeout` (R10).
+/// Tries up to 4 resolved addresses within the remaining timeout budget.
+pub fn tcping_host_port(
+    server: &str,
+    port: u16,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<u64> {
+    use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+    let host = server.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+        return None;
+    }
+    let deadline = Instant::now() + timeout;
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        (host, port).to_socket_addrs().ok()?.take(4).collect()
+    };
+    for addr in addrs {
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            return None;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let start = Instant::now();
+        if let Ok(stream) = TcpStream::connect_timeout(&addr, remaining) {
+            let elapsed = start.elapsed().as_millis().max(1) as u64;
+            drop(stream);
+            return Some(elapsed);
+        }
+    }
+    None
+}
+
+/// Resolves `(server, port)` endpoints for a set of node names from the effective
+/// YAML's `proxies:` list, `proxy-providers` (inline payloads & local cache files),
+/// and nested proxy group `now` selections (R10).
+pub fn extract_tcp_targets(
+    node_names: &[String],
+    effective_yaml: Option<&str>,
+    provider_home: Option<&Path>,
+    runtime: Option<&RuntimeCatalog>,
+) -> BTreeMap<String, (String, u16)> {
+    let mut out = BTreeMap::new();
+    let Some(yaml) = effective_yaml else {
+        return out;
+    };
+    let Ok(mut doc) = serde_yaml::from_str::<Value>(yaml) else {
+        return out;
+    };
+    let _ = doc.apply_merge();
+
+    let mut proxy_endpoints: BTreeMap<String, (String, u16)> = BTreeMap::new();
+    if let Some(list) = mapping_get(&doc, "proxies").and_then(Value::as_sequence) {
+        for item in list {
+            if let (Some(name), Some(server), Some(port)) = (
+                read_string(item, "name"),
+                read_string(item, "server"),
+                read_port(item),
+            ) {
+                proxy_endpoints.insert(name, (server, port));
+            }
+        }
+    }
+
+    // Parse each provider payload / cache file at most once per run.
+    let mut loaded_providers = false;
+    let resolve_leaf = |name: &str| -> String {
+        let mut current = name.to_string();
+        if let Some(catalog) = runtime {
+            let mut visited = BTreeSet::new();
+            for _ in 0..8 {
+                if !visited.insert(current.clone()) {
+                    break;
+                }
+                if let Some(next) = catalog.now.get(&current) {
+                    if !next.is_empty() && next != &current {
+                        current = next.clone();
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+        current
+    };
+
+    let mut unresolved: Vec<(String, String)> = Vec::new();
+    for raw_name in node_names {
+        let leaf = resolve_leaf(raw_name);
+        if let Some(ep) = proxy_endpoints.get(&leaf) {
+            out.insert(raw_name.clone(), ep.clone());
+        } else if !matches!(
+            leaf.to_ascii_uppercase().as_str(),
+            "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+        ) {
+            unresolved.push((raw_name.clone(), leaf));
+        }
+    }
+
+    if !unresolved.is_empty() && !loaded_providers {
+        loaded_providers = true;
+        if let Some(providers) = mapping_get(&doc, "proxy-providers").and_then(Value::as_mapping) {
+            for (_, entry) in providers {
+                let override_map = mapping_get(entry, "override");
+                let prefix = override_map
+                    .and_then(|ov| mapping_get(ov, "additional-prefix"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let suffix = override_map
+                    .and_then(|ov| mapping_get(ov, "additional-suffix"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+
+                let mut collect_mapping = |map: &serde_yaml::Mapping| {
+                    let val = Value::Mapping(map.clone());
+                    let Some(raw_name) = read_string(&val, "name") else { return };
+                    let Some(server) = read_string(&val, "server") else { return };
+                    let Some(port) = read_port(&val) else { return };
+                    proxy_endpoints.entry(raw_name.clone()).or_insert((server.clone(), port));
+                    if !prefix.is_empty() || !suffix.is_empty() {
+                        proxy_endpoints
+                            .entry(format!("{prefix}{raw_name}{suffix}"))
+                            .or_insert((server, port));
+                    }
+                };
+
+                if let Some(payload) = mapping_get(entry, "payload").and_then(Value::as_sequence) {
+                    for item in payload {
+                        if let Some(map) = item.as_mapping() {
+                            collect_mapping(map);
+                        }
+                    }
+                }
+                if let Some(home) = provider_home {
+                    for candidate in provider_cache_candidates(entry, home) {
+                        if let Some(text) = read_bounded_text(&candidate) {
+                            collect_endpoints_from_provider_text(&text, &mut collect_mapping);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = loaded_providers;
+        for (raw_name, leaf) in unresolved {
+            if let Some(ep) = proxy_endpoints.get(&leaf) {
+                out.insert(raw_name, ep.clone());
+            }
+        }
+    }
+    out
+}
+
+fn collect_endpoints_from_provider_text(
+    text: &str,
+    collect: &mut dyn FnMut(&serde_yaml::Mapping),
+) {
+    if let Ok(mut value) = serde_yaml::from_str::<Value>(text) {
+        let _ = value.apply_merge();
+        let list = mapping_get(&value, "proxies")
+            .and_then(Value::as_sequence)
+            .or_else(|| value.as_sequence());
+        if let Some(items) = list {
+            for item in items {
+                if let Some(map) = item.as_mapping() {
+                    collect(map);
+                }
+            }
+            return;
+        }
+    }
+    let decoded = share_links::try_decode_base64_text(text);
+    let source = decoded.as_deref().unwrap_or(text);
+    for line in source.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || !line.contains("://") {
+            continue;
+        }
+        if let Ok(map) = share_links::parse_uri(line) {
+            collect(&map);
+        }
+    }
 }
 
 pub fn fetch_catalog(endpoint: &ControllerEndpoint) -> Result<RuntimeCatalog, String> {
@@ -1854,9 +2259,19 @@ enum ProbeFail {
     Node,
 }
 
-fn delay_one(endpoint: &ControllerEndpoint, name: &str, provider: Option<&str>) -> Result<u64, ProbeFail> {
+fn delay_one_with_params(
+    endpoint: &ControllerEndpoint,
+    name: &str,
+    provider: Option<&str>,
+    target_url: &str,
+    timeout_ms: u64,
+) -> Result<u64, ProbeFail> {
     let path = match provider {
-        Some(provider) => format!("providers/proxies/{}/{}/healthcheck", encode_segment(provider), encode_segment(name)),
+        Some(provider) => format!(
+            "providers/proxies/{}/{}/healthcheck",
+            encode_segment(provider),
+            encode_segment(name)
+        ),
         None => format!("proxies/{}/delay", encode_segment(name)),
     };
     let url = format!(
@@ -1864,10 +2279,10 @@ fn delay_one(endpoint: &ControllerEndpoint, name: &str, provider: Option<&str>) 
         endpoint.host,
         endpoint.port,
         path,
-        probe_timeout(),
-        encode_segment(&probe_url())
+        timeout_ms,
+        encode_segment(target_url)
     );
-    let agent = agent(Duration::from_millis(probe_timeout() + 2000));
+    let agent = agent(Duration::from_millis(timeout_ms + 2000));
     let request = agent.get(&url).set("User-Agent", "Billow");
     let request = if endpoint.secret.is_empty() {
         request
@@ -3615,6 +4030,7 @@ proxy-groups:
             tested: 2,
             total: 3,
             run_id: None,
+            delay_kind: None,
         };
         assert_eq!(
             serde_json::to_string(&event).unwrap(),
@@ -3627,6 +4043,7 @@ proxy-groups:
             tested: 3,
             total: 3,
             run_id: Some(7),
+            delay_kind: None,
         };
         let value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&failed).unwrap()).unwrap();
@@ -3634,6 +4051,20 @@ proxy-groups:
         assert_eq!(value["failed"], true);
         assert_eq!(value["tested"], 3);
         assert_eq!(value["run_id"], 7);
+        assert!(value.get("delay_kind").is_none());
+
+        let tcping = NodeTestEvent {
+            node: "新加坡 01".to_string(),
+            delay: Some(42),
+            failed: false,
+            tested: 1,
+            total: 1,
+            run_id: Some(9),
+            delay_kind: Some(DelayKind::Tcping),
+        };
+        let tcping_val: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&tcping).unwrap()).unwrap();
+        assert_eq!(tcping_val["delay_kind"], "tcping");
     }
 
     #[test]
@@ -4690,5 +5121,154 @@ proxy-providers:
         assert!(resolve_node_detail("BILLOW-PROBE-2", Some(&effective), Some(&dir), Some(&runtime)).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tcping_http_fallback_per_group_url_and_concurrency_work_online_and_offline() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        // Start a real loopback TCP listener to measure TCPing RTT against.
+        let tcp_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_port = tcp_server.local_addr().unwrap().port();
+        let tcp_handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                if let Ok((stream, _)) = tcp_server.accept() {
+                    drop(stream);
+                }
+            }
+        });
+
+        let yaml = format!(
+            "proxies:\n  - name: NodeA\n    type: ss\n    server: 127.0.0.1\n    port: {tcp_port}\n  - name: NodeB\n    type: ss\n    server: 127.0.0.1\n    port: {tcp_port}\n  - name: ClosedNode\n    type: ss\n    server: 127.0.0.1\n    port: 1\nproxy-providers:\n  InlineSet:\n    type: inline\n    payload:\n      - name: InlineNode\n        type: vless\n        server: 127.0.0.1\n        port: {tcp_port}\n"
+        );
+        let mut catalog = RuntimeCatalog::default();
+        catalog.now.insert("AutoGroup".into(), "NodeA".into());
+        let extracted = extract_tcp_targets(
+            &[
+                "NodeA".into(),
+                "InlineNode".into(),
+                "AutoGroup".into(),
+                "DIRECT".into(),
+            ],
+            Some(&yaml),
+            None,
+            Some(&catalog),
+        );
+        assert_eq!(extracted.get("NodeA"), Some(&("127.0.0.1".into(), tcp_port)));
+        assert_eq!(extracted.get("InlineNode"), Some(&("127.0.0.1".into(), tcp_port)));
+        assert_eq!(extracted.get("AutoGroup"), Some(&("127.0.0.1".into(), tcp_port)));
+        assert!(!extracted.contains_key("DIRECT"));
+
+        // 1) Pure offline TCPing mode (no controller endpoint needed).
+        let mut tcping_events = Vec::new();
+        let tcping_opts = DelayProbeOptions {
+            mode: NodeTestMode::Tcping,
+            concurrency: 2,
+            timeout_ms: 1500,
+            url_override: None,
+            node_urls: BTreeMap::new(),
+            tcp_targets: extracted.clone(),
+        };
+        let offline_res = fetch_provider_delays_with_options(
+            None,
+            &["NodeA".into(), "InlineNode".into()],
+            &catalog,
+            &tcping_opts,
+            None,
+            &mut |name, delay, failed, kind| {
+                tcping_events.push((name.to_string(), delay, failed, kind));
+            },
+        )
+        .unwrap();
+        assert_eq!(offline_res.len(), 2);
+        assert!(offline_res.iter().all(|r| r.delay_ms.is_some() && r.delay_kind == Some(DelayKind::Tcping)));
+        assert!(tcping_events.iter().all(|(_, d, f, k)| d.is_some() && !f && *k == Some(DelayKind::Tcping)));
+
+        // 2) HTTP-with-TCPing-fallback + per-group URL + concurrency limit.
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let seen_urls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let active_c = Arc::clone(&active);
+        let max_active_c = Arc::clone(&max_active);
+        let seen_urls_c = Arc::clone(&seen_urls);
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let http_thread = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = http_listener.accept().unwrap();
+                let active_c = Arc::clone(&active_c);
+                let max_active_c = Arc::clone(&max_active_c);
+                let seen_urls_c = Arc::clone(&seen_urls_c);
+                handles.push(std::thread::spawn(move || {
+                    let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active_c.fetch_max(cur, Ordering::SeqCst);
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req.lines().next().unwrap_or_default().to_string();
+                    seen_urls_c.lock().unwrap().push(first_line.clone());
+                    std::thread::sleep(Duration::from_millis(30));
+                    let resp = if first_line.contains("/NodeA/") {
+                        http_response("200 OK", r#"{"delay":55}"#)
+                    } else {
+                        http_response("504 Gateway Timeout", r#"{"message":"timeout"}"#)
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                    active_c.fetch_sub(1, Ordering::SeqCst);
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        let endpoint = ControllerEndpoint {
+            host: "127.0.0.1".into(),
+            port: http_port,
+            secret: String::new(),
+        };
+        let mut node_urls = BTreeMap::new();
+        node_urls.insert("NodeB".into(), "https://ai.example/check".into());
+        let mut fallback_targets = BTreeMap::new();
+        fallback_targets.insert("NodeA".into(), ("127.0.0.1".into(), tcp_port));
+        fallback_targets.insert("NodeB".into(), ("127.0.0.1".into(), tcp_port));
+        let fallback_opts = DelayProbeOptions {
+            mode: NodeTestMode::HttpFallbackTcping,
+            concurrency: 1,
+            timeout_ms: 1500,
+            url_override: Some("https://group.example/204".into()),
+            node_urls,
+            tcp_targets: fallback_targets,
+        };
+        let fallback_res = fetch_provider_delays_with_options(
+            Some(&endpoint),
+            &["NodeA".into(), "NodeB".into()],
+            &catalog,
+            &fallback_opts,
+            None,
+            &mut |_, _, _, _| {},
+        )
+        .unwrap();
+        http_thread.join().unwrap();
+        // Close any leftover accepts cleanly.
+        let _ = std::net::TcpStream::connect(("127.0.0.1", tcp_port));
+        let _ = tcp_handle.join();
+
+        assert_eq!(max_active.load(Ordering::SeqCst), 1, "concurrency=1 must serialize probes");
+        let res_a = fallback_res.iter().find(|r| r.name == "NodeA").unwrap();
+        let res_b = fallback_res.iter().find(|r| r.name == "NodeB").unwrap();
+        assert_eq!(res_a.delay_ms, Some(55));
+        assert_eq!(res_a.delay_kind, Some(DelayKind::Http));
+        assert!(res_b.delay_ms.is_some());
+        assert_eq!(res_b.delay_kind, Some(DelayKind::Tcping));
+
+        let seen = seen_urls.lock().unwrap();
+        assert!(seen.iter().any(|line| line.contains("group.example")));
+        assert!(seen.iter().any(|line| line.contains("ai.example")));
     }
 }

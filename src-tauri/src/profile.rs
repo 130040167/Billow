@@ -527,6 +527,17 @@ impl GeoUrls {
     }
 }
 
+fn deserialize_node_test_mode<'de, D>(deserializer: D) -> Result<nodes::NodeTestMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(raw
+        .as_deref()
+        .map(nodes::NodeTestMode::from_str_lossy)
+        .unwrap_or_default())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct KernelSettings {
     /// Start the kernel and connect automatically when Billow opens, guarded against crash loops.
@@ -555,6 +566,15 @@ pub struct KernelSettings {
     pub test_url: String,
     #[serde(default)]
     pub test_timeout_ms: u64,
+    /// Delay probe mode (`http`, `tcping`, `http_fallback_tcping`) (R10).
+    #[serde(default, deserialize_with = "deserialize_node_test_mode")]
+    pub test_mode: nodes::NodeTestMode,
+    /// Delay probe concurrency (1..=32, 0 means default 16) (R10).
+    #[serde(default)]
+    pub test_concurrency: u16,
+    /// Optional per-group delay test URL overrides (R10).
+    #[serde(default)]
+    pub group_test_urls: BTreeMap<String, String>,
     /// Domain sniffing; `None` follows the profile.
     #[serde(default)]
     pub sniffer: Option<bool>,
@@ -2108,6 +2128,10 @@ pub trait KernelLaunch {
         None
     }
 
+    fn provider_home(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Which engine the next launch uses. Older fakes keep Mihomo semantics.
     fn engine(&self) -> Engine {
         Engine::Mihomo
@@ -2229,6 +2253,18 @@ pub trait KernelLaunch {
             on_result(&item.name, item.delay_ms, item.delay_ms.is_none());
         }
         Ok(results)
+    }
+
+    fn probe_delays_with_options(
+        &mut self,
+        group: &str,
+        nodes: &[String],
+        _options: &nodes::DelayProbeOptions,
+        on_result: &mut dyn FnMut(&str, Option<u64>, bool, Option<nodes::DelayKind>),
+    ) -> Result<Vec<NodeDelay>, String> {
+        self.probe_delays_with_progress(group, nodes, &mut |name, delay, failed| {
+            on_result(name, delay, failed, delay.map(|_| nodes::DelayKind::Http));
+        })
     }
 
     fn auto_now(&mut self) -> BTreeMap<String, String> {
@@ -2805,6 +2841,7 @@ pub(crate) enum KernelSession {
     PacketTunnel(u64),
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum NodeTestScope<'a> {
     All,
     Group(&'a str),
@@ -2843,6 +2880,9 @@ struct NodeRenderInputs {
     probe_slots: usize,
     test_url: String,
     test_timeout_ms: u64,
+    test_mode: nodes::NodeTestMode,
+    test_concurrency: u16,
+    group_test_urls: BTreeMap<String, String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -2860,8 +2900,11 @@ impl NodeTestInputs {
 }
 
 pub(crate) struct NodeTestPlan {
-    pub(crate) endpoint: ControllerEndpoint,
+    pub(crate) endpoint: Option<ControllerEndpoint>,
     pub(crate) catalog: Arc<nodes::RuntimeCatalog>,
+    pub(crate) probe_options: nodes::DelayProbeOptions,
+    /// True when this run executes TCPing directly offline without any kernel process.
+    pub(crate) offline_tcping: bool,
     probe_topology: Option<Arc<NodeTopology>>,
     probe_rendered_yaml: Option<String>,
     pub(crate) profile_id: String,
@@ -4222,6 +4265,10 @@ impl KernelLaunch for ProcessRuntime {
         self.last_requested_yaml.as_deref()
     }
 
+    fn provider_home(&self) -> Option<PathBuf> {
+        Some(self.rule_provider_home().1)
+    }
+
     fn engine(&self) -> Engine {
         self.engine
     }
@@ -4491,6 +4538,34 @@ impl KernelLaunch for ProcessRuntime {
         };
         self.catalog_updated = None;
         nodes::fetch_provider_delays(&endpoint, names, &self.cached_catalog, on_result)
+    }
+
+    fn probe_delays_with_options(
+        &mut self,
+        _group: &str,
+        names: &[String],
+        options: &nodes::DelayProbeOptions,
+        on_result: &mut dyn FnMut(&str, Option<u64>, bool, Option<nodes::DelayKind>),
+    ) -> Result<Vec<NodeDelay>, String> {
+        let endpoint = if self.running() {
+            self.controller.clone()
+        } else {
+            None
+        };
+        if options.mode == nodes::NodeTestMode::Http && endpoint.is_none() {
+            return Err(KERNEL_DOWN.to_string());
+        }
+        if endpoint.is_some() {
+            self.catalog_updated = None;
+        }
+        nodes::fetch_provider_delays_with_options(
+            endpoint.as_ref(),
+            names,
+            &self.cached_catalog,
+            options,
+            None,
+            on_result,
+        )
     }
 
     fn reload_config(&mut self, config_yaml: &str) -> Result<(), String> {
@@ -5063,6 +5138,7 @@ const CRASH_WINDOW_MS: u64 = 60_000;
 struct DelayMark {
     delay_ms: Option<u64>,
     failed: bool,
+    delay_kind: Option<nodes::DelayKind>,
 }
 
 /// Exact in-memory state a failed restore puts back (R38).
@@ -7912,7 +7988,11 @@ impl ProfileBook {
         self.settings = disk.settings;
         self.settings.external_controller.sanitize_for_load();
         self.engine = disk.engine;
-        nodes::set_probe(&self.settings.test_url, self.settings.test_timeout_ms_or_default());
+        nodes::set_probe_config(
+            &self.settings.test_url,
+            self.settings.test_timeout_ms_or_default(),
+            self.settings.test_concurrency_or_default(),
+        );
         self.custom_nodes = disk.custom_nodes;
         normalize_custom_nodes_state(&mut self.custom_nodes);
         self.custom_selected = disk.custom_selected;
@@ -8264,7 +8344,11 @@ impl ProfileBook {
         self.visual_rules = point.visual_rules;
         self.visual_providers = point.visual_providers;
         self.invalidate_all_node_metadata();
-        nodes::set_probe(&self.settings.test_url, self.settings.test_timeout_ms_or_default());
+        nodes::set_probe_config(
+            &self.settings.test_url,
+            self.settings.test_timeout_ms_or_default(),
+            self.settings.test_concurrency_or_default(),
+        );
     }
 
     fn rollback_backup(
@@ -8338,7 +8422,11 @@ impl ProfileBook {
             (self.settings.node_probe, self.settings.kill_switch, self.settings.kill_switch_allow_lan);
         self.settings = KernelSettings { node_probe, kill_switch, kill_switch_allow_lan, ..state.settings.normalized() };
         self.settings.external_controller.sanitize_for_load();
-        nodes::set_probe(&self.settings.test_url, self.settings.test_timeout_ms_or_default());
+        nodes::set_probe_config(
+            &self.settings.test_url,
+            self.settings.test_timeout_ms_or_default(),
+            self.settings.test_concurrency_or_default(),
+        );
         self.custom_nodes = state.custom_nodes;
         normalize_custom_nodes_state(&mut self.custom_nodes);
         self.custom_selected = state.custom_selected;
@@ -8836,7 +8924,7 @@ impl ProfileBook {
         on_progress: &mut dyn FnMut(&str, Option<u64>, bool, usize, usize),
     ) -> ProfileSnapshot {
         self.sync_nodes(kernel);
-        if !self.kernel_running {
+        if !self.kernel_running && self.settings.test_mode != nodes::NodeTestMode::Tcping {
             self.nodes_error = Some(KERNEL_DOWN.to_string());
             return self.snapshot();
         }
@@ -8868,15 +8956,28 @@ impl ProfileBook {
         let profile_id = self.target_id(target);
         let mut tested = 0;
         let total = members.len();
-        match kernel.probe_delays_with_progress(&group_key, &members, &mut |name, delay, failed| {
-            tested += 1;
-            on_progress(name, delay, failed, tested, total);
-        }) {
+        let groups = self.delay_target_groups(target).unwrap_or_default();
+        let probe_options = self.build_delay_probe_options(
+            Some(&group_key),
+            &members,
+            &groups,
+            kernel.applied_node_yaml().or(self.runtime_base.as_deref()),
+            kernel.provider_home().as_deref(),
+            &self.runtime_catalog,
+        );
+        match kernel.probe_delays_with_options(
+            &group_key,
+            &members,
+            &probe_options,
+            &mut |name, delay, failed, _| {
+                tested += 1;
+                on_progress(name, delay, failed, tested, total);
+            },
+        ) {
             Ok(results) => {
                 // A named proxy has one result for the chosen test URL, even
                 // when several groups list it. Keep the final snapshot aligned
                 // with the streamed per-node overlay.
-                let groups = self.delay_target_groups(target).unwrap_or_default();
                 self.record_delays(&profile_id, &groups, results);
                 self.nodes_error = None;
             }
@@ -9155,6 +9256,9 @@ impl ProfileBook {
                 probe_slots: self.active_probe_slot_count(),
                 test_url: self.settings.test_url.clone(),
                 test_timeout_ms: self.settings.test_timeout_ms_or_default(),
+                test_mode: self.settings.test_mode,
+                test_concurrency: self.settings.test_concurrency,
+                group_test_urls: self.settings.group_test_urls.clone(),
             },
             selected,
         }
@@ -9497,6 +9601,9 @@ impl ProfileBook {
         nodes::NodeItemView {
             name: name.to_string(),
             delay_ms: mark.and_then(|item| item.delay_ms),
+            delay_kind: mark
+                .filter(|item| item.delay_ms.is_some())
+                .and_then(|item| item.delay_kind),
             failed: mark.is_some_and(|item| item.failed),
             selected,
             node_type: runtime.kind.or_else(|| configured.map(|info| info.kind.as_str()))
@@ -9619,6 +9726,22 @@ impl KernelSettings {
         }
     }
 
+    pub fn test_concurrency_or_default(&self) -> usize {
+        if self.test_concurrency == 0 {
+            nodes::DEFAULT_TEST_CONCURRENCY
+        } else {
+            usize::from(self.test_concurrency).clamp(1, nodes::MAX_TEST_CONCURRENCY)
+        }
+    }
+
+    pub fn group_test_url(&self, group: &str) -> Option<&str> {
+        self.group_test_urls
+            .get(group)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+    }
+
     fn normalized(mut self) -> Self {
         self.mixed_port = self.mixed_port.filter(|port| *port > 0);
         self.log_level = self
@@ -9636,6 +9759,25 @@ impl KernelSettings {
         if self.test_timeout_ms != 0 {
             self.test_timeout_ms = self.test_timeout_ms.clamp(1000, 30000);
         }
+        if self.test_concurrency != 0 {
+            self.test_concurrency = self
+                .test_concurrency
+                .clamp(1, nodes::MAX_TEST_CONCURRENCY as u16);
+        }
+        let mut clean_group_urls = BTreeMap::new();
+        for (group, raw_url) in self.group_test_urls {
+            if clean_group_urls.len() >= 200 {
+                break;
+            }
+            if group.trim().is_empty() || group.chars().any(char::is_control) {
+                continue;
+            }
+            let url: String = raw_url.trim().chars().take(500).collect();
+            if !url.is_empty() && crate::http_url::parse(&url).is_some() {
+                clean_group_urls.insert(group, url);
+            }
+        }
+        self.group_test_urls = clean_group_urls;
         self.system_proxy = self.system_proxy.normalized();
         self.dns = self.dns.normalized();
         self.tun = self.tun.normalized();
@@ -9763,6 +9905,9 @@ impl KernelSettings {
         copy.subscription_user_agent.clear();
         copy.test_url.clear();
         copy.test_timeout_ms = 0;
+        copy.test_mode = nodes::NodeTestMode::default();
+        copy.test_concurrency = 0;
+        copy.group_test_urls.clear();
         // This one preference also changes the desktop TUN exclusion set.
         copy.system_proxy = takeover::SystemProxySettings {
             tailscale_bypass: self.system_proxy.tailscale_bypass.clone(),
@@ -12364,7 +12509,11 @@ impl ProfileBook {
             }
             self.input_error = Some(error);
         }
-        nodes::set_probe(&self.settings.test_url, self.settings.test_timeout_ms_or_default());
+        nodes::set_probe_config(
+            &self.settings.test_url,
+            self.settings.test_timeout_ms_or_default(),
+            self.settings.test_concurrency_or_default(),
+        );
         self.recompute_effective();
         self.publish(kernel)
     }
@@ -12424,7 +12573,11 @@ impl ProfileBook {
                 self.input_error = Some(error);
             }
         }
-        nodes::set_probe(&self.settings.test_url, self.settings.test_timeout_ms_or_default());
+        nodes::set_probe_config(
+            &self.settings.test_url,
+            self.settings.test_timeout_ms_or_default(),
+            self.settings.test_concurrency_or_default(),
+        );
         self.recompute_effective();
         self.publish(kernel)
     }
@@ -12568,7 +12721,11 @@ impl ProfileBook {
                 self.input_error = Some(error);
             }
         }
-        nodes::set_probe(&self.settings.test_url, self.settings.test_timeout_ms_or_default());
+        nodes::set_probe_config(
+            &self.settings.test_url,
+            self.settings.test_timeout_ms_or_default(),
+            self.settings.test_concurrency_or_default(),
+        );
         self.publish(kernel)
     }
 
@@ -12735,7 +12892,11 @@ impl ProfileBook {
             self.input_error = Some(persist_error());
             return self.snapshot();
         }
-        nodes::set_probe(&self.settings.test_url, self.settings.test_timeout_ms_or_default());
+        nodes::set_probe_config(
+            &self.settings.test_url,
+            self.settings.test_timeout_ms_or_default(),
+            self.settings.test_concurrency_or_default(),
+        );
         self.recompute_effective();
         if !kernel.running() {
             if restart {
@@ -12816,15 +12977,20 @@ impl ProfileBook {
     }
 
     fn record_delays(&mut self, profile_id: &str, groups: &[(String, Vec<String>)], results: Vec<NodeDelay>) {
-        let marks: BTreeMap<String, Option<u64>> = results
+        let marks: BTreeMap<String, (Option<u64>, Option<nodes::DelayKind>)> = results
             .into_iter()
-            .map(|item| (item.name, item.delay_ms))
+            .map(|item| {
+                let kind = item
+                    .delay_ms
+                    .map(|_| item.delay_kind.unwrap_or(nodes::DelayKind::Http));
+                (item.name, (item.delay_ms, kind))
+            })
             .collect();
         let profile_slot = self.delays.entry(profile_id.to_string()).or_default();
         for (group, members) in groups {
             let slot = profile_slot.entry(group.clone()).or_default();
             for name in members {
-                let Some(delay) = marks.get(name) else {
+                let Some((delay, delay_kind)) = marks.get(name) else {
                     continue;
                 };
                 slot.insert(
@@ -12832,10 +12998,81 @@ impl ProfileBook {
                     DelayMark {
                         delay_ms: *delay,
                         failed: delay.is_none(),
+                        delay_kind: *delay_kind,
                     },
                 );
             }
         }
+    }
+
+    fn build_delay_probe_options(
+        &self,
+        group_override: Option<&str>,
+        target_nodes: &[String],
+        groups: &[(String, Vec<String>)],
+        effective_yaml: Option<&str>,
+        provider_home: Option<&std::path::Path>,
+        catalog: &nodes::RuntimeCatalog,
+    ) -> nodes::DelayProbeOptions {
+        let mode = self.settings.test_mode;
+        let concurrency = self.settings.test_concurrency_or_default();
+        let timeout_ms = self.settings.test_timeout_ms_or_default();
+        let url_override = group_override
+            .and_then(|group| self.settings.group_test_url(group))
+            .map(str::to_string);
+        let mut node_urls = BTreeMap::new();
+        if url_override.is_none() && !self.settings.group_test_urls.is_empty() {
+            for (group_name, members) in groups {
+                if group_name == nodes::GLOBAL_GROUP {
+                    continue;
+                }
+                let Some(custom_url) = self.settings.group_test_url(group_name) else {
+                    continue;
+                };
+                for member in members {
+                    node_urls
+                        .entry(member.clone())
+                        .or_insert_with(|| custom_url.to_string());
+                }
+            }
+            if let Some(global_url) = self.settings.group_test_url(nodes::GLOBAL_GROUP) {
+                for (group_name, members) in groups {
+                    if group_name == nodes::GLOBAL_GROUP {
+                        for member in members {
+                            node_urls
+                                .entry(member.clone())
+                                .or_insert_with(|| global_url.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let owned_yaml;
+        let yaml_ref = match effective_yaml {
+            Some(y) => Some(y),
+            None => {
+                owned_yaml = self.effective_config().ok();
+                owned_yaml.as_deref()
+            }
+        };
+        let tcp_targets = if mode != nodes::NodeTestMode::Http {
+            nodes::extract_tcp_targets(target_nodes, yaml_ref, provider_home, Some(catalog))
+        } else {
+            BTreeMap::new()
+        };
+        nodes::DelayProbeOptions {
+            mode,
+            concurrency,
+            timeout_ms,
+            url_override,
+            node_urls,
+            tcp_targets,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn test_mode(&self) -> nodes::NodeTestMode {
+        self.settings.test_mode
     }
 
     fn delay_target_groups(&self, target: NodesTarget) -> Option<Vec<(String, Vec<String>)>> {
@@ -12893,7 +13130,7 @@ impl ProfileBook {
         on_progress: &mut dyn FnMut(&str, Option<u64>, bool, usize, usize),
     ) -> ProfileSnapshot {
         self.sync_nodes(kernel);
-        if !self.kernel_running {
+        if !self.kernel_running && self.settings.test_mode != nodes::NodeTestMode::Tcping {
             self.nodes_error = Some(KERNEL_DOWN.to_string());
             return self.snapshot();
         }
@@ -12917,13 +13154,26 @@ impl ProfileBook {
         }
         let total = unique.len();
         let profile_id = self.target_id(target);
+        let target_groups = self.delay_groups(&document, self.active_node_catalog(), true);
+        let probe_options = self.build_delay_probe_options(
+            None,
+            &unique,
+            &target_groups,
+            kernel.applied_node_yaml().or(self.runtime_base.as_deref()),
+            kernel.provider_home().as_deref(),
+            self.active_node_catalog(),
+        );
         let mut tested = 0usize;
-        match kernel.probe_delays_with_progress("", &unique, &mut |name, delay, failed| {
-            tested += 1;
-            on_progress(name, delay, failed, tested, total);
-        }) {
+        match kernel.probe_delays_with_options(
+            "",
+            &unique,
+            &probe_options,
+            &mut |name, delay, failed, _| {
+                tested += 1;
+                on_progress(name, delay, failed, tested, total);
+            },
+        ) {
             Ok(results) => {
-                let target_groups = self.delay_groups(&document, self.active_node_catalog(), true);
                 self.record_delays(&profile_id, &target_groups, results);
                 self.nodes_error = None;
             }
@@ -12937,7 +13187,7 @@ impl ProfileBook {
     #[allow(dead_code)]
     pub fn test_node(&mut self, node: &str, kernel: &mut dyn KernelLaunch) -> ProfileSnapshot {
         self.sync_nodes(kernel);
-        if !self.kernel_running {
+        if !self.kernel_running && self.settings.test_mode != nodes::NodeTestMode::Tcping {
             self.nodes_error = Some(KERNEL_DOWN.to_string());
             return self.snapshot();
         }
@@ -12951,7 +13201,20 @@ impl ProfileBook {
         };
         let node = node.to_string();
         let profile_id = self.target_id(target);
-        match kernel.probe_delays("", std::slice::from_ref(&node)) {
+        let probe_options = self.build_delay_probe_options(
+            None,
+            std::slice::from_ref(&node),
+            &groups,
+            kernel.applied_node_yaml().or(self.runtime_base.as_deref()),
+            kernel.provider_home().as_deref(),
+            self.active_node_catalog(),
+        );
+        match kernel.probe_delays_with_options(
+            "",
+            std::slice::from_ref(&node),
+            &probe_options,
+            &mut |_, _, _, _| {},
+        ) {
             Ok(results) => {
                 self.record_delays(&profile_id, &groups, results);
                 self.nodes_error = None;
@@ -13353,9 +13616,27 @@ impl ProfileBook {
             return NodeTestPrep::Immediate(self.snapshot());
         }
         let groups = self.delay_groups_from_topology(&topology, &catalog, true);
+        let group_override = match scope {
+            NodeTestScope::Group(group) => Some(group),
+            NodeTestScope::Failed(group) => group.filter(|name| !name.is_empty()),
+            NodeTestScope::All | NodeTestScope::Single(_) => None,
+        };
+        let effective_yaml = probe_yaml
+            .or_else(|| kernel.applied_node_yaml())
+            .or(self.runtime_base.as_deref());
+        let probe_options = self.build_delay_probe_options(
+            group_override,
+            &nodes,
+            &groups,
+            effective_yaml,
+            kernel.provider_home().as_deref(),
+            &catalog,
+        );
         NodeTestPrep::Plan(NodeTestPlan {
-            endpoint,
+            endpoint: Some(endpoint),
             catalog,
+            probe_options,
+            offline_tcping: false,
             profile_id,
             inputs,
             session,
@@ -13365,6 +13646,125 @@ impl ProfileBook {
             probe_topology: probe_yaml.map(|_| topology),
             probe_rendered_yaml,
         })
+    }
+
+    /// Prepares a direct offline TCPing plan without starting a throwaway kernel
+    /// when `test_mode` allows TCPing (`Tcping` or `HttpFallbackTcping` on platforms
+    /// without a local probe kernel) and target nodes resolve locally (R10).
+    /// Returns `None` if remote proxy-providers need a throwaway kernel to load first.
+    pub(crate) fn prepare_offline_tcping_test(
+        &mut self,
+        scope: NodeTestScope<'_>,
+        provider_home: Option<&std::path::Path>,
+        allow_fallback_without_kernel: bool,
+    ) -> Option<NodeTestPrep> {
+        let mode = self.settings.test_mode;
+        if mode == nodes::NodeTestMode::Http
+            || (mode == nodes::NodeTestMode::HttpFallbackTcping && !allow_fallback_without_kernel)
+        {
+            return None;
+        }
+        let Some(target) = self.nodes_target() else {
+            self.nodes_error = Some(NEED_PROFILE.to_string());
+            return Some(NodeTestPrep::Immediate(self.snapshot()));
+        };
+        let profile_id = self.target_id(target);
+        let effective_yaml = match self.kernel_yaml_for_id(self.engine, false, None, &profile_id, true) {
+            Ok((yaml, _)) => yaml,
+            Err(StartError::Idle(message) | StartError::Failed(message)) => {
+                self.nodes_error = Some(message);
+                return Some(NodeTestPrep::Immediate(self.snapshot()));
+            }
+        };
+        let Ok(document) = serde_yaml::from_str::<Value>(&effective_yaml) else {
+            self.nodes_error = Some(NO_NODES.to_string());
+            return Some(NodeTestPrep::Immediate(self.snapshot()));
+        };
+        // If remote providers are referenced and we can launch a throwaway kernel
+        // to populate them, let the probe-kernel path load them first unless we have
+        // no local probe kernel support or already have a retained offline catalog.
+        let uses_providers = !nodes::proxy_provider_names(&effective_yaml).is_empty();
+        let catalog = Arc::new(self.active_node_catalog().clone());
+        if uses_providers && self.supports_offline_node_test() && catalog.members.is_empty() {
+            return None;
+        }
+        let inputs = self.node_test_inputs(&profile_id);
+        let topology = Arc::new(NodeTopology::from_value(&document));
+        let (target_nodes, emit_progress) = match scope {
+            NodeTestScope::All => {
+                let groups = self.delay_groups_from_topology(&topology, &catalog, false);
+                let mut unique = Vec::new();
+                let mut seen = BTreeSet::new();
+                for (_, members) in &groups {
+                    for name in members {
+                        if seen.insert(name.as_str()) {
+                            unique.push(name.clone());
+                        }
+                    }
+                }
+                (unique, true)
+            }
+            NodeTestScope::Group(group) => {
+                let parsed = topology.resolved_groups_with_global(&catalog);
+                let Some(found) = parsed.iter().find(|item| item.name == group) else {
+                    self.nodes_error = Some("没有这个代理组".to_string());
+                    return Some(NodeTestPrep::Immediate(self.snapshot()));
+                };
+                let mut members = found.proxies.clone();
+                let mut seen = BTreeSet::new();
+                members.retain(|name| seen.insert(name.clone()));
+                (members, true)
+            }
+            NodeTestScope::Single(node) => {
+                if node.trim().is_empty() {
+                    self.nodes_error = None;
+                    return Some(NodeTestPrep::Immediate(self.snapshot()));
+                }
+                (vec![node.to_string()], false)
+            }
+            NodeTestScope::Failed(group) => {
+                match self.failed_nodes_for(&profile_id, &topology, &catalog, group) {
+                    Ok(nodes) => (nodes, true),
+                    Err(message) => {
+                        self.nodes_error = Some(message);
+                        return Some(NodeTestPrep::Immediate(self.snapshot()));
+                    }
+                }
+            }
+        };
+        if target_nodes.is_empty() {
+            self.nodes_error = None;
+            return Some(NodeTestPrep::Immediate(self.snapshot()));
+        }
+        let groups = self.delay_groups_from_topology(&topology, &catalog, true);
+        let group_override = match scope {
+            NodeTestScope::Group(group) => Some(group),
+            NodeTestScope::Failed(group) => group.filter(|name| !name.is_empty()),
+            NodeTestScope::All | NodeTestScope::Single(_) => None,
+        };
+        let mut probe_options = self.build_delay_probe_options(
+            group_override,
+            &target_nodes,
+            &groups,
+            Some(&effective_yaml),
+            provider_home,
+            &catalog,
+        );
+        probe_options.mode = nodes::NodeTestMode::Tcping;
+        Some(NodeTestPrep::Plan(NodeTestPlan {
+            endpoint: None,
+            catalog,
+            probe_options,
+            offline_tcping: true,
+            probe_topology: None,
+            probe_rendered_yaml: None,
+            profile_id,
+            inputs,
+            session: None,
+            nodes: target_nodes,
+            emit_progress,
+            groups,
+        }))
     }
 
     /// Phase 3 of a lock-free node latency test: commits probe results only if
@@ -13377,18 +13777,23 @@ impl ProfileBook {
         kernel: &mut dyn KernelLaunch,
         current_session: Option<KernelSession>,
     ) -> bool {
-        let live_matches = if plan.ephemeral() {
+        let live_matches = if plan.offline_tcping {
+            !self.kernel_running
+                && !self.connected
+                && current_session.is_none()
+                && current_session == plan.session
+        } else if plan.ephemeral() {
             !self.kernel_running
                 && !self.connected
                 && kernel.running()
                 && current_session.is_none()
                 && current_session == plan.session
-                && kernel.controller().as_ref() == Some(&plan.endpoint)
+                && kernel.controller() == plan.endpoint
         } else {
             self.kernel_running
                 && kernel.running()
                 && current_session == plan.session
-                && kernel.controller().as_ref() == Some(&plan.endpoint)
+                && kernel.controller() == plan.endpoint
         };
         let still_valid =
             live_matches && self.current_node_test_inputs().as_ref() == Some(&plan.inputs);
@@ -13739,10 +14144,27 @@ impl ProfileBook {
                 error: Some("节点未注入当前运行配置，请检查叠加开关或前置节点配置".to_string()),
             });
         };
-        let results = kernel.probe_delays("", std::slice::from_ref(&runtime_name))?;
+        let groups = self
+            .nodes_target()
+            .and_then(|target| self.delay_target_groups(target))
+            .unwrap_or_default();
+        let probe_options = self.build_delay_probe_options(
+            None,
+            std::slice::from_ref(&runtime_name),
+            &groups,
+            kernel.applied_node_yaml().or(self.runtime_base.as_deref()),
+            kernel.provider_home().as_deref(),
+            self.active_node_catalog(),
+        );
+        let results = kernel.probe_delays_with_options(
+            "",
+            std::slice::from_ref(&runtime_name),
+            &probe_options,
+            &mut |_, _, _, _| {},
+        )?;
         let delay_ms = results.first().and_then(|item| item.delay_ms);
         if let Some(target) = self.nodes_target() {
-            if let Some(groups) = self.delay_target_groups(target) {
+            if !groups.is_empty() {
                 let profile_id = self.target_id(target);
                 self.record_delays(&profile_id, &groups, results);
             }
@@ -13788,12 +14210,29 @@ impl ProfileBook {
         let mut delay_by_name: std::collections::HashMap<String, Option<u64>> =
             std::collections::HashMap::new();
         if !to_probe.is_empty() {
-            let results = kernel.probe_delays("", &to_probe)?;
+            let groups = self
+                .nodes_target()
+                .and_then(|target| self.delay_target_groups(target))
+                .unwrap_or_default();
+            let probe_options = self.build_delay_probe_options(
+                None,
+                &to_probe,
+                &groups,
+                kernel.applied_node_yaml().or(self.runtime_base.as_deref()),
+                kernel.provider_home().as_deref(),
+                self.active_node_catalog(),
+            );
+            let results = kernel.probe_delays_with_options(
+                "",
+                &to_probe,
+                &probe_options,
+                &mut |_, _, _, _| {},
+            )?;
             for item in &results {
                 delay_by_name.insert(item.name.clone(), item.delay_ms);
             }
             if let Some(target) = self.nodes_target() {
-                if let Some(groups) = self.delay_target_groups(target) {
+                if !groups.is_empty() {
                     let profile_id = self.target_id(target);
                     self.record_delays(&profile_id, &groups, results);
                 }
@@ -20861,8 +21300,8 @@ rules:\n  - MATCH,pick\n",
         let mut kernel = node_kernel();
         kernel.report_running = true;
         kernel.scripts.insert("manual".into(), vec![
-            NodeDelay { name: "a-node".into(), delay_ms: Some(12) },
-            NodeDelay { name: "m-node".into(), delay_ms: None },
+            NodeDelay::http("a-node", Some(12)),
+            NodeDelay::http("m-node", None),
         ]);
         let mut progress = Vec::new();
         let next = book.test_group_with_progress("manual", &mut kernel, &mut |name, delay, failed, done, total| {
@@ -20904,7 +21343,7 @@ rules:\n  - MATCH,pick\n",
         assert!(selected.nodes_error.is_none());
         assert_eq!(selected.node_catalog[0].now, "HK");
         assert_eq!(kernel.applied.last(), Some(&("Available".to_string(), "HK".to_string())));
-        kernel.scripts.insert("Available".to_string(), vec![NodeDelay { name:"HK".to_string(), delay_ms:Some(20) }]);
+        kernel.scripts.insert("Available".to_string(), vec![NodeDelay::http("HK", Some(20))]);
         let tested = book.test_group("Available", &mut kernel);
         assert_eq!(tested.node_catalog[0].nodes[0].delay_ms, Some(20));
         kernel.report_running = false;
@@ -21157,18 +21596,9 @@ proxy-groups:
         kernel.scripts.insert(
             "manual".to_string(),
             vec![
-                NodeDelay {
-                    name: "z-node".to_string(),
-                    delay_ms: Some(20),
-                },
-                NodeDelay {
-                    name: "m-node".to_string(),
-                    delay_ms: None,
-                },
-                NodeDelay {
-                    name: "a-node".to_string(),
-                    delay_ms: Some(5),
-                },
+                NodeDelay::http("z-node", Some(20)),
+                NodeDelay::http("m-node", None),
+                NodeDelay::http("a-node", Some(5)),
             ],
         );
         let tested = book.test_group("manual", &mut kernel);
@@ -21204,10 +21634,7 @@ proxy-groups:
 
         kernel.scripts.insert(
             "manual".to_string(),
-            vec![NodeDelay {
-                name: "z-node".to_string(),
-                delay_ms: None,
-            }],
+            vec![NodeDelay::http("z-node", None)],
         );
         let partial = book.test_group("manual", &mut kernel);
         let manual = group(&partial.node_catalog, "manual");
@@ -22924,18 +23351,9 @@ proxy-groups:
         kernel.scripts.insert(
             String::new(),
             vec![
-                NodeDelay {
-                    name: "z-node".to_string(),
-                    delay_ms: Some(20),
-                },
-                NodeDelay {
-                    name: "m-node".to_string(),
-                    delay_ms: None,
-                },
-                NodeDelay {
-                    name: "a-node".to_string(),
-                    delay_ms: Some(5),
-                },
+                NodeDelay::http("z-node", Some(20)),
+                NodeDelay::http("m-node", None),
+                NodeDelay::http("a-node", Some(5)),
             ],
         );
         let mut events: Vec<(String, Option<u64>, bool, usize, usize)> = Vec::new();
@@ -25239,10 +25657,10 @@ proxy-groups:
             fn probe_delays(&mut self, _group: &str, nodes: &[String]) -> Result<Vec<nodes::NodeDelay>, String> {
                 Ok(nodes
                     .iter()
-                    .map(|name| nodes::NodeDelay {
-                        name: name.clone(),
-                        delay_ms: Some(if name == "JP" { 42 } else { 88 }),
-                    })
+                    .map(|name| nodes::NodeDelay::http(
+                        name.clone(),
+                        Some(if name == "JP" { 42 } else { 88 }),
+                    ))
                     .collect())
             }
         }
@@ -25956,10 +26374,10 @@ rules:
             fn probe_delays(&mut self, _group: &str, nodes: &[String]) -> Result<Vec<NodeDelay>, String> {
                 Ok(nodes
                     .iter()
-                    .map(|name| NodeDelay {
-                        name: name.clone(),
-                        delay_ms: self.delays.get(name).copied().flatten(),
-                    })
+                    .map(|name| NodeDelay::http(
+                        name.clone(),
+                        self.delays.get(name).copied().flatten(),
+                    ))
                     .collect())
             }
         }
@@ -26111,9 +26529,9 @@ rules:
         assert!(book.finish_node_test(
             &plan_all,
             Ok(vec![
-                NodeDelay { name: "HK-1".into(), delay_ms: Some(45) },
-                NodeDelay { name: "JP-1".into(), delay_ms: None },
-                NodeDelay { name: "US-1".into(), delay_ms: None },
+                NodeDelay::http("HK-1", Some(45)),
+                NodeDelay::http("JP-1", None),
+                NodeDelay::http("US-1", None),
             ]),
             &mut runtime,
             sess1,
@@ -26138,7 +26556,7 @@ rules:
         let sess2 = runtime.kernel_session();
         assert!(!book.finish_node_test(
             &plan_failed_main,
-            Ok(vec![NodeDelay { name: "JP-1".into(), delay_ms: Some(88) }]),
+            Ok(vec![NodeDelay::http("JP-1", Some(88))]),
             &mut runtime,
             sess2,
         ));
@@ -26151,7 +26569,7 @@ rules:
         book.active_id = Some(id_b);
         assert!(!book.finish_node_test(
             &plan_failed_main,
-            Ok(vec![NodeDelay { name: "JP-1".into(), delay_ms: Some(88) }]),
+            Ok(vec![NodeDelay::http("JP-1", Some(88))]),
             &mut runtime,
             sess1,
         ));
@@ -26161,8 +26579,8 @@ rules:
         assert!(book.finish_node_test(
             &plan_failed_all,
             Ok(vec![
-                NodeDelay { name: "JP-1".into(), delay_ms: Some(72) },
-                NodeDelay { name: "US-1".into(), delay_ms: Some(150) },
+                NodeDelay::http("JP-1", Some(72)),
+                NodeDelay::http("US-1", Some(150)),
             ]),
             &mut runtime,
             sess1,
@@ -26231,7 +26649,7 @@ rules:
         book.finish_refresh(&request_b, Ok(data_b), &mut runtime);
         assert!(book.finish_node_test(
             &online_plan,
-            Ok(vec![NodeDelay { name: "HK-1".into(), delay_ms: Some(31) }]),
+            Ok(vec![NodeDelay::http("HK-1", Some(31))]),
             &mut runtime,
             session,
         ));
@@ -26267,7 +26685,7 @@ rules:
         finish_kernel.attach_test_controller(probe_endpoint, (*catalog).clone(), 23);
         assert!(book.finish_node_test(
             &offline_plan,
-            Ok(vec![NodeDelay { name: "HK-1".into(), delay_ms: Some(47) }]),
+            Ok(vec![NodeDelay::http("HK-1", Some(47))]),
             &mut finish_kernel,
             None,
         ));
@@ -26415,10 +26833,7 @@ rules:
             };
             assert_eq!(plan.nodes, ["Dynamic-HK"]);
             assert!(plan.groups.iter().any(|(name, _)| name == group));
-            let result = vec![NodeDelay {
-                name: "Dynamic-HK".into(),
-                delay_ms: Some(delay),
-            }];
+            let result = vec![NodeDelay::http("Dynamic-HK", Some(delay))];
             assert!(book.finish_node_test(&plan, Ok(result), &mut runtime, session));
             if offline {
                 book.sync_runtime_view(&mut stopped, false);
@@ -26497,7 +26912,7 @@ rules:
             .any(|(name, members)| name == &shown_group && members == &vec!["Provider-HK".to_string()]));
 
         let results = nodes::fetch_provider_delays_cancellable(
-            &plan.endpoint,
+            plan.endpoint.as_ref().unwrap(),
             &plan.nodes,
             &plan.catalog,
             None,
@@ -26515,10 +26930,7 @@ rules:
         );
         assert!(book.finish_node_test(
             &plan,
-            Ok(vec![NodeDelay {
-                name: "Provider-HK".into(),
-                delay_ms: Some(45),
-            }]),
+            Ok(vec![NodeDelay::http("Provider-HK", Some(45))]),
             &mut runtime,
             None,
         ));
@@ -26638,10 +27050,7 @@ rules:
         };
         assert!(book.finish_node_test(
             &plan,
-            Ok(vec![NodeDelay {
-                name: "Provider-HK-1".into(),
-                delay_ms: None,
-            }]),
+            Ok(vec![NodeDelay::http("Provider-HK-1", None)]),
             &mut runtime,
             None,
         ));
@@ -26706,10 +27115,7 @@ rules:
         };
         assert!(book.finish_node_test(
             &plan,
-            Ok(vec![NodeDelay {
-                name: "Provider-HK-1".into(),
-                delay_ms: None,
-            }]),
+            Ok(vec![NodeDelay::http("Provider-HK-1", None)]),
             &mut runtime,
             None,
         ));
@@ -26779,10 +27185,7 @@ rules:
         assert_eq!(plan.nodes, ["Provider-HK-1"]);
         assert!(book.finish_node_test(
             &plan,
-            Ok(vec![NodeDelay {
-                name: "Provider-HK-1".into(),
-                delay_ms: None,
-            }]),
+            Ok(vec![NodeDelay::http("Provider-HK-1", None)]),
             &mut runtime,
             None,
         ));
@@ -26862,7 +27265,7 @@ rules:
             panic!("initial provider probe must plan: {:?}", book.nodes_error)
         };
         let results = nodes::fetch_provider_delays_cancellable(
-            &plan.endpoint,
+            plan.endpoint.as_ref().unwrap(),
             &plan.nodes,
             &plan.catalog,
             None,
@@ -26900,7 +27303,7 @@ rules:
         };
         assert_eq!(retest.nodes, ["Provider-HK-1", "Provider-HK-2"]);
         let results = nodes::fetch_provider_delays_cancellable(
-            &retest.endpoint,
+            retest.endpoint.as_ref().unwrap(),
             &retest.nodes,
             &retest.catalog,
             None,
@@ -26926,8 +27329,8 @@ rules:
         assert!(!book.finish_node_test(
             &mid_plan,
             Ok(vec![
-                NodeDelay { name: "Provider-HK-1".into(), delay_ms: Some(1) },
-                NodeDelay { name: "Provider-HK-2".into(), delay_ms: Some(1) },
+                NodeDelay::http("Provider-HK-1", Some(1)),
+                NodeDelay::http("Provider-HK-2", Some(1)),
             ]),
             &mut runtime,
             None,
@@ -27134,7 +27537,7 @@ rules:
             panic!("initial all probe must plan: {:?}", book.nodes_error)
         };
         let results = nodes::fetch_provider_delays_cancellable(
-            &plan.endpoint,
+            plan.endpoint.as_ref().unwrap(),
             &plan.nodes,
             &plan.catalog,
             None,
@@ -27185,7 +27588,7 @@ rules:
         };
         assert!(retest.groups.iter().any(|(name, _)| name == &shown_group));
         let results = nodes::fetch_provider_delays_cancellable(
-            &retest.endpoint,
+            retest.endpoint.as_ref().unwrap(),
             &retest.nodes,
             &retest.catalog,
             None,
@@ -27305,7 +27708,7 @@ rules:
         assert_eq!(plan_all.nodes, ["Provider-HK-1"]);
         assert!(plan_all.groups.iter().any(|(name, _)| name == &shown_group));
         let results = nodes::fetch_provider_delays_cancellable(
-            &plan_all.endpoint,
+            plan_all.endpoint.as_ref().unwrap(),
             &plan_all.nodes,
             &plan_all.catalog,
             None,
@@ -27323,10 +27726,7 @@ rules:
         );
         assert!(book.finish_node_test(
             &plan_all,
-            Ok(vec![NodeDelay {
-                name: "Provider-HK-1".into(),
-                delay_ms: None,
-            }]),
+            Ok(vec![NodeDelay::http("Provider-HK-1", None)]),
             &mut runtime,
             None,
         ));
@@ -27357,7 +27757,7 @@ rules:
             .iter()
             .any(|(name, members)| name == &shown_group && members == &vec!["Provider-HK-2".to_string()]));
         let results = nodes::fetch_provider_delays_cancellable(
-            &plan_group.endpoint,
+            plan_group.endpoint.as_ref().unwrap(),
             &plan_group.nodes,
             &plan_group.catalog,
             None,
@@ -27381,10 +27781,7 @@ rules:
         );
         assert!(book.finish_node_test(
             &plan_group,
-            Ok(vec![NodeDelay {
-                name: "Provider-HK-2".into(),
-                delay_ms: None,
-            }]),
+            Ok(vec![NodeDelay::http("Provider-HK-2", None)]),
             &mut runtime,
             None,
         ));
@@ -27410,7 +27807,7 @@ rules:
         };
         assert_eq!(plan_failed_group.nodes, ["Provider-HK-2"]);
         let results = nodes::fetch_provider_delays_cancellable(
-            &plan_failed_group.endpoint,
+            plan_failed_group.endpoint.as_ref().unwrap(),
             &plan_failed_group.nodes,
             &plan_failed_group.catalog,
             None,
@@ -27428,10 +27825,7 @@ rules:
         );
         assert!(book.finish_node_test(
             &plan_failed_group,
-            Ok(vec![NodeDelay {
-                name: "Provider-HK-2".into(),
-                delay_ms: None,
-            }]),
+            Ok(vec![NodeDelay::http("Provider-HK-2", None)]),
             &mut runtime,
             None,
         ));
@@ -27456,7 +27850,7 @@ rules:
         };
         assert_eq!(plan_failed_all.nodes, ["Provider-HK-2"]);
         let results = nodes::fetch_provider_delays_cancellable(
-            &plan_failed_all.endpoint,
+            plan_failed_all.endpoint.as_ref().unwrap(),
             &plan_failed_all.nodes,
             &plan_failed_all.catalog,
             None,
@@ -27474,10 +27868,7 @@ rules:
         );
         assert!(book.finish_node_test(
             &plan_failed_all,
-            Ok(vec![NodeDelay {
-                name: "Provider-HK-2".into(),
-                delay_ms: Some(64),
-            }]),
+            Ok(vec![NodeDelay::http("Provider-HK-2", Some(64))]),
             &mut runtime,
             None,
         ));
@@ -27548,7 +27939,7 @@ rules:
         assert_eq!(plan.nodes, [shown_node.clone()]);
         assert!(plan.groups.iter().any(|(name, _)| name == &shown_group));
         let results = nodes::fetch_provider_delays_cancellable(
-            &plan.endpoint,
+            plan.endpoint.as_ref().unwrap(),
             &plan.nodes,
             &plan.catalog,
             None,
@@ -27564,10 +27955,7 @@ rules:
         );
         assert!(book.finish_node_test(
             &plan,
-            Ok(vec![NodeDelay {
-                name: shown_node.clone(),
-                delay_ms: Some(77),
-            }]),
+            Ok(vec![NodeDelay::http(shown_node.clone(), Some(77))]),
             &mut runtime,
             None,
         ));
@@ -27688,10 +28076,7 @@ rules:
             .any(|(name, members)| name == " Main " && members == &vec!["Airport-HK".to_string()]));
         assert!(book.finish_node_test(
             &plan_all,
-            Ok(vec![NodeDelay {
-                name: "Airport-HK".into(),
-                delay_ms: Some(55),
-            }]),
+            Ok(vec![NodeDelay::http("Airport-HK", Some(55))]),
             &mut runtime,
             None,
         ));
@@ -27724,10 +28109,7 @@ rules:
             .any(|(name, _)| name == " Main "));
         assert!(book.finish_node_test(
             &plan_group,
-            Ok(vec![NodeDelay {
-                name: "Airport-HK".into(),
-                delay_ms: Some(66),
-            }]),
+            Ok(vec![NodeDelay::http("Airport-HK", Some(66))]),
             &mut runtime,
             None,
         ));
@@ -27969,10 +28351,7 @@ rules:
         book.finish_override_refresh(&request, Ok("mixed-port: 7893".into()), &mut stopped);
         assert!(book.finish_node_test(
             &plan,
-            Ok(vec![NodeDelay {
-                name: "Provider-HK".into(),
-                delay_ms: Some(33)
-            },]),
+            Ok(vec![NodeDelay::http("Provider-HK", Some(33))]),
             &mut probe,
             None
         ));
@@ -28142,8 +28521,8 @@ rules:
         assert!(book.finish_node_test(
             &plan,
             Ok(vec![
-                NodeDelay { name: "HK-1".into(), delay_ms: Some(55) },
-                NodeDelay { name: "JP-1".into(), delay_ms: None },
+                NodeDelay::http("HK-1", Some(55)),
+                NodeDelay::http("JP-1", None),
             ]),
             &mut probe,
             None,
@@ -28159,7 +28538,7 @@ rules:
         book.kernel_running = true;
         assert!(!book.finish_node_test(
             &plan,
-            Ok(vec![NodeDelay { name: "HK-1".into(), delay_ms: Some(999) }]),
+            Ok(vec![NodeDelay::http("HK-1", Some(999))]),
             &mut probe,
             None,
         ));
@@ -28407,7 +28786,7 @@ rules:
         assert!(
             !book.finish_node_test(
                 &plan,
-                Ok(vec![NodeDelay { name: "HK".into(), delay_ms: Some(31) }]),
+                Ok(vec![NodeDelay::http("HK", Some(31))]),
                 &mut runtime,
                 session,
             ),
@@ -29849,7 +30228,7 @@ rules:
     }
 
     fn timeouts(names: &[&str]) -> Vec<NodeDelay> {
-        names.iter().map(|name| NodeDelay { name: name.to_string(), delay_ms: None }).collect()
+        names.iter().map(|name| NodeDelay::http(name.to_string(), None)).collect()
     }
 
     fn hidden_names(snapshot: &ProfileSnapshot, group_name: &str) -> Vec<String> {
@@ -29919,7 +30298,7 @@ rules:
         assert!(group(&snapshot.node_catalog, "Pick").nodes.iter().any(|node| !node.auto_hidden));
 
         // A success clears that node; a higher threshold shows it again.
-        book.record_auto_test("p1", &[NodeDelay { name: "b".into(), delay_ms: Some(80) }]);
+        book.record_auto_test("p1", &[NodeDelay::http("b", Some(80))]);
         assert!(hidden_names(&book.snapshot(), "Pick").is_empty());
         book.record_auto_test("p1", &timeouts(&["b"]));
         book.record_auto_test("p1", &timeouts(&["b"]));
@@ -29990,7 +30369,7 @@ rules:
         // The streak map is bounded.
         let mut many = BTreeMap::new();
         let flood: Vec<NodeDelay> = (0..MAX_TIMEOUT_STREAKS + 10)
-            .map(|index| NodeDelay { name: format!("n{index}"), delay_ms: None })
+            .map(|index| NodeDelay::http(format!("n{index}"), None))
             .collect();
         update_timeout_streaks(&mut many, &flood);
         assert_eq!(many.len(), MAX_TIMEOUT_STREAKS);
@@ -30805,7 +31184,7 @@ rules:
         book.delays
             .entry("p1".into()).or_default()
             .entry("manual".into()).or_default()
-            .insert("a-node".into(), DelayMark { delay_ms: Some(42), failed: false });
+            .insert("a-node".into(), DelayMark { delay_ms: Some(42), failed: false, delay_kind: None });
         book.link_status();
         assert_eq!(book.hero_builds.load(Ordering::Relaxed), 4, "a new delay recomputes");
         book.connected = false;
@@ -32288,5 +32667,90 @@ rules:
         let preserved_v6 = preserve_controller_endpoint(v6_any_yaml, &ep);
         let preserved_v6_doc: Value = serde_yaml::from_str(&preserved_v6).unwrap();
         assert_eq!(read_string(&preserved_v6_doc, "external-controller").as_deref(), Some("[::]:9091"));
+    }
+
+    #[test]
+    fn r10_test_mode_concurrency_group_urls_and_offline_tcping_work_end_to_end() {
+        let dir = temp_dir("r10-tcping-settings");
+        let mut book = ProfileBook::open(&dir.0);
+
+        // 1) KernelSettings normalizes test_mode, test_concurrency (1..=32) and group_test_urls,
+        //    and excludes all three from kernel_part() so saving never restarts the kernel.
+        let raw_json = r#"{
+            "test_mode": "http_fallback_tcping",
+            "test_concurrency": 99,
+            "group_test_urls": {
+                "AI": "https://chat.example/204",
+                "Bad": "ftp://nope.example/file"
+            }
+        }"#;
+        let parsed: KernelSettings = serde_json::from_str(raw_json).unwrap();
+        let norm = parsed.normalized();
+        assert_eq!(norm.test_mode, nodes::NodeTestMode::HttpFallbackTcping);
+        assert_eq!(norm.test_concurrency, 32);
+        assert_eq!(norm.test_concurrency_or_default(), 32);
+        assert_eq!(norm.group_test_url("AI"), Some("https://chat.example/204"));
+        assert_eq!(norm.group_test_url("Bad"), None);
+        assert_eq!(norm.kernel_part(), KernelSettings::default().kernel_part());
+
+        // Unknown test_mode deserializes safely to Http.
+        let unknown: KernelSettings = serde_json::from_str(r#"{"test_mode":"bogus"}"#).unwrap();
+        assert_eq!(unknown.test_mode, nodes::NodeTestMode::Http);
+        assert_eq!(unknown.test_concurrency_or_default(), 16);
+
+        // 2) Offline TCPing plan runs without any kernel process and commits delay_kind = tcping.
+        let tcp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_port = tcp_listener.local_addr().unwrap().port();
+        let accept_thread = std::thread::spawn(move || {
+            if let Ok((stream, _)) = tcp_listener.accept() {
+                drop(stream);
+            }
+        });
+        let yaml = format!(
+            "mixed-port: 7890\nproxies:\n  - name: LocalTCP\n    type: ss\n    server: 127.0.0.1\n    port: {tcp_port}\n    cipher: aes-128-gcm\n    password: pass\nproxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n      - LocalTCP\nrules:\n  - MATCH,Proxy\n"
+        );
+        let mut kernel = ProcessRuntime::new(&dir.0);
+        let added = book.add_local("TCPTest", &yaml);
+        let pid = added.profiles[0].id.clone();
+        let _ = book.enable(&pid, &RejectSource, &mut kernel);
+        let mut settings = book.settings.clone();
+        settings.test_mode = nodes::NodeTestMode::Tcping;
+        settings.test_concurrency = 4;
+        settings.group_test_urls.insert("Proxy".into(), "https://proxy.example/204".into());
+        book.settings = settings.normalized();
+
+        let NodeTestPrep::Plan(plan) = book
+            .prepare_offline_tcping_test(NodeTestScope::Group("Proxy"), None, false)
+            .expect("offline tcping plan")
+        else {
+            panic!("expected offline tcping plan");
+        };
+        assert!(plan.offline_tcping);
+        assert!(plan.endpoint.is_none());
+        assert_eq!(plan.probe_options.mode, nodes::NodeTestMode::Tcping);
+        assert_eq!(plan.probe_options.concurrency, 4);
+        assert_eq!(plan.probe_options.url_override.as_deref(), Some("https://proxy.example/204"));
+        assert_eq!(
+            plan.probe_options.tcp_targets.get("LocalTCP"),
+            Some(&("127.0.0.1".to_string(), tcp_port))
+        );
+
+        let results = nodes::fetch_provider_delays_with_options(
+            plan.endpoint.as_ref(),
+            &plan.nodes,
+            &plan.catalog,
+            &plan.probe_options,
+            None,
+            &mut |_, _, _, _| {},
+        )
+        .unwrap();
+        accept_thread.join().unwrap();
+        assert!(book.finish_node_test(&plan, Ok(results), &mut kernel, None));
+
+        let snap = book.snapshot();
+        let group = snap.node_catalog.iter().find(|g| g.name == "Proxy").unwrap();
+        let node = group.nodes.iter().find(|n| n.name == "LocalTCP").unwrap();
+        assert!(node.delay_ms.is_some());
+        assert_eq!(node.delay_kind, Some(nodes::DelayKind::Tcping));
     }
 }

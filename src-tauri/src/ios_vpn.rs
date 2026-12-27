@@ -1102,6 +1102,52 @@ pub async fn ios_vpn_prune(keeping: Vec<String>) -> Result<(), IosVpnError> {
     .await
 }
 
+/// Explicit iOS background capability boundary for Wi-Fi scene rules (R11).
+/// Foreground execution supports all rule actions; background execution relies
+/// on `NEOnDemandRule` which only supports Wi-Fi SSID disconnect/connect triggers.
+#[allow(dead_code)]
+pub const IOS_SCENE_CAPABILITY_NOTE: &str =
+    "iOS 应用前台支持全部规则动作；后台受系统 NEOnDemandRule 限制，仅同步信任 Wi-Fi 的连接/直连/断开触发条件，无法在后台切换订阅配置或单个代理组节点。";
+
+/// Derives the ordered, deduplicated SSID list eligible for iOS native
+/// `NEOnDemandRule` background disconnect/bypass from `WifiSceneSettings` (R11).
+#[allow(dead_code)]
+pub fn ios_on_demand_ssids(settings: &crate::shell::WifiSceneSettings) -> Vec<String> {
+    let normalized = settings.clone().normalized();
+    if !normalized.enabled {
+        return Vec::new();
+    }
+    let mut ssids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for rule in &normalized.rules {
+        if !rule.enabled || rule.condition != crate::shell::SceneConditionKind::WifiSsid {
+            continue;
+        }
+        let background_eligible =
+            rule.actions.disconnect || rule.actions.mode.as_deref() == Some("direct");
+        if !background_eligible {
+            continue;
+        }
+        for ssid in &rule.ssids {
+            if seen.insert(ssid.clone()) {
+                ssids.push(ssid.clone());
+            }
+        }
+    }
+    ssids
+}
+
+#[allow(dead_code)]
+pub(crate) fn sync_scene_on_demand_with(
+    transport: &impl HostTransport,
+    settings: &crate::shell::WifiSceneSettings,
+    engine: Option<&str>,
+) -> Result<IosOnDemandResult, IosVpnError> {
+    let ssids = ios_on_demand_ssids(settings);
+    let enabled = settings.enabled && !ssids.is_empty();
+    set_on_demand_with(transport, enabled, ssids, engine)
+}
+
 #[allow(dead_code)]
 pub(crate) fn set_on_demand_with(
     transport: &impl HostTransport,
@@ -2012,5 +2058,72 @@ mod tests {
         assert_eq!(reload_cmd.route_exclude_address, Some(vec!["192.168.0.0/16".into()]));
         assert_eq!(reload_cmd.mtu, Some(1420));
         assert_eq!(reload_cmd.dns_hijack, Some(vec!["any:53".into()]));
+    }
+
+    #[test]
+    fn ios_scene_on_demand_syncs_only_background_eligible_wifi_rules() {
+        use crate::shell::{SceneConditionKind, SceneRule, SceneRuleActions, WifiSceneSettings};
+
+        let settings = WifiSceneSettings {
+            enabled: true,
+            rules: vec![
+                SceneRule {
+                    id: "home".into(),
+                    name: "Home".into(),
+                    enabled: true,
+                    condition: SceneConditionKind::WifiSsid,
+                    ssids: vec!["Home-5G".into()],
+                    actions: SceneRuleActions {
+                        mode: Some("direct".into()),
+                        ..Default::default()
+                    },
+                },
+                SceneRule {
+                    id: "office".into(),
+                    name: "Office".into(),
+                    enabled: true,
+                    condition: SceneConditionKind::WifiSsid,
+                    ssids: vec!["Office-WiFi".into()],
+                    actions: SceneRuleActions {
+                        profile_id: Some("p-work".into()),
+                        mode: Some("rule".into()),
+                        ..Default::default()
+                    },
+                },
+                SceneRule {
+                    id: "dorm".into(),
+                    name: "Dorm".into(),
+                    enabled: true,
+                    condition: SceneConditionKind::WifiSsid,
+                    ssids: vec!["Dorm".into()],
+                    actions: SceneRuleActions {
+                        disconnect: true,
+                        ..Default::default()
+                    },
+                },
+                SceneRule {
+                    id: "disabled".into(),
+                    name: "Disabled".into(),
+                    enabled: false,
+                    condition: SceneConditionKind::WifiSsid,
+                    ssids: vec!["Disabled-WiFi".into()],
+                    actions: SceneRuleActions {
+                        disconnect: true,
+                        ..Default::default()
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(ios_on_demand_ssids(&settings), vec!["Home-5G", "Dorm"]);
+
+        let mock = Mock::new(r#"{"ok":true,"data":{"enabled":true,"trustedSsids":["Home-5G","Dorm"]}}"#);
+        let applied = sync_scene_on_demand_with(&mock, &settings, Some("rust")).unwrap();
+        assert!(applied.enabled);
+        assert_eq!(applied.trusted_ssids, vec!["Home-5G", "Dorm"]);
+        let sent: serde_json::Value = serde_json::from_str(&mock.seen.borrow()[0]).unwrap();
+        assert_eq!(sent["command"], "setOnDemand");
+        assert_eq!(sent["trustedSsids"], serde_json::json!(["Home-5G", "Dorm"]));
+        assert!(IOS_SCENE_CAPABILITY_NOTE.contains("NEOnDemandRule"));
     }
 }

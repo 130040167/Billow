@@ -94,11 +94,19 @@ export interface InstalledApp {
 /** Android access control: listed apps bypass the VPN, or only listed apps use it. */
 export type AppMode = 'exclude' | 'include'
 
+/** How a reported latency value was measured (R10). */
+export type DelayKind = 'http' | 'tcping'
+
+/** Latency probe strategy configured in settings (R10). */
+export type NodeTestMode = 'http' | 'tcping' | 'http_fallback_tcping'
+
 export interface NodeItem {
   name: string
   /** Source reported by the kernel, independent of the visible node name. */
   provider_name?: string
   delay_ms: number | null
+  /** Present when `delay_ms` is set (`http` or `tcping`, R10). */
+  delay_kind?: DelayKind | null
   failed: boolean
   selected: boolean
   node_type: string
@@ -491,6 +499,12 @@ export interface KernelSettings {
   find_process_mode: string | null
   test_url: string
   test_timeout_ms: number
+  /** Delay probe mode (`http`, `tcping`, `http_fallback_tcping`) (R10). */
+  test_mode: NodeTestMode
+  /** Delay probe concurrency (1–32; 0 means default 16) (R10). */
+  test_concurrency: number
+  /** Optional per-group delay test URL overrides (R10). */
+  group_test_urls: Record<string, string>
   sniffer: boolean | null
   /** TCP keep-alive interval in seconds; 0 turns keep-alive off, null follows the profile. */
   keep_alive_interval: number | null
@@ -925,27 +939,92 @@ export function defaultWinServiceStatus(): WinServiceStatus {
 export type WifiSceneAction = 'direct' | 'disconnect'
 export type WifiPermissionState = 'granted' | 'denied' | 'restricted' | 'unknown'
 export type WifiScenePlatformMode = 'desktop' | 'android' | 'ios_on_demand'
+export type SceneNetworkKind = 'unknown' | 'wifi' | 'cellular' | 'wired' | 'none'
+export type SceneConditionKind = 'wifi_ssid' | 'cellular' | 'wired' | 'default_fallback'
+
+export interface SceneNodeSelection {
+  group: string
+  node: string
+}
+
+export interface SceneRuleActions {
+  profile_id?: string | null
+  mode?: Mode | null
+  node_selections?: SceneNodeSelection[]
+  disconnect?: boolean
+}
+
+export interface SceneRule {
+  id: string
+  name: string
+  enabled: boolean
+  condition: SceneConditionKind
+  ssids: string[]
+  actions: SceneRuleActions
+}
+
+export interface WifiSceneCapabilities {
+  conditions: SceneConditionKind[]
+  background_full_actions: boolean
+  background_actions: string[]
+  limitation_note: string | null
+}
 
 export interface WifiSceneSettings {
   enabled: boolean
   trusted_ssids: string[]
   action: WifiSceneAction
+  /** Ordered multi-rule scene list evaluated top-to-bottom (R11). */
+  rules?: SceneRule[]
 }
 
 export interface WifiSceneStatus {
   enabled: boolean
   trusted_ssids: string[]
   action: WifiSceneAction
+  rules?: SceneRule[]
   current_ssid: string | null
+  current_network_kind?: SceneNetworkKind
   permission: WifiPermissionState
   active: boolean
   active_ssid: string | null
+  active_rule_id?: string | null
+  active_rule_name?: string | null
   overridden: boolean
   platform_mode: WifiScenePlatformMode | string
+  capabilities?: WifiSceneCapabilities
+}
+
+export function defaultWifiSceneCapabilities(
+  platformMode: WifiScenePlatformMode | string = 'desktop',
+): WifiSceneCapabilities {
+  if (platformMode === 'ios_on_demand') {
+    return {
+      conditions: ['wifi_ssid', 'cellular', 'default_fallback'],
+      background_full_actions: false,
+      background_actions: ['disconnect'],
+      limitation_note:
+        'iOS 应用前台支持全部规则动作；后台受系统 NEOnDemandRule 限制，仅同步信任 Wi-Fi 的连接/直连/断开触发条件，无法在后台切换订阅配置或单个代理组节点。',
+    }
+  }
+  if (platformMode === 'android') {
+    return {
+      conditions: ['wifi_ssid', 'cellular', 'default_fallback'],
+      background_full_actions: true,
+      background_actions: ['profile', 'mode', 'node', 'disconnect'],
+      limitation_note: null,
+    }
+  }
+  return {
+    conditions: ['wifi_ssid', 'wired', 'default_fallback'],
+    background_full_actions: true,
+    background_actions: ['profile', 'mode', 'node', 'disconnect'],
+    limitation_note: null,
+  }
 }
 
 export function defaultWifiSceneSettings(): WifiSceneSettings {
-  return { enabled: false, trusted_ssids: [], action: 'direct' }
+  return { enabled: false, trusted_ssids: [], action: 'direct', rules: [] }
 }
 
 export function defaultWifiSceneStatus(): WifiSceneStatus {
@@ -953,12 +1032,17 @@ export function defaultWifiSceneStatus(): WifiSceneStatus {
     enabled: false,
     trusted_ssids: [],
     action: 'direct',
+    rules: [],
     current_ssid: null,
+    current_network_kind: 'unknown',
     permission: 'unknown',
     active: false,
     active_ssid: null,
+    active_rule_id: null,
+    active_rule_name: null,
     overridden: false,
     platform_mode: 'desktop',
+    capabilities: defaultWifiSceneCapabilities('desktop'),
   }
 }
 
@@ -1527,6 +1611,130 @@ export function normalizeBandwidthTestResult(raw: unknown): BandwidthTestResult 
     avg_bps: num(value.avg_bps) ?? 0,
     peak_bps: num(value.peak_bps) ?? 0,
     stop_reason: normalizeBandwidthStopReason(value.stop_reason) ?? 'completed',
+  }
+}
+
+export const DEFAULT_BATCH_BANDWIDTH_MAX_DURATION_MS = 6_000
+export const DEFAULT_BATCH_BANDWIDTH_MAX_BYTES = 10 * 1024 * 1024
+export const DEFAULT_BATCH_BANDWIDTH_TOTAL_MAX_BYTES = 200 * 1024 * 1024
+
+export type BandwidthBatchItemStatus =
+  | 'pending'
+  | 'running'
+  | 'done'
+  | 'failed'
+  | 'cancelled'
+  | 'skipped'
+
+export interface BandwidthBatchOptions {
+  nodes: string[]
+  sourceId?: string | null
+  customUrl?: string | null
+  downloadOnly?: boolean | null
+  maxDurationMs?: number | null
+  maxBytes?: number | null
+  maxTotalBytes?: number | null
+  runId?: number | null
+  batchId?: string | null
+}
+
+export interface BandwidthBatchItemResult {
+  node: string
+  status: BandwidthBatchItemStatus
+  avg_bps: number
+  peak_bps: number
+  bytes_received: number
+  elapsed_ms: number
+  idle_latency_ms: number | null
+  stop_reason: BandwidthStopReason | null
+  error: string | null
+}
+
+export interface BandwidthBatchProgress {
+  run_id: number | null
+  batch_id: string | null
+  completed: number
+  total: number
+  current_node: string | null
+  current_bps: number
+  total_bytes: number
+  max_total_bytes: number
+  latest_item: BandwidthBatchItemResult | null
+  done: boolean
+  cancelled: boolean
+}
+
+export interface BandwidthBatchResult {
+  batch_id: string | null
+  url: string
+  total: number
+  completed: number
+  total_bytes: number
+  cancelled: boolean
+  budget_exhausted: boolean
+  items: BandwidthBatchItemResult[]
+}
+
+const BANDWIDTH_BATCH_STATUSES = new Set<BandwidthBatchItemStatus>([
+  'pending',
+  'running',
+  'done',
+  'failed',
+  'cancelled',
+  'skipped',
+])
+
+export function normalizeBandwidthBatchItem(raw: unknown): BandwidthBatchItemResult | null {
+  const value = obj(raw)
+  const node = str(value.node).trim()
+  if (!node) return null
+  const statusRaw = str(value.status) as BandwidthBatchItemStatus
+  return {
+    node,
+    status: BANDWIDTH_BATCH_STATUSES.has(statusRaw) ? statusRaw : 'failed',
+    avg_bps: num(value.avg_bps) ?? 0,
+    peak_bps: num(value.peak_bps) ?? 0,
+    bytes_received: num(value.bytes_received) ?? 0,
+    elapsed_ms: num(value.elapsed_ms) ?? 0,
+    idle_latency_ms: num(value.idle_latency_ms),
+    stop_reason: normalizeBandwidthStopReason(value.stop_reason),
+    error: optStr(value.error),
+  }
+}
+
+export function normalizeBandwidthBatchProgress(raw: unknown): BandwidthBatchProgress | null {
+  const value = obj(raw)
+  if (value.total == null && value.completed == null && value.done == null) return null
+  const runId = num(value.run_id)
+  return {
+    run_id: runId !== null ? Math.trunc(runId) : null,
+    batch_id: optStr(value.batch_id),
+    completed: Math.max(0, Math.trunc(num(value.completed) ?? 0)),
+    total: Math.max(0, Math.trunc(num(value.total) ?? 0)),
+    current_node: optStr(value.current_node),
+    current_bps: num(value.current_bps) ?? 0,
+    total_bytes: num(value.total_bytes) ?? 0,
+    max_total_bytes: num(value.max_total_bytes) ?? DEFAULT_BATCH_BANDWIDTH_TOTAL_MAX_BYTES,
+    latest_item: value.latest_item ? normalizeBandwidthBatchItem(value.latest_item) : null,
+    done: Boolean(value.done),
+    cancelled: Boolean(value.cancelled),
+  }
+}
+
+export function normalizeBandwidthBatchResult(raw: unknown): BandwidthBatchResult {
+  const value = obj(raw)
+  const items = list(value.items)
+    .map(normalizeBandwidthBatchItem)
+    .filter((item): item is BandwidthBatchItemResult => item !== null)
+  return {
+    batch_id: optStr(value.batch_id),
+    url: str(value.url),
+    total: Math.max(items.length, Math.trunc(num(value.total) ?? 0)),
+    completed: Math.max(0, Math.trunc(num(value.completed) ?? 0)),
+    total_bytes: num(value.total_bytes) ?? 0,
+    cancelled: Boolean(value.cancelled),
+    budget_exhausted: Boolean(value.budget_exhausted),
+    items,
   }
 }
 
@@ -2793,6 +3001,9 @@ export function emptyKernelSettings(): KernelSettings {
     find_process_mode: null,
     test_url: '',
     test_timeout_ms: 0,
+    test_mode: 'http',
+    test_concurrency: 0,
+    group_test_urls: {},
     sniff_ports: emptySniffPorts(),
     sniff_force_domain: null,
     sniff_skip_domain: null,
@@ -2891,16 +3102,31 @@ function normalizeLevel(value: unknown): LogLevel {
   return text === 'debug' || text === 'warning' || text === 'error' ? text : 'info'
 }
 
+export function normalizeDelayKind(raw: unknown): DelayKind | null {
+  const text = str(raw).trim().toLowerCase()
+  if (text === 'http' || text === 'tcping') return text
+  return null
+}
+
+export function normalizeNodeTestMode(raw: unknown): NodeTestMode {
+  const text = str(raw).trim().toLowerCase()
+  if (text === 'tcping' || text === 'http_fallback_tcping') return text
+  return 'http'
+}
+
 function normalizeNode(raw: unknown): NodeItem {
   const node = obj(raw)
   const failed = Boolean(node.failed)
+  const delayMs = failed ? null : num(node.delay_ms)
+  const delayKind = delayMs !== null ? normalizeDelayKind(node.delay_kind) : null
   const provider = optStr(node.provider_name)
   const dialer = optStr(node.dialer_proxy)
   const insecure = Array.isArray(node.insecure) ? strings(node.insecure).filter(Boolean) : []
   return {
     name: str(node.name),
     ...(provider?.trim() ? { provider_name: provider } : {}),
-    delay_ms: failed ? null : num(node.delay_ms),
+    delay_ms: delayMs,
+    ...(delayKind ? { delay_kind: delayKind } : {}),
     failed,
     selected: Boolean(node.selected),
     node_type: str(node.node_type),
@@ -3355,6 +3581,22 @@ function normalizeSettings(raw: unknown): KernelSettings {
     find_process_mode: optStr(value.find_process_mode),
     test_url: str(value.test_url),
     test_timeout_ms: num(value.test_timeout_ms) ?? 0,
+    test_mode: normalizeNodeTestMode(value.test_mode),
+    test_concurrency: (() => {
+      const rawConc = num(value.test_concurrency)
+      if (rawConc == null || rawConc <= 0) return 0
+      return Math.min(32, Math.max(1, Math.trunc(rawConc)))
+    })(),
+    group_test_urls: (() => {
+      const rawMap = obj(value.group_test_urls)
+      const out: Record<string, string> = {}
+      for (const [group, rawUrl] of Object.entries(rawMap)) {
+        if (!group.trim() || typeof rawUrl !== 'string') continue
+        const trimmed = rawUrl.trim()
+        if (trimmed) out[group] = trimmed
+      }
+      return out
+    })(),
     sniff_ports: {
       http: optStrings(obj(value.sniff_ports).http),
       tls: optStrings(obj(value.sniff_ports).tls),
@@ -3911,22 +4153,114 @@ export function normalizeWinServiceStatus(raw: unknown): WinServiceStatus {
 }
 
 const WIFI_PERMISSIONS = new Set<WifiPermissionState>(['granted', 'denied', 'restricted', 'unknown'])
+const SCENE_NETWORK_KINDS = new Set<SceneNetworkKind>(['unknown', 'wifi', 'cellular', 'wired', 'none'])
+const SCENE_CONDITION_KINDS = new Set<SceneConditionKind>([
+  'wifi_ssid',
+  'cellular',
+  'wired',
+  'default_fallback',
+])
+
+export function normalizeSceneRule(raw: unknown, index = 0): SceneRule | null {
+  const value = obj(raw)
+  const conditionRaw = str(value.condition, 'wifi_ssid').toLowerCase() as SceneConditionKind
+  const condition: SceneConditionKind = SCENE_CONDITION_KINDS.has(conditionRaw)
+    ? conditionRaw
+    : 'wifi_ssid'
+  const rawActions = obj(value.actions)
+  const mode = normalizeMode(rawActions.mode)
+  const profileId = optStr(rawActions.profile_id)?.trim() || null
+  const nodeSelections: SceneNodeSelection[] = []
+  const seenGroups = new Set<string>()
+  for (const item of list(rawActions.node_selections)) {
+    const entry = obj(item)
+    const group = str(entry.group)
+    const node = str(entry.node)
+    if (!group.trim() || !node.trim() || seenGroups.has(group)) continue
+    seenGroups.add(group)
+    nodeSelections.push({ group, node })
+  }
+  const ssids =
+    condition === 'wifi_ssid'
+      ? Array.from(new Set(strings(value.ssids).map((s) => s.trim()).filter(Boolean)))
+      : []
+  return {
+    id: str(value.id).trim() || `rule-${index + 1}`,
+    name: str(value.name).trim(),
+    enabled: value.enabled !== false,
+    condition,
+    ssids,
+    actions: {
+      ...(profileId ? { profile_id: profileId } : {}),
+      ...(mode ? { mode } : {}),
+      ...(nodeSelections.length ? { node_selections: nodeSelections } : {}),
+      disconnect: Boolean(rawActions.disconnect),
+    },
+  }
+}
 
 export function normalizeWifiSceneStatus(raw: unknown): WifiSceneStatus {
   const value = obj(raw)
   const permRaw = str(value.permission).toLowerCase() as WifiPermissionState
+  const kindRaw = str(value.current_network_kind, 'unknown').toLowerCase() as SceneNetworkKind
+  const platformMode = str(value.platform_mode, 'desktop')
+  const action: WifiSceneAction = value.action === 'disconnect' ? 'disconnect' : 'direct'
+  const trustedSsids = Array.from(
+    new Set(
+      strings(value.trusted_ssids)
+        .map((item) => item.trim())
+        .filter(Boolean),
+    ),
+  )
+  let rules = list(value.rules)
+    .map((item, idx) => normalizeSceneRule(item, idx))
+    .filter((item): item is SceneRule => item !== null)
+  if (rules.length === 0 && trustedSsids.length > 0) {
+    rules = [
+      {
+        id: 'legacy-trusted-wifi',
+        name: '信任 Wi-Fi',
+        enabled: true,
+        condition: 'wifi_ssid',
+        ssids: [...trustedSsids],
+        actions: action === 'disconnect' ? { disconnect: true } : { mode: 'direct', disconnect: false },
+      },
+    ]
+  }
+  const rawCaps = obj(value.capabilities)
+  const defaultCaps = defaultWifiSceneCapabilities(platformMode)
+  const capConditions = list(rawCaps.conditions)
+    .map((c) => str(c).toLowerCase() as SceneConditionKind)
+    .filter((c) => SCENE_CONDITION_KINDS.has(c))
+  const capabilities: WifiSceneCapabilities =
+    Object.keys(rawCaps).length > 0
+      ? {
+          conditions: capConditions.length ? capConditions : defaultCaps.conditions,
+          background_full_actions:
+            typeof rawCaps.background_full_actions === 'boolean'
+              ? rawCaps.background_full_actions
+              : defaultCaps.background_full_actions,
+          background_actions: Array.isArray(rawCaps.background_actions)
+            ? strings(rawCaps.background_actions).filter(Boolean)
+            : defaultCaps.background_actions,
+          limitation_note: optStr(rawCaps.limitation_note) ?? defaultCaps.limitation_note,
+        }
+      : defaultCaps
   return {
     enabled: Boolean(value.enabled),
-    trusted_ssids: strings(value.trusted_ssids)
-      .map((item) => item.trim())
-      .filter(Boolean),
-    action: value.action === 'disconnect' ? 'disconnect' : 'direct',
+    trusted_ssids: trustedSsids,
+    action,
+    rules,
     current_ssid: optStr(value.current_ssid),
+    current_network_kind: SCENE_NETWORK_KINDS.has(kindRaw) ? kindRaw : 'unknown',
     permission: WIFI_PERMISSIONS.has(permRaw) ? permRaw : 'unknown',
     active: Boolean(value.active),
     active_ssid: optStr(value.active_ssid),
+    active_rule_id: optStr(value.active_rule_id),
+    active_rule_name: optStr(value.active_rule_name),
     overridden: Boolean(value.overridden),
-    platform_mode: str(value.platform_mode, 'desktop'),
+    platform_mode: platformMode,
+    capabilities,
   }
 }
 

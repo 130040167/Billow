@@ -4,6 +4,7 @@ import {
   hasUrlDemoOverride,
   loginWebServer,
   logoutWebServer,
+  normalizeNodeTest,
   probeWebServer,
   WebAuthError,
 } from './backend'
@@ -518,5 +519,75 @@ describe('traffic RPCs on billow-server', () => {
       visual_provider_count: 3,
       custom_node_count: 4,
     })
+  })
+
+  it('wires R10 batch bandwidth RPCs, SSE progress, and node-test delay_kind normalization', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          batch_id: 'batch-1',
+          url: 'https://speed.cloudflare.com/__down',
+          total: 2,
+          completed: 2,
+          total_bytes: 4_000_000,
+          cancelled: false,
+          budget_exhausted: false,
+          items: [
+            { node: 'JP-01', status: 'done', avg_bps: 12_000_000, peak_bps: 15_000_000, bytes_received: 2_000_000, elapsed_ms: 160 },
+            { node: 'HK-01', status: 'done', avg_bps: 8_000_000, peak_bps: 9_000_000, bytes_received: 2_000_000, elapsed_ms: 250 },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse(true))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const backend = createWebBackend()
+    const batchEvents: unknown[] = []
+    const unsub = await backend.onBandwidthBatchProgress!((ev) => batchEvents.push(ev))
+    const es = FakeEventSource.instances[FakeEventSource.instances.length - 1]!
+    es.emit('bandwidth-batch-progress', {
+      run_id: 5,
+      batch_id: 'batch-1',
+      completed: 1,
+      total: 2,
+      current_node: 'JP-01',
+      current_bps: 12_000_000,
+      total_bytes: 2_000_000,
+      max_total_bytes: 200_000_000,
+      done: false,
+      cancelled: false,
+    })
+    expect(batchEvents).toHaveLength(1)
+    expect(batchEvents[0]).toMatchObject({ batch_id: 'batch-1', current_node: 'JP-01', completed: 1, total: 2 })
+
+    const res = await backend.bandwidthTestBatch!({
+      nodes: ['HK-01', 'JP-01'],
+      batchId: 'batch-1',
+      maxBytes: 2_000_000,
+      maxTotalBytes: 20_000_000,
+    })
+    expect(res.items.map((i) => i.node)).toEqual(['JP-01', 'HK-01'])
+    expect(await backend.cancelBandwidthTestBatch!('batch-1')).toBe(true)
+    unsub()
+
+    const calls = fetchMock.mock.calls.map(([url, init]) => [url, JSON.parse(String(init?.body))])
+    expect(calls[0]).toEqual([
+      '/api/rpc/bandwidth_test_batch',
+      expect.objectContaining({
+        nodes: ['HK-01', 'JP-01'],
+        batchId: 'batch-1',
+        maxBytes: 2_000_000,
+        maxTotalBytes: 20_000_000,
+      }),
+    ])
+    expect(calls[1]).toEqual(['/api/rpc/cancel_bandwidth_test_batch', { batchId: 'batch-1' }])
+
+    expect(normalizeNodeTest({ node: 'HK-01', delay: 38, failed: false, tested: 1, total: 2, delay_kind: 'tcping' })).toMatchObject({
+      node: 'HK-01',
+      delay: 38,
+      delay_kind: 'tcping',
+    })
+    expect(normalizeNodeTest({ node: 'HK-01', delay: null, failed: true, tested: 2, total: 2, delay_kind: 'tcping' }).delay_kind).toBeUndefined()
   })
 })

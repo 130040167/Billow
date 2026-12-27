@@ -248,7 +248,21 @@ fn run_node_test_inner(
         prepare_phase1(&mut session);
         let ProfileSession { book, runtime, .. } = &mut *session;
         let kernel_session = runtime.kernel_session();
-        if runtime.running() || !book.supports_offline_node_test() {
+        if runtime.running() {
+            match book.prepare_node_test(scope, runtime, kernel_session) {
+                profile::NodeTestPrep::Immediate(snapshot) => return snapshot,
+                profile::NodeTestPrep::Plan(plan) => (plan, None),
+            }
+        } else if let Some(prep) = book.prepare_offline_tcping_test(
+            scope,
+            runtime.provider_home().as_deref(),
+            !book.supports_offline_node_test(),
+        ) {
+            match prep {
+                profile::NodeTestPrep::Immediate(snapshot) => return snapshot,
+                profile::NodeTestPrep::Plan(plan) => (plan, None),
+            }
+        } else if !book.supports_offline_node_test() {
             match book.prepare_node_test(scope, runtime, kernel_session) {
                 profile::NodeTestPrep::Immediate(snapshot) => return snapshot,
                 profile::NodeTestPrep::Plan(plan) => (plan, None),
@@ -314,12 +328,13 @@ fn run_node_test_plan(
     let total = plan.nodes.len();
     let mut tested = 0usize;
     let emit_progress = plan.emit_progress;
-    let outcome = nodes::fetch_provider_delays_cancellable(
-        &plan.endpoint,
+    let outcome = nodes::fetch_provider_delays_with_options(
+        plan.endpoint.as_ref(),
         &plan.nodes,
         &plan.catalog,
+        &plan.probe_options,
         Some(cancel),
-        &mut |node, delay, failed| {
+        &mut |node, delay, failed, delay_kind| {
             if !emit_progress || cancel.load(Ordering::Acquire) {
                 return;
             }
@@ -331,6 +346,7 @@ fn run_node_test_plan(
                 tested,
                 total,
                 run_id: Some(run_id),
+                delay_kind,
             });
         },
     );
@@ -2029,6 +2045,7 @@ fn cancel_install_link(app: AppHandle) -> ProfileSnapshot {
 
 #[tauri::command(async)]
 fn enable_profile(app: AppHandle, id: String) -> ProfileSnapshot {
+    note_wifi_scene_manual_override(&app);
     activate_profile(&app, &id, false)
 }
 
@@ -2512,6 +2529,7 @@ fn save_landing_rules(
 
 #[tauri::command(async)]
 fn use_custom_profile(app: AppHandle) -> Result<ProfileSnapshot, String> {
+    note_wifi_scene_manual_override(&app);
     let snapshot = with_session_result(&app, |session| {
         let ProfileSession { book, runtime, .. } = session;
         app.state::<ProfileStore>()
@@ -2699,6 +2717,7 @@ fn set_app_rules(app: AppHandle, mode: String, packages: Vec<String>) -> Profile
 
 #[tauri::command(async)]
 fn select_profile_node(app: AppHandle, group: String, node: String) -> ProfileSnapshot {
+    note_wifi_scene_manual_override(&app);
     let snapshot = with_session(&app, |session| {
         let ProfileSession { book, runtime, .. } = session;
         book.select_node(&group, &node, runtime)
@@ -2710,6 +2729,7 @@ fn select_profile_node(app: AppHandle, group: String, node: String) -> ProfileSn
 
 #[tauri::command(async)]
 fn unfix_profile_group(app: AppHandle, group: String) -> ProfileSnapshot {
+    note_wifi_scene_manual_override(&app);
     let snapshot = with_session(&app, |session| {
         let ProfileSession { book, runtime, .. } = session;
         book.unfix_group(&group, runtime)
@@ -4095,6 +4115,83 @@ fn cancel_bandwidth_test(test_id: Option<String>) -> bool {
     probe::cancel_bandwidth_test(test_id.as_deref())
 }
 
+/// Bounded sequential bandwidth test queue over multiple nodes (R10).
+/// Uses hidden `BILLOW-PROBE*` slots, enforces per-node and total traffic caps,
+/// streams `bandwidth-batch-progress` events, and returns results sorted by speed.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn bandwidth_test_batch(
+    app: AppHandle,
+    nodes: Vec<String>,
+    source_id: Option<String>,
+    custom_url: Option<String>,
+    download_only: Option<bool>,
+    max_duration_ms: Option<u64>,
+    max_bytes: Option<u64>,
+    max_total_bytes: Option<u64>,
+    run_id: Option<u64>,
+    batch_id: Option<String>,
+) -> Result<probe::BandwidthBatchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = probe::BandwidthTestConfig::for_source(
+            source_id.as_deref(),
+            custom_url.as_deref(),
+            download_only.unwrap_or(true),
+        )?;
+        let (endpoint, slots) = with_profile(&app, |session| {
+            if !session.book.is_connected() {
+                return Err(i18n::tr(i18n::Key::BandwidthTestNotConnected).to_string());
+            }
+            let endpoint = ProfileBook::controller_of(&mut session.runtime);
+            let slots = session.book.node_probe_slots();
+            match (endpoint, slots.is_empty()) {
+                (Some(endpoint), false) => Ok((endpoint, slots)),
+                _ => Err(i18n::tr(i18n::Key::BandwidthTestNoProbe).to_string()),
+            }
+        })?;
+        let config = probe::BandwidthTestConfig {
+            max_duration: std::time::Duration::from_millis(
+                max_duration_ms.unwrap_or(probe::DEFAULT_BATCH_BANDWIDTH_MAX_DURATION_MS),
+            ),
+            max_bytes: max_bytes.unwrap_or(probe::DEFAULT_BATCH_BANDWIDTH_MAX_BYTES),
+            run_id,
+            test_id: batch_id.clone(),
+            node: None,
+            ..source
+        };
+        let total_cap = max_total_bytes.unwrap_or(probe::DEFAULT_BATCH_BANDWIDTH_TOTAL_MAX_BYTES);
+        let cancel = probe::begin_bandwidth_batch(batch_id.as_deref());
+        struct BatchCancelGuard(std::sync::Arc<AtomicBool>);
+        impl Drop for BatchCancelGuard {
+            fn drop(&mut self) {
+                probe::end_bandwidth_batch(&self.0);
+            }
+        }
+        let _guard = BatchCancelGuard(std::sync::Arc::clone(&cancel));
+        let mut on_progress = |progress: &probe::BandwidthBatchProgress| {
+            let _ = app.emit("bandwidth-batch-progress", progress);
+        };
+        probe::run_bandwidth_test_batch(
+            probe::shared_probe_pool(),
+            &endpoint,
+            &slots,
+            &nodes,
+            &config,
+            total_cap,
+            batch_id,
+            &cancel,
+            &mut on_progress,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn cancel_bandwidth_test_batch(batch_id: Option<String>) -> bool {
+    probe::cancel_bandwidth_batch(batch_id.as_deref())
+}
+
 /// DNS / IPv6 / WebRTC leak test (R2, R7.5), measured on every platform
 /// through the mixed port. `webrtc_candidates` are the STUN addresses the
 /// WebView gathered (`None` without `RTCPeerConnection`); only the desktop
@@ -4344,6 +4441,7 @@ fn auto_test_after_refresh(app: &AppHandle, id: &str) {
                 results.push(nodes::NodeDelay {
                     name: event.node.clone(),
                     delay_ms: if event.failed { None } else { event.delay },
+                    delay_kind: if event.failed { None } else { event.delay_kind },
                 });
                 let _ = events.emit("node-test", event);
             },
@@ -4991,12 +5089,12 @@ fn apply_manual_backup(
         }
     }
     if let Some(wifi_store) = app.try_state::<WifiSceneStore>() {
-        let (connected, mode) = current_connection_and_mode(&app);
+        let scene_state = current_scene_state(&app);
         let (effect, status) = {
             let mut rt = lock_mutex(&wifi_store.runtime);
             let effect = rt
                 .machine
-                .update_settings(shell_after.wifi_scene.clone(), connected, &mode);
+                .update_settings_state(shell_after.wifi_scene.clone(), &scene_state);
             (effect, rt.machine.status())
         };
         apply_wifi_scene_effect(&app, effect);
@@ -5004,7 +5102,7 @@ fn apply_manual_backup(
     }
     #[cfg(target_os = "ios")]
     if !shell_after.wifi_scene.enabled
-        || shell_after.wifi_scene.trusted_ssids.is_empty()
+        || ios_vpn::ios_on_demand_ssids(&shell_after.wifi_scene).is_empty()
         || ios_vpn::engine_states()
             .ok()
             .is_some_and(|rows| rows.iter().any(|row| row.connected))
@@ -8737,15 +8835,24 @@ fn wifi_scene_needs_fast_poll(app: &AppHandle) -> bool {
         .is_some_and(|store| lock_mutex(&store.runtime).machine.has_pending_transition())
 }
 
-fn current_connection_and_mode(app: &AppHandle) -> (bool, String) {
+fn current_scene_state(app: &AppHandle) -> wifi_scene::SceneCurrentState {
     with_profile(app, |session| {
-        let connected = session.book.is_connected();
-        let mode = session
-            .book
-            .snapshot()
-            .mode
-            .unwrap_or_else(|| "rule".to_string());
-        (connected, mode)
+        let is_connected = session.book.is_connected();
+        let snap = session.book.snapshot();
+        let mode = snap.mode.unwrap_or_else(|| "rule".to_string());
+        let active_profile_id = snap.active_id;
+        let mut selected_nodes = std::collections::BTreeMap::new();
+        for group in &snap.node_catalog {
+            if !group.now.is_empty() {
+                selected_nodes.insert(group.name.clone(), group.now.clone());
+            }
+        }
+        wifi_scene::SceneCurrentState {
+            is_connected,
+            mode,
+            active_profile_id,
+            selected_nodes,
+        }
     })
 }
 
@@ -8794,8 +8901,11 @@ pub(crate) fn wifi_scene_status_snapshot(app: &AppHandle) -> wifi_scene::WifiSce
         // Side-effect-free display refresh: never advances state transitions or
         // discards WifiSceneEffect during a read-only status query.
         let mut rt = lock_mutex(&store.runtime);
-        rt.machine
-            .record_probe_for_display(probe.ssid.as_deref(), probe.permission);
+        rt.machine.record_probe_network_for_display(
+            probe.ssid.as_deref(),
+            probe.network_kind,
+            probe.permission,
+        );
         return rt.machine.status();
     }
     lock_mutex(&store.runtime).machine.status()
@@ -8825,11 +8935,11 @@ pub(crate) fn update_wifi_scene_settings(
         wifi_scene::stop_android_monitor();
     }
 
-    let (connected, mode) = current_connection_and_mode(app);
+    let scene_state = current_scene_state(app);
     let (effect, status) = {
         let store = app.state::<WifiSceneStore>();
         let mut rt = lock_mutex(&store.runtime);
-        let effect = rt.machine.update_settings(normalized, connected, &mode);
+        let effect = rt.machine.update_settings_state(normalized, &scene_state);
         (effect, rt.machine.status())
     };
     apply_wifi_scene_effect(app, effect);
@@ -8860,19 +8970,18 @@ fn handle_observed_wifi_scene(
         return;
     };
     wifi_trace!("sample received order={order} handle={network} resolved={} permission={permission:?} profile lock begin", ssid.is_some());
-    let (connected, mode) = current_connection_and_mode(app);
-    wifi_trace!("sample profile read order={order} connected={connected}");
+    let scene_state = current_scene_state(app);
+    wifi_trace!("sample profile read order={order} connected={}", scene_state.is_connected);
     let (effect, status, should_spawn_debouncer) = {
         let mut rt = lock_mutex(&store.runtime);
         take_android_wifi_override(&mut rt.machine);
-        let effect = rt.machine.observe_android(
+        let effect = rt.machine.observe_android_state(
             order,
             network,
             ssid,
             permission,
             std::time::Instant::now(),
-            connected,
-            &mode,
+            &scene_state,
         );
         let spawn = if rt.machine.has_pending_transition() && !rt.debounce_running {
             rt.debounce_running = true;
@@ -8914,13 +9023,13 @@ fn handle_observed_wifi_scene(
                 continue;
             }
             wifi_trace!("debounce due profile lock begin");
-            let (connected, mode) = current_connection_and_mode(&handle);
+            let scene_state = current_scene_state(&handle);
             let (effect, status, keep_looping) = {
                 let mut rt = lock_mutex(&store.runtime);
                 take_android_wifi_override(&mut rt.machine);
                 let effect = rt
                     .machine
-                    .poll_debounce(std::time::Instant::now(), connected, &mode);
+                    .poll_debounce_state(std::time::Instant::now(), &scene_state);
                 rt.machine.trace_transition("poll", &effect);
                 let more = rt.machine.has_pending_transition();
                 if !more {
@@ -8946,20 +9055,20 @@ fn poll_desktop_wifi_scene(app: &AppHandle) {
     let Some(store) = app.try_state::<WifiSceneStore>() else {
         return;
     };
-    let (connected, mode) = current_connection_and_mode(app);
+    let scene_state = current_scene_state(app);
     let (effect, status) = {
         let mut rt = lock_mutex(&store.runtime);
-        let mut effect = rt.machine.observe(
+        let mut effect = rt.machine.observe_state(
             probe.ssid.as_deref(),
+            probe.network_kind,
             probe.permission,
             std::time::Instant::now(),
-            connected,
-            &mode,
+            &scene_state,
         );
         if effect == wifi_scene::WifiSceneEffect::None {
             effect = rt
                 .machine
-                .poll_debounce(std::time::Instant::now(), connected, &mode);
+                .poll_debounce_state(std::time::Instant::now(), &scene_state);
         }
         (effect, rt.machine.status())
     };
@@ -9010,6 +9119,54 @@ fn apply_wifi_scene_effect(app: &AppHandle, effect: wifi_scene::WifiSceneEffect)
                 snap
             });
             refresh_tray(app, &snapshot);
+            publish_android(app);
+            let _ = app.emit("profile-changed", snapshot);
+        }
+        wifi_scene::WifiSceneEffect::ApplyScene {
+            reconnect,
+            profile_id,
+            mode,
+            node_selections,
+            reason,
+        } => {
+            if profile_id.is_some() {
+                cancel_active_node_test(app);
+            }
+            let client = subscription_client(app);
+            let snapshot = with_session(app, |session| {
+                let ProfileSession {
+                    book,
+                    runtime,
+                    proxy,
+                    tun,
+                    vpn,
+                } = session;
+                book.record_info_log(&reason);
+                if let Some(ref pid) = profile_id {
+                    if pid == custom_nodes::CUSTOM_PROFILE_ID {
+                        let _ = book.use_custom_profile(runtime);
+                    } else {
+                        book.enable(pid, &client, runtime);
+                    }
+                    book.apply_release(proxy, tun, vpn);
+                    book.rearm_kill_switch_if_due(tun);
+                    book.reconcile_system_proxy(proxy);
+                }
+                if reconnect && !book.is_connected() {
+                    let _ = book.connect(runtime, proxy, tun, vpn);
+                }
+                if let Some(ref target_mode) = mode {
+                    if book.is_connected() {
+                        let _ = book.set_outbound_mode(target_mode, runtime);
+                    }
+                }
+                for sel in &node_selections {
+                    let _ = book.select_node(&sel.group, &sel.node, runtime);
+                }
+                book.snapshot()
+            });
+            refresh_tray(app, &snapshot);
+            sync_ios_shortcuts_index(&snapshot);
             publish_android(app);
             let _ = app.emit("profile-changed", snapshot);
         }
@@ -9170,12 +9327,12 @@ fn apply_remote_sync_backup(
         }
     }
     if let Some(wifi_store) = app.try_state::<WifiSceneStore>() {
-        let (connected, mode) = current_connection_and_mode(app);
+        let scene_state = current_scene_state(app);
         let (effect, status) = {
             let mut rt = lock_mutex(&wifi_store.runtime);
             let effect = rt
                 .machine
-                .update_settings(shell_after.wifi_scene.clone(), connected, &mode);
+                .update_settings_state(shell_after.wifi_scene.clone(), &scene_state);
             (effect, rt.machine.status())
         };
         apply_wifi_scene_effect(app, effect);
@@ -9183,7 +9340,7 @@ fn apply_remote_sync_backup(
     }
     #[cfg(target_os = "ios")]
     if !shell_after.wifi_scene.enabled
-        || shell_after.wifi_scene.trusted_ssids.is_empty()
+        || ios_vpn::ios_on_demand_ssids(&shell_after.wifi_scene).is_empty()
         || ios_vpn::engine_states()
             .ok()
             .is_some_and(|rows| rows.iter().any(|row| row.connected))
@@ -9864,6 +10021,8 @@ pub fn run() {
             cancel_service_probe,
             bandwidth_test,
             cancel_bandwidth_test,
+            bandwidth_test_batch,
+            cancel_bandwidth_test_batch,
             leak_test,
             kill_switch_status,
             set_kill_switch,
@@ -11095,10 +11254,10 @@ rules:
         book.save_profile_content(&profile_id, &old_yaml("SG", "US"), &mut save_kernel);
 
         let mut finish_kernel = ProcessRuntime::new(dir.path());
-        finish_kernel.attach_test_controller(plan.endpoint.clone(), nodes::RuntimeCatalog::default(), 88);
+        finish_kernel.attach_test_controller(plan.endpoint.clone().unwrap(), nodes::RuntimeCatalog::default(), 88);
         let stale = vec![
-            nodes::NodeDelay { name: "HK".into(), delay_ms: Some(31) },
-            nodes::NodeDelay { name: "JP".into(), delay_ms: Some(47) },
+            nodes::NodeDelay::http("HK", Some(31)),
+            nodes::NodeDelay::http("JP", Some(47)),
         ];
         assert!(
             !book.finish_node_test(&plan, Ok(stale), &mut finish_kernel, None),
@@ -11459,6 +11618,8 @@ rules:
             "restore_all_disabled_rules",
             "read_system_clipboard",
             "list_desktop_installed_apps",
+            "bandwidth_test_batch",
+            "cancel_bandwidth_test_batch",
             "list_snapshots",
             "snapshot_diff",
             "rollback_snapshot",

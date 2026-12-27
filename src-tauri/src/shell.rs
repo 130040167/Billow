@@ -13,6 +13,8 @@ pub const MAX_FAVORITE_GROUPS: usize = 200;
 pub const MAX_FAVORITE_NODES_PER_GROUP: usize = 200;
 pub const MAX_HOME_PINNED_GROUPS: usize = 64;
 pub const MAX_TRUSTED_SSIDS: usize = 100;
+pub const MAX_SCENE_RULES: usize = 64;
+pub const MAX_SCENE_NODE_SELECTIONS: usize = 16;
 pub const DEFAULT_SYNC_INTERVAL_MINS: u32 = 15;
 pub const DEFAULT_SYNC_MAX_REMOTE: u32 = 10;
 
@@ -24,25 +26,224 @@ pub enum WifiSceneAction {
     Disconnect,
 }
 
+/// Active physical network transport reported by platform probes (R11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneNetworkKind {
+    #[default]
+    Unknown,
+    Wifi,
+    Cellular,
+    Wired,
+    None,
+}
+
+/// Trigger condition of a scene rule (R11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneConditionKind {
+    #[default]
+    WifiSsid,
+    Cellular,
+    Wired,
+    DefaultFallback,
+}
+
+/// Group -> node selection action within a scene rule (R11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SceneNodeSelection {
+    pub group: String,
+    pub node: String,
+}
+
+/// Actions executed when a scene rule matches (R11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SceneRuleActions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_selections: Vec<SceneNodeSelection>,
+    #[serde(default)]
+    pub disconnect: bool,
+}
+
+impl SceneRuleActions {
+    pub fn normalized(mut self) -> Self {
+        self.profile_id = self
+            .profile_id
+            .map(|raw| clean_field(&raw, 128, true))
+            .filter(|id| !id.is_empty());
+        self.mode = self
+            .mode
+            .map(|raw| raw.trim().to_ascii_lowercase())
+            .filter(|mode| matches!(mode.as_str(), "rule" | "global" | "direct"));
+        let mut seen_groups = std::collections::HashSet::new();
+        let mut clean_selections = Vec::new();
+        for item in self.node_selections {
+            let group = clean_field(&item.group, 128, false);
+            let node = clean_field(&item.node, 256, false);
+            if group.trim().is_empty() || node.trim().is_empty() {
+                continue;
+            }
+            if seen_groups.insert(group.clone()) {
+                clean_selections.push(SceneNodeSelection { group, node });
+                if clean_selections.len() >= MAX_SCENE_NODE_SELECTIONS {
+                    break;
+                }
+            }
+        }
+        self.node_selections = clean_selections;
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.disconnect
+            && self.profile_id.is_none()
+            && self.mode.is_none()
+            && self.node_selections.is_empty()
+    }
+}
+
+/// One ordered network-scene automation rule (R11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SceneRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub condition: SceneConditionKind,
+    #[serde(default)]
+    pub ssids: Vec<String>,
+    pub actions: SceneRuleActions,
+}
+
+impl Default for SceneRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            enabled: true,
+            condition: SceneConditionKind::WifiSsid,
+            ssids: Vec::new(),
+            actions: SceneRuleActions::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct WifiSceneSettings {
     pub enabled: bool,
+    /// Legacy trusted SSIDs; kept for seamless migration & backward compatibility.
     pub trusted_ssids: Vec<String>,
+    /// Legacy action; kept for seamless migration & backward compatibility.
     pub action: WifiSceneAction,
+    /// Ordered multi-rule scene list evaluated top-to-bottom (R11).
+    #[serde(default)]
+    pub rules: Vec<SceneRule>,
+}
+
+fn clean_ssid_list(items: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    items
+        .into_iter()
+        .map(|raw| clean_field(&raw, 64, true))
+        .filter(|ssid| !ssid.is_empty() && seen.insert(ssid.clone()))
+        .take(MAX_TRUSTED_SSIDS)
+        .collect()
 }
 
 impl WifiSceneSettings {
     pub fn normalized(mut self) -> Self {
-        let mut seen = std::collections::HashSet::new();
-        self.trusted_ssids = self
-            .trusted_ssids
-            .into_iter()
-            .map(|raw| clean_field(&raw, 64, true))
-            .filter(|ssid| !ssid.is_empty() && seen.insert(ssid.clone()))
-            .take(MAX_TRUSTED_SSIDS)
-            .collect();
+        self.trusted_ssids = clean_ssid_list(self.trusted_ssids);
+
+        // Seamless migration: legacy `trusted_ssids` + `action` with no `rules`
+        // converts into an equivalent ordered `WifiSsid` scene rule (R11).
+        if self.rules.is_empty() && !self.trusted_ssids.is_empty() {
+            let actions = match self.action {
+                WifiSceneAction::Direct => SceneRuleActions {
+                    mode: Some("direct".to_string()),
+                    ..Default::default()
+                },
+                WifiSceneAction::Disconnect => SceneRuleActions {
+                    disconnect: true,
+                    ..Default::default()
+                },
+            };
+            self.rules.push(SceneRule {
+                id: "legacy-trusted-wifi".to_string(),
+                name: "信任 Wi-Fi".to_string(),
+                enabled: true,
+                condition: SceneConditionKind::WifiSsid,
+                ssids: self.trusted_ssids.clone(),
+                actions,
+            });
+        }
+
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut clean_rules = Vec::new();
+        for (idx, mut rule) in self.rules.into_iter().take(MAX_SCENE_RULES).enumerate() {
+            let mut id = clean_field(&rule.id, 64, true);
+            if id.is_empty() || !seen_ids.insert(id.clone()) {
+                let mut seq = idx + 1;
+                loop {
+                    let candidate = format!("rule-{seq}");
+                    if seen_ids.insert(candidate.clone()) {
+                        id = candidate;
+                        break;
+                    }
+                    seq += 1;
+                }
+            }
+            rule.id = id;
+            rule.name = clean_field(&rule.name, 64, true);
+            rule.ssids = if rule.condition == SceneConditionKind::WifiSsid {
+                clean_ssid_list(rule.ssids)
+            } else {
+                Vec::new()
+            };
+            rule.actions = rule.actions.normalized();
+            clean_rules.push(rule);
+        }
+        self.rules = clean_rules;
+
+        // Keep legacy `trusted_ssids` mirrored from enabled Wi-Fi rules when rules exist
+        // so legacy readers and iOS status views remain consistent.
+        if !self.rules.is_empty() {
+            let mut mirrored = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for rule in &self.rules {
+                if !rule.enabled || rule.condition != SceneConditionKind::WifiSsid {
+                    continue;
+                }
+                for ssid in &rule.ssids {
+                    if seen.insert(ssid.clone()) {
+                        mirrored.push(ssid.clone());
+                        if mirrored.len() >= MAX_TRUSTED_SSIDS {
+                            break;
+                        }
+                    }
+                }
+                if mirrored.len() >= MAX_TRUSTED_SSIDS {
+                    break;
+                }
+            }
+            self.trusted_ssids = mirrored;
+        }
         self
+    }
+
+    #[allow(dead_code)]
+    pub fn has_any_enabled_rule(&self) -> bool {
+        self.rules.iter().any(|rule| {
+            rule.enabled
+                && !rule.actions.is_empty()
+                && (rule.condition != SceneConditionKind::WifiSsid || !rule.ssids.is_empty())
+        })
     }
 }
 
@@ -604,6 +805,7 @@ mod tests {
                 enabled: true,
                 trusted_ssids: vec!["HomeWiFi".to_string()],
                 action: WifiSceneAction::Disconnect,
+                ..Default::default()
             },
             webdav_auto_sync: true,
             webdav_sync_interval_mins: 30,
@@ -846,6 +1048,7 @@ mod tests {
             enabled: true,
             trusted_ssids: vec![" Home ".into(), "Home".into(), "".into()],
             action: WifiSceneAction::Disconnect,
+            ..Default::default()
         };
         raw.webdav_auto_sync = true;
         raw.webdav_sync_interval_mins = 99; // invalid -> fallback 15
@@ -919,5 +1122,71 @@ mod tests {
         let cleared = legacy_backup.apply(&enabled);
         assert!(!cleared.exit_ip_details && !cleared.insecure_node_marks);
         assert!(!cleared.traffic_insights && !cleared.home_today_usage);
+    }
+
+    #[test]
+    fn wifi_scene_migrates_legacy_trusted_ssids_and_normalizes_multi_rules() {
+        // Legacy JSON without `rules` migrates seamlessly.
+        let legacy: WifiSceneSettings = serde_json::from_str::<WifiSceneSettings>(
+            r#"{"enabled":true,"trusted_ssids":[" Home ","Home"],"action":"direct"}"#,
+        )
+        .unwrap()
+        .normalized();
+        assert_eq!(legacy.rules.len(), 1);
+        assert_eq!(legacy.rules[0].id, "legacy-trusted-wifi");
+        assert_eq!(legacy.rules[0].condition, SceneConditionKind::WifiSsid);
+        assert_eq!(legacy.rules[0].ssids, vec!["Home"]);
+        assert_eq!(legacy.rules[0].actions.mode.as_deref(), Some("direct"));
+        assert!(!legacy.rules[0].actions.disconnect);
+
+        // Multi-rule normalization cleans modes, strips SSIDs on non-Wi-Fi rules, dedups IDs.
+        let multi = WifiSceneSettings {
+            enabled: true,
+            trusted_ssids: vec![],
+            action: WifiSceneAction::Direct,
+            rules: vec![
+                SceneRule {
+                    id: "".into(),
+                    name: "  Office  ".into(),
+                    enabled: true,
+                    condition: SceneConditionKind::WifiSsid,
+                    ssids: vec!["Corp".into(), "Corp".into(), " ".into()],
+                    actions: SceneRuleActions {
+                        profile_id: Some(" p-work ".into()),
+                        mode: Some("RULE".into()),
+                        node_selections: vec![
+                            SceneNodeSelection { group: "Proxy".into(), node: "SG-01".into() },
+                            SceneNodeSelection { group: "Proxy".into(), node: "US-01".into() },
+                        ],
+                        disconnect: false,
+                    },
+                },
+                SceneRule {
+                    id: "rule-1".into(),
+                    name: "Mobile".into(),
+                    enabled: true,
+                    condition: SceneConditionKind::Cellular,
+                    ssids: vec!["ShouldBeStripped".into()],
+                    actions: SceneRuleActions {
+                        mode: Some("invalid-mode".into()),
+                        disconnect: true,
+                        ..Default::default()
+                    },
+                },
+            ],
+        }
+        .normalized();
+        assert_eq!(multi.rules.len(), 2);
+        assert_eq!(multi.rules[0].id, "rule-1");
+        assert_eq!(multi.rules[0].name, "Office");
+        assert_eq!(multi.rules[0].ssids, vec!["Corp"]);
+        assert_eq!(multi.rules[0].actions.profile_id.as_deref(), Some("p-work"));
+        assert_eq!(multi.rules[0].actions.mode.as_deref(), Some("rule"));
+        assert_eq!(multi.rules[0].actions.node_selections.len(), 1);
+        assert_eq!(multi.rules[1].id, "rule-2");
+        assert!(multi.rules[1].ssids.is_empty());
+        assert_eq!(multi.rules[1].actions.mode, None);
+        assert!(multi.rules[1].actions.disconnect);
+        assert_eq!(multi.trusted_ssids, vec!["Corp"]);
     }
 }

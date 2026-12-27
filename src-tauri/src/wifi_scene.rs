@@ -14,12 +14,16 @@
 
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{self, Key};
-use crate::shell::{WifiSceneAction, WifiSceneSettings};
+use crate::shell::{
+    SceneConditionKind, SceneNetworkKind, SceneNodeSelection, SceneRule, SceneRuleActions,
+    WifiSceneAction, WifiSceneSettings,
+};
 
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_secs(3);
 
@@ -63,13 +67,37 @@ impl PermissionState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiProbe {
     pub ssid: Option<String>,
+    pub network_kind: SceneNetworkKind,
     pub permission: PermissionState,
+}
+
+/// Live profile/proxy state passed into the scene engine so rules can switch
+/// profiles, modes and group node selections and restore them on leave (R11).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SceneCurrentState {
+    pub is_connected: bool,
+    pub mode: String,
+    pub active_profile_id: Option<String>,
+    pub selected_nodes: BTreeMap<String, String>,
+}
+
+impl SceneCurrentState {
+    pub fn simple(is_connected: bool, mode: &str) -> Self {
+        Self {
+            is_connected,
+            mode: mode.to_string(),
+            active_profile_id: None,
+            selected_nodes: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreTrustState {
     pub was_connected: bool,
     pub mode: String,
+    pub active_profile_id: Option<String>,
+    pub selected_nodes: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +106,79 @@ pub enum WifiSceneEffect {
     SwitchMode { mode: String, reason: String },
     Disconnect { reason: String },
     Reconnect { mode: Option<String>, reason: String },
+    /// Composite scene application or restoration (profile / reconnect / mode / group nodes) (R11).
+    ApplyScene {
+        reconnect: bool,
+        profile_id: Option<String>,
+        mode: Option<String>,
+        node_selections: Vec<SceneNodeSelection>,
+        reason: String,
+    },
+}
+
+/// Platform capability boundary exposed to the UI so iOS background limits are
+/// surfaced transparently alongside desktop/Android full rule support (R11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WifiSceneCapabilities {
+    pub conditions: Vec<SceneConditionKind>,
+    pub background_full_actions: bool,
+    pub background_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limitation_note: Option<String>,
+}
+
+impl Default for WifiSceneCapabilities {
+    fn default() -> Self {
+        Self::for_platform(platform_mode_str())
+    }
+}
+
+impl WifiSceneCapabilities {
+    pub fn for_platform(platform_mode: &str) -> Self {
+        match platform_mode {
+            "ios_on_demand" => Self {
+                conditions: vec![
+                    SceneConditionKind::WifiSsid,
+                    SceneConditionKind::Cellular,
+                    SceneConditionKind::DefaultFallback,
+                ],
+                background_full_actions: false,
+                background_actions: vec!["disconnect".to_string()],
+                limitation_note: Some(crate::ios_vpn::IOS_SCENE_CAPABILITY_NOTE.to_string()),
+            },
+            "android" => Self {
+                conditions: vec![
+                    SceneConditionKind::WifiSsid,
+                    SceneConditionKind::Cellular,
+                    SceneConditionKind::DefaultFallback,
+                ],
+                background_full_actions: true,
+                background_actions: vec![
+                    "profile".to_string(),
+                    "mode".to_string(),
+                    "node".to_string(),
+                    "disconnect".to_string(),
+                ],
+                limitation_note: None,
+            },
+            _ => Self {
+                conditions: vec![
+                    SceneConditionKind::WifiSsid,
+                    SceneConditionKind::Wired,
+                    SceneConditionKind::DefaultFallback,
+                ],
+                background_full_actions: true,
+                background_actions: vec![
+                    "profile".to_string(),
+                    "mode".to_string(),
+                    "node".to_string(),
+                    "disconnect".to_string(),
+                ],
+                limitation_note: None,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,13 +187,38 @@ pub struct WifiSceneStatus {
     pub trusted_ssids: Vec<String>,
     pub action: WifiSceneAction,
     #[serde(default)]
+    pub rules: Vec<SceneRule>,
+    #[serde(default)]
     pub current_ssid: Option<String>,
+    #[serde(default)]
+    pub current_network_kind: SceneNetworkKind,
     pub permission: PermissionState,
     pub active: bool,
     #[serde(default)]
     pub active_ssid: Option<String>,
+    #[serde(default)]
+    pub active_rule_id: Option<String>,
+    #[serde(default)]
+    pub active_rule_name: Option<String>,
     pub overridden: bool,
     pub platform_mode: String,
+    #[serde(default)]
+    pub capabilities: WifiSceneCapabilities,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NetworkSample {
+    ssid: Option<String>,
+    network_kind: SceneNetworkKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EngagedScene {
+    rule_id: String,
+    rule_name: String,
+    network_key: String,
+    ssid: Option<String>,
+    actions: SceneRuleActions,
 }
 
 pub fn platform_mode_str() -> &'static str {
@@ -137,12 +263,14 @@ pub struct WifiSceneMachine {
     debounce: Duration,
     permission: PermissionState,
     raw_ssid: Option<String>,
-    pending_ssid: Option<Option<String>>,
+    raw_network_kind: SceneNetworkKind,
+    pending_sample: Option<NetworkSample>,
     pending_since: Option<Instant>,
     stable_ssid: Option<String>,
-    engaged_ssid: Option<String>,
+    stable_network_kind: SceneNetworkKind,
+    engaged: Option<EngagedScene>,
     pre_trust: Option<PreTrustState>,
-    manually_overridden_for_ssid: Option<String>,
+    manually_overridden_key: Option<String>,
     pending_tile_override: Option<i64>,
     #[cfg(any(target_os = "android", test))]
     event_order: i64,
@@ -158,10 +286,11 @@ impl WifiSceneMachine {
             WifiSceneEffect::Disconnect { .. } => "Disconnect",
             WifiSceneEffect::Reconnect { .. } => "Reconnect",
             WifiSceneEffect::SwitchMode { .. } => "SwitchMode",
+            WifiSceneEffect::ApplyScene { .. } => "ApplyScene",
         };
         wifi_trace!("{stage} order={} handle={} override={:?} manual={} debounce={} effect={action}",
             self.event_order, self.wifi_handle, self.pending_tile_override,
-            self.manually_overridden_for_ssid.is_some(), self.has_pending_transition());
+            self.manually_overridden_key.is_some(), self.has_pending_transition());
     }
 
     pub fn new(settings: WifiSceneSettings) -> Self {
@@ -178,12 +307,14 @@ impl WifiSceneMachine {
                 PermissionState::Unknown
             },
             raw_ssid: None,
-            pending_ssid: None,
+            raw_network_kind: SceneNetworkKind::Unknown,
+            pending_sample: None,
             pending_since: None,
             stable_ssid: None,
-            engaged_ssid: None,
+            stable_network_kind: SceneNetworkKind::Unknown,
+            engaged: None,
             pre_trust: None,
-            manually_overridden_for_ssid: None,
+            manually_overridden_key: None,
             pending_tile_override: None,
             #[cfg(any(target_os = "android", test))]
             event_order: 0,
@@ -201,7 +332,7 @@ impl WifiSceneMachine {
     }
 
     pub fn has_pending_transition(&self) -> bool {
-        self.pending_ssid.is_some()
+        self.pending_sample.is_some()
     }
 
     /// Returns how much time remains before the currently pending SSID transition
@@ -215,67 +346,113 @@ impl WifiSceneMachine {
     /// queries without advancing debounce timers or mutating automation state.
     pub fn record_probe_for_display(&mut self, ssid: Option<&str>, permission: PermissionState) {
         let clean = sanitize_ssid(ssid);
+        let kind = if clean.is_some() {
+            SceneNetworkKind::Wifi
+        } else {
+            SceneNetworkKind::Unknown
+        };
+        self.record_probe_network_for_display(clean.as_deref(), kind, permission);
+    }
+
+    pub fn record_probe_network_for_display(
+        &mut self,
+        ssid: Option<&str>,
+        network_kind: SceneNetworkKind,
+        permission: PermissionState,
+    ) {
+        let clean = sanitize_ssid(ssid);
         self.permission = permission;
         if permission != PermissionState::Granted && clean.is_none() {
             self.raw_ssid = None;
+            self.raw_network_kind = SceneNetworkKind::Unknown;
         } else {
+            self.raw_network_kind = if clean.is_some() {
+                SceneNetworkKind::Wifi
+            } else {
+                network_kind
+            };
             self.raw_ssid = clean;
         }
     }
 
     pub fn status(&self) -> WifiSceneStatus {
         let current_ssid = self.stable_ssid.clone().or_else(|| self.raw_ssid.clone());
-        let active = self.settings.enabled
-            && self.engaged_ssid.is_some()
-            && self.manually_overridden_for_ssid.as_deref() != self.engaged_ssid.as_deref();
+        let current_network_kind = if current_ssid.is_some() {
+            SceneNetworkKind::Wifi
+        } else if self.stable_network_kind != SceneNetworkKind::Unknown {
+            self.stable_network_kind
+        } else {
+            self.raw_network_kind
+        };
+        let engaged = self.engaged.as_ref();
         let overridden = self.settings.enabled
-            && self.engaged_ssid.is_some()
-            && self.manually_overridden_for_ssid.as_deref() == self.engaged_ssid.as_deref();
+            && engaged.is_some_and(|e| self.manually_overridden_key.as_deref() == Some(e.network_key.as_str()));
+        let active = self.settings.enabled && engaged.is_some() && !overridden;
+        let platform_mode = platform_mode_str().to_string();
         WifiSceneStatus {
             enabled: self.settings.enabled,
             trusted_ssids: self.settings.trusted_ssids.clone(),
             action: self.settings.action,
+            rules: self.settings.rules.clone(),
             current_ssid,
+            current_network_kind,
             permission: self.permission,
             active,
-            active_ssid: if active { self.engaged_ssid.clone() } else { None },
+            active_ssid: if active { engaged.and_then(|e| e.ssid.clone()) } else { None },
+            active_rule_id: if active { engaged.map(|e| e.rule_id.clone()) } else { None },
+            active_rule_name: if active {
+                engaged.map(|e| e.rule_name.clone()).filter(|n| !n.is_empty())
+            } else {
+                None
+            },
             overridden,
-            platform_mode: platform_mode_str().to_string(),
+            capabilities: WifiSceneCapabilities::for_platform(&platform_mode),
+            platform_mode,
         }
     }
 
     /// Updates automation settings and reconciles immediately against the
-    /// already-stable SSID (without waiting another debounce window).
+    /// already-stable network context (without waiting another debounce window).
     pub fn update_settings(
         &mut self,
         settings: WifiSceneSettings,
         is_connected: bool,
         current_mode: &str,
     ) -> WifiSceneEffect {
-        let prev_action = self.settings.action;
+        self.update_settings_state(settings, &SceneCurrentState::simple(is_connected, current_mode))
+    }
+
+    pub fn update_settings_state(
+        &mut self,
+        settings: WifiSceneSettings,
+        state: &SceneCurrentState,
+    ) -> WifiSceneEffect {
+        let prev_rules = self.settings.rules.clone();
         self.settings = settings.normalized();
         if !self.settings.enabled {
             self.pending_tile_override = None;
-            self.engaged_ssid = None;
+            self.engaged = None;
             self.pre_trust = None;
-            self.manually_overridden_for_ssid = None;
-            self.pending_ssid = None;
+            self.manually_overridden_key = None;
+            self.pending_sample = None;
             self.pending_since = None;
             return WifiSceneEffect::None;
         }
         #[cfg(any(target_os = "android", test))]
-        if self.wifi_handle != 0 && self.raw_ssid.is_none() {
+        if self.wifi_handle != 0 && self.raw_ssid.is_none() && self.stable_network_kind == SceneNetworkKind::Unknown {
             return WifiSceneEffect::None;
         }
-        if prev_action != self.settings.action && self.engaged_ssid.is_some() {
-            // Re-evaluate under the newly chosen action on the current SSID.
-            self.engaged_ssid = None;
-            self.manually_overridden_for_ssid = None;
+        if prev_rules != self.settings.rules && self.engaged.is_some() {
+            // Re-evaluate under the newly saved rules on the current network.
+            self.manually_overridden_key = None;
         }
-        if self.permission != PermissionState::Granted && self.stable_ssid.is_none() {
+        if self.permission != PermissionState::Granted
+            && self.stable_ssid.is_none()
+            && self.stable_network_kind == SceneNetworkKind::Unknown
+        {
             return WifiSceneEffect::None;
         }
-        self.reconcile(is_connected, current_mode)
+        self.reconcile(state)
     }
 
     /// Feeds a freshly observed `(ssid, permission)` sample into the debouncer
@@ -289,38 +466,77 @@ impl WifiSceneMachine {
         current_mode: &str,
     ) -> WifiSceneEffect {
         let clean = sanitize_ssid(ssid);
+        let network_kind = if clean.is_some() {
+            SceneNetworkKind::Wifi
+        } else {
+            SceneNetworkKind::Unknown
+        };
+        self.observe_state(
+            clean.as_deref(),
+            network_kind,
+            permission,
+            now,
+            &SceneCurrentState::simple(is_connected, current_mode),
+        )
+    }
+
+    pub fn observe_state(
+        &mut self,
+        ssid: Option<&str>,
+        network_kind: SceneNetworkKind,
+        permission: PermissionState,
+        now: Instant,
+        state: &SceneCurrentState,
+    ) -> WifiSceneEffect {
+        let clean = sanitize_ssid(ssid);
         self.permission = permission;
 
         // If the OS denied or restricted SSID reading and returned no SSID,
-        // keep the current proxy state completely untouched (R5 safety rule).
+        // keep the current proxy state completely untouched (R5/R11 safety rule).
         if permission != PermissionState::Granted && clean.is_none() {
             self.raw_ssid = None;
-            self.pending_ssid = None;
+            self.raw_network_kind = SceneNetworkKind::Unknown;
+            self.pending_sample = None;
             self.pending_since = None;
             return WifiSceneEffect::None;
         }
 
+        let effective_kind = if clean.is_some() {
+            SceneNetworkKind::Wifi
+        } else {
+            network_kind
+        };
         self.raw_ssid = clean.clone();
+        self.raw_network_kind = effective_kind;
 
-        if clean == self.stable_ssid {
+        let sample = NetworkSample {
+            ssid: clean,
+            network_kind: effective_kind,
+        };
+        let stable = NetworkSample {
+            ssid: self.stable_ssid.clone(),
+            network_kind: self.stable_network_kind,
+        };
+
+        if sample == stable {
             self.pending_tile_override = None;
-            self.pending_ssid = None;
+            self.pending_sample = None;
             self.pending_since = None;
             return WifiSceneEffect::None;
         }
 
-        if self.pending_ssid.as_ref() != Some(&clean) {
-            self.pending_ssid = Some(clean);
+        if self.pending_sample.as_ref() != Some(&sample) {
+            self.pending_sample = Some(sample);
             self.pending_since = Some(now);
             if self.debounce.is_zero() {
-                return self.commit_pending(is_connected, current_mode);
+                return self.commit_pending(state);
             }
             return WifiSceneEffect::None;
         }
 
         if let Some(since) = self.pending_since {
             if now.saturating_duration_since(since) >= self.debounce {
-                return self.commit_pending(is_connected, current_mode);
+                return self.commit_pending(state);
             }
         }
         WifiSceneEffect::None
@@ -333,21 +549,29 @@ impl WifiSceneMachine {
         is_connected: bool,
         current_mode: &str,
     ) -> WifiSceneEffect {
+        self.poll_debounce_state(now, &SceneCurrentState::simple(is_connected, current_mode))
+    }
+
+    pub fn poll_debounce_state(
+        &mut self,
+        now: Instant,
+        state: &SceneCurrentState,
+    ) -> WifiSceneEffect {
         let Some(since) = self.pending_since else {
             return WifiSceneEffect::None;
         };
         if now.saturating_duration_since(since) < self.debounce {
             return WifiSceneEffect::None;
         }
-        self.commit_pending(is_connected, current_mode)
+        self.commit_pending(state)
     }
 
-    /// Records that the user manually changed mode or connection state while
-    /// automation was engaged on the current trusted SSID. Automation will not
-    /// fight the user until leaving this SSID.
+    /// Records that the user manually changed mode, profile, node, or connection
+    /// state while automation was engaged. Automation will not fight the user
+    /// until leaving this network session.
     pub fn note_manual_override(&mut self) {
-        if let Some(ssid) = self.engaged_ssid.clone() {
-            self.manually_overridden_for_ssid = Some(ssid);
+        if let Some(engaged) = self.engaged.as_ref() {
+            self.manually_overridden_key = Some(engaged.network_key.clone());
             self.pre_trust = None;
         }
     }
@@ -363,7 +587,7 @@ impl WifiSceneMachine {
         }
         self.pending_tile_override = None;
         if self.wifi_handle != network {
-            self.pending_ssid = None;
+            self.pending_sample = None;
             self.pending_since = None;
         }
         if !self.settings.enabled || network == 0 {
@@ -381,6 +605,21 @@ impl WifiSceneMachine {
         &mut self, order: i64, network: i64, ssid: Option<&str>, permission: PermissionState,
         now: Instant, is_connected: bool, current_mode: &str,
     ) -> WifiSceneEffect {
+        self.observe_android_state(
+            order,
+            network,
+            ssid,
+            permission,
+            now,
+            &SceneCurrentState::simple(is_connected, current_mode),
+        )
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub fn observe_android_state(
+        &mut self, order: i64, network: i64, ssid: Option<&str>, permission: PermissionState,
+        now: Instant, state: &SceneCurrentState,
+    ) -> WifiSceneEffect {
         // Blocking JNI workers can arrive out of order after waiting for the session.
         if order <= self.event_order {
             return WifiSceneEffect::None;
@@ -391,8 +630,9 @@ impl WifiSceneMachine {
         if network == -1 {
             self.permission = permission;
             self.raw_ssid = None;
+            self.raw_network_kind = SceneNetworkKind::Unknown;
             if self.wifi_handle != 0 {
-                self.pending_ssid = None;
+                self.pending_sample = None;
                 self.pending_since = None;
             }
             return WifiSceneEffect::None;
@@ -402,136 +642,348 @@ impl WifiSceneMachine {
         }
         if self.wifi_handle != network {
             self.wifi_handle = network;
-            self.pending_ssid = None;
+            self.pending_sample = None;
             self.pending_since = None;
-            if self.manually_overridden_for_ssid.take().is_some() {
-                self.engaged_ssid = None;
+            if self.manually_overridden_key.take().is_some() {
+                self.engaged = None;
                 self.stable_ssid = None;
+                self.stable_network_kind = SceneNetworkKind::Unknown;
             }
         }
-        if network != 0 && sanitize_ssid(ssid).is_none() {
+        let clean = sanitize_ssid(ssid);
+        if network != 0 && clean.is_none() {
             // A redacted sample is not a departure, even with location permission.
             self.permission = permission;
             self.raw_ssid = None;
-            self.pending_ssid = None;
+            self.raw_network_kind = SceneNetworkKind::Unknown;
+            self.pending_sample = None;
             self.pending_since = None;
             return WifiSceneEffect::None;
         }
-        if self.pending_tile_override.is_some() && sanitize_ssid(ssid) == self.engaged_ssid {
+        if self.pending_tile_override.is_some()
+            && self.engaged.as_ref().and_then(|e| e.ssid.as_deref()) == clean.as_deref()
+            && clean.is_some()
+        {
             self.note_manual_override();
         }
-        self.observe(ssid, permission, now, is_connected, current_mode)
+        let network_kind = if clean.is_some() {
+            SceneNetworkKind::Wifi
+        } else if network == 0 && self.has_cellular_rule() && has_default_route() {
+            SceneNetworkKind::Cellular
+        } else {
+            SceneNetworkKind::Unknown
+        };
+        self.observe_state(clean.as_deref(), network_kind, permission, now, state)
     }
 
-    fn commit_pending(&mut self, is_connected: bool, current_mode: &str) -> WifiSceneEffect {
-        if let Some(next_ssid) = self.pending_ssid.take() {
+    #[cfg(any(target_os = "android", test))]
+    fn has_cellular_rule(&self) -> bool {
+        self.settings
+            .rules
+            .iter()
+            .any(|rule| rule.enabled && rule.condition == SceneConditionKind::Cellular)
+    }
+
+    fn commit_pending(&mut self, state: &SceneCurrentState) -> WifiSceneEffect {
+        if let Some(next_sample) = self.pending_sample.take() {
             self.pending_since = None;
-            self.stable_ssid = next_ssid;
-            if self.manually_overridden_for_ssid != self.stable_ssid {
-                self.manually_overridden_for_ssid = None;
+            self.stable_ssid = next_sample.ssid;
+            self.stable_network_kind = next_sample.network_kind;
+
+            let matched = self.match_rule();
+            let current_key = matched.as_ref().map(|(_, key)| key.as_str());
+            if self.manually_overridden_key.as_deref() != current_key {
+                self.manually_overridden_key = None;
             }
-            if self.pending_tile_override.take().is_some()
-                && self.stable_ssid.as_deref().is_some_and(|ssid| self.is_trusted(ssid))
-            {
-                self.engaged_ssid = self.stable_ssid.clone();
-                self.note_manual_override();
-                return WifiSceneEffect::None;
+            if self.pending_tile_override.take().is_some() {
+                if let Some((rule, key)) = matched {
+                    self.engaged = Some(EngagedScene {
+                        rule_id: rule.id.clone(),
+                        rule_name: rule.name.clone(),
+                        network_key: key,
+                        ssid: self.stable_ssid.clone(),
+                        actions: rule.actions.clone(),
+                    });
+                    self.note_manual_override();
+                    return WifiSceneEffect::None;
+                }
             }
-            return self.reconcile(is_connected, current_mode);
+            return self.reconcile(state);
         }
         WifiSceneEffect::None
     }
 
-    fn is_trusted(&self, ssid: &str) -> bool {
-        self.settings
-            .trusted_ssids
-            .iter()
-            .any(|candidate| candidate == ssid)
+    /// Evaluates enabled scene rules in list order and returns the first match
+    /// together with its session identity key (for manual-override scoping).
+    fn match_rule(&self) -> Option<(SceneRule, String)> {
+        let ssid = self.stable_ssid.as_deref();
+        let kind = self.stable_network_kind;
+        for rule in &self.settings.rules {
+            if !rule.enabled || rule.actions.is_empty() {
+                continue;
+            }
+            match rule.condition {
+                SceneConditionKind::WifiSsid => {
+                    if let Some(current) = ssid {
+                        if rule.ssids.iter().any(|candidate| candidate == current) {
+                            return Some((rule.clone(), format!("wifi:{current}")));
+                        }
+                    }
+                }
+                SceneConditionKind::Cellular => {
+                    if ssid.is_none() && kind == SceneNetworkKind::Cellular {
+                        return Some((rule.clone(), "cellular".to_string()));
+                    }
+                }
+                SceneConditionKind::Wired => {
+                    if ssid.is_none() && kind == SceneNetworkKind::Wired {
+                        return Some((rule.clone(), "wired".to_string()));
+                    }
+                }
+                SceneConditionKind::DefaultFallback => {
+                    if self.permission == PermissionState::Granted
+                        || ssid.is_some()
+                        || kind != SceneNetworkKind::Unknown
+                    {
+                        let key = match ssid {
+                            Some(s) => format!("fallback:wifi:{s}"),
+                            None => format!("fallback:{kind:?}"),
+                        };
+                        return Some((rule.clone(), key));
+                    }
+                }
+            }
+        }
+        None
     }
 
-    fn reconcile(&mut self, is_connected: bool, current_mode: &str) -> WifiSceneEffect {
+    fn rule_reason(rule: &SceneRule, ssid: Option<&str>) -> String {
+        let target = ssid
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!rule.name.is_empty()).then_some(rule.name.as_str()))
+            .unwrap_or_else(|| match rule.condition {
+                SceneConditionKind::WifiSsid => "Wi-Fi",
+                SceneConditionKind::Cellular => "蜂窝网络",
+                SceneConditionKind::Wired => "有线网络",
+                SceneConditionKind::DefaultFallback => "默认场景",
+            });
+        if rule.actions.disconnect {
+            return i18n::tr_args(Key::WifiSceneEnteredDisconnect, &[("ssid", target)]);
+        }
+        if rule.actions.profile_id.is_none()
+            && rule.actions.node_selections.is_empty()
+            && rule.actions.mode.as_deref() == Some("direct")
+        {
+            return i18n::tr_args(Key::WifiSceneEnteredDirect, &[("ssid", target)]);
+        }
+        format!("已应用网络场景「{target}」")
+    }
+
+    fn reconcile(&mut self, state: &SceneCurrentState) -> WifiSceneEffect {
         if !self.settings.enabled {
             return WifiSceneEffect::None;
         }
 
-        match self.stable_ssid.clone() {
-            Some(ssid) if self.is_trusted(&ssid) => {
-                if self.manually_overridden_for_ssid.as_deref() == Some(ssid.as_str()) {
+        match self.match_rule() {
+            Some((rule, network_key)) => {
+                if self.manually_overridden_key.as_deref() == Some(network_key.as_str()) {
                     return WifiSceneEffect::None;
                 }
-                if self.engaged_ssid.as_deref() == Some(ssid.as_str()) {
-                    return WifiSceneEffect::None;
+                if let Some(current) = self.engaged.as_ref() {
+                    if current.rule_id == rule.id
+                        && current.network_key == network_key
+                        && current.actions == rule.actions
+                    {
+                        return WifiSceneEffect::None;
+                    }
                 }
+                let previous_engaged = self.engaged.clone();
                 if self.pre_trust.is_none() {
                     self.pre_trust = Some(PreTrustState {
-                        was_connected: is_connected,
-                        mode: current_mode.to_string(),
+                        was_connected: state.is_connected,
+                        mode: state.mode.clone(),
+                        active_profile_id: state.active_profile_id.clone(),
+                        selected_nodes: state.selected_nodes.clone(),
                     });
                 }
-                self.engaged_ssid = Some(ssid.clone());
-                match self.settings.action {
-                    WifiSceneAction::Direct => {
-                        if is_connected && !current_mode.eq_ignore_ascii_case("direct") {
-                            WifiSceneEffect::SwitchMode {
-                                mode: "direct".to_string(),
-                                reason: i18n::tr_args(
-                                    Key::WifiSceneEnteredDirect,
-                                    &[("ssid", &ssid)],
-                                ),
-                            }
-                        } else {
-                            WifiSceneEffect::None
-                        }
+                self.engaged = Some(EngagedScene {
+                    rule_id: rule.id.clone(),
+                    rule_name: rule.name.clone(),
+                    network_key,
+                    ssid: self.stable_ssid.clone(),
+                    actions: rule.actions.clone(),
+                });
+                let reason = Self::rule_reason(&rule, self.stable_ssid.as_deref());
+
+                if rule.actions.disconnect {
+                    return if state.is_connected {
+                        WifiSceneEffect::Disconnect { reason }
+                    } else {
+                        WifiSceneEffect::None
+                    };
+                }
+
+                let pre = self.pre_trust.as_ref();
+                let reconnect = !state.is_connected && pre.is_some_and(|p| p.was_connected);
+
+                let desired_profile = rule.actions.profile_id.clone().or_else(|| {
+                    previous_engaged
+                        .as_ref()
+                        .and_then(|prev| prev.actions.profile_id.as_ref())
+                        .and_then(|_| pre.and_then(|p| p.active_profile_id.clone()))
+                });
+                let profile_id = desired_profile
+                    .filter(|target| state.active_profile_id.as_deref() != Some(target.as_str()));
+
+                let desired_mode = rule.actions.mode.clone().or_else(|| {
+                    previous_engaged
+                        .as_ref()
+                        .and_then(|prev| prev.actions.mode.as_ref())
+                        .and_then(|_| pre.map(|p| p.mode.clone()).filter(|m| !m.is_empty()))
+                });
+                let mode = desired_mode.filter(|target| {
+                    reconnect || !target.eq_ignore_ascii_case(&state.mode)
+                });
+
+                let mut node_selections: Vec<SceneNodeSelection> = Vec::new();
+                for sel in &rule.actions.node_selections {
+                    let unchanged = profile_id.is_none()
+                        && state
+                            .selected_nodes
+                            .get(&sel.group)
+                            .is_some_and(|cur| cur == &sel.node);
+                    if !unchanged {
+                        node_selections.push(sel.clone());
                     }
-                    WifiSceneAction::Disconnect => {
-                        if is_connected {
-                            WifiSceneEffect::Disconnect {
-                                reason: i18n::tr_args(
-                                    Key::WifiSceneEnteredDisconnect,
-                                    &[("ssid", &ssid)],
-                                ),
+                }
+                if let (Some(prev), Some(pre)) = (previous_engaged.as_ref(), pre) {
+                    for prev_sel in &prev.actions.node_selections {
+                        if rule
+                            .actions
+                            .node_selections
+                            .iter()
+                            .any(|s| s.group == prev_sel.group)
+                        {
+                            continue;
+                        }
+                        if let Some(orig) = pre.selected_nodes.get(&prev_sel.group) {
+                            let unchanged = profile_id.is_none()
+                                && state
+                                    .selected_nodes
+                                    .get(&prev_sel.group)
+                                    .is_some_and(|cur| cur == orig);
+                            if !unchanged {
+                                node_selections.push(SceneNodeSelection {
+                                    group: prev_sel.group.clone(),
+                                    node: orig.clone(),
+                                });
                             }
-                        } else {
-                            WifiSceneEffect::None
                         }
                     }
                 }
+
+                if !state.is_connected && !reconnect && profile_id.is_none() && node_selections.is_empty() {
+                    return WifiSceneEffect::None;
+                }
+
+                if profile_id.is_none() && node_selections.is_empty() {
+                    if reconnect {
+                        return WifiSceneEffect::Reconnect { mode, reason };
+                    }
+                    if let Some(mode) = mode {
+                        return WifiSceneEffect::SwitchMode { mode, reason };
+                    }
+                    return WifiSceneEffect::None;
+                }
+
+                WifiSceneEffect::ApplyScene {
+                    reconnect,
+                    profile_id,
+                    mode,
+                    node_selections,
+                    reason,
+                }
             }
-            _ => {
-                self.manually_overridden_for_ssid = None;
-                let Some(_previous_ssid) = self.engaged_ssid.take() else {
+            None => {
+                self.manually_overridden_key = None;
+                let Some(prev) = self.engaged.take() else {
                     return WifiSceneEffect::None;
                 };
                 let Some(pre) = self.pre_trust.take() else {
                     return WifiSceneEffect::None;
                 };
-                match self.settings.action {
-                    WifiSceneAction::Direct => {
-                        if is_connected
-                            && !pre.mode.is_empty()
-                            && !pre.mode.eq_ignore_ascii_case(current_mode)
+                let reason = i18n::tr(Key::WifiSceneRestored).to_string();
+                let reconnect = pre.was_connected && !state.is_connected;
+                let profile_id = if pre.active_profile_id != state.active_profile_id {
+                    pre.active_profile_id.clone()
+                } else {
+                    None
+                };
+                let mode = if !pre.mode.is_empty()
+                    && (reconnect || !pre.mode.eq_ignore_ascii_case(&state.mode))
+                {
+                    Some(pre.mode.clone())
+                } else {
+                    None
+                };
+                let mut node_selections: Vec<SceneNodeSelection> = Vec::new();
+                for sel in &prev.actions.node_selections {
+                    if let Some(orig) = pre.selected_nodes.get(&sel.group) {
+                        if profile_id.is_some()
+                            || state.selected_nodes.get(&sel.group) != Some(orig)
                         {
-                            WifiSceneEffect::SwitchMode {
-                                mode: pre.mode,
-                                reason: i18n::tr(Key::WifiSceneRestored).to_string(),
-                            }
-                        } else {
-                            WifiSceneEffect::None
-                        }
-                    }
-                    WifiSceneAction::Disconnect => {
-                        if pre.was_connected && !is_connected {
-                            WifiSceneEffect::Reconnect {
-                                mode: (!pre.mode.is_empty()).then_some(pre.mode),
-                                reason: i18n::tr(Key::WifiSceneRestored).to_string(),
-                            }
-                        } else {
-                            WifiSceneEffect::None
+                            node_selections.push(SceneNodeSelection {
+                                group: sel.group.clone(),
+                                node: orig.clone(),
+                            });
                         }
                     }
                 }
+                if !state.is_connected && !reconnect && profile_id.is_none() && node_selections.is_empty() {
+                    return WifiSceneEffect::None;
+                }
+                if profile_id.is_none() && node_selections.is_empty() {
+                    if reconnect {
+                        return WifiSceneEffect::Reconnect { mode, reason };
+                    }
+                    if let Some(mode) = mode {
+                        return WifiSceneEffect::SwitchMode { mode, reason };
+                    }
+                    return WifiSceneEffect::None;
+                }
+                WifiSceneEffect::ApplyScene {
+                    reconnect,
+                    profile_id,
+                    mode,
+                    node_selections,
+                    reason,
+                }
             }
         }
+    }
+}
+
+/// Checks whether the host OS currently has a default route without sending any packets.
+pub(crate) fn has_default_route() -> bool {
+    let v4 = std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|sock| sock.connect("1.1.1.1:80"))
+        .is_ok();
+    if v4 {
+        return true;
+    }
+    std::net::UdpSocket::bind("[::]:0")
+        .and_then(|sock| sock.connect("[2606:4700:4700::1111]:80"))
+        .is_ok()
+}
+
+pub(crate) fn non_wifi_network_kind() -> SceneNetworkKind {
+    if !has_default_route() {
+        return SceneNetworkKind::None;
+    }
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        SceneNetworkKind::Cellular
+    } else {
+        SceneNetworkKind::Wired
     }
 }
 
@@ -571,9 +1023,9 @@ pub fn sync_ios_on_demand(
 ) -> Result<(), String> {
     #[cfg(target_os = "ios")]
     {
-        let normalized = settings.clone().normalized();
-        let enabled = normalized.enabled && !normalized.trusted_ssids.is_empty();
-        crate::ios_vpn::set_on_demand(enabled, normalized.trusted_ssids, engine)
+        let ssids = crate::ios_vpn::ios_on_demand_ssids(settings);
+        let enabled = settings.enabled && !ssids.is_empty();
+        crate::ios_vpn::set_on_demand(enabled, ssids, engine)
             .map(|_| ())
             .map_err(|err| err.to_string())
     }
@@ -597,7 +1049,7 @@ mod platform {
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2_foundation::NSString;
 
-    use super::{PermissionState, WifiProbe, sanitize_ssid};
+    use super::{PermissionState, SceneNetworkKind, WifiProbe, non_wifi_network_kind, sanitize_ssid};
 
     fn ensure_core_wlan_loaded() -> bool {
         static LIB: OnceLock<Option<libloading::Library>> = OnceLock::new();
@@ -614,6 +1066,7 @@ mod platform {
         if !ensure_core_wlan_loaded() {
             return WifiProbe {
                 ssid: None,
+                network_kind: SceneNetworkKind::Unknown,
                 permission: PermissionState::Restricted,
             };
         }
@@ -621,6 +1074,7 @@ mod platform {
             let Some(client_cls) = AnyClass::get(c"CWWiFiClient") else {
                 return WifiProbe {
                     ssid: None,
+                    network_kind: SceneNetworkKind::Unknown,
                     permission: PermissionState::Restricted,
                 };
             };
@@ -628,6 +1082,7 @@ mod platform {
             if client.is_null() {
                 return WifiProbe {
                     ssid: None,
+                    network_kind: SceneNetworkKind::Unknown,
                     permission: PermissionState::Unknown,
                 };
             }
@@ -635,6 +1090,7 @@ mod platform {
             if iface.is_null() {
                 return WifiProbe {
                     ssid: None,
+                    network_kind: non_wifi_network_kind(),
                     permission: PermissionState::Restricted,
                 };
             }
@@ -644,6 +1100,7 @@ mod platform {
                 if let Some(clean) = sanitize_ssid(Some(&text)) {
                     return WifiProbe {
                         ssid: Some(clean),
+                        network_kind: SceneNetworkKind::Wifi,
                         permission: PermissionState::Granted,
                     };
                 }
@@ -659,11 +1116,13 @@ mod platform {
             if associated {
                 WifiProbe {
                     ssid: None,
+                    network_kind: SceneNetworkKind::Wifi,
                     permission: PermissionState::Denied,
                 }
             } else {
                 WifiProbe {
                     ssid: None,
+                    network_kind: non_wifi_network_kind(),
                     permission: PermissionState::Granted,
                 }
             }
@@ -676,7 +1135,7 @@ mod platform {
     use std::ffi::c_void;
     use std::sync::OnceLock;
 
-    use super::{PermissionState, WifiProbe, sanitize_ssid};
+    use super::{PermissionState, SceneNetworkKind, WifiProbe, non_wifi_network_kind, sanitize_ssid};
 
     type Handle = *mut c_void;
     type HModule = *mut c_void;
@@ -797,6 +1256,7 @@ mod platform {
         let Some(api) = wlan_api() else {
             return WifiProbe {
                 ssid: None,
+                network_kind: non_wifi_network_kind(),
                 permission: PermissionState::Restricted,
             };
         };
@@ -807,6 +1267,7 @@ mod platform {
             if err != 0 || handle.is_null() {
                 return WifiProbe {
                     ssid: None,
+                    network_kind: non_wifi_network_kind(),
                     permission: PermissionState::Restricted,
                 };
             }
@@ -851,8 +1312,14 @@ mod platform {
                 (api.free_memory)(list.cast());
             }
             (api.close_handle)(handle, std::ptr::null_mut());
+            let network_kind = if found_ssid.is_some() {
+                SceneNetworkKind::Wifi
+            } else {
+                non_wifi_network_kind()
+            };
             WifiProbe {
                 ssid: found_ssid,
+                network_kind,
                 permission: PermissionState::Granted,
             }
         }
@@ -865,7 +1332,10 @@ mod platform {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use super::{PermissionState, WifiProbe, parse_iwgetid_output, parse_nmcli_active_ssid};
+    use super::{
+        PermissionState, SceneNetworkKind, WifiProbe, non_wifi_network_kind, parse_iwgetid_output,
+        parse_nmcli_active_ssid,
+    };
 
     fn run_command_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
         let mut child = Command::new(program)
@@ -904,19 +1374,34 @@ mod platform {
     pub fn probe_wifi() -> WifiProbe {
         let timeout = Duration::from_secs(2);
         if let Some(out) = run_command_bounded("nmcli", &["-t", "-f", "active,ssid", "dev", "wifi"], timeout) {
+            let ssid = parse_nmcli_active_ssid(&out);
+            let network_kind = if ssid.is_some() {
+                SceneNetworkKind::Wifi
+            } else {
+                non_wifi_network_kind()
+            };
             return WifiProbe {
-                ssid: parse_nmcli_active_ssid(&out),
+                ssid,
+                network_kind,
                 permission: PermissionState::Granted,
             };
         }
         if let Some(out) = run_command_bounded("iwgetid", &["-r"], timeout) {
+            let ssid = parse_iwgetid_output(&out);
+            let network_kind = if ssid.is_some() {
+                SceneNetworkKind::Wifi
+            } else {
+                non_wifi_network_kind()
+            };
             return WifiProbe {
-                ssid: parse_iwgetid_output(&out),
+                ssid,
+                network_kind,
                 permission: PermissionState::Granted,
             };
         }
         WifiProbe {
             ssid: None,
+            network_kind: non_wifi_network_kind(),
             permission: PermissionState::Restricted,
         }
     }
@@ -926,7 +1411,7 @@ mod platform {
 mod platform {
     use jni::objects::{JClass, JObject, JString, JValue};
 
-    use super::{PermissionState, WifiProbe, sanitize_ssid};
+    use super::{PermissionState, SceneNetworkKind, WifiProbe, non_wifi_network_kind, sanitize_ssid};
 
     const CLASS_NAME: &str = "app.billow.client.WifiSceneMonitor";
 
@@ -1064,10 +1549,18 @@ mod platform {
             } else {
                 None
             };
-            Ok(WifiProbe { ssid, permission })
+            let network_kind = if ssid.is_some() {
+                SceneNetworkKind::Wifi
+            } else if permission == PermissionState::Granted {
+                non_wifi_network_kind()
+            } else {
+                SceneNetworkKind::Unknown
+            };
+            Ok(WifiProbe { ssid, network_kind, permission })
         })
         .unwrap_or(WifiProbe {
             ssid: None,
+            network_kind: SceneNetworkKind::Unknown,
             permission: PermissionState::Unknown,
         })
     }
@@ -1080,11 +1573,12 @@ mod platform {
     target_os = "android"
 )))]
 mod platform {
-    use super::{PermissionState, WifiProbe};
+    use super::{PermissionState, SceneNetworkKind, WifiProbe, non_wifi_network_kind};
 
     pub fn probe_wifi() -> WifiProbe {
         WifiProbe {
             ssid: None,
+            network_kind: non_wifi_network_kind(),
             permission: if cfg!(target_os = "ios") {
                 PermissionState::Granted
             } else {
@@ -1103,6 +1597,7 @@ mod tests {
             enabled,
             trusted_ssids: ssids.iter().map(|s| s.to_string()).collect(),
             action,
+            ..Default::default()
         }
     }
 
@@ -1488,5 +1983,194 @@ mod tests {
         assert!(matches!(eff, WifiSceneEffect::SwitchMode { ref mode, .. } if mode == "direct"));
         assert_eq!(machine.pending_debounce_remaining(t0 + Duration::from_secs(4)), None);
         assert!(machine.status().active);
+    }
+
+    #[test]
+    fn ordered_multi_rule_scene_switches_profile_mode_node_restores_full_pre_state_and_respects_override() {
+        let rules = vec![
+            SceneRule {
+                id: "home".into(),
+                name: "家庭".into(),
+                enabled: true,
+                condition: SceneConditionKind::WifiSsid,
+                ssids: vec!["HomeWiFi".into()],
+                actions: SceneRuleActions {
+                    mode: Some("direct".into()),
+                    ..Default::default()
+                },
+            },
+            SceneRule {
+                id: "office".into(),
+                name: "公司".into(),
+                enabled: true,
+                condition: SceneConditionKind::WifiSsid,
+                ssids: vec!["OfficeWiFi".into()],
+                actions: SceneRuleActions {
+                    profile_id: Some("p-work".into()),
+                    mode: Some("rule".into()),
+                    node_selections: vec![SceneNodeSelection {
+                        group: "Proxy".into(),
+                        node: "SG-01".into(),
+                    }],
+                    disconnect: false,
+                },
+            },
+            SceneRule {
+                id: "wired".into(),
+                name: "有线".into(),
+                enabled: true,
+                condition: SceneConditionKind::Wired,
+                ssids: vec![],
+                actions: SceneRuleActions {
+                    mode: Some("global".into()),
+                    ..Default::default()
+                },
+            },
+            SceneRule {
+                id: "cellular".into(),
+                name: "蜂窝".into(),
+                enabled: true,
+                condition: SceneConditionKind::Cellular,
+                ssids: vec![],
+                actions: SceneRuleActions {
+                    node_selections: vec![SceneNodeSelection {
+                        group: "Proxy".into(),
+                        node: "4G-HK".into(),
+                    }],
+                    ..Default::default()
+                },
+            },
+        ];
+        let mut machine = WifiSceneMachine::with_debounce(
+            WifiSceneSettings {
+                enabled: true,
+                rules,
+                ..Default::default()
+            },
+            Duration::ZERO,
+        );
+        let t0 = Instant::now();
+        let initial = SceneCurrentState {
+            is_connected: true,
+            mode: "rule".into(),
+            active_profile_id: Some("p-main".into()),
+            selected_nodes: [("Proxy".into(), "JP-01".into())].into_iter().collect(),
+        };
+
+        // 1) Enter HomeWiFi -> SwitchMode direct, pre_trust captured.
+        let eff_home = machine.observe_state(
+            Some("HomeWiFi"),
+            SceneNetworkKind::Wifi,
+            PermissionState::Granted,
+            t0,
+            &initial,
+        );
+        assert!(matches!(eff_home, WifiSceneEffect::SwitchMode { ref mode, .. } if mode == "direct"));
+        assert_eq!(machine.status().active_rule_id.as_deref(), Some("home"));
+
+        // 2) Move directly to OfficeWiFi -> ApplyScene switches profile + mode + Proxy node.
+        let after_home = SceneCurrentState {
+            mode: "direct".into(),
+            ..initial.clone()
+        };
+        let eff_office = machine.observe_state(
+            Some("OfficeWiFi"),
+            SceneNetworkKind::Wifi,
+            PermissionState::Granted,
+            t0 + Duration::from_secs(5),
+            &after_home,
+        );
+        assert!(matches!(
+            eff_office,
+            WifiSceneEffect::ApplyScene {
+                reconnect: false,
+                profile_id: Some(ref pid),
+                mode: Some(ref m),
+                ref node_selections,
+                ..
+            } if pid == "p-work"
+                && m == "rule"
+                && node_selections == &vec![SceneNodeSelection { group: "Proxy".into(), node: "SG-01".into() }]
+        ));
+        assert_eq!(machine.status().active_rule_id.as_deref(), Some("office"));
+
+        // 3) Leave OfficeWiFi to unmatched CafeWiFi -> restores full original state (p-main, rule, JP-01).
+        let after_office = SceneCurrentState {
+            is_connected: true,
+            mode: "rule".into(),
+            active_profile_id: Some("p-work".into()),
+            selected_nodes: [("Proxy".into(), "SG-01".into())].into_iter().collect(),
+        };
+        let eff_leave = machine.observe_state(
+            Some("CafeWiFi"),
+            SceneNetworkKind::Wifi,
+            PermissionState::Granted,
+            t0 + Duration::from_secs(10),
+            &after_office,
+        );
+        assert!(matches!(
+            eff_leave,
+            WifiSceneEffect::ApplyScene {
+                reconnect: false,
+                profile_id: Some(ref pid),
+                ref node_selections,
+                ..
+            } if pid == "p-main"
+                && node_selections == &vec![SceneNodeSelection { group: "Proxy".into(), node: "JP-01".into() }]
+        ));
+        assert!(!machine.status().active);
+
+        // 4) Wired network matches Wired rule; Cellular matches Cellular rule.
+        let eff_wired = machine.observe_state(
+            None,
+            SceneNetworkKind::Wired,
+            PermissionState::Granted,
+            t0 + Duration::from_secs(15),
+            &initial,
+        );
+        assert!(matches!(eff_wired, WifiSceneEffect::SwitchMode { ref mode, .. } if mode == "global"));
+        assert_eq!(machine.status().active_rule_id.as_deref(), Some("wired"));
+
+        let after_wired = SceneCurrentState {
+            mode: "global".into(),
+            ..initial.clone()
+        };
+        let eff_cell = machine.observe_state(
+            None,
+            SceneNetworkKind::Cellular,
+            PermissionState::Granted,
+            t0 + Duration::from_secs(20),
+            &after_wired,
+        );
+        assert!(matches!(
+            eff_cell,
+            WifiSceneEffect::ApplyScene {
+                mode: Some(ref m),
+                ref node_selections,
+                ..
+            } if m == "rule"
+                && node_selections == &vec![SceneNodeSelection { group: "Proxy".into(), node: "4G-HK".into() }]
+        ));
+        assert_eq!(machine.status().active_rule_id.as_deref(), Some("cellular"));
+
+        // 5) Manual override while on Cellular prevents re-applying until leaving Cellular.
+        machine.note_manual_override();
+        assert!(machine.status().overridden);
+        assert_eq!(
+            machine.observe_state(
+                None,
+                SceneNetworkKind::Cellular,
+                PermissionState::Granted,
+                t0 + Duration::from_secs(25),
+                &initial,
+            ),
+            WifiSceneEffect::None
+        );
+
+        // 6) iOS capabilities clearly document background NEOnDemandRule boundary.
+        let ios_caps = WifiSceneCapabilities::for_platform("ios_on_demand");
+        assert!(!ios_caps.background_full_actions);
+        assert_eq!(ios_caps.background_actions, vec!["disconnect"]);
+        assert!(ios_caps.limitation_note.as_deref().is_some_and(|n| n.contains("NEOnDemandRule")));
     }
 }

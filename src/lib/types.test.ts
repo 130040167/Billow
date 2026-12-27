@@ -11,6 +11,8 @@ import {
   parseDnsInput,
   normalizeBackupDiffSummary,
   bandwidthCapability,
+  normalizeBandwidthBatchProgress,
+  normalizeBandwidthBatchResult,
   normalizeBandwidthTestProgress,
   normalizeBandwidthTestResult,
   normalizeCuratedRulePack,
@@ -1295,5 +1297,89 @@ describe('T7 competitive parity contracts (R1–R9)', () => {
     expect(snap.visual_providers.rule_providers).toHaveLength(1)
     expect(snap.visual_provider_warnings).toHaveLength(1)
     expect(normalizeSnapshotMeta({ id: 's1', trigger: 'visual_providers_save', scope: { kind: 'workspace' } })?.trigger).toBe('visual_providers_save')
+  })
+
+  it('normalizes R10 latency test settings, delay_kind, batch bandwidth progress/result, and R11 multi-rule wifi scene status', () => {
+    const snap = normalizeSnapshot({
+      settings: {
+        test_mode: 'http_fallback_tcping',
+        test_concurrency: 99,
+        group_test_urls: { AI: ' https://chat.example/204 ', '': 'https://ignored.example' },
+      },
+      node_catalog: [
+        {
+          name: 'Proxy',
+          kind: 'manual',
+          now: 'HK-01',
+          sort: 'default',
+          group_type: 'select',
+          nodes: [
+            { name: 'HK-01', delay_ms: 42, delay_kind: 'tcping', failed: false, selected: true, node_type: 'vless', tags: [] },
+            { name: 'JP-01', delay_ms: 80, delay_kind: 'tcping', failed: true, selected: false, node_type: 'ss', tags: [] },
+          ],
+        },
+      ],
+    })
+    expect(snap.settings.test_mode).toBe('http_fallback_tcping')
+    expect(snap.settings.test_concurrency).toBe(32)
+    expect(snap.settings.group_test_urls).toEqual({ AI: 'https://chat.example/204' })
+    expect(snap.node_catalog[0]?.nodes[0]).toMatchObject({ delay_ms: 42, delay_kind: 'tcping' })
+    expect(snap.node_catalog[0]?.nodes[1]?.delay_ms).toBeNull()
+    expect(snap.node_catalog[0]?.nodes[1]?.delay_kind).toBeUndefined()
+
+    const batchProg = normalizeBandwidthBatchProgress({
+      run_id: 3,
+      batch_id: 'b-1',
+      completed: 1,
+      total: 3,
+      current_node: 'JP-01',
+      current_bps: 5_000_000,
+      total_bytes: 2_000_000,
+      max_total_bytes: 200_000_000,
+      latest_item: { node: 'HK-01', status: 'done', avg_bps: 8_000_000, peak_bps: 9_000_000, bytes_received: 2_000_000, elapsed_ms: 250, idle_latency_ms: 30, stop_reason: 'completed' },
+      done: false,
+      cancelled: false,
+    })
+    expect(batchProg).toMatchObject({
+      batch_id: 'b-1',
+      completed: 1,
+      total: 3,
+      current_node: 'JP-01',
+      latest_item: { node: 'HK-01', status: 'done', avg_bps: 8_000_000 },
+    })
+
+    const batchRes = normalizeBandwidthBatchResult({
+      batch_id: 'b-1',
+      url: 'https://speed.cloudflare.com/__down',
+      total: 2,
+      completed: 1,
+      total_bytes: 2_000_000,
+      cancelled: false,
+      budget_exhausted: true,
+      items: [
+        { node: 'HK-01', status: 'done', avg_bps: 8_000_000, peak_bps: 9_000_000, bytes_received: 2_000_000, elapsed_ms: 250 },
+        { node: 'JP-01', status: 'skipped', avg_bps: 0, peak_bps: 0, bytes_received: 0, elapsed_ms: 0, error: 'budget' },
+      ],
+    })
+    expect(batchRes.budget_exhausted).toBe(true)
+    expect(batchRes.items.map((i) => i.status)).toEqual(['done', 'skipped'])
+
+    // Legacy wifi scene status automatically migrates trusted_ssids + action into rules.
+    const legacyWifi = normalizeWifiSceneStatus({
+      enabled: true,
+      trusted_ssids: ['Home'],
+      action: 'disconnect',
+      permission: 'granted',
+      platform_mode: 'ios_on_demand',
+    })
+    expect(legacyWifi.rules).toHaveLength(1)
+    expect(legacyWifi.rules?.[0]).toMatchObject({
+      id: 'legacy-trusted-wifi',
+      condition: 'wifi_ssid',
+      ssids: ['Home'],
+      actions: { disconnect: true },
+    })
+    expect(legacyWifi.capabilities?.background_full_actions).toBe(false)
+    expect(legacyWifi.capabilities?.limitation_note).toContain('NEOnDemandRule')
   })
 })

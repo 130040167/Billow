@@ -2094,6 +2094,76 @@ impl ServerState {
                 let test_id = opt_str(&args, &["testId", "test_id"]);
                 Ok(json!(probe::cancel_bandwidth_test(test_id)))
             }
+            "bandwidth_test_batch" => {
+                let nodes: Vec<String> = parse_field(&args, &["nodes"])?;
+                let source_id = opt_str(&args, &["sourceId", "source_id"]);
+                let custom_url = opt_str(&args, &["customUrl", "custom_url"]);
+                let download_only =
+                    opt_bool(&args, &["downloadOnly", "download_only"]).unwrap_or(true);
+                let source =
+                    probe::BandwidthTestConfig::for_source(source_id, custom_url, download_only)?;
+                let run_id = opt_u64(&args, &["runId", "run_id"])
+                    .or_else(|| Some(self.run_seq.fetch_add(1, Ordering::Relaxed)));
+                let batch_id = opt_str(&args, &["batchId", "batch_id"]).map(str::to_string);
+                let config = probe::BandwidthTestConfig {
+                    max_duration: Duration::from_millis(
+                        opt_u64(&args, &["maxDurationMs", "max_duration_ms"])
+                            .unwrap_or(probe::DEFAULT_BATCH_BANDWIDTH_MAX_DURATION_MS),
+                    ),
+                    max_bytes: opt_u64(&args, &["maxBytes", "max_bytes"])
+                        .unwrap_or(probe::DEFAULT_BATCH_BANDWIDTH_MAX_BYTES),
+                    run_id,
+                    test_id: batch_id.clone(),
+                    node: None,
+                    ..source
+                };
+                let max_total_bytes = opt_u64(&args, &["maxTotalBytes", "max_total_bytes"])
+                    .unwrap_or(probe::DEFAULT_BATCH_BANDWIDTH_TOTAL_MAX_BYTES);
+                let (endpoint, slots) = {
+                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                    if !s.book.is_connected() {
+                        return Err(crate::i18n::tr(crate::i18n::Key::BandwidthTestNotConnected)
+                            .to_string());
+                    }
+                    let endpoint = ProfileBook::controller_of(&mut s.runtime);
+                    let slots = s.book.node_probe_slots();
+                    match (endpoint, slots.is_empty()) {
+                        (Some(endpoint), false) => (endpoint, slots),
+                        _ => {
+                            return Err(crate::i18n::tr(crate::i18n::Key::BandwidthTestNoProbe)
+                                .to_string());
+                        }
+                    }
+                };
+                let cancel = probe::begin_bandwidth_batch(batch_id.as_deref());
+                struct BatchGuard(Arc<AtomicBool>);
+                impl Drop for BatchGuard {
+                    fn drop(&mut self) {
+                        probe::end_bandwidth_batch(&self.0);
+                    }
+                }
+                let _guard = BatchGuard(Arc::clone(&cancel));
+                let mut on_progress = |progress: &probe::BandwidthBatchProgress| {
+                    if let Ok(val) = serde_json::to_value(progress) {
+                        self.emit("bandwidth-batch-progress", val);
+                    }
+                };
+                to_json(probe::run_bandwidth_test_batch(
+                    probe::shared_probe_pool(),
+                    &endpoint,
+                    &slots,
+                    &nodes,
+                    &config,
+                    max_total_bytes,
+                    batch_id,
+                    &cancel,
+                    &mut on_progress,
+                )?)
+            }
+            "cancel_bandwidth_test_batch" => {
+                let batch_id = opt_str(&args, &["batchId", "batch_id"]);
+                Ok(json!(probe::cancel_bandwidth_batch(batch_id)))
+            }
             "leak_test" => {
                 let webrtc: Option<Vec<String>> =
                     opt_parse_field(&args, &["webrtcCandidates", "webrtc_candidates"])?;
@@ -2577,12 +2647,25 @@ impl ServerState {
             "wifi_scene_status" => Ok(json!({
                 "supported": false,
                 "enabled": false,
-                "permission": "unsupported",
+                "permission": "unknown",
                 "current_ssid": null,
+                "current_network_kind": "unknown",
                 "matched": false,
                 "active": false,
+                "active_ssid": null,
+                "active_rule_id": null,
+                "active_rule_name": null,
+                "overridden": false,
                 "trusted_ssids": [],
                 "action": "direct",
+                "rules": [],
+                "platform_mode": "desktop",
+                "capabilities": {
+                    "conditions": ["wifi_ssid", "wired", "default_fallback"],
+                    "background_full_actions": false,
+                    "background_actions": [],
+                    "limitation_note": "Wi-Fi 场景自动化仅在桌面/移动原生客户端可用"
+                },
                 "debounce_secs": 3,
             })),
             "request_wifi_scene_permission" | "set_wifi_scene_settings" => {

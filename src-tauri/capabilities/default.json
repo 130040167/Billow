@@ -209,6 +209,8 @@
     "allow-service-probe-group",
     "allow-bandwidth-test",
     "allow-cancel-bandwidth-test",
+    "allow-bandwidth-test-batch",
+    "allow-cancel-bandwidth-test-batch",
     { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://github.com/sakullla/Billow" }, { "url": "https://tailscale.com/kb/1105/other-vpns" }] }
   ]
 }

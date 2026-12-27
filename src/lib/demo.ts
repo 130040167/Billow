@@ -17,6 +17,9 @@ import {
   CUSTOM_PROFILE_ID,
   DEFAULT_BANDWIDTH_MAX_BYTES,
   DEFAULT_BANDWIDTH_MAX_DURATION_MS,
+  DEFAULT_BATCH_BANDWIDTH_MAX_BYTES,
+  DEFAULT_BATCH_BANDWIDTH_MAX_DURATION_MS,
+  DEFAULT_BATCH_BANDWIDTH_TOTAL_MAX_BYTES,
   DEFAULT_LANDING_PRESETS,
   DNS_QUERY_TYPES,
   INSIGHT_OTHER,
@@ -27,6 +30,7 @@ import {
   VISUAL_RULE_TYPES,
   defaultLandingPresets,
   defaultTailscaleRoutingState,
+  defaultWifiSceneCapabilities,
   defaultWifiSceneSettings,
   emptyConfigValues,
   emptyCustomNodesState,
@@ -43,9 +47,11 @@ import {
   normalizeCustomNodesState,
   normalizeDesktopAppSplit,
   normalizeExternalController,
+  normalizeNodeTestMode,
   normalizeOverrideItemView,
   normalizePalette,
   normalizeRuntimeLogLevel,
+  normalizeSceneRule,
   normalizeTailscaleRouting,
   normalizeVisualProvidersState,
   normalizeVisualRulesState,
@@ -54,6 +60,10 @@ import {
   type AppInfo,
   type BackupCategory,
   type BackupDiffSummary,
+  type BandwidthBatchItemResult,
+  type BandwidthBatchOptions,
+  type BandwidthBatchProgress,
+  type BandwidthBatchResult,
   type BandwidthPhase,
   type BandwidthStopReason,
   type BandwidthTestOptions,
@@ -67,6 +77,7 @@ import {
   type CustomNodeDelayResult,
   type CustomNodeShare,
   type CustomNodeWarning,
+  type DelayKind,
   type DesktopAppSplit,
   type DesktopInstalledApp,
   type DesktopInstalledAppList,
@@ -94,6 +105,7 @@ import {
   type ProfileKind,
   type ProfileNameConflictPolicy,
   type SaveCompositeProfileInput,
+  type SceneRule,
   type ServiceProbeItemEvent,
   type ServiceProbeResult,
   PROBE_SERVICES,
@@ -580,6 +592,10 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   /** Cancels that came before their test, as in the real backend. */
   const earlyBandwidthCancels = new Set<string>()
   const bandwidthProgressListeners = new Set<(event: BandwidthTestProgress) => void>()
+  let bandwidthBatchCancel: { id: string | null; cancelled: boolean; wake?: () => void } | null = null
+  const earlyBandwidthBatchCancels = new Set<string>()
+  const bandwidthBatchProgressListeners = new Set<(event: BandwidthBatchProgress) => void>()
+  const delayKinds = new Map<string, DelayKind>()
   /** Insight rows exist until cleared; enabling recording again brings demo rows back (R7). */
   let insightsCleared = false
   let linuxTunReady = Boolean(options.linuxTunReady)
@@ -593,7 +609,12 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   let wifiPermission: WifiPermissionState =
     options.wifiPermission ?? (app.platform === 'ios' ? 'granted' : 'granted')
   let wifiOverridden = false
-  let wifiPreTrust: { wasConnected: boolean; mode: Snapshot['mode'] } | null = null
+  let wifiPreTrust: {
+    wasConnected: boolean
+    mode: Snapshot['mode']
+    activeId: string | null
+    selections: Record<string, string>
+  } | null = null
   const wifiListeners = new Set<(status: WifiSceneStatus) => void>()
   /** WebDAV bidirectional auto-sync state (R6). */
   let syncEnabled = false
@@ -1442,6 +1463,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         hidden: hiddenGroups.has(group.name),
         nodes: group.proxies.map((name) => {
           const delay = delays.get(name)
+          const delayKind = typeof delay === 'number' ? (delayKinds.get(name) ?? 'http') : null
           const custom = customByName.get(name)
           if (custom) {
             const dialerProxy = resolveCustomDialer(custom, primaryGroup)
@@ -1449,6 +1471,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
             return {
               name,
               delay_ms: delay ?? null,
+              ...(delayKind ? { delay_kind: delayKind } : {}),
               failed: delay === null,
               selected: name === now,
               node_type: custom.protocol,
@@ -1462,6 +1485,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
             name,
             provider_name: nodeProviders?.get(name),
             delay_ms: delay ?? null,
+            ...(delayKind ? { delay_kind: delayKind } : {}),
             failed: delay === null,
             selected: name === now,
             node_type:
@@ -2296,6 +2320,67 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     }
   }
 
+  function normalizeDemoWifiSettings(next: WifiSceneSettings): WifiSceneSettings {
+    const seen = new Set<string>()
+    const trusted_ssids = (next.trusted_ssids ?? [])
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && !seen.has(s) && (seen.add(s), true))
+    const action = next.action === 'disconnect' ? 'disconnect' : 'direct'
+    let rules: SceneRule[] = Array.isArray(next.rules)
+      ? next.rules
+          .map((item, idx) => normalizeSceneRule(item, idx))
+          .filter((item): item is SceneRule => item !== null)
+      : []
+    if (rules.length === 0 && trusted_ssids.length > 0) {
+      rules = [
+        {
+          id: 'legacy-trusted-wifi',
+          name: '信任 Wi-Fi',
+          enabled: true,
+          condition: 'wifi_ssid',
+          ssids: [...trusted_ssids],
+          actions: action === 'disconnect' ? { disconnect: true } : { mode: 'direct', disconnect: false },
+        },
+      ]
+    }
+    const mirrored =
+      rules.length > 0
+        ? Array.from(
+            new Set(
+              rules
+                .filter((r) => r.enabled && r.condition === 'wifi_ssid')
+                .flatMap((r) => r.ssids),
+            ),
+          )
+        : trusted_ssids
+    return {
+      enabled: Boolean(next.enabled),
+      trusted_ssids: mirrored,
+      action,
+      rules,
+    }
+  }
+
+  function matchDemoSceneRule(settings: WifiSceneSettings): SceneRule | null {
+    if (!settings.enabled || wifiPermission !== 'granted') return null
+    const rules = settings.rules ?? []
+    for (const rule of rules) {
+      if (!rule.enabled) continue
+      const act = rule.actions
+      const hasAction = Boolean(
+        act.disconnect || act.profile_id || act.mode || (act.node_selections && act.node_selections.length > 0),
+      )
+      if (!hasAction) continue
+      if (rule.condition === 'wifi_ssid' && wifiCurrentSsid !== null && rule.ssids.includes(wifiCurrentSsid)) {
+        return rule
+      }
+      if (rule.condition === 'default_fallback') {
+        return rule
+      }
+    }
+    return null
+  }
+
   function currentWifiSceneStatus(): WifiSceneStatus {
     const platformMode =
       app.platform === 'ios'
@@ -2303,22 +2388,34 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         : state.platform === 'android'
           ? 'android'
           : 'desktop'
-    const matched =
-      wifiSettings.enabled &&
-      wifiPermission === 'granted' &&
-      wifiCurrentSsid !== null &&
-      wifiSettings.trusted_ssids.includes(wifiCurrentSsid)
+    const matchedRule = matchDemoSceneRule(wifiSettings)
+    const matched = matchedRule !== null
     const active = matched && !wifiOverridden
     return {
       enabled: wifiSettings.enabled,
       trusted_ssids: [...wifiSettings.trusted_ssids],
       action: wifiSettings.action,
+      rules: (wifiSettings.rules ?? []).map((rule) => ({
+        ...rule,
+        ssids: [...rule.ssids],
+        actions: {
+          ...rule.actions,
+          ...(rule.actions.node_selections
+            ? { node_selections: rule.actions.node_selections.map((s) => ({ ...s })) }
+            : {}),
+        },
+      })),
       current_ssid: wifiPermission === 'granted' ? wifiCurrentSsid : null,
+      current_network_kind:
+        wifiPermission === 'granted' && wifiCurrentSsid !== null ? 'wifi' : 'unknown',
       permission: wifiPermission,
       active,
       active_ssid: active ? wifiCurrentSsid : null,
+      active_rule_id: active ? matchedRule.id : null,
+      active_rule_name: active ? matchedRule.name || null : null,
       overridden: matched && wifiOverridden,
       platform_mode: platformMode,
+      capabilities: defaultWifiSceneCapabilities(platformMode),
     }
   }
 
@@ -3295,13 +3392,14 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     }
     if (shell.wifi_scene && typeof shell.wifi_scene === 'object') {
       const ws = shell.wifi_scene as Record<string, unknown>
-      wifiSettings = {
+      wifiSettings = normalizeDemoWifiSettings({
         enabled: Boolean(ws.enabled),
         trusted_ssids: Array.isArray(ws.trusted_ssids)
           ? ws.trusted_ssids.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
           : [],
         action: ws.action === 'disconnect' ? 'disconnect' : 'direct',
-      }
+        rules: Array.isArray(ws.rules) ? (ws.rules as SceneRule[]) : undefined,
+      })
       emitWifiSceneChanged()
     }
     emitShellChanged()
@@ -3379,9 +3477,22 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     })
     if (session.cancelled) return
     for (const name of list) {
-      if (name === 'DIRECT') delays.set(name, 2 + Math.floor(Math.random() * 6))
-      else if (Math.random() < 0.08) delays.set(name, null)
-      else delays.set(name, 40 + Math.floor(Math.random() * 900 * Math.random()))
+      const mode = state.settings.test_mode ?? 'http'
+      if (name === 'DIRECT') {
+        delays.set(name, 2 + Math.floor(Math.random() * 6))
+        delayKinds.set(name, mode === 'tcping' ? 'tcping' : 'http')
+      } else if (Math.random() < 0.08) {
+        if (mode === 'http_fallback_tcping') {
+          delays.set(name, 35 + Math.floor(Math.random() * 140))
+          delayKinds.set(name, 'tcping')
+        } else {
+          delays.set(name, null)
+          delayKinds.delete(name)
+        }
+      } else {
+        delays.set(name, 40 + Math.floor(Math.random() * 900 * Math.random()))
+        delayKinds.set(name, mode === 'tcping' ? 'tcping' : 'http')
+      }
     }
   }
 
@@ -3440,11 +3551,38 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           return
         }
         const name = list[index]!
-        const delay =
-          name === 'DIRECT' ? 2 + (index % 6) : index % 9 === 8 ? null : 40 + ((index * 37) % 520)
+        const mode = state.settings.test_mode ?? 'http'
+        const httpFailed = name !== 'DIRECT' && index % 9 === 8
+        let delay: number | null
+        let delayKind: DelayKind | null
+        if (mode === 'tcping') {
+          delay = name === 'DIRECT' ? null : 24 + ((index * 23) % 210)
+          delayKind = delay !== null ? 'tcping' : null
+        } else if (httpFailed) {
+          if (mode === 'http_fallback_tcping') {
+            delay = 30 + ((index * 29) % 180)
+            delayKind = 'tcping'
+          } else {
+            delay = null
+            delayKind = null
+          }
+        } else {
+          delay = name === 'DIRECT' ? 2 + (index % 6) : 40 + ((index * 37) % 520)
+          delayKind = 'http'
+        }
         delays.set(name, delay)
+        if (delayKind) delayKinds.set(name, delayKind)
+        else delayKinds.delete(name)
         tested += 1
-        const event: NodeTestEvent = { node: name, delay, failed: delay === null, tested, total, run_id: runId }
+        const event: NodeTestEvent = {
+          node: name,
+          delay,
+          failed: delay === null,
+          tested,
+          total,
+          run_id: runId,
+          ...(delayKind ? { delay_kind: delayKind } : {}),
+        }
         nodeTestListeners.forEach((handler) => handler(event))
         index += 1
         if (session.cancelled) return
@@ -3836,6 +3974,232 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     async onBandwidthTestProgress(handler) {
       bandwidthProgressListeners.add(handler)
       return () => bandwidthProgressListeners.delete(handler)
+    },
+    async bandwidthTestBatch(options: BandwidthBatchOptions): Promise<BandwidthBatchResult> {
+      if (!state.connected) throw new Error('还没有连接，连接后才能测速')
+      if (!state.settings.node_probe) {
+        throw new Error('需要在节点设置中开启单节点检测并重新连接后才能对单个节点测速')
+      }
+      const uniqueNodes = Array.from(
+        new Set(options.nodes.map((n) => n.trim()).filter(Boolean)),
+      ).slice(0, 64)
+      if (!uniqueNodes.length) throw new Error('请至少选择一个节点进行批量测速')
+      const custom = options.customUrl?.trim()
+      let url: string
+      if (custom) {
+        const bad = customUrlError(custom)
+        if (bad) throw new Error(bad)
+        url = custom
+      } else {
+        const sourceId = options.sourceId?.trim() || BANDWIDTH_TEST_SOURCES[0]!.id
+        const source = BANDWIDTH_TEST_SOURCES.find((s) => s.id === sourceId)
+        if (!source) throw new Error(`未知测速源：${sourceId}`)
+        url = source.url
+      }
+      const batchId = options.batchId?.trim() || null
+      const runId = options.runId ?? null
+      const maxDurationMs = Math.min(
+        60_000,
+        Math.max(1_000, Math.round(options.maxDurationMs ?? DEFAULT_BATCH_BANDWIDTH_MAX_DURATION_MS)),
+      )
+      const perNodeMaxBytes = Math.min(
+        500 * 1024 * 1024,
+        Math.max(256 * 1024, Math.round(options.maxBytes ?? DEFAULT_BATCH_BANDWIDTH_MAX_BYTES)),
+      )
+      const maxTotalBytes = Math.min(
+        2 * 1024 * 1024 * 1024,
+        Math.max(256 * 1024, Math.round(options.maxTotalBytes ?? DEFAULT_BATCH_BANDWIDTH_TOTAL_MAX_BYTES)),
+      )
+      const flag: { id: string | null; cancelled: boolean; wake?: () => void } = {
+        id: batchId,
+        cancelled: false,
+      }
+      if (batchId && earlyBandwidthBatchCancels.delete(batchId)) {
+        flag.cancelled = true
+      } else {
+        if (bandwidthBatchCancel) {
+          bandwidthBatchCancel.cancelled = true
+          bandwidthBatchCancel.wake?.()
+        }
+        bandwidthBatchCancel = flag
+      }
+      const pause = (ms: number) =>
+        new Promise<void>((resolve) => {
+          if (flag.cancelled) return resolve()
+          const timer = setTimeout(() => {
+            flag.wake = undefined
+            resolve()
+          }, ms)
+          flag.wake = () => {
+            clearTimeout(timer)
+            flag.wake = undefined
+            resolve()
+          }
+        })
+      const emitBatch = (progress: BandwidthBatchProgress) => {
+        bandwidthBatchProgressListeners.forEach((handler) =>
+          handler({
+            ...progress,
+            latest_item: progress.latest_item ? { ...progress.latest_item } : null,
+          }),
+        )
+      }
+      const items: BandwidthBatchItemResult[] = []
+      let completed = 0
+      let totalBytes = 0
+      let cancelled = false
+      let budgetExhausted = false
+      try {
+        for (let i = 0; i < uniqueNodes.length; i += 1) {
+          const node = uniqueNodes[i]!
+          if (flag.cancelled) {
+            cancelled = true
+            for (const rest of uniqueNodes.slice(i)) {
+              items.push({
+                node: rest,
+                status: 'cancelled',
+                avg_bps: 0,
+                peak_bps: 0,
+                bytes_received: 0,
+                elapsed_ms: 0,
+                idle_latency_ms: null,
+                stop_reason: 'cancelled',
+                error: null,
+              })
+            }
+            break
+          }
+          const remainingBudget = Math.max(0, maxTotalBytes - totalBytes)
+          if (remainingBudget < 256 * 1024) {
+            budgetExhausted = true
+            for (const rest of uniqueNodes.slice(i)) {
+              items.push({
+                node: rest,
+                status: 'skipped',
+                avg_bps: 0,
+                peak_bps: 0,
+                bytes_received: 0,
+                elapsed_ms: 0,
+                idle_latency_ms: null,
+                stop_reason: null,
+                error: '已达到批量测速总流量上限',
+              })
+            }
+            break
+          }
+          emitBatch({
+            run_id: runId,
+            batch_id: batchId,
+            completed,
+            total: uniqueNodes.length,
+            current_node: node,
+            current_bps: 0,
+            total_bytes: totalBytes,
+            max_total_bytes: maxTotalBytes,
+            latest_item: null,
+            done: false,
+            cancelled: false,
+          })
+          const seed = Array.from(node).reduce((acc, ch) => acc + ch.charCodeAt(0), 0)
+          const avgBps = (4 + (seed % 18)) * 1024 * 1024
+          const peakBps = Math.round(avgBps * 1.18)
+          const elapsedMs = Math.min(maxDurationMs, 900 + (seed % 600))
+          const bytesReceived = Math.min(perNodeMaxBytes, remainingBudget, Math.round((avgBps * elapsedMs) / 1000))
+          await pause(bandwidthScenario === 'slow' ? 200 : 12)
+          if (flag.cancelled) {
+            cancelled = true
+            for (const rest of uniqueNodes.slice(i)) {
+              items.push({
+                node: rest,
+                status: 'cancelled',
+                avg_bps: 0,
+                peak_bps: 0,
+                bytes_received: 0,
+                elapsed_ms: 0,
+                idle_latency_ms: null,
+                stop_reason: 'cancelled',
+                error: null,
+              })
+            }
+            break
+          }
+          totalBytes += bytesReceived
+          completed += 1
+          const item: BandwidthBatchItemResult = {
+            node,
+            status: 'done',
+            avg_bps: avgBps,
+            peak_bps: peakBps,
+            bytes_received: bytesReceived,
+            elapsed_ms: elapsedMs,
+            idle_latency_ms: 28 + (seed % 90),
+            stop_reason: bytesReceived >= perNodeMaxBytes ? 'max_bytes' : 'completed',
+            error: null,
+          }
+          items.push(item)
+          emitBatch({
+            run_id: runId,
+            batch_id: batchId,
+            completed,
+            total: uniqueNodes.length,
+            current_node: node,
+            current_bps: avgBps,
+            total_bytes: totalBytes,
+            max_total_bytes: maxTotalBytes,
+            latest_item: item,
+            done: false,
+            cancelled: false,
+          })
+        }
+        const rank: Record<BandwidthBatchItemResult['status'], number> = {
+          done: 0,
+          failed: 1,
+          skipped: 2,
+          cancelled: 3,
+          running: 4,
+          pending: 5,
+        }
+        items.sort((a, b) => rank[a.status] - rank[b.status] || b.avg_bps - a.avg_bps || b.peak_bps - a.peak_bps)
+        emitBatch({
+          run_id: runId,
+          batch_id: batchId,
+          completed,
+          total: uniqueNodes.length,
+          current_node: null,
+          current_bps: 0,
+          total_bytes: totalBytes,
+          max_total_bytes: maxTotalBytes,
+          latest_item: null,
+          done: true,
+          cancelled,
+        })
+        return {
+          batch_id: batchId,
+          url,
+          total: uniqueNodes.length,
+          completed,
+          total_bytes: totalBytes,
+          cancelled,
+          budget_exhausted: budgetExhausted,
+          items,
+        }
+      } finally {
+        if (bandwidthBatchCancel === flag) bandwidthBatchCancel = null
+      }
+    },
+    async cancelBandwidthTestBatch(batchId) {
+      const id = batchId?.trim() || null
+      if (!bandwidthBatchCancel || (id && bandwidthBatchCancel.id !== id)) {
+        if (id) earlyBandwidthBatchCancels.add(id)
+        return false
+      }
+      bandwidthBatchCancel.cancelled = true
+      bandwidthBatchCancel.wake?.()
+      return true
+    },
+    async onBandwidthBatchProgress(handler) {
+      bandwidthBatchProgressListeners.add(handler)
+      return () => bandwidthBatchProgressListeners.delete(handler)
     },
     async leakTest(webrtcCandidates, runId) {
       if (!state.connected) throw new Error('还没有连接，连接后才能检测')
@@ -5126,38 +5490,45 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       return currentWifiSceneStatus()
     },
     async setWifiSceneSettings(next) {
-      const seen = new Set<string>()
-      const trusted_ssids = next.trusted_ssids
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0 && !seen.has(s) && (seen.add(s), true))
-      wifiSettings = {
-        enabled: Boolean(next.enabled),
-        trusted_ssids,
-        action: next.action === 'disconnect' ? 'disconnect' : 'direct',
-      }
+      wifiSettings = normalizeDemoWifiSettings(next)
       wifiOverridden = false
-      const matched =
-        wifiSettings.enabled &&
-        wifiPermission === 'granted' &&
-        wifiCurrentSsid !== null &&
-        wifiSettings.trusted_ssids.includes(wifiCurrentSsid)
-      if (matched) {
+      const matchedRule = matchDemoSceneRule(wifiSettings)
+      if (matchedRule) {
         if (!wifiPreTrust) {
-          wifiPreTrust = { wasConnected: state.connected, mode: state.mode }
+          wifiPreTrust = {
+            wasConnected: state.connected,
+            mode: state.mode,
+            activeId: state.active_id,
+            selections: Object.fromEntries(selections.entries()),
+          }
         }
-        if (wifiSettings.action === 'direct') {
-          state.mode = 'direct'
-        } else if (state.connected) {
-          state.connected = false
-          state.kernel_running = false
-          state.system_proxy = false
-          state.tun = false
-          state.vpn = false
+        if (matchedRule.actions.disconnect) {
+          if (state.connected) {
+            state.connected = false
+            state.kernel_running = false
+            state.system_proxy = false
+            state.tun = false
+            state.vpn = false
+          }
+        } else {
+          if (matchedRule.actions.profile_id && state.profiles.some((p) => p.id === matchedRule.actions.profile_id)) {
+            state.active_id = matchedRule.actions.profile_id
+          }
+          if (matchedRule.actions.mode) {
+            state.mode = matchedRule.actions.mode
+          }
+          for (const sel of matchedRule.actions.node_selections ?? []) {
+            selections.set(sel.group, sel.node)
+          }
         }
         const snap = snapshot()
         listeners.forEach((handler) => handler(snap))
       } else if (wifiPreTrust) {
         state.mode = wifiPreTrust.mode
+        if (wifiPreTrust.activeId) state.active_id = wifiPreTrust.activeId
+        for (const [group, node] of Object.entries(wifiPreTrust.selections)) {
+          selections.set(group, node)
+        }
         wifiPreTrust = null
         const snap = snapshot()
         listeners.forEach((handler) => handler(snap))
@@ -6359,9 +6730,25 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       }
       state.input_error = null
       // The Kill Switch only changes through `set_kill_switch`, as on the host (R5).
+      const cleanConcurrency =
+        typeof settings.test_concurrency === 'number' && settings.test_concurrency > 0
+          ? Math.min(32, Math.max(1, Math.trunc(settings.test_concurrency)))
+          : 0
+      const cleanGroupUrls: Record<string, string> = {}
+      if (settings.group_test_urls && typeof settings.group_test_urls === 'object') {
+        for (const [group, rawUrl] of Object.entries(settings.group_test_urls)) {
+          const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : ''
+          if (group.trim() && trimmed && parseHttpUrl(trimmed)) {
+            cleanGroupUrls[group] = trimmed
+          }
+        }
+      }
       state.settings = JSON.parse(JSON.stringify({
         ...emptyKernelSettings(),
         ...settings,
+        test_mode: normalizeNodeTestMode(settings.test_mode),
+        test_concurrency: cleanConcurrency,
+        group_test_urls: cleanGroupUrls,
         tailscale_routing: normalizeTailscaleRouting(settings.tailscale_routing),
         kill_switch: Boolean(state.settings.kill_switch),
         kill_switch_allow_lan: Boolean(state.settings.kill_switch_allow_lan),
