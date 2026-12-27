@@ -692,24 +692,37 @@ impl ExternalControllerSettings {
         if let Some(inner) = s.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
             s = inner.to_string();
         }
-        if s.is_empty() {
+        if s.is_empty() || s.eq_ignore_ascii_case("localhost") {
             "127.0.0.1".to_string()
         } else if s == "*" {
             "0.0.0.0".to_string()
-        } else if s.eq_ignore_ascii_case("localhost") {
-            "127.0.0.1".to_string()
+        } else if let Ok(ip) = s.parse::<std::net::IpAddr>() {
+            if ip.to_canonical() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
+                "127.0.0.1".to_string()
+            } else if ip.is_unspecified() {
+                if ip.is_ipv6() {
+                    "::".to_string()
+                } else {
+                    "0.0.0.0".to_string()
+                }
+            } else {
+                s
+            }
         } else {
             s
         }
     }
 
+    /// Returns true only for IPv4 loopback (`127.0.0.1` / `localhost`), matching
+    /// what the internal controller client (`nodes::controller_from_yaml`) reaches.
     pub fn is_loopback_bind(raw: &str) -> bool {
-        let bind = Self::cleaned_bind(raw);
-        if bind.eq_ignore_ascii_case("localhost") {
-            return true;
+        if raw.trim().is_empty() {
+            return false;
         }
-        bind.parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+        let bind = Self::cleaned_bind(raw);
+        bind.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+            ip.to_canonical() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        })
     }
 
     pub fn formatted_listen_addr(&self) -> String {
@@ -743,6 +756,15 @@ impl ExternalControllerSettings {
         self
     }
 
+    /// Disables an invalid persisted/restored external controller configuration
+    /// (e.g. non-loopback bind without Secret or unsupported bind address) so
+    /// disk loads and backup/snapshot restores can never bypass R12 safety rules.
+    pub fn sanitize_for_load(&mut self) {
+        if self.enabled && self.validate().is_err() {
+            self.enabled = false;
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !self.enabled {
             return Ok(());
@@ -759,16 +781,14 @@ impl ExternalControllerSettings {
         if self.port == 0 {
             return Err("外置控制接口端口必须在 1–65535 之间".to_string());
         }
-        if !ip.to_canonical().is_loopback() && self.secret.trim().is_empty() {
-            return Err(
-                "外置控制接口绑定非回环地址时必须设置非空 Secret 密钥".to_string(),
-            );
+        let is_ipv4_localhost =
+            ip.to_canonical() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let is_wildcard = ip.is_unspecified();
+        if !is_ipv4_localhost && !is_wildcard {
+            return Err("外置控制接口监听地址仅支持 127.0.0.1、0.0.0.0 或 ::".to_string());
         }
-        if !ip.to_canonical().is_loopback() && !ip.is_unspecified() {
-            return Err(
-                "外置控制接口监听地址仅支持 127.0.0.1、::1、0.0.0.0 或 ::"
-                    .to_string(),
-            );
+        if !is_ipv4_localhost && self.secret.trim().is_empty() {
+            return Err("外置控制接口绑定非回环地址时必须设置非空 Secret 密钥".to_string());
         }
         Ok(())
     }
@@ -2105,6 +2125,11 @@ pub trait KernelLaunch {
         None
     }
 
+    /// Marks whether the `external-controller` in the YAML was explicitly
+    /// configured by the user (R12) so launch port checks never silently
+    /// drift it to a random loopback port.
+    fn set_external_controller_explicit(&mut self, _explicit: bool) {}
+
     /// Binary the currently selected engine launches. The macOS TUN grant
     /// must authorize that binary (it can be Mihomo or the native kernel).
     fn executable_path(&self) -> Option<PathBuf> {
@@ -2619,7 +2644,7 @@ fn reap_stale_unix_kernel(work_dir: &std::path::Path) {
 /// Keeps the running controller port/secret across hot reloads, while preserving
 /// an explicitly configured wildcard bind (`0.0.0.0` / `::`) when its port and
 /// secret already match the running controller (R12).
-fn preserve_controller_endpoint(config_yaml: &str, endpoint: &ControllerEndpoint) -> String {
+pub fn preserve_controller_endpoint(config_yaml: &str, endpoint: &ControllerEndpoint) -> String {
     if let Some(parsed) = nodes::controller_from_yaml(config_yaml) {
         if parsed.port == endpoint.port && parsed.secret == endpoint.secret {
             return config_yaml.to_string();
@@ -2628,17 +2653,49 @@ fn preserve_controller_endpoint(config_yaml: &str, endpoint: &ControllerEndpoint
     nodes::rewrite_controller_endpoint(config_yaml, endpoint)
 }
 
-/// If the configured loopback controller port is already held by another client, pick an open one.
-fn ensure_free_controller_port(yaml: &str) -> String {
-    let Some(endpoint) = nodes::controller_from_yaml(yaml) else {
-        return yaml.to_string();
+fn controller_bind_in_use(raw_host: &str, port: u16) -> bool {
+    let host = ExternalControllerSettings::cleaned_bind(raw_host);
+    let addr_in_use = |addr_host: &str| {
+        matches!(
+            std::net::TcpListener::bind((addr_host, port)),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse
+        )
     };
-    if std::net::TcpListener::bind((endpoint.host.as_str(), endpoint.port)).is_ok() {
-        return yaml.to_string();
+    match host.as_str() {
+        "::" => addr_in_use("::") || addr_in_use("127.0.0.1"),
+        "0.0.0.0" => addr_in_use("0.0.0.0") || addr_in_use("127.0.0.1"),
+        other => addr_in_use(other),
     }
-    let Ok(mut value) = serde_yaml::from_str::<Value>(yaml) else {
-        return yaml.to_string();
+}
+
+/// Ensures the controller port is usable before launching the kernel.
+///
+/// - When `explicit_external` is false (internal private loopback controller),
+///   an occupied port silently falls back to an available ephemeral `127.0.0.1`
+///   port so another local client never blocks startup.
+/// - When `explicit_external` is true (user-configured R12 external controller),
+///   checks the actual configured bind address and reports a port conflict error
+///   instead of silently drifting to a random `127.0.0.1` port.
+fn ensure_free_controller_port(yaml: &str, explicit_external: bool) -> Result<String, String> {
+    let Some(endpoint) = nodes::controller_from_yaml(yaml) else {
+        return Ok(yaml.to_string());
     };
+    let Ok(mut value) = serde_yaml::from_str::<Value>(yaml) else {
+        return Ok(yaml.to_string());
+    };
+    let raw_ctrl = read_string(&value, "external-controller")
+        .unwrap_or_else(|| format!("{}:{}", endpoint.host, endpoint.port));
+    let (raw_host, raw_port) = parse_controller_host_port(&raw_ctrl)
+        .unwrap_or_else(|| (endpoint.host.clone(), endpoint.port));
+
+    if explicit_external {
+        if !controller_bind_in_use(&raw_host, raw_port) {
+            return Ok(yaml.to_string());
+        }
+    } else if std::net::TcpListener::bind((endpoint.host.as_str(), endpoint.port)).is_ok() {
+        return Ok(yaml.to_string());
+    }
+
     let mixed = read_i64(&value, "mixed-port")
         .and_then(|p| u16::try_from(p).ok())
         .filter(|p| *p > 0);
@@ -2648,13 +2705,19 @@ fn ensure_free_controller_port(yaml: &str) -> String {
         .and_then(Value::as_bool)
         == Some(true);
     if !endpoint.secret.is_empty() && nodes::listeners_ready(&endpoint, mixed, tun) {
-        return yaml.to_string();
+        return Ok(yaml.to_string());
+    }
+    if explicit_external {
+        return Err(format!(
+            "外置控制接口监听地址 {} 已被占用，请更换端口后重试",
+            raw_ctrl.trim()
+        ));
     }
     let Ok(free) = std::net::TcpListener::bind(("127.0.0.1", 0)) else {
-        return yaml.to_string();
+        return Ok(yaml.to_string());
     };
     let Ok(addr) = free.local_addr() else {
-        return yaml.to_string();
+        return Ok(yaml.to_string());
     };
     let port = addr.port();
     drop(free);
@@ -2664,10 +2727,10 @@ fn ensure_free_controller_port(yaml: &str) -> String {
             Value::String(format!("127.0.0.1:{port}")),
         );
         if let Ok(rewritten) = serde_yaml::to_string(&value) {
-            return rewritten;
+            return Ok(rewritten);
         }
     }
-    yaml.to_string()
+    Ok(yaml.to_string())
 }
 
 fn kernel_file_privileged(path: &std::path::Path) -> bool {
@@ -2913,6 +2976,8 @@ pub struct ProcessRuntime {
     /// Offline latency probes disable every TCP inbound listener; readiness
     /// must come from the loopback controller instead of connecting to a listener.
     controller_only: bool,
+    /// Whether the current launch uses an explicitly configured external controller (R12).
+    external_controller_explicit: bool,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     probe_record: Option<crate::unix_probe::Record>,
     // The profile book shares this snapshot across status polls.
@@ -3029,6 +3094,7 @@ impl ProcessRuntime {
             mihomo_reload_token: String::new(),
             controller: None,
             controller_only: false,
+            external_controller_explicit: false,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             probe_record: None,
             cached_catalog: Arc::default(),
@@ -3820,7 +3886,14 @@ impl ProcessRuntime {
         if !self.controller_only {
             reap_stale_unix_kernel(&self.work_dir);
         }
-        let effective_yaml = ensure_free_controller_port(config_yaml);
+        let effective_yaml =
+            match ensure_free_controller_port(config_yaml, self.external_controller_explicit) {
+                Ok(yaml) => yaml,
+                Err(message) => {
+                    self.pending_failure_hint = Some(FailureHint::Port);
+                    return Err(message);
+                }
+            };
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -4163,6 +4236,10 @@ impl KernelLaunch for ProcessRuntime {
 
     fn tun_fd(&self) -> Option<i32> {
         self.tun_fd
+    }
+
+    fn set_external_controller_explicit(&mut self, explicit: bool) {
+        self.external_controller_explicit = explicit;
     }
 
     fn executable_path(&self) -> Option<PathBuf> {
@@ -7380,6 +7457,11 @@ impl ProfileBook {
             _ => None,
         };
         kernel.set_tun_fd(android_fd);
+        kernel.set_external_controller_explicit(
+            self.platform == ClientPlatform::Desktop
+                && self.settings.external_controller.enabled
+                && self.settings.external_controller.validate().is_ok(),
+        );
         let spawned_before = kernel.process_started();
         // A fresh VpnService descriptor means the previous TUN session ended.
         // Even if the host reuses the fd number and the YAML text is
@@ -7828,6 +7910,7 @@ impl ProfileBook {
             })
             .collect();
         self.settings = disk.settings;
+        self.settings.external_controller.sanitize_for_load();
         self.engine = disk.engine;
         nodes::set_probe(&self.settings.test_url, self.settings.test_timeout_ms_or_default());
         self.custom_nodes = disk.custom_nodes;
@@ -8159,6 +8242,7 @@ impl ProfileBook {
     fn apply_restore_point(&mut self, point: BookRestorePoint) {
         self.profiles = point.profiles;
         self.settings = point.settings;
+        self.settings.external_controller.sanitize_for_load();
         self.active_id = point.active_id;
         self.tun_wanted = point.tun_wanted;
         self.excluded = point.excluded;
@@ -8253,6 +8337,7 @@ impl ProfileBook {
         let (node_probe, kill_switch, kill_switch_allow_lan) =
             (self.settings.node_probe, self.settings.kill_switch, self.settings.kill_switch_allow_lan);
         self.settings = KernelSettings { node_probe, kill_switch, kill_switch_allow_lan, ..state.settings.normalized() };
+        self.settings.external_controller.sanitize_for_load();
         nodes::set_probe(&self.settings.test_url, self.settings.test_timeout_ms_or_default());
         self.custom_nodes = state.custom_nodes;
         normalize_custom_nodes_state(&mut self.custom_nodes);
@@ -9793,7 +9878,7 @@ fn apply_external_controller_policy(
     settings: &ExternalControllerSettings,
 ) {
     let key = |name: &str| Value::String(name.to_string());
-    if settings.enabled {
+    if settings.enabled && settings.validate().is_ok() {
         let ec = settings.clone().normalized();
         map.insert(
             key("external-controller"),
@@ -9823,9 +9908,8 @@ fn apply_external_controller_policy(
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 match parse_controller_host_port(trimmed) {
-                    Some((host, _port))
-                        if !host.is_empty()
-                            && ExternalControllerSettings::is_loopback_bind(&host) => {}
+                    Some((host, port))
+                        if port > 0 && ExternalControllerSettings::is_loopback_bind(&host) => {}
                     Some((_, port)) => {
                         let safe_port = if port > 0 { port } else { 9090 };
                         map.insert(
@@ -9848,13 +9932,13 @@ fn apply_external_controller_policy(
             .map(str::to_string)
         {
             let trimmed = raw_tls.trim();
-            let is_loopback = parse_controller_host_port(trimmed).is_some_and(|(host, _)| {
-                !host.is_empty() && ExternalControllerSettings::is_loopback_bind(&host)
-            });
+            let is_loopback = parse_controller_host_port(trimmed)
+                .is_some_and(|(host, port)| port > 0 && ExternalControllerSettings::is_loopback_bind(&host));
             if !trimmed.is_empty() && !is_loopback {
                 map.remove(key("external-controller-tls"));
             }
         }
+        map.remove(key("external-controller-cors"));
     }
 }
 
@@ -32108,5 +32192,101 @@ rules:
         assert!(snap2.input_error.is_none());
         assert_eq!(kernel.launches.len(), 3);
         assert!(!kernel.launches[2].1, "non-controller setting change should hot-reload");
+    }
+
+    #[test]
+    fn external_controller_rejects_ipv6_loopback_guards_tampered_load_and_preserves_port_contract() {
+        // 1) ::1 is rejected by validation (internal controller client reaches IPv4 loopback),
+        //    and a subscription supplying [::1]:9095 is normalized back to 127.0.0.1:9095 when off.
+        let v6_loopback = ExternalControllerSettings {
+            enabled: true,
+            bind: "::1".into(),
+            port: 9095,
+            secret: "tok".into(),
+            ..Default::default()
+        };
+        assert!(v6_loopback.validate().is_err());
+
+        let sub_v6 = "mixed-port: 7890\nexternal-controller: \"[::1]:9095\"\nexternal-controller-cors:\n  allow-origins:\n    - \"*\"\nrules:\n  - MATCH,DIRECT\n";
+        let (isolated_v6, _) = apply_settings(sub_v6, &KernelSettings::default(), true).unwrap();
+        let doc_v6: Value = serde_yaml::from_str(&isolated_v6).unwrap();
+        assert_eq!(read_string(&doc_v6, "external-controller").as_deref(), Some("127.0.0.1:9095"));
+        assert!(doc_v6.get("external-controller-cors").is_none());
+
+        // 2) Defense-in-depth: apply_external_controller_policy never emits unauthenticated 0.0.0.0
+        //    even if an invalid KernelSettings struct bypasses save_settings.
+        let tampered = KernelSettings {
+            external_controller: ExternalControllerSettings {
+                enabled: true,
+                bind: "0.0.0.0".into(),
+                port: 9096,
+                secret: "".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sub_lan = "mixed-port: 7890\nexternal-controller: 0.0.0.0:9096\nrules:\n  - MATCH,DIRECT\n";
+        let (safe_yaml, _) = apply_settings(sub_lan, &tampered, true).unwrap();
+        let safe_doc: Value = serde_yaml::from_str(&safe_yaml).unwrap();
+        assert_eq!(read_string(&safe_doc, "external-controller").as_deref(), Some("127.0.0.1:9096"));
+        assert!(safe_doc.get("external-controller-cors").is_none());
+
+        // 3) Persisted/tampered state on disk and backup restore both sanitize invalid external_controller.
+        let dir = temp_dir("ext-ctrl-tampered");
+        let mut book = ProfileBook::open(&dir.0);
+        let id = book.add_local("local.yaml", sub_lan).profiles[0].id.clone();
+        let mut kernel = FakeKernel { running: None, fail: false, calls: 0 };
+        book.enable(&id, &RejectSource, &mut kernel);
+        book.settings = tampered.clone();
+        book.persist_checked().unwrap();
+
+        let reopened = ProfileBook::open(&dir.0);
+        assert!(!reopened.settings.external_controller.enabled);
+        let effective = reopened.effective_config().unwrap();
+        let eff_doc: Value = serde_yaml::from_str(&effective).unwrap();
+        assert_eq!(read_string(&eff_doc, "external-controller").as_deref(), Some("127.0.0.1:9096"));
+
+        let mut backup = reopened.backup_state();
+        backup.settings = tampered;
+        let mut restored_book = ProfileBook::open(&temp_dir("ext-ctrl-restore").0);
+        restored_book
+            .restore_backup(backup, &RejectSource, &mut kernel)
+            .unwrap();
+        assert!(!restored_book.settings.external_controller.enabled);
+        assert!(!id.is_empty());
+
+        // 4) ensure_free_controller_port errors on occupied explicit external controller port
+        //    instead of silently rewriting to a random 127.0.0.1 port, while internal mode falls back.
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let busy_port = occupied.local_addr().unwrap().port();
+        let explicit_yaml = format!(
+            "mixed-port: 7890\nexternal-controller: 0.0.0.0:{busy_port}\nsecret: s3cr3t\nrules:\n  - MATCH,DIRECT\n"
+        );
+        let err = ensure_free_controller_port(&explicit_yaml, true).unwrap_err();
+        assert!(err.contains(&busy_port.to_string()), "expected port conflict error, got: {err}");
+
+        let internal_yaml = format!(
+            "mixed-port: 7890\nexternal-controller: 127.0.0.1:{busy_port}\nrules:\n  - MATCH,DIRECT\n"
+        );
+        let reassigned = ensure_free_controller_port(&internal_yaml, false).unwrap();
+        let reassigned_ep = nodes::controller_from_yaml(&reassigned).unwrap();
+        assert_ne!(reassigned_ep.port, busy_port);
+        drop(occupied);
+
+        // 5) preserve_controller_endpoint preserves 0.0.0.0 and [::] across GEO / hot reloads.
+        let ep = ControllerEndpoint {
+            host: "127.0.0.1".into(),
+            port: 9091,
+            secret: "s3cr3t".into(),
+        };
+        let lan_yaml = "mixed-port: 7890\nexternal-controller: 0.0.0.0:9091\nsecret: s3cr3t\n";
+        let preserved = preserve_controller_endpoint(lan_yaml, &ep);
+        let preserved_doc: Value = serde_yaml::from_str(&preserved).unwrap();
+        assert_eq!(read_string(&preserved_doc, "external-controller").as_deref(), Some("0.0.0.0:9091"));
+
+        let v6_any_yaml = "mixed-port: 7890\nexternal-controller: \"[::]:9091\"\nsecret: s3cr3t\n";
+        let preserved_v6 = preserve_controller_endpoint(v6_any_yaml, &ep);
+        let preserved_v6_doc: Value = serde_yaml::from_str(&preserved_v6).unwrap();
+        assert_eq!(read_string(&preserved_v6_doc, "external-controller").as_deref(), Some("[::]:9091"));
     }
 }

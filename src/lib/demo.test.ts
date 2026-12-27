@@ -121,6 +121,63 @@ describe('T1 demo & store contracts (R6, R8, R9, R12)', () => {
     }
     const rejected = await backend.saveSettings(badSettings)
     expect(rejected.input_error).toContain('Secret')
+
+    // ::1 bind is rejected to match internal controller IPv4 loopback reachability.
+    const rejectedV6Loopback = await backend.saveSettings({
+      ...emptyKernelSettings(),
+      external_controller: {
+        enabled: true,
+        bind: '::1',
+        port: 9090,
+        secret: 'tok',
+        cors_allow_origins: ['*'],
+        cors_allow_private_network: true,
+      },
+    })
+    expect(rejectedV6Loopback.input_error).toContain('127.0.0.1')
+
+    // classical + mrs is rejected with clear error.
+    await expect(
+      backend.saveVisualProviders({
+        next_rule_id: 1,
+        next_proxy_id: 1,
+        rule_providers: [
+          {
+            id: '',
+            enabled: true,
+            name: 'bad-classical-mrs',
+            url: 'https://example.com/bad.mrs',
+            behavior: 'classical',
+            format: 'mrs',
+            interval: 86400,
+            policy: 'DIRECT',
+            no_resolve: false,
+            pack_id: null,
+            note: '',
+          },
+        ],
+        proxy_providers: [],
+      }),
+    ).rejects.toThrow(/MRS.*classical|classical.*MRS/i)
+
+    // Backup export -> inspect -> restore preserves visual_providers and visual_provider_count.
+    await backend.applyCuratedRulePack('ai', 'PROXY', true)
+    await backend.setWebdav('https://dav.example.com/billow/', 'demo', 'secret')
+    expect((await backend.testWebdav()).available).toBe(true)
+    const remoteName = await backend.uploadBackup()
+    const detail = await backend.inspectRemoteBackup(remoteName)
+    expect(detail.visual_provider_count).toBe(1)
+
+    const afterRemovePack = await backend.applyCuratedRulePack('ai', 'PROXY', false)
+    expect(afterRemovePack.visual_providers.rule_providers).toHaveLength(0)
+
+    const diff = await backend.diffRemoteBackup(remoteName)
+    const vrCategory = diff.categories.find((c) => c.category === 'visual_rules')
+    expect(vrCategory?.changed).toBe(true)
+
+    const restoredBackup = await backend.restoreRemoteBackup(remoteName)
+    expect(restoredBackup.visual_providers.rule_providers).toHaveLength(1)
+    expect(restoredBackup.visual_providers.rule_providers[0]?.name).toBe('billow-pack-ai')
   })
 
   it('store.ensureNodeProbe enables node_probe once and short-circuits when already enabled', async () => {

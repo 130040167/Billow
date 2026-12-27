@@ -857,6 +857,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       if (!parseHttpUrl(item.url.trim())) {
         throw new Error(`规则集「${name}」的 URL「${item.url}」无效，请填写合法的 http(s) 链接`)
       }
+      if (item.behavior === 'classical' && item.format === 'mrs') {
+        throw new Error(`规则集「${name}」配置无效：MRS 格式仅支持 domain 或 ipcidr 行为，不支持 classical`)
+      }
       const id = item.id.trim() || `vrp${nextRuleId++}`
       return { ...item, id, name, url: item.url.trim() }
     })
@@ -2860,6 +2863,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           custom_nodes: state.custom_nodes,
           override_library: { next_id: nextOverrideId, items: overrideItems },
           visual_rules: state.visual_rules,
+          visual_providers: state.visual_providers,
         },
         shell: {
           theme,
@@ -2964,6 +2968,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     const entries = profiles.profiles as Record<string, unknown>[]
     const ovLib = profiles.override_library as { items?: unknown[] } | undefined
     const vrState = profiles.visual_rules as { rules?: unknown[] } | undefined
+    const vpState = profiles.visual_providers as
+      | { rule_providers?: unknown[]; proxy_providers?: unknown[] }
+      | undefined
     const cnState = profiles.custom_nodes as { nodes?: unknown[] } | undefined
     return {
       name,
@@ -2985,6 +2992,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       })),
       override_count: Array.isArray(ovLib?.items) ? ovLib.items.length : 0,
       visual_rule_count: Array.isArray(vrState?.rules) ? vrState.rules.length : 0,
+      visual_provider_count:
+        (Array.isArray(vpState?.rule_providers) ? vpState.rule_providers.length : 0) +
+        (Array.isArray(vpState?.proxy_providers) ? vpState.proxy_providers.length : 0),
       custom_node_count: Array.isArray(cnState?.nodes) ? cnState.nodes.length : 0,
     }
   }
@@ -3058,11 +3068,21 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     )
     const vrAdded = [...remoteRuleSet].filter((r) => !localRuleSet.has(r))
     const vrRemoved = [...localRuleSet].filter((r) => !remoteRuleSet.has(r))
+    const remoteProviders = normalizeVisualProvidersState(incomingProfiles.visual_providers)
+    const localProviderCount =
+      state.visual_providers.rule_providers.length + state.visual_providers.proxy_providers.length
+    const remoteProviderCount =
+      remoteProviders.rule_providers.length + remoteProviders.proxy_providers.length
+    const providersChanged =
+      JSON.stringify(state.visual_providers.rule_providers) !==
+        JSON.stringify(remoteProviders.rule_providers) ||
+      JSON.stringify(state.visual_providers.proxy_providers) !==
+        JSON.stringify(remoteProviders.proxy_providers)
     categories.push({
       category: 'visual_rules',
-      changed: vrAdded.length > 0 || vrRemoved.length > 0,
-      local_count: state.visual_rules.rules.length,
-      remote_count: remoteRules.length,
+      changed: vrAdded.length > 0 || vrRemoved.length > 0 || providersChanged,
+      local_count: state.visual_rules.rules.length + localProviderCount,
+      remote_count: remoteRules.length + remoteProviderCount,
       added: vrAdded,
       modified: [],
       removed: vrRemoved,
@@ -6394,8 +6414,8 @@ function demoSettingsError(s: KernelSettings, mixed: number): string | null {
   if (ec?.enabled) {
     const rawBind = (s.external_controller?.bind ?? '').trim() || '127.0.0.1'
     const bind = rawBind === '*' ? '0.0.0.0' : rawBind.replace(/^\[|\]$/g, '')
-    const isLoopback = bind === '127.0.0.1' || bind === '::1' || bind.toLowerCase() === 'localhost'
-    const isWildcard = bind === '0.0.0.0' || bind === '::'
+    const isLoopback = bind === '127.0.0.1' || bind.toLowerCase() === 'localhost'
+    const isWildcard = bind === '0.0.0.0' || bind === '::' || bind === '::0'
     const validIpLike = isLoopback || isWildcard || /^\d{1,3}(\.\d{1,3}){3}$/.test(bind) || bind.includes(':')
     if (!validIpLike) {
       return `外置控制接口监听地址「${rawBind}」无效`
@@ -6403,11 +6423,11 @@ function demoSettingsError(s: KernelSettings, mixed: number): string | null {
     if (!s.external_controller?.port || s.external_controller.port < 1 || s.external_controller.port > 65535) {
       return '外置控制接口端口必须在 1–65535 之间'
     }
+    if (!isLoopback && !isWildcard) {
+      return '外置控制接口监听地址仅支持 127.0.0.1、0.0.0.0 或 ::'
+    }
     if (!isLoopback && !(s.external_controller?.secret ?? '').trim()) {
       return '外置控制接口绑定非回环地址时必须设置非空 Secret 密钥'
-    }
-    if (!isLoopback && !isWildcard) {
-      return '外置控制接口监听地址仅支持 127.0.0.1、::1、0.0.0.0 或 ::'
     }
   }
   const taken: [string, number][] = mixed > 0 ? [['混合端口', mixed]] : []

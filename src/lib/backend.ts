@@ -632,6 +632,7 @@ export function normalizeRemoteBackupDetail(raw: unknown): RemoteBackupDetail {
     }),
     override_count: count(value.override_count),
     visual_rule_count: count(value.visual_rule_count),
+    visual_provider_count: count(value.visual_provider_count),
     custom_node_count: count(value.custom_node_count),
   }
 }

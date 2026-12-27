@@ -493,5 +493,30 @@ describe('traffic RPCs on billow-server', () => {
     // Web mode readSystemClipboard never leaks remote server clipboard.
     expect(await backend.readSystemClipboard()).toBe('')
     expect(fetchMock).toHaveBeenCalledTimes(5)
+
+    // normalizeBackupDetail preserves visual_provider_count across web RPC.
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        name: 'billow-backup.json',
+        encrypted: false,
+        app_version: '0.1.91',
+        platform: 'linux',
+        device: 'srv',
+        created_ms: 1_700_000_000_000,
+        size: 1024,
+        profiles: [],
+        override_count: 1,
+        visual_rule_count: 2,
+        visual_provider_count: 3,
+        custom_node_count: 4,
+      }),
+    )
+    const detail = await backend.inspectBackupText('{}')
+    expect(detail).toMatchObject({
+      override_count: 1,
+      visual_rule_count: 2,
+      visual_provider_count: 3,
+      custom_node_count: 4,
+    })
   })
 })

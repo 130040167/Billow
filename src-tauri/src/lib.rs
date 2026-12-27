@@ -4581,7 +4581,7 @@ fn activate_packet_geo(
             }
             if installed.connected {
                 let endpoint = ProfileBook::controller_of(&mut session.runtime).ok_or("内核没有运行")?;
-                let rewritten = nodes::rewrite_controller_endpoint(&yaml, &endpoint);
+                let rewritten = profile::preserve_controller_endpoint(&yaml, &endpoint);
                 nodes::put_config(&endpoint, &rewritten)?;
             }
         }
@@ -4644,7 +4644,7 @@ async fn upgrade_geo(
             session.book.geo_download_context(&mut session.runtime)
         });
         if let (Some(endpoint), Some(yaml)) = (controller, effective_yaml) {
-            let rewritten = nodes::rewrite_controller_endpoint(&yaml, &endpoint);
+            let rewritten = profile::preserve_controller_endpoint(&yaml, &endpoint);
             batch.activation_failed = nodes::put_config(&endpoint, &rewritten).is_err();
         }
         Ok(batch)

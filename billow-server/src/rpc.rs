@@ -1824,7 +1824,7 @@ impl ServerState {
                         book.geo_download_context(runtime)
                     };
                     if let (Some(endpoint), Some(yaml)) = (controller, effective_yaml) {
-                        let rewritten = crate::nodes::rewrite_controller_endpoint(&yaml, &endpoint);
+                        let rewritten = crate::profile::preserve_controller_endpoint(&yaml, &endpoint);
                         batch.activation_failed = crate::nodes::put_config(&endpoint, &rewritten).is_err();
                     }
                 }

@@ -518,6 +518,14 @@ pub fn validate_and_normalize_state(
             return Err(format!("规则集名称「{}」重复，请使用唯一名称", item.name));
         }
         item.url = validate_http_url(&item.url, &format!("规则集「{}」的 URL", item.name))?;
+        if item.behavior == VisualRuleProviderBehavior::Classical
+            && item.format == VisualRuleProviderFormat::Mrs
+        {
+            return Err(format!(
+                "规则集「{}」配置无效：MRS 格式仅支持 domain 或 ipcidr 行为，不支持 classical",
+                item.name
+            ));
+        }
         item.interval = normalize_interval(item.interval);
         item.policy = validate_optional_policy(&item.policy)
             .map_err(|msg| format!("规则集「{}」：{msg}", item.name))?;
@@ -751,6 +759,17 @@ pub fn inject_visual_providers(
                 provider_name: name.to_string(),
                 kind: "rule".to_string(),
                 reason: format!("规则集 URL「{url}」无效，已跳过以避免影响内核启动"),
+            });
+            continue;
+        }
+        if provider.behavior == VisualRuleProviderBehavior::Classical
+            && provider.format == VisualRuleProviderFormat::Mrs
+        {
+            result.warnings.push(VisualProviderWarning {
+                provider_id: provider.id.clone(),
+                provider_name: name.to_string(),
+                kind: "rule".to_string(),
+                reason: "规则集格式非法：MRS 仅支持 domain 或 ipcidr 行为，不支持 classical，已跳过以避免影响内核启动".to_string(),
             });
             continue;
         }
@@ -1169,5 +1188,35 @@ rules:
         let rules = doc["rules"].as_sequence().unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].as_str(), Some("MATCH,PROXY"));
+    }
+
+    #[test]
+    fn classical_with_mrs_format_is_rejected_and_skipped_safely_on_inject() {
+        let mut allocator = VisualProvidersState::default();
+        let bad_state = VisualProvidersState {
+            rule_providers: vec![VisualRuleProvider {
+                id: "vrp1".into(),
+                enabled: true,
+                name: "BadClassicalMrs".into(),
+                url: "https://example.com/rules.mrs".into(),
+                behavior: VisualRuleProviderBehavior::Classical,
+                format: VisualRuleProviderFormat::Mrs,
+                policy: "DIRECT".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let err = validate_and_normalize_state(bad_state.clone(), &mut allocator).unwrap_err();
+        assert!(err.contains("MRS") && err.contains("classical"), "unexpected error: {err}");
+
+        // Even if persisted from an older/tampered state, injection skips it with a warning.
+        let mut doc = sample_doc();
+        let res = inject_visual_providers(&mut doc, &bad_state, &[]);
+        assert_eq!(res.rule_providers_added, 0);
+        assert!(res.rule_lines.is_empty());
+        assert_eq!(res.warnings.len(), 1);
+        assert!(res.warnings[0].reason.contains("classical"));
+        assert!(doc.get("rule-providers").is_none());
     }
 }

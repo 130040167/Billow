@@ -2452,6 +2452,7 @@ export interface RemoteBackupDetail {
   profiles: BackupProfileSummary[]
   override_count?: number
   visual_rule_count?: number
+  visual_provider_count?: number
   custom_node_count?: number
 }
 
