@@ -281,6 +281,45 @@ describe('AddProfileDialog clipboard prompt and composite profile tab (R3, R8)',
     expect(q('[data-testid="add-clipboard-preview"]')?.textContent).not.toContain('secret123')
   })
 
+  it('does not fall back to Web Clipboard API when native Tauri clipboard is empty on explicit paste, and falls back only on native error (R4)', async () => {
+    const win = window as unknown as Record<string, unknown>
+    win.__TAURI_INTERNALS__ = {}
+    cleanups.push(() => {
+      delete win.__TAURI_INTERNALS__
+    })
+    const webRead = vi.spyOn(navigator.clipboard, 'readText').mockRejectedValue(new DOMException('NotAllowed', 'NotAllowedError'))
+
+    vi.useFakeTimers()
+    const backend = createDemoBackend()
+    const nativeRead = vi.spyOn(backend, 'readSystemClipboard').mockResolvedValue('')
+    const store = createStore(backend)
+    const wrapper = mount(AddProfileDialog, { attachTo: document.body, global: { provide: { [STORE]: store } } })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    store.start()
+    await settle(200)
+
+    store.adding.value = true
+    await flushPromises()
+
+    // Explicit paste with empty native clipboard reports "剪贴板为空" without invoking navigator.clipboard.readText()
+    q('[data-testid="paste-url"]')!.click()
+    await flushPromises()
+    expect(webRead).not.toHaveBeenCalled()
+    expect(store.toasts.value.some((t) => t.text === '剪贴板为空')).toBe(true)
+    expect(store.toasts.value.some((t) => t.text.includes('无法读取剪贴板'))).toBe(false)
+
+    // When native clipboard is unsupported (throws, e.g. mobile), explicit paste still falls back to Web Clipboard API
+    nativeRead.mockRejectedValueOnce(new Error('unsupported on mobile'))
+    webRead.mockResolvedValueOnce('https://mobile-fallback.example.com/sub')
+    q('[data-testid="paste-url"]')!.click()
+    await flushPromises()
+    expect(webRead).toHaveBeenCalledTimes(1)
+    expect(q<HTMLInputElement>('[data-testid="add-url-input"]')!.value).toBe('https://mobile-fallback.example.com/sub')
+  })
+
   it('checks clipboard once with prior permission, redacts the preview and supports import and session dismiss', async () => {
     vi.useFakeTimers()
     vi.spyOn(navigator.permissions, 'query').mockResolvedValue({ state: 'granted' } as PermissionStatus)

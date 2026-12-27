@@ -8,7 +8,7 @@ import { DENSITY_ROWS } from '../lib/ui/density'
 import type { ConnectionRow, FullOverridePreview } from '../lib/types'
 import OverrideLibraryModal from '../components/OverrideLibraryModal.vue'
 import VisualRulesModal from '../components/VisualRulesModal.vue'
-import ConnectionsView from './ConnectionsView.vue'
+import ConnectionsView, { computeConnTableMinWidth, matchesConnectionQuery, parseConnectionQuery } from './ConnectionsView.vue'
 import RulesView from './RulesView.vue'
 
 const cleanups: (() => void)[] = []
@@ -625,12 +625,77 @@ describe('ConnectionsView text-only list (R5)', () => {
     expect(splitInspector.exists()).toBe(true)
     expect(splitInspector.attributes('data-inspector-layout')).toBe('split')
 
+    // Adaptive table emits --conn-min-w so host column never collapses when split inspector or extra cols open
+    const tableStyle = wrapper.get('.conn-table table').attributes('style') ?? ''
+    const minWMatch = /--conn-min-w:\s*(\d+)px/.exec(tableStyle)
+    expect(minWMatch).not.toBeNull()
+    expect(Number(minWMatch![1])).toBeGreaterThanOrEqual(870)
+
     // Narrow desktop (< 1100px) falls back to overlay drawer
     Object.defineProperty(window, 'innerWidth', { value: 960, configurable: true, writable: true })
     window.dispatchEvent(new Event('resize'))
     await flushPromises()
     expect(wrapper.find('.conn-workspace [data-testid="connection-inspector"]').exists()).toBe(false)
     expect(document.body.querySelector('[data-testid="connection-inspector"]')?.getAttribute('data-inspector-layout')).toBe('drawer')
+  })
+
+  it('guards host column minimum width, sticky split inspector, stateful regex flags, and scrollable mobile view-mode segmented (R5)', async () => {
+    const source = readFileSync(join(__dirname, 'ConnectionsView.vue'), 'utf8')
+
+    // 1. Default adaptive table min-width protects host column (>= 180px) across all widths & column combos
+    const defaultCols = {
+      process: true,
+      rule: true,
+      chain: true,
+      endpoints: false,
+      network: false,
+      download: true,
+      upload: true,
+      speed: true,
+      time: true,
+    }
+    // 1280px split (~673px container): rule 150 + down 82 + up 82 + speed 92 + time 82 + action 38 + host 180 = 706 / 0.81 = 872px
+    expect(computeConnTableMinWidth({ containerWidth: 673, batchMode: false, visibleCols: defaultCols })).toBeGreaterThanOrEqual(872)
+    expect(computeConnTableMinWidth({ containerWidth: 673, batchMode: true, visibleCols: defaultCols })).toBeGreaterThanOrEqual(914)
+    // 1100px split (~500px container, <=656 hides process & rule, chain 26%): (376 + 180) / 0.74 = 752px
+    expect(computeConnTableMinWidth({ containerWidth: 500, batchMode: false, visibleCols: defaultCols })).toBeGreaterThanOrEqual(752)
+    // 960px no split (~700px container): exceeds 700px so .table-card scrolls horizontally instead of collapsing host
+    expect(computeConnTableMinWidth({ containerWidth: 700, batchMode: false, visibleCols: defaultCols })).toBeGreaterThan(700)
+    // 1280px no split (~1020px) with optional endpoints + network enabled: exceeds 1020px so host keeps >= 180px
+    expect(
+      computeConnTableMinWidth({
+        containerWidth: 1020,
+        batchMode: false,
+        visibleCols: { ...defaultCols, endpoints: true, network: true },
+      }),
+    ).toBeGreaterThan(1200)
+    expect(source).toMatch(/\.conn-table\s+\.resizable-table:not\(\.custom-cols\)\s*\{[^}]*min-width:\s*max\(100%,\s*var\(--conn-min-w,\s*100%\)\)/)
+
+    // 2. Wide-screen split inspector stays visible via position: sticky (no overflow: hidden ancestor clipping)
+    const splitWorkspaceRule = /\.conn-workspace\.is-split\s*\{([^}]*)\}/.exec(source)?.[1] ?? ''
+    expect(splitWorkspaceRule).not.toContain('overflow: hidden')
+    const splitInspectorRule = /\.conn-workspace\.is-split\s+\.conn-inspector-split\s*\{([^}]*)\}/.exec(source)?.[1] ?? ''
+    expect(splitInspectorRule).toContain('position: sticky')
+    expect(splitInspectorRule).toContain('align-self: flex-start')
+    expect(splitInspectorRule).toContain('max-height: calc(100dvh - 120px)')
+
+    // 3. Regex clauses with stateful /g or /y flags match every row consistently without lastIndex drift
+    const globalClauses = parseConnectionQuery('/google/g')
+    const stickyClauses = parseConnectionQuery('/google/y')
+    expect(globalClauses[0]?.regex?.global).toBe(false)
+    expect(stickyClauses[0]?.regex?.sticky).toBe(false)
+    for (let i = 0; i < 6; i++) {
+      expect(matchesConnectionQuery(`api-${i}.google.com`, globalClauses)).toBe(true)
+      expect(matchesConnectionQuery(`edge-${i}.google.com`, stickyClauses)).toBe(true)
+    }
+
+    // 4. Mobile filter modal view-mode segmented enables scrollable for 5-item narrow screens
+    const { wrapper } = await mountConnections(traffic(), true)
+    await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+    await flushPromises()
+    const mobileViewMode = document.body.querySelector('[data-testid="connection-view-mode"]')
+    expect(mobileViewMode).not.toBeNull()
+    expect(mobileViewMode!.classList.contains('scrollable')).toBe(true)
   })
 })
 

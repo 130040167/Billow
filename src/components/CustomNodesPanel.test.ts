@@ -436,7 +436,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await waitDemo()
 
     expect(document.querySelector('[data-testid="welcome"]')).toBeNull()
-    expect(find('[data-testid="mobile-profile-trigger"]').textContent).toContain('纯自建节点')
+    expect(find('[data-testid="profile-card"]').textContent).toContain('纯自建节点')
 
     await click('[data-testid="power"]')
     await waitDemo(700)
@@ -1935,30 +1935,29 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(headActions.querySelector('[data-testid="retest-failed"]')).toBeNull()
     expect(find('[data-testid="proxies-more-failed-badge"]').textContent?.trim()).toBe('1')
 
-    // Toolbar stays compact single-row with search + filter drawer toggle, locating sits in ···; sort & hide-failed fold into drawer
+    // Desktop toolbar exposes search, direct sort/locate/expand/view controls & filter drawer toggle (R3); hide-failed folds into drawer
     const toolbar = find('[data-testid="proxy-toolbar"]')
     expect(toolbar.querySelector('[data-testid="node-search"]')).not.toBeNull()
     expect(toolbar.querySelector('[data-testid="toggle-proxy-filters"]')).not.toBeNull()
-    expect(toolbar.querySelector('[data-testid="locate-active-node"]')).toBeNull()
-    expect(toolbar.querySelector('[data-testid="node-view"]')).toBeNull()
-    expect(toolbar.querySelector('[data-testid="toggle-all"]')).toBeNull()
+    expect(toolbar.querySelector('[data-testid="proxy-sort"]')).not.toBeNull()
+    expect(toolbar.querySelector('[data-testid="locate-active-node"]')).not.toBeNull()
+    expect(toolbar.querySelector('[data-testid="node-view-card"]')).not.toBeNull()
+    expect(toolbar.querySelector('[data-testid="node-view-list"]')).not.toBeNull()
+    expect(toolbar.querySelector('[data-testid="toggle-all"]')).not.toBeNull()
     expect(toolbar.querySelector('[data-testid="hide-failed-nodes"]')).toBeNull()
 
-    // Open desktop filter drawer -> sort segmented and hide-failed live inside; toggling hide-failed shows summary pill when closed
+    // Open desktop filter drawer -> hide-failed lives inside; toggling hide-failed shows summary pill when closed
     await click('[data-testid="toggle-proxy-filters"]')
-    expect(find('[data-testid="proxy-sort"]')).toBeTruthy()
     await click('[data-testid="hide-failed-nodes"]')
-    await click('[data-testid="close-proxy-filters"]')
+    await click('[data-testid="toggle-proxy-filters"]')
     expect(find('[data-testid="active-hide-failed-pill"]')).toBeTruthy()
     await click('[data-testid="active-hide-failed-pill"]')
     expect(document.querySelector('[data-testid="active-hide-failed-pill"]')).toBeNull()
 
-    // Open proxies-more-trigger menu -> view switch, expand/collapse all, and retest-failed all work
+    // Direct toolbar view switch & toggle-all work, while proxies-more-trigger keeps retest-failed
     const retestSpy = vi.spyOn(store, 'retestFailedNodes').mockResolvedValue(undefined)
-    await click('[data-testid="proxies-more-trigger"]')
     expect(find('[data-testid="node-view-card"]').getAttribute('aria-checked')).toBe('true')
     await click('[data-testid="node-view-list"]')
-    await click('[data-testid="proxies-more-trigger"]')
     expect(find('[data-testid="node-view-list"]').getAttribute('aria-checked')).toBe('true')
     await click('[data-testid="toggle-all"]')
     await click('[data-testid="proxies-more-trigger"]')

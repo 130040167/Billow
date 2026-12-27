@@ -57,9 +57,9 @@ export async function readClipboardText(store: object, explicit = false): Promis
   if (inTauri() && typeof nativeRead === 'function') {
     try {
       const native = await nativeRead()
-      if (typeof native === 'string' && native.trim()) return native
+      if (typeof native === 'string') return native
     } catch {
-      /* fall through to Web Clipboard API when available */
+      /* fall through to Web Clipboard API when available (e.g. mobile without native clipboard) */
     }
   }
   if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.readText === 'function') {

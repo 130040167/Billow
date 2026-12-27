@@ -26,8 +26,10 @@ export function parseConnectionQuery(raw: string): ConnectionQueryClause[] {
     const regexMatch = body.match(/^\/(.+)\/([gimsuy]*)$/)
     if (regexMatch) {
       const pattern = regexMatch[1]!
-      const rawFlags = regexMatch[2] ?? ''
-      const flags = rawFlags.includes('i') ? rawFlags : `${rawFlags}i`
+      // Strip stateful global/sticky flags so a single RegExp instance can safely test every row.
+      const rawFlags = (regexMatch[2] ?? '').replace(/[gy]/g, '')
+      const uniqueFlags = Array.from(new Set(rawFlags.split(''))).join('')
+      const flags = uniqueFlags.includes('i') ? uniqueFlags : `${uniqueFlags}i`
       try {
         clauses.push({ negated, regex: new RegExp(pattern, flags), text: '' })
         continue
@@ -44,10 +46,61 @@ export function matchesConnectionQuery(haystack: string, clauses: readonly Conne
   if (!clauses.length) return true
   const lower = haystack.toLowerCase()
   for (const clause of clauses) {
-    const hit = clause.regex ? clause.regex.test(haystack) : lower.includes(clause.text)
+    let hit: boolean
+    if (clause.regex) {
+      clause.regex.lastIndex = 0
+      hit = clause.regex.test(haystack)
+    } else {
+      hit = lower.includes(clause.text)
+    }
     if (clause.negated ? hit : !hit) return false
   }
   return true
+}
+
+export interface ConnTableMinWidthInput {
+  containerWidth: number
+  batchMode: boolean
+  visibleCols: {
+    process: boolean
+    rule: boolean
+    chain: boolean
+    endpoints: boolean
+    network: boolean
+    download: boolean
+    upload: boolean
+    speed: boolean
+    time: boolean
+  }
+}
+
+const HOST_MIN_COL_WIDTH = 180
+
+/**
+ * Computes the minimum total table width in default (non-resized) adaptive mode so fixed-layout
+ * columns (download/upload, optional IP/protocol, multi-select, split inspector) never crush
+ * the `width: auto` host column below `HOST_MIN_COL_WIDTH`; overflow scrolls cleanly inside `.table-card`.
+ */
+export function computeConnTableMinWidth({ containerWidth, batchMode, visibleCols }: ConnTableMinWidthInput): number {
+  const cw = containerWidth > 0 ? containerWidth : 1020
+  let fixedPx = HOST_MIN_COL_WIDTH + 38 // host floor + action column
+  let pct = 0
+  if (batchMode) fixedPx += 34
+  if (visibleCols.process && cw > 840) fixedPx += 92
+  if (visibleCols.rule) {
+    if (cw > 1150) pct += 0.13
+    else if (cw > 656) fixedPx += 150
+  }
+  if (visibleCols.chain) {
+    pct += cw > 656 ? 0.19 : 0.26
+  }
+  if (visibleCols.endpoints) fixedPx += 148
+  if (visibleCols.network) fixedPx += 96
+  if (visibleCols.download) fixedPx += 82
+  if (visibleCols.upload) fixedPx += 82
+  if (visibleCols.speed) fixedPx += 92
+  if (visibleCols.time) fixedPx += cw <= 840 ? 82 : 76
+  return Math.ceil(fixedPx / (1 - pct))
 }
 </script>
 
@@ -411,8 +464,31 @@ const tableColSpan = computed(() => {
   return count
 })
 
+const tableContainerWidth = ref(0)
+let tableWidthObserver: ResizeObserver | null = null
+
+const windowWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1024)
+const splitInspector = computed(() => !props.compact && windowWidth.value >= 1100)
+
+const effectiveTableContainerWidth = computed(() => {
+  if (tableContainerWidth.value > 0) return tableContainerWidth.value
+  const base = Math.max(360, windowWidth.value - 260)
+  if (splitInspector.value && selecting.value !== null) {
+    const inspectorW = Math.min(420, Math.max(340, Math.round(base * 0.34)))
+    return Math.max(320, base - inspectorW)
+  }
+  return base
+})
+
 const connTableStyle = computed(() => {
-  if (!connCols.customized.value) return undefined
+  if (!connCols.customized.value) {
+    const minW = computeConnTableMinWidth({
+      containerWidth: effectiveTableContainerWidth.value,
+      batchMode: batchMode.value,
+      visibleCols,
+    })
+    return { '--conn-min-w': `${minW}px` }
+  }
   let total = connCols.widths.host + 36
   if (batchMode.value) total += 34
   for (const id of TOGGLEABLE_COL_ORDER) {
@@ -420,9 +496,6 @@ const connTableStyle = computed(() => {
   }
   return { '--conn-table-w': `${total}px` }
 })
-
-const windowWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1024)
-const splitInspector = computed(() => !props.compact && windowWidth.value >= 1100)
 
 function onWindowResize() {
   if (typeof window !== 'undefined') windowWidth.value = window.innerWidth
@@ -1564,6 +1637,8 @@ onBeforeUnmount(() => {
   flushPendingRevokes()
   cardObserver?.disconnect()
   cardObserver = null
+  tableWidthObserver?.disconnect()
+  tableWidthObserver = null
   cardElByKey.clear()
   if (releaseInspectorLayer) {
     releaseInspectorLayer()
@@ -1582,9 +1657,21 @@ watch(
 // Empty/error states unmount the list, so a remount must not reuse the old offset
 // or window index; a filter, sort or tab change returns to the first row (R31).
 watch(tableScroll, (el) => {
+  tableWidthObserver?.disconnect()
+  tableWidthObserver = null
   if (!el) {
     hoverHold.value = false
     hoverOrder.value = []
+    tableContainerWidth.value = 0
+  } else {
+    tableContainerWidth.value = Math.round(el.clientWidth)
+    if (typeof ResizeObserver !== 'undefined') {
+      tableWidthObserver = new ResizeObserver((entries) => {
+        const width = Math.round(entries[0]?.contentRect.width ?? el.clientWidth)
+        if (width !== tableContainerWidth.value) tableContainerWidth.value = width
+      })
+      tableWidthObserver.observe(el)
+    }
   }
   table.measure(el)
 })
@@ -4001,6 +4088,7 @@ function onMore(item: MenuItem) {
             v-model="viewMode"
             :options="viewModeOptions"
             block
+            scrollable
             size="sm"
             :label="tr('查看方式')"
             data-testid="connection-view-mode"
@@ -4261,15 +4349,24 @@ function onMore(item: MenuItem) {
 }
 .conn-workspace.is-split {
   border-radius: var(--radius-card);
-  overflow: hidden;
   background: var(--surface);
+}
+.conn-workspace.is-split .conn-main-pane > .table-card {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
 }
 .conn-workspace.is-split .conn-inspector-split {
   flex: 0 0 clamp(340px, 34%, 420px);
   min-width: 0;
+  position: sticky;
+  top: 0;
+  align-self: flex-start;
+  max-height: calc(100vh - 120px);
+  max-height: calc(100dvh - 120px);
   display: flex;
   flex-direction: column;
   border-left: 1px solid var(--separator);
+  border-radius: 0 var(--radius-card) var(--radius-card) 0;
   background: var(--surface);
   overflow: hidden;
 }
@@ -4285,6 +4382,10 @@ function onMore(item: MenuItem) {
 .conn-inspector-split :deep(.modal-foot) {
   padding: 10px 16px;
   border-top: 1px solid var(--separator);
+}
+.conn-table .resizable-table:not(.custom-cols) {
+  width: max(100%, var(--conn-min-w, 100%));
+  min-width: max(100%, var(--conn-min-w, 100%));
 }
 .table:not(.custom-cols) th.col-select,
 .table:not(.custom-cols) td.col-select {
