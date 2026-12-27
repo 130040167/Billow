@@ -491,7 +491,6 @@ const syncPhaseLabel = computed(() => {
 })
 
 const syncPhaseClass = computed(() => {
-  if (sync.value.phase === 'synced') return 'ok'
   if (sync.value.phase === 'conflict') return 'warn'
   if (sync.value.phase === 'error') return 'bad'
   return ''
@@ -1405,8 +1404,7 @@ function backupTitle(item: RemoteBackup): string {
       <SettingsSection title="WebDAV" :description="t('backup.webdav.detail')" data-testid="backup-webdav">
         <template #action>
           <span
-            class="tag backup-status"
-            :class="available ? 'ok' : ''"
+            class="plain-tag backup-status"
             aria-live="polite"
             data-testid="webdav-status"
           >{{ available ? t('backup.webdav.available') : t('backup.webdav.unavailable') }}</span>
@@ -1709,8 +1707,8 @@ function backupTitle(item: RemoteBackup): string {
       >
         <template #action>
           <span
-            class="tag backup-status"
-            :class="syncPhaseClass"
+            class="backup-status"
+            :class="syncPhaseClass ? ['tag', syncPhaseClass] : 'plain-tag'"
             aria-live="polite"
             data-testid="webdav-sync-phase"
           >{{ syncPhaseLabel }}</span>
@@ -1814,7 +1812,6 @@ function backupTitle(item: RemoteBackup): string {
 
             <SettingsRow
               :title="tr('检查周期')"
-              :description="tr('后台定期检查云端更新的时间间隔')"
               data-testid="webdav-sync-interval-row"
             >
               <SelectField
@@ -2165,7 +2162,7 @@ function backupTitle(item: RemoteBackup): string {
       <div>
         <dt>{{ t('backup.webdav.state') }}</dt>
         <dd>
-          <span class="tag" :class="available ? 'ok' : ''">{{ available ? t('backup.webdav.available') : t('backup.webdav.unavailable') }}</span>
+          <span class="plain-tag">{{ available ? t('backup.webdav.available') : t('backup.webdav.unavailable') }}</span>
         </dd>
       </div>
       <div v-if="listed">
@@ -2621,8 +2618,6 @@ function backupTitle(item: RemoteBackup): string {
   gap: 8px;
   width: 100%;
   min-width: 0;
-  padding: 7px 10px;
-  border-radius: var(--radius-control);
 }
 .backup-banner > svg {
   flex: none;
@@ -2632,8 +2627,6 @@ function backupTitle(item: RemoteBackup): string {
   min-width: 0;
 }
 .backup-banner.ok {
-  background: var(--good-soft);
-  border: 1px solid color-mix(in srgb, var(--good) 24%, transparent);
   color: var(--good-ink);
 }
 .backup-note {
@@ -2658,7 +2651,6 @@ function backupTitle(item: RemoteBackup): string {
   padding: 9px 11px;
   border-radius: var(--radius-control);
   background: var(--fair-soft);
-  border: 1px solid color-mix(in srgb, var(--fair) 26%, transparent);
   color: var(--fair-ink);
 }
 .backup-toolbar {
@@ -2672,20 +2664,11 @@ function backupTitle(item: RemoteBackup): string {
   min-height: 46px;
   padding-top: 8px;
   padding-bottom: 8px;
-  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
 }
 .backup-count {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 20px;
-  height: 18px;
-  padding: 0 6px;
-  border-radius: var(--radius-pill);
-  background: var(--control-track);
-  color: var(--text-2);
+  color: var(--text-3);
   font-size: var(--text-xs);
-  font-weight: 620;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
 .backup-loading {
@@ -2738,19 +2721,10 @@ function backupTitle(item: RemoteBackup): string {
 .backup-row-icon {
   display: grid;
   place-items: center;
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
-  background: var(--surface-2);
-  border: 1px solid var(--card-border-subtle);
+  width: 24px;
+  height: 24px;
   color: var(--text-2);
   flex: none;
-}
-.backup-row-icon.accent,
-.backup-row-icon.latest {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent-ink);
 }
 .backup-item-title {
   flex-wrap: nowrap;
@@ -2830,10 +2804,6 @@ function backupTitle(item: RemoteBackup): string {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px 12px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--card-border);
-  background: var(--surface-2);
 }
 .backup-confirm-head {
   display: flex;
@@ -2864,10 +2834,6 @@ function backupTitle(item: RemoteBackup): string {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-}
-.srow-badge.accent {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
 }
 .sync-sub-note {
   margin-top: 8px;
@@ -2917,8 +2883,8 @@ function backupTitle(item: RemoteBackup): string {
   .backup-row-actions {
     width: 100%;
     justify-content: space-between;
-    padding-left: 46px;
-  }
+  padding-left: 36px;
+}
   .backup-row-actions .backup-row-btn {
     min-width: 84px;
   }
@@ -2933,10 +2899,6 @@ function backupTitle(item: RemoteBackup): string {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 12px;
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
-  border: 1px solid var(--card-border-subtle);
 }
 .backup-diff-head {
   display: flex;

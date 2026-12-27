@@ -69,7 +69,7 @@ describe('settings catalog', () => {
 describe('settings page', () => {
   it('uses single-color icons for desktop navigation and power while retaining accessible labels', async () => {
     const { wrapper } = await mountApp()
-    expect(wrapper.findAll('.sidebar .nav-item .nav-icon')).toHaveLength(8)
+    expect(wrapper.findAll('.sidebar .nav-item .nav-icon')).toHaveLength(9)
     expect(wrapper.get('.sidebar [aria-current="page"]').text()).toContain('首页')
     expect(wrapper.get('[data-testid="side-power"]').attributes('aria-label')).toBe('连接')
     for (const action of ['side-power', 'power']) {
@@ -81,14 +81,14 @@ describe('settings page', () => {
     }
   })
 
-  it('shows the active connection count and About license on iOS without Android app controls', async () => {
+  it('shows no count badge on tool shortcuts and the About license on iOS without Android app controls', async () => {
     const { wrapper } = await mountApp({ os: 'ios' }, 390)
     const store = storeOf(wrapper)
     store.snapshot.value = { ...store.snapshot.value, packet_session_state: 'connected', connected: true, connection_total: 12 }
     store.go('settings')
     await flushPromises()
     expect(wrapper.find('[data-testid="open-apps"]').exists()).toBe(false)
-    expect(wrapper.get('[data-tool="connections"] .tool-shortcut-count').attributes('aria-label')).toBe('12 个活动连接')
+    expect(wrapper.get('[data-tool="connections"]').text()).toBe('连接')
     await wrapper.get('[data-testid="open-backup"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="subtab-about"]').trigger('click')

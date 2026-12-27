@@ -639,7 +639,7 @@ describe('DnsQueryDialog', () => {
     ['missing', 'missing', '结果一致', '两边都返回域名不存在', ''],
     ['missing', 'empty', '存在差异', '直连侧返回域名不存在，代理侧没有返回记录', 'warn'],
     ['empty', 'missing', '存在差异', '代理侧返回域名不存在，直连侧没有返回记录', 'warn'],
-    ['empty', 'empty', '结果一致', '两边都没有返回记录', 'ok'],
+    ['empty', 'empty', '结果一致', '两边都没有返回记录', ''],
   ] as const)('concludes a comparison of %s and %s without calling a failure a match', async (left, right, label, reason, tone) => {
     const sides = {
       answers: { status: 0, answers: [{ type: 'A', value: '192.0.2.1', ttl: 60 }], error: null },
@@ -658,7 +658,9 @@ describe('DnsQueryDialog', () => {
     await typeName('example.com')
     await submit()
     const conclusion = find('.dns-conclusion')!
-    const tag = conclusion.querySelector('.tag')!
+    // Only a difference or failure is badged; a match is plain text (R9).
+    const tag = conclusion.querySelector(tone ? '.tag' : '.plain-tag')!
+    expect(conclusion.querySelectorAll('.tag')).toHaveLength(tone ? 1 : 0)
     expect(tag.textContent).toBe(label)
     expect(conclusion.textContent).toContain(reason)
     expect(['ok', 'warn', 'danger'].filter((name) => tag.classList.contains(name))).toEqual(tone ? [tone] : [])

@@ -609,7 +609,6 @@ watch(
           <SettingsRow
             nav
             :title="tr('不走 TUN 的地址')"
-            :description="tr('这些 IP 或网段绕过 TUN，例如局域网 192.168.0.0/16')"
             :badge="tun.route_exclude_address != null ? tr('已覆盖') : undefined"
             :value="routeValue('route_exclude_address', snap.config_values.tun_route_exclude_address)"
             setting="tun-route-exclude"
@@ -653,7 +652,6 @@ watch(
           <SettingsRow
             nav
             :title="tr('DNS 劫持')"
-            :description="tr('把发往这些地址的 DNS 查询交给内核')"
             :value="listSummary(tun.dns_hijack, tr('未设置'))"
             setting="tun-dns-hijack"
             data-testid="open-tun-dns-hijack"
@@ -853,7 +851,7 @@ watch(
               :key="route.key"
               nav
               :title="route.title"
-              :description="route.hint"
+              :description="route.key === 'route_address' ? route.hint : undefined"
               :badge="tun[route.key] != null ? tr('已覆盖') : undefined"
               :value="routeValue(route.key, route.config)"
               :setting="route.setting"
@@ -872,7 +870,6 @@ watch(
           <SettingsRow
             nav
             :title="tr('DNS 劫持')"
-            :description="tr('把发往这些地址的 DNS 查询交给内核')"
             :value="listSummary(tun.dns_hijack, tr('未设置'))"
             setting="tun-dns-hijack"
             data-testid="open-tun-dns-hijack"
@@ -954,7 +951,6 @@ watch(
         <SettingsSection
           v-if="showDesktopAppSplit"
           :title="tr('分应用 / 分进程分流')"
-          :description="tr('按进程名或路径排除直连，或仅代理指定应用')"
           data-testid="desktop-app-split-section"
         >
           <SettingsRow

@@ -370,6 +370,8 @@ describe('NodeShareModal (R7, R10)', () => {
 
     expect(find('[data-testid="node-detail-basic"]').textContent).toContain('hk.example.com:443')
     expect(find('[data-testid="node-detail-basic"]').textContent).toContain('Relay-01')
+    // The row shows only the protocol, so every other tag is listed here.
+    expect(find('[data-testid="node-detail-basic"]').textContent).toContain('标签UDP · WS')
     expect(find('[data-testid="node-detail-insecure"]').textContent).toContain('安全风险')
     expect(find('[data-testid="node-detail-stripped"]').textContent).toContain('dialer-proxy')
 

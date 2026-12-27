@@ -94,8 +94,6 @@ async function apply() {
   margin: 0;
   padding: 0;
   list-style: none;
-  border: 1px solid var(--card-border);
-  border-radius: var(--radius-control);
 }
 .pick li + li {
   border-top: 1px solid var(--separator);
@@ -105,7 +103,7 @@ async function apply() {
   align-items: center;
   gap: 12px;
   min-height: var(--row-min-h);
-  padding: 8px 14px;
+  padding: 8px 0;
   cursor: pointer;
 }
 .pick label.current {

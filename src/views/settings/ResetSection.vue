@@ -66,15 +66,12 @@ function confirm() {
 .reset-scope ul {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 4px 16px;
   margin: 0;
   padding: 0;
   list-style: none;
 }
 .reset-scope li {
-  padding: 3px 9px;
-  border-radius: var(--radius-pill);
-  background: var(--control-track);
   color: var(--text-2);
 }
 </style>

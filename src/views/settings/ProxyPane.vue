@@ -315,7 +315,6 @@ const uwpOpen = ref(false)
             nav
             nested
             :title="tr('PAC 脚本')"
-            :description="tr('决定哪些网址走代理的 JavaScript 脚本')"
             :value="proxy.pac_script && proxy.pac_script !== DEFAULT_PAC_SCRIPT ? tr('已自定义') : tr('默认')"
             setting="pac-script"
             data-testid="open-pac"
@@ -328,7 +327,6 @@ const uwpOpen = ref(false)
           <SettingsRow
             nav
             :title="tr('代理绕过列表')"
-            :description="tr('访问这些地址时不经过代理，例如局域网与本机')"
             :value="tr('{0} 条', { 0: proxy.bypass.length })"
             setting="proxy-bypass"
             data-testid="open-bypass"

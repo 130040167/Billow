@@ -181,13 +181,6 @@ function triggerLabel(trigger: SnapshotTrigger): string {
   }
 }
 
-function triggerTone(trigger: SnapshotTrigger): string {
-  if (trigger === 'manual_checkpoint') return 'ok'
-  if (trigger === 'manual_rollback') return 'accent'
-  if (trigger === 'auto_sync_pull') return 'warn'
-  return ''
-}
-
 function scopeBadgeLabel(meta: SnapshotMeta): string {
   return meta.scope.kind === 'profile' ? meta.scope.profile_name : tr('工作区')
 }
@@ -504,10 +497,8 @@ async function confirmClear() {
         >
           <div class="snap-card-main grow min0">
             <div class="snap-card-head">
-              <span class="tag sm" :class="triggerTone(meta.trigger)">
-                {{ triggerLabel(meta.trigger) }}
-              </span>
-              <span class="tag sm">{{ scopeBadgeLabel(meta) }}</span>
+              <strong class="small">{{ triggerLabel(meta.trigger) }}</strong>
+              <span class="plain-tag">{{ scopeBadgeLabel(meta) }}</span>
               <span class="muted small" :title="formatFullTime(meta.created_ms)">
                 {{ formatRelative(meta.created_ms) }}
               </span>
@@ -532,7 +523,7 @@ async function confirmClear() {
             </button>
             <button
               type="button"
-              class="btn tonal sm"
+              class="btn ghost sm"
               :disabled="rollingBack"
               :data-testid="`snapshot-rollback-${meta.id}`"
               @click="rollbackTarget = meta"
@@ -559,10 +550,9 @@ async function confirmClear() {
             aria-live="polite"
           >
             <header>
-              <strong class="small">
+              <strong class="small snap-diff-title">
                 {{ triggerLabel(diffTarget.trigger) }} · {{ scopeBadgeLabel(diffTarget) }}
               </strong>
-              <span class="grow" />
               <Segmented
                 v-if="diffView"
                 v-model="diffTab"
@@ -581,7 +571,7 @@ async function confirmClear() {
               </button>
               <button
                 type="button"
-                class="btn primary xs"
+                class="btn xs"
                 :disabled="rollingBack"
                 data-testid="snapshot-diff-rollback"
                 @click="rollbackTarget = diffTarget"
@@ -638,7 +628,7 @@ async function confirmClear() {
       <span class="muted small grow">
         {{ tr('共 {0} 条本地快照 · 仅保存在本机，不随云同步上传', { 0: snapshots.length }) }}
       </span>
-      <button type="button" class="btn primary" @click="emit('close')">{{ tr('关闭') }}</button>
+      <button type="button" class="btn ghost" @click="emit('close')">{{ tr('关闭') }}</button>
     </template>
   </Modal>
 
@@ -741,9 +731,8 @@ async function confirmClear() {
   flex-direction: column;
   gap: 10px;
   padding: 12px 14px;
-  border-radius: var(--radius-card);
-  border: 1px solid var(--accent-border);
-  background: color-mix(in srgb, var(--accent-soft) 35%, var(--surface));
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
 }
 
 .snap-checkpoint-head {
@@ -796,9 +785,6 @@ async function confirmClear() {
   text-align: center;
   gap: 6px;
   padding: 28px 16px;
-  border-radius: var(--radius-card);
-  border: 1px dashed var(--border);
-  background: var(--sunken);
 }
 
 .snap-list {
@@ -807,7 +793,7 @@ async function confirmClear() {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 0;
 }
 
 .snap-card {
@@ -816,16 +802,12 @@ async function confirmClear() {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 10px 12px;
-  border-radius: var(--radius-card);
-  border: 1px solid var(--border);
-  background: var(--surface);
+  padding: 12px 0;
+}
+.snap-card:not(:first-child) {
+  border-top: 1px solid var(--separator);
 }
 
-.snap-card.active {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent-soft) 35%, var(--surface));
-}
 
 .snap-card-main {
   display: flex;
@@ -868,12 +850,19 @@ async function confirmClear() {
 .snap-diff-row {
   min-width: 0;
   scroll-margin: 8px;
+  padding: 0 0 14px;
 }
 
 .snap-diff-panel {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.snap-diff-title {
+  flex: 1 1 160px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .snap-diff-loading {
@@ -888,7 +877,6 @@ async function confirmClear() {
   padding: 10px;
   border-radius: var(--radius-control);
   background: var(--sunken);
-  border: 1px solid var(--border);
   max-height: 260px;
   overflow: auto;
   white-space: pre-wrap;
@@ -896,7 +884,6 @@ async function confirmClear() {
 }
 
 .override-diff {
-  border: 1px solid var(--border);
   border-radius: var(--radius-control);
   background: var(--sunken);
   overflow: hidden;
@@ -906,7 +893,6 @@ async function confirmClear() {
   display: flex;
   gap: 10px;
   padding: 6px 10px;
-  border-bottom: 1px solid var(--border);
 }
 
 .diff-stat-add {

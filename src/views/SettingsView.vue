@@ -444,11 +444,6 @@ const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
               >
                 <span class="cat-icon"><Icon navigation :name="item.icon" :size="21" /></span>
                 <span class="tool-shortcut-label">{{ item.label }}</span>
-                <span
-                  v-if="item.page === 'connections' && snap.connected"
-                  class="tool-shortcut-count"
-                  :aria-label="tr('{0} 个活动连接', { 0: snap.connection_total })"
-                >{{ snap.connection_total }}</span>
               </button>
             </div>
             <button type="button" class="srow srow-nav srow-cat" data-testid="open-tools" @click="openTools">

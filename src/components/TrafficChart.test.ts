@@ -17,6 +17,11 @@ function curvePoints(d: string): { x: number; y: number }[] {
   return points
 }
 
+/** The accessible name, which carries the window's peak. */
+function peakOf(wrapper: ReturnType<typeof mount>): string {
+  return wrapper.get('.chart svg').attributes('aria-label')!
+}
+
 function zeros(count: number): number[] {
   return Array.from({ length: count }, () => 0)
 }
@@ -35,7 +40,6 @@ describe('TrafficChart', () => {
     expect(points[58]!.y).toBeCloseTo(97 - 0.25 * 92, 1)
     expect(points[0]!.y).toBeCloseTo(97, 1)
     expect(wrapper.find('.chart-head [data-testid="chart-peak"]').text()).toContain('1.00 KB/s')
-    expect(wrapper.find('.chart-peak-float').exists()).toBe(false)
     // The original gradient strength.
     expect(wrapper.find('linearGradient stop').attributes('stop-opacity')).toBe('0.3')
   })
@@ -63,15 +67,9 @@ describe('TrafficChart', () => {
     expect(points[59]!.y).toBeCloseTo(6, 1)
     expect(points[58]!.y).toBeLessThan(baseline - 10)
 
-    // The peak label leaves the header, floats level with the highest point and sits to its left.
-    expect(wrapper.find('.chart-head [data-testid="chart-peak"]').exists()).toBe(false)
-    const peak = wrapper.find('.chart-peak-float')
-    expect(peak.attributes('data-testid')).toBe('chart-peak')
-    expect(peak.text()).toContain('20.0 KB/s')
-    const style = (peak.element as HTMLElement).style
-    expect(style.top).toBe('6px')
-    expect(style.right).toContain('8px')
-    expect(style.left).toBe('')
+    // The peak is spoken, not drawn over the curve.
+    expect(wrapper.find('[data-testid="chart-peak"]').exists()).toBe(false)
+    expect(peakOf(wrapper)).toContain('20.0 KB/s')
     expect(wrapper.find('linearGradient stop').attributes('stop-opacity')).toBe('0.4')
   })
 
@@ -88,7 +86,7 @@ describe('TrafficChart', () => {
     const lifted = down.filter((point) => point.y < baseline - 0.5)
     expect(Math.min(...lifted.map((point) => point.x))).toBeGreaterThan(560)
     expect(wrapper.find('.chart-wrap').classes()).not.toContain('idle')
-    expect(wrapper.find('[data-testid="chart-peak"]').text()).toContain(formatSpeed(432_000))
+    expect(peakOf(wrapper)).toContain(`峰值 ${formatSpeed(432_000)}`)
     expect(wrapper.find('[data-testid="chart-idle"]').exists()).toBe(false)
 
     // One sample: the collected point is the newest slot, everything before it stays on the baseline.
@@ -99,7 +97,7 @@ describe('TrafficChart', () => {
     expect(points).toHaveLength(60)
     expect(points[59]!.y).toBeLessThan(baseline - 10)
     expect(points.slice(0, 57).every((point) => Math.abs(point.y - baseline) < 0.1)).toBe(true)
-    expect(one.find('[data-testid="chart-peak"]').text()).toContain(formatSpeed(100_000))
+    expect(peakOf(one)).toContain(`峰值 ${formatSpeed(100_000)}`)
   })
 
   it('hovers only the collected span, never invented seconds before connecting', async () => {
@@ -152,10 +150,8 @@ describe('TrafficChart', () => {
     expect(points[31]!.y).toBeLessThan(baseline - 1)
     // Quiet seconds sit on the lifted baseline, not the bottom edge.
     expect(points[0]!.y).toBeCloseTo(baseline, 1)
-    // The peak label names the raw rate and floats level with the drawn top.
-    const peak = wrapper.find('.chart-peak-float')
-    expect(peak.text()).toContain('5.00 KB/s')
-    expect(parseFloat((peak.element as HTMLElement).style.top)).toBeCloseTo(top, 1)
+    // The spoken peak is the raw rate, not the eased one.
+    expect(peakOf(wrapper)).toContain('峰值 5.00 KB/s')
   })
 
   it('takes the peak from the drawn window only', () => {
@@ -164,29 +160,24 @@ describe('TrafficChart', () => {
       props: { up: zeros(60), down, height: 64, scale: 'sqrt', samples: 3 },
     })
     // The 9000 B/s sample from before the window is not the peak.
-    const peak = wrapper.find('[data-testid="chart-peak"]')
-    expect(peak.text()).toContain('300 B/s')
-    expect(peak.text()).not.toContain('KB/s')
+    expect(peakOf(wrapper)).toContain('峰值 300 B/s')
+    expect(peakOf(wrapper)).not.toContain('KB/s')
   })
 
-  it('hides floating peak badge during pointer inspection and restores it on leave', async () => {
+  it('shows the readout and cursor only during pointer inspection', async () => {
     const down = [...zeros(57), 2048, 4096, 8192]
     const wrapper = mount(TrafficChart, {
       props: { up: zeros(60), down, height: 82, scale: 'sqrt', samples: 3 },
     })
-    expect(wrapper.find('.chart-peak-float').exists()).toBe(true)
-
     const chart = wrapper.find('.chart')
     ;(chart.element as HTMLElement).getBoundingClientRect = () =>
       ({ left: 0, top: 0, width: 300, height: 82, right: 300, bottom: 82, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect
 
     await chart.trigger('pointermove', { clientX: 300, pointerType: 'mouse' })
     expect(wrapper.find('[data-testid="chart-tooltip"]').exists()).toBe(true)
-    expect(wrapper.find('.chart-peak-float').exists()).toBe(false)
     expect(wrapper.find('.chart-cursor').exists()).toBe(true)
 
     await chart.trigger('pointerleave', { pointerType: 'mouse' })
     expect(wrapper.find('[data-testid="chart-tooltip"]').exists()).toBe(false)
-    expect(wrapper.find('.chart-peak-float').exists()).toBe(true)
   })
 })

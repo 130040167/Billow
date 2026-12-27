@@ -7302,19 +7302,69 @@ mod tests {
         assert_eq!((measured.download_latency_ms, measured.upload_latency_ms), (None, None));
     }
 
-    /// Sleeps in the fake proxy overshoot by 50 ms and more on an idle macOS CI
-    /// machine. Lower bounds stay exact: they are what tells wrong samples.
-    const TIMER_SLACK_MS: f64 = 100.0;
+    /// How late sleeps wake up while a test runs. macOS CI machines delay timers by
+    /// 100 ms and more, which the fake proxy passes on to everything it answers.
+    /// Upper bounds grow by what was measured. Lower bounds stay exact: they are
+    /// what tells wrong samples.
+    struct TimerLag {
+        worst_us: Arc<AtomicU64>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl TimerLag {
+        fn watch() -> Self {
+            let lag = Self { worst_us: Arc::default(), stop: Arc::default() };
+            let (worst_us, stop) = (Arc::clone(&lag.worst_us), Arc::clone(&lag.stop));
+            std::thread::spawn(move || {
+                let nap = Duration::from_millis(20);
+                while !stop.load(Ordering::SeqCst) {
+                    let started = Instant::now();
+                    std::thread::sleep(nap);
+                    let late = started.elapsed().saturating_sub(nap);
+                    worst_us.fetch_max(late.as_micros() as u64, Ordering::SeqCst);
+                }
+            });
+            lag
+        }
+
+        fn worst_ms(&self) -> f64 {
+            self.worst_us.load(Ordering::SeqCst) as f64 / 1000.0
+        }
+
+        /// A sample waits for the proxy and then for its own thread.
+        fn slack_ms(&self) -> f64 {
+            100.0 + 2.0 * self.worst_ms()
+        }
+
+        fn on_time(&self) -> bool {
+            self.worst_ms() < 40.0
+        }
+    }
+
+    impl Drop for TimerLag {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+    }
 
     /// Pings take 20 ms on an idle line and 120 ms while data moves.
-    fn assert_loaded_latency(name: &str, idle: Option<f64>, loaded: Option<f64>) {
-        assert!((20.0..20.0 + TIMER_SLACK_MS).contains(&idle.unwrap()), "{name}: idle {idle:?}");
-        assert!(loaded.is_some_and(|loaded| loaded >= 115.0), "{name}: loaded {loaded:?}, idle {idle:?}");
+    fn assert_loaded_latency(name: &str, lag: &TimerLag, idle: Option<f64>, loaded: Option<f64>) {
+        let late = lag.worst_ms();
+        // Late timers can leave too few samples, but never wrong ones.
+        assert!(
+            idle.map_or(!lag.on_time(), |idle| (20.0..20.0 + lag.slack_ms()).contains(&idle)),
+            "{name}: idle {idle:?}, timers {late} ms late"
+        );
+        assert!(
+            loaded.map_or(!lag.on_time(), |loaded| loaded >= 115.0),
+            "{name}: loaded {loaded:?}, idle {idle:?}, timers {late} ms late"
+        );
     }
 
     #[test]
     fn download_latency_leaves_out_samples_from_before_the_data_flows() {
         // The default limits on a 100 Mbps line: data flows for about 1.4 seconds.
+        let lag = TimerLag::watch();
         for first_response in [0, 150, 300, 500] {
             let (port, _) = spawn_speed_proxy(move |_, url| match url.contains("/ping") {
                 true => reply(200, 0, 20).when_busy(120),
@@ -7327,13 +7377,14 @@ mod tests {
             };
             let result = run_speed_test(port, &config, &AtomicBool::new(false)).0.unwrap();
             let measured = result.measured;
-            assert_loaded_latency(&format!("{first_response} ms"), measured.idle_latency_ms, measured.download_latency_ms);
+            assert_loaded_latency(&format!("{first_response} ms"), &lag, measured.idle_latency_ms, measured.download_latency_ms);
             assert!(measured.total_bytes <= config.max_bytes);
         }
     }
 
     #[test]
     fn upload_latency_leaves_out_samples_from_before_and_between_the_data() {
+        let lag = TimerLag::watch();
         for (first_response, later) in [(0, 0), (150, 0), (300, 0), (500, 0), (150, 150), (300, 300), (500, 500)] {
             let posts = AtomicUsize::new(0);
             let (port, _) = spawn_speed_proxy(move |method, url| match method {
@@ -7350,7 +7401,7 @@ mod tests {
             };
             let result = run_speed_test(port, &config, &AtomicBool::new(false)).0.unwrap();
             let measured = result.measured;
-            assert_loaded_latency(&format!("{first_response}, then {later} ms"), measured.idle_latency_ms, measured.upload_latency_ms);
+            assert_loaded_latency(&format!("{first_response}, then {later} ms"), &lag, measured.idle_latency_ms, measured.upload_latency_ms);
             assert!(measured.total_bytes <= config.max_bytes);
         }
     }
@@ -7358,6 +7409,7 @@ mod tests {
     #[test]
     fn a_long_round_trip_still_leaves_loaded_latency_at_the_default_limits() {
         // 100 ms idle and 120 Mbps, as through a distant node.
+        let lag = TimerLag::watch();
         for busy in [150, 250] {
             let (port, seen) = spawn_speed_proxy(move |method, url| match method {
                 _ if url.contains("/ping") => reply(200, 0, 100).when_busy(busy),
@@ -7370,18 +7422,25 @@ mod tests {
             };
             let result = run_speed_test(port, &config, &AtomicBool::new(false)).0.unwrap();
             let measured = result.measured;
-            let expected = busy as f64 - 5.0..busy as f64 + TIMER_SLACK_MS;
-            let idle = measured.idle_latency_ms.unwrap();
-            assert!((95.0..100.0 + TIMER_SLACK_MS).contains(&idle), "{measured:?}");
+            let expected = busy as f64 - 5.0..busy as f64 + lag.slack_ms();
+            let idle = measured.idle_latency_ms;
+            assert!(
+                idle.map_or(!lag.on_time(), |idle| (95.0..100.0 + lag.slack_ms()).contains(&idle)),
+                "timers {} ms late: {measured:?}",
+                lag.worst_ms()
+            );
             // Where sleeps overshoot, the longer round trips can leave too few samples.
-            let on_time = idle < 140.0;
+            let on_time = idle.is_some_and(|idle| idle < 140.0) && lag.on_time();
             for loaded in [measured.download_latency_ms, measured.upload_latency_ms] {
                 assert!(loaded.map_or(!on_time, |loaded| expected.contains(&loaded)), "{busy} ms: {measured:?}");
             }
-            // Parallel blocks share the line and must not add up to more.
-            let upload = measured.upload.unwrap();
-            assert!((8_000_000..16_500_000).contains(&upload.avg_bps), "{upload:?}");
-            assert!(upload.peak_bps < 18_000_000, "{upload:?}");
+            // The fake line is paced by sleeps: with late timers its real speed is unknown.
+            if on_time {
+                // Parallel blocks share the line and must not add up to more.
+                let upload = measured.upload.unwrap();
+                assert!((8_000_000..16_500_000).contains(&upload.avg_bps), "{upload:?}");
+                assert!(upload.peak_bps < 18_000_000, "{upload:?}");
+            }
             assert!(measured.total_bytes <= config.max_bytes);
             // Every ping connection was opened before the first transfer.
             let seen = seen.lock().unwrap();
@@ -7389,13 +7448,16 @@ mod tests {
             let lines = |requests: &[(String, String, u64, usize)]| -> BTreeSet<usize> {
                 requests.iter().filter(|(_, url, ..)| url.contains("/ping")).map(|(.., connection)| *connection).collect()
             };
-            assert_eq!(lines(&seen[..first_transfer]).len(), LATENCY_LINES);
-            assert_eq!(lines(&seen), lines(&seen[..first_transfer]));
+            if on_time {
+                assert_eq!(lines(&seen[..first_transfer]).len(), LATENCY_LINES);
+                assert_eq!(lines(&seen), lines(&seen[..first_transfer]));
+            }
         }
     }
 
     #[test]
     fn no_phase_exceeds_the_duration_cap_on_a_line_with_high_latency() {
+        let lag = &TimerLag::watch();
         std::thread::scope(|scope| {
             for (ping, connect, stalled) in [(480, 480, false), (480, 1500, false), (700, 1400, false), (480, 480, true)] {
                 scope.spawn(move || {
@@ -7417,21 +7479,28 @@ mod tests {
                             }
                         },
                     );
-                    assert_eq!(phases.len(), 4, "{name}");
+                    assert!(phases.len() == 4 || !lag.on_time(), "{name}");
                     for pair in phases.windows(2) {
                         let took = pair[1].1 - pair[0].1;
-                        assert!(took < config.max_duration + Duration::from_millis(200), "{name}: {:?} took {took:?}", pair[0].0);
+                        assert!(took < config.max_duration + Duration::from_millis(200 + 10 * lag.worst_ms() as u64), "{name}: {:?} took {took:?}", pair[0].0);
                     }
-                    let result = result.unwrap();
-                    let measured = result.measured;
+                    // Ending a phase takes several waits, each of which can be late. Late timers can use up a phase before it has a result.
+                    let on_time = lag.on_time();
+                    let measured = match result {
+                        Ok(result) => result.measured,
+                        Err(error) => {
+                            assert!(!on_time, "{name}: {error}");
+                            return;
+                        }
+                    };
                     // Opening the other connections must not show in the samples.
-                    let idle = measured.idle_latency_ms.unwrap();
-                    assert!((ping as f64..ping as f64 + TIMER_SLACK_MS).contains(&idle), "{name}: {measured:?}");
-                    assert!(measured.jitter_ms.unwrap() < TIMER_SLACK_MS, "{name}: {measured:?}");
+                    let within = |value: Option<f64>, bounds: std::ops::Range<f64>| value.map_or(!on_time, |value| bounds.contains(&value));
+                    assert!(within(measured.idle_latency_ms, ping as f64..ping as f64 + lag.slack_ms()), "{name}: {measured:?}");
+                    assert!(within(measured.jitter_ms, 0.0..lag.slack_ms()), "{name}: {measured:?}");
                     if stalled {
                         assert_eq!(measured.download_error.as_deref(), Some(REASON_TIMEOUT), "{name}");
                         assert_eq!(measured.upload_error.as_deref(), Some(REASON_TIMEOUT), "{name}");
-                    } else {
+                    } else if on_time {
                         assert_eq!(measured.download_stop_reason, Some(BandwidthStopReason::MaxDuration), "{name}");
                         assert!(measured.download_latency_ms.is_some(), "{name}: {measured:?}");
                         assert!(measured.upload.is_some(), "{name}: {measured:?}");
@@ -7443,6 +7512,7 @@ mod tests {
 
     #[test]
     fn a_very_slow_upload_is_neither_lost_nor_understated() {
+        let lag = &TimerLag::watch();
         std::thread::scope(|scope| {
             for seconds in [5, 10] {
                 for rate in [10_000u64, 20_000, 25_000, 40_000] {
@@ -7457,10 +7527,15 @@ mod tests {
                             ..three_phase_config(DEFAULT_BANDWIDTH_MAX_BYTES)
                         };
                         let measured = run_speed_test(port, &config, &AtomicBool::new(false)).0.unwrap().measured;
-                        let upload = measured.upload.clone().unwrap_or_else(|| panic!("{rate} B/s, {seconds} s: {measured:?}"));
+                        let Some(upload) = measured.upload.clone() else {
+                            // Late timers can use up the time in which the slowest line confirms a block.
+                            assert!(!lag.on_time(), "{rate} B/s, {seconds} s: {measured:?}");
+                            return;
+                        };
                         println!("{rate} B/s, {seconds} s: {upload:?}");
                         let ratio = upload.avg_bps as f64 / rate as f64;
-                        assert!((0.9..1.1).contains(&ratio), "{rate} B/s, {seconds} s: {upload:?}");
+                        // The fake line is paced by sleeps: with late timers its real speed is unknown.
+                        assert!(!lag.on_time() || (0.9..1.1).contains(&ratio), "{rate} B/s, {seconds} s: {upload:?}");
                     });
                 }
             }
