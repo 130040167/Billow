@@ -18,7 +18,9 @@ import { useStore } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
 import { densityRows } from '../lib/ui/density'
 import { useDynamicVirtualList } from '../lib/ui/dynamicVirtual'
-import type { RuleMatchResult, RuleRow } from '../lib/types'
+import type { VisualRulePrefill } from '../components/VisualRulesModal.vue'
+import type { RuleMatchResult, RuleRow, VisualRuleType } from '../lib/types'
+import { LANDING_GROUP_NAME } from '../lib/types'
 
 const VisualRulesModal = defineAsyncComponent(() => import('../components/VisualRulesModal.vue'))
 
@@ -26,7 +28,70 @@ const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 const visualRulesOpen = ref(false)
+const visualRulePrefill = ref<VisualRulePrefill | null>(null)
 const warningCount = computed(() => store.visualRuleWarnings.value.length)
+
+function openVisualRules(prefill: VisualRulePrefill | null = null) {
+  visualRulePrefill.value = prefill
+  visualRulesOpen.value = true
+}
+
+function closeVisualRules() {
+  visualRulesOpen.value = false
+  visualRulePrefill.value = null
+}
+
+function buildPrefillFromMatch(): VisualRulePrefill {
+  const res = matchResult.value
+  const rawTarget = matchTarget.value.trim()
+  let rule_type: VisualRuleType = 'DOMAIN-SUFFIX'
+  let value = ''
+  let no_resolve = false
+
+  if (res?.normalized_ip) {
+    const isV6 = res.normalized_ip.includes(':')
+    rule_type = isV6 ? 'IP-CIDR6' : 'IP-CIDR'
+    value = res.normalized_ip.includes('/') ? res.normalized_ip : `${res.normalized_ip}/${isV6 ? 128 : 32}`
+    no_resolve = true
+  } else if (res?.normalized_host) {
+    rule_type = 'DOMAIN-SUFFIX'
+    value = res.normalized_host
+  } else if (res?.effective_process) {
+    rule_type = 'PROCESS-NAME'
+    value = res.effective_process
+  } else if (rawTarget) {
+    const cleaned = rawTarget.replace(/^https?:\/\//i, '').split(/[/?#]/)[0]?.replace(/^\[|\]$/g, '') ?? rawTarget
+    if (/^\d{1,3}(?:\.\d{1,3}){3}(?:\/\d{1,2})?$/.test(cleaned)) {
+      rule_type = 'IP-CIDR'
+      value = cleaned.includes('/') ? cleaned : `${cleaned}/32`
+      no_resolve = true
+    } else if (cleaned.includes(':') && !/:\d+$/.test(cleaned)) {
+      rule_type = 'IP-CIDR6'
+      value = cleaned.includes('/') ? cleaned : `${cleaned}/128`
+      no_resolve = true
+    } else {
+      rule_type = 'DOMAIN-SUFFIX'
+      value = cleaned.replace(/:\d+$/, '')
+    }
+  }
+
+  const primaryGroup =
+    store.nodeCatalog.value.find(
+      (g) => g.kind === 'manual' && !g.hidden && g.name !== 'GLOBAL' && g.name !== LANDING_GROUP_NAME,
+    )?.name ?? null
+  const matchedPolicy = res?.matched?.proxy?.trim().toUpperCase() ?? ''
+  const policy = matchedPolicy === 'DIRECT'
+    ? (primaryGroup ?? 'DIRECT')
+    : matchedPolicy && matchedPolicy !== 'REJECT'
+      ? 'DIRECT'
+      : (primaryGroup ?? 'DIRECT')
+
+  return { rule_type, value, policy, no_resolve }
+}
+
+function openVisualRuleFromMatch() {
+  openVisualRules(buildPrefillFromMatch())
+}
 
 function onVisualRulesSaved() {
   if (snap.value.kernel_running) {
@@ -633,42 +698,25 @@ async function toggle(rule: RuleRow) {
 
 async function restoreAllDisabled() {
   if (restoringAll.value) return
-  const targets = rules.value.filter((rule) => rule.disabled && rule.key)
-  if (!targets.length) return
+  const count = disabledCount.value
+  if (!count) return
   restoringAll.value = true
   const context = loadId
-  let restored = 0
-  let failed = 0
   try {
-    for (const rule of targets) {
-      if (context !== loadId || !rule.key) break
-      toggling[rule.key] = true
-      try {
-        const result = await store.backend.setRuleDisabled(rule.key, false)
-        if (context !== loadId) return
-        if (result.error) {
-          failed++
-        } else {
-          rules.value = result.rules
-          restored++
-        }
-      } catch {
-        failed++
-      } finally {
-        delete toggling[rule.key]
-      }
-    }
+    const result = await store.restoreAllDisabledRules()
     if (context !== loadId) return
-    if (restored > 0 && failed === 0) {
-      store.toast(tr('已恢复全部 {0} 条已禁用规则', { 0: restored }), 'success')
-    } else if (restored > 0) {
-      store.toast(tr('已恢复 {0} 条规则，{1} 条恢复失败', { 0: restored, 1: failed }), 'error')
-    } else if (failed > 0) {
-      store.toast(tr('恢复已禁用规则失败'), 'error')
+    if (result.error) {
+      store.toast(result.error, 'error')
+      return
     }
-    if (restored > 0 && matcherOpen.value && matchResult.value && matchTarget.value.trim()) {
+    rules.value = result.rules
+    store.toast(tr('已恢复全部 {0} 条已禁用规则', { 0: count }), 'success')
+    if (matcherOpen.value && matchResult.value && matchTarget.value.trim()) {
       void runMatch()
     }
+  } catch (err) {
+    if (context !== loadId) return
+    store.toast(tr('恢复已禁用规则失败：{0}', { 0: err instanceof Error ? err.message : String(err) }), 'error')
   } finally {
     restoringAll.value = false
   }
@@ -841,15 +889,6 @@ const menuInfo = computed<MenuInfo[]>(() => {
 const moreItems = computed<MenuItem[]>(() => {
   const items: MenuItem[] = [
     {
-      id: 'matcher',
-      label: matcherOpen.value ? tr('收起匹配测试') : tr('匹配测试'),
-      icon: 'locate',
-      checked: matcherOpen.value,
-      disabled: !snap.value.kernel_running,
-      reason: tr('内核未运行'),
-      testId: 'rule-match-toggle',
-    },
-    {
       id: 'refresh',
       label: loading.value ? tr('刷新中') : tr('刷新'),
       icon: 'refresh',
@@ -871,8 +910,7 @@ const moreItems = computed<MenuItem[]>(() => {
 })
 
 function onMore(item: MenuItem) {
-  if (item.id === 'matcher') toggleMatcher()
-  else if (item.id === 'refresh') void load()
+  if (item.id === 'refresh') void load()
   else if (item.id === 'reset-cols') ruleCols.resetAll()
 }
 </script>
@@ -896,11 +934,24 @@ function onMore(item: MenuItem) {
       </template>
       <template #headerActions>
         <button
+          v-if="snap.kernel_running"
+          type="button"
+          class="btn ghost sm rule-matcher-toggle"
+          :class="{ active: matcherOpen }"
+          :aria-expanded="matcherOpen"
+          aria-controls="rule-matcher-panel"
+          data-testid="rule-match-toggle"
+          @click="toggleMatcher"
+        >
+          <Icon name="locate" :size="14" />
+          {{ tr('匹配测试') }}
+        </button>
+        <button
           type="button"
           class="btn ghost sm rules-visual-btn"
           :class="{ 'has-warn': warningCount }"
           data-testid="open-visual-rules"
-          @click="visualRulesOpen = true"
+          @click="openVisualRules()"
         >
           <Icon name="sliders" :size="14" />
           {{ tr('分流规则') }}
@@ -975,7 +1026,7 @@ function onMore(item: MenuItem) {
       <span class="grow">
         {{ tr('有 {0} 条可视化分流规则指向当前配置中不存在的策略组，已被安全跳过。', { 0: warningCount }) }}
       </span>
-      <button type="button" class="btn ghost sm" @click="visualRulesOpen = true">
+      <button type="button" class="btn ghost sm" @click="openVisualRules()">
         {{ tr('修改规则') }}
       </button>
     </div>
@@ -1191,11 +1242,33 @@ function onMore(item: MenuItem) {
               <Icon name="database" :size="13" />
               {{ tr('查看规则集') }}
             </button>
+            <button
+              type="button"
+              class="btn ghost sm"
+              data-testid="rule-match-create-visual-rule"
+              @click="openVisualRuleFromMatch"
+            >
+              <Icon name="plus" :size="13" />
+              {{ tr('为此目标新建分流规则') }}
+            </button>
           </div>
         </div>
-        <p v-else class="muted small rule-matcher-miss" data-testid="rule-match-miss">
-          <Icon name="info" :size="13" /> {{ tr('未静态命中任何规则') }}
-        </p>
+        <div v-else class="rule-matcher-miss-block">
+          <p class="muted small rule-matcher-miss" data-testid="rule-match-miss">
+            <Icon name="info" :size="13" /> {{ tr('未静态命中任何规则') }}
+          </p>
+          <div class="rule-matcher-actions">
+            <button
+              type="button"
+              class="btn ghost sm"
+              data-testid="rule-match-create-visual-rule"
+              @click="openVisualRuleFromMatch"
+            >
+              <Icon name="plus" :size="13" />
+              {{ tr('为此目标新建分流规则') }}
+            </button>
+          </div>
+        </div>
 
         <div v-if="matchResult.skipped_disabled.length" class="rule-matcher-section" data-testid="rule-match-skipped">
           <div class="rule-matcher-section-head small">
@@ -1431,7 +1504,8 @@ function onMore(item: MenuItem) {
           >
             <span class="ellipsis"><HighlightText :text="kindOf(rule)" :query="query" /></span>
           </button>
-          <span v-if="rule.disabled && !compact" class="rule-off-tag" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
+          <span v-if="rule.disabled && !compact" class="rule-off-tag" :title="tr('临时禁用，重启后恢复')" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
+          <span v-else-if="!rule.key" class="rule-builtin-tag" :title="tr('内核内置规则，不可禁用')" data-testid="rule-builtin-tag">{{ tr('内置') }}</span>
         </span>
         <span v-if="!compact || rule.payload" class="rule-payload mono ellipsis" :title="payloadOf(rule)">
           <template v-if="rule.payload">
@@ -1463,10 +1537,6 @@ function onMore(item: MenuItem) {
           >
             <HighlightText :text="rule.proxy" :query="query" />
           </button>
-          <template v-if="!compact">
-            <span v-if="rule.disabled" class="rule-flag small" data-rule-flag>{{ tr('临时，重启后恢复') }}</span>
-            <span v-else-if="!rule.key" class="rule-flag small muted" :title="tr('内核注入，无法临时禁用')">{{ tr('内核规则，不可禁用') }}</span>
-          </template>
         </span>
         <span v-if="hasHits" class="rule-stats">
           <span class="rule-hit mono" :title="hitLabel(rule)" data-rule-hit>
@@ -1474,22 +1544,18 @@ function onMore(item: MenuItem) {
           </span>
           <span v-if="!compact || rule.last_hit" class="rule-last-hit small muted">{{ lastHitText(rule) }}</span>
         </span>
-        <div v-if="compact && (rule.disabled || !rule.key)" class="rule-status small">
-          <template v-if="rule.disabled">
-            <span class="rule-off-tag" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
-            <span data-rule-flag>{{ tr('临时，重启后恢复') }}</span>
-            <button
-              v-if="rule.key"
-              type="button"
-              class="btn ghost sm rule-toggle pinned"
-              :disabled="toggling[rule.key]"
-              :aria-busy="toggling[rule.key] || undefined"
-              :aria-label="tr('启用规则 {0}', { 0: labelOf(rule) })"
-              data-testid="rule-toggle"
-              @click="toggle(rule)"
-            >{{ toggling[rule.key] ? tr('恢复中') : tr('启用') }}</button>
-          </template>
-          <span v-else>{{ tr('内核注入，无法临时禁用') }}</span>
+        <div v-if="compact && rule.disabled" class="rule-status small">
+          <span class="rule-off-tag" :title="tr('临时禁用，重启后恢复')" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
+          <button
+            v-if="rule.key"
+            type="button"
+            class="btn ghost sm rule-toggle pinned"
+            :disabled="toggling[rule.key]"
+            :aria-busy="toggling[rule.key] || undefined"
+            :aria-label="tr('启用规则 {0}', { 0: labelOf(rule) })"
+            data-testid="rule-toggle"
+            @click="toggle(rule)"
+          >{{ toggling[rule.key] ? tr('恢复中') : tr('启用') }}</button>
         </div>
         <span class="rule-actions">
           <button
@@ -1549,7 +1615,8 @@ function onMore(item: MenuItem) {
       :open="visualRulesOpen"
       :profile-id="snap.active_id"
       :compact="compact"
-      @close="visualRulesOpen = false"
+      :prefill="visualRulePrefill"
+      @close="closeVisualRules"
       @saved="onVisualRulesSaved"
     />
   </div>
@@ -1805,6 +1872,23 @@ function onMore(item: MenuItem) {
 .rule-row.highlighted {
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.rule-matcher-miss-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rule-matcher-toggle.active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+.rule-builtin-tag {
+  flex: none;
+  font-size: max(var(--font-min), 10.5px);
+  color: var(--text-3);
 }
 
 .rules-visual-btn.has-warn {

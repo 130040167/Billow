@@ -45,10 +45,19 @@ type ScopeFilter = 'all' | 'global' | 'profile'
 type StatusFilter = 'all' | 'enabled' | 'disabled' | 'warning'
 type ActivePanel = 'none' | 'form' | 'batch' | 'presets' | 'preview'
 
+export interface VisualRulePrefill {
+  rule_type?: VisualRuleType
+  value?: string
+  policy?: string
+  no_resolve?: boolean
+  note?: string
+}
+
 const props = defineProps<{
   open: boolean
   profileId?: string | null
   compact?: boolean
+  prefill?: VisualRulePrefill | null
 }>()
 
 const emit = defineEmits<{
@@ -679,6 +688,30 @@ onBeforeUnmount(() => {
 
 // ── Lifecycle & reactive guards ─────────────────────────────────────────────
 
+function applyPrefill(prefill: VisualRulePrefill | null | undefined) {
+  if (!prefill) return
+  resetForm()
+  activePanel.value = 'form'
+  if (prefill.rule_type) {
+    formType.value = prefill.rule_type
+  }
+  if (prefill.value !== undefined) {
+    formValue.value = prefill.value
+  }
+  if (prefill.policy) {
+    formPolicy.value = prefill.policy
+    formPolicyManual.value = false
+  }
+  if (prefill.no_resolve !== undefined) {
+    formNoResolve.value = visualRuleSupportsNoResolve(formType.value) ? prefill.no_resolve : false
+  } else if (formType.value === 'IP-CIDR' || formType.value === 'IP-CIDR6') {
+    formNoResolve.value = true
+  }
+  if (prefill.note !== undefined) {
+    formNote.value = prefill.note
+  }
+}
+
 watch(
   () => props.open,
   (open) => {
@@ -714,8 +747,20 @@ watch(
     previewProfileId.value = null
     previewError.value = null
     resetForm()
+    if (props.prefill) {
+      applyPrefill(props.prefill)
+    }
   },
   { immediate: true },
+)
+
+watch(
+  () => props.prefill,
+  (next) => {
+    if (props.open && next) {
+      applyPrefill(next)
+    }
+  },
 )
 
 watch(formType, (next) => {
@@ -2657,9 +2702,7 @@ async function saveAll() {
   list-style: none;
   margin: 0;
   padding: 0;
-  border: 1px solid var(--table-frame);
-  border-radius: var(--radius-control);
-  background: var(--surface);
+  background: transparent;
 }
 
 .vr-row {
@@ -2668,10 +2711,10 @@ async function saveAll() {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 10px;
+  padding: 10px 4px;
 }
 .vr-row + .vr-row {
-  border-top: 1px solid var(--table-row);
+  border-top: 1px solid var(--separator);
 }
 
 .vr-row:has(.menu) {

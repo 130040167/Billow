@@ -4,7 +4,9 @@ import { createDemoBackend } from '../lib/demo'
 import { geoKeys, geoUrlError, type GeoUpdate } from '../lib/geo'
 import { createStore, STORE } from '../lib/store'
 import { defaultGeoUrls } from '../lib/types'
+import LogsView from './LogsView.vue'
 import ResourcesView from './ResourcesView.vue'
+import RulesView from './RulesView.vue'
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
@@ -224,5 +226,302 @@ describe('GEO download URLs', () => {
     expect(resourcesVue).toMatch(/\.res-head-action\s*\{[^}]*color:\s*var\(--text-2\);/)
     expect(toolsCss).not.toMatch(/\.geo-chips\s*\{[^}]*border/)
     expect(toolsCss).not.toMatch(/\.geo-chips li\s*\{[^}]*border-radius:\s*var\(--radius-pill\);/)
+  })
+})
+
+describe('ResourcesView R6 & R9 workflows', () => {
+  async function setupConnected(compact = false) {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    store.start()
+    await flushPromises()
+    await store.connect()
+    await flushPromises()
+    const wrapper = mount(ResourcesView, {
+      props: { compact },
+      attachTo: document.body,
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-section="proxy"] [data-testid^="open-provider-"]').exists()).toBe(true)
+    })
+    return { backend, store, wrapper }
+  }
+
+  it('uses standard SettingsSection and SettingsRow inside the GEO settings modal (R1, R6)', async () => {
+    const { wrapper } = await setupConnected()
+    await wrapper.get('[data-testid="open-geo-settings"]').trigger('click')
+    await flushPromises()
+    const modal = document.querySelector('[data-testid="geo-settings"]')!
+    expect(modal.querySelectorAll('.sgroup').length).toBeGreaterThanOrEqual(3)
+    expect(modal.querySelectorAll('.srow').length).toBeGreaterThanOrEqual(4)
+  })
+
+  it('updates proxy providers, rule providers, and GEO concurrently from top-bar Update All and retries failures (R6)', async () => {
+    const { backend, wrapper } = await setupConnected()
+    const providerAction = vi.spyOn(backend, 'providerAction')
+    const upgradeGeo = vi.spyOn(backend, 'upgradeGeo')
+
+    // Inject one failure on first proxy provider update to verify aggregated retry banner
+    let firstProxyFailed = false
+    providerAction.mockImplementation(async (kind, _name, action) => {
+      if (kind === 'proxy' && action === 'update' && !firstProxyFailed) {
+        firstProxyFailed = true
+        throw new Error('upstream timeout')
+      }
+    })
+    upgradeGeo.mockImplementation(async (keys) => {
+      const files = await backend.geoFiles()
+      return {
+        files,
+        results: keys.map((key) => ({
+          file: files.find((f) => f.key === key)!,
+          error: null,
+          mirror: null,
+        })),
+        activation_failed: false,
+      }
+    })
+
+    await wrapper.get('[data-testid="update-all-resources"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="update-all-report"]').exists()).toBe(true)
+    })
+    expect(providerAction).toHaveBeenCalledWith('proxy', expect.any(String), 'update')
+    expect(providerAction).toHaveBeenCalledWith('rule', expect.any(String), 'update')
+    expect(upgradeGeo).toHaveBeenCalledTimes(1)
+
+    await wrapper.get('[data-testid="retry-all-failed"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="update-all-report"]').exists()).toBe(false)
+    })
+  })
+
+  it('supports single-node delay testing and node inspection inside proxy provider detail modal (R6)', async () => {
+    const { store, wrapper } = await setupConnected()
+    const testNode = vi.spyOn(store, 'testNode')
+    const proxyOpenBtn = wrapper.find('[data-section="proxy"] [data-testid^="open-provider-"]')
+    expect(proxyOpenBtn.exists()).toBe(true)
+    await proxyOpenBtn.trigger('click')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="test-detail-proxy"]')).not.toBeNull()
+    })
+
+    document.querySelector<HTMLButtonElement>('[data-testid="test-detail-proxy"]')!.click()
+    await flushPromises()
+    expect(testNode).toHaveBeenCalledTimes(1)
+
+    document.querySelector<HTMLButtonElement>('[data-testid="inspect-detail-proxy"]')!.click()
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain('节点')
+    })
+  })
+
+  it('manages custom visual rule/proxy providers with validation and one-click curated rule packs (R9)', async () => {
+    const { store, wrapper } = await setupConnected()
+
+    // 1. Add custom rule provider: reject invalid URL inline without crashing, then save valid provider
+    await wrapper.get('[data-testid="add-visual-rule-provider"]').trigger('click')
+    await flushPromises()
+    const setField = (testId: string, val: string) => {
+      const el = document.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`)!
+      el.value = val
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    setField('vrp-name', 'custom-dev')
+    setField('vrp-url', 'not-a-valid-url')
+    document.querySelector<HTMLButtonElement>('[data-testid="vrp-save"]')!.click()
+    await flushPromises()
+    expect(document.querySelector('[data-testid="visual-provider-form-error"]')?.textContent).toContain('URL')
+
+    setField('vrp-url', 'https://example.com/custom-dev.mrs')
+    document.querySelector<HTMLButtonElement>('[data-testid="vrp-save"]')!.click()
+    await vi.waitFor(() => {
+      expect(store.snapshot.value.visual_providers.rule_providers.some((r) => r.name === 'custom-dev')).toBe(true)
+    })
+    expect(wrapper.findAll('[data-testid="visual-rule-provider-row"]')).toHaveLength(1)
+
+    // Toggle off & delete custom rule provider
+    await wrapper.get('[data-testid="toggle-visual-rule-provider"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(store.snapshot.value.visual_providers.rule_providers[0]?.enabled).toBe(false)
+    })
+    await wrapper.get('[data-testid="delete-visual-rule-provider"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(store.snapshot.value.visual_providers.rule_providers).toHaveLength(0)
+    })
+
+    // 2. Add & remove custom proxy provider (reject reserved name default)
+    await wrapper.get('[data-testid="add-visual-proxy-provider"]').trigger('click')
+    await flushPromises()
+    setField('vpp-name', 'default')
+    setField('vpp-url', 'https://example.com/sub.yaml')
+    document.querySelector<HTMLButtonElement>('[data-testid="vpp-save"]')!.click()
+    await flushPromises()
+    expect(document.querySelector('[data-testid="visual-provider-form-error"]')?.textContent).toContain('default')
+
+    setField('vpp-name', 'backup-pool')
+    document.querySelector<HTMLButtonElement>('[data-testid="vpp-save"]')!.click()
+    await vi.waitFor(() => {
+      expect(store.snapshot.value.visual_providers.proxy_providers.some((p) => p.name === 'backup-pool')).toBe(true)
+    })
+    expect(wrapper.findAll('[data-testid="visual-proxy-provider-row"]')).toHaveLength(1)
+
+    // 3. One-click curated rule packs: open, inspect upstream metadata, apply AI pack, then remove
+    await wrapper.get('[data-testid="open-curated-packs"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="curated-pack-row-ai"]')).not.toBeNull()
+    })
+    expect(document.querySelector('[data-testid="curated-pack-row-ai"]')?.textContent).toContain('github.com')
+
+    document.querySelector<HTMLButtonElement>('[data-testid="apply-curated-pack-ai"]')!.click()
+    await vi.waitFor(() => {
+      expect(store.snapshot.value.visual_providers.rule_providers.some((r) => r.pack_id === 'ai')).toBe(true)
+    })
+    expect(document.querySelector('[data-testid="remove-curated-pack-ai"]')).not.toBeNull()
+
+    document.querySelector<HTMLButtonElement>('[data-testid="remove-curated-pack-ai"]')!.click()
+    await vi.waitFor(() => {
+      expect(store.snapshot.value.visual_providers.rule_providers.some((r) => r.pack_id === 'ai')).toBe(false)
+    })
+  })
+})
+
+describe('RulesView & LogsView R6 closures and VisualRulesModal frameless list', () => {
+  async function mountConnectedView(view: typeof RulesView | typeof LogsView, compact = false) {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    store.start()
+    await flushPromises()
+    await store.connect()
+    await flushPromises()
+    const wrapper = mount(view, {
+      props: { compact },
+      attachTo: document.body,
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await new Promise((resolve) => setTimeout(resolve, 220))
+    await flushPromises()
+    return { backend, store, wrapper }
+  }
+
+  it('RulesView exposes direct matcher button, prefills VisualRulesModal from match result, uses atomic restore, and drops verbose row notes (R6)', async () => {
+    const { backend, store, wrapper } = await mountConnectedView(RulesView)
+
+    // Direct 1st-level rule-match-toggle without opening ··· menu
+    const toggleBtn = wrapper.get('[data-testid="rule-match-toggle"]')
+    await toggleBtn.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="rule-matcher-panel"]').exists()).toBe(true)
+
+    // Run rule match and click one-click "Create Visual Rule"
+    await wrapper.get('[data-testid="rule-match-target"]').setValue('api.openai.com')
+    await wrapper.get('[data-testid="rule-match-form"]').trigger('submit')
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="rule-match-create-visual-rule"]').exists()).toBe(true)
+    })
+    await wrapper.get('[data-testid="rule-match-create-visual-rule"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="visual-rule-form"]')).not.toBeNull()
+    })
+    expect(document.querySelector<HTMLInputElement>('[data-testid="visual-rule-value"]')?.value).toBe('api.openai.com')
+    expect(document.querySelector('[data-testid="visual-rule-type"]')?.textContent).toContain('DOMAIN-SUFFIX')
+
+    // Verify VisualRulesModal drops --table-frame border from .vr-list (R1)
+    const { readFileSync } = await import('node:fs')
+    const { resolve } = await import('node:path')
+    const vrModalSrc = readFileSync(resolve(process.cwd(), 'src/components/VisualRulesModal.vue'), 'utf8')
+    expect(vrModalSrc).not.toContain('--table-frame')
+
+    // Disable two rules, verify verbose text is absent, and verify atomic restoreAllDisabledRules is called
+    await vi.waitFor(() => {
+      expect(wrapper.findAll('[data-testid="rule-toggle"]').length).toBeGreaterThanOrEqual(2)
+    })
+    await wrapper.findAll('[data-testid="rule-toggle"]')[0]!.trigger('click')
+    await vi.waitFor(() => {
+      expect(wrapper.findAll('[data-testid="rule-off-tag"]').length).toBe(1)
+    })
+    await wrapper.findAll('[data-testid="rule-toggle"]')[1]!.trigger('click')
+    await vi.waitFor(() => {
+      expect(wrapper.findAll('[data-testid="rule-off-tag"]').length).toBe(2)
+    })
+    expect(wrapper.text()).not.toContain('临时，重启后恢复')
+    expect(wrapper.text()).not.toContain('内核规则，不可禁用')
+    expect(wrapper.find('[data-testid="rule-off-tag"]').text()).toBe('已禁用')
+
+    const atomicSpy = vi.spyOn(backend, 'restoreAllDisabledRules')
+    const singleSpy = vi.spyOn(backend, 'setRuleDisabled')
+    await wrapper.get('[data-testid="rule-restore-all-disabled"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="rule-restore-all-disabled"]').exists()).toBe(false)
+    })
+    expect(atomicSpy).toHaveBeenCalledTimes(1)
+    expect(singleSpy).not.toHaveBeenCalled()
+    expect(store.snapshot.value.connected).toBe(true)
+  })
+
+  it('LogsView exposes direct kernel level selector, multi-select levels, -term exclusion, and removes traffic stats action (R6)', async () => {
+    const { store, wrapper } = await mountConnectedView(LogsView)
+    store.stop()
+    const now = Date.now()
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      logs: [
+        { level: 'debug', message: 'dbg handshake alpha', time_ms: now - 4000 },
+        { level: 'info', message: 'info connect api.example.com', time_ms: now - 3000 },
+        { level: 'warning', message: 'warn dns slow healthcheck', time_ms: now - 2000 },
+        { level: 'error', message: 'err dial failed api.example.com', time_ms: now - 1000 },
+      ],
+    }
+    await flushPromises()
+
+    // Direct kernel output level selector in toolbar
+    const setLevel = vi.spyOn(store, 'setRuntimeLogLevel')
+    await wrapper.get('[data-testid="runtime-log-level-select"]').trigger('click')
+    await flushPromises()
+    document.body.querySelector<HTMLElement>('[role="option"][data-option-value="warning"]')!.click()
+    await flushPromises()
+    expect(setLevel).toHaveBeenCalledWith('warning')
+
+    // Multi-select level filter: INF + WRN together
+    await wrapper.get('.log-level-filter [data-value="info"]').trigger('click')
+    await wrapper.get('.log-level-filter [data-value="warning"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.log-level-filter [data-value="info"]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('.log-level-filter [data-value="warning"]').attributes('aria-pressed')).toBe('true')
+    const shownText = wrapper.findAll('.log-line').map((el) => el.text())
+    expect(shownText).toHaveLength(2)
+    expect(shownText.join('\n')).toContain('info connect')
+    expect(shownText.join('\n')).toContain('warn dns slow')
+
+    // Reset to all & test -term exclusion filter
+    await wrapper.get('.log-level-filter [data-value="all"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('input[data-page-search]').setValue('api.example.com -failed')
+    await flushPromises()
+    const excludedRows = wrapper.findAll('.log-line').map((el) => el.text())
+    expect(excludedRows).toHaveLength(1)
+    expect(excludedRows[0]).toContain('info connect api.example.com')
+
+    // Verify unrelated "查看流量统计" action is removed from row menu and detail modal
+    await wrapper.get('[data-testid="log-line-more"]').trigger('click')
+    await flushPromises()
+    expect(document.body.querySelector('[role="menu"]')?.textContent).not.toContain('查看流量统计')
+    // Open detail modal
+    const detailItem = Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')).find((el) =>
+      el.textContent?.includes('查看详情'),
+    )
+    detailItem?.click()
+    await flushPromises()
+    expect(document.body.querySelector('[data-testid="log-detail-body"]')).not.toBeNull()
+    expect(document.body.querySelector('[data-testid="log-detail-traffic-stats"]')).toBeNull()
   })
 })

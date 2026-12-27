@@ -8,7 +8,7 @@ import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import Menu, { type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import PageToolbar from '../components/PageToolbar.vue'
-import Segmented from '../components/Segmented.vue'
+import SelectField, { type SelectOption } from '../components/SelectField.vue'
 import { formatClock } from '../lib/format'
 import { locale, tr } from '../lib/i18n'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
@@ -38,6 +38,7 @@ const FILTERS: { id: Filter; label: string; shortLabel: string }[] = [
   { id: 'warning', get label() { return tr('警告') }, get shortLabel() { return 'WRN' } },
   { id: 'error', get label() { return tr('错误') }, get shortLabel() { return 'ERR' } },
 ]
+const ALL_LOG_LEVELS: readonly LogLevel[] = ['debug', 'info', 'warning', 'error']
 const LABEL: Record<LogLevel, string> = { debug: 'DBG', info: 'INF', warning: 'WRN', error: 'ERR' }
 const RUNTIME_LEVEL_LABELS: Record<RuntimeLogLevel, () => string> = {
   debug: () => tr('调试'),
@@ -50,6 +51,14 @@ const kernelLogLevel = computed<RuntimeLogLevel>(() => {
   const raw = (snap.value.settings.log_level || snap.value.config_values.log_level || 'info').trim().toLowerCase()
   return (RUNTIME_LOG_LEVELS as readonly string[]).includes(raw) ? (raw as RuntimeLogLevel) : 'info'
 })
+const runtimeLevelOptions = computed<SelectOption[]>(() =>
+  RUNTIME_LOG_LEVELS.map((level) => ({
+    value: level,
+    label: `${tr('内核输出')} · ${RUNTIME_LEVEL_LABELS[level]()}`,
+    hint: level,
+    keywords: `${level} ${RUNTIME_LEVEL_LABELS[level]()}`,
+  })),
+)
 async function onRuntimeLogLevelChange(value: string) {
   const next = String(value) as RuntimeLogLevel
   if (next === kernelLogLevel.value || store.busy.logLevel) return
@@ -137,7 +146,8 @@ function isDomainTarget(target: string): boolean {
   return cleaned.includes('.')
 }
 
-const filter = ref<Filter>('all')
+/** Empty array means all levels are shown; otherwise only the selected levels are shown (multi-select). */
+const selectedLevels = ref<LogLevel[]>([])
 const query = ref('')
 const paused = ref(false)
 const pausedAt = ref<number | null>(null)
@@ -155,9 +165,45 @@ const ctxMenu = ref<{
   items: MenuItem[]
 } | null>(null)
 
+const isAllLevels = computed(() => selectedLevels.value.length === 0)
+const isIssuesPreset = computed(
+  () =>
+    selectedLevels.value.length === 2 &&
+    selectedLevels.value.includes('warning') &&
+    selectedLevels.value.includes('error'),
+)
+const isSingleLevel = (level: LogLevel) =>
+  selectedLevels.value.length === 1 && selectedLevels.value[0] === level
+
+function isFilterOptionActive(id: Filter): boolean {
+  if (id === 'all') return isAllLevels.value
+  if (id === 'issues') return isIssuesPreset.value
+  return selectedLevels.value.includes(id)
+}
+
+function onFilterOptionClick(id: Filter) {
+  if (id === 'all') {
+    selectedLevels.value = []
+    return
+  }
+  if (id === 'issues') {
+    selectedLevels.value = isIssuesPreset.value ? [] : ['warning', 'error']
+    return
+  }
+  const has = selectedLevels.value.includes(id)
+  const next = has ? selectedLevels.value.filter((lvl) => lvl !== id) : [...selectedLevels.value, id]
+  selectedLevels.value = next.length >= ALL_LOG_LEVELS.length ? [] : next
+}
+
+function toggleSingleLevel(level: LogLevel) {
+  selectedLevels.value = isSingleLevel(level) ? [] : [level]
+}
+
 const detailExtracted = computed(() => (detailLine.value ? extractLogTarget(detailLine.value.message) : null))
 const canPause = computed(() => paused.value || snap.value.connected || snap.value.logs.length > 0)
-const debugFilterMuted = computed(() => filter.value === 'debug' && kernelLogLevel.value !== 'debug')
+const debugFilterMuted = computed(
+  () => selectedLevels.value.includes('debug') && kernelLogLevel.value !== 'debug',
+)
 /** Disconnected with nothing buffered: the card shrinks to the empty state instead of a full-height blank panel. */
 const idleEmpty = computed(() => !snap.value.connected && !snap.value.logs.length && !paused.value && !debugFilterMuted.value)
 
@@ -167,13 +213,25 @@ const lineKey = (line: LogLine) => `${line.time_ms}|${line.level}|${line.message
 const source = computed(() => (paused.value ? frozen.value : snap.value.logs))
 
 const needle = computed(() => query.value.trim().toLowerCase())
-const queryTokens = computed(() => splitQueryTokens(query.value))
-const isFiltered = computed(() => Boolean(needle.value) || filter.value !== 'all')
+const parsedQuery = computed(() => {
+  const tokens = splitQueryTokens(query.value)
+  const include: string[] = []
+  const exclude: string[] = []
+  for (const token of tokens) {
+    if (token.length > 1 && token.startsWith('-')) {
+      exclude.push(token.slice(1))
+    } else {
+      include.push(token)
+    }
+  }
+  return { include, exclude }
+})
+const positiveQuery = computed(() => parsedQuery.value.include.join(' '))
+const isFiltered = computed(() => Boolean(needle.value) || selectedLevels.value.length > 0)
 
 function matchesLevelFilter(level: LogLevel): boolean {
-  if (filter.value === 'all') return true
-  if (filter.value === 'issues') return level === 'warning' || level === 'error'
-  return level === filter.value
+  if (!selectedLevels.value.length) return true
+  return selectedLevels.value.includes(level)
 }
 
 /**
@@ -183,7 +241,8 @@ function matchesLevelFilter(level: LogLevel): boolean {
  * mounted nodes survive ring-buffer shifts (R3, R31).
  */
 const entries = computed<LogEntry[]>(() => {
-  const tokens = queryTokens.value
+  const { include, exclude } = parsedQuery.value
+  const hasTextFilter = include.length > 0 || exclude.length > 0
   const seen = new Map<string, number>()
   const result: LogEntry[] = []
   for (const line of source.value) {
@@ -191,7 +250,11 @@ const entries = computed<LogEntry[]>(() => {
     const occurrence = seen.get(base) ?? 0
     seen.set(base, occurrence + 1)
     if (!matchesLevelFilter(line.level)) continue
-    if (tokens.length && !matchesTokens(`${line.level} ${LABEL[line.level]} ${line.message}`, tokens)) continue
+    if (hasTextFilter) {
+      const hay = `${line.level} ${LABEL[line.level]} ${line.message}`.toLowerCase()
+      if (include.length && !matchesTokens(hay, include)) continue
+      if (exclude.length && exclude.some((term) => hay.includes(term))) continue
+    }
     result.push({ line, key: `${base}#${occurrence}` })
   }
   return result
@@ -301,33 +364,15 @@ const emptyActionReason = computed(() =>
   source.value.length ? tr('当前筛选无匹配日志') : tr('没有日志'),
 )
 
-/** Keep pause in reach and fold secondary log actions into one unified menu across desktop and mobile. */
-const runtimeLevelMenuItem = computed<MenuItem>(() => ({
-  id: 'runtime-level',
-  label: tr('内核输出级别'),
-  icon: 'sliders',
-  badge: RUNTIME_LEVEL_LABELS[kernelLogLevel.value](),
-  groupLabel: tr('修改内核输出（非筛选）'),
-  disabled: Boolean(store.busy.logLevel),
-  testId: 'runtime-log-level-menu',
-  children: RUNTIME_LOG_LEVELS.map((level) => ({
-    id: `runtime-level:${level}`,
-    label: `${RUNTIME_LEVEL_LABELS[level]()} · ${level}`,
-    checked: level === kernelLogLevel.value,
-    testId: `runtime-log-level-option-${level}`,
-  })),
-}))
-
+/** Keep pause and kernel level in reach and fold secondary log actions into one unified menu. */
 const moreItems = computed<MenuItem[]>(() => [
   ...(props.compact && isFiltered.value
     ? [{ id: 'reset', label: tr('重置筛选'), icon: 'filter', testId: 'reset-log-toolbar' }]
     : []),
-  runtimeLevelMenuItem.value,
   {
     id: 'wrap',
     label: wrap.value ? tr('关闭自动换行') : tr('开启自动换行'),
     icon: 'list',
-    divider: true,
     checked: wrap.value,
   },
   {
@@ -362,8 +407,7 @@ const moreItems = computed<MenuItem[]>(() => [
   },
 ])
 function onMore(item: MenuItem) {
-  if (item.id.startsWith('runtime-level:')) void onRuntimeLogLevelChange(item.id.slice('runtime-level:'.length))
-  else if (item.id === 'reset') resetFilters()
+  if (item.id === 'reset') resetFilters()
   else if (item.id === 'wrap') wrap.value = !wrap.value
   else if (item.id === 'copy') void copyFiltered()
   else if (item.id === 'export') void exportLogs()
@@ -433,7 +477,7 @@ let lastEntryKeys: string[] = []
 let lastFilterSig = ''
 
 function currentFilterSig(): string {
-  return `${filter.value}|${query.value}|${paused.value ? 1 : 0}`
+  return `${selectedLevels.value.slice().sort().join(',')}|${query.value}|${paused.value ? 1 : 0}`
 }
 
 // The count stays pinned at the 1000-line cap, so a length watcher goes silent
@@ -468,7 +512,7 @@ watch(paused, (on) => {
   ctxMenu.value = null
   if (!on && follow.value) void toBottom()
 })
-watch([filter, query], () => {
+watch([selectedLevels, query], () => {
   rowMenuKey.value = null
   ctxMenu.value = null
 })
@@ -550,7 +594,7 @@ async function clear() {
 
 function resetFilters() {
   query.value = ''
-  filter.value = 'all'
+  selectedLevels.value = []
 }
 
 function rowMenuItems(line: LogLine): MenuItem[] {
@@ -560,7 +604,7 @@ function rowMenuItems(line: LogLine): MenuItem[] {
     { id: 'copy', label: tr('复制这行'), icon: 'copy' },
     {
       id: 'level',
-      label: filter.value === line.level ? tr('恢复全部级别') : tr('仅看 {0} 级别', { 0: LABEL[line.level] }),
+      label: isSingleLevel(line.level) ? tr('恢复全部级别') : tr('仅看 {0} 级别', { 0: LABEL[line.level] }),
       icon: 'filter',
     },
   ]
@@ -590,11 +634,6 @@ function rowMenuItems(line: LogLine): MenuItem[] {
       })
     }
   }
-  items.push({
-    id: 'traffic-stats',
-    label: tr('查看流量统计'),
-    icon: 'activity',
-  })
   return items
 }
 
@@ -645,11 +684,7 @@ function onRowAction(item: MenuItem, line: LogLine) {
     return
   }
   if (item.id === 'level') {
-    filter.value = filter.value === line.level ? 'all' : line.level
-    return
-  }
-  if (item.id === 'traffic-stats') {
-    store.openTrafficStats()
+    toggleSingleLevel(line.level)
     return
   }
   const extracted = extractLogTarget(line.message)
@@ -705,10 +740,10 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
       class="log-toolbar"
       menu-in-back-bar
       :hide-search="compact && idleEmpty && !isFiltered"
-      :placeholder="compact && isFiltered ? tr('搜索') : tr('搜索日志')"
-      :search-label="tr('搜索日志')"
+      :placeholder="compact && isFiltered ? tr('搜索') : compact ? tr('搜索日志') : tr('搜索日志（支持 -排除词）')"
+      :search-label="tr('搜索日志（支持 -排除词）')"
       :count="isFiltered ? `${lines.length}/${source.length}` : undefined"
-      :menu-items="idleEmpty && !isFiltered ? [runtimeLevelMenuItem] : moreItems"
+      :menu-items="idleEmpty && !isFiltered ? [] : moreItems"
       :menu-info="logSummary"
       :menu-label="tr('更多日志操作')"
       @select="onMore"
@@ -732,8 +767,19 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
         </button>
       </template>
       <template #actions>
+        <SelectField
+          :model-value="kernelLogLevel"
+          :options="runtimeLevelOptions"
+          :sheet="compact"
+          size="sm"
+          :disabled="Boolean(store.busy.logLevel)"
+          :label="tr('内核输出级别')"
+          class="log-kernel-level-select"
+          data-testid="runtime-log-level-select"
+          @update:model-value="(val) => onRuntimeLogLevelChange(String(val))"
+        />
         <button
-          v-if="!compact && needle && filter !== 'all'"
+          v-if="!compact && needle && selectedLevels.length > 0"
           type="button"
           class="btn ghost sm"
           data-testid="reset-log-toolbar"
@@ -741,14 +787,26 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
         >{{ tr('重置') }}</button>
       </template>
       <template v-if="!idleEmpty || isFiltered" #filters>
-        <Segmented
-          v-model="filter"
-          class="log-level-filter"
+        <div
+          class="segmented sm log-level-filter"
           :class="{ 'has-warnings': counts.warning, 'has-errors': counts.error }"
-          :options="filterOptions"
-          size="sm"
-          :label="tr('日志级别')"
-        />
+          role="group"
+          :aria-label="tr('日志级别')"
+        >
+          <button
+            v-for="option in filterOptions"
+            :key="option.id"
+            type="button"
+            class="segment"
+            :class="{ active: isFilterOptionActive(option.id) }"
+            :data-value="option.id"
+            :aria-pressed="isFilterOptionActive(option.id)"
+            :aria-label="option.accessibleLabel"
+            @click="onFilterOptionClick(option.id)"
+          >
+            {{ option.label }}
+          </button>
+        </div>
       </template>
     </PageToolbar>
     <span class="sr-only" data-testid="log-count">{{ tr('{0} 条', { 0: source.length }) }}</span>
@@ -896,13 +954,13 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
             <button
               type="button"
               class="log-level mono"
-              :title="filter === item.entry.line.level ? tr('点击恢复全部级别') : tr('仅看 {0} 级别日志', { 0: LABEL[item.entry.line.level] })"
+              :title="isSingleLevel(item.entry.line.level) ? tr('点击恢复全部级别') : tr('仅看 {0} 级别日志', { 0: LABEL[item.entry.line.level] })"
               data-testid="log-level-badge"
-              :aria-pressed="filter === item.entry.line.level"
-              @click.stop="filter = filter === item.entry.line.level ? 'all' : item.entry.line.level"
+              :aria-pressed="isSingleLevel(item.entry.line.level)"
+              @click.stop="toggleSingleLevel(item.entry.line.level)"
             >{{ LABEL[item.entry.line.level] }}</button>
             <span class="log-msg mono">
-              <HighlightText :text="item.entry.line.message" :query="query" />
+              <HighlightText :text="item.entry.line.message" :query="positiveQuery" />
             </span>
             <div v-if="!compact" class="log-line-actions">
               <button
@@ -970,9 +1028,9 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
           <button
             type="button"
             class="btn ghost sm"
-            @click="filter = filter === detailLine.level ? 'all' : detailLine.level; detailLine = null"
+            @click="toggleSingleLevel(detailLine.level); detailLine = null"
           >
-            <Icon name="filter" :size="13" />{{ filter === detailLine.level ? tr('恢复全部级别') : tr('仅看 {0} 级别', { 0: LABEL[detailLine.level] }) }}
+            <Icon name="filter" :size="13" />{{ isSingleLevel(detailLine.level) ? tr('恢复全部级别') : tr('仅看 {0} 级别', { 0: LABEL[detailLine.level] }) }}
           </button>
           <template v-if="detailExtracted">
             <button
@@ -1006,14 +1064,6 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
               <Icon name="locate" :size="13" />{{ tr('DNS 查询') }}
             </button>
           </template>
-          <button
-            type="button"
-            class="btn ghost sm"
-            data-testid="log-detail-traffic-stats"
-            @click="store.openTrafficStats(); detailLine = null"
-          >
-            <Icon name="activity" :size="13" />{{ tr('查看流量统计') }}
-          </button>
         </div>
       </div>
       <template #footer>
@@ -1050,6 +1100,14 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
 </template>
 
 <style scoped>
+.log-kernel-level-select {
+  flex: none;
+  width: auto;
+  min-width: 120px;
+  border: 0;
+  background: var(--control-track);
+  box-shadow: none;
+}
 .log-empty-actions {
   display: inline-flex;
   flex-wrap: wrap;

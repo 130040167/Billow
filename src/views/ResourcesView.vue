@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t, tr } from '../lib/i18n'
 
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import EmptyState from '../components/EmptyState.vue'
 import GeoUpdateReport from '../components/GeoUpdateReport.vue'
 import HighlightText from '../components/HighlightText.vue'
@@ -11,6 +11,9 @@ import Modal from '../components/Modal.vue'
 import NodeNameParts from '../components/NodeNameParts.vue'
 import PageToolbar from '../components/PageToolbar.vue'
 import Segmented from '../components/Segmented.vue'
+import SelectField, { type SelectOption } from '../components/SelectField.vue'
+import SettingsRow from '../components/settings/SettingsRow.vue'
+import SettingsSection from '../components/settings/SettingsSection.vue'
 import SubscriptionUsage from '../components/SubscriptionUsage.vue'
 import Toggle from '../components/Toggle.vue'
 import Skeleton from '../components/Skeleton.vue'
@@ -24,13 +27,21 @@ import { useWindowedRows } from '../lib/ui/windowedRows'
 import { useVirtualList } from '../lib/ui/virtual'
 import {
   defaultGeoUrls,
+  LANDING_GROUP_NAME,
+  type CuratedRulePack,
   type GeoFile,
   type GeoSource,
   type GeoUrls,
   type KernelSettings,
   type ProviderDetail,
   type ProviderRow,
+  type VisualProxyProvider,
+  type VisualRuleProvider,
+  type VisualRuleProviderBehavior,
+  type VisualRuleProviderFormat,
 } from '../lib/types'
+
+const NodeShareModal = defineAsyncComponent(() => import('../components/NodeShareModal.vue'))
 
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -295,6 +306,7 @@ async function runBatch(
   kind: 'proxy' | 'rule',
   action: Action,
   onlyFailed = false,
+  quietSummary = false,
 ) {
   if (!snap.value.kernel_running || sectionBusy(kind)) return
   const targets: { row: ProviderRow; action: Action }[] = onlyFailed
@@ -332,7 +344,7 @@ async function runBatch(
       if (anyHealthcheck && !disposed && epoch === batchEpoch) void store.refresh()
     }
     const total = targets.length
-    if (!disposed && epoch === batchEpoch && total) {
+    if (!quietSummary && !disposed && epoch === batchEpoch && total) {
       if (allHealthcheck) {
         store.toast(
           failed
@@ -618,6 +630,642 @@ async function upgradeGeo(keys: GeoKey[] = geoKeys, jsdelivrOnce = false) {
   }
 }
 
+// ── Unified top-bar "Update All" (proxy providers + rule providers + GEO) (R6) ──
+const updatingAll = ref(false)
+const updateAllDone = ref(false)
+
+const hasUpdatableProviders = computed(() =>
+  snap.value.kernel_running && providers.value.some((row) => !isInline(row)),
+)
+const canUpdateAll = computed(() =>
+  hasUpdatableProviders.value || (!downloadBlocked.value && shownGeoFiles.value.length > 0),
+)
+const updateAllBusy = computed(() =>
+  updatingAll.value || batchState.proxy.running || batchState.rule.running || geoBusy.value,
+)
+const updateAllProgress = computed(() => {
+  if (!updatingAll.value) return null
+  const proxyDone = batchState.proxy.running ? batchState.proxy.done : 0
+  const proxyTotal = batchState.proxy.running ? batchState.proxy.total : 0
+  const ruleDone = batchState.rule.running ? batchState.rule.done : 0
+  const ruleTotal = batchState.rule.running ? batchState.rule.total : 0
+  const geoStatuses = geoBusy.value ? Object.values(geoStatus) : []
+  const geoDone = geoStatuses.filter((item) => item.state !== 'pending').length
+  const geoTotal = geoStatuses.length
+  const total = proxyTotal + ruleTotal + geoTotal
+  if (!total) return null
+  return { done: proxyDone + ruleDone + geoDone, total }
+})
+const allFailedCount = computed(() =>
+  failedRows(proxySets.value).length +
+  failedRows(ruleSets.value).length +
+  failedGeoKeys.value.length,
+)
+
+async function updateAllResources() {
+  if (updateAllBusy.value || !canUpdateAll.value) return
+  updatingAll.value = true
+  updateAllDone.value = false
+  const epoch = batchEpoch
+  try {
+    const tasks: Promise<unknown>[] = []
+    if (snap.value.kernel_running && proxySets.value.some((row) => !isInline(row))) {
+      tasks.push(runBatch(proxySets.value, 'proxy', 'update', false, true))
+    }
+    if (snap.value.kernel_running && ruleSets.value.some((row) => !isInline(row))) {
+      tasks.push(runBatch(ruleSets.value, 'rule', 'update', false, true))
+    }
+    if (!downloadBlocked.value && shownGeoFiles.value.length > 0) {
+      tasks.push(upgradeGeo())
+    }
+    if (!tasks.length) return
+    await Promise.allSettled(tasks)
+    if (disposed || epoch !== batchEpoch) return
+    updateAllDone.value = true
+    const failed = allFailedCount.value
+    if (failed > 0) {
+      store.toast(tr('全部更新完成，有 {0} 项失败，可点击重试', { 0: failed }), 'error')
+    } else {
+      store.toast(tr('已更新全部代理集、规则集与 GEO 数据库'), 'success')
+    }
+  } finally {
+    if (!disposed) updatingAll.value = false
+  }
+}
+
+async function retryAllFailed() {
+  if (updateAllBusy.value || allFailedCount.value === 0) return
+  updatingAll.value = true
+  const epoch = batchEpoch
+  try {
+    const tasks: Promise<unknown>[] = []
+    if (snap.value.kernel_running && failedRows(proxySets.value).length > 0) {
+      tasks.push(runBatch(proxySets.value, 'proxy', 'update', true, true))
+    }
+    if (snap.value.kernel_running && failedRows(ruleSets.value).length > 0) {
+      tasks.push(runBatch(ruleSets.value, 'rule', 'update', true, true))
+    }
+    if (!downloadBlocked.value && failedGeoKeys.value.length > 0) {
+      tasks.push(upgradeGeo(failedGeoKeys.value))
+    }
+    if (!tasks.length) return
+    await Promise.allSettled(tasks)
+    if (disposed || epoch !== batchEpoch) return
+    const failed = allFailedCount.value
+    if (failed === 0) {
+      updateAllDone.value = false
+      store.toast(tr('全部失败项已重试成功'), 'success')
+    } else {
+      store.toast(tr('重试完成，仍有 {0} 项失败', { 0: failed }), 'error')
+    }
+  } finally {
+    if (!disposed) updatingAll.value = false
+  }
+}
+
+// ── Visual rule-providers / proxy-providers & curated packs (R9) ──
+const MANUAL_POLICY = '__manual__'
+const visualProviders = computed(() => snap.value.visual_providers)
+const visualRuleProviders = computed(() => visualProviders.value.rule_providers)
+const visualProxyProviders = computed(() => visualProviders.value.proxy_providers)
+const visualProviderWarnings = computed(() => snap.value.visual_provider_warnings)
+const visualProvidersTotal = computed(
+  () => visualRuleProviders.value.length + visualProxyProviders.value.length,
+)
+
+const filteredVisualRuleProviders = computed(() => {
+  if (providerFilter.value === 'proxy') return []
+  if (providerFilter.value === 'failed') {
+    const warned = new Set(visualProviderWarnings.value.filter((w) => w.kind === 'rule').map((w) => w.provider_id))
+    return visualRuleProviders.value.filter((item) => warned.has(item.id))
+  }
+  if (!queryTokens.value.length) return visualRuleProviders.value
+  return visualRuleProviders.value.filter((item) =>
+    matchesTokens(`${item.name} ${item.policy} ${item.behavior} ${item.format} ${item.url} ${item.note}`, queryTokens.value),
+  )
+})
+const filteredVisualProxyProviders = computed(() => {
+  if (providerFilter.value === 'rule') return []
+  if (providerFilter.value === 'failed') {
+    const warned = new Set(visualProviderWarnings.value.filter((w) => w.kind === 'proxy').map((w) => w.provider_id))
+    return visualProxyProviders.value.filter((item) => warned.has(item.id))
+  }
+  if (!queryTokens.value.length) return visualProxyProviders.value
+  return visualProxyProviders.value.filter((item) =>
+    matchesTokens(`${item.name} ${item.url} ${item.filter} ${item.note}`, queryTokens.value),
+  )
+})
+const showVisualProvidersCard = computed(() => {
+  if (!isFiltered.value) return true
+  return filteredVisualRuleProviders.value.length > 0 || filteredVisualProxyProviders.value.length > 0
+})
+
+const RULE_BEHAVIOR_OPTIONS = computed((): readonly { id: VisualRuleProviderBehavior; label: string }[] => [
+  { id: 'domain', label: 'domain' },
+  { id: 'ipcidr', label: 'ipcidr' },
+  { id: 'classical', label: 'classical' },
+])
+const RULE_FORMAT_OPTIONS = computed((): readonly { id: VisualRuleProviderFormat; label: string }[] => [
+  { id: 'mrs', label: 'MRS' },
+  { id: 'yaml', label: 'YAML' },
+  { id: 'text', label: 'TEXT' },
+])
+
+const manualGroupOptions = computed(() =>
+  store.nodeCatalog.value.filter((g) => !g.hidden && g.name !== 'GLOBAL'),
+)
+const primaryManualGroup = computed(
+  () =>
+    manualGroupOptions.value.find((g) => g.kind === 'manual' && g.name !== LANDING_GROUP_NAME)?.name ??
+    manualGroupOptions.value[0]?.name ??
+    null,
+)
+
+function buildVisualPolicyOptions(currentValue?: string, includeManual = false): SelectOption[] {
+  const seen = new Set<string>()
+  const options: SelectOption[] = [
+    { value: 'DIRECT', label: 'DIRECT', hint: tr('直连'), icon: 'zap' },
+    { value: 'REJECT', label: 'REJECT', hint: tr('拦截'), icon: 'shield' },
+    { value: 'REJECT-DROP', label: 'REJECT-DROP', hint: tr('静默丢弃'), icon: 'shield' },
+    { value: 'PASS', label: 'PASS', hint: tr('跳过匹配'), icon: 'arrow-right' },
+  ]
+  for (const opt of options) seen.add(String(opt.value))
+  for (const group of manualGroupOptions.value) {
+    if (seen.has(group.name)) continue
+    seen.add(group.name)
+    options.push({
+      value: group.name,
+      label: group.name,
+      hint: tr('代理组'),
+      groupIcon: group.icon,
+      groupType: group.group_type || 'select',
+    })
+  }
+  if (!manualGroupOptions.value.length && !seen.has('PROXY')) {
+    seen.add('PROXY')
+    options.push({ value: 'PROXY', label: 'PROXY', hint: tr('默认代理组'), icon: 'globe' })
+  }
+  const current = currentValue?.trim()
+  if (current && !seen.has(current)) {
+    options.push({ value: current, label: current, hint: tr('自定义'), icon: 'edit' })
+  }
+  if (includeManual) {
+    options.push({ value: MANUAL_POLICY, label: tr('手动输入策略名…'), icon: 'edit' })
+  }
+  return options
+}
+
+function isValidHttpUrl(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed || /\s/.test(trimmed)) return false
+  try {
+    const parsed = new URL(trimmed)
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
+// Curated Rule Packs modal state
+const curatedPacksOpen = ref(false)
+const curatedPacks = shallowRef<CuratedRulePack[]>([])
+const curatedPacksLoading = ref(false)
+const curatedPacksError = ref<string | null>(null)
+const curatedPackPolicies = reactive<Record<string, string>>({})
+const curatedPackBusy = reactive<Record<string, boolean>>({})
+
+function packInstalledProviders(packId: string): VisualRuleProvider[] {
+  return visualRuleProviders.value.filter((item) => item.pack_id === packId)
+}
+function isPackInstalled(packId: string): boolean {
+  return packInstalledProviders(packId).length > 0
+}
+function packInstalledPolicy(packId: string): string | null {
+  return packInstalledProviders(packId)[0]?.policy ?? null
+}
+function resolvePackInitialPolicy(pack: CuratedRulePack): string {
+  const existing = packInstalledPolicy(pack.id)
+  if (existing) return existing
+  if (pack.default_policy === 'PROXY' && primaryManualGroup.value) return primaryManualGroup.value
+  return pack.default_policy || primaryManualGroup.value || 'DIRECT'
+}
+
+async function openCuratedPacks() {
+  curatedPacksOpen.value = true
+  curatedPacksError.value = null
+  if (curatedPacks.value.length) {
+    for (const pack of curatedPacks.value) {
+      curatedPackPolicies[pack.id] = resolvePackInitialPolicy(pack)
+    }
+    return
+  }
+  curatedPacksLoading.value = true
+  try {
+    const list = await store.curatedRulePacks()
+    if (disposed) return
+    curatedPacks.value = list
+    for (const pack of list) {
+      curatedPackPolicies[pack.id] = resolvePackInitialPolicy(pack)
+    }
+  } catch (err) {
+    if (disposed) return
+    curatedPacksError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    if (!disposed) curatedPacksLoading.value = false
+  }
+}
+
+async function applyCuratedPack(pack: CuratedRulePack, enabled: boolean) {
+  if (curatedPackBusy[pack.id]) return
+  curatedPackBusy[pack.id] = true
+  const policy = (curatedPackPolicies[pack.id] || resolvePackInitialPolicy(pack)).trim() || 'DIRECT'
+  try {
+    const saved = await store.applyCuratedRulePack(pack.id, policy, enabled)
+    if (disposed) return
+    if (saved && snap.value.kernel_running) {
+      void load(true)
+    }
+  } finally {
+    delete curatedPackBusy[pack.id]
+  }
+}
+
+// Visual Rule Provider modal state
+const ruleProviderModalOpen = ref(false)
+const ruleProviderSaving = ref(false)
+const editingRuleProviderId = ref<string | null>(null)
+const ruleProviderFormError = ref<string | null>(null)
+const ruleProviderPolicyManual = ref(false)
+const ruleProviderDraft = reactive({
+  name: '',
+  url: '',
+  behavior: 'domain' as VisualRuleProviderBehavior,
+  format: 'mrs' as VisualRuleProviderFormat,
+  interval: 86400,
+  policy: 'DIRECT',
+  no_resolve: false,
+  note: '',
+  enabled: true,
+  pack_id: null as string | null,
+})
+const ruleProviderPolicyOptions = computed(() =>
+  buildVisualPolicyOptions(ruleProviderDraft.policy, true),
+)
+
+watch(() => ruleProviderDraft.behavior, (next) => {
+  if (next === 'classical' && ruleProviderDraft.format === 'mrs') {
+    ruleProviderDraft.format = 'yaml'
+  }
+  if (next === 'domain') {
+    ruleProviderDraft.no_resolve = false
+  }
+})
+
+function openAddRuleProvider() {
+  editingRuleProviderId.value = null
+  ruleProviderFormError.value = null
+  ruleProviderPolicyManual.value = false
+  Object.assign(ruleProviderDraft, {
+    name: '',
+    url: '',
+    behavior: 'domain' as VisualRuleProviderBehavior,
+    format: 'mrs' as VisualRuleProviderFormat,
+    interval: 86400,
+    policy: primaryManualGroup.value ?? 'DIRECT',
+    no_resolve: false,
+    note: '',
+    enabled: true,
+    pack_id: null,
+  })
+  ruleProviderModalOpen.value = true
+}
+
+function openEditRuleProvider(item: VisualRuleProvider) {
+  editingRuleProviderId.value = item.id
+  ruleProviderFormError.value = null
+  ruleProviderPolicyManual.value = false
+  Object.assign(ruleProviderDraft, {
+    name: item.name,
+    url: item.url,
+    behavior: item.behavior,
+    format: item.format,
+    interval: item.interval || 86400,
+    policy: item.policy,
+    no_resolve: item.no_resolve,
+    note: item.note,
+    enabled: item.enabled,
+    pack_id: item.pack_id ?? null,
+  })
+  ruleProviderModalOpen.value = true
+}
+
+function onRuleProviderPolicySelect(value: string | number) {
+  const next = String(value)
+  ruleProviderFormError.value = null
+  if (next === MANUAL_POLICY) {
+    ruleProviderPolicyManual.value = true
+    return
+  }
+  ruleProviderPolicyManual.value = false
+  ruleProviderDraft.policy = next
+}
+
+async function saveRuleProviderForm() {
+  if (ruleProviderSaving.value) return
+  ruleProviderFormError.value = null
+  const name = ruleProviderDraft.name.trim()
+  const url = ruleProviderDraft.url.trim()
+  const policy = ruleProviderDraft.policy.trim()
+  const interval = Math.max(60, Math.trunc(Number(ruleProviderDraft.interval) || 86400))
+
+  if (!name || /[\r\n,]/.test(name)) {
+    ruleProviderFormError.value = tr('请填写有效的规则集名称（不可为空或包含逗号）')
+    return
+  }
+  const dup = visualRuleProviders.value.find(
+    (item) => item.id !== editingRuleProviderId.value && item.name.toLowerCase() === name.toLowerCase(),
+  )
+  if (dup) {
+    ruleProviderFormError.value = tr('规则集名称「{0}」已存在，请使用唯一名称', { 0: name })
+    return
+  }
+  if (!isValidHttpUrl(url)) {
+    ruleProviderFormError.value = tr('请填写合法的 http(s) 规则集 URL')
+    return
+  }
+  if (ruleProviderDraft.behavior === 'classical' && ruleProviderDraft.format === 'mrs') {
+    ruleProviderFormError.value = tr('MRS 格式仅支持 domain 或 ipcidr 行为，请改选 YAML 或 TEXT')
+    return
+  }
+  if (!policy) {
+    ruleProviderFormError.value = tr('请选择或填写目标路由策略')
+    return
+  }
+
+  const state = visualProviders.value
+  const entry: VisualRuleProvider = {
+    id: editingRuleProviderId.value ?? '',
+    enabled: ruleProviderDraft.enabled,
+    name,
+    url,
+    behavior: ruleProviderDraft.behavior,
+    format: ruleProviderDraft.format,
+    interval,
+    policy,
+    no_resolve: ruleProviderDraft.behavior !== 'domain' && ruleProviderDraft.no_resolve,
+    pack_id: ruleProviderDraft.pack_id,
+    note: ruleProviderDraft.note.trim(),
+  }
+  const nextRules = editingRuleProviderId.value
+    ? state.rule_providers.map((item) => (item.id === editingRuleProviderId.value ? entry : item))
+    : [...state.rule_providers, entry]
+
+  ruleProviderSaving.value = true
+  try {
+    const saved = await store.saveVisualProviders({
+      ...state,
+      rule_providers: nextRules,
+    })
+    if (disposed) return
+    if (!saved) {
+      ruleProviderFormError.value = tr(store.lastRunError.value || '保存规则集失败，请检查配置')
+      return
+    }
+    ruleProviderModalOpen.value = false
+    if (snap.value.kernel_running) void load(true)
+  } finally {
+    if (!disposed) ruleProviderSaving.value = false
+  }
+}
+
+async function toggleVisualRuleProvider(item: VisualRuleProvider, enabled: boolean) {
+  const state = visualProviders.value
+  const saved = await store.saveVisualProviders({
+    ...state,
+    rule_providers: state.rule_providers.map((row) =>
+      row.id === item.id ? { ...row, enabled } : row,
+    ),
+  })
+  if (saved && snap.value.kernel_running) void load(true)
+}
+
+async function deleteVisualRuleProvider(item: VisualRuleProvider) {
+  const state = visualProviders.value
+  const saved = await store.saveVisualProviders({
+    ...state,
+    rule_providers: state.rule_providers.filter((row) => row.id !== item.id),
+  })
+  if (saved && snap.value.kernel_running) void load(true)
+}
+
+// Visual Proxy Provider modal state
+const proxyProviderModalOpen = ref(false)
+const proxyProviderSaving = ref(false)
+const editingProxyProviderId = ref<string | null>(null)
+const proxyProviderFormError = ref<string | null>(null)
+const proxyProviderDraft = reactive({
+  name: '',
+  url: '',
+  interval: 3600,
+  health_check_enable: true,
+  health_check_url: 'https://www.gstatic.com/generate_204',
+  health_check_interval: 300,
+  filter: '',
+  exclude_filter: '',
+  override_prefix: '',
+  target_groups: [] as string[],
+  note: '',
+  enabled: true,
+})
+
+function openAddProxyProvider() {
+  editingProxyProviderId.value = null
+  proxyProviderFormError.value = null
+  Object.assign(proxyProviderDraft, {
+    name: '',
+    url: '',
+    interval: 3600,
+    health_check_enable: true,
+    health_check_url: 'https://www.gstatic.com/generate_204',
+    health_check_interval: 300,
+    filter: '',
+    exclude_filter: '',
+    override_prefix: '',
+    target_groups: [],
+    note: '',
+    enabled: true,
+  })
+  proxyProviderModalOpen.value = true
+}
+
+function openEditProxyProvider(item: VisualProxyProvider) {
+  editingProxyProviderId.value = item.id
+  proxyProviderFormError.value = null
+  Object.assign(proxyProviderDraft, {
+    name: item.name,
+    url: item.url,
+    interval: item.interval || 3600,
+    health_check_enable: item.health_check_enable,
+    health_check_url: item.health_check_url || 'https://www.gstatic.com/generate_204',
+    health_check_interval: item.health_check_interval || 300,
+    filter: item.filter,
+    exclude_filter: item.exclude_filter,
+    override_prefix: item.override_prefix,
+    target_groups: [...item.target_groups],
+    note: item.note,
+    enabled: item.enabled,
+  })
+  proxyProviderModalOpen.value = true
+}
+
+function toggleProxyTargetGroup(groupName: string) {
+  const exists = proxyProviderDraft.target_groups.includes(groupName)
+  proxyProviderDraft.target_groups = exists
+    ? proxyProviderDraft.target_groups.filter((g) => g !== groupName)
+    : [...proxyProviderDraft.target_groups, groupName]
+}
+
+async function saveProxyProviderForm() {
+  if (proxyProviderSaving.value) return
+  proxyProviderFormError.value = null
+  const name = proxyProviderDraft.name.trim()
+  const url = proxyProviderDraft.url.trim()
+  const hcUrl = proxyProviderDraft.health_check_url.trim()
+  const interval = Math.max(60, Math.trunc(Number(proxyProviderDraft.interval) || 3600))
+  const hcInterval = Math.max(30, Math.trunc(Number(proxyProviderDraft.health_check_interval) || 300))
+
+  if (!name || /[\r\n,]/.test(name)) {
+    proxyProviderFormError.value = tr('请填写有效的代理集名称（不可为空或包含逗号）')
+    return
+  }
+  if (name.toLowerCase() === 'default') {
+    proxyProviderFormError.value = tr('代理集名称不能使用保留名 default')
+    return
+  }
+  const dup = visualProxyProviders.value.find(
+    (item) => item.id !== editingProxyProviderId.value && item.name.toLowerCase() === name.toLowerCase(),
+  )
+  if (dup) {
+    proxyProviderFormError.value = tr('代理集名称「{0}」已存在，请使用唯一名称', { 0: name })
+    return
+  }
+  if (!isValidHttpUrl(url)) {
+    proxyProviderFormError.value = tr('请填写合法的 http(s) 代理集 URL')
+    return
+  }
+  if (proxyProviderDraft.health_check_enable && hcUrl && !isValidHttpUrl(hcUrl)) {
+    proxyProviderFormError.value = tr('请填写合法的 http(s) 健康检查 URL')
+    return
+  }
+
+  const state = visualProviders.value
+  const entry: VisualProxyProvider = {
+    id: editingProxyProviderId.value ?? '',
+    enabled: proxyProviderDraft.enabled,
+    name,
+    url,
+    interval,
+    health_check_enable: proxyProviderDraft.health_check_enable,
+    health_check_url: hcUrl || 'https://www.gstatic.com/generate_204',
+    health_check_interval: hcInterval,
+    filter: proxyProviderDraft.filter.trim(),
+    exclude_filter: proxyProviderDraft.exclude_filter.trim(),
+    override_prefix: proxyProviderDraft.override_prefix.trim(),
+    target_groups: [...proxyProviderDraft.target_groups],
+    note: proxyProviderDraft.note.trim(),
+  }
+  const nextProxies = editingProxyProviderId.value
+    ? state.proxy_providers.map((item) => (item.id === editingProxyProviderId.value ? entry : item))
+    : [...state.proxy_providers, entry]
+
+  proxyProviderSaving.value = true
+  try {
+    const saved = await store.saveVisualProviders({
+      ...state,
+      proxy_providers: nextProxies,
+    })
+    if (disposed) return
+    if (!saved) {
+      proxyProviderFormError.value = tr(store.lastRunError.value || '保存代理集失败，请检查配置')
+      return
+    }
+    proxyProviderModalOpen.value = false
+    if (snap.value.kernel_running) void load(true)
+  } finally {
+    if (!disposed) proxyProviderSaving.value = false
+  }
+}
+
+async function toggleVisualProxyProvider(item: VisualProxyProvider, enabled: boolean) {
+  const state = visualProviders.value
+  const saved = await store.saveVisualProviders({
+    ...state,
+    proxy_providers: state.proxy_providers.map((row) =>
+      row.id === item.id ? { ...row, enabled } : row,
+    ),
+  })
+  if (saved && snap.value.kernel_running) void load(true)
+}
+
+async function deleteVisualProxyProvider(item: VisualProxyProvider) {
+  const state = visualProviders.value
+  const saved = await store.saveVisualProviders({
+    ...state,
+    proxy_providers: state.proxy_providers.filter((row) => row.id !== item.id),
+  })
+  if (saved && snap.value.kernel_running) void load(true)
+}
+
+// ── Single-node delay test & node detail inside proxy provider detail (R6) ──
+const inspectNodeName = ref<string | null>(null)
+const testingDetailProxy = reactive<Record<string, boolean>>({})
+const detailProxyDelays = reactive<Record<string, { delay_ms: number | null; alive: boolean | null }>>({})
+
+function resolvedDetailProxyDelay(proxy: { name: string; delay_ms: number | null; alive: boolean | null }) {
+  return detailProxyDelays[proxy.name] ?? { delay_ms: proxy.delay_ms, alive: proxy.alive }
+}
+
+async function testDetailProxy(nodeName: string) {
+  if (!snap.value.kernel_running || testingDetailProxy[nodeName] || store.testing.value) return
+  testingDetailProxy[nodeName] = true
+  const openedRow = detail.value?.row ?? null
+  try {
+    const result = await store.testNode(nodeName)
+    if (disposed) return
+    let matched: { delay_ms: number | null; alive: boolean | null } | null = null
+    if (result) {
+      for (const group of result.node_catalog) {
+        const found = group.nodes.find((n) => n.name === nodeName)
+        if (found) {
+          matched = {
+            delay_ms: found.delay_ms,
+            alive: found.failed ? false : found.delay_ms != null ? true : null,
+          }
+          break
+        }
+      }
+    }
+    if (matched) {
+      detailProxyDelays[nodeName] = matched
+    } else if (openedRow && detail.value?.row === openedRow) {
+      try {
+        const refreshed = await store.backend.providerDetail(openedRow.kind, openedRow.name)
+        if (!disposed && detail.value?.row === openedRow) {
+          const found = refreshed.proxies.find((p) => p.name === nodeName)
+          if (found) {
+            detailProxyDelays[nodeName] = { delay_ms: found.delay_ms, alive: found.alive }
+          }
+          detail.value = { row: openedRow, data: refreshed, error: null }
+        }
+      } catch {
+        // Keep current detail modal state if refresh fails transiently.
+      }
+    }
+  } finally {
+    delete testingDetailProxy[nodeName]
+  }
+}
+
 // ── Provider detail sheet ──
 const detail = shallowRef<{ row: ProviderRow; data: ProviderDetail | null; error: string | null } | null>(null)
 const detailQuery = ref('')
@@ -763,6 +1411,8 @@ watch(
     providers.value = []
     resetFilters()
     for (const key of Object.keys(progress)) delete progress[key]
+    for (const key of Object.keys(detailProxyDelays)) delete detailProxyDelays[key]
+    updateAllDone.value = false
     if (running) {
       void load()
       return
@@ -803,8 +1453,26 @@ onMounted(() => {
       <template #heading>
         <LargeTitleHeader :title="tr('资源')" />
       </template>
-      <template v-if="snap.kernel_running && (!error || providers.length)" #headerActions>
+      <template #headerActions>
         <button
+          v-if="canUpdateAll || updateAllBusy"
+          type="button"
+          class="btn ghost sm"
+          :disabled="updateAllBusy || !canUpdateAll"
+          :aria-busy="updatingAll || undefined"
+          data-testid="update-all-resources"
+          @click="updateAllResources"
+        >
+          <span v-if="updatingAll" class="spinner sm" aria-hidden="true" />
+          <Icon v-else name="download" :size="15" />
+          {{ updatingAll && updateAllProgress
+            ? tr('更新中 {0}/{1}', { 0: updateAllProgress.done, 1: updateAllProgress.total })
+            : updatingAll
+              ? tr('更新中')
+              : tr('全部更新') }}
+        </button>
+        <button
+          v-if="snap.kernel_running && (!error || providers.length)"
           type="button"
           class="btn ghost sm"
           :disabled="loading"
@@ -840,6 +1508,40 @@ onMounted(() => {
         </button>
       </template>
     </PageToolbar>
+
+    <div
+      v-if="updateAllDone && allFailedCount > 0"
+      class="banner error small"
+      role="alert"
+      data-testid="update-all-report"
+    >
+      <Icon name="alert" :size="15" />
+      <span class="grow">{{ tr('全部更新完成，有 {0} 项资源更新失败。', { 0: allFailedCount }) }}</span>
+      <button
+        type="button"
+        class="btn ghost sm"
+        :disabled="updateAllBusy"
+        data-testid="retry-all-failed"
+        @click="retryAllFailed"
+      >
+        {{ tr('重试全部失败项') }}
+      </button>
+    </div>
+
+    <div
+      v-if="visualProviderWarnings.length > 0"
+      class="banner warn small"
+      role="status"
+      data-testid="visual-provider-warnings"
+    >
+      <Icon name="alert" :size="15" />
+      <span class="grow">
+        {{ tr('有 {0} 个自定义提供者配置存在告警，已安全跳过：{1}', {
+          0: visualProviderWarnings.length,
+          1: visualProviderWarnings.map((w) => `${w.provider_name} (${w.reason})`).join('；'),
+        }) }}
+      </span>
+    </div>
 
     <Skeleton v-if="loading && !providers.length && snap.kernel_running" variant="card" :cards="2" />
 
@@ -1018,6 +1720,146 @@ onMounted(() => {
       </section>
     </template>
 
+    <section v-if="showVisualProvidersCard" class="card provider-card visual-providers-card" data-testid="visual-providers-card">
+      <header class="card-head provider-head">
+        <div class="provider-fold">
+          <h2>{{ tr('自定义规则集与代理集') }}</h2>
+          <span v-if="visualProvidersTotal" class="count-pill">{{ visualProvidersTotal }}</span>
+        </div>
+        <div class="card-head-actions">
+          <button
+            type="button"
+            class="btn ghost sm res-head-action"
+            data-testid="open-curated-packs"
+            @click="openCuratedPacks"
+          >
+            <Icon name="layers" :size="14" />
+            {{ tr('精选规则包') }}
+          </button>
+          <button
+            type="button"
+            class="btn ghost sm res-head-action"
+            data-testid="add-visual-rule-provider"
+            @click="openAddRuleProvider"
+          >
+            <Icon name="plus" :size="14" />
+            {{ tr('添加规则集') }}
+          </button>
+          <button
+            type="button"
+            class="btn ghost sm res-head-action"
+            data-testid="add-visual-proxy-provider"
+            @click="openAddProxyProvider"
+          >
+            <Icon name="plus" :size="14" />
+            {{ tr('添加代理集') }}
+          </button>
+        </div>
+      </header>
+      <p v-if="!filteredVisualRuleProviders.length && !filteredVisualProxyProviders.length" class="muted small vp-empty-hint">
+        {{ tr('无需手写 YAML，可视化添加远程规则集与外部代理集，或一键启用内置精选规则包；订阅更新后自动保留。') }}
+      </p>
+      <div v-else class="vp-list">
+        <div
+          v-for="item in filteredVisualRuleProviders"
+          :key="`vrp-${item.id}`"
+          class="vp-row"
+          :class="{ disabled: !item.enabled }"
+          data-testid="visual-rule-provider-row"
+        >
+          <div class="vp-main grow min0">
+            <div class="vp-title-line">
+              <strong class="ellipsis" :title="item.name">{{ item.name }}</strong>
+              <span class="vp-kind small muted">{{ item.pack_id ? tr('精选规则包') : tr('规则集') }}</span>
+              <span class="vp-policy mono small">{{ item.policy }}</span>
+            </div>
+            <p class="muted small vp-meta ellipsis" :title="item.url">
+              <span>{{ item.behavior }} · {{ item.format.toUpperCase() }}</span>
+              <span>{{ tr('每 {0} 秒', { 0: item.interval }) }}</span>
+              <span v-if="item.no_resolve">no-resolve</span>
+              <span class="mono ellipsis">{{ item.url }}</span>
+            </p>
+          </div>
+          <div class="vp-actions">
+            <Toggle
+              :model-value="item.enabled"
+              :label="tr('启用规则集 {0}', { 0: item.name })"
+              data-testid="toggle-visual-rule-provider"
+              @update:model-value="(on) => toggleVisualRuleProvider(item, on)"
+            />
+            <button
+              type="button"
+              class="icon-btn sm"
+              :title="tr('编辑规则集')"
+              :aria-label="tr('编辑规则集 {0}', { 0: item.name })"
+              data-testid="edit-visual-rule-provider"
+              @click="openEditRuleProvider(item)"
+            >
+              <Icon name="edit" :size="14" />
+            </button>
+            <button
+              type="button"
+              class="icon-btn sm danger-text"
+              :title="tr('删除规则集')"
+              :aria-label="tr('删除规则集 {0}', { 0: item.name })"
+              data-testid="delete-visual-rule-provider"
+              @click="deleteVisualRuleProvider(item)"
+            >
+              <Icon name="trash" :size="14" />
+            </button>
+          </div>
+        </div>
+        <div
+          v-for="item in filteredVisualProxyProviders"
+          :key="`vpp-${item.id}`"
+          class="vp-row"
+          :class="{ disabled: !item.enabled }"
+          data-testid="visual-proxy-provider-row"
+        >
+          <div class="vp-main grow min0">
+            <div class="vp-title-line">
+              <strong class="ellipsis" :title="item.name">{{ item.name }}</strong>
+              <span class="vp-kind small muted">{{ tr('代理集') }}</span>
+            </div>
+            <p class="muted small vp-meta ellipsis" :title="item.url">
+              <span>{{ tr('每 {0} 秒', { 0: item.interval }) }}</span>
+              <span v-if="item.filter">{{ tr('筛选：{0}', { 0: item.filter }) }}</span>
+              <span v-if="item.health_check_enable">{{ tr('健康检查') }}</span>
+              <span class="mono ellipsis">{{ item.url }}</span>
+            </p>
+          </div>
+          <div class="vp-actions">
+            <Toggle
+              :model-value="item.enabled"
+              :label="tr('启用代理集 {0}', { 0: item.name })"
+              data-testid="toggle-visual-proxy-provider"
+              @update:model-value="(on) => toggleVisualProxyProvider(item, on)"
+            />
+            <button
+              type="button"
+              class="icon-btn sm"
+              :title="tr('编辑代理集')"
+              :aria-label="tr('编辑代理集 {0}', { 0: item.name })"
+              data-testid="edit-visual-proxy-provider"
+              @click="openEditProxyProvider(item)"
+            >
+              <Icon name="edit" :size="14" />
+            </button>
+            <button
+              type="button"
+              class="icon-btn sm danger-text"
+              :title="tr('删除代理集')"
+              :aria-label="tr('删除代理集 {0}', { 0: item.name })"
+              data-testid="delete-visual-proxy-provider"
+              @click="deleteVisualProxyProvider(item)"
+            >
+              <Icon name="trash" :size="14" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section v-if="showGeoCard" class="card geo-card" data-testid="geo-card">
       <div class="geo-strip">
         <div class="grow min0">
@@ -1088,41 +1930,39 @@ onMounted(() => {
           @edit="editFailedGeo"
           @retry="upgradeGeo(failedGeoKeys, $event)"
         />
-        <ul class="geo-file-list" data-testid="geo-file-list">
-          <li v-for="file in shownGeoFiles" :key="file.key" :class="{ missing: !file.exists }">
-            <div class="grow min0">
-              <div class="geo-file-name">
-                <strong>{{ file.label }}</strong>
-                <span class="muted small mono">{{ file.file }}</span>
+        <SettingsSection :title="tr('本地文件')">
+          <ul class="geo-file-list" data-testid="geo-file-list">
+            <li v-for="file in shownGeoFiles" :key="file.key" :class="{ missing: !file.exists }">
+              <div class="grow min0">
+                <div class="geo-file-name">
+                  <strong>{{ file.label }}</strong>
+                  <span class="muted small mono">{{ file.file }}</span>
+                </div>
+                <p class="small" :class="{ 'is-failed': geoStatus[file.key]?.state === 'failed' || geoStatus[file.key]?.sync === 'failed' }">
+                  {{ geoStatusText(file.key) || originLabel(geoOrigin(geoSettings, file.key)) }}
+                </p>
               </div>
-              <p class="small" :class="{ 'is-failed': geoStatus[file.key]?.state === 'failed' || geoStatus[file.key]?.sync === 'failed' }">
-                {{ geoStatusText(file.key) || originLabel(geoOrigin(geoSettings, file.key)) }}
-              </p>
-            </div>
-            <span class="muted small geo-file-meta">
-              {{ file.exists ? `${formatBytes(file.size)} · ${formatRelative(file.modified_ms, Date.now(), compact ? 'narrow' : 'long')}` : tr('尚未下载') }}
-            </span>
-            <button
-              type="button"
-              class="icon-btn sm"
-              :disabled="downloadBlocked"
-              :title="tr('更新 {0} · {1}', { 0: file.label, 1: originLabel(geoOrigin(geoSettings, file.key)) })"
-              :aria-label="tr('更新 {0} · {1}', { 0: file.label, 1: originLabel(geoOrigin(geoSettings, file.key)) })"
-              :data-testid="`upgrade-geo-${file.key}`"
-              @click="upgradeGeo([file.key])"
-            >
-              <span v-if="geoStatus[file.key]?.state === 'pending'" class="spinner xs" aria-hidden="true" />
-              <Icon v-else name="download" :size="14" />
-            </button>
-          </li>
-        </ul>
+              <span class="muted small geo-file-meta">
+                {{ file.exists ? `${formatBytes(file.size)} · ${formatRelative(file.modified_ms, Date.now(), compact ? 'narrow' : 'long')}` : tr('尚未下载') }}
+              </span>
+              <button
+                type="button"
+                class="icon-btn sm"
+                :disabled="downloadBlocked"
+                :title="tr('更新 {0} · {1}', { 0: file.label, 1: originLabel(geoOrigin(geoSettings, file.key)) })"
+                :aria-label="tr('更新 {0} · {1}', { 0: file.label, 1: originLabel(geoOrigin(geoSettings, file.key)) })"
+                :data-testid="`upgrade-geo-${file.key}`"
+                @click="upgradeGeo([file.key])"
+              >
+                <span v-if="geoStatus[file.key]?.state === 'pending'" class="spinner xs" aria-hidden="true" />
+                <Icon v-else name="download" :size="14" />
+              </button>
+            </li>
+          </ul>
+        </SettingsSection>
 
-        <div class="geo-options">
-          <div class="setting-row">
-            <div class="grow min0">
-              <strong>{{ tr('自动更新') }}</strong>
-              <p class="muted small">{{ tr('内核运行时在后台定期同步') }}</p>
-            </div>
+        <SettingsSection :title="tr('更新与加载')" class="geo-options">
+          <SettingsRow :title="tr('自动更新')" :description="tr('内核运行时在后台定期同步')">
             <Toggle
               :disabled="geoLocked"
               :model-value="geoSettings.geo_auto_update === true"
@@ -1130,9 +1970,8 @@ onMounted(() => {
               data-testid="geo-auto-update"
               @update:model-value="(on) => saveGeo({ geo_auto_update: on, geo_update_interval: on ? Number(geoInterval) : geoSettings.geo_update_interval })"
             />
-          </div>
-          <div v-if="geoSettings.geo_auto_update" class="setting-row">
-            <div class="grow"><strong>{{ tr('更新频率') }}</strong></div>
+          </SettingsRow>
+          <SettingsRow v-if="geoSettings.geo_auto_update" :title="tr('更新频率')" :stacked="compact">
             <Segmented
               :disabled="geoLocked"
               :model-value="geoInterval"
@@ -1141,12 +1980,12 @@ onMounted(() => {
               :label="tr('更新频率')"
               @update:model-value="(id) => saveGeo({ geo_update_interval: Number(id) })"
             />
-          </div>
-          <div class="setting-row">
-            <div class="grow">
-              <strong>{{ tr('下载源') }}</strong>
-              <p class="muted small">{{ geoSettings.geo_source ? tr('下载慢或失败时可换用加速镜像') : tr('沿用配置中的 geox-url') }}</p>
-            </div>
+          </SettingsRow>
+          <SettingsRow
+            :title="tr('下载源')"
+            :description="geoSettings.geo_source ? tr('下载慢或失败时可换用加速镜像') : tr('沿用配置中的 geox-url')"
+            :stacked="compact"
+          >
             <Segmented
               :disabled="geoLocked"
               :model-value="geoSettings.geo_source"
@@ -1156,12 +1995,12 @@ onMounted(() => {
               data-testid="geo-source"
               @update:model-value="(id) => saveGeo({ geo_source: id })"
             />
-          </div>
-          <div class="setting-row">
-            <div class="grow">
-              <strong>{{ tr('GeoIP 格式') }}</strong>
-              <p class="muted small">{{ geodataModeId === 'dat' ? tr('使用 GeoIP.dat') : geodataModeId === 'db' ? tr('使用 Country.mmdb') : tr('沿用配置中的 geodata-mode') }}</p>
-            </div>
+          </SettingsRow>
+          <SettingsRow
+            :title="tr('GeoIP 格式')"
+            :description="geodataModeId === 'dat' ? tr('使用 GeoIP.dat') : geodataModeId === 'db' ? tr('使用 Country.mmdb') : tr('沿用配置中的 geodata-mode')"
+            :stacked="compact"
+          >
             <Segmented
               :disabled="geoLocked"
               :model-value="geodataModeId"
@@ -1171,12 +2010,8 @@ onMounted(() => {
               data-testid="geodata-mode"
               @update:model-value="(id) => saveGeo({ geodata_mode: id === '' ? null : id === 'dat' })"
             />
-          </div>
-          <div class="setting-row">
-            <div class="grow">
-              <strong>{{ tr('加载方式') }}</strong>
-              <p class="muted small">{{ geodataLoaderHint }}</p>
-            </div>
+          </SettingsRow>
+          <SettingsRow :title="tr('加载方式')" :description="geodataLoaderHint" :stacked="compact">
             <Segmented
               v-if="!rustGeoLoader"
               :disabled="geoLocked"
@@ -1187,11 +2022,11 @@ onMounted(() => {
               data-testid="geodata-loader"
               @update:model-value="(id) => saveGeo({ geodata_loader: id === '' ? null : id })"
             />
-          </div>
-        </div>
+          </SettingsRow>
+        </SettingsSection>
 
-        <section class="geo-advanced" data-testid="geo-urls-section">
-          <button type="button" class="geo-disclosure" :aria-expanded="geoExpanded" aria-controls="geo-url-editor" @click="geoExpanded = !geoExpanded">
+        <SettingsSection class="geo-advanced" data-testid="geo-urls-section">
+          <button type="button" class="geo-disclosure srow srow-nav" :aria-expanded="geoExpanded" aria-controls="geo-url-editor" @click="geoExpanded = !geoExpanded">
             <Icon name="chevron-right" :size="16" />
             <strong class="grow">{{ tr('自定义下载地址') }}</strong>
             <span v-if="geoUrlsDirty" class="small geo-dirty">{{ tr('未保存') }}</span>
@@ -1232,7 +2067,7 @@ onMounted(() => {
               {{ tr('恢复默认') }}
             </button>
           </div>
-        </section>
+        </SettingsSection>
       </div>
       <template v-if="geoExpanded || geoUrlsDirty || geoSaveError" #footer>
         <div class="geo-url-actions">
@@ -1320,20 +2155,45 @@ onMounted(() => {
                 </span>
               </span>
               <span
-                v-if="proxy.delay_ms != null || proxy.alive === false"
+                v-if="resolvedDetailProxyDelay(proxy).delay_ms != null || resolvedDetailProxyDelay(proxy).alive === false"
                 class="delay"
-                :class="delayTone(proxy.delay_ms, proxy.alive === false)"
-              >{{ delayText(proxy.delay_ms, proxy.alive === false) }}</span>
-              <button
-                type="button"
-                class="icon-btn xs detail-copy-btn"
-                :title="tr('复制节点名')"
-                :aria-label="tr('复制节点名')"
-                data-testid="copy-detail-proxy"
-                @click="store.copyText(proxy.name, tr('已复制节点名'))"
-              >
-                <Icon name="copy" :size="13" />
-              </button>
+                :class="delayTone(resolvedDetailProxyDelay(proxy).delay_ms, resolvedDetailProxyDelay(proxy).alive === false)"
+              >{{ delayText(resolvedDetailProxyDelay(proxy).delay_ms, resolvedDetailProxyDelay(proxy).alive === false) }}</span>
+              <div class="detail-proxy-actions">
+                <button
+                  type="button"
+                  class="icon-btn xs detail-copy-btn"
+                  :disabled="!snap.kernel_running || testingDetailProxy[proxy.name] || store.testing.value"
+                  :aria-busy="testingDetailProxy[proxy.name] || undefined"
+                  :title="tr('测试节点延迟')"
+                  :aria-label="tr('测试 {0} 延迟', { 0: proxy.name })"
+                  data-testid="test-detail-proxy"
+                  @click="testDetailProxy(proxy.name)"
+                >
+                  <span v-if="testingDetailProxy[proxy.name]" class="spinner xs" aria-hidden="true" />
+                  <Icon v-else name="zap" :size="13" />
+                </button>
+                <button
+                  type="button"
+                  class="icon-btn xs detail-copy-btn"
+                  :title="tr('查看节点详情')"
+                  :aria-label="tr('查看 {0} 详情', { 0: proxy.name })"
+                  data-testid="inspect-detail-proxy"
+                  @click="inspectNodeName = proxy.name"
+                >
+                  <Icon name="info" :size="13" />
+                </button>
+                <button
+                  type="button"
+                  class="icon-btn xs detail-copy-btn"
+                  :title="tr('复制节点名')"
+                  :aria-label="tr('复制节点名')"
+                  data-testid="copy-detail-proxy"
+                  @click="store.copyText(proxy.name, tr('已复制节点名'))"
+                >
+                  <Icon name="copy" :size="13" />
+                </button>
+              </div>
             </li>
             <li v-if="proxyAfter" class="window-spacer" aria-hidden="true" :style="{ height: `${proxyAfter}px` }" />
             <li v-if="!detailProxies.length" class="detail-empty-item">
@@ -1478,6 +2338,384 @@ onMounted(() => {
         </button>
       </template>
     </Modal>
+
+    <!-- Curated Rule Packs Modal (R9) -->
+    <Modal
+      :open="curatedPacksOpen"
+      wide
+      detent="tall"
+      :title="tr('精选规则包')"
+      :subtitle="tr('内置透明开源规则集清单，勾选路由策略即可一键生效，订阅更新后自动保留')"
+      @close="curatedPacksOpen = false"
+    >
+      <div class="vp-modal-body" data-testid="curated-packs-modal">
+        <div v-if="curatedPacksLoading" class="detail-loading muted small">
+          <span class="spinner xs" aria-hidden="true" /> {{ tr('正在载入精选规则包…') }}
+        </div>
+        <p v-else-if="curatedPacksError" class="field-error small" role="alert">{{ curatedPacksError }}</p>
+        <ul v-else class="vp-pack-list">
+          <li
+            v-for="pack in curatedPacks"
+            :key="pack.id"
+            class="vp-pack-row"
+            :data-testid="`curated-pack-row-${pack.id}`"
+          >
+            <div class="vp-pack-info grow min0">
+              <div class="vp-title-line">
+                <strong>{{ tr(pack.name) }}</strong>
+                <span v-if="isPackInstalled(pack.id)" class="vp-installed-tag small">{{ tr('已启用') }}</span>
+                <span class="muted small">{{ tr('{0} 个规则集', { 0: pack.providers.length }) }}</span>
+              </div>
+              <p class="small muted vp-pack-desc">{{ tr(pack.description) }}</p>
+              <p class="small muted vp-pack-source">
+                <span class="mono">{{ pack.upstream_repo }}</span>
+                <span>·</span>
+                <span>{{ tr(pack.update_strategy) }}</span>
+              </p>
+            </div>
+            <div class="vp-pack-controls">
+              <SelectField
+                :model-value="curatedPackPolicies[pack.id] || resolvePackInitialPolicy(pack)"
+                :options="buildVisualPolicyOptions(curatedPackPolicies[pack.id] || resolvePackInitialPolicy(pack))"
+                :sheet="compact"
+                size="sm"
+                :label="tr('{0} 路由策略', { 0: tr(pack.name) })"
+                class="vp-pack-policy"
+                :data-testid="`curated-pack-policy-${pack.id}`"
+                @update:model-value="(val) => (curatedPackPolicies[pack.id] = String(val))"
+              />
+              <button
+                v-if="!isPackInstalled(pack.id) || packInstalledPolicy(pack.id) !== (curatedPackPolicies[pack.id] || resolvePackInitialPolicy(pack))"
+                type="button"
+                class="btn primary sm"
+                :disabled="Boolean(curatedPackBusy[pack.id])"
+                :aria-busy="curatedPackBusy[pack.id] || undefined"
+                :data-testid="`apply-curated-pack-${pack.id}`"
+                @click="applyCuratedPack(pack, true)"
+              >
+                <span v-if="curatedPackBusy[pack.id]" class="spinner xs" aria-hidden="true" />
+                {{ isPackInstalled(pack.id) ? tr('更新策略') : tr('一键启用') }}
+              </button>
+              <button
+                v-if="isPackInstalled(pack.id)"
+                type="button"
+                class="btn ghost sm danger-text"
+                :disabled="Boolean(curatedPackBusy[pack.id])"
+                :data-testid="`remove-curated-pack-${pack.id}`"
+                @click="applyCuratedPack(pack, false)"
+              >
+                {{ tr('移除') }}
+              </button>
+            </div>
+          </li>
+        </ul>
+      </div>
+    </Modal>
+
+    <!-- Visual Rule Provider Add/Edit Modal (R9) -->
+    <Modal
+      :open="ruleProviderModalOpen"
+      wide
+      detent="medium"
+      :title="editingRuleProviderId ? tr('编辑自定义规则集') : tr('添加自定义规则集')"
+      @close="ruleProviderModalOpen = false"
+    >
+      <form id="visual-rule-provider-form" novalidate class="vp-form" data-testid="visual-rule-provider-modal" @submit.prevent="saveRuleProviderForm">
+        <div class="vp-form-grid">
+          <label class="field">
+            <span class="small muted">{{ tr('规则集名称') }}</span>
+            <input
+              v-model="ruleProviderDraft.name"
+              type="text"
+              class="input"
+              :placeholder="tr('例如：my-ai-rules')"
+              spellcheck="false"
+              autocomplete="off"
+              data-testid="vrp-name"
+              @input="ruleProviderFormError = null"
+            />
+          </label>
+          <div class="field">
+            <span class="small muted">{{ tr('目标路由策略') }}</span>
+            <div v-if="ruleProviderPolicyManual" class="vp-manual-policy">
+              <input
+                v-model="ruleProviderDraft.policy"
+                type="text"
+                class="input grow"
+                :placeholder="tr('输入策略组名或 DIRECT / REJECT')"
+                spellcheck="false"
+                data-testid="vrp-policy-manual"
+                @input="ruleProviderFormError = null"
+              />
+              <button type="button" class="btn ghost sm" @click="ruleProviderPolicyManual = false">{{ tr('列表') }}</button>
+            </div>
+            <SelectField
+              v-else
+              :model-value="ruleProviderDraft.policy"
+              :options="ruleProviderPolicyOptions"
+              :sheet="compact"
+              size="sm"
+              :label="tr('目标路由策略')"
+              data-testid="vrp-policy"
+              @update:model-value="onRuleProviderPolicySelect"
+            />
+          </div>
+        </div>
+        <label class="field">
+          <span class="small muted">{{ tr('远程规则集 URL') }}</span>
+          <input
+            v-model="ruleProviderDraft.url"
+            type="url"
+            class="input mono"
+            placeholder="https://example.com/rules.mrs"
+            spellcheck="false"
+            autocomplete="off"
+            data-testid="vrp-url"
+            @input="ruleProviderFormError = null"
+          />
+        </label>
+        <div class="vp-form-grid">
+          <div class="field">
+            <span class="small muted">{{ tr('行为类型') }}</span>
+            <Segmented
+              v-model="ruleProviderDraft.behavior"
+              :options="RULE_BEHAVIOR_OPTIONS"
+              size="sm"
+              :label="tr('行为类型')"
+              data-testid="vrp-behavior"
+            />
+          </div>
+          <div class="field">
+            <span class="small muted">{{ tr('文件格式') }}</span>
+            <Segmented
+              v-model="ruleProviderDraft.format"
+              :options="RULE_FORMAT_OPTIONS"
+              size="sm"
+              :label="tr('文件格式')"
+              data-testid="vrp-format"
+            />
+          </div>
+        </div>
+        <div class="vp-form-grid">
+          <label class="field">
+            <span class="small muted">{{ tr('更新间隔（秒）') }}</span>
+            <input
+              v-model.number="ruleProviderDraft.interval"
+              type="number"
+              min="60"
+              step="60"
+              class="input mono"
+              data-testid="vrp-interval"
+            />
+          </label>
+          <label class="field">
+            <span class="small muted">{{ tr('备注（可选）') }}</span>
+            <input
+              v-model="ruleProviderDraft.note"
+              type="text"
+              class="input"
+              :placeholder="tr('用途说明')"
+              data-testid="vrp-note"
+            />
+          </label>
+        </div>
+        <div v-if="ruleProviderDraft.behavior !== 'domain'" class="vp-toggle-row">
+          <span class="small">{{ tr('跳过 DNS 解析（no-resolve）') }}</span>
+          <Toggle
+            v-model="ruleProviderDraft.no_resolve"
+            :label="tr('跳过 DNS 解析')"
+            data-testid="vrp-no-resolve"
+          />
+        </div>
+        <p v-if="ruleProviderFormError" class="field-error small" role="alert" data-testid="visual-provider-form-error">
+          {{ ruleProviderFormError }}
+        </p>
+      </form>
+      <template #footer>
+        <button type="button" class="btn ghost" @click="ruleProviderModalOpen = false">{{ tr('取消') }}</button>
+        <button
+          type="button"
+          class="btn primary"
+          :disabled="ruleProviderSaving"
+          :aria-busy="ruleProviderSaving || undefined"
+          data-testid="vrp-save"
+          @click="saveRuleProviderForm"
+        >
+          <span v-if="ruleProviderSaving" class="spinner xs" aria-hidden="true" />
+          {{ tr('保存') }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- Visual Proxy Provider Add/Edit Modal (R9) -->
+    <Modal
+      :open="proxyProviderModalOpen"
+      wide
+      detent="medium"
+      :title="editingProxyProviderId ? tr('编辑自定义代理集') : tr('添加自定义代理集')"
+      @close="proxyProviderModalOpen = false"
+    >
+      <form id="visual-proxy-provider-form" novalidate class="vp-form" data-testid="visual-proxy-provider-modal" @submit.prevent="saveProxyProviderForm">
+        <div class="vp-form-grid">
+          <label class="field">
+            <span class="small muted">{{ tr('代理集名称') }}</span>
+            <input
+              v-model="proxyProviderDraft.name"
+              type="text"
+              class="input"
+              :placeholder="tr('例如：backup-airport')"
+              spellcheck="false"
+              autocomplete="off"
+              data-testid="vpp-name"
+              @input="proxyProviderFormError = null"
+            />
+          </label>
+          <label class="field">
+            <span class="small muted">{{ tr('更新间隔（秒）') }}</span>
+            <input
+              v-model.number="proxyProviderDraft.interval"
+              type="number"
+              min="60"
+              step="60"
+              class="input mono"
+              data-testid="vpp-interval"
+            />
+          </label>
+        </div>
+        <label class="field">
+          <span class="small muted">{{ tr('远程代理集订阅 URL') }}</span>
+          <input
+            v-model="proxyProviderDraft.url"
+            type="url"
+            class="input mono"
+            placeholder="https://example.com/provider.yaml"
+            spellcheck="false"
+            autocomplete="off"
+            data-testid="vpp-url"
+            @input="proxyProviderFormError = null"
+          />
+        </label>
+        <div class="vp-toggle-row">
+          <span class="small">{{ tr('启用健康检查') }}</span>
+          <Toggle
+            v-model="proxyProviderDraft.health_check_enable"
+            :label="tr('启用健康检查')"
+            data-testid="vpp-hc-enable"
+          />
+        </div>
+        <div v-if="proxyProviderDraft.health_check_enable" class="vp-form-grid">
+          <label class="field">
+            <span class="small muted">{{ tr('健康检查 URL') }}</span>
+            <input
+              v-model="proxyProviderDraft.health_check_url"
+              type="url"
+              class="input mono"
+              placeholder="https://www.gstatic.com/generate_204"
+              spellcheck="false"
+              data-testid="vpp-hc-url"
+              @input="proxyProviderFormError = null"
+            />
+          </label>
+          <label class="field">
+            <span class="small muted">{{ tr('检查间隔（秒）') }}</span>
+            <input
+              v-model.number="proxyProviderDraft.health_check_interval"
+              type="number"
+              min="30"
+              step="30"
+              class="input mono"
+              data-testid="vpp-hc-interval"
+            />
+          </label>
+        </div>
+        <div class="vp-form-grid">
+          <label class="field">
+            <span class="small muted">{{ tr('包含过滤词（正则，可选）') }}</span>
+            <input
+              v-model="proxyProviderDraft.filter"
+              type="text"
+              class="input mono"
+              placeholder="HK|SG|JP"
+              spellcheck="false"
+              data-testid="vpp-filter"
+            />
+          </label>
+          <label class="field">
+            <span class="small muted">{{ tr('排除过滤词（正则，可选）') }}</span>
+            <input
+              v-model="proxyProviderDraft.exclude_filter"
+              type="text"
+              class="input mono"
+              placeholder="剩余流量|到期"
+              spellcheck="false"
+              data-testid="vpp-exclude-filter"
+            />
+          </label>
+        </div>
+        <div class="vp-form-grid">
+          <label class="field">
+            <span class="small muted">{{ tr('节点名前缀（可选）') }}</span>
+            <input
+              v-model="proxyProviderDraft.override_prefix"
+              type="text"
+              class="input"
+              :placeholder="tr('例如：[备用] ')"
+              data-testid="vpp-prefix"
+            />
+          </label>
+          <label class="field">
+            <span class="small muted">{{ tr('备注（可选）') }}</span>
+            <input
+              v-model="proxyProviderDraft.note"
+              type="text"
+              class="input"
+              :placeholder="tr('用途说明')"
+              data-testid="vpp-note"
+            />
+          </label>
+        </div>
+        <div v-if="manualGroupOptions.length" class="field">
+          <span class="small muted">{{ tr('注入到策略组（留空则注入默认手动策略组）') }}</span>
+          <div class="vp-group-chips">
+            <button
+              v-for="group in manualGroupOptions"
+              :key="group.name"
+              type="button"
+              class="chip-btn"
+              :class="{ active: proxyProviderDraft.target_groups.includes(group.name) }"
+              :aria-pressed="proxyProviderDraft.target_groups.includes(group.name)"
+              @click="toggleProxyTargetGroup(group.name)"
+            >
+              {{ group.name }}
+            </button>
+          </div>
+        </div>
+        <p v-if="proxyProviderFormError" class="field-error small" role="alert" data-testid="visual-provider-form-error">
+          {{ proxyProviderFormError }}
+        </p>
+      </form>
+      <template #footer>
+        <button type="button" class="btn ghost" @click="proxyProviderModalOpen = false">{{ tr('取消') }}</button>
+        <button
+          type="button"
+          class="btn primary"
+          :disabled="proxyProviderSaving"
+          :aria-busy="proxyProviderSaving || undefined"
+          data-testid="vpp-save"
+          @click="saveProxyProviderForm"
+        >
+          <span v-if="proxyProviderSaving" class="spinner xs" aria-hidden="true" />
+          {{ tr('保存') }}
+        </button>
+      </template>
+    </Modal>
+
+    <NodeShareModal
+      v-if="inspectNodeName"
+      :open="Boolean(inspectNodeName)"
+      :node-name="inspectNodeName"
+      @close="inspectNodeName = null"
+    />
   </div>
 </template>
 
@@ -1493,6 +2731,169 @@ onMounted(() => {
 
 .res-geo-action {
   color: var(--text-2);
+}
+
+/* Harmonize single-column and multi-column provider dividers (R1, R6) */
+.provider-head:has(+ .provider-list),
+.provider-head:has(+ .vp-list) {
+  border-bottom: 1px solid var(--separator);
+}
+
+.geo-sheet :deep(.sgroup-card) {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.geo-sheet :deep(.sgroup-head) {
+  padding-inline: 0;
+}
+
+.geo-sheet :deep(.srow) {
+  padding-inline: 0;
+}
+
+.geo-sheet .geo-disclosure.srow {
+  border-top: 0;
+  width: 100%;
+}
+
+.detail-proxy-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.vp-empty-hint {
+  margin: 8px 0 6px;
+}
+
+.vp-list,
+.vp-pack-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.vp-row,
+.vp-pack-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+}
+
+.vp-row + .vp-row,
+.vp-pack-row + .vp-pack-row {
+  border-top: 1px solid var(--separator);
+}
+
+.vp-row.disabled .vp-main {
+  opacity: 0.56;
+}
+
+.vp-title-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.vp-policy {
+  color: var(--text-2);
+  font-weight: 560;
+}
+
+.vp-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  margin: 2px 0 0;
+}
+
+.vp-actions,
+.vp-pack-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.vp-pack-row {
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+
+.vp-pack-desc,
+.vp-pack-source {
+  margin: 3px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.vp-pack-source {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  font-size: max(var(--font-min), 11px);
+}
+
+.vp-installed-tag {
+  color: var(--good-ink);
+  font-weight: 600;
+}
+
+.vp-pack-policy {
+  min-width: 126px;
+}
+
+.vp-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.vp-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+
+@media (max-width: 600px) {
+  .vp-form-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.vp-form .field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.vp-manual-policy {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vp-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 0;
+}
+
+.vp-group-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .geo-file-meta {
