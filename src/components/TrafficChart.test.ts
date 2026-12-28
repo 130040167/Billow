@@ -40,8 +40,6 @@ describe('TrafficChart', () => {
     expect(points[58]!.y).toBeCloseTo(97 - 0.25 * 92, 1)
     expect(points[0]!.y).toBeCloseTo(97, 1)
     expect(wrapper.find('.chart-head [data-testid="chart-peak"]').text()).toContain('1.00 KB/s')
-    // The original gradient strength.
-    expect(wrapper.find('linearGradient stop').attributes('stop-opacity')).toBe('0.3')
   })
 
   it('keeps the fixed per-second axis and draws post-connect samples only at the right edge, on a lifted sqrt scale', () => {
@@ -70,7 +68,6 @@ describe('TrafficChart', () => {
     // The peak is spoken, not drawn over the curve.
     expect(wrapper.find('[data-testid="chart-peak"]').exists()).toBe(false)
     expect(peakOf(wrapper)).toContain('20.0 KB/s')
-    expect(wrapper.find('linearGradient stop').attributes('stop-opacity')).toBe('0.4')
   })
 
   it('starts a fresh session as a short ramp at the right edge, not a full-width band', () => {
@@ -87,7 +84,6 @@ describe('TrafficChart', () => {
     expect(Math.min(...lifted.map((point) => point.x))).toBeGreaterThan(560)
     expect(wrapper.find('.chart-wrap').classes()).not.toContain('idle')
     expect(peakOf(wrapper)).toContain(`峰值 ${formatSpeed(432_000)}`)
-    expect(wrapper.find('[data-testid="chart-idle"]').exists()).toBe(false)
 
     // One sample: the collected point is the newest slot, everything before it stays on the baseline.
     const one = mount(TrafficChart, {
@@ -112,6 +108,17 @@ describe('TrafficChart', () => {
     expect(wrapper.get('g').attributes('clip-path')).toBeUndefined()
   })
 
+  it('draws only the two curves: no guides, gradients or placeholder text', () => {
+    const wrapper = mount(TrafficChart, {
+      props: { up: zeros(60), down: [...zeros(58), 1000, 2000], height: 64, scale: 'sqrt', samples: 2 },
+    })
+    expect(wrapper.findAll('.chart path')).toHaveLength(4)
+    expect(wrapper.find('.chart line, linearGradient').exists()).toBe(false)
+    expect(wrapper.get('.chart').text()).toBe('')
+    // The fill ends on the zero line instead of running down to the edge.
+    expect(wrapper.get('.chart-area.down').attributes('d')).toMatch(/L600,49\.7 L0,49\.7 Z$/)
+  })
+
   it('hovers only the collected span, never invented seconds before connecting', async () => {
     const wrapper = mount(TrafficChart, {
       props: { up: zeros(60), down: [...zeros(58), 1000, 2000], height: 64, scale: 'sqrt', samples: 2 },
@@ -126,7 +133,7 @@ describe('TrafficChart', () => {
     expect(tooltip.text()).toContain(formatSpeed(1000))
   })
 
-  it('draws idle as a lifted baseline with an idle note, never hugging the bottom', () => {
+  it('draws idle as a quiet lifted line, never hugging the bottom', () => {
     const wrapper = mount(TrafficChart, {
       props: { up: zeros(60), down: zeros(60), height: 64, scale: 'sqrt', samples: 0, live: { up: 0, down: 0 } },
     })
@@ -136,13 +143,7 @@ describe('TrafficChart', () => {
     expect(points.every((point) => Math.abs(point.y - baseline) < 0.1)).toBe(true)
     expect(wrapper.find('.chart-wrap').classes()).toContain('idle')
     expect(wrapper.find('[data-testid="chart-peak"]').exists()).toBe(false)
-    const note = wrapper.find('[data-testid="chart-idle"]')
-    expect(note.text()).toBe('空闲')
-    expect((note.element as HTMLElement).style.top).toBe(`${baseline.toFixed(2).replace(/0+$/, '')}px`)
-
-    // The desktop chart has no idle note.
-    const desktop = mount(TrafficChart, { props: { up: zeros(60), down: zeros(60), height: 64 } })
-    expect(desktop.find('[data-testid="chart-idle"]').exists()).toBe(false)
+    expect(wrapper.get('.chart').text()).toBe('')
   })
 
   it('turns a lone 5 KB/s blip in an idle minute into a gentle hill, not a full-height spike', () => {

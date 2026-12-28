@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import ChainPath from '../components/ChainPath.vue'
 import BrandMark from '../components/BrandMark.vue'
 import EmptyState from '../components/EmptyState.vue'
-import GroupIcon from '../components/GroupIcon.vue'
 import Icon from '../components/Icon.vue'
 import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import Modal from '../components/Modal.vue'
@@ -71,17 +70,17 @@ const enabledCustomNodeCount = computed(
   () => snap.value.custom_nodes.nodes.filter((item) => item.enabled).length,
 )
 
-const MODES: { id: Mode; label: string; icon: string }[] = [
-  { id: 'rule', get label() { return tr('规则') }, icon: 'route' },
-  { id: 'global', get label() { return tr('全局') }, icon: 'globe' },
-  { id: 'direct', get label() { return tr('直连') }, icon: 'zap' },
+const MODES: { id: Mode; label: string }[] = [
+  { id: 'rule', get label() { return tr('规则') } },
+  { id: 'global', get label() { return tr('全局') } },
+  { id: 'direct', get label() { return tr('直连') } },
 ]
 /** Desktop lists up to 5 groups before the expand row; compact keeps a focused 3 + "查看全部" (R3). */
 const HOME_GROUP_LIMIT = 5
 const MOBILE_HOME_GROUP_LIMIT = 3
 const homeGroupLimit = computed(() => (props.compact ? MOBILE_HOME_GROUP_LIMIT : HOME_GROUP_LIMIT))
 /** Read the label getters on every render so a language switch relabels the mode control. */
-const modeOptions = computed(() => MODES.map(({ id, label, icon }) => ({ id, label, icon })))
+const modeOptions = computed(() => MODES.map(({ id, label }) => ({ id, label })))
 
 const checkingVpn = computed(() => snap.value.packet_session_state === 'unknown' && !connected.value)
 const takeoverOn = computed(() => serverMode.value || store.isIos.value || snap.value.packet_tunnel ? connected.value
@@ -581,7 +580,41 @@ const infoNodeQuota = computed<SubscriptionInfo | null>(() => {
   if (!parsed.usage && !parsed.remaining && !parsed.expire && !parsed.resetDays) return null
   return parsed
 })
-const hasQuota = computed(() => usage.value != null || Boolean(profile.value?.expire || infoNodeQuota.value))
+
+/** End of the plan in Unix seconds, from the subscription header or an info node such as `套餐到期：2027-06-01`. */
+const expireSeconds = computed(() => {
+  if (profile.value?.expire) return profile.value.expire
+  const date = /(\d{4})\D(\d{1,2})\D(\d{1,2})/.exec(infoNodeQuota.value?.expire?.value ?? '')
+  return date ? new Date(Number(date[1]), Number(date[2]) - 1, Number(date[3]) + 1).getTime() / 1000 : null
+})
+/** Expiry only matters close to the end; re-read at each day boundary while Home stays open (R2). */
+const expiresSoon = ref(false)
+watch(expireSeconds, (expire, _, onCleanup) => {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  function refresh() {
+    const now = Date.now()
+    expiresSoon.value = expire != null && daysLeft(expire, now) <= 7
+    if (expire == null || expire * 1000 <= now) return
+    const day = 86_400_000
+    timer = setTimeout(refresh, (expire * 1000 - now) % day || day)
+  }
+  refresh()
+  onCleanup(() => clearTimeout(timer))
+}, { immediate: true })
+
+const usedPercent = computed(() => usage.value ?? infoNodeQuota.value?.usage?.percent ?? null)
+const lowQuotaText = computed(() => {
+  const percent = usedPercent.value
+  if (percent == null || percent < 85) return null
+  if (percent >= 100) return tr('流量已用完')
+  return tr('流量不足 · 已用 {0}%', { 0: Math.floor(percent) })
+})
+const showHeaderQuota = computed(() => usage.value != null || Boolean(profile.value?.expire && expiresSoon.value))
+const showInfoQuota = computed(() => {
+  const info = infoNodeQuota.value
+  return Boolean(info && (info.usage || info.remaining || (info.expire && expiresSoon.value)))
+})
+const hasQuota = computed(() => showHeaderQuota.value || showInfoQuota.value)
 
 /** Home failure banner: the store owns it so a retry clears it even when the backend keeps the reason. */
 const failureText = computed(() => store.lastActionError.value)
@@ -615,8 +648,10 @@ const takeoverSummary = computed(() => {
 })
 
 const showDesktopTakeoverCard = computed(() => desktop.value && !snap.value.packet_tunnel)
-// Connection time alone cannot tell the user which traffic Billow has taken over.
-const showRouteSummary = computed(() => snap.value.kernel_running || connected.value)
+/** The status word and the switches already say that traffic is taken over; only a missing takeover is spelled out (R2). */
+const showRouteSummary = computed(
+  () => !store.connectStage.value && (snap.value.kernel_running || connected.value) && !takeoverOn.value,
+)
 const showBareTakeoverActions = computed(
   () =>
     snap.value.kernel_running &&
@@ -653,7 +688,7 @@ const heroEyebrow = computed(() => {
   }
   if (takeoverOn.value) return takeoverSummary.value
   const port = snap.value.mixed_port
-  return port ? tr('内核运行中 · 未接管系统流量 · 仅端口 {0} 可用', { 0: port }) : tr('内核运行中 · 未接管系统流量')
+  return port ? tr('未接管系统流量 · 仅端口 {0} 可用', { 0: port }) : tr('未接管系统流量')
 })
 
 /** "930 KB/s" → value + unit, so the number carries the weight and the unit stays quiet. */
@@ -709,8 +744,7 @@ const primaryNode = computed(() => {
   if (!group) return null
   const row = groupRow(group)
   const hops = row.hops.length ? row.hops : [group.name]
-  const hasFlag = /[\u{1F1E6}-\u{1F1FF}]{2}/u.test(hops[hops.length - 1]!)
-  return { ...row, hops, hasFlag }
+  return { ...row, hops }
 })
 const primaryTesting = computed(() => {
   const node = primaryNode.value
@@ -735,19 +769,6 @@ function onPrimary() {
   void store.toggleConnection()
 }
 
-const portCopied = ref(false)
-let portCopiedTimer: ReturnType<typeof setTimeout> | null = null
-
-async function onCopyProxyEnv() {
-  await store.copyProxyEnv()
-  portCopied.value = true
-  if (portCopiedTimer) clearTimeout(portCopiedTimer)
-  portCopiedTimer = setTimeout(() => {
-    portCopied.value = false
-    portCopiedTimer = null
-  }, 1600)
-}
-
 function toggleSystemProxyTile() {
   if (store.busy.proxy) return
   void store.setSystemProxy(!snap.value.system_proxy)
@@ -757,11 +778,6 @@ function toggleTunTile() {
   if (store.busy.tun) return
   void store.setTun(!snap.value.tun)
 }
-
-onBeforeUnmount(() => {
-  if (portCopiedTimer) clearTimeout(portCopiedTimer)
-  portCopiedTimer = null
-})
 </script>
 
 <template>
@@ -838,20 +854,6 @@ onBeforeUnmount(() => {
       <LargeTitleHeader :title="compact ? 'Billow' : tr('首页')" class="home-title">
         <template #actions>
           <button
-            v-if="desktop && !serverMode && snap.mixed_port"
-            type="button"
-            class="home-pill mono"
-            :class="{ copied: portCopied }"
-            :title="tr('点击复制终端环境变量 (127.0.0.1:{0})', { 0: snap.mixed_port })"
-            :aria-label="tr('点击复制终端环境变量 (127.0.0.1:{0})', { 0: snap.mixed_port })"
-            data-testid="copy-proxy-cmd"
-            @click="onCopyProxyEnv"
-          >
-            <Icon name="terminal" :size="15" />
-            <span>:{{ snap.mixed_port }}</span>
-            <Icon :name="portCopied ? 'check' : 'copy'" :size="12" />
-          </button>
-          <button
             v-if="compact && activeProfileLabel"
             type="button"
             class="home-pill home-profile-pill"
@@ -890,11 +892,12 @@ onBeforeUnmount(() => {
                   </div>
                   <p
                     class="home-status-line"
-                    :class="{ 'sr-only': !showRouteSummary && !uptimeLabel }"
+                    :class="{ 'sr-only': !store.connectStage.value && !showRouteSummary && !uptimeLabel }"
                     :data-testid="snap.kernel_running && !takeoverOn ? 'takeover-hint' : undefined"
                   >
+                    <span v-if="store.connectStage.value" role="status">{{ store.connectStage.value }}</span>
                     <span :class="{ 'sr-only': !showRouteSummary }" data-testid="hero-eyebrow">{{ heroEyebrow }}</span>
-                    <span v-if="uptimeLabel" data-testid="runtime-uptime">{{ showRouteSummary ? ' · ' : '' }}{{ uptimeLabel }}</span>
+                    <span v-if="uptimeLabel && !store.connectStage.value" data-testid="runtime-uptime">{{ showRouteSummary ? ' · ' : '' }}{{ uptimeLabel }}</span>
                   </p>
                 </div>
                 <div class="home-action" data-testid="home-action">
@@ -916,8 +919,6 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <p v-if="store.connectStage.value" class="home-stage" role="status">{{ store.connectStage.value }}</p>
-
               <button
                 v-if="wifiSceneActive"
                 type="button"
@@ -926,12 +927,11 @@ onBeforeUnmount(() => {
                 data-testid="home-wifi-scene-badge"
                 @click="store.openSettings('network', 'wifi-scene')"
               >
-                <Icon name="network" :size="12" />
                 <span>{{ tr('Wi-Fi 场景已生效') }}</span>
                 <span v-if="wifiSceneSsid" class="home-scene-ssid">{{ wifiSceneSsid }}</span>
               </button>
 
-              <div v-if="showBareTakeoverActions" class="home-bare-actions" data-testid="hero-bare-actions">
+              <div v-if="showBareTakeoverActions && !showDesktopTakeoverCard" class="home-bare-actions" data-testid="hero-bare-actions">
                 <template v-if="store.isAndroid.value">
                   <button
                     type="button"
@@ -945,7 +945,7 @@ onBeforeUnmount(() => {
                     <span>{{ tr('启用') }} VPN</span>
                   </button>
                 </template>
-                <template v-else-if="!showDesktopTakeoverCard">
+                <template v-else>
                   <button
                     type="button"
                     class="btn primary sm"
@@ -1006,7 +1006,7 @@ onBeforeUnmount(() => {
                       <span class="home-takeover-actions" @click.stop>
                         <button
                           type="button"
-                          class="icon-btn xs"
+                          class="icon-btn xs home-reveal"
                           :aria-label="tr('网络设置')"
                           @click="store.openSettings('network', 'allow-lan')"
                         >
@@ -1042,7 +1042,7 @@ onBeforeUnmount(() => {
                       <span class="home-takeover-actions" @click.stop>
                         <button
                           type="button"
-                          class="icon-btn xs"
+                          class="icon-btn xs home-reveal"
                           :title="tr('系统代理设置')"
                           :aria-label="tr('系统代理设置')"
                           data-testid="proxy-settings-link"
@@ -1072,7 +1072,7 @@ onBeforeUnmount(() => {
                       <span class="home-takeover-actions" @click.stop>
                         <button
                           type="button"
-                          class="icon-btn xs"
+                          class="icon-btn xs home-reveal"
                           :title="tr('TUN 设置')"
                           :aria-label="tr('TUN 设置')"
                           data-testid="tun-settings-link"
@@ -1093,41 +1093,58 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
               </div>
+              <!-- Below the switches, so turning one off never moves it (R2). -->
+              <div v-if="showBareTakeoverActions && showDesktopTakeoverCard" class="home-bare-actions" data-testid="hero-bare-actions">
+                <button type="button" class="btn sm" data-testid="stop-bare-kernel" @click="store.disconnect()">{{ tr('停止') }}</button>
+              </div>
             </div>
           </section>
 
           <section v-if="showTelemetryCard" class="home-panel home-telemetry" data-testid="home-telemetry">
             <div v-if="primaryNode && snap.mode !== 'direct'" class="home-node-row">
-              <button
-                type="button"
-                class="home-node"
-                data-testid="hero-node-pill"
-                :title="tr('点击切换「{0}」节点', { 0: primaryNode.group.name })"
-                @click="openNodePicker(primaryNode.group.name)"
-              >
-                <span v-if="!primaryNode.hasFlag" class="home-node-badge" aria-hidden="true">
-                  <Icon name="globe" :size="17" />
-                </span>
-                <span class="home-node-text">
-                  <ChainPath
-                    class="home-node-name"
-                    :hops="primaryNode.hops"
-                    :groups="groupNames"
-                    fold
-                  />
-                  <span v-if="primaryNode.group.now" class="home-node-group">{{ primaryNode.group.name }}</span>
-                </span>
-                <span
-                  v-if="primaryNode.delay.tone !== 'none'"
-                  class="delay home-node-delay mono"
-                  :class="primaryNode.delay.tone"
-                  :title="primaryNode.delay.delayKind === 'tcping' ? tr('TCPing 握手延迟：{0}', { 0: primaryNode.delay.text }) : undefined"
+              <div class="home-node-main" :class="{ testable: canTest }">
+                <button
+                  type="button"
+                  class="home-node"
+                  data-testid="hero-node-pill"
+                  :title="tr('点击切换「{0}」节点', { 0: primaryNode.group.name })"
+                  @click="openNodePicker(primaryNode.group.name)"
                 >
-                  <span v-if="primaryNode.delay.delayKind === 'tcping'" class="home-delay-kind">TCP</span>
-                  {{ primaryNode.delay.text }}
-                </span>
-                <Icon name="chevron-right" :size="16" class="home-chevron" />
-              </button>
+                  <span class="home-node-text">
+                    <ChainPath
+                      class="home-node-name"
+                      :hops="primaryNode.hops"
+                      :groups="groupNames"
+                      fold
+                    />
+                    <span v-if="primaryNode.group.now" class="home-node-group">{{ primaryNode.group.name }}</span>
+                  </span>
+                  <span
+                    v-if="primaryNode.delay.tone !== 'none'"
+                    class="delay home-node-delay mono"
+                    :class="primaryNode.delay.tone"
+                    :title="primaryNode.delay.delayKind === 'tcping' ? tr('TCPing 握手延迟：{0}', { 0: primaryNode.delay.text }) : undefined"
+                  >
+                    <span v-if="primaryNode.delay.delayKind === 'tcping'" class="home-delay-kind">TCP</span>
+                    {{ primaryNode.delay.text }}
+                  </span>
+                  <Icon name="chevron-right" :size="16" class="home-chevron" />
+                </button>
+                <button
+                  v-if="canTest"
+                  type="button"
+                  class="icon-btn sm home-node-retest home-reveal touch-elsewhere"
+                  :disabled="store.testing.value"
+                  :aria-busy="primaryTesting || undefined"
+                  :title="tr('重测当前节点延迟')"
+                  :aria-label="tr('重测当前节点延迟')"
+                  data-testid="home-retest-primary"
+                  @click.stop="retestPrimaryNode"
+                >
+                  <span v-if="primaryTesting" class="spinner xs" aria-hidden="true" />
+                  <Icon v-else name="zap" :size="14" />
+                </button>
+              </div>
               <button
                 v-if="!compact && primaryNode.pinned"
                 type="button"
@@ -1140,23 +1157,8 @@ onBeforeUnmount(() => {
               >
                 <Icon name="pin" :size="13" />
               </button>
-              <button
-                v-if="canTest"
-                type="button"
-                class="icon-btn sm home-node-retest"
-                :disabled="store.testing.value"
-                :aria-busy="primaryTesting || undefined"
-                :title="tr('重测当前节点延迟')"
-                :aria-label="tr('重测当前节点延迟')"
-                data-testid="home-retest-primary"
-                @click.stop="retestPrimaryNode"
-              >
-                <span v-if="primaryTesting" class="spinner xs" aria-hidden="true" />
-                <Icon v-else name="zap" :size="14" />
-              </button>
             </div>
             <div v-else-if="snap.mode === 'direct'" class="home-node-note">
-              <span class="list-row-icon" aria-hidden="true"><Icon name="zap" :size="15" /></span>
               <span class="grow">{{ tr('当前直连出站 · 不经过代理节点') }}</span>
               <button
                 type="button"
@@ -1187,11 +1189,16 @@ onBeforeUnmount(() => {
                   :title="tr('查看实时连接')"
                   @click="store.go('connections')"
                 >
-                  <Icon name="activity" :size="12" />
-                  <span>{{ tr('{0} 个活跃连接', { 0: activeConnectionCount }) }}</span>
+                  {{ tr('{0} 个活跃连接', { 0: activeConnectionCount }) }}
                 </button>
-                <span v-if="hasSessionTraffic" class="home-live-session mono" data-testid="home-session-total">
-                  ↓ {{ formatBytes(snap.download_total ?? 0) }} · ↑ {{ formatBytes(snap.upload_total ?? 0) }}
+                <span
+                  v-if="hasSessionTraffic"
+                  class="home-live-session"
+                  :title="tr('本次连接累计流量')"
+                  data-testid="home-session-total"
+                >
+                  <span>↓ {{ formatBytes(snap.download_total ?? 0) }}</span>
+                  <span>↑ {{ formatBytes(snap.upload_total ?? 0) }}</span>
                 </span>
               </div>
               <div class="home-chart" data-testid="traffic-card">
@@ -1245,7 +1252,6 @@ onBeforeUnmount(() => {
               <button type="button" class="link-btn" @click="store.go('proxies')">{{ tr('查看全部') }}</button>
             </div>
           </header>
-          <p v-if="snap.mode === 'direct' && manualGroups.length" class="home-section-foot">{{ tr('直连中，新连接不经过代理组') }}</p>
           <div class="card home-list" data-testid="home-group-list">
             <p v-if="!manualGroups.length" class="home-empty">{{ snap.nodes_notice ? tr(snap.nodes_notice) : tr('这份配置没有可手动选择的代理组') }}</p>
             <div
@@ -1259,7 +1265,6 @@ onBeforeUnmount(() => {
               @click="openNodePicker(group.name)"
               @keydown="onGroupCardKeydown($event, group.name)"
             >
-              <span class="group-row-icon" :class="{ 'has-icon': Boolean(group.icon) }"><GroupIcon :icon="group.icon" :type="group.group_type" :size="20" /></span>
               <span class="group-row-text">
                 <span class="group-row-head">
                   <span class="group-row-name" :title="group.name">{{ group.name }}</span>
@@ -1269,43 +1274,42 @@ onBeforeUnmount(() => {
                     :title="tr('已固定使用 {0}', { 0: group.fixed })"
                     data-testid="home-group-fixed"
                   >{{ tr('已固定') }}</span>
+                  <button
+                    v-if="canTest"
+                    type="button"
+                    class="icon-btn xs home-reveal touch-elsewhere"
+                    :disabled="store.testing.value"
+                    :aria-busy="store.activeTest.value?.group === group.name || undefined"
+                    :aria-label="tr('测试「{0}」延迟', { 0: group.name })"
+                    :title="tr('测试「{0}」延迟', { 0: group.name })"
+                    :data-testid="`home-test-group-${group.name}`"
+                    @click.stop="store.testGroup(group.name)"
+                    @keydown.stop
+                  >
+                    <span v-if="store.activeTest.value?.group === group.name" class="spinner xs" aria-hidden="true" />
+                    <Icon v-else name="zap" :size="12" />
+                  </button>
+                  <button
+                    v-if="!compact"
+                    type="button"
+                    class="icon-btn xs group-pin-btn home-reveal"
+                    :class="{ active: pinned }"
+                    :aria-pressed="pinned"
+                    :aria-label="pinned ? tr('取消置顶') : tr('置顶')"
+                    :title="pinned ? tr('取消置顶') : tr('置顶')"
+                    :data-testid="`pin-group-${group.name}`"
+                    @click.stop="togglePinGroup(group.name)"
+                    @keydown.stop
+                  >
+                    <Icon name="pin" :size="12" />
+                  </button>
                 </span>
                 <span v-if="hops.length" class="group-row-now">
                   <ChainPath :hops="hops" :groups="groupNames" fold data-testid="home-group-now" />
                 </span>
               </span>
-              <span class="group-row-side">
-                <button
-                  v-if="canTest"
-                  type="button"
-                  class="icon-btn xs group-test-btn"
-                  :disabled="store.testing.value"
-                  :aria-busy="store.activeTest.value?.group === group.name || undefined"
-                  :aria-label="tr('测试「{0}」延迟', { 0: group.name })"
-                  :title="tr('测试「{0}」延迟', { 0: group.name })"
-                  :data-testid="`home-test-group-${group.name}`"
-                  @click.stop="store.testGroup(group.name)"
-                  @keydown.stop
-                >
-                  <span v-if="store.activeTest.value?.group === group.name" class="spinner xs" aria-hidden="true" />
-                  <Icon v-else name="zap" :size="12" />
-                </button>
-                <button
-                  v-if="!compact"
-                  type="button"
-                  class="icon-btn xs group-pin-btn"
-                  :class="{ active: pinned }"
-                  :aria-pressed="pinned"
-                  :aria-label="pinned ? tr('取消置顶') : tr('置顶')"
-                  :title="pinned ? tr('取消置顶') : tr('置顶')"
-                  :data-testid="`pin-group-${group.name}`"
-                  @click.stop="togglePinGroup(group.name)"
-                  @keydown.stop
-                >
-                  <Icon name="pin" :size="12" />
-                </button>
+              <span v-if="delay.tone !== 'none'" class="group-row-side">
                 <span
-                  v-if="delay.tone !== 'none'"
                   class="delay home-group-delay mono"
                   :class="delay.tone"
                   :title="delay.delayKind === 'tcping' ? tr('TCPing 握手延迟：{0}', { 0: delay.text }) : undefined"
@@ -1314,7 +1318,6 @@ onBeforeUnmount(() => {
                   <span v-if="delay.delayKind === 'tcping'" class="home-delay-kind">TCP</span>
                   {{ delay.text }}
                 </span>
-                <Icon name="chevron-right" :size="14" class="home-chevron" />
               </span>
             </div>
             <button
@@ -1342,29 +1345,30 @@ onBeforeUnmount(() => {
             >
               <div class="home-row-main">
                 <div class="home-profile-head">
+                  <!-- The phone header already names the profile. -->
                   <h2 class="home-row-title" :title="profile.name">
-                    <template v-if="hasQuota">
+                    <button
+                      v-if="!compact && snap.profiles.length > 0"
+                      type="button"
+                      class="home-profile-switch"
+                      :title="tr('当前配置：{0}（点击切换配置）', { 0: profile.name })"
+                      :aria-label="tr('当前配置：{0}，点击切换配置', { 0: profile.name })"
+                      data-testid="home-profile-switch"
+                      @click.stop="openProfileSheet()"
+                    >
+                      <span>{{ profile.name }}</span>
+                      <Icon name="chevron-down" :size="14" />
+                    </button>
+                    <template v-else-if="hasQuota">
                       {{ tr('订阅用量') }}<span class="sr-only"> · {{ profile.name }}</span>
                     </template>
                     <template v-else>{{ profile.name }}</template>
                   </h2>
                   <span class="home-row-trailing">
                     <button
-                      v-if="!compact && snap.profiles.length > 0"
-                      type="button"
-                      class="link-btn home-profile-switch"
-                      :title="tr('当前配置：{0}（点击切换配置）', { 0: profile.name })"
-                      :aria-label="tr('当前配置：{0}，点击切换配置', { 0: profile.name })"
-                      data-testid="home-profile-switch"
-                      @click.stop="openProfileSheet()"
-                    >
-                      <span>{{ hasQuota ? profile.name : tr('切换') }}</span>
-                      <Icon name="chevron-down" :size="12" />
-                    </button>
-                    <button
                       v-if="profile.kind === 'subscription'"
                       type="button"
-                      class="link-btn home-update"
+                      class="link-btn home-update home-reveal touch-elsewhere"
                       :title="currentRecovery?.success"
                       :disabled="updateBusy"
                       :aria-busy="updateBusy || undefined"
@@ -1374,18 +1378,21 @@ onBeforeUnmount(() => {
                       <span v-if="updateBusy" class="spinner xs" aria-hidden="true" />
                       {{ updateBusy ? tr('更新中') : tr('更新') }}
                     </button>
-                    <button type="button" class="icon-btn sm" :title="tr('管理')" :aria-label="tr('管理')" data-testid="home-profile-manage" @click.stop="store.go('profiles')">
+                    <button type="button" class="icon-btn sm home-manage home-reveal" :title="tr('管理')" :aria-label="tr('管理')" data-testid="home-profile-manage" @click.stop="store.go('profiles')">
                       <Icon name="chevron-right" :size="16" />
                     </button>
                   </span>
                 </div>
                 <span v-if="currentRecovery?.reason || !hasQuota" class="home-row-sub" :class="{ 'profile-times': currentRecovery?.reason }">
                   {{ profile.kind === 'local' ? tr('本地配置') : currentRecovery?.success }}
-                  <template v-if="profile.proxy_count"> · {{ profile.proxy_count }} {{ tr('个节点') }}</template>
                   <span v-if="profile.kind === 'subscription' && currentRecovery?.reason">{{ currentRecovery.attempt }}</span>
                 </span>
-                <SubscriptionUsage v-if="usage != null || profile.expire" class="home-usage" :profile="profile" />
-                <span v-else-if="infoNodeQuota" class="home-usage" data-testid="home-info-quota">
+                <SubscriptionUsage
+                  v-if="showHeaderQuota"
+                  class="home-usage"
+                  :profile="{ used: profile.used, total: profile.total, expire: expiresSoon ? profile.expire : null }"
+                />
+                <span v-else-if="infoNodeQuota && showInfoQuota" class="home-usage" data-testid="home-info-quota">
                   <span v-if="infoNodeQuota.usage" class="usage-bar">
                     <span
                       :style="{ width: `${infoNodeQuota.usage.percent > 0 ? Math.max(infoNodeQuota.usage.percent, 1.5) : 0}%` }"
@@ -1398,13 +1405,14 @@ onBeforeUnmount(() => {
                   <span class="home-usage-text">
                     <span v-if="infoNodeQuota.usage" class="mono">
                       {{ infoNodeQuota.usage.used }} / {{ infoNodeQuota.usage.total }}
-                      <span v-if="infoNodeQuota.remaining">{{ tr('· 剩 {0}', { 0: infoNodeQuota.remaining.value }) }}</span>
                     </span>
                     <span v-else-if="infoNodeQuota.remaining" class="mono">{{ tr('剩余 {0}', { 0: infoNodeQuota.remaining.value }) }}</span>
-                    <span v-if="infoNodeQuota.expire">{{ tr('到期 {0}', { 0: infoNodeQuota.expire.value }) }}</span>
-                    <span v-else-if="infoNodeQuota.resetDays">{{ resetDaysText(infoNodeQuota.resetDays.value) }}</span>
+                    <span v-if="infoNodeQuota.expire && expiresSoon" class="text-warn">{{ tr('到期 {0}', { 0: infoNodeQuota.expire.value }) }}</span>
                   </span>
                 </span>
+                <p v-if="lowQuotaText" class="home-quota-low" :class="{ danger: (usedPercent ?? 0) >= 98 }" data-testid="home-quota-low">
+                  {{ lowQuotaText }}<template v-if="infoNodeQuota?.resetDays"> · {{ resetDaysText(infoNodeQuota.resetDays.value) }}</template>
+                </p>
                 <span v-if="currentRecovery?.reason" class="field-error home-profile-failure" role="alert">
                   <Icon name="alert" :size="13" />
                   <span class="grow">
@@ -1438,7 +1446,6 @@ onBeforeUnmount(() => {
               data-testid="profile-card"
               @click="store.go('profiles')"
             >
-              <span class="list-row-icon" aria-hidden="true"><Icon name="layers" :size="15" /></span>
               <span class="home-row-main" data-testid="home-custom-profile-summary">
                 <span class="home-row-title">{{ t('customNodes.standaloneActive') }}</span>
                 <span class="home-row-sub">{{ tr('独立使用 {0} 个已启用的自建节点', { 0: enabledCustomNodeCount }) }}</span>
@@ -1452,7 +1459,6 @@ onBeforeUnmount(() => {
               data-testid="profile-card"
               @click="store.go('profiles')"
             >
-              <span class="list-row-icon" aria-hidden="true"><Icon name="layers" :size="15" /></span>
               <span v-if="!snap.profiles.length && snap.custom_nodes.nodes.length > 0" class="home-row-main home-row-sub" data-testid="home-custom-only-hint">
                 {{ tr('当前有 {0} 个自建节点，点击连接即可启用纯自建模式', { 0: snap.custom_nodes.nodes.length }) }}
               </span>
@@ -1468,7 +1474,6 @@ onBeforeUnmount(() => {
               data-testid="home-tailscale-row"
               @click="store.openSettings('tailscale')"
             >
-              <span class="list-row-icon" aria-hidden="true"><Icon name="network" :size="15" /></span>
               <span class="home-row-main">
                 <span class="home-row-title">
                   Tailscale
@@ -1491,7 +1496,6 @@ onBeforeUnmount(() => {
               data-testid="exit-ip-row"
               @click="store.openExitIpSheet()"
             >
-              <span class="list-row-icon" aria-hidden="true"><Icon name="globe" :size="15" /></span>
               <span class="home-row-main">
                 <span class="home-row-title">
                   {{ t('exitIp.title') }}
@@ -1523,7 +1527,6 @@ onBeforeUnmount(() => {
               data-testid="today-usage-card"
               @click="store.openTrafficStats()"
             >
-              <span class="list-row-icon" aria-hidden="true"><Icon name="activity" :size="15" /></span>
               <span class="home-row-main">
                 <span class="home-row-title">{{ tr('今日用量') }}</span>
                 <span v-if="todaySummary.proxyShare != null" class="home-row-sub" data-testid="today-usage-share">
@@ -1540,7 +1543,6 @@ onBeforeUnmount(() => {
               </span>
             </button>
             <div v-else-if="todayUsageOn" class="home-row" data-testid="today-usage-card">
-              <span class="list-row-icon" aria-hidden="true"><Icon name="activity" :size="15" /></span>
               <span class="home-row-main">
                 <span class="home-row-title">{{ tr('今日用量') }}</span>
                 <span v-if="todayUsage" class="home-row-sub" data-testid="today-usage-off">{{ tr('今日用量来自流量历史，开启记录后开始统计') }}</span>
@@ -1562,7 +1564,6 @@ onBeforeUnmount(() => {
               data-testid="home-traffic-stats"
               @click="store.openTrafficStats()"
             >
-              <span class="list-row-icon" aria-hidden="true"><Icon name="bar-chart" :size="15" /></span>
               <span class="home-row-main"><span class="home-row-title">{{ t('traffic.viewStats') }}</span></span>
               <Icon name="chevron-right" :size="16" class="home-chevron" />
             </button>
@@ -1574,7 +1575,6 @@ onBeforeUnmount(() => {
     <Modal
       :open="profileSheetOpen"
       :title="tr('切换配置')"
-      :subtitle="tr('选择后立即启用，无需离开首页')"
       detent="medium"
       :before-close="() => !isSheetSwitching"
       :initial-focus="sheetInitialFocus"
@@ -1645,7 +1645,6 @@ onBeforeUnmount(() => {
               :data-testid="`sheet-profile-${item.id}`"
               @click="switchFromSheet(item)"
             >
-              <span class="sub-icon sm"><Icon :name="item.kind === 'local' ? 'file' : 'link'" :size="16" /></span>
               <span class="profile-sheet-body">
                 <span class="profile-sheet-title-row">
                   <span class="option-label profile-sheet-name" :title="item.name">{{ item.name }}</span>

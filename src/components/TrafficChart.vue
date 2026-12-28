@@ -183,9 +183,11 @@ function smoothLine(values: number[]): string {
   return parts.join(' ')
 }
 
+/** Fill between the curve and its zero line. */
 function area(values: number[]): string {
   const path = smoothLine(values)
-  return path ? `${path} L${W},${H.value} L0,${H.value} Z` : ''
+  const zero = yOf(0).toFixed(1)
+  return path ? `${path} L${W},${zero} L0,${zero} Z` : ''
 }
 
 function last(values: number[]): number {
@@ -206,14 +208,11 @@ const firstDataIndex = computed(() => {
   return Math.max(0, sampleCount.value - Math.max(1, collected))
 })
 
-// Leave unsampled time as a guide. Include one extra slot for the first rising edge.
+// Leave unsampled time blank: a zero line there would claim a quiet past. One extra slot keeps the first rising edge.
 const traceStart = computed(() => {
   if (!soft.value || !highest.value || sampleCount.value < 2) return 0
   return (Math.max(0, firstDataIndex.value - 1) * W) / (sampleCount.value - 1)
 })
-
-/** Soft chart: y of the lifted zero line, where the idle note sits. */
-const baselineY = computed(() => yOf(0))
 
 const inspected = computed(() => {
   const idx = hoverIndex.value
@@ -327,27 +326,14 @@ const label = computed(() =>
       @pointercancel="onPointerCancel"
     >
       <svg :viewBox="`0 0 ${W} ${H}`" preserveAspectRatio="none" :height="H" role="img" :aria-label="label">
-        <defs>
-          <clipPath v-if="traceStart" :id="`${uid}-samples`">
+        <defs v-if="traceStart">
+          <clipPath :id="`${uid}-samples`">
             <rect :x="traceStart" y="0" :width="W - traceStart" :height="H" />
           </clipPath>
-          <linearGradient :id="`${uid}-down`" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="var(--data-down)" :stop-opacity="soft ? 0.4 : 0.3" />
-            <stop offset="58%" stop-color="var(--data-down)" stop-opacity="0.09" />
-            <stop offset="100%" stop-color="var(--data-down)" stop-opacity="0.0" />
-          </linearGradient>
-          <linearGradient :id="`${uid}-up`" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="var(--data-up)" :stop-opacity="soft ? 0.32 : 0.22" />
-            <stop offset="58%" stop-color="var(--data-up)" stop-opacity="0.06" />
-            <stop offset="100%" stop-color="var(--data-up)" stop-opacity="0.0" />
-          </linearGradient>
         </defs>
-        <!-- Quiet mid and baseline guides; the smooth gradient curves carry the signal. -->
-        <line x1="0" :x2="W" :y1="H / 2" :y2="H / 2" class="chart-grid" vector-effect="non-scaling-stroke" />
-        <line x1="0" :x2="W" :y1="soft ? baselineY : H - 1" :y2="soft ? baselineY : H - 1" class="chart-base" vector-effect="non-scaling-stroke" />
         <g :clip-path="traceStart ? `url(#${uid}-samples)` : undefined">
-          <path :d="downArea" :fill="`url(#${uid}-down)`" class="chart-area down" />
-          <path :d="upArea" :fill="`url(#${uid}-up)`" class="chart-area up" />
+          <path :d="downArea" class="chart-area down" />
+          <path :d="upArea" class="chart-area up" />
           <path :d="downLine" class="chart-line down" vector-effect="non-scaling-stroke" stroke-linecap="round" />
           <path :d="upLine" class="chart-line up" vector-effect="non-scaling-stroke" stroke-linecap="round" />
         </g>
@@ -365,13 +351,6 @@ const label = computed(() =>
         <span class="chart-dot down" :style="{ left: `${inspected.xPct}%`, top: `${inspected.downY}px` }" aria-hidden="true" />
         <span class="chart-dot up" :style="{ left: `${inspected.xPct}%`, top: `${inspected.upY}px` }" aria-hidden="true" />
       </template>
-      <span
-        v-if="soft && highest === 0 && !inspected"
-        class="chart-idle-note"
-        :style="{ top: `${baselineY}px` }"
-        aria-hidden="true"
-        data-testid="chart-idle"
-      >{{ tr('空闲') }}</span>
     </div>
   </div>
 </template>
@@ -419,42 +398,6 @@ const label = computed(() =>
 
 .chart-wrap.soft .chart-line {
   stroke-width: 2.2;
-}
-
-.chart-wrap.soft .chart-base {
-  stroke: var(--table-frame);
-}
-
-.chart-wrap.soft .chart-grid {
-  stroke-dasharray: 3 5;
-}
-
-.chart-wrap.soft.idle .chart-line {
-  opacity: 0.44;
-  stroke-dasharray: 4 4;
-}
-
-.chart-wrap.soft.idle .chart-base {
-  stroke: var(--text-4);
-  stroke-dasharray: 3 5;
-  opacity: 0.45;
-}
-
-.chart-idle-note {
-  position: absolute;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  letter-spacing: 0.04em;
-  padding: 0 8px;
-  /* Hides the dashed baseline behind the word. */
-  background: var(--card-bg);
-  color: var(--text-3);
-  font-size: max(var(--font-min), 10.5px);
-  font-weight: 560;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.35;
-  white-space: nowrap;
-  pointer-events: none;
 }
 
 :global(.compact .chart-readout) {

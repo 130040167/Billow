@@ -50,15 +50,19 @@ describe('Home troubleshooting and subscription recovery', () => {
     expect(welcome.findAll('button').map((button) => button.text())).toEqual(['添加配置'])
   })
 
-  it('keeps the port and quota in one place while preserving custom routes and update details', async () => {
+  it('names the profile and its usage once, without the port, while preserving custom routes and update details', async () => {
     const { wrapper, store } = await mountHome()
     const status = wrapper.get('[data-testid="home-status"]')
     expect(status.find('.card').exists()).toBe(false)
     expect(status.find('.home-takeover-sub').exists()).toBe(false)
     expect(status.get('[data-testid="toggle-tun"]').attributes('title')).toContain('虚拟网卡')
     const profile = wrapper.get('[data-testid="profile-card"]')
-    expect(profile.get('h2').text()).toContain('订阅用量')
-    expect(profile.get('.home-usage').text()).toMatch(/GB.*GB.*到期/)
+    expect(wrapper.find('[data-testid="copy-proxy-cmd"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('7890')
+    expect(profile.get('h2').text()).toBe(store.current.value!.name)
+    expect(profile.text().split(store.current.value!.name)).toHaveLength(2)
+    expect(profile.get('.home-usage').text()).toMatch(/GB.*GB/)
+    expect(profile.text()).not.toContain('到期')
     expect(profile.text()).not.toContain('上次成功')
     expect(profile.get('[data-testid="update-subscription"]').attributes('title')).toContain('上次成功')
     const { settings } = store.snapshot.value
@@ -375,7 +379,42 @@ describe('HomeView T4 refinements (R1, R3, R4)', () => {
     const quota = wrapper.find('[data-testid="home-info-quota"]')
     expect(quota.exists()).toBe(true)
     expect(quota.text()).toContain('88 GB')
-    expect(quota.text()).toContain('2027-06-01')
+    // Expiry stays out until its last seven days, also when it comes from an info node.
+    vi.setSystemTime(new Date(2027, 4, 20))
+    store.snapshot.value = { ...store.snapshot.value }
+    await flushPromises()
+    expect(wrapper.get('[data-testid="home-info-quota"]').text()).not.toContain('2027-06-01')
+    vi.setSystemTime(new Date(2027, 4, 28))
+    store.stop()
+    await vi.advanceTimersByTimeAsync(86_400_000)
+    expect(wrapper.get('[data-testid="home-info-quota"]').text()).toContain('2027-06-01')
+  })
+
+  it('brings up expiry and low data only when they need attention', async () => {
+    const { wrapper, store } = await mountHome()
+    const card = () => wrapper.get('[data-testid="profile-card"]')
+    const setProfile = async (patch: object) => {
+      store.snapshot.value = {
+        ...store.snapshot.value,
+        profiles: store.snapshot.value.profiles.map((item) => (item.current ? { ...item, ...patch } : item)),
+      }
+      await flushPromises()
+    }
+    const inDays = (days: number) => Math.floor(Date.now() / 1000) + days * 86_400
+    await setProfile({ used: 84, total: 100, expire: inDays(8) })
+    expect(card().text()).not.toContain('到期')
+    expect(card().find('[data-testid="home-quota-low"]').exists()).toBe(false)
+
+    // The countdown reaches its last week while Home stays open, without any state update.
+    store.stop()
+    await vi.advanceTimersByTimeAsync(86_400_000 + 1000)
+    expect(card().text()).toContain('剩 7 天')
+
+    await setProfile({ used: 85 })
+    expect(card().get('[data-testid="home-quota-low"]').text()).toBe('流量不足 · 已用 85%')
+    await setProfile({ used: 100, expire: inDays(-2) })
+    expect(card().get('[data-testid="home-quota-low"]').text()).toBe('流量已用完')
+    expect(card().text()).toContain('已过期')
   })
 
   it('hides desktop drag copy on compact welcome, guards desktop dragleave on children, and gates failure stop button on kernel_running', async () => {
@@ -762,8 +801,7 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
     expect(exitSpy).not.toHaveBeenCalled()
 
     // home.css abolishes wispy --hero-glow washes, scrolling backdrop-filter overhead, and setup display:contents jump,
-    // honors >=44pt mobile touch targets,
-    // and separates live traffic from the node switch on narrow screens.
+    // honors >=44pt mobile touch targets, and draws no edge, shadow or divider on the main card and the lists.
     const { readFileSync } = await import('node:fs')
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
     expect(css).not.toContain('var(--hero-glow)')
@@ -772,7 +810,9 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
     expect(css).not.toMatch(/\.home-connect[^{]*\.home-control-center[^{]*\{[^}]*display:\s*contents/)
     expect(css).toMatch(/\.compact \.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
     expect(css).toMatch(/\n\.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
-    expect(css).toMatch(/\.compact \.home-telemetry-live\s*\{[^}]*border-top: 1px solid var\(--separator\)/s)
+    expect(css).not.toMatch(/--card-border|--card-shadow|var\(--separator\)/)
+    // The status line has its room before connecting, so the switches below never move.
+    expect(css).toMatch(/\.home-connect-top\s*\{[^}]*min-height:\s*calc\(/s)
     expect(controlCenter.find('.home-takeover-cell > .home-takeover-head').exists()).toBe(true)
     expect(controlCenter.find('.home-takeover-cell > .home-takeover-sub').exists()).toBe(false)
   })
@@ -924,7 +964,7 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
     }
   })
 
-  it('draws the live rate right after connecting and shows the lifted idle note when truly idle on both desktop and mobile', async () => {
+  it('draws the live rate right after connecting and flattens to a quiet line when truly idle on both desktop and mobile', async () => {
     for (const [opts, compact] of [
       [{}, false],
       [{ platform: 'android' as const }, true],
@@ -938,16 +978,15 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
       await flushPromises()
       const chart = wrapper.find('[data-testid="traffic-card"] .chart-wrap')
       expect(chart.classes()).not.toContain('idle')
-      expect(chart.find('[data-testid="chart-idle"]').exists()).toBe(false)
 
-      // Real idle: 0 B/s now and nothing collected; a lifted baseline with an idle note.
+      // Real idle: 0 B/s now and nothing collected. The rates beside it already say so.
       store.snapshot.value = { ...store.snapshot.value, download: 0, upload: 0 }
       await flushPromises()
-      expect(wrapper.find('[data-testid="traffic-card"] [data-testid="chart-idle"]').exists()).toBe(true)
+      expect(chart.classes()).toContain('idle')
     }
   })
 
-  it('keeps 18 groups focused to three clean unified rows on compact mobile, truncates long names and preserves config icons', async () => {
+  it('keeps 18 groups focused to three clean unified rows on compact mobile, truncates long names and leaves group icons to the proxies page', async () => {
     const { wrapper, store } = await mountHome({ platform: 'android' }, true)
     const base = store.snapshot.value.node_catalog.find((group) => group.kind === 'manual' && !group.hidden)!
     const longNode = '🇭🇰 香港|relay-01->exit-02 专线节点名称特别长的一个节点 01'
@@ -969,10 +1008,7 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
     const rows = wrapper.findAll('[data-testid="groups-card"] .group-row')
     expect(rows).toHaveLength(3)
     // Primary group (组 1) is in hero-node-pill; secondary rows start at index 1 without duplication (R2).
-    expect(rows[0]!.find('.group-row-icon').classes()).toContain('has-icon')
-    expect(rows[0]!.find('.group-row-icon img.group-icon-img').attributes('src')).toBe(icon)
-    expect(rows[2]!.find('.group-row-icon').classes()).not.toContain('has-icon')
-    expect(rows[2]!.find('.group-row-icon img').exists()).toBe(false)
+    for (const row of rows) expect(row.find('img, .group-icon, .home-chevron').exists()).toBe(false)
     // Long names stay whole in the DOM (title for the full text) and are cut by CSS ellipsis.
     expect(rows[0]!.find('.group-row-name').attributes('title')).toBe(longGroup)
     expect(rows[0]!.find('[data-testid="home-group-now"] .chain-exit').text()).toContain('relay-01->exit-02')
@@ -986,8 +1022,6 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
     expect(css).toMatch(/\.home-groups \.group-row-now \.chain-exit\s*\{[^}]*text-overflow:\s*ellipsis;/s)
     expect(css).toMatch(/\.home-node-name \.chain-exit\s*\{[^}]*text-overflow:\s*ellipsis;/s)
     expect(css).toMatch(/\.home-node-text\s*\{[^}]*min-width:\s*0;/s)
-    // Group icons, configured ones included, sit on the row without a tile of their own (R7).
-    expect(css).not.toMatch(/\.group-row-icon[^{}]*\{[^}]*background/s)
   })
 
   it('keeps compact mobile proxy groups clean (pinned first, max 3, no pin/type/empty-delay clutter) and opens NodePickerModal', async () => {
@@ -1380,6 +1414,45 @@ describe('HomeView restrained Tailscale linkage (R7)', () => {
 })
 
 describe('HomeView R2 upgrades: live connections, session totals, quick retest and mobile short-screen flow', () => {
+  it('shows modes as plain text and keeps row actions in the DOM until hover or focus', async () => {
+    const { wrapper } = await mountHome()
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    expect(wrapper.find('[data-testid="mode-segmented"] svg').exists()).toBe(false)
+    const row = wrapper.get('[data-group="流媒体"]')
+    for (const id of ['home-test-group-流媒体', 'pin-group-流媒体']) {
+      expect(row.get(`[data-testid="${id}"]`).classes()).toContain('home-reveal')
+      expect(row.get(`[data-testid="${id}"]`).attributes('aria-label')).toBeTruthy()
+    }
+    // Phones test from the node picker and update from the profile sheet instead.
+    for (const id of ['home-test-group-流媒体', 'home-retest-primary', 'update-subscription']) {
+      expect(wrapper.get(`[data-testid="${id}"]`).classes()).toContain('touch-elsewhere')
+    }
+    await row.trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
+
+    const { readFileSync } = await import('node:fs')
+    const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
+    expect(css).toMatch(/\n\.home-reveal\s*\{[^}]*opacity:\s*0;/)
+    expect(css).toMatch(/:has\(:focus-visible\) \.home-reveal/)
+    expect(css).toMatch(/@media \(hover: none\) \{\s*\.home-reveal\s*\{\s*opacity:\s*1;/)
+  })
+
+  it('says how traffic is taken over once: by the switches while it is, in words only when it is not', async () => {
+    const { wrapper, store } = await mountHome()
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    expect(wrapper.get('[data-testid="hero-eyebrow"]').classes()).toContain('sr-only')
+    expect(wrapper.get('[data-testid="runtime-uptime"]').text()).not.toBe('')
+    store.snapshot.value = { ...store.snapshot.value, connected: false, system_proxy: false, tun: false }
+    await flushPromises()
+    expect(wrapper.get('[data-testid="hero-eyebrow"]').classes()).not.toContain('sr-only')
+    expect(wrapper.get('[data-testid="takeover-hint"]').text()).toContain('未接管系统流量')
+    // Stop sits below the switches, so they keep their place.
+    expect(wrapper.get('[data-testid="takeover-card"] ~ [data-testid="hero-bare-actions"] [data-testid="stop-bare-kernel"]').text()).toBe('停止')
+  })
+
   it('shows clickable active connections count and session cumulative traffic only when connected and non-zero', async () => {
     const { wrapper, store } = await mountHome()
 
@@ -1412,6 +1485,7 @@ describe('HomeView R2 upgrades: live connections, session totals, quick retest a
     const total = wrapper.get('[data-testid="home-session-total"]')
     expect(total.text()).toContain('12')
     expect(total.text()).toContain('512')
+    expect(total.element.parentElement).toBe(connBtn.element.parentElement)
 
     // Clicking active connections jumps straight to ConnectionsView.
     await connBtn.trigger('click')
