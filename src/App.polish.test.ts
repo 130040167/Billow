@@ -1992,10 +1992,11 @@ describe('UI/UX polish', () => {
     it('distinguishes sidebar selection from connection status and avoids stacked warning dots on RulesView', async () => {
       const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
       expect(baseCss).toMatch(/\.nav-item\.active\s*\{[^}]*background:\s*var\(--segment-active-bg\);[^}]*color:\s*var\(--accent-ink\);/)
-      // The status line is plain text on the sidebar, so only the current page reads as selected.
+      // The status card uses a subtle 1px border without outer shadows so active nav selection stays distinct (R1, R2).
       const sideStatus = /\n\.side-status\s*\{([^}]*)\}/.exec(baseCss)?.[1]
       expect(sideStatus).toBeTruthy()
-      expect(sideStatus).not.toMatch(/background|border|box-shadow/)
+      expect(sideStatus).toContain('border: 1px solid var(--card-border-subtle)')
+      expect(sideStatus).not.toContain('box-shadow')
       expect(baseCss).toMatch(/\.icon-btn\s*>\s*\.menu-trigger-badge\.warn\s*\{[^}]*color:\s*var\(--fair-ink\);/)
       expect(baseCss).not.toMatch(/\.icon-btn\s*>\s*\.menu-trigger-badge\.warn\s*\{[^}]*background:\s*var\(--fair\);/)
 

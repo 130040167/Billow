@@ -3802,12 +3802,54 @@ describe('App', () => {
     await flushPromises()
     expect(wrapper.find('.main').attributes('data-page')).toBe('proxies')
 
-    // Collapsing the rail hides detail rows while carrying full digest in tooltip
+    // Collapsing the rail hides detail rows while carrying full digest in tooltip and aria-label
     await wrapper.get('[data-testid="sidebar-toggle"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="side-status-meta"]').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="side-status"]').attributes('title')).toContain('已连接')
+    const collapsedTitle = wrapper.get('[data-testid="side-status"]').attributes('title') ?? ''
+    expect(collapsedTitle).toContain('已连接')
+    expect(collapsedTitle).toContain('规则')
+    expect(collapsedTitle).toMatch(/\/s/)
+    expect(wrapper.get('[data-testid="side-power"]').attributes('aria-label')).toContain(collapsedTitle)
     localStorage.clear()
+  })
+
+  it('guards dirty navigation without leaking pending tab requests and parses info-node quota consistently', async () => {
+    const { wrapper } = await mountApp({}, 1200)
+    const store = storeOf(wrapper)
+    let resume: (() => void) | null = null
+    const unregister = store.registerLeaveGuard((proceed) => {
+      resume = proceed
+      return false
+    })
+
+    // Cancelled cross-page jump leaves both page and rulesActionRequest untouched
+    store.openRulesAction('custom', { prefill: { value: 'example.com' } })
+    await flushPromises()
+    expect(store.page.value).toBe('home')
+    expect(store.rulesActionRequest.value).toBeNull()
+    expect(resume).not.toBeNull()
+
+    // Confirming the leave guard navigates and commits the pending request
+    resume!()
+    await flushPromises()
+    expect(store.page.value).toBe('rules')
+    expect(store.rulesActionRequest.value?.tab).toBe('custom')
+    expect(store.rulesActionRequest.value?.prefill?.value).toBe('example.com')
+    store.clearRulesAction()
+    unregister()
+
+    // Shared info-node quota helper parses pseudo-node usage/expiry consistently
+    const { parseInfoNodeQuota, resolveProfileExpireSeconds, lowQuotaMessage } = await import('./lib/subscriptionQuota')
+    const parsed = parseInfoNodeQuota(
+      { used: null, total: null, expire: null },
+      [{ nodes: [{ name: '【VIP】85.94 GB / 500 GB' }, { name: '套餐到期：2027-05-04' }] }],
+    )
+    expect(parsed?.usage?.used).toContain('85.94')
+    expect(parsed?.usage?.total).toContain('500')
+    expect(resolveProfileExpireSeconds(null, parsed)).not.toBeNull()
+    expect(lowQuotaMessage(90)).toContain('90%')
+    expect(lowQuotaMessage(50)).toBeNull()
   })
 
   it('cycles theme via CommandPalette (without sidebar theme button) and switches profiles or nodes right from desktop home', async () => {

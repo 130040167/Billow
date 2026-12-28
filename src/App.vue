@@ -1264,6 +1264,8 @@ defineExpose({ store })
             pending: store.connecting.value || store.restarting.value,
             quiet: store.page.value === 'home',
           }"
+          :role="!store.hasProfiles.value && sidebarCollapsed ? 'status' : undefined"
+          :aria-label="!store.hasProfiles.value && sidebarCollapsed ? sideStatusTitle : undefined"
           :title="sideStatusTitle"
           data-testid="side-status"
         >
@@ -1294,7 +1296,7 @@ defineExpose({ store })
               class="side-power"
               :class="{ quiet: store.page.value === 'home' }"
               :disabled="store.connecting.value"
-              :aria-label="snap.connected ? tr('断开') : t('action.connect')"
+              :aria-label="sidebarCollapsed && sideStatusTitle ? `${sideStatusTitle} · ${snap.connected ? tr('断开') : t('action.connect')}` : (snap.connected ? tr('断开') : t('action.connect'))"
               :title="sidebarCollapsed ? sideStatusTitle : (snap.connected ? tr('断开') : t('action.connect'))"
               data-testid="side-power"
               @click="store.toggleConnection()"
@@ -1307,14 +1309,14 @@ defineExpose({ store })
           <div v-if="sideShowLiveMeta" class="side-status-meta" data-testid="side-status-meta">
             <button
               type="button"
-              class="side-status-link"
+              class="side-status-link side-status-route"
               :title="sideRoute.exitLabel ? `${sideRoute.exitLabel} · ${sideTakeover.modeAndTakeover}` : sideTakeover.modeAndTakeover"
               :aria-label="tr('点击查看代理与节点')"
               data-testid="side-status-route"
               @click="onSideRouteClick"
             >
               <span class="side-status-exit ellipsis">{{ sideRoute.exitLabel || activeProfileName || tr('当前出口') }}</span>
-              <span class="side-status-mode" :class="{ warn: sideBareKernel }">{{ sideTakeover.modeAndTakeover }}</span>
+              <span class="side-status-mode ellipsis" :class="{ warn: sideBareKernel }">{{ sideTakeover.modeAndTakeover }}</span>
             </button>
             <button
               v-if="snap.connected"
@@ -1325,13 +1327,13 @@ defineExpose({ store })
               data-testid="side-status-rates"
               @click="store.go('connections')"
             >
-              <span class="side-status-rate down mono">
+              <span class="side-status-rate down">
                 <Icon name="down" :size="11" :stroke="2.4" />
-                <span>{{ sideDownText }}</span>
+                <span class="ellipsis">{{ sideDownText }}</span>
               </span>
-              <span class="side-status-rate up mono">
+              <span class="side-status-rate up">
                 <Icon name="up" :size="11" :stroke="2.4" />
-                <span>{{ sideUpText }}</span>
+                <span class="ellipsis">{{ sideUpText }}</span>
               </span>
             </button>
           </div>

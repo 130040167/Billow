@@ -1,6 +1,6 @@
 import { daysLeft, isInfoNode, parseSubscriptionInfo, usagePercent, type SubscriptionInfo } from './format'
 import { tr } from './i18n'
-import type { NodeGroup, ProfileItem } from './types'
+import type { ProfileItem } from './types'
 
 /** Removes leading provider tags like `【AAA】` or `[VIP]` from pseudo-node info text. */
 export function stripInfoPrefix(name: string): string {
@@ -13,8 +13,8 @@ export function stripInfoPrefix(name: string): string {
  * so the active subscription displays identical quota data across pages.
  */
 export function parseInfoNodeQuota(
-  profile: ProfileItem | null | undefined,
-  catalog: readonly NodeGroup[],
+  profile: Pick<ProfileItem, 'used' | 'total' | 'expire'> | null | undefined,
+  catalog: readonly { nodes: readonly { name: string }[] }[],
 ): SubscriptionInfo | null {
   if (!profile) return null
   if (usagePercent(profile.used, profile.total) != null || profile.expire) return null
@@ -38,7 +38,7 @@ export function parseInfoNodeQuota(
 
 /** End of the plan in Unix seconds, from the subscription header or a parsed info node date. */
 export function resolveProfileExpireSeconds(
-  profile: ProfileItem | null | undefined,
+  profile: Pick<ProfileItem, 'expire'> | null | undefined,
   infoQuota: SubscriptionInfo | null,
 ): number | null {
   if (profile?.expire) return profile.expire

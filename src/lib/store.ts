@@ -1371,12 +1371,14 @@ export function createStore(backend: Backend) {
 
   /** Open ProfilesView and immediately open one of its sub-modals/panels (R3, R8). */
   function openProfilesAction(action: ProfilesActionKind, profileId?: string | null) {
-    profilesActionRequest.value = {
-      id: ++profilesActionSeq,
-      action,
-      profileId: profileId ?? null,
+    const commit = () => {
+      profilesActionRequest.value = {
+        id: ++profilesActionSeq,
+        action,
+        profileId: profileId ?? null,
+      }
     }
-    go('profiles')
+    go('profiles', undefined, { onCommit: commit })
   }
 
   function clearProfilesAction() {
@@ -1385,11 +1387,13 @@ export function createStore(backend: Backend) {
 
   /** Open RulesView and focus/open the rule matcher with optional prefill (R3, R4). */
   function openRulesMatcher(payload?: Omit<RulesMatcherRequest, 'id'>) {
-    rulesMatcherRequest.value = {
-      id: ++rulesMatcherSeq,
-      ...(payload ?? {}),
+    const commit = () => {
+      rulesMatcherRequest.value = {
+        id: ++rulesMatcherSeq,
+        ...(payload ?? {}),
+      }
     }
-    go('rules')
+    go('rules', undefined, { onCommit: commit })
   }
 
   function clearRulesMatcher() {
@@ -1401,13 +1405,15 @@ export function createStore(backend: Backend) {
     tab: 'running' | 'custom',
     options?: { profileId?: string | null; prefill?: RulesVisualPrefill | null },
   ) {
-    rulesActionRequest.value = {
-      id: ++rulesActionSeq,
-      tab,
-      profileId: options?.profileId ?? null,
-      prefill: options?.prefill ?? null,
+    const commit = () => {
+      rulesActionRequest.value = {
+        id: ++rulesActionSeq,
+        tab,
+        profileId: options?.profileId ?? null,
+        prefill: options?.prefill ?? null,
+      }
     }
-    go('rules')
+    go('rules', undefined, { onCommit: commit })
   }
 
   function clearRulesAction() {
@@ -2983,16 +2989,17 @@ export function createStore(backend: Backend) {
 
   function openSettings(tab: SettingsTab, focus?: string) {
     const resolved = resolveSettingsTab(tab, focus)
-    if (!tailscaleFeatureEnabled.value && (resolved === 'tailscale' || (focus != null && TAILSCALE_FOCUS_IDS.has(focus)))) {
-      settingsTab.value = 'general'
-      settingsFocus.value = 'tailscale-feature'
-      toast(tr('请先在「通用 → 功能」开启 Tailscale'), 'info')
-      go('settings')
-      return
+    const commit = () => {
+      if (!tailscaleFeatureEnabled.value && (resolved === 'tailscale' || (focus != null && TAILSCALE_FOCUS_IDS.has(focus)))) {
+        settingsTab.value = 'general'
+        settingsFocus.value = 'tailscale-feature'
+        toast(tr('请先在「通用 → 功能」开启 Tailscale'), 'info')
+        return
+      }
+      settingsTab.value = resolved
+      settingsFocus.value = focus ?? null
     }
-    settingsTab.value = resolved
-    settingsFocus.value = focus ?? null
-    go('settings')
+    go('settings', undefined, { onCommit: commit })
   }
 
   /** Open the viewer on a tab, or on the one the user last read. */
@@ -3052,16 +3059,17 @@ export function createStore(backend: Backend) {
     }
   }
 
-  function go(next: PageId, group?: string, options?: { bypassGuard?: boolean }) {
+  function go(next: PageId, group?: string, options?: { bypassGuard?: boolean; onCommit?: () => void }) {
     const changed = page.value !== next
     if (changed && !options?.bypassGuard && activeLeaveGuard) {
       const guard = activeLeaveGuard
       const allowed = guard(() => {
         activeLeaveGuard = null
-        go(next, group, { bypassGuard: true })
+        go(next, group, { bypassGuard: true, onCommit: options?.onCommit })
       })
       if (!allowed) return
     }
+    options?.onCommit?.()
     // Preserve connectionReturn across nested connections -> rules -> resources/proxies hops (R5).
     const nestedFromRules =
       connectionReturn.value?.targetPage === 'rules' &&

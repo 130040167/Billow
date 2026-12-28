@@ -460,6 +460,7 @@ pre,
 
 .side-foot {
   display: flex;
+  flex: none;
   flex-direction: column;
   gap: 8px;
   margin-top: 6px;
@@ -497,7 +498,7 @@ pre,
   background: var(--text-4);
   transition: background var(--dur-base) var(--ease);
 }
-.side-status.on:not(.bare) .side-status-head::before {
+.side-status.on .side-status-head::before {
   background: var(--accent);
 }
 .side-status.pending .side-status-head::before,
@@ -547,11 +548,12 @@ pre,
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  width: 100%;
+  width: calc(100% + 8px);
   min-width: 0;
-  padding: 2px 4px;
+  padding: 3px 4px;
   margin-inline: -4px;
   border-radius: var(--radius-xs);
+  overflow: hidden;
   color: var(--text-2);
   font-size: var(--type-caption);
   line-height: 1.35;
@@ -562,17 +564,22 @@ pre,
   background: var(--hover);
   color: var(--text);
 }
+.side-status-route {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+}
 .side-status-exit {
-  flex: 1 1 auto;
+  display: block;
   min-width: 0;
   color: var(--text);
   font-weight: 540;
 }
 .side-status-mode {
-  flex: none;
+  display: block;
+  min-width: 0;
   color: var(--text-3);
   font-size: var(--text-xs);
-  white-space: nowrap;
 }
 .side-status-mode.warn {
   color: var(--fair-ink);
@@ -581,15 +588,17 @@ pre,
 .side-status-rates {
   display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: space-between;
+  gap: 6px;
   font-variant-numeric: tabular-nums;
 }
 .side-status-rate {
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  flex: 1 1 0;
   min-width: 0;
-  white-space: nowrap;
+  overflow: hidden;
   color: var(--text-2);
   font-size: var(--text-xs);
 }

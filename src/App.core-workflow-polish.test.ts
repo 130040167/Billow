@@ -949,27 +949,32 @@ describe('Core workflow polish (R5–R6)', () => {
       expect(wrapper.find('.sidebar').classes()).not.toContain('collapsed')
       expect(wrapper.find('[data-testid="sidebar-theme-toggle"]').exists()).toBe(false)
 
-      // The status card says the state and the profile, connected or not; mode and rates stay on Home.
+      // The status card shows state and profile when disconnected, and adds exit, mode/takeover, and live rates once connected (R2).
       const status = () => wrapper.get('[data-testid="side-status"]')
       const profile = store.current.value!.name
       expect(status().text()).toBe(`未连接${profile}`)
       await connect(wrapper)
-      expect(status().text()).toBe(`已连接${profile}`)
+      expect(status().text()).toContain('已连接')
+      expect(status().text()).toContain(profile)
+      expect(wrapper.get('[data-testid="side-status-route"]').text()).toContain('规则')
+      expect(wrapper.get('[data-testid="side-status-rates"]').text()).toMatch(/\/s/)
       expect(status().attributes('title')).toBeUndefined()
       void store.setMode('global')
       await settle(400)
-      expect(status().text()).toBe(`已连接${profile}`)
+      expect(wrapper.get('[data-testid="side-status-route"]').text()).toContain('全局')
 
-      // Collapsed, the tooltip carries the same two facts over the whole card.
+      // Collapsed, the tooltip and accessible label carry the full live digest.
       await wrapper.find('[data-testid="sidebar-toggle"]').trigger('click')
       await flushPromises()
-      expect(status().attributes('title')).toBe(`已连接 · ${profile}`)
-      expect(wrapper.get('[data-testid="side-power"]').attributes('title')).toBe(`已连接 · ${profile}`)
-      expect(wrapper.get('[data-testid="side-power"]').attributes('aria-label')).toBe('断开')
+      const collapsedTitle = status().attributes('title') ?? ''
+      expect(collapsedTitle).toContain(`已连接 · ${profile}`)
+      expect(collapsedTitle).toContain('全局')
+      expect(wrapper.get('[data-testid="side-power"]').attributes('title')).toBe(collapsedTitle)
+      expect(wrapper.get('[data-testid="side-power"]').attributes('aria-label')).toBe(`${collapsedTitle} · 断开`)
 
       locale.value = 'en'
       await flushPromises()
-      expect(status().attributes('title')).toBe(`Connected · ${profile}`)
+      expect(status().attributes('title')).toContain(`Connected · ${profile}`)
     })
 
     it('preserves layerDepth, focus restoration, and Android hardware back across Modal, CommandPalette, Menu, and ContextMenu transitions', async () => {
