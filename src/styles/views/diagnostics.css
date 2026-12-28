@@ -19,11 +19,9 @@
   border-collapse: separate;
   border-spacing: 0;
   overflow: hidden;
-  background: var(--surface);
 }
 .report-table thead th,
 .diag-mono-table thead th {
-  background: var(--table-head);
   border-bottom: 1px solid var(--separator);
 }
 .report-table tbody tr + tr > :is(th, td),
@@ -150,10 +148,6 @@
   padding-block: 6px;
   color: var(--text-2);
 }
-.netcheck-offline .icon {
-  flex: none;
-  color: var(--accent-ink);
-}
 .netcheck-summary strong {
   font-size: var(--type-body);
   font-weight: 660;
@@ -188,12 +182,9 @@
   align-items: flex-start;
   gap: 8px;
 }
-.netcheck-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-self: stretch;
-  justify-content: space-between;
-  gap: 0 16px;
+/* The rest of the actions sits opposite the main one. */
+.netcheck-more {
+  margin-right: auto;
 }
 
 /* Categorized Service Availability Matrix */
@@ -298,6 +289,17 @@
   color: var(--text-3);
 }
 
+/* Rechecking one service shows up on its row; touch screens always see it. */
+@media (hover: hover) {
+  .diag-service-right .icon-btn {
+    opacity: 0;
+  }
+  .diag-service-card:hover .icon-btn,
+  .diag-service-card:focus-within .icon-btn {
+    opacity: 1;
+  }
+}
+
 /* Status Badges */
 .netcheck-badge {
   display: inline-flex;
@@ -328,23 +330,9 @@
   display: flex;
   align-items: flex-start;
   gap: 12px;
-  padding: 14px 16px;
-  border-radius: var(--radius-card);
-  background: var(--surface-2);
+  padding: 4px 0;
   color: var(--text);
   min-width: 0;
-}
-.leak-verdict.running {
-  background: var(--accent-soft);
-}
-.leak-verdict.good {
-  background: var(--good-soft);
-}
-.leak-verdict.fair {
-  background: var(--fair-soft);
-}
-.leak-verdict.poor {
-  background: var(--poor-soft);
 }
 .leak-verdict-icon {
   display: grid;
@@ -410,29 +398,6 @@
   justify-content: space-between;
   gap: 8px;
   min-width: 0;
-}
-.diag-leak-id {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-.diag-leak-icon {
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  color: var(--text-2);
-  flex: none;
-}
-.diag-leak-card.tone-good .diag-leak-icon {
-  color: var(--good-ink);
-}
-.diag-leak-card.tone-fair .diag-leak-icon {
-  color: var(--fair-ink);
-}
-.diag-leak-card.tone-poor .diag-leak-icon {
-  color: var(--poor-ink);
 }
 .diag-leak-name {
   font-weight: 620;
@@ -520,6 +485,18 @@
 .compact .leak-evidence-row {
   grid-template-columns: minmax(0, 1fr);
   gap: 2px;
+}
+
+/* Phones: every control inside a tool or editor dialog is a full touch target. */
+.compact :is(.vr-modal, .snap-modal, .ov-lib, .netcheck, .netcheck-more, .bandwidth, .traffic-stats, .dns-query, .dns-results, .dns-history, .palette-search) .icon-btn {
+  width: var(--touch-min);
+  height: var(--touch-min);
+}
+.compact :is(.vr-modal, .snap-modal, .ov-lib, .netcheck, .bandwidth, .traffic-stats, .dns-query, .dns-results, .dns-history) :is(.btn, .link-btn, .vr-advanced-toggle, .vr-preset-btn, .dns-history-toggle, .ov-card-name):not(.editor *) {
+  min-height: var(--touch-min);
+}
+.compact :is(.bandwidth .bw-batch-chip, .ov-lib .ov-stage-tab, .netcheck .diag-service-chip, .dns-history .dns-history-chip) {
+  min-height: var(--touch-min);
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -105,14 +105,10 @@ function cell(run: ServiceRun, id: string) {
   position: relative;
   overflow-x: auto;
   overscroll-behavior-x: contain;
-  background: var(--surface);
   border: 0;
-  border-radius: var(--radius-control);
 }
 .matrix-scroll table {
-  /* The frame belongs to the viewport so the node column can stay sticky. */
-  border: 0;
-  border-radius: 0;
+  /* Visible, so the node column can stay sticky. */
   overflow: visible;
   font-size: var(--text-xs);
 }
@@ -150,11 +146,9 @@ thead button.active {
   min-width: 128px;
   max-width: 180px;
   padding: 0 10px;
-  background: var(--surface);
+  /* Opaque: the other columns scroll under it. */
+  background: var(--surface-solid);
   text-align: left;
-}
-thead .node {
-  background: var(--table-head);
 }
 tbody .node button {
   display: flex;

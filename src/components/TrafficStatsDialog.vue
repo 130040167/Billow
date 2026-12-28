@@ -6,7 +6,6 @@ import Icon from './Icon.vue'
 import Menu, { type MenuItem } from './Menu.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
-import Toggle from './Toggle.vue'
 import TrafficDetail from './traffic/TrafficDetail.vue'
 import TrafficRanking from './traffic/TrafficRanking.vue'
 import TrafficSummary, { type SummaryChange } from './traffic/TrafficSummary.vue'
@@ -532,7 +531,15 @@ const busy = computed(() => store.trafficStatsBusy.value)
 const canExport = computed(() =>
   Boolean(shown.value && !stale.value && (!insightsStale.value || insightsError.value) && (scopeEntries.value.length || scopeInsights.value)),
 )
+const moreInfo = computed(() => [{ id: 'retention', text: t('settings.traffic.retention', { days: retention.value }) }])
 const moreItems = computed<MenuItem[]>(() => [
+  // The Home card switch lives with the data it shows (R7).
+  ...(insightsOn.value
+    ? [{
+        id: 'home-usage', label: tr('在首页显示今日用量'), checked: Boolean(store.app.value?.home_today_usage),
+        disabled: Boolean(store.busy['pref:todayUsage']), testId: 'traffic-home-usage-toggle',
+      }]
+    : []),
   {
     id: 'export-csv', label: t('traffic.exportCsv'), icon: 'download', disabled: !canExport.value, testId: 'traffic-export-csv',
     groupLabel: tr(insightsStale.value && insightsError.value ? '导出范围：{0}，不含应用与域名' : '导出范围：{0}', { 0: spanLabel(scope.value, shownToday.value) }),
@@ -543,7 +550,8 @@ const moreItems = computed<MenuItem[]>(() => [
 ])
 function onMore(item: MenuItem) {
   moreOpen.value = false
-  if (item.id === 'export-csv') void exportStats('csv')
+  if (item.id === 'home-usage') void store.setHomeTodayUsage(!store.app.value?.home_today_usage)
+  else if (item.id === 'export-csv') void exportStats('csv')
   else if (item.id === 'export-json') void exportStats('json')
   else if (item.id === 'clear-insights') confirmingClear.value = 'insights'
   else if (item.id === 'clear') confirmingClear.value = 'all'
@@ -725,7 +733,7 @@ onBeforeUnmount(() => {
                 <button type="button" class="icon-btn" aria-haspopup="menu" :aria-expanded="moreOpen" :aria-label="tr('更多操作')" :title="tr('更多操作')" data-testid="traffic-more" @click="moreOpen = !moreOpen">
                   <Icon name="more" :size="16" />
                 </button>
-                <Menu :open="moreOpen" :items="moreItems" :label="tr('更多操作')" :anchor="moreAnchor" @select="onMore" @close="moreOpen = false" />
+                <Menu :open="moreOpen" :items="moreItems" :info="moreInfo" :label="tr('更多操作')" :anchor="moreAnchor" @select="onMore" @close="moreOpen = false" />
               </div>
             </div>
           </div>
@@ -764,11 +772,10 @@ onBeforeUnmount(() => {
                 <p v-else class="traffic-no-hours muted small" data-testid="traffic-no-hours">
                   <Icon name="clock" :size="15" /><span>{{ tr('这一天没有小时数据，小时数据只保留最近 7 天') }}</span>
                 </p>
+                <!-- Keeps its line, so choosing a bar does not move the ranking. -->
                 <p v-if="multiDay || hours" class="traffic-chart-hint muted small">
                   <span v-if="focusedHour" data-testid="traffic-hour-note">{{ tr('排行没有小时数据，以下仍为全天') }}</span>
-                  <template v-else-if="hours">{{ tr('点选某一小时，只看该小时的汇总') }}</template>
-                  <button v-else-if="focusDay" type="button" class="link-btn" data-testid="traffic-open-day" @click="openDay">{{ tr('查看这一天的 24 小时') }}</button>
-                  <template v-else>{{ tr('点选某一天，只看当天的汇总与排行') }}</template>
+                  <button v-else-if="multiDay && focusDay" type="button" class="link-btn" data-testid="traffic-open-day" @click="openDay">{{ tr('查看这一天的 24 小时') }}</button>
                 </p>
               </div>
             </div>
@@ -845,18 +852,6 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <!-- The Home card switch lives with the data it shows (R7). -->
-          <div v-if="insightsOn" class="traffic-home small" data-testid="traffic-home-usage-row">
-            <span class="grow min0">{{ tr('在首页显示今日用量') }}</span>
-            <Toggle
-              :model-value="Boolean(store.app.value?.home_today_usage)"
-              :busy="Boolean(store.busy['pref:todayUsage'])"
-              :label="tr('在首页显示今日用量')"
-              data-testid="traffic-home-usage-toggle"
-              @update:model-value="store.setHomeTodayUsage"
-            />
-          </div>
-          <p class="muted small" data-testid="traffic-retention">{{ t('settings.traffic.retention', { days: retention }) }}</p>
         </div>
 
         <TrafficDetail
@@ -927,13 +922,9 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 8px 8px 8px 13px;
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
 }
 
 .traffic-banner.error {
-  background: var(--poor-soft);
   color: var(--poor-ink);
 }
 
@@ -1029,14 +1020,6 @@ onBeforeUnmount(() => {
 .traffic-note > .icon {
   flex: none;
   margin-top: 2px;
-}
-
-.traffic-home {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--separator);
 }
 
 @container traffic (min-width: 600px) {

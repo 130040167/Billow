@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineComponent, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
+import Menu, { type MenuItem } from './Menu.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
 import { useDialogPages } from './bandwidth/pages'
@@ -29,7 +30,7 @@ import {
   verdictText,
   type ServiceRun,
 } from './network-check/services'
-import { tr } from '../lib/i18n'
+import { t, tr } from '../lib/i18n'
 import {
   leakCheckLabel,
   leakEvidenceLabel,
@@ -707,6 +708,40 @@ function close() {
   emit('close')
 }
 
+// ── Everything beside the one main action ──
+const moreOpen = ref(false)
+const moreItems = computed<MenuItem[]>(() => {
+  const list: MenuItem[] = []
+  if (!nodes.value.length && connected.value) {
+    list.push(
+      { id: 'run-all', label: tr('全面体检'), disabled: noServicesSelected.value, reason: tr('请至少选择一项服务'), testId: 'network-check-run-all' },
+      {
+        id: 'exit-ip', label: displayExitIp.value ? tr('刷新出口 IP') : tr('查询出口 IP'),
+        disabled: store.exitIpBusy.value, reason: t('exitIp.querying'), testId: 'network-check-refresh-exit-ip',
+      },
+    )
+  }
+  if (speedTarget.value !== undefined && (tab.value === 'services' || nodes.value.length)) {
+    list.push({ id: 'bandwidth', label: speedTarget.value ? tr('测速该节点') : tr('带宽测速'), testId: 'network-check-bandwidth' })
+  }
+  if (hasReportData.value && !level.value) {
+    list.push({ id: 'copy', label: tr('复制报告'), testId: 'network-check-copy-report' })
+  }
+  return list
+})
+function toggleMore(event: MouseEvent) {
+  // The menu opens towards the free side of the focused control, and WebKit does not focus a clicked button.
+  ;(event.currentTarget as HTMLElement).focus({ preventScroll: true })
+  moreOpen.value = !moreOpen.value
+}
+function onMore(item: MenuItem) {
+  moreOpen.value = false
+  if (item.id === 'run-all') void runAll()
+  else if (item.id === 'exit-ip') void refreshExitIp()
+  else if (item.id === 'bandwidth') openSpeedTest()
+  else if (item.id === 'copy') void copyRedactedReport()
+}
+
 /** Only a target without any result is checked without asking. */
 function startIfEmpty() {
   if (!connected.value || running.value) return
@@ -803,27 +838,16 @@ onBeforeUnmount(() => {
             </template>
             <span v-else-if="leakExitPending && leakRunning" class="muted small">{{ tr('正在获取代理出口位置…') }}</span>
           </div>
-          <button
-            type="button"
-            class="btn ghost sm"
-            :disabled="store.exitIpBusy.value"
-            data-testid="network-check-refresh-exit-ip"
-            @click="refreshExitIp"
-          >
-            <span v-if="store.exitIpBusy.value" class="spinner xs" aria-hidden="true" />
-            {{ displayExitIp ? tr('刷新出口 IP') : tr('查询出口 IP') }}
-          </button>
+          <span v-if="store.exitIpBusy.value" class="spinner xs" role="status" :aria-label="t('exitIp.querying')" />
         </div>
 
         <Segmented v-if="!nodes.length && !hideTabs" v-model="tab" :options="tabs" size="sm" block :label="tr('检测项目')" data-testid="network-check-tabs" />
 
         <div v-if="!connected" class="netcheck-offline" role="status" data-testid="network-check-offline">
-          <Icon name="shield-alert" :size="18" />
           <span class="grow min0">{{ interrupted ? tr('连接已断开，检测已停止，已完成的结果保留在下方') : tr('还没有连接，连接后才能检测') }}</span>
         </div>
 
         <div v-else-if="probeOff" class="netcheck-offline" role="status" data-testid="network-check-probe-off">
-          <Icon name="info" :size="18" />
           <span class="grow min0">{{ tr('检测指定节点需要先开启「允许按节点检测」，重新连接后生效，不会改变当前选择') }}</span>
         </div>
 
@@ -870,14 +894,11 @@ onBeforeUnmount(() => {
             <Icon name="alert" :size="13" />{{ tr(shownError) }}
           </p>
 
-          <div v-if="!level || speedTarget" class="netcheck-picker" data-testid="network-check-service-picker">
-            <div class="netcheck-bar">
-              <button v-if="!level" type="button" class="link-btn small" :aria-expanded="pickerOpen || noServicesSelected" data-page-home data-testid="service-picker-toggle" @click="pickerOpen = !pickerOpen">
-                {{ tr('检测的服务（{0}/{1}）', { 0: selectedServiceIds.length, 1: ALL_SERVICE_IDS.length }) }}
-              </button>
-              <button v-if="speedTarget !== undefined" type="button" class="link-btn small" :disabled="running" data-testid="network-check-bandwidth" @click="openSpeedTest">{{ speedTarget ? tr('测速该节点') : tr('带宽测速') }}</button>
-            </div>
-            <template v-if="!level && (pickerOpen || noServicesSelected)">
+          <div v-if="!level" class="netcheck-picker" data-testid="network-check-service-picker">
+            <button type="button" class="link-btn small" :aria-expanded="pickerOpen || noServicesSelected" data-page-home data-testid="service-picker-toggle" @click="pickerOpen = !pickerOpen">
+              {{ tr('检测的服务（{0}/{1}）', { 0: selectedServiceIds.length, 1: ALL_SERVICE_IDS.length }) }}
+            </button>
+            <template v-if="pickerOpen || noServicesSelected">
               <div class="diag-service-chips">
                 <button
                   v-for="svc in PROBE_SERVICES"
@@ -936,22 +957,17 @@ onBeforeUnmount(() => {
     </div>
 
     <template v-if="level?.kind !== 'pick'" #footer>
-      <button v-if="hasReportData && !running && !level" type="button" class="btn ghost" data-testid="network-check-copy-report" @click="copyRedactedReport">
-        {{ tr('复制报告') }}
-      </button>
-      <button
-        v-if="!nodes.length && connected && !running"
-        type="button"
-        class="btn ghost"
-        :disabled="noServicesSelected"
-        data-testid="network-check-run-all"
-        @click="runAll"
-      >{{ tr('全面体检') }}</button>
+      <div v-if="!running && moreItems.length" class="menu-anchor netcheck-more">
+        <button type="button" class="icon-btn" aria-haspopup="menu" :aria-expanded="moreOpen" :aria-label="tr('更多操作')" :title="tr('更多操作')" data-testid="network-check-more" @click="toggleMore">
+          <Icon name="more" :size="16" />
+        </button>
+        <Menu :open="moreOpen" :items="moreItems" :label="tr('更多操作')" align="start" @select="onMore" @close="moreOpen = false" />
+      </div>
       <button v-if="pickable && !running" type="button" class="btn" :class="level && !probeOff ? 'primary' : 'ghost'" data-testid="network-check-pick" @click="pages.open({ kind: 'pick', node: pickable })">
         {{ tr('选用该节点') }}
       </button>
       <button v-if="running" type="button" class="btn" data-run-button data-testid="network-check-cancel" @click="cancelActive">
-        <Icon name="stop" :size="14" />{{ tr('取消检测') }}
+        {{ tr('取消检测') }}
       </button>
       <button
         v-else-if="connected && probeOff"

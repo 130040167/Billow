@@ -271,6 +271,9 @@ describe('DnsQueryDialog', () => {
     await typeName('host5.example.com')
     await submit()
 
+    // The history folds once there is a result to read.
+    find('[data-testid="dns-history-toggle"]')!.click()
+    await flushPromises()
     const items = [...body().querySelectorAll('[data-testid="dns-history-item"]')]
     expect(items).toHaveLength(20)
     expect(items[0]!.textContent).toContain('host5.example.com')
@@ -360,7 +363,7 @@ describe('DnsQueryDialog', () => {
     await typeName('example.com')
     await submit()
     expect(find('[data-testid="dns-query-result"]')).not.toBeNull()
-    expect(body().querySelectorAll('[data-testid="dns-history-item"]')).toHaveLength(1)
+    expect(find('[data-testid="dns-history-toggle"]')!.getAttribute('aria-expanded')).toBe('false')
 
     // Close and reopen: previous query result and input value must be cleared, history retained.
     await wrapper.setProps({ open: false })
@@ -557,7 +560,12 @@ describe('DnsQueryDialog', () => {
     find('[data-testid="dns-query-mode"] [data-value="compare"]')!.click()
     await flushPromises()
 
+    // The optional upstream stays folded until asked for.
+    expect(find('[data-testid="dns-direct-server"]')).toBeNull()
+    find('[data-testid="dns-direct-server-toggle"]')!.click()
+    await flushPromises()
     const upstreamInput = find('[data-testid="dns-direct-server"]') as HTMLInputElement
+    expect(document.activeElement).toBe(upstreamInput)
     upstreamInput.value = '119.29.29.29:53'
     upstreamInput.dispatchEvent(new Event('input', { bubbles: true }))
 
@@ -574,6 +582,8 @@ describe('DnsQueryDialog', () => {
 
     // Clicking history chip in compare mode re-runs comparison query.
     compare.mockClear()
+    find('[data-testid="dns-history-toggle"]')!.click()
+    await flushPromises()
     find('[data-testid="dns-history-item"]')!.click()
     await flushPromises()
     expect(compare).toHaveBeenCalledTimes(1)
@@ -678,6 +688,8 @@ describe('DnsQueryDialog', () => {
     expect(query.mock.calls.map((call) => call[1])).toEqual(['A', 'AAAA'])
     expect(find('[data-qtype="A"]')!.textContent).toContain('192.0.2.1')
     expect(find('[data-qtype="AAAA"] [data-testid="dns-query-error"]')!.textContent).toContain('timed out')
+    find('[data-testid="dns-history-toggle"]')!.click()
+    await flushPromises()
     expect(find('[data-testid="dns-history-item"]')!.textContent).toContain('A + AAAA')
   })
 

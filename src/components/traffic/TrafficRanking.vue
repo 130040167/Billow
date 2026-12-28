@@ -277,8 +277,6 @@ defineExpose({ focusRow })
 
 .traffic-table {
   border: 0;
-  border-radius: var(--radius-control);
-  background: var(--surface);
   overflow: hidden;
 }
 
@@ -471,7 +469,6 @@ button.traffic-label-text:focus-visible {
 
   .traffic-table th {
     padding: 8px 10px;
-    background: var(--table-head);
     border-bottom: 1px solid var(--separator);
     color: var(--text-3);
     font-size: var(--text-xs);

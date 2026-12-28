@@ -679,15 +679,12 @@ async function copyYaml() {
         </dl>
       </section>
 
-      <div
+      <p
         v-if="detail && detail.stripped_keys.length"
-        class="banner info small"
+        class="muted small node-share-note"
         role="status"
         data-testid="node-detail-stripped"
-      >
-        <Icon name="info" :size="15" />
-        <span>{{ tr('剥离了非 URI 扩展字段：{0}', { 0: detail.stripped_keys.join(', ') }) }}</span>
-      </div>
+      >{{ tr('剥离了非 URI 扩展字段：{0}', { 0: detail.stripped_keys.join(', ') }) }}</p>
 
       <template v-if="share.uri">
         <div class="node-share-qr-wrap" data-testid="node-share-qr">
@@ -710,7 +707,7 @@ async function copyYaml() {
               data-testid="node-share-save-qr"
               @click="saveQrImage"
             >
-              <Icon name="download" :size="13" />{{ tr('保存二维码') }}
+              {{ tr('保存二维码') }}
             </button>
             <button
               type="button"
@@ -719,15 +716,12 @@ async function copyYaml() {
               data-testid="node-share-copy-qr"
               @click="copyQrImage"
             >
-              <Icon name="copy" :size="13" />{{ tr('复制二维码') }}
+              {{ tr('复制二维码') }}
             </button>
           </div>
         </div>
 
-        <div v-if="isChainedNode" class="banner info small" role="status" data-testid="node-share-chain-note">
-          <Icon name="info" :size="15" />
-          <span>{{ tr('标准分享链接与二维码仅包含节点本身参数，不含前置链式代理设置。') }}</span>
-        </div>
+        <p v-if="isChainedNode" class="muted small node-share-note" role="status" data-testid="node-share-chain-note">{{ tr('标准分享链接与二维码仅包含节点本身参数，不含前置链式代理设置。') }}</p>
 
         <div class="field">
           <div class="field-label-row">
@@ -795,7 +789,6 @@ async function copyYaml() {
         data-testid="node-share-copy-yaml"
         @click="copyYaml"
       >
-        <Icon name="copy" :size="14" />
         {{ t('customNodes.share.copyYaml') }}
       </button>
       <button
@@ -805,7 +798,6 @@ async function copyYaml() {
         data-testid="node-share-copy-uri"
         @click="copyUri"
       >
-        <Icon name="copy" :size="14" />
         {{ t('customNodes.share.copyUri') }}
       </button>
     </template>
@@ -856,6 +848,11 @@ async function copyYaml() {
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.node-share-note {
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .node-share-secret-bar {

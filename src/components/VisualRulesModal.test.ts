@@ -27,6 +27,12 @@ async function click(selector: string) {
   await flushPromises()
 }
 
+/** Less frequent actions sit in the ··· menu once there are rules. */
+async function more(id: string) {
+  await click('[data-testid="visual-rules-more"]')
+  await click(`[data-testid="${id}"]`)
+}
+
 async function setInput(selector: string, value: string) {
   const input = find<HTMLInputElement | HTMLTextAreaElement>(selector)
   input.value = value
@@ -178,9 +184,15 @@ describe('VisualRulesModal redesign (R4)', () => {
     await click('[data-testid="visual-rules-add-toggle"]')
     expect(document.querySelector('[data-testid="visual-rule-form"]')).not.toBeNull()
 
-    // Opening batch closes form
-    await click('[data-testid="visual-rules-batch-toggle"]')
+    // A panel takes the toolbar's place and its back button brings it back
+    expect(document.querySelector('[data-testid="visual-rules-toolbar"]')).toBeNull()
+    expect(document.activeElement).toBe(find('[data-testid="visual-rule-value"]'))
+    await click('[data-testid="visual-rule-cancel-edit"]')
     expect(document.querySelector('[data-testid="visual-rule-form"]')).toBeNull()
+    expect(document.activeElement).toBe(find('[data-testid="visual-rules-add-toggle"]'))
+
+    await more('visual-rules-batch-toggle')
+    expect(document.querySelector('[data-testid="visual-rules-toolbar"]')).toBeNull()
     expect(document.querySelector('[data-testid="visual-rules-batch-panel"]')).not.toBeNull()
 
     await setInput(
@@ -205,10 +217,10 @@ describe('VisualRulesModal redesign (R4)', () => {
     expect(document.querySelector('[data-testid="visual-rules-batch-panel"]')).toBeNull()
     expect(document.querySelectorAll('[data-testid^="visual-rule-row-"]')).toHaveLength(4)
 
-    // Opening presets closes any other panel; opening preview closes presets
-    await click('[data-testid="visual-rules-presets-toggle"]')
+    await more('visual-rules-presets-toggle')
     expect(document.querySelector('[data-testid="visual-rules-presets-panel"]')).not.toBeNull()
-    await click('[data-testid="visual-rules-preview-toggle"]')
+    await click('[data-testid="visual-rules-presets-panel"] [data-panel-back]')
+    await more('visual-rules-preview-toggle')
     expect(document.querySelector('[data-testid="visual-rules-presets-panel"]')).toBeNull()
     expect(document.querySelector('[data-testid="visual-rules-preview-panel"]')).not.toBeNull()
   })
@@ -260,13 +272,16 @@ describe('VisualRulesModal redesign (R4)', () => {
     expect(document.querySelectorAll('[data-testid^="visual-rule-row-"]')).toHaveLength(1)
     expect(find('[data-testid="visual-rule-row-1"]').textContent).toContain('192.168.0.0/16')
 
-    // Reset filters
+    // Filters stay folded until asked for
+    expect(document.querySelector('[data-testid="visual-rules-filter-bar"]')).toBeNull()
+    await click('[data-testid="visual-rules-filter-toggle"]')
     await click('[data-testid="visual-rules-reset-filters"]')
     expect(document.querySelectorAll('[data-testid^="visual-rule-row-"]')).toHaveLength(3)
 
     // Filter by status (disabled)
     await click('[data-testid="visual-rules-status-filter"]')
     await click('[role="option"][data-option-value="disabled"]')
+    expect(find('[data-testid="visual-rules-filter-toggle"]').textContent).toContain('1')
     expect(document.querySelectorAll('[data-testid^="visual-rule-row-"]')).toHaveLength(1)
     await click('[data-testid="visual-rules-reset-filters"]')
 
@@ -277,7 +292,7 @@ describe('VisualRulesModal redesign (R4)', () => {
     await click('[data-testid="visual-rules-reset-filters"]')
 
     // Multi-select bulk actions: select all -> disable -> enable -> change policy -> delete one
-    await click('[data-testid="visual-rules-select-mode"]')
+    await more('visual-rules-select-mode')
     expect(find('[data-testid="visual-rules-bulk-bar"]')).toBeTruthy()
     await click('[data-testid="visual-rules-select-all"]')
     expect(find('[data-testid="visual-rules-bulk-bar"]').textContent).toContain('已选 3 条')
@@ -299,6 +314,8 @@ describe('VisualRulesModal redesign (R4)', () => {
     await click('[data-testid="visual-rule-select-0"]')
     await click('[data-testid="visual-rules-bulk-delete"]')
     expect(document.querySelectorAll('[data-testid^="visual-rule-row-"]')).toHaveLength(2)
+    await click('[data-testid="visual-rules-select-done"]')
+    expect(document.querySelector('[data-testid="visual-rules-bulk-bar"]')).toBeNull()
   })
 
   it('provides inline missing-policy quick-fix and renders grouped prepend / before_match preview', async () => {
@@ -339,7 +356,7 @@ describe('VisualRulesModal redesign (R4)', () => {
     expect(document.querySelector('[data-testid="visual-rules-missing-warning"]')).toBeNull()
 
     // Open preview -> both prepend and before_match sections render separately
-    await click('[data-testid="visual-rules-preview-toggle"]')
+    await more('visual-rules-preview-toggle')
     await vi.waitFor(() => {
       expect(document.querySelector('[data-testid="visual-rules-preview-prepend"]')).not.toBeNull()
       expect(document.querySelector('[data-testid="visual-rules-preview-before-match"]')).not.toBeNull()
@@ -370,6 +387,7 @@ describe('VisualRulesModal redesign (R4)', () => {
 
     const modalEl = find('[data-testid="visual-rules-modal"]')
     expect(modalEl.textContent).not.toMatch(/[\u3400-\u9fff]/)
+    await click('[data-testid="visual-rules-filter-toggle"]')
     expect(find('[data-testid="visual-rules-scope-filter"]').classList.contains('scrollable')).toBe(true)
 
     await click('[data-testid="visual-rules-add-toggle"]')
@@ -386,7 +404,8 @@ describe('VisualRulesModal redesign (R4)', () => {
     expect(document.body.textContent).not.toMatch(/[\u3400-\u9fff]/)
     await click('[role="option"][data-option-value="DOMAIN-SUFFIX"]')
 
-    await click('[data-testid="visual-rules-batch-toggle"]')
+    await click('[data-testid="visual-rule-cancel-edit"]')
+    await more('visual-rules-batch-toggle')
     expect(find('[data-testid="visual-rules-batch-scope"]').classList.contains('scrollable')).toBe(true)
     expect(find('[data-testid="visual-rules-batch-position"]').classList.contains('scrollable')).toBe(true)
   })
@@ -472,19 +491,34 @@ describe('VisualRulesModal redesign (R4)', () => {
     await click('[data-testid="visual-rule-cancel-edit"]')
 
     // Bulk enable skips same-scope duplicate conflict and surfaces inline error
-    await click('[data-testid="visual-rules-select-mode"]')
+    await more('visual-rules-select-mode')
     await click('[data-testid="visual-rule-select-1"]')
     await click('[data-testid="visual-rules-bulk-enable"]')
     expect(find('[data-testid="visual-rule-error"]').textContent).toContain('重复规则')
     expect(document.querySelector('[data-testid="visual-rule-row-1"]')?.classList.contains('disabled')).toBe(true)
 
     // Make an unsaved edit and attempt to close -> discard confirmation modal intercepts
-    await click('[data-testid="visual-rules-presets-toggle"]')
+    await click('[data-testid="visual-rules-select-done"]')
+    await more('visual-rules-presets-toggle')
     await click('[data-testid="visual-rule-preset-cn-ip-direct"]')
     find<HTMLButtonElement>('.modal-head .icon-btn').click()
     await flushPromises()
     expect(document.querySelector('[data-testid="discard-visual-rules"]')).not.toBeNull()
     await click('[data-testid="discard-visual-rules"]')
     expect(wrapper.emitted('close')).toBeTruthy()
+  })
+
+  it('keeps the note folded with the other options until there is one, and unfolds it when editing', async () => {
+    await mountModal()
+    await click('[data-testid="visual-rules-add-toggle"]')
+    expect(document.querySelector('[data-testid="visual-rule-note"]')).toBeNull()
+    await setInput('[data-testid="visual-rule-value"]', 'office.example')
+    await click('[data-testid="visual-rule-advanced-toggle"]')
+    await setInput('[data-testid="visual-rule-note"]', 'Office')
+    await click('[data-testid="visual-rule-add"]')
+    await click('[data-testid="visual-rule-edit-0"]')
+    expect(find<HTMLInputElement>('[data-testid="visual-rule-note"]').value).toBe('Office')
+    // Never two filled buttons: the footer saves, the panel only adds.
+    expect(document.querySelectorAll('.modal .btn.primary')).toHaveLength(1)
   })
 })

@@ -57,7 +57,7 @@ function choose(entry: BandwidthHistoryEntry) {
 
 <template>
   <section class="history" :aria-label="tr('历史记录')" data-testid="bandwidth-history">
-    <PageHead :title="tr('历史记录')" :subtitle="tr('仅存于本机，最多 50 条')" @back="emit('back')">
+    <PageHead :title="tr('历史记录')" @back="emit('back')">
       <button
         v-if="entries.length > 1"
         type="button"

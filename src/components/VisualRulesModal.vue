@@ -111,12 +111,6 @@ const targetProfile = computed(() =>
   targetProfileId.value ? profiles.value.find((p) => p.id === targetProfileId.value) ?? null : null,
 )
 
-const modalSubtitle = computed(() =>
-  targetProfile.value
-    ? tr('管理全局与「{0}」分流规则', { 0: targetProfile.value.name })
-    : tr('管理全局分流规则'),
-)
-
 // Core state
 const draftRules = ref<VisualRule[]>([])
 const initialSnapshot = ref('')
@@ -138,6 +132,11 @@ const searchQuery = ref('')
 const scopeFilter = ref<ScopeFilter>('all')
 const statusFilter = ref<StatusFilter>('all')
 const policyFilter = ref('')
+
+const filterOpen = ref(false)
+const filterCount = computed(
+  () => [scopeFilter.value !== 'all', statusFilter.value !== 'all', Boolean(policyFilter.value)].filter(Boolean).length,
+)
 
 // Selection & bulk actions state
 const selectionMode = ref(false)
@@ -379,6 +378,7 @@ const advancedSummary = computed(() => {
   if (visualRuleSupportsNoResolve(formType.value) && formNoResolve.value) {
     parts.push('no-resolve')
   }
+  if (formNote.value.trim()) parts.push(tr('有备注'))
   return parts.join(' · ')
 })
 
@@ -614,6 +614,47 @@ async function togglePreview() {
   setPanel('preview')
 }
 
+/** What is needed less often than adding and searching. */
+const moreOpen = ref(false)
+const moreItems = computed<MenuItem[]>(() => [
+  { id: 'batch', label: tr('批量导入'), testId: 'visual-rules-batch-toggle' },
+  { id: 'presets', label: tr('常用模板'), testId: 'visual-rules-presets-toggle' },
+  { id: 'preview', label: tr('预览规则'), testId: 'visual-rules-preview-toggle' },
+  { id: 'select', label: tr('批量管理'), testId: 'visual-rules-select-mode' },
+  ...(visualRuleProviders.value.length
+    ? []
+    : [{ id: 'providers', label: tr('规则集与精选规则包'), divider: true, testId: 'visual-rules-manage-providers' }]),
+])
+function onMore(item: MenuItem) {
+  moreOpen.value = false
+  if (item.id === 'batch') toggleBatch()
+  else if (item.id === 'presets') togglePresets()
+  else if (item.id === 'preview') void togglePreview()
+  else if (item.id === 'select') toggleSelectionMode()
+  else if (item.id === 'providers') openResourcesForProviders()
+}
+
+function showWarnings() {
+  statusFilter.value = 'warning'
+  filterOpen.value = true
+}
+
+/** A panel takes the place of the toolbar: the focus follows it in and goes back to where it came from. */
+const root = ref<HTMLElement | null>(null)
+let panelOrigin: HTMLElement | null = null
+watch(activePanel, async (next, previous) => {
+  if (previous === 'none') panelOrigin = document.activeElement as HTMLElement | null
+  await nextTick()
+  if (!props.open) return
+  const find = (selector: string) => root.value?.querySelector<HTMLElement>(selector)
+  const touch = window.matchMedia?.('(pointer: coarse)').matches === true
+  const origin = panelOrigin?.isConnected && root.value?.contains(panelOrigin) ? panelOrigin : null
+  const target = next === 'none'
+    ? origin ?? find('[data-testid="visual-rules-add-toggle"]')
+    : (next === 'form' && !touch ? find('[data-testid="visual-rule-value"]') : null) ?? find('[data-panel-back]')
+  target?.focus({ preventScroll: next === 'none' })
+})
+
 // ── Grouped rule type picker logic ──────────────────────────────────────────
 
 function updateTypePopoverPosition() {
@@ -743,6 +784,7 @@ function applyPrefill(prefill: VisualRulePrefill | null | undefined) {
   }
   if (prefill.note !== undefined) {
     formNote.value = prefill.note
+    advancedOpen.value = Boolean(prefill.note)
   }
 }
 
@@ -766,6 +808,8 @@ watch(
     }))
     initialSnapshot.value = serializeRules(draftRules.value)
     resetFilters()
+    filterOpen.value = false
+    moreOpen.value = false
     activePanel.value = 'none'
     selectionMode.value = false
     selectedIds.value = new Set()
@@ -896,6 +940,7 @@ function submitRuleForm() {
   if (prepared.error || !prepared.rule) {
     formError.value = prepared.error?.message ?? tr('规则格式无效')
     formErrorField.value = prepared.error?.field ?? 'general'
+    if (formErrorField.value === 'note') advancedOpen.value = true
     return
   }
 
@@ -934,7 +979,7 @@ function startEditRule(ruleId: string) {
   formNoResolve.value = target.no_resolve
   formPosition.value = target.position === 'before_match' ? 'before_match' : 'prepend'
   formNote.value = target.note
-  advancedOpen.value = target.scope.kind === 'profile' || target.position === 'before_match'
+  advancedOpen.value = target.scope.kind === 'profile' || target.position === 'before_match' || Boolean(target.note)
   activePanel.value = 'form'
 }
 
@@ -1077,7 +1122,9 @@ function bulkDeleteSelected() {
 // ── Row menu & drag reorder ─────────────────────────────────────────────────
 
 function ruleMenuItems(index: number): MenuItem[] {
-  const items: MenuItem[] = []
+  const items: MenuItem[] = props.compact
+    ? [{ id: 'edit', label: tr('编辑'), icon: 'edit', testId: `visual-rule-edit-${index}` }]
+    : []
   if (canReorderVisible.value) {
     items.push(
       {
@@ -1108,7 +1155,8 @@ function ruleMenuItems(index: number): MenuItem[] {
 
 function onRuleMenuSelect(rule: VisualRule, index: number, menuItem: MenuItem) {
   openRuleMenuId.value = null
-  if (menuItem.id === 'up') moveRule(index, -1)
+  if (menuItem.id === 'edit') startEditRule(rule.id)
+  else if (menuItem.id === 'up') moveRule(index, -1)
   else if (menuItem.id === 'down') moveRule(index, 1)
   else if (menuItem.id === 'delete') removeRule(rule.id)
 }
@@ -1253,7 +1301,7 @@ function applyTemplate(tpl: QuickTemplate) {
     return
   }
   draftRules.value = [...additions, ...draftRules.value]
-  if (previewOpen.value) void runPreview()
+  activePanel.value = 'none'
 }
 
 // ── Preview & Save ──────────────────────────────────────────────────────────
@@ -1341,14 +1389,13 @@ async function saveAll() {
     :wide="!emptyState"
     :detent="emptyState ? 'auto' : 'tall'"
     :title="tr('可视化分流规则')"
-    :subtitle="modalSubtitle"
     :before-close="beforeClose"
     @close="emit('close')"
   >
-    <div class="vr-modal stack" data-testid="visual-rules-modal">
+    <div ref="root" class="vr-modal stack" data-testid="visual-rules-modal">
       <!-- Missing target policy banner -->
       <div
-        v-if="missingTargetCount > 0"
+        v-if="missingTargetCount > 0 && activePanel === 'none'"
         class="banner warn small vr-missing-banner"
         role="status"
         data-testid="visual-rules-missing-warning"
@@ -1362,14 +1409,14 @@ async function saveAll() {
           type="button"
           class="link-btn small"
           data-testid="visual-rules-filter-warnings"
-          @click="statusFilter = 'warning'"
+          @click="showWarnings"
         >
           {{ tr('仅看异常') }}
         </button>
       </div>
 
-      <!-- Primary Toolbar: search + quiet panel triggers + single primary CTA -->
-      <div class="vr-toolbar" :class="{ 'vr-start': emptyState }" data-testid="visual-rules-toolbar">
+      <!-- Search, filter, add and everything else; a panel takes its place. -->
+      <div v-if="activePanel === 'none'" class="vr-toolbar" :class="{ 'vr-start': emptyState }" data-testid="visual-rules-toolbar">
         <strong v-if="emptyState" data-testid="visual-rules-empty">{{ tr('还没有可视化分流规则') }}</strong>
         <div v-if="draftRules.length" class="search vr-search">
           <Icon name="search" :size="14" />
@@ -1393,55 +1440,48 @@ async function saveAll() {
 
         <div class="vr-toolbar-actions">
           <button
-            type="button"
-            class="btn sm"
-            :class="{ 'ghost active': formOpen, primary: emptyState && !canSave }"
-            :aria-expanded="formOpen"
-            data-testid="visual-rules-add-toggle"
-            @click="openNewRuleForm"
-          >
-            <Icon name="plus" :size="14" />
-            <span>{{ tr('添加规则') }}</span>
-          </button>
-          <button
-            type="button"
-            class="btn ghost sm"
-            :class="{ active: batchOpen }"
-            :aria-expanded="batchOpen"
-            data-testid="visual-rules-batch-toggle"
-            @click="toggleBatch"
-          >
-            <Icon name="clipboard" :size="14" />
-            <span>{{ tr('批量导入') }}</span>
-          </button>
-          <button
-            type="button"
-            class="btn ghost sm"
-            :class="{ active: presetsOpen }"
-            :aria-expanded="presetsOpen"
-            data-testid="visual-rules-presets-toggle"
-            @click="togglePresets"
-          >
-            <Icon name="sparkles" :size="14" />
-            <span>{{ tr('常用模板') }}</span>
-          </button>
-          <button
             v-if="draftRules.length"
             type="button"
             class="btn ghost sm"
-            :class="{ active: previewOpen }"
-            :aria-expanded="previewOpen"
-            data-testid="visual-rules-preview-toggle"
-            @click="togglePreview"
+            :class="{ active: filterOpen || filterCount }"
+            :aria-expanded="filterOpen"
+            data-testid="visual-rules-filter-toggle"
+            @click="filterOpen = !filterOpen"
           >
-            <Icon name="code" :size="14" />
-            <span>{{ previewOpen ? tr('收起预览') : tr('预览规则') }}</span>
+            {{ filterCount ? tr('筛选（{0}）', { 0: filterCount }) : tr('筛选') }}
           </button>
+          <button
+            type="button"
+            class="btn sm"
+            :class="{ primary: emptyState && !canSave }"
+            data-testid="visual-rules-add-toggle"
+            @click="openNewRuleForm"
+          >
+            {{ tr('添加规则') }}
+          </button>
+          <template v-if="emptyState">
+            <button type="button" class="btn ghost sm" data-testid="visual-rules-batch-toggle" @click="toggleBatch">{{ tr('批量导入') }}</button>
+            <button type="button" class="btn ghost sm" data-testid="visual-rules-presets-toggle" @click="togglePresets">{{ tr('常用模板') }}</button>
+          </template>
+          <div v-else class="menu-anchor">
+            <button
+              type="button"
+              class="icon-btn sm menu-trigger"
+              :aria-label="tr('更多操作')"
+              :title="tr('更多操作')"
+              aria-haspopup="menu"
+              :aria-expanded="moreOpen"
+              data-testid="visual-rules-more"
+              @click="moreOpen = !moreOpen"
+            >
+              <Icon name="more" :size="15" />
+            </button>
+            <Menu :open="moreOpen" :items="moreItems" :label="tr('更多操作')" @select="onMore" @close="moreOpen = false" />
+          </div>
         </div>
       </div>
 
-      <!-- Secondary Filter & Selection Bar -->
-      <div v-if="draftRules.length > 0" class="vr-filter-bar" data-testid="visual-rules-filter-bar">
+      <div v-if="activePanel === 'none' && filterOpen && draftRules.length > 0" class="vr-filter-bar" data-testid="visual-rules-filter-bar">
         <Segmented
           v-model="scopeFilter"
           :options="SCOPE_FILTER_OPTIONS"
@@ -1489,16 +1529,6 @@ async function saveAll() {
         <span v-if="hasActiveFilters" class="muted small vr-match-count">
           {{ tr('显示 {0} / {1}', { 0: visibleRules.length, 1: draftRules.length }) }}
         </span>
-        <button
-          type="button"
-          class="btn ghost sm"
-          :class="{ active: selectionMode }"
-          data-testid="visual-rules-select-mode"
-          @click="toggleSelectionMode"
-        >
-          <Icon name="check-circle" :size="14" />
-          <span>{{ selectionMode ? tr('完成多选') : tr('批量管理') }}</span>
-        </button>
       </div>
 
       <!-- Contextual error outside form -->
@@ -1516,15 +1546,10 @@ async function saveAll() {
         @submit.prevent="submitRuleForm"
       >
         <div class="vr-panel-head">
-          <strong class="small">{{ editingRuleId !== null ? tr('编辑分流规则') : tr('添加分流规则') }}</strong>
-          <button
-            type="button"
-            class="icon-btn xs"
-            :aria-label="tr('关闭')"
-            @click="closeRuleForm"
-          >
-            <Icon name="x" :size="13" />
+          <button type="button" class="icon-btn sm" :aria-label="tr('返回')" :title="tr('返回')" data-panel-back data-testid="visual-rule-cancel-edit" @click="closeRuleForm">
+            <Icon name="chevron-left" :size="16" />
           </button>
+          <h3>{{ editingRuleId !== null ? tr('编辑分流规则') : tr('添加分流规则') }}</h3>
         </div>
 
         <div class="vr-form-primary-grid">
@@ -1572,7 +1597,6 @@ async function saveAll() {
           role="status"
           data-testid="visual-rule-smart-hint"
         >
-          <Icon name="sparkles" :size="14" />
           <span class="small grow">{{ smartSuggestion.reason }}</span>
           <button
             type="button"
@@ -1584,64 +1608,39 @@ async function saveAll() {
           </button>
         </div>
 
-        <div class="vr-form-secondary-grid">
-          <!-- Target Policy -->
-          <div class="field">
-            <div class="field-label-row">
-              <span>{{ tr('目标策略') }}</span>
-              <button
-                v-if="formPolicyManual"
-                type="button"
-                class="link-btn small"
-                @click="formPolicyManual = false"
-              >
-                {{ tr('从列表选择') }}
-              </button>
-            </div>
-            <SelectField
-              v-if="!formPolicyManual"
-              :model-value="formPolicy"
-              :options="policyOptions"
-              :sheet="compact"
-              :label="tr('目标策略')"
-              class="field-select"
-              data-testid="visual-rule-policy"
-              @update:model-value="onPolicySelect"
-            />
-            <input
-              v-else
-              v-model="formPolicy"
-              type="text"
-              spellcheck="false"
-              :placeholder="tr('例如：节点选择 或 DIRECT')"
-              :aria-invalid="formErrorField === 'policy' ? 'true' : undefined"
-              data-testid="visual-rule-policy-manual"
-              @input="formError = null; formErrorField = null"
-            />
+        <!-- Target Policy -->
+        <div class="field">
+          <div class="field-label-row">
+            <span>{{ tr('目标策略') }}</span>
+            <button
+              v-if="formPolicyManual"
+              type="button"
+              class="link-btn small"
+              @click="formPolicyManual = false"
+            >
+              {{ tr('从列表选择') }}
+            </button>
           </div>
-
-          <!-- Note (aligned to backend 120-char limit) -->
-          <label class="field">
-            <div class="field-label-row">
-              <span>{{ tr('备注（可选）') }}</span>
-              <span
-                v-if="noteCharCount >= 90"
-                class="muted small mono"
-                :class="{ 'vr-note-over': noteCharCount > VISUAL_RULE_MAX_NOTE_LENGTH }"
-              >
-                {{ noteCharCount }}/{{ VISUAL_RULE_MAX_NOTE_LENGTH }}
-              </span>
-            </div>
-            <input
-              v-model="formNote"
-              type="text"
-              :maxlength="VISUAL_RULE_MAX_NOTE_LENGTH"
-              :placeholder="tr('便于记录规则用途')"
-              :aria-invalid="formErrorField === 'note' ? 'true' : undefined"
-              data-testid="visual-rule-note"
-              @input="formError = null; formErrorField = null"
-            />
-          </label>
+          <SelectField
+            v-if="!formPolicyManual"
+            :model-value="formPolicy"
+            :options="policyOptions"
+            :sheet="compact"
+            :label="tr('目标策略')"
+            class="field-select"
+            data-testid="visual-rule-policy"
+            @update:model-value="onPolicySelect"
+          />
+          <input
+            v-else
+            v-model="formPolicy"
+            type="text"
+            spellcheck="false"
+            :placeholder="tr('例如：节点选择 或 DIRECT')"
+            :aria-invalid="formErrorField === 'policy' ? 'true' : undefined"
+            data-testid="visual-rule-policy-manual"
+            @input="formError = null; formErrorField = null"
+          />
         </div>
 
         <!-- Progressive Disclosure: Advanced Options -->
@@ -1655,7 +1654,7 @@ async function saveAll() {
           >
             <Icon :name="advancedOpen ? 'chevron-down' : 'chevron-right'" :size="14" />
             <span>{{ tr('高级选项') }}</span>
-            <span v-if="advancedSummary" class="vr-advanced-summary muted small">{{ advancedSummary }}</span>
+            <span v-if="!advancedOpen && advancedSummary" class="vr-advanced-summary muted small">{{ advancedSummary }}</span>
           </button>
 
           <div
@@ -1663,6 +1662,28 @@ async function saveAll() {
             class="vr-advanced-panel stack-sm"
             data-testid="visual-rule-advanced-panel"
           >
+            <!-- Note (aligned to backend 120-char limit) -->
+            <label class="field">
+              <div class="field-label-row">
+                <span>{{ tr('备注') }}</span>
+                <span
+                  v-if="noteCharCount >= 90"
+                  class="muted small mono"
+                  :class="{ 'vr-note-over': noteCharCount > VISUAL_RULE_MAX_NOTE_LENGTH }"
+                >
+                  {{ noteCharCount }}/{{ VISUAL_RULE_MAX_NOTE_LENGTH }}
+                </span>
+              </div>
+              <input
+                v-model="formNote"
+                type="text"
+                :maxlength="VISUAL_RULE_MAX_NOTE_LENGTH"
+                :placeholder="tr('便于记录规则用途')"
+                :aria-invalid="formErrorField === 'note' ? 'true' : undefined"
+                data-testid="visual-rule-note"
+                @input="formError = null; formErrorField = null"
+              />
+            </label>
             <div v-if="FORM_SCOPE_OPTIONS.length > 1" class="vr-adv-row">
               <span class="small muted vr-adv-label">{{ tr('生效范围') }}</span>
               <Segmented
@@ -1721,19 +1742,10 @@ async function saveAll() {
 
         <div class="vr-form-foot">
           <button
-            type="button"
-            class="btn ghost sm"
-            data-testid="visual-rule-cancel-edit"
-            @click="closeRuleForm"
-          >
-            {{ editingRuleId !== null ? tr('取消编辑') : tr('取消') }}
-          </button>
-          <button
             type="submit"
             class="btn sm"
             data-testid="visual-rule-add"
           >
-            <Icon :name="editingRuleId !== null ? 'check' : 'plus'" :size="14" />
             {{ editingRuleId !== null ? tr('更新规则') : tr('添加到列表') }}
           </button>
         </div>
@@ -1742,10 +1754,10 @@ async function saveAll() {
       <!-- Mutually Exclusive Panel 2: Batch Paste Import -->
       <section v-if="batchOpen" class="vr-panel stack-sm" data-testid="visual-rules-batch-panel">
         <div class="vr-panel-head">
-          <strong class="small">{{ tr('批量粘贴导入') }}</strong>
-          <button type="button" class="icon-btn xs" :aria-label="tr('关闭')" @click="activePanel = 'none'">
-            <Icon name="x" :size="13" />
+          <button type="button" class="icon-btn sm" :aria-label="tr('返回')" :title="tr('返回')" data-panel-back @click="activePanel = 'none'">
+            <Icon name="chevron-left" :size="16" />
           </button>
+          <h3>{{ tr('批量导入') }}</h3>
         </div>
         <p class="muted small vr-panel-hint">
           {{ tr('每行一条：支持域名、网址、IP/CIDR、ASN 或标准规则（TYPE,VALUE,POLICY[,no-resolve]），# 开头视为注释。') }}
@@ -1860,7 +1872,6 @@ async function saveAll() {
             data-testid="visual-rules-batch-submit"
             @click="submitBatchImport"
           >
-            <Icon name="plus" :size="14" />
             {{ tr('导入 {0} 条规则', { 0: batchParseResult.items.length }) }}
           </button>
         </div>
@@ -1869,15 +1880,10 @@ async function saveAll() {
       <!-- Mutually Exclusive Panel 3: Offline-safe Quick Presets -->
       <section v-if="presetsOpen" class="vr-panel stack-sm" data-testid="visual-rules-presets-panel">
         <div class="vr-panel-head">
-          <strong class="small">{{ tr('常用模板') }}</strong>
-          <button
-            type="button"
-            class="icon-btn xs"
-            :aria-label="tr('关闭')"
-            @click="activePanel = 'none'"
-          >
-            <Icon name="x" :size="13" />
+          <button type="button" class="icon-btn sm" :aria-label="tr('返回')" :title="tr('返回')" data-panel-back @click="activePanel = 'none'">
+            <Icon name="chevron-left" :size="16" />
           </button>
+          <h3>{{ tr('常用模板') }}</h3>
         </div>
         <div class="vr-preset-grid">
           <button
@@ -1888,10 +1894,7 @@ async function saveAll() {
             :data-testid="`visual-rule-preset-${tpl.id}`"
             @click="applyTemplate(tpl)"
           >
-            <span class="vr-preset-main">
-              <Icon name="plus" :size="13" />
-              <span>{{ tpl.label }}</span>
-            </span>
+            <span class="vr-preset-main">{{ tpl.label }}</span>
             <span class="vr-preset-meta mono small">
               → {{ tpl.targetLabel }}
             </span>
@@ -1905,28 +1908,19 @@ async function saveAll() {
 
       <!-- Mutually Exclusive Panel 4: Grouped Standard Rules Preview -->
       <section v-if="previewOpen" class="vr-panel stack-sm" data-testid="visual-rules-preview-panel">
-        <header class="vr-panel-head">
-          <strong class="small">{{ tr('生成的标准分流规则 ({0} 条)', { 0: groupedPreview.totalLines }) }}</strong>
-          <div class="vr-preview-head-actions">
-            <button
-              v-if="allPreviewLines.length"
-              type="button"
-              class="btn ghost xs"
-              data-testid="visual-rules-copy-preview"
-              @click="copyPreviewLines"
-            >
-              <Icon name="copy" :size="13" />{{ tr('复制') }}
-            </button>
-            <button
-              type="button"
-              class="icon-btn xs"
-              :aria-label="tr('关闭')"
-              @click="activePanel = 'none'"
-            >
-              <Icon name="x" :size="13" />
-            </button>
-          </div>
-        </header>
+        <div class="vr-panel-head">
+          <button type="button" class="icon-btn sm" :aria-label="tr('返回')" :title="tr('返回')" data-panel-back @click="activePanel = 'none'">
+            <Icon name="chevron-left" :size="16" />
+          </button>
+          <h3>{{ tr('生成的标准分流规则 ({0} 条)', { 0: groupedPreview.totalLines }) }}</h3>
+          <button
+            v-if="allPreviewLines.length"
+            type="button"
+            class="btn ghost sm"
+            data-testid="visual-rules-copy-preview"
+            @click="copyPreviewLines"
+          >{{ tr('复制') }}</button>
+        </div>
         <div v-if="previewLoading" class="muted small">
           <span class="spinner xs" /> {{ tr('正在生成预览…') }}
         </div>
@@ -1970,7 +1964,7 @@ async function saveAll() {
       </section>
 
       <!-- Multi-Select Bulk Actions Bar -->
-      <div v-if="selectionMode && draftRules.length > 0" class="vr-bulk-bar" data-testid="visual-rules-bulk-bar">
+      <div v-if="selectionMode && activePanel === 'none' && draftRules.length > 0" class="vr-bulk-bar" data-testid="visual-rules-bulk-bar">
         <label class="vr-bulk-select-all small">
           <input
             type="checkbox"
@@ -2024,20 +2018,21 @@ async function saveAll() {
           </div>
           <button
             type="button"
-            class="btn ghost xs danger"
+            class="btn ghost xs vr-bulk-delete"
             :disabled="!selectedCount"
             data-testid="visual-rules-bulk-delete"
             @click="bulkDeleteSelected"
           >
-            <Icon name="trash" :size="13" />
-            <span>{{ tr('删除') }}</span>
+            {{ tr('删除') }}
           </button>
         </div>
+        <button type="button" class="btn ghost xs" data-testid="visual-rules-select-done" @click="toggleSelectionMode">
+          {{ tr('完成') }}
+        </button>
       </div>
 
       <!-- Empty State: filtered out -->
       <div v-if="draftRules.length && !visibleRules.length" class="vr-empty" data-testid="visual-rules-filter-empty">
-        <Icon name="search" :size="20" class="muted" />
         <strong>{{ tr('没有匹配当前筛选条件的规则') }}</strong>
         <button
           type="button"
@@ -2160,8 +2155,9 @@ async function saveAll() {
               @update:model-value="(val) => toggleRuleEnabled(rule.id, val)"
             />
             <button
+              v-if="!compact"
               type="button"
-              class="icon-btn sm"
+              class="icon-btn sm vr-row-edit"
               :title="tr('编辑')"
               :aria-label="tr('编辑规则')"
               :data-testid="`visual-rule-edit-${index}`"
@@ -2195,11 +2191,14 @@ async function saveAll() {
       </ul>
 
       <!-- Linked Visual Rule Providers & Curated Rule Packs (R9) -->
-      <section class="vr-providers-section" data-testid="visual-rules-providers-section">
+      <button v-if="emptyState && !visualRuleProviders.length" type="button" class="link-btn small vr-packs-link" data-testid="visual-rules-manage-providers" @click="openResourcesForProviders">
+        {{ tr('规则集与精选规则包') }}
+      </button>
+      <section v-if="visualRuleProviders.length && activePanel === 'none'" class="vr-providers-section" data-testid="visual-rules-providers-section">
         <div class="vr-providers-head">
           <div class="vr-providers-title">
             <strong class="small">{{ bi('规则集与精选规则包', 'Rule-Sets & Curated Packs') }}</strong>
-            <span v-if="visualRuleProviders.length" class="muted small">
+            <span class="muted small">
               {{ visualRuleProviders.filter((p) => p.enabled).length }}/{{ visualRuleProviders.length }}
             </span>
           </div>
@@ -2209,12 +2208,10 @@ async function saveAll() {
             data-testid="visual-rules-manage-providers"
             @click="openResourcesForProviders"
           >
-            <Icon name="database" :size="13" />
             <span>{{ bi('前往资源页管理', 'Manage in Resources') }}</span>
           </button>
         </div>
         <ul
-          v-if="visualRuleProviders.length"
           class="vr-provider-list"
           data-testid="visual-rules-provider-list"
         >
@@ -2261,16 +2258,10 @@ async function saveAll() {
             </div>
           </li>
         </ul>
-        <p v-else class="muted small vr-providers-empty">
-          {{ bi('可在资源页一键启用广告拦截、AI、流媒体等精选规则包或添加远程规则集。', 'Enable curated rule packs or add remote rule-sets on the Resources page.') }}
-        </p>
       </section>
     </div>
 
     <template v-if="canSave" #footer>
-      <span class="muted small grow">
-        {{ tr('启用 {0} / 共 {1} 条', { 0: draftRules.filter((r) => r.enabled).length, 1: draftRules.length }) }}
-      </span>
       <button type="button" class="btn ghost" @click="requestClose">{{ tr('取消') }}</button>
       <button
         type="button"
@@ -2418,7 +2409,7 @@ async function saveAll() {
 }
 
 .vr-search {
-  flex: 1 1 200px;
+  flex: 1 1 140px;
   min-width: 0;
 }
 
@@ -2454,31 +2445,48 @@ async function saveAll() {
 
 .vr-panel {
   min-width: 0;
-  padding: 14px;
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
+  padding-bottom: 12px;
 }
 
 .vr-panel-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
+}
+
+.vr-panel-head h3 {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-lg);
+  font-weight: 650;
+}
+
+.vr-packs-link {
+  align-self: center;
+}
+
+/* Editing shows up on the row; touch screens always see it. */
+@media (hover: hover) {
+  .vr-row-edit {
+    opacity: 0;
+  }
+  .vr-row:hover .vr-row-edit,
+  .vr-row:focus-within .vr-row-edit {
+    opacity: 1;
+  }
 }
 
 .vr-panel-hint {
   margin: 0;
 }
 
-.vr-form-primary-grid,
-.vr-form-secondary-grid {
+.vr-form-primary-grid {
   display: grid;
   grid-template-columns: minmax(190px, 1fr) minmax(220px, 1.45fr);
   gap: 10px;
 }
 
-.vr-form-primary-grid > .field,
-.vr-form-secondary-grid > .field {
+.vr-form-primary-grid > .field {
   min-width: 0;
 }
 
@@ -2508,10 +2516,7 @@ async function saveAll() {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  padding: 8px 10px;
-  border-radius: var(--radius-control);
-  background: var(--accent-soft);
-  color: var(--accent-ink);
+  color: var(--text-2);
 }
 
 .vr-smart-apply {
@@ -2520,11 +2525,6 @@ async function saveAll() {
 
 .vr-note-over {
   color: var(--poor-ink);
-}
-
-.vr-advanced-block {
-  border-top: 1px solid var(--separator);
-  padding-top: 8px;
 }
 
 .vr-advanced-toggle {
@@ -2698,12 +2698,6 @@ async function saveAll() {
 }
 
 /* Preview */
-.vr-preview-head-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
 .vr-preview-group {
   display: flex;
   flex-direction: column;
@@ -2718,7 +2712,7 @@ async function saveAll() {
   margin: 0;
   padding: 10px 12px;
   border-radius: var(--radius-control);
-  background: var(--surface);
+  background: var(--surface-2);
   max-height: 180px;
   overflow: auto;
   white-space: pre-wrap;
@@ -2737,12 +2731,10 @@ async function saveAll() {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 12px;
-  border-radius: var(--radius-control);
-  background: var(--accent-tint);
 }
 
 .vr-bulk-select-all {
+  flex: 1;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -2765,6 +2757,10 @@ async function saveAll() {
 
 .vr-bulk-policy-select {
   min-width: 112px;
+}
+
+.vr-bulk-delete:not(:disabled) {
+  color: var(--poor-ink);
 }
 
 /* Empty states */
@@ -2796,10 +2792,6 @@ async function saveAll() {
 @media (max-width: 399px) {
   .vr-toolbar-actions .btn.sm {
     padding-inline: 7px;
-  }
-
-  .vr-toolbar-actions .ghost :deep(svg) {
-    display: none;
   }
 }
 
@@ -2896,10 +2888,7 @@ async function saveAll() {
 }
 
 .vr-policy-badge.tone-warn {
-  background: var(--fair-soft);
   color: var(--fair-ink);
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
 }
 
 
@@ -2925,9 +2914,6 @@ async function saveAll() {
   align-items: center;
   gap: 8px;
   margin-top: 2px;
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
-  background: var(--fair-soft);
 }
 
 .vr-row-warn-text {
@@ -2976,10 +2962,6 @@ async function saveAll() {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-
-.vr-providers-empty {
-  margin: 0;
 }
 
 .vr-provider-list {
@@ -3086,20 +3068,14 @@ async function saveAll() {
 }
 
 @media (max-width: 720px) {
-  .vr-form-primary-grid,
-  .vr-form-secondary-grid {
+  .vr-form-primary-grid {
     grid-template-columns: 1fr;
   }
 
-  .vr-row {
-    flex-wrap: wrap;
-    align-items: flex-start;
-  }
-
-  .vr-row-actions {
+  .vr-bulk-actions {
+    order: 1;
     width: 100%;
-    justify-content: flex-end;
-}
+  }
 
   .vr-meta-note {
     max-width: 100%;

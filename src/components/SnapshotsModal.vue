@@ -51,6 +51,8 @@ const checkpointNote = ref('')
 const checkpointBusy = ref(false)
 const checkpointError = ref<string | null>(null)
 
+const modalRoot = ref<HTMLElement | null>(null)
+const storageInfo = computed(() => [{ id: 'storage', text: tr('共 {0} 条本地快照 · 仅保存在本机，不随云同步上传', { 0: snapshots.value.length }) }])
 const moreItems = computed<MenuItem[]>(() => {
   const items: MenuItem[] = [
     {
@@ -120,14 +122,45 @@ function defaultCheckpointTarget(): string {
   return store.current.value?.id ?? profiles.value[0]?.id ?? 'workspace'
 }
 
-function toggleCheckpointForm() {
+const checkpointForm = ref<HTMLElement | null>(null)
+const noteInput = ref<HTMLInputElement | null>(null)
+const noteChoice = ref(false)
+/** The note is optional: folded until asked for or filled in. */
+const noteOpen = computed(() => noteChoice.value || Boolean(checkpointNote.value))
+
+/** The form takes the place of the toolbar, so the focus goes along both ways. */
+async function openCheckpointForm() {
   checkpointError.value = null
-  if (!checkpointOpen.value) {
-    checkpointTarget.value = defaultCheckpointTarget()
-    checkpointOpen.value = true
-  } else {
-    checkpointOpen.value = false
-  }
+  noteChoice.value = false
+  checkpointTarget.value = defaultCheckpointTarget()
+  checkpointOpen.value = true
+  await nextTick()
+  checkpointForm.value?.querySelector<HTMLElement>('[data-testid="snapshot-checkpoint-target"]')?.focus()
+}
+
+async function closeCheckpointForm() {
+  checkpointOpen.value = false
+  await nextTick()
+  modalRoot.value?.querySelector<HTMLElement>('[data-checkpoint-toggle]')?.focus()
+}
+
+async function openNote() {
+  noteChoice.value = true
+  await nextTick()
+  noteInput.value?.focus()
+}
+
+const rowMenuId = ref<string | null>(null)
+function rowItems(meta: SnapshotMeta): MenuItem[] {
+  return [
+    { id: 'rollback', label: tr('回滚到此快照'), icon: 'undo', disabled: rollingBack.value, testId: `snapshot-rollback-${meta.id}` },
+    { id: 'delete', label: tr('删除快照'), icon: 'trash', danger: true, testId: `snapshot-delete-${meta.id}` },
+  ]
+}
+function onRowMenu(meta: SnapshotMeta, item: MenuItem) {
+  rowMenuId.value = null
+  if (item.id === 'rollback') rollbackTarget.value = meta
+  else if (item.id === 'delete') deleteTarget.value = meta
 }
 
 async function submitCheckpoint() {
@@ -143,7 +176,7 @@ async function submitCheckpoint() {
       checkpointNote.value.trim() || null,
     )
     checkpointNote.value = ''
-    checkpointOpen.value = false
+    void closeCheckpointForm()
     if (scopeFilter.value !== 'all' && scopeFilter.value !== target) {
       scopeFilter.value = target
     }
@@ -225,6 +258,7 @@ watch(
       ++listSeq
       ++diffSeq
       moreOpen.value = false
+      rowMenuId.value = null
       checkpointOpen.value = false
       checkpointNote.value = ''
       checkpointError.value = null
@@ -375,11 +409,10 @@ async function confirmClear() {
     :open="open"
     wide
     :title="tr('配置快照与回滚')"
-    :subtitle="tr('配置变更前自动留存本地快照，支持差异对比与可逆回滚')"
     @close="emit('close')"
   >
-    <div class="snap-modal stack" data-testid="snapshots-modal">
-      <div class="snap-toolbar">
+    <div ref="modalRoot" class="snap-modal stack" data-testid="snapshots-modal">
+      <div v-if="!checkpointOpen" class="snap-toolbar">
         <SelectField
           :model-value="scopeFilter"
           :options="scopeOptions"
@@ -393,12 +426,12 @@ async function confirmClear() {
         <span class="grow" />
         <button
           type="button"
-          class="btn tonal sm"
-          :aria-expanded="checkpointOpen"
+          class="btn sm"
+          data-checkpoint-toggle
           data-testid="snapshots-create-checkpoint-toggle"
-          @click="toggleCheckpointForm"
+          @click="openCheckpointForm"
         >
-          <Icon name="plus" :size="14" />{{ tr('创建检查点') }}
+          {{ tr('创建检查点') }}
         </button>
         <div class="menu-anchor">
           <button
@@ -413,26 +446,29 @@ async function confirmClear() {
           >
             <Icon name="more" :size="15" />
           </button>
-          <Menu :open="moreOpen" :items="moreItems" :label="tr('更多操作')" @select="onMore" @close="moreOpen = false" />
+          <Menu :open="moreOpen" :items="moreItems" :info="storageInfo" :label="tr('更多操作')" @select="onMore" @close="moreOpen = false" />
         </div>
       </div>
 
       <form
         v-if="checkpointOpen"
+        ref="checkpointForm"
         class="snap-checkpoint-form"
         data-testid="snapshot-checkpoint-form"
         @submit.prevent="submitCheckpoint"
       >
         <div class="snap-checkpoint-head">
-          <strong class="small">{{ tr('手动检查点') }}</strong>
           <button
             type="button"
             class="icon-btn sm"
-            :aria-label="tr('关闭')"
-            @click="checkpointOpen = false"
+            :aria-label="tr('返回')"
+            :title="tr('返回')"
+            :disabled="checkpointBusy"
+            @click="closeCheckpointForm"
           >
-            <Icon name="x" :size="14" />
+            <Icon name="chevron-left" :size="16" />
           </button>
+          <h3>{{ tr('创建检查点') }}</h3>
         </div>
         <div class="snap-checkpoint-fields">
           <SelectField
@@ -440,12 +476,17 @@ async function confirmClear() {
             :options="checkpointTargetOptions"
             :sheet="compact"
             size="sm"
-            :label="tr('筛选范围')"
+            :label="tr('检查点范围')"
             class="snap-checkpoint-target"
             data-testid="snapshot-checkpoint-target"
             @update:model-value="(value) => { checkpointTarget = String(value); checkpointError = null }"
           />
+          <button v-if="!noteOpen" type="button" class="link-btn small" data-testid="snapshot-checkpoint-add-note" @click="openNote">
+            {{ tr('添加备注') }}
+          </button>
           <input
+            v-else
+            ref="noteInput"
             v-model="checkpointNote"
             type="text"
             class="snap-checkpoint-input"
@@ -455,24 +496,19 @@ async function confirmClear() {
             data-testid="snapshot-checkpoint-note"
             @input="checkpointError = null"
           />
-        </div>
-        <p v-if="checkpointError" class="field-error small" role="alert" data-testid="snapshot-checkpoint-error">
-          <Icon name="alert" :size="13" /> {{ tr(checkpointError) }}
-        </p>
-        <div class="snap-checkpoint-actions">
-          <button type="button" class="btn ghost sm" :disabled="checkpointBusy" @click="checkpointOpen = false">
-            {{ tr('取消') }}
-          </button>
           <button
             type="submit"
-            class="btn primary sm"
+            class="btn primary sm snap-checkpoint-submit"
             :disabled="checkpointBusy"
             data-testid="snapshot-checkpoint-submit"
           >
             <span v-if="checkpointBusy" class="spinner xs" aria-hidden="true" />
-            {{ checkpointBusy ? tr('正在创建…') : tr('创建检查点') }}
+            {{ checkpointBusy ? tr('正在创建…') : tr('创建') }}
           </button>
         </div>
+        <p v-if="checkpointError" class="field-error small" role="alert" data-testid="snapshot-checkpoint-error">
+          <Icon name="alert" :size="13" /> {{ tr(checkpointError) }}
+        </p>
       </form>
 
       <p v-if="loadError" class="field-error small" role="alert" data-testid="snapshots-error">
@@ -484,7 +520,6 @@ async function confirmClear() {
       </div>
 
       <div v-else-if="!snapshots.length" class="snap-empty" data-testid="snapshots-empty">
-        <Icon name="clock" :size="24" class="muted" />
         <strong>{{ tr('暂无本地快照') }}</strong>
         <p class="muted small">{{ tr('下次更新订阅、编辑 YAML、保存覆写或可视化分流规则前将自动创建快照。') }}</p>
       </div>
@@ -506,7 +541,7 @@ async function confirmClear() {
               </span>
             </div>
             <div class="snap-card-meta small muted">
-              <span v-if="meta.summary" class="ellipsis">{{ meta.summary }}</span>
+              <span v-if="meta.summary && meta.summary !== scopeBadgeLabel(meta)" class="ellipsis">{{ meta.summary }}</span>
               <span v-if="meta.proxy_count > 0">{{ tr('{0} 节点', { 0: meta.proxy_count }) }}</span>
               <span v-if="meta.rule_count > 0">{{ tr('{0} 规则', { 0: meta.rule_count }) }}</span>
               <span class="mono">{{ formatBytes(meta.byte_size) }}</span>
@@ -521,27 +556,29 @@ async function confirmClear() {
               :aria-expanded="diffTarget?.id === meta.id"
               @click="toggleDiff(meta)"
             >
-              <Icon name="code" :size="13" />{{ tr('对比差异') }}
+              {{ tr('对比差异') }}
             </button>
-            <button
-              type="button"
-              class="btn ghost sm"
-              :disabled="rollingBack"
-              :data-testid="`snapshot-rollback-${meta.id}`"
-              @click="rollbackTarget = meta"
-            >
-              <Icon name="undo" :size="13" />{{ tr('回滚') }}
-            </button>
-            <button
-              type="button"
-              class="icon-btn sm snap-delete-btn"
-              :title="tr('删除快照')"
-              :aria-label="tr('删除快照')"
-              :data-testid="`snapshot-delete-${meta.id}`"
-              @click="deleteTarget = meta"
-            >
-              <Icon name="trash" :size="14" />
-            </button>
+            <div class="menu-anchor">
+              <button
+                type="button"
+                class="icon-btn sm menu-trigger"
+                :aria-label="tr('更多操作')"
+                :title="tr('更多操作')"
+                aria-haspopup="menu"
+                :aria-expanded="rowMenuId === meta.id"
+                :data-testid="`snapshot-more-${meta.id}`"
+                @click="rowMenuId = rowMenuId === meta.id ? null : meta.id"
+              >
+                <Icon name="more" :size="14" />
+              </button>
+              <Menu
+                :open="rowMenuId === meta.id"
+                :items="rowItems(meta)"
+                :label="tr('更多操作')"
+                @select="(item) => onRowMenu(meta, item)"
+                @close="rowMenuId = null"
+              />
+            </div>
           </div>
         </li>
         <!-- The diff opens right under its own row; below the whole list it stayed out of view. -->
@@ -552,9 +589,6 @@ async function confirmClear() {
             aria-live="polite"
           >
             <header>
-              <strong class="small snap-diff-title">
-                {{ triggerLabel(diffTarget.trigger) }} · {{ scopeBadgeLabel(diffTarget) }}
-              </strong>
               <Segmented
                 v-if="diffView"
                 v-model="diffTab"
@@ -566,10 +600,10 @@ async function confirmClear() {
               <button
                 v-if="diffView?.snapshot_text"
                 type="button"
-                class="btn ghost xs"
+                class="btn ghost xs snap-diff-copy"
                 @click="copySnapshotText"
               >
-                <Icon name="copy" :size="13" />{{ tr('复制') }}
+                {{ tr('复制') }}
               </button>
               <button
                 type="button"
@@ -578,11 +612,11 @@ async function confirmClear() {
                 data-testid="snapshot-diff-rollback"
                 @click="rollbackTarget = diffTarget"
               >
-                <Icon name="undo" :size="13" />{{ tr('回滚到此快照') }}
+                {{ tr('回滚到此快照') }}
               </button>
               <button
                 type="button"
-                class="icon-btn sm"
+                class="icon-btn sm snap-diff-close"
                 :aria-label="tr('关闭差异')"
                 @click="closeDiff"
               >
@@ -625,13 +659,6 @@ async function confirmClear() {
         </template>
       </ul>
     </div>
-
-    <template #footer>
-      <span class="muted small grow">
-        {{ tr('共 {0} 条本地快照 · 仅保存在本机，不随云同步上传', { 0: snapshots.length }) }}
-      </span>
-      <button type="button" class="btn ghost" @click="emit('close')">{{ tr('关闭') }}</button>
-    </template>
   </Modal>
 
   <!-- Rollback confirmation modal -->
@@ -643,12 +670,9 @@ async function confirmClear() {
           1: triggerLabel(rollbackTarget.trigger),
         }) }}
       </p>
-      <div class="banner small" role="status">
-        <Icon name="info" :size="15" />
-        <span>
+      <p class="muted small" role="status">
           {{ tr('回滚前会自动将当前状态保存为一条「回滚前备份」快照，随时可撤销；若当前已连接，回滚后将安全重载生效。') }}
-        </span>
-      </div>
+      </p>
     </div>
     <template #footer>
       <button type="button" class="btn ghost" :disabled="rollingBack" @click="rollbackTarget = null">{{ tr('取消') }}</button>
@@ -718,41 +742,49 @@ async function confirmClear() {
 
 .snap-toolbar {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 
-.snap-scope-select {
-  min-width: 180px;
-  max-width: 300px;
+.snap-toolbar > .btn {
+  flex: none;
+}
+
+.snap-toolbar :deep(.snap-scope-select) {
+  flex: 0 1 240px;
+  min-width: 0;
 }
 
 .snap-checkpoint-form {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 12px 14px;
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
+  padding-bottom: 12px;
 }
 
 .snap-checkpoint-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
+}
+
+.snap-checkpoint-head h3 {
+  font-size: var(--text-lg);
+  font-weight: 650;
 }
 
 .snap-checkpoint-fields {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  align-items: center;
+  gap: 8px 12px;
 }
 
-.snap-checkpoint-target {
-  flex: 1 1 180px;
+/* SelectField has several roots, so a scoped class does not reach it. */
+.snap-checkpoint-fields :deep(.snap-checkpoint-target) {
+  flex: 1 1 200px;
   min-width: 160px;
+  max-width: 320px;
 }
 
 .snap-checkpoint-input {
@@ -774,10 +806,8 @@ async function confirmClear() {
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-.snap-checkpoint-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
+.snap-checkpoint-submit {
+  margin-left: auto;
 }
 
 .snap-empty {
@@ -800,7 +830,6 @@ async function confirmClear() {
 
 .snap-card {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -833,20 +862,14 @@ async function confirmClear() {
 
 .snap-card-actions {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   flex: none;
 }
 
-.snap-delete-btn {
-  color: var(--text-3);
-}
-
-.snap-delete-btn:hover,
-.snap-delete-btn:focus-visible {
-  color: var(--poor-ink);
-  background: var(--poor-soft);
+.snap-card:has(.menu) {
+  position: relative;
+  z-index: 20;
 }
 
 .snap-diff-row {
@@ -861,10 +884,15 @@ async function confirmClear() {
   gap: 8px;
 }
 
-.snap-diff-title {
-  flex: 1 1 160px;
-  min-width: 0;
-  overflow-wrap: anywhere;
+.snap-diff-copy {
+  margin-left: auto;
+}
+
+/* On a phone the actions wrap to a second line and the close button ends it. */
+@media (max-width: 560px) {
+  .snap-diff-close {
+    margin-left: auto;
+  }
 }
 
 .snap-diff-loading {

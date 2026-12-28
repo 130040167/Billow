@@ -68,6 +68,14 @@ function open(store: Store) {
   return wrapper
 }
 
+/** Everything beside the main action is in the footer menu. */
+async function more(id: string) {
+  body().querySelector<HTMLButtonElement>('[data-testid="network-check-more"]')!.click()
+  await settle()
+  body().querySelector<HTMLButtonElement>(`[data-testid="${id}"]`)!.click()
+  await settle()
+}
+
 describe('NetworkCheckDialog (R1, R2)', () => {
   it('checks every built-in service through the current exit and shows each verdict with its region', async () => {
     const { backend, store } = await setup()
@@ -363,7 +371,7 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     expect(body().querySelector('[data-testid="network-check-progress"]')).toBeNull()
     expect(body().querySelector('[data-testid="network-check-summary"]')!.textContent).toContain('3/9 可用')
 
-    body().querySelector<HTMLButtonElement>('[data-testid="network-check-refresh-exit-ip"]')!.click()
+    await more('network-check-refresh-exit-ip')
     await settle(400)
     expect(exitSpy).toHaveBeenCalledTimes(1)
     expect(body().querySelector('[data-testid="network-check-exit-ip"]')!.textContent).toContain('203.0.113.42')
@@ -485,7 +493,7 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     expect(probe).toHaveBeenCalledTimes(1)
     expect(/[\u3400-\u9fff]/.test(body().querySelector('[data-testid="network-check"]')!.textContent ?? '')).toBe(false)
 
-    body().querySelector<HTMLButtonElement>('[data-testid="network-check-run-all"]')!.click()
+    await more('network-check-run-all')
     await settle(1500)
     expect(probe).toHaveBeenCalledTimes(2)
     expect(leak).toHaveBeenCalledTimes(1)
@@ -515,7 +523,7 @@ describe('NetworkCheckDialog (R1, R2)', () => {
       await settle(700)
 
       // Start full check while staying on Services tab.
-      body().querySelector<HTMLButtonElement>('[data-testid="network-check-run-all"]')!.click()
+      await more('network-check-run-all')
       await settle(500)
       // Services finished (9 items), now awaiting SilentPeer WebRTC gathering inside runLeak:
       // combined progress must report 9 / 12 instead of freezing at 9 / 9.
@@ -552,7 +560,7 @@ describe('NetworkCheckDialog (R1, R2)', () => {
       country_code: 'SG',
     })
 
-    body().querySelector<HTMLButtonElement>('[data-testid="network-check-refresh-exit-ip"]')!.click()
+    await more('network-check-refresh-exit-ip')
     await settle(300)
     expect(freshExit).toHaveBeenCalledTimes(1)
     const exitBar = body().querySelector('[data-testid="network-check-exit-ip"]')!
@@ -614,9 +622,7 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     open(store)
     await settle(700)
 
-    const copyBtn = body().querySelector<HTMLButtonElement>('[data-testid="network-check-copy-report"]')!
-    expect(copyBtn).not.toBeNull()
-    copyBtn.click()
+    await more('network-check-copy-report')
     await settle(20)
 
     expect(copySpy).toHaveBeenCalledTimes(1)
@@ -940,7 +946,7 @@ describe('single rechecks, saved results and node comparison (R7)', () => {
     store.openNetworkCheck('services')
     open(store)
     await settle(700)
-    await press('network-check-bandwidth')
+    await more('network-check-bandwidth')
     expect(store.bandwidthTestRequest.value).toMatchObject({ node: null, start: false })
   })
 

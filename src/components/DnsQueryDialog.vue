@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineComponent, h, inject, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineComponent, h, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { tr } from '../lib/i18n'
 import { STORE, type DnsHistoryItem } from '../lib/store'
 import {
@@ -51,7 +51,6 @@ const PanelShell = defineComponent({
             {
               open: props.open,
               title: tr('DNS 查询'),
-              subtitle: tr('使用内核当前生效的 DNS 配置解析'),
               wide: mode.value === 'compare',
               initialFocus: initialFocusTarget,
               onClose: () => emit('close'),
@@ -98,10 +97,19 @@ const entries = ref<Entry[]>([])
 /** The name the shown results belong to; the field may already hold another one. */
 const queriedName = ref('')
 const copied = ref('')
-/** `null` until the user folds or unfolds it: phones fold it once there is a result to show. */
+/** `null` until the user folds or unfolds it: it folds once there is a result to show. */
 const historyChoice = ref<boolean | null>(null)
-const historyOpen = computed(() => historyChoice.value ?? !(props.compact && entries.value.length))
+const historyOpen = computed(() => historyChoice.value ?? !entries.value.length)
+/** The upstream is optional: it stays folded until asked for or filled in. */
+const upstreamChoice = ref(false)
+const upstreamOpen = computed(() => upstreamChoice.value || Boolean(directServer.value.trim()))
+async function openUpstream() {
+  upstreamChoice.value = true
+  await nextTick()
+  upstreamInput.value?.focus()
+}
 const input = ref<HTMLInputElement | null>(null)
+const upstreamInput = ref<HTMLInputElement | null>(null)
 let generation = 0
 let copyTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -483,12 +491,17 @@ onBeforeUnmount(() => {
             @update:model-value="setType"
           />
           <button type="submit" class="btn sm dns-query-submit" :class="{ primary: !blockedReason }" :disabled="!available || pending" data-testid="dns-query-submit">
-            <Icon name="search" :size="14" />{{ pending ? tr('查询中') : tr('查询') }}
+            {{ pending ? tr('查询中') : tr('查询') }}
           </button>
         </div>
       </div>
       <div v-if="mode === 'compare' && compareFn" class="dns-compare-upstream">
+        <button v-if="!upstreamOpen" type="button" class="link-btn small" data-testid="dns-direct-server-toggle" @click="openUpstream">
+          {{ tr('指定直连上游') }}
+        </button>
         <input
+          v-else
+          ref="upstreamInput"
           v-model="directServer"
           class="input sm mono grow"
           type="text"
@@ -519,10 +532,10 @@ onBeforeUnmount(() => {
         <span class="dns-result-name mono">{{ queriedName }}</span>
         <div class="dns-result-actions">
           <button type="button" class="btn ghost sm" data-testid="dns-query-copy" @click="copyResults">
-            <Icon :name="copied === 'all' ? 'check' : 'copy'" :size="13" />{{ tr('复制结果') }}
+            <Icon v-if="copied === 'all'" name="check" :size="13" />{{ tr('复制结果') }}
           </button>
           <button v-if="ruleTestTarget" type="button" class="btn ghost sm" data-testid="dns-query-test-rule" @click="testInRules">
-            <Icon name="route" :size="13" />{{ tr('在规则页测试') }}
+            {{ tr('在规则页测试') }}
           </button>
         </div>
       </div>
@@ -724,8 +737,7 @@ onBeforeUnmount(() => {
       </div>
     </section>
     <section v-else-if="!entries.length && !pending && available" class="dns-history" data-testid="dns-suggestions">
-      <span class="muted small">{{ tr('常用域名') }}</span>
-      <div class="dns-history-list">
+      <div class="dns-history-list" role="group" :aria-label="tr('常用域名')">
         <button
           v-for="item in COMMON_NAMES"
           :key="item"
@@ -927,6 +939,17 @@ onBeforeUnmount(() => {
 .dns-query-table .dns-copy {
   width: 1%;
   padding: 2px 6px 2px 0;
+}
+
+/* Copy one value on hover or focus; touch screens always see it. */
+@media (hover: hover) {
+  .dns-copy .icon-btn {
+    opacity: 0;
+  }
+  tr:hover .dns-copy .icon-btn,
+  tr:focus-within .dns-copy .icon-btn {
+    opacity: 1;
+  }
 }
 
 .dns-query-result {

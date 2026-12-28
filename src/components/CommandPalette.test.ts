@@ -4,7 +4,7 @@ import { nextTick } from 'vue'
 import App from '../App.vue'
 import { createDemoBackend } from '../lib/demo'
 import { applyLocale } from '../lib/i18n'
-import { getShortcut, shortcutKeyLabel } from '../lib/ui/shortcuts'
+import { shortcutKeyLabel } from '../lib/ui/shortcuts'
 import CommandPalette from './CommandPalette.vue'
 
 async function settle() {
@@ -55,9 +55,11 @@ describe('CommandPalette', () => {
     expect(option('page:home')).not.toBeNull()
     expect(option('setting:dns')).not.toBeNull()
     expect(option('action:test-all')).not.toBeNull()
-    expect(document.body.querySelector('.palette-kbd')?.textContent).toBe(
-      shortcutKeyLabel(getShortcut('palette').combo),
-    )
+    // Prefix hints appear once, in the foot; rows carry no icons and no descriptions.
+    expect(document.body.querySelector<HTMLInputElement>('.palette-search input')?.placeholder).not.toContain('>')
+    expect(document.body.querySelector('.palette-foot')?.textContent?.trim()).toBe('> 动作 · @ 节点 · # 设置')
+    expect(document.body.querySelector('.palette-option svg')).toBeNull()
+    expect(option('setting:dns')?.textContent?.trim()).toBe('DNS 与嗅探')
     expect(document.body.textContent).not.toContain('删除配置')
     expect(option('action:remove')).toBeNull()
     wrapper.unmount()
@@ -367,7 +369,11 @@ describe('CommandPalette', () => {
     await settle()
     expect(option('page:proxies')?.textContent).toContain('当前')
     expect(option('action:mode-rule')?.textContent).toContain('当前')
-    expect(option('action:mode-global')?.textContent).toContain('Global')
+    expect(option('action:mode-global')?.textContent?.trim()).toBe('切换为全局模式')
+    // Words left out of the row still find it.
+    search('Global')
+    await nextTick()
+    expect(option('action:mode-global')).not.toBeNull()
     search('>')
     await nextTick()
     expect(option('action:copy-proxy-env')).not.toBeNull()

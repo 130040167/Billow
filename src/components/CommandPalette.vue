@@ -13,24 +13,24 @@ import Icon from './Icon.vue'
 export interface PalettePage {
   id: string
   label: string
-  icon?: string
 }
 
 export interface PaletteSetting {
   id: string
   label: string
   description?: string
-  icon?: string
 }
 
 export interface PaletteAction {
   id: string
   label: string
-  icon?: string
   disabled?: boolean
   /** Visible reason for a disabled action; the command never silently does nothing. */
   reason?: string
+  /** State or consequence shown at the end of the row. */
   hint?: string
+  /** Searchable, but not shown. */
+  keywords?: string
 }
 
 const props = withDefaults(
@@ -75,20 +75,20 @@ const props = withDefaults(
     debugLogging: undefined,
     os: null,
     pages: () =>
-      PAGES.map((page) => ({ id: page.id, get label() { return page.label }, icon: page.icon })),
+      PAGES.map((page) => ({ id: page.id, get label() { return page.label } })),
     settings: () => [
-      { id: 'general', get label() { return tr('通用设置') }, get description() { return tr('启动、窗口、快捷键与功能开关') }, icon: 'sliders' },
-      { id: 'appearance', get label() { return tr('外观') }, get description() { return tr('主题、配色与界面密度') }, icon: 'sun' },
-      { id: 'stats', get label() { return tr('首页与统计') }, get description() { return tr('出口 IP、流量历史与洞察') }, icon: 'bar-chart' },
-      { id: 'proxy', get label() { return tr('系统代理设置') }, get description() { return tr('代理主机、PAC 模式与绕过列表') }, icon: 'monitor' },
-      { id: 'tun', get label() { return tr('TUN 设置') }, get description() { return tr('栈、DNS 劫持与 MTU') }, icon: 'shield' },
-      { id: 'network', get label() { return tr('网络设置') }, get description() { return tr('代理端口、局域网、Wi-Fi 场景与 IPv6') }, icon: 'network' },
-      { id: 'nodes', get label() { return tr('节点与订阅') }, get description() { return tr('节点切换、延迟测试与订阅') }, icon: 'zap' },
-      { id: 'dns', get label() { return tr('DNS 与嗅探') }, get description() { return tr('Fake-IP、解析策略与 Hosts') }, icon: 'globe' },
-      { id: 'tailscale', label: 'Tailscale', get description() { return tr('内置节点、授权、托管分流、Peer 拓扑与官方共存') }, icon: 'link' },
-      { id: 'kernel', get label() { return tr('内核设置') }, get description() { return tr('内核版本、日志与运行维护') }, icon: 'cpu' },
-      { id: 'backup', get label() { return tr('备份与同步') }, get description() { return tr('本地备份与 WebDAV 云端同步') }, icon: 'database' },
-      { id: 'about', get label() { return tr('关于') }, get description() { return tr('版本、应用更新与数据目录') }, icon: 'info' },
+      { id: 'general', get label() { return tr('通用设置') }, get description() { return tr('启动、窗口、快捷键与功能开关') } },
+      { id: 'appearance', get label() { return tr('外观') }, get description() { return tr('主题、配色与界面密度') } },
+      { id: 'stats', get label() { return tr('首页与统计') }, get description() { return tr('出口 IP、流量历史与洞察') } },
+      { id: 'proxy', get label() { return tr('系统代理设置') }, get description() { return tr('代理主机、PAC 模式与绕过列表') } },
+      { id: 'tun', get label() { return tr('TUN 设置') }, get description() { return tr('栈、DNS 劫持与 MTU') } },
+      { id: 'network', get label() { return tr('网络设置') }, get description() { return tr('代理端口、局域网、Wi-Fi 场景与 IPv6') } },
+      { id: 'nodes', get label() { return tr('节点与订阅') }, get description() { return tr('节点切换、延迟测试与订阅') } },
+      { id: 'dns', get label() { return tr('DNS 与嗅探') }, get description() { return tr('Fake-IP、解析策略与 Hosts') } },
+      { id: 'tailscale', label: 'Tailscale', get description() { return tr('内置节点、授权、托管分流、Peer 拓扑与官方共存') } },
+      { id: 'kernel', get label() { return tr('内核设置') }, get description() { return tr('内核版本、日志与运行维护') } },
+      { id: 'backup', get label() { return tr('备份与同步') }, get description() { return tr('本地备份与 WebDAV 云端同步') } },
+      { id: 'about', get label() { return tr('关于') }, get description() { return tr('版本、应用更新与数据目录') } },
     ],
     profiles: () => [],
     nodeCatalog: () => [],
@@ -124,7 +124,6 @@ interface PaletteEntry {
   opensNetworkCheck?: 'services' | 'leak'
   groupName?: string
   label: string
-  icon?: string
   hint?: string
   disabled?: boolean
   reason?: string
@@ -137,7 +136,6 @@ const titleId = useId()
 const listId = useId()
 const query = ref('')
 const active = ref(0)
-const paletteKey = shortcutKeyLabel(getShortcut('palette').combo)
 const availablePages = computed(() =>
   props.pages.filter((page) => {
     if (page.id === 'apps') return props.platform === 'android'
@@ -186,21 +184,18 @@ const defaultActions = computed<PaletteAction[]>(() => [
   {
     id: 'connect',
     get label() { return t('action.connect') },
-    icon: 'power',
     disabled: props.connected,
     reason: props.connected ? tr('已连接') : undefined,
   },
   {
     id: 'disconnect',
     get label() { return tr('断开') },
-    icon: 'stop',
     disabled: !props.connected,
     reason: !props.connected ? tr('连接后可断开') : undefined,
   },
   {
     id: 'test-active-group',
     get label() { return tr('测速当前分组') },
-    icon: 'zap',
     hint: primaryManualGroup.value?.name,
     disabled: (!props.connected && !offlineProbe.value) || !primaryManualGroup.value,
     reason: !props.connected && !offlineProbe.value ? tr('连接后可测速') : tr('没有代理组'),
@@ -208,42 +203,40 @@ const defaultActions = computed<PaletteAction[]>(() => [
   {
     id: 'test-all',
     get label() { return tr('全部测速') },
-    icon: 'zap',
     disabled: !props.connected && !offlineProbe.value,
     reason: !props.connected && !offlineProbe.value ? tr('连接后可测速') : undefined,
   },
   {
     id: 'refresh-profiles',
     get label() { return tr('更新全部订阅') },
-    icon: 'refresh',
     disabled: !props.hasProfiles,
     reason: !props.hasProfiles ? tr('先添加配置') : undefined,
   },
-  { id: 'add-profile', get label() { return tr('添加配置') }, icon: 'plus' },
-  { id: 'visual-rules', get label() { return tr('分流规则') }, icon: 'route', get hint() { return tr('可视化分流规则') } },
-  { id: 'override-library', get label() { return tr('覆写库') }, icon: 'layers', hint: 'YAML / JS' },
-  { id: 'snapshots', get label() { return tr('快照') }, icon: 'clock', get hint() { return tr('配置快照与回滚') } },
+  { id: 'add-profile', get label() { return tr('添加配置') } },
+  { id: 'visual-rules', get label() { return tr('分流规则') }, get keywords() { return tr('可视化分流规则') } },
+  { id: 'override-library', get label() { return tr('覆写库') }, keywords: 'YAML / JS' },
+  { id: 'snapshots', get label() { return tr('快照') }, get keywords() { return tr('配置快照与回滚') } },
   ...(props.customNodesEnabled === false
     ? []
-    : [{ id: 'custom-nodes', get label() { return tr('自建节点') }, icon: 'server', hint: 'VLESS / Trojan / SS' }]),
-  { id: 'rule-matcher', get label() { return tr('打开规则测试') }, icon: 'locate', hint: 'Rule Matcher' },
+    : [{ id: 'custom-nodes', get label() { return tr('自建节点') }, keywords: 'VLESS / Trojan / SS' }]),
+  { id: 'rule-matcher', get label() { return tr('打开规则测试') }, keywords: 'Rule Matcher' },
   {
     id: 'mode-rule',
     get label() { return tr('切换为规则模式') },
-    icon: 'route',
-    hint: props.mode === 'rule' ? tr('当前') : 'Rule',
+    hint: props.mode === 'rule' ? tr('当前') : undefined,
+    keywords: 'Rule',
   },
   {
     id: 'mode-global',
     get label() { return tr('切换为全局模式') },
-    icon: 'globe',
-    hint: props.mode === 'global' ? tr('当前') : 'Global',
+    hint: props.mode === 'global' ? tr('当前') : undefined,
+    keywords: 'Global',
   },
   {
     id: 'mode-direct',
     get label() { return tr('切换为直连模式') },
-    icon: 'zap',
-    hint: props.mode === 'direct' ? tr('当前') : 'Direct',
+    hint: props.mode === 'direct' ? tr('当前') : undefined,
+    keywords: 'Direct',
   },
   ...(props.platform !== 'desktop' || props.packetTunnel
     ? []
@@ -251,14 +244,14 @@ const defaultActions = computed<PaletteAction[]>(() => [
         {
           id: 'toggle-system-proxy',
           label: props.systemProxy ? tr('关闭系统代理') : tr('开启系统代理'),
-          icon: 'monitor',
-          hint: props.systemProxy ? tr('已开启') : 'HTTP / SOCKS',
+          hint: props.systemProxy ? tr('已开启') : undefined,
+          keywords: 'HTTP / SOCKS',
         },
         {
           id: 'toggle-tun',
           label: props.tun ? tr('关闭 TUN 模式') : tr('开启 TUN 模式'),
-          icon: 'shield',
-          hint: props.tun ? tr('已开启') : tr('虚拟网卡'),
+          hint: props.tun ? tr('已开启') : undefined,
+          keywords: tr('虚拟网卡'),
         },
       ]),
   ...(props.platform !== 'desktop'
@@ -270,76 +263,69 @@ const defaultActions = computed<PaletteAction[]>(() => [
               {
                 id: 'toggle-sidebar',
                 label: props.sidebarCollapsed ? tr('展开侧边栏') : tr('收起侧边栏'),
-                icon: props.sidebarCollapsed ? 'panel-left-open' : 'panel-left-close',
                 hint: shortcutKeyLabel(getShortcut('sidebar').combo),
               },
             ]),
-        { id: 'copy-proxy-env', get label() { return tr('复制终端环境变量') }, icon: 'terminal', hint: 'HTTP / SOCKS5' },
-        { id: 'open-shortcuts', get label() { return tr('查看快捷键说明') }, icon: 'keyboard', hint: '?' },
+        { id: 'copy-proxy-env', get label() { return tr('复制终端环境变量') }, keywords: 'HTTP / SOCKS5' },
+        { id: 'open-shortcuts', get label() { return tr('查看快捷键说明') }, hint: '?' },
       ]),
   {
     id: 'open-config',
     get label() { return tr('查看生效配置') },
-    icon: 'file',
-    hint: 'YAML',
+    keywords: 'YAML',
     disabled: !props.hasProfiles,
     reason: !props.hasProfiles ? tr('先添加配置') : undefined,
   },
   {
     id: 'flush-fakeip',
     get label() { return tr('刷新 FakeIP 缓存') },
-    icon: 'refresh',
     disabled: !props.connected,
     reason: !props.connected ? tr('连接后可用') : undefined,
   },
   {
     id: 'flush-dns',
     get label() { return tr('刷新 DNS 缓存') },
-    icon: 'refresh',
     disabled: !props.connected,
     reason: !props.connected ? tr('连接后可用') : undefined,
   },
   // Opens even while the kernel is down: the dialog itself says why it cannot query (R31).
-  { id: 'dns-query', get label() { return tr('DNS 查询') }, icon: 'search', hint: 'A / AAAA / MX' },
+  { id: 'dns-query', get label() { return tr('DNS 查询') }, keywords: 'A / AAAA / MX' },
   // Opens TrafficStatsDialog directly rather than jumping to settings (R7).
   {
     id: 'traffic-stats',
     get label() { return t('traffic.title') },
-    icon: 'bar-chart',
-    get hint() { return t('settings.traffic.title') },
+    get keywords() { return t('settings.traffic.title') },
   },
-  { id: 'traffic-day', get label() { return tr('流量统计：今天') }, icon: 'bar-chart' },
-  { id: 'traffic-week', get label() { return tr('流量统计：本周') }, icon: 'bar-chart' },
-  { id: 'traffic-month', get label() { return tr('流量统计：本月') }, icon: 'bar-chart' },
+  { id: 'traffic-day', get label() { return tr('流量统计：今天') } },
+  { id: 'traffic-week', get label() { return tr('流量统计：本周') } },
+  { id: 'traffic-month', get label() { return tr('流量统计：本月') } },
   // On-demand exit IP sheet regardless of auto_exit_ip (R7); offline it explains and offers to connect.
   {
     id: 'query-exit-ip',
     get label() { return t('exitIp.query') },
-    icon: 'globe',
-    hint: props.connected ? 'IP' : t('exitIp.offline'),
+    hint: props.connected ? undefined : t('exitIp.offline'),
+    keywords: 'IP',
   },
   // Network check dialog (R1, R2): opens while disconnected too and explains why it cannot run.
-  { id: 'service-check', get label() { return tr('服务可用性检测') }, icon: 'globe', hint: 'ChatGPT / Netflix' },
-  { id: 'leak-test', get label() { return tr('泄漏检测') }, icon: 'shield', hint: 'DNS / IPv6 / WebRTC' },
+  { id: 'service-check', get label() { return tr('服务可用性检测') }, keywords: 'ChatGPT / Netflix' },
+  { id: 'leak-test', get label() { return tr('泄漏检测') }, keywords: 'DNS / IPv6 / WebRTC' },
   {
     id: 'bandwidth-test',
     get label() { return tr('打开带宽测速') },
-    icon: 'url-test',
-    hint: tr('下载与上传速度'),
+    keywords: tr('下载与上传速度'),
   },
   {
     id: 'bandwidth-start',
     get label() { return tr('开始带宽测速') },
-    icon: 'url-test',
     hint: tr('当前出口，最多消耗 {0}', { 0: `${DEFAULT_BANDWIDTH_MAX_BYTES / 1024 / 1024} MB` }),
     disabled: !props.connected,
     reason: !props.connected ? tr('连接后可测速') : undefined,
   },
   // Offline it still opens: kernel and takeover are judged without a connection.
-  { id: 'troubleshooting', get label() { return tr('一键排障') }, icon: 'activity', get hint() { return tr('检查接管、DNS、出口与服务') } },
-  { id: 'toggle-theme', get label() { return tr('切换主题') }, icon: 'moon' },
-  { id: 'cycle-palette', get label() { return tr('切换配色方案') }, icon: 'sparkles' },
-  { id: 'open-logs', get label() { return tr('打开日志') }, icon: 'terminal' },
+  { id: 'troubleshooting', get label() { return tr('一键排障') }, get keywords() { return tr('检查接管、DNS、出口与服务') } },
+  { id: 'toggle-theme', get label() { return tr('切换主题') } },
+  { id: 'cycle-palette', get label() { return tr('切换配色方案') } },
+  { id: 'open-logs', get label() { return tr('打开日志') } },
 ])
 
 type PrefixScope = 'all' | 'action' | 'proxy' | 'setting'
@@ -472,22 +458,21 @@ const paletteResult = computed(() => {
     kind: EntryKind,
     title: string,
     items: readonly T[],
-    icon: (item: T) => string | undefined,
     hint: (item: T) => string | undefined,
     disabled: (item: T) => boolean,
     reason: (item: T) => string | undefined,
+    keywords: (item: T) => string | undefined = () => undefined,
   ) => {
     const entries: PaletteEntry[] = []
     for (const item of items) {
       const itemHint = hint(item)
-      if (!matches(item.label, itemHint)) continue
+      if (!matches(item.label, [itemHint, keywords(item)].filter(Boolean).join(' '))) continue
       const isDisabled = disabled(item)
       entries.push({
         key: `${kind}:${item.id}`,
         kind,
         id: item.id,
         label: item.label,
-        icon: icon(item),
         hint: itemHint,
         disabled: isDisabled,
         reason: isDisabled ? (reason(item) ?? tr('当前不可用')) : undefined,
@@ -527,7 +512,6 @@ const paletteResult = computed(() => {
           kind: 'page',
           id: page.id,
           label: page.label,
-          icon: page.icon,
           hint: props.currentPage && page.id === props.currentPage ? tr('当前') : pageKeyHint(page.id),
           index: 0,
         })
@@ -539,8 +523,6 @@ const paletteResult = computed(() => {
           kind: 'setting',
           id: setting.id,
           label: setting.label,
-          icon: setting.icon,
-          hint: setting.description,
           index: 0,
         })
       } else if (rec.kind === 'action') {
@@ -552,7 +534,6 @@ const paletteResult = computed(() => {
           kind: 'action',
           id: action.id,
           label: action.label,
-          icon: action.icon,
           hint: action.hint,
           disabled: isDisabled,
           reason: isDisabled ? (action.reason ?? tr('当前不可用')) : undefined,
@@ -566,7 +547,6 @@ const paletteResult = computed(() => {
           kind: 'profile',
           id: profile.id,
           label: profile.name,
-          icon: profile.kind === 'local' ? 'file' : 'link',
           hint: profile.current
             ? tr('当前')
             : profile.proxy_count
@@ -582,7 +562,6 @@ const paletteResult = computed(() => {
           kind: 'group',
           id: group.name,
           label: group.name,
-          icon: 'route',
           hint: groupHint(group),
           index: 0,
         })
@@ -601,7 +580,6 @@ const paletteResult = computed(() => {
           id: node.name,
           groupName: targetGroup.name,
           label: node.name,
-          icon: 'globe',
           hint: [targetGroup.name, pinned ? tr('已固定') : node.selected ? tr('当前') : delay || proto]
             .filter(Boolean)
             .join(' · '),
@@ -619,7 +597,6 @@ const paletteResult = computed(() => {
         kind: 'profile',
         id: currentProfile.id,
         label: currentProfile.name,
-        icon: currentProfile.kind === 'local' ? 'file' : 'link',
         hint: tr('当前配置'),
         index: 0,
       })
@@ -631,7 +608,6 @@ const paletteResult = computed(() => {
         kind: 'group',
         id: primary.name,
         label: primary.name,
-        icon: 'route',
         hint: groupHint(primary),
         index: 0,
       })
@@ -646,7 +622,6 @@ const paletteResult = computed(() => {
           kind: 'profile',
           id: item.id,
           label: item.name,
-          icon: item.kind === 'local' ? 'file' : 'link',
           hint: itemHint,
           index: 0,
         })
@@ -661,7 +636,6 @@ const paletteResult = computed(() => {
           kind: 'group',
           id: group.name,
           label: group.name,
-          icon: 'route',
           hint: groupHint(group),
           index: 0,
         })
@@ -694,7 +668,6 @@ const paletteResult = computed(() => {
             id: node.name,
             groupName: targetGroup.name,
             label: node.name,
-            icon: 'globe',
             hint: [targetGroup.name, pinned ? tr('已固定') : node.selected ? tr('当前') : delay || proto].filter(Boolean).join(' · '),
             disabled: pinOffline || undefined,
             reason: pinOffline ? tr('内核没有运行') : undefined,
@@ -720,7 +693,6 @@ const paletteResult = computed(() => {
         // Avoid shadowing direct diagnostic actions (e.g. `dns-query`) when searching across all scopes.
         if (scope === 'all' && (entry.id === 'dns-query' || entry.opensNetworkCheck)) continue
         const cat = categoryOf(entry.tab)
-        const desc = entry.description?.() ?? ''
         fineSettingEntries.push({
           key: `setting-row:${entry.id}`,
           kind: 'setting',
@@ -728,8 +700,7 @@ const paletteResult = computed(() => {
           focusId: entry.id,
           opensNetworkCheck: entry.opensNetworkCheck,
           label: entry.title(),
-          icon: cat.icon,
-          hint: desc ? `${cat.label()} · ${desc}` : cat.label(),
+          hint: cat.label(),
           index: 0,
         })
       }
@@ -742,7 +713,6 @@ const paletteResult = computed(() => {
           'page',
           tr('页面'),
           availablePages.value,
-          (item) => item.icon,
           (item) => (props.currentPage && item.id === props.currentPage ? tr('当前') : pageKeyHint(item.id)),
           () => false,
           () => undefined,
@@ -755,10 +725,10 @@ const paletteResult = computed(() => {
           'setting',
           tr('设置'),
           isEmptyAll ? settings.value.filter((item) => PREVIEW_SETTING_IDS.has(item.id)) : settings.value,
-          (item) => item.icon,
-          (item) => item.description,
+          () => undefined,
           () => false,
           () => undefined,
+          (item) => item.description,
         )
       : { id: 'setting', label: tr('设置'), entries: [] }
 
@@ -775,10 +745,10 @@ const paletteResult = computed(() => {
           'action',
           isEmptyAll ? tr('常用动作') : tr('动作'),
           shownActions,
-          (item) => item.icon,
           (item) => item.hint,
           (item) => Boolean(item.disabled),
           (item) => item.reason,
+          (item) => item.keywords,
         )
       : { id: 'action', label: tr('动作'), entries: [] }
 
@@ -949,7 +919,7 @@ function resolveInitialFocus(): HTMLElement | null {
               :aria-controls="listId"
               :aria-activedescendant="activeEntry?.key"
               :aria-label="tr('搜索命令')"
-              :placeholder="tr('搜索页面、设置、节点或动作（> 动作 / @ 节点 / # 设置）')"
+              :placeholder="tr('搜索页面、设置、节点或动作')"
               autocomplete="off"
               spellcheck="false"
               @input="active = 0"
@@ -962,10 +932,9 @@ function resolveInitialFocus(): HTMLElement | null {
               data-testid="palette-clear"
               @click="query = ''; inputEl?.focus()"
             >
-              <Icon name="x" :size="14" />
+              <Icon name="x" :size="15" />
             </button>
-            <kbd class="palette-kbd">{{ paletteKey }}</kbd>
-            <button type="button" class="icon-btn sm" :aria-label="tr('关闭')" @click="requestClose">
+            <button v-else type="button" class="icon-btn sm" :aria-label="tr('关闭')" @click="requestClose">
               <Icon name="x" :size="15" />
             </button>
           </div>
@@ -988,7 +957,6 @@ function resolveInitialFocus(): HTMLElement | null {
                 @mousemove="setActive(entry.index)"
                 @click="choose(entry)"
               >
-                <Icon v-if="entry.icon" :name="entry.icon" :size="16" />
                 <span class="palette-label">
                   <template v-for="(part, idx) in highlightTokens(entry.label, cleanQuery)" :key="idx">
                     <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
@@ -1012,10 +980,7 @@ function resolveInitialFocus(): HTMLElement | null {
           </div>
 
           <footer class="palette-foot">
-            <span>{{ tr('↑↓ 选择') }}</span>
-            <span>{{ tr('Enter 执行') }}</span>
             <span>{{ tr('> 动作 · @ 节点 · # 设置') }}</span>
-            <span>{{ tr('Esc 关闭') }}</span>
           </footer>
         </section>
       </div>
@@ -1033,5 +998,20 @@ function resolveInitialFocus(): HTMLElement | null {
 .palette-overflow {
   margin: 4px 12px 6px;
   font-size: 12px;
+}
+
+/* One tint marks the active row; no second frame or bar around it. */
+.palette-option.active {
+  background: var(--accent-soft);
+  box-shadow: none;
+}
+
+.palette-option.active::before {
+  content: none;
+}
+
+.palette-foot {
+  border-top: 0;
+  padding-block: 6px 10px;
 }
 </style>

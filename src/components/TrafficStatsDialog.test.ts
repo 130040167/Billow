@@ -382,8 +382,9 @@ describe('TrafficStatsDialog (R43)', () => {
     await click('traffic-clear-confirm')
     expect(cleared).toHaveBeenCalledTimes(1)
 
-    // Retention is a footnote, and each row shows its share of the total.
-    expect(find('[data-testid="traffic-retention"]').textContent).toContain('90')
+    // Retention is told where the history is exported and cleared.
+    await click('traffic-more')
+    expect(find('[data-menu-info="retention"]').textContent).toContain('90')
   })
 
   it('shows each row share of the total', async () => {
@@ -508,7 +509,7 @@ describe('TrafficStatsDialog traffic insights (R7, R9)', () => {
     expect(find('[data-testid="traffic-proxy-share"]').textContent).toContain('代理 86%')
     await click('traffic-more')
     expect(find('[data-testid="traffic-clear-insights"]').getAttribute('aria-disabled')).not.toBe('true')
-    expect(document.querySelector('[data-testid="traffic-home-usage-row"]')).toBeNull()
+    expect(document.querySelector('[data-testid="traffic-home-usage-toggle"]')).toBeNull()
     expect(insightCalls).not.toHaveBeenCalled()
   })
 
@@ -546,10 +547,9 @@ describe('TrafficStatsDialog traffic insights (R7, R9)', () => {
 
   it('offers the Home today-usage switch beside the insights', async () => {
     const { store } = await setupInsights(true)
-    const toggle = find('[data-testid="traffic-home-usage-toggle"]')
-    expect(toggle.getAttribute('aria-checked')).toBe('false')
-    toggle.click()
-    await flushPromises()
+    await click('traffic-more')
+    expect(find('[data-testid="traffic-home-usage-toggle"]').getAttribute('aria-checked')).toBe('false')
+    await click('traffic-home-usage-toggle')
     expect(store.app.value?.home_today_usage).toBe(true)
   })
 

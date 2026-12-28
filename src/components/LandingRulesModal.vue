@@ -311,10 +311,7 @@ async function submit() {
         <div class="grow min0">
           <div class="custom-panel-title-row">
             <strong>{{ t('customNodes.rules.masterToggle') }}</strong>
-            <span v-if="!rulesEnabled" class="custom-stat-pill">
-              {{ tr('已暂停') }}
-            </span>
-            <span v-else-if="enabledSummaryCount > 0" class="sr-only">
+            <span v-if="rulesEnabled && enabledSummaryCount > 0" class="sr-only">
               {{ tr('已选 {0} 项', { 0: enabledSummaryCount }) }}
             </span>
           </div>
@@ -400,11 +397,11 @@ async function submit() {
           </div>
           <button
             type="submit"
-            class="btn tonal sm"
+            class="btn sm"
             :disabled="!newDomain.trim()"
             data-testid="landing-domain-add"
           >
-            <Icon name="plus" :size="14" /> {{ t('customNodes.rules.addDomain') }}
+            {{ t('customNodes.rules.addDomain') }}
           </button>
         </form>
 
@@ -439,7 +436,7 @@ async function submit() {
                 </div>
                 <button
                   type="button"
-                  class="btn tonal sm"
+                  class="btn sm"
                   :data-testid="`landing-rule-edit-save-${index}`"
                   @click="saveEditDomainRule(index)"
                 >

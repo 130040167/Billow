@@ -26,7 +26,6 @@ defineProps<{
 }>()
 const emit = defineEmits<{ fix: [item: LeakFix] }>()
 
-const ICONS: Record<LeakCheckId, string> = { dns: 'globe', ipv6: 'network', webrtc: 'wifi' }
 const VERDICT_ICONS: Record<LeakStatus | 'cancelled', string> = { safe: 'shield-check', risk: 'shield-alert', incomplete: 'alert', cancelled: 'info' }
 const MISMATCHES = ['resolver', 'ipv6_device', 'stun_mapped', 'webrtc_candidate']
 const moreOpen = ref(false)
@@ -81,10 +80,7 @@ const isMismatch = (check: LeakCheck, item: LeakEvidence) => check.status === 'r
       :data-status="checks[id] ? stateOf(checks[id]!) : 'pending'"
     >
       <div class="diag-leak-head">
-        <div class="diag-leak-id">
-          <span class="diag-leak-icon" aria-hidden="true"><Icon :name="ICONS[id]" :size="15" /></span>
-          <span class="diag-leak-name">{{ leakCheckLabel(id) }}</span>
-        </div>
+        <span class="diag-leak-name">{{ leakCheckLabel(id) }}</span>
         <div class="diag-leak-right">
           <span v-if="checks[id]?.elapsed_ms" class="diag-latency" data-testid="leak-latency">{{ probeElapsedLabel(checks[id]!.elapsed_ms) }}</span>
           <span v-if="checks[id]" class="netcheck-badge" :class="tone(stateOf(checks[id]!))" data-testid="leak-status">

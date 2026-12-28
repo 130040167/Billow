@@ -107,7 +107,6 @@ function openTool(tool: 'service-check' | 'bandwidth-test', open: () => void) {
     <div class="exit-sheet" data-testid="exit-ip-sheet">
       <template v-if="!connected">
         <div class="exit-sheet-offline" data-testid="exit-ip-sheet-offline">
-          <span class="exit-sheet-offline-icon" aria-hidden="true"><Icon name="globe" :size="22" /></span>
           <p class="exit-sheet-offline-text">{{ t('exitIp.offline') }}</p>
           <ConnectButton data-testid="exit-ip-sheet-connect" @leave="emit('close')" />
         </div>
@@ -167,26 +166,17 @@ function openTool(tool: 'service-check' | 'bandwidth-test', open: () => void) {
             @update:model-value="onToggleDetails"
           />
         </div>
-        <div class="exit-sheet-next">
-          <button type="button" class="btn ghost sm" data-testid="exit-ip-sheet-check" @click="openTool('service-check', () => store.openNetworkCheck('services'))">
-            <Icon name="shield" :size="14" />{{ tr('网络检测') }}
-          </button>
-          <button type="button" class="btn ghost sm" data-testid="exit-ip-sheet-bandwidth" @click="openTool('bandwidth-test', () => store.openBandwidthTest())">
-            <Icon name="url-test" :size="14" />{{ tr('带宽测速') }}
-          </button>
-        </div>
       </template>
     </div>
     <template v-if="connected" #footer>
-      <button
-        type="button"
-        class="btn ghost"
-        :disabled="!info"
-        data-testid="exit-ip-sheet-copy"
-        @click="copyIp"
-      >
-        <Icon name="copy" :size="15" /> {{ t('exitIp.copy') }}
-      </button>
+      <div class="exit-sheet-next">
+        <button type="button" class="btn ghost" data-testid="exit-ip-sheet-check" @click="openTool('service-check', () => store.openNetworkCheck('services'))">
+          {{ tr('网络检测') }}
+        </button>
+        <button type="button" class="btn ghost" data-testid="exit-ip-sheet-bandwidth" @click="openTool('bandwidth-test', () => store.openBandwidthTest())">
+          {{ tr('带宽测速') }}
+        </button>
+      </div>
       <button
         type="button"
         class="btn primary"
@@ -196,7 +186,6 @@ function openTool(tool: 'service-check' | 'bandwidth-test', open: () => void) {
         @click="requery"
       >
         <span v-if="store.exitIpBusy.value" class="spinner sm" aria-hidden="true" />
-        <Icon v-else name="refresh" :size="15" />
         {{ store.exitIpBusy.value ? t('exitIp.querying') : info ? tr('重新查询') : store.exitIpError.value ? t('exitIp.retry') : t('exitIp.query') }}
       </button>
     </template>
@@ -335,17 +324,14 @@ function openTool(tool: 'service-check' | 'bandwidth-test', open: () => void) {
 }
 .exit-sheet-next {
   display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 8px;
+  flex: 1 0 auto;
+  gap: 4px;
 }
 .exit-sheet-details-toggle {
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 10px;
-  padding-top: 6px;
-  border-top: 1px solid var(--separator);
 }
 .diag-embed-shell {
   display: flex;
@@ -359,8 +345,6 @@ function openTool(tool: 'service-check' | 'bandwidth-test', open: () => void) {
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  padding-top: 10px;
-  border-top: 1px solid var(--separator);
 }
 .exit-sheet-loading {
   display: flex;
@@ -383,13 +367,6 @@ function openTool(tool: 'service-check' | 'bandwidth-test', open: () => void) {
   gap: var(--space-3);
   padding: var(--space-4) 0 var(--space-2);
   text-align: center;
-}
-.exit-sheet-offline-icon {
-  display: grid;
-  place-items: center;
-  width: 48px;
-  height: 48px;
-  color: var(--text-3);
 }
 .exit-sheet-offline-text {
   margin: 0;

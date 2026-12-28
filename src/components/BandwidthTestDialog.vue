@@ -894,17 +894,18 @@ function clearHistory() {
             </div>
 
             <div class="bw-batch-actions">
+              <!-- While something stands in the way, its own button is the one to press. -->
               <button
-                v-if="!session.batchRunning"
+                v-if="!session.batchRunning && connected && nodeProbe"
                 type="button"
                 class="btn primary"
-                :disabled="!connected || !selectedBatchNodes.length || enablingProbe"
+                :disabled="!selectedBatchNodes.length"
                 data-testid="bandwidth-batch-start"
                 @click="startBatch"
               >
-                <Icon name="play" :size="14" />{{ tr('开始批量测速') }}
+                {{ tr('开始批量测速') }}
               </button>
-              <template v-else>
+              <template v-else-if="session.batchRunning">
                 <button
                   type="button"
                   class="btn"
@@ -912,7 +913,7 @@ function clearHistory() {
                   data-testid="bandwidth-batch-cancel"
                   @click="stopBatch"
                 >
-                  <Icon name="stop" :size="14" />{{ session.batchStopping ? tr('正在取消…') : tr('取消队列') }}
+                  {{ session.batchStopping ? tr('正在取消…') : tr('取消队列') }}
                 </button>
                 <button
                   v-if="!embedded"
@@ -991,7 +992,6 @@ function clearHistory() {
         <template v-else>
           <div class="bw-launch">
             <div class="bw-target" data-testid="bandwidth-target">
-              <span class="small muted">{{ tr('测速目标') }}</span>
               <SelectField
                 :model-value="target"
                 :options="targetOptions"
@@ -1014,7 +1014,7 @@ function clearHistory() {
                 :data-testid="running ? 'bandwidth-stop' : 'bandwidth-start'"
                 @click="running ? stop() : start()"
               >
-                <Icon :name="running ? 'stop' : 'play'" :size="14" />{{ startLabel }}
+                {{ startLabel }}
               </button>
               <button
                 v-if="running && !embedded"
@@ -1179,8 +1179,8 @@ function clearHistory() {
           <button type="button" class="btn primary" :disabled="Boolean(retestBlock(entry))" aria-describedby="bandwidth-retest-note" data-testid="bandwidth-retest" @click="retest(entry)">
             {{ entry.source_id === 'custom' ? tr('填入地址') : tr('重测') }}
           </button>
-          <button type="button" class="btn" data-testid="bandwidth-entry-copy" @click="copyRun(entry)"><Icon name="copy" :size="14" />{{ tr('复制') }}</button>
-          <button type="button" class="btn ghost" data-testid="bandwidth-entry-delete" @click="remove(entry.id)"><Icon name="trash" :size="14" />{{ tr('删除') }}</button>
+          <button type="button" class="btn ghost" data-testid="bandwidth-entry-copy" @click="copyRun(entry)">{{ tr('复制') }}</button>
+          <button type="button" class="btn ghost" data-testid="bandwidth-entry-delete" @click="remove(entry.id)">{{ tr('删除') }}</button>
         </div>
       </section>
     </div>
@@ -1225,6 +1225,10 @@ function clearHistory() {
   gap: 8px;
 }
 
+.bw-launch-btns .btn {
+  flex: 1;
+}
+
 .bw-target {
   display: flex;
   flex-direction: column;
@@ -1245,9 +1249,6 @@ function clearHistory() {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 12px 14px;
-  border-radius: var(--radius-card);
-  background: var(--surface-2);
 }
 
 .bw-batch {
@@ -1428,6 +1429,10 @@ function clearHistory() {
 
   .bw-target:only-child {
     grid-column: 1 / -1;
+  }
+
+  .bw-launch-btns .btn {
+    flex: none;
   }
 
   .bw-start {

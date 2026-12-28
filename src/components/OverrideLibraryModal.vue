@@ -110,6 +110,8 @@ interface ItemDraft {
 const editing = ref<ItemDraft | null>(null)
 const initialDraftSnapshot = ref('')
 const editorError = ref<string | null>(null)
+/** Unfolded from the start only when it already holds a value of its own. */
+const advancedOpen = ref(false)
 const discardOpen = ref(false)
 const deleting = ref<OverrideItemView | null>(null)
 const openMenuId = ref<string | null>(null)
@@ -261,7 +263,7 @@ watch(selectedProfileId, (next, prev) => {
   }
 })
 
-function startCreate(sourceKind: OverrideSourceKind = 'local') {
+function startCreate() {
   openMenuId.value = null
   editorError.value = null
   previewItem.value = null
@@ -270,15 +272,16 @@ function startCreate(sourceKind: OverrideSourceKind = 'local') {
   const draft: ItemDraft = {
     id: null,
     name: '',
-    source_kind: sourceKind,
+    source_kind: 'local',
     global: true,
     enabled: true,
     content: '',
     url: '',
     user_agent: '',
-    interval_hours: sourceKind === 'remote' ? 24 : 0,
+    interval_hours: 0,
     language: 'yaml',
   }
+  advancedOpen.value = false
   editing.value = draft
   initialDraftSnapshot.value = draftSnapshot(draft)
 }
@@ -301,8 +304,18 @@ function startEdit(item: OverrideItemView) {
     interval_hours: item.interval_hours,
     language: overrideLanguage(item.content),
   }
+  advancedOpen.value = Boolean(item.user_agent)
   editing.value = draft
   initialDraftSnapshot.value = draftSnapshot(draft)
+}
+
+/** A new remote item refreshes daily unless told otherwise. */
+function chooseSource(next: OverrideSourceKind) {
+  const draft = editing.value
+  if (!draft || draft.source_kind === next) return
+  draft.source_kind = next
+  if (!draft.id) draft.interval_hours = next === 'remote' ? 24 : 0
+  editorError.value = null
 }
 
 function cancelEdit() {
@@ -729,7 +742,6 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
     :open="open"
     wide
     :title="editing ? (editing.id ? tr('编辑覆写条目') : tr('新建覆写条目')) : tr('覆写库')"
-    :subtitle="editing ? tr('支持 YAML 合并或 JavaScript 脚本') : undefined"
     :before-close="beforeClose"
     @close="emit('close')"
   >
@@ -763,7 +775,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
               size="sm"
               :label="tr('覆写来源')"
               data-testid="override-item-source"
-              @update:model-value="(val) => { editing!.source_kind = val === 'remote' ? 'remote' : 'local'; editorError = null }"
+              @update:model-value="chooseSource"
             />
           </div>
         </div>
@@ -777,7 +789,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
             />
             <div>
               <strong class="small">{{ tr('全局生效') }}</strong>
-              <p class="muted small">{{ tr('开启后自动作用于全部订阅配置；关闭后由各配置按需勾选关联') }}</p>
+              <p v-if="!editing.global" class="muted small">{{ tr('只用于在覆写库中关联了它的配置') }}</p>
             </div>
           </div>
           <div class="ov-switch-item">
@@ -786,10 +798,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
               :label="tr('启用')"
               data-testid="override-item-enabled"
             />
-            <div>
-              <strong class="small">{{ tr('启用') }}</strong>
-              <p class="muted small">{{ tr('停用时保留条目，不参与配置叠加') }}</p>
-            </div>
+            <strong class="small">{{ tr('启用') }}</strong>
           </div>
         </div>
 
@@ -806,7 +815,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
             />
             <span class="muted small">{{ tr('支持远程 YAML 或 JavaScript 文件；远程 JS 脚本首次启用或变更后需预览确认才会执行。') }}</span>
           </label>
-          <details class="ov-remote-advanced" data-testid="override-remote-advanced">
+          <details class="ov-remote-advanced" :open="advancedOpen" data-testid="override-remote-advanced">
             <summary class="ov-advanced-summary">
               <Icon name="chevron-right" :size="14" class="ov-advanced-chevron" />
               <span class="grow small">{{ tr('高级选项') }}</span>
@@ -898,7 +907,6 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
       <div v-else class="stack">
         <div class="ov-toolbar">
           <div v-if="profiles.length > 0" class="ov-profile-picker grow min0">
-            <span class="small muted">{{ tr('目标配置') }}</span>
             <SelectField
               :model-value="selectedProfileId"
               :options="profileOptions"
@@ -926,27 +934,10 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
               data-testid="open-full-pipeline-preview"
               @click="fullPreviewOpen ? closeFullPipelinePreview() : openFullPipelinePreview()"
             >
-              <Icon name="code" :size="14" />{{ tr('预览') }}
+              {{ tr('预览') }}
             </button>
-            <button
-              type="button"
-              class="btn ghost sm"
-              :aria-label="tr('添加远程覆写')"
-              :title="tr('添加远程覆写')"
-              data-testid="add-remote-override"
-              @click="startCreate('remote')"
-            >
-              <Icon name="link" :size="14" />{{ tr('添加远程') }}
-            </button>
-            <button
-              type="button"
-              class="btn sm"
-              :aria-label="tr('新建本地覆写')"
-              :title="tr('新建本地覆写')"
-              data-testid="add-local-override"
-              @click="startCreate('local')"
-            >
-              <Icon name="plus" :size="14" />{{ tr('新建本地') }}
+            <button type="button" class="btn sm" data-testid="add-local-override" @click="startCreate">
+              {{ tr('添加覆写') }}
             </button>
           </div>
         </div>
@@ -1025,7 +1016,6 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
 
         <!-- Library Items List -->
         <div v-if="!items.length" class="ov-empty" data-testid="override-library-empty">
-          <Icon name="layers" :size="24" class="muted" />
           <strong>{{ tr('覆写库为空') }}</strong>
           <p class="muted small">{{ tr('创建可复用的 YAML 或 JavaScript 覆写，设为全局或按配置按序叠加。') }}</p>
         </div>
@@ -1052,7 +1042,14 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
             <div class="ov-card-top">
               <div class="ov-card-main grow min0">
                 <div class="ov-card-title-row">
-                  <strong class="ellipsis" :title="item.name">{{ item.name }}</strong>
+                  <button
+                    type="button"
+                    class="ov-card-name ellipsis"
+                    :title="tr('编辑 {0}', { 0: item.name })"
+                    :aria-label="tr('编辑 {0}', { 0: item.name })"
+                    :data-testid="`override-edit-${item.id}`"
+                    @click="startEdit(item)"
+                  >{{ item.name }}</button>
                   <span
                     v-if="item.needs_script_confirmation"
                     class="tag warn sm"
@@ -1091,11 +1088,11 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
                 <button
                   v-if="item.needs_script_confirmation"
                   type="button"
-                  class="btn tonal sm"
+                  class="btn sm"
                   :data-testid="`override-review-script-${item.id}`"
                   @click="openPreview(item, true)"
                 >
-                  <Icon name="shield" :size="13" />{{ tr('预览并确认脚本') }}
+                  {{ tr('预览并确认脚本') }}
                 </button>
                 <Toggle
                   :model-value="item.enabled"
@@ -1104,16 +1101,6 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
                   :data-testid="`override-toggle-${item.id}`"
                   @update:model-value="(val) => toggleItemEnabled(item, val)"
                 />
-                <button
-                  type="button"
-                  class="icon-btn sm"
-                  :title="tr('编辑')"
-                  :aria-label="tr('编辑 {0}', { 0: item.name })"
-                  :data-testid="`override-edit-${item.id}`"
-                  @click="startEdit(item)"
-                >
-                  <Icon name="edit" :size="14" />
-                </button>
                 <div class="menu-anchor">
                   <button
                     type="button"
@@ -1442,8 +1429,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
     </div>
 
     <template v-if="editing" #footer>
-      <button type="button" class="btn ghost" @click="cancelEdit">{{ tr('返回列表') }}</button>
-      <span class="grow" />
+      <button type="button" class="btn ghost ov-back" @click="cancelEdit">{{ tr('返回列表') }}</button>
       <button
         type="submit"
         form="override-item-form"
@@ -1540,10 +1526,10 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
     flex: 1;
     padding-inline: 6px;
   }
+}
 
-  .ov-toolbar-actions .ghost :deep(svg) {
-    display: none;
-  }
+.ov-back {
+  margin-right: auto;
 }
 
 .ov-bound-head {
@@ -1605,8 +1591,6 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   margin: 0;
   padding: 0;
   border: 0;
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
   display: flex;
   flex-direction: column;
   gap: 0;
@@ -1617,7 +1601,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 12px;
+  padding: 12px 0;
   cursor: grab;
 }
 .ov-card + .ov-card {
@@ -1659,6 +1643,18 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+}
+
+.ov-card-name {
+  max-width: 100%;
+  padding: 0;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ov-card-name:hover {
+  color: var(--accent-ink);
 }
 
 .ov-card-meta {
@@ -1722,7 +1718,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
 
 .ov-switch-item {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 10px;
 }
 
