@@ -222,16 +222,16 @@
   display: none;
 }
 .compact .profiles-tab {
-  height: 38px;
-  min-width: 0;
-  padding: 0;
+  min-height: var(--touch-min);
+  min-width: var(--touch-min);
+  padding: 0 2px;
   font-size: 15px;
   white-space: nowrap;
 }
 .compact .profiles-tab.active::after {
-  left: 0;
-  right: 0;
-  bottom: 4px;
+  left: 2px;
+  right: 2px;
+  bottom: 6px;
 }
 .compact .profiles .page-head .head-actions {
   align-items: center;

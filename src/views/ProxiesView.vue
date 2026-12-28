@@ -3594,37 +3594,42 @@ onBeforeUnmount(() => {
 .compact .page.proxies .proxy-group-nav-row .group-pills {
   margin-left: -8px;
 }
+.compact .page.proxies .group-pills-track {
+  gap: 6px;
+}
+/* Mobile group jump chips keep a true 44px tap height inside the horizontal scroller (R7). */
 .compact .page.proxies .group-pill {
-  position: relative;
-  min-height: 32px;
+  min-height: var(--touch-min);
+  min-width: var(--touch-min);
+  padding: 6px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: var(--type-secondary);
+}
+.compact .page.proxies .group-pill:hover {
+  background: transparent;
+}
+.compact .page.proxies .group-pill:first-child {
+  margin-left: 8px;
+}
+.compact .page.proxies .group-pill .group-pill-name {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   height: 32px;
   padding: 0 11px;
   border-radius: var(--radius-pill);
   background: var(--surface);
   border: 1px solid var(--card-border-subtle);
-  font-size: var(--type-secondary);
+  box-shadow: none;
 }
-.compact .page.proxies .group-pill::after {
-  content: '';
-  position: absolute;
-  inset: -6px 0;
-}
-.compact .page.proxies .group-pill[aria-current],
-.compact .page.proxies .group-pill.focused {
+.compact .page.proxies .group-pill[aria-current] .group-pill-name,
+.compact .page.proxies .group-pill.focused .group-pill-name {
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent-ink);
-}
-.compact .page.proxies .group-pill .group-pill-name {
-  padding-block: 0;
   box-shadow: none;
-}
-.compact .page.proxies .group-pills {
-  gap: 6px;
-  padding-block: 4px;
-}
-.compact .page.proxies .group-pill:first-child {
-  margin-left: 0;
 }
 .page.proxies .group-pill:hover {
   background: var(--hover);
@@ -3635,7 +3640,7 @@ onBeforeUnmount(() => {
   color: var(--accent-ink);
   font-weight: 640;
 }
-.page.proxies .group-pill[aria-current] .group-pill-name {
+.shell:not(.compact) .page.proxies .group-pill[aria-current] .group-pill-name {
   box-shadow: inset 0 -2px currentColor;
 }
 .page.proxies .group-pill.testing {
@@ -3668,75 +3673,12 @@ onBeforeUnmount(() => {
   transition: width var(--dur-base) var(--ease);
 }
 
-/* Frameless proxy groups on desktop; mobile uses crisp elevated cards so collapsed & expanded groups feel cohesive (R1, R3, R7). */
+/* Frameless proxy groups on desktop; mobile uses crisp elevated cards (consolidated below). */
 .page.proxies .group {
   padding: 0;
   border-radius: 0;
   background: transparent;
   overflow: visible;
-}
-.compact .page.proxies .group {
-  border: 1px solid var(--card-border-subtle);
-  border-radius: var(--radius-card);
-  background: var(--surface);
-  box-shadow: none;
-}
-.compact .page.proxies .group:not(.open) {
-  overflow: clip;
-}
-.compact .page.proxies .group-head {
-  padding: 6px 12px;
-  border-bottom: 0;
-}
-.compact .page.proxies .group.open .group-head {
-  top: calc(var(--safe-top) + var(--toolbar-h));
-  margin-inline: 0;
-  padding: 6px 12px;
-  border-radius: var(--radius-card) var(--radius-card) 0 0;
-  background: var(--surface);
-  border-bottom: 1px solid var(--separator);
-}
-.compact .page.proxies .group.open .nodes {
-  border-radius: 0 0 var(--radius-card) var(--radius-card);
-  overflow: clip;
-}
-/* Mobile 2-row group header: compact controls dock top-right so current node on row 2 gets full card width (no 香... clipping). */
-.compact .page.proxies .group-head-controls {
-  position: absolute;
-  top: 5px;
-  right: 6px;
-  z-index: 2;
-  gap: 0;
-}
-.compact .page.proxies .group-head-controls .icon-btn {
-  position: relative;
-  width: 34px;
-  height: 34px;
-  min-width: 34px;
-  min-height: 34px;
-}
-.compact .page.proxies .group-head-controls .icon-btn::after {
-  content: '';
-  position: absolute;
-  inset: -5px -3px;
-}
-.compact .page.proxies .group-toggle {
-  margin-left: 0;
-  padding: 4px 0;
-  align-items: flex-start;
-}
-.compact .page.proxies .group-toggle > .group-icon {
-  margin-top: 2px;
-}
-.compact .page.proxies .group-title {
-  gap: 5px;
-}
-.compact .page.proxies .group-name {
-  min-height: 26px;
-  padding-right: 98px;
-}
-.compact .page.proxies .group-now {
-  padding-right: 2px;
 }
 .page.proxies .group.located {
   animation: proxy-locate 1.6s var(--ease) both;
@@ -4035,11 +3977,36 @@ onBeforeUnmount(() => {
   opacity: 0.5;
   cursor: default;
 }
+/* Mobile elevated group cards + 2-row header: full 44px tap targets dock top-right so row-2 node name spans full card width (R1, R3, R7). */
+.compact .page.proxies .group {
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: none;
+}
+.compact .page.proxies .group:not(.open) {
+  overflow: clip;
+}
 .compact .page.proxies .group-head {
+  position: relative;
   display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px 0;
+  align-items: flex-start;
+  gap: 0;
+  padding: 6px 12px 8px 16px;
+  border-bottom: 0;
+  background: var(--surface);
+}
+.compact .page.proxies .group.open .group-head {
+  top: calc(var(--safe-top) + var(--toolbar-h));
+  margin-inline: 0;
+  padding: 6px 12px 8px 16px;
+  border-radius: var(--radius-card) var(--radius-card) 0 0;
+  background: var(--surface);
+  border-bottom: 1px solid var(--separator);
+}
+.compact .page.proxies .group.open .nodes {
+  border-radius: 0 0 var(--radius-card) var(--radius-card);
+  overflow: clip;
 }
 .compact .page.proxies .group-toggle {
   flex: 1 1 0;
@@ -4047,22 +4014,33 @@ onBeforeUnmount(() => {
   min-width: 0;
   gap: 10px;
   min-height: 52px;
-  padding: 4px 8px;
+  margin-left: 0;
+  padding: 4px 0;
+  align-items: flex-start;
+}
+.compact .page.proxies .group-toggle > .group-icon {
+  margin-top: 2px;
 }
 .compact .page.proxies .group-title {
-  gap: 2px;
+  gap: 4px;
 }
 .compact .page.proxies .group-name {
-  min-height: 22px;
+  min-height: 28px;
+  padding-right: 124px;
 }
 .compact .page.proxies .group-now {
   min-height: 22px;
   gap: 6px;
+  padding-right: 4px;
 }
 .compact .page.proxies .group-head-controls {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  z-index: 2;
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 0;
   flex: none;
 }
 .compact .page.proxies :is(.group-test, .group-more, .group-chevron) {
@@ -4070,7 +4048,7 @@ onBeforeUnmount(() => {
   height: var(--touch-min);
 }
 .compact .page.proxies .group-chevron {
-  width: 32px;
+  width: 34px;
 }
 
 /* ───────────── Nodes (strictly synced with ProxyNodeGrid NODE_ROW height) ───────────── */
@@ -4108,7 +4086,17 @@ onBeforeUnmount(() => {
 }
 .compact .page.proxies .nodes.dense {
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  padding: 8px 0;
+  padding: 8px 10px 10px;
+}
+/* Inside mobile elevated group cards, 2-col tiles use surface-2 fill without double-nested borders (R1, R7). */
+.compact .page.proxies .nodes.dense .node {
+  border: 0;
+  background: var(--surface-2);
+}
+.compact .page.proxies .nodes.dense .node.active {
+  border: 0;
+  background: var(--accent-soft);
+  box-shadow: none;
 }
 .page.proxies .node-grid-header {
   padding-top: 2px;
