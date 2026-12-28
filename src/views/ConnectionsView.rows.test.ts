@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDemoBackend } from '../lib/demo'
 import { createStore, STORE } from '../lib/store'
@@ -12,6 +12,22 @@ import ConnectionsView, { computeConnTableMinWidth, matchesConnectionQuery, pars
 import RulesView from './RulesView.vue'
 
 const cleanups: (() => void)[] = []
+
+/** Pick one entry of the desktop grouping dropdown. */
+async function groupBy(wrapper: VueWrapper, mode: string) {
+  await wrapper.get('[data-testid="connection-view-mode"]').trigger('click')
+  await flushPromises()
+  document.querySelector<HTMLElement>(`[data-testid="select-popover"] [data-option-value="${mode}"]`)!.click()
+  await flushPromises()
+}
+
+/** Pick one entry of the ··· menu by test id. */
+async function pickMore(wrapper: VueWrapper, testId: string) {
+  await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+  await flushPromises()
+  document.querySelector<HTMLElement>(`[role="menu"] [data-testid="${testId}"]`)!.click()
+  await flushPromises()
+}
 
 afterEach(() => {
   cleanups.splice(0).forEach((stop) => stop())
@@ -133,7 +149,7 @@ describe('Connection summaries and folded paths', () => {
   it('shows incomplete results in both views and distinguishes a missing list from zero traffic', async () => {
     const { wrapper, store } = await mountRows([makeConn('partial', 'example.com')], 23)
     expect(wrapper.get('[data-testid="connection-slice-notice"]').text()).toContain('前 1 条连接，共 23 条')
-    await wrapper.get('[data-testid="connection-view-mode"] [data-value="app"]').trigger('click')
+    await groupBy(wrapper, 'app')
     expect(wrapper.get('[data-testid="aggregate-slice-notice"]').text()).toContain('23')
     store.snapshot.value = { ...store.snapshot.value, connections: [] }
     await flushPromises()
@@ -251,7 +267,7 @@ describe('ConnectionsView quick-add rules, >500 search & export (R1)', () => {
     })
 
     // Switch to 按应用 aggregate view and quick-add PROCESS-NAME DIRECT via context menu
-    await wrapper.get('[data-testid="connection-view-mode"] [data-value="app"]').trigger('click')
+    await groupBy(wrapper, 'app')
     await flushPromises()
     await wrapper.findAll('[data-testid="connection-aggregate-row"]')[0]!.trigger('contextmenu')
     await flushPromises()
@@ -381,18 +397,30 @@ describe('ConnectionsView text-only list (R5)', () => {
     await flushPromises()
   }
 
-  it('shows download and upload columns by default, supports header sorting and column visibility persistence (R5)', async () => {
+  const headers = (wrapper: Page) => wrapper.findAll('.conn-table th').map((th) => th.text()).filter(Boolean)
+
+  it('starts with host, chain, speed and duration, and keeps a table someone already arranged (R5)', async () => {
+    const fresh = await mountConnections(traffic())
+    expect(headers(fresh.wrapper)).toEqual(['主机', '代理链', '速度', '时长'])
+    // The protocol is a detail; the process and rule stand-ins belong to their columns.
+    expect(fresh.wrapper.get('[data-connection-id="a"]').text()).not.toMatch(/TCP|curl/)
+    expect(fresh.wrapper.find('.cell-host-process, .cell-route-rule').exists()).toBe(false)
+    await fresh.wrapper.get('[data-connection-id="a"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('.conn-detail-grid')!.textContent).toContain('TCP')
+    fresh.wrapper.unmount()
+
+    const saved = { process: true, rule: false, chain: false, endpoints: false, network: true, download: true, upload: false, speed: true, time: false }
+    localStorage.setItem('billow:conn-visible-cols', JSON.stringify(saved))
+    const kept = await mountConnections(traffic())
+    expect(headers(kept.wrapper)).toEqual(['主机', '进程', '协议类型', '下载', '速度'])
+    expect(kept.wrapper.find('.cell-host-process').exists()).toBe(true)
+    expect(JSON.parse(localStorage.getItem('billow:conn-visible-cols')!)).toEqual(saved)
+  })
+
+  it('sorts by optional columns from their headers and picks columns from ··· (R5)', async () => {
+    localStorage.setItem('billow:conn-visible-cols', JSON.stringify({ download: true, upload: true }))
     const { wrapper } = await mountConnections(traffic())
-    expect(wrapper.findAll('.conn-table th').map((th) => th.text()).filter(Boolean)).toEqual([
-      '主机',
-      '进程',
-      '规则',
-      '代理链',
-      '下载',
-      '上传',
-      '速度',
-      '时长',
-    ])
     expect(wrapper.find('.conn-table .tag, .conn-table .outbound-pill').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="conn-cell-download"]')).toHaveLength(3)
     expect(wrapper.findAll('[data-testid="conn-cell-upload"]')).toHaveLength(3)
@@ -409,13 +437,12 @@ describe('ConnectionsView text-only list (R5)', () => {
     await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
 
     // Column visibility picker toggles columns and persists preference
-    await wrapper.get('[data-testid="conn-columns-toggle"]').trigger('click')
-    await flushPromises()
+    await pickMore(wrapper, 'conn-columns-toggle')
     expect(wrapper.find('[data-testid="conn-columns-popover"]').exists()).toBe(true)
     await wrapper.get('[data-testid="conn-col-toggle-upload"]').setValue(false)
     await wrapper.get('[data-testid="conn-col-toggle-endpoints"]').setValue(true)
     await flushPromises()
-    const headersAfter = wrapper.findAll('.conn-table th').map((th) => th.text()).filter(Boolean)
+    const headersAfter = headers(wrapper)
     expect(headersAfter).not.toContain('上传')
     expect(headersAfter).toContain('源/目标 IP')
     expect(JSON.parse(localStorage.getItem('billow:conn-visible-cols') || '{}')).toMatchObject({
@@ -426,7 +453,10 @@ describe('ConnectionsView text-only list (R5)', () => {
     // Reset visible columns restores defaults
     await wrapper.get('[data-testid="conn-cols-reset-visible"]').trigger('click')
     await flushPromises()
-    expect(wrapper.findAll('.conn-table th').map((th) => th.text()).filter(Boolean)).toContain('上传')
+    expect(headers(wrapper)).toEqual(['主机', '代理链', '速度', '时长'])
+    await wrapper.get('[data-testid="conn-columns-popover"]').trigger('keydown', { key: 'Escape' })
+    expect(wrapper.find('[data-testid="conn-columns-popover"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="page-toolbar-more"]').element)
 
     await wrapper.get('[data-connection-id="c"]').trigger('click')
     await flushPromises()
@@ -434,45 +464,55 @@ describe('ConnectionsView text-only list (R5)', () => {
     expect(stats).toContain('下载')
     expect(stats).toContain('上传')
 
-    await wrapper.get('[data-testid="connection-view-mode"] [data-value="app"]').trigger('click')
+    await groupBy(wrapper, 'app')
     expect(wrapper.find('[data-testid="agg-sort-download"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="agg-sort-upload"]').exists()).toBe(true)
     await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
     expect(wrapper.find('[data-testid="connection-sort-menu"]').exists()).toBe(false)
   })
 
-  it.each([['desktop', false], ['phone', true]])('combines state and outbound in one group on %s', async (_label, compact) => {
-    const { wrapper, store } = await mountConnections(traffic().slice(0, 1), compact)
-    store.closedConnections.value = traffic().map((row) => ({ ...row, id: `old-${row.id}`, closed_at_ms: Date.now() }))
-    await flushPromises()
-    const group = wrapper.get('[data-testid="connection-scope"]')
-    expect(group.attributes('role')).toBe('group')
-    expect(ids(wrapper)).toEqual(['a'])
-    await group.get('[data-value="closed"]').trigger('click')
-    expect(ids(wrapper)).toHaveLength(3)
-    for (const [route, id] of [['reject', 'old-c'], ['direct', 'old-b'], ['proxy', 'old-a']]) {
-      await group.get(`[data-value="${route}"]`).trigger('click')
-      expect(ids(wrapper), route).toEqual([id])
-    }
-    await group.get('[data-value="active"]').trigger('click')
-    expect(ids(wrapper)).toEqual(['a'])
-  })
-
-  it('keeps the outbound filter in force and uncounted labels in the phone scope row while the state changes', async () => {
-    const { wrapper, store } = await mountConnections(traffic(), true)
+  it.each([['desktop', false], ['phone', true]])('combines state and outbound, counts the outbound filter and resets it on %s', async (_label, compact) => {
+    const { wrapper, store } = await mountConnections(traffic(), compact)
     store.closedConnections.value = traffic().map((row) => ({ ...row, id: `old-${row.id}`, closed_at_ms: Date.now() }))
     await flushPromises()
     const scope = wrapper.get('[data-testid="connection-scope"]')
-    // Counts live in the summary line, so all six choices fit one 390px row.
-    expect(scope.text()).not.toMatch(/\d/)
-    await scope.get('[data-value="reject"]').trigger('click')
-    for (const [state, id] of [['closed', 'old-c'], ['active', 'c']]) {
-      await scope.get(`[data-value="${state}"]`).trigger('click')
-      expect(scope.get('[data-testid="connection-route-filter"] .segment.active').attributes('data-value')).toBe('reject')
-      expect(ids(wrapper)).toEqual([id])
+    expect(wrapper.findAll('.conn-toolbar [role="radiogroup"]')).toHaveLength(1)
+    const pickRoute = async (route: string) => {
+      document.querySelector<HTMLElement>(`[data-testid="conn-filter-drawer"] [data-testid="connection-route-filter"] [data-value="${route}"]`)!.click()
+      await flushPromises()
     }
+    await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+    await flushPromises()
+    for (const [route, id] of [['direct', 'b'], ['proxy', 'a'], ['reject', 'c']]) {
+      await pickRoute(route!)
+      expect(ids(wrapper), route).toEqual([id])
+    }
+    expect(wrapper.get('[data-testid="conn-quick-filter-badge"]').text()).toBe('1')
+    // Closing the panel leaves a visible, removable label; the choice survives a state change.
+    await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="conn-active-chip-route"]').text()).toBe('拦截')
+    await scope.get('[data-value="closed"]').trigger('click')
+    expect(ids(wrapper)).toEqual(['old-c'])
+    await wrapper.get('[data-testid="conn-active-chip-route"]').trigger('click')
+    expect(ids(wrapper)).toHaveLength(3)
+    expect(wrapper.find('[data-testid="conn-quick-filter-badge"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+    await flushPromises()
+    await pickRoute('direct')
+    document.querySelector<HTMLElement>('[data-testid="reset-conn-quick-filters"]')!.click()
+    await flushPromises()
+    expect(ids(wrapper)).toHaveLength(3)
+  })
+
+  it('reveals the row close button on hover or focus and always without a hover pointer', () => {
     const css = readFileSync(`${process.cwd()}/src/styles/views/tools.css`, 'utf8')
-    expect(css).toMatch(/\.compact \.conn-toolbar \.conn-scope\s*\{[^}]*flex:\s*1 1 100%/)
+    expect(css).toMatch(/\.conn-table \.conn-close \{\s*opacity: 0;/)
+    for (const state of ['.conn-close.armed', 'tr:hover .conn-close', 'tr:focus-within .conn-close', '.conn-close:focus-visible']) {
+      expect(css, state).toContain(`.shell:not(.compact) .conn-table ${state}`)
+    }
+    expect(css).toMatch(/@media \(hover: none\) \{\s*\.shell:not\(\.compact\) \.conn-table \.conn-close \{\s*opacity: 1;/)
   })
 
   it('sorts phone cards, grouped ones included, from ···', async () => {
@@ -497,7 +537,7 @@ describe('ConnectionsView text-only list (R5)', () => {
     expect(wrapper.get('.conn-table table').attributes('style')).toContain('--conn-table-w: 1246px')
   })
 
-  it('displays session summary directly above the table, splits mobile scope into 2 rows, and streamlines mobile card top actions (R5)', async () => {
+  it('summarises only the count and live speed, and keeps one menu per phone row (R5)', async () => {
     const backend = createDemoBackend()
     const store = createStore(backend)
     await store.start()
@@ -527,17 +567,32 @@ describe('ConnectionsView text-only list (R5)', () => {
     const summary = wrapper.get('[data-testid="conn-session-summary"]')
     expect(summary.text()).toContain('3 活跃')
     expect(wrapper.get('[data-testid="conn-session-speed"]').text()).toMatch(/↓.*↑/)
-    expect(wrapper.get('[data-testid="conn-session-totals"]').text()).toContain('累计')
+    expect(summary.text()).not.toContain('累计')
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-menu-info="download"]')!.textContent).toContain('1.00 MB')
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
 
-    // Mobile scope stacks Active/Closed and Route filter cleanly without .conn-scope-sep squeeze
-    const scope = wrapper.get('[data-testid="connection-scope"]')
-    expect(scope.classes()).toContain('is-compact-scope')
-    expect(scope.find('.conn-scope-sep').exists()).toBe(false)
+    // Pausing swaps the speed for the pause time instead of adding another bar.
+    await wrapper.get('[data-testid="pause-connections"]').trigger('click')
+    expect(summary.get('[data-testid="connections-paused-bar"]').text()).toContain('列表已暂停于')
+    expect(wrapper.find('[data-testid="conn-session-speed"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="pause-connections"]').trigger('click')
 
     // Mobile card keeps only a single action menu trigger in top-right (no competing close button)
     const firstCard = wrapper.findAll('[data-testid="connection-row"]')[0]!
     expect(firstCard.find('[data-testid="conn-card-actions"]').exists()).toBe(true)
     expect(firstCard.find('.conn-close').exists()).toBe(false)
+    expect(firstCard.text()).not.toContain('TCP')
+    await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+    await flushPromises()
+    document.querySelector<HTMLElement>('[data-testid="connection-view-mode"] [data-value="app"]')!.click()
+    await flushPromises()
+    const group = wrapper.get('[data-testid="connection-aggregate-row"]')
+    expect(group.find('.conn-close').exists()).toBe(false)
+    await group.get('[data-testid="agg-card-actions"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="context-menu"] [data-menu-item="agg-close"]')).not.toBeNull()
   })
 
   it('supports node & rule aggregation with drill-down, exclude/regex search, multi-select batch close, and wide-screen split inspector (R5)', async () => {
@@ -556,12 +611,14 @@ describe('ConnectionsView text-only list (R5)', () => {
     const closeSpy = vi.spyOn(store, 'closeConnections').mockResolvedValue(store.snapshot.value)
 
     // 4-dimension aggregation: node & rule
-    const viewModes = wrapper.findAll('[data-testid="connection-view-mode"] [role="radio"]').map((el) => el.attributes('data-value'))
+    await wrapper.get('[data-testid="connection-view-mode"]').trigger('click')
+    await flushPromises()
+    const viewModes = [...document.querySelectorAll<HTMLElement>('[data-testid="select-popover"] [role="option"]')].map((el) => el.dataset.optionValue)
     expect(viewModes).toEqual(['details', 'app', 'domain', 'node', 'rule'])
+    await wrapper.get('[data-testid="connection-view-mode"]').trigger('click')
 
     // Aggregate by node & drill down
-    await wrapper.get('[data-testid="connection-view-mode"] [data-value="node"]').trigger('click')
-    await flushPromises()
+    await groupBy(wrapper, 'node')
     const nodeRows = wrapper.findAll('[data-testid="connection-aggregate-row"]')
     expect(nodeRows.map((el) => el.attributes('data-aggregate-key'))).toEqual(['node:日本 01', 'node:DIRECT'])
     await nodeRows[0]!.trigger('click')
@@ -573,8 +630,7 @@ describe('ConnectionsView text-only list (R5)', () => {
     expect(ids(wrapper)).toHaveLength(3)
 
     // Aggregate by rule & drill down
-    await wrapper.get('[data-testid="connection-view-mode"] [data-value="rule"]').trigger('click')
-    await flushPromises()
+    await groupBy(wrapper, 'rule')
     const ruleRows = wrapper.findAll('[data-testid="connection-aggregate-row"]')
     expect(ruleRows).toHaveLength(2)
     await ruleRows[0]!.trigger('click')
@@ -605,8 +661,7 @@ describe('ConnectionsView text-only list (R5)', () => {
     await flushPromises()
 
     // Multi-select batch close mode
-    await wrapper.get('[data-testid="toggle-conn-batch"]').trigger('click')
-    await flushPromises()
+    await pickMore(wrapper, 'toggle-conn-batch')
     expect(wrapper.find('[data-testid="conn-batch-bar"]').exists()).toBe(true)
     await wrapper.get('[data-testid="select-conn-r1"]').setValue(true)
     await wrapper.get('[data-testid="select-conn-r3"]').setValue(true)
@@ -629,7 +684,8 @@ describe('ConnectionsView text-only list (R5)', () => {
     const tableStyle = wrapper.get('.conn-table table').attributes('style') ?? ''
     const minWMatch = /--conn-min-w:\s*(\d+)px/.exec(tableStyle)
     expect(minWMatch).not.toBeNull()
-    expect(Number(minWMatch![1])).toBeGreaterThanOrEqual(870)
+    // 180 host + 38 action + 92 speed + 76 time, with 32% for the chain.
+    expect(Number(minWMatch![1])).toBeGreaterThanOrEqual(567)
 
     // Narrow desktop (< 1100px) falls back to overlay drawer
     Object.defineProperty(window, 'innerWidth', { value: 960, configurable: true, writable: true })
@@ -659,6 +715,9 @@ describe('ConnectionsView text-only list (R5)', () => {
     expect(computeConnTableMinWidth({ containerWidth: 673, batchMode: true, visibleCols: defaultCols })).toBeGreaterThanOrEqual(914)
     // 1100px split (~500px container, <=656 hides process & rule, chain 26%): (376 + 180) / 0.74 = 752px
     expect(computeConnTableMinWidth({ containerWidth: 500, batchMode: false, visibleCols: defaultCols })).toBeGreaterThanOrEqual(752)
+    // The default columns fit the narrowest split pane without sideways scrolling.
+    const leanCols = { ...defaultCols, process: false, rule: false, download: false, upload: false }
+    expect(computeConnTableMinWidth({ containerWidth: 496, batchMode: false, visibleCols: leanCols })).toBeLessThanOrEqual(496)
     // 960px no split (~700px container): exceeds 700px so .table-card scrolls horizontally instead of collapsing host
     expect(computeConnTableMinWidth({ containerWidth: 700, batchMode: false, visibleCols: defaultCols })).toBeGreaterThan(700)
     // 1280px no split (~1020px) with optional endpoints + network enabled: exceeds 1020px so host keeps >= 180px

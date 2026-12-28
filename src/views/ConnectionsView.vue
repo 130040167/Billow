@@ -75,6 +75,13 @@ export interface ConnTableMinWidthInput {
 }
 
 const HOST_MIN_COL_WIDTH = 180
+/** With only the default columns, a narrow split pane fits without sideways scrolling. */
+const LEAN_NARROW_HOST_WIDTH = 150
+
+/** No optional text or byte column is shown, so the proxy chain can take more room (`.lean-cols`). */
+export function isLeanConnTable(cols: ConnTableMinWidthInput['visibleCols']): boolean {
+  return !(cols.process || cols.rule || cols.endpoints || cols.network || cols.download || cols.upload)
+}
 
 /**
  * Computes the minimum total table width in default (non-resized) adaptive mode so fixed-layout
@@ -83,7 +90,8 @@ const HOST_MIN_COL_WIDTH = 180
  */
 export function computeConnTableMinWidth({ containerWidth, batchMode, visibleCols }: ConnTableMinWidthInput): number {
   const cw = containerWidth > 0 ? containerWidth : 1020
-  let fixedPx = HOST_MIN_COL_WIDTH + 38 // host floor + action column
+  const lean = isLeanConnTable(visibleCols)
+  let fixedPx = (lean && cw <= 656 ? LEAN_NARROW_HOST_WIDTH : HOST_MIN_COL_WIDTH) + 38 // host floor + action column
   let pct = 0
   if (batchMode) fixedPx += 34
   if (visibleCols.process && cw > 840) fixedPx += 92
@@ -92,7 +100,8 @@ export function computeConnTableMinWidth({ containerWidth, batchMode, visibleCol
     else if (cw > 656) fixedPx += 150
   }
   if (visibleCols.chain) {
-    pct += cw > 656 ? 0.19 : 0.26
+    if (lean) pct += cw > 656 ? 0.32 : 0.24
+    else pct += cw > 656 ? 0.19 : 0.26
   }
   if (visibleCols.endpoints) fixedPx += 148
   if (visibleCols.network) fixedPx += 96
@@ -119,6 +128,7 @@ import type { MenuInfo, MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import PageToolbar from '../components/PageToolbar.vue'
 import Segmented from '../components/Segmented.vue'
+import SelectField from '../components/SelectField.vue'
 import {
   compareText,
   connectionRules,
@@ -135,7 +145,6 @@ import { ruleKindLabel, ruleKindSearchText, rulePayloadLabel } from '../lib/clas
 import { useStore, type ConnectionProtocolFilter, type ConnectionRouteFilter } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
 import { useDynamicVirtualList, type DynamicHeightUpdate } from '../lib/ui/dynamicVirtual'
-import { vDragScroll } from '../lib/ui/dragScroll'
 import { overlayDepth, registerLayer } from '../lib/ui/focus'
 import { densityRows } from '../lib/ui/density'
 import { useVirtualList } from '../lib/ui/virtual'
@@ -161,7 +170,20 @@ type ConnColId = 'host' | 'process' | 'rule' | 'chain' | 'endpoints' | 'network'
 type ToggleableConnColId = Exclude<ConnColId, 'host'>
 const UNKNOWN_PROCESS_KEY = '__unknown__'
 const CONN_VISIBLE_COLS_KEY = 'billow:conn-visible-cols'
+const CONN_COL_WIDTHS_KEY = 'billow:cols:connections'
 const DEFAULT_VISIBLE_COLS: Record<ToggleableConnColId, boolean> = {
+  process: false,
+  rule: false,
+  chain: true,
+  endpoints: false,
+  network: false,
+  download: false,
+  upload: false,
+  speed: true,
+  time: true,
+}
+/** Defaults before 2026-12-28; a table someone already arranged keeps its columns. */
+const EARLIER_VISIBLE_COLS: Record<ToggleableConnColId, boolean> = {
   process: true,
   rule: true,
   chain: true,
@@ -361,18 +383,19 @@ function writeConnFiltersOpen(open: boolean) {
 }
 
 function readVisibleCols(): Record<ToggleableConnColId, boolean> {
-  const base = { ...DEFAULT_VISIBLE_COLS }
   try {
     const raw = localStorage.getItem(CONN_VISIBLE_COLS_KEY)
-    if (!raw) return base
+    if (!raw) return { ...(localStorage.getItem(CONN_COL_WIDTHS_KEY) ? EARLIER_VISIBLE_COLS : DEFAULT_VISIBLE_COLS) }
     const parsed = JSON.parse(raw) as Record<string, unknown>
+    const base = { ...EARLIER_VISIBLE_COLS }
     for (const id of TOGGLEABLE_COL_ORDER) {
       if (typeof parsed[id] === 'boolean') base[id] = parsed[id] as boolean
     }
+    return base
   } catch {
     /* ignore malformed preference */
   }
-  return base
+  return { ...DEFAULT_VISIBLE_COLS }
 }
 
 function writeVisibleCols(cols: Record<ToggleableConnColId, boolean>) {
@@ -385,7 +408,7 @@ function writeVisibleCols(cols: Record<ToggleableConnColId, boolean>) {
 
 const visibleCols = reactive<Record<ToggleableConnColId, boolean>>(readVisibleCols())
 const columnsMenuOpen = ref(false)
-const columnsAnchorRef = ref<HTMLElement | null>(null)
+const columnsPopover = ref<HTMLElement | null>(null)
 
 function isColVisible(id: ToggleableConnColId): boolean {
   return visibleCols[id]
@@ -452,6 +475,15 @@ const connColStyle = (id: ConnColId) => {
   return undefined
 }
 
+// Saved widths also stand for "keep my columns" on the next start, so save both together.
+watch(connCols.customized, (customized) => {
+  try {
+    if (customized && !localStorage.getItem(CONN_VISIBLE_COLS_KEY)) writeVisibleCols({ ...visibleCols })
+  } catch {
+    /* storage unavailable */
+  }
+}, { immediate: true })
+
 const batchMode = ref(false)
 const selectedConnIds = ref<Set<string>>(new Set())
 
@@ -501,11 +533,16 @@ function onWindowResize() {
   if (typeof window !== 'undefined') windowWidth.value = window.innerWidth
 }
 
-function onColumnsOutsideClick(event: MouseEvent) {
-  if (!columnsMenuOpen.value) return
-  const target = event.target as Node | null
-  if (target && columnsAnchorRef.value?.contains(target)) return
+function closeColumns(restoreFocus = false) {
   columnsMenuOpen.value = false
+  if (restoreFocus) document.querySelector<HTMLElement>('.conn-toolbar .menu-trigger')?.focus({ preventScroll: true })
+}
+
+function onColumnsOutside(event: Event) {
+  if (!columnsMenuOpen.value) return
+  const target = event instanceof FocusEvent ? event.relatedTarget : event.target
+  if (!(target instanceof Node) || columnsPopover.value?.contains(target)) return
+  closeColumns()
 }
 
 const tab = ref<ConnTab>('active')
@@ -538,23 +575,17 @@ const viewModeOptions = computed<{ id: ViewMode; label: string }[]>(() => [
   { id: 'rule', label: tr('按规则') },
 ])
 
-/** Phones narrower than the group scroll it sideways; a new choice, and an outbound filter in force, stay visible. */
-const scopeGroup = ref<HTMLElement | null>(null)
-function revealScope(testId: string) {
-  const group = scopeGroup.value
-  const active = group?.querySelector<HTMLElement>(`[data-testid="${testId}"] .segment.active`)
-  if (!group || !active) return
-  const edge = 24
-  const left = active.offsetLeft - edge
-  const right = active.offsetLeft + active.offsetWidth + edge
-  if (left < group.scrollLeft) group.scrollLeft = Math.max(0, left)
-  else if (right > group.scrollLeft + group.clientWidth) group.scrollLeft = right - group.clientWidth
-}
-watch(tab, () => {
-  revealScope('connection-tab')
-  if (routeFilter.value !== 'all') revealScope('connection-route-filter')
+const viewModeSelectOptions = computed(() => viewModeOptions.value.map(({ id, label }) => ({ value: id, label })))
+const columnsAvailable = computed(() => !props.compact && viewMode.value === 'details')
+let releaseColumnsLayer: (() => void) | null = null
+watch(columnsAvailable, (available) => {
+  if (!available) columnsMenuOpen.value = false
+})
+watch(columnsPopover, (panel) => {
+  releaseColumnsLayer?.()
+  releaseColumnsLayer = panel ? registerLayer(() => closeColumns(true)) : null
+  panel?.querySelector<HTMLElement>('input')?.focus({ preventScroll: true })
 }, { flush: 'post' })
-watch(routeFilter, () => revealScope('connection-route-filter'), { flush: 'post' })
 
 function toggleFiltersDrawer() {
   filtersOpen.value = !filtersOpen.value
@@ -787,11 +818,6 @@ function networkOf(row: ConnectionRow): string {
   return (row.network || 'tcp').trim().toLowerCase()
 }
 
-// On phones the current total sits in the search field, leaving room for all six filters.
-function countLabel(key: string, count: number): string {
-  return tr(key, { 0: props.compact || !count ? '' : count }).trim()
-}
-
 const routeCounts = computed(() => {
   const counts = { proxy: 0, direct: 0, reject: 0 }
   for (const row of sourceRows.value) {
@@ -869,6 +895,7 @@ const topHosts = computed(() => {
 
 const hasQuickFilter = computed(
   () =>
+    routeFilter.value !== 'all' ||
     protocolFilter.value !== 'all' ||
     (tab.value === 'active' && activeOnly.value) ||
     quickProcess.value !== null ||
@@ -879,6 +906,7 @@ const hasQuickFilter = computed(
 
 const quickFilterCount = computed(() => {
   let count = 0
+  if (routeFilter.value !== 'all') count += 1
   if (protocolFilter.value !== 'all') count += 1
   if (tab.value === 'active' && activeOnly.value) count += 1
   if (quickProcess.value !== null) count += 1
@@ -888,18 +916,8 @@ const quickFilterCount = computed(() => {
   return count
 })
 
-const hasAvailableQuickFilters = computed(
-  () =>
-    protocolCounts.value.tcp > 0 ||
-    protocolCounts.value.udp > 0 ||
-    tab.value === 'active' ||
-    topProcesses.value.length > 0 ||
-    topHosts.value.length > 0 ||
-    hasQuickFilter.value,
-)
-
 const isFiltered = computed(
-  () => Boolean(query.value.trim()) || routeFilter.value !== 'all' || hasQuickFilter.value,
+  () => Boolean(query.value.trim()) || hasQuickFilter.value,
 )
 
 const mobileSheetFilterCount = computed(
@@ -912,17 +930,15 @@ const filterBadgeCount = computed(() =>
   props.compact ? mobileSheetFilterCount.value : quickFilterCount.value,
 )
 
-const hasFilterTrigger = computed(() => Boolean(props.compact || hasAvailableQuickFilters.value))
-
 interface ActiveFilterChip {
   id: string
   label: string
   clear: () => void
 }
 
-const activeMobileFilterChips = computed<ActiveFilterChip[]>(() => {
+const activeFilterChips = computed<ActiveFilterChip[]>(() => {
   const chips: ActiveFilterChip[] = []
-  if (viewMode.value !== 'details') {
+  if (props.compact && viewMode.value !== 'details') {
     const label =
       viewMode.value === 'app'
         ? tr('按应用')
@@ -936,6 +952,15 @@ const activeMobileFilterChips = computed<ActiveFilterChip[]>(() => {
       label,
       clear: () => {
         viewMode.value = 'details'
+      },
+    })
+  }
+  if (routeFilter.value !== 'all') {
+    chips.push({
+      id: 'route',
+      label: routeOptions.value.find((item) => item.id === routeFilter.value)?.label ?? '',
+      clear: () => {
+        routeFilter.value = 'all'
       },
     })
   }
@@ -993,6 +1018,8 @@ const activeMobileFilterChips = computed<ActiveFilterChip[]>(() => {
       },
     })
   }
+  // The open desktop drawer already marks every choice it offers.
+  if (!props.compact && filtersOpen.value) return chips.filter(({ id }) => id === 'node' || id === 'rule')
   return chips
 })
 
@@ -1244,11 +1271,9 @@ function selectAggregate(item: AggregatedConnectionRow) {
   quickRule.value = null
   if (mode === 'app') {
     quickProcess.value = item.filterValue
-    if (!props.compact) filtersOpen.value = true
   } else if (mode === 'domain') {
     if (item.hasHost) {
       quickHost.value = item.filterValue
-      if (!props.compact) filtersOpen.value = true
     } else {
       query.value = item.filterValue
     }
@@ -1614,7 +1639,7 @@ watch([() => props.compact, selecting], syncInspectorLayer, { flush: 'post' })
 
 onMounted(() => {
   window.addEventListener('resize', onWindowResize)
-  document.addEventListener('click', onColumnsOutsideClick)
+  document.addEventListener('pointerdown', onColumnsOutside)
   void nextTick(() => restoreReturnContext())
   syncInspectorLayer()
 })
@@ -1632,7 +1657,9 @@ function flushPendingRevokes() {
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onWindowResize)
-  document.removeEventListener('click', onColumnsOutsideClick)
+  document.removeEventListener('pointerdown', onColumnsOutside)
+  releaseColumnsLayer?.()
+  releaseColumnsLayer = null
   clearArmedClose()
   flushPendingRevokes()
   cardObserver?.disconnect()
@@ -1727,15 +1754,12 @@ const hiddenRows = computed(() =>
 )
 
 const tabOptions = computed<{ id: ConnTab; label: string }[]>(() => [
-  { id: 'active', label: countLabel('活动 {0}', displayTotal.value) },
-  { id: 'closed', label: countLabel('已关闭 {0}', closedRows.value.length) },
+  { id: 'active', label: tr('活动 {0}', { 0: '' }).trim() },
+  { id: 'closed', label: tr('已关闭 {0}', { 0: props.compact ? '' : closedRows.value.length || '' }).trim() },
 ])
 
 const scopeTotal = computed(() => tab.value === 'active' ? displayTotal.value : closedRows.value.length)
-const searchCount = computed(() => {
-  if (isFiltered.value) return `${rows.value.length}/${scopeTotal.value}`
-  return props.compact ? String(scopeTotal.value) : undefined
-})
+const searchCount = computed(() => isFiltered.value ? `${rows.value.length}/${scopeTotal.value}` : undefined)
 const menuInfo = computed<MenuInfo[]>(() => {
   const { proxy, direct, reject } = routeCounts.value
   const info = [{
@@ -1760,7 +1784,6 @@ const showToolbar = computed(
       Boolean(returnNotice.value) ||
       tab.value === 'closed' ||
       Boolean(query.value) ||
-      routeFilter.value !== 'all' ||
       hasQuickFilter.value),
 )
 
@@ -2735,6 +2758,23 @@ const moreItems = computed<MenuItem[]>(() => {
   // The desktop grouped table sorts by every total from its headers; phone cards have none.
   const sortable = props.compact || viewMode.value === 'details'
   if (sortable) items.push(sortMenuItem.value)
+  if (showToolbar.value && columnsAvailable.value) {
+    items.push({
+      id: 'columns',
+      label: tr('显示列'),
+      icon: 'sliders',
+      badge: `${TOGGLEABLE_COL_ORDER.filter((id) => visibleCols[id]).length + 1}/${ALL_COL_IDS.length}`,
+      testId: 'conn-columns-toggle',
+    })
+  }
+  if (tab.value === 'active' && viewMode.value === 'details' && (rows.value.length || batchMode.value)) {
+    items.push({
+      id: 'batch',
+      label: batchMode.value ? tr('退出多选') : tr('多选批量关闭'),
+      icon: 'list',
+      testId: 'toggle-conn-batch',
+    })
+  }
   const noRowsReason = isFiltered.value
     ? tr('没有匹配的连接')
     : tab.value === 'closed'
@@ -2745,7 +2785,7 @@ const moreItems = computed<MenuItem[]>(() => {
       id: 'export-csv',
       label: tr('导出 CSV'),
       icon: 'download',
-      divider: sortable,
+      divider: items.length > 0,
       disabled: !rows.value.length,
       reason: noRowsReason,
       testId: 'export-connections-csv',
@@ -2811,6 +2851,8 @@ function onMore(item: MenuItem) {
     if (viewMode.value === 'details') toggleColumnSort(key as SortKey)
     else toggleAggSort(key as AggregateSortKey)
   }
+  else if (item.id === 'columns') columnsMenuOpen.value = true
+  else if (item.id === 'batch') toggleBatchMode()
   else if (item.id === 'export-csv') void exportCurrentView('csv')
   else if (item.id === 'export-json') void exportCurrentView('json')
   else if (item.id === 'reset-cols') connCols.resetAll()
@@ -2828,7 +2870,7 @@ function onMore(item: MenuItem) {
       class="conn-toolbar"
       :class="{ 'is-compact': compact }"
       data-testid="connection-toolbar"
-      :placeholder="compact ? tr('搜索（-排除 /正则/）') : tr('搜索连接（支持 -排除 /正则/）')"
+      :placeholder="tr('搜索（-排除 /正则/）')"
       :search-label="tr('按主机、进程、规则或节点筛选')"
       :count="searchCount"
       menu-in-back-bar
@@ -2840,46 +2882,40 @@ function onMore(item: MenuItem) {
     >
       <template #heading>
         <LargeTitleHeader :title="tr('连接')" />
+        <template v-if="showToolbar && !compact">
+          <div class="conn-scope" role="group" :aria-label="tr('连接范围')" aria-describedby="connection-summary" data-testid="connection-scope">
+            <Segmented
+              :model-value="tab"
+              :options="tabOptions"
+              size="sm"
+              :label="tr('连接范围')"
+              data-testid="connection-tab"
+              @update:model-value="setTab"
+            />
+          </div>
+          <SelectField
+            v-model="viewMode"
+            class="conn-view-select"
+            :class="{ filtered: viewMode !== 'details' }"
+            :options="viewModeSelectOptions"
+            size="sm"
+            :label="tr('查看方式')"
+            data-testid="connection-view-mode"
+          />
+        </template>
       </template>
-      <template v-if="showToolbar" #filters>
-        <!-- One control group: the state and the outbound route filter the same list and combine freely. -->
-        <div
-          ref="scopeGroup"
-          v-drag-scroll
-          class="conn-scope"
-          :class="{ 'is-compact-scope': compact }"
-          role="group"
-          :aria-label="tr('状态与出站筛选')"
-          aria-describedby="connection-summary"
-          data-testid="connection-scope"
-        >
+      <template v-if="showToolbar && compact" #filters>
+        <div class="conn-scope" role="group" :aria-label="tr('连接范围')" aria-describedby="connection-summary" data-testid="connection-scope">
           <Segmented
             :model-value="tab"
             :options="tabOptions"
-            :block="compact"
+            block
             size="sm"
             :label="tr('连接范围')"
             data-testid="connection-tab"
             @update:model-value="setTab"
           />
-          <span v-if="!compact" class="conn-scope-sep" aria-hidden="true" />
-          <Segmented
-            v-model="routeFilter"
-            :options="routeOptions"
-            :block="compact"
-            size="sm"
-            :label="tr('出站分流筛选')"
-            data-testid="connection-route-filter"
-          />
         </div>
-        <Segmented
-          v-if="!compact"
-          v-model="viewMode"
-          :options="viewModeOptions"
-          size="sm"
-          :label="tr('查看方式')"
-          data-testid="connection-view-mode"
-        />
       </template>
       <template #headerActions>
         <button
@@ -2899,68 +2935,7 @@ function onMore(item: MenuItem) {
       </template>
       <template #actions>
         <button
-          v-if="showToolbar && tab === 'active' && viewMode === 'details' && rows.length > 0"
-          type="button"
-          class="btn ghost sm tool-btn"
-          :class="{ active: batchMode }"
-          :aria-pressed="batchMode"
-          :title="batchMode ? tr('退出多选') : tr('多选批量关闭')"
-          data-testid="toggle-conn-batch"
-          @click="toggleBatchMode"
-        >
-          <Icon name="list" :size="14" />
-          <span v-if="!compact" class="filter-toggle-label">{{ batchMode ? tr('完成') : tr('多选') }}</span>
-        </button>
-        <div
-          v-if="showToolbar && !compact && viewMode === 'details'"
-          ref="columnsAnchorRef"
-          class="conn-cols-anchor"
-          @keydown.esc.stop.prevent="columnsMenuOpen = false"
-        >
-          <button
-            type="button"
-            class="btn ghost sm tool-btn"
-            :class="{ active: columnsMenuOpen || hasCustomVisibleCols }"
-            :aria-expanded="columnsMenuOpen"
-            :aria-label="tr('显示列')"
-            :title="tr('选择显示列')"
-            data-testid="conn-columns-toggle"
-            @click.stop="columnsMenuOpen = !columnsMenuOpen"
-          >
-            <Icon name="sliders" :size="14" />
-            <span class="filter-toggle-label">{{ tr('列') }}</span>
-          </button>
-          <div
-            v-if="columnsMenuOpen"
-            class="conn-columns-popover"
-            role="dialog"
-            :aria-label="tr('显示列')"
-            data-testid="conn-columns-popover"
-            @click.stop
-          >
-            <div class="conn-columns-head">
-              <strong class="small">{{ tr('显示列') }}</strong>
-              <button
-                v-if="hasCustomVisibleCols"
-                type="button"
-                class="link-btn small"
-                data-testid="conn-cols-reset-visible"
-                @click="resetVisibleCols"
-              >{{ tr('恢复默认') }}</button>
-            </div>
-            <label v-for="colId in TOGGLEABLE_COL_ORDER" :key="colId" class="conn-col-option">
-              <input
-                type="checkbox"
-                :checked="visibleCols[colId]"
-                :data-testid="`conn-col-toggle-${colId}`"
-                @change="toggleColVisible(colId)"
-              />
-              <span>{{ COL_LABELS[colId] }}</span>
-            </label>
-          </div>
-        </div>
-        <button
-          v-if="showToolbar && hasFilterTrigger"
+          v-if="showToolbar"
           type="button"
           class="btn ghost sm tool-btn filter-drawer-toggle conn-filter-toggle"
           :class="{ active: filtersOpen || filterBadgeCount > 0 }"
@@ -2976,67 +2951,69 @@ function onMore(item: MenuItem) {
           <span class="filter-toggle-label">{{ tr('筛选') }}</span>
           <span v-if="filterBadgeCount" class="proxy-quick-count mono" data-testid="conn-quick-filter-badge">{{ filterBadgeCount }}</span>
         </button>
-        <button
-          v-if="showToolbar && !compact && isFiltered"
-          type="button"
-          class="btn ghost sm"
-          data-testid="reset-connection-toolbar"
-          @click="resetFilters"
-        > {{ tr('重置') }} </button>
+        <div
+          v-if="columnsMenuOpen && columnsAvailable"
+          ref="columnsPopover"
+          class="conn-columns-popover"
+          role="dialog"
+          :aria-label="tr('显示列')"
+          data-testid="conn-columns-popover"
+          @keydown.esc.stop.prevent="closeColumns(true)"
+          @focusout="onColumnsOutside"
+        >
+          <div class="conn-columns-head">
+            <strong class="small">{{ tr('显示列') }}</strong>
+            <button
+              v-if="hasCustomVisibleCols"
+              type="button"
+              class="link-btn small"
+              data-testid="conn-cols-reset-visible"
+              @click="resetVisibleCols"
+            >{{ tr('恢复默认') }}</button>
+          </div>
+          <label v-for="colId in TOGGLEABLE_COL_ORDER" :key="colId" class="conn-col-option">
+            <input
+              type="checkbox"
+              :checked="visibleCols[colId]"
+              :data-testid="`conn-col-toggle-${colId}`"
+              @change="toggleColVisible(colId)"
+            />
+            <span>{{ COL_LABELS[colId] }}</span>
+          </label>
+        </div>
       </template>
     </PageToolbar>
 
     <div
-      v-if="snap.connected && showToolbar"
-      class="conn-session-summary small muted"
-      role="status"
+      v-if="(snap.connected && showToolbar) || snap.smart_events.length"
+      class="conn-session-summary muted"
       data-testid="conn-session-summary"
     >
-      <span class="conn-session-metric mono" data-testid="conn-session-count">
-        <template v-if="tab === 'active'">
-          {{ isFiltered ? tr('筛选 {0} / {1} 活跃', { 0: rows.length, 1: displayTotal }) : tr('{0} 活跃', { 0: displayTotal }) }}
-        </template>
-        <template v-else>
-          {{ isFiltered ? tr('筛选 {0} / {1} 已关闭', { 0: rows.length, 1: closedRows.length }) : tr('{0} 已关闭', { 0: closedRows.length }) }}
-        </template>
-      </span>
-      <span v-if="tab === 'active'" class="conn-session-sep" aria-hidden="true">·</span>
-      <span v-if="tab === 'active'" class="conn-session-metric mono" data-testid="conn-session-speed">
-        ↓ {{ formatSpeed(displayDownSpeed) }} · ↑ {{ formatSpeed(displayUpSpeed) }}
-      </span>
-      <span class="conn-session-sep" aria-hidden="true">·</span>
-      <span class="conn-session-metric mono" data-testid="conn-session-totals">
-        {{ tr('累计') }} ↓ {{ formatBytes(displayDown) }} · ↑ {{ formatBytes(displayUp) }}
-      </span>
-    </div>
-
-    <div
-      v-if="!compact && showToolbar && (quickNode || quickRule)"
-      class="conn-active-chips"
-      role="region"
-      :aria-label="tr('当前下钻筛选')"
-      data-testid="conn-drilldown-chips"
-    >
-      <button
-        v-if="quickNode"
-        type="button"
-        class="chip-btn conn-active-chip active"
-        data-testid="conn-active-chip-node"
-        @click="quickNode = null"
-      >
-        <span class="conn-quick-label">{{ tr('节点') }}: {{ quickNode }}</span>
-        <Icon name="x" :size="12" />
-      </button>
-      <button
-        v-if="quickRule"
-        type="button"
-        class="chip-btn conn-active-chip active"
-        data-testid="conn-active-chip-rule"
-        @click="quickRule = null"
-      >
-        <span class="conn-quick-label">{{ tr('规则') }}: {{ quickRule }}</span>
-        <Icon name="x" :size="12" />
-      </button>
+      <template v-if="snap.connected && showToolbar">
+        <span data-testid="conn-session-count">
+          {{ tab === 'active' ? tr('{0} 活跃', { 0: displayTotal }) : tr('{0} 已关闭', { 0: closedRows.length }) }}
+        </span>
+        <span v-if="tab === 'active' && paused" class="conn-paused" role="status" data-testid="connections-paused-bar">
+          {{ tr('列表已暂停于') }} {{ formatClock(pausedAt ?? 0) }}
+          <template v-if="newCount">{{ tr('· 已缓存') }} <span data-testid="new-connections">{{ newCount }} {{ tr('条新连接') }}</span></template>
+        </span>
+        <span v-else-if="tab === 'active'" data-testid="conn-session-speed">
+          ↓ {{ formatSpeed(displayDownSpeed) }}&ensp;↑ {{ formatSpeed(displayUpSpeed) }}
+        </span>
+      </template>
+      <details v-if="snap.smart_events.length" class="smart-events" data-testid="smart-route-events">
+        <summary class="smart-events-summary">
+          {{ tr('近期 Smart 诊断') }} {{ snap.smart_events.length }}
+          <Icon name="chevron-right" :size="12" class="smart-events-chevron" />
+        </summary>
+        <ul class="smart-events-list">
+          <li v-for="(event, index) in snap.smart_events" :key="index" class="smart-event-item">
+            <time class="smart-event-time mono">{{ formatClock(event.time_ms) }}</time>
+            <span class="smart-event-text grow">{{ [event.group, event.member, smartDecisionLabel(event.reason, 'reason'), smartDecisionLabel(event.phase, 'phase')].filter(Boolean).join(' · ') }}</span>
+            <span v-if="event.count > 1" class="mono muted smart-event-count">× {{ event.count }}</span>
+          </li>
+        </ul>
+      </details>
     </div>
 
     <div
@@ -3054,7 +3031,7 @@ function onMore(item: MenuItem) {
       >
         {{ allVisibleSelected ? tr('取消全选') : tr('全选当前') }}
       </button>
-      <span class="muted small mono" data-testid="conn-batch-count">{{ tr('已选 {0} 条', { 0: selectedConnIds.size }) }}</span>
+      <span class="muted small tabular" data-testid="conn-batch-count">{{ tr('已选 {0} 条', { 0: selectedConnIds.size }) }}</span>
       <span class="grow" />
       <button
         type="button"
@@ -3086,31 +3063,15 @@ function onMore(item: MenuItem) {
       <template v-else>{{ displayTotal }} {{ tr('个活动连接') }}</template>
     </span>
 
-    <details v-if="snap.smart_events.length" class="card smart-events-card small" data-testid="smart-route-events">
-      <summary class="smart-events-summary">
-        <Icon name="sparkles" :size="14" class="smart-events-icon" />
-        <span class="smart-events-title">{{ tr('近期 Smart 诊断') }}</span>
-        <span class="mono muted">{{ snap.smart_events.length }}</span>
-        <Icon name="chevron-right" :size="14" class="smart-events-chevron muted" />
-      </summary>
-      <ul class="smart-events-list">
-        <li v-for="(event, index) in snap.smart_events" :key="index" class="smart-event-item">
-          <time class="smart-event-time mono">{{ formatClock(event.time_ms) }}</time>
-          <span class="smart-event-text grow">{{ [event.group, event.member, smartDecisionLabel(event.reason, 'reason'), smartDecisionLabel(event.phase, 'phase')].filter(Boolean).join(' · ') }}</span>
-          <span v-if="event.count > 1" class="mono muted smart-event-count">× {{ event.count }}</span>
-        </li>
-      </ul>
-    </details>
-
     <div
-      v-if="compact && showToolbar && activeMobileFilterChips.length"
+      v-if="showToolbar && activeFilterChips.length"
       class="conn-active-chips"
       role="region"
       :aria-label="tr('筛选')"
       data-testid="conn-active-chips"
     >
       <button
-        v-for="chip in activeMobileFilterChips"
+        v-for="chip in activeFilterChips"
         :key="chip.id"
         type="button"
         class="chip-btn conn-active-chip active"
@@ -3121,6 +3082,7 @@ function onMore(item: MenuItem) {
         <Icon name="x" :size="12" />
       </button>
       <button
+        v-if="compact || !filtersOpen"
         type="button"
         class="btn ghost sm conn-active-reset"
         data-testid="reset-connection-toolbar"
@@ -3131,7 +3093,7 @@ function onMore(item: MenuItem) {
     </div>
 
     <div
-      v-if="!compact && showToolbar && filtersOpen && hasAvailableQuickFilters"
+      v-if="!compact && showToolbar && filtersOpen"
       id="conn-filter-drawer"
       class="conn-filter-drawer"
       role="region"
@@ -3139,6 +3101,16 @@ function onMore(item: MenuItem) {
       data-testid="conn-filter-drawer"
     >
       <div class="conn-quick-row">
+        <div class="conn-quick-group">
+          <span class="drawer-row-label" aria-hidden="true">{{ tr('出站') }}</span>
+          <Segmented
+            v-model="routeFilter"
+            :options="routeOptions"
+            size="sm"
+            :label="tr('出站分流筛选')"
+            data-testid="connection-route-filter"
+          />
+        </div>
         <div
           v-if="protocolCounts.tcp > 0 || protocolFilter === 'tcp' || protocolCounts.udp > 0 || protocolFilter === 'udp' || tab === 'active'"
           class="conn-quick-group"
@@ -3241,22 +3213,6 @@ function onMore(item: MenuItem) {
           {{ tr('重置筛选') }}
         </button>
       </div>
-    </div>
-
-    <div
-      v-if="snap.connected && paused && tab === 'active'"
-      class="banner paused-bar small"
-      role="status"
-      aria-live="polite"
-      data-testid="connections-paused-bar"
-    >
-      <Icon name="pause" :size="14" />
-      <span class="grow">
-        {{ tr('列表已暂停于') }} {{ formatClock(pausedAt ?? 0) }}
-        <template v-if="newCount">{{ tr('· 已缓存') }} <span data-testid="new-connections">{{ newCount }} {{ tr('条新连接') }}</span></template>
-      </span>
-      <button type="button" class="btn ghost sm" data-testid="resume-connections-bar" @click="resume()">
-        <Icon name="play" :size="13" />{{ tr('继续刷新') }} </button>
     </div>
 
     <div
@@ -3463,18 +3419,6 @@ function onMore(item: MenuItem) {
             <strong class="ellipsis grow" :class="{ muted: item.unknown }">{{ item.label }}</strong>
             <span class="small muted conn-agg-count">{{ tr('{0} 条连接', { 0: item.count }) }}</span>
             <button
-              v-if="tab === 'active'"
-              type="button"
-              class="icon-btn sm conn-close"
-              :disabled="!item.rowIds.length"
-              :aria-label="tr('断开「{0}」的 {1} 条连接', { 0: item.label, 1: item.rowIds.length })"
-              :title="tr('断开该组连接')"
-              data-testid="agg-disconnect-group"
-              @click.stop="askCloseAggregate(item)"
-            >
-              <Icon name="x" :size="14" />
-            </button>
-            <button
               type="button"
               class="icon-btn sm conn-card-menu"
               :aria-label="tr('更多操作')"
@@ -3505,7 +3449,7 @@ function onMore(item: MenuItem) {
       data-testid="connection-scroll"
       @scroll="table.onScroll"
     >
-      <table class="table virtual resizable-table" :class="{ 'custom-cols': connCols.customized.value }" :style="connTableStyle">
+      <table class="table virtual resizable-table" :class="{ 'custom-cols': connCols.customized.value, 'lean-cols': isLeanConnTable(visibleCols) }" :style="connTableStyle">
         <colgroup>
           <col v-if="batchMode" class="col-select" :style="{ width: '34px' }" />
           <col class="col-host" :style="connColStyle('host')" />
@@ -3725,11 +3669,9 @@ function onMore(item: MenuItem) {
                 <span class="ellipsis" :title="row.host || row.destination">
                   <HighlightText :text="row.host || row.destination" :query="highlightQuery" />
                 </span>
-                <span class="cell-host-meta">
-                  <span class="net">{{ row.network.toUpperCase() || 'TCP' }}</span>
-                  <span v-if="row.process" class="cell-host-process muted ellipsis" :title="row.process">
-                    <HighlightText :text="processBasename(row.process)" :query="highlightQuery" />
-                  </span>
+                <!-- Stands in for the process column where the table is too narrow for it. -->
+                <span v-if="isColVisible('process') && row.process" class="cell-host-process muted ellipsis" :title="row.process">
+                  <HighlightText :text="processBasename(row.process)" :query="highlightQuery" />
                 </span>
               </div>
             </td>
@@ -3747,7 +3689,7 @@ function onMore(item: MenuItem) {
             <td v-if="isColVisible('chain')" class="conn-route-cell">
               <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold expandable />
               <span
-                v-if="row.rule && (row.rule.toUpperCase() !== 'MATCH' || row.rule_payload || query)"
+                v-if="isColVisible('rule') && row.rule && (row.rule.toUpperCase() !== 'MATCH' || row.rule_payload || query)"
                 class="cell-route-rule muted ellipsis"
                 :title="ruleText(row)"
               >
@@ -3838,7 +3780,7 @@ function onMore(item: MenuItem) {
             </button>
           </div>
           <div class="conn-meta conn-card-route small" data-testid="connection-card-rule">
-            <span class="net">{{ row.network.toUpperCase() || 'TCP' }}</span>
+            <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold expandable />
             <span
               v-if="row.rule && (row.rule.toUpperCase() !== 'MATCH' || row.rule_payload || query)"
               class="conn-rule-inline ellipsis muted"
@@ -3846,14 +3788,13 @@ function onMore(item: MenuItem) {
             >
               <HighlightText :text="kindOf(row)" :query="highlightQuery" /><template v-if="row.rule_payload"><span class="conn-rule-sep">·</span><span class="mono"><HighlightText :text="payloadOf(row)" :query="highlightQuery" /></span></template>
             </span>
-            <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold expandable />
           </div>
           <div class="conn-meta conn-card-foot small muted" data-testid="connection-traffic">
-            <ConnectionSpeed v-if="tab === 'active'" v-bind="rateOf(row)" inline />
             <span class="conn-foot-meta">
               <span v-if="row.process" class="ellipsis conn-process" :title="row.process">{{ processBasename(row.process) }}</span>
               <span class="tabular conn-duration">{{ rowDuration(row) }}</span>
             </span>
+            <ConnectionSpeed v-if="tab === 'active'" v-bind="rateOf(row)" inline />
           </div>
         </li>
         <li v-if="cards.tail.value" class="v-spacer" aria-hidden="true" :style="{ height: `${cards.tail.value}px` }" />
@@ -4094,6 +4035,17 @@ function onMore(item: MenuItem) {
             data-testid="connection-view-mode"
           />
         </div>
+        <div class="conn-sheet-section">
+          <span class="conn-sheet-label">{{ tr('出站') }}</span>
+          <Segmented
+            v-model="routeFilter"
+            :options="routeOptions"
+            block
+            size="sm"
+            :label="tr('出站分流筛选')"
+            data-testid="connection-route-filter"
+          />
+        </div>
         <div
           v-if="protocolCounts.tcp > 0 || protocolFilter === 'tcp' || protocolCounts.udp > 0 || protocolFilter === 'udp' || tab === 'active'"
           class="conn-sheet-section"
@@ -4242,43 +4194,21 @@ function onMore(item: MenuItem) {
   min-width: 0;
   max-width: 100%;
 }
-/* Mobile scope separates Active/Closed from Route filters into 2 clean rows instead of squeezing 6 segments into 1 pill (R5). */
-.conn-scope.is-compact-scope {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 6px;
-  padding: 0;
-  background: transparent;
-  border-radius: 0;
-  overflow: visible;
-  width: 100%;
-}
-.conn-scope.is-compact-scope > :deep(.segmented) {
-  width: 100%;
-  background: var(--control-track);
-  padding: 2px;
-  border-radius: var(--radius-pill);
+.conn-toolbar:not(.is-compact) {
+  position: relative;
 }
 .conn-session-summary {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 8px;
-  padding: 2px 2px 4px;
+  align-items: baseline;
+  gap: 4px 14px;
+  padding: 0 2px;
   font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
   line-height: 1.4;
 }
-.conn-session-metric {
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-.conn-session-sep {
-  opacity: 0.45;
-}
-.conn-cols-anchor {
-  position: relative;
-  display: inline-flex;
+.conn-paused {
+  color: var(--fair-ink);
 }
 .conn-columns-popover {
   position: absolute;
@@ -4392,6 +4322,7 @@ function onMore(item: MenuItem) {
   width: 34px;
   padding-inline: 8px;
   text-align: center;
+  text-overflow: clip;
 }
 .table:not(.custom-cols) th.col-endpoints {
   width: 148px;
@@ -4428,10 +4359,12 @@ function onMore(item: MenuItem) {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  margin-left: auto;
   min-width: 0;
   max-width: 100%;
   font-size: max(var(--font-min), 11px);
+}
+.conn-list .conn:not(.conn-agg-card) :deep(.conn-speed-inline) {
+  margin-left: auto;
 }
 .conn-list .conn-foot-meta .conn-process {
   max-width: 92px;
@@ -4528,47 +4461,34 @@ function onMore(item: MenuItem) {
   background: var(--poor);
   color: var(--on-poor, #fff);
 }
-.smart-events-card {
-  padding: 0;
-  overflow: hidden;
-  border-color: var(--card-border-subtle);
-  background: var(--surface-2);
-  box-shadow: none;
+.smart-events[open] {
+  flex: 1 0 100%;
 }
 .smart-events-summary {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
-  padding: 10px var(--space-3);
+  gap: 4px;
   cursor: pointer;
   list-style: none;
   user-select: none;
-  font-weight: 580;
+}
+.smart-events-summary:hover {
   color: var(--text);
 }
 .smart-events-summary::-webkit-details-marker {
   display: none;
 }
-.smart-events-icon {
-  color: var(--accent-ink);
-  flex: none;
-}
-.smart-events-title {
-  flex: 1 1 auto;
-  min-width: 0;
-}
 .smart-events-chevron {
   flex: none;
   transition: transform var(--dur-fast) var(--ease);
 }
-.smart-events-card[open] .smart-events-chevron {
+.smart-events[open] .smart-events-chevron {
   transform: rotate(90deg);
 }
 .smart-events-list {
   list-style: none;
   margin: 0;
-  padding: 0 var(--space-3) var(--space-2);
-  border-top: 1px solid var(--border);
+  padding: 4px 0 0;
   max-height: 180px;
   overflow-y: auto;
 }

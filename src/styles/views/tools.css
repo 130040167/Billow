@@ -18,54 +18,36 @@
   flex: none;
 }
 
-/* State and outbound share one track; a hairline separates the two independent choices. */
 .conn-scope {
-  position: relative;
   display: inline-flex;
-  align-items: center;
-  max-width: 100%;
-  padding: 3px;
-  border-radius: calc(var(--radius-control) + 1px);
+  flex: none;
+  min-width: 0;
+}
+.shell:not(.compact) .conn-toolbar > .large-title-header {
+  margin-right: var(--space-2);
+}
+/* What the list shows stays next to the title; search and actions sit at the far edge. */
+.shell:not(.compact) .conn-view-select {
+  flex: none;
+  gap: 4px;
+  width: auto;
+  min-width: 0;
+  margin-right: auto;
+  padding: 0 8px;
+  border-color: transparent;
+  background: transparent;
+}
+.shell:not(.compact) .conn-view-select:hover {
   background: var(--control-track);
-  overflow-x: auto;
-  overflow-y: hidden;
-  overscroll-behavior-x: contain;
-  touch-action: pan-x pan-y;
-  scrollbar-width: none;
 }
-.conn-scope::-webkit-scrollbar {
-  display: none;
-}
-.conn-scope > .segmented {
-  flex: none;
-  padding: 0;
-  background: none;
-}
-.conn-scope-sep {
-  flex: none;
-  width: 1px;
-  height: 14px;
-  margin: 0 6px;
-  background: var(--border-strong);
-}
-.compact .conn-scope {
-  border-radius: var(--radius-pill);
-}
-
-/* Scope and outbound filter the data (left); the view switch only changes presentation (right). */
-.shell:not(.compact) .conn-toolbar [data-testid='connection-view-mode'] {
-  order: 2;
-  margin-left: auto;
+.conn-view-select.filtered {
+  color: var(--accent-ink);
 }
 .shell:not(.compact) .main > .page:is(.connections, .logs, .rules) {
   padding-bottom: var(--page-pad);
 }
 
-@container main (max-width: 710px) {
-  .shell:not(.compact) .conn-toolbar .segment {
-    font-size: var(--text-xs);
-    padding-inline: 6px;
-  }
+@container main (max-width: 860px) {
   .shell:not(.compact) .conn-toolbar :is(.mobile-back-pause, .conn-filter-toggle) {
     min-width: var(--control-h);
     padding-inline: 8px;
@@ -75,16 +57,14 @@
     display: none;
   }
 }
-@container main (max-width: 600px) {
+@container main (max-width: 710px) {
   .shell:not(.compact) .conn-toolbar .segment {
-    padding-inline: 3px;
-  }
-  .shell:not(.compact) .conn-toolbar .conn-scope-sep {
-    margin-inline: 3px;
+    font-size: var(--text-xs);
+    padding-inline: 8px;
   }
   .shell:not(.compact) .conn-toolbar > .search {
-    min-width: 130px;
-    flex-basis: 130px;
+    min-width: 120px;
+    flex-basis: 120px;
   }
 }
 .compact .conn-toolbar > .search {
@@ -113,24 +93,7 @@
   min-width: 0;
 }
 .compact .conn-toolbar .conn-scope > .segmented {
-  flex: 2 0 auto;
-}
-.compact .conn-toolbar .conn-scope > .segmented:last-child {
-  flex-grow: 4;
-}
-.compact .conn-toolbar .conn-scope .segment {
-  flex: 1 0 auto;
-  min-width: 0;
-  justify-content: center;
-  padding: 0 clamp(2px, calc(10vw - 30px), 6px);
-}
-@media (max-width: 350px) {
-  .compact .conn-scope-sep {
-    margin: 0 3px;
-  }
-  .compact .conn-toolbar .conn-scope .segment {
-    font-size: var(--text-xs);
-  }
+  flex: 1 1 100%;
 }
 
 .log-level-filter.has-warnings .segment[data-value='issues'] {
@@ -228,6 +191,9 @@
 .table:not(.custom-cols) th.col-chain {
   width: 19%;
 }
+.table.lean-cols:not(.custom-cols) th.col-chain {
+  width: 32%;
+}
 .table:not(.custom-cols) th.col-speed {
   width: 92px;
 }
@@ -307,13 +273,6 @@
 @container (max-width: 1150px) {
   .table:not(.custom-cols) th.col-rule { width: 150px; }
 }
-.cell-host-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex: none;
-}
 .cell-host-process,
 .cell-route-rule {
   display: none;
@@ -346,6 +305,9 @@
   }
   .table:not(.custom-cols) th.col-chain {
     width: 26%;
+  }
+  .table.lean-cols:not(.custom-cols) th.col-chain {
+    width: 24%;
   }
   .table:not(.custom-cols) .conn-route-cell {
     line-height: 1.28;
@@ -430,14 +392,6 @@ html[data-col-resizing] * {
   min-width: 0;
   font-weight: 560;
 }
-.net {
-  flex: none;
-  min-width: 26px;
-  font-family: var(--mono);
-  font-size: max(var(--font-min), 10.5px);
-  font-weight: 500;
-  color: var(--text-3);
-}
 .table.virtual tbody tr {
   height: var(--conn-row-h);
 }
@@ -457,9 +411,10 @@ html[data-col-resizing] * {
   outline-offset: -2px;
 }
 .shell:not(.compact) .conn-table .conn-close {
-  opacity: 0.54;
+  opacity: 0;
   transition: opacity var(--dur-fast) var(--ease);
 }
+.shell:not(.compact) .conn-table .conn-close.armed,
 .shell:not(.compact) .conn-table tr:hover .conn-close,
 .shell:not(.compact) .conn-table tr:focus-within .conn-close,
 .shell:not(.compact) .conn-table .conn-close:focus-visible {
@@ -521,6 +476,7 @@ html[data-col-resizing] * {
   min-width: 0;
   font-size: var(--text-xs);
   color: var(--text-3);
+  text-align: end;
 }
 .conn-rule-sep {
   margin: 0 4px;
@@ -530,7 +486,6 @@ html[data-col-resizing] * {
   flex: 1 1 54%;
   min-width: 0;
   display: flex;
-  justify-content: flex-end;
 }
 .conn-card-route .chain-via,
 .conn-card-route .chain-sep {
@@ -592,6 +547,14 @@ html[data-col-resizing] * {
   flex-direction: column;
   gap: 16px;
 }
+/* `.segmented.block` stretches every segment to 100%; the five views share one row instead. */
+.conn-filter-sheet .segmented.scrollable .segment {
+  width: auto;
+}
+/* A scrolling track clips tap areas, so it is tall enough by itself. */
+.conn-filter-sheet .segmented.scrollable {
+  padding-block: 5px;
+}
 .conn-sheet-section {
   display: flex;
   flex-direction: column;
@@ -639,8 +602,33 @@ html[data-col-resizing] * {
   font-size: var(--text-xs);
 }
 .compact .chip-btn.conn-quick-chip {
-  height: 32px;
+  height: 34px;
   max-width: 100%;
+}
+/* Phone chips stay small to look at but take a full-size tap. */
+.compact .conn-active-chips {
+  margin-block: -8px;
+  padding-block: 8px;
+}
+.compact :is(.chip-btn.conn-active-chip, .conn-active-reset) {
+  height: 32px;
+  min-height: 32px;
+}
+.compact .conn-quick-group {
+  gap: 10px 8px;
+}
+.compact :is(.conn-quick-chip, .conn-active-chip, .conn-active-reset, .conn-filter-toggle, .conn-card-menu, .conn-scope .segment, .conn-filter-sheet .segment) {
+  position: relative;
+}
+.compact :is(.conn-quick-chip, .conn-active-chip, .conn-active-reset, .conn-filter-toggle, .conn-card-menu, .conn-scope .segment, .conn-filter-sheet .segment)::after {
+  content: '';
+  position: absolute;
+  inset: 50% 0 auto;
+  height: var(--touch-min);
+  transform: translateY(-50%);
+}
+.compact .conn-card-menu::after {
+  inset-inline: -8px;
 }
 .conn-quick-label {
   min-width: 0;
