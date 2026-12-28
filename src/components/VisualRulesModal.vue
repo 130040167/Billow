@@ -2486,18 +2486,28 @@ const PanelShell = defineComponent({
   min-width: 0;
 }
 
-.vr-embed-footer {
+:deep(.vr-embed-footer) {
   position: sticky;
-  bottom: 0;
+  bottom: var(--safe-bottom, 0px);
   z-index: 4;
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  padding-top: 12px;
-  padding-bottom: var(--ime-lift, 0px);
+  padding: 12px 0 4px;
   border-top: 1px solid var(--separator);
   background: var(--card-bg);
+}
+
+:global(.compact .vr-workspace .vr-embed-footer) {
+  bottom: var(--dock-clearance);
+  padding-bottom: 10px;
+}
+
+:global(html[data-keyboard] .vr-workspace .vr-embed-footer),
+:global(html[data-keyboard] .compact .vr-workspace .vr-embed-footer) {
+  bottom: var(--ime-lift, 0px);
+  padding-bottom: 10px;
 }
 
 .vr-modal {

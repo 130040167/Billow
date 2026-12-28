@@ -2,9 +2,12 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { defineComponent, h } from 'vue'
 import { createDemoBackend } from '../lib/demo'
 import { applyLocale } from '../lib/i18n'
 import { createStore, STORE } from '../lib/store'
+import { registerLayer } from '../lib/ui/focus'
+import { useHotkeys } from '../lib/ui/hotkeys'
 import ProfilesView from './ProfilesView.vue'
 
 const cleanups: (() => void)[] = []
@@ -1363,5 +1366,56 @@ describe('ProfilesView R4 & R8 upgrades: type filter, single-banner priority, WK
     document.querySelector<HTMLButtonElement>('[data-testid="discard-override-item"]')!.click()
     await flushPromises()
     expect(store.page.value).toBe('home')
+  })
+
+  it('intercepts `/` in capture phase ahead of document useHotkeys and respects global overlays (R6)', async () => {
+    const { wrapper } = await mountProfiles()
+    expect(wrapper.find('[data-testid="profile-search"]').exists()).toBe(false)
+
+    // Mount a document-level useHotkeys listener matching App.vue's `/` search binding
+    const docSearchHandler = vi.fn()
+    const HotkeyHost = defineComponent({
+      setup() {
+        useHotkeys([{ combo: '/', handler: docSearchHandler }])
+        return () => h('div')
+      },
+    })
+    const hostWrapper = mount(HotkeyHost, { attachTo: document.body })
+    cleanups.push(() => hostWrapper.unmount())
+
+    // When a global overlay (e.g. command palette / shortcut help) is open, `/` must not expand Profiles search
+    const releaseLayer = registerLayer(() => {})
+    cleanups.push(releaseLayer)
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="profile-search"]').exists()).toBe(false)
+    expect(docSearchHandler).not.toHaveBeenCalled()
+    releaseLayer()
+
+    // With no overlay open, `/` dispatched from document.body must be caught before document useHotkeys
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }))
+    await flushPromises()
+    const input = wrapper.find<HTMLInputElement>('[data-testid="profile-search"]')
+    expect(input.exists()).toBe(true)
+    expect(document.activeElement).toBe(input.element)
+    expect(docSearchHandler).not.toHaveBeenCalled()
+  })
+
+  it('attaches scoped attribute on embedded OverrideLibraryModal workspace for :deep() header/footer styling (R4)', async () => {
+    const { wrapper } = await mountProfiles()
+    await wrapper.get('[data-testid="profiles-tab-overrides"]').trigger('click')
+    await vi.dynamicImportSettled()
+    await settle(100)
+
+    document.querySelector<HTMLButtonElement>('[data-testid="add-local-override"]')!.click()
+    await flushPromises()
+
+    const workspace = document.querySelector<HTMLElement>('[data-testid="override-library-workspace"]')!
+    expect(workspace).not.toBeNull()
+    const scopeAttr = Array.from(workspace.attributes).find((attr) => attr.name.startsWith('data-v-'))?.name
+    expect(scopeAttr).toBeTruthy()
+    expect(workspace.querySelector('.ov-embed-head')?.matches(`[${scopeAttr}] .ov-embed-head`)).toBe(true)
+    expect(workspace.querySelector('.ov-embed-title')?.matches(`[${scopeAttr}] .ov-embed-title`)).toBe(true)
+    expect(workspace.querySelector('.ov-embed-footer')?.matches(`[${scopeAttr}] .ov-embed-footer`)).toBe(true)
   })
 })

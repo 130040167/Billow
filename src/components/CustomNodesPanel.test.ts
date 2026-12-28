@@ -2601,4 +2601,69 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(errorBadge.textContent?.trim()).toBe('状态异常')
     expect(errorBadge.classList.contains('poor')).toBe(true)
   })
+
+  it('guards unsaved VisualRulesModal edits when RulesView receives rulesMatcherRequest or diagnosticTarget (R4)', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    await finishDemo(store.start())
+    store.page.value = 'rules'
+
+    const RulesHarness = defineComponent({
+      setup() {
+        provide(STORE, store)
+        return () => h(RulesView)
+      },
+    })
+    const rulesWrapper = mount(RulesHarness, { attachTo: document.body })
+    cleanups.push(() => {
+      rulesWrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    // Switch to custom rules tab and create an unsaved draft rule
+    await click('[data-testid="rules-tab-custom"]')
+    await vi.dynamicImportSettled()
+    await waitDemo(100)
+    await click('[data-testid="visual-rules-add-toggle"]')
+    await setInput('[data-testid="visual-rule-value"]', 'unsaved-matcher.example')
+    await click('[data-testid="visual-rule-add"]')
+    expect(find('[data-testid="rules-tab-custom"]').getAttribute('aria-selected')).toBe('true')
+
+    // 1. Trigger rulesMatcherRequest (e.g. Ctrl+K -> 规则匹配测试 while already on rules page)
+    store.openRulesMatcher({ target: 'cmd.example.com' })
+    await flushPromises()
+    expect(find('[data-testid="discard-visual-rules"]')).toBeTruthy()
+    expect(find('[data-testid="rules-tab-custom"]').getAttribute('aria-selected')).toBe('true')
+
+    // Cancelling discard preserves the unsaved draft and stays on custom tab
+    document.querySelector<HTMLButtonElement>('[role="dialog"] .modal-foot .btn.ghost')!.click()
+    await flushPromises()
+    expect(find('[data-testid="rules-tab-custom"]').getAttribute('aria-selected')).toBe('true')
+    expect(document.body.textContent).toContain('unsaved-matcher.example')
+
+    // Re-trigger and confirm discard -> switches to running tab and opens matcher with target
+    store.openRulesMatcher({ target: 'cmd.example.com' })
+    await flushPromises()
+    await click('[data-testid="discard-visual-rules"]')
+    expect(find('[data-testid="rules-tab-running"]').getAttribute('aria-selected')).toBe('true')
+    expect(find<HTMLInputElement>('[data-testid="rule-match-target"]').value).toBe('cmd.example.com')
+
+    // 2. Same protection for diagnosticTarget rule-match jump
+    await click('[data-testid="rules-tab-custom"]')
+    await waitDemo(100)
+    await click('[data-testid="visual-rules-add-toggle"]')
+    await setInput('[data-testid="visual-rule-value"]', 'unsaved-diag.example')
+    await click('[data-testid="visual-rule-add"]')
+
+    store.diagnosticTarget.value = { kind: 'rule-match', target: 'diag.example.com', dstPort: null, process: null }
+    await flushPromises()
+    expect(find('[data-testid="discard-visual-rules"]')).toBeTruthy()
+    expect(find('[data-testid="rules-tab-custom"]').getAttribute('aria-selected')).toBe('true')
+
+    // Confirm discard -> switches to running tab with diagnostic target loaded
+    await click('[data-testid="discard-visual-rules"]')
+    expect(find('[data-testid="rules-tab-running"]').getAttribute('aria-selected')).toBe('true')
+    expect(find<HTMLInputElement>('[data-testid="rule-match-target"]').value).toBe('diag.example.com')
+  })
 })

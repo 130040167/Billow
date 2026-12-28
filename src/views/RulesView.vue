@@ -758,26 +758,27 @@ function consumeRulesMatcherRequest(): boolean {
   const req = store.rulesMatcherRequest.value
   if (!req) return false
   store.clearRulesMatcher()
-  activeTab.value = 'running'
-  matcherOpen.value = true
-  if (req.target !== undefined) matchTarget.value = req.target ?? ''
-  if (req.dstPort !== undefined) matchPort.value = req.dstPort != null ? String(req.dstPort) : ''
-  if (req.process !== undefined) matchProcess.value = req.process ?? ''
-  if (req.srcIp !== undefined) matchSrcIp.value = req.srcIp ?? ''
-  if (req.network !== undefined) {
-    const net = (req.network ?? '').toLowerCase()
-    matchNetwork.value = net === 'tcp' || net === 'udp' ? net : ''
-  }
-  if (req.resolveDns !== undefined) matchResolveDns.value = Boolean(req.resolveDns)
-  if (matchPort.value || matchProcess.value || matchSrcIp.value || matchNetwork.value || matchResolveDns.value) {
-    matchExtraOpen.value = true
-  }
-  matchError.value = null
-  if (matchTarget.value.trim() && snap.value.kernel_running) {
-    void runMatch()
-  } else {
-    void nextTick(() => matchInputRef.value?.focus({ preventScroll: true }))
-  }
+  switchTab('running', () => {
+    matcherOpen.value = true
+    if (req.target !== undefined) matchTarget.value = req.target ?? ''
+    if (req.dstPort !== undefined) matchPort.value = req.dstPort != null ? String(req.dstPort) : ''
+    if (req.process !== undefined) matchProcess.value = req.process ?? ''
+    if (req.srcIp !== undefined) matchSrcIp.value = req.srcIp ?? ''
+    if (req.network !== undefined) {
+      const net = (req.network ?? '').toLowerCase()
+      matchNetwork.value = net === 'tcp' || net === 'udp' ? net : ''
+    }
+    if (req.resolveDns !== undefined) matchResolveDns.value = Boolean(req.resolveDns)
+    if (matchPort.value || matchProcess.value || matchSrcIp.value || matchNetwork.value || matchResolveDns.value) {
+      matchExtraOpen.value = true
+    }
+    matchError.value = null
+    if (matchTarget.value.trim() && snap.value.kernel_running) {
+      void runMatch()
+    } else {
+      void nextTick(() => matchInputRef.value?.focus({ preventScroll: true }))
+    }
+  })
   return true
 }
 
@@ -785,18 +786,19 @@ function consumeDiagnosticTarget(): boolean {
   const target = store.diagnosticTarget.value
   if (!target || target.kind !== 'rule-match') return false
   store.diagnosticTarget.value = null
-  activeTab.value = 'running'
-  matcherOpen.value = true
-  matchTarget.value = target.target
-  matchPort.value = target.dstPort != null ? String(target.dstPort) : ''
-  matchProcess.value = target.process ?? ''
-  if (matchPort.value || matchProcess.value) {
-    matchExtraOpen.value = true
-  }
-  matchError.value = null
-  if (snap.value.kernel_running) {
-    void runMatch()
-  }
+  switchTab('running', () => {
+    matcherOpen.value = true
+    matchTarget.value = target.target
+    matchPort.value = target.dstPort != null ? String(target.dstPort) : ''
+    matchProcess.value = target.process ?? ''
+    if (matchPort.value || matchProcess.value) {
+      matchExtraOpen.value = true
+    }
+    matchError.value = null
+    if (snap.value.kernel_running) {
+      void runMatch()
+    }
+  })
   return true
 }
 

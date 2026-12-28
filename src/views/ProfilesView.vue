@@ -35,6 +35,7 @@ import {
 } from '../lib/qrImport'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore, type ProfilesActionRequest } from '../lib/store'
+import { hasOpenOverlay, isEditableElement } from '../lib/ui/focus'
 import { subscriptionUserAgent } from '../lib/subscription'
 import {
   lowQuotaMessage,
@@ -2003,20 +2004,14 @@ function onProfilesKeydown(event: KeyboardEvent) {
     event.ctrlKey ||
     event.metaKey ||
     event.altKey ||
+    event.isComposing ||
+    event.repeat ||
     event.defaultPrevented ||
     activeTab.value !== 'profiles' ||
     profilesEmpty.value ||
-    hasOpenModal()
-  ) {
-    return
-  }
-  const target = event.target as HTMLElement | null
-  if (
-    target &&
-    (target.tagName === 'INPUT' ||
-      target.tagName === 'TEXTAREA' ||
-      target.tagName === 'SELECT' ||
-      target.isContentEditable)
+    hasOpenOverlay() ||
+    hasOpenModal() ||
+    isEditableElement(event.target)
   ) {
     return
   }
@@ -2050,7 +2045,7 @@ onMounted(() => {
     }
     return true
   })
-  window.addEventListener('keydown', onProfilesKeydown)
+  window.addEventListener('keydown', onProfilesKeydown, true)
   window.addEventListener('paste', onPagePaste)
   window.addEventListener('focus', onProfilesWindowFocus)
   document.addEventListener('visibilitychange', onProfilesVisibilityChange)
@@ -2068,7 +2063,7 @@ onBeforeUnmount(() => {
   unregisterLeaveGuard = null
   clipboardSeq += 1
   qrShareSeq += 1
-  window.removeEventListener('keydown', onProfilesKeydown)
+  window.removeEventListener('keydown', onProfilesKeydown, true)
   window.removeEventListener('paste', onPagePaste)
   window.removeEventListener('focus', onProfilesWindowFocus)
   document.removeEventListener('visibilitychange', onProfilesVisibilityChange)

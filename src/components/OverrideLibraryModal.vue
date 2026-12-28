@@ -1545,31 +1545,41 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   min-width: 0;
 }
 
-.ov-embed-head {
+:deep(.ov-embed-head) {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
 }
 
-.ov-embed-title {
+:deep(.ov-embed-title) {
   margin: 0;
   font-size: var(--type-title-3);
   font-weight: 640;
 }
 
-.ov-embed-footer {
+:deep(.ov-embed-footer) {
   position: sticky;
-  bottom: 0;
+  bottom: var(--safe-bottom, 0px);
   z-index: 4;
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  padding-top: 12px;
-  padding-bottom: var(--ime-lift, 0px);
+  padding: 12px 0 4px;
   border-top: 1px solid var(--separator);
   background: var(--card-bg);
+}
+
+:global(.compact .ov-workspace .ov-embed-footer) {
+  bottom: var(--dock-clearance);
+  padding-bottom: 10px;
+}
+
+:global(html[data-keyboard] .ov-workspace .ov-embed-footer),
+:global(html[data-keyboard] .compact .ov-workspace .ov-embed-footer) {
+  bottom: var(--ime-lift, 0px);
+  padding-bottom: 10px;
 }
 
 .ov-workspace .ov-editor-box {

@@ -1,4 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDemoBackend } from '../lib/demo'
 import { applyLocale } from '../lib/i18n'
@@ -583,5 +585,49 @@ describe('VisualRulesModal redesign (R4)', () => {
     await click('[data-testid="discard-visual-rules"]')
     expect(goSpy).toHaveBeenCalledWith('resources')
     expect(vm.isDirty).toBe(false)
+  })
+
+  it('scopes embedded PanelShell footer styles with :deep() and clears mobile dock and soft keyboard (R4)', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    await store.start()
+    const wrapper = mount(VisualRulesModal, {
+      attachTo: document.body,
+      props: { open: true, embedded: true, profileId: 'p1' },
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    // Add a draft rule so the sticky embedded footer renders
+    await click('[data-testid="visual-rules-add-toggle"]')
+    await setInput('[data-testid="visual-rule-value"]', 'sticky-footer.example')
+    await click('[data-testid="visual-rule-add"]')
+
+    const workspace = find('[data-testid="visual-rules-workspace"]')
+    const scopeAttr = Array.from(workspace.attributes).find((attr) => attr.name.startsWith('data-v-'))?.name
+    expect(scopeAttr).toBeTruthy()
+    const footer = workspace.querySelector('.vr-embed-footer')
+    expect(footer).not.toBeNull()
+    expect(footer!.matches(`[${scopeAttr}] .vr-embed-footer`)).toBe(true)
+
+    const vrSource = readFileSync(resolve(process.cwd(), 'src/components/VisualRulesModal.vue'), 'utf8')
+    expect(vrSource).toContain(':deep(.vr-embed-footer)')
+    expect(vrSource).toMatch(/:global\(\.compact \.vr-workspace \.vr-embed-footer\)\s*\{[^}]*bottom:\s*var\(--dock-clearance\)/)
+    expect(vrSource).toMatch(
+      /:global\(html\[data-keyboard\] \.compact \.vr-workspace \.vr-embed-footer\)\s*\{[^}]*bottom:\s*var\(--ime-lift,\s*0px\)/,
+    )
+
+    const ovSource = readFileSync(resolve(process.cwd(), 'src/components/OverrideLibraryModal.vue'), 'utf8')
+    expect(ovSource).toContain(':deep(.ov-embed-head)')
+    expect(ovSource).toContain(':deep(.ov-embed-title)')
+    expect(ovSource).toContain(':deep(.ov-embed-footer)')
+    expect(ovSource).toMatch(/:global\(\.compact \.ov-workspace \.ov-embed-footer\)\s*\{[^}]*bottom:\s*var\(--dock-clearance\)/)
+    expect(ovSource).toMatch(
+      /:global\(html\[data-keyboard\] \.compact \.ov-workspace \.ov-embed-footer\)\s*\{[^}]*bottom:\s*var\(--ime-lift,\s*0px\)/,
+    )
   })
 })
