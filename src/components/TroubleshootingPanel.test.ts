@@ -146,6 +146,7 @@ describe('guided connection checks', () => {
     expect(rows.slice(0, 2).map((row) => row.attributes('data-status'))).toEqual(['fail', 'warn'])
     expect(rows.every((row) => row.findAll('button').length <= 1)).toBe(true)
 
+    await click('trouble-more')
     await click('trouble-copy')
     const summary = copy.mock.calls[0]![0]
     expect(summary).toContain('7 个活动连接')
@@ -186,8 +187,12 @@ describe('guided connection checks', () => {
     expect(check('route').text()).toContain('DOMAIN-SUFFIX,private.test')
     expect(check('route').text()).toContain('Proxy → Tokyo')
     expect(check('records').text()).toContain('1 个活动连接')
+    await click('trouble-more')
     await click('trouble-copy')
     expect(copy.mock.calls[0]![0]).not.toMatch(/private|Tokyo|Proxy|192\.0/)
+    // A passed check has no link of its own; the way to the records is in the menu.
+    expect(check('records').find('button').exists()).toBe(false)
+    await click('trouble-more')
     await click('trouble-connections')
     expect(store.diagnosticTarget.value).toEqual({ kind: 'connection-search', query: 'private.test' })
   })

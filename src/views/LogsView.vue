@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
+import FilterToggle from '../components/FilterToggle.vue'
 import HighlightText from '../components/HighlightText.vue'
 import Icon from '../components/Icon.vue'
 import LargeTitleHeader from '../components/LargeTitleHeader.vue'
@@ -168,6 +169,10 @@ const isIssuesPreset = computed(
 )
 const isSingleLevel = (level: LogLevel) =>
   selectedLevels.value.length === 1 && selectedLevels.value[0] === level
+
+/** Phones fold the levels behind one button, as the rules page does. */
+const filtersOpen = ref(false)
+const activeLevels = computed(() => filterOptions.value.filter((option) => option.id !== 'all' && isFilterOptionActive(option.id)))
 
 function isFilterOptionActive(id: Filter): boolean {
   if (id === 'all') return isAllLevels.value
@@ -764,7 +769,8 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
       <template #heading>
         <LargeTitleHeader :title="tr('日志')" />
         <div
-          v-if="!idleEmpty || isFiltered"
+          v-if="(!idleEmpty || isFiltered) && (!compact || filtersOpen)"
+          id="log-level-filter"
           class="segmented sm log-level-filter"
           :class="{ 'has-warnings': counts.warning, 'has-errors': counts.error }"
           role="group"
@@ -799,6 +805,15 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
           <Icon :name="paused ? 'play' : 'pause'" :size="compact ? 16 : 14" />
           <span>{{ paused ? tr('继续') : tr('暂停') }}</span>
         </button>
+      </template>
+      <template v-if="compact && (!idleEmpty || isFiltered)" #actions>
+        <FilterToggle
+          v-model:open="filtersOpen"
+          controls="log-level-filter"
+          :active="activeLevels.map((option) => option.label)"
+          :issue="counts.warning + counts.error ? tr('警告与错误') : undefined"
+          data-testid="toggle-log-filters"
+        />
       </template>
     </PageToolbar>
     <span class="sr-only" data-testid="log-count">{{ tr('{0} 条', { 0: source.length }) }}</span>

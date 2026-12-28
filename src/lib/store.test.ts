@@ -673,6 +673,13 @@ describe('store lifecycle', () => {
         return store.update(before.profiles.find((profile) => profile.kind === 'subscription')!.id)
       },
     },
+    {
+      name: 'the switched kernel engine',
+      act: (store: Store, backend: Backend, before: Snapshot) => {
+        vi.spyOn(backend, 'setEngine').mockResolvedValue({ ...before, engine: 'rust', notice: 'acted' })
+        return store.setEngine('rust')
+      },
+    },
   ])('keeps $name when an earlier poll answers late', async ({ act }) => {
     const { store, backend, state } = setup()
     state.mockResolvedValue(await createDemoBackend().state())

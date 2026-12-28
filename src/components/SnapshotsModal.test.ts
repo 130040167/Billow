@@ -53,11 +53,12 @@ describe('SnapshotsModal', () => {
   it('translates the backend summary, keeps a note as written and says each count once', async () => {
     const scope = { kind: 'profile', profile_id: 'p1', profile_name: 'Work' } as const
     await open([
-      meta('auto', { summary: '1 条覆写 · 2 条规则' }),
-      meta('providers', { summary: '1 条覆写 · 2 条规则 · 4 项提供者' }),
+      meta('auto', { trigger: 'override_save', summary: '1 条覆写 · 2 条规则' }),
+      meta('providers', { trigger: 'visual_providers_save', summary: '1 条覆写 · 2 条规则 · 4 项提供者' }),
       meta('sync', { trigger: 'auto_sync_pull', proxy_count: 40, summary: '3 份配置 · 1 条覆写 · 2 条规则' }),
       meta('restore', { trigger: 'auto_sync_pull', proxy_count: 40, summary: 'Before restore' }),
-      meta('note', { summary: '升级前' }),
+      meta('rollback', { trigger: 'manual_rollback', proxy_count: 40, summary: '回滚前工作区状态' }),
+      meta('note', { proxy_count: 40, summary: '升级前' }),
       meta('profile', { scope, proxy_count: 19, rule_count: 12, summary: 'Work · 19 节点' }),
     ], 'en')
     const line = (id: string) => body().get(`[data-testid="snapshot-item-${id}"] .snap-card-meta`).findAll('span').map((el) => el.text())
@@ -65,7 +66,8 @@ describe('SnapshotsModal', () => {
     expect(line('providers')).toEqual(['Overrides 1 · Rules 2 · Providers 4', '65 B'])
     expect(line('sync')).toEqual(['Profiles 3 · Overrides 1 · Rules 2', '40 nodes', '65 B'])
     expect(line('restore')).toEqual(['Before restore', '40 nodes', '2 rules', '65 B'])
-    expect(line('note')).toEqual(['升级前', '2 rules', '65 B'])
+    expect(line('rollback')).toEqual(['Workspace before rollback', '40 nodes', '2 rules', '65 B'])
+    expect(line('note')).toEqual(['升级前', '40 nodes', '2 rules', '65 B'])
     expect(line('profile')).toEqual(['19 nodes', '12 rules', '65 B'])
   })
 

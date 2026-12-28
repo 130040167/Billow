@@ -44,7 +44,7 @@
 .shell:not(.compact) .conn-view-select:hover {
   background: var(--control-track);
 }
-.conn-view-select.filtered {
+:is(.conn-view-select, .conn-tab-select).filtered {
   color: var(--accent-ink);
 }
 .shell:not(.compact) .main > .page:is(.connections, .logs, .rules) {
@@ -136,12 +136,12 @@
     }
   }
 }
-.compact :is(.conn-toolbar, .rule-toolbar) > .search {
+.compact :is(.conn-toolbar, .rule-toolbar, .log-toolbar, .res-toolbar) > .search {
   order: 0;
   flex: 1 1 0;
   min-width: 0;
 }
-.compact :is(.conn-toolbar, .rule-toolbar) > .conn-filter-toggle {
+.compact :is(.conn-toolbar, .rule-toolbar, .log-toolbar, .res-toolbar) > .conn-filter-toggle {
   order: 1;
   flex: none;
   min-height: 40px;
@@ -151,18 +151,16 @@
   order: 2;
   flex: none;
 }
-.compact .conn-toolbar > .page-toolbar-filters {
-  order: 3;
-  flex: 1 1 100%;
-  flex-wrap: nowrap;
-  gap: 8px;
-}
-.compact .conn-toolbar .conn-scope {
-  flex: 1 1 100%;
+.compact .conn-tab-select {
+  order: 1;
+  flex: none;
+  gap: 2px;
+  width: auto;
+  height: 40px;
   min-width: 0;
-}
-.compact .conn-toolbar .conn-scope > .segmented {
-  flex: 1 1 100%;
+  padding: 0 4px;
+  border-color: transparent;
+  background: transparent;
 }
 
 .log-level-filter.has-warnings .segment[data-value='issues'] {
@@ -680,10 +678,10 @@ html[data-col-resizing] * {
 .compact .conn-quick-group {
   gap: 10px 8px;
 }
-.compact :is(.conn-quick-chip, .conn-active-chip, .conn-active-reset, .conn-filter-toggle, .conn-card-menu, .conn-scope .segment, .conn-filter-sheet .segment) {
+.compact :is(.conn-quick-chip, .conn-active-chip, .conn-active-reset, .conn-filter-toggle, .conn-card-menu, .conn-tab-select, .conn-filter-sheet .segment, .log-time, .log-level, .chain-expandable, .rule-toggle, .geo-strip > button) {
   position: relative;
 }
-.compact :is(.conn-quick-chip, .conn-active-chip, .conn-active-reset, .conn-filter-toggle, .conn-card-menu, .conn-scope .segment, .conn-filter-sheet .segment)::after {
+.compact :is(.conn-quick-chip, .conn-active-chip, .conn-active-reset, .conn-filter-toggle, .conn-card-menu, .conn-tab-select, .conn-filter-sheet .segment, .log-time, .log-level, .chain-expandable, .rule-toggle, .geo-strip > button)::after {
   content: '';
   position: absolute;
   inset: 50% 0 auto;
@@ -1488,6 +1486,13 @@ button.rule-proxy-badge:hover {
   font-size: var(--text-sm);
   font-weight: 640;
   box-shadow: var(--primary-shadow);
+}
+
+/* Already positioned, so it only needs the taller tap area. */
+.compact .jump::after {
+  content: '';
+  position: absolute;
+  inset: calc((var(--input-h-sm) - var(--touch-min)) / 2) 0;
 }
 
 /* ───────────── Resources & GEO ───────────── */

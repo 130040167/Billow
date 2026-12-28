@@ -371,12 +371,23 @@ describe('phone layout', () => {
 
     const query = wrapper.get('.log-toolbar input')
     await query.setValue('api.example')
+    // Search and the filter button share one row; the levels open below on demand.
+    expect(wrapper.find('.log-level-filter').exists()).toBe(false)
+    const filters = wrapper.get('[data-testid="toggle-log-filters"]')
+    await filters.trigger('click')
+    expect(filters.attributes('aria-expanded')).toBe('true')
     await wrapper.get('.log-level-filter [data-value="error"]').trigger('click')
-    expect(wrapper.find('.log-toolbar .menu-trigger, .log-toolbar .btn').exists()).toBe(false)
+    expect(filters.attributes('aria-label')).toMatch(/^筛选 · 错误/)
+    await filters.trigger('click')
+    expect(wrapper.find('.log-level-filter').exists()).toBe(false)
+    expect(filters.classes()).toContain('active')
+    expect(wrapper.findAll('.log-toolbar .menu-trigger, .log-toolbar .btn')).toHaveLength(1)
     await wrapper.get('#mobile-back-actions [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     await body().get('[data-testid="reset-log-toolbar"]').trigger('click')
     expect((query.element as HTMLInputElement).value).toBe('')
+    expect(filters.classes()).not.toContain('active')
+    await filters.trigger('click')
     expect(wrapper.get('.log-level-filter .active').attributes('data-value')).toBe('all')
   })
 
@@ -388,7 +399,7 @@ describe('phone layout', () => {
 
     const summary = wrapper.find('[data-testid="connection-summary"]')
     expect(summary.classes()).toContain('sr-only')
-    expect(wrapper.get('[data-testid="connection-scope"]').attributes('aria-describedby')).toBe(summary.attributes('id'))
+    expect(wrapper.get('[data-testid="connection-tab"]').attributes('aria-describedby')).toBe(summary.attributes('id'))
     // The count leads the list; beside the search it only appears as matched / total while filtering.
     const total = storeOf(wrapper).snapshot.value.connection_total
     expect(wrapper.get('[data-testid="conn-session-count"]').text()).toBe(`${total} 活跃`)

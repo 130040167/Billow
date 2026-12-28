@@ -475,8 +475,17 @@ describe('ConnectionsView text-only list (R5)', () => {
     const { wrapper, store } = await mountConnections(traffic(), compact)
     store.closedConnections.value = traffic().map((row) => ({ ...row, id: `old-${row.id}`, closed_at_ms: Date.now() }))
     await flushPromises()
-    const scope = wrapper.get('[data-testid="connection-scope"]')
-    expect(wrapper.findAll('.conn-toolbar [role="radiogroup"]')).toHaveLength(1)
+    expect(wrapper.findAll('.conn-toolbar [role="radiogroup"]')).toHaveLength(compact ? 0 : 1)
+    const showClosed = async () => {
+      if (!compact) return wrapper.get('[data-testid="connection-scope"] [data-value="closed"]').trigger('click')
+      const trigger = wrapper.get('[data-testid="connection-tab"]')
+      expect(trigger.text()).toBe('活动')
+      await trigger.trigger('click')
+      await flushPromises()
+      document.querySelector<HTMLElement>('[role="option"][data-option-value="closed"]')!.click()
+      await flushPromises()
+      expect(trigger.text()).toBe('已关闭')
+    }
     const pickRoute = async (route: string) => {
       document.querySelector<HTMLElement>(`[data-testid="conn-filter-drawer"] [data-testid="connection-route-filter"] [data-value="${route}"]`)!.click()
       await flushPromises()
@@ -492,7 +501,7 @@ describe('ConnectionsView text-only list (R5)', () => {
     await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="conn-active-chip-route"]').text()).toBe('拦截')
-    await scope.get('[data-value="closed"]').trigger('click')
+    await showClosed()
     expect(ids(wrapper)).toEqual(['old-c'])
     await wrapper.get('[data-testid="conn-active-chip-route"]').trigger('click')
     expect(ids(wrapper)).toHaveLength(3)

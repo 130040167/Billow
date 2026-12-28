@@ -2907,19 +2907,6 @@ function onMore(item: MenuItem) {
           />
         </template>
       </template>
-      <template v-if="showToolbar && compact" #filters>
-        <div class="conn-scope" role="group" :aria-label="tr('连接范围')" aria-describedby="connection-summary" data-testid="connection-scope">
-          <Segmented
-            :model-value="tab"
-            :options="tabOptions"
-            block
-            size="sm"
-            :label="tr('连接范围')"
-            data-testid="connection-tab"
-            @update:model-value="setTab"
-          />
-        </div>
-      </template>
       <template #headerActions>
         <button
           v-if="snap.connected && tab === 'active' && showToolbar"
@@ -2937,6 +2924,19 @@ function onMore(item: MenuItem) {
         </button>
       </template>
       <template #actions>
+        <SelectField
+          v-if="showToolbar && compact"
+          :model-value="tab"
+          :options="tabOptions.map(({ id, label }) => ({ value: id, label }))"
+          sheet
+          size="sm"
+          class="conn-tab-select"
+          :class="{ filtered: tab === 'closed' }"
+          :label="tr('连接范围')"
+          aria-describedby="connection-summary"
+          data-testid="connection-tab"
+          @update:model-value="setTab($event as ConnTab)"
+        />
         <button
           v-if="showToolbar"
           type="button"

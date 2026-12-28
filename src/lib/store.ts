@@ -4397,7 +4397,7 @@ export function createStore(backend: Backend) {
       if (testing.value) invalidateNodeTest(true)
       busy.engine = true
       try {
-        snapshot.value = await backend.setEngine(engine)
+        applyAction(await backend.setEngine(engine))
         engines.value = await backend.engines()
         toast(tr('已切换到 {0} 内核', { 0: engine === 'rust' ? 'Rust' : 'Mihomo' }), 'success')
       } catch (error) {

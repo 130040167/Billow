@@ -43,6 +43,7 @@ import {
   hasConnectionFilter,
   routeFacts,
   serviceFinding,
+  type CheckItem,
   type Conclusion,
   type FixId,
 } from '../lib/troubleshooting'
@@ -50,6 +51,7 @@ import { isCancellation, isMeasured } from '../lib/toolResults'
 import { parseDnsInput } from '../lib/types'
 import { useServerMode } from '../lib/webSession'
 import Icon from './Icon.vue'
+import Menu, { type MenuItem } from './Menu.vue'
 import Modal from './Modal.vue'
 import ConnectButton from './network-check/ConnectButton.vue'
 import { useRunFocus } from './network-check/keepFocus'
@@ -290,6 +292,38 @@ function copy() {
   const lines = report.value.items.map((item) => [item.title, checkStatusLabel(item.status), item.safe].filter(Boolean).join(' · '))
   void store.copyText([report.value.conclusion.safe, ...lines].join('\n'), tr('已复制脱敏排障摘要'))
 }
+
+/** The next step stays in the row of a problem; looking around after a passed check goes to the menu. */
+function inline(item: CheckItem): boolean {
+  if (!item.fix || item.fix === report.value.conclusion.fix || item.status === 'ok') return false
+  return item.fix !== 'connections' || filtered.value
+}
+const moreOpen = ref(false)
+const moreAnchor = ref<HTMLElement | null>(null)
+const moreItems = computed<MenuItem[]>(() => [
+  ...listed.value
+    .filter((item) => item.fix && item.fix !== report.value.conclusion.fix && !inline(item))
+    .map((item) => ({ id: item.fix!, label: FIXES[item.fix!].label(), testId: `trouble-${item.fix}` })),
+  { id: 'copy', label: tr('复制脱敏摘要'), icon: 'copy', testId: 'trouble-copy' },
+])
+function onMore(item: MenuItem) {
+  moreOpen.value = false
+  if (item.id === 'copy') copy()
+  else FIXES[item.id as FixId].run()
+}
+/** Beside the run button in both layouts. */
+const MoreMenu = defineComponent({
+  setup: () => () => h('div', { ref: moreAnchor, class: 'menu-anchor' }, [
+    h('button', {
+      type: 'button', class: 'icon-btn menu-trigger', 'aria-haspopup': 'menu', 'aria-expanded': moreOpen.value,
+      'aria-label': tr('更多操作'), title: tr('更多操作'), 'data-testid': 'trouble-more', onClick: () => { moreOpen.value = !moreOpen.value },
+    }, h(Icon, { name: 'more', size: 16 })),
+    h(Menu, {
+      open: moreOpen.value, items: moreItems.value, label: tr('更多操作'), anchor: moreAnchor.value,
+      onSelect: onMore, onClose: () => { moreOpen.value = false },
+    }),
+  ]),
+})
 </script>
 
 <template>
@@ -320,7 +354,7 @@ function copy() {
           :aria-describedby="inputError ? 'trouble-domain-error' : undefined"
           @input="inputError = ''"
         />
-        <RunButton v-if="embedded" />
+        <template v-if="embedded"><RunButton /><MoreMenu /></template>
         <p v-if="inputError" id="trouble-domain-error" class="field-error small" role="alert" data-testid="trouble-domain-error"><Icon name="alert" :size="13" /> {{ inputError }}</p>
       </form>
 
@@ -331,16 +365,16 @@ function copy() {
           <strong>{{ item.title }}</strong>
           <span :class="!item.text || item.status === 'running' ? 'small state' : 'sr-only'">{{ checkStatusLabel(item.status) }}</span>
           <p v-if="item.text && item.status !== 'running'" class="small">{{ item.text }}</p>
-          <button v-if="item.fix && item.fix !== report.conclusion.fix" class="link-btn small" type="button" :data-testid="`trouble-${item.fix}`" @click="FIXES[item.fix].run()">
+          <button v-if="item.fix && inline(item)" class="link-btn small" type="button" :data-testid="`trouble-${item.fix}`" @click="FIXES[item.fix].run()">
             {{ FIXES[item.fix].label() }}
           </button>
         </li>
       </ul>
       <p v-if="pending" class="small muted" data-testid="trouble-pending">{{ pending }}</p>
     </div>
-    <template #footer>
-      <button type="button" class="btn ghost" data-testid="trouble-copy" @click="copy">{{ tr('复制脱敏摘要') }}</button>
-      <RunButton v-if="!embedded" />
+    <template v-if="!embedded" #footer>
+      <MoreMenu />
+      <RunButton />
     </template>
   </PanelShell>
 </template>
@@ -390,7 +424,8 @@ function copy() {
   min-width: 0;
 }
 .checks form.inline {
-  grid-template-columns: minmax(0, 420px) auto;
+  grid-template-columns: minmax(0, 420px) auto auto;
+  align-items: center;
   justify-content: start;
 }
 .checks form.inline .field-error {

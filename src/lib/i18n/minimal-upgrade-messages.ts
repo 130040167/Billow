@@ -8,6 +8,7 @@
  * - R10–R12: Batch bandwidth queue & TCPing settings, multi-rule network scenes, External Controller
  */
 const minimalUpgradeMessages: Record<string, string> = {
+  '回滚前工作区状态': 'Workspace before rollback',
   // App & Navigation (R7, R8)
   '已开启 Tailscale 并进入设置': 'Enabled Tailscale and opened Settings',
 

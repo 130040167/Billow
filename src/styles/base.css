@@ -1638,7 +1638,7 @@ textarea.input,
   transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
 .compact .search {
-  height: 40px;
+  height: var(--touch-min);
   min-width: 0;
   background: var(--card-bg);
 }
@@ -1661,6 +1661,11 @@ textarea.input,
   height: 100%;
   min-width: 0;
   color: var(--text);
+}
+/* Over the border too, so the tap area is the full field. */
+.compact .search input {
+  height: calc(100% + 2px);
+  margin-block: -1px;
 }
 .search input::-webkit-search-cancel-button {
   display: none;

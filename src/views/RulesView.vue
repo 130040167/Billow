@@ -1527,17 +1527,19 @@ function onMore(item: MenuItem) {
         @contextmenu="openRowMenu(rule, $event)"
       >
         <span class="rule-kind-cell" :class="{ 'no-payload': !rule.payload }">
-          <button
-            type="button"
+          <!-- Plain text on phones: too small to tap, and the row menu filters by both. -->
+          <component
+            :is="compact ? 'span' : 'button'"
+            :type="compact ? undefined : 'button'"
             class="rule-kind"
             :class="{ filtered: kind === kindOf(rule) }"
-            :aria-pressed="kind === kindOf(rule)"
-            :title="kind === kindOf(rule) ? `${kindOf(rule)} · ${tr('取消类型筛选')}` : tr('仅看 {0} 规则', { 0: kindOf(rule) })"
+            :aria-pressed="compact ? undefined : kind === kindOf(rule)"
+            :title="compact ? undefined : kind === kindOf(rule) ? `${kindOf(rule)} · ${tr('取消类型筛选')}` : tr('仅看 {0} 规则', { 0: kindOf(rule) })"
             data-testid="rule-kind-tag"
-            @click="toggleKind(rule)"
+            @click="compact || toggleKind(rule)"
           >
             <span class="ellipsis"><HighlightText :text="kindOf(rule)" :query="query" /></span>
-          </button>
+          </component>
           <span v-if="rule.disabled && !compact" class="rule-off-tag" :title="tr('临时禁用，重启后恢复')" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
         </span>
         <span v-if="!compact || rule.payload" class="rule-payload mono ellipsis" :title="payloadOf(rule)">
@@ -1560,16 +1562,17 @@ function onMore(item: MenuItem) {
           <template v-else>—</template>
         </span>
         <span class="rule-proxy" :data-policy="rule.proxy.toUpperCase()">
-          <button
-            type="button"
-            class="rule-proxy-badge link"
-            :class="{ filtered: !isGroup(rule.proxy) && proxy === rule.proxy }"
-            :title="isGroup(rule.proxy) ? tr('前往代理组「{0}」', { 0: rule.proxy }) : proxy === rule.proxy ? tr('取消策略筛选') : tr('仅看策略「{0}」', { 0: rule.proxy })"
+          <component
+            :is="compact ? 'span' : 'button'"
+            :type="compact ? undefined : 'button'"
+            class="rule-proxy-badge"
+            :class="{ link: !compact, filtered: !isGroup(rule.proxy) && proxy === rule.proxy }"
+            :title="compact ? undefined : isGroup(rule.proxy) ? tr('前往代理组「{0}」', { 0: rule.proxy }) : proxy === rule.proxy ? tr('取消策略筛选') : tr('仅看策略「{0}」', { 0: rule.proxy })"
             :data-testid="isGroup(rule.proxy) ? 'rule-proxy-link' : 'rule-proxy-filter-tag'"
-            @click="onPolicyClick(rule.proxy)"
+            @click="compact || onPolicyClick(rule.proxy)"
           >
             <HighlightText :text="rule.proxy" :query="query" />
-          </button>
+          </component>
         </span>
         <span v-if="hasHits" class="rule-stats">
           <span class="rule-hit mono" :title="hitTitle(rule)" data-rule-hit>

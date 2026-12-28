@@ -280,10 +280,11 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(wrapper.findAll('[data-testid="pause-connections"]')).toHaveLength(1)
       expect(wrapper.find('.conn-toolbar [data-testid="page-toolbar-more"]').exists()).toBe(false)
 
-      // Toolbar has ONLY the active/closed group; outbound and view-mode are in the filter sheet, sort lives in ···.
+      // Search, active/closed and the filters share one row; outbound and view-mode are in the filter sheet, sort lives in ···.
       const toolbar = wrapper.get('[data-testid="connection-toolbar"]')
-      expect(toolbar.findAll('[role="radiogroup"]')).toHaveLength(1)
-      expect(toolbar.findAll('[data-testid="connection-scope"] [role="radiogroup"]')).toHaveLength(1)
+      expect(toolbar.find('[role="radiogroup"]').exists()).toBe(false)
+      expect(toolbar.get('[data-testid="connection-tab"]').text()).toBe('活动')
+      expect(toolbar.find('.page-toolbar-filters').exists()).toBe(false)
       expect(toolbar.find('[data-testid="connection-route-filter"]').exists()).toBe(false)
       expect(toolbar.find('.conn-sort, [data-testid="connection-sort"]').exists()).toBe(false)
       expect(toolbar.find('[data-testid="connection-view-mode"]').exists()).toBe(false)

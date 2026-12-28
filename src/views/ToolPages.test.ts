@@ -145,11 +145,11 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
     expect(document.body.querySelector('[data-testid="confirm-clear-logs"]')).not.toBeNull()
   })
 
-  it('keeps mobile ConnectionsView toolbar to one filter group + filter sheet and desktop table full-width fluid', async () => {
+  it('keeps mobile ConnectionsView toolbar to one row + filter sheet and desktop table full-width fluid', async () => {
     const mobile = await mountPage(ConnectionsView, { connected: true, compact: true })
     const toolbar = mobile.wrapper.get('.page-toolbar')
-    expect(toolbar.findAll('[role="radiogroup"]')).toHaveLength(1)
-    expect(toolbar.findAll('[data-testid="connection-scope"] [role="radiogroup"]')).toHaveLength(1)
+    expect(toolbar.find('[role="radiogroup"], .page-toolbar-filters').exists()).toBe(false)
+    expect(toolbar.find('[data-testid="connection-tab"]').exists()).toBe(true)
     expect(toolbar.find('.conn-sort, [data-testid="connection-sort"]').exists()).toBe(false)
     expect(toolbar.find('[data-testid="toggle-conn-filters"]').exists()).toBe(true)
     await toolbar.get('[data-testid="toggle-conn-filters"]').trigger('click')
@@ -305,6 +305,7 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
     ['phone', true],
   ])('keeps the kernel output level in the ··· menu on %s and leaves the view filter alone (R6)', async (_label, compact) => {
     const { wrapper, store } = await mountPage(LogsView, { connected: true, compact })
+    if (compact) await wrapper.get('[data-testid="toggle-log-filters"]').trigger('click')
     await wrapper.get('.log-level-filter [data-value="info"]').trigger('click')
     const setLevel = vi.spyOn(store, 'setRuntimeLogLevel')
     const openLevels = async () => {
@@ -322,6 +323,36 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
     expect(setLevel).toHaveBeenCalledWith('warning')
     expect(wrapper.get('.log-level-filter [data-value="info"]').classes()).toContain('active')
     expect(await openLevels()).toContain('警告')
+  })
+
+  it('leaves rule types and policies as plain text on phones, where the row menu filters by both', async () => {
+    const { wrapper } = await mountPage(RulesView, { connected: true, compact: true })
+    await settle(100)
+    const row = wrapper.get('[data-testid="rule-row"]')
+    expect(row.get('.rule-kind').element.tagName).toBe('SPAN')
+    expect(row.get('.rule-proxy-badge').element.tagName).toBe('SPAN')
+    const kind = row.get('.rule-kind').text()
+    await row.get('[data-testid="rule-row-menu"]').trigger('click')
+    await flushPromises()
+    const menu = document.body.querySelector('[role="menu"]')!.textContent
+    expect(menu).toContain(`仅看 ${kind}`)
+    expect(menu).toContain('仅看策略')
+  })
+
+  it('folds the resource kinds behind one phone button that names the filter in effect and marks problems', async () => {
+    const { wrapper } = await mountPage(ResourcesView, { connected: true, compact: true })
+    await settle(100)
+    expect(wrapper.find('[data-testid="provider-filter"]').exists()).toBe(false)
+    const toggle = wrapper.get('[data-testid="toggle-resource-filters"]')
+    expect(toggle.attributes('aria-label')).toBe('筛选 · 异常')
+    expect(toggle.find('.menu-warn-dot').exists()).toBe(true)
+    await toggle.trigger('click')
+    await wrapper.get('[data-testid="provider-filter"] [data-value="rule"]').trigger('click')
+    await toggle.trigger('click')
+    expect(wrapper.find('[data-testid="provider-filter"]').exists()).toBe(false)
+    expect(toggle.attributes('aria-label')).toBe('筛选 · 规则')
+    expect(wrapper.text()).toContain('cn-domains')
+    expect(wrapper.text()).not.toContain('机场订阅')
   })
 
   it('shows rule types, policies and log levels as text and colors only warnings and errors', async () => {

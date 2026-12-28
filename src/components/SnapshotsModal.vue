@@ -220,18 +220,18 @@ function scopeBadgeLabel(meta: SnapshotMeta): string {
   return meta.scope.kind === 'profile' ? meta.scope.profile_name : tr('工作区')
 }
 
-/** The backend's own summaries; anything else is the user's note and stays as written. */
+/** Summaries that already give the number of rules. */
 const WORKSPACE_SUMMARY = /^(\d+ 份配置 · )?\d+ 条覆写 · \d+ 条规则( · \d+ 项提供者)?$/
 
-/** Workspace snapshots store the number of profiles here, except the ones taken before a sync or a restore. */
+/** Snapshots of only the rules and overrides store the number of profiles in place of nodes; their summary starts with the overrides. */
 function countsNodes(meta: SnapshotMeta): boolean {
-  return meta.scope.kind === 'profile' || meta.trigger === 'auto_sync_pull'
+  return meta.scope.kind === 'profile' || !/^\d+ 条覆写 · \d+ 条规则/.test(meta.summary)
 }
 
-/** What the counts and the scope next to it do not already say. */
+/** What the counts and the scope next to it do not already say. A manual checkpoint carries the user's note, kept as written. */
 function summaryOf(meta: SnapshotMeta): string {
   const { scope, summary } = meta
-  if (scope.kind === 'workspace') return WORKSPACE_SUMMARY.test(summary) ? tr(summary) : summary
+  if (scope.kind === 'workspace') return meta.trigger === 'manual_checkpoint' ? summary : tr(summary)
   const repeated = summary === scope.profile_name || summary === `${scope.profile_name} · ${meta.proxy_count} 节点`
   return repeated ? '' : summary
 }
