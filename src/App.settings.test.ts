@@ -69,8 +69,8 @@ describe('settings catalog', () => {
 describe('settings page', () => {
   it('uses single-color icons for desktop navigation and power while retaining accessible labels', async () => {
     const { wrapper } = await mountApp()
-    // 10 desktop sidebar entries: 4 core + 5 tools (including standalone Apps routing per R8) + settings.
-    expect(wrapper.findAll('.sidebar .nav-item .nav-icon')).toHaveLength(10)
+    // 9 desktop sidebar entries: 4 core + 4 tools + settings.
+    expect(wrapper.findAll('.sidebar .nav-item .nav-icon')).toHaveLength(9)
     expect(wrapper.get('.sidebar [aria-current="page"]').text()).toContain('首页')
     expect(wrapper.get('[data-testid="side-power"]').attributes('aria-label')).toBe('连接')
     for (const action of ['side-power', 'power']) {
@@ -115,8 +115,9 @@ describe('settings page', () => {
     const tabs = wrapper.find('[data-testid="settings-tabs"]')
     expect(tabs.classes()).toContain('settings-nav-bar')
     expect(tabs.findAll('.settings-tab').map((item) => item.text())).toEqual([
-      '通用', '外观与首页', '代理与接管', '网络与 DNS', '节点与订阅', '内核', '备份与同步', '关于', '应用分流',
+      '通用', '外观与首页', '代理与接管', '网络与 DNS', '节点与订阅', '内核', '备份与同步', '关于',
     ])
+    expect(tabs.find('[data-testid="open-apps"]').exists()).toBe(false)
     expect(tabs.find('[aria-current="page"]').attributes('data-value')).toBe('general')
     expect(wrapper.find('[data-testid="settings-subtabs"]').exists()).toBe(false)
     await tabs.find('[data-value="appearance"]').trigger('click')
@@ -388,7 +389,7 @@ describe('settings page', () => {
     await nav.trigger('keydown', { key: 'ArrowRight' })
     expect(document.activeElement).toBe(nav.find('[data-value="appearance"]').element)
     await nav.trigger('keydown', { key: 'End' })
-    expect(document.activeElement).toBe(nav.find('[data-testid="open-apps"]').element)
+    expect(document.activeElement).toBe(nav.find('[data-value="about"]').element)
     // Focus alone does not switch the page; a click does.
     expect(store.settingsTab.value).not.toBe('backup')
     await nav.find('[data-value="backup"]').trigger('click')

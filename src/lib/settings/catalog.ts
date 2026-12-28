@@ -319,7 +319,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     id: 'desktop-app-split',
     tab: 'tun',
     title: () => tr('应用分流'),
-    description: () => tr('独立工作区：浏览运行中进程与已安装应用，按进程名或路径排除直连或仅代理指定应用'),
+    description: () => tr('浏览运行中进程与已安装应用，按进程名或路径排除直连或仅代理指定应用'),
     keywords: 'app split process exclude include bypass direct installed apps 分应用 分进程 进程名 进程分流 应用分流 排除直连 仅代理指定应用 绕过 仅代理 已安装应用',
     when: desktop,
   },

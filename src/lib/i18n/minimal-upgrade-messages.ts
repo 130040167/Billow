@@ -81,8 +81,8 @@ const minimalUpgradeMessages: Record<string, string> = {
   '保存规则集/代理集前': 'Before saving rule/proxy providers',
 
   // Settings Catalog (R7, R8, R10, R11, R12)
-  '独立工作区：浏览运行中进程与已安装应用，按进程名或路径排除直连或仅代理指定应用':
-    'Dedicated workspace: browse running processes and installed apps, and bypass or proxy selected entries by name or path',
+  '浏览运行中进程与已安装应用，按进程名或路径排除直连或仅代理指定应用':
+    'Browse running processes and installed apps, and bypass or proxy selected entries by name or path',
   '网络场景自动化': 'Network Scene Automation',
   '按 Wi-Fi SSID、蜂窝或有线网络按顺序自动切换配置、模式、节点或断开代理':
     'Automatically switch profile, mode, node, or disconnect in rule order by Wi-Fi SSID, cellular, or wired network',
@@ -379,8 +379,8 @@ const minimalUpgradeMessages: Record<string, string> = {
   '按已安装应用、运行中进程或路径分流；自动排除 Billow 和内核进程':
     'Route by installed app, running process, or path; Billow and kernel processes are excluded automatically',
   '管理应用分流': 'Manage app routing',
-  '在独立工作区选择已安装应用、运行中进程或手动添加路径规则':
-    'Choose installed apps, running processes, or manual path rules in the dedicated workspace',
+  '选择已安装应用、运行中进程或手动添加路径规则':
+    'Choose installed apps, running processes, or manual path rules',
 
   // WifiSceneSection (R11)
   '已保存 {0} 条规则': 'Saved {0} rules',

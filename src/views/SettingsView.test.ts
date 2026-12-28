@@ -1642,7 +1642,7 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('exposes desktop app split summary in TunPane and opens the dedicated AppsView workspace (R8)', async () => {
+  it('manages desktop app split in place via TunPane dialog without leaving Settings', async () => {
     const backend = createDemoBackend({ os: 'macos' })
     const splitSpy = vi.spyOn(backend, 'setDesktopAppSplit')
     const store = createStore(backend)
@@ -1658,15 +1658,37 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
 
       expect(wrapper.find('[data-testid="desktop-app-split-section"]').exists()).toBe(true)
-      // Cramped 220px inline picker is gone; TunPane links to the independent AppsView workspace.
-      expect(wrapper.find('[data-testid="desktop-app-split-picker"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="open-apps"]').exists()).toBe(false)
+      expect(document.body.querySelector('[data-testid="desktop-app-split-dialog"]')).toBeNull()
       await wrapper.get('[data-testid="desktop-app-split-toggle"]').trigger('click')
       await vi.waitFor(() => {
         expect(splitSpy).toHaveBeenCalledWith(expect.objectContaining({ enabled: true, mode: 'exclude' }))
+        expect(store.busy.desktopAppSplit).toBeFalsy()
       })
       await wrapper.get('[data-testid="desktop-app-split-open"]').trigger('click')
       await flushPromises()
-      expect(store.page.value).toBe('apps')
+      expect(store.page.value).not.toBe('apps')
+      const dialog = document.body.querySelector('[data-testid="desktop-app-split-dialog"]')!
+      expect(dialog).not.toBeNull()
+      expect(dialog.querySelector('[data-testid="desktop-app-split-scope"]')?.textContent).toContain('TUN')
+
+      // Manual rule entry saves in place.
+      const input = dialog.querySelector<HTMLInputElement>('[data-testid="desktop-app-split-manual-input"]')!
+      input.value = 'curl'
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      await flushPromises()
+      dialog.querySelector<HTMLButtonElement>('[data-testid="desktop-app-split-add"]')!.click()
+      await vi.waitFor(() => {
+        expect(splitSpy).toHaveBeenCalledWith(expect.objectContaining({ enabled: true, processes: ['curl'] }))
+        expect(store.busy.desktopAppSplit).toBeFalsy()
+      })
+      expect(dialog.querySelector('[data-testid="desktop-app-split-item"][data-process="curl"]')).not.toBeNull()
+
+      // Switch to installed apps tab (async cached scan).
+      dialog.querySelector<HTMLButtonElement>('[data-testid="desktop-app-split-source"] [data-value="installed"]')!.click()
+      await vi.waitFor(() => {
+        expect(dialog.querySelector('[data-testid="desktop-installed-apps-picker"]')).not.toBeNull()
+      })
     } finally {
       wrapper.unmount()
       store.stop()
@@ -2333,7 +2355,7 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('omits the redundant 3-step LAN hotspot tutorial in NetworkPane and hides desktop open-apps tab in macOS Packet Tunnel mode (R1, R8)', async () => {
+  it('omits the redundant 3-step LAN hotspot tutorial in NetworkPane and never adds a standalone open-apps tab on desktop', async () => {
     const backend = createDemoBackend({ os: 'macos' })
     const store = createStore(backend)
     const wrapper = mount(SettingsView, {
@@ -2344,8 +2366,8 @@ describe('SettingsView & panes (T7)', () => {
     try {
       store.start()
       await flushPromises()
-      // Regular desktop exposes the Apps tab in SettingsView.
-      expect(wrapper.find('[data-testid="open-apps"]').exists()).toBe(true)
+      // Per-app split lives inside TUN settings, not as a standalone Settings top tab on desktop.
+      expect(wrapper.find('[data-testid="open-apps"]').exists()).toBe(false)
 
       await wrapper.get('[data-testid="open-network"]').trigger('click')
       await flushPromises()
@@ -2362,7 +2384,7 @@ describe('SettingsView & panes (T7)', () => {
       store.stop()
     }
 
-    // macOS Packet Tunnel sandbox must hide the desktop Apps tab consistently with App.vue and CommandPalette.
+    // macOS Packet Tunnel sandbox also keeps open-apps hidden.
     const ptBackend = createDemoBackend({ os: 'macos', packetTunnel: true })
     const ptStore = createStore(ptBackend)
     const ptWrapper = mount(SettingsView, {

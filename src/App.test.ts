@@ -193,7 +193,7 @@ describe('App', () => {
   it('shows the sidebar with every page on desktop and a tab bar on narrow screens', async () => {
     const { wrapper } = await mountApp()
     const pages = wrapper.findAll('.sidebar [data-page]').map((item) => item.attributes('data-page'))
-    expect(pages).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'apps', 'settings'])
+    expect(pages).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'settings'])
     expect(wrapper.find('.tabbar').exists()).toBe(false)
     wrapper.unmount()
 
@@ -923,13 +923,13 @@ describe('App', () => {
     // The groups are named for screen readers only.
     const groups = wrapper.findAll('.sidebar [role="group"]')
     expect(groups.map((group) => group.attributes('aria-label'))).toEqual(['核心', '工具'])
-    // R8 adds standalone desktop Apps routing to the tools group.
-    expect(groups.map((group) => group.findAll('[data-page]').length)).toEqual([4, 5])
+    // Core and tools groups keep four pages each (per-app split lives inside TUN settings, not as a standalone sidebar item).
+    expect(groups.map((group) => group.findAll('[data-page]').length)).toEqual([4, 4])
     expect(wrapper.get('.sidebar').text()).not.toMatch(/核心|工具/)
     expect(wrapper.find('.side-foot [data-page="settings"]').exists()).toBe(true)
     expect(wrapper.find('.nav [data-page="settings"]').exists()).toBe(false)
     const order = wrapper.findAll('.sidebar [data-page]').map((item) => item.attributes('data-page'))
-    expect(order).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'apps', 'settings'])
+    expect(order).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'settings'])
     expect(order[order.length - 1]).toBe('settings')
   })
 
@@ -4003,6 +4003,6 @@ describe('App', () => {
     expect(document.body.querySelector('[data-testid="troubleshooting"]')).not.toBeNull()
 
     const pages = wrapper.findAll('.sidebar [data-page]').map((item) => item.attributes('data-page'))
-    expect(pages).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'apps', 'settings'])
+    expect(pages).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'settings'])
   })
 })

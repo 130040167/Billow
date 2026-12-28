@@ -618,12 +618,17 @@ describe('CommandPalette', () => {
     blocked.wrapper.unmount()
   })
 
-  it('exposes apps workspace on desktop and Android while filtering it out on iOS and server mode, and hides toggle-sidebar in compact mode', async () => {
+  it('filters out the Android-only apps page on desktop and iOS, and hides toggle-sidebar in compact mode', async () => {
     localStorage.setItem('billow:palette-recent', JSON.stringify([{ kind: 'page', id: 'apps' }]))
 
     const desktop = mountPalette({ platform: 'desktop', compact: false })
     await settle()
-    expect(option('page:apps')).not.toBeNull()
+    expect(option('page:apps')).toBeNull()
+    expect(option('recent:page:apps')).toBeNull()
+    // Desktop users still reach per-app split via settings search (#应用分流 -> tun:desktop-app-split).
+    search('#应用分流')
+    await nextTick()
+    expect(option('setting-row:desktop-app-split')).not.toBeNull()
     search('>')
     await nextTick()
     expect(option('action:toggle-sidebar')).not.toBeNull()
@@ -631,6 +636,7 @@ describe('CommandPalette', () => {
 
     const narrowDesktop = mountPalette({ platform: 'desktop', compact: true })
     await settle()
+    expect(option('page:apps')).toBeNull()
     search('>')
     await nextTick()
     expect(option('action:toggle-sidebar')).toBeNull()

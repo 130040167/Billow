@@ -4,6 +4,7 @@ import Icon from '../../components/Icon.vue'
 import Menu, { type MenuItem } from '../../components/Menu.vue'
 import Segmented from '../../components/Segmented.vue'
 import Toggle from '../../components/Toggle.vue'
+import DesktopAppSplitDialog from '../../components/settings/DesktopAppSplitDialog.vue'
 import ListEditorDialog from '../../components/settings/ListEditorDialog.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
@@ -36,9 +37,10 @@ function saveTun(patch: Partial<TunSettings>) {
   return save({ tun: { ...tun.value, ...patch } })
 }
 
-// ── Desktop per-app / per-process split routing summary (R8: full editor moved to dedicated AppsView workspace)
+// ── Desktop per-app / per-process split routing (managed in place via modal from TUN settings)
 const desktopSplit = computed<DesktopAppSplit>(() => current.value.desktop_app_split ?? defaultDesktopAppSplit())
 const desktopSplitBusy = computed(() => Boolean(store.busy.desktopAppSplit) || busy.value)
+const appSplitOpen = ref(false)
 
 const splitSupported = computed(() => {
   if (!showDesktopAppSplit.value) return false
@@ -78,8 +80,9 @@ function toggleDesktopSplitEnabled(enabled: boolean) {
   void updateDesktopSplit({ enabled })
 }
 
-function openDesktopAppSplitWorkspace() {
-  store.go('apps')
+function openDesktopAppSplitDialog() {
+  if (!splitSupported.value) return
+  appSplitOpen.value = true
 }
 
 const STACKS = computed(() => [
@@ -861,7 +864,7 @@ watch(
           <KillSwitchRow setting="kill-switch" />
         </SettingsSection>
 
-        <!-- Desktop per-app / per-process split routing entry (R8: full editor lives in dedicated AppsView workspace) -->
+        <!-- Desktop per-app / per-process split routing (managed in place via modal) -->
         <SettingsSection
           v-if="showDesktopAppSplit"
           data-testid="desktop-app-split-section"
@@ -895,10 +898,10 @@ watch(
             v-if="splitSupported"
             nav
             :title="tr('管理应用分流')"
-            :description="tr('在独立工作区选择已安装应用、运行中进程或手动添加路径规则')"
+            :description="tr('选择已安装应用、运行中进程或手动添加路径规则')"
             :value="splitSummaryValue"
             data-testid="desktop-app-split-open"
-            @open="openDesktopAppSplitWorkspace"
+            @open="openDesktopAppSplitDialog"
           />
         </SettingsSection>
       </div>
@@ -906,6 +909,8 @@ watch(
 
     <!-- Anchored uniformly at the bottom of the pane (R7). -->
     <ResetSection name="tun" :title="tr('恢复 TUN 默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetTun" />
+
+    <DesktopAppSplitDialog :open="appSplitOpen" @close="appSplitOpen = false" />
 
     <ListEditorDialog
       :open="Boolean(editor)"
@@ -965,86 +970,5 @@ watch(
 .app-split-note > svg {
   flex: none;
   margin-top: 2px;
-}
-.app-split-panel {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 12px;
-}
-.app-split-selected {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
-}
-.app-split-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 100%;
-  padding-right: 4px;
-}
-.app-split-chip .icon-btn {
-  flex: none;
-}
-.app-split-manual {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.app-split-manual input {
-  min-width: 120px;
-}
-.app-split-panel .segmented {
-  align-self: flex-start;
-  max-width: 100%;
-}
-.app-split-panel :deep(.segment) {
-  min-width: 0;
-  height: auto;
-  white-space: normal;
-}
-.app-split-proc-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr));
-  gap: 6px;
-  max-height: 220px;
-  overflow-y: auto;
-}
-.app-split-proc-btn {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  padding: 6px 9px;
-  border-radius: var(--radius-control);
-  color: var(--text);
-  text-align: left;
-  transition: background var(--dur-fast) var(--ease);
-}
-.app-split-proc-btn:hover:not(:disabled) {
-  background: var(--hover);
-}
-.app-split-proc-btn.selected {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-}
-.app-split-proc-btn.protected {
-  opacity: 0.68;
-  cursor: not-allowed;
-}
-.app-split-proc-main {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  flex: 1;
-}
-.app-split-proc-path {
-  font-size: max(var(--font-min), 11px);
 }
 </style>

@@ -189,25 +189,13 @@ const views = {
 } as const
 const view = computed(() => views[store.page.value])
 const mobilePages = PAGES.filter((page) => page.mobile)
-const desktopAppSplitNav = computed(
-  () => !isWebServerMode.value && !store.isAndroid.value && !store.isIos.value && !snap.value.packet_tunnel,
-)
-const navGroups = computed(() => [
-  { id: 'core', label: tr('核心'), pages: PAGES.filter((page) => page.group === 'core') },
-  {
-    id: 'tools',
-    label: tr('工具'),
-    pages: [
-      ...PAGES.filter((page) => page.group === 'tools'),
-      ...(desktopAppSplitNav.value
-        ? [{ id: 'apps' as const, label: tr('应用分流'), icon: 'apps', group: 'tools' as const, mobile: false }]
-        : []),
-    ],
-  },
-])
+const navGroups = [
+  { id: 'core', get label() { return tr('核心') }, pages: PAGES.filter((page) => page.group === 'core') },
+  { id: 'tools', get label() { return tr('工具') }, pages: PAGES.filter((page) => page.group === 'tools') },
+]
 const settingsPage = PAGES.find((page) => page.id === 'settings')!
-/** Sidebar order doubles as the mod+1 … mod+8 order (first 8 items). */
-const sidebarPages = PAGES.filter((page) => page.group === 'core' || page.group === 'tools')
+/** Sidebar order doubles as the mod+1 … mod+8 order. */
+const sidebarPages = navGroups.flatMap((group) => group.pages)
 const settingsKey = shortcutKeyLabel(getShortcut('settings').combo)
 const settingsUpdate = computed(() => {
   if (store.page.value === 'settings' || !store.appUpdate.needsAction.value) return ''

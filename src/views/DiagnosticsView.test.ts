@@ -55,11 +55,11 @@ afterEach(() => {
 const TOOLS = ['troubleshoot', 'dns-query', 'exit-ip', 'service-check', 'leak-test', 'bandwidth-test', 'traffic-stats']
 
 describe('Diagnostics page on desktop (R2, R7)', () => {
-  it('opens from the sidebar tools group (with desktop apps workspace beside it), expanded or collapsed', async () => {
+  it('opens from the sidebar tools group without a standalone desktop apps item, expanded or collapsed', async () => {
     const { wrapper, store } = await mountApp()
     const entries = wrapper.findAll('.nav-group-tools [data-page]').map((item) => item.attributes('data-page'))
     expect(entries).toContain('diagnostics')
-    expect(entries).toContain('apps')
+    expect(entries).not.toContain('apps')
     await wrapper.get('[data-testid="sidebar-toggle"]').trigger('click')
     const entry = wrapper.get('.sidebar [data-page="diagnostics"]')
     expect(entry.attributes('aria-label')).toBe('诊断')

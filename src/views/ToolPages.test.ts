@@ -549,25 +549,7 @@ describe('Clash keywords keep their config spelling (R3)', () => {
   }
 })
 
-describe('AppsView desktop split workspace and Android anti-misclick (R7, R8)', () => {
-  it('provides an independent desktop app/process split workspace with installed apps and manual entry (R8)', async () => {
-    const { wrapper, backend } = await mountPage(AppsView, { connected: true, os: 'macos' })
-    const setSplit = vi.spyOn(backend, 'setDesktopAppSplit')
-    expect(wrapper.find('[data-testid="desktop-apps-workspace"]').exists()).toBe(true)
-    expect(wrapper.get('[data-testid="desktop-app-split-scope"]').text()).toContain('TUN')
-
-    await wrapper.get('[data-testid="desktop-app-split-manual-input"]').setValue('curl')
-    await wrapper.get('[data-testid="desktop-app-split-add"]').trigger('submit')
-    await settle(200)
-    expect(setSplit).toHaveBeenCalledWith(expect.objectContaining({ enabled: true, processes: ['curl'] }))
-    expect(wrapper.find('[data-testid="desktop-app-split-item"][data-process="curl"]').exists()).toBe(true)
-
-    // Switch to installed apps tab (async cached scan)
-    await wrapper.get('[data-testid="desktop-app-split-source"] [data-value="installed"]').trigger('click')
-    await settle(200)
-    expect(wrapper.find('[data-testid="desktop-installed-apps-picker"]').exists()).toBe(true)
-  })
-
+describe('AppsView Android anti-misclick and quick presets (R7)', () => {
   it('previews Android mode switches without immediately restarting VPN and offers quick presets (R7)', async () => {
     const { wrapper, backend } = await mountPage(AppsView, { connected: true, os: 'android', compact: true })
     const setRules = vi.spyOn(backend, 'setAppRules')

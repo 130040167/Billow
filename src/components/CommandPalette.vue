@@ -140,11 +140,7 @@ const active = ref(0)
 const paletteKey = shortcutKeyLabel(getShortcut('palette').combo)
 const availablePages = computed(() =>
   props.pages.filter((page) => {
-    if (page.id === 'apps') {
-      if (props.platform === 'android') return true
-      // Desktop exposes the dedicated App Split workspace unless in server mode or packet tunnel sandbox (R8).
-      return props.platform === 'desktop' && !props.serverMode && !props.packetTunnel
-    }
+    if (page.id === 'apps') return props.platform === 'android'
     // Phones open these tools from Settings; the page exists only beside the sidebar.
     if (page.id === 'diagnostics') return !props.compact
     return true

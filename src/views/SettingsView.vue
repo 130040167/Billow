@@ -488,14 +488,14 @@ const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
         </button>
       </template>
       <button
-        v-if="store.isAndroid.value || (!store.isIos.value && !webSession?.isServerMode.value && !store.snapshot.value.packet_tunnel)"
+        v-if="store.isAndroid.value"
         type="button"
         class="settings-tab"
         data-testid="open-apps"
         @click="store.go('apps')"
       >
         <Icon navigation name="apps" :size="15" />
-        <span class="settings-tab-label">{{ store.isAndroid.value ? tr('应用访问控制') : tr('应用分流') }}</span>
+        <span class="settings-tab-label">{{ tr('应用访问控制') }}</span>
       </button>
     </ScrollTabs>
 
