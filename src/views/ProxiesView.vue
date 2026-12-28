@@ -4093,10 +4093,21 @@ onBeforeUnmount(() => {
   border: 0;
   background: var(--surface-2);
 }
-.compact .page.proxies .nodes.dense .node.active {
+.compact .page.proxies .nodes.dense .node.selected {
+  --node-tint: var(--accent-tint);
+  border: 0;
+  background: var(--node-tint);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+.compact .page.proxies .nodes.dense .node.batch-selected {
+  --node-tint: var(--accent-soft);
+  border: 0;
+  background: var(--node-tint);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.compact .page.proxies .nodes.dense .node.switching {
   border: 0;
   background: var(--accent-soft);
-  box-shadow: none;
 }
 .page.proxies .node-grid-header {
   padding-top: 2px;
