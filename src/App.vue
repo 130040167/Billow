@@ -137,9 +137,24 @@ watch(
 
 const width = ref(props.width ?? (typeof window !== 'undefined' ? window.innerWidth : 1024))
 const height = ref(typeof window !== 'undefined' ? window.innerHeight : 768)
+// Runtime UI platform resolves synchronously on frame 1 (native bridge/user-agent,
+// URL preview flags), then follows the authoritative backend flags. Shell layout
+// must use it instead of waiting for the async snapshot platform.
+const uiPlatform = computed(() =>
+  detectPlatform({
+    isIos: store.isIos.value,
+    isAndroid: store.isAndroid.value,
+    isMac: store.isMac.value,
+    isWindows: store.isWindows.value,
+    isLinux: store.isLinux.value,
+  }),
+)
+const mobileUiPlatform = computed(() => uiPlatform.value === 'android' || uiPlatform.value === 'ios')
+const isAndroid = computed(() => uiPlatform.value === 'android')
+const isIosUi = computed(() => uiPlatform.value === 'ios')
 // Keep phone navigation and Settings drill-downs mounted in landscape.
 const compact = computed(() =>
-  width.value < 760 || ((store.isAndroid.value || store.isIos.value) && height.value < 760),
+  width.value < 760 || (mobileUiPlatform.value && height.value < 760),
 )
 // These surfaces already announce the connection state.
 store.setConnectStatusVisible(() =>
@@ -284,17 +299,6 @@ function goBack() {
 provide('connectionBack', goBack)
 provide('ruleBack', goBack)
 
-// ── Runtime UI platform (synchronous frame-1 + reactive backend sync) ──
-const uiPlatform = computed(() =>
-  detectPlatform({
-    isIos: store.isIos.value,
-    isAndroid: store.isAndroid.value,
-    isMac: store.isMac.value,
-    isWindows: store.isWindows.value,
-    isLinux: store.isLinux.value,
-  }),
-)
-
 // ── System bars & theme-color meta follow the effective theme, palette & platform ──
 // Android reports the OS night mode natively: its WebView keeps a stale prefers-color-scheme.
 const nativeDark = typeof window !== 'undefined' ? readNativeSystemDark() : null
@@ -376,16 +380,17 @@ function runToastAction(item: Toast) {
 const zoomEvents = ['touchstart', 'touchmove', 'gesturestart', 'gesturechange'] as const
 
 function preventMobileZoom(event: Event) {
-  if ((!compact.value && !store.isIos.value && !store.isAndroid.value) || !event.cancelable) return
+  if ((!compact.value && !mobileUiPlatform.value) || !event.cancelable) return
   if ('touches' in event && (event as TouchEvent).touches.length < 2) return
   event.preventDefault()
 }
 
 // ── Command palette ──
-const isAndroid = computed(() => store.isAndroid.value)
 watch(
-  [compact, store.isIos, store.isAndroid, uiPlatform],
-  ([small, ios, android, platform]) => {
+  [compact, uiPlatform],
+  ([small, platform]) => {
+    const ios = platform === 'ios'
+    const android = platform === 'android'
     document.documentElement.classList.toggle('compact', small)
     document.documentElement.setAttribute('data-platform', platform)
     document.documentElement.toggleAttribute('data-ios', ios)
@@ -1364,7 +1369,7 @@ defineExpose({ store })
         <span class="tab-label">{{ item.label }}</span>
       </button>
       <button
-        v-if="!isAndroid && !store.isIos.value"
+        v-if="!isAndroid && !isIosUi"
         type="button"
         class="tab tab-palette"
         :aria-label="tr('搜索与命令')"
@@ -1384,7 +1389,7 @@ defineExpose({ store })
       :compact="compact"
       :packet-tunnel="store.snapshot.value.packet_tunnel"
       :offline-node-test="snap.offline_node_test"
-      :platform="store.isIos.value ? 'ios' : isAndroid ? 'android' : 'desktop'"
+      :platform="isIosUi ? 'ios' : isAndroid ? 'android' : 'desktop'"
       :os="store.isMac.value ? 'macos' : store.isLinux.value ? 'linux' : store.app.value?.platform === 'windows' ? 'windows' : null"
       :edition="store.app.value?.edition ?? null"
       :debug-logging="(snap.settings.log_level ?? snap.config_values.log_level ?? 'info') === 'debug'"
@@ -1445,7 +1450,7 @@ defineExpose({ store })
     />
 
     <Modal :open="helpOpen" :title="tr('快捷键')" @close="helpOpen = false">
-      <div class="shortcut-sheet" :class="{ 'has-global': !isAndroid && !store.isIos.value }">
+      <div class="shortcut-sheet" :class="{ 'has-global': !isAndroid && !isIosUi }">
         <section class="shortcut-group">
           <header class="shortcut-group-head">
             <h3>{{ tr('应用内') }}</h3>
@@ -1458,7 +1463,7 @@ defineExpose({ store })
             </div>
           </dl>
         </section>
-        <HotkeySection v-if="!isWebServerMode && !isAndroid && !store.isIos.value" />
+        <HotkeySection v-if="!isWebServerMode && !isAndroid && !isIosUi" />
       </div>
     </Modal>
 

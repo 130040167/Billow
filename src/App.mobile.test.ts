@@ -744,6 +744,67 @@ describe('phone layout', () => {
     }
   })
 
+  it('keeps Android tablet layout from the first frame before the snapshot loads', async () => {
+    vi.useFakeTimers()
+    const original = [window.innerWidth, window.innerHeight]
+    const userAgent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Linux; Android 14; Tablet)')
+    ;(window as unknown as { BillowInsets?: unknown }).BillowInsets = { get: () => '{}' }
+    try {
+      window.innerWidth = 1024
+      window.innerHeight = 700
+      const backend = createDemoBackend({ platform: 'android' })
+      const wrapper = mount(App, { props: { backend }, attachTo: document.body })
+      mounted.push(wrapper)
+
+      // First render happens before the async snapshot reports platform=android.
+      expect(document.documentElement.classList.contains('compact')).toBe(true)
+      expect(document.documentElement.getAttribute('data-platform')).toBe('android')
+      expect(document.documentElement.hasAttribute('data-mobile-gestures')).toBe(true)
+      expect(wrapper.find('.sidebar').exists()).toBe(false)
+      expect(wrapper.find('.tabbar').exists()).toBe(true)
+      expect(wrapper.findAll('.tabbar .tab')).toHaveLength(4)
+
+      await settle(50)
+      expect(wrapper.find('.sidebar').exists()).toBe(false)
+      expect(wrapper.findAll('.tabbar .tab')).toHaveLength(4)
+      expect(wrapper.find('.page.home').exists()).toBe(true)
+      expect(wrapper.find('.home-grid').exists()).toBe(true)
+    } finally {
+      window.innerWidth = original[0]
+      window.innerHeight = original[1]
+      delete (window as unknown as { BillowInsets?: unknown }).BillowInsets
+      userAgent.mockRestore()
+    }
+  })
+
+  it('keeps Android phone dock at four tabs from the first frame', async () => {
+    vi.useFakeTimers()
+    const original = [window.innerWidth, window.innerHeight]
+    const userAgent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Linux; Android 14; Pixel 8)')
+    ;(window as unknown as { BillowInsets?: unknown }).BillowInsets = { get: () => '{}' }
+    try {
+      window.innerWidth = 390
+      window.innerHeight = 844
+      const backend = createDemoBackend({ platform: 'android' })
+      const wrapper = mount(App, { props: { backend }, attachTo: document.body })
+      mounted.push(wrapper)
+
+      expect(wrapper.findAll('.tabbar .tab')).toHaveLength(4)
+      expect(wrapper.find('.tab-palette').exists()).toBe(false)
+
+      await settle(50)
+      expect(wrapper.findAll('.tabbar .tab')).toHaveLength(4)
+      expect(wrapper.find('.tab-palette').exists()).toBe(false)
+      expect(wrapper.find('.page.home').exists()).toBe(true)
+      expect(wrapper.find('.home-grid').exists()).toBe(true)
+    } finally {
+      window.innerWidth = original[0]
+      window.innerHeight = original[1]
+      delete (window as unknown as { BillowInsets?: unknown }).BillowInsets
+      userAgent.mockRestore()
+    }
+  })
+
   it('marks iPad-width iOS viewports with data-ios without data-ios-compact and cleans up on unmount', async () => {
     vi.useFakeTimers()
     const backend = createDemoBackend({ os: 'ios' })
