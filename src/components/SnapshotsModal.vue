@@ -221,7 +221,12 @@ function scopeBadgeLabel(meta: SnapshotMeta): string {
 }
 
 /** The backend's own summaries; anything else is the user's note and stays as written. */
-const WORKSPACE_SUMMARY = /^\d+ 条覆写 · \d+ 条规则( · \d+ 项提供者)?$/
+const WORKSPACE_SUMMARY = /^(\d+ 份配置 · )?\d+ 条覆写 · \d+ 条规则( · \d+ 项提供者)?$/
+
+/** Workspace snapshots store the number of profiles here, except the ones taken before a sync or a restore. */
+function countsNodes(meta: SnapshotMeta): boolean {
+  return meta.scope.kind === 'profile' || meta.trigger === 'auto_sync_pull'
+}
 
 /** What the counts and the scope next to it do not already say. */
 function summaryOf(meta: SnapshotMeta): string {
@@ -553,8 +558,7 @@ async function confirmClear() {
             </div>
             <div class="snap-card-meta small muted">
               <span v-if="summaryOf(meta)" class="ellipsis">{{ summaryOf(meta) }}</span>
-              <!-- For the workspace the backend counts profiles here, not nodes. -->
-              <span v-if="meta.scope.kind === 'profile' && meta.proxy_count > 0">{{ tr('{0} 节点', { 0: meta.proxy_count }) }}</span>
+              <span v-if="countsNodes(meta) && meta.proxy_count > 0">{{ tr('{0} 节点', { 0: meta.proxy_count }) }}</span>
               <span v-if="meta.rule_count > 0 && !WORKSPACE_SUMMARY.test(meta.summary)">{{ tr('{0} 规则', { 0: meta.rule_count }) }}</span>
               <span class="mono">{{ formatBytes(meta.byte_size) }}</span>
             </div>

@@ -2081,6 +2081,12 @@ export function createStore(backend: Backend) {
     }
   }
 
+  /** Applies what an action answered with; a poll asked earlier no longer counts. */
+  function applyAction(next: Snapshot) {
+    actionSnapshots += 1
+    apply(next)
+  }
+
   /** Runs mutating calls one at a time so snapshots arrive in order. */
   function run<T>(key: string | null, action: () => Promise<T>, options?: { silentError?: boolean }): Promise<T | undefined> {
     if (key) busy[key] = true
@@ -2088,8 +2094,7 @@ export function createStore(backend: Backend) {
       try {
         const result = await action()
         if (result && typeof result === 'object' && 'profiles' in (result as object)) {
-          actionSnapshots += 1
-          apply(result as unknown as Snapshot)
+          applyAction(result as unknown as Snapshot)
         }
         return result
       } catch (error) {
@@ -2245,8 +2250,7 @@ export function createStore(backend: Backend) {
       const result = await action()
       if (stopped || epoch !== testEpoch) return undefined
       if (testProfileId !== null && result.active_id !== testProfileId) return undefined
-      actionSnapshots += 1
-      apply(result)
+      applyAction(result)
       const changed = newFailure(before, result)
       if (changed) {
         toast(
@@ -2388,7 +2392,7 @@ export function createStore(backend: Backend) {
     try {
       result = await backend.refresh(id)
       if (!current()) return false
-      apply(result)
+      applyAction(result)
       if (!current()) return false
     } catch (error) {
       if (!current()) return false
@@ -3797,7 +3801,7 @@ export function createStore(backend: Backend) {
         if (status.phase === 'synced') {
           await refreshShell()
           const next = await backend.state()
-          apply(next)
+          applyAction(next)
           toast(tr('云端同步完成'), 'success')
         } else if (status.phase === 'conflict') {
           toast(tr('检测到云端与本机同步冲突，请手动选择保留版本'), 'info')
@@ -3824,7 +3828,7 @@ export function createStore(backend: Backend) {
         syncStatus.value = status
         await refreshShell()
         const next = await backend.state()
-        apply(next)
+        applyAction(next)
         toast(
           resolution === 'keep_local'
             ? tr('已保留本机版本并同步至云端')
@@ -3866,7 +3870,7 @@ export function createStore(backend: Backend) {
       lastRunError.value = null
       const result = await run('customNodes:import', async () => {
         const res = await backend.importCustomNodes(raw, dialer)
-        apply(res.snapshot)
+        applyAction(res.snapshot)
         return res
       })
       if (!result) return undefined
@@ -4275,7 +4279,7 @@ export function createStore(backend: Backend) {
       lastRunError.value = null
       const result = await run('logLevel', async () => {
         const res = await backend.setRuntimeLogLevel(level)
-        apply(res.snapshot)
+        applyAction(res.snapshot)
         return res
       })
       if (!result) return undefined

@@ -60,8 +60,8 @@ const UI_PATTERNS: { pattern: RegExp; render: (match: RegExpMatchArray) => strin
   { pattern: /^YAML 第 (\d+) 行第 (\d+) 列有误：(.*)$/, render: (m) => `YAML error on line ${m[1]}, column ${m[2]}: ${m[3]}` },
   { pattern: /^YAML 第 (\d+) 行有误：(.*)$/, render: (m) => `YAML error on line ${m[1]}: ${m[2]}` },
   {
-    pattern: /^(\d+) 条覆写 · (\d+) 条规则(?: · (\d+) 项提供者)?$/,
-    render: (m) => `Overrides ${m[1]} · Rules ${m[2]}${m[3] ? ` · Providers ${m[3]}` : ''}`,
+    pattern: /^(?:(\d+) 份配置 · )?(\d+) 条覆写 · (\d+) 条规则(?: · (\d+) 项提供者)?$/,
+    render: (m) => `${m[1] ? `Profiles ${m[1]} · ` : ''}Overrides ${m[2]} · Rules ${m[3]}${m[4] ? ` · Providers ${m[4]}` : ''}`,
   },
   { pattern: /^YAML 有误：(.*)$/, render: (m) => `YAML error: ${m[1]}` },
   { pattern: /^内置内核初始化失败：(.*)$/, render: (m) => `Bundled kernel failed to initialise: ${m[1]}` },

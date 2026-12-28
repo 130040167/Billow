@@ -55,14 +55,24 @@ describe('SnapshotsModal', () => {
     await open([
       meta('auto', { summary: '1 条覆写 · 2 条规则' }),
       meta('providers', { summary: '1 条覆写 · 2 条规则 · 4 项提供者' }),
+      meta('sync', { trigger: 'auto_sync_pull', proxy_count: 40, summary: '3 份配置 · 1 条覆写 · 2 条规则' }),
+      meta('restore', { trigger: 'auto_sync_pull', proxy_count: 40, summary: 'Before restore' }),
       meta('note', { summary: '升级前' }),
       meta('profile', { scope, proxy_count: 19, rule_count: 12, summary: 'Work · 19 节点' }),
     ], 'en')
     const line = (id: string) => body().get(`[data-testid="snapshot-item-${id}"] .snap-card-meta`).findAll('span').map((el) => el.text())
     expect(line('auto')).toEqual(['Overrides 1 · Rules 2', '65 B'])
     expect(line('providers')).toEqual(['Overrides 1 · Rules 2 · Providers 4', '65 B'])
+    expect(line('sync')).toEqual(['Profiles 3 · Overrides 1 · Rules 2', '40 nodes', '65 B'])
+    expect(line('restore')).toEqual(['Before restore', '40 nodes', '2 rules', '65 B'])
     expect(line('note')).toEqual(['升级前', '2 rules', '65 B'])
     expect(line('profile')).toEqual(['19 nodes', '12 rules', '65 B'])
+  })
+
+  it('shows the summary and node count of a snapshot taken before a sync in Chinese', async () => {
+    await open([meta('sync', { trigger: 'auto_sync_pull', proxy_count: 40, summary: '3 份配置 · 1 条覆写 · 2 条规则' })])
+    const line = body().get('[data-testid="snapshot-item-sync"] .snap-card-meta').findAll('span').map((el) => el.text())
+    expect(line).toEqual(['3 份配置 · 1 条覆写 · 2 条规则', '40 节点', '65 B'])
   })
 
   it('keeps the note field while a kept note is emptied after reopening the form', async () => {

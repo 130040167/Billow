@@ -8,6 +8,7 @@ import {
   normalizeBackupWritePassphrase,
   normalizeNodeTest,
   normalizeRemoteBackup,
+  type Backend,
   type NodeTestEvent,
 } from './backend'
 import { createDemoBackend, encryptDemoBackupText } from './demo'
@@ -646,6 +647,45 @@ describe('store lifecycle', () => {
     state.mockResolvedValueOnce({ ...after, notice: 'next' })
     await vi.advanceTimersByTimeAsync(3000)
     expect(store.snapshot.value.notice).toBe('next')
+  })
+
+  it.each([
+    {
+      name: 'the kernel log level',
+      act: (store: Store, backend: Backend, before: Snapshot) => {
+        const snapshot = { ...before, notice: 'acted' }
+        vi.spyOn(backend, 'setRuntimeLogLevel').mockResolvedValue({ level: 'debug', applied_live: true, snapshot })
+        return store.setRuntimeLogLevel('debug')
+      },
+    },
+    {
+      name: 'imported nodes',
+      act: (store: Store, backend: Backend, before: Snapshot) => {
+        const snapshot = { ...before, notice: 'acted' }
+        vi.spyOn(backend, 'importCustomNodes').mockResolvedValue({ snapshot, imported: [], errors: [] })
+        return store.importCustomNodes('name: Office')
+      },
+    },
+    {
+      name: 'an updated subscription',
+      act: (store: Store, backend: Backend, before: Snapshot) => {
+        vi.spyOn(backend, 'refresh').mockResolvedValue({ ...before, notice: 'acted' })
+        return store.update(before.profiles.find((profile) => profile.kind === 'subscription')!.id)
+      },
+    },
+  ])('keeps $name when an earlier poll answers late', async ({ act }) => {
+    const { store, backend, state } = setup()
+    state.mockResolvedValue(await createDemoBackend().state())
+    await store.start()
+    const before = store.snapshot.value
+    const pending = deferred<Snapshot>()
+    state.mockReturnValueOnce(pending.promise)
+    await vi.advanceTimersByTimeAsync(1000)
+    await act(store, backend, before)
+    expect(store.snapshot.value.notice).toBe('acted')
+    pending.resolve(before)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(store.snapshot.value.notice).toBe('acted')
   })
 
   it('starts only once and releases both listeners on repeated stop', async () => {
