@@ -76,6 +76,17 @@
     flex-basis: 120px;
   }
 }
+/* English labels are longer, so they tighten earlier to stay on one row. */
+@container main (max-width: 850px) {
+  :lang(en) .shell:not(.compact) :is(.log-toolbar, .res-toolbar) .segment {
+    font-size: var(--text-xs);
+    padding-inline: 7px;
+  }
+  :lang(en) .shell:not(.compact) .page-toolbar:is(.log-toolbar, .res-toolbar):has(> .large-title-header) > .search {
+    min-width: 100px;
+    flex-basis: 100px;
+  }
+}
 /* Too narrow for one row: the filter moves below, never the menu alone. English labels need more room. */
 @container main (max-width: 670px) {
   .shell:not(.compact) :is(.log-toolbar:has(> .log-level-filter), .res-toolbar:has(> .res-filter)) {
@@ -93,7 +104,7 @@
     }
   }
 }
-@container main (max-width: 850px) {
+@container main (max-width: 730px) {
   :lang(en) .shell:not(.compact) :is(.log-toolbar:has(> .log-level-filter), .res-toolbar:has(> .res-filter)) {
     & > .large-title-header {
       margin-right: auto;

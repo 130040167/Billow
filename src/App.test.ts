@@ -80,6 +80,14 @@ function press(target: EventTarget, key: string, init: KeyboardEventInit = {}) {
   return event
 }
 
+/** Open a ··· menu and hand back one of its entries. */
+async function menuItem(trigger: string, item: string) {
+  const page = new DOMWrapper(document.body)
+  await page.get(`[data-testid="${trigger}"]`).trigger('click')
+  await flushPromises()
+  return page.get(`[role="menu"] [data-testid="${item}"]`)
+}
+
 async function openPalette() {
   press(document, 'k', { ctrlKey: true })
   await flushPromises()
@@ -181,8 +189,7 @@ describe('App', () => {
     const providers = vi.spyOn(backend, 'providers')
     let complete!: () => void
     vi.spyOn(backend, 'providerAction').mockImplementationOnce(() => new Promise<void>((resolve) => { complete = resolve }))
-    const update = wrapper.find('[data-testid="update-all-rule"]')
-    await update.trigger('click')
+    await (await menuItem('page-toolbar-more', 'update-all-rule')).trigger('click')
     await flushPromises()
     await openPage(wrapper, 'home')
     complete()
@@ -690,11 +697,19 @@ describe('App', () => {
 
     const first = cards[0].text()
     expect(first).toContain('星河云')
-    expect(first).toContain('sub.example.com')
     expect(first).toContain('86.4 GB / 200 GB')
-    // R4 surfaces key metadata (node count, updated time, schedule) directly on each profile card.
-    expect(first).toContain('节点')
-    expect(first).toContain('更新于')
+    expect(first).toContain('到期')
+    // A healthy card stops there (R4): where it comes from, its nodes and its last update are in ···.
+    expect(first).not.toContain('sub.example.com')
+    expect(first).not.toContain('更新于')
+    await cards[0].get('[aria-label="更多操作"]').trigger('click')
+    await flushPromises()
+    const fact = (id: string) => document.body.querySelector(`[role="menu"] [data-menu-info="${id}"]`)?.textContent
+    expect(fact('source')).toContain('sub.example.com')
+    expect(fact('nodes')).toMatch(/节点数：\d+/)
+    expect(fact('success')).toMatch(/^上次成功 .+/)
+    bodyClick('[data-testid="menu-sheet-cancel"]')
+    await flushPromises()
     for (const card of cards) {
       expect(card.find('[aria-label="更多操作"]').exists()).toBe(true)
     }
@@ -1069,8 +1084,10 @@ describe('App', () => {
 
   it('focuses the page search with / but leaves the key alone inside inputs', async () => {
     const { wrapper } = await mountApp()
-    await wrapper.find('.sidebar [data-page="logs"]').trigger('click')
-    await flushPromises()
+    // Logs has a search field once there is something to search.
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    await openPage(wrapper, 'logs')
     const search = wrapper.find('[data-page-search]').element as HTMLInputElement
     search.focus()
     const inside = press(search, '/')
@@ -1084,8 +1101,10 @@ describe('App', () => {
 
   it('opens the shortcut sheet with ? outside inputs and clears search with Escape', async () => {
     const { wrapper } = await mountApp()
-    await wrapper.find('.sidebar [data-page="logs"]').trigger('click')
-    await flushPromises()
+    // Logs has a search field once there is something to search.
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    await openPage(wrapper, 'logs')
     const search = wrapper.find('[data-page-search]').element as HTMLInputElement
     search.focus()
     press(search, '?')
@@ -1127,7 +1146,7 @@ describe('App', () => {
     await wrapper.find('[data-testid="hero-node-pill"]').trigger('click')
     await flushPromises()
     expect(document.body.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
-    document.body.querySelector<HTMLElement>('[data-testid="node-picker-open-proxies"]')?.click()
+    await (await menuItem('node-picker-more', 'node-picker-open-proxies')).trigger('click')
     await flushPromises()
     expect(wrapper.find('.main').attributes('data-page')).toBe('proxies')
     expect(main.scrollTop).toBe(0)
@@ -1182,7 +1201,7 @@ describe('App', () => {
       await settle(100)
       await wrapper.get('[data-testid="power"]').trigger('click')
       await settle(1500)
-      for (const [page, action] of [['logs', 'pause-logs'], ['rules', 'open-visual-rules'], ['connections', 'pause-connections']] as const) {
+      for (const [page, action] of [['logs', 'pause-logs'], ['rules', 'rule-match-toggle'], ['connections', 'pause-connections']] as const) {
         await openPage(wrapper, page)
         await settle(300)
         for (const width of [390, 1024, 360, 980]) {
@@ -1193,6 +1212,12 @@ describe('App', () => {
           expect(actions).toHaveLength(1)
           expect(!!actions[0]!.element.closest('#mobile-back-actions')).toBe(width < 760)
           expect(wrapper.findAll('[data-testid="page-toolbar-more"]')).toHaveLength(1)
+          if (page === 'rules') {
+            expect((await menuItem('page-toolbar-more', 'open-visual-rules')).text()).toBe('分流规则')
+            await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+            await flushPromises()
+            expect(document.body.querySelector('[role="menu"]')).toBeNull()
+          }
         }
       }
     } finally {
@@ -1550,7 +1575,7 @@ describe('App', () => {
       await second.wrapper.find('[data-testid="groups-card"] [data-group="流媒体"]').trigger('click')
       await flushPromises()
       expect(document.body.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
-      document.body.querySelector<HTMLElement>('[data-testid="node-picker-open-proxies"]')?.click()
+      await (await menuItem('node-picker-more', 'node-picker-open-proxies')).trigger('click')
       await flushPromises()
       const target = second.wrapper.find('[data-group-card="流媒体"]').element as HTMLElement
       expect(target.style.scrollMarginTop).toBe('95px')
@@ -1577,7 +1602,7 @@ describe('App', () => {
       await wrapper.find('[data-testid="hero-node-pill"]').trigger('click')
       await flushPromises()
       expect(document.body.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
-      document.body.querySelector<HTMLElement>('[data-testid="node-picker-open-proxies"]')?.click()
+      await (await menuItem('node-picker-more', 'node-picker-open-proxies')).trigger('click')
       await flushPromises()
       const card = () => wrapper.find('[data-group-card="OpenAI"]')
       expect(card().classes()).toEqual(expect.arrayContaining(['open', 'located']))
@@ -1597,7 +1622,9 @@ describe('App', () => {
     await settle(1500)
     storeOf(wrapper).go('rules')
     await settle(400)
-    const trigger = wrapper.find('[data-testid="rule-kind-filter"]')
+    await wrapper.get('[data-testid="toggle-rule-filters"]').trigger('click')
+    await flushPromises()
+    const trigger = wrapper.get('[data-testid="rule-kind-filter"]')
     expect(trigger.element.tagName).toBe('BUTTON')
     await trigger.trigger('click')
     await flushPromises()
@@ -1761,7 +1788,7 @@ describe('App', () => {
     await homeTile('自动选择').trigger('click')
     await flushPromises()
     expect(document.body.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
-    document.body.querySelector<HTMLElement>('[data-testid="node-picker-open-proxies"]')?.click()
+    await (await menuItem('node-picker-more', 'node-picker-open-proxies')).trigger('click')
     await settle(100)
     expect(autoCard().find('[data-node="日本 01"]').classes()).toContain('selected')
 
@@ -1776,11 +1803,16 @@ describe('App', () => {
     expect(autoCard().find('[data-node="日本 01"]').classes()).toContain('selected')
     expect(autoCard().find('[data-testid="group-fixed-自动选择"]').exists()).toBe(true)
 
-    await autoCard().find('[data-testid="unfix-group-自动选择"]').trigger('click')
+    await (await menuItem('group-more-自动选择', 'unfix-group-自动选择')).trigger('click')
     await settle(200)
     expect(unfix).toHaveBeenCalledWith('自动选择')
     expect(autoCard().find('[data-testid="group-fixed-自动选择"]').exists()).toBe(false)
-    expect(autoCard().find('[data-testid="unfix-group-自动选择"]').exists()).toBe(false)
+    await autoCard().get('[data-testid="group-more-自动选择"]').trigger('click')
+    await flushPromises()
+    expect(document.body.querySelector('[role="menu"] [data-testid="group-menu-test-自动选择"]')).not.toBeNull()
+    expect(document.body.querySelector('[data-testid="unfix-group-自动选择"]')).toBeNull()
+    await autoCard().get('[data-testid="group-more-自动选择"]').trigger('click')
+    await flushPromises()
     expect(autoCard().find('[data-node="日本 01"]').classes()).not.toContain('selected')
     expect(autoCard().find('[data-node="香港 02"]').classes()).toContain('selected')
 
@@ -1939,22 +1971,23 @@ describe('App', () => {
     expect(tested.text()).toContain('测速')
   })
 
-  it('renders configured group icons and falls back to the type glyph', async () => {
+  it('shows configured group icons on the proxies page only and leaves no gap for one that fails', async () => {
     const { wrapper } = await mountApp()
-    const homeIcon = wrapper.find('[data-testid="groups-card"] [data-group="流媒体"] .group-icon img')
-    expect(homeIcon.exists()).toBe(true)
-    expect(homeIcon.attributes('src')).toBe('https://icons.example.com/media.png')
-    expect(homeIcon.attributes('alt')).toBe('')
-    expect(homeIcon.attributes('aria-hidden')).toBe('true')
-    expect(homeIcon.attributes('tabindex')).toBeUndefined()
-    expect(wrapper.find('[data-testid="groups-card"] [data-group="流媒体"] .group-icon').attributes('style')).toContain('width: 20px')
+    // Home rows are name, node and latency (R2).
+    expect(wrapper.find('[data-testid="groups-card"] [data-group="流媒体"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="groups-card"] .group-icon').exists()).toBe(false)
 
     await wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
     await flushPromises()
     const media = wrapper.find('[data-group-card="流媒体"] .group-toggle img')
     expect(media.exists()).toBe(true)
     expect(media.attributes('src')).toBe('https://icons.example.com/media.png')
-    expect(media.attributes('loading')).toBe('lazy')
+    expect(media.attributes('alt')).toBe('')
+    expect(media.attributes('aria-hidden')).toBe('true')
+    expect(media.attributes('tabindex')).toBeUndefined()
+    // It takes no room until it has loaded, and a browser never fetches a lazy image it cannot see.
+    expect(wrapper.get('[data-group-card="流媒体"] .group-toggle .group-icon').classes()).toContain('pending')
+    expect(media.attributes('loading')).toBe('eager')
     expect(media.attributes('decoding')).toBe('async')
     expect(wrapper.find('[data-group-card="流媒体"] .group-toggle .group-icon').attributes('style')).toContain('width: 22px')
 
@@ -1962,9 +1995,10 @@ describe('App', () => {
     expect(unreachable.attributes('src')).toBe('https://unreachable.invalid/cn.png')
     await unreachable.trigger('error')
     await nextTick()
-    const fallback = wrapper.find('[data-group-card="国内网站"] .group-toggle .group-icon svg path')
-    expect(fallback.exists()).toBe(true)
-    expect(fallback.attributes('d')).toContain('M6 19a2 2')
+    expect(wrapper.find('[data-group-card="国内网站"] .group-toggle .group-icon').exists()).toBe(false)
+    expect(wrapper.get('[data-group-card="国内网站"] .group-name strong').text()).toBe('国内网站')
+    // Groups without an icon of their own get no decorative one either.
+    expect(wrapper.find('[data-group-card="节点选择"] .group-toggle .group-icon').exists()).toBe(false)
   })
 
   it('swaps a group icon with the config URL and picks a fallback glyph per group type', async () => {
@@ -2102,7 +2136,7 @@ describe('App', () => {
     vi.spyOn(backend, 'providers').mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
     await wrapper.get('[data-testid="provider-search"]').setValue('telegram')
     expect(wrapper.find('[data-testid="geo-card"]').exists()).toBe(false)
-    await wrapper.find('[data-testid="refresh-providers"]').trigger('click')
+    await (await menuItem('page-toolbar-more', 'refresh-providers')).trigger('click')
     const store = storeOf(wrapper)
     store.stop()
     store.snapshot.value = { ...store.snapshot.value, kernel_running: false }
@@ -2566,12 +2600,18 @@ describe('App', () => {
     await openPage(wrapper, 'rules')
     await settle(400)
 
-    expect(wrapper.find('[data-testid="rules-no-hits"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+    await flushPromises()
+    expect(document.body.querySelector('[data-menu-info="rules"]')!.textContent).toContain('命中信息来自内核')
+    expect(document.body.querySelector('[data-menu-info="no-hits"]')).toBeNull()
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
     expect(wrapper.findAll('[data-rule-hit]').length).toBeGreaterThan(5)
     await wrapper.find('[data-testid="rule-sort-hits"]').trigger('click')
     await flushPromises()
     expect(wrapper.findAll('[data-rule-hit]')[0].text()).toBe('1,204')
 
+    await wrapper.get('[data-testid="toggle-rule-filters"]').trigger('click')
+    await flushPromises()
     await pickSelect(wrapper, '[data-testid="rule-kind-filter"]', 'GEOIP')
     await flushPromises()
     expect(wrapper.findAll('[data-testid="rule-row"]')).toHaveLength(2)
@@ -2636,7 +2676,9 @@ describe('App', () => {
     await settle(400)
 
     expect(wrapper.findAll('[data-rule-hit]')).toHaveLength(0)
-    expect(wrapper.find('[data-testid="rules-no-hits"]').text()).toContain('不提供命中信息')
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+    await flushPromises()
+    expect(document.body.querySelector('[data-menu-info="no-hits"]')!.textContent).toContain('不提供命中信息')
     expect(wrapper.find('[data-testid="rule-sort-hits"]').exists()).toBe(false)
   })
 
@@ -2951,7 +2993,7 @@ describe('App', () => {
     await settle(1300)
     expect(issues.text()).toContain('(1)')
     expect(wrapper.find('[data-provider="机场订阅"]').exists()).toBe(false)
-    await wrapper.get('[data-testid="reset-provider-filters"]').trigger('click')
+    await wrapper.get('[data-testid="provider-filter"] [data-value="all"]').trigger('click')
     expect(wrapper.get('[data-provider="机场订阅"] [data-provider-state="success"]').text()).toContain('已更新')
     expect(wrapper.find('[data-provider="机场订阅"] [data-testid="retry-provider"]').exists()).toBe(false)
   })
@@ -2963,16 +3005,22 @@ describe('App', () => {
     await openPage(wrapper, 'resources')
     await settle(500)
 
-    await wrapper.find('[data-testid="update-all-proxy"]').trigger('click')
+    await (await menuItem('page-toolbar-more', 'update-all-proxy')).trigger('click')
     await settle(100)
-    const button = wrapper.find('[data-testid="update-all-proxy"]')
-    expect(button.text()).toContain('更新中 0/2')
-    expect(button.attributes('aria-busy')).toBe('true')
+    // The section being updated counts along; the entry in ··· says why it cannot start again.
+    expect(wrapper.get('[data-section="proxy"]').text()).toContain('更新中 0/2')
+    const button = await menuItem('page-toolbar-more', 'update-all-proxy')
+    expect(button.attributes('aria-disabled')).toBe('true')
+    expect(button.text()).toContain('更新中')
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
     expect(wrapper.find('[data-provider="机场订阅"] [data-provider-state="pending"]').exists()).toBe(true)
     expect(wrapper.find('[data-provider="自建节点"] [data-provider-state="pending"]').exists()).toBe(true)
 
     await settle(1200)
-    expect(wrapper.find('[data-testid="update-all-proxy"]').text()).toBe('全部更新')
+    expect(wrapper.get('[data-section="proxy"]').text()).not.toContain('更新中')
+    const ready = await menuItem('page-toolbar-more', 'update-all-proxy')
+    expect(ready.text()).toBe('仅更新代理集')
+    expect(ready.attributes('aria-disabled')).toBeUndefined()
     expect(wrapper.findAll('.toast').at(-1)?.text()).toContain('2/2')
   })
 
@@ -3162,6 +3210,8 @@ describe('App', () => {
       Number(wrapper.find('[data-testid="rule-row"]').attributes('data-row-index')),
     ).toBeGreaterThan(50)
 
+    await wrapper.get('[data-testid="toggle-rule-filters"]').trigger('click')
+    await flushPromises()
     await pickSelect(wrapper, '[data-testid="rule-kind-filter"]', 'GEOIP')
     await flushPromises()
     expect((ruleScroller().element as HTMLElement).scrollTop).toBe(0)
@@ -3214,8 +3264,11 @@ describe('App', () => {
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
 
-    // Home port button copies OS-aware proxy environment variables.
-    await wrapper.find('[data-testid="copy-proxy-cmd"]').trigger('click')
+    // Home shows no port button (R2); the palette copies OS-aware proxy environment variables.
+    expect(wrapper.find('[data-testid="copy-proxy-cmd"]').exists()).toBe(false)
+    await openPalette()
+    await searchPalette('>终端')
+    paletteOption('action:copy-proxy-env')!.click()
     await flushPromises()
     expect(String(clipboard.mock.calls.at(-1)?.[0])).toContain('127.0.0.1:7890')
 
@@ -3230,7 +3283,10 @@ describe('App', () => {
     await settle(200)
     expect(setMode).toHaveBeenCalledWith('direct')
     expect(wrapper.find('[data-testid="groups-card"]').classes()).toContain('direct-dim')
-    expect(wrapper.find('[data-testid="groups-card"]').text()).toContain('直连中')
+    // The hero says once that nothing goes through a node, and offers the way back.
+    expect(wrapper.get('[data-testid="home-status"]').text()).toContain('当前直连出站 · 不经过代理节点')
+    expect(wrapper.find('[data-testid="home-switch-rule"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="groups-card"]').text()).not.toContain('直连中')
   })
 
   it('pauses toasts on hover and dismisses them on click', async () => {
@@ -3519,7 +3575,7 @@ describe('App', () => {
     await flushPromises()
     expect(document.body.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
     expect(wrapper.find('.main').attributes('data-page')).toBe('home')
-    document.body.querySelector<HTMLElement>('[data-testid="node-picker-open-proxies"]')?.click()
+    await (await menuItem('node-picker-more', 'node-picker-open-proxies')).trigger('click')
     await flushPromises()
     expect(wrapper.find('.main').attributes('data-page')).toBe('proxies')
     expect(wrapper.find('.tabbar [data-page="home"] .tab-live-dot').exists()).toBe(false)
@@ -3756,7 +3812,7 @@ describe('App', () => {
     await flushPromises()
     expect(document.body.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
     expect(wrapper.find('.main').attributes('data-page')).toBe('home')
-    document.body.querySelector<HTMLElement>('[data-testid="node-picker-open-proxies"]')?.click()
+    await (await menuItem('node-picker-more', 'node-picker-open-proxies')).trigger('click')
     await flushPromises()
     expect(wrapper.find('.main').attributes('data-page')).toBe('proxies')
 
@@ -3933,8 +3989,8 @@ describe('App', () => {
     const snapId = snapItems[0]!.attributes('data-testid')!.replace('snapshot-item-', '')
     const deleteSpy = vi.spyOn(backend, 'deleteSnapshot')
 
-    // Click trash -> confirmation modal opens; canceling does not delete
-    await bodyDom.get(`[data-testid="snapshot-delete-${snapId}"]`).trigger('click')
+    // ··· → 删除 opens the confirmation; canceling does not delete
+    await (await menuItem(`snapshot-more-${snapId}`, `snapshot-delete-${snapId}`)).trigger('click')
     await flushPromises()
     expect(bodyDom.find('[data-testid="confirm-delete-snapshot"]').exists()).toBe(true)
     const cancelBtn = bodyDom.findAll('.modal-foot button').find((btn) => btn.text() === '取消')
@@ -3944,7 +4000,7 @@ describe('App', () => {
     expect(deleteSpy).not.toHaveBeenCalled()
 
     // Confirming deletes the snapshot
-    await bodyDom.get(`[data-testid="snapshot-delete-${snapId}"]`).trigger('click')
+    await (await menuItem(`snapshot-more-${snapId}`, `snapshot-delete-${snapId}`)).trigger('click')
     await flushPromises()
     await bodyDom.get('[data-testid="confirm-delete-snapshot"]').trigger('click')
     await settle(250)

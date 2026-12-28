@@ -31,7 +31,6 @@
   --card-border: rgba(15, 23, 42, 0.08);
   --card-border-subtle: rgba(15, 23, 42, 0.055);
   --card-highlight: 0 0 0 0 transparent;
-  --card-shadow: none;
   /* Sticky headers share the card fill, so the table keeps one clear edge; rows use horizontal hairlines only (R1). */
   --table-head: var(--surface);
   --table-frame: var(--card-border);

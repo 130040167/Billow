@@ -45,6 +45,13 @@ async function openPage(wrapper: Wrapper, page: PageId) {
   await settle(150)
 }
 
+/** Open a page's ··· (or another menu button) and hand back one of its entries. */
+async function menuItem(wrapper: Wrapper, item: string, trigger = 'page-toolbar-more') {
+  await wrapper.get(`[data-testid="${trigger}"]`).trigger('click')
+  await settle(40)
+  return body().get(`[role="menu"] [data-testid="${item}"]`)
+}
+
 function makeConnection(overrides: Partial<ConnectionRow> = {}): ConnectionRow {
   return {
     id: overrides.id ?? 'c-1',
@@ -127,8 +134,13 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       await storeOf(wrapper).refresh()
       await settle(100)
 
-      await wrapper.find('[data-testid="connection-route-filter"] [data-value="reject"]').trigger('click')
+      // Outbound is one of the filters; it counts towards the badge like the others (R5).
+      expect(wrapper.find('[data-testid="connection-route-filter"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+      await settle(30)
+      await wrapper.get('[data-testid="connection-route-filter"] [data-value="reject"]').trigger('click')
       await settle(40)
+      expect(wrapper.get('[data-testid="conn-quick-filter-badge"]').text()).toBe('1')
       expect(wrapper.find('.connections .page-toolbar-count').text()).toBe('2/4')
       const rejected = wrapper.findAll('[data-testid="connection-row"]')
       expect(rejected).toHaveLength(2)
@@ -141,7 +153,10 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(wrapper.find('.connections .page-toolbar-count').text()).toBe('1/4')
       expect(wrapper.find('[data-testid="connection-row"]').text()).toContain('mirrors.tuna.tsinghua.edu.cn')
 
-      // Reset clears route filter.
+      // With the filters folded, the active one stays visible and reset clears it.
+      await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+      await settle(30)
+      expect(wrapper.get('[data-testid="conn-active-chip-route"]').text()).toContain('直连')
       await wrapper.find('[data-testid="reset-connection-toolbar"]').trigger('click')
       await settle(40)
       expect(wrapper.findAll('[data-testid="connection-row"]')).toHaveLength(4)
@@ -265,10 +280,11 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(wrapper.findAll('[data-testid="pause-connections"]')).toHaveLength(1)
       expect(wrapper.find('.conn-toolbar [data-testid="page-toolbar-more"]').exists()).toBe(false)
 
-      // Toolbar has ONLY 1 filter group (state + outbound); sort lives in ···, view-mode is NOT stacked in the toolbar.
+      // Toolbar has ONLY the active/closed group; outbound and view-mode are in the filter sheet, sort lives in ···.
       const toolbar = wrapper.get('[data-testid="connection-toolbar"]')
-      expect(toolbar.findAll('[role="radiogroup"]')).toHaveLength(2)
-      expect(toolbar.findAll('[data-testid="connection-scope"] [role="radiogroup"]')).toHaveLength(2)
+      expect(toolbar.findAll('[role="radiogroup"]')).toHaveLength(1)
+      expect(toolbar.findAll('[data-testid="connection-scope"] [role="radiogroup"]')).toHaveLength(1)
+      expect(toolbar.find('[data-testid="connection-route-filter"]').exists()).toBe(false)
       expect(toolbar.find('.conn-sort, [data-testid="connection-sort"]').exists()).toBe(false)
       expect(toolbar.find('[data-testid="connection-view-mode"]').exists()).toBe(false)
 
@@ -279,12 +295,13 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(firstCard.find('[data-testid="connection-card-rule"]').text()).toContain('DOMAIN-SUFFIX')
       expect(firstCard.find('[data-testid="connection-traffic"]').text()).toContain('curl')
 
-      // Opening filter sheet reveals view-mode and quick filter chips, without a second route filter.
+      // Opening the filter sheet reveals view-mode, the only route filter and the quick filter chips.
       await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
       await settle(40)
       const sheet = body().get('[data-testid="conn-filter-drawer"]')
       expect(sheet.find('[data-testid="connection-view-mode"]').exists()).toBe(true)
-      expect(sheet.find('[data-testid="connection-route-filter"]').exists()).toBe(false)
+      expect(body().findAll('[data-testid="connection-route-filter"]')).toHaveLength(1)
+      expect(sheet.find('[data-testid="connection-route-filter"]').exists()).toBe(true)
 
       await sheet.get('[data-testid="conn-filter-udp"]').trigger('click')
       await settle(40)
@@ -301,22 +318,28 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(wrapper.find('[data-testid="conn-active-chips"]').exists()).toBe(false)
       expect(wrapper.findAll('[data-testid="connection-row"]')).toHaveLength(2)
 
-      // The outbound filter is one tap away in the group, which already shows it: no extra chip.
-      await wrapper.get('[data-testid="connection-route-filter"] [data-value="reject"]').trigger('click')
+      // The outbound filter is out of sight once the sheet closes, so it gets a chip as well.
+      await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+      await settle(40)
+      await body().get('[data-testid="connection-route-filter"] [data-value="reject"]').trigger('click')
+      await body().get('[data-testid="close-conn-filter-sheet"]').trigger('click')
       await settle(40)
       expect(wrapper.findAll('[data-testid="connection-row"]')).toHaveLength(1)
       expect(wrapper.get('[data-testid="connection-row"]').text()).toContain('ads.tracker.example')
+      await wrapper.get('[data-testid="conn-active-chip-route"]').trigger('click')
+      await settle(40)
       expect(wrapper.find('[data-testid="conn-active-chips"]').exists()).toBe(false)
+      expect(wrapper.findAll('[data-testid="connection-row"]')).toHaveLength(2)
     })
 
     it('unifies single-title mobile headers and back-bar actions across Logs, Rules, Resources, and Apps', async () => {
       const { wrapper } = await mountApp({ platform: 'android' }, 390)
       await connect(wrapper)
 
-      const checks: { page: PageId; title: string; backActionTestId?: string }[] = [
+      const checks: { page: PageId; title: string; backActionTestId?: string; menuTestId?: string }[] = [
         { page: 'logs', title: '日志', backActionTestId: 'pause-logs' },
-        { page: 'rules', title: '规则', backActionTestId: 'open-visual-rules' },
-        { page: 'resources', title: '资源', backActionTestId: 'refresh-providers' },
+        { page: 'rules', title: '规则', backActionTestId: 'rule-match-toggle', menuTestId: 'open-visual-rules' },
+        { page: 'resources', title: '资源', backActionTestId: 'add-resource', menuTestId: 'refresh-providers' },
         { page: 'apps', title: '应用访问控制', backActionTestId: 'page-toolbar-more' },
       ]
 
@@ -329,6 +352,13 @@ describe('Diagnostic tools polish (R1–R5)', () => {
         if (item.backActionTestId) {
           expect(wrapper.get('#mobile-back-actions').find(`[data-testid="${item.backActionTestId}"]`).exists()).toBe(true)
           expect(wrapper.findAll(`[data-testid="${item.backActionTestId}"]`)).toHaveLength(1)
+        }
+        if (item.menuTestId) {
+          expect(wrapper.find(`[data-testid="${item.menuTestId}"]`).exists()).toBe(false)
+          expect(wrapper.findAll('#mobile-back-actions [data-testid="page-toolbar-more"]')).toHaveLength(1)
+          expect((await menuItem(wrapper, item.menuTestId)).attributes('aria-disabled')).toBeUndefined()
+          await body().get('[data-testid="menu-sheet-cancel"]').trigger('click')
+          await settle(40)
         }
       }
     })
@@ -552,7 +582,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(wrapper.find('[data-section="rule"]').exists()).toBe(true)
       // GEO data is not a rule set, so a category filter hides it.
       expect(wrapper.find('[data-testid="geo-card"]').exists()).toBe(false)
-      await wrapper.find('[data-testid="reset-provider-filters"]').trigger('click')
+      await wrapper.get('[data-testid="provider-filter"] [data-value="all"]').trigger('click')
       await settle(40)
       expect(wrapper.find('[data-testid="geo-card"]').exists()).toBe(true)
       // A search that names GEO data keeps the card; unrelated searches hide it.
@@ -579,7 +609,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
         return origAction(kind, name, action)
       })
 
-      await wrapper.find('[data-testid="healthcheck-all-proxy"]').trigger('click')
+      await (await menuItem(wrapper, 'healthcheck-all-proxy')).trigger('click')
       await settle(1500)
       expect(actionSpy).toHaveBeenCalledWith('proxy', expect.any(String), 'healthcheck')
       const retryBtn = wrapper.find('[data-testid="retry-failed-proxy"]')

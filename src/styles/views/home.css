@@ -148,6 +148,12 @@
   }
   .home-connect .home-rate-value { font-size: 22px; }
 }
+/* The line about system traffic that is not taken over needs two rows here; both are reserved, so the switch that was just turned off stays under the pointer. */
+@container main (min-width: 640px) and (max-width: 719px) {
+  .home-connect .home-connect-top {
+    min-height: calc(var(--type-large-title) * 1.2 + 4px + var(--type-footnote) * 2.8);
+  }
+}
 .home-panel {
   display: flex;
   flex-direction: column;

@@ -5,7 +5,7 @@ import type { MessageKey } from './zh-CN'
  * Chinese base text instead of a key name or a blank line (R42).
  */
 export const EN: Partial<Record<MessageKey, string>> = {
-  'resources.proxyShort': 'Proxy sets',
+  'resources.proxyShort': 'Proxy providers',
   'settings.language.title': 'Language',
   'settings.language.detail': 'Follow system uses Simplified Chinese on Chinese systems, English otherwise',
   'language.system': 'Follow system',

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { t, tr } from '../lib/i18n'
+import { locale, t, tr } from '../lib/i18n'
 
 import { computed, defineAsyncComponent, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -166,10 +166,12 @@ const failedTotal = computed(() =>
   visualProviderWarnings.value.length +
   Number(geoNeedsAttention.value),
 )
+/** Phones and the longer English names use one word each; the full name stays as the accessible label. */
+const shortFilters = computed(() => props.compact || locale.value === 'en')
 const PROVIDER_FILTER_OPTIONS = computed(() => [
   { id: 'all' as const, label: tr('全部') },
-  { id: 'proxy' as const, label: props.compact ? tr('代理') : tr('代理集'), accessibleLabel: tr('代理集') },
-  { id: 'rule' as const, label: props.compact ? tr('规则') : tr('规则集'), accessibleLabel: tr('规则集') },
+  { id: 'proxy' as const, label: shortFilters.value ? tr('代理') : tr('代理集'), accessibleLabel: tr('代理集') },
+  { id: 'rule' as const, label: shortFilters.value ? tr('规则') : tr('规则集'), accessibleLabel: tr('规则集') },
   ...(failedTotal.value > 0 || providerFilter.value === 'failed'
     ? [{ id: 'failed' as const, label: failedTotal.value > 0 ? `${tr('异常')} (${failedTotal.value})` : tr('异常') }]
     : []),

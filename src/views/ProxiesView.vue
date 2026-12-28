@@ -493,6 +493,13 @@ function clearFilters() {
   hideInsecure.value = false
 }
 
+/** Both clear buttons disappear with the filters they clear, so the focus moves on instead of dropping to the page. */
+function clearFiltersFrom(target: 'panel' | 'trigger') {
+  clearFilters()
+  const next = target === 'panel' ? displayPanelEl.value : displayTriggerEl.value
+  next?.focus({ preventScroll: true })
+}
+
 function resetFilters() {
   query.value = ''
   clearFilters()
@@ -2222,7 +2229,7 @@ onBeforeUnmount(() => {
           :aria-label="tr('清除筛选：{0}', { 0: activeFilters.join('、') })"
           :title="tr('清除筛选：{0}', { 0: activeFilters.join('、') })"
           data-testid="clear-active-filters"
-          @click="clearFilters"
+          @click="clearFiltersFrom('trigger')"
         >
           <Icon name="x" :size="14" />
         </button>
@@ -2300,7 +2307,7 @@ onBeforeUnmount(() => {
                   type="button"
                   class="btn ghost sm proxy-quick-reset"
                   data-testid="clear-proxy-quick-filters"
-                  @click="clearFilters"
+                  @click="clearFiltersFrom('panel')"
                 >{{ tr('清除筛选') }}</button>
               </div>
               <div v-if="compact || filtersShown" id="proxy-display-filters" class="display-filters">

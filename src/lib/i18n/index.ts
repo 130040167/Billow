@@ -59,6 +59,10 @@ const UI_PATTERNS: { pattern: RegExp; render: (match: RegExpMatchArray) => strin
   { pattern: /^匹配 (\d+) 条，只列出前 (\d+) 条$/, render: (m) => `Showing the first ${m[2]} of ${m[1]} matches` },
   { pattern: /^YAML 第 (\d+) 行第 (\d+) 列有误：(.*)$/, render: (m) => `YAML error on line ${m[1]}, column ${m[2]}: ${m[3]}` },
   { pattern: /^YAML 第 (\d+) 行有误：(.*)$/, render: (m) => `YAML error on line ${m[1]}: ${m[2]}` },
+  {
+    pattern: /^(\d+) 条覆写 · (\d+) 条规则(?: · (\d+) 项提供者)?$/,
+    render: (m) => `Overrides ${m[1]} · Rules ${m[2]}${m[3] ? ` · Providers ${m[3]}` : ''}`,
+  },
   { pattern: /^YAML 有误：(.*)$/, render: (m) => `YAML error: ${m[1]}` },
   { pattern: /^内置内核初始化失败：(.*)$/, render: (m) => `Bundled kernel failed to initialise: ${m[1]}` },
   { pattern: /^内置内核状态保存失败：(.*)$/, render: (m) => `Could not save the bundled kernel state: ${m[1]}` },

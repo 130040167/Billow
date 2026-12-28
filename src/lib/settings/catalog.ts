@@ -406,7 +406,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   },
   { id: 'process-mode', tab: 'network', title: () => tr('进程匹配'), keywords: 'find-process-mode process 进程 识别 应用 连接页 进程规则 identify app rules', when: desktopTakeover },
   // 节点与订阅；域名嗅探在 DNS 子页
-  { id: 'node-switch', tab: 'nodes', title: () => tr('切换节点后重连'), keywords: 'reconnect close connections 断开' },
+  { id: 'node-switch', tab: 'nodes', title: () => tr('切换节点后重连'), keywords: 'reconnect close connections interrupt downloads calls 断开 中断 下载 通话 已有连接' },
   { id: 'test-url', tab: 'nodes', title: () => tr('测速地址'), description: () => tr('测试节点延迟时请求的网址'), keywords: 'url test delay latency 延迟 测速' },
   { id: 'test-timeout', tab: 'nodes', title: () => tr('测速超时（毫秒）'), keywords: 'timeout ms 超时' },
   {

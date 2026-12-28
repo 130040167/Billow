@@ -103,6 +103,10 @@ button:disabled {
   outline-offset: 2px;
 }
 
+:placeholder-shown {
+  text-overflow: ellipsis;
+}
+
 input:not([type='checkbox']):not([type='radio']):focus-visible,
 select:focus-visible,
 textarea:focus-visible {
@@ -1707,7 +1711,18 @@ textarea.input,
   font-size: var(--text-sm);
 }
 .compact .segment {
+  position: relative;
   min-height: 34px;
+}
+/* The control stays slim on phones; each segment still answers across the full touch height. */
+.compact .segment::after {
+  content: '';
+  position: absolute;
+  inset: calc((100% - var(--touch-min)) / 2) 0;
+}
+/* A scrolling row clips what hangs over it, so the row itself is as tall as the touch target. */
+.compact .segmented.scrollable {
+  padding-block: calc((var(--touch-min) - 34px) / 2);
 }
 .segment:hover:not(.active):not(:disabled) {
   color: var(--text);
@@ -1759,6 +1774,7 @@ textarea.input,
 }
 .segmented.scrollable.block .segment {
   flex: 1 0 auto;
+  width: auto;
 }
 
 /* Switch (.toggle) */
@@ -1801,6 +1817,10 @@ textarea.input,
 [data-platform='android'] .toggle {
   width: 50px;
   height: 30px;
+}
+/* 50px is already wide enough to touch; reaching further only made sheets scroll sideways. */
+.compact .toggle::before {
+  inset: -10px 0;
 }
 .compact .toggle-knob,
 [data-ios] .toggle-knob,
@@ -1889,8 +1909,7 @@ textarea.input,
   gap: 6px;
 }
 .chip,
-.chip-btn,
-.hide-failed-chip {
+.chip-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1909,8 +1928,7 @@ textarea.input,
   background: var(--hover);
   color: var(--text);
 }
-.chip-btn.active,
-.hide-failed-chip.active {
+.chip-btn.active {
   background: var(--accent-soft);
   color: var(--accent-ink);
   font-weight: 620;
@@ -2981,7 +2999,7 @@ html.compact[data-keyboard] .modal-foot {
   width: max-content;
   min-width: min(192px, calc(100vw - 16px));
   max-width: var(--menu-max-w, min(260px, calc(100vw - 16px)));
-  max-height: var(--menu-max-h, min(480px, calc(100dvh - 32px)));
+  max-height: var(--menu-max-h, min(640px, calc(100dvh - 32px)));
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -3173,11 +3191,11 @@ html.compact[data-keyboard] .modal-foot {
   gap: 6px;
   flex: none;
 }
-.menu [role='menuitem'][aria-disabled='true'] {
+.menu .menu-item[aria-disabled='true'] {
   opacity: 0.5;
   cursor: not-allowed;
 }
-.menu [role='menuitem'][aria-disabled='true']:hover {
+.menu .menu-item[aria-disabled='true']:hover {
   background: transparent;
 }
 .menu .menu-inline-item[aria-disabled='true']:hover {
@@ -3223,6 +3241,13 @@ html.compact[data-keyboard] .modal-foot {
 .menu-check {
   color: var(--accent-ink);
   flex: none;
+}
+.menu-unchecked {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 4px;
 }
 
 /* Mobile Bottom Action Sheet Menu */
@@ -4001,45 +4026,10 @@ html.compact:has(.modal) .toast:not(.has-action) {
 .modal-body:has(> .node-picker) {
   padding-bottom: 14px;
 }
-.node-picker-summary {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 8px;
-  min-height: 32px;
-  min-width: 0;
-}
-.node-picker-summary-body {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 1 1 150px;
-  min-width: 0;
-}
-.node-picker-summary-body > .delay {
-  flex: none;
-}
-.node-picker-summary-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-  margin-left: auto;
-}
-.node-picker-unfix,
-.node-picker-open {
+.node-picker-unfix {
   flex: none;
   gap: 2px;
   padding: 0 8px;
-}
-.node-picker-open {
-  color: var(--text-2);
-}
-.node-picker-chain {
-  flex: 1 1 0;
-  min-width: 56px;
-  font-size: var(--text-sm);
-  font-weight: 600;
 }
 .node-picker-toolbar {
   display: flex;
@@ -4063,9 +4053,6 @@ html.compact:has(.modal) .toast:not(.has-action) {
   background: var(--surface-2);
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
-}
-.node-picker-toolbar .btn.node-picker-tool.group-fastest {
-  color: var(--good-ink);
 }
 .node-picker-offline {
   margin: -2px 2px 0;
@@ -4176,8 +4163,7 @@ html.compact:has(.modal) .toast:not(.has-action) {
   color: var(--fair-ink);
   font-weight: 560;
 }
-.node-picker-row > .delay,
-.node-picker-summary-body > .delay {
+.node-picker-row > .delay {
   justify-content: center;
   min-width: 52px;
   height: 24px;

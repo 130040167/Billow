@@ -628,6 +628,26 @@ describe('store lifecycle', () => {
     expect(vi.getTimerCount()).toBe(1)
   })
 
+  it('drops a poll that was asked before an action finished, so the new setting does not flip back', async () => {
+    const { store, backend, state } = setup()
+    await store.start()
+    const before = store.snapshot.value
+    const pending = deferred<Snapshot>()
+    state.mockReturnValueOnce(pending.promise)
+    await vi.advanceTimersByTimeAsync(1000)
+    const after = { ...before, settings: { ...before.settings, allow_lan: !before.settings.allow_lan } }
+    vi.spyOn(backend, 'saveSettings').mockResolvedValue(after)
+    await store.saveSettings({ allow_lan: after.settings.allow_lan })
+    expect(store.snapshot.value.settings.allow_lan).toBe(after.settings.allow_lan)
+    pending.resolve(before)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(store.snapshot.value.settings.allow_lan).toBe(after.settings.allow_lan)
+    // The next poll applies as usual.
+    state.mockResolvedValueOnce({ ...after, notice: 'next' })
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(store.snapshot.value.notice).toBe('next')
+  })
+
   it('starts only once and releases both listeners on repeated stop', async () => {
     const { store, backend, state } = setup()
     const changes = vi.fn()

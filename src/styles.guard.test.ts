@@ -1,13 +1,23 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
+const texts = new Map<string, string>()
+/** Most checks look at the same sheets and components; each file is read from disk once. */
+function read(path: string): string {
+  let text = texts.get(path)
+  if (text === undefined) {
+    text = readFileSync(path, 'utf8')
+    texts.set(path, text)
+  }
+  return text
+}
+
+const tree = readdirSync(__dirname, { recursive: true, withFileTypes: true })
+  .filter((entry) => entry.isFile() && !entry.name.endsWith('.test.ts'))
+  .map((entry) => join(entry.parentPath, entry.name))
 function sourceFiles(dir: string, exts: readonly string[]): string[] {
-  return readdirSync(dir).flatMap((name) => {
-    const path = join(dir, name)
-    if (statSync(path).isDirectory()) return sourceFiles(path, exts)
-    return exts.some((ext) => path.endsWith(ext)) && !path.endsWith('.test.ts') ? [path] : []
-  })
+  return tree.filter((path) => path.startsWith(dir) && exts.some((ext) => path.endsWith(ext)))
 }
 
 function vueFiles(dir: string): string[] {
@@ -81,7 +91,7 @@ describe('design system & stylesheet guards', () => {
   it('never follow a bare :global() with more selector text in Vue scoped styles', () => {
     const offenders = vueFiles(join(__dirname))
       .flatMap((file) =>
-        readFileSync(file, 'utf8')
+        read(file)
           .split('\n')
           .map((line, index) => ({ file, line: index + 1, text: line }))
           .filter(({ text }) => /:global\([^)]*\)\s*[^\s,{]/.test(text)),
@@ -91,7 +101,7 @@ describe('design system & stylesheet guards', () => {
   })
 
   it('imports the 4 unified design system stylesheets in src/main.ts and removes mobile-soft.css, home-mobile-soft.css, plus all 6 legacy sheets', () => {
-    const main = readFileSync(join(__dirname, 'main.ts'), 'utf8')
+    const main = read(join(__dirname, 'main.ts'))
     const imports = [...main.matchAll(/import '\.\/(styles[^']*)'/g)].map((match) => match[1])
     expect(imports).toEqual([
       'styles/tokens.css',
@@ -100,7 +110,7 @@ describe('design system & stylesheet guards', () => {
       'styles/views.css',
     ])
 
-    const viewsCss = readFileSync(join(__dirname, 'styles', 'views.css'), 'utf8')
+    const viewsCss = read(join(__dirname, 'styles', 'views.css'))
     const viewImports = [...viewsCss.matchAll(/@import\s+['"]([^'"]+)['"]\s*;/g)].map((match) => match[1])
     expect(viewImports).toEqual([
       './views/home.css',
@@ -125,20 +135,20 @@ describe('design system & stylesheet guards', () => {
   })
 
   it('preserves warning border styling on .sync-conflict-box, removes nested borders on status/QR boxes, and removes rainbow .cat-icon tiles', () => {
-    const settingsCss = readFileSync(join(__dirname, 'styles', 'views', 'settings.css'), 'utf8')
+    const settingsCss = read(join(__dirname, 'styles', 'views', 'settings.css'))
     expect(settingsCss).toMatch(/\.sync-status-card,\s*\.sync-conflict-box,\s*\.lan-qr-card\s*\{[^}]*border:\s*0;/)
     expect(settingsCss).toMatch(/\.sync-conflict-box\s*\{[^}]*border-color:/)
     expect(settingsCss).not.toMatch(/\.cat-icon\.(blue|amber|violet|green|orange|indigo|teal)\b/)
   })
 
   it('uses --ime-lift instead of raw --native-ime for mobile keyboard lift in base.css', () => {
-    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
+    const base = read(join(__dirname, 'styles', 'base.css'))
     expect(base).toContain('var(--ime-lift, 0px)')
     expect(base).not.toContain('var(--native-ime')
   })
 
   it('keeps shared component, shell, modal detent, menu, and exit-first ChainPath invariants in base.css', () => {
-    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
+    const base = read(join(__dirname, 'styles', 'base.css'))
 
     // Scrollable segmented rows scroll sideways instead of clipping on narrow screens.
     expect(base).toMatch(/\.segmented\.scrollable[^{]*\{[^}]*overflow-x:\s*auto/)
@@ -168,7 +178,7 @@ describe('design system & stylesheet guards', () => {
     expect(base).toMatch(/\.chain-exit\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;/)
     expect(base).toMatch(/\.chain-step-role\s*\{[^}]*white-space:\s*nowrap;/)
     expect(base).toMatch(/\.chain-detail\s*\{[^}]*z-index:\s*var\(--z-select,\s*150\)/)
-    const chainPathVue = readFileSync(join(__dirname, 'components', 'ChainPath.vue'), 'utf8')
+    const chainPathVue = read(join(__dirname, 'components', 'ChainPath.vue'))
     expect(chainPathVue).toContain('<Teleport to="body">')
 
     // Reduced-motion opt-out.
@@ -176,11 +186,11 @@ describe('design system & stylesheet guards', () => {
   })
 
   it('enforces the unified modern flagship visual system across all 5 platforms, floating frosted dock, and scroll-list perf guards', () => {
-    const tokens = readFileSync(join(__dirname, 'styles', 'tokens.css'), 'utf8')
-    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
-    const proxiesProfiles = readFileSync(join(__dirname, 'styles', 'views', 'proxies-profiles.css'), 'utf8')
-    const tools = readFileSync(join(__dirname, 'styles', 'views', 'tools.css'), 'utf8')
-    const diagnostics = readFileSync(join(__dirname, 'styles', 'views', 'diagnostics.css'), 'utf8')
+    const tokens = read(join(__dirname, 'styles', 'tokens.css'))
+    const base = read(join(__dirname, 'styles', 'base.css'))
+    const proxiesProfiles = read(join(__dirname, 'styles', 'views', 'proxies-profiles.css'))
+    const tools = read(join(__dirname, 'styles', 'views', 'tools.css'))
+    const diagnostics = read(join(__dirname, 'styles', 'views', 'diagnostics.css'))
 
     // Every target platform has dedicated typography/ergonomic adaptation rules while sharing one visual language.
     for (const platform of ['ios', 'macos', 'android', 'windows', 'linux']) {
@@ -273,7 +283,7 @@ describe('design system & stylesheet guards', () => {
   })
 
   it('prevents dark-mode blocks in tokens.css from shadowing the @supports not backdrop-filter solid fallback', () => {
-    const tokens = readFileSync(join(__dirname, 'styles', 'tokens.css'), 'utf8')
+    const tokens = read(join(__dirname, 'styles', 'tokens.css'))
     const fallbackAliases = ['--overlay-surface', '--tabbar-bg', '--glass', '--sidebar-bg']
 
     const supportsBlock = tokens.match(
@@ -299,8 +309,8 @@ describe('design system & stylesheet guards', () => {
   })
 
   it('keeps AppsView rows right-aligned with truncating .app-text and locks mobile horizontal scrolling', () => {
-    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
-    const tools = readFileSync(join(__dirname, 'styles', 'views', 'tools.css'), 'utf8')
+    const base = read(join(__dirname, 'styles', 'base.css'))
+    const tools = read(join(__dirname, 'styles', 'views', 'tools.css'))
 
     // Mobile shell locks horizontal scrolling while preserving sticky positioning via overflow-x: clip.
     expect(base).toMatch(/\.compact \.main\s*\{[^}]*overflow-x:\s*hidden;[^}]*overscroll-behavior-x:\s*none;[^}]*touch-action:\s*pan-y;/)
@@ -326,7 +336,7 @@ describe('design system & stylesheet guards', () => {
       'styles/views/diagnostics.css',
     ]
     for (const rel of allStylesheets) {
-      const css = readFileSync(join(__dirname, rel), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+      const css = read(join(__dirname, rel)).replace(/\/\*[\s\S]*?\*\//g, '')
       const selectors = styleRuleSelectors(css)
       if (rel !== 'styles/views.css') {
         expect(selectors.length, `${rel} parses cleanly`).toBeGreaterThan(0)
@@ -334,17 +344,17 @@ describe('design system & stylesheet guards', () => {
     }
 
     // Cross-view convergence invariants: unified Home focal control center, aligned virtualization rows, valid BackupSection danger tokens.
-    const homeVue = readFileSync(join(__dirname, 'views', 'HomeView.vue'), 'utf8')
+    const homeVue = read(join(__dirname, 'views', 'HomeView.vue'))
     expect(homeVue).toContain('home-control-center')
     expect(homeVue).toContain('home-telemetry')
     expect(homeVue).not.toContain('home-mobile-soft.css')
 
-    const toolsCss = readFileSync(join(__dirname, 'styles', 'views', 'tools.css'), 'utf8')
+    const toolsCss = read(join(__dirname, 'styles', 'views', 'tools.css'))
     expect(toolsCss).toMatch(/\.rule-row\s*\{[^}]*height:\s*var\(--rule-row-h\);/)
     expect(toolsCss).toMatch(/\.app-row\s*\{[^}]*height:\s*72px;/)
 
-    const backupVue = readFileSync(join(__dirname, 'components', 'BackupSection.vue'), 'utf8')
-    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
+    const backupVue = read(join(__dirname, 'components', 'BackupSection.vue'))
+    const base = read(join(__dirname, 'styles', 'base.css'))
     expect(backupVue).toMatch(/class="field-error[^"]*" role="alert" data-testid="webdav-sync-error"/)
     expect(base).toMatch(/\.field-error\s*\{[^}]*color:\s*var\(--poor-ink\);/)
 
@@ -367,7 +377,7 @@ describe('design system & stylesheet guards', () => {
     const bannedHits: string[] = []
     const definedTokens = new Set<string>()
     for (const file of allSources) {
-      const text = readFileSync(file, 'utf8')
+      const text = read(file)
       for (const { label, pattern } of bannedPatterns) {
         if (pattern.test(text)) bannedHits.push(`${file}: ${label}`)
       }
@@ -380,7 +390,7 @@ describe('design system & stylesheet guards', () => {
     // Every var(--token) without a fallback in CSS and Vue files must resolve to a defined custom property.
     const undefinedRefs: string[] = []
     for (const file of sourceFiles(__dirname, ['.css', '.vue'])) {
-      const text = readFileSync(file, 'utf8')
+      const text = read(file)
       for (const match of text.matchAll(/var\(\s*(--[a-z0-9-]+)(\s*,[^)]+)?\)/gi)) {
         const token = match[1]!
         const hasFallback = Boolean(match[2])
@@ -393,7 +403,7 @@ describe('design system & stylesheet guards', () => {
   })
 
   it('sizes shared controls from density tokens and floors literal small type', () => {
-    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
+    const base = read(join(__dirname, 'styles', 'base.css'))
     const rule = (selector: string) => {
       const start = base.indexOf(`\n${selector} {`)
       expect(start, selector).toBeGreaterThan(-1)
@@ -427,13 +437,13 @@ describe('design system & stylesheet guards', () => {
     ]
     // Below 12px goes through max(var(--font-min), Npx); fractional sizes need a token that rounds on low-DPI screens.
     const literals = files.flatMap((file) =>
-      [...readFileSync(file, 'utf8').matchAll(/font-size:\s*([\d.]+)px/g)]
+      [...read(file).matchAll(/font-size:\s*([\d.]+)px/g)]
         .filter((match) => Number(match[1]) < 12 || !Number.isInteger(Number(match[1])))
         .map((match) => `${file}: ${match[0]}`),
     )
     expect(literals).toEqual([])
 
-    const sheet = (...path: string[]) => readFileSync(join(__dirname, ...path), 'utf8')
+    const sheet = (...path: string[]) => read(join(__dirname, ...path))
     const tools = sheet('styles', 'views', 'tools.css')
     const settings = sheet('styles', 'views', 'settings.css')
     const nodes = sheet('styles', 'views', 'proxies-profiles.css')
@@ -459,8 +469,8 @@ describe('design system & stylesheet guards', () => {
   })
 
   it('lays wide pages out from the panel width with one left edge', () => {
-    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
-    const settings = readFileSync(join(__dirname, 'styles', 'views', 'settings.css'), 'utf8')
+    const base = read(join(__dirname, 'styles', 'base.css'))
+    const settings = read(join(__dirname, 'styles', 'views', 'settings.css'))
     // Phones have fixed bars inside the shell, so only the desktop panel is a container.
     expect(base).toMatch(/\.shell:not\(\.compact\) \.main \{\s*container: main \/ inline-size;/)
     expect(base).toMatch(/\n\.page \{[^}]*margin: 0;/)
@@ -471,14 +481,14 @@ describe('design system & stylesheet guards', () => {
   })
 
   it('audits control labels for cut text in tool/ui-shots.mjs', () => {
-    const uiShots = readFileSync(join(__dirname, '..', 'tool', 'ui-shots.mjs'), 'utf8')
+    const uiShots = read(join(__dirname, '..', 'tool', 'ui-shots.mjs'))
     expect(uiShots).toMatch(/el\.matches\('\.btn, \.segment, [^']*\.nav-item-label/)
   })
 
   it('scopes AppearancePane .palette-label rules under .palette-chip so CommandPalette rows stay left-aligned', () => {
-    const palettesCss = readFileSync(join(__dirname, 'styles', 'palettes.css'), 'utf8')
-    const settingsCss = readFileSync(join(__dirname, 'styles', 'views', 'settings.css'), 'utf8')
-    const baseCss = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
+    const palettesCss = read(join(__dirname, 'styles', 'palettes.css'))
+    const settingsCss = read(join(__dirname, 'styles', 'views', 'settings.css'))
+    const baseCss = read(join(__dirname, 'styles', 'base.css'))
     expect(palettesCss).not.toMatch(/^\.palette-label\s*\{/m)
     expect(settingsCss).not.toMatch(/^\.palette-label\s*\{/m)
     expect(palettesCss).toMatch(/\.palette-chip\s+\.palette-label\s*\{/)
@@ -486,7 +496,7 @@ describe('design system & stylesheet guards', () => {
   })
 
   it('keeps tool/ui-shots.mjs covering all desktop/mobile light & dark variants and core screens', () => {
-    const uiShots = readFileSync(join(__dirname, '..', 'tool', 'ui-shots.mjs'), 'utf8')
+    const uiShots = read(join(__dirname, '..', 'tool', 'ui-shots.mjs'))
     for (const variant of [
       'macos-light',
       'macos-dark',
@@ -523,7 +533,7 @@ describe('design system & stylesheet guards', () => {
 })
 
 describe('restrained surfaces (R7, R9)', () => {
-  const css = sourceFiles(join(__dirname, 'styles'), ['.css']).map((file) => readFileSync(file, 'utf8')).join('\n')
+  const css = sourceFiles(join(__dirname, 'styles'), ['.css']).map((file) => read(file)).join('\n')
   const bodiesOf = (selector: string) =>
     [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
       .filter(([, head]) => head!.split(',').some((part) => part.trim().endsWith(selector)))
@@ -546,7 +556,7 @@ describe('restrained surfaces (R7, R9)', () => {
 
   it('leaves figures, protocols and progress words unboxed in every stylesheet, whatever the load order', () => {
     const rules = [css, ...vueFiles(__dirname).flatMap((file) =>
-      [...readFileSync(file, 'utf8').matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((match) => match[1]!))]
+      [...read(file).matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((match) => match[1]!))]
       .flatMap((sheet) => [...sheet.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{};]+)\{([^{}]*)\}/g)])
     // Any state or tone of the class counts, e.g. `.node-type.strategy` or `.chip-btn.active .proxy-quick-count`.
     for (const name of [
@@ -567,22 +577,21 @@ describe('restrained surfaces (R7, R9)', () => {
     }
   })
 
-  it('badges only what needs attention and leaves the node picker summary unboxed', () => {
+  it('badges only what needs attention', () => {
     // Accent badges are reserved for something left to do: an update, unsaved or not yet applied changes.
     const actionable = ["tr('更新')", "tr('待添加')", "tr('未保存')"]
     const decorative = sourceFiles(__dirname, ['.vue']).flatMap((file) =>
-      [...readFileSync(file, 'utf8').matchAll(/<span\b[^\n]*? class="tag(?: [^"]*)?"[^\n]*/g)]
+      [...read(file).matchAll(/<span\b[^\n]*? class="tag(?: [^"]*)?"[^\n]*/g)]
         .map(([line]) => line)
         .filter((line) => !/class="tag[^"]*\b(warn|danger)\b/.test(line) && !actionable.some((text) => line.includes(text)))
         .map((line) => `${file}: ${line}`))
     expect(decorative).toEqual([])
-    const summary = bodiesOf('.node-picker-summary')
-    expect(summary.length).toBeGreaterThan(0)
-    for (const body of summary) expect(body).not.toMatch(/(^|[;\s])(background|border|border-radius|padding):/)
+    // The picker names the current node in its list only; the row that repeated it above the list stays gone.
+    expect(css).not.toMatch(/\.(node-picker-(summary|chain|open)|hide-failed-chip)\b/)
   })
 
   it('sizes the phone resource filter by its labels so none spills out of its segment', () => {
-    const tools = readFileSync(join(__dirname, 'styles', 'views', 'tools.css'), 'utf8')
+    const tools = read(join(__dirname, 'styles', 'views', 'tools.css'))
     expect(tools).toMatch(/\.compact \.res-toolbar \.segmented\.block\s*\{[^}]*grid-auto-columns:\s*minmax\(max-content, 1fr\)/)
   })
 
@@ -591,14 +600,14 @@ describe('restrained surfaces (R7, R9)', () => {
   })
 
   it('enforces R1 frameless tables, zero vertical gridlines, zero nested card frames, unified borders, and clean dividers', () => {
-    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
-    const home = readFileSync(join(__dirname, 'styles', 'views', 'home.css'), 'utf8')
-    const proxiesProfiles = readFileSync(join(__dirname, 'styles', 'views', 'proxies-profiles.css'), 'utf8')
-    const tools = readFileSync(join(__dirname, 'styles', 'views', 'tools.css'), 'utf8')
-    const diagnostics = readFileSync(join(__dirname, 'styles', 'views', 'diagnostics.css'), 'utf8')
-    const trafficRanking = readFileSync(join(__dirname, 'components', 'traffic', 'TrafficRanking.vue'), 'utf8')
-    const nodeMatrix = readFileSync(join(__dirname, 'components', 'network-check', 'NodeMatrix.vue'), 'utf8')
-    const overrideLibrary = readFileSync(join(__dirname, 'components', 'OverrideLibraryModal.vue'), 'utf8')
+    const base = read(join(__dirname, 'styles', 'base.css'))
+    const home = read(join(__dirname, 'styles', 'views', 'home.css'))
+    const proxiesProfiles = read(join(__dirname, 'styles', 'views', 'proxies-profiles.css'))
+    const tools = read(join(__dirname, 'styles', 'views', 'tools.css'))
+    const diagnostics = read(join(__dirname, 'styles', 'views', 'diagnostics.css'))
+    const trafficRanking = read(join(__dirname, 'components', 'traffic', 'TrafficRanking.vue'))
+    const nodeMatrix = read(join(__dirname, 'components', 'network-check', 'NodeMatrix.vue'))
+    const overrideLibrary = read(join(__dirname, 'components', 'OverrideLibraryModal.vue'))
 
     // Zero vertical column borders across all tables and logs.
     for (const [label, sheet] of [
@@ -650,12 +659,13 @@ describe('restrained surfaces (R7, R9)', () => {
     })
 
   it('separates content cards by fill alone and never combines a border with a shadow', () => {
-    const tokens = readFileSync(join(__dirname, 'styles', 'tokens.css'), 'utf8')
-    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+    const tokens = read(join(__dirname, 'styles', 'tokens.css'))
+    const base = read(join(__dirname, 'styles', 'base.css')).replace(/\/\*[\s\S]*?\*\//g, '')
+    const home = read(join(__dirname, 'styles', 'views', 'home.css')).replace(/\/\*[\s\S]*?\*\//g, '')
     const sheets = [
-      ...sourceFiles(join(__dirname, 'styles'), ['.css']).map((file) => [file, readFileSync(file, 'utf8')] as const),
+      ...sourceFiles(join(__dirname, 'styles'), ['.css']).map((file) => [file, read(file)] as const),
       ...vueFiles(__dirname).flatMap((file) =>
-        [...readFileSync(file, 'utf8').matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((match) => [file, match[1]!] as const)),
+        [...read(file).matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((match) => [file, match[1]!] as const)),
     ]
 
     // The check itself tells a framed card from a flat one, a divider and an overlay.
@@ -684,17 +694,21 @@ describe('restrained surfaces (R7, R9)', () => {
     })
     expect(framed).toEqual([])
 
-    // Shared cards have neither.
-    for (const [, head, body] of base.matchAll(/([^{};]+)\{([^{}]*)\}/g)) {
+    // Shared cards and the cards on Home have neither.
+    let checked = 0
+    for (const [, head, body] of `${base}\n${home}`.matchAll(/([^{};]+)\{([^{}]*)\}/g)) {
       if (!isContentCard(head!.trim())) continue
+      checked += 1
       expect(hasBorder(body!), `${head!.trim()} border`).toBe(false)
       expect(hasOuterShadow(body!, tokens), `${head!.trim()} shadow`).toBe(false)
     }
-    expect([...tokens.matchAll(/--card-shadow:\s*([^;]+);/g)].map((match) => match[1])).toEqual(['none'])
+    expect(checked).toBeGreaterThan(10)
+    expect(home).toMatch(/\.home-connect\s*\{/)
+    expect(sheets.filter(([, sheet]) => sheet.includes('--card-shadow')).map(([file]) => file)).toEqual([])
   })
 
   it('keeps the sidebar status plain and edges on overlays, fields and focus', () => {
-    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
+    const base = read(join(__dirname, 'styles', 'base.css'))
     const rule = (selector: string) => {
       const start = base.indexOf(`\n${selector} {`)
       expect(start, selector).toBeGreaterThan(-1)
@@ -712,6 +726,6 @@ describe('restrained surfaces (R7, R9)', () => {
   })
 
   it('draws segmented controls as text only', () => {
-    expect(readFileSync(join(__dirname, 'components', 'Segmented.vue'), 'utf8')).not.toContain('<Icon')
+    expect(read(join(__dirname, 'components', 'Segmented.vue'))).not.toContain('<Icon')
   })
 })

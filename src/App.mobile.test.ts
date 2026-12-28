@@ -201,12 +201,17 @@ describe('phone layout', () => {
     await settle(50)
     expect(testNode).toHaveBeenCalledWith('日本 02')
 
-    // The star appears only once the node is a favourite.
+    // Being a favourite is said in the row's name and its sheet; the row itself gets no extra icon.
+    expect(row().get('.node-select').attributes('aria-label')).not.toContain('已收藏')
     await row().get('[data-testid="node-actions-日本 02"]').trigger('click')
     await flushPromises()
     document.querySelector<HTMLButtonElement>('[data-testid="mobile-sheet-favorite"]')!.click()
     await flushPromises()
-    expect(row().find('.node-fav.active').exists()).toBe(true)
+    expect(row().get('.node-select').attributes('aria-label')).toContain('已收藏')
+    expect(row().find('.node-fav').exists()).toBe(false)
+    await row().get('[data-testid="node-actions-日本 02"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="mobile-sheet-favorite"]')!.textContent).toContain('取消收藏')
   })
 
   it('displays read-only bundled kernel status on Android without an engine switcher', async () => {
@@ -349,7 +354,10 @@ describe('phone layout', () => {
     expect(wrapper.find('[data-testid="log-scroll"]').classes()).toContain('no-wrap')
 
     await openMenu()
-    expect(body().find('[data-menu-item="wrap"]').text()).toContain('开启自动换行')
+    const wrap = body().get('[data-menu-item="wrap"]')
+    expect(wrap.text()).toContain('自动换行')
+    expect(wrap.attributes('role')).toBe('menuitemcheckbox')
+    expect(wrap.attributes('aria-checked')).toBe('false')
     await body().find('[data-menu-item="clear"]').trigger('click')
     await flushPromises()
     expect(body().find('[data-testid="confirm-clear-logs"]').exists()).toBe(true)
@@ -381,7 +389,15 @@ describe('phone layout', () => {
     const summary = wrapper.find('[data-testid="connection-summary"]')
     expect(summary.classes()).toContain('sr-only')
     expect(wrapper.get('[data-testid="connection-scope"]').attributes('aria-describedby')).toBe(summary.attributes('id'))
-    expect(wrapper.get('.conn-toolbar .page-toolbar-count').text()).toBe(String(storeOf(wrapper).snapshot.value.connection_total))
+    // The count leads the list; beside the search it only appears as matched / total while filtering.
+    const total = storeOf(wrapper).snapshot.value.connection_total
+    expect(wrapper.get('[data-testid="conn-session-count"]').text()).toBe(`${total} 活跃`)
+    expect(wrapper.find('.conn-toolbar .page-toolbar-count').exists()).toBe(false)
+    await wrapper.get('[data-testid="connection-search"]').setValue('no-such-host.invalid')
+    await flushPromises()
+    expect(wrapper.get('.conn-toolbar .page-toolbar-count').text()).toBe(`0/${total}`)
+    await wrapper.get('[data-testid="connection-search"]').setValue('')
+    await flushPromises()
 
     const openSort = async () => {
       await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
@@ -460,16 +476,18 @@ describe('phone layout', () => {
     expect(body().find('[role="dialog"] [data-testid="proxy-quick-filters"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
 
-    // Selecting a filter and folding options back keeps a removable active pill in the single-row bar.
+    // Selecting a filter and closing the sheet leaves a count and a one-tap clear in the single-row bar.
     await body().get('[data-testid="quick-filter-tag:udp"]').trigger('click')
     await body().get('[data-testid="close-proxy-filters"]').trigger('click')
     await flushPromises()
     expect(body().find('[data-testid="proxy-quick-filters"]').exists()).toBe(false)
-    const activePill = wrapper.find('[data-testid="active-quick-filter-pill"]')
-    expect(activePill.exists()).toBe(true)
-    await activePill.trigger('click')
+    expect(wrapper.get('[data-testid="active-filter-count"]').text()).toBe('1')
+    const clear = wrapper.get('[data-testid="clear-active-filters"]')
+    expect(clear.attributes('aria-label')).toContain('UDP')
+    await clear.trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="active-quick-filter-pill"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="active-filter-count"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="clear-active-filters"]').exists()).toBe(false)
   })
 
   it('keeps home, proxies, profiles and dock free of distracting status and badge dots', async () => {
@@ -510,9 +528,8 @@ describe('phone layout', () => {
     const proxiesStyle = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
     // Touch devices must not keep sticky hover box on .group-toggle
     expect(proxiesStyle).toMatch(/@media\s*\(hover:\s*hover\)\s*\{\s*\.page\.proxies\s+\.group-toggle:hover/)
-    // Mobile fastest pill shows text ("最快") and hides the duplicate zap icon next to group-test
-    expect(proxiesProfilesCss).toMatch(/\.compact\s+\.group-fastest\s+\.icon\s*\{\s*display:\s*none;/)
-    expect(proxiesProfilesCss).toMatch(/\.compact\s+\.group-fastest\s+\.group-fastest-label\s*\{\s*display:\s*inline;/)
+    // 选最快 is a menu item with its own label now; no pill styles are left behind
+    for (const sheet of [baseCss, proxiesProfilesCss, proxiesStyle]) expect(sheet).not.toMatch(/\.group-fastest\b/)
     // Group title line never wraps into uneven 3-line cards, and the floating dock clears the home-indicator safe area
     expect(proxiesStyle).toMatch(/\.page\.proxies\s+\.group-name\s*\{[^}]*flex-wrap:\s*nowrap;/)
     expect(baseCss).toMatch(/\.compact\s+\.tabbar\s*\{[^}]*bottom:\s*calc\(var\(--dock-gap\) \+ var\(--safe-bottom\)\)/)
@@ -524,7 +541,8 @@ describe('phone layout', () => {
     const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
     expect(proxiesVue).toMatch(/\.proxy-filter-drawer\s*\{[^}]*min-width:\s*0;/)
     expect(proxiesVue).toMatch(/\.proxy-filter-drawer\s*\{[^}]*max-width:\s*100%;/)
-    expect(proxiesVue).toMatch(/\.proxy-quick-filters\s*\{[^}]*flex:\s*1\s+1\s+0;/)
+    // Filter chips wrap inside the sheet instead of forming one wide strip
+    expect(proxiesVue).toMatch(/\.proxy-quick-filters\s*\{[^}]*flex-wrap:\s*wrap;[^}]*min-width:\s*0;/)
     expect(proxiesVue).toMatch(/\.proxy-group-nav-row\s+\.group-pills\s*\{[^}]*flex:\s*1\s+1\s+0;/)
 
     const { wrapper } = await mountPhone()
@@ -540,25 +558,31 @@ describe('phone layout', () => {
     await flushPromises()
     expect(options.attributes('aria-expanded')).toBe('true')
     expect(body().get('[role="dialog"] [data-testid="proxy-sort"]').findAll('.segment')).toHaveLength(3)
+    expect(body().get('[role="dialog"] [data-testid="proxy-view-switch"]').findAll('.segment')).toHaveLength(2)
+    expect(body().get('[role="dialog"] [data-testid="toggle-all"]').attributes('aria-label')).toBeTruthy()
     await body().get('[data-testid="close-proxy-filters"]').trigger('click')
     await flushPromises()
     expect(options.attributes('aria-expanded')).toBe('false')
-    await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
-    await flushPromises()
-    for (const id of ['locate-active-node', 'toggle-dense', 'toggle-all']) {
-      const item = body().get(`[data-testid="${id}"]`)
-      expect(item.text()).toBeTruthy()
-    }
-    await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
-    await flushPromises()
+    // Locating the current node stays one tap away, next to the search.
+    expect(toolbar.get('[data-testid="locate-active-node"]').attributes('aria-label')).toBeTruthy()
     const head = wrapper.get('[data-group-card="节点选择"] .group-head')
     const buttons = head.findAll('button')
-    // Toggle, pin to Home, test, and group more-actions menu (R3).
-    expect(buttons).toHaveLength(4)
-    expect(head.find('[data-testid="proxies-pin-group-节点选择"]').exists()).toBe(true)
-    expect(head.find('[data-testid="group-more-节点选择"]').exists()).toBe(true)
+    // Toggle, test, and the group menu that also holds pin to Home (R3).
+    expect(buttons).toHaveLength(3)
     for (const button of buttons) expect(button.findAll('button')).toHaveLength(0)
-    expect(head.find('.group-toggle .group-icon').exists()).toBe(true)
+    const groupItem = async (id: string) => {
+      await wrapper.get('[data-testid="group-more-节点选择"]').trigger('click')
+      await flushPromises()
+      return body().get(`[role="menu"] [data-testid="${id}"]`)
+    }
+    const closeMenu = async () => {
+      await body().get('[data-testid="menu-sheet-cancel"]').trigger('click')
+      await flushPromises()
+    }
+    expect((await groupItem('proxies-pin-group-节点选择')).text()).toBe('在首页置顶')
+    await closeMenu()
+    // Only icons set in the config are shown.
+    expect(head.find('.group-toggle .group-icon').exists()).toBe(false)
     expect(head.find('.group-toggle .group-name strong').exists()).toBe(true)
     store.go('home')
     await flushPromises()
@@ -578,28 +602,30 @@ describe('phone layout', () => {
     }
     await flushPromises()
 
-    // Inactive hide-failed chip stays inside the collapsed drawer instead of squeezing the mobile search bar
-    expect(wrapper.find('[data-testid="hide-failed-nodes"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="active-hide-failed-pill"]').exists()).toBe(false)
+    // Inactive hide-failed chip stays inside the closed sheet instead of squeezing the mobile search bar
+    expect(body().find('[data-testid="hide-failed-nodes"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="active-filter-count"]').exists()).toBe(false)
 
-    // Fastest button on mobile carries readable text ("最快") on expanded cards and stays hidden on collapsed cards
-    const fastestBtn = wrapper.find('[data-testid="pick-fastest-节点选择"]')
-    expect(fastestBtn.exists()).toBe(true)
-    expect(fastestBtn.text()).toBe('最快')
-    await wrapper.get('[data-testid="group-toggle-节点选择"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="group-pill-actions-节点选择"]').exists()).toBe(false)
+    // 选最快 names the latency it would switch to, on expanded and on collapsed cards alike
     expect(wrapper.find('[data-testid="pick-fastest-节点选择"]').exists()).toBe(false)
+    const fastest = await groupItem('pick-fastest-节点选择')
+    expect(fastest.get('.menu-label').text()).toBe('选最快')
+    expect(fastest.get('.menu-badge').text()).toBe('45 ms')
+    await closeMenu()
     await wrapper.get('[data-testid="group-toggle-节点选择"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="pick-fastest-节点选择"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="group-toggle-节点选择"]').attributes('aria-expanded')).toBe('false')
+    expect((await groupItem('pick-fastest-节点选择')).attributes('aria-disabled')).toBeUndefined()
+    await closeMenu()
+    await wrapper.get('[data-testid="group-toggle-节点选择"]').trigger('click')
+    await flushPromises()
 
     // Mobile health counter omits verbose "可用 " prefix ("2/3") and excludes non-group/info entries
     const health = wrapper.find('[data-group-card="节点选择"] .group-health')
     expect(health.exists()).toBe(true)
     expect(health.text()).not.toContain('可用')
 
-    // Opening options reveals hide-failed chip; toggling it on and closing options shows removable active pill
+    // Opening options reveals hide-failed chip; toggling it on and closing options leaves a count and a clear button
     await wrapper.find('[data-testid="toggle-options"]').trigger('click')
     await flushPromises()
     const hideChip = body().find('[data-testid="hide-failed-nodes"]')
@@ -608,11 +634,14 @@ describe('phone layout', () => {
     await body().get('[data-testid="close-proxy-filters"]').trigger('click')
     await flushPromises()
 
-    const activeHidePill = wrapper.find('[data-testid="active-hide-failed-pill"]')
-    expect(activeHidePill.exists()).toBe(true)
-    await activeHidePill.trigger('click')
+    expect(wrapper.get('[data-testid="active-filter-count"]').text()).toBe('1')
+    expect(wrapper.find('[data-node="香港 02"]').exists()).toBe(false)
+    const clearFilters = wrapper.get('[data-testid="clear-active-filters"]')
+    expect(clearFilters.attributes('aria-label')).toContain('隐藏超时')
+    await clearFilters.trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="active-hide-failed-pill"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="active-filter-count"]').exists()).toBe(false)
+    expect(wrapper.find('[data-node="香港 02"]').exists()).toBe(true)
   })
 
   it('opens an existing iOS VPN session and reloads rules when its controller becomes ready', async () => {
@@ -878,7 +907,14 @@ describe('phone layout', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="open-extra-ports"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="keep-alive-select"]').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="mixed-port-effective"]').text()).not.toContain('系统代理')
+    // The port in the field is the one in effect, so it is not repeated until the two differ.
+    const portRow = wrapper.get('[data-setting="mixed-port"]')
+    expect(wrapper.find('[data-testid="mixed-port-effective"]').exists()).toBe(false)
+    expect(portRow.text()).not.toContain('系统代理')
+    await portRow.get('input').setValue('70000')
+    await portRow.get('input').trigger('blur')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="mixed-port-effective"]').text()).toBe('当前生效 7890')
     // DNS & sniffing omits desktop-only process matching on iOS
     store.openSettings('dns')
     await flushPromises()

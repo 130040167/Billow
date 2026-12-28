@@ -6,6 +6,9 @@ import Icon from './Icon.vue'
 import {
   currentMenuModality,
   ensureMenuModalityTracking,
+  menuItemChecked,
+  menuItemRole,
+  menuItemUnchecked,
   setMenuModality,
   type MenuInfo,
   type MenuItem,
@@ -77,7 +80,7 @@ function hasBadge(item: MenuItem): boolean {
 }
 
 function hasTrail(item: MenuItem): boolean {
-  return Boolean(reasonText(item) || item.warn || hasBadge(item) || item.checked || item.children?.length)
+  return Boolean(reasonText(item) || item.warn || hasBadge(item) || item.checked || menuItemUnchecked(item) || item.children?.length)
 }
 
 function cleanupListeners() {
@@ -125,7 +128,7 @@ const menuStyle = computed(() => {
 })
 
 function buttons(): HTMLButtonElement[] {
-  return Array.from(root.value?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])
+  return Array.from(root.value?.querySelectorAll<HTMLButtonElement>('[role^="menuitem"]') ?? [])
 }
 
 function clampToViewport() {
@@ -415,7 +418,7 @@ onBeforeUnmount(() => {
               v-for="sub in item.inlineItems"
               :key="sub.id"
               type="button"
-              role="menuitem"
+              :role="menuItemRole(sub)"
               class="menu-item menu-inline-item"
               :class="{
                 danger: sub.danger,
@@ -424,6 +427,7 @@ onBeforeUnmount(() => {
                 checked: sub.checked,
               }"
               :tabindex="sub.id === activeId ? 0 : -1"
+              :aria-checked="menuItemChecked(sub)"
               :aria-disabled="sub.disabled ? 'true' : undefined"
               :aria-describedby="sub.disabled && sub.reason ? reasonId(sub.id) : undefined"
               :data-menu-item="sub.id"
@@ -439,7 +443,7 @@ onBeforeUnmount(() => {
           <template v-else>
             <button
               type="button"
-              role="menuitem"
+              :role="menuItemRole(item)"
               class="menu-item"
               :class="{
                 danger: item.danger,
@@ -452,7 +456,7 @@ onBeforeUnmount(() => {
               }"
               :tabindex="item.id === activeId ? 0 : -1"
               :aria-disabled="item.disabled ? 'true' : undefined"
-              :aria-checked="typeof item.checked === 'boolean' ? (item.checked ? 'true' : 'false') : undefined"
+              :aria-checked="menuItemChecked(item)"
               :aria-haspopup="item.children?.length ? 'menu' : undefined"
               :aria-expanded="item.children?.length ? (isExpanded(item.id) ? 'true' : 'false') : undefined"
               :aria-controls="item.children?.length ? submenuId(item.id) : undefined"
@@ -469,6 +473,7 @@ onBeforeUnmount(() => {
                 <span v-if="item.warn" class="menu-warn-dot" aria-hidden="true" />
                 <span v-if="hasBadge(item)" class="menu-badge" :class="{ warn: item.warn }">{{ item.badge }}</span>
                 <Icon v-if="item.checked" name="check" :size="14" class="menu-check" />
+                <span v-else-if="menuItemUnchecked(item)" class="menu-unchecked" aria-hidden="true" />
                 <Icon v-if="item.children?.length" name="chevron-right" :size="14" class="menu-chevron" />
               </span>
             </button>
@@ -484,7 +489,7 @@ onBeforeUnmount(() => {
                 v-for="(child, childIdx) in item.children"
                 :key="child.id"
                 type="button"
-                role="menuitem"
+                :role="menuItemRole(child)"
                 class="menu-item menu-subitem"
                 :class="{
                   danger: child.danger,
@@ -495,7 +500,7 @@ onBeforeUnmount(() => {
                 }"
                 :tabindex="child.id === activeId ? 0 : -1"
                 :aria-disabled="child.disabled ? 'true' : undefined"
-                :aria-checked="typeof child.checked === 'boolean' ? (child.checked ? 'true' : 'false') : undefined"
+                :aria-checked="menuItemChecked(child)"
                 :aria-describedby="reasonText(child) ? reasonId(child.id) : undefined"
                 :data-menu-item="child.id"
                 :data-testid="child.testId || undefined"
@@ -509,6 +514,7 @@ onBeforeUnmount(() => {
                   <span v-if="child.warn" class="menu-warn-dot" aria-hidden="true" />
                   <span v-if="hasBadge(child)" class="menu-badge" :class="{ warn: child.warn }">{{ child.badge }}</span>
                   <Icon v-if="child.checked" name="check" :size="14" class="menu-check" />
+                  <span v-else-if="menuItemUnchecked(child)" class="menu-unchecked" aria-hidden="true" />
                 </span>
               </button>
             </div>

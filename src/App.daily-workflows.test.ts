@@ -429,7 +429,9 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
 
       // Filter host, adjust sort (download ascending), scroll list, pause list, and open conn-5.
       await wrapper.find('[data-testid="connection-search"]').setValue('github.com')
-      await wrapper.find('[data-testid="connection-route-filter"] [data-value="proxy"]').trigger('click')
+      await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="connection-route-filter"] [data-value="proxy"]').trigger('click')
       for (let i = 0; i < 2; i += 1) { // desc, then asc
         await wrapper.get('.conn-toolbar [data-testid="page-toolbar-more"]').trigger('click')
         await flushPromises()
@@ -484,13 +486,16 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       await flushPromises()
 
       expect((wrapper.find('[data-testid="connection-search"]').element as HTMLInputElement).value).toBe('github.com')
+      expect(wrapper.get('[data-testid="connection-route-filter"] [data-value="proxy"]').attributes('aria-checked')).toBe('true')
       expect(wrapper.find('[data-testid="connections-paused-bar"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="new-connections"]').text()).toContain('1 条新连接')
       expect((wrapper.find('[data-testid="connection-scroll"]').element as HTMLElement).scrollTop).toBe(160)
       expect(wrapper.find('[data-connection-id="conn-same-host-new"]').exists()).toBe(false)
 
       // Only switches back to live list when user chooses 继续刷新.
-      await wrapper.find('[data-testid="resume-connections-bar"]').trigger('click')
+      const resume = wrapper.get('[data-testid="pause-connections"]')
+      expect(resume.text()).toBe('继续')
+      await resume.trigger('click')
       await flushPromises()
       expect(wrapper.find('[data-testid="connections-paused-bar"]').exists()).toBe(false)
       expect(wrapper.find('[data-connection-id="conn-same-host-new"]').exists()).toBe(true)

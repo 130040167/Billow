@@ -13,8 +13,10 @@ export interface MenuItem {
   badge?: string | number
   /** Highlights the item as needing attention (warning dot + warning-tinted badge/icon). */
   warn?: boolean
-  /** Marks an active/selected toggle menu item. */
+  /** Any boolean makes the item a switch or an option: announced as checked or not, with a visible mark either way. */
   checked?: boolean
+  /** One of several alternatives, so only the current one is marked instead of a box on each. */
+  exclusive?: boolean
   /** Renders an explicit divider line immediately before this item (ignored on the first item). */
   divider?: boolean
   /** Optional muted group heading rendered immediately before this item. */
@@ -25,6 +27,20 @@ export interface MenuItem {
   inlineItems?: readonly MenuItem[]
   /** Optional custom data-testid attribute in addition to data-menu-item. */
   testId?: string
+}
+
+export function menuItemRole(item: MenuItem): 'menuitem' | 'menuitemcheckbox' {
+  return typeof item.checked === 'boolean' ? 'menuitemcheckbox' : 'menuitem'
+}
+
+/** `undefined` for plain actions, so they carry no aria-checked at all. */
+export function menuItemChecked(item: MenuItem): 'true' | 'false' | undefined {
+  return typeof item.checked === 'boolean' ? (item.checked ? 'true' : 'false') : undefined
+}
+
+/** A switch that is off keeps an empty box, so it does not read as a plain action. */
+export function menuItemUnchecked(item: MenuItem): boolean {
+  return item.checked === false && !item.exclusive
 }
 
 /** One read-only line above the actions, e.g. when a profile was last updated. */
@@ -209,7 +225,7 @@ function activateMenu() {
         }
         const available = Math.floor((above.value ? roomAbove : roomBelow) - 12)
         if (available > 0) {
-          nextStyle['--menu-max-h'] = `${Math.max(120, Math.min(480, available))}px`
+          nextStyle['--menu-max-h'] = `${Math.max(120, Math.min(640, available))}px`
         }
       }
       const vw = window.innerWidth || 1024
@@ -282,7 +298,7 @@ function activateMenu() {
 }
 
 function buttons(): HTMLButtonElement[] {
-  return Array.from(root.value?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])
+  return Array.from(root.value?.querySelectorAll<HTMLButtonElement>('[role^="menuitem"]') ?? [])
 }
 
 function reasonId(id: string): string {
@@ -298,7 +314,7 @@ function hasBadge(item: MenuItem): boolean {
 }
 
 function hasTrail(item: MenuItem): boolean {
-  return Boolean(reasonText(item) || item.warn || hasBadge(item) || item.checked || item.children?.length)
+  return Boolean(reasonText(item) || item.warn || hasBadge(item) || item.checked || menuItemUnchecked(item) || item.children?.length)
 }
 
 function focusButtonAt(index: number) {
@@ -539,7 +555,7 @@ onBeforeUnmount(() => {
             v-for="sub in item.inlineItems"
             :key="sub.id"
             type="button"
-            role="menuitem"
+            :role="menuItemRole(sub)"
             class="menu-item menu-inline-item"
             :class="{
               danger: sub.danger,
@@ -548,6 +564,7 @@ onBeforeUnmount(() => {
               checked: sub.checked,
             }"
             :tabindex="sub.id === activeId ? 0 : -1"
+            :aria-checked="menuItemChecked(sub)"
             :aria-disabled="sub.disabled ? 'true' : undefined"
             :aria-describedby="sub.disabled && sub.reason ? reasonId(sub.id) : undefined"
             :data-menu-item="sub.id"
@@ -563,7 +580,7 @@ onBeforeUnmount(() => {
         <template v-else>
           <button
             type="button"
-            role="menuitem"
+            :role="menuItemRole(item)"
             class="menu-item"
             :class="{
               danger: item.danger,
@@ -576,7 +593,7 @@ onBeforeUnmount(() => {
             }"
             :tabindex="item.id === activeId ? 0 : -1"
             :aria-disabled="item.disabled ? 'true' : undefined"
-            :aria-checked="typeof item.checked === 'boolean' ? (item.checked ? 'true' : 'false') : undefined"
+            :aria-checked="menuItemChecked(item)"
             :aria-haspopup="item.children?.length ? 'menu' : undefined"
             :aria-expanded="item.children?.length ? (isExpanded(item.id) ? 'true' : 'false') : undefined"
             :aria-controls="item.children?.length ? submenuId(item.id) : undefined"
@@ -593,6 +610,7 @@ onBeforeUnmount(() => {
               <span v-if="item.warn" class="menu-warn-dot" aria-hidden="true" />
               <span v-if="hasBadge(item)" class="menu-badge" :class="{ warn: item.warn }">{{ item.badge }}</span>
               <Icon v-if="item.checked" name="check" :size="14" class="menu-check" />
+              <span v-else-if="menuItemUnchecked(item)" class="menu-unchecked" aria-hidden="true" />
               <Icon v-if="item.children?.length" name="chevron-right" :size="14" class="menu-chevron" />
             </span>
           </button>
@@ -608,7 +626,7 @@ onBeforeUnmount(() => {
               v-for="(child, childIdx) in item.children"
               :key="child.id"
               type="button"
-              role="menuitem"
+              :role="menuItemRole(child)"
               class="menu-item menu-subitem"
               :class="{
                 danger: child.danger,
@@ -619,7 +637,7 @@ onBeforeUnmount(() => {
               }"
               :tabindex="child.id === activeId ? 0 : -1"
               :aria-disabled="child.disabled ? 'true' : undefined"
-              :aria-checked="typeof child.checked === 'boolean' ? (child.checked ? 'true' : 'false') : undefined"
+              :aria-checked="menuItemChecked(child)"
               :aria-describedby="reasonText(child) ? reasonId(child.id) : undefined"
               :data-menu-item="child.id"
               :data-testid="child.testId || undefined"
@@ -633,6 +651,7 @@ onBeforeUnmount(() => {
                 <span v-if="child.warn" class="menu-warn-dot" aria-hidden="true" />
                 <span v-if="hasBadge(child)" class="menu-badge" :class="{ warn: child.warn }">{{ child.badge }}</span>
                 <Icon v-if="child.checked" name="check" :size="14" class="menu-check" />
+                <span v-else-if="menuItemUnchecked(child)" class="menu-unchecked" aria-hidden="true" />
               </span>
             </button>
           </div>

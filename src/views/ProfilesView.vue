@@ -128,6 +128,7 @@ const typeFilterItems = computed<MenuItem[]>(() => profileTypeOptions.value.map(
   label: option.label,
   badge: option.count,
   checked: profileTypeFilter.value === option.id,
+  exclusive: true,
   testId: `profile-filter-${option.id}`,
 })))
 const typeFilterLabel = computed(() =>

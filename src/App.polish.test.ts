@@ -35,6 +35,27 @@ async function openPage(wrapper: Wrapper, page: string) {
   await flushPromises()
 }
 
+/** Open a ··· menu and hand back one of its entries. */
+async function menuItem(trigger: string, item: string) {
+  const page = new DOMWrapper(document.body)
+  await page.get(`[data-testid="${trigger}"]`).trigger('click')
+  await flushPromises()
+  return page.get(`[role="menu"] [data-testid="${item}"]`)
+}
+
+/** 显示 on the desktop proxies page; `filters` also unfolds its 筛选 section. */
+async function openDisplay(wrapper: Wrapper, filters = false) {
+  if (!wrapper.find('[data-testid="proxy-filter-drawer"]').exists()) {
+    await wrapper.get('[data-testid="toggle-proxy-filters"]').trigger('click')
+    await flushPromises()
+  }
+  const section = wrapper.find('[data-testid="toggle-filter-section"]')
+  if (filters && section.attributes('aria-expanded') === 'false') {
+    await section.trigger('click')
+    await flushPromises()
+  }
+}
+
 async function connect(wrapper: Wrapper) {
   await wrapper.find('[data-testid="power"]').trigger('click')
   await settle(1500)
@@ -82,7 +103,7 @@ describe('UI/UX polish', () => {
     await card().trigger('click')
     await flushPromises()
     expect(document.body.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
-    document.body.querySelector<HTMLElement>('[data-testid="node-picker-open-proxies"]')?.click()
+    await (await menuItem('node-picker-more', 'node-picker-open-proxies')).trigger('click')
     await flushPromises()
     expect(store.page.value).toBe('proxies')
   })
@@ -113,44 +134,56 @@ describe('UI/UX polish', () => {
     expect(wrapper.find('[data-testid="chart-collecting"]').exists()).toBe(false)
   })
 
-  it('R3: desktop proxy view controls live directly in toolbar with pressed/checked state', async () => {
+  it('R3: desktop proxy view controls share the 显示 menu, show the current value and apply at once', async () => {
     const { wrapper } = await mountApp()
     await openPage(wrapper, 'proxies')
-    // R3 promotes locate, expand/collapse all, and card/list view toggles directly to the desktop toolbar.
+    // Search, locate and 显示 are the whole toolbar row.
     expect(wrapper.find('.proxies-toolbar [data-testid="locate-active-node"]').exists()).toBe(true)
-    expect(wrapper.get('[data-testid="node-view-card"]').attributes('aria-checked')).toBe('true')
-    expect(wrapper.get('[data-testid="node-view-list"]').attributes('aria-checked')).toBe('false')
-    await wrapper.get('[data-testid="node-view-list"]').trigger('click')
+    expect(wrapper.find('[data-testid="proxy-view-switch"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="toggle-all"]').exists()).toBe(false)
+    await openDisplay(wrapper)
+    const view = (value: string) => wrapper.get(`[data-testid="proxy-view-switch"] [data-value="${value}"]`)
+    expect(view('card').attributes('aria-checked')).toBe('true')
+    expect(view('list').attributes('aria-checked')).toBe('false')
+    await view('list').trigger('click')
     await flushPromises()
     expect(wrapper.find('.nodes').classes()).toContain('list')
 
-    expect(wrapper.get('[data-testid="node-view-list"]').attributes('aria-checked')).toBe('true')
-    await wrapper.get('[data-testid="node-view-card"]').trigger('click')
+    expect(view('list').attributes('aria-checked')).toBe('true')
+    await view('card').trigger('click')
     await flushPromises()
     expect(wrapper.find('.nodes').classes()).not.toContain('list')
 
-    const toggleAll = () => wrapper.get('.proxies-toolbar [data-testid="toggle-all"]')
-    if ((toggleAll().attributes('aria-label') ?? '').includes('展开全部')) {
+    const toggleAll = () => wrapper.get('[data-testid="toggle-all"]')
+    const open = () => wrapper.findAll('[data-group-card].open').length
+    expect(toggleAll().attributes('aria-label')).toBe('展开全部分组')
+    if (toggleAll().attributes('aria-checked') === 'false') {
       await toggleAll().trigger('click')
       await flushPromises()
     }
-    expect(toggleAll().attributes('aria-label')).toContain('收起全部')
+    expect(toggleAll().attributes('aria-checked')).toBe('true')
+    expect(open()).toBe(wrapper.findAll('[data-group-card]').length)
     await toggleAll().trigger('click')
     await flushPromises()
-    expect(toggleAll().attributes('aria-label')).toContain('展开全部')
+    expect(toggleAll().attributes('aria-checked')).toBe('false')
+    expect(open()).toBe(0)
   })
 
-  it('R12: phones offer locate and view/expand controls in the proxies-more menu', async () => {
+  it('R12: phones offer locate in the search row and view/expand controls in the 显示 sheet', async () => {
     const { wrapper } = await mountApp({}, 390)
     await wrapper.find('.tabbar [data-page="proxies"]').trigger('click')
     await flushPromises()
-    await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
+    expect(wrapper.get('.proxies-toolbar [data-testid="locate-active-node"]').attributes('aria-label')).toBe('定位当前选中节点')
+    await wrapper.get('[data-testid="toggle-options"]').trigger('click')
     await flushPromises()
-    // The phone menu is a bottom action sheet teleported to <body>.
-    const sheetMenu = new DOMWrapper(document.body).get('[role="menu"].sheet')
-    expect(sheetMenu.get('[data-testid="locate-active-node"]').text()).toBe('定位当前选中节点')
-    expect(sheetMenu.get('[data-testid="toggle-dense"]').text()).toContain('双列视图')
-    expect(sheetMenu.get('[data-testid="toggle-all"]').text()).toMatch(/(展开|收起)全部/)
+    // The phone panel is a bottom sheet teleported to <body>.
+    const sheet = new DOMWrapper(document.body).get('[role="dialog"]')
+    const views = sheet.findAll('[data-testid="proxy-view-switch"] .segment')
+    expect(views.map((item) => item.text())).toEqual(['单列', '双列'])
+    expect(sheet.get('[data-testid="toggle-all"]').attributes('aria-label')).toBe('展开全部分组')
+    await views[1]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-group-card="节点选择"] .nodes').classes()).toContain('dense')
   })
 
   it('R13: automatic groups are not listed and no hide toggle is offered', async () => {
@@ -286,10 +319,17 @@ describe('UI/UX polish', () => {
     const head = wrapper.find('[data-testid="rule-head"]')
     expect(head.text()).toContain('策略')
     expect(head.text()).toContain('命中')
-    expect(head.text()).toContain('最近命中')
+    // The time of the last hit has no column of its own; it is in the count's tooltip and the row menu.
+    expect(head.text()).not.toContain('最近命中')
 
     const store = storeOf(wrapper)
     const rows = wrapper.findAll('[data-testid="rule-row"]')
+    expect(rows[0]!.get('[data-rule-hit]').attributes('title')).toMatch(/命中 [\d,]+ 次 · 最近命中 .+/)
+    await rows[0]!.trigger('contextmenu')
+    await flushPromises()
+    const rowMenu = new DOMWrapper(document.body).get('[data-testid="context-menu"]')
+    expect(rowMenu.get('[data-testid="menu-info"]').text()).toContain('最近命中')
+    await rowMenu.trigger('keydown', { key: 'Escape' })
     // DIRECT is a built-in policy, not a group: it stays a plain label.
     const direct = rows.find((row) => row.find('.rule-proxy').attributes('data-policy') === 'DIRECT')!
     expect(direct.find('[data-testid="rule-proxy-link"]').exists()).toBe(false)
@@ -314,6 +354,8 @@ describe('UI/UX polish', () => {
   })
 
   it('R18: connections sort from the table headers on desktop and list download before upload in the detail', async () => {
+    // 下载 and 上传 are optional columns; someone who keeps them can sort by them.
+    localStorage.setItem('billow:conn-visible-cols', JSON.stringify({ download: true, upload: true }))
     const { wrapper } = await mountApp()
     await connect(wrapper)
     await openPage(wrapper, 'connections')
@@ -321,7 +363,10 @@ describe('UI/UX polish', () => {
 
     const more = wrapper.get('.conn-toolbar [data-testid="page-toolbar-more"]')
     expect(wrapper.find('.conn-toolbar .large-title-header').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="connection-route-filter"]').text()).not.toMatch(/\d/)
+    await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="connection-route-filter"]').text()).not.toMatch(/\d/)
+    await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
     await more.trigger('click')
     const facts = new DOMWrapper(document.body).findAll('[data-menu-info]').map((item) => item.text())
     expect(facts[1]).toContain('本次累计下载')
@@ -456,7 +501,11 @@ describe('UI/UX polish', () => {
     await restore.trigger('click')
     await settle(300)
     expect(wrapper.find('[data-rule-disabled="true"]').exists()).toBe(false)
-    await wrapper.get('.page-toolbar [data-value="hits"]').trigger('click')
+    const byHits = await menuItem('page-toolbar-more', 'rule-sort-hits')
+    expect(byHits.attributes('role')).toBe('menuitemcheckbox')
+    expect(byHits.attributes('aria-checked')).toBe('false')
+    await byHits.trigger('click')
+    await flushPromises()
     expect(wrapper.get('[data-rule-hit]').text()).toContain('1,204')
   })
 
@@ -616,11 +665,10 @@ describe('UI/UX polish', () => {
       await openPage(wrapper, 'proxies')
       // The retired desktop 紧凑 view reads as cards.
       expect(wrapper.find('[data-group-card="节点选择"] .nodes').classes()).not.toContain('dense')
-      await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
-      await flushPromises()
-      expect(wrapper.get('[data-testid="node-view-card"]').attributes('aria-checked')).toBe('true')
+      await openDisplay(wrapper)
+      expect(wrapper.get('[data-testid="proxy-view-switch"] [data-value="card"]').attributes('aria-checked')).toBe('true')
 
-      await wrapper.get('[data-testid="node-view-list"]').trigger('click')
+      await wrapper.get('[data-testid="proxy-view-switch"] [data-value="list"]').trigger('click')
       await flushPromises()
       const grid = wrapper.find('[data-group-card="节点选择"] .nodes')
       expect(grid.classes()).toContain('list')
@@ -761,7 +809,9 @@ describe('UI/UX polish', () => {
       await wrapper.findAll('[data-testid="rule-row"]')[0]!.find('[data-testid="rule-toggle"]').trigger('click')
       await settle(300)
 
-      const chip = wrapper.find('[data-testid="rule-disabled-filter"]')
+      await wrapper.get('[data-testid="toggle-rule-filters"]').trigger('click')
+      await flushPromises()
+      const chip = wrapper.get('[data-testid="rule-disabled-filter"]')
       expect(chip.text()).toBe('已禁用 1')
       await chip.trigger('click')
       await flushPromises()
@@ -999,7 +1049,9 @@ describe('UI/UX polish', () => {
       await openPage(wrapper, 'rules')
       await settle(500)
 
-      const trigger = wrapper.find('[data-testid="rule-proxy-filter"]')
+      await wrapper.get('[data-testid="toggle-rule-filters"]').trigger('click')
+      await flushPromises()
+      const trigger = wrapper.get('[data-testid="rule-proxy-filter"]')
       expect(trigger.element.tagName).toBe('BUTTON')
       await trigger.trigger('click')
       await flushPromises()
@@ -1090,7 +1142,7 @@ describe('UI/UX polish', () => {
       await openPage(wrapper, 'resources')
       await settle(500)
 
-      await wrapper.find('[data-testid="update-all-rule"]').trigger('click')
+      await (await menuItem('page-toolbar-more', 'update-all-rule')).trigger('click')
       await settle(80)
       // Bounded rule-provider concurrency (exact cap = 4 across 15 rule sets) instead of 1-by-1 serial or unbounded flood.
       expect(maxInFlight).toBe(4)
@@ -1167,8 +1219,7 @@ describe('UI/UX polish', () => {
       // Speed test surfaces 隐藏超时 chip in filter drawer and hides timed-out nodes while keeping active selection visible.
       void store.testAll()
       await settle(4000)
-      await wrapper.get('[data-testid="toggle-proxy-filters"]').trigger('click')
-      await flushPromises()
+      await openDisplay(wrapper, true)
       const hideChip = wrapper.find('[data-testid="hide-failed-nodes"]')
       expect(hideChip.exists()).toBe(true)
       await hideChip.trigger('click')
@@ -1197,15 +1248,25 @@ describe('UI/UX polish', () => {
       await settle(300)
       expect(flushSpy).toHaveBeenCalledWith('dns')
 
-      // Logs level badge filters in 1 click and toggles back to all.
+      // Only warnings and errors carry a level badge; it filters in 1 click and toggles back to all.
+      const readState = backend.state.bind(backend)
+      const logs = [
+        { level: 'info' as const, message: 'dial example.com', time_ms: Date.now() - 2000 },
+        { level: 'warning' as const, message: 'dns slow', time_ms: Date.now() - 1000 },
+      ]
+      backend.state = async (...args) => ({ ...(await readState(...args)), logs })
       await openPage(wrapper, 'logs')
-      await settle(300)
-      const badge = wrapper.find('[data-testid="log-level-badge"]')
-      expect(badge.exists()).toBe(true)
-      await badge.trigger('click')
+      await settle(1200)
+      const lines = () => wrapper.findAll('.log-line')
+      expect(lines()).toHaveLength(2)
+      expect(wrapper.findAll('[data-testid="log-level-badge"]')).toHaveLength(1)
+      await wrapper.get('[data-testid="log-level-badge"]').trigger('click')
       await flushPromises()
-      await badge.trigger('click')
+      expect(lines()).toHaveLength(1)
+      expect(lines()[0]!.text()).toContain('dns slow')
+      await wrapper.get('[data-testid="log-level-badge"]').trigger('click')
       await flushPromises()
+      expect(lines()).toHaveLength(2)
     })
 
     it('jumps from RuleSet rules and connections straight into the rule-set detail modal in Resources, and shows pause bar', async () => {
@@ -1273,7 +1334,9 @@ describe('UI/UX polish', () => {
       await wrapper.find('[data-testid="pause-connections"]').trigger('click')
       await flushPromises()
       expect(wrapper.find('[data-testid="connections-paused-bar"]').exists()).toBe(true)
-      await wrapper.find('[data-testid="resume-connections-bar"]').trigger('click')
+      const resume = wrapper.get('[data-testid="pause-connections"]')
+      expect(resume.text()).toBe('继续')
+      await resume.trigger('click')
       await flushPromises()
       expect(wrapper.find('[data-testid="connections-paused-bar"]').exists()).toBe(false)
 
@@ -1354,7 +1417,9 @@ describe('UI/UX polish', () => {
       await settle(1500)
       storeOf(phone.wrapper).go('rules')
       await settle(500)
-      await phone.wrapper.find('[data-testid="rule-kind-filter"]').trigger('click')
+      await phone.wrapper.get('[data-testid="toggle-rule-filters"]').trigger('click')
+      await flushPromises()
+      await phone.wrapper.get('[data-testid="rule-kind-filter"]').trigger('click')
       await flushPromises()
       const sheetSearch = body().find('[data-testid="select-sheet-search"]')
       expect(sheetSearch.exists()).toBe(true)
@@ -1433,6 +1498,8 @@ describe('UI/UX polish', () => {
       expect(allowed.defaultPrevented).toBe(false)
 
       // Route filter segments cleanly isolate proxied vs DIRECT connections.
+      await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+      await flushPromises()
       const routeBar = wrapper.find('[data-testid="connection-route-filter"]')
       expect(routeBar.exists()).toBe(true)
       const buttons = routeBar.findAll('button')
@@ -1507,33 +1574,35 @@ describe('UI/UX polish', () => {
       expect(previewPanel.text()).toContain('合并结果')
     })
 
-    it('provides copy feedback on home port pill, one-click fastest node pick, and connections toolbar reset', async () => {
+    it('confirms copying the terminal proxy command, picks the fastest node, and resets the connections toolbar', async () => {
       const writeText = vi.fn().mockResolvedValue(undefined)
       Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
       const { wrapper } = await mountApp()
       const store = storeOf(wrapper)
       await connect(wrapper)
 
-      // Home port pill gives immediate copied feedback and resets after 1.6s.
-      const portBtn = wrapper.find('[data-testid="copy-proxy-cmd"]')
-      expect(portBtn.exists()).toBe(true)
-      await portBtn.trigger('click')
+      // Home has no port pill (R2); system proxy settings copy the same command and say so.
+      expect(wrapper.find('[data-testid="copy-proxy-cmd"]').exists()).toBe(false)
+      store.openSettings('proxy')
+      await settle(100)
+      await wrapper.get('[data-testid="copy-proxy-env"]').trigger('click')
       await flushPromises()
-      expect(writeText).toHaveBeenCalled()
-      expect(portBtn.classes()).toContain('copied')
-      await settle(1700)
-      expect(portBtn.classes()).not.toContain('copied')
+      expect(writeText).toHaveBeenCalledWith(expect.stringContaining('127.0.0.1:7890'))
+      expect(wrapper.get('.toasts').text()).toContain('已复制终端代理环境变量 (127.0.0.1:7890)')
 
       // Proxies manual group offers 选最快 after testing when a faster proxy exists.
       await openPage(wrapper, 'proxies')
       void store.testGroup('节点选择')
       await settle(3000)
-      const pickFastestBtn = wrapper.find('[data-testid="pick-fastest-节点选择"]')
-      expect(pickFastestBtn.exists()).toBe(true)
-      await pickFastestBtn.trigger('click')
+      const pickFastest = await menuItem('group-more-节点选择', 'pick-fastest-节点选择')
+      expect(pickFastest.attributes('aria-disabled')).toBeUndefined()
+      expect(pickFastest.get('.menu-badge').text()).toMatch(/^\d+ ms$/)
+      await pickFastest.trigger('click')
       await settle(300)
-      // Once switched to the fastest proxy node, the button hides cleanly.
-      expect(wrapper.find('[data-testid="pick-fastest-节点选择"]').exists()).toBe(false)
+      // On the fastest node there is nothing left to pick, and the menu says why.
+      const done = await menuItem('group-more-节点选择', 'pick-fastest-节点选择')
+      expect(done.attributes('aria-disabled')).toBe('true')
+      expect(done.text()).toContain('已是最快')
 
       // Connections toolbar reset clears combined route + search filters in one click.
       await openPage(wrapper, 'connections')
@@ -1541,12 +1610,21 @@ describe('UI/UX polish', () => {
       expect(wrapper.find('[data-testid="reset-connection-toolbar"]').exists()).toBe(false)
       await wrapper.find('[data-testid="connection-search"]').setValue('example')
       await flushPromises()
+      // A search alone is cleared by the field's own button.
+      expect(wrapper.find('[data-testid="reset-connection-toolbar"]').exists()).toBe(false)
+      expect(wrapper.find('.conn-toolbar .search button').exists()).toBe(true)
+      await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="connection-route-filter"] [data-value="proxy"]').trigger('click')
+      await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+      await flushPromises()
       const resetBtn = wrapper.find('[data-testid="reset-connection-toolbar"]')
       expect(resetBtn.exists()).toBe(true)
       await resetBtn.trigger('click')
       await flushPromises()
       expect((wrapper.find('[data-testid="connection-search"]').element as HTMLInputElement).value).toBe('')
       expect(wrapper.find('[data-testid="reset-connection-toolbar"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="conn-active-chip-route"]').exists()).toBe(false)
     })
 
     it('opens the redesigned in-app UWP loopback manager on Windows and saves exemption changes', async () => {
@@ -1579,11 +1657,11 @@ describe('UI/UX polish', () => {
       expect(body().find('[data-uwp-family="Microsoft.WindowsTerminal_8wekyb3d8bbwe"]').attributes('aria-pressed')).toBe('true')
     })
 
-    it('keeps group jump bar directly visible and supports collapsible filter drawer with persisted preference and drag/wheel scroll', async () => {
+    it('keeps group jump bar directly visible and remembers whether 显示 unfolds its filters, with drag/wheel scroll on the bar', async () => {
       const { wrapper } = await mountApp()
       await openPage(wrapper, 'proxies')
 
-      // Multi-group jump bar is directly visible outside the filter drawer; quick filter drawer starts collapsed.
+      // Multi-group jump bar is directly visible outside the 显示 menu; the menu starts closed.
       expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="proxy-quick-filters"]').exists()).toBe(false)
 
@@ -1594,8 +1672,17 @@ describe('UI/UX polish', () => {
       await toggleBtn.trigger('click')
       await flushPromises()
       expect(toggleBtn.attributes('aria-expanded')).toBe('true')
+      const section = () => wrapper.get('[data-testid="toggle-filter-section"]')
+      expect(section().attributes('aria-expanded')).toBe('false')
+      await section().trigger('click')
+      await flushPromises()
+      expect(section().attributes('aria-expanded')).toBe('true')
       expect(localStorage.getItem('billow:proxy-filters-open')).toBe('true')
       expect(wrapper.find('[data-testid="proxy-quick-filters"]').exists()).toBe(true)
+      // Tag and region filters wrap inside the menu, so every one is in reach without scrolling sideways.
+      const proxiesView = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
+      expect(proxiesView).toMatch(/\.proxy-filter-drawer \.proxy-quick-filters\s*\{[^}]*flex-wrap:\s*wrap;/)
+      expect(wrapper.find('[data-testid="proxy-region-filters"]').exists()).toBe(true)
 
       const bar = wrapper.find('[data-testid="group-jump-bar"]')
       expect(bar.exists()).toBe(true)
@@ -1622,45 +1709,27 @@ describe('UI/UX polish', () => {
       expect(wheelEv.defaultPrevented).toBe(true)
       expect(el.scrollLeft).toBe(180)
 
-      // Tag and region filter rows also scroll by left-mouse drag and swallow the drag's click
-      for (const testid of ['proxy-quick-filters', 'proxy-region-filters']) {
-        const row = wrapper.find(`[data-testid="${testid}"]`)
-        if (!row.exists()) continue
-        const rowEl = row.element as HTMLElement
-        Object.defineProperty(rowEl, 'scrollWidth', { value: 900, configurable: true })
-        Object.defineProperty(rowEl, 'clientWidth', { value: 300, configurable: true })
-        rowEl.scrollLeft = 10
-        rowEl.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: 250, bubbles: true }))
-        window.dispatchEvent(new MouseEvent('mousemove', { clientX: 150, bubbles: true }))
-        expect(rowEl.scrollLeft, testid).toBe(110)
-        await flushPromises()
-        expect(rowEl.classList.contains('dragging'), testid).toBe(true)
-        window.dispatchEvent(new MouseEvent('mouseup', { clientX: 150, bubbles: true }))
-        await flushPromises()
-        expect(rowEl.classList.contains('dragging'), testid).toBe(false)
-        const chip = row.find('button')
-        const chipClick = new MouseEvent('click', { bubbles: true, cancelable: true })
-        chip.element.dispatchEvent(chipClick)
-        expect(chipClick.defaultPrevented, testid).toBe(true)
-      }
-      expect(wrapper.find('[data-testid="proxy-region-filters"]').exists()).toBe(true)
-
-      // Toggling the filter button collapses quick filters while keeping group jump visible
-      await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
+      // Pressing the bar counts as leaving the menu. Reopening finds the filters as they were left; folding them is remembered too.
       await flushPromises()
+      expect(toggleBtn.attributes('aria-expanded')).toBe('false')
       expect(wrapper.find('[data-testid="proxy-quick-filters"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
+      await toggleBtn.trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="proxy-quick-filters"]').exists()).toBe(true)
+      await section().trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="proxy-quick-filters"]').exists()).toBe(false)
       expect(localStorage.getItem('billow:proxy-filters-open')).toBe('false')
     })
 
-    it('R3: expands quick filter chips on demand, shows inline removable active pill when collapsed, and resets in one click', async () => {
+    it('R3: expands quick filter chips on demand, keeps a count and a clear button when closed, and resets in one click', async () => {
       const { wrapper } = await mountApp()
       await connect(wrapper)
       await openPage(wrapper, 'proxies')
 
       expect(wrapper.find('[data-testid="proxy-quick-filters"]').exists()).toBe(false)
-      await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
-      await flushPromises()
+      await openDisplay(wrapper, true)
 
       const filterBar = wrapper.find('[data-testid="proxy-quick-filters"]')
       expect(filterBar.exists()).toBe(true)
@@ -1679,13 +1748,12 @@ describe('UI/UX polish', () => {
       const matchedNodes = wrapper.findAll('.node[data-node]')
       expect(matchedNodes.length).toBeGreaterThan(0)
 
-      // Collapsing the drawer while a filter is active surfaces a removable inline pill in the single-row toolbar.
+      // Closing the menu while a filter is active leaves its count and a clear button in the single-row toolbar.
       await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
       await flushPromises()
       expect(wrapper.find('[data-testid="proxy-quick-filters"]').exists()).toBe(false)
-      const inlinePill = wrapper.find('[data-testid="active-quick-filter-pill"]')
-      expect(inlinePill.exists()).toBe(true)
-      expect(inlinePill.text()).toContain('UDP')
+      expect(wrapper.get('[data-testid="active-filter-count"]').text()).toBe('1')
+      expect(wrapper.get('[data-testid="clear-active-filters"]').attributes('aria-label')).toContain('UDP')
 
       // Combining quick tag with an unmatched search shows empty state with one-click reset.
       await wrapper.find('[data-testid="node-search"]').setValue('nonexistent-xyz-node')
@@ -1696,10 +1764,10 @@ describe('UI/UX polish', () => {
       await flushPromises()
       expect(wrapper.find('[data-testid="no-match"]').exists()).toBe(false)
       expect((wrapper.find('[data-testid="node-search"]').element as HTMLInputElement).value).toBe('')
-      expect(wrapper.find('[data-testid="active-quick-filter-pill"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="active-filter-count"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="clear-active-filters"]').exists()).toBe(false)
 
-      await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
-      await flushPromises()
+      await openDisplay(wrapper, true)
       expect(wrapper.find('[data-testid="quick-filter-tag:udp"]').attributes('aria-pressed')).toBe('false')
       expect(wrapper.find('[data-testid="clear-proxy-quick-filters"]').exists()).toBe(false)
     })
@@ -1798,10 +1866,13 @@ describe('UI/UX polish', () => {
       await wrapper.find('[data-testid="clear-search"]').trigger('click')
       await flushPromises()
 
-      // R3 surfaces locate, expand/collapse all, and view toggles directly in the desktop toolbar.
+      // Locate and 显示 are the only buttons beside the search; expand/collapse all is inside 显示.
       expect(wrapper.find('.proxies-toolbar [data-testid="toggle-proxy-filters"]').exists()).toBe(true)
       expect(wrapper.find('.proxies-toolbar [data-testid="locate-active-node"]').exists()).toBe(true)
-      expect(wrapper.find('.proxies-toolbar [data-testid="toggle-all"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="toggle-all"]').exists()).toBe(false)
+      await openDisplay(wrapper)
+      expect(wrapper.find('.proxy-filter-drawer [data-testid="toggle-all"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="toggle-proxy-filters"]').trigger('click')
 
       // Group header places .group-chevron at the far right inside .group-head-controls after group-test, and clicking it toggles expansion.
       const mediaHead = wrapper.find('[data-group-card="流媒体"] .group-head')
@@ -1921,7 +1992,10 @@ describe('UI/UX polish', () => {
     it('distinguishes sidebar selection from connection status and avoids stacked warning dots on RulesView', async () => {
       const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
       expect(baseCss).toMatch(/\.nav-item\.active\s*\{[^}]*background:\s*var\(--segment-active-bg\);[^}]*color:\s*var\(--accent-ink\);/)
-      expect(baseCss).toMatch(/\.side-status\s*\{[^}]*background:\s*var\(--card-bg\);[^}]*box-shadow:\s*var\(--card-shadow\);/)
+      // The status line is plain text on the sidebar, so only the current page reads as selected.
+      const sideStatus = /\n\.side-status\s*\{([^}]*)\}/.exec(baseCss)?.[1]
+      expect(sideStatus).toBeTruthy()
+      expect(sideStatus).not.toMatch(/background|border|box-shadow/)
       expect(baseCss).toMatch(/\.icon-btn\s*>\s*\.menu-trigger-badge\.warn\s*\{[^}]*color:\s*var\(--fair-ink\);/)
       expect(baseCss).not.toMatch(/\.icon-btn\s*>\s*\.menu-trigger-badge\.warn\s*\{[^}]*background:\s*var\(--fair\);/)
 
@@ -1953,10 +2027,12 @@ describe('UI/UX polish', () => {
       await openPage(wrapper, 'rules')
       await settle(200)
 
-      const btn = wrapper.get('[data-testid="open-visual-rules"]')
-      expect(btn.classes()).toContain('has-warn')
-      expect(btn.get('.rules-visual-count').text()).toBe('1')
-      expect(btn.find('.menu-trigger-dot').exists()).toBe(false)
+      // The banner says it once; the ··· button adds no dot of its own, and the entry carries the count.
+      expect(wrapper.findAll('[data-testid="rules-visual-warnings"]')).toHaveLength(1)
+      expect(wrapper.find('[data-testid="page-toolbar-more"] .menu-trigger-dot').exists()).toBe(false)
+      const entry = await menuItem('page-toolbar-more', 'open-visual-rules')
+      expect(entry.classes()).toContain('warn')
+      expect(entry.get('.menu-badge').text()).toBe('1')
     })
   })
 })

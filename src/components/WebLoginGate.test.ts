@@ -194,7 +194,7 @@ describe('App.vue standalone billow-server integration', () => {
 
   it('shows the router listener and saves LAN sharing without changing the host system proxy', async () => {
     vi.stubGlobal('EventSource', StubEventSource)
-    const snapshot = {
+    let snapshot = {
       profiles: [{ id: 'p1', name: 'Router', kind: 'local', current: true }],
       active_id: 'p1',
       connected: true,
@@ -208,7 +208,9 @@ describe('App.vue standalone billow-server integration', () => {
       if (url === '/api/rpc/profile_state') return jsonResponse(snapshot)
       if (url === '/api/rpc/lan_address') return jsonResponse('192.168.8.1')
       if (url === '/api/rpc/save_kernel_settings') {
-        return jsonResponse({ ...snapshot, settings: JSON.parse(String(options?.body)).settings })
+        // Kept, so the next poll reads what was saved.
+        snapshot = { ...snapshot, settings: JSON.parse(String(options?.body)).settings }
+        return jsonResponse(snapshot)
       }
       if (url === '/api/auth/logout') throw new TypeError('offline')
       return jsonResponse({})

@@ -82,6 +82,7 @@ const EXTRA_SCREENS = [
   'dns-query',
   'bandwidth',
   'add-profile',
+  'proxies-display',
   'proxies-menu',
   'profiles-menu',
   'profile-card-menu',
@@ -90,6 +91,7 @@ const EXTRA_SCREENS = [
   'conn-detail',
   'connections-menu',
   'logs-menu',
+  'resources-menu',
   'node-detail',
   'snapshots',
   'override-library',
@@ -145,7 +147,7 @@ const OFFLINE_STAND_IN = {
 }
 
 /** Screens that open from something only a profile, or only a running kernel, puts on the page. */
-const NEEDS_PROFILE = ['node-picker', 'proxies-menu', 'profile-card-menu', 'node-detail']
+const NEEDS_PROFILE = ['node-picker', 'proxies-display', 'proxies-menu', 'profile-card-menu', 'node-detail']
 const NEEDS_CONNECTION = ['conn-detail', 'connections-menu', ...Object.keys(TOOL_STATES)]
 
 function isDesktopForm(form) {
@@ -530,7 +532,11 @@ const SCREEN_ACTIONS = {
   ])),
   'visual-rules': async (page, variant) => {
     await goToolPage(page, variant, 'rules')
-    await openByClick(page, '[data-testid="open-visual-rules"]', '.modal')
+    // A running kernel moves the entry into ···; without one it stays on the page.
+    if (!(await page.$('[data-testid="open-visual-rules"]'))) await press(page, 'page-toolbar-more')
+    await press(page, 'open-visual-rules')
+    await page.waitForSelector('.modal', { timeout: 5000 })
+    await settle(page, 400)
   },
   'node-picker': async (page) => {
     await withStore(page, (store) => store.go('home'))
@@ -549,6 +555,11 @@ const SCREEN_ACTIONS = {
   'add-profile': async (page) => {
     await openSubscriptions(page)
     await openByClick(page, '[data-testid="add-profile"]', '.modal')
+  },
+  'proxies-display': async (page, variant) => {
+    await withStore(page, (store) => store.go('proxies'))
+    await openDisplay(page, variant)
+    if (isDesktopForm(variant.form) && !(await page.$('#proxy-display-filters'))) await press(page, 'toggle-filter-section')
   },
   'proxies-menu': async (page) => {
     await withStore(page, (store) => store.go('proxies'))
@@ -577,6 +588,10 @@ const SCREEN_ACTIONS = {
   },
   'logs-menu': async (page, variant) => {
     await goToolPage(page, variant, 'logs')
+    await openByClick(page, '[data-testid="page-toolbar-more"]', '.menu')
+  },
+  'resources-menu': async (page, variant) => {
+    await goToolPage(page, variant, 'resources')
     await openByClick(page, '[data-testid="page-toolbar-more"]', '.menu')
   },
   'node-detail': async (page) => {
@@ -624,7 +639,8 @@ const SCREEN_ACTIONS = {
   'conn-detail': async (page, variant) => {
     await goToolPage(page, variant, 'connections')
     // Near the left edge: the middle of a row is the chain's own popover.
-    await openByClick(page, '[data-testid="connection-row"]', '.modal', { x: 90, y: 14 })
+    // Wide windows show the detail beside the table, narrow ones in a drawer, phones in a sheet.
+    await openByClick(page, '[data-testid="connection-row"]', '[data-testid="connection-inspector"], .modal', { x: 90, y: 14 })
   },
 }
 
@@ -697,6 +713,20 @@ async function press(page, id, value) {
   await page.waitForSelector(selector, { timeout: 5000 })
   await page.evaluate((target) => document.querySelector(target).click(), selector)
   await settle(page, 300)
+}
+
+/** 显示 on the proxies page: a popover on desktop, a sheet on phones. */
+async function openDisplay(page, variant) {
+  await press(page, isDesktopForm(variant.form) ? 'toggle-proxy-filters' : 'toggle-options')
+  await page.waitForSelector(byId('proxy-view-switch'), { timeout: 5000 })
+}
+
+async function chooseProxyView(page, variant, view) {
+  await openDisplay(page, variant)
+  await press(page, 'proxy-view-switch', view)
+  if (isDesktopForm(variant.form)) await page.keyboard.press('Escape')
+  else await press(page, 'close-proxy-filters')
+  await settle(page, 400)
 }
 
 async function runSpeedTest(page) {
@@ -989,13 +1019,9 @@ async function checkNodeHover(page, at) {
   return found
 }
 
-/** Columns per window width and density (sidebar open), then names, hover and locating from ···. */
+/** Columns per window width and density (sidebar open), then names, hover and locating the current node. */
 async function checkLongNames(page, variant) {
   const found = []
-  const toggle = async (id) => {
-    await press(page, 'proxies-more-trigger')
-    await press(page, id)
-  }
   const tested = async () => {
     await withStore(page, async (store) => {
       await store.testGroup('节点选择')
@@ -1006,7 +1032,7 @@ async function checkLongNames(page, variant) {
   }
   if (!isDesktopForm(variant.form)) {
     found.push(...await checkNodeNames(page, 'phone list', true))
-    await toggle('toggle-dense')
+    await chooseProxyView(page, variant, 'dense')
     const { columns } = await readNodeCards(page)
     if (columns !== 2) found.push(`long names: phone grid has ${columns} columns instead of 2`)
     found.push(...await checkNodeNames(page, 'phone grid', true))
@@ -1017,7 +1043,7 @@ async function checkLongNames(page, variant) {
     const tile = page.locator(`[data-group-card="节点选择"] [data-node="${name}"]`)
     await tile.scrollIntoViewIfNeeded()
     const reachable = await tile.evaluate((card) =>
-      ['.node-name', '.node-fav', '.delay', '.node-more'].every((selector) => {
+      ['.node-name', '.delay', '.node-more'].every((selector) => {
         const item = card.querySelector(selector)
         if (!item) return false
         const box = item.getBoundingClientRect()
@@ -1026,13 +1052,13 @@ async function checkLongNames(page, variant) {
       }))
     if (!reachable) found.push('long names: cannot reach a tested favourite and its actions in the phone grid')
     await favorite()
-    await toggle('toggle-dense')
+    await chooseProxyView(page, variant, 'card')
     found.push(...await checkNodeNames(page, 'phone list after latency test', true, true))
     return found
   }
   const original = page.viewportSize()
   const density = await page.evaluate(() => document.documentElement.dataset.density ?? '')
-  for (const [width, height] of [[960, 680], [1280, 800], [1920, 1080]]) {
+  for (const [width, height, want] of [[960, 680, 2], [1280, 800, 3], [1440, 900, 4]]) {
     await page.setViewportSize({ width, height })
     await settle(page, 300)
     for (const tier of ['compact', 'standard', 'comfortable']) {
@@ -1040,14 +1066,14 @@ async function checkLongNames(page, variant) {
       await settle(page, 200)
       const { columns } = await readNodeCards(page)
       const at = `${width}px ${tier}`
-      if (width === 1920 ? columns < 3 : columns !== 2) found.push(`long names: ${at}: ${columns} columns`)
+      if (columns !== want) found.push(`long names: ${at}: ${columns} columns instead of ${want}`)
       found.push(...await checkNodeNames(page, at, true))
     }
     found.push(...await checkNodeHover(page, `${width}px`))
     // A windowed grid has to scroll by the new number of columns.
     await withStore(page, (store) => store.selectNode('节点选择', '英国 02'))
     await scrollTop(page)
-    await toggle('locate-active-node')
+    await press(page, 'locate-active-node')
     await settle(page, 700)
     const located = await page.evaluate(() => {
       const box = document.querySelector('[data-group-card="节点选择"] [data-node="英国 02"]')?.getBoundingClientRect()
@@ -1062,9 +1088,9 @@ async function checkLongNames(page, variant) {
     if (value) document.documentElement.dataset.density = value
     else delete document.documentElement.dataset.density
   }, density)
-  await toggle('node-view-list')
+  await chooseProxyView(page, variant, 'list')
   found.push(...await checkNodeNames(page, 'list', false), ...await checkNodeHover(page, 'list'))
-  await toggle('node-view-card')
+  await chooseProxyView(page, variant, 'card')
   await tested()
   return found
 }

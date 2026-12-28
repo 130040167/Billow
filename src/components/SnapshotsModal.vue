@@ -125,13 +125,13 @@ function defaultCheckpointTarget(): string {
 const checkpointForm = ref<HTMLElement | null>(null)
 const noteInput = ref<HTMLInputElement | null>(null)
 const noteChoice = ref(false)
-/** The note is optional: folded until asked for or filled in. */
+/** The note is optional: folded until asked for or kept from before. Emptying it does not take the field away. */
 const noteOpen = computed(() => noteChoice.value || Boolean(checkpointNote.value))
 
 /** The form takes the place of the toolbar, so the focus goes along both ways. */
 async function openCheckpointForm() {
   checkpointError.value = null
-  noteChoice.value = false
+  noteChoice.value = Boolean(checkpointNote.value)
   checkpointTarget.value = defaultCheckpointTarget()
   checkpointOpen.value = true
   await nextTick()
@@ -218,6 +218,17 @@ function triggerLabel(trigger: SnapshotTrigger): string {
 
 function scopeBadgeLabel(meta: SnapshotMeta): string {
   return meta.scope.kind === 'profile' ? meta.scope.profile_name : tr('工作区')
+}
+
+/** The backend's own summaries; anything else is the user's note and stays as written. */
+const WORKSPACE_SUMMARY = /^\d+ 条覆写 · \d+ 条规则( · \d+ 项提供者)?$/
+
+/** What the counts and the scope next to it do not already say. */
+function summaryOf(meta: SnapshotMeta): string {
+  const { scope, summary } = meta
+  if (scope.kind === 'workspace') return WORKSPACE_SUMMARY.test(summary) ? tr(summary) : summary
+  const repeated = summary === scope.profile_name || summary === `${scope.profile_name} · ${meta.proxy_count} 节点`
+  return repeated ? '' : summary
 }
 
 function formatFullTime(ms: number): string {
@@ -541,9 +552,10 @@ async function confirmClear() {
               </span>
             </div>
             <div class="snap-card-meta small muted">
-              <span v-if="meta.summary && meta.summary !== scopeBadgeLabel(meta)" class="ellipsis">{{ meta.summary }}</span>
-              <span v-if="meta.proxy_count > 0">{{ tr('{0} 节点', { 0: meta.proxy_count }) }}</span>
-              <span v-if="meta.rule_count > 0">{{ tr('{0} 规则', { 0: meta.rule_count }) }}</span>
+              <span v-if="summaryOf(meta)" class="ellipsis">{{ summaryOf(meta) }}</span>
+              <!-- For the workspace the backend counts profiles here, not nodes. -->
+              <span v-if="meta.scope.kind === 'profile' && meta.proxy_count > 0">{{ tr('{0} 节点', { 0: meta.proxy_count }) }}</span>
+              <span v-if="meta.rule_count > 0 && !WORKSPACE_SUMMARY.test(meta.summary)">{{ tr('{0} 规则', { 0: meta.rule_count }) }}</span>
               <span class="mono">{{ formatBytes(meta.byte_size) }}</span>
             </div>
           </div>

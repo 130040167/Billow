@@ -163,6 +163,7 @@ const viewItems = computed<MenuItem[]>(() => [
     label: option.label,
     badge: option.count,
     checked: routeFilter.value === option.id,
+    exclusive: true,
     groupLabel: index === 0 ? tr('筛选') : undefined,
     testId: `custom-filter-${option.id}`,
   })),

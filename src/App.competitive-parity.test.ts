@@ -108,7 +108,11 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     expect(body().find('[data-testid="override-bound-order"]').exists()).toBe(false)
 
     // Failure boundary: remote override rejects non-http(s) URLs
-    await body().get('[data-testid="add-remote-override"]').trigger('click')
+    await body().get('[data-testid="add-local-override"]').trigger('click')
+    await flushPromises()
+    const source = body().get('[data-testid="override-item-source"]')
+    expect(source.findAll('button').map((item) => item.text())).toEqual(['本地内容', '远程 URL'])
+    await source.findAll('button')[1]!.trigger('click')
     await flushPromises()
     await body().get('[data-testid="override-item-name"]').setValue('远程 JS 脚本')
     await body().get('[data-testid="override-item-url"]').setValue('ftp://invalid.example/script.js')
@@ -195,7 +199,9 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     expect(body().find('[data-testid="visual-rules-missing-warning"]').exists()).toBe(true)
 
     // Add a preset template and save
-    await body().get('[data-testid="visual-rules-presets-toggle"]').trigger('click')
+    await body().get('[data-testid="visual-rules-more"]').trigger('click')
+    await flushPromises()
+    await body().get('[role="menu"] [data-testid="visual-rules-presets-toggle"]').trigger('click')
     await flushPromises()
     await body().get('[data-testid="visual-rule-preset-lan-direct"]').trigger('click')
     await flushPromises()
@@ -275,7 +281,9 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
 
     // Roll back reversibly (a pre-rollback backup snapshot is created)
     const countBefore = body().findAll('[data-testid^="snapshot-item-"]').length
-    await body().get(`[data-testid="snapshot-rollback-${firstId}"]`).trigger('click')
+    await body().get(`[data-testid="snapshot-more-${firstId}"]`).trigger('click')
+    await flushPromises()
+    await body().get(`[role="menu"] [data-testid="snapshot-rollback-${firstId}"]`).trigger('click')
     await flushPromises()
     await body().get('[data-testid="confirm-rollback-snapshot"]').trigger('click')
     await settle(400)

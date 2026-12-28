@@ -709,7 +709,7 @@ async function resetDns() {
               <div class="inline-field">
                 <input
                   v-model="fakeIpRange6"
-                  class="input sm mono srow-input"
+                  class="input sm mono srow-input wide"
                   spellcheck="false"
                   placeholder="fdfe:dcba:9876::1/64"
                   :aria-label="tr('Fake-IP IPv6 地址段')"

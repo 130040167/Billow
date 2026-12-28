@@ -49,6 +49,24 @@ async function connect(wrapper: Wrapper) {
   await settle(1500)
 }
 
+/** Open a ··· menu and hand back one of its entries. */
+async function menuItem(trigger: string, item: string) {
+  await body().get(`[data-testid="${trigger}"]`).trigger('click')
+  await flushPromises()
+  return body().get(`[role="menu"] [data-testid="${item}"]`)
+}
+
+/** 显示 on the proxies page with its 筛选 section unfolded. */
+async function openProxyFilters(wrapper: Wrapper) {
+  if (!wrapper.find('[data-testid="proxy-filter-drawer"]').exists()) {
+    await wrapper.get('[data-testid="toggle-proxy-filters"]').trigger('click')
+    await flushPromises()
+  }
+  const section = wrapper.get('[data-testid="toggle-filter-section"]')
+  if (section.attributes('aria-expanded') === 'false') await section.trigger('click')
+  await flushPromises()
+}
+
 async function hardwareBack() {
   window.history.back()
   await settle(30)
@@ -108,20 +126,18 @@ describe('Core workflow polish (R1–R2)', () => {
       await settle(1500)
       expect(testGroupSpy).toHaveBeenCalledWith('节点选择')
 
-      // Pick fastest candidate if available (after testGroup delays are populated)
-      const fastestBtn = body().find('[data-testid="node-picker-fastest"]')
-      if (fastestBtn.exists()) {
-        await fastestBtn.trigger('click')
-        await settle(500)
-        expect(selectNodeSpy).toHaveBeenCalled()
-        expect(body().find('[data-testid="home-node-picker"]').exists()).toBe(false)
-      }
+      // 选最快 is in ··· once testGroup delays are populated
+      const fastestBtn = await menuItem('node-picker-more', 'node-picker-fastest')
+      await fastestBtn.trigger('click')
+      await settle(500)
+      expect(selectNodeSpy).toHaveBeenCalled()
+      expect(body().find('[data-testid="home-node-picker"]').exists()).toBe(false)
 
-      // Open from a group-row card and navigate to proxies via footer action
+      // Open from a group-row card and navigate to proxies from ···
       await wrapper.find('[data-testid="groups-card"] [data-group="流媒体"]').trigger('click')
       await flushPromises()
       expect(body().find('[data-testid="home-node-picker"]').attributes('data-group')).toBe('流媒体')
-      await body().find('[data-testid="node-picker-open-proxies"]').trigger('click')
+      await (await menuItem('node-picker-more', 'node-picker-open-proxies')).trigger('click')
       await flushPromises()
       expect(body().find('[data-testid="home-node-picker"]').exists()).toBe(false)
       expect(wrapper.find('.main').attributes('data-page')).toBe('proxies')
@@ -258,8 +274,12 @@ describe('Core workflow polish (R1–R2)', () => {
       await wrapper.find('[data-testid="hero-node-pill"]').trigger('click')
       await flushPromises()
       expect(body().find('[data-testid="home-node-picker"]').exists()).toBe(true)
-      expect(body().find('[data-testid="node-picker-open-proxies"]').attributes('aria-label')).toBe('Open Proxies')
+      expect((await menuItem('node-picker-more', 'node-picker-open-proxies')).text()).toBe('Open Proxies')
 
+      // Back closes the menu first, then the sheet.
+      await hardwareBack()
+      expect(body().find('[role="menu"]').exists()).toBe(false)
+      expect(body().find('[data-testid="home-node-picker"]').exists()).toBe(true)
       await hardwareBack()
       expect(body().find('[data-testid="home-node-picker"]').exists()).toBe(false)
       expect(wrapper.find('.main').attributes('data-page')).toBe('home')
@@ -326,7 +346,7 @@ describe('Core workflow polish (R1–R2)', () => {
   })
 
   describe('Node picker layout (UI/UX R2–R4)', () => {
-    it('marks the current node once, keeps actions in the pinned head, and drops the footer', async () => {
+    it('marks the current node once, keeps every action in the pinned head, and has no summary row or footer', async () => {
       const { wrapper } = await mountApp({}, 390)
       await connect(wrapper)
       await wrapper.find('[data-testid="hero-node-pill"]').trigger('click')
@@ -339,12 +359,14 @@ describe('Core workflow polish (R1–R2)', () => {
       expect(current.find('.option-check').exists()).toBe(false)
       expect(current.find('.node-picker-name').attributes('style') ?? '').not.toContain('line-clamp')
 
-      // Search & test live in the slim sticky head; open-proxies sits in the scrollable summary above it; no footer bar.
+      // Search, test and ··· share the slim sticky head; open-proxies is in ···; no footer bar.
       const head = body().find('[data-testid="node-picker-head"]')
       expect(head.find('.node-picker-toolbar [data-testid="node-picker-search"]').exists()).toBe(true)
       expect(head.find('.node-picker-toolbar [data-testid="node-picker-test"]').exists()).toBe(true)
-      expect(body().find('.node-picker-summary [data-testid="node-picker-open-proxies"]').exists()).toBe(true)
+      expect(head.find('.node-picker-toolbar [data-testid="node-picker-more"]').exists()).toBe(true)
+      expect(body().find('.node-picker-summary').exists()).toBe(false)
       expect(body().find('.modal-foot').exists()).toBe(false)
+      expect((await menuItem('node-picker-more', 'node-picker-open-proxies')).attributes('aria-disabled')).toBeUndefined()
 
       // Match the proxy list. Retain capabilities for hover and assistive technology.
       const meta = current.find('[data-testid="picker-node-meta"]')
@@ -356,7 +378,7 @@ describe('Core workflow polish (R1–R2)', () => {
       expect(body().find('.modal-head p').exists()).toBe(false)
     })
 
-    it('keeps the pinned node, status tags and actions in separate summary slots for a fixed group', async () => {
+    it('says once that a group is fixed, on the pinned node, and offers 恢复自动 apart from the list', async () => {
       const { wrapper } = await mountApp({}, 390)
       await connect(wrapper)
       void storeOf(wrapper).selectNode('自动选择', '德国 02')
@@ -364,19 +386,22 @@ describe('Core workflow polish (R1–R2)', () => {
       await wrapper.find('[data-testid="groups-card"] [data-group="自动选择"]').trigger('click')
       await flushPromises()
 
-      const summary = body().find('.node-picker-summary')
-      const info = summary.find('.node-picker-summary-body')
-      expect(info.text()).toContain('url-test')
-      expect(info.find('[data-testid="node-picker-fixed-tag"]').text()).toBe('已固定')
+      const pinned = body().get('[data-picker-node][aria-current="true"]')
+      expect(pinned.attributes('data-picker-node')).toBe('德国 02')
       // Group kind and pin are facts, not something to act on, so nothing here is badged (R9).
-      expect(body().find('[data-testid="picker-row-fixed"]').text()).toBe('已固定')
+      expect(pinned.get('[data-testid="picker-row-fixed"]').text()).toBe('已固定')
+      expect(body().findAll('[data-testid="picker-row-fixed"]')).toHaveLength(1)
       expect(body().findAll('[data-testid="home-node-picker"] .tag')).toHaveLength(0)
-      expect(info.find('[data-testid="chain-path"]').text()).toContain('德国 02')
-      // Actions sit in their own wrapping group so they never squeeze the chain out.
-      const actions = summary.find('.node-picker-summary-actions')
-      expect(actions.find('[data-testid="node-picker-unfix"]').exists()).toBe(true)
-      expect(actions.find('[data-testid="node-picker-open-proxies"]').exists()).toBe(true)
-      expect(info.find('[data-testid="node-picker-unfix"]').exists()).toBe(false)
+      expect(body().find('.node-picker-summary').exists()).toBe(false)
+      // The one action a fixed group adds sits in the footer; the rest stays in ···.
+      expect(body().find('.modal-foot [data-testid="node-picker-unfix"]').exists()).toBe(true)
+      expect(body().findAll('[data-testid="node-picker-unfix"]')).toHaveLength(1)
+      await (await menuItem('node-picker-more', 'node-picker-open-proxies')).trigger('click')
+      await settle(100)
+      // The strategy and what the pin overrides are spelled out on the proxies page.
+      const card = wrapper.get('[data-group-card="自动选择"]')
+      expect(card.get('[data-testid="group-kind"]').text()).toContain('url-test')
+      expect(card.get('[data-testid="group-strategy"]').text()).toContain('当前已固定为 德国 02')
     })
 
     it('scrolls the active node into view on open without moving focus on touch screens', async () => {
@@ -453,20 +478,25 @@ describe('Core workflow polish (R1–R2)', () => {
       expect(wrapper.find('[data-testid="home-profile-retry"]').exists()).toBe(false)
     })
 
-    it('keeps port copy button on desktop narrow windows while hiding it on Android', async () => {
+    it('copies the terminal proxy command from system proxy settings on narrow desktop windows, not on Android', async () => {
       // Desktop narrow window (compact = true, isAndroid = false)
       const desktopNarrow = await mountApp({ platform: 'desktop' }, 640)
       await connect(desktopNarrow.wrapper)
-      const portBtn = desktopNarrow.wrapper.find('[data-testid="copy-proxy-cmd"]')
-      expect(portBtn.exists()).toBe(true)
-      await portBtn.trigger('click')
+      // Home no longer repeats the port (R2).
+      expect(desktopNarrow.wrapper.find('[data-testid="copy-proxy-cmd"]').exists()).toBe(false)
+      storeOf(desktopNarrow.wrapper).openSettings('proxy')
+      await settle(100)
+      await desktopNarrow.wrapper.get('[data-setting="copy-proxy-env"] button').trigger('click')
       await flushPromises()
-      expect(portBtn.classes()).toContain('copied')
+      expect(desktopNarrow.wrapper.find('.toasts').text()).toContain('已复制')
 
       // Android phone (compact = true, isAndroid = true)
       const androidPhone = await mountApp({ platform: 'android' }, 390)
       await connect(androidPhone.wrapper)
       expect(androidPhone.wrapper.find('[data-testid="copy-proxy-cmd"]').exists()).toBe(false)
+      storeOf(androidPhone.wrapper).openSettings('proxy')
+      await settle(100)
+      expect(androidPhone.wrapper.find('[data-setting="copy-proxy-env"]').exists()).toBe(false)
     })
 
     it('reveals and hides connected hero sections cleanly across connect/disconnect', async () => {
@@ -616,8 +646,7 @@ describe('Core workflow polish (R3–R4)', () => {
       store.snapshot.value = makeSnapshotWithFailures(false)
       await flushPromises()
 
-      await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
-      await flushPromises()
+      await openProxyFilters(wrapper)
       const hideChip = () => wrapper.find('[data-testid="hide-failed-nodes"]')
       expect(hideChip().exists()).toBe(true)
       expect(hideChip().attributes('aria-pressed')).toBe('false')
@@ -661,10 +690,7 @@ describe('Core workflow polish (R3–R4)', () => {
       await flushPromises()
       await openPage(wrapper, 'home')
       await openPage(wrapper, 'proxies')
-      if (!hideChip().exists()) {
-        await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
-        await flushPromises()
-      }
+      await openProxyFilters(wrapper)
       expect(hideChip().attributes('aria-pressed')).toBe('true')
 
       // Search for a timed-out node while hideFailed is active -> empty state with one-click reset
@@ -1239,6 +1265,7 @@ describe('T3: Home takeover, profile sheet search/refresh, group pinning & NodeP
     await wrapper.find('[data-testid="hero-node-pill"]').trigger('click')
     await flushPromises()
 
+    await body().get('[data-testid="node-picker-filter-toggle"]').trigger('click')
     // Switch to delay sort -> 日本 01 (42ms) sorts ahead of 香港 01 (180ms), persisted to localStorage
     await body().find('[data-testid="node-picker-sort"] [data-value="delay"]').trigger('click')
     await flushPromises()
@@ -1344,11 +1371,8 @@ describe('T3: Home takeover, profile sheet search/refresh, group pinning & NodeP
       })),
     }
     await flushPromises()
-    expect(wrapper.find('[data-testid="proxies-more-failed-badge"]').text()).toBe('1')
-    await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
-    await flushPromises()
-    const retestBtn = wrapper.find('[data-testid="retest-failed"]')
-    expect(retestBtn.exists()).toBe(true)
+    const retestBtn = await menuItem('proxies-more-trigger', 'retest-failed')
+    expect(retestBtn.get('.menu-badge').text()).toBe('1')
     await retestBtn.trigger('click')
     await settle(800)
     expect(retestFailedSpy).toHaveBeenCalledTimes(1)

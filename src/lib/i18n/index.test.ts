@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { locale, applyLocale, normalizeLanguage, normalizeLocale, resolveLanguage, t, tr, translate } from './index'
@@ -7,10 +7,10 @@ import { UI_EN } from './ui-en'
 import { ZH_CN } from './zh-CN'
 
 function sourceFiles(dir: string): string[] {
-  return readdirSync(dir).flatMap((name) => {
-    const full = join(dir, name)
-    if (statSync(full).isDirectory()) return name === 'i18n' ? [] : sourceFiles(full)
-    if (!/\.(ts|vue)$/.test(name) || name.endsWith('.test.ts')) return []
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) return entry.name === 'i18n' ? [] : sourceFiles(full)
+    if (!/\.(ts|vue)$/.test(entry.name) || entry.name.endsWith('.test.ts')) return []
     return [full]
   })
 }

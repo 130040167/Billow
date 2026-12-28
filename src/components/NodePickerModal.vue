@@ -374,11 +374,19 @@ const displayTitle = computed(() =>
   activeFilters.value.length ? tr('显示选项，已筛选：{0}', { 0: activeFilters.value.join('、') }) : tr('显示选项'),
 )
 
+const filterToggle = ref<HTMLButtonElement | null>(null)
+
 function clearFilters() {
   activeProtocol.value = null
   activeRegion.value = null
   favoritesOnly.value = false
   hideFailed.value = false
+}
+
+/** The button leaves with the filters it clears; the one beside it keeps the focus. */
+function clearActiveFilters() {
+  clearFilters()
+  filterToggle.value?.focus({ preventScroll: true })
 }
 
 function resetFilters() {
@@ -976,6 +984,7 @@ function onSearchKeydown(event: KeyboardEvent) {
 
           <div class="node-picker-display" :class="{ filtered: activeFilters.length > 0 }">
             <button
+              ref="filterToggle"
               type="button"
               class="icon-btn node-picker-touch"
               :class="{ active: filtersOpen }"
@@ -995,7 +1004,7 @@ function onSearchKeydown(event: KeyboardEvent) {
               :aria-label="tr('清除筛选：{0}', { 0: activeFilters.join('、') })"
               :title="tr('清除筛选：{0}', { 0: activeFilters.join('、') })"
               data-testid="node-picker-clear-active"
-              @click="clearFilters"
+              @click="clearActiveFilters"
             >
               <span class="picker-number">{{ activeFilters.length }}</span>
               <Icon name="x" :size="13" />
@@ -1559,7 +1568,7 @@ function onSearchKeydown(event: KeyboardEvent) {
 }
 
 :global(.compact .node-picker-chip) {
-  height: 40px;
+  height: var(--touch-min);
   padding: 0 12px;
 }
 

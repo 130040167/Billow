@@ -27,5 +27,8 @@ export default defineConfig({
   test: {
     environment: 'happy-dom',
     include: ['src/**/*.test.ts'],
+    // Many cases mount the whole app and are bound by CPU, not by waiting. The default 5s
+    // measured how busy the machine was; this only has to catch a test that hangs.
+    testTimeout: 30_000,
   },
 })

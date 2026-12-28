@@ -722,6 +722,8 @@ export function createStore(backend: Backend) {
   let toastId = 0
   let pollTimer: ReturnType<typeof setTimeout> | null = null
   let pollingSession: number | null = null
+  /** Counts snapshots delivered by actions; a poll asked before one of them would bring the old state back. */
+  let actionSnapshots = 0
   let stopped = false
   let generation = 0
   let starting: Promise<void> | null = null
@@ -2085,7 +2087,10 @@ export function createStore(backend: Backend) {
     const task = queue.then(async () => {
       try {
         const result = await action()
-        if (result && typeof result === 'object' && 'profiles' in (result as object)) apply(result as unknown as Snapshot)
+        if (result && typeof result === 'object' && 'profiles' in (result as object)) {
+          actionSnapshots += 1
+          apply(result as unknown as Snapshot)
+        }
         return result
       } catch (error) {
         console.error(error)
@@ -2240,6 +2245,7 @@ export function createStore(backend: Backend) {
       const result = await action()
       if (stopped || epoch !== testEpoch) return undefined
       if (testProfileId !== null && result.active_id !== testProfileId) return undefined
+      actionSnapshots += 1
       apply(result)
       const changed = newFailure(before, result)
       if (changed) {
@@ -2578,6 +2584,7 @@ export function createStore(backend: Backend) {
     const connectionSession = connectionSessionId.value
     if (pollingSession !== session && (watchConnections || !hasBlockingBusy())) {
       pollingSession = session
+      const asked = actionSnapshots
       try {
         const current = nativeSnapshot.value
         const connectionDetails = page.value === 'connections'
@@ -2590,7 +2597,9 @@ export function createStore(backend: Backend) {
           || (previousEngine?.engineVersion ?? null) !== next.engine_version)
         const iosRows = needsIosRows ? await backend.iosEngines().catch(() => null) : null
         if (!isCurrent(session) || !isVisible() || (pollAgain && source !== 'confirmation')) return
-        if (!hasBlockingBusy()) {
+        if (asked !== actionSnapshots) {
+          // An action answered first with a newer snapshot; the next poll picks up from there.
+        } else if (!hasBlockingBusy()) {
           apply(next)
           if (iosRows) iosEngines.value = iosRows
         } else if (watchConnections && connectionSession === connectionSessionId.value) {

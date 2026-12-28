@@ -422,6 +422,8 @@ function toggleColVisible(id: ToggleableConnColId) {
 function resetVisibleCols() {
   for (const id of TOGGLEABLE_COL_ORDER) visibleCols[id] = DEFAULT_VISIBLE_COLS[id]
   writeVisibleCols({ ...visibleCols })
+  // The button leaves with the custom columns; focus stays in the popover so Escape still closes it.
+  columnsPopover.value?.querySelector<HTMLElement>('input')?.focus({ preventScroll: true })
 }
 
 const hasCustomVisibleCols = computed(() =>
@@ -2747,6 +2749,7 @@ const sortMenuItem = computed<MenuItem>(() => {
       id: `sort:${item.id}`,
       label: labelOf(item),
       checked: item.id === key,
+      exclusive: true,
       badge: item.id === key ? arrow : undefined,
       testId: `connection-sort-option-${item.id}`,
     })),

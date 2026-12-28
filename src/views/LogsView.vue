@@ -370,6 +370,7 @@ const kernelLevelItem = computed<MenuItem>(() => ({
     id: `${KERNEL_LEVEL_PREFIX}${level}`,
     label: RUNTIME_LEVEL_LABELS[level](),
     checked: level === kernelLogLevel.value,
+    exclusive: true,
     testId: `runtime-log-level-${level}`,
   })),
 }))
@@ -382,7 +383,7 @@ const moreItems = computed<MenuItem[]>(() => idleEmpty.value && !isFiltered.valu
   kernelLevelItem.value,
   {
     id: 'wrap',
-    label: wrap.value ? tr('关闭自动换行') : tr('开启自动换行'),
+    label: tr('自动换行'),
     icon: 'list',
     checked: wrap.value,
   },

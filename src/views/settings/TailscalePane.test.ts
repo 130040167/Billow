@@ -5,6 +5,7 @@ import { createDemoBackend } from '../../lib/demo'
 import { looksLikeCustomNodeInput } from '../../lib/links'
 import { searchSettings } from '../../lib/settings/catalog'
 import { createStore, STORE } from '../../lib/store'
+import { holdState } from '../../lib/testing'
 import { normalizeParseNodesResult, normalizeSnapshot } from '../../lib/types'
 import { WEB_SESSION } from '../../lib/webSession'
 import TailscalePane from './TailscalePane.vue'
@@ -84,8 +85,8 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
   })
 
   it('shows macOS Packet Tunnel guidance without coexistence submit controls', async () => {
-    const { store, wrapper } = await setup('macos', false, 'client')
-    store.snapshot.value = { ...store.snapshot.value, packet_tunnel: true }
+    const { backend, store, wrapper } = await setup('macos', false, 'client')
+    holdState(backend, store, { packet_tunnel: true })
     await flushPromises()
     expect(wrapper.get('[data-testid="tailscale-platform-guide"]').text()).toContain('macOS 系统 VPN')
     expect(wrapper.find('[data-testid="tailscale-apply"]').exists()).toBe(false)
@@ -141,7 +142,7 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
   })
 
   it('respects backend conflict_with_bypass for non-overlapping custom routes and preserves inactive_node_missing fix banner when another node conflicts', async () => {
-    const { wrapper, store } = await setupRustOnline(false, true)
+    const { backend, wrapper, store } = await setupRustOnline(false, true)
     await store.saveSettings({
       system_proxy: { ...store.snapshot.value.settings.system_proxy, tailscale_bypass: '100.80.0.1' },
       tailscale_routing: {
@@ -156,8 +157,7 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
     await flushPromises()
 
     // Simulate backend confirming non-overlapping custom route (conflict_with_bypass: false).
-    store.snapshot.value = {
-      ...store.snapshot.value,
+    holdState(backend, store, {
       tailscale_routing_state: {
         status: 'active',
         runtime_node_name: 'Office',
@@ -167,14 +167,13 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
         injected_rules: ['IP-CIDR,10.20.0.0/24,Office,no-resolve'],
         injected_dns_policies: [],
       },
-    }
+    })
     await flushPromises()
     expect(wrapper.find('[data-testid="tailscale-conflict-banner"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="tailscale-routing-status"]').text()).toContain('托管分流已生效')
 
     // Simulate bound node disabled (status=inactive_node_missing, injected_rules=[]) while another active node overlaps (conflict_with_bypass=true).
-    store.snapshot.value = {
-      ...store.snapshot.value,
+    holdState(backend, store, {
       tailscale_routing_state: {
         status: 'inactive_node_missing',
         runtime_node_name: null,
@@ -184,7 +183,7 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
         injected_rules: [],
         injected_dns_policies: [],
       },
-    }
+    })
     await flushPromises()
     expect(wrapper.find('[data-testid="tailscale-conflict-banner"]').exists()).toBe(true)
     const banner = wrapper.get('[data-testid="tailscale-routing-status"]')

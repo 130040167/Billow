@@ -7,6 +7,7 @@ import UwpLoopbackDialog from '../components/UwpLoopbackDialog.vue'
 import { createDemoBackend } from '../lib/demo'
 import { entryById } from '../lib/settings/catalog'
 import { createStore, STORE } from '../lib/store'
+import { holdState } from '../lib/testing'
 import { WEB_SESSION } from '../lib/webSession'
 import SettingsView from './SettingsView.vue'
 
@@ -368,12 +369,14 @@ describe('SettingsView & panes (T7)', () => {
       // Kernel memory left Home for this page and shows only while a connected kernel reports it.
       expect(wrapper.find('[data-testid="kernel-memory"]').exists()).toBe(false)
       const idle = store.snapshot.value
-      store.snapshot.value = { ...idle, connected: true, kernel_running: true, kernel_memory: 128 * 1024 * 1024 }
+      const disconnect = holdState(backend, store, { connected: true, kernel_running: true, kernel_memory: 128 * 1024 * 1024 })
       await flushPromises()
       expect(wrapper.get('[data-testid="kernel-memory"]').text()).toContain('128')
-      store.snapshot.value = { ...store.snapshot.value, kernel_memory: null }
+      const forget = holdState(backend, store, { kernel_memory: null })
       await flushPromises()
       expect(wrapper.find('[data-testid="kernel-memory"]').exists()).toBe(false)
+      forget()
+      disconnect()
       store.snapshot.value = idle
 
       // Picking a concrete log level uses setRuntimeLogLevel for live hot-switching.
@@ -630,8 +633,9 @@ describe('SettingsView & panes (T7)', () => {
     const iosBackend = createDemoBackend({ os: 'ios' })
     const iosApp = await iosBackend.appInfo()
     iosBackend.appInfo = async () => ({ ...iosApp, platform: 'ios', edition: null })
+    let iosConnected = false
     iosBackend.iosEngines = async () => [
-      { engine: 'mihomo', installed: true, connected: false, version: 'v1', engineVersion: null, lastError: null },
+      { engine: 'mihomo', installed: true, connected: iosConnected, version: 'v1', engineVersion: null, lastError: null },
       { engine: 'rust', installed: true, connected: false, version: 'v1', engineVersion: null, lastError: null },
     ]
     const iosStore = createStore(iosBackend)
@@ -652,6 +656,7 @@ describe('SettingsView & panes (T7)', () => {
       expect(iosCard.findAll('.srow-title').map((el) => el.text())).not.toContain('Rust')
       expect(iosCard.find('[data-testid="ios-connect"]').exists()).toBe(true)
       expect(iosCard.find('[data-testid="ios-disconnect"]').exists()).toBe(false)
+      iosConnected = true
       iosStore.iosEngines.value[0]!.connected = true
       await flushPromises()
       expect(iosCard.find('[data-testid="ios-connect"]').exists()).toBe(false)
@@ -2057,7 +2062,8 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
       expect(wrapper.get('[data-testid="pane-status-tailscale"]').text()).toBe('规则冲突')
       // On non-coexistence-editable packet_tunnel builds, the pill shows the real node stage instead of 已配置.
-      store.snapshot.value = { ...store.snapshot.value, packet_tunnel: true }
+      // The one-second poll reads the backend, so the build type has to come from there too.
+      const leaveTunnelBuild = holdState(backend, store, { packet_tunnel: true })
       await flushPromises()
       // The open pane already displays the node stage. The tab shows it again when navigating away.
       expect(wrapper.find('[data-testid="pane-status-tailscale"]').exists()).toBe(false)
@@ -2066,6 +2072,7 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
       expect(wrapper.get('[data-testid="pane-status-tailscale"]').text()).not.toBe('规则冲突')
       expect(wrapper.get('[data-testid="pane-status-tailscale"]').text()).not.toBe('已配置')
+      leaveTunnelBuild()
       store.snapshot.value = { ...store.snapshot.value, packet_tunnel: false }
       await flushPromises()
 

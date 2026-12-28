@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDemoBackend } from '../../lib/demo'
 import { createStore, STORE } from '../../lib/store'
+import { holdState } from '../../lib/testing'
 import { WEB_SESSION } from '../../lib/webSession'
 import TailscaleGuide from './TailscaleGuide.vue'
 
@@ -31,7 +32,7 @@ async function setup(os = 'macos', server = false) {
     wrapper.unmount()
     store.stop()
   })
-  return { store, wrapper }
+  return { backend, store, wrapper }
 }
 
 describe('TailscaleGuide lightweight NetworkPane entry (R1)', () => {
@@ -57,7 +58,7 @@ describe('TailscaleGuide lightweight NetworkPane entry (R1)', () => {
   })
 
   it('reflects live status for coexistence rules and online Rust nodes', async () => {
-    const { store, wrapper } = await setup('macos')
+    const { backend, store, wrapper } = await setup('macos')
     await store.saveSettings({
       system_proxy: { ...store.snapshot.value.settings.system_proxy, tailscale_bypass: '100.80.12.34' },
     })
@@ -70,7 +71,7 @@ describe('TailscaleGuide lightweight NetworkPane entry (R1)', () => {
     })
     await store.importCustomNodes('name: Office\ntype: tailscale\nhostname: billow\nudp: true')
     await store.setEngine('rust')
-    store.snapshot.value = { ...store.snapshot.value, running_engine: 'rust', kernel_running: true }
+    holdState(backend, store, { running_engine: 'rust', kernel_running: true })
     // Status cache empty right after a kernel start: unknown, never a false 未授权.
     store.tailscaleStatuses.value = {}
     await flushPromises()

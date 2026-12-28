@@ -1252,8 +1252,8 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
 
   const hoursAgo = (h: number) => new Date(Date.now() - h * 3600_000).toISOString()
   const providerRows: ProviderRow[] = [
-    { name: '机场订阅', kind: 'proxy', vehicle: 'HTTP', behavior: '', format: '', count: 19, updated_at: hoursAgo(5), used: 86 * 1024 ** 3, total: 200 * 1024 ** 3, expire: null },
-    { name: '自建节点', kind: 'proxy', vehicle: 'File', behavior: '', format: '', count: 3, updated_at: hoursAgo(80), used: null, total: null, expire: null },
+    { name: options.latin ? 'Airport' : '机场订阅', kind: 'proxy', vehicle: 'HTTP', behavior: '', format: '', count: 19, updated_at: hoursAgo(5), used: 86 * 1024 ** 3, total: 200 * 1024 ** 3, expire: null },
+    { name: options.latin ? 'Own nodes' : '自建节点', kind: 'proxy', vehicle: 'File', behavior: '', format: '', count: 3, updated_at: hoursAgo(80), used: null, total: null, expire: null },
     { name: 'cn-domains', kind: 'rule', vehicle: 'HTTP', behavior: 'Domain', format: 'MrsRule', count: 112480, updated_at: hoursAgo(20), used: null, total: null, expire: null },
     { name: 'telegram', kind: 'rule', vehicle: 'HTTP', behavior: 'IPCIDR', format: 'YamlRule', count: 18, updated_at: hoursAgo(20), used: null, total: null, expire: null },
     { name: 'private', kind: 'rule', vehicle: 'Inline', behavior: 'Classical', format: '', count: 6, updated_at: hoursAgo(20), used: null, total: null, expire: null },
@@ -2277,7 +2277,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       byte_size: new TextEncoder().encode(text).length,
       proxy_count: names.length,
       rule_count: state.visual_rules.rules.length,
-      summary: trimmedNote || `${overrideItems.length} 份覆写 · ${state.visual_rules.rules.length} 条规则`,
+      summary: trimmedNote || `${overrideItems.length} 条覆写 · ${state.visual_rules.rules.length} 条规则`,
     }
     demoSnapshots.unshift({
       meta,

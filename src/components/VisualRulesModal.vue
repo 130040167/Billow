@@ -616,6 +616,7 @@ async function togglePreview() {
 
 /** What is needed less often than adding and searching. */
 const moreOpen = ref(false)
+const moreTrigger = ref<HTMLButtonElement | null>(null)
 const moreItems = computed<MenuItem[]>(() => [
   { id: 'batch', label: tr('批量导入'), testId: 'visual-rules-batch-toggle' },
   { id: 'presets', label: tr('常用模板'), testId: 'visual-rules-presets-toggle' },
@@ -1045,7 +1046,13 @@ function toggleSelectionMode() {
   selectionMode.value = !selectionMode.value
   if (!selectionMode.value) {
     selectedIds.value = new Set()
+    focusMoreButton()
   }
+}
+
+/** The bulk bar holds the focused button and leaves with it; ··· is where the mode was turned on. */
+function focusMoreButton() {
+  void nextTick(() => moreTrigger.value?.focus({ preventScroll: true }))
 }
 
 function toggleRuleSelected(ruleId: string, checked: boolean) {
@@ -1465,6 +1472,7 @@ async function saveAll() {
           </template>
           <div v-else class="menu-anchor">
             <button
+              ref="moreTrigger"
               type="button"
               class="icon-btn sm menu-trigger"
               :aria-label="tr('更多操作')"
