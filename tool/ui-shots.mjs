@@ -478,21 +478,27 @@ async function auditLayout(page) {
   })
 }
 
+async function isWideShell(page) {
+  return page.evaluate(() => !document.querySelector('.shell.compact'))
+}
+
 async function goToolPage(page, variant, target) {
+  const wide = await isWideShell(page)
   await withStore(
     page,
     (store, { desktop, next }) => {
       if (!desktop) store.settingsTab.value = 'tools'
       store.go(next)
     },
-    { desktop: isDesktopForm(variant.form), next: target },
+    { desktop: wide, next: target },
   )
   await settle(page, 600)
 }
 
-/** Diagnostics: its own page on desktop, Settings → 诊断工具 on phones. */
-async function openTools(page, variant) {
-  await withStore(page, (store, desktop) => (desktop ? store.go('diagnostics') : store.openSettings('tools')), isDesktopForm(variant.form))
+/** Diagnostics: its own page on wide/desktop & landscape tablet shells, Settings → 诊断工具 on compact phones. */
+async function openTools(page) {
+  const wide = await isWideShell(page)
+  await withStore(page, (store, desktop) => (desktop ? store.go('diagnostics') : store.openSettings('tools')), wide)
   await page.waitForSelector('[data-testid="tool-grid"]', { timeout: 5000 })
 }
 
@@ -557,7 +563,7 @@ const SCREEN_ACTIONS = {
   'proxies-display': async (page, variant) => {
     await withStore(page, (store) => store.go('proxies'))
     await openDisplay(page, variant)
-    if (isDesktopForm(variant.form) && !(await page.$('#proxy-display-filters'))) await press(page, 'toggle-filter-section')
+    if ((await isWideShell(page)) && !(await page.$('#proxy-display-filters'))) await press(page, 'toggle-filter-section')
   },
   'proxies-menu': async (page) => {
     await withStore(page, (store) => store.go('proxies'))
@@ -717,15 +723,15 @@ async function press(page, id, value) {
 }
 
 /** 显示 on the proxies page: a popover on desktop, a sheet on phones. */
-async function openDisplay(page, variant) {
-  await press(page, isDesktopForm(variant.form) ? 'toggle-proxy-filters' : 'toggle-options')
+async function openDisplay(page) {
+  await press(page, (await isWideShell(page)) ? 'toggle-proxy-filters' : 'toggle-options')
   await page.waitForSelector(byId('proxy-view-switch'), { timeout: 5000 })
 }
 
-async function chooseProxyView(page, variant, view) {
-  await openDisplay(page, variant)
+async function chooseProxyView(page, _variant, view) {
+  await openDisplay(page)
   await press(page, 'proxy-view-switch', view)
-  if (isDesktopForm(variant.form)) await page.keyboard.press('Escape')
+  if (await isWideShell(page)) await page.keyboard.press('Escape')
   else await press(page, 'close-proxy-filters')
   await settle(page, 400)
 }
@@ -995,13 +1001,18 @@ async function checkNodeHover(page, at) {
     })
     return { boxes: JSON.stringify(boxes), buttons }
   }, name)
-  const usable = ({ buttons }) => buttons.length === 2 && buttons.every((button) => button.opacity === 1 && button.hit) && buttons[0].right <= buttons[1].left + 0.5
+  const touch = await page.evaluate(() => Boolean(document.querySelector('.page.proxies.touch-device')))
+  const usable = ({ buttons }) => buttons.length === 2 && buttons.every((button) => (touch ? button.opacity > 0.5 : button.opacity === 1) && button.hit) && buttons[0].right <= buttons[1].left + 0.5
   for (const name of names) {
     const card = page.locator(`[data-group-card="节点选择"] [data-node="${name}"]`)
     await card.scrollIntoViewIfNeeded()
     await page.mouse.move(2, 2)
     await settle(page, 200)
     const idle = await state(name)
+    if (touch) {
+      if (!usable(idle)) found.push(`long names: ${at}: touch device buttons of "${name}" not reachable without hover ${JSON.stringify(idle.buttons)}`)
+      continue
+    }
     if (idle.buttons.some((button) => button.opacity > 0)) found.push(`long names: ${at}: buttons of "${name}" show without hover`)
     await card.hover({ position: { x: 60, y: 20 } })
     await settle(page, 250)
@@ -1031,7 +1042,7 @@ async function checkLongNames(page, variant) {
     await settle(page, 300)
     found.push(...await checkNodeNames(page, 'after latency test', true, true))
   }
-  if (!isDesktopForm(variant.form)) {
+  if (!(await isWideShell(page))) {
     found.push(...await checkNodeNames(page, 'phone list', true))
     await chooseProxyView(page, variant, 'dense')
     const { columns } = await readNodeCards(page)

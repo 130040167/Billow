@@ -316,16 +316,19 @@ function goBack() {
     const target = previous ?? (showBack.value ? 'settings' : null)
     if (target === null) return
     const index = pageStack.map((step) => step.page).lastIndexOf(target)
-    const [step] = pageStack.splice(index < 0 ? 0 : index)
-    restoreStep(index >= 0 && step ? step : { page: target })
+    const step = index >= 0 ? pageStack[index] : undefined
+    restoreStep(step ?? { page: target }, () => {
+      pageStack.splice(index < 0 ? 0 : index)
+    })
     return
   }
   if (historyReady && previous != null && guardActive && layerDepth() === 0) {
     window.history.back()
     return
   }
-  const step = previous != null && pageStack.at(-1)?.page === previous ? pageStack.pop()! : { page: previous ?? 'settings' }
-  restoreStep(step)
+  const top = pageStack.at(-1)
+  const matchTop = previous != null && top?.page === previous
+  restoreStep(matchTop ? top! : { page: previous ?? 'settings' }, matchTop ? () => { pageStack.pop() } : undefined)
 }
 provide('connectionBack', goBack)
 provide('ruleBack', goBack)
@@ -839,14 +842,18 @@ function fitLayout(step: BackStep): BackStep {
   return step
 }
 
-/** Go to an earlier step without recording it as a new one. */
-function restoreStep(step: BackStep) {
+/** Go to an earlier step without recording it as a new one; commit stack & tab only after leave guards allow it. */
+function restoreStep(step: BackStep, commitStack?: () => void) {
   const { page, tab = store.settingsTab.value } = fitLayout(step)
-  // An unchanged location triggers no watcher, so the flag would swallow the next real step.
-  ignoreHistory = page !== store.page.value || tab !== store.settingsTab.value
-  store.settingsTab.value = tab
-  store.go(page)
-  backStep.value = pageStack.at(-1) ?? null
+  store.go(page, undefined, {
+    onCommit() {
+      commitStack?.()
+      // An unchanged location triggers no watcher, so the flag would swallow the next real step.
+      ignoreHistory = page !== store.page.value || tab !== store.settingsTab.value
+      store.settingsTab.value = tab
+      backStep.value = pageStack.at(-1) ?? null
+    },
+  })
 }
 
 /**
@@ -982,9 +989,11 @@ function onPopState() {
     dismissTopLayer()
     return
   }
-  const previous = pageStack.pop()
+  const previous = pageStack.at(-1)
   if (previous) {
-    restoreStep(previous)
+    restoreStep(previous, () => {
+      pageStack.pop()
+    })
     if (pageStack.length > 0 || layerDepth() > 0) ensureGuard()
     return
   }

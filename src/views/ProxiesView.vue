@@ -4367,10 +4367,10 @@ onBeforeUnmount(() => {
 /* Give the single-line title the full card width. The provider, protocol and
    controls share a second line so latency changes cannot shift the name. */
 .page.proxies .nodes.stacked .node {
-  --node-tools: 20px;
+  --node-tools: 19px;
   align-items: flex-end;
   border-radius: var(--radius-control);
-  padding: 0 12px 7px;
+  padding: 0 12px 5px;
 }
 .page.proxies .nodes.stacked .node-select {
   justify-content: flex-end;
@@ -4389,11 +4389,12 @@ onBeforeUnmount(() => {
 .page.proxies .nodes.stacked .node-name {
   position: absolute;
   inset-inline: 12px;
-  top: 33%;
+  top: 29%;
   transform: translateY(-50%);
   align-items: center;
   font-size: var(--type-body);
   font-weight: 500;
+  line-height: 1.25;
 }
 .page.proxies .nodes.stacked .node.selected .node-name {
   font-weight: 610;
