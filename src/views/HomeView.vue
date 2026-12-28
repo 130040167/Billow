@@ -1359,10 +1359,9 @@ function toggleTunTile() {
                       <span>{{ profile.name }}</span>
                       <Icon name="chevron-down" :size="14" />
                     </button>
-                    <template v-else-if="hasQuota">
-                      {{ tr('订阅用量') }}<span class="sr-only"> · {{ profile.name }}</span>
+                    <template v-else>
+                      {{ hasQuota ? tr('订阅用量') : tr('当前配置') }}<span class="sr-only"> · {{ profile.name }}</span>
                     </template>
-                    <template v-else>{{ profile.name }}</template>
                   </h2>
                   <span class="home-row-trailing">
                     <button

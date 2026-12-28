@@ -1599,4 +1599,28 @@ describe('HomeView R2 upgrades: live connections, session totals, quick retest a
     expect(mobile.wrapper.find('[data-testid="mobile-profile-trigger"]').exists()).toBe(true)
     expect(mobile.wrapper.find('[data-testid="home-profile-switch"]').exists()).toBe(false)
   })
+
+  it('names the profile once on phones, also when it reports no usage', async () => {
+    const { wrapper, store } = await mountHome({}, true)
+    const name = store.snapshot.value.profiles.find((item) => item.current)!.name
+    const title = () => wrapper.get('[data-testid="profile-card"] h2')
+    const visibleTitle = () => {
+      const copy = title().element.cloneNode(true) as HTMLElement
+      copy.querySelectorAll('.sr-only').forEach((node) => node.remove())
+      return copy.textContent!.trim()
+    }
+    expect(wrapper.get('[data-testid="mobile-profile-trigger"]').text()).toContain(name)
+    expect(visibleTitle()).toBe('订阅用量')
+
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      profiles: store.snapshot.value.profiles.map((item) =>
+        item.current ? { ...item, kind: 'local', used: null, total: null, expire: null } : item,
+      ),
+    }
+    await flushPromises()
+    expect(visibleTitle()).toBe('当前配置')
+    // Screen readers still hear which profile the card is about.
+    expect(title().text()).toContain(name)
+  })
 })
