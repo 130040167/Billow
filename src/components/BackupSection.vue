@@ -2611,6 +2611,7 @@ function backupTitle(item: RemoteBackup): string {
   display: block;
 }
 .backup-edit {
+  z-index: 1;
   margin: -8px -8px -6px 0;
   color: var(--accent);
 }

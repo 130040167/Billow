@@ -172,7 +172,9 @@ const isSingleLevel = (level: LogLevel) =>
 
 /** Phones fold the levels behind one button, as the rules page does. */
 const filtersOpen = ref(false)
-const activeLevels = computed(() => filterOptions.value.filter((option) => option.id !== 'all' && isFilterOptionActive(option.id)))
+const activeLevels = computed(() => filterOptions.value.filter(({ id }) =>
+  // The combined filter lights up both of its levels; name it once.
+  isIssuesPreset.value ? id === 'issues' : id !== 'all' && isFilterOptionActive(id)))
 
 function isFilterOptionActive(id: Filter): boolean {
   if (id === 'all') return isAllLevels.value

@@ -4723,8 +4723,8 @@ html[data-keyboard] .toasts {
   width: 38px;
   height: 4.5px;
 }
-:root[data-platform='android'] .compact .btn:not(.icon-only):not(.sm),
-:root[data-platform='android'] .compact :is(.field input, .field select, .input, .input-group input) {
+:root[data-platform='android'].compact .btn:not(.icon-only):not(.sm),
+:root[data-platform='android'].compact :is(.field input, .field select, .input, .input-group input) {
   min-height: 44px;
 }
 :root[data-platform='windows'] .caption-btn {
@@ -4735,6 +4735,30 @@ html[data-keyboard] .toasts {
 }
 :root[data-platform='linux'] .sidebar {
   padding-top: 14px;
+}
+
+/* ───────────── 14c. Touch targets on phones ───────────── */
+/* Small controls keep their size; a transparent area around them answers taps up to 44px.
+   No specificity, so a component with its own position or tap area wins. */
+:where(.compact) :where(.btn, .icon-btn, .link-btn, .chip-btn, summary) {
+  position: relative;
+}
+:where(.compact) :where(.btn, .icon-btn, .link-btn, .chip-btn, summary)::after {
+  content: '';
+  position: absolute;
+  inset: min(0px, calc((100% - var(--touch-min)) / 2)) 0;
+}
+:where(.compact) :where(.icon-btn)::after {
+  inset: min(0px, calc((100% - var(--touch-min)) / 2));
+}
+.compact .palette-search {
+  padding-block: 8px;
+}
+.compact .palette-search input {
+  height: var(--touch-min);
+}
+.compact .palette-option {
+  min-height: var(--touch-min);
 }
 
 /* ───────────── 15. Keyframes & Reduced Motion ───────────── */

@@ -908,10 +908,16 @@ html[data-col-resizing] * {
   .conn-rule-write {
     justify-self: start;
   }
+  .conn-detail-grid {
+    row-gap: 2px;
+  }
+  .conn-detail-grid .detail-val-row {
+    min-height: var(--touch-min);
+  }
   .detail-val-row .detail-copy-inline {
     width: 36px;
     height: 36px;
-    margin: -6px 0;
+    margin: 0;
   }
 }
 

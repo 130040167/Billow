@@ -595,6 +595,7 @@
   outline-offset: 1px;
 }
 .compact .home-live-link {
+  position: relative;
   min-height: var(--touch-min);
   margin-block: -8px;
 }

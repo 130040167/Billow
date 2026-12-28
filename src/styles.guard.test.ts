@@ -725,6 +725,16 @@ describe('restrained surfaces (R7, R9)', () => {
     expect(rule('.field input:focus,\n.field select:focus,\n.input:focus,\n.age-input:focus')).toContain('box-shadow: 0 0 0 3px var(--accent-soft)')
   })
 
+  it('gives small controls a 44px tap area on phones, in pages and dialogs alike', () => {
+    const base = read(join(__dirname, 'styles', 'base.css'))
+    const [, controls, body] = base.match(/:where\(\.compact\) :where\(([^)]*)\)::after \{([^}]*)\}/)!
+    expect(controls!.split(', ')).toEqual(['.btn', '.icon-btn', '.link-btn', '.chip-btn', 'summary'])
+    expect(body).toContain('inset: min(0px, calc((100% - var(--touch-min)) / 2)) 0;')
+    // Dialogs live outside the shell, so the platform rules hang on the root.
+    expect(base).toContain(":root[data-platform='android'].compact :is(.field input, .field select, .input, .input-group input)")
+    expect(base).not.toContain(":root[data-platform='android'] .compact")
+  })
+
   it('draws segmented controls as text only', () => {
     expect(read(join(__dirname, 'components', 'Segmented.vue'))).not.toContain('<Icon')
   })
