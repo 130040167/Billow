@@ -21,11 +21,18 @@ impl Drop for ServerChild {
 /// another test spawns at that moment inherits the listener and keeps the port,
 /// which then accepts connections that nobody serves.
 fn spawn_server(command: &mut Command) -> (ServerChild, SocketAddr) {
-    let child = command
-        .args(["--listen", "127.0.0.1:0"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn billow-server");
+    command.args(["--listen", "127.0.0.1:0"]).stderr(Stdio::piped());
+    let mut attempts = 0;
+    let child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 10 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => panic!("spawn billow-server: {err:?}"),
+        }
+    };
     let mut guard = ServerChild(child);
     let output = BufReader::new(guard.0.stderr.take().unwrap());
     let (lines, printed) = std::sync::mpsc::channel();
@@ -508,6 +515,10 @@ fn traffic_rpcs_share_the_app_contract_and_restores_apply_the_switches() {
     let write = |name: &str, text: String| std::fs::write(dir.path().join(name), text).unwrap();
     let (_guard, addr) = start_panel(dir.path(), &[]);
     let today = rpc(addr, "traffic_history", Value::Null)["today"].as_str().unwrap().to_string();
+    // Fresh installs default traffic switches on; toggle them off before seeding disk files so
+    // enabling them below reloads the seeded stores.
+    rpc(addr, "set_traffic_insights", serde_json::json!({"enabled":false}));
+    rpc(addr, "set_traffic_history", serde_json::json!({"enabled":false}));
     write("traffic-history.json", format!(
         r#"{{"version":2,"days":{{"{today}":[{{"profile":"A","group":"G","node":"HK","upload":3,"download":4}}]}},"hourly":{{"{today} 00":{{"upload":3,"download":4}}}}}}"#
     ));
