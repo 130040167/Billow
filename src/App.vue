@@ -23,6 +23,8 @@ import {
 import type { WebServerStatus } from './lib/types'
 import { WEB_SESSION } from './lib/webSession'
 import { getPlatformSurfaceBg, paletteFaviconDataUrl } from './lib/palettes'
+import { formatSpeed } from './lib/format'
+import { resolvePrimaryRoute, resolveTakeoverBadge } from './lib/homeTelemetry'
 import { createStore, PAGES, resolvePage, setNativeSystemDark, STORE, type PageId, type SettingsTab, type Toast } from './lib/store'
 import { closeTopLayer as dismissTopLayer, layerDepth, onLayerChange } from './lib/ui/focus'
 import { haptic } from './lib/ui/haptics'
@@ -137,9 +139,10 @@ watch(
 
 const width = ref(props.width ?? (typeof window !== 'undefined' ? window.innerWidth : 1024))
 const height = ref(typeof window !== 'undefined' ? window.innerHeight : 768)
-// Keep phone navigation and Settings drill-downs mounted in landscape.
+// Phones stay in the compact shell even when rotated to landscape (short side < 540px),
+// while landscape tablets (width >= 760 and short side >= 540) use the wide sidebar shell (R3).
 const compact = computed(() =>
-  width.value < 760 || ((store.isAndroid.value || store.isIos.value) && height.value < 760),
+  width.value < 760 || ((store.isAndroid.value || store.isIos.value) && Math.min(width.value, height.value) < 540),
 )
 // These surfaces already announce the connection state.
 store.setConnectStatusVisible(() =>
@@ -163,17 +166,60 @@ function toggleSidebar() {
   }
 }
 const snap = computed(() => store.snapshot.value)
+const sideLanOn = computed(() => snap.value.settings.allow_lan ?? snap.value.config_values.allow_lan ?? false)
+const sideTakeover = computed(() =>
+  resolveTakeoverBadge({
+    connected: snap.value.connected,
+    kernelRunning: snap.value.kernel_running,
+    serverMode: isWebServerMode.value,
+    lanOn: sideLanOn.value,
+    isIos: store.isIos.value,
+    isAndroid: store.isAndroid.value,
+    packetTunnel: snap.value.packet_tunnel,
+    vpn: snap.value.vpn,
+    systemProxy: snap.value.system_proxy,
+    tun: snap.value.tun,
+    mode: snap.value.mode,
+  }),
+)
+const sideBareKernel = computed(() => snap.value.kernel_running && !sideTakeover.value.takenOver)
 const sideStatusWord = computed(() => {
+  if (store.restarting.value) return tr('重启中')
   if (store.connecting.value) return snap.value.connected ? tr('断开中…') : tr('连接中…')
+  if (sideBareKernel.value) return tr('仅内核运行')
   return snap.value.connected ? tr('已连接') : tr('未连接')
 })
 const activeProfileName = computed(
   () => store.current.value?.name ?? (snap.value.custom_profile_active ? t('customNodes.standaloneActive') : null),
 )
-/** The collapsed rail hides the words, so its tooltip carries them. */
-const sideStatusTitle = computed(() =>
-  sidebarCollapsed.value ? [sideStatusWord.value, activeProfileName.value].filter(Boolean).join(' · ') : undefined,
+const sideRoute = computed(() =>
+  resolvePrimaryRoute(store.nodeCatalog.value, snap.value.mode, store.homePinnedGroups.value, store.nodeIndex.value),
 )
+const sideShowLiveMeta = computed(
+  () => !sidebarCollapsed.value && (snap.value.connected || snap.value.kernel_running),
+)
+const sideDownText = computed(() => formatSpeed(snap.value.download))
+const sideUpText = computed(() => formatSpeed(snap.value.upload))
+/** The collapsed rail hides the card details, so its tooltip carries the full status digest. */
+const sideStatusTitle = computed(() => {
+  if (!sidebarCollapsed.value) return undefined
+  const parts = [sideStatusWord.value, activeProfileName.value]
+  if (snap.value.connected || snap.value.kernel_running) {
+    if (sideRoute.value.exitLabel) parts.push(sideRoute.value.exitLabel)
+    parts.push(sideTakeover.value.modeAndTakeover)
+  }
+  if (snap.value.connected) {
+    parts.push(`↓ ${sideDownText.value} ↑ ${sideUpText.value}`)
+  }
+  return parts.filter(Boolean).join(' · ')
+})
+function onSideRouteClick() {
+  if (sideRoute.value.direct || !sideRoute.value.group) {
+    store.go('home')
+    return
+  }
+  store.go('proxies', sideRoute.value.group.name)
+}
 
 const views = {
   home: HomeView,
@@ -552,7 +598,7 @@ function onPaletteAction(id: string) {
       })
       break
     case 'visual-rules':
-      store.openProfilesAction('visual-rules')
+      store.openRulesAction('custom')
       break
     case 'override-library':
       store.openProfilesAction('override-library')
@@ -1212,40 +1258,83 @@ defineExpose({ store })
         </button>
         <div
           class="side-status"
-          :class="{ on: snap.connected && !store.connecting.value, pending: store.connecting.value }"
+          :class="{
+            on: snap.connected && !store.connecting.value,
+            bare: sideBareKernel && !store.connecting.value,
+            pending: store.connecting.value || store.restarting.value,
+            quiet: store.page.value === 'home',
+          }"
           :title="sideStatusTitle"
           data-testid="side-status"
         >
-          <div
-            class="side-status-body"
-            :class="{ clickable: store.page.value !== 'home' }"
-            :role="store.page.value !== 'home' ? 'button' : undefined"
-            :tabindex="store.page.value !== 'home' ? 0 : undefined"
-            :aria-label="store.page.value !== 'home' ? tr('返回首页') : undefined"
-            @click="store.page.value !== 'home' && store.go('home')"
-            @keydown.enter.prevent="store.page.value !== 'home' && store.go('home')"
-            @keydown.space.prevent="store.page.value !== 'home' && store.go('home')"
-          >
-            <div class="side-status-head">
-              <span>{{ sideStatusWord }}</span>
+          <div class="side-status-top">
+            <div
+              class="side-status-body"
+              :class="{ clickable: store.page.value !== 'home' }"
+              :role="store.page.value !== 'home' ? 'button' : undefined"
+              :tabindex="store.page.value !== 'home' ? 0 : undefined"
+              :aria-label="store.page.value !== 'home' ? tr('返回首页') : undefined"
+              @click="store.page.value !== 'home' && store.go('home')"
+              @keydown.enter.prevent="store.page.value !== 'home' && store.go('home')"
+              @keydown.space.prevent="store.page.value !== 'home' && store.go('home')"
+            >
+              <div class="side-status-head">
+                <span>{{ sideStatusWord }}</span>
+              </div>
+              <div
+                class="side-profile-name ellipsis"
+                :class="{ 'sr-only': sideShowLiveMeta }"
+                :title="activeProfileName ?? undefined"
+                data-testid="side-profile"
+              >{{ activeProfileName ?? tr('还没有配置') }}</div>
             </div>
-            <div class="side-profile-name ellipsis" :title="activeProfileName ?? undefined" data-testid="side-profile">{{ activeProfileName ?? tr('还没有配置') }}</div>
+            <button
+              v-if="store.hasProfiles.value"
+              type="button"
+              class="side-power"
+              :class="{ quiet: store.page.value === 'home' }"
+              :disabled="store.connecting.value"
+              :aria-label="snap.connected ? tr('断开') : t('action.connect')"
+              :title="sidebarCollapsed ? sideStatusTitle : (snap.connected ? tr('断开') : t('action.connect'))"
+              data-testid="side-power"
+              @click="store.toggleConnection()"
+            >
+              <span v-if="store.connecting.value" class="spinner sm" />
+              <Icon v-else navigation name="power" :size="15" :stroke="2.2" />
+            </button>
+            <Icon v-else-if="sidebarCollapsed" navigation name="power" :size="16" class="muted" aria-hidden="true" />
           </div>
-          <button
-            v-if="store.hasProfiles.value"
-            type="button"
-            class="side-power"
-            :class="{ quiet: store.page.value === 'home' }"
-            :disabled="store.connecting.value"
-            :aria-label="snap.connected ? tr('断开') : t('action.connect')"
-            :title="sidebarCollapsed ? sideStatusTitle : (snap.connected ? tr('断开') : t('action.connect'))"
-            data-testid="side-power"
-            @click="store.toggleConnection()"
-          >
-            <span v-if="store.connecting.value" class="spinner sm" />
-            <Icon v-else navigation name="power" :size="16" :stroke="2.2" />
-          </button>
-          <Icon v-else-if="sidebarCollapsed" navigation name="power" :size="16" class="muted" aria-hidden="true" />
+          <div v-if="sideShowLiveMeta" class="side-status-meta" data-testid="side-status-meta">
+            <button
+              type="button"
+              class="side-status-link"
+              :title="sideRoute.exitLabel ? `${sideRoute.exitLabel} · ${sideTakeover.modeAndTakeover}` : sideTakeover.modeAndTakeover"
+              :aria-label="tr('点击查看代理与节点')"
+              data-testid="side-status-route"
+              @click="onSideRouteClick"
+            >
+              <span class="side-status-exit ellipsis">{{ sideRoute.exitLabel || activeProfileName || tr('当前出口') }}</span>
+              <span class="side-status-mode" :class="{ warn: sideBareKernel }">{{ sideTakeover.modeAndTakeover }}</span>
+            </button>
+            <button
+              v-if="snap.connected"
+              type="button"
+              class="side-status-link side-status-rates"
+              :title="tr('点击查看实时连接')"
+              :aria-label="tr('查看实时速率与连接')"
+              data-testid="side-status-rates"
+              @click="store.go('connections')"
+            >
+              <span class="side-status-rate down mono">
+                <Icon name="down" :size="11" :stroke="2.4" />
+                <span>{{ sideDownText }}</span>
+              </span>
+              <span class="side-status-rate up mono">
+                <Icon name="up" :size="11" :stroke="2.4" />
+                <span>{{ sideUpText }}</span>
+              </span>
+            </button>
+          </div>
         </div>
       </div>
     </aside>

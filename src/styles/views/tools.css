@@ -211,7 +211,7 @@
 .conn-list-scroll,
 .page > .rule-scroll,
 .page > .log-card {
-  border: 0;
+  border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--surface);
   box-shadow: none;

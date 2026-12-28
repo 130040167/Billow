@@ -28,8 +28,8 @@
   --border: rgba(15, 23, 42, 0.085);
   --border-input: rgba(15, 23, 42, 0.16);
   --border-strong: #64748b;
-  --card-border: rgba(15, 23, 42, 0.08);
-  --card-border-subtle: rgba(15, 23, 42, 0.055);
+  --card-border: rgba(15, 23, 42, 0.085);
+  --card-border-subtle: rgba(15, 23, 42, 0.068);
   --card-highlight: 0 0 0 0 transparent;
   /* Sticky headers share the card fill, so the table keeps one clear edge; rows use horizontal hairlines only (R1). */
   --table-head: var(--surface);
@@ -270,8 +270,8 @@
     --border: rgba(226, 232, 240, 0.095);
     --border-input: rgba(226, 232, 240, 0.16);
     --border-strong: #64748b;
-    --card-border: rgba(226, 232, 240, 0.085);
-    --card-border-subtle: rgba(226, 232, 240, 0.055);
+    --card-border: rgba(226, 232, 240, 0.095);
+    --card-border-subtle: rgba(226, 232, 240, 0.075);
     --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.035);
 
     --glass-translucent: rgba(13, 14, 18, 0.88);
@@ -367,8 +367,8 @@
   --border: rgba(226, 232, 240, 0.095);
   --border-input: rgba(226, 232, 240, 0.16);
   --border-strong: #64748b;
-  --card-border: rgba(226, 232, 240, 0.085);
-  --card-border-subtle: rgba(226, 232, 240, 0.055);
+  --card-border: rgba(226, 232, 240, 0.095);
+  --card-border-subtle: rgba(226, 232, 240, 0.075);
   --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.035);
 
   --glass-translucent: rgba(13, 14, 18, 0.88);

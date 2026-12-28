@@ -803,6 +803,36 @@ describe('phone layout', () => {
     expect(document.documentElement.hasAttribute('data-ios')).toBe(false)
   })
 
+  it('keeps landscape tablets with height 680-720px in the wide sidebar shell instead of compact phone mode (R3)', async () => {
+    vi.useFakeTimers()
+    const original = [window.innerWidth, window.innerHeight]
+    try {
+      window.innerWidth = 1180
+      window.innerHeight = 720
+      const androidBackend = createDemoBackend({ platform: 'android' })
+      const androidWrapper = mount(App, { props: { backend: androidBackend }, attachTo: document.body })
+      mounted.push(androidWrapper)
+      await settle(50)
+      expect(androidWrapper.find('.shell.compact').exists()).toBe(false)
+      expect(androidWrapper.find('.sidebar').exists()).toBe(true)
+      androidWrapper.unmount()
+      mounted.pop()
+
+      window.innerWidth = 1024
+      window.innerHeight = 680
+      const iosBackend = createDemoBackend({ os: 'ios' })
+      const iosWrapper = mount(App, { props: { backend: iosBackend }, attachTo: document.body })
+      mounted.push(iosWrapper)
+      await settle(50)
+      expect(iosWrapper.find('.shell.compact').exists()).toBe(false)
+      expect(iosWrapper.find('.sidebar').exists()).toBe(true)
+      expect(document.documentElement.hasAttribute('data-ios-compact')).toBe(false)
+    } finally {
+      window.innerWidth = original[0]
+      window.innerHeight = original[1]
+    }
+  })
+
   it('dismisses bottom sheet modals on downward swipe gesture on phone viewports', async () => {
     const postMessage = vi.fn()
     window.webkit = { messageHandlers: { billowNative: { postMessage } } }

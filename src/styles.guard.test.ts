@@ -216,7 +216,8 @@ describe('design system & stylesheet guards', () => {
     for (const selector of ['.table-card', '.rule-scroll', '.log-card', '.conn-list-scroll']) {
       expect(tableFrameBlock, selector).toContain(selector)
     }
-    expect(tableFrameBlock).toContain('border: 0;')
+    expect(tableFrameBlock).toContain('border: 1px solid var(--card-border-subtle);')
+    expect(tableFrameBlock).toContain('box-shadow: none;')
     expect(tableFrameBlock).not.toContain('--table-frame')
     for (const selector of ['.table th', '.rule-head', '.table td', '.rule-row', '.log-line']) {
       const start = tools.indexOf('\n' + selector + ' {')
@@ -649,7 +650,8 @@ describe('restrained surfaces (R7, R9)', () => {
   // Everything that holds page content on the canvas. Overlays (menus, dialogs, popovers) keep an edge or a shadow.
   const CONTENT_CARDS = [
     'card', 'bento-card', 'sgroup-card', 'list-card', 'table-card', 'log-card', 'provider-card', 'geo-card',
-    'home-connect', 'home-groups', 'home-list', 'home-welcome', 'profile', 'custom-node-card', 'custom-nodes-entry',
+    'home-connect', 'home-hero-card', 'home-telemetry-card', 'home-groups', 'home-list', 'home-welcome',
+    'group-tile', 'home-info-card', 'profile', 'custom-node-card', 'custom-nodes-entry',
     'sk-card', 'sk-list', 'sk-detail', 'side-status', 'conn', 'conn-agg-card', 'diag-stage', 'node',
   ]
   const isContentCard = (head: string) =>
@@ -658,7 +660,7 @@ describe('restrained surfaces (R7, R9)', () => {
       return !/::(before|after)$/.test(selector) && CONTENT_CARDS.some((name) => subject.split('.').includes(name))
     })
 
-  it('separates content cards by fill alone and never combines a border with a shadow', () => {
+  it('uses subtle 1px borders without outer shadows on content cards and never combines border with shadow', () => {
     const tokens = read(join(__dirname, 'styles', 'tokens.css'))
     const base = read(join(__dirname, 'styles', 'base.css')).replace(/\/\*[\s\S]*?\*\//g, '')
     const home = read(join(__dirname, 'styles', 'views', 'home.css')).replace(/\/\*[\s\S]*?\*\//g, '')
@@ -694,27 +696,28 @@ describe('restrained surfaces (R7, R9)', () => {
     })
     expect(framed).toEqual([])
 
-    // Shared cards and the cards on Home have neither.
+    // Content cards in base.css and home.css never carry outer shadows (subtle 1px border only, R1).
     let checked = 0
     for (const [, head, body] of `${base}\n${home}`.matchAll(/([^{};]+)\{([^{}]*)\}/g)) {
       if (!isContentCard(head!.trim())) continue
       checked += 1
-      expect(hasBorder(body!), `${head!.trim()} border`).toBe(false)
       expect(hasOuterShadow(body!, tokens), `${head!.trim()} shadow`).toBe(false)
     }
     expect(checked).toBeGreaterThan(10)
-    expect(home).toMatch(/\.home-connect\s*\{/)
+    expect(base).toMatch(/\.card,\s*\.bento-card\s*\{[^}]*border:\s*1px solid var\(--card-border-subtle\);/s)
+    expect(base).toMatch(/\.sgroup-card\s*\{[^}]*border:\s*1px solid var\(--card-border-subtle\);/s)
     expect(sheets.filter(([, sheet]) => sheet.includes('--card-shadow')).map(([file]) => file)).toEqual([])
   })
 
-  it('keeps the sidebar status plain and edges on overlays, fields and focus', () => {
+  it('keeps the sidebar status shadow-free and edges on overlays, fields and focus', () => {
     const base = read(join(__dirname, 'styles', 'base.css'))
     const rule = (selector: string) => {
       const start = base.indexOf(`\n${selector} {`)
       expect(start, selector).toBeGreaterThan(-1)
       return base.slice(start, base.indexOf('}', start))
     }
-    expect(rule('.side-status')).not.toMatch(/(background|border|box-shadow):/)
+    expect(rule('.side-status')).toContain('border: 1px solid var(--card-border-subtle);')
+    expect(rule('.side-status')).not.toContain('box-shadow:')
     for (const overlay of ['.menu', '.modal', '.select-popover']) {
       expect(rule(overlay), overlay).toContain('box-shadow: var(--shadow-lg)')
     }

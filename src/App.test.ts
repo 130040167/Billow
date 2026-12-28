@@ -3771,6 +3771,45 @@ describe('App', () => {
     localStorage.clear()
   })
 
+  it('shows cross-page live exit, mode/takeover, and speeds in the desktop sidebar status card (R2)', async () => {
+    localStorage.clear()
+    const { wrapper } = await mountApp({}, 1200)
+    const store = storeOf(wrapper)
+
+    // Disconnected: compact status without live rate strip
+    expect(wrapper.find('[data-testid="side-status-meta"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="side-status"]').classes()).toContain('quiet')
+
+    // Connect and navigate off Home: sidebar status card becomes active and shows exit + takeover + live speeds
+    await wrapper.get('[data-testid="side-power"]').trigger('click')
+    await settle(1500)
+    store.go('profiles')
+    await flushPromises()
+
+    const statusCard = wrapper.get('[data-testid="side-status"]')
+    expect(statusCard.classes()).not.toContain('quiet')
+    const routeBtn = wrapper.get('[data-testid="side-status-route"]')
+    expect(routeBtn.text()).toContain('规则')
+    const ratesBtn = wrapper.get('[data-testid="side-status-rates"]')
+    expect(ratesBtn.text()).toMatch(/\/s/)
+
+    // Clicking rates jumps to Connections; clicking route jumps to Proxies
+    await ratesBtn.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.main').attributes('data-page')).toBe('connections')
+
+    await wrapper.get('[data-testid="side-status-route"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.main').attributes('data-page')).toBe('proxies')
+
+    // Collapsing the rail hides detail rows while carrying full digest in tooltip
+    await wrapper.get('[data-testid="sidebar-toggle"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="side-status-meta"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="side-status"]').attributes('title')).toContain('已连接')
+    localStorage.clear()
+  })
+
   it('cycles theme via CommandPalette (without sidebar theme button) and switches profiles or nodes right from desktop home', async () => {
     const { wrapper, backend } = await mountApp({}, 1200)
     const enableSpy = vi.spyOn(backend, 'enable')

@@ -206,6 +206,26 @@ export interface RulesMatcherRequest {
   resolveDns?: boolean
 }
 
+/** Optional prefill forwarded when jumping to RulesView's Custom Rules tab (R4). */
+export interface RulesVisualPrefill {
+  rule_type?: import('./types').VisualRuleType
+  value?: string
+  policy?: string
+  no_resolve?: boolean
+  note?: string
+}
+
+/** Cross-page launch signal for RulesView tab switching (R4). */
+export interface RulesActionRequest {
+  id: number
+  tab: 'running' | 'custom'
+  profileId?: string | null
+  prefill?: RulesVisualPrefill | null
+}
+
+/** Guard invoked before leaving the current page; return false to defer navigation until `proceed()` runs. */
+export type LeaveGuard = (proceed: () => void) => boolean
+
 /** Cross-page launch signal for the lazily loaded BandwidthTestDialog (R8, R10). */
 export interface BandwidthTestRequest {
   id: number
@@ -599,6 +619,10 @@ export function createStore(backend: Backend) {
   const profilesActionRequest = ref<ProfilesActionRequest | null>(null)
   /** Cross-page launch signal for RulesView rule matcher (R3, R4). */
   const rulesMatcherRequest = ref<RulesMatcherRequest | null>(null)
+  /** Cross-page launch signal for RulesView tabs (R4). */
+  const rulesActionRequest = ref<RulesActionRequest | null>(null)
+  let rulesActionSeq = 0
+  let activeLeaveGuard: LeaveGuard | null = null
   /** Cross-page launch signal for the on-demand BandwidthTestDialog (R8); `null` keeps it unmounted. */
   const bandwidthTestRequest = ref<BandwidthTestRequest | null>(null)
   /** Cross-page launch signal for opening TroubleshootingPanel from tray or palette (R3). */
@@ -1370,6 +1394,32 @@ export function createStore(backend: Backend) {
 
   function clearRulesMatcher() {
     rulesMatcherRequest.value = null
+  }
+
+  /** Open RulesView directly on a specific tab (`running` or `custom`) with optional prefill (R4). */
+  function openRulesAction(
+    tab: 'running' | 'custom',
+    options?: { profileId?: string | null; prefill?: RulesVisualPrefill | null },
+  ) {
+    rulesActionRequest.value = {
+      id: ++rulesActionSeq,
+      tab,
+      profileId: options?.profileId ?? null,
+      prefill: options?.prefill ?? null,
+    }
+    go('rules')
+  }
+
+  function clearRulesAction() {
+    rulesActionRequest.value = null
+  }
+
+  /** Register a dirty-state leave guard for the active page; returns an unregister callback. */
+  function registerLeaveGuard(guard: LeaveGuard | null): () => void {
+    activeLeaveGuard = guard
+    return () => {
+      if (activeLeaveGuard === guard) activeLeaveGuard = null
+    }
   }
 
   /** Open the lazily loaded BandwidthTestDialog for the current exit, one node, or a batch of nodes (R8, R10). */
@@ -2920,6 +2970,8 @@ export function createStore(backend: Backend) {
     networkCheck.value = null
     profilesActionRequest.value = null
     rulesMatcherRequest.value = null
+    rulesActionRequest.value = null
+    activeLeaveGuard = null
     bandwidthTestRequest.value = null
     resetTrafficInsights(null)
     closeTrafficDetail()
@@ -3000,8 +3052,16 @@ export function createStore(backend: Backend) {
     }
   }
 
-  function go(next: PageId, group?: string) {
+  function go(next: PageId, group?: string, options?: { bypassGuard?: boolean }) {
     const changed = page.value !== next
+    if (changed && !options?.bypassGuard && activeLeaveGuard) {
+      const guard = activeLeaveGuard
+      const allowed = guard(() => {
+        activeLeaveGuard = null
+        go(next, group, { bypassGuard: true })
+      })
+      if (!allowed) return
+    }
     // Preserve connectionReturn across nested connections -> rules -> resources/proxies hops (R5).
     const nestedFromRules =
       connectionReturn.value?.targetPage === 'rules' &&
@@ -3426,6 +3486,10 @@ export function createStore(backend: Backend) {
     rulesMatcherRequest,
     openRulesMatcher,
     clearRulesMatcher,
+    rulesActionRequest,
+    openRulesAction,
+    clearRulesAction,
+    registerLeaveGuard,
     bandwidthTestRequest,
     openBandwidthTest,
     closeBandwidthTest,
