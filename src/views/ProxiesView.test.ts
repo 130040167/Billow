@@ -117,13 +117,16 @@ describe('proxy group navigation', () => {
     const trigger = () => wrapper.find('[data-testid="group-jump-all"]')
     await resize(320, 330)
     expect(trigger().exists()).toBe(false)
+    expect(wrapper.get('.proxy-group-nav-row').classes()).not.toContain('overflowing')
     await resize(360, 330)
     expect(trigger().text()).toBe('全部')
+    expect(wrapper.get('.proxy-group-nav-row').classes()).toContain('overflowing')
     await trigger().trigger('click')
     await flushPromises()
     expect(document.querySelector('[role="listbox"]')).not.toBeNull()
     await resize(360, 361)
     expect(trigger().exists()).toBe(false)
+    expect(wrapper.get('.proxy-group-nav-row').classes()).not.toContain('overflowing')
     expect(document.querySelector('[role="listbox"]')).toBeNull()
     expect(closeTopLayer()).toBe(false)
   })
@@ -769,12 +772,14 @@ describe('ProxiesView native layout', () => {
     const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
     expect(proxiesVue).not.toContain('var(--hero-glow)')
     expect(proxiesVue).toMatch(/\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.group-name\s*\{[^}]*max-width:\s*52%;/)
-    // Cards stand on their surface; only the selected one draws an edge. Stacked rows share an inset divider.
-    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node \{[^}]*border: 1px solid transparent;/)
+    // Cards carry subtle 1px borders; selected cards highlight with accent border and tint. Stacked rows share an inset divider.
+    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node \{[^}]*border: 1px solid var\(--card-border-subtle\);/)
     expect(proxiesVue).toMatch(/\n\.page\.proxies \.node\.selected \{[^}]*border-color: var\(--accent-border\);/)
     expect(proxiesVue).toMatch(/\.nodes\.list \.node \+ \.node,[^{}]*\{[^}]*inset 0 1px var\(--separator\)/)
     expect(proxiesVue).toMatch(/\n\.page\.proxies \.node\.selected \{[^}]*--node-tint: var\(--accent-tint\);[^}]*background: var\(--node-tint\);/)
     expect(proxiesVue).not.toMatch(/\.node\.selected::before/)
+    expect(proxiesVue).toMatch(/\.page\.proxies \.nodes\.stacked \.node \{[^}]*padding: 0 12px 7px;/)
+    expect(proxiesVue).toMatch(/\.page\.proxies \.nodes\.stacked \.node-name \{[^}]*top: 33%;/)
     // Compact interactive controls expand effective touch hit areas without breaking ProxyNodeGrid NODE_ROW height.
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node-insecure::after\s*\{[^}]*position:\s*absolute;/)
     expect(proxiesVue).toMatch(/\.compact \.page\.proxies :is\(\.group-test, \.group-more, \.group-chevron\)\s*\{[^}]*height:\s*var\(--touch-min\);/)
@@ -783,19 +788,21 @@ describe('ProxiesView native layout', () => {
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-head\s*\{[^}]*display:\s*flex;/)
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-toggle\s*\{[^}]*flex:\s*1 1 0;/)
     expect(proxiesVue).not.toMatch(/\.compact\s+\.page\.proxies\s+\.group-name\s*\{[^}]*padding-right:\s*92px/)
-    // Adaptive 2/3/4 column grid aligns with .main container breakpoints (<860px 2 cols, 860–1199px 3 cols, >=1200px 4+ cols)
-    // and frameless groups drop sticky group-head (R3).
+    // Adaptive 2/3/4/5+ column grid aligns with .main container breakpoints (<640px 2 cols, 640-919px 3 cols, 920-1259px 4 cols, >=1260px 5+ cols)
+    // and open group headers stick cleanly below the toolbar (R3).
     expect(proxiesVue).toMatch(/\.page\.proxies\s+\.nodes\s*\{[^}]*minmax\(min\(100%, var\(--node-min\)\), 1fr\)/)
     expect(proxiesVue).toMatch(/\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\);/)
-    expect(proxiesVue).toMatch(/@container main \(min-width: 860px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(3, minmax\(0, 1fr\)\);/)
-    expect(proxiesVue).toMatch(/@container main \(min-width: 1200px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(auto-fill, minmax\(min\(100%, 268px\), 1fr\)\);/)
+    expect(proxiesVue).toMatch(/@container main \(min-width: 640px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(3, minmax\(0, 1fr\)\);/)
+    expect(proxiesVue).toMatch(/@container main \(min-width: 920px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(4, minmax\(0, 1fr\)\);/)
+    expect(proxiesVue).toMatch(/@container main \(min-width: 1260px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(auto-fill, minmax\(min\(100%, 236px\), 1fr\)\);/)
     // Verify batch-selected rule overrides active .node.selected at equal specificity (R10).
     const selectedIdx = proxiesVue.indexOf('\n.page.proxies .node.selected {')
     const batchSelectedIdx = proxiesVue.indexOf('\n.page.proxies .node.batch-selected {')
     expect(selectedIdx).toBeGreaterThan(-1)
     expect(batchSelectedIdx).toBeGreaterThan(selectedIdx)
     expect(proxiesVue).not.toContain('36cqi')
-    expect(proxiesVue).not.toMatch(/\.group\.open\s+\.group-head\s*\{[^}]*position:\s*sticky/)
+    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.group\.open\s+\.group-head\s*\{[^}]*position:\s*sticky;[^}]*top:\s*var\(--toolbar-h\);[^}]*z-index:\s*3;[^}]*background:\s*var\(--bg\);/s)
+    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group\.open\s+\.group-head\s*\{[^}]*top:\s*calc\(var\(--safe-top\) \+ var\(--toolbar-h\)\);/)
     expect(proxiesVue).toMatch(/\.page\.proxies\s+\.proxies-toolbar\s*\{[^}]*background:\s*var\(--bg\);/)
     expect(proxiesVue).toMatch(/\.compact \.page\.proxies \.proxies-toolbar\s*\{[^}]*background:\s*var\(--bg\);/)
   })
@@ -805,6 +812,83 @@ describe('ProxiesView native layout', () => {
     const card = wrapper.get('[data-group-card="节点选择"]')
     expect(card.find('.group-health').exists()).toBe(true)
     expect(card.find('.group-count').exists()).toBe(false)
+  })
+
+  it('clears the sticky group header height in locateActiveNode, docks open groups in scrollToGroup, and raises z-index while group menu is open', async () => {
+    const { wrapper } = await mountProxies(false)
+    const toolbar = wrapper.get('[data-testid="proxy-toolbar"]').element as HTMLElement
+    const groupCard = wrapper.get('[data-group-card="节点选择"]').element as HTMLElement
+    const groupHead = wrapper.get('[data-group-card="节点选择"] .group-head').element as HTMLElement
+    const activeNode = wrapper.get('[data-group-card="节点选择"] [data-node="日本 01"]').element as HTMLElement
+
+    vi.spyOn(toolbar, 'getBoundingClientRect').mockReturnValue({ height: 84, top: 0, bottom: 84 } as DOMRect)
+    vi.spyOn(groupHead, 'getBoundingClientRect').mockReturnValue({ height: 54, top: 84, bottom: 138 } as DOMRect)
+    const scrollNode = vi.fn()
+    Object.defineProperty(activeNode, 'scrollIntoView', { value: scrollNode })
+
+    await wrapper.get('[data-testid="locate-active-node"]').trigger('click')
+    await flushPromises()
+    // 84 (toolbar) + 54 (sticky group head) + 12 (TOOLBAR_GAP) = 150px
+    expect(activeNode.style.scrollMarginTop).toBe('150px')
+    expect(scrollNode).toHaveBeenCalledWith({ block: 'center', behavior: 'smooth' })
+
+    // Jumping to an open group docks its sticky header flush under the toolbar (84px).
+    const secondCard = wrapper.get('[data-group-card="流媒体"]').element as HTMLElement
+    const scrollGroup = vi.fn()
+    Object.defineProperty(secondCard, 'scrollIntoView', { value: scrollGroup })
+    await wrapper.get('[data-testid="jump-group-流媒体"]').trigger('click')
+    await flushPromises()
+    expect(secondCard.style.scrollMarginTop).toBe('84px')
+    expect(scrollGroup).toHaveBeenCalledWith({ block: 'start', behavior: 'smooth' })
+
+    // Collapsing a scrolled-past open group snaps it below the toolbar with breathing room (84 + 12 = 96px).
+    vi.spyOn(groupCard, 'getBoundingClientRect').mockReturnValue({ top: -120, bottom: 200, height: 320 } as DOMRect)
+    const scrollFirst = vi.fn()
+    Object.defineProperty(groupCard, 'scrollIntoView', { value: scrollFirst })
+    await wrapper.get('[data-testid="group-toggle-节点选择"]').trigger('click')
+    await flushPromises()
+    expect(groupCard.style.scrollMarginTop).toBe('96px')
+    expect(scrollFirst).toHaveBeenCalledWith({ block: 'start', behavior: 'instant' })
+
+    // Opening a group menu marks its sticky header with .menu-open so the menu paints above later sticky headers.
+    const secondHead = wrapper.get('[data-group-card="流媒体"] .group-head')
+    expect(secondHead.classes()).not.toContain('menu-open')
+    await wrapper.get('[data-testid="group-more-流媒体"]').trigger('click')
+    await flushPromises()
+    expect(secondHead.classes()).toContain('menu-open')
+  })
+
+  it('keeps hover-free touch action triggers and long-press sheet on wide-screen landscape tablets (compact=false)', async () => {
+    vi.useFakeTimers()
+    try {
+      const { wrapper, store } = await mountProxies(false)
+      // Desktop mouse layout has no resident .node-more trigger.
+      expect(wrapper.classes()).not.toContain('touch-device')
+      expect(wrapper.find('[data-testid="node-actions-日本 01"]').exists()).toBe(false)
+
+      // Landscape iPad / Android tablet uses wide layout (compact=false) with touch interactions enabled.
+      const info = await store.backend.appInfo()
+      store.app.value = { ...info, platform: 'ios' }
+      await flushPromises()
+
+      expect(wrapper.classes()).toContain('touch-device')
+      const moreBtn = wrapper.get('[data-testid="node-actions-日本 01"]')
+      await moreBtn.trigger('click')
+      await flushPromises()
+      expect(document.querySelector('[data-testid="mobile-node-sheet"]')).not.toBeNull()
+      document.querySelector<HTMLButtonElement>('[data-testid="mobile-sheet-favorite"]')!.click()
+      await flushPromises()
+      expect(store.isFavoriteNode('节点选择', '日本 01')).toBe(true)
+
+      // Long-press also opens the touch action sheet on wide-screen tablets.
+      const card = wrapper.get('[data-group-card="节点选择"] [data-node="香港 01"]')
+      await card.trigger('pointerdown', { button: 0, pointerType: 'touch', clientX: 80, clientY: 120 })
+      await vi.advanceTimersByTimeAsync(500)
+      await flushPromises()
+      expect(document.querySelector('[data-testid="mobile-node-sheet"]')).not.toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

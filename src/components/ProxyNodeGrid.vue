@@ -1,15 +1,18 @@
 <script lang="ts">
+import { DENSITY_ROWS, densityRows } from '../lib/ui/density'
+
 /**
  * Row geometry is the single source for both the windowing math and the CSS: every row
  * renders at exactly `--node-height`, so a virtualised group scrolls with the same stride
  * it paints. Card titles stay on one line regardless of the subscription's naming scheme.
+ * Desktop rows track the active density tier in src/lib/ui/density.ts.
  */
 export const NODE_ROW = {
   phoneList: { height: 48, gap: 0 },
   phoneLong: { height: 74, gap: 0 },
   phoneGrid: { height: 72, gap: 8 },
-  desktopList: { height: 44, gap: 0 },
-  desktopCard: { height: 72, gap: 12 },
+  desktopList: { height: DENSITY_ROWS.comfortable.nodeList, gap: 0 },
+  desktopCard: DENSITY_ROWS.comfortable.nodeCard,
 } as const
 </script>
 
@@ -28,9 +31,11 @@ const geometry = computed(() => {
     if (props.dense) return NODE_ROW.phoneGrid
     return props.longNames ? NODE_ROW.phoneLong : NODE_ROW.phoneList
   }
-  return props.list ? NODE_ROW.desktopList : NODE_ROW.desktopCard
+  return props.list
+    ? { height: densityRows.value.nodeList, gap: 0 }
+    : densityRows.value.nodeCard
 })
-const stacked = computed(() => geometry.value !== NODE_ROW.desktopList && geometry.value !== NODE_ROW.phoneList)
+const stacked = computed(() => (props.compact ? props.dense || Boolean(props.longNames) : !props.list))
 const gap = computed(() => geometry.value.gap)
 const height = computed(() => geometry.value.height)
 const stride = computed(() => height.value + gap.value)

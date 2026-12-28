@@ -8,6 +8,7 @@ import type { NodeItem } from '../lib/types'
 import ProxiesView from '../views/ProxiesView.vue'
 import { nodeNameLayout, nodeNameTails } from '../lib/ui/nodeName'
 import ProxyNodeGrid, { NODE_ROW } from './ProxyNodeGrid.vue'
+import { DENSITY_ROWS, installDensity, setDensityPreference } from '../lib/ui/density'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import NetworkCheckDialog from './NetworkCheckDialog.vue'
@@ -309,6 +310,66 @@ describe('row geometry matches the painted rows', () => {
       '.compact .page.proxies .node:hover',
       ':is(.a, .b) .node.located',
     ])
+  })
+
+  it('tracks desktop density tiers across virtualized cards, list rows and parked spacers while leaving phones untouched', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Windows NT 10.0; Win64; x64)')
+    vi.stubGlobal('screen', { width: 1920, height: 1080 })
+    vi.stubGlobal('innerWidth', 1280)
+    vi.stubGlobal('innerHeight', 800)
+    vi.stubGlobal('devicePixelRatio', 1)
+    const releaseDensity = installDensity()
+    cleanups.push(() => {
+      releaseDensity()
+      setDensityPreference('comfortable')
+      localStorage.clear()
+      document.documentElement.removeAttribute('data-density')
+      document.documentElement.removeAttribute('data-low-dpi')
+    })
+
+    const { wrapper } = setup(400)
+    const style = (wrapper.element as HTMLElement).style
+    for (const tier of ['compact', 'standard', 'comfortable'] as const) {
+      setDensityPreference(tier)
+      await nextTick()
+      const card = DENSITY_ROWS[tier].nodeCard
+      expect(style.getPropertyValue('--node-height')).toBe(`${card.height}px`)
+      expect(style.getPropertyValue('--node-gap')).toBe(`${card.gap}px`)
+      await wrapper.vm.reveal('node 399')
+      expect(wrapper.findAll('.node').at(-1)!.attributes('data-node')).toBe('node 399')
+
+      await wrapper.setProps({ list: true })
+      await nextTick()
+      expect(wrapper.classes()).not.toContain('stacked')
+      expect(style.getPropertyValue('--node-height')).toBe(`${DENSITY_ROWS[tier].nodeList}px`)
+      expect(style.getPropertyValue('--node-gap')).toBe('0px')
+      await wrapper.setProps({ list: false })
+      await nextTick()
+      expect(wrapper.classes()).toContain('stacked')
+    }
+
+    // Parked off-screen grid updates its placeholder height as density changes.
+    vi.stubGlobal('IntersectionObserver', class { observe() {} disconnect() {} })
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      return { top: this.classList.contains('main') ? 0 : 1800, bottom: 2200, width: 960, height: 400 } as DOMRect
+    })
+    vi.spyOn(window, 'getComputedStyle').mockReturnValue({ gridTemplateColumns: '300px 300px' } as CSSStyleDeclaration)
+    const parkedGrid = setup(40)
+    const spacerHeight = () => (parkedGrid.wrapper.get('[data-testid="node-grid-parked"]').element as HTMLElement).style.height
+    setDensityPreference('compact')
+    await nextTick()
+    expect(spacerHeight()).toBe(`${20 * (DENSITY_ROWS.compact.nodeCard.height + DENSITY_ROWS.compact.nodeCard.gap) - DENSITY_ROWS.compact.nodeCard.gap}px`)
+    setDensityPreference('comfortable')
+    await nextTick()
+    expect(spacerHeight()).toBe(`${20 * (DENSITY_ROWS.comfortable.nodeCard.height + DENSITY_ROWS.comfortable.nodeCard.gap) - DENSITY_ROWS.comfortable.nodeCard.gap}px`)
+
+    // Compact phone layouts stay pinned to NODE_ROW phone heights regardless of desktop density.
+    setDensityPreference('compact')
+    await wrapper.setProps({ compact: true, dense: true })
+    await nextTick()
+    expect(style.getPropertyValue('--node-height')).toBe(`${NODE_ROW.phoneGrid.height}px`)
+    expect(style.getPropertyValue('--node-gap')).toBe(`${NODE_ROW.phoneGrid.gap}px`)
   })
 })
 

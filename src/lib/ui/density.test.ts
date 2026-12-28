@@ -241,12 +241,18 @@ describe('density tokens', () => {
       expect(DENSITIES.map((tier) => tiers[tier][token]), token).toEqual(sizes)
     }
     for (const tier of DENSITIES) {
-      expect(DENSITY_ROWS[tier]).toEqual({
+      expect(DENSITY_ROWS[tier]).toMatchObject({
         rule: tiers[tier]['rule-row-h'],
         connection: tiers[tier]['conn-row-h'],
         setting: tiers[tier]['row-min-h'],
       })
     }
+    expect(DENSITIES.map((tier) => DENSITY_ROWS[tier].nodeCard)).toEqual([
+      { height: 56, gap: 8 },
+      { height: 58, gap: 9 },
+      { height: 60, gap: 10 },
+    ])
+    expect(DENSITIES.map((tier) => DENSITY_ROWS[tier].nodeList)).toEqual([40, 42, 44])
     for (const token of ['card-pad', 'row-gap', 'page-pad', 'search-h', 'segment-h']) {
       expect(tiers.compact[token]!, token).toBeLessThan(tiers.standard[token]!)
       expect(tiers.standard[token]!, token).toBeLessThan(tiers.comfortable[token]!)

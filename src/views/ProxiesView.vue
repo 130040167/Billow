@@ -1258,7 +1258,7 @@ function openMobileNodeSheet(group: NodeGroup, node: NodeItem) {
 }
 
 function onNodePointerDown(event: PointerEvent, group: NodeGroup, node: NodeItem) {
-  if (!isTouchOrCompact()) return
+  if (!touchInteractions.value) return
   if (event.button !== 0 && event.pointerType !== 'touch') return
   const target = event.target as HTMLElement | null
   if (target?.closest('.delay, .node-fav, .node-more, .node-open-auto, .node-insecure')) return
@@ -1425,7 +1425,7 @@ function groupMenuItems(group: NodeGroup): MenuItem[] {
 }
 
 function openGroupContextMenu(event: MouseEvent, group: NodeGroup) {
-  if (isTouchOrCompact()) return
+  if (touchInteractions.value) return
   event.preventDefault()
   ctxMenu.value = { x: event.clientX, y: event.clientY, items: groupMenuItems(group), info: groupMenuInfo(group), group, node: null }
 }
@@ -1449,18 +1449,17 @@ function onGroupMoreSelect(group: NodeGroup, item: MenuItem) {
   runGroupAction(group, item.id)
 }
 
-function isTouchOrCompact(): boolean {
-  return (
-    Boolean(props.compact) ||
+const isTouchDevice = computed(
+  () =>
     store.isAndroid.value ||
     store.isIos.value ||
-    (typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches === true)
-  )
-}
+    (typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches === true),
+)
+const touchInteractions = computed(() => Boolean(props.compact) || isTouchDevice.value)
 
 function openNodeContextMenu(event: MouseEvent, group: NodeGroup, node: NodeItem) {
   event.preventDefault()
-  if (isTouchOrCompact()) return
+  if (touchInteractions.value) return
   openNodeMenu(event.clientX, event.clientY, group, node)
 }
 
@@ -1468,7 +1467,7 @@ function openNodeContextMenu(event: MouseEvent, group: NodeGroup, node: NodeItem
 function onNodeKeydown(event: KeyboardEvent, group: NodeGroup, node: NodeItem) {
   if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey)) return
   event.preventDefault()
-  if (props.compact) {
+  if (touchInteractions.value) {
     openMobileNodeSheet(group, node)
     return
   }
@@ -1637,8 +1636,24 @@ function isOpen(name: string) {
   return hasSearchOrTag.value || open.value.has(name)
 }
 
-/** Gap between the sticky toolbar and a located group header. */
+/** Gap between the sticky toolbar and a located group header or node. */
 const TOOLBAR_GAP = 12
+const DEFAULT_GROUP_HEAD_H = 50
+const DEFAULT_COMPACT_GROUP_HEAD_H = 56
+
+function stickyToolbarOffset(): number {
+  const toolbar = toolbarEl.value
+  const scroller = toolbar?.closest('.main')
+  const padding = scroller ? parseFloat(getComputedStyle(scroller).scrollPaddingTop) || 0 : 0
+  const inset = toolbar ? parseFloat(getComputedStyle(toolbar).top) || 0 : 0
+  const height = toolbar?.getBoundingClientRect().height || toolbarHeight.value
+  return Math.max(0, Math.ceil(height + inset - padding))
+}
+
+function groupHeadHeight(card: Element | null): number {
+  const measured = Math.ceil(card?.querySelector<HTMLElement>('.group-head')?.getBoundingClientRect().height ?? 0)
+  return measured > 0 ? measured : (props.compact ? DEFAULT_COMPACT_GROUP_HEAD_H : DEFAULT_GROUP_HEAD_H)
+}
 
 /**
  * Landing on the page jumps straight to the group before the first paint; a long
@@ -1651,13 +1666,9 @@ async function scrollToGroup(name: string | null, behavior: ScrollBehavior = 'in
   await nextTick()
   const el = document.querySelector(`[data-group-card="${CSS.escape(name)}"]`)
   if (!(el instanceof HTMLElement)) return
-  // On phones the scroller already reserves space for the safe area and a header.
-  const toolbar = toolbarEl.value
-  const scroller = toolbar?.closest('.main')
-  const padding = scroller ? parseFloat(getComputedStyle(scroller).scrollPaddingTop) || 0 : 0
-  const inset = toolbar ? parseFloat(getComputedStyle(toolbar).top) || 0 : 0
-  const height = toolbar?.getBoundingClientRect().height ?? 0
-  el.style.scrollMarginTop = `${Math.max(0, Math.ceil(height + inset - padding) + TOOLBAR_GAP)}px`
+  // Open groups dock their sticky header flush under the toolbar; collapsed groups keep breathing room.
+  const clearance = isOpen(name) ? 0 : TOOLBAR_GAP
+  el.style.scrollMarginTop = `${stickyToolbarOffset() + clearance}px`
   el.scrollIntoView?.({ block: 'start', behavior })
   revealGroupPill(name)
 }
@@ -1709,8 +1720,8 @@ async function locateActiveNode() {
   const nodeEl = groupCard?.querySelector(`[data-node="${CSS.escape(preferred.now)}"]`)
   const target = nodeEl instanceof HTMLElement ? nodeEl : groupCard instanceof HTMLElement ? groupCard : null
   if (target) {
-    const barH = toolbarEl.value?.getBoundingClientRect().height ?? 0
-    target.style.scrollMarginTop = `${Math.ceil(barH) + TOOLBAR_GAP + 52}px`
+    const stickyOffset = stickyToolbarOffset() + (nodeEl instanceof HTMLElement ? groupHeadHeight(groupCard) : 0)
+    target.style.scrollMarginTop = `${stickyOffset + TOOLBAR_GAP}px`
     target.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
   }
   locatedNodeKey.value = `${preferred.name}::${preferred.now}`
@@ -1816,7 +1827,7 @@ watch(
 )
 
 function measureToolbar() {
-  toolbarHeight.value = Math.ceil(toolbarEl.value?.getBoundingClientRect().height ?? 0)
+  toolbarHeight.value = Math.max(0, Math.floor(toolbarEl.value?.getBoundingClientRect().height ?? 0))
 }
 
 watch(toolbarEl, (element, previous) => {
@@ -1898,7 +1909,7 @@ function revealGroupPill(name: string) {
   if (!pill) return
   const bounds = bar.getBoundingClientRect()
   const rect = pill.getBoundingClientRect()
-  const inset = 22
+  const inset = 32
   if (rect.left < bounds.left + inset || rect.right > bounds.right - inset) {
     bar.scrollLeft += (rect.left + rect.right - bounds.left - bounds.right) / 2
     updateScrollFade(bar)
@@ -2054,7 +2065,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="page proxies" :style="{ '--toolbar-h': `${toolbarHeight}px` }">
+  <div class="page proxies" :class="{ 'touch-device': isTouchDevice }" :style="{ '--toolbar-h': `${toolbarHeight}px` }">
     <header class="page-head">
       <h1 :title="hiddenAutoCount ? tr('另有 {0} 个自动组由内核择优，未单独列出', { 0: hiddenAutoCount }) : undefined">
         {{ tr('代理') }}
@@ -2419,7 +2430,7 @@ onBeforeUnmount(() => {
         </component>
       </div>
 
-      <div v-if="groups.length > 2" class="proxy-group-nav-row">
+      <div v-if="groups.length > 2" class="proxy-group-nav-row" :class="{ overflowing: groupOverflow }">
         <nav
           ref="groupPillsEl"
           class="group-pills"
@@ -2582,12 +2593,12 @@ onBeforeUnmount(() => {
     <section
       v-for="(group, index) in groups"
       :key="group.name"
-      v-memo="[group, autoNowKey, isOpen(group.name), view, compact, hideFailed, showAutoGroups, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, kernelRunning, offlineProbe, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupStats.get(group.name), busyKeys, store.isHomeGroupPinned(group.name), batchSelectMode, batchSelected.size, openGroupMenuName === group.name, snap.settings?.group_test_urls?.[group.name]]"
+      v-memo="[group, autoNowKey, isOpen(group.name), view, compact, touchInteractions, hideFailed, showAutoGroups, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, kernelRunning, offlineProbe, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupStats.get(group.name), busyKeys, store.isHomeGroupPinned(group.name), batchSelectMode, batchSelected.size, openGroupMenuName === group.name, snap.settings?.group_test_urls?.[group.name]]"
       class="card group"
       :class="{ open: isOpen(group.name), located: store.focusGroup.value === group.name }"
       :data-group-card="group.name"
     >
-      <header class="group-head" @contextmenu="openGroupContextMenu($event, group)">
+      <header class="group-head" :class="{ 'menu-open': openGroupMenuName === group.name }" @contextmenu="openGroupContextMenu($event, group)">
         <button
           type="button"
           class="group-toggle"
@@ -2877,7 +2888,7 @@ onBeforeUnmount(() => {
               <Icon v-else name="zap" :size="13" class="delay-zap" />
             </button>
             <button
-              v-if="compact && !isNodeSwitching(group.name, node.name)"
+              v-if="touchInteractions && !isNodeSwitching(group.name, node.name)"
               type="button"
               class="icon-btn xs node-more"
               :aria-label="node.name + ' · ' + tr('更多操作')"
@@ -3476,10 +3487,13 @@ onBeforeUnmount(() => {
   display: flex;
   flex: 1 1 100%;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
   min-width: 0;
   max-width: 100%;
+}
+.page.proxies .proxy-group-nav-row.overflowing {
+  gap: 10px;
 }
 .page.proxies .group-pills::-webkit-scrollbar {
   display: none;
@@ -3490,16 +3504,16 @@ onBeforeUnmount(() => {
   user-select: none;
 }
 .page.proxies .group-pills[data-fade='right'] {
-  mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
-  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
 }
 .page.proxies .group-pills[data-fade='left'] {
-  mask-image: linear-gradient(to left, #000 calc(100% - 22px), transparent);
-  -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 22px), transparent);
+  mask-image: linear-gradient(to left, #000 calc(100% - 24px), transparent);
+  -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 24px), transparent);
 }
 .page.proxies .group-pills[data-fade='both'] {
-  mask-image: linear-gradient(to right, transparent, #000 18px, #000 calc(100% - 22px), transparent);
-  -webkit-mask-image: linear-gradient(to right, transparent, #000 18px, #000 calc(100% - 22px), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 20px, #000 calc(100% - 28px), transparent);
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 20px, #000 calc(100% - 28px), transparent);
 }
 /* Names line up with the title; their hit area reaches into the page margin. */
 .page.proxies .proxy-group-nav-row .group-pills {
@@ -3518,6 +3532,10 @@ onBeforeUnmount(() => {
   user-select: none;
   -webkit-user-select: none;
 }
+.page.proxies .proxy-group-nav-row.overflowing .group-pills::after {
+  content: '';
+  flex: 0 0 24px;
+}
 .page.proxies .group-pills-track {
   display: flex;
   flex: none;
@@ -3533,7 +3551,7 @@ onBeforeUnmount(() => {
   flex: none;
   gap: 2px;
   height: var(--control-h);
-  padding: 0 6px 0 10px;
+  padding: 0 8px 0 12px;
   border: 0;
   background: transparent;
   box-shadow: none;
@@ -3543,7 +3561,7 @@ onBeforeUnmount(() => {
 .page.proxies .group-jump-all::before {
   content: '';
   position: absolute;
-  left: -4px;
+  left: 0;
   height: 16px;
   width: 1px;
   background: var(--separator);
@@ -3642,9 +3660,29 @@ onBeforeUnmount(() => {
   background: transparent;
   border-bottom: 1px solid var(--separator);
 }
-/* The nodes below already close an open header. */
+/* Open group headers stick cleanly below the toolbar for long-list context (R3). */
 .page.proxies .group.open .group-head {
-  border-bottom-color: transparent;
+  position: sticky;
+  top: var(--toolbar-h);
+  z-index: 3;
+  margin-inline: -8px;
+  padding-inline: 8px;
+  background: var(--bg);
+  border-bottom-color: var(--separator);
+}
+.page.proxies .group.open .group-head.menu-open {
+  z-index: var(--z-menu);
+}
+.compact .page.proxies .group.open .group-head {
+  top: calc(var(--safe-top) + var(--toolbar-h));
+}
+.page.proxies .group.open .node,
+.page.proxies .group.open .node-select {
+  scroll-margin-top: calc(var(--toolbar-h) + 56px);
+}
+.compact .page.proxies .group.open .node,
+.compact .page.proxies .group.open .node-select {
+  scroll-margin-top: calc(var(--safe-top) + var(--toolbar-h) + 64px);
 }
 .page.proxies .group-head-controls {
   display: inline-flex;
@@ -3853,6 +3891,20 @@ onBeforeUnmount(() => {
 .page.proxies .group.open .group-head .chevron {
   transform: rotate(180deg);
 }
+.page.proxies .node-more {
+  position: relative;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  color: var(--text-3);
+}
+.page.proxies .node-more::after {
+  content: '';
+  position: absolute;
+  inset: -10px -8px;
+}
 .compact .page.proxies .node-more {
   width: 28px;
   height: 28px;
@@ -3937,19 +3989,25 @@ onBeforeUnmount(() => {
   padding: 10px 0 4px;
   background: transparent;
 }
-/* Desktop adaptive 2 / 3 / 4 column grid aligned with .main content breakpoints (R3):
-   <860px: 2 cols; 860-1199px: 3 cols (1280px expanded sidebar); >=1200px: 4 cols (1440px+ or 1280px collapsed). */
+/* Desktop adaptive 2 / 3 / 4 / 5+ column grid aligned with .main content breakpoints (R3):
+   <640px: 2 cols; 640-919px: 3 cols (1040px Windows & landscape tablets);
+   920-1259px: 4 cols (1280px desktop & collapsed sidebar); >=1260px: 5+ cols. */
 .shell:not(.compact) .page.proxies .nodes:not(.list) {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
-@container main (min-width: 860px) {
+@container main (min-width: 640px) {
   .shell:not(.compact) .page.proxies .nodes:not(.list) {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
-@container main (min-width: 1200px) {
+@container main (min-width: 920px) {
   .shell:not(.compact) .page.proxies .nodes:not(.list) {
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 268px), 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@container main (min-width: 1260px) {
+  .shell:not(.compact) .page.proxies .nodes:not(.list) {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 236px), 1fr));
   }
 }
 .page.proxies .nodes.list,
@@ -3976,12 +4034,12 @@ onBeforeUnmount(() => {
   gap: 6px;
   min-width: 0;
   padding: 0 var(--space-4);
-  /* Only the selected card draws its edge; the rest stand on their surface. */
-  border: 1px solid transparent;
+  /* Subtle 1px card border without outer shadows (R1, R3). */
+  border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-control);
   background: var(--surface);
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
 .page.proxies .node.locked {
   cursor: default;
@@ -3989,6 +4047,7 @@ onBeforeUnmount(() => {
 @media (hover: hover) {
   .page.proxies .node:hover:not(.selected):not(.batch-selected):not(.locked) {
     --node-tint: var(--hover);
+    border-color: var(--border);
     background: var(--node-tint);
   }
 }
@@ -4173,6 +4232,18 @@ onBeforeUnmount(() => {
     opacity: 1;
   }
 }
+/* Landscape tablets and other wide touch screens never require hover to reach card controls (R3). */
+.page.proxies.touch-device .node :is(.node-fav, .node-open-auto, .delay.untested:not(.busy), .node-more) {
+  opacity: 1;
+}
+.page.proxies.touch-device .node .node-fav:not(.active) {
+  opacity: 0.55;
+}
+.page.proxies.touch-device .node :is(.node-fav, .node-open-auto, .node-insecure, .delay)::after {
+  content: '';
+  position: absolute;
+  inset: -10px -6px;
+}
 /* Compact mobile touch targets: comfortable >=44px effective tap hit areas without breaking row height. */
 .compact .page.proxies .node-insecure {
   width: 28px;
@@ -4206,10 +4277,10 @@ onBeforeUnmount(() => {
 /* Give the single-line title the full card width. The provider, protocol and
    controls share a second line so latency changes cannot shift the name. */
 .page.proxies .nodes.stacked .node {
-  --node-tools: 24px;
+  --node-tools: 20px;
   align-items: flex-end;
   border-radius: var(--radius-control);
-  padding-bottom: 10px;
+  padding: 0 12px 7px;
 }
 .page.proxies .nodes.stacked .node-select {
   justify-content: flex-end;
@@ -4227,11 +4298,11 @@ onBeforeUnmount(() => {
 }
 .page.proxies .nodes.stacked .node-name {
   position: absolute;
-  inset-inline: var(--space-4);
-  top: 32%;
+  inset-inline: 12px;
+  top: 33%;
   transform: translateY(-50%);
   align-items: center;
-  font-size: max(14px, var(--type-body));
+  font-size: var(--type-body);
   font-weight: 500;
 }
 .page.proxies .nodes.stacked .node.selected .node-name {
@@ -4249,6 +4320,14 @@ onBeforeUnmount(() => {
 .page.proxies .nodes.stacked .node > :is(.node-fav, .delay, .node-insecure, .node-open-auto, .node-switching-state, .node-more) {
   height: var(--node-tools);
 }
+.page.proxies .nodes.stacked .node > :is(.node-fav, .node-open-auto, .node-insecure, .node-more) {
+  width: 22px;
+  min-width: 22px;
+}
+.page.proxies .nodes.stacked .node .delay.untested {
+  min-width: 26px;
+  width: 26px;
+}
 .page.proxies .nodes.stacked .delay:not(.untested) {
   padding-inline: 4px 0;
   min-width: 0;
@@ -4257,8 +4336,16 @@ onBeforeUnmount(() => {
 }
 .compact .page.proxies .nodes.stacked .node {
   --node-tools: 28px;
-  padding-bottom: var(--space-2);
+  padding: 0 12px var(--space-2) 16px;
   border-radius: 0;
+}
+.compact .page.proxies .nodes.stacked .node-name {
+  inset-inline: 16px;
+  top: 32%;
+}
+.compact .page.proxies .nodes.stacked .node > :is(.node-insecure, .node-more) {
+  width: 28px;
+  min-width: 28px;
 }
 .compact .page.proxies .nodes.stacked .node-more::after {
   inset-inline: -4px -12px;
