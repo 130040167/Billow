@@ -1,6 +1,6 @@
 /* Shared proxy icons, subscription management and custom nodes. */
-/* Frameless proxy groups: node cards sit directly on the canvas without outer box-in-box (R1). */
-.page.proxies > .card.group {
+/* Frameless proxy groups on desktop; mobile frames groups as crisp elevated cards (R1, R7). */
+.shell:not(.compact) .page.proxies > .card.group {
   border: 0;
   box-shadow: none;
   background: transparent;
@@ -150,6 +150,7 @@
   min-width: 0;
 }
 .profiles-tab {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -170,9 +171,16 @@
 .profiles-tab.active {
   color: var(--accent-ink);
   font-weight: 640;
-  text-decoration: underline;
-  text-underline-offset: 6px;
-  text-decoration-thickness: 2px;
+}
+.profiles-tab.active::after {
+  content: '';
+  position: absolute;
+  left: 11px;
+  right: 11px;
+  bottom: 2px;
+  height: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-ink);
 }
 @container main (max-width: 859px) {
   .profiles .page-head.tabbed {
@@ -206,7 +214,7 @@
   justify-content: center;
 }
 .compact .profiles-tabs {
-  gap: var(--space-3);
+  gap: 16px;
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -214,11 +222,43 @@
   display: none;
 }
 .compact .profiles-tab {
-  height: var(--touch-min);
+  height: 38px;
   min-width: 0;
   padding: 0;
-  font-size: var(--type-body);
+  font-size: 15px;
   white-space: nowrap;
+}
+.compact .profiles-tab.active::after {
+  left: 0;
+  right: 0;
+  bottom: 4px;
+}
+.compact .profiles .page-head .head-actions {
+  align-items: center;
+  gap: 6px;
+}
+.compact .profiles .page-head .head-actions .profiles-icon-action {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+}
+.compact .profiles .page-head .head-actions .profiles-more-btn {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+}
+.compact .profiles .page-head .head-actions :is(.profiles-icon-action, .profiles-more-btn)::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
 }
 .profile-grid {
   display: grid;
@@ -245,8 +285,8 @@
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
 .compact .profile {
-  gap: var(--space-2);
-  padding: 10px var(--space-4) var(--space-4);
+  gap: 8px;
+  padding: 13px 15px;
 }
 @media (hover: hover) {
   .profile:hover:not(.current) {
@@ -342,15 +382,23 @@
   letter-spacing: -0.01em;
   overflow-wrap: anywhere;
 }
-.profile-active-tag,
-.profile-status {
+.profile-active-tag {
+  display: inline-flex;
+  align-items: center;
   flex: none;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
   color: var(--accent-ink);
   font-size: var(--type-caption);
-  font-weight: 600;
+  font-weight: 620;
+  line-height: 1.45;
 }
 .profile-status {
+  flex: none;
   color: var(--text-3);
+  font-size: var(--type-caption);
+  font-weight: 600;
 }
 .profile-meta {
   margin: 0;

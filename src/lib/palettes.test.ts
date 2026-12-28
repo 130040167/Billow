@@ -266,10 +266,13 @@ describe('palette metadata single source of truth', () => {
     expect(proxiesProfilesCss).not.toMatch(/\.profile:focus\s*\{/)
     expect(proxiesProfilesCss).toContain('.profile:focus-visible')
     expect(toolsCss).not.toMatch(/\.conn-list \.conn\s*\{[^}]*(?<!min-)height:\s*92px/)
-    // Home card order comes from the template; wide windows span the dashboard row over groups + info.
+    // Home card order comes from the template; wide windows render the Bento cockpit grid over groups + data strip.
     expect(homeCss.replace(/@container main[^{]*\{(?:[^{}]|\{[^{}]*\})*\}/g, '')).not.toMatch(/display:\s*contents/)
     expect(homeCss).not.toMatch(/(^|[;{\s])order:/m)
-    expect(homeCss).toMatch(/grid-template-areas:\s*'connect connect'\s*'groups info'/)
+    expect(homeCss).toContain('.home-connect')
+    expect(homeCss).toContain('.home-hero-card')
+    expect(homeCss).toContain('.home-telemetry-card')
+    expect(homeCss).toContain('.home-info-grid')
   })
 
   it('keeps unified translucent glass secondary text AA-readable and feeds palette gradients to appearance previews', () => {

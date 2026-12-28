@@ -339,7 +339,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
 
       const checks: { page: PageId; title: string; backActionTestId?: string; menuTestId?: string }[] = [
         { page: 'logs', title: '日志', backActionTestId: 'pause-logs' },
-        { page: 'rules', title: '规则', backActionTestId: 'rule-match-toggle', menuTestId: 'open-visual-rules' },
+        { page: 'rules', title: '规则', backActionTestId: 'rule-match-toggle', menuTestId: 'refresh-rules' },
         { page: 'resources', title: '资源', backActionTestId: 'add-resource', menuTestId: 'refresh-providers' },
         { page: 'apps', title: '应用访问控制', backActionTestId: 'page-toolbar-more' },
       ]
@@ -370,11 +370,11 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       const { wrapper } = await mountApp()
       await openPage(wrapper, 'rules')
 
-      // Matching needs a running kernel. The offline view offers connection and rule editing.
+      // Matching needs a running kernel. The offline view offers connection and top-level custom rules tab.
       expect(wrapper.find('.rules [data-testid="page-toolbar-more"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="rule-matcher-panel"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="empty-connect"]').exists()).toBe(true)
-      expect(wrapper.find('[data-testid="open-visual-rules"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="rules-tab-custom"]').exists()).toBe(true)
 
       await openPage(wrapper, 'home')
       await connect(wrapper)

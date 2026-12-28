@@ -71,7 +71,12 @@
   max-width: 54vw;
   min-width: var(--touch-min);
   min-height: var(--touch-min);
-  padding: 0 6px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  border: 1px solid var(--card-border-subtle);
+  font-size: var(--type-secondary);
+  font-weight: 560;
 }
 
 /* ───────────── 3-Band Full-Width Bento Stack ───────────── */
@@ -119,7 +124,7 @@
 }
 .compact .home-hero-card,
 .compact .home-telemetry-card {
-  padding: var(--space-4);
+  padding: 12px 14px;
 }
 
 @container main (max-width: 899px) {
@@ -173,7 +178,10 @@
   gap: 8px;
 }
 .compact .home-panel {
-  gap: 12px;
+  gap: 10px;
+}
+.compact .home-connect-top {
+  min-height: 44px;
 }
 .home-connect-top {
   display: flex;
@@ -203,7 +211,7 @@
   color: var(--text);
 }
 .compact .home-status-word {
-  font-size: 20px;
+  font-size: 18px;
 }
 .home-status-line {
   margin: 4px 0 0 16px;
@@ -258,9 +266,11 @@
     transform var(--dur-fast) var(--ease);
 }
 .compact .home-power {
-  min-width: 94px;
+  min-width: 90px;
   min-height: var(--touch-min);
   padding: 0 14px;
+  border-radius: var(--radius-pill);
+  font-size: var(--type-secondary);
 }
 .home-power .connect-glyph {
   display: inline-grid;
@@ -934,10 +944,30 @@
   outline: 2px solid var(--accent-ring);
   outline-offset: -2px;
 }
+.compact .home-telemetry-card {
+  gap: 8px;
+}
+.compact .home-node {
+  min-height: 40px;
+  padding: 3px 2px 3px 8px;
+}
+.compact .home-node-name {
+  font-size: var(--type-body);
+}
+.compact .home-rate-value {
+  font-size: 19px;
+}
+.compact .home-chart {
+  height: 34px;
+  overflow: hidden;
+}
+.compact .home-chart .chart svg {
+  height: 34px;
+}
 .compact .home-groups .group-row {
-  gap: 3px;
-  min-height: var(--row-min-h);
-  padding: 10px var(--space-4);
+  gap: 2px;
+  min-height: 48px;
+  padding: 8px 14px;
   border: 0;
   border-radius: 0;
   background: transparent;

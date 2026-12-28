@@ -106,24 +106,12 @@ describe('R42 language setting', () => {
     await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
     await settle(20)
 
-    await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
-    await flushPromises()
-    await wrapper.get('[data-testid="open-override-library"]').trigger('click')
+    await wrapper.get('[data-testid="profiles-tab-overrides"]').trigger('click')
     await vi.dynamicImportSettled()
     await settle(120)
-    expect(document.body.querySelector('[data-testid="override-library-modal"]')).not.toBeNull()
-    expectEnglish('Override Library modal')
-    document.body.querySelector<HTMLElement>('.modal-close')?.click()
-    await settle(40)
-
-    await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
-    await flushPromises()
-    await wrapper.get('[data-testid="open-visual-rules"]').trigger('click')
-    await vi.dynamicImportSettled()
-    await settle(120)
-    expect(document.body.querySelector('[data-testid="visual-rules-modal"]')).not.toBeNull()
-    expectEnglish('Visual Rules modal')
-    document.body.querySelector<HTMLElement>('.modal-close')?.click()
+    expect(wrapper.find('[data-testid="override-library-modal"]').exists()).toBe(true)
+    expectEnglish('Override Library workspace')
+    await wrapper.get('[data-testid="profiles-tab-subscriptions"]').trigger('click')
     await settle(40)
 
     await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
@@ -135,6 +123,14 @@ describe('R42 language setting', () => {
     expectEnglish('Snapshots modal')
     document.body.querySelector<HTMLElement>('.modal-close')?.click()
     await settle(40)
+
+    store.go('rules')
+    await settle(80)
+    await wrapper.get('[data-testid="rules-tab-custom"]').trigger('click')
+    await vi.dynamicImportSettled()
+    await settle(120)
+    expect(wrapper.find('[data-testid="visual-rules-modal"]').exists()).toBe(true)
+    expectEnglish('Visual Rules workspace')
   })
 
   it('keeps the tool dialogs free of untranslated text in every state', async () => {

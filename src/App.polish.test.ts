@@ -96,8 +96,9 @@ describe('UI/UX polish', () => {
     const text = primary().find('.home-node-delay').text()
     expect(text).toBe(failed ? '超时' : `${delay} ms`)
 
-    // DIRECT targets have no latency to show (listed after expanding past the first five groups).
-    await wrapper.find('[data-testid="home-groups-expand"]').trigger('click')
+    // DIRECT targets have no latency to show (expand if more than six groups exist).
+    const expandGroups = wrapper.find('[data-testid="home-groups-expand"]')
+    if (expandGroups.exists()) await expandGroups.trigger('click')
     expect(wrapper.get('[data-testid="groups-card"] [data-group="国内网站"]').find('[data-testid="home-group-delay"]').exists()).toBe(false)
 
     await card().trigger('click')
@@ -698,7 +699,8 @@ describe('UI/UX polish', () => {
 
       // Home tiles fold the middle hops but keep the server.
       await openPage(wrapper, 'home')
-      await wrapper.find('[data-testid="home-groups-expand"]').trigger('click')
+      const expandGroups = wrapper.find('[data-testid="home-groups-expand"]')
+      if (expandGroups.exists()) await expandGroups.trigger('click')
       const tile = wrapper.find('[data-group="漏网之鱼"] [data-testid="home-group-now"]')
       expect(tile.find('.chain-via').text()).toBe('节点选择')
       expect(tile.find('.chain-more').text()).toBe('+1')
@@ -900,7 +902,8 @@ describe('UI/UX polish', () => {
       await settle(400)
 
       // Home tile shows both the transit server (香港 01) and the landing exit server with the 链式 marker.
-      await wrapper.find('[data-testid="home-groups-expand"]').trigger('click')
+      const expandGroups = wrapper.find('[data-testid="home-groups-expand"]')
+      if (expandGroups.exists()) await expandGroups.trigger('click')
       const homeTile = wrapper.find('[data-group="漏网之鱼"] [data-testid="home-group-now"]')
       expect(homeTile.find('[data-testid="chain-relay-badge"]').text()).toBe('链式')
       expect(homeTile.find('[data-testid="chain-relay"]').text()).toBe('香港 01')
@@ -1378,13 +1381,13 @@ describe('UI/UX polish', () => {
       expect(wrapper.find('[data-profile="p1"]').text()).toContain('到期')
       await openPage(wrapper, 'home')
 
-      // Expandable groups on Home when more than five manual groups exist.
-      expect(wrapper.findAll('[data-testid="groups-card"] .group-row')).toHaveLength(5)
+      // Expandable groups on Home when more than six manual groups exist (R5 balanced 2-3 col grid).
+      expect(wrapper.findAll('[data-testid="groups-card"] .group-row')).toHaveLength(6)
       const expandBtn = wrapper.find('[data-testid="home-groups-expand"]')
       expect(expandBtn.exists()).toBe(true)
       await expandBtn.trigger('click')
       await flushPromises()
-      expect(wrapper.findAll('[data-testid="groups-card"] .group-row').length).toBeGreaterThan(5)
+      expect(wrapper.findAll('[data-testid="groups-card"] .group-row').length).toBeGreaterThan(6)
 
       // Direct mode hero offers 1-click return to rule mode.
       void store.setMode('direct')
@@ -2028,12 +2031,10 @@ describe('UI/UX polish', () => {
       await openPage(wrapper, 'rules')
       await settle(200)
 
-      // The banner says it once; the ··· button adds no dot of its own, and the entry carries the count.
+      // The banner says it once; the ··· button adds no dot of its own, and the top-level custom rules tab carries the warning dot.
       expect(wrapper.findAll('[data-testid="rules-visual-warnings"]')).toHaveLength(1)
       expect(wrapper.find('[data-testid="page-toolbar-more"] .menu-trigger-dot').exists()).toBe(false)
-      const entry = await menuItem('page-toolbar-more', 'open-visual-rules')
-      expect(entry.classes()).toContain('warn')
-      expect(entry.get('.menu-badge').text()).toBe('1')
+      expect(wrapper.find('[data-testid="rules-tab-custom-dot"]').exists()).toBe(true)
     })
   })
 })

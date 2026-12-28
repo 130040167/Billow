@@ -77,11 +77,9 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     store.go('profiles')
     await flushPromises()
 
-    await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
-    await flushPromises()
-    await wrapper.get('[data-testid="open-override-library"]').trigger('click')
+    await wrapper.get('[data-testid="profiles-tab-overrides"]').trigger('click')
     await settleAsync(200)
-    expect(body().find('[data-testid="override-library-modal"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="override-library-modal"]').exists()).toBe(true)
 
     // Failure boundary: empty name is rejected inline without closing the editor
     await body().get('[data-testid="add-local-override"]').trigger('click')
@@ -151,9 +149,9 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     // Available from RulesView even when disconnected
     store.go('rules')
     await settle(60)
-    await wrapper.get('[data-testid="open-visual-rules"]').trigger('click')
+    await wrapper.get('[data-testid="rules-tab-custom"]').trigger('click')
     await settleAsync(200)
-    expect(body().find('[data-testid="visual-rules-modal"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="visual-rules-modal"]').exists()).toBe(true)
 
     // Default view keeps the add form and presets folded until requested (R8)
     expect(body().find('[data-testid="visual-rule-value"]').exists()).toBe(false)
@@ -210,6 +208,9 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
 
     expect(store.snapshot.value.visual_rules.rules.length).toBeGreaterThanOrEqual(2)
     expect(store.snapshot.value.visual_rule_warnings.length).toBeGreaterThanOrEqual(1)
+    expect(wrapper.find('[data-testid="rules-tab-custom-dot"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="rules-tab-running"]').trigger('click')
+    await flushPromises()
     expect(wrapper.find('[data-testid="rules-visual-warnings"]').exists()).toBe(true)
 
     // Connect and verify ConnectionsView quick-add prepends directly into visual rules

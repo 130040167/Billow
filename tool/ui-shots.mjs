@@ -532,10 +532,8 @@ const SCREEN_ACTIONS = {
   ])),
   'visual-rules': async (page, variant) => {
     await goToolPage(page, variant, 'rules')
-    // A running kernel moves the entry into ···; without one it stays on the page.
-    if (!(await page.$('[data-testid="open-visual-rules"]'))) await press(page, 'page-toolbar-more')
-    await press(page, 'open-visual-rules')
-    await page.waitForSelector('.modal', { timeout: 5000 })
+    await press(page, 'rules-tab-custom')
+    await page.waitForSelector('[data-testid="visual-rules-modal"]', { timeout: 5000 })
     await settle(page, 400)
   },
   'node-picker': async (page) => {
@@ -612,7 +610,10 @@ const SCREEN_ACTIONS = {
   },
   'override-library': async (page) => {
     await seedOverrides(page)
-    await openProfilesMenuItem(page, 'open-override-library', 'override-library-list')
+    await openSubscriptions(page)
+    await press(page, 'profiles-tab-overrides')
+    await page.waitForSelector('[data-testid="override-library-list"]', { timeout: 5000 })
+    await settle(page, 400)
   },
   'webdav-backups': async (page) => {
     await openWebdavBackups(page)
@@ -1058,7 +1059,7 @@ async function checkLongNames(page, variant) {
   }
   const original = page.viewportSize()
   const density = await page.evaluate(() => document.documentElement.dataset.density ?? '')
-  for (const [width, height, want] of [[960, 680, 2], [1280, 800, 3], [1440, 900, 4]]) {
+  for (const [width, height, want] of [[860, 680, 2], [1040, 720, 3], [1280, 800, 4], [1600, 900, 5]]) {
     await page.setViewportSize({ width, height })
     await settle(page, 300)
     for (const tier of ['compact', 'standard', 'comfortable']) {

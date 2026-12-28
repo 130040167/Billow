@@ -144,8 +144,12 @@
 .compact :is(.conn-toolbar, .rule-toolbar, .log-toolbar, .res-toolbar) > .conn-filter-toggle {
   order: 1;
   flex: none;
-  min-height: 40px;
-  padding: 0 8px;
+  min-height: var(--search-h);
+  height: var(--search-h);
+  padding: 0 11px;
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  border: 1px solid var(--card-border-subtle);
 }
 .compact .conn-toolbar > .menu-anchor {
   order: 2;
@@ -1534,9 +1538,27 @@ button.rule-proxy-badge:hover {
   gap: 8px;
   margin-top: 4px;
 }
+.compact .provider .compact-usage {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  margin-top: 8px;
+}
 .compact-usage .usage-bar {
   flex: 0 1 120px;
   min-width: 20px;
+}
+.compact .provider .compact-usage .usage-bar {
+  flex: none;
+  width: 100%;
+}
+.compact .provider-title strong {
+  font-size: var(--type-body);
+  font-weight: 600;
+  line-height: 1.35;
+}
+.compact .provider {
+  padding-block: 10px;
 }
 .compact-usage .usage-text {
   min-width: min-content;
@@ -1584,8 +1606,13 @@ button.rule-proxy-badge:hover {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 0 10px;
+  gap: 0;
   margin-top: 2px;
+}
+.provider-meta > span + span::before {
+  content: '·';
+  margin-inline: 6px;
+  color: var(--text-4);
 }
 .provider-state-inline {
   display: inline-flex;

@@ -699,9 +699,9 @@ describe('App', () => {
     expect(first).toContain('星河云')
     expect(first).toContain('86.4 GB / 200 GB')
     expect(first).toContain('到期')
-    // A healthy card stops there (R4): where it comes from, its nodes and its last update are in ···.
+    // A healthy card keeps subscription host & node count in ··· while surfacing concise updated time (R6).
     expect(first).not.toContain('sub.example.com')
-    expect(first).not.toContain('更新于')
+    expect(cards[0].find('[data-testid="profile-updated"]').exists()).toBe(true)
     await cards[0].get('[aria-label="更多操作"]').trigger('click')
     await flushPromises()
     const fact = (id: string) => document.body.querySelector(`[role="menu"] [data-menu-info="${id}"]`)?.textContent
@@ -1213,7 +1213,8 @@ describe('App', () => {
           expect(!!actions[0]!.element.closest('#mobile-back-actions')).toBe(width < 760)
           expect(wrapper.findAll('[data-testid="page-toolbar-more"]')).toHaveLength(1)
           if (page === 'rules') {
-            expect((await menuItem('page-toolbar-more', 'open-visual-rules')).text()).toBe('分流规则')
+            expect(wrapper.get('[data-testid="rules-tab-custom"]').text()).toContain('自定义规则')
+            expect((await menuItem('page-toolbar-more', 'refresh-rules')).text()).toContain('刷新')
             await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
             await flushPromises()
             expect(document.body.querySelector('[role="menu"]')).toBeNull()
@@ -1578,7 +1579,8 @@ describe('App', () => {
       await (await menuItem('node-picker-more', 'node-picker-open-proxies')).trigger('click')
       await flushPromises()
       const target = second.wrapper.find('[data-group-card="流媒体"]').element as HTMLElement
-      expect(target.style.scrollMarginTop).toBe('95px')
+      // Open groups dock their sticky header flush under the 83px toolbar (R3).
+      expect(target.style.scrollMarginTop).toBe('83px')
       expect(scroll.targets).toContain('流媒体')
     } finally {
       scroll.restore()
@@ -3830,13 +3832,15 @@ describe('App', () => {
     expect(store.rulesActionRequest.value).toBeNull()
     expect(resume).not.toBeNull()
 
-    // Confirming the leave guard navigates and commits the pending request
+    // Confirming the leave guard navigates and commits the pending request into RulesView custom tab
     resume!()
+    await vi.dynamicImportSettled()
     await flushPromises()
     expect(store.page.value).toBe('rules')
-    expect(store.rulesActionRequest.value?.tab).toBe('custom')
-    expect(store.rulesActionRequest.value?.prefill?.value).toBe('example.com')
-    store.clearRulesAction()
+    expect(wrapper.get('[data-testid="rules-tab-custom"]').attributes('aria-selected')).toBe('true')
+    expect(wrapper.find('[data-testid="visual-rules-modal"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="visual-rule-value"]').element as HTMLInputElement).value).toBe('example.com')
+    expect(store.rulesActionRequest.value).toBeNull()
     unregister()
 
     // Shared info-node quota helper parses pseudo-node usage/expiry consistently
@@ -4025,24 +4029,47 @@ describe('App', () => {
     const { wrapper, backend } = await mountApp({}, 1280)
     const store = storeOf(wrapper)
 
-    // R3: page tools live in the overflow menu, and warnings stay visible on its trigger
+    // R4: Overrides & custom rules live in top-level workspace tabs with warning cues; ··· keeps snapshots
     store.snapshot.value = {
       ...store.snapshot.value,
+      override_library: [
+        {
+          id: 'ov-warn-1',
+          name: 'Remote script',
+          source_kind: 'remote',
+          kind: 'script',
+          enabled: true,
+          global: true,
+          content: '',
+          url: 'https://example.com/override.js',
+          user_agent: '',
+          interval_hours: 24,
+          updated_ms: null,
+          last_success_ms: null,
+          failure: null,
+          content_sha256: 'abc',
+          confirmed_script_sha256: null,
+          needs_script_confirmation: true,
+        },
+      ],
       visual_rule_warnings: [
         { rule_id: 'vr-warn-1', policy: 'MissingGroup', reason: '目标策略不存在' },
       ],
     }
     await openProfiles(wrapper)
     expect(wrapper.find('.quick-import').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="profiles-tab-overrides-dot"]').exists()).toBe(true)
     const profilesMore = wrapper.get('[data-testid="profiles-more-trigger"]')
-    expect(profilesMore.get('.menu-trigger-badge.warn').text()).toBe('1')
     await profilesMore.trigger('click')
     await flushPromises()
-    expect(wrapper.get('[data-testid="open-visual-rules"]').classes()).toContain('warn')
-    expect(wrapper.find('[data-testid="open-override-library"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="open-override-library"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="open-visual-rules"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="open-snapshots"]').exists()).toBe(true)
     await profilesMore.trigger('click')
     await flushPromises()
+    await openPage(wrapper, 'rules')
+    expect(wrapper.find('[data-testid="rules-tab-custom-dot"]').exists()).toBe(true)
+    await openProfiles(wrapper)
 
     // R8: SnapshotsModal single-delete requires secondary confirmation dialog
     const saveTask = store.saveVisualRules([

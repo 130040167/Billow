@@ -3595,8 +3595,36 @@ onBeforeUnmount(() => {
   margin-left: -8px;
 }
 .compact .page.proxies .group-pill {
-  min-height: var(--touch-min);
-  padding-inline: 8px;
+  position: relative;
+  min-height: 32px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  border: 1px solid var(--card-border-subtle);
+  font-size: var(--type-secondary);
+}
+.compact .page.proxies .group-pill::after {
+  content: '';
+  position: absolute;
+  inset: -6px 0;
+}
+.compact .page.proxies .group-pill[aria-current],
+.compact .page.proxies .group-pill.focused {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-ink);
+}
+.compact .page.proxies .group-pill .group-pill-name {
+  padding-block: 0;
+  box-shadow: none;
+}
+.compact .page.proxies .group-pills {
+  gap: 6px;
+  padding-block: 4px;
+}
+.compact .page.proxies .group-pill:first-child {
+  margin-left: 0;
 }
 .page.proxies .group-pill:hover {
   background: var(--hover);
@@ -3640,12 +3668,75 @@ onBeforeUnmount(() => {
   transition: width var(--dur-base) var(--ease);
 }
 
-/* Frameless proxy groups: headers and node grids sit directly on the canvas (R1, R3). */
+/* Frameless proxy groups on desktop; mobile uses crisp elevated cards so collapsed & expanded groups feel cohesive (R1, R3, R7). */
 .page.proxies .group {
   padding: 0;
   border-radius: 0;
   background: transparent;
   overflow: visible;
+}
+.compact .page.proxies .group {
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: none;
+}
+.compact .page.proxies .group:not(.open) {
+  overflow: clip;
+}
+.compact .page.proxies .group-head {
+  padding: 6px 12px;
+  border-bottom: 0;
+}
+.compact .page.proxies .group.open .group-head {
+  top: calc(var(--safe-top) + var(--toolbar-h));
+  margin-inline: 0;
+  padding: 6px 12px;
+  border-radius: var(--radius-card) var(--radius-card) 0 0;
+  background: var(--surface);
+  border-bottom: 1px solid var(--separator);
+}
+.compact .page.proxies .group.open .nodes {
+  border-radius: 0 0 var(--radius-card) var(--radius-card);
+  overflow: clip;
+}
+/* Mobile 2-row group header: compact controls dock top-right so current node on row 2 gets full card width (no 香... clipping). */
+.compact .page.proxies .group-head-controls {
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  z-index: 2;
+  gap: 0;
+}
+.compact .page.proxies .group-head-controls .icon-btn {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  min-height: 34px;
+}
+.compact .page.proxies .group-head-controls .icon-btn::after {
+  content: '';
+  position: absolute;
+  inset: -5px -3px;
+}
+.compact .page.proxies .group-toggle {
+  margin-left: 0;
+  padding: 4px 0;
+  align-items: flex-start;
+}
+.compact .page.proxies .group-toggle > .group-icon {
+  margin-top: 2px;
+}
+.compact .page.proxies .group-title {
+  gap: 5px;
+}
+.compact .page.proxies .group-name {
+  min-height: 26px;
+  padding-right: 98px;
+}
+.compact .page.proxies .group-now {
+  padding-right: 2px;
 }
 .page.proxies .group.located {
   animation: proxy-locate 1.6s var(--ease) both;
@@ -4233,7 +4324,7 @@ onBeforeUnmount(() => {
   }
 }
 /* Landscape tablets and other wide touch screens never require hover to reach card controls (R3). */
-.page.proxies.touch-device .node :is(.node-fav, .node-open-auto, .delay.untested:not(.busy), .node-more) {
+.page.proxies.touch-device .node :is(.node-fav, .node-open-auto, .delay.untested:not(.busy):not(:disabled), .node-more) {
   opacity: 1;
 }
 .page.proxies.touch-device .node .node-fav:not(.active) {

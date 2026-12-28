@@ -841,6 +841,10 @@ describe('Core workflow polish (R3–R4)', () => {
       const { wrapper } = await mountApp()
       await openPage(wrapper, 'profiles')
 
+      // <= 4 healthy profiles hide the search bar until `/` or the toggle reveals it (R6).
+      expect(wrapper.find('[data-testid="profile-search"]').exists()).toBe(false)
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }))
+      await flushPromises()
       const search = wrapper.find('[data-testid="profile-search"]')
       expect(search.exists()).toBe(true)
       expect(search.attributes('data-page-search')).toBeDefined()

@@ -285,11 +285,12 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
 
   it('keeps one routing editor and skips unusable search when disconnected', async () => {
     const { wrapper } = await mountPage(RulesView)
-    const edit = wrapper.get('[data-testid="open-visual-rules"]')
-    expect(edit.text()).toContain('分流规则')
-    expect(wrapper.findAll('[data-testid="open-visual-rules"]')).toHaveLength(1)
+    const customTab = wrapper.get('[data-testid="rules-tab-custom"]')
+    expect(customTab.text()).toContain('自定义规则')
+    expect(wrapper.findAll('[data-testid="rules-tab-custom"]')).toHaveLength(1)
+    expect(wrapper.find('[data-testid="open-visual-rules"]').exists()).toBe(false)
     expect(wrapper.find('input[data-page-search]').exists()).toBe(false)
-    expect(edit.classes()).not.toContain('primary')
+    expect(customTab.classes()).not.toContain('primary')
   })
 
   it('names the combined filter 警告与错误 and sets it apart from single levels', async () => {
@@ -432,19 +433,22 @@ describe('low-frequency actions stay reachable from one menu (R6)', () => {
     return menuIds()
   }
 
-  it.each([['desktop', false], ['phone', true]])('rules offer routing rules first and re-enable a disabled rule in place on %s', async (_label, compact) => {
+  it.each([['desktop', false], ['phone', true]])('rules keep custom rules in the top tab and re-enable a disabled rule in place on %s', async (_label, compact) => {
     const { wrapper, store } = await mountPage(RulesView, { connected: true, compact })
     await settle(100)
     const { rules } = await store.backend.rules()
     await store.backend.setRuleDisabled(rules[0]!.key!, true)
-    expect((await openMenu(wrapper, 'page-toolbar-more'))[0]).toBe('open-visual-rules')
+    expect(wrapper.find('[data-testid="rules-tab-custom"]').exists()).toBe(true)
+    const initialMenu = await openMenu(wrapper, 'page-toolbar-more')
+    expect(initialMenu).not.toContain('open-visual-rules')
+    expect(initialMenu).toContain('refresh-rules')
     document.body.querySelector<HTMLElement>('[data-testid="refresh-rules"]')!.click()
     await settle(300)
     const row = wrapper.get('[data-rule-disabled="true"]')
     expect(row.get('[data-testid="rule-off-tag"]').text()).toBe('已禁用')
     // Unlike the other row actions, this one never waits for a hover.
     expect(row.get('[data-testid="rule-toggle"]').classes()).toContain('pinned')
-    expect(await openMenu(wrapper, 'page-toolbar-more')).toEqual(expect.arrayContaining(['open-visual-rules', 'rule-restore-all-disabled', 'refresh-rules']))
+    expect(await openMenu(wrapper, 'page-toolbar-more')).toEqual(expect.arrayContaining(['rule-restore-all-disabled', 'refresh-rules']))
   })
 
   it.each([['desktop', false], ['phone', true]])('resources keep one update, one add menu and one ··· menu on %s', async (_label, compact) => {
