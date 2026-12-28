@@ -116,7 +116,7 @@ describe('palette metadata single source of truth', () => {
       const lightSurface = relativeLuminance(meta.light.surface)
       expect(lightChrome, `${id}.light chrome < bg`).toBeLessThan(lightBg)
       expect(lightBg, `${id}.light bg < surface`).toBeLessThan(lightSurface)
-      expect(lightBg, `${id}.light bg luminance`).toBeGreaterThan(0.94)
+      expect(lightBg, `${id}.light bg luminance`).toBeGreaterThan(0.88)
 
       // Dark mode (deep cool obsidian): bg <= chrome < surface, grouped cards lift off the canvas
       const darkChrome = relativeLuminance(meta.dark.chrome)
@@ -279,21 +279,13 @@ describe('palette metadata single source of truth', () => {
     const dark = extractBlockTokens(tokensCss, ":root[data-theme='dark']")
     const darkMedia = extractBlockTokens(tokensCss, ":root:not([data-theme='light'])")
     expect(darkMedia['--text-3']).toBe(dark['--text-3'])
-    // Crisp porcelain light & obsidian dark neutral ladders + subtle top ambient accent glow.
+    // Neutral ladders behind plain cards.
     expect(light['--surface-2']).toBe('#f4f5f8')
     expect(light['--sunken']).toBe('#e9ebf0')
     expect(dark['--surface-2']).toBe('#22252d')
     expect(dark['--sunken']).toBe('#2b2f39')
-    for (const [label, block] of [
-      ['light', light],
-      ['dark', dark],
-      ['dark(media)', darkMedia],
-    ] as const) {
-      expect(block['--ambient-canvas'], `${label} --ambient-canvas radial glow`).toContain('radial-gradient(')
-      expect(block['--ambient-canvas'], `${label} --ambient-canvas uses var(--accent)`).toContain('var(--accent)')
-    }
 
-    // Worst-case composited ambient canvas & frosted card colors (light and dark).
+    // Tinted fills under secondary text.
     for (const bg of ['#ffffff', '#edf3fa', '#eceef8']) {
       expect(contrastRatio(light['--text-3']!, bg), `light text-3 on ${bg}`).toBeGreaterThanOrEqual(4.5)
       expect(contrastRatio(light['--text-2']!, bg), `light text-2 on ${bg}`).toBeGreaterThanOrEqual(7)
@@ -435,11 +427,11 @@ describe('palette metadata single source of truth', () => {
     expect(getPlatformSurfaceBg('ios', true)).toBe('#000000')
     expect(getPlatformSurfaceBg('android', false)).toBe('#f2f2f7')
     expect(getPlatformSurfaceBg('android', true)).toBe('#000000')
-    expect(getPlatformSurfaceBg('macos', false)).toBe('#f8f9fb')
+    expect(getPlatformSurfaceBg('macos', false)).toBe('#f3f4f7')
     expect(getPlatformSurfaceBg('macos', true)).toBe('#0d0e12')
-    expect(getPlatformSurfaceBg('windows', false)).toBe('#f8f9fb')
+    expect(getPlatformSurfaceBg('windows', false)).toBe('#f3f4f7')
     expect(getPlatformSurfaceBg('windows', true)).toBe('#0d0e12')
-    expect(getPlatformSurfaceBg('linux', false)).toBe('#f8f9fb')
+    expect(getPlatformSurfaceBg('linux', false)).toBe('#f3f4f7')
     expect(getPlatformSurfaceBg('linux', true)).toBe('#0d0e12')
     expect(getPlatformSurfaceBg('unknown', false)).toBe(NEUTRAL_LIGHT.bg)
     expect(getPlatformSurfaceBg(null, true)).toBe(NEUTRAL_DARK.bg)
@@ -475,6 +467,30 @@ describe('palette metadata single source of truth', () => {
       // Dark luminance hierarchy: bg <= chrome < surface
       expect(relativeLuminance(meta.dark.bg), `${platform}.dark bg <= chrome`).toBeLessThanOrEqual(relativeLuminance(meta.dark.chrome))
       expect(relativeLuminance(meta.dark.chrome), `${platform}.dark chrome < surface`).toBeLessThan(relativeLuminance(meta.dark.surface))
+    }
+  })
+
+  it('separates borderless cards from the canvas on every platform without losing text contrast', () => {
+    const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8')
+    const root = extractBlockTokens(tokensCss, ':root')
+    expect(root['--card-bg']).toBe('var(--surface)')
+    for (const platform of UI_PLATFORMS) {
+      const { light, dark } = PLATFORM_SURFACES[platform]
+      // The desktop canvas used to sit at 1.05, too close to white to work without a border.
+      expect(contrastRatio(light.bg, light.surface), `${platform}.light card/canvas`).toBeGreaterThanOrEqual(1.09)
+      expect(contrastRatio(dark.bg, dark.surface), `${platform}.dark card/canvas`).toBeGreaterThanOrEqual(1.12)
+      expect(contrastRatio(light.chrome, light.bg), `${platform}.light canvas/chrome`).toBeGreaterThanOrEqual(1.07)
+
+      // Ratios of the previous text colors on the previous canvas, #f8f9fb for desktop and #f2f2f7 for phones.
+      const phone = platform === 'ios' || platform === 'android'
+      const tokens = { ...root, ...extractBlockTokens(tokensCss, `:root[data-platform='${platform}']`) }
+      for (const [token, floor] of [
+        ['--text', phone ? 16.05 : 17],
+        ['--text-2', phone ? 9.17 : 9.71],
+        ['--text-3', phone ? 5.49 : 5.81],
+      ] as const) {
+        expect(contrastRatio(tokens[token]!, light.bg), `${platform}.light ${token}/bg`).toBeGreaterThanOrEqual(floor)
+      }
     }
   })
 

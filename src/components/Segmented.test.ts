@@ -35,6 +35,17 @@ describe('Segmented', () => {
     expect(group.classes()).not.toContain('scrollable')
   })
 
+  it('shows labels without icons, even for options that still carry one', () => {
+    const withIcons = [
+      { id: 'rule', label: '规则', icon: 'route', accessibleLabel: '规则模式' },
+      { id: 'global', label: '全局', icon: 'globe' },
+    ]
+    const wrapper = mount(Segmented<string>, { props: { modelValue: 'rule', options: withIcons } })
+    expect(wrapper.findAll('.segment').map((segment) => segment.text())).toEqual(['规则', '全局'])
+    expect(wrapper.find('svg').exists()).toBe(false)
+    expect(wrapper.get('.segment').attributes('aria-label')).toBe('规则模式')
+  })
+
   it('scrolls the selected segment of a scrollable row into view, both ways, without touching the page', async () => {
     const wrapper = mount(Segmented<Id>, {
       attachTo: document.body,

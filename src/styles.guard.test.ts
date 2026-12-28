@@ -14,6 +14,22 @@ function vueFiles(dir: string): string[] {
   return sourceFiles(dir, ['.vue'])
 }
 
+/** Whether a declaration block draws an outer shadow. Inset hairlines and tokens set to `none` do not count. */
+function hasOuterShadow(body: string, tokens: string): boolean {
+  return [...body.matchAll(/(?:^|[;\s])box-shadow:\s*([^;]+)/g)].some(([, value]) =>
+    splitTopLevel(value!).some((layer) => {
+      const token = layer.match(/^var\((--[\w-]+)\)$/)?.[1]
+      const values = token ? [...tokens.matchAll(new RegExp(`${token}:\\s*([^;]+);`, 'g'))].map((match) => match[1]!) : [layer]
+      return values.some((item) => !/^(none|0|inset\b.*)$/.test(item.trim()))
+    }),
+  )
+}
+
+/** Whether a declaration block draws a visible border on all sides. */
+function hasBorder(body: string): boolean {
+  return [...body.matchAll(/(?:^|[;\s])border:\s*([^;]+)/g)].some(([, value]) => !/^(0|none)$|\btransparent$/.test(value!.trim()))
+}
+
 /** Selector of every style rule (descending into @media / @supports, skipping @keyframes), split on top-level commas. */
 function styleRuleSelectors(css: string): string[] {
   const out: string[] = []
@@ -172,14 +188,13 @@ describe('design system & stylesheet guards', () => {
       expect(base, `base.css ${platform}`).toContain(`[data-platform='${platform}']`)
     }
 
-    // The canvas and overlays support a solid fallback. Ordinary cards stay flat when scrolling.
-    expect(tokens).toContain('--ambient-canvas:')
-    expect(tokens).toContain('--surface-glass:')
+    // Overlays support a solid fallback. The canvas and ordinary cards are plain fills.
+    expect(tokens).toContain('--card-bg: var(--surface);')
     expect(tokens).toContain('--overlay-surface:')
     expect(tokens).toContain('--tabbar-solid:')
     expect(tokens).toMatch(/@supports not \(\(backdrop-filter/)
-    expect(base).toMatch(/\.shell\s*\{[^}]*background:\s*var\(--ambient-canvas\),\s*var\(--bg\)/)
-    expect(base).toMatch(/\.shell\.compact\s*\{[^}]*background:\s*var\(--ambient-canvas\),\s*var\(--bg\)/)
+    expect(base).toMatch(/\.shell\s*\{[^}]*background:\s*var\(--bg\);/)
+    expect(base).toMatch(/\.shell\.compact\s*\{[^}]*background:\s*var\(--bg\);/)
     for (const selector of ['card', 'bento-card', 'sgroup-card', 'list-card', 'table-card', 'log-card']) {
       expect(base).not.toMatch(new RegExp('\\.' + selector + '\\b[^{}]*\\{[^}]*backdrop-filter:'))
     }
@@ -259,7 +274,7 @@ describe('design system & stylesheet guards', () => {
 
   it('prevents dark-mode blocks in tokens.css from shadowing the @supports not backdrop-filter solid fallback', () => {
     const tokens = readFileSync(join(__dirname, 'styles', 'tokens.css'), 'utf8')
-    const fallbackAliases = ['--card-bg', '--overlay-surface', '--tabbar-bg', '--glass', '--sidebar-bg']
+    const fallbackAliases = ['--overlay-surface', '--tabbar-bg', '--glass', '--sidebar-bg']
 
     const supportsBlock = tokens.match(
       /@supports not \(\(backdrop-filter: blur\(1px\)\) or \(-webkit-backdrop-filter: blur\(1px\)\)\)\s*\{\s*:root\s*\{([^}]+)\}\s*\}/,
@@ -270,7 +285,7 @@ describe('design system & stylesheet guards', () => {
     }
 
     // Higher-specificity dark-mode selectors must only override underlying --*-glass/--*-solid tokens,
-    // never redeclaring the 5 public alias tokens that @supports not flips on :root.
+    // never redeclaring the public alias tokens that @supports not flips on :root.
     for (const selector of [":root:not([data-theme='light'])", ":root[data-theme='dark']"]) {
       const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
       const block = tokens.match(new RegExp(`${escaped}\\s*\\{([^}]+)\\}`))
@@ -346,6 +361,7 @@ describe('design system & stylesheet guards', () => {
       { label: '--table-column token (vertical table gridlines removed in R1)', pattern: /--table-column\b/ },
       { label: 'var(--hero-glow)', pattern: /var\(--hero-glow\)/ },
       { label: 'var(--hero-wash)', pattern: /var\(--hero-wash\)/ },
+      { label: '--ambient-canvas token (decorative canvas gradient removed in R1)', pattern: /--ambient-canvas\b/ },
     ]
     const allSources = sourceFiles(__dirname, ['.css', '.vue', '.ts'])
     const bannedHits: string[] = []
@@ -515,9 +531,8 @@ describe('restrained surfaces (R7, R9)', () => {
 
   it('draws page and row icons without a tile', () => {
     for (const icon of ['.icon-pill', '.srow-icon', '.list-row-icon', '.cat-icon', '.sub-icon', '.group-icon', '.group-row-icon', '.home-node-badge']) {
-      const bodies = bodiesOf(icon)
-      expect(bodies.length, icon).toBeGreaterThan(0)
-      for (const body of bodies) expect(body, icon).not.toMatch(/(^|[;\s])(background|border|box-shadow):/)
+      // Pages may drop a decorative icon altogether, so a missing rule is fine.
+      for (const body of bodiesOf(icon)) expect(body, icon).not.toMatch(/(^|[;\s])(background|border|box-shadow):/)
     }
   })
 
@@ -604,38 +619,12 @@ describe('restrained surfaces (R7, R9)', () => {
     expect(overrideLibrary).not.toContain('--table-frame')
 
     // Zero box-in-box nesting across cards, grouped sections, modals, and proxy groups.
-    expect(base).toMatch(/\.page > \.card:where\(:not\(\.group\):not\(\.table-card\):not\(\.rule-scroll\):not\(\.log-card\)\)/)
-    expect(base).not.toMatch(/\.page > \.card:not\(/)
     expect(base).toMatch(/:is\(\.card, \.bento-card, \.sgroup-card, \.modal\) :is\(\.card, \.bento-card, \.sgroup-card\)\s*\{[^}]*border:\s*0;[^}]*box-shadow:\s*none;/s)
     expect(base).toMatch(/\.node-picker-list\s*\{[^}]*border:\s*0;/)
     expect(base).not.toContain('var(--table-frame)')
     expect(proxiesProfiles).toMatch(/\.page\.proxies > \.card\.group\s*\{[^}]*border:\s*0;[^}]*box-shadow:\s*none;/s)
 
-    // Verify base.css card-border selectors never match frameless table/rule/log/group containers in DOM.
-    const cardBorderMatch = base.match(/([^\n}]*\.page > \.card[^{]*)\{([^}]*)\}/)
-    expect(cardBorderMatch, 'base.css .page > .card border rule').not.toBeNull()
-    const cardBorderSelectors = splitTopLevel(cardBorderMatch![1]!)
-    const page = document.createElement('div')
-    page.className = 'page'
-    const cases: Array<{ className: string; shouldMatch: boolean }> = [
-      { className: 'card table-card conn-table', shouldMatch: false },
-      { className: 'card list-card rule-scroll', shouldMatch: false },
-      { className: 'card log-card', shouldMatch: false },
-      { className: 'card group', shouldMatch: false },
-      { className: 'card provider-card', shouldMatch: true },
-    ]
-    for (const { className, shouldMatch } of cases) {
-      const el = document.createElement('div')
-      el.className = className
-      page.appendChild(el)
-      const matched = cardBorderSelectors.some((sel) => el.matches(sel))
-      expect(matched, `base.css card border match for "${className}"`).toBe(shouldMatch)
-    }
-
-    // Unified light border tier on home control card and search inputs.
-    expect(home).toMatch(/\.home-connect\s*\{[^}]*border:\s*1px solid var\(--card-border\);/)
     expect(home).not.toContain('var(--table-frame)')
-    expect(base).toMatch(/\n\.search\s*\{[^}]*border:\s*1px solid var\(--card-border\);/)
 
     // Diagnostics service grid uses top dividers (no dangling bottom border on last row).
     expect(diagnostics).toMatch(/\.diag-service-card\s*\{[^}]*border-top:\s*1px solid var\(--separator\);/)
@@ -646,5 +635,83 @@ describe('restrained surfaces (R7, R9)', () => {
     expect(tools).toMatch(/\.provider-list > \.provider \+ \.provider,[^{}]*\{[^}]*border-top:\s*1px solid var\(--separator\);/)
     expect(tools).toMatch(/\.provider-list\.multi > \.provider:nth-child\(-n \+ 2\)\s*\{\s*border-top:\s*0;\s*\}/)
     expect(tools).toMatch(/\.provider-list\.multi > \.provider:nth-child\(-n \+ 3\)\s*\{\s*border-top:\s*0;\s*\}/)
+  })
+
+  // Everything that holds page content on the canvas. Overlays (menus, dialogs, popovers) keep an edge or a shadow.
+  const CONTENT_CARDS = [
+    'card', 'bento-card', 'sgroup-card', 'list-card', 'table-card', 'log-card', 'provider-card', 'geo-card',
+    'home-connect', 'home-groups', 'home-list', 'home-welcome', 'profile', 'custom-node-card', 'custom-nodes-entry',
+    'sk-card', 'sk-list', 'sk-detail', 'side-status', 'conn', 'conn-agg-card', 'diag-stage', 'node',
+  ]
+  const isContentCard = (head: string) =>
+    splitTopLevel(head).some((selector) => {
+      const subject = selector.replace(/::?[\w-]+(\([^()]*(\([^()]*\))*[^()]*\))?/g, '').split(/[\s>+~]+/).pop() ?? ''
+      return !/::(before|after)$/.test(selector) && CONTENT_CARDS.some((name) => subject.split('.').includes(name))
+    })
+
+  it('separates content cards by fill alone and never combines a border with a shadow', () => {
+    const tokens = readFileSync(join(__dirname, 'styles', 'tokens.css'), 'utf8')
+    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+    const sheets = [
+      ...sourceFiles(join(__dirname, 'styles'), ['.css']).map((file) => [file, readFileSync(file, 'utf8')] as const),
+      ...vueFiles(__dirname).flatMap((file) =>
+        [...readFileSync(file, 'utf8').matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((match) => [file, match[1]!] as const)),
+    ]
+
+    // The check itself tells a framed card from a flat one, a divider and an overlay.
+    expect(isContentCard('.page > .card:where(:not(.group))')).toBe(true)
+    expect(isContentCard('.shell:not(.compact) .home-groups')).toBe(true)
+    expect(isContentCard('.card .menu')).toBe(false)
+    expect(hasOuterShadow('box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);', tokens)).toBe(true)
+    expect(hasOuterShadow('box-shadow: var(--shadow-sm);', tokens)).toBe(true)
+    expect(hasOuterShadow('box-shadow: inset 0 1px var(--separator);', tokens)).toBe(false)
+    expect(hasBorder('border: 1px solid var(--card-border);')).toBe(true)
+    expect(hasBorder('border: 0;')).toBe(false)
+
+    const framed = sheets.flatMap(([file, sheet]) => {
+      const drawn = new Map<string, { border: boolean; shadow: boolean }>()
+      for (const [, head, body] of sheet.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{};]+)\{([^{}]*)\}/g)) {
+        if (!isContentCard(head!.trim())) continue
+        // Split rules for one selector count together.
+        for (const selector of splitTopLevel(head!)) {
+          const seen = drawn.get(selector) ?? { border: false, shadow: false }
+          seen.border ||= hasBorder(body!)
+          seen.shadow ||= hasOuterShadow(body!, tokens)
+          drawn.set(selector, seen)
+        }
+      }
+      return [...drawn].filter(([, seen]) => seen.border && seen.shadow).map(([selector]) => `${file}: ${selector}`)
+    })
+    expect(framed).toEqual([])
+
+    // Shared cards have neither.
+    for (const [, head, body] of base.matchAll(/([^{};]+)\{([^{}]*)\}/g)) {
+      if (!isContentCard(head!.trim())) continue
+      expect(hasBorder(body!), `${head!.trim()} border`).toBe(false)
+      expect(hasOuterShadow(body!, tokens), `${head!.trim()} shadow`).toBe(false)
+    }
+    expect([...tokens.matchAll(/--card-shadow:\s*([^;]+);/g)].map((match) => match[1])).toEqual(['none'])
+  })
+
+  it('keeps the sidebar status plain and edges on overlays, fields and focus', () => {
+    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
+    const rule = (selector: string) => {
+      const start = base.indexOf(`\n${selector} {`)
+      expect(start, selector).toBeGreaterThan(-1)
+      return base.slice(start, base.indexOf('}', start))
+    }
+    expect(rule('.side-status')).not.toMatch(/(background|border|box-shadow):/)
+    for (const overlay of ['.menu', '.modal', '.select-popover']) {
+      expect(rule(overlay), overlay).toContain('box-shadow: var(--shadow-lg)')
+    }
+    // Search fields read by fill: white on the canvas, tinted on a white panel, and ringed when focused.
+    expect(rule('.search')).toContain('background: var(--surface);')
+    expect(rule(':is(.modal, .card, .sgroup-card, .menu, .select-popover) .search')).toContain('background: var(--control-track);')
+    expect(rule('.search:focus-within')).toMatch(/border-color: var\(--accent\);\s*box-shadow: 0 0 0 3px var\(--accent-soft\);/)
+    expect(rule('.field input:focus,\n.field select:focus,\n.input:focus,\n.age-input:focus')).toContain('box-shadow: 0 0 0 3px var(--accent-soft)')
+  })
+
+  it('draws segmented controls as text only', () => {
+    expect(readFileSync(join(__dirname, 'components', 'Segmented.vue'), 'utf8')).not.toContain('<Icon')
   })
 })

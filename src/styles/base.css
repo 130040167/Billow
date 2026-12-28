@@ -257,7 +257,7 @@ pre,
   height: 100vh;
   height: 100dvh;
   overflow-x: clip;
-  background: var(--ambient-canvas), var(--bg);
+  background: var(--bg);
   transition: grid-template-columns var(--dur-base) var(--ease);
 }
 .shell.sidebar-collapsed {
@@ -272,7 +272,7 @@ pre,
   grid-template-rows: minmax(0, 1fr);
   max-width: 100%;
   overflow-x: clip;
-  background: var(--ambient-canvas), var(--bg);
+  background: var(--bg);
   padding: 0 var(--safe-right) 0 var(--safe-left);
   transition: none;
 }
@@ -461,15 +461,12 @@ pre,
   margin-top: 6px;
 }
 
-/* Keep connection status on the rail, with a single action at its edge. */
+/* One light line on the rail: state, profile, and a single action at its edge. */
 .side-status {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 10px 8px 10px 12px;
-  border-radius: var(--radius-card);
-  background: var(--card-bg);
-  box-shadow: var(--card-shadow);
+  gap: var(--space-1);
+  padding: 0 0 0 11px;
 }
 /* Live state reads at a glance from any page: the dot carries the color, the word stays neutral. */
 .side-status-head::before {
@@ -487,8 +484,13 @@ pre,
 .side-status.pending .side-status-head::before {
   background: var(--fair);
 }
+/* The profile drops below the state when a long word or translation leaves it no room. */
 .side-status-body {
+  display: flex;
   flex: 1;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 var(--space-2);
   min-width: 0;
   cursor: default;
 }
@@ -508,7 +510,8 @@ pre,
   transition: color var(--dur-fast) var(--ease);
 }
 .side-profile-name {
-  margin-top: 3px;
+  flex: 1 1 64px;
+  min-width: 0;
   font-size: var(--type-footnote);
   line-height: 18px;
   color: var(--text-3);
@@ -1098,16 +1101,7 @@ html[data-keyboard] .compact .tabbar {
   border-radius: var(--radius-card);
   padding: var(--card-pad);
 }
-/* Give each group a single edge. Its rows share the surface. */
-.sgroup-card,
-.page > .card:where(:not(.group):not(.table-card):not(.rule-scroll):not(.log-card)),
-.home-list,
-.profile,
-.custom-node-card {
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-shadow);
-}
-/* Eliminate nested bordered cards inside cards, grouped sections, or modals (R1). */
+/* Content cards carry no border or shadow, and a card inside a card never adds one (R1). */
 :is(.card, .bento-card, .sgroup-card, .modal) :is(.card, .bento-card, .sgroup-card) {
   border: 0;
   box-shadow: none;
@@ -1152,13 +1146,13 @@ html[data-keyboard] .compact .tabbar {
 .sgroup {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--space-2);
   min-width: 0;
 }
 .sgroup-head {
   display: flex;
   align-items: flex-end;
-  gap: 12px;
+  gap: var(--space-3);
   padding: 0 var(--space-1);
 }
 .sgroup-head h3 {
@@ -1634,7 +1628,7 @@ textarea.input,
   padding: 0 8px 0 12px;
   border-radius: var(--radius-control);
   background: var(--surface);
-  border: 1px solid var(--card-border);
+  border: 1px solid transparent;
   color: var(--text-3);
   min-width: 160px;
   transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
@@ -1643,6 +1637,10 @@ textarea.input,
   height: 40px;
   min-width: 0;
   background: var(--card-bg);
+}
+/* On a surface of its own color the field needs a tinted fill to show its edge. */
+:is(.modal, .card, .sgroup-card, .menu, .select-popover) .search {
+  background: var(--control-track);
 }
 .search:hover {
   border-color: var(--border-input);
@@ -1719,9 +1717,6 @@ textarea.input,
   color: var(--text);
   font-weight: 640;
   box-shadow: var(--segment-active-shadow);
-}
-.segment.active .icon {
-  color: var(--accent);
 }
 .segment:disabled {
   opacity: 0.52;
@@ -2108,8 +2103,7 @@ button.delay:hover:not(:disabled) {
   flex-direction: column;
   gap: var(--space-3);
   padding: var(--card-pad);
-  background: var(--surface);
-  border: 1px solid var(--card-border);
+  background: var(--card-bg);
   border-radius: var(--radius-card);
 }
 .sk-row {

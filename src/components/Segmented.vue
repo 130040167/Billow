@@ -2,11 +2,11 @@
 import { nextTick, onMounted, ref, watch } from 'vue'
 import { vDragScroll } from '../lib/ui/dragScroll'
 import { haptic } from '../lib/ui/haptics'
-import Icon from './Icon.vue'
 
 const props = defineProps<{
   modelValue: T | null
-  options: readonly { id: T; label: string; icon?: string; accessibleLabel?: string }[]
+  /** Segments are text only. */
+  options: readonly { id: T; label: string; accessibleLabel?: string }[]
   label?: string
   size?: 'sm' | 'md'
   block?: boolean
@@ -89,7 +89,6 @@ function onKeydown(event: KeyboardEvent, index: number) {
       @click="select(option.id)"
       @keydown="onKeydown($event, index)"
     >
-      <Icon v-if="option.icon" :name="option.icon" :size="15" />
       <span>{{ option.label }}</span>
     </button>
   </div>

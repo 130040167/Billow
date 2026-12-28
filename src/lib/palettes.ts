@@ -17,9 +17,8 @@ export interface PaletteToneMeta {
   /** 145-degree linear-gradient `[top, mid, bottom]` hex stops mirroring `--brand-tile`. */
   brandTile: readonly [string, string, string]
   /**
-   * Unified flagship gradient pair `[--grad-a, --grad-b]` driving the subtle
-   * ambient canvas wash, primary button sheen, active dock pill, and appearance
-   * palette previews across desktop and mobile.
+   * Gradient pair `[--grad-a, --grad-b]` for the brand color and the appearance
+   * palette previews. Pages and cards stay plain.
    */
   grad: readonly [string, string]
 }
@@ -43,13 +42,13 @@ export interface PlatformSurfaceTone {
  * Unified modern flagship neutral surfaces shared across desktop and mobile.
  * Values mirror `--bg`, `--chrome`, `--surface` and `--text` in
  * `src/styles/tokens.css` (the sole token source); palettes only change accent
- * and ambient gradient hues.
+ * and gradient hues.
  */
 export const NEUTRAL_LIGHT = {
-  bg: '#f8f9fb',
-  chrome: '#eef0f4',
+  bg: '#f3f4f7',
+  chrome: '#e9ebf0',
   surface: '#ffffff',
-  text: '#14171f',
+  text: '#0f1219',
 } as const
 
 export const NEUTRAL_DARK = {

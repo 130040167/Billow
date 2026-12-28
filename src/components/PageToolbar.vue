@@ -7,7 +7,8 @@ import Menu, { type MenuInfo, type MenuItem } from './Menu.vue'
 /**
  * Shared tool-page toolbar: search field (focusable with `/` through
  * `data-page-search`), match count, a filter slot (segmented control or
- * select) and an optional "···" menu for rarer actions.
+ * select) and one "···" menu for rarer actions. Keep at most two secondary
+ * buttons and one primary button in the slots; everything else goes in the menu.
  */
 const props = withDefaults(
   defineProps<{

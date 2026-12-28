@@ -1541,7 +1541,7 @@ defineExpose({ store })
   place-items: center;
   min-height: 100vh;
   min-height: 100dvh;
-  background: var(--ambient-canvas), var(--bg);
+  background: var(--bg);
 }
 
 .web-unavailable {
