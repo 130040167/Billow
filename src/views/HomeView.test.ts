@@ -1699,8 +1699,48 @@ describe('HomeView Bento Modular Cockpit (R1, R5, R7)', () => {
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
     // Fixed slot swaps delay for absolute-positioned actions without changing slot width or squeezing group-row-name.
     expect(css).toMatch(/\.shell:not\(\.compact\) \.group-row\.has-actions \.group-tile-slot\s*\{[^}]*min-width:\s*54px;/s)
+    expect(css).toMatch(/@media \(hover: hover\)\s*\{\s*\.compact \.group-row\.has-actions \.group-tile-slot\s*\{[^}]*min-width:\s*24px;/s)
     expect(css).toMatch(/\.group-tile-actions\s*\{[^}]*position:\s*absolute;/s)
+    // Hover/focus/busy delay fade applies across both wide desktop and narrow compact pointer windows, while touch keeps delay visible.
+    expect(css).toMatch(/\n\.group-row\.has-actions:hover \.home-group-delay,\s*\.group-row\.has-actions:focus-visible \.home-group-delay,\s*\.group-row\.has-actions:has\(:focus-visible\) \.home-group-delay,\s*\.group-row\.has-actions:has\(\.home-reveal\[aria-busy='true'\]\) \.home-group-delay\s*\{\s*opacity:\s*0;\s*\}/s)
+    expect(css).toMatch(/@media \(hover: none\)\s*\{[^@]*\.group-row\.has-actions:hover \.home-group-delay,[^}]*opacity:\s*1;/s)
     expect(css).toMatch(/\.home-groups \.group-row-now \.chain-box\s*\{[^}]*text-align:\s*left;/s)
+  })
+
+  it('guards narrow-window compact group rows against action/delay overlap and lets disabled today-usage note wrap across full Bento card width', async () => {
+    // Narrow compact window: has-actions only when test button exists (connected / offline_node_test).
+    const compact = await mountHome({}, true)
+    compact.store.snapshot.value = {
+      ...compact.store.snapshot.value,
+      connected: false,
+      kernel_running: false,
+      offline_node_test: false,
+    }
+    await flushPromises()
+    const compactRowNoActions = compact.wrapper.get('[data-group="流媒体"]')
+    expect(compactRowNoActions.classes()).not.toContain('has-actions')
+    expect(compactRowNoActions.find('.group-tile-actions').exists()).toBe(false)
+
+    await compact.wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    const compactRowConnected = compact.wrapper.get('[data-group="流媒体"]')
+    expect(compactRowConnected.classes()).toContain('has-actions')
+    expect(compactRowConnected.find('[data-testid="home-test-group-流媒体"]').exists()).toBe(true)
+
+    // Desktop today-usage-card with recording disabled uses full-width wrapping second row for today-usage-off.
+    const desktop = await mountHome({ statistics: false }, false)
+    await desktop.store.setHomeTodayUsage(true)
+    await settle(150)
+    const card = desktop.wrapper.get('[data-testid="today-usage-card"]')
+    expect(card.classes()).toContain('home-data-card-note')
+    const note = card.get('[data-testid="today-usage-off"]')
+    expect(note.classes()).toContain('home-data-note')
+    expect(card.find('[data-testid="today-usage-enable"]').exists()).toBe(true)
+
+    const { readFileSync } = await import('node:fs')
+    const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
+    expect(css).toMatch(/\.home-row-sub\.home-data-note\s*\{[^}]*white-space:\s*normal;/s)
+    expect(css).toMatch(/\.shell:not\(\.compact\) \.home-data-card-note > \.home-data-note\s*\{[^}]*grid-column:\s*1 \/ -1;[^}]*grid-row:\s*2;/s)
   })
 
   it('renders bottom data cards as equal-height Bento strip on desktop and single inset card on compact mobile', async () => {

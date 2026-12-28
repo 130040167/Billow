@@ -1441,11 +1441,9 @@ function toggleTunTile() {
                 <Icon name="chevron-right" :size="16" />
               </span>
             </button>
-            <div v-else-if="todayUsageOn" class="home-info-card home-row home-data-card" data-testid="today-usage-card">
-              <span class="home-row-main">
-                <span class="home-row-title">{{ tr('今日用量') }}</span>
-                <span v-if="todayUsage" class="home-row-sub" data-testid="today-usage-off">{{ tr('今日用量来自流量历史，开启记录后开始统计') }}</span>
-              </span>
+            <div v-else-if="todayUsageOn" class="home-info-card home-row home-data-card home-data-card-note" data-testid="today-usage-card">
+              <span class="home-row-title">{{ tr('今日用量') }}</span>
+              <span v-if="todayUsage" class="home-row-sub home-data-note" data-testid="today-usage-off">{{ tr('今日用量来自流量历史，开启记录后开始统计') }}</span>
               <button
                 v-if="todayUsage"
                 type="button"
