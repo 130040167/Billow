@@ -145,7 +145,6 @@ onBeforeUnmount(() => {
   <section class="hotkey-section" data-testid="hotkey-settings">
     <header v-if="!compact" class="hotkey-head">
       <h3>{{ t('settings.hotkey.title') }}</h3>
-      <p class="muted small">{{ t('settings.hotkey.detail') }}</p>
     </header>
 
     <p v-if="unavailable" class="hotkey-note warn small" data-testid="hotkey-unavailable">
@@ -210,9 +209,6 @@ onBeforeUnmount(() => {
   font-weight: 680;
   color: var(--text);
 }
-.hotkey-head p {
-  margin-top: 2px;
-}
 .hotkey-list {
   list-style: none;
   margin: 0;
@@ -247,7 +243,7 @@ onBeforeUnmount(() => {
   height: var(--chip-h);
   padding: 0 10px;
   border-radius: 8px;
-  border: 1px dashed var(--border-input);
+  border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
   font-size: var(--text-sm);
@@ -255,8 +251,6 @@ onBeforeUnmount(() => {
   transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
 .hotkey-cap.bound {
-  border-style: solid;
-  border-color: var(--border-input);
   background: var(--sunken);
   color: var(--text);
   font-weight: 600;
@@ -266,7 +260,6 @@ onBeforeUnmount(() => {
   color: var(--accent-ink);
 }
 .hotkey-cap.recording {
-  border-style: solid;
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent-ink);

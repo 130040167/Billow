@@ -216,7 +216,9 @@ describe('BackupSection', () => {
     })
     const upload = find<HTMLButtonElement>('[data-testid="webdav-upload"]')
     expect(upload.disabled).toBe(false)
-    expect(find('[data-testid="backup-webdav"]').querySelector('input[type="checkbox"], [role="switch"]')).toBeNull()
+    // Auto-sync shares the WebDAV card and is the only switch in it.
+    const switches = [...find('[data-testid="backup-webdav"]').querySelectorAll('input[type="checkbox"], [role="switch"]')]
+    expect(switches.map((el) => el.getAttribute('data-testid'))).toEqual(['webdav-sync-toggle'])
 
     await click('webdav-upload')
     await vi.waitFor(() => {

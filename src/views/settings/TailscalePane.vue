@@ -1448,7 +1448,7 @@ const nodeMetadata = computed(() => {
               :title="tr('托管 Tailnet 分流与 MagicDNS')"
               :description="routingUnavailable
                 ? tr('需要先新建一个 Tailscale 节点。')
-                : routingStatusBanner ? undefined : tr('运行时将流量和域名解析交给绑定节点，不改动订阅或自定义规则。')"
+                : undefined"
               :disabled="routingUnavailable"
               data-testid="tailscale-routing-row"
             >
@@ -1613,7 +1613,6 @@ const nodeMetadata = computed(() => {
 
               <SettingsRow
                 :title="tr('托管 MagicDNS 解析')"
-                :description="tr('通过绑定节点解析并访问 ts.net 和下方域名。')"
               >
                 <Toggle
                   :model-value="routing.magic_dns"

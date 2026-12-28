@@ -1299,7 +1299,7 @@ function backupTitle(item: RemoteBackup): string {
         <div class="srow backup-file-actions" data-setting="backup-file">
           <button
             type="button"
-            class="btn sm tonal"
+            class="btn sm"
             :title="t('backup.local.detail')"
             data-testid="backup-export"
             :disabled="exporting"
@@ -1321,7 +1321,7 @@ function backupTitle(item: RemoteBackup): string {
         </div>
         <SettingsRow
           :title="tr('手动备份加密')"
-          :description="tr('同时作用于「本地导出」与「WebDAV 手动上传」；口令仅在本次会话内存中使用，与自动同步口令相互独立')"
+          :description="tr('作用于本地导出与 WebDAV 手动上传；口令仅本次会话有效，不用于自动同步')"
           data-testid="backup-encrypt-row"
         >
           <Toggle
@@ -1708,217 +1708,214 @@ function backupTitle(item: RemoteBackup): string {
             </li>
           </ul>
         </template>
-      </SettingsSection>
 
-      <SettingsSection
-        :aria-label="tr('WebDAV 自动云同步')"
-        data-testid="webdav-auto-sync-section"
-      >
-        <SettingsRow
-          :title="tr('WebDAV 自动同步')"
-          :description="syncMasterDescription"
-          setting="webdav-auto-sync"
-          data-testid="webdav-auto-sync-row"
-        >
-          <span
-            class="small muted"
-            :class="{
-              'sr-only': (!sync.enabled && sync.phase === 'idle') || Boolean(sync.conflict || sync.last_error),
-              'field-error': sync.phase === 'error',
-            }"
-            aria-live="polite"
-            data-testid="webdav-sync-phase"
-          >{{ syncPhaseLabel }}</span>
-          <Toggle
-            :model-value="sync.enabled"
-            :disabled="(!available && !sync.enabled) || syncBusy"
-            :busy="syncBusy"
-            :label="tr('启用 WebDAV 自动同步')"
-            data-testid="webdav-sync-toggle"
-            @update:model-value="onToggleAutoSync"
-          />
-        </SettingsRow>
-
-        <div
-          v-if="sync.phase === 'conflict' && sync.conflict"
-          class="srow srow-info backup-feedback-row"
-          data-testid="webdav-sync-conflict-banner"
-        >
-          <div class="backup-encrypt-inline">
-            <p class="backup-note warn small grow" role="alert">
-              <Icon name="alert" :size="14" />
-              <span>{{ tr('本机与云端（{0} · r{1}）存在同步冲突，自动同步已暂停', { 0: sync.conflict.remote_device || tr('其他设备'), 1: sync.conflict.remote_rev }) }}</span>
-            </p>
-            <button
-              type="button"
-              class="btn primary sm"
-              data-testid="webdav-sync-open-conflict"
-              @click="openConflictModal"
-            >
-              {{ tr('解决冲突') }}
-            </button>
-          </div>
-        </div>
-
-        <div v-if="sync.last_error && sync.phase !== 'syncing'" class="srow srow-info backup-feedback-row">
-          <p class="field-error small backup-note" role="alert" data-testid="webdav-sync-error">
-            <Icon name="alert" :size="14" /><span>{{ sync.last_error }}</span>
-          </p>
-        </div>
-
-        <template v-if="sync.enabled">
+        <div class="sgroup-part" role="group" :aria-label="tr('WebDAV 自动云同步')" data-testid="webdav-auto-sync-section">
           <SettingsRow
-            :title="sync.local_dirty ? tr('检测到本机有未同步更改') : tr('双向同步')"
-            data-testid="webdav-sync-actions-row"
+            :title="tr('自动同步')"
+            :description="syncMasterDescription"
+            setting="webdav-auto-sync"
+            data-testid="webdav-auto-sync-row"
           >
-            <div class="backup-summary-actions">
-              <button
-                type="button"
-                class="btn sm"
-                :disabled="!available || syncBusy || restoring"
-                data-testid="webdav-sync-now"
-                @click="onTriggerSyncNow"
-              >
-                <span v-if="syncBusy" class="spinner xs" aria-hidden="true" />
-                <Icon v-else name="refresh" :size="14" />{{ syncBusy ? tr('同步中…') : tr('立即同步') }}
-              </button>
-            </div>
+            <span
+              class="small muted"
+              :class="{
+                'sr-only': (!sync.enabled && sync.phase === 'idle') || Boolean(sync.conflict || sync.last_error),
+                'field-error': sync.phase === 'error',
+              }"
+              aria-live="polite"
+              data-testid="webdav-sync-phase"
+            >{{ syncPhaseLabel }}</span>
+            <Toggle
+              :model-value="sync.enabled"
+              :disabled="(!available && !sync.enabled) || syncBusy"
+              :busy="syncBusy"
+              :label="tr('启用 WebDAV 自动同步')"
+              data-testid="webdav-sync-toggle"
+              @update:model-value="onToggleAutoSync"
+            />
           </SettingsRow>
 
-          <details
-            class="sync-options-fold"
-            :class="{ customized: sync.encrypted || !sync.secret_store_available }"
-            data-testid="webdav-sync-options"
-            :open="syncOptionsOpen"
-            @toggle="onSyncOptionsToggle"
+          <div
+            v-if="sync.phase === 'conflict' && sync.conflict"
+            class="srow srow-info backup-feedback-row"
+            data-testid="webdav-sync-conflict-banner"
           >
-            <summary
-              class="srow srow-nav sgroup-fold-summary"
-              data-testid="webdav-sync-options-summary"
-              @click="onSyncOptionsSummaryClick"
+            <div class="backup-encrypt-inline">
+              <p class="backup-note warn small grow" role="alert">
+                <Icon name="alert" :size="14" />
+                <span>{{ tr('本机与云端（{0} · r{1}）存在同步冲突，自动同步已暂停', { 0: sync.conflict.remote_device || tr('其他设备'), 1: sync.conflict.remote_rev }) }}</span>
+              </p>
+              <button
+                type="button"
+                class="btn primary sm"
+                data-testid="webdav-sync-open-conflict"
+                @click="openConflictModal"
+              >
+                {{ tr('解决冲突') }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="sync.last_error && sync.phase !== 'syncing'" class="srow srow-info backup-feedback-row">
+            <p class="field-error small backup-note" role="alert" data-testid="webdav-sync-error">
+              <Icon name="alert" :size="14" /><span>{{ sync.last_error }}</span>
+            </p>
+          </div>
+
+          <template v-if="sync.enabled">
+            <SettingsRow
+              :title="sync.local_dirty ? tr('检测到本机有未同步更改') : tr('双向同步')"
+              data-testid="webdav-sync-actions-row"
             >
-              <div class="srow-main">
-                <span class="srow-title">{{ tr('同步选项') }}</span>
-                <span class="srow-desc">{{ syncOptionsSummary }}</span>
+              <div class="backup-summary-actions">
+                <button
+                  type="button"
+                  class="btn sm"
+                  :disabled="!available || syncBusy || restoring"
+                  data-testid="webdav-sync-now"
+                  @click="onTriggerSyncNow"
+                >
+                  <span v-if="syncBusy" class="spinner xs" aria-hidden="true" />
+                  <Icon v-else name="refresh" :size="14" />{{ syncBusy ? tr('同步中…') : tr('立即同步') }}
+                </button>
               </div>
-              <span class="sgroup-fold-indicator" aria-hidden="true">
-                <Icon name="chevron-right" :size="15" class="sgroup-fold-chevron" />
-              </span>
-            </summary>
-
-            <SettingsRow
-              :title="tr('检查周期')"
-              data-testid="webdav-sync-interval-row"
-            >
-              <SelectField
-                :model-value="String(sync.interval_mins || 15)"
-                :options="SYNC_INTERVALS"
-                :sheet="compact"
-                size="sm"
-                :disabled="syncBusy"
-                :label="tr('检查周期')"
-                data-testid="webdav-sync-interval"
-                @update:model-value="onChangeSyncInterval"
-              />
             </SettingsRow>
 
-            <SettingsRow
-              :title="tr('云端保留份数')"
-              :description="tr('自动同步副本保留上限（3–30 份），超限自动清理最旧副本，不影响手动备份')"
-              data-testid="webdav-sync-max-row"
+            <details
+              class="sync-options-fold"
+              :class="{ customized: sync.encrypted || !sync.secret_store_available }"
+              data-testid="webdav-sync-options"
+              :open="syncOptionsOpen"
+              @toggle="onSyncOptionsToggle"
             >
-              <input
-                v-model="syncMaxRemoteDraft"
-                class="input sm mono srow-input short"
-                type="number"
-                min="3"
-                max="30"
-                inputmode="numeric"
-                :disabled="syncBusy"
-                :aria-label="tr('云端保留份数')"
-                data-testid="webdav-sync-max-remote"
-                @change="commitSyncMaxRemote"
-                @blur="commitSyncMaxRemote"
-              />
-            </SettingsRow>
-
-            <SettingsRow
-              :title="tr('加密自动同步')"
-              :description="`${secretStoreDescription} · ${tr('独立于手动备份加密口令')}`"
-              :badge="secretStoreBadge"
-              :stacked="compact"
-              data-testid="webdav-sync-encrypt-row"
-            >
-              <template #below>
-                <p
-                  v-if="!sync.secret_store_available"
-                  class="backup-note warn small sync-sub-note"
-                  data-testid="webdav-sync-no-keystore"
-                >
-                  <Icon name="alert" :size="13" />
-                  <span>{{ tr('当前系统无可用安全凭据库，Billow 拒绝明文保存同步口令；请使用手动加密备份。') }}</span>
-                </p>
-                <div
-                  v-else-if="sync.encrypted"
-                  class="sync-passphrase-box"
-                  data-testid="webdav-sync-passphrase-box"
-                >
-                  <form class="backup-unlock-row" @submit.prevent="saveSyncPassphrase">
-                    <div class="input-with-action grow">
-                      <input
-                        v-model="syncPassphraseInput"
-                        class="input sm"
-                        :type="showSyncPassphrase ? 'text' : 'password'"
-                        autocomplete="new-password"
-                        :placeholder="sync.passphrase_stored ? tr('输入新口令以更新系统凭据') : tr('输入自动同步加密口令')"
-                        :aria-label="tr('自动同步加密口令')"
-                        data-testid="webdav-sync-passphrase-input"
-                        @input="syncPassphraseError = null"
-                      />
-                      <button
-                        type="button"
-                        class="icon-btn xs"
-                        :title="showSyncPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
-                        :aria-label="showSyncPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
-                        @click="showSyncPassphrase = !showSyncPassphrase"
-                      >
-                        <Icon :name="showSyncPassphrase ? 'eye-off' : 'eye'" :size="14" />
-                      </button>
-                    </div>
-                    <button
-                      type="submit"
-                      class="btn sm"
-                      :disabled="syncBusy"
-                      data-testid="webdav-sync-passphrase-save"
-                    >
-                      <Icon name="lock" :size="13" />{{ sync.passphrase_stored ? tr('更新口令') : tr('保存口令') }}
-                    </button>
-                    <button
-                      v-if="sync.passphrase_stored"
-                      type="button"
-                      class="btn ghost sm danger-text"
-                      :disabled="syncBusy"
-                      data-testid="webdav-sync-passphrase-clear"
-                      @click="clearSyncPassphrase"
-                    >
-                      {{ tr('清除口令') }}
-                    </button>
-                  </form>
-                  <p v-if="syncPassphraseError" class="field-error small backup-note" role="alert" data-testid="webdav-sync-passphrase-error">
-                    <Icon name="alert" :size="13" /><span>{{ syncPassphraseError }}</span>
-                  </p>
+              <summary
+                class="srow srow-nav sgroup-fold-summary"
+                data-testid="webdav-sync-options-summary"
+                @click="onSyncOptionsSummaryClick"
+              >
+                <div class="srow-main">
+                  <span class="srow-title">{{ tr('同步选项') }}</span>
+                  <span class="srow-desc">{{ syncOptionsSummary }}</span>
                 </div>
-              </template>
-              <Toggle
-                :model-value="sync.encrypted"
-                :disabled="(!sync.secret_store_available && !sync.encrypted) || syncBusy"
-                :label="tr('加密自动同步')"
-                data-testid="webdav-sync-encrypt-toggle"
-                @update:model-value="onToggleAutoSyncEncrypt"
-              />
-            </SettingsRow>
-          </details>
-        </template>
+                <span class="sgroup-fold-indicator" aria-hidden="true">
+                  <Icon name="chevron-right" :size="15" class="sgroup-fold-chevron" />
+                </span>
+              </summary>
+
+              <SettingsRow
+                :title="tr('检查周期')"
+                data-testid="webdav-sync-interval-row"
+              >
+                <SelectField
+                  :model-value="String(sync.interval_mins || 15)"
+                  :options="SYNC_INTERVALS"
+                  :sheet="compact"
+                  size="sm"
+                  :disabled="syncBusy"
+                  :label="tr('检查周期')"
+                  data-testid="webdav-sync-interval"
+                  @update:model-value="onChangeSyncInterval"
+                />
+              </SettingsRow>
+
+              <SettingsRow
+                :title="tr('云端保留份数')"
+                :description="tr('自动同步副本保留上限（3–30 份），超限自动清理最旧副本，不影响手动备份')"
+                data-testid="webdav-sync-max-row"
+              >
+                <input
+                  v-model="syncMaxRemoteDraft"
+                  class="input sm mono srow-input short"
+                  type="number"
+                  min="3"
+                  max="30"
+                  inputmode="numeric"
+                  :disabled="syncBusy"
+                  :aria-label="tr('云端保留份数')"
+                  data-testid="webdav-sync-max-remote"
+                  @change="commitSyncMaxRemote"
+                  @blur="commitSyncMaxRemote"
+                />
+              </SettingsRow>
+
+              <SettingsRow
+                :title="tr('加密自动同步')"
+                :description="`${secretStoreDescription} · ${tr('独立于手动备份加密口令')}`"
+                :badge="secretStoreBadge"
+                :stacked="compact"
+                data-testid="webdav-sync-encrypt-row"
+              >
+                <template #below>
+                  <p
+                    v-if="!sync.secret_store_available"
+                    class="backup-note warn small sync-sub-note"
+                    data-testid="webdav-sync-no-keystore"
+                  >
+                    <Icon name="alert" :size="13" />
+                    <span>{{ tr('当前系统无可用安全凭据库，Billow 拒绝明文保存同步口令；请使用手动加密备份。') }}</span>
+                  </p>
+                  <div
+                    v-else-if="sync.encrypted"
+                    class="sync-passphrase-box"
+                    data-testid="webdav-sync-passphrase-box"
+                  >
+                    <form class="backup-unlock-row" @submit.prevent="saveSyncPassphrase">
+                      <div class="input-with-action grow">
+                        <input
+                          v-model="syncPassphraseInput"
+                          class="input sm"
+                          :type="showSyncPassphrase ? 'text' : 'password'"
+                          autocomplete="new-password"
+                          :placeholder="sync.passphrase_stored ? tr('输入新口令以更新系统凭据') : tr('输入自动同步加密口令')"
+                          :aria-label="tr('自动同步加密口令')"
+                          data-testid="webdav-sync-passphrase-input"
+                          @input="syncPassphraseError = null"
+                        />
+                        <button
+                          type="button"
+                          class="icon-btn xs"
+                          :title="showSyncPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+                          :aria-label="showSyncPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+                          @click="showSyncPassphrase = !showSyncPassphrase"
+                        >
+                          <Icon :name="showSyncPassphrase ? 'eye-off' : 'eye'" :size="14" />
+                        </button>
+                      </div>
+                      <button
+                        type="submit"
+                        class="btn sm"
+                        :disabled="syncBusy"
+                        data-testid="webdav-sync-passphrase-save"
+                      >
+                        <Icon name="lock" :size="13" />{{ sync.passphrase_stored ? tr('更新口令') : tr('保存口令') }}
+                      </button>
+                      <button
+                        v-if="sync.passphrase_stored"
+                        type="button"
+                        class="btn ghost sm danger-text"
+                        :disabled="syncBusy"
+                        data-testid="webdav-sync-passphrase-clear"
+                        @click="clearSyncPassphrase"
+                      >
+                        {{ tr('清除口令') }}
+                      </button>
+                    </form>
+                    <p v-if="syncPassphraseError" class="field-error small backup-note" role="alert" data-testid="webdav-sync-passphrase-error">
+                      <Icon name="alert" :size="13" /><span>{{ syncPassphraseError }}</span>
+                    </p>
+                  </div>
+                </template>
+                <Toggle
+                  :model-value="sync.encrypted"
+                  :disabled="(!sync.secret_store_available && !sync.encrypted) || syncBusy"
+                  :label="tr('加密自动同步')"
+                  data-testid="webdav-sync-encrypt-toggle"
+                  @update:model-value="onToggleAutoSyncEncrypt"
+                />
+              </SettingsRow>
+            </details>
+          </template>
+        </div>
       </SettingsSection>
     </div>
   </div>

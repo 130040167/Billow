@@ -6,7 +6,6 @@ import SelectField from '../../components/SelectField.vue'
 import Toggle from '../../components/Toggle.vue'
 import EditorDialog from '../../components/settings/EditorDialog.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
-import SettingsSection from '../../components/settings/SettingsSection.vue'
 import { tr } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import {
@@ -424,10 +423,10 @@ onMounted(() => {
 </script>
 
 <template>
-  <SettingsSection data-testid="wifi-scene-section">
+  <div class="sgroup-part" data-testid="wifi-scene-section">
     <SettingsRow
       :title="supportsFullRules ? tr('网络场景自动化') : tr('Wi-Fi 场景自动化')"
-      :description="!wifi.enabled && !isIosOnDemand ? tr('按 Wi-Fi SSID、蜂窝或有线网络按顺序自动切换配置、模式、节点或断开代理') : undefined"
+      :description="!wifi.enabled && !isIosOnDemand ? tr('按所在网络自动切换配置、模式或节点') : undefined"
       :badge="savedBadge"
       setting="wifi-scene"
       data-testid="wifi-scene-row"
@@ -829,7 +828,7 @@ onMounted(() => {
         </p>
       </div>
     </EditorDialog>
-  </SettingsSection>
+  </div>
 </template>
 
 <style scoped>

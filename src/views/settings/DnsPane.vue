@@ -558,9 +558,8 @@ async function resetDns() {
       <div class="settings-col">
         <SettingsSection>
           <SettingsRow :title="tr('DNS 覆写')" setting="dns-override" class="srow-master" :class="{ on: snap.settings.dns_override }">
-            <template #description>
-              <template v-if="dnsOverrideOn">{{ tr('使用全局 DNS 和已启用的 Hosts 映射') }}</template>
-              <span v-else data-testid="dns-override-note">{{ tr('使用配置中的 DNS。下方设置可预存，开启覆写或 TUN 兜底时生效。') }}</span>
+            <template v-if="!dnsOverrideOn" #description>
+              <span data-testid="dns-override-note">{{ tr('DNS 设置在开启覆写或 TUN 兜底时生效') }}</span>
             </template>
             <Toggle
               :model-value="snap.settings.dns_override"
@@ -570,32 +569,43 @@ async function resetDns() {
               @update:model-value="toggleOverride"
             />
           </SettingsRow>
-        </SettingsSection>
-
-        <div class="dns-dependent" data-testid="dns-dependent">
-        <SettingsSection>
-          <SettingsRow :title="tr('域名映射模式')" :description="modeHint" setting="dns-mode" :stacked="compact">
-            <Segmented
-              :model-value="dns.enhanced_mode"
-              :options="MODES"
-              size="sm"
-              :label="tr('增强模式')"
-              :disabled="busy"
-              data-testid="dns-enhanced-mode"
-              @update:model-value="(mode) => saveDns({ enhanced_mode: mode })"
+          <div class="sgroup-part" data-testid="dns-dependent">
+            <SettingsRow :title="tr('域名映射模式')" :description="modeHint" setting="dns-mode" :stacked="compact">
+              <Segmented
+                :model-value="dns.enhanced_mode"
+                :options="MODES"
+                size="sm"
+                :label="tr('增强模式')"
+                :disabled="busy"
+                data-testid="dns-enhanced-mode"
+                @update:model-value="(mode) => saveDns({ enhanced_mode: mode })"
+              />
+            </SettingsRow>
+            <SettingsRow
+              v-for="list in PRIMARY_SERVER_LISTS"
+              :key="list.key"
+              nav
+              :title="list.title()"
+              :description="list.key === 'default_nameserver' ? tr('仅填 IP') : undefined"
+              :value="listSummary(dns[list.key], list.empty())"
+              :setting="list.setting"
+              :data-testid="`open-${list.setting}`"
+              @open="openList(list)"
             />
+          </div>
+        </SettingsSection>
+      </div>
+      <div class="settings-col">
+        <!-- Sniffing feeds domain-based rules the same way DNS does, so it lives on this page (R7). -->
+        <SettingsSection>
+          <SnifferSection />
+          <SettingsRow nav :title="tr('DNS 查询')" setting="dns-query" data-testid="open-dns-query" @open="store.openDnsQuery()" />
+          <SettingsRow :title="tr('Fake-IP 缓存')" setting="dns-flush-fakeip">
+            <button type="button" class="btn ghost sm" :aria-label="tr('清除 FakeIP 缓存')" :disabled="!snap.kernel_running || store.busy['flush:fakeip']" @click="store.flushCache('fakeip')">{{ tr('清除') }}</button>
           </SettingsRow>
-          <SettingsRow
-            v-for="list in PRIMARY_SERVER_LISTS"
-            :key="list.key"
-            nav
-            :title="list.title()"
-            :description="list.key === 'default_nameserver' ? tr('仅填 IP，用于解析上游服务器的域名') : undefined"
-            :value="listSummary(dns[list.key], list.empty())"
-            :setting="list.setting"
-            :data-testid="`open-${list.setting}`"
-            @open="openList(list)"
-          />
+          <SettingsRow :title="tr('DNS 缓存')" setting="dns-flush">
+            <button type="button" class="btn ghost sm" :aria-label="tr('清除 DNS 缓存')" :disabled="!snap.kernel_running || store.busy['flush:dns']" @click="store.flushCache('dns')">{{ tr('清除') }}</button>
+          </SettingsRow>
         </SettingsSection>
 
         <SettingsSection
@@ -654,7 +664,7 @@ async function resetDns() {
 
           <template v-if="dns.enhanced_mode === 'fake-ip'">
             <div class="dns-adv-subhead" data-testid="dns-adv-group-fakeip">Fake-IP</div>
-            <SettingsRow :title="tr('Fake-IP 地址段')" :description="tr('虚拟地址池，不要与本地网络冲突')" setting="dns-fake-ip-range" :stacked="compact">
+            <SettingsRow :title="tr('Fake-IP 地址段')" :description="tr('不要与本地网络冲突')" setting="dns-fake-ip-range" :stacked="compact">
               <template #below>
                 <span v-if="rangeError" id="dns-range-error" class="field-error small" role="alert" data-testid="dns-range-error">
                   <Icon name="alert" :size="13" /><span>{{ rangeError }}</span>
@@ -687,7 +697,7 @@ async function resetDns() {
             </SettingsRow>
             <SettingsRow
               :title="tr('Fake-IP IPv6 地址段')"
-              :description="bi('可选 IPv6 虚拟地址池，留空不启用，例如 fdfe:dcba:9876::1/64', 'Optional IPv6 virtual address pool, leave empty to disable, e.g. fdfe:dcba:9876::1/64')"
+              :description="tr('留空不启用')"
               setting="dns-fake-ip-range6"
               :stacked="compact"
             >
@@ -766,7 +776,7 @@ async function resetDns() {
           />
 
           <div class="dns-adv-subhead" data-testid="dns-adv-group-cache">{{ tr('缓存与监听') }}</div>
-          <SettingsRow :title="tr('DNS 监听地址')" :description="tr('留空则只在内核内部处理，例如 127.0.0.1:1053')" setting="dns-listen" :stacked="compact">
+          <SettingsRow :title="tr('DNS 监听地址')" setting="dns-listen" :stacked="compact">
             <template #below>
               <span v-if="listenError" id="dns-listen-error" class="field-error small" role="alert" data-testid="dns-listen-error">
                 <Icon name="alert" :size="13" /><span>{{ listenError }}</span>
@@ -801,10 +811,10 @@ async function resetDns() {
           <SettingsRow :title="tr('IPv6 解析')" setting="dns-ipv6">
             <Toggle :model-value="dns.ipv6" :label="tr('IPv6 解析')" :disabled="busy" @update:model-value="(on) => saveDns({ ipv6: on })" />
           </SettingsRow>
-          <SettingsRow :title="tr('DoH 优先 HTTP/3')" :description="tr('加密 DNS 支持 QUIC 时优先使用 HTTP/3')" setting="dns-prefer-h3">
+          <SettingsRow :title="tr('DoH 优先 HTTP/3')" setting="dns-prefer-h3">
             <Toggle :model-value="dns.prefer_h3" :label="tr('DoH 优先 HTTP/3')" :disabled="busy" data-testid="dns-prefer-h3" @update:model-value="(on) => saveDns({ prefer_h3: on })" />
           </SettingsRow>
-          <SettingsRow :title="tr('缓存算法')" :description="tr('ARC 命中率更高，LRU 内存开销更稳定')" setting="dns-cache-algorithm">
+          <SettingsRow :title="tr('缓存算法')" setting="dns-cache-algorithm">
             <Segmented
               :model-value="dns.cache_algorithm"
               :options="CACHE_ALGOS"
@@ -814,21 +824,6 @@ async function resetDns() {
               data-testid="dns-cache-algorithm"
               @update:model-value="(algo) => saveDns({ cache_algorithm: algo })"
             />
-          </SettingsRow>
-        </SettingsSection>
-        </div>
-      </div>
-      <div class="settings-col">
-        <!-- Sniffing feeds domain-based rules the same way DNS does, so it lives on this page (R7). -->
-        <SnifferSection />
-
-        <SettingsSection>
-          <SettingsRow nav :title="tr('DNS 查询')" setting="dns-query" data-testid="open-dns-query" @open="store.openDnsQuery()" />
-          <SettingsRow :title="tr('Fake-IP 缓存')" :description="tr('虚拟地址映射错乱、换节点后网站仍打不开时使用')" setting="dns-flush-fakeip">
-            <button type="button" class="btn ghost sm" :aria-label="tr('清除 FakeIP 缓存')" :disabled="!snap.kernel_running || store.busy['flush:fakeip']" @click="store.flushCache('fakeip')">{{ tr('清除') }}</button>
-          </SettingsRow>
-          <SettingsRow :title="tr('DNS 缓存')" setting="dns-flush">
-            <button type="button" class="btn ghost sm" :aria-label="tr('清除 DNS 缓存')" :disabled="!snap.kernel_running || store.busy['flush:dns']" @click="store.flushCache('dns')">{{ tr('清除') }}</button>
           </SettingsRow>
         </SettingsSection>
       </div>
@@ -1060,11 +1055,6 @@ async function resetDns() {
 </template>
 
 <style scoped>
-.dns-dependent {
-  display: flex;
-  flex-direction: column;
-  gap: var(--group-gap);
-}
 .dns-adv-subhead {
   padding: 12px var(--row-pad-x) 4px;
   font-size: var(--text-xs);

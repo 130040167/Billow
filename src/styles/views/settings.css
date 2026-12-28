@@ -151,6 +151,16 @@
     min-width: 0;
     max-width: var(--settings-col-max);
   }
+  /* Stacked panes stand side by side; their groups stay in one column each. */
+  .settings-desktop .settings-pane.settings-flat-stack {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--group-gap) 20px;
+    align-items: start;
+  }
+  .settings-desktop .settings-flat-stack :is(.settings-cols, .settings-col) {
+    display: contents;
+  }
 }
 
 /* Settings rows & unified input controls */
@@ -308,6 +318,20 @@
   }
 }
 
+/* Related rows kept together inside one card; the hairlines match direct rows (R7). */
+.sgroup-part {
+  min-width: 0;
+}
+.sgroup-card > .sgroup-part > .srow:not(:first-child)::before,
+.sgroup-card > .sgroup-part:not(:first-child) > .srow:first-child::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto var(--row-pad-x);
+  height: 1px;
+  background: var(--separator);
+  pointer-events: none;
+}
+
 /* Progressive disclosure collapsible advanced sections */
 .sgroup-fold.customized > summary .sgroup-fold-indicator,
 .sync-options-fold.customized > summary .sgroup-fold-indicator {
@@ -366,6 +390,12 @@
   border: 0;
   background: var(--control-track);
 }
+.tail-mode-bar {
+  display: flex;
+}
+.settings-desktop .tail-mode-bar {
+  align-self: flex-start;
+}
 /* Desktop sub-tabs hug their labels; phone segments share the row and scroll once they no longer fit. */
 .settings-desktop .settings-subtabs {
   flex: 0 1 auto;
@@ -418,8 +448,9 @@
 .settings-flat-stack {
   gap: 24px;
 }
-.settings-stack-head + .sgroup {
-  margin-top: -12px;
+/* The block gap sits under its heading; later groups keep the normal distance. */
+.settings-pane-block .settings-col + .settings-col > .sgroup:first-child {
+  margin-top: calc(var(--group-gap) - var(--space-2));
 }
 
 /* Kernel, About, LAN, Wi-Fi, Sync & DataDir */
@@ -435,7 +466,8 @@
 }
 
 .kernel-issue {
-  margin: calc(var(--space-2) - var(--group-gap)) var(--space-4) 0;
+  margin: 0;
+  padding: 0 var(--row-pad-x) var(--space-3);
 }
 
 .about-hero,

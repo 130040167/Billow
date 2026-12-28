@@ -74,12 +74,8 @@ function confirmDisableTailscaleAction() {
 <template>
   <div class="settings-cols">
     <div class="settings-col">
-      <SettingsSection v-if="!serverMode" :title="desktopWindow && app?.autostart != null ? tr('启动') : undefined" data-testid="startup-settings">
-        <SettingsRow
-          :title="tr('打开时自动启动内核')"
-          :description="autoConnectDescription"
-          setting="auto-connect"
-        >
+      <SettingsSection v-if="desktopWindow && app" :title="tr('启动与窗口')" data-testid="startup-settings">
+        <SettingsRow :title="tr('打开时自动启动内核')" :description="autoConnectDescription" setting="auto-connect">
           <Toggle
             :model-value="current.auto_connect"
             :label="tr('打开时自动启动内核')"
@@ -87,7 +83,7 @@ function confirmDisableTailscaleAction() {
             @update:model-value="(on) => save({ auto_connect: on })"
           />
         </SettingsRow>
-        <template v-if="desktopWindow && app && app.autostart != null">
+        <template v-if="app.autostart != null">
           <SettingsRow :title="tr('开机自启')" setting="autostart">
             <Toggle :model-value="Boolean(app.autostart)" :busy="store.busy.autostart" :label="tr('开机自启')" @update:model-value="store.setAutostart" />
           </SettingsRow>
@@ -105,10 +101,7 @@ function confirmDisableTailscaleAction() {
             />
           </SettingsRow>
         </template>
-      </SettingsSection>
-
-      <SettingsSection v-if="desktopWindow && app" :title="tr('窗口')">
-        <SettingsRow :title="tr('关闭时最小化到托盘')" :description="tr('从托盘菜单退出 Billow')" setting="close-to-tray">
+        <SettingsRow :title="tr('关闭时最小化到托盘')" setting="close-to-tray">
           <Toggle
             :model-value="app.close_to_tray"
             :label="tr('关闭时最小化到托盘')"
@@ -147,7 +140,21 @@ function confirmDisableTailscaleAction() {
       </SettingsSection>
     </div>
     <div class="settings-col">
-      <SettingsSection data-testid="language-settings">
+      <SettingsSection :title="desktopWindow ? tr('界面与功能') : undefined" data-testid="settings-features">
+        <!-- Phones have no window options, so startup joins this group instead of standing alone. -->
+        <SettingsRow
+          v-if="!serverMode && !desktopWindow"
+          :title="tr('打开时自动启动内核')"
+          :description="autoConnectDescription"
+          setting="auto-connect"
+        >
+          <Toggle
+            :model-value="current.auto_connect"
+            :label="tr('打开时自动启动内核')"
+            data-testid="auto-connect-toggle"
+            @update:model-value="(on) => save({ auto_connect: on })"
+          />
+        </SettingsRow>
         <SettingsRow
           :title="t('settings.language.title')"
           setting="language"
@@ -164,12 +171,9 @@ function confirmDisableTailscaleAction() {
             @update:model-value="store.setLanguage"
           />
         </SettingsRow>
-      </SettingsSection>
-
-      <SettingsSection :title="tr('功能')" data-testid="settings-features">
         <SettingsRow
           :title="t('customNodes.title')"
-          :description="tr('在配置页管理节点、链式代理和落地规则。关闭后隐藏并停用。')"
+          :description="tr('关闭后停用并隐藏入口')"
           setting="custom-nodes"
           data-testid="custom-nodes-feature-setting"
         >
@@ -183,7 +187,7 @@ function confirmDisableTailscaleAction() {
         </SettingsRow>
         <SettingsRow
           title="Tailscale"
-          :description="tr('在首页和设置中显示组网入口，支持与官方客户端共存')"
+          :description="tr('开启后在首页和设置中显示')"
           setting="tailscale-feature"
           data-testid="tailscale-feature-setting"
         >
@@ -195,10 +199,8 @@ function confirmDisableTailscaleAction() {
             @update:model-value="onToggleTailscale"
           />
         </SettingsRow>
-      </SettingsSection>
-
-      <SettingsSection v-if="openShortcuts && !compact">
         <SettingsRow
+          v-if="openShortcuts && !compact"
           nav
           :title="tr('键盘快捷键')"
           setting="shortcuts"

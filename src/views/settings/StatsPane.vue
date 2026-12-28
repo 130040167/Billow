@@ -38,7 +38,7 @@ function queryExitIpNow() {
       <SettingsSection v-if="app" class="traffic-settings" data-testid="settings-network">
         <SettingsRow
           :title="t('settings.exitIp.auto')"
-          :description="t('settings.exitIp.detail')"
+          :description="tr('连接或切换节点时查询 ip.sb（备用 ipinfo.io）')"
           setting="exit-ip"
           data-testid="auto-exit-ip-setting"
         >
@@ -63,7 +63,7 @@ function queryExitIpNow() {
         </SettingsRow>
         <SettingsRow
           :title="t('settings.traffic.record')"
-          :description="t('settings.traffic.detail', { days: store.trafficStats.value?.retention_days ?? 90 })"
+          :description="tr('仅存于本机，保留 {0} 天', { 0: store.trafficStats.value?.retention_days ?? 90 })"
           setting="traffic-history"
           data-testid="traffic-history-setting"
         >

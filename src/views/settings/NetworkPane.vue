@@ -454,11 +454,8 @@ void props
           class="port-setting-row"
           :class="{ 'has-error': Boolean(portError) }"
         >
-          <template #description>
-            <span data-testid="mixed-port-effective">
-              {{ isMobile ? tr('HTTP 与 SOCKS5 共用') : tr('HTTP 与 SOCKS5 共用，系统代理使用此端口') }}
-              <template v-if="showEffectivePort"> · {{ tr('当前生效 {0}', { 0: effectiveMixedPort }) }}</template>
-            </span>
+          <template v-if="showEffectivePort" #description>
+            <span data-testid="mixed-port-effective">{{ tr('当前生效 {0}', { 0: effectiveMixedPort }) }}</span>
           </template>
           <template #below>
             <span v-if="portError" id="mixed-port-error" class="field-error small" role="alert" data-testid="mixed-port-error">
@@ -494,7 +491,7 @@ void props
         </SettingsRow>
         <SettingsRow
           :title="tr('局域网连接')"
-          :description="tr('允许同一网络的其他设备使用本机代理')"
+          :description="tr('允许同网设备使用本机代理')"
           :badge="settings.allow_lan != null ? overridden : undefined"
           setting="allow-lan"
         >
@@ -547,15 +544,11 @@ void props
             @open="openLan"
           />
         </template>
+        <WifiSceneSection v-if="!serverMode" :compact="compact" />
+        <TailscaleGuide v-if="store.tailscaleFeatureEnabled.value" />
       </SettingsSection>
     </div>
     <div class="settings-col">
-      <WifiSceneSection v-if="!serverMode" :compact="compact" />
-
-      <SettingsSection v-if="store.tailscaleFeatureEnabled.value">
-        <TailscaleGuide />
-      </SettingsSection>
-
       <SettingsSection
         collapsible
         :open="clashCount > 0"
@@ -594,7 +587,7 @@ void props
           :badge="settings.keep_alive_interval != null ? overridden : undefined"
           setting="keep-alive"
         >
-          <template #description>{{ tr('空闲连接的心跳间隔；') }}{{ profileKeepAlive }}</template>
+          <template #description>{{ profileKeepAlive }}</template>
           <SelectField
             :model-value="settings.keep_alive_interval == null ? '' : String(settings.keep_alive_interval)"
             :options="KEEP_ALIVE"
@@ -608,7 +601,6 @@ void props
         <SettingsRow
           v-if="processMatching"
           :title="tr('进程匹配')"
-          :description="tr('识别连接来自哪个应用，用于连接页与进程规则')"
           :badge="settings.find_process_mode ? overridden : undefined"
           setting="process-mode"
         >

@@ -78,12 +78,8 @@ async function copyDataDir() {
         </div>
       </section>
 
-      <SettingsSection v-if="!serverMode">
-        <AppUpdateCard />
-      </SettingsSection>
-    </div>
-    <div class="settings-col">
       <SettingsSection>
+        <AppUpdateCard v-if="!serverMode" />
         <div class="srow srow-datadir" data-setting="data-dir" data-testid="data-dir-row">
           <div class="datadir-head">
             <div class="srow-main">

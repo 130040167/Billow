@@ -2,16 +2,120 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent, h, provide } from 'vue'
+import { defineComponent, h, provide, ref } from 'vue'
 import UwpLoopbackDialog from '../components/UwpLoopbackDialog.vue'
 import { createDemoBackend } from '../lib/demo'
 import { entryById } from '../lib/settings/catalog'
 import { createStore, STORE } from '../lib/store'
+import { WEB_SESSION } from '../lib/webSession'
 import SettingsView from './SettingsView.vue'
 
 afterEach(() => {
   document.body.innerHTML = ''
   localStorage.clear()
+})
+
+const PANE_IDS = ['general', 'appearance', 'proxy', 'tun', 'network', 'dns', 'nodes', 'kernel', 'backup', 'about'] as const
+
+describe('settings after the site-wide reduction (2026-12-28, R7)', () => {
+  it('uses text-only category tabs and theme options on desktop and keeps the phone list icons', async () => {
+    const store = createStore(createDemoBackend({ os: 'windows' }))
+    const wrapper = mount(SettingsView, { props: { compact: false }, global: { provide: { [STORE]: store } } })
+    try {
+      store.start()
+      await flushPromises()
+      expect(wrapper.findAll('.settings-tab')).toHaveLength(8)
+      expect(wrapper.find('.settings-tab svg').exists()).toBe(false)
+      store.openSettings('appearance')
+      await flushPromises()
+      expect(wrapper.findAll('[data-setting="theme"] .segment')).toHaveLength(3)
+      expect(wrapper.find('[data-setting="theme"] .segment svg').exists()).toBe(false)
+      store.settingsTab.value = 'home'
+      await wrapper.setProps({ compact: true })
+      await flushPromises()
+      expect(wrapper.findAll('.srow-cat').every((row) => row.find('.cat-icon svg').exists())).toBe(true)
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it.each([
+    ['Windows', { os: 'windows' }, false],
+    ['macOS', { os: 'macos' }, false],
+    ['macOS Packet Tunnel', { os: 'macos', packetTunnel: true }, false],
+    ['iOS', { os: 'ios' }, true],
+    ['Android', { platform: 'android' }, true],
+  ] as const)('leaves no single-row card and puts advanced settings last on %s', async (_name, options, compact) => {
+    const store = createStore(createDemoBackend(options as Parameters<typeof createDemoBackend>[0]))
+    const wrapper = mount(SettingsView, { props: { compact }, global: { provide: { [STORE]: store } } })
+    try {
+      store.start()
+      await flushPromises()
+      for (const pane of PANE_IDS) {
+        store.openSettings(pane)
+        await flushPromises()
+        const blocks = wrapper.findAll(`[data-pane="${pane}"]`)
+        if (!blocks.length) continue
+        const cards = blocks[0]!.findAll('.sgroup-card')
+        expect(cards.length, pane).toBeGreaterThan(0)
+        for (const card of cards) {
+          expect(card.findAll('.srow:not(.sgroup-fold-summary)').length, `${pane}: ${card.text().slice(0, 40)}`).toBeGreaterThan(1)
+        }
+        const fold = cards.findIndex((card) => card.element.tagName === 'DETAILS')
+        if (fold >= 0) expect(fold, pane).toBe(cards.length - 1)
+        expect(blocks[0]!.findAll('.btn.primary').length, pane).toBeLessThanOrEqual(1)
+      }
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('copies the terminal proxy command from the system proxy page with the shared feedback', async () => {
+    const store = createStore(createDemoBackend({ os: 'windows' }))
+    const copy = vi.spyOn(store, 'copyProxyEnv').mockResolvedValue(true)
+    const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: false }, global: { provide: { [STORE]: store } } })
+    try {
+      store.start()
+      await flushPromises()
+      await wrapper.get('[data-testid="settings-search"]').setValue('终端')
+      await wrapper.get('[data-result="copy-proxy-env"]').trigger('click')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+      expect(store.settingsTab.value).toBe('proxy')
+      expect(wrapper.get('[data-setting="copy-proxy-env"]').classes()).toContain('srow-flash')
+      const button = wrapper.get('[data-testid="copy-proxy-env"]')
+      expect(button.attributes('aria-label')).toBe('复制终端代理命令')
+      await button.trigger('click')
+      expect(copy).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('hides the terminal proxy command on the web panel', async () => {
+    const store = createStore(createDemoBackend({ os: 'linux' }))
+    const session = { isServerMode: ref(true), canLogout: ref(false), loggingOut: ref(false), logout: vi.fn() }
+    const wrapper = mount(SettingsView, {
+      props: { compact: false },
+      global: { provide: { [STORE]: store, [WEB_SESSION as symbol]: session } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      await wrapper.get('[data-testid="settings-search"]').setValue('终端代理命令')
+      expect(wrapper.find('[data-result="copy-proxy-env"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="clear-settings-search"]').trigger('click')
+      store.openSettings('proxy')
+      await flushPromises()
+      expect(wrapper.find('[data-setting="copy-proxy-env"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
 })
 
 describe('SettingsView & panes (T7)', () => {
@@ -251,8 +355,8 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
 
       const engineCard = wrapper.get('[data-testid="engine-card"]')
-      expect(engineCard.classes()).toContain('sgroup')
-      expect(engineCard.classes()).not.toContain('card')
+      // The engine shares one card with the channel, effective config and restart rows.
+      expect(engineCard.element.closest('.sgroup-card')).toBe(wrapper.get('[data-setting="kernel-restart"]').element.closest('.sgroup-card'))
       expect(engineCard.find('.kernel-mark').exists()).toBe(false)
       expect(engineCard.find('[data-setting="kernel-engine"]').exists()).toBe(true)
       // T9: independent editions display current kernel read-only without switchers or selected/unselected badges.
@@ -586,7 +690,7 @@ describe('SettingsView & panes (T7)', () => {
       expect(repair.attributes('disabled')).toBeDefined()
       await vi.waitFor(() => expect(store.busy.winService).toBeFalsy())
       expect(wrapper.find('[data-testid="win-service-failure"]').exists()).toBe(false)
-      expect(wrapper.get('[data-testid="win-service-row"]').text()).toContain('后台服务已就绪')
+      expect(wrapper.get('[data-testid="win-service-row"] .srow-badge').text()).toBe('运行中')
       expect(store.toasts.value.map(item => item.tone)).toEqual(['success'])
     } finally {
       wrapper.unmount()
@@ -1781,6 +1885,9 @@ describe('SettingsView & panes (T7)', () => {
 
       const guidance = wrapper.get('[data-testid="linux-wm-proxy-guidance"]')
       expect(guidance.text()).toContain('暂不支持自动设置系统代理')
+      // The notice already copies the command, so the plain row steps aside.
+      expect(wrapper.findAll('[data-setting="copy-proxy-env"]')).toHaveLength(1)
+      expect(wrapper.find('[data-testid="copy-proxy-env"]').exists()).toBe(false)
       expect(wrapper.get('[data-testid="linux-wm-name"]').text()).toBe('Hyprland')
       expect(wrapper.get('[data-testid="linux-wm-env-command"]').text()).toContain('export https_proxy=http://127.0.0.1:7890')
 

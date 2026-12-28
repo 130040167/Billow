@@ -183,12 +183,11 @@ watch(sourceTab, (tab) => {
     wide
     detent="tall"
     :title="tr('应用分流')"
-    :subtitle="tr('按已安装应用、运行中进程或路径分流；自动排除 Billow 和内核进程')"
     @close="emit('close')"
   >
     <div class="split-dialog" data-testid="desktop-app-split-dialog">
       <p class="muted small split-scope" data-testid="desktop-app-split-scope">
-        {{ tr('TUN 模式下可按进程名/路径精确分流全部应用流量；仅开启系统代理时，仅对遵循系统代理的应用生效且需开启进程匹配。Billow 与内核进程会自动排除以防回环。') }}
+        {{ tr('TUN 模式下对全部应用生效；仅开启系统代理时，只对遵循系统代理的应用生效，且需开启进程匹配。Billow 与内核进程自动排除。') }}
       </p>
 
       <div class="split-toolbar">

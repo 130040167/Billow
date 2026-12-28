@@ -24,7 +24,7 @@ const CONTEXTS: Record<string, PlatformContext> = {
 const DESKTOP_TAKEOVER_ONLY = [
   'system-proxy', 'proxy-guard', 'proxy-mode', 'pac-script', 'proxy-host', 'proxy-bypass',
   'tun', 'tun-stack', 'tun-auto-route', 'tun-strict-route', 'tun-auto-detect',
-  'tun-device', 'tun-route-include', 'kill-switch', 'uwp', 'win-service', 'tun-linux-auth',
+  'tun-device', 'tun-route-include', 'kill-switch', 'uwp', 'win-service', 'tun-linux-auth', 'copy-proxy-env',
 ]
 const APPLE_TUNNEL_SHARED = ['tun-dns-hijack', 'tun-mtu', 'tun-route-exclude']
 const DESKTOP_ONLY = ['shortcuts', 'density', 'autostart', 'silent-start', 'close-to-tray', 'release-ui', 'tray-speed', 'extra-ports', 'keep-alive', 'process-mode', 'desktop-app-split', 'external-controller']
@@ -68,6 +68,8 @@ const LEGACY_ROW_IDS = (
 ).split(' ')
 
 describe('settings catalog (categories & opt-in Tailscale)', () => {
+  afterEach(() => applyLocale('zh-CN'))
+
   it('has the streamlined categories in three groups owning all twelve panes, hiding Tailscale when disabled', () => {
     expect(SETTINGS_CATEGORIES.map((category) => [category.id, category.label(), category.group, [...category.panes]])).toEqual([
       ['general', '通用', 'app', ['general']],
@@ -91,11 +93,12 @@ describe('settings catalog (categories & opt-in Tailscale)', () => {
     expect(grouped(CONTEXTS.android!)).toEqual([['connection', ['network', 'nodes', 'tailscale']], ...rest])
   })
 
-  it('keeps all 103 earlier row ids and adds density, R10 test controls and R12 external controller', () => {
+  it('keeps all 103 earlier row ids and adds density, the terminal command, R10 test controls and R12 external controller', () => {
     expect(LEGACY_ROW_IDS).toHaveLength(103)
     const ids = SETTINGS_INDEX.map((entry) => entry.id)
     expect(ids.filter((id) => !LEGACY_ROW_IDS.includes(id))).toEqual([
       'density',
+      'copy-proxy-env',
       'test-mode',
       'test-concurrency',
       'group-test-urls',
@@ -183,6 +186,43 @@ describe('settings catalog (categories & opt-in Tailscale)', () => {
     expect(ids('Zashboard')).toContain('external-controller')
     expect(ids('Zashboard', CONTEXTS.android!)).toEqual([])
     expect(ids('Zashboard', { ...CONTEXTS.android!, server: true })).toContain('external-controller')
+  })
+
+  // Explanations the page no longer prints still lead to their row (2026-12-28, R7).
+  it.each([
+    ['close-to-tray', '托盘菜单', 'exit'],
+    ['system-proxy', '浏览器', 'browser'],
+    ['proxy-guard', '外部修改', 'restore'],
+    ['proxy-mode', '混合端口', 'mixed port'],
+    ['copy-proxy-env', '终端 复制', 'terminal copy'],
+    ['tun', '忽略系统代理', 'command line'],
+    ['tun-route-include', '其余不接管', 'cidr'],
+    ['tun-auto-detect', '回环', 'loop'],
+    ['tun-mtu', '大包', '1400'],
+    ['tun-stack', '用户态', 'userspace'],
+    ['desktop-app-split', '运行中进程', 'installed apps'],
+    ['mixed-port', '共用', 'socks5'],
+    ['allow-lan', '同一网络', 'same network'],
+    ['keep-alive', '心跳', 'heartbeat'],
+    ['process-mode', '连接页', 'identify'],
+    ['dns-override', 'hosts 映射', 'hosts'],
+    ['dns-fake-ip-range', '虚拟地址池', 'pool'],
+    ['dns-listen', '内核内部', 'internal'],
+    ['dns-prefer-h3', '加密', 'quic'],
+    ['dns-cache-algorithm', '命中率', 'hit rate'],
+    ['dns-flush-fakeip', '映射错乱', 'website'],
+    ['test-mode', '端到端', 'end-to-end'],
+    ['group-test-urls', '流媒体', 'streaming'],
+    ['subscription-ua', '单独设置', 'default'],
+    ['traffic-history', '代理组 节点', 'retention'],
+    ['custom-nodes', '链式代理', 'chain'],
+    ['tailscale-feature', '官方客户端', 'official'],
+    ['tailscale-routing', '绑定节点', 'bound node'],
+    ['external-controller', '回环', 'loopback'],
+  ])('still finds %s by a removed explanation in both languages', (id, zh, en) => {
+    expect(searchSettings(zh, CONTEXTS.mac!).map((entry) => entry.id)).toContain(id)
+    applyLocale('en')
+    expect(searchSettings(en, CONTEXTS.mac!).map((entry) => entry.id)).toContain(id)
   })
 
   it('finds rows by their new category name', () => {

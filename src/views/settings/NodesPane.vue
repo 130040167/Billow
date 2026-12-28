@@ -31,11 +31,6 @@ const TEST_MODES = computed<{ id: NodeTestMode; label: string }[]>(() => [
   { id: 'tcping', label: 'TCPing' },
   { id: 'http_fallback_tcping', label: tr('HTTP 回退 TCPing') },
 ])
-const TEST_MODE_HINTS = computed<Record<NodeTestMode, string>>(() => ({
-  http: tr('向测速地址发起 HTTP 请求测量端到端延迟（默认）'),
-  tcping: tr('直接测量到节点端口的 TCP 握手延迟，适合 HTTP 测速受限时'),
-  http_fallback_tcping: tr('优先使用 HTTP 测速，失败时自动回退到 TCPing 握手测速'),
-}))
 const currentTestMode = computed<NodeTestMode>(() => current.value.test_mode ?? 'http')
 
 const testUrl = ref(settings.value.test_url)
@@ -212,12 +207,15 @@ onBeforeUnmount(() => {
 
 const nodesAdvancedCount = computed(() => {
   let count = 0
+  if (settings.value.test_timeout_ms) count += 1
+  if (settings.value.test_concurrency) count += 1
+  if (groupUrlCount.value) count += 1
   if (settings.value.unified_delay != null) count += 1
   if (store.app.value?.insecure_node_marks) count += 1
   if (current.value.node_probe) count += 1
   return count
 })
-const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点标记与按节点检测'))
+const nodesAdvancedSummary = computed(() => tr('测速细节与节点检测'))
 </script>
 
 <template>
@@ -226,7 +224,7 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
       <SettingsSection>
         <SettingsRow
           :title="tr('切换节点后重连')"
-          :description="tr('立即切换已有连接，下载或通话可能中断')"
+          :description="tr('已有连接会中断')"
           setting="node-switch"
           data-testid="node-switch-settings"
         >
@@ -239,9 +237,8 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
         </SettingsRow>
         <SettingsRow
           :title="tr('延迟测速模式')"
-          :description="TEST_MODE_HINTS[currentTestMode]"
           setting="test-mode"
-          stacked
+          :stacked="compact"
           data-testid="test-mode-row"
         >
           <Segmented
@@ -254,14 +251,15 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
             @update:model-value="(mode) => save({ test_mode: mode }, { quiet: false })"
           />
         </SettingsRow>
-        <SettingsRow :title="tr('测速地址')" setting="test-url" stacked>
+        <SettingsRow :title="tr('测速地址')" setting="test-url" :stacked="compact">
           <template #below>
             <span v-if="testUrlError" id="test-url-error" class="field-error small" role="alert" data-testid="test-url-error"><Icon name="alert" :size="13" />{{ testUrlError }}</span>
           </template>
-          <div class="inline-field full-width">
+          <div class="inline-field" :class="{ 'full-width': compact }">
             <input
               v-model="testUrl"
-              class="input sm mono srow-input full"
+              class="input sm mono srow-input"
+              :class="compact ? 'full' : 'wide'"
               type="url"
               inputmode="url"
               spellcheck="false"
@@ -288,95 +286,20 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
             >{{ tr('保存') }}</button>
           </div>
         </SettingsRow>
-        <SettingsRow :title="tr('测速超时（毫秒）')" setting="test-timeout">
-          <template #below>
-            <span v-if="timeoutError" id="test-timeout-error" class="field-error small" role="alert" data-testid="test-timeout-error"><Icon name="alert" :size="13" />{{ timeoutError }}</span>
-          </template>
-          <div class="inline-field">
-            <input
-              v-model="timeout"
-              class="input sm mono srow-input short"
-              inputmode="numeric"
-              placeholder="5000"
-              :aria-label="tr('测速超时（毫秒）')"
-              :aria-invalid="timeoutError ? 'true' : undefined"
-              :aria-describedby="timeoutError ? 'test-timeout-error' : undefined"
-              data-testid="test-timeout"
-              @focus="probeFocused = 'timeout'"
-              @input="timeoutError = null"
-              @blur="commitTimeout()"
-              @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-            />
-            <button
-              v-if="timeoutDirty || timeoutError"
-              type="button"
-              class="btn primary sm"
-              :disabled="busy"
-              data-testid="save-test-timeout"
-              @mousedown.prevent
-              @click="commitTimeout()"
-            >{{ tr('保存') }}</button>
-          </div>
-        </SettingsRow>
-        <SettingsRow
-          :title="tr('测速并发数')"
-          :description="tr('同时测速的节点数（1–32），留空默认 16')"
-          setting="test-concurrency"
-        >
-          <template #below>
-            <span v-if="concurrencyError" id="test-concurrency-error" class="field-error small" role="alert" data-testid="test-concurrency-error">
-              <Icon name="alert" :size="13" />{{ concurrencyError }}
-            </span>
-          </template>
-          <div class="inline-field">
-            <input
-              v-model="concurrency"
-              class="input sm mono srow-input short"
-              inputmode="numeric"
-              placeholder="16"
-              :aria-label="tr('测速并发数')"
-              :aria-invalid="concurrencyError ? 'true' : undefined"
-              :aria-describedby="concurrencyError ? 'test-concurrency-error' : undefined"
-              data-testid="test-concurrency-input"
-              @focus="probeFocused = 'concurrency'"
-              @input="concurrencyError = null"
-              @blur="commitConcurrency()"
-              @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-            />
-            <button
-              v-if="concurrencyDirty || concurrencyError"
-              type="button"
-              class="btn primary sm"
-              :disabled="busy"
-              data-testid="save-test-concurrency"
-              @mousedown.prevent
-              @click="commitConcurrency()"
-            >{{ tr('保存') }}</button>
-          </div>
-        </SettingsRow>
-        <SettingsRow
-          nav
-          :title="tr('单代理组测速地址')"
-          :description="tr('为特定流媒体或 AI 代理组覆盖全局测速 URL')"
-          :value="groupUrlCount ? tr('{0} 组', { 0: groupUrlCount }) : tr('跟随全局')"
-          setting="group-test-urls"
-          data-testid="open-group-test-urls"
-          @open="openGroupUrls"
-        />
         <SettingsRow
           :title="tr('订阅 User-Agent')"
-          :description="tr('留空使用默认值，单个订阅可单独设置')"
           setting="subscription-ua"
-          stacked
+          :stacked="compact"
           data-testid="subscription-settings"
         >
           <template #below>
             <span v-if="uaError" id="subscription-ua-error" class="field-error small" role="alert" data-testid="subscription-ua-error"><Icon name="alert" :size="13" />{{ uaError }}</span>
           </template>
-          <div class="inline-field full-width">
+          <div class="inline-field" :class="{ 'full-width': compact }">
             <input
               v-model="subscriptionUa"
-              class="input sm mono srow-input full"
+              class="input sm mono srow-input"
+              :class="compact ? 'full' : 'wide'"
               type="text"
               maxlength="256"
               :placeholder="defaultUa"
@@ -421,11 +344,85 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
         >
           <Toggle :model-value="effective('unified_delay')" :busy="busy" :label="tr('统一延迟')" @update:model-value="(on) => save({ unified_delay: on })" />
         </SettingsRow>
+        <SettingsRow :title="tr('测速超时（毫秒）')" setting="test-timeout">
+          <template #below>
+            <span v-if="timeoutError" id="test-timeout-error" class="field-error small" role="alert" data-testid="test-timeout-error"><Icon name="alert" :size="13" />{{ timeoutError }}</span>
+          </template>
+          <div class="inline-field">
+            <input
+              v-model="timeout"
+              class="input sm mono srow-input short"
+              inputmode="numeric"
+              placeholder="5000"
+              :aria-label="tr('测速超时（毫秒）')"
+              :aria-invalid="timeoutError ? 'true' : undefined"
+              :aria-describedby="timeoutError ? 'test-timeout-error' : undefined"
+              data-testid="test-timeout"
+              @focus="probeFocused = 'timeout'"
+              @input="timeoutError = null"
+              @blur="commitTimeout()"
+              @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+            />
+            <button
+              v-if="timeoutDirty || timeoutError"
+              type="button"
+              class="btn primary sm"
+              :disabled="busy"
+              data-testid="save-test-timeout"
+              @mousedown.prevent
+              @click="commitTimeout()"
+            >{{ tr('保存') }}</button>
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          :title="tr('测速并发数')"
+          :description="tr('1–32，留空为 16')"
+          setting="test-concurrency"
+        >
+          <template #below>
+            <span v-if="concurrencyError" id="test-concurrency-error" class="field-error small" role="alert" data-testid="test-concurrency-error">
+              <Icon name="alert" :size="13" />{{ concurrencyError }}
+            </span>
+          </template>
+          <div class="inline-field">
+            <input
+              v-model="concurrency"
+              class="input sm mono srow-input short"
+              inputmode="numeric"
+              placeholder="16"
+              :aria-label="tr('测速并发数')"
+              :aria-invalid="concurrencyError ? 'true' : undefined"
+              :aria-describedby="concurrencyError ? 'test-concurrency-error' : undefined"
+              data-testid="test-concurrency-input"
+              @focus="probeFocused = 'concurrency'"
+              @input="concurrencyError = null"
+              @blur="commitConcurrency()"
+              @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+            />
+            <button
+              v-if="concurrencyDirty || concurrencyError"
+              type="button"
+              class="btn primary sm"
+              :disabled="busy"
+              data-testid="save-test-concurrency"
+              @mousedown.prevent
+              @click="commitConcurrency()"
+            >{{ tr('保存') }}</button>
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          nav
+          :title="tr('单代理组测速地址')"
+          :value="groupUrlCount ? tr('{0} 组', { 0: groupUrlCount }) : tr('跟随全局')"
+          setting="group-test-urls"
+          data-testid="open-group-test-urls"
+          @open="openGroupUrls"
+        />
         <!-- Default-off checks (R1, R4). -->
         <SettingsRow
           v-if="store.app.value"
           :title="tr('标记不安全节点')"
-          :description="tr('在代理页标出跳过证书验证、明文传输或弱加密的节点')"
+          :description="tr('跳过证书验证、明文传输或弱加密')"
           setting="insecure-node-marks"
           data-testid="insecure-node-marks-setting"
         >
@@ -439,7 +436,7 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
         </SettingsRow>
         <SettingsRow
           :title="tr('允许按节点检测')"
-          :description="tr('无需切换节点即可检测服务。重连后会在本机开启隐藏探测端口。')"
+          :description="tr('重连后生效，会在本机开启隐藏探测端口')"
           setting="node-probe"
           data-testid="node-probe-setting"
         >

@@ -222,7 +222,7 @@ const CHANNELS = computed<{ id: KernelChannel; label: string }[]>(() => [
   { id: 'preview', label: tr('预览版') },
 ])
 const LOG_LEVELS = computed(() => [
-  { value: '', label: tr('按配置') },
+  { value: '', label: tr('按配置（{0}）', { 0: snap.value.config_values.log_level ?? 'info' }) },
   { value: 'debug', label: tr('调试') },
   { value: 'info', label: tr('信息') },
   { value: 'warning', label: tr('警告') },
@@ -273,9 +273,6 @@ async function onCheckUpdate() {
 
 /** Both controllers currently expose `/debug/gc` at debug log level. */
 const debugLogging = computed(() => (snap.value.settings.log_level ?? snap.value.config_values.log_level ?? 'info') === 'debug')
-const reclaimDescription = computed(() => snap.value.running_engine === 'rust'
-  ? tr('清理 Rust 内核中已过期的 DNS 缓存，仅在日志级别为 debug 时可用')
-  : tr('让内核立即释放空闲内存，仅在日志级别为 debug 时可用'))
 
 /** 重启内核 drops live connections, so it runs only after the user confirms (R35). */
 const confirmRestart = ref(false)
@@ -310,10 +307,9 @@ const overrideCount = computed(() => {
   ].filter(Boolean).length
 })
 const confirmReset = ref(false)
+const kernelAdvancedCount = computed(() => overrideCount.value + (showExternalController.value && extCtrl.value.enabled ? 1 : 0))
 const kernelAdvancedSummary = computed(() =>
-  debugLogging.value
-    ? tr('内存回收、恢复配置默认值')
-    : tr('恢复为跟随配置'),
+  showExternalController.value ? tr('日志级别与外置控制接口') : tr('日志级别与恢复默认'),
 )
 function resetOverrides() {
   confirmReset.value = false
@@ -350,96 +346,94 @@ function resetOverrides() {
 <template>
   <div class="settings-cols">
     <div class="settings-col">
-      <SettingsSection v-if="store.isIos.value" :aria-label="tr('iOS 扩展')" data-testid="ios-vpn-card">
-        <div class="srow kernel-summary" data-setting="kernel-engine">
-          <div class="srow-main">
-            <template v-for="row in visibleIosEngines" :key="row.engine">
-              <span class="srow-title">{{ engineName(row.engine) }}</span>
-              <span v-if="!row.installed" class="field-error small" role="alert">{{ tr('当前安装包未找到该扩展') }}</span>
-              <span v-else-if="snap.connected && snap.running_engine === row.engine" class="srow-desc">
-                {{ [formatKernelVersion(snap.engine_version ?? row.engineVersion), tr('正在承载流量')].filter(Boolean).join(' · ') }}
+      <SettingsSection>
+        <div v-if="store.isIos.value" class="sgroup-part" role="group" :aria-label="tr('iOS 扩展')" data-testid="ios-vpn-card">
+          <div class="srow kernel-summary" data-setting="kernel-engine">
+            <div class="srow-main">
+              <template v-for="row in visibleIosEngines" :key="row.engine">
+                <span class="srow-title">{{ engineName(row.engine) }}</span>
+                <span v-if="!row.installed" class="field-error small" role="alert">{{ tr('当前安装包未找到该扩展') }}</span>
+                <span v-else-if="snap.connected && snap.running_engine === row.engine" class="srow-desc">
+                  {{ [formatKernelVersion(snap.engine_version ?? row.engineVersion), tr('正在承载流量')].filter(Boolean).join(' · ') }}
+                </span>
+                <span v-else class="srow-desc">
+                  {{ tr('已安装（未启动）') }}<template v-if="row.version"> · {{ tr('资源 {0}', { 0: row.version }) }}</template>
+                </span>
+                <span v-if="row.lastError" class="field-error small" role="alert">{{ tr('最后错误：{0}', { 0: row.lastError }) }}</span>
+              </template>
+              <span v-if="!visibleIosEngines.length" class="field-error small" role="alert" data-testid="ios-vpn-empty">
+                {{ tr('未读取到扩展状态。请确认 App Group 与 Network Extension 权限已配置。') }}
               </span>
-              <span v-else class="srow-desc">
-                {{ tr('已安装（未启动）') }}<template v-if="row.version"> · {{ tr('资源 {0}', { 0: row.version }) }}</template>
-              </span>
-              <span v-if="row.lastError" class="field-error small" role="alert">{{ tr('最后错误：{0}', { 0: row.lastError }) }}</span>
-            </template>
-            <span v-if="!visibleIosEngines.length" class="field-error small" role="alert" data-testid="ios-vpn-empty">
-              {{ tr('未读取到扩展状态。请确认 App Group 与 Network Extension 权限已配置。') }}
-            </span>
+            </div>
+            <button v-if="snap.connected" type="button" class="btn sm" :disabled="store.connecting.value" data-testid="ios-disconnect" @click="store.disconnect()">
+              {{ tr('断开') }}
+            </button>
+            <button v-else type="button" class="btn primary sm" :disabled="store.connecting.value" data-testid="ios-connect" @click="store.connect()">
+              {{ t('action.connect') }}
+            </button>
           </div>
-          <button v-if="snap.connected" type="button" class="btn sm" :disabled="store.connecting.value" data-testid="ios-disconnect" @click="store.disconnect()">
-            {{ tr('断开') }}
-          </button>
-          <button v-else type="button" class="btn primary sm" :disabled="store.connecting.value" data-testid="ios-connect" @click="store.connect()">
-            {{ t('action.connect') }}
-          </button>
-        </div>
-        <div class="ios-vpn-actions">
-          <button type="button" class="btn ghost sm" :disabled="store.connecting.value" data-testid="ios-prepare" @click="store.prepareIosResources()">{{ tr('准备当前配置') }}</button>
-          <button type="button" class="btn ghost sm" :disabled="store.connecting.value" data-testid="ios-reload" @click="store.reloadIos()">{{ tr('重载') }}</button>
-        </div>
-      </SettingsSection>
-
-      <SettingsSection v-else :aria-label="tr('内核引擎')" data-testid="engine-card">
-        <SettingsRow
-          v-if="serverMode && engines?.mihomo.available && engines.rust.available"
-          :title="tr('内核引擎')"
-        >
-          <Segmented
-            :model-value="activeEngine"
-            :options="serverEngines"
-            :label="tr('内核引擎')"
-            :disabled="store.busy.engine || store.connecting.value"
-            size="sm"
-            data-testid="web-engine-select"
-            @update:model-value="store.setEngine"
-          />
-        </SettingsRow>
-        <div v-if="activeEngine === 'rust'" class="srow kernel-summary" data-setting="kernel-engine">
-          <div class="srow-main">
-            <span class="srow-title">{{ tr('Rust 内核') }} <span v-if="currentVersion" class="mono">{{ currentVersion }}</span></span>
-            <span class="srow-desc">{{ engineStatus }}</span>
+          <div class="ios-vpn-actions">
+            <button type="button" class="btn ghost sm" :disabled="store.connecting.value" data-testid="ios-prepare" @click="store.prepareIosResources()">{{ tr('准备当前配置') }}</button>
+            <button type="button" class="btn ghost sm" :disabled="store.connecting.value" data-testid="ios-reload" @click="store.reloadIos()">{{ tr('重载') }}</button>
           </div>
         </div>
-        <div v-if="canUpdateMihomo" class="srow kernel-summary" :data-setting="activeEngine === 'mihomo' ? 'kernel-engine' : undefined">
-          <div class="srow-main">
-            <span class="srow-title" data-setting="kernel-version">
-              Mihomo <span class="mono">{{ activeEngine === 'mihomo' ? currentVersion : formatKernelVersion(kernel.version) }}</span>
-            </span>
-            <span v-if="activeEngine === 'mihomo'" class="srow-desc">{{ engineStatus }}</span>
-          </div>
-          <button
-            type="button"
-            class="btn sm"
-            :class="{ primary: updateOffered }"
-            :disabled="updateBusy"
-            :aria-busy="updateBusy || undefined"
-            data-setting="kernel-update"
-            data-testid="kernel-check-update"
-            @click="onCheckUpdate"
+        <div v-else class="sgroup-part" role="group" :aria-label="tr('内核引擎')" data-testid="engine-card">
+          <SettingsRow
+            v-if="serverMode && engines?.mihomo.available && engines.rust.available"
+            :title="tr('内核引擎')"
           >
-            <span v-if="updateBusy" class="spinner xs" aria-hidden="true" />
-            <Icon v-else-if="!compact || updateOffered" :name="updateOffered ? 'download' : 'refresh'" :size="15" />
-            {{ updateLabel }}
-          </button>
+            <Segmented
+              :model-value="activeEngine"
+              :options="serverEngines"
+              :label="tr('内核引擎')"
+              :disabled="store.busy.engine || store.connecting.value"
+              size="sm"
+              data-testid="web-engine-select"
+              @update:model-value="store.setEngine"
+            />
+          </SettingsRow>
+          <div v-if="activeEngine === 'rust'" class="srow kernel-summary" data-setting="kernel-engine">
+            <div class="srow-main">
+              <span class="srow-title">{{ tr('Rust 内核') }} <span v-if="currentVersion" class="mono">{{ currentVersion }}</span></span>
+              <span class="srow-desc">{{ engineStatus }}</span>
+            </div>
+          </div>
+          <div v-if="canUpdateMihomo" class="srow kernel-summary" :data-setting="activeEngine === 'mihomo' ? 'kernel-engine' : undefined">
+            <div class="srow-main">
+              <span class="srow-title" data-setting="kernel-version">
+                Mihomo <span class="mono">{{ activeEngine === 'mihomo' ? currentVersion : formatKernelVersion(kernel.version) }}</span>
+              </span>
+              <span v-if="activeEngine === 'mihomo'" class="srow-desc">{{ engineStatus }}</span>
+            </div>
+            <button
+              type="button"
+              class="btn sm"
+              :class="{ primary: updateOffered }"
+              :disabled="updateBusy"
+              :aria-busy="updateBusy || undefined"
+              data-setting="kernel-update"
+              data-testid="kernel-check-update"
+              @click="onCheckUpdate"
+            >
+              <span v-if="updateBusy" class="spinner xs" aria-hidden="true" />
+              <Icon v-else-if="!compact || updateOffered" :name="updateOffered ? 'download' : 'refresh'" :size="15" />
+              {{ updateLabel }}
+            </button>
+          </div>
+          <AppUpdateProgress v-if="canUpdateMihomo && store.isAndroid.value" />
+          <p
+            v-if="canUpdateMihomo && updateSubtitle"
+            class="kernel-notice small"
+            :class="store.appUpdate.status.value === 'error' ? 'field-error' : 'muted'"
+            :role="store.appUpdate.status.value === 'error' ? 'alert' : 'status'"
+            data-testid="kernel-update-subtitle"
+          >{{ updateSubtitle }}</p>
+          <p v-if="!edition && snap.engine_identity" class="kernel-notice mono small muted" data-testid="engine-identity">{{ snap.engine_identity }}</p>
         </div>
-        <AppUpdateProgress v-if="canUpdateMihomo && store.isAndroid.value" />
-        <p
-          v-if="canUpdateMihomo && updateSubtitle"
-          class="kernel-notice small"
-          :class="store.appUpdate.status.value === 'error' ? 'field-error' : 'muted'"
-          :role="store.appUpdate.status.value === 'error' ? 'alert' : 'status'"
-          data-testid="kernel-update-subtitle"
-        >{{ updateSubtitle }}</p>
-        <p v-if="!edition && snap.engine_identity" class="kernel-notice mono small muted" data-testid="engine-identity">{{ snap.engine_identity }}</p>
-      </SettingsSection>
-      <p v-for="issue in kernelIssues" :key="issue" class="field-error small kernel-issue" role="alert">
-        <Icon name="alert" :size="14" /><span>{{ issue }}</span>
-      </p>
-
-      <SettingsSection v-if="canUpdateMihomo">
-        <SettingsRow :title="tr('更新渠道')" :description="tr('预览版可能不稳定，下次连接时切换')" setting="kernel-channel">
+        <p v-for="issue in kernelIssues" :key="issue" class="field-error small kernel-issue" role="alert">
+          <Icon name="alert" :size="14" /><span>{{ issue }}</span>
+        </p>
+        <SettingsRow v-if="canUpdateMihomo" :title="tr('更新渠道')" :description="tr('预览版可能不稳定，下次连接时切换')" setting="kernel-channel">
           <Segmented
             :model-value="kernel.channel"
             :options="CHANNELS"
@@ -447,152 +441,6 @@ function resetOverrides() {
             :label="tr('内核渠道')"
             :disabled="store.busy.kernel"
             @update:model-value="store.setChannel"
-          />
-        </SettingsRow>
-      </SettingsSection>
-
-      <SettingsSection v-if="showExternalController" :aria-label="tr('外置控制接口')" data-testid="external-controller-section">
-        <SettingsRow
-          :title="tr('外置控制接口')"
-          :description="extCtrl.enabled ? tr('已开放控制端点（变更监听地址或端口需重启内核）') : tr('默认关闭且仅限内部回环；开启后可接入 Zashboard / MetaCubeXD 等面板')"
-          setting="external-controller"
-          data-testid="external-controller-row"
-        >
-          <Toggle
-            :model-value="extCtrl.enabled"
-            :busy="Boolean(store.busy.settings)"
-            :label="tr('启用外置控制接口')"
-            data-testid="external-controller-toggle"
-            @update:model-value="toggleExternalController"
-          />
-        </SettingsRow>
-
-        <template v-if="extCtrl.enabled">
-          <div class="srow srow-form ext-ctrl-form" data-testid="external-controller-editor">
-            <div class="ext-ctrl-field">
-              <span class="small muted">{{ tr('监听地址') }}</span>
-              <Segmented
-                :model-value="extIsLan ? '0.0.0.0' : '127.0.0.1'"
-                :options="EXT_BIND_OPTIONS"
-                size="sm"
-                :label="tr('外置控制监听地址')"
-                data-testid="external-controller-bind"
-                @update:model-value="(val) => { extBind = String(val); extError = null }"
-              />
-            </div>
-
-            <p v-if="extIsLan" class="ext-ctrl-warn small" role="note" data-testid="external-controller-lan-warning">
-              <Icon name="alert" :size="14" />
-              <span>{{ tr('绑定 0.0.0.0 会向局域网暴露控制 API，必须设置强密钥 Secret 以防止未授权访问。') }}</span>
-            </p>
-
-            <div class="ext-ctrl-grid">
-              <label class="field">
-                <span>{{ tr('端口') }}</span>
-                <input
-                  v-model="extPort"
-                  class="input sm mono"
-                  inputmode="numeric"
-                  placeholder="9090"
-                  :aria-label="tr('外置控制端口')"
-                  data-testid="external-controller-port"
-                  @focus="extFocused = true"
-                  @blur="extFocused = false"
-                  @input="extError = null"
-                />
-              </label>
-
-              <label class="field grow">
-                <span>{{ tr('访问密钥（Secret）') }}</span>
-                <div class="inline-field">
-                  <div class="input-with-action grow">
-                    <input
-                      v-model="extSecret"
-                      class="input sm mono"
-                      :type="extSecretVisible ? 'text' : 'password'"
-                      autocomplete="new-password"
-                      spellcheck="false"
-                      :placeholder="extIsLan ? tr('局域网监听必填') : tr('推荐设置密钥')"
-                      :aria-label="tr('访问密钥')"
-                      data-testid="external-controller-secret"
-                      @focus="extFocused = true"
-                      @blur="extFocused = false"
-                      @input="extError = null"
-                    />
-                    <button
-                      type="button"
-                      class="icon-btn xs"
-                      :aria-label="extSecretVisible ? tr('隐藏密钥') : tr('显示密钥')"
-                      @click="extSecretVisible = !extSecretVisible"
-                    >
-                      <Icon :name="extSecretVisible ? 'eye-off' : 'eye'" :size="14" />
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    class="btn ghost sm"
-                    data-testid="external-controller-generate-secret"
-                    @click="generateExtSecret"
-                  >
-                    {{ tr('生成') }}
-                  </button>
-                </div>
-              </label>
-            </div>
-
-            <p v-if="extError" class="field-error small" role="alert" data-testid="external-controller-error">
-              <Icon name="alert" :size="13" /><span>{{ extError }}</span>
-            </p>
-
-            <div class="ext-ctrl-actions">
-              <button
-                v-if="extDirty"
-                type="button"
-                class="btn primary sm"
-                :disabled="Boolean(store.busy.settings)"
-                data-testid="external-controller-save"
-                @click="saveExternalController"
-              >
-                {{ tr('保存配置') }}
-              </button>
-              <button type="button" class="btn ghost sm" data-testid="external-controller-copy-api" @click="copyExtApi">
-                <Icon name="copy" :size="13" />{{ tr('复制 API 地址') }}
-              </button>
-              <button
-                v-if="extCtrl.secret"
-                type="button"
-                class="btn ghost sm"
-                data-testid="external-controller-copy-secret"
-                @click="copyExtSecret"
-              >
-                <Icon name="copy" :size="13" />{{ tr('复制 Secret') }}
-              </button>
-              <button type="button" class="btn tonal sm" data-testid="external-controller-copy-zashboard" @click="copyZashboardLink">
-                <Icon name="copy" :size="13" />{{ tr('复制 Zashboard 链接') }}
-              </button>
-              <button type="button" class="btn ghost sm" data-testid="external-controller-copy-metacubexd" @click="copyMetaCubeXdLink">
-                <Icon name="copy" :size="13" />MetaCubeXD
-              </button>
-            </div>
-          </div>
-        </template>
-      </SettingsSection>
-    </div>
-    <div class="settings-col">
-      <SettingsSection>
-        <SettingsRow :title="tr('日志级别')" :badge="snap.settings.log_level ? tr('已覆盖') : undefined" setting="log-level">
-          <template #description>
-            {{ tr('配置中为') }} {{ snap.config_values.log_level ?? 'info' }}
-          </template>
-          <SelectField
-            :model-value="snap.settings.log_level ?? ''"
-            :options="LOG_LEVELS"
-            :sheet="compact"
-            size="sm"
-            :disabled="Boolean(store.busy.logLevel) || Boolean(store.busy.settings)"
-            :label="tr('日志级别')"
-            data-testid="log-level-select"
-            @update:model-value="onLogLevelChange"
           />
         </SettingsRow>
         <SettingsRow
@@ -628,17 +476,29 @@ function resetOverrides() {
           </button>
         </SettingsRow>
       </SettingsSection>
-
+    </div>
+    <div class="settings-col">
       <SettingsSection
         collapsible
-        :custom-count="overrideCount"
+        :custom-count="kernelAdvancedCount"
         :summary="kernelAdvancedSummary"
         data-testid="kernel-advanced"
       >
+        <SettingsRow :title="tr('日志级别')" :badge="snap.settings.log_level ? tr('已覆盖') : undefined" setting="log-level">
+          <SelectField
+            :model-value="snap.settings.log_level ?? ''"
+            :options="LOG_LEVELS"
+            :sheet="compact"
+            size="sm"
+            :disabled="Boolean(store.busy.logLevel) || Boolean(store.busy.settings)"
+            :label="tr('日志级别')"
+            data-testid="log-level-select"
+            @update:model-value="onLogLevelChange"
+          />
+        </SettingsRow>
         <SettingsRow
           v-if="debugLogging"
           :title="tr('回收内存')"
-          :description="reclaimDescription"
           setting="kernel-gc"
           data-testid="kernel-gc-row"
         >
@@ -650,9 +510,135 @@ function resetOverrides() {
             @click="store.gcKernel()"
           >{{ tr('回收') }}</button>
         </SettingsRow>
+        <div v-if="showExternalController" class="sgroup-part" data-testid="external-controller-section">
+          <SettingsRow
+            :title="tr('外置控制接口')"
+            :description="extCtrl.enabled ? tr('变更监听地址或端口需重启内核') : tr('供 Zashboard、MetaCubeXD 等面板连接')"
+            setting="external-controller"
+            data-testid="external-controller-row"
+          >
+            <Toggle
+              :model-value="extCtrl.enabled"
+              :busy="Boolean(store.busy.settings)"
+              :label="tr('启用外置控制接口')"
+              data-testid="external-controller-toggle"
+              @update:model-value="toggleExternalController"
+            />
+          </SettingsRow>
+
+          <template v-if="extCtrl.enabled">
+            <div class="srow srow-form ext-ctrl-form" data-testid="external-controller-editor">
+              <div class="ext-ctrl-field">
+                <span class="small muted">{{ tr('监听地址') }}</span>
+                <Segmented
+                  :model-value="extIsLan ? '0.0.0.0' : '127.0.0.1'"
+                  :options="EXT_BIND_OPTIONS"
+                  size="sm"
+                  :label="tr('外置控制监听地址')"
+                  data-testid="external-controller-bind"
+                  @update:model-value="(val) => { extBind = String(val); extError = null }"
+                />
+              </div>
+
+              <p v-if="extIsLan" class="ext-ctrl-warn small" role="note" data-testid="external-controller-lan-warning">
+                <Icon name="alert" :size="14" />
+                <span>{{ tr('绑定 0.0.0.0 会向局域网暴露控制 API，必须设置强密钥 Secret 以防止未授权访问。') }}</span>
+              </p>
+
+              <div class="ext-ctrl-grid">
+                <label class="field">
+                  <span>{{ tr('端口') }}</span>
+                  <input
+                    v-model="extPort"
+                    class="input sm mono"
+                    inputmode="numeric"
+                    placeholder="9090"
+                    :aria-label="tr('外置控制端口')"
+                    data-testid="external-controller-port"
+                    @focus="extFocused = true"
+                    @blur="extFocused = false"
+                    @input="extError = null"
+                  />
+                </label>
+
+                <label class="field grow">
+                  <span>{{ tr('访问密钥（Secret）') }}</span>
+                  <div class="inline-field">
+                    <div class="input-with-action grow">
+                      <input
+                        v-model="extSecret"
+                        class="input sm mono"
+                        :type="extSecretVisible ? 'text' : 'password'"
+                        autocomplete="new-password"
+                        spellcheck="false"
+                        :placeholder="extIsLan ? tr('局域网监听必填') : tr('推荐设置密钥')"
+                        :aria-label="tr('访问密钥')"
+                        data-testid="external-controller-secret"
+                        @focus="extFocused = true"
+                        @blur="extFocused = false"
+                        @input="extError = null"
+                      />
+                      <button
+                        type="button"
+                        class="icon-btn xs"
+                        :aria-label="extSecretVisible ? tr('隐藏密钥') : tr('显示密钥')"
+                        @click="extSecretVisible = !extSecretVisible"
+                      >
+                        <Icon :name="extSecretVisible ? 'eye-off' : 'eye'" :size="14" />
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn ghost sm"
+                      data-testid="external-controller-generate-secret"
+                      @click="generateExtSecret"
+                    >
+                      {{ tr('生成') }}
+                    </button>
+                  </div>
+                </label>
+              </div>
+
+              <p v-if="extError" class="field-error small" role="alert" data-testid="external-controller-error">
+                <Icon name="alert" :size="13" /><span>{{ extError }}</span>
+              </p>
+
+              <div class="ext-ctrl-actions">
+                <button
+                  v-if="extDirty"
+                  type="button"
+                  class="btn primary sm"
+                  :disabled="Boolean(store.busy.settings)"
+                  data-testid="external-controller-save"
+                  @click="saveExternalController"
+                >
+                  {{ tr('保存配置') }}
+                </button>
+                <button type="button" class="btn ghost sm" data-testid="external-controller-copy-api" @click="copyExtApi">
+                  <Icon name="copy" :size="13" />{{ tr('复制 API 地址') }}
+                </button>
+                <button
+                  v-if="extCtrl.secret"
+                  type="button"
+                  class="btn ghost sm"
+                  data-testid="external-controller-copy-secret"
+                  @click="copyExtSecret"
+                >
+                  <Icon name="copy" :size="13" />{{ tr('复制 Secret') }}
+                </button>
+                <button type="button" class="btn tonal sm" data-testid="external-controller-copy-zashboard" @click="copyZashboardLink">
+                  <Icon name="copy" :size="13" />{{ tr('复制 Zashboard 链接') }}
+                </button>
+                <button type="button" class="btn ghost sm" data-testid="external-controller-copy-metacubexd" @click="copyMetaCubeXdLink">
+                  <Icon name="copy" :size="13" />MetaCubeXD
+                </button>
+              </div>
+            </div>
+          </template>
+        </div>
         <SettingsRow
           :title="tr('全部跟随配置')"
-          :description="overrideCount ? undefined : tr('所有内核选项都在跟随配置文件')"
+          :description="overrideCount ? undefined : tr('当前没有覆盖项')"
           setting="kernel-reset"
         >
           <button type="button" class="btn ghost sm" :disabled="!overrideCount" data-testid="reset-overrides" @click="confirmReset = true">
@@ -683,6 +669,7 @@ function resetOverrides() {
 .ext-ctrl-form {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   gap: 12px;
 }
 .ext-ctrl-field {
@@ -703,12 +690,13 @@ function resetOverrides() {
   margin-top: 2px;
 }
 .ext-ctrl-grid {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr);
   gap: 10px;
 }
-.ext-ctrl-grid > .field:first-child {
-  width: 110px;
+.ext-ctrl-grid .input {
+  width: 100%;
+  min-width: 0;
 }
 .ext-ctrl-actions {
   display: flex;

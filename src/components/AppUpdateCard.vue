@@ -28,7 +28,7 @@ const installationNote = computed(() => {
 </script>
 
 <template>
-  <div class="update-row" data-testid="app-update" data-setting="app-update">
+  <div class="update-row sgroup-part" data-testid="app-update" data-setting="app-update">
     <div class="srow" data-testid="app-update-check-row">
       <div class="srow-main" role="status">
         <span class="srow-title">{{ rowTitle }}</span>

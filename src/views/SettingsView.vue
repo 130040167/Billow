@@ -27,7 +27,7 @@ import ToolsView from './ToolsView.vue'
 
 /**
  * Settings shell:
- * - Desktop: aligned header + search, one scrollable row of categories, and
+ * - Desktop: aligned header + search, one scrollable row of text-only categories, and
  *   grouped cards without duplicate titles.
  * - Phone: search, a tools area with one-tap shortcuts, then the same
  *   categories in groups with their current values. Sub-pages have one title.
@@ -474,7 +474,6 @@ const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
           :data-testid="`open-${category.id}`"
           @click="openCategory(category.id)"
         >
-          <Icon navigation :name="category.icon" :size="15" />
           <span class="settings-tab-label">{{ category.label() }}</span>
           <span v-if="category.id === 'about' && (searching || active.id !== 'about') && store.appUpdate.needsAction.value" class="settings-update">
             {{ store.appUpdate.status.value === 'ready' ? tr('重启') : tr('更新') }}
@@ -494,7 +493,6 @@ const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
         data-testid="open-apps"
         @click="store.go('apps')"
       >
-        <Icon navigation name="apps" :size="15" />
         <span class="settings-tab-label">{{ tr('应用访问控制') }}</span>
       </button>
     </ScrollTabs>

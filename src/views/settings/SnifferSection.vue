@@ -5,13 +5,12 @@ import Segmented from '../../components/Segmented.vue'
 import Toggle from '../../components/Toggle.vue'
 import EditorDialog from '../../components/settings/EditorDialog.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
-import SettingsSection from '../../components/settings/SettingsSection.vue'
 import { tr } from '../../lib/i18n'
 import { useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
 import { emptySniffPorts, isPortEntry, splitList } from '../../lib/types'
 
-/** Domain sniffing: how the kernel learns which domain a connection belongs to. Shown on the DNS & sniffing page. */
+/** Domain sniffing: how the kernel learns which domain a connection belongs to. Rows only: the DNS & sniffing page owns the card. */
 const store = useStore()
 const { current, save } = useSettingsSave()
 const settings = computed(() => store.snapshot.value.settings)
@@ -91,7 +90,7 @@ async function saveSniff() {
 </script>
 
 <template>
-  <SettingsSection data-testid="sniffer-settings">
+  <div class="sgroup-part" data-testid="sniffer-settings">
     <SettingsRow
       :title="tr('域名嗅探')"
       :description="tr('识别直连 IP 的域名，按域名分流')"
@@ -111,7 +110,7 @@ async function saveSniff() {
       data-testid="sniff-advanced"
       @open="openSniff"
     />
-  </SettingsSection>
+  </div>
 
   <EditorDialog
     :open="sniffOpen"
