@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, ref } from 'vue'
-import Icon from '../components/Icon.vue'
 import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import { useRecentResults } from '../components/network-check/recent'
 import { t, tr } from '../lib/i18n'
@@ -38,9 +37,7 @@ const activeTool = ref<WorkbenchToolId>('troubleshoot')
 
 interface WorkbenchNavItem {
   id: WorkbenchToolId
-  icon: string
   title: string
-  subtitle: string
   recent?: string | null
   tag?: { text: string; tone: string } | null
 }
@@ -51,54 +48,39 @@ const navItems = computed<WorkbenchNavItem[]>(() => {
   return [
     {
       id: 'troubleshoot',
-      icon: 'activity',
       title: tr('连接排障'),
-      subtitle: tr('检查接管、DNS、出口与服务'),
     },
     {
       id: 'dns-query',
-      icon: 'network',
       title: tr('DNS 查询'),
-      subtitle: tr('解析域名与直连 / 代理对照'),
     },
     {
       id: 'exit-ip',
-      icon: 'globe',
       title: tr('出口 IP'),
-      subtitle: tr('当前出口、归属地与纯净度'),
       recent: ip,
       tag: ip && store.exitIpStale.value ? { text: t('exitIp.changed'), tone: 'warn' } : null,
     },
     {
       id: 'service-check',
-      icon: 'grid',
       title: tr('服务可用性检测'),
-      subtitle: tr('ChatGPT、Netflix 等服务解锁状态'),
       recent: services.value?.text ?? null,
       tag: services.value?.tag ?? null,
     },
     {
       id: 'leak-test',
-      icon: 'shield',
       title: tr('泄漏检测'),
-      subtitle: tr('检查 DNS、IPv6 与 WebRTC'),
       recent: leak.value?.text ?? null,
       tag: leak.value?.tag ?? null,
     },
     {
       id: 'bandwidth-test',
-      icon: 'url-test',
       title: tr('带宽测速'),
-      subtitle: tr('单目标与批量节点下载 / 上传测速'),
       recent: bandwidth.value?.text ?? null,
       tag: bandwidth.value?.tag ?? null,
     },
     {
       id: 'traffic-stats',
-      icon: 'bar-chart',
       title: tr('流量统计'),
-      subtitle: tr('按日 / 周 / 月查看用量与洞察'),
-      recent: store.app.value?.traffic_history ? tr('记录中') : tr('未记录'),
     },
   ]
 })
@@ -131,61 +113,53 @@ function selectTool(id: WorkbenchToolId) {
           :data-testid="'tool-' + item.id"
           @click="selectTool(item.id)"
         >
-          <span class="diag-rail-icon"><Icon :name="item.icon" :size="18" /></span>
-          <span class="diag-rail-text">
-            <span class="diag-rail-title">
-              {{ item.title }}
-              <span v-if="item.tag" class="diag-rail-tag" :class="item.tag.tone">{{ item.tag.text }}</span>
-            </span>
-            <span v-if="item.recent" class="diag-rail-meta ellipsis" :class="{ mono: item.id === 'exit-ip' }">{{ item.recent }}</span>
+          <span class="diag-rail-title">
+            {{ item.title }}
+            <span v-if="item.tag" class="diag-rail-tag" :class="item.tag.tone">{{ item.tag.text }}</span>
           </span>
+          <span v-if="item.recent" class="diag-rail-meta ellipsis" :class="{ mono: item.id === 'exit-ip' }">{{ item.recent }}</span>
         </button>
       </nav>
 
       <section class="diag-stage" :aria-label="currentMeta.title" data-testid="diagnostics-stage">
-        <header class="diag-stage-head">
-          <h2>{{ currentMeta.title }}</h2>
-          <p class="muted small">{{ currentMeta.subtitle }}</p>
-        </header>
-
-        <div class="diag-stage-body">
-          <TroubleshootingPanel v-if="activeTool === 'troubleshoot'" embedded />
-          <DnsQueryDialog
-            v-else-if="activeTool === 'dns-query'"
-            embedded
-            :open="true"
-            :running="snap.kernel_running"
-            :query="store.dnsQuery"
-            :compare="store.dnsCompareQuery"
-          />
-          <ExitIpSheet
-            v-else-if="activeTool === 'exit-ip'"
-            embedded
-            @open-tool="(tool) => selectTool(tool)"
-          />
-          <NetworkCheckDialog
-            v-else-if="activeTool === 'service-check'"
-            key="workbench-services"
-            embedded
-            initial-tab="services"
-            hide-tabs
-            @open-bandwidth="() => selectTool('bandwidth-test')"
-          />
-          <NetworkCheckDialog
-            v-else-if="activeTool === 'leak-test'"
-            key="workbench-leak"
-            embedded
-            initial-tab="leak"
-            hide-tabs
-            @open-bandwidth="() => selectTool('bandwidth-test')"
-          />
-          <BandwidthTestDialog
-            v-else-if="activeTool === 'bandwidth-test'"
-            embedded
-            @open-service-check="() => selectTool('service-check')"
-          />
-          <TrafficStatsDialog v-else-if="activeTool === 'traffic-stats'" embedded />
-        </div>
+        <!-- The selected item in the list already shows the name. -->
+        <h2 class="sr-only">{{ currentMeta.title }}</h2>
+        <TroubleshootingPanel v-if="activeTool === 'troubleshoot'" embedded />
+        <DnsQueryDialog
+          v-else-if="activeTool === 'dns-query'"
+          embedded
+          :open="true"
+          :running="snap.kernel_running"
+          :query="store.dnsQuery"
+          :compare="store.dnsCompareQuery"
+        />
+        <ExitIpSheet
+          v-else-if="activeTool === 'exit-ip'"
+          embedded
+          @open-tool="(tool) => selectTool(tool)"
+        />
+        <NetworkCheckDialog
+          v-else-if="activeTool === 'service-check'"
+          key="workbench-services"
+          embedded
+          initial-tab="services"
+          hide-tabs
+          @open-bandwidth="() => selectTool('bandwidth-test')"
+        />
+        <NetworkCheckDialog
+          v-else-if="activeTool === 'leak-test'"
+          key="workbench-leak"
+          embedded
+          initial-tab="leak"
+          hide-tabs
+          @open-bandwidth="() => selectTool('bandwidth-test')"
+        />
+        <BandwidthTestDialog
+          v-else-if="activeTool === 'bandwidth-test'"
+          embedded
+          @open-service-check="() => selectTool('service-check')"
+        />
+        <TrafficStatsDialog v-else-if="activeTool === 'traffic-stats'" embedded />
       </section>
     </div>
   </div>
@@ -194,8 +168,8 @@ function selectTool(id: WorkbenchToolId) {
 <style scoped>
 .diag-workbench {
   display: grid;
-  grid-template-columns: 224px minmax(0, 1fr);
-  gap: 20px;
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: 32px;
   align-items: start;
   width: 100%;
   min-width: 0;
@@ -204,17 +178,18 @@ function selectTool(id: WorkbenchToolId) {
 .diag-rail {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   position: sticky;
   top: 0;
 }
 
 .diag-rail-item {
   display: flex;
-  align-items: center;
-  gap: 10px;
+  flex-direction: column;
+  gap: 2px;
   width: 100%;
-  padding: 10px 12px;
+  min-width: 0;
+  padding: 9px 12px;
   border-radius: var(--radius-control);
   text-align: left;
   color: var(--text-2);
@@ -230,22 +205,6 @@ function selectTool(id: WorkbenchToolId) {
   background: var(--accent-soft);
   color: var(--accent-ink);
   font-weight: 600;
-}
-
-.diag-rail-icon {
-  display: inline-grid;
-  place-items: center;
-  flex: none;
-  width: 20px;
-  height: 20px;
-}
-
-.diag-rail-text {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  flex: 1;
 }
 
 .diag-rail-title {
@@ -273,36 +232,22 @@ function selectTool(id: WorkbenchToolId) {
 }
 
 .diag-stage {
+  min-width: 0;
+  padding-top: 8px;
+}
+
+/* Every tool ends with its actions at the start of the line, close to the content. */
+.diag-stage :deep(.diag-embed-shell) {
   display: flex;
   flex-direction: column;
   gap: 16px;
-  min-width: 0;
-  padding: 18px 22px 22px;
-  border-radius: var(--radius-card);
-  background: var(--surface);
-  border: 1px solid var(--card-border);
 }
-
-.diag-stage-head {
+.diag-stage :deep(.diag-embed-footer) {
   display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding-bottom: 12px;
-  border-bottom: 1px solid var(--separator);
-}
-
-.diag-stage-head h2 {
-  margin: 0;
-  font-size: var(--text-lg);
-  font-weight: 640;
-}
-
-.diag-stage-head p {
-  margin: 0;
-}
-
-.diag-stage-body {
-  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
 }
 
 @container main (max-width: 820px) {

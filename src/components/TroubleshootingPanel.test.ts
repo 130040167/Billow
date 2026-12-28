@@ -204,7 +204,11 @@ describe('guided connection checks', () => {
     store.snapshot.value = { ...store.snapshot.value, kernel_running: false, connected: false }
     await flushPromises()
     expect(check('kernel').attributes('data-status')).toBe('fail')
-    expect(check('exit').text()).toContain('需要先连接')
+    // Checks that cannot run share one line instead of a row each.
+    const pending = body().get('[data-testid="trouble-pending"]').text()
+    expect(pending).toContain('需要先连接')
+    expect(pending).toContain('出口 IP')
+    expect(body().find('[data-check="exit"]').exists()).toBe(false)
     // Without a connection the way out takes the place of the start button.
     expect(body().find('[data-testid="trouble-start"]').exists()).toBe(false)
     expect(body().get('[data-testid="trouble-connect"]').text()).toBe('添加配置')

@@ -108,13 +108,12 @@ const ruleCols = useColumnResize('rules', [
   { id: 'payload', defaultWidth: 180, minWidth: 96, maxWidth: 860 },
   { id: 'proxy', defaultWidth: 136, minWidth: 72, maxWidth: 380 },
   { id: 'hit', defaultWidth: 60, minWidth: 48, maxWidth: 180 },
-  { id: 'last', defaultWidth: 74, minWidth: 62, maxWidth: 220 },
 ], {
   measure: () => {
     const head = scroller.value?.querySelector('.rule-head')
     if (!head) return {}
     return Object.fromEntries(
-      ['kind', 'payload', 'proxy', 'hit', 'last'].map(id => [
+      ['kind', 'payload', 'proxy', 'hit'].map(id => [
         id,
         head.querySelector(`[data-testid="col-resize-rule-${id}"]`)?.parentElement?.getBoundingClientRect().width ?? 0,
       ]),
@@ -130,7 +129,6 @@ const ruleScrollStyle = computed(() =>
         '--col-rule-payload': `${ruleCols.widths.payload}px`,
         '--col-rule-proxy': `${ruleCols.widths.proxy}px`,
         '--col-rule-hit': `${ruleCols.widths.hit}px`,
-        '--col-rule-last': `${ruleCols.widths.last}px`,
       },
 )
 
@@ -182,15 +180,6 @@ const hasHits = computed(() =>
   rules.value.some((rule) => rule.hit_count != null || rule.last_hit != null),
 )
 
-const SORTS = computed<{ id: SortKey; label: string }[]>(() =>
-  hasHits.value
-    ? [
-        { id: 'order', label: tr('默认') },
-        { id: 'hits', label: tr('命中') },
-      ]
-    : [{ id: 'order', label: tr('默认') }],
-)
-
 watch(hasHits, (available) => {
   if (!available) sort.value = 'order'
 })
@@ -224,10 +213,14 @@ const disabledCount = computed(() => rules.value.filter((rule) => rule.disabled)
 watch(disabledCount, (count) => {
   if (count === 0) onlyDisabled.value = false
 })
-const isFiltered = computed(
-  () => Boolean(needle.value) || kind.value !== 'all' || proxy.value !== 'all' || onlyDisabled.value,
-)
-
+const filtersOpen = ref(false)
+/** Choices in the filter panel. While it is closed they show as removable chips. */
+const activeFilters = computed(() => [
+  ...(kind.value !== 'all' ? [{ id: 'kind', label: String(kind.value), clear: () => { kind.value = 'all' } }] : []),
+  ...(proxy.value !== 'all' ? [{ id: 'proxy', label: String(proxy.value), clear: () => { proxy.value = 'all' } }] : []),
+  ...(onlyDisabled.value ? [{ id: 'disabled', label: tr('已禁用'), clear: () => { onlyDisabled.value = false } }] : []),
+])
+const isFiltered = computed(() => Boolean(needle.value) || activeFilters.value.length > 0)
 
 const filtered = computed(() => {
   const tokens = queryTokens.value
@@ -543,7 +536,7 @@ function onPolicyClick(policyName: string) {
   proxy.value = proxy.value === policyName ? 'all' : policyName
 }
 
-const ctxMenu = ref<{ x: number; y: number; items: MenuItem[]; rule?: RuleRow } | null>(null)
+const ctxMenu = ref<{ x: number; y: number; items: MenuItem[]; info?: MenuInfo[]; rule?: RuleRow } | null>(null)
 let menuTriggerEl: HTMLElement | null = null
 
 function closeCtxMenu() {
@@ -600,21 +593,23 @@ function buildRowMenuItems(rule: RuleRow): MenuItem[] {
   if (isGroup(rule.proxy)) {
     items.push({ id: 'open-group', label: tr('前往代理组「{0}」', { 0: rule.proxy }), icon: 'globe' })
   }
-  if (rule.key) {
-    items.push({
-      id: 'toggle',
-      label: rule.disabled ? tr('恢复启用此规则') : tr('临时禁用此规则'),
-      icon: rule.disabled ? 'play' : 'pause',
-    })
-  }
+  items.push({
+    id: 'toggle',
+    label: rule.disabled ? tr('恢复启用此规则') : tr('临时禁用此规则'),
+    icon: rule.disabled ? 'play' : 'pause',
+    disabled: !rule.key,
+    reason: tr('内置'),
+  })
   return items
 }
+
+const rowMenuInfo = (rule: RuleRow): MenuInfo[] => (hasHits.value ? [{ id: 'hits', text: hitTitle(rule) }] : [])
 
 function openRowMenu(rule: RuleRow, event: MouseEvent) {
   if (props.compact) return
   event.preventDefault()
   menuTriggerEl = null
-  ctxMenu.value = { x: event.clientX, y: event.clientY, items: buildRowMenuItems(rule), rule }
+  ctxMenu.value = { x: event.clientX, y: event.clientY, items: buildRowMenuItems(rule), info: rowMenuInfo(rule), rule }
 }
 
 function openMobileRowMenu(rule: RuleRow, event: MouseEvent) {
@@ -623,7 +618,7 @@ function openMobileRowMenu(rule: RuleRow, event: MouseEvent) {
   const rect = el?.getBoundingClientRect()
   const x = rect ? rect.right : event.clientX
   const y = rect ? rect.bottom + 4 : event.clientY
-  ctxMenu.value = { x, y, items: buildRowMenuItems(rule), rule }
+  ctxMenu.value = { x, y, items: buildRowMenuItems(rule), info: rowMenuInfo(rule), rule }
 }
 
 function toggleKind(rule: RuleRow) {
@@ -661,6 +656,12 @@ function hitText(rule: RuleRow): string {
 function hitLabel(rule: RuleRow): string {
   if (rule.hit_count == null) return '—'
   return rule.hit_count === 1 ? tr('命中 1 次') : tr('命中 {0} 次', { 0: hitText(rule) })
+}
+
+/** The time of the last hit is in the row menu and the tooltip, not in the row. */
+function hitTitle(rule: RuleRow): string {
+  const last = lastHitText(rule)
+  return last ? `${hitLabel(rule)} · ${tr('最近命中 {0}', { 0: last })}` : hitLabel(rule)
 }
 
 /**
@@ -736,7 +737,7 @@ function consumeRulesMatcherRequest(): boolean {
     matchNetwork.value = net === 'tcp' || net === 'udp' ? net : ''
   }
   if (req.resolveDns !== undefined) matchResolveDns.value = Boolean(req.resolveDns)
-  if (matchPort.value || matchProcess.value || matchSrcIp.value || matchNetwork.value) {
+  if (matchPort.value || matchProcess.value || matchSrcIp.value || matchNetwork.value || matchResolveDns.value) {
     matchExtraOpen.value = true
   }
   matchError.value = null
@@ -883,34 +884,58 @@ const menuInfo = computed<MenuInfo[]>(() => {
   const total = isFiltered.value
     ? tr('匹配 {0} / {1} 条规则，自上而下匹配', { 0: filtered.value.length, 1: rules.value.length })
     : tr('{0} 条规则，自上而下匹配', { 0: rules.value.length })
-  return [{ id: 'rules', text: hasHits.value ? `${total} ${tr('· 命中信息来自内核')}` : total }]
+  return hasHits.value
+    ? [{ id: 'rules', text: `${total} ${tr('· 命中信息来自内核')}` }]
+    : [{ id: 'rules', text: total }, { id: 'no-hits', text: tr('当前内核不提供命中信息，已隐藏命中列。') }]
 })
 
 const moreItems = computed<MenuItem[]>(() => {
+  // Offline, rule editing is the only action and sits in the toolbar itself.
+  if (!snap.value.kernel_running) return []
   const items: MenuItem[] = [
     {
-      id: 'refresh',
-      label: loading.value ? tr('刷新中') : tr('刷新'),
-      icon: 'refresh',
-      disabled: loading.value,
-      reason: tr('刷新中'),
-      testId: 'refresh-rules',
+      id: 'visual-rules',
+      label: tr('分流规则'),
+      icon: 'sliders',
+      warn: warningCount.value > 0,
+      badge: warningCount.value || undefined,
+      testId: 'open-visual-rules',
     },
   ]
-  if (!props.compact && ruleCols.customized.value) {
+  if (props.compact && hasHits.value) {
+    items.push({ id: 'sort-hits', label: tr('按命中次数排序'), icon: 'sort', checked: sort.value === 'hits', testId: 'rule-sort-hits' })
+  }
+  if (disabledCount.value) {
     items.push({
-      id: 'reset-cols',
-      label: tr('恢复列宽'),
-      icon: 'refresh',
-      divider: true,
-      testId: 'reset-rule-cols',
+      id: 'restore-all',
+      label: tr('恢复全部已禁用规则'),
+      icon: 'play',
+      badge: disabledCount.value,
+      disabled: restoringAll.value,
+      reason: tr('恢复中'),
+      testId: 'rule-restore-all-disabled',
     })
+  }
+  items.push({
+    id: 'refresh',
+    label: loading.value ? tr('刷新中') : tr('刷新'),
+    icon: 'refresh',
+    disabled: loading.value,
+    reason: tr('刷新中'),
+    divider: true,
+    testId: 'refresh-rules',
+  })
+  if (!props.compact && ruleCols.customized.value) {
+    items.push({ id: 'reset-cols', label: tr('恢复列宽'), icon: 'refresh', testId: 'reset-rule-cols' })
   }
   return items
 })
 
 function onMore(item: MenuItem) {
-  if (item.id === 'refresh') void load()
+  if (item.id === 'visual-rules') openVisualRules()
+  else if (item.id === 'sort-hits') sort.value = sort.value === 'hits' ? 'order' : 'hits'
+  else if (item.id === 'restore-all') void restoreAllDisabled()
+  else if (item.id === 'refresh') void load()
   else if (item.id === 'reset-cols') ruleCols.resetAll()
 }
 </script>
@@ -925,7 +950,8 @@ function onMore(item: MenuItem) {
       :placeholder="tr('搜索规则')"
       :search-label="tr('搜索规则内容或策略')"
       :count="isFiltered ? `${filtered.length} / ${rules.length}` : undefined"
-      :menu-items="snap.kernel_running ? moreItems : []"
+      menu-in-back-bar
+      :menu-items="moreItems"
       :menu-info="menuInfo"
       @select="onMore"
     >
@@ -946,75 +972,93 @@ function onMore(item: MenuItem) {
           <Icon name="locate" :size="14" />
           {{ tr('匹配测试') }}
         </button>
-        <button
-          type="button"
-          class="btn ghost sm rules-visual-btn"
-          :class="{ 'has-warn': warningCount }"
-          data-testid="open-visual-rules"
-          @click="openVisualRules()"
-        >
+        <button v-else type="button" class="btn ghost sm" data-testid="open-visual-rules" @click="openVisualRules()">
           <Icon name="sliders" :size="14" />
           {{ tr('分流规则') }}
-          <span v-if="warningCount" class="rules-visual-count">{{ warningCount }}</span>
         </button>
       </template>
-      <template v-if="rules.length" #filters>
-        <div class="rule-filters">
-          <SelectField
-            v-model="kind"
-            :options="kindOptions"
-            :sheet="compact"
-            size="sm"
-            :label="tr('按类型筛选')"
-            class="rule-filter"
-            :class="{ filtered: kind !== 'all' }"
-            data-testid="rule-kind-filter"
-          />
-          <SelectField
-            v-model="proxy"
-            :options="proxyOptions"
-            :sheet="compact"
-            size="sm"
-            :label="tr('按策略筛选')"
-            class="rule-filter"
-            :class="{ filtered: proxy !== 'all' }"
-            data-testid="rule-proxy-filter"
-          />
-          <Segmented v-if="compact && hasHits" v-model="sort" :options="SORTS" size="sm" :label="tr('排序')" />
-        </div>
+      <template v-if="rules.length" #actions>
         <button
-          v-if="disabledCount > 0"
           type="button"
-          class="chip-btn"
-          :class="{ active: onlyDisabled }"
-          :aria-pressed="onlyDisabled"
-          data-testid="rule-disabled-filter"
-          @click="onlyDisabled = !onlyDisabled"
-        > {{ tr('已禁用') }} {{ disabledCount }}
-        </button>
-        <button
-          v-if="disabledCount > 0"
-          type="button"
-          class="btn ghost sm"
-          :disabled="restoringAll"
-          :aria-busy="restoringAll || undefined"
-          data-testid="rule-restore-all-disabled"
-          @click="restoreAllDisabled"
+          class="btn ghost sm conn-filter-toggle"
+          :class="{ active: filtersOpen || activeFilters.length }"
+          :aria-expanded="filtersOpen"
+          aria-controls="rule-filter-panel"
+          data-testid="toggle-rule-filters"
+          @click="filtersOpen = !filtersOpen"
         >
-          <span v-if="restoringAll" class="spinner xs" aria-hidden="true" />
-          <Icon v-else name="play" :size="13" />
-          {{ restoringAll ? tr('恢复中') : tr('恢复全部') }}
+          <Icon name="filter" :size="14" />
+          {{ tr('筛选') }}
+          <span v-if="activeFilters.length" class="proxy-quick-count mono">{{ activeFilters.length }}</span>
         </button>
-        <button
-          v-if="kind !== 'all' || proxy !== 'all' || onlyDisabled"
-          type="button"
-          class="btn ghost sm"
-          data-testid="reset-rule-toolbar"
-          @click="resetFilters"
-        >{{ tr('重置') }}</button>
       </template>
     </PageToolbar>
-    <p v-if="rules.length && !hasHits" class="muted small rules-no-hits" data-testid="rules-no-hits"> {{ tr('当前内核不提供命中信息，已隐藏命中列。') }} </p>
+
+    <div
+      v-if="rules.length && filtersOpen"
+      id="rule-filter-panel"
+      class="conn-filter-drawer rule-filters"
+      role="region"
+      :aria-label="tr('筛选')"
+      data-testid="rule-filter-panel"
+    >
+      <SelectField
+        v-model="kind"
+        :options="kindOptions"
+        :sheet="compact"
+        size="sm"
+        :label="tr('按类型筛选')"
+        class="rule-filter"
+        :class="{ filtered: kind !== 'all' }"
+        data-testid="rule-kind-filter"
+      />
+      <SelectField
+        v-model="proxy"
+        :options="proxyOptions"
+        :sheet="compact"
+        size="sm"
+        :label="tr('按策略筛选')"
+        class="rule-filter"
+        :class="{ filtered: proxy !== 'all' }"
+        data-testid="rule-proxy-filter"
+      />
+      <button
+        v-if="disabledCount > 0"
+        type="button"
+        class="chip-btn"
+        :class="{ active: onlyDisabled }"
+        :aria-pressed="onlyDisabled"
+        data-testid="rule-disabled-filter"
+        @click="onlyDisabled = !onlyDisabled"
+      > {{ tr('已禁用') }} {{ disabledCount }}
+      </button>
+      <button
+        v-if="activeFilters.length"
+        type="button"
+        class="btn ghost sm rule-filter-reset"
+        data-testid="reset-rule-toolbar"
+        @click="resetFilters"
+      >{{ tr('重置') }}</button>
+    </div>
+    <div
+      v-else-if="activeFilters.length"
+      class="conn-active-chips"
+      role="region"
+      :aria-label="tr('筛选')"
+      data-testid="rule-active-chips"
+    >
+      <button
+        v-for="chip in activeFilters"
+        :key="chip.id"
+        type="button"
+        class="chip-btn conn-active-chip active"
+        :data-testid="`rule-active-chip-${chip.id}`"
+        @click="chip.clear()"
+      >
+        <span class="conn-quick-label">{{ chip.label }}</span>
+        <Icon name="x" :size="12" />
+      </button>
+    </div>
 
     <div
       v-if="warningCount > 0"
@@ -1090,7 +1134,7 @@ function onMore(item: MenuItem) {
           <button
             type="button"
             class="btn ghost sm"
-            :class="{ active: matchExtraOpen || Boolean(matchPort || matchProcess || matchSrcIp || matchNetwork) }"
+            :class="{ active: matchExtraOpen || Boolean(matchPort || matchProcess || matchSrcIp || matchNetwork || matchResolveDns) }"
             :aria-expanded="matchExtraOpen"
             aria-controls="rule-match-optional"
             data-testid="rule-match-extra-toggle"
@@ -1099,22 +1143,7 @@ function onMore(item: MenuItem) {
             <Icon name="sliders" :size="13" />
             {{ tr('高级选项') }}
           </button>
-          <label class="rule-matcher-dns-opt small">
-            <input
-              v-model="matchResolveDns"
-              type="checkbox"
-              :disabled="!snap.kernel_running"
-              aria-describedby="rule-match-dns-scope"
-              data-testid="rule-match-resolve-dns"
-            />
-            <span>{{ tr('允许直连 DNS 解析') }}</span>
-          </label>
         </div>
-        <p id="rule-match-dns-scope" class="muted small">
-          {{ matchResolveDns
-            ? tr('仅在勾选且遇到未带 no-resolve 的 IP 规则时发起直连 DNS 解析')
-            : tr('仅检查生效规则和缓存的规则集，不联网。') }}
-        </p>
 
         <div v-if="matchExtraOpen" id="rule-match-optional" class="rule-matcher-extra" data-testid="rule-match-extra">
           <label class="rule-matcher-field">
@@ -1168,6 +1197,23 @@ function onMore(item: MenuItem) {
               :label="tr('网络协议')"
               data-testid="rule-match-network"
             />
+          </div>
+          <div class="rule-matcher-dns">
+            <label class="rule-matcher-dns-opt small">
+              <input
+                v-model="matchResolveDns"
+                type="checkbox"
+                :disabled="!snap.kernel_running"
+                aria-describedby="rule-match-dns-scope"
+                data-testid="rule-match-resolve-dns"
+              />
+              <span>{{ tr('允许直连 DNS 解析') }}</span>
+            </label>
+            <span id="rule-match-dns-scope" class="muted small">
+              {{ matchResolveDns
+                ? tr('仅在勾选且遇到未带 no-resolve 的 IP 规则时发起直连 DNS 解析')
+                : tr('仅检查生效规则和缓存的规则集，不联网。') }}
+            </span>
           </div>
         </div>
 
@@ -1462,20 +1508,8 @@ function onMore(item: MenuItem) {
               @click.stop
             />
           </span>
-          <span class="rule-last-hit rule-head-cell"> {{ tr('最近命中') }} <span
-              class="col-resizer"
-              :class="{ active: ruleCols.resizingId.value === 'last' }"
-              role="separator"
-              aria-orientation="vertical"
-              :title="tr('拖拽调整列宽，双击恢复默认')"
-              data-testid="col-resize-rule-last"
-              @pointerdown="ruleCols.startResize('last', $event)"
-              @dblclick="ruleCols.resetColumn('last', $event)"
-              @click.stop
-            />
-          </span>
         </template>
-        <span class="rule-actions">{{ tr('操作') }}</span>
+        <span class="rule-actions"><span class="sr-only">{{ tr('操作') }}</span></span>
       </div>
       <div v-if="virtual.offset.value" class="rule-spacer" aria-hidden="true" :style="{ height: `${virtual.offset.value}px` }" />
       <div
@@ -1505,7 +1539,6 @@ function onMore(item: MenuItem) {
             <span class="ellipsis"><HighlightText :text="kindOf(rule)" :query="query" /></span>
           </button>
           <span v-if="rule.disabled && !compact" class="rule-off-tag" :title="tr('临时禁用，重启后恢复')" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
-          <span v-else-if="!rule.key" class="rule-builtin-tag" :title="tr('内核内置规则，不可禁用')" data-testid="rule-builtin-tag">{{ tr('内置') }}</span>
         </span>
         <span v-if="!compact || rule.payload" class="rule-payload mono ellipsis" :title="payloadOf(rule)">
           <template v-if="rule.payload">
@@ -1513,7 +1546,7 @@ function onMore(item: MenuItem) {
               <HighlightText :text="payloadOf(rule)" :query="query" />
             </span>
             <button
-              v-if="isRuleSet(rule)"
+              v-if="!compact && isRuleSet(rule)"
               type="button"
               class="icon-btn xs rule-open-provider"
               :title="tr('查看规则集「{0}」详情', { 0: rule.payload })"
@@ -1539,10 +1572,9 @@ function onMore(item: MenuItem) {
           </button>
         </span>
         <span v-if="hasHits" class="rule-stats">
-          <span class="rule-hit mono" :title="hitLabel(rule)" data-rule-hit>
+          <span class="rule-hit mono" :title="hitTitle(rule)" data-rule-hit>
             {{ compact ? hitLabel(rule) : hitText(rule) }}
           </span>
-          <span v-if="!compact || rule.last_hit" class="rule-last-hit small muted">{{ lastHitText(rule) }}</span>
         </span>
         <div v-if="compact && rule.disabled" class="rule-status small">
           <span class="rule-off-tag" :title="tr('临时禁用，重启后恢复')" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
@@ -1582,7 +1614,6 @@ function onMore(item: MenuItem) {
           >
             {{ toggling[rule.key] ? (rule.disabled ? tr('恢复中') : tr('禁用中')) : rule.disabled ? tr('启用') : tr('禁用') }}
           </button>
-          <span v-else-if="!compact" class="rule-toggle muted small">—</span>
           <button
             v-if="compact"
             type="button"
@@ -1605,6 +1636,7 @@ function onMore(item: MenuItem) {
       :x="ctxMenu?.x ?? 0"
       :y="ctxMenu?.y ?? 0"
       :items="ctxMenu?.items ?? []"
+      :info="ctxMenu?.info"
       :label="tr('规则操作')"
       @select="onContextSelect"
       @close="closeCtxMenu"
@@ -1707,6 +1739,18 @@ function onMore(item: MenuItem) {
 }
 
 .compact .rule-matcher-field :deep(.segmented) {
+  min-height: var(--touch-min);
+}
+
+.rule-matcher-dns {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+
+.compact .rule-matcher-dns-opt {
   min-height: var(--touch-min);
 }
 
@@ -1883,15 +1927,5 @@ function onMore(item: MenuItem) {
 .rule-matcher-toggle.active {
   background: var(--accent-soft);
   color: var(--accent-ink);
-}
-
-.rule-builtin-tag {
-  flex: none;
-  font-size: max(var(--font-min), 10.5px);
-  color: var(--text-3);
-}
-
-.rules-visual-btn.has-warn {
-  color: var(--fair-ink);
 }
 </style>

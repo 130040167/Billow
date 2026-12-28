@@ -170,6 +170,8 @@ export interface CheckItem extends Wording {
 
 export interface Conclusion extends Wording {
   status: CheckStatus
+  /** The one action that addresses the cause, when there is one. */
+  fix: FixId | null
 }
 
 export interface AssessInput {
@@ -313,32 +315,33 @@ function judgeServices({ findings }: AssessInput): Judged {
  */
 function conclude(input: AssessInput, items: Record<CheckId, CheckItem>): Conclusion {
   const { snap, findings, domain, running, stale, server } = input
-  const result = (status: Conclusion['status'], wording: Wording): Conclusion => ({ status, ...wording })
-  if (items.kernel.status === 'fail') return result('fail', fixed(tr('内核未运行，应用流量不会经过代理。请先连接')))
+  const result = (status: Conclusion['status'], wording: Wording, fix: FixId | null = null): Conclusion => ({ status, ...wording, fix })
+  if (items.kernel.status === 'fail') return result('fail', fixed(tr('内核未运行，应用流量不会经过代理。请先连接')), items.kernel.fix)
   if (items.kernel.status === 'unknown') return result('unknown', fixed(tr('内核状态还没确认，暂时无法判断，请稍后再试')))
-  if (items.takeover.status === 'fail') return result('fail', fixed(tr('没有接管系统流量，多数应用会直接联网')))
+  if (items.takeover.status === 'fail') return result('fail', fixed(tr('没有接管系统流量，多数应用会直接联网')), items.takeover.fix)
   if (items.takeover.status === 'unknown') return result('unknown', fixed(tr('接管状态还没确认，暂时无法判断，请稍后再试')))
   if (running) return result('running', fixed(tr('正在依次检查，可随时取消')))
   if (stale) return result('unknown', fixed(tr('连接状态已变化，以下是之前的结果，请重新检查')))
   const probes = [findings.dns, findings.exit, findings.services, ...(domain ? [findings.route] : [])]
   const cancelled = probes.includes('cancelled')
   /** A confirmed failure leads; that the rest was cancelled follows. */
-  const fail = (wording: Wording) => result('fail', cancelled ? both(wording, tr('检查已取消，其余项目未完成')) : wording)
-  if (snap.mode === 'direct') return fail(fixed(tr('当前是直连模式，流量不会经过代理')))
-  if (findings.exit === 'failed') return fail(fixed(tr('代理出口没有响应，最可能是当前节点不可用')))
+  const fail = (wording: Wording, fix: FixId | null) =>
+    result('fail', cancelled ? both(wording, tr('检查已取消，其余项目未完成')) : wording, fix)
+  if (snap.mode === 'direct') return fail(fixed(tr('当前是直连模式，流量不会经过代理')), 'mode')
+  if (findings.exit === 'failed') return fail(fixed(tr('代理出口没有响应，最可能是当前节点不可用')), 'nodes')
   if (findings.dns === 'failed') {
     return fail(fixed(findings.exit === 'ok'
       ? tr('出口正常但 DNS 查询失败，最可能是 DNS 设置有问题')
-      : tr('DNS 查询失败，最可能是 DNS 设置或当前节点有问题')))
+      : tr('DNS 查询失败，最可能是 DNS 设置或当前节点有问题')), 'dns')
   }
   if (findings.services === 'failed') {
     return fail(fixed(findings.exit === 'ok'
       ? tr('出口能连上，但受测服务都没有响应，建议更换节点')
-      : tr('受测服务都没有响应，建议更换节点后重新检查')))
+      : tr('受测服务都没有响应，建议更换节点后重新检查')), 'nodes')
   }
-  if (domain && findings.routeFacts?.verdict === 'reject') return fail(say('{1} 被规则拒绝，所以无法访问', {}, { 1: domain }))
-  if (findings.dns === 'missing') return fail(say('{1} 不存在，最可能是域名写错或已失效', {}, { 1: domain || 'example.com' }))
-  if (findings.dns === 'empty') return fail(say('{1} 没有可用的地址记录', {}, { 1: domain || 'example.com' }))
+  if (domain && findings.routeFacts?.verdict === 'reject') return fail(say('{1} 被规则拒绝，所以无法访问', {}, { 1: domain }), items.route.fix)
+  if (findings.dns === 'missing') return fail(say('{1} 不存在，最可能是域名写错或已失效', {}, { 1: domain || 'example.com' }), 'dns-query')
+  if (findings.dns === 'empty') return fail(say('{1} 没有可用的地址记录', {}, { 1: domain || 'example.com' }), 'dns-query')
   if (probes.every((item) => item === undefined)) {
     return result('todo', fixed(server || snap.connected ? tr('内核与接管正常，可继续检查 DNS、出口和服务') : tr('还没有连接，连接后可继续检查')))
   }
@@ -368,11 +371,11 @@ function conclude(input: AssessInput, items: Record<CheckId, CheckItem>): Conclu
   }
   const direct = Boolean(domain) && findings.routeFacts?.verdict === 'direct'
   if (limited) {
-    if (direct) return result('warn', say('部分服务受限。{1} 走直连，不受当前节点影响，打不开时可改为走代理', {}, { 1: domain }))
-    if (domain) return result('warn', say('连接正常，但部分服务受限。{1} 打不开时，可能也是站点限制了当前节点', {}, { 1: domain }))
-    return result('warn', fixed(tr('连接正常，部分服务受限，多与节点所在地区有关')))
+    if (direct) return result('warn', say('部分服务受限。{1} 走直连，不受当前节点影响，打不开时可改为走代理', {}, { 1: domain }), 'services')
+    if (domain) return result('warn', say('连接正常，但部分服务受限。{1} 打不开时，可能也是站点限制了当前节点', {}, { 1: domain }), 'services')
+    return result('warn', fixed(tr('连接正常，部分服务受限，多与节点所在地区有关')), 'services')
   }
-  if (direct) return result('ok', say('代理正常。{1} 走直连，打不开时可改为走代理', {}, { 1: domain }))
+  if (direct) return result('ok', say('代理正常。{1} 走直连，打不开时可改为走代理', {}, { 1: domain }), 'rules')
   if (domain) return result('ok', say('代理与解析都正常。{1} 仍打不开时，可能是站点限制了当前节点', {}, { 1: domain }))
   if (!input.isIos && snap.platform !== 'android' && !server && snap.system_proxy && !snap.tun) {
     return result('ok', fixed(tr('未发现问题。个别应用仍无法访问时，可能是它不遵循系统代理')))

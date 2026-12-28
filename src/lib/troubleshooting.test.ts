@@ -96,6 +96,17 @@ describe('troubleshooting conclusion', () => {
     expect(judge({ tun: true }, good).conclusion).toMatchObject({ status: 'ok', text: '未发现问题' })
   })
 
+  it('offers the one next step that addresses the cause', () => {
+    const fix = (live: Partial<Snapshot>, findings: Findings = {}) => judge(live, findings).conclusion.fix
+    expect(fix({ kernel_running: false, connected: false })).toBe('logs')
+    expect(fix({ system_proxy: false, tun_wanted: true })).toBe('tun')
+    expect(fix({ mode: 'direct' }, good)).toBe('mode')
+    expect(fix({}, { ...good, exit: 'failed', dns: 'failed' })).toBe('nodes')
+    expect(fix({}, { ...good, dns: 'failed' })).toBe('dns')
+    expect(fix({}, { ...good, services: 'partial', serviceIssues: ['A'] })).toBe('services')
+    expect(fix({}, good)).toBeNull()
+  })
+
   it('says so when the evidence is incomplete or outdated', () => {
     expect(judge({}, { ...good, exit: 'unknown' }).conclusion.text).toContain('证据不足')
     expect(judge({}, good, { stale: true }).conclusion.text).toContain('重新检查')

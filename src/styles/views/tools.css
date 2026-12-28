@@ -14,7 +14,7 @@
 }
 
 /* Tool page controls */
-.shell:not(.compact) .conn-toolbar > .btn {
+.shell:not(.compact) :is(.conn-toolbar, .log-toolbar, .rule-toolbar, .res-toolbar) > .btn {
   flex: none;
 }
 
@@ -23,8 +23,12 @@
   flex: none;
   min-width: 0;
 }
-.shell:not(.compact) .conn-toolbar > .large-title-header {
+.shell:not(.compact) :is(.conn-toolbar, .log-toolbar:has(> .log-level-filter), .res-toolbar:has(> .res-filter)) > .large-title-header {
   margin-right: var(--space-2);
+}
+.shell:not(.compact) :is(.log-level-filter, .res-filter) {
+  flex: none;
+  margin-right: auto;
 }
 /* What the list shows stays next to the title; search and actions sit at the far edge. */
 .shell:not(.compact) .conn-view-select {
@@ -52,27 +56,81 @@
     min-width: var(--control-h);
     padding-inline: 8px;
   }
-  .shell:not(.compact) .conn-toolbar .mobile-back-pause span,
+  .shell:not(.compact) .log-toolbar .mobile-back-pause {
+    min-width: var(--control-h);
+    padding-inline: 8px;
+  }
+  .shell:not(.compact) :is(.conn-toolbar, .log-toolbar) .mobile-back-pause span,
   .shell:not(.compact) .conn-toolbar .filter-toggle-label {
     display: none;
   }
 }
 @container main (max-width: 710px) {
-  .shell:not(.compact) .conn-toolbar .segment {
+  .shell:not(.compact) :is(.conn-toolbar, .log-toolbar, .res-toolbar) .segment {
     font-size: var(--text-xs);
-    padding-inline: 8px;
+    padding-inline: 7px;
   }
-  .shell:not(.compact) .conn-toolbar > .search {
+  /* Outranks the shared 150px minimum in base.css, so the menu stays on the same row. */
+  .shell:not(.compact) .page-toolbar:is(.conn-toolbar, .log-toolbar, .res-toolbar):has(> .large-title-header) > .search {
     min-width: 120px;
     flex-basis: 120px;
   }
 }
-.compact .conn-toolbar > .search {
+/* Too narrow for one row: the filter moves below, never the menu alone. English labels need more room. */
+@container main (max-width: 670px) {
+  .shell:not(.compact) :is(.log-toolbar:has(> .log-level-filter), .res-toolbar:has(> .res-filter)) {
+    & > .large-title-header {
+      margin-right: auto;
+    }
+    &::after {
+      content: '';
+      order: 1;
+      flex: 0 0 100%;
+      margin-top: -8px;
+    }
+    & > :is(.log-level-filter, .res-filter) {
+      order: 2;
+    }
+  }
+}
+@container main (max-width: 850px) {
+  :lang(en) .shell:not(.compact) :is(.log-toolbar:has(> .log-level-filter), .res-toolbar:has(> .res-filter)) {
+    & > .large-title-header {
+      margin-right: auto;
+    }
+    &::after {
+      content: '';
+      order: 1;
+      flex: 0 0 100%;
+      margin-top: -8px;
+    }
+    & > :is(.log-level-filter, .res-filter) {
+      order: 2;
+    }
+  }
+}
+@container main (max-width: 610px) {
+  :lang(en) .shell:not(.compact) .conn-toolbar {
+    & > .large-title-header {
+      margin-right: auto;
+    }
+    &::after {
+      content: '';
+      order: 1;
+      flex: 0 0 100%;
+      margin-top: -8px;
+    }
+    & > :is(.conn-scope, .conn-view-select) {
+      order: 2;
+    }
+  }
+}
+.compact :is(.conn-toolbar, .rule-toolbar) > .search {
   order: 0;
   flex: 1 1 0;
   min-width: 0;
 }
-.compact .conn-toolbar > .conn-filter-toggle {
+.compact :is(.conn-toolbar, .rule-toolbar) > .conn-filter-toggle {
   order: 1;
   flex: none;
   min-height: 40px;
@@ -102,7 +160,8 @@
 .log-level-filter.has-errors .segment[data-value='issues'] {
   color: var(--poor-ink);
 }
-.compact .log-toolbar .log-level-filter {
+.compact :is(.log-level-filter, .res-filter) {
+  order: 3;
   flex: 1 1 100%;
   width: 100%;
 }
@@ -118,26 +177,19 @@
     font-size: var(--text-xs);
   }
 }
-@container main (max-width: 698px) {
-  .shell:not(.compact) .log-level-filter .segment {
-    padding-inline: 6px;
-  }
-}
 .log-status {
   align-self: flex-start;
   color: var(--fair-ink);
   font-variant-numeric: tabular-nums;
 }
-@container main (min-width: 880px) {
-  .shell:not(.compact) .page-toolbar.res-toolbar:has(> .large-title-header) > .page-toolbar-filters {
-    flex: 0 1 auto;
-  }
-}
-
 .res-toolbar .has-issues .segment[data-value='failed'] {
   color: var(--fair-ink);
 }
 
+.compact .back-bar-actions .res-bar-btn {
+  min-width: var(--touch-min);
+  justify-content: center;
+}
 .compact .res-toolbar .segmented.block {
   grid-auto-columns: minmax(max-content, 1fr);
 }
@@ -859,6 +911,7 @@ html[data-col-resizing] * {
 }
 .rule-filters {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-width: 0;
@@ -876,33 +929,25 @@ html[data-col-resizing] * {
   background: var(--accent-tint);
   color: var(--accent-ink);
 }
+.rule-filters .chip-btn:not(.active) {
+  background: var(--control-track);
+}
+.rule-filter-reset {
+  margin-left: auto;
+}
 .compact .rule-filters {
-  flex: 1 1 100%;
-  gap: 6px;
+  padding: 8px;
 }
 .compact .rule-filters .rule-filter {
   flex: 1 1 0;
   min-width: 0;
   max-width: none;
-  height: 40px;
+  height: var(--touch-min);
   padding: 0 8px;
   gap: 2px;
 }
 .compact .rule-filter .select-trigger-hint {
   display: none;
-}
-.compact .rule-filters .segmented.sm .segment {
-  padding-inline: 7px;
-}
-@media (max-width: 370px) {
-  .compact .rule-filters .rule-filter,
-  .compact .rule-filters .segmented.sm .segment {
-    font-size: var(--text-xs);
-    padding-inline: 4px;
-  }
-  .compact .rule-filters .rule-filter:nth-child(2) {
-    flex-grow: 1.15;
-  }
 }
 .rule-scroll {
   overflow: auto;
@@ -915,10 +960,9 @@ html[data-col-resizing] * {
   --rule-gutter: 16px;
   --rule-inset: 16px;
   --rule-actions-w: 92px;
-  --rule-last-w: calc(var(--col-rule-last) + var(--rule-gutter));
 }
 .rule-scroll.has-hits {
-  --rule-stats-w: calc(var(--col-rule-hit) + var(--rule-gutter) + var(--rule-last-w));
+  --rule-stats-w: calc(var(--col-rule-hit) + var(--rule-gutter));
 }
 /* A manually widened table can scroll. Keep the header background and
    horizontal rules as wide as the cells, including the actions at the end. */
@@ -950,8 +994,7 @@ html[data-col-resizing] * {
   height: 100%;
   min-width: 0;
 }
-.rule-head-cell.rule-hit,
-.rule-head-cell.rule-last-hit {
+.rule-head-cell.rule-hit {
   justify-content: flex-end;
 }
 .rule-row {
@@ -1062,15 +1105,6 @@ button.rule-proxy-badge:hover {
   width: var(--col-rule-proxy, 136px);
   max-width: var(--col-rule-proxy, 136px);
 }
-/* Small desktop windows: the policy is the answer, so it keeps its width and the last-hit time yields. */
-@container main (max-width: 690px) {
-  .shell:not(.compact) .rule-scroll {
-    --rule-last-w: 0px;
-  }
-  .shell:not(.compact) .rule-last-hit {
-    display: none;
-  }
-}
 .rule-proxy {
   display: flex;
   flex-direction: column;
@@ -1105,15 +1139,6 @@ button.rule-proxy-badge:hover {
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
   text-align: right;
-}
-.shell:not(.compact) .rule-last-hit {
-  flex: 0 0 var(--col-rule-last, 74px);
-  width: var(--col-rule-last, 74px);
-}
-.rule-last-hit {
-  flex: none;
-  text-align: right;
-  white-space: nowrap;
 }
 .rule-actions {
   display: inline-flex;
@@ -1170,15 +1195,19 @@ button.rule-proxy-badge:hover {
   flex: none;
   min-height: var(--segment-h-sm);
 }
-.shell:not(.compact) .rule-row .rule-copy,
-.shell:not(.compact) .rule-row .btn.rule-toggle:not(.pinned) {
-  color: var(--text-3);
+/* Row actions wait for the pointer or the keyboard. Re-enabling a disabled rule never hides,
+   and screens without hover always show them. */
+.rule-row :is(.rule-copy, .rule-open-provider, .rule-toggle),
+.provider-actions,
+.vp-hover {
+  transition: opacity var(--dur-fast) var(--ease);
 }
-.shell:not(.compact) .rule-row:hover .rule-copy,
-.shell:not(.compact) .rule-row:focus-within .rule-copy,
-.shell:not(.compact) .rule-row:hover .btn.rule-toggle,
-.shell:not(.compact) .rule-row:focus-within .btn.rule-toggle {
-  color: var(--text);
+@media not all and (hover: none) {
+  .shell:not(.compact) .rule-row:not(:hover, :focus-within) :is(.rule-copy, .rule-open-provider, .rule-toggle:not(.pinned)),
+  .shell:not(.compact) .provider:not(:hover, :focus-within, [data-busy]) .provider-actions,
+  .shell:not(.compact) .vp-row:not(:hover, :focus-within) .vp-hover {
+    opacity: 0;
+  }
 }
 .btn.rule-toggle.pinned {
   color: var(--accent-ink);
@@ -1261,9 +1290,6 @@ button.rule-proxy-badge:hover {
   color: inherit;
   font-family: var(--font);
 }
-.compact .rule-last-hit {
-  font-size: inherit;
-}
 .compact .rule-actions {
   grid-area: actions;
 }
@@ -1297,6 +1323,7 @@ button.rule-proxy-badge:hover {
 .log-card.is-idle {
   flex: 0 0 auto;
   min-height: 0;
+  background: none;
 }
 .log-card.is-idle .log-scroll {
   flex: 0 0 auto;
@@ -1324,7 +1351,8 @@ button.rule-proxy-badge:hover {
 }
 .log-line {
   display: grid;
-  grid-template-columns: 72px 32px minmax(0, 1fr) auto;
+  position: relative;
+  grid-template-columns: 62px 24px minmax(0, 1fr) auto;
   gap: 10px;
   align-items: start;
   padding: 6px var(--space-4);
@@ -1333,21 +1361,14 @@ button.rule-proxy-badge:hover {
   line-height: var(--leading-relaxed);
   transition: background var(--dur-fast) var(--ease);
 }
-.shell:not(.compact) .log-line {
-  grid-template-columns: 62px 46px minmax(0, 1fr) auto;
-  column-gap: 12px;
+/* Ordinary lines leave the level column empty, so every message starts at the same edge. */
+.shell:not(.compact) .log-line > .log-msg {
+  grid-column: 3;
 }
 .shell:not(.compact) .log-scroll.no-wrap .log-line {
   width: max-content;
   min-width: 100%;
-  grid-template-columns: 62px 46px minmax(max-content, 1fr) auto;
-}
-.shell:not(.compact) .log-line .log-level {
-  display: flex;
-  justify-content: center;
-  align-items: start;
-  justify-self: stretch;
-  text-align: center;
+  grid-template-columns: 62px 24px minmax(max-content, 1fr) auto;
 }
 .log-line:hover,
 .log-line.menu-open {
@@ -1373,6 +1394,11 @@ button.rule-proxy-badge:hover {
 .log-line:focus-within .log-more-btn,
 .log-line.menu-open .log-more-btn {
   opacity: 1;
+}
+@media (hover: none) {
+  :is(.log-copy, .log-more-btn) {
+    opacity: 1;
+  }
 }
 .log-time {
   color: var(--text-3);
@@ -1412,7 +1438,7 @@ button.rule-proxy-badge:hover {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   grid-template-areas:
-    'level time'
+    'time level'
     'msg msg';
   align-items: center;
   gap: 1px 8px;

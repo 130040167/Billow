@@ -1,4 +1,4 @@
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDemoBackend } from '../lib/demo'
 import { geoKeys, geoUrlError, type GeoUpdate } from '../lib/geo'
@@ -219,16 +219,24 @@ describe('GEO download URLs', () => {
     expect(update.mock.calls[0][0]).toEqual(geoKeys)
   })
 
-  it('harmonizes .res-head-action contrast and renders GEO files as a clean borderless metadata strip (R5)', async () => {
+  it('keeps section heads free of actions and renders GEO files as a clean borderless metadata strip (R5)', async () => {
     const { readFileSync } = await import('node:fs')
     const { resolve } = await import('node:path')
     const resourcesVue = readFileSync(resolve(process.cwd(), 'src/views/ResourcesView.vue'), 'utf8')
     const toolsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/tools.css'), 'utf8')
-    expect(resourcesVue).toMatch(/\.res-head-action\s*\{[^}]*color:\s*var\(--text-2\);/)
+    // Section heads carry no actions of their own; updates live in the page toolbar and its menu.
+    expect(resourcesVue).not.toContain('res-head-action')
     expect(toolsCss).not.toMatch(/\.geo-chips\s*\{[^}]*border/)
     expect(toolsCss).not.toMatch(/\.geo-chips li\s*\{[^}]*border-radius:\s*var\(--radius-pill\);/)
   })
 })
+
+async function chooseMenu(wrapper: VueWrapper, trigger: string, item: string) {
+  await wrapper.get(`[data-testid="${trigger}"]`).trigger('click')
+  await flushPromises()
+  document.body.querySelector<HTMLElement>(`[data-testid="${item}"]`)!.click()
+  await flushPromises()
+}
 
 describe('ResourcesView R6 & R9 workflows', () => {
   async function setupConnected(compact = false) {
@@ -326,7 +334,7 @@ describe('ResourcesView R6 & R9 workflows', () => {
     const { store, wrapper } = await setupConnected()
 
     // 1. Add custom rule provider: reject invalid URL inline without crashing, then save valid provider
-    await wrapper.get('[data-testid="add-visual-rule-provider"]').trigger('click')
+    await chooseMenu(wrapper, 'add-resource', 'add-visual-rule-provider')
     await flushPromises()
     const setField = (testId: string, val: string) => {
       const el = document.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`)!
@@ -357,7 +365,7 @@ describe('ResourcesView R6 & R9 workflows', () => {
     })
 
     // 2. Add & remove custom proxy provider (reject reserved name default)
-    await wrapper.get('[data-testid="add-visual-proxy-provider"]').trigger('click')
+    await chooseMenu(wrapper, 'add-resource', 'add-visual-proxy-provider')
     await flushPromises()
     setField('vpp-name', 'default')
     setField('vpp-url', 'https://example.com/sub.yaml')
@@ -373,7 +381,7 @@ describe('ResourcesView R6 & R9 workflows', () => {
     expect(wrapper.findAll('[data-testid="visual-proxy-provider-row"]')).toHaveLength(1)
 
     // 3. One-click curated rule packs: open, inspect upstream metadata, apply AI pack, then remove
-    await wrapper.get('[data-testid="open-curated-packs"]').trigger('click')
+    await chooseMenu(wrapper, 'add-resource', 'open-curated-packs')
     await vi.waitFor(() => {
       expect(document.querySelector('[data-testid="curated-pack-row-ai"]')).not.toBeNull()
     })
@@ -396,7 +404,7 @@ describe('ResourcesView R6 & R9 workflows', () => {
     const saveSpy = vi.spyOn(backend, 'saveVisualProviders')
 
     // Add a proxy provider with an invalid hidden health_check_url while health_check_enable is turned off
-    await wrapper.get('[data-testid="add-visual-proxy-provider"]').trigger('click')
+    await chooseMenu(wrapper, 'add-resource', 'add-visual-proxy-provider')
     await flushPromises()
     const setField = (testId: string, val: string) => {
       const el = document.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`)!
@@ -489,12 +497,10 @@ describe('ResourcesView R6 & R9 workflows', () => {
     expect(goSpy).toHaveBeenCalledWith('resources')
   })
 
-  it('uses :deep() selectors for multi-root SelectField styling in LogsView and ResourcesView (R1, R6)', async () => {
+  it('uses :deep() selectors for multi-root SelectField styling in ResourcesView (R1, R6)', async () => {
     const { readFileSync } = await import('node:fs')
     const { resolve } = await import('node:path')
-    const logsVue = readFileSync(resolve(process.cwd(), 'src/views/LogsView.vue'), 'utf8')
     const resourcesVue = readFileSync(resolve(process.cwd(), 'src/views/ResourcesView.vue'), 'utf8')
-    expect(logsVue).toContain('.log-toolbar :deep(.log-kernel-level-select)')
     expect(resourcesVue).toContain('.vp-pack-controls :deep(.vp-pack-policy)')
   })
 })
@@ -567,16 +573,20 @@ describe('RulesView & LogsView R6 closures and VisualRulesModal frameless list',
 
     const atomicSpy = vi.spyOn(backend, 'restoreAllDisabledRules')
     const singleSpy = vi.spyOn(backend, 'setRuleDisabled')
-    await wrapper.get('[data-testid="rule-restore-all-disabled"]').trigger('click')
+    await chooseMenu(wrapper, 'page-toolbar-more', 'rule-restore-all-disabled')
     await vi.waitFor(() => {
-      expect(wrapper.find('[data-testid="rule-restore-all-disabled"]').exists()).toBe(false)
+      expect(wrapper.findAll('[data-testid="rule-off-tag"]')).toHaveLength(0)
     })
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="refresh-rules"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="rule-restore-all-disabled"]')).toBeNull()
     expect(atomicSpy).toHaveBeenCalledTimes(1)
     expect(singleSpy).not.toHaveBeenCalled()
     expect(store.snapshot.value.connected).toBe(true)
   })
 
-  it('LogsView exposes direct kernel level selector, multi-select levels, -term exclusion, and removes traffic stats action (R6)', async () => {
+  it('LogsView keeps the kernel level in the ··· menu, multi-select levels, -term exclusion, and removes traffic stats action (R6)', async () => {
     const { store, wrapper } = await mountConnectedView(LogsView)
     store.stop()
     const now = Date.now()
@@ -591,11 +601,11 @@ describe('RulesView & LogsView R6 closures and VisualRulesModal frameless list',
     }
     await flushPromises()
 
-    // Direct kernel output level selector in toolbar
-    const setLevel = vi.spyOn(store, 'setRuntimeLogLevel')
-    await wrapper.get('[data-testid="runtime-log-level-select"]').trigger('click')
-    await flushPromises()
-    document.body.querySelector<HTMLElement>('[role="option"][data-option-value="warning"]')!.click()
+    // Kernel output level sits in the ··· menu, apart from the view filter
+    // The real call answers with a fresh demo snapshot, which would replace the four lines above.
+    const setLevel = vi.spyOn(store, 'setRuntimeLogLevel').mockResolvedValue(undefined)
+    await chooseMenu(wrapper, 'page-toolbar-more', 'runtime-log-level-select')
+    document.body.querySelector<HTMLElement>('[data-testid="runtime-log-level-warning"]')!.click()
     await flushPromises()
     expect(setLevel).toHaveBeenCalledWith('warning')
 

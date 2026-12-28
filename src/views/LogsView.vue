@@ -8,7 +8,6 @@ import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import Menu, { type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import PageToolbar from '../components/PageToolbar.vue'
-import SelectField, { type SelectOption } from '../components/SelectField.vue'
 import { formatClock } from '../lib/format'
 import { locale, tr } from '../lib/i18n'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
@@ -47,20 +46,11 @@ const RUNTIME_LEVEL_LABELS: Record<RuntimeLogLevel, () => string> = {
   error: () => tr('错误'),
   silent: () => tr('静默'),
 }
+const KERNEL_LEVEL_PREFIX = 'kernel-level-'
 const kernelLogLevel = computed<RuntimeLogLevel>(() => {
   const raw = (snap.value.settings.log_level || snap.value.config_values.log_level || 'info').trim().toLowerCase()
   return (RUNTIME_LOG_LEVELS as readonly string[]).includes(raw) ? (raw as RuntimeLogLevel) : 'info'
 })
-const runtimeLevelOptions = computed<SelectOption[]>(() =>
-  RUNTIME_LOG_LEVELS.map((level) => ({
-    value: level,
-    label: props.compact
-      ? `${tr('内核')} · ${RUNTIME_LEVEL_LABELS[level]()}`
-      : `${tr('内核输出')} · ${RUNTIME_LEVEL_LABELS[level]()}`,
-    hint: level,
-    keywords: `${level} ${RUNTIME_LEVEL_LABELS[level]()}`,
-  })),
-)
 async function onRuntimeLogLevelChange(value: string) {
   const next = String(value) as RuntimeLogLevel
   if (next === kernelLogLevel.value || store.busy.logLevel) return
@@ -167,6 +157,8 @@ const ctxMenu = ref<{
   items: MenuItem[]
 } | null>(null)
 
+/** Only warnings and errors carry a label in the list. */
+const isIssueLevel = (level: LogLevel) => level === 'warning' || level === 'error'
 const isAllLevels = computed(() => selectedLevels.value.length === 0)
 const isIssuesPreset = computed(
   () =>
@@ -366,11 +358,28 @@ const emptyActionReason = computed(() =>
   source.value.length ? tr('当前筛选无匹配日志') : tr('没有日志'),
 )
 
-/** Keep pause and kernel level in reach and fold secondary log actions into one unified menu. */
-const moreItems = computed<MenuItem[]>(() => [
-  ...(props.compact && isFiltered.value
+const kernelLevelItem = computed<MenuItem>(() => ({
+  id: 'kernel-level',
+  label: tr('内核输出级别'),
+  icon: 'terminal',
+  badge: RUNTIME_LEVEL_LABELS[kernelLogLevel.value](),
+  disabled: Boolean(store.busy.logLevel),
+  reason: tr('保存中'),
+  testId: 'runtime-log-level-select',
+  children: RUNTIME_LOG_LEVELS.map((level) => ({
+    id: `${KERNEL_LEVEL_PREFIX}${level}`,
+    label: RUNTIME_LEVEL_LABELS[level](),
+    checked: level === kernelLogLevel.value,
+    testId: `runtime-log-level-${level}`,
+  })),
+}))
+
+/** Search, the level filter and pause stay in reach; everything else is in this menu. */
+const moreItems = computed<MenuItem[]>(() => idleEmpty.value && !isFiltered.value ? [kernelLevelItem.value] : [
+  ...(isFiltered.value
     ? [{ id: 'reset', label: tr('重置筛选'), icon: 'filter', testId: 'reset-log-toolbar' }]
     : []),
+  kernelLevelItem.value,
   {
     id: 'wrap',
     label: wrap.value ? tr('关闭自动换行') : tr('开启自动换行'),
@@ -409,7 +418,8 @@ const moreItems = computed<MenuItem[]>(() => [
   },
 ])
 function onMore(item: MenuItem) {
-  if (item.id === 'reset') resetFilters()
+  if (item.id.startsWith(KERNEL_LEVEL_PREFIX)) void onRuntimeLogLevelChange(item.id.slice(KERNEL_LEVEL_PREFIX.length))
+  else if (item.id === 'reset') resetFilters()
   else if (item.id === 'wrap') wrap.value = !wrap.value
   else if (item.id === 'copy') void copyFiltered()
   else if (item.id === 'export') void exportLogs()
@@ -741,55 +751,19 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
       v-model="query"
       class="log-toolbar"
       menu-in-back-bar
-      :hide-search="compact && idleEmpty && !isFiltered"
+      :hide-search="idleEmpty && !isFiltered"
       :placeholder="compact && isFiltered ? tr('搜索') : compact ? tr('搜索日志') : tr('搜索日志（支持 -排除词）')"
       :search-label="tr('搜索日志（支持 -排除词）')"
       :count="isFiltered ? `${lines.length}/${source.length}` : undefined"
-      :menu-items="idleEmpty && !isFiltered ? [] : moreItems"
+      :menu-items="moreItems"
       :menu-info="logSummary"
       :menu-label="tr('更多日志操作')"
       @select="onMore"
     >
       <template #heading>
         <LargeTitleHeader :title="tr('日志')" />
-      </template>
-      <template #headerActions>
-        <button
-          v-if="canPause"
-          type="button"
-          class="btn ghost sm mobile-back-pause"
-          :class="{ active: paused }"
-          :aria-label="paused ? tr('继续') : tr('暂停')"
-          :aria-pressed="paused"
-          data-testid="pause-logs"
-          @click="togglePause"
-        >
-          <Icon :name="paused ? 'play' : 'pause'" :size="compact ? 16 : 14" />
-          <span>{{ paused ? tr('继续') : tr('暂停') }}</span>
-        </button>
-      </template>
-      <template #actions>
-        <SelectField
-          :model-value="kernelLogLevel"
-          :options="runtimeLevelOptions"
-          :sheet="compact"
-          size="sm"
-          :disabled="Boolean(store.busy.logLevel)"
-          :label="tr('内核输出级别')"
-          class="log-kernel-level-select"
-          data-testid="runtime-log-level-select"
-          @update:model-value="(val) => onRuntimeLogLevelChange(String(val))"
-        />
-        <button
-          v-if="!compact && needle && selectedLevels.length > 0"
-          type="button"
-          class="btn ghost sm"
-          data-testid="reset-log-toolbar"
-          @click="resetFilters"
-        >{{ tr('重置') }}</button>
-      </template>
-      <template v-if="!idleEmpty || isFiltered" #filters>
         <div
+          v-if="!idleEmpty || isFiltered"
           class="segmented sm log-level-filter"
           :class="{ 'has-warnings': counts.warning, 'has-errors': counts.error }"
           role="group"
@@ -809,6 +783,21 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
             {{ option.label }}
           </button>
         </div>
+      </template>
+      <template #headerActions>
+        <button
+          v-if="canPause"
+          type="button"
+          class="btn ghost sm mobile-back-pause"
+          :class="{ active: paused }"
+          :aria-label="paused ? tr('继续') : tr('暂停')"
+          :aria-pressed="paused"
+          data-testid="pause-logs"
+          @click="togglePause"
+        >
+          <Icon :name="paused ? 'play' : 'pause'" :size="compact ? 16 : 14" />
+          <span>{{ paused ? tr('继续') : tr('暂停') }}</span>
+        </button>
       </template>
     </PageToolbar>
     <span class="sr-only" data-testid="log-count">{{ tr('{0} 条', { 0: source.length }) }}</span>
@@ -954,6 +943,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
             >{{ formatClock(item.entry.line.time_ms) }}</button>
             <span v-else class="log-time mono">{{ formatClock(item.entry.line.time_ms) }}</span>
             <button
+              v-if="isIssueLevel(item.entry.line.level)"
               type="button"
               class="log-level mono"
               :title="isSingleLevel(item.entry.line.level) ? tr('点击恢复全部级别') : tr('仅看 {0} 级别日志', { 0: LABEL[item.entry.line.level] })"
@@ -961,6 +951,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
               :aria-pressed="isSingleLevel(item.entry.line.level)"
               @click.stop="toggleSingleLevel(item.entry.line.level)"
             >{{ LABEL[item.entry.line.level] }}</button>
+            <span v-else class="sr-only">{{ LABEL[item.entry.line.level] }}</span>
             <span class="log-msg mono">
               <HighlightText :text="item.entry.line.message" :query="positiveQuery" />
             </span>
@@ -1102,22 +1093,6 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
 </template>
 
 <style scoped>
-.log-toolbar :deep(.log-kernel-level-select) {
-  flex: none;
-  width: auto;
-  min-width: 120px;
-  border: 0;
-  background: var(--control-track);
-  box-shadow: none;
-}
-.logs.is-compact .log-toolbar :deep(.log-kernel-level-select) {
-  min-width: 0;
-  max-width: 132px;
-  padding-inline: 8px;
-}
-.logs.is-compact .log-toolbar :deep(.log-kernel-level-select .select-trigger-hint) {
-  display: none;
-}
 .log-empty-actions {
   display: inline-flex;
   flex-wrap: wrap;

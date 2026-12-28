@@ -87,6 +87,20 @@ const PanelShell = defineComponent({
           )
   },
 })
+/** One button: connect, start or cancel. Beside the field on the page, in the footer of the dialog. */
+const RunButton = defineComponent({
+  setup: () => () => {
+    if (state.running) {
+      return h('button', { type: 'button', class: 'btn', 'data-run-button': '', 'data-testid': 'trouble-cancel', onClick: cancel }, [
+        h(Icon, { name: 'stop', size: 14 }), tr('取消检查'),
+      ])
+    }
+    if (!snap.value.connected) return h(ConnectButton, { 'data-testid': 'trouble-connect', onLeave: close })
+    return h('button', {
+      type: 'button', class: 'btn primary', 'data-run-button': '', 'data-testid': 'trouble-start', disabled: !canProbe.value, onClick: start,
+    }, hasFindings.value ? tr('重新检查') : tr('开始检查'))
+  },
+})
 useRunFocus(root, () => state.running !== null)
 const inputError = ref('')
 
@@ -107,6 +121,16 @@ const report = computed(() => assess({
   running: state.running,
   stale: hasFindings.value && state.session !== session.value,
 }))
+
+/** Checks that have not run share one line. */
+const listed = computed(() => report.value.items.filter((item) => item.status !== 'todo'))
+const pending = computed(() => {
+  // Before the first run the conclusion already names what is left to check.
+  if (report.value.conclusion.status === 'todo' && canProbe.value) return ''
+  const names = report.value.items.filter((item) => item.status === 'todo').map((item) => item.title).join(tr('、'))
+  if (!names) return ''
+  return canProbe.value ? tr('未检查：{0}', { 0: names }) : tr('需要先连接：{0}', { 0: names })
+})
 
 // ── Run ──
 
@@ -270,7 +294,7 @@ function copy() {
 
 <template>
   <PanelShell>
-    <div ref="root" class="checks" data-testid="troubleshooting">
+    <div ref="root" class="checks" :class="{ embedded }" data-testid="troubleshooting">
       <div class="conclusion" :class="report.conclusion.status" :data-status="report.conclusion.status" role="status" data-testid="trouble-conclusion">
         <span v-if="state.running" class="spinner sm" aria-hidden="true" />
         <Icon v-else :name="ICONS[report.conclusion.status]" :size="18" />
@@ -278,10 +302,17 @@ function copy() {
           <strong>{{ report.conclusion.text }}</strong>
           <p v-if="state.interrupted" class="small" data-testid="trouble-interrupted">{{ tr('连接中途断开，检查已停止，已完成的结果保留在下方') }}</p>
           <p v-else-if="state.at && !state.running" class="small muted">{{ tr('检查于 {0}', { 0: formatClock(state.at) }) }}</p>
+          <button
+            v-if="report.conclusion.fix"
+            class="link-btn small next"
+            type="button"
+            :data-testid="`trouble-${report.conclusion.fix}`"
+            @click="FIXES[report.conclusion.fix].run()"
+          >{{ FIXES[report.conclusion.fix].label() }}</button>
         </div>
       </div>
 
-      <form @submit.prevent="start">
+      <form :class="{ inline: embedded }" @submit.prevent="start">
         <label class="sr-only" for="trouble-domain">{{ tr('无法访问的域名（可选）') }}</label>
         <input
           id="trouble-domain" v-model="state.input" class="input" type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false"
@@ -289,39 +320,42 @@ function copy() {
           :aria-describedby="inputError ? 'trouble-domain-error' : undefined"
           @input="inputError = ''"
         />
+        <RunButton v-if="embedded" />
         <p v-if="inputError" id="trouble-domain-error" class="field-error small" role="alert" data-testid="trouble-domain-error"><Icon name="alert" :size="13" /> {{ inputError }}</p>
       </form>
 
       <ul>
-        <li v-for="item in report.items" :key="item.id" :class="item.status" :data-check="item.id" :data-status="item.status">
+        <li v-for="item in listed" :key="item.id" :class="item.status" :data-check="item.id" :data-status="item.status">
           <span v-if="item.status === 'running'" class="spinner xs mark" aria-hidden="true" />
           <Icon v-else :name="ICONS[item.status]" :size="15" class="mark" :title="checkStatusLabel(item.status)" />
           <strong>{{ item.title }}</strong>
           <span :class="!item.text || item.status === 'running' ? 'small state' : 'sr-only'">{{ checkStatusLabel(item.status) }}</span>
           <p v-if="item.text && item.status !== 'running'" class="small">{{ item.text }}</p>
-          <button v-if="item.fix" class="link-btn small" type="button" :data-testid="`trouble-${item.fix}`" @click="FIXES[item.fix].run()">
+          <button v-if="item.fix && item.fix !== report.conclusion.fix" class="link-btn small" type="button" :data-testid="`trouble-${item.fix}`" @click="FIXES[item.fix].run()">
             {{ FIXES[item.fix].label() }}
           </button>
         </li>
       </ul>
+      <p v-if="pending" class="small muted" data-testid="trouble-pending">{{ pending }}</p>
     </div>
     <template #footer>
       <button type="button" class="btn ghost" data-testid="trouble-copy" @click="copy">{{ tr('复制脱敏摘要') }}</button>
-      <button v-if="state.running" type="button" class="btn" data-run-button data-testid="trouble-cancel" @click="cancel"><Icon name="stop" :size="14" />{{ tr('取消检查') }}</button>
-      <ConnectButton v-else-if="!snap.connected" data-testid="trouble-connect" @leave="close" />
-      <button v-else type="button" class="btn primary" data-run-button data-testid="trouble-start" :disabled="!canProbe" @click="start">
-        {{ hasFindings ? tr('重新检查') : tr('开始检查') }}
-      </button>
+      <RunButton v-if="!embedded" />
     </template>
   </PanelShell>
 </template>
 
 <style scoped>
 .checks {
+  container-type: inline-size;
   display: grid;
   gap: 14px;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+/* On the page the finding stays close to its action on wide windows. */
+.checks.embedded {
+  max-width: 760px;
 }
 .checks p {
   margin: 0;
@@ -354,6 +388,16 @@ function copy() {
 .checks form .input {
   width: 100%;
   min-width: 0;
+}
+.checks form.inline {
+  grid-template-columns: minmax(0, 420px) auto;
+  justify-content: start;
+}
+.checks form.inline .field-error {
+  grid-column: 1 / -1;
+}
+.next {
+  margin-top: 6px;
 }
 .checks ul {
   margin: 0;
@@ -399,6 +443,21 @@ function copy() {
   margin-block: -6px;
   font-size: var(--text-sm);
   text-align: right;
+}
+/* With room to spare, name and finding share a line. */
+@container (min-width: 560px) {
+  .checks li {
+    grid-template-columns: 15px 7em minmax(0, 1fr) auto;
+  }
+  .checks li p {
+    grid-area: 1 / 3;
+  }
+  .checks li .state {
+    grid-column: 3 / -1;
+  }
+  .checks li .link-btn {
+    grid-area: 1 / 4;
+  }
 }
 @media (pointer: coarse), (max-width: 759px) {
   .checks li {

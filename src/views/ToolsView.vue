@@ -16,8 +16,6 @@ interface Tool {
   title: string
   open: () => void
   hint: string
-  /** Clarify what a test covers before there is a result. */
-  scope?: boolean
   recent?: RecentResult | null
   resultId?: string
 }
@@ -40,11 +38,11 @@ const tools = computed<Tool[]>(() => {
       } : null,
     },
     {
-      id: 'service-check', icon: 'grid', title: tr('服务可用性检测'), hint: tr('ChatGPT、Netflix 等能否使用'), scope: true,
+      id: 'service-check', icon: 'grid', title: tr('服务可用性检测'), hint: tr('ChatGPT、Netflix 等能否使用'),
       open: () => store.openNetworkCheck('services'), resultId: 'service', recent: services.value,
     },
     {
-      id: 'leak-test', icon: 'shield', title: tr('泄漏检测'), hint: tr('检查 DNS、IPv6 与 WebRTC'), scope: true,
+      id: 'leak-test', icon: 'shield', title: tr('泄漏检测'), hint: tr('检查 DNS、IPv6 与 WebRTC'),
       open: () => store.openNetworkCheck('leak'), resultId: 'leak', recent: leak.value,
     },
     {
@@ -71,7 +69,7 @@ function launch(open: () => void) {
       <span class="srow-icon"><Icon name="activity" :size="20" /></span>
       <span class="srow-main">
         <span class="srow-title">{{ tr('连接排障') }}</span>
-        <span class="srow-desc">{{ tr('检查接管、DNS、出口与服务') }}</span>
+        <span class="sr-only">{{ tr('检查接管、DNS、出口与服务') }}</span>
       </span>
       <Icon name="chevron-right" :size="16" class="srow-chevron" />
     </button>
@@ -102,8 +100,8 @@ function launch(open: () => void) {
         </span>
         <span
           :class="[
-            tool.recent || tool.scope ? 'srow-desc' : 'sr-only',
-            { 'tool-result': tool.recent, mono: tool.recent && tool.id === 'exit-ip' },
+            tool.recent ? 'srow-desc tool-result' : 'sr-only',
+            { mono: tool.recent && tool.id === 'exit-ip' },
           ]"
           :data-testid="tool.resultId ? 'tool-' + tool.resultId + '-recent' : undefined"
         >{{ tool.recent?.text ?? tool.hint }}</span>
@@ -123,10 +121,6 @@ function launch(open: () => void) {
 .tools-sections .srow {
   min-height: max(56px, var(--row-min-h));
 }
-.tools-sections .srow:first-child {
-  background: linear-gradient(100deg, var(--accent-tint), transparent);
-}
-.tools-sections .srow:first-child .srow-icon,
 .tools-sections .srow:hover .srow-icon {
   color: var(--accent-ink);
 }

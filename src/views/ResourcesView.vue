@@ -7,6 +7,7 @@ import GeoUpdateReport from '../components/GeoUpdateReport.vue'
 import HighlightText from '../components/HighlightText.vue'
 import Icon from '../components/Icon.vue'
 import LargeTitleHeader from '../components/LargeTitleHeader.vue'
+import Menu, { type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import NodeNameParts from '../components/NodeNameParts.vue'
 import PageToolbar from '../components/PageToolbar.vue'
@@ -153,10 +154,7 @@ const filteredVisualProxyProviders = computed(() => {
 const filteredVisualCount = computed(
   () => filteredVisualRuleProviders.value.length + filteredVisualProxyProviders.value.length,
 )
-const showVisualProvidersCard = computed(() => {
-  if (!isFiltered.value) return true
-  return filteredVisualCount.value > 0
-})
+const showVisualProvidersCard = computed(() => filteredVisualCount.value > 0)
 
 const canFilter = computed(
   () => (snap.value.kernel_running && providers.value.length > 0) || visualProvidersTotal.value > 0,
@@ -172,7 +170,9 @@ const PROVIDER_FILTER_OPTIONS = computed(() => [
   { id: 'all' as const, label: tr('全部') },
   { id: 'proxy' as const, label: props.compact ? tr('代理') : tr('代理集'), accessibleLabel: tr('代理集') },
   { id: 'rule' as const, label: props.compact ? tr('规则') : tr('规则集'), accessibleLabel: tr('规则集') },
-  { id: 'failed' as const, label: failedTotal.value > 0 ? `${tr('异常')} (${failedTotal.value})` : tr('异常') },
+  ...(failedTotal.value > 0 || providerFilter.value === 'failed'
+    ? [{ id: 'failed' as const, label: failedTotal.value > 0 ? `${tr('异常')} (${failedTotal.value})` : tr('异常') }]
+    : []),
 ])
 const matchesQuery = (row: ProviderRow) =>
   !queryTokens.value.length || matchesTokens(`${row.name} ${row.behavior} ${row.format}`, queryTokens.value)
@@ -762,6 +762,52 @@ async function updateAllResources() {
   }
 }
 
+// ── Top-bar menus ──
+const addOpen = ref(false)
+const addAnchor = ref<HTMLElement | null>(null)
+const addItems = computed<MenuItem[]>(() => [
+  { id: 'rule', label: tr('添加规则集'), icon: 'route', testId: 'add-visual-rule-provider' },
+  { id: 'proxy', label: tr('添加代理集'), icon: 'globe', testId: 'add-visual-proxy-provider' },
+  { id: 'packs', label: tr('精选规则包'), icon: 'layers', testId: 'open-curated-packs' },
+])
+function onAdd(item: MenuItem) {
+  addOpen.value = false
+  if (item.id === 'rule') openAddRuleProvider()
+  else if (item.id === 'proxy') openAddProxyProvider()
+  else void openCuratedPacks()
+}
+
+const busyReason = (kind: 'proxy' | 'rule') => (batchState[kind].action === 'healthcheck' ? tr('检查中') : tr('更新中'))
+const moreItems = computed<MenuItem[]>(() => {
+  const items: MenuItem[] = []
+  const running = snap.value.kernel_running
+  if (running && (!error.value || providers.value.length)) {
+    items.push({ id: 'refresh', label: tr('重新读取列表'), icon: 'refresh', disabled: loading.value, reason: tr('刷新中'), testId: 'refresh-providers' })
+  }
+  if (running && proxySets.value.length) {
+    items.push({ id: 'healthcheck', label: tr('检查全部代理集'), icon: 'zap', disabled: sectionBusy('proxy'), reason: busyReason('proxy'), testId: 'healthcheck-all-proxy' })
+  }
+  const updates: MenuItem[] = []
+  if (running && proxySets.value.some((row) => !isInline(row))) {
+    updates.push({ id: 'update-proxy', label: tr('仅更新代理集'), icon: 'download', disabled: sectionBusy('proxy'), reason: busyReason('proxy'), testId: 'update-all-proxy' })
+  }
+  if (running && ruleSets.value.some((row) => !isInline(row))) {
+    updates.push({ id: 'update-rule', label: tr('仅更新规则集'), icon: 'download', disabled: sectionBusy('rule'), reason: busyReason('rule'), testId: 'update-all-rule' })
+  }
+  if (shownGeoFiles.value.length) {
+    updates.push({ id: 'update-geo', label: tr('仅更新 GEO 数据库'), icon: 'download', disabled: downloadBlocked.value, reason: tr('更新中'), testId: 'update-all-geo' })
+  }
+  if (updates[0]) updates[0].divider = true
+  return [...items, ...updates]
+})
+function onMore(item: MenuItem) {
+  if (item.id === 'refresh') void load()
+  else if (item.id === 'healthcheck') void runBatch(proxySets.value, 'proxy', 'healthcheck')
+  else if (item.id === 'update-proxy') void runBatch(proxySets.value, 'proxy', 'update')
+  else if (item.id === 'update-rule') void runBatch(ruleSets.value, 'rule', 'update')
+  else if (item.id === 'update-geo') void upgradeGeo()
+}
+
 async function retryAllFailed() {
   if (updateAllBusy.value || allFailedCount.value === 0) return
   const proxyTargets = snap.value.kernel_running ? failedRows(proxySets.value) : []
@@ -942,6 +988,7 @@ const ruleProviderSaving = ref(false)
 const editingRuleProviderId = ref<string | null>(null)
 const ruleProviderFormError = ref<string | null>(null)
 const ruleProviderPolicyManual = ref(false)
+const ruleProviderMoreOpen = ref(false)
 const ruleProviderDraft = reactive({
   name: '',
   url: '',
@@ -983,6 +1030,7 @@ function openAddRuleProvider() {
     enabled: true,
     pack_id: null,
   })
+  ruleProviderMoreOpen.value = false
   ruleProviderModalOpen.value = true
 }
 
@@ -1002,6 +1050,7 @@ function openEditRuleProvider(item: VisualRuleProvider) {
     enabled: item.enabled,
     pack_id: item.pack_id ?? null,
   })
+  ruleProviderMoreOpen.value = ruleProviderDraft.interval !== 86400 || item.no_resolve || Boolean(item.note)
   ruleProviderModalOpen.value = true
 }
 
@@ -1109,6 +1158,7 @@ const proxyProviderModalOpen = ref(false)
 const proxyProviderSaving = ref(false)
 const editingProxyProviderId = ref<string | null>(null)
 const proxyProviderFormError = ref<string | null>(null)
+const proxyProviderMoreOpen = ref(false)
 const proxyProviderDraft = reactive({
   name: '',
   url: '',
@@ -1141,6 +1191,7 @@ function openAddProxyProvider() {
     note: '',
     enabled: true,
   })
+  proxyProviderMoreOpen.value = false
   proxyProviderModalOpen.value = true
 }
 
@@ -1161,6 +1212,10 @@ function openEditProxyProvider(item: VisualProxyProvider) {
     note: item.note,
     enabled: item.enabled,
   })
+  const draft = proxyProviderDraft
+  proxyProviderMoreOpen.value = draft.interval !== 3600 || !draft.health_check_enable
+    || draft.health_check_url !== 'https://www.gstatic.com/generate_204' || draft.health_check_interval !== 300
+    || Boolean(draft.filter || draft.exclude_filter || draft.override_prefix || draft.note || draft.target_groups.length)
   proxyProviderModalOpen.value = true
 }
 
@@ -1201,6 +1256,7 @@ async function saveProxyProviderForm() {
   }
   if (proxyProviderDraft.health_check_enable && hcUrl && !isValidHttpUrl(hcUrl)) {
     proxyProviderFormError.value = tr('请填写合法的 http(s) 健康检查 URL')
+    proxyProviderMoreOpen.value = true
     return
   }
 
@@ -1502,45 +1558,16 @@ onMounted(() => {
       :search-label="tr('搜索代理集、规则集或 GEO 数据库')"
       :count="isFiltered ? visibleCount + '/' + totalResourceCount : undefined"
       search-test-id="provider-search"
+      menu-in-back-bar
+      :menu-items="moreItems"
+      @select="onMore"
     >
       <template #heading>
         <LargeTitleHeader :title="tr('资源')" />
-      </template>
-      <template #headerActions>
-        <button
-          v-if="canUpdateAll || updateAllBusy"
-          type="button"
-          class="btn ghost sm"
-          :disabled="updateAllBusy || !canUpdateAll"
-          :aria-busy="updatingAll || undefined"
-          data-testid="update-all-resources"
-          @click="updateAllResources"
-        >
-          <span v-if="updatingAll" class="spinner sm" aria-hidden="true" />
-          <Icon v-else name="download" :size="15" />
-          {{ updatingAll && updateAllProgress
-            ? tr('更新中 {0}/{1}', { 0: updateAllProgress.done, 1: updateAllProgress.total })
-            : updatingAll
-              ? tr('更新中')
-              : tr('全部更新') }}
-        </button>
-        <button
-          v-if="snap.kernel_running && (!error || providers.length)"
-          type="button"
-          class="btn ghost sm"
-          :disabled="loading"
-          :aria-busy="loading || undefined"
-          data-testid="refresh-providers"
-          @click="load()"
-        >
-          <span v-if="loading" class="spinner sm" aria-hidden="true" />
-          <Icon v-else name="refresh" :size="15" />
-          {{ loading ? tr('刷新中') : tr('刷新') }}
-        </button>
-      </template>
-      <template v-if="canFilter" #filters>
         <Segmented
+          v-if="canFilter"
           v-model="providerFilter"
+          class="res-filter"
           :class="{ 'has-issues': failedTotal > 0 }"
           :options="PROVIDER_FILTER_OPTIONS"
           size="sm"
@@ -1549,16 +1576,39 @@ onMounted(() => {
           data-testid="provider-filter"
         />
       </template>
-      <template v-if="canFilter && providerFilter !== 'all' && !noMatch" #actions>
+      <template #headerActions>
         <button
+          v-if="canUpdateAll || updateAllBusy"
           type="button"
-          class="btn ghost sm"
-          data-testid="reset-provider-filters"
-          :aria-label="tr('重置筛选')"
-          @click="resetFilters"
+          class="btn ghost sm res-bar-btn"
+          :disabled="updateAllBusy || !canUpdateAll"
+          :aria-busy="updatingAll || undefined"
+          :aria-label="compact && !updatingAll ? tr('全部更新') : undefined"
+          data-testid="update-all-resources"
+          @click="updateAllResources"
         >
-          {{ compact ? tr('重置') : tr('重置筛选') }}
+          <span v-if="updatingAll" class="spinner sm" aria-hidden="true" />
+          <Icon v-else name="download" :size="compact ? 18 : 15" />
+          <template v-if="updatingAll">{{ updateAllProgress
+            ? compact ? `${updateAllProgress.done}/${updateAllProgress.total}` : tr('更新中 {0}/{1}', { 0: updateAllProgress.done, 1: updateAllProgress.total })
+            : tr('更新中') }}</template>
+          <template v-else-if="!compact">{{ tr('全部更新') }}</template>
         </button>
+        <div ref="addAnchor" class="menu-anchor">
+          <button
+            type="button"
+            class="btn ghost sm res-bar-btn"
+            aria-haspopup="menu"
+            :aria-expanded="addOpen"
+            :aria-label="compact ? tr('添加') : undefined"
+            data-testid="add-resource"
+            @click="addOpen = !addOpen"
+          >
+            <Icon name="plus" :size="compact ? 18 : 15" />
+            <template v-if="!compact">{{ tr('添加') }}</template>
+          </button>
+          <Menu :open="addOpen" :items="addItems" :label="tr('添加')" :anchor="addAnchor" @select="onAdd" @close="addOpen = false" />
+        </div>
       </template>
     </PageToolbar>
 
@@ -1660,36 +1710,9 @@ onMounted(() => {
             >
               {{ tr('重试失败') }} ({{ failedRows(section.all).length }})
             </button>
-            <button
-              v-if="section.kind === 'proxy'"
-              type="button"
-              class="btn ghost sm res-head-action"
-              :disabled="sectionBusy('proxy')"
-              :aria-busy="(batchState.proxy.running && batchState.proxy.action === 'healthcheck') || undefined"
-              :title="tr('全部健康检查')"
-              :aria-label="batchState.proxy.running && batchState.proxy.action === 'healthcheck' ? undefined : tr('全部健康检查')"
-              data-testid="healthcheck-all-proxy"
-              @click="runBatch(section.all, 'proxy', 'healthcheck')"
-            >
-              <span v-if="batchState.proxy.running && batchState.proxy.action === 'healthcheck'" class="spinner sm" aria-hidden="true" />
-              {{ batchState.proxy.running && batchState.proxy.action === 'healthcheck'
-                ? tr('检查中 {0}/{1}', { 0: batchState.proxy.done, 1: batchState.proxy.total })
-                : tr('全部检查') }}
-            </button>
-            <button
-              v-if="section.all.some(row => !isInline(row))"
-              type="button"
-              class="btn ghost sm res-head-action"
-              :disabled="sectionBusy(section.kind)"
-              :aria-busy="(batchState[section.kind].running && batchState[section.kind].action === 'update') || undefined"
-              :data-testid="`update-all-${section.kind}`"
-              @click="runBatch(section.all, section.kind, 'update')"
-            >
-              <span v-if="batchState[section.kind].running && batchState[section.kind].action === 'update'" class="spinner sm" aria-hidden="true" />
-              {{ batchState[section.kind].running && batchState[section.kind].action === 'update'
-                ? tr('更新中 {0}/{1}', { 0: batchState[section.kind].done, 1: batchState[section.kind].total })
-                : tr('全部更新') }}
-            </button>
+            <span v-if="batchState[section.kind].running" class="muted small" role="status" :data-testid="`batch-progress-${section.kind}`">
+              {{ tr(batchState[section.kind].action === 'healthcheck' ? '检查中 {0}/{1}' : '更新中 {0}/{1}', { 0: batchState[section.kind].done, 1: batchState[section.kind].total }) }}
+            </span>
           </div>
         </header>
         <div v-if="isOpen(section.kind)" class="provider-list" :class="{ multi: section.rows.length >= 6 }">
@@ -1742,7 +1765,8 @@ onMounted(() => {
                 <button type="button" class="btn ghost sm" :disabled="rowBusy(row)" data-testid="retry-provider" @click="retry(row)">{{ tr('重试') }}</button>
               </p>
             </div>
-            <div v-if="row.kind === 'proxy' || !isInline(row)" class="provider-actions">
+            <!-- On phones the details sheet carries both actions. -->
+            <div v-if="!compact && (row.kind === 'proxy' || !isInline(row))" class="provider-actions">
               <button
                 v-if="row.kind === 'proxy'"
                 type="button"
@@ -1776,43 +1800,11 @@ onMounted(() => {
     <section v-if="showVisualProvidersCard" class="card provider-card visual-providers-card" data-testid="visual-providers-card">
       <header class="card-head provider-head">
         <div class="provider-fold">
-          <h2>{{ tr('自定义规则集与代理集') }}</h2>
-          <span v-if="visualProvidersTotal" class="count-pill">{{ visualProvidersTotal }}</span>
-        </div>
-        <div class="card-head-actions">
-          <button
-            type="button"
-            class="btn ghost sm res-head-action"
-            data-testid="open-curated-packs"
-            @click="openCuratedPacks"
-          >
-            <Icon name="layers" :size="14" />
-            {{ tr('精选规则包') }}
-          </button>
-          <button
-            type="button"
-            class="btn ghost sm res-head-action"
-            data-testid="add-visual-rule-provider"
-            @click="openAddRuleProvider"
-          >
-            <Icon name="plus" :size="14" />
-            {{ tr('添加规则集') }}
-          </button>
-          <button
-            type="button"
-            class="btn ghost sm res-head-action"
-            data-testid="add-visual-proxy-provider"
-            @click="openAddProxyProvider"
-          >
-            <Icon name="plus" :size="14" />
-            {{ tr('添加代理集') }}
-          </button>
+          <h2>{{ tr('自定义') }}</h2>
+          <span class="count-pill">{{ isFiltered ? `${filteredVisualCount}/${visualProvidersTotal}` : visualProvidersTotal }}</span>
         </div>
       </header>
-      <p v-if="!filteredVisualRuleProviders.length && !filteredVisualProxyProviders.length" class="muted small vp-empty-hint">
-        {{ tr('无需手写 YAML，可视化添加远程规则集与外部代理集，或一键启用内置精选规则包；订阅更新后自动保留。') }}
-      </p>
-      <div v-else class="vp-list">
+      <div class="vp-list">
         <div
           v-for="item in filteredVisualRuleProviders"
           :key="`vrp-${item.id}`"
@@ -1830,7 +1822,6 @@ onMounted(() => {
               <span>{{ item.behavior }} · {{ item.format.toUpperCase() }}</span>
               <span>{{ tr('每 {0} 秒', { 0: item.interval }) }}</span>
               <span v-if="item.no_resolve">no-resolve</span>
-              <span class="mono ellipsis">{{ item.url }}</span>
             </p>
           </div>
           <div class="vp-actions">
@@ -1842,7 +1833,7 @@ onMounted(() => {
             />
             <button
               type="button"
-              class="icon-btn sm"
+              class="icon-btn sm vp-hover"
               :title="tr('编辑规则集')"
               :aria-label="tr('编辑规则集 {0}', { 0: item.name })"
               data-testid="edit-visual-rule-provider"
@@ -1852,7 +1843,7 @@ onMounted(() => {
             </button>
             <button
               type="button"
-              class="icon-btn sm danger-text"
+              class="icon-btn sm danger-text vp-hover"
               :title="tr('删除规则集')"
               :aria-label="tr('删除规则集 {0}', { 0: item.name })"
               data-testid="delete-visual-rule-provider"
@@ -1878,7 +1869,6 @@ onMounted(() => {
               <span>{{ tr('每 {0} 秒', { 0: item.interval }) }}</span>
               <span v-if="item.filter">{{ tr('筛选：{0}', { 0: item.filter }) }}</span>
               <span v-if="item.health_check_enable">{{ tr('健康检查') }}</span>
-              <span class="mono ellipsis">{{ item.url }}</span>
             </p>
           </div>
           <div class="vp-actions">
@@ -1890,7 +1880,7 @@ onMounted(() => {
             />
             <button
               type="button"
-              class="icon-btn sm"
+              class="icon-btn sm vp-hover"
               :title="tr('编辑代理集')"
               :aria-label="tr('编辑代理集 {0}', { 0: item.name })"
               data-testid="edit-visual-proxy-provider"
@@ -1900,7 +1890,7 @@ onMounted(() => {
             </button>
             <button
               type="button"
-              class="icon-btn sm danger-text"
+              class="icon-btn sm danger-text vp-hover"
               :title="tr('删除代理集')"
               :aria-label="tr('删除代理集 {0}', { 0: item.name })"
               data-testid="delete-visual-proxy-provider"
@@ -1930,6 +1920,7 @@ onMounted(() => {
           <Icon name="sliders" :size="16" />
         </button>
         <button
+          v-if="missingFiles.length || geoBusy"
           type="button"
           class="btn ghost sm res-geo-action"
           :disabled="downloadBlocked"
@@ -2398,7 +2389,6 @@ onMounted(() => {
       wide
       detent="tall"
       :title="tr('精选规则包')"
-      :subtitle="tr('内置透明开源规则集清单，勾选路由策略即可一键生效，订阅更新后自动保留')"
       @close="curatedPacksOpen = false"
     >
       <div class="vp-modal-body" data-testid="curated-packs-modal">
@@ -2440,14 +2430,14 @@ onMounted(() => {
               <button
                 v-if="!isPackInstalled(pack.id) || packInstalledPolicy(pack.id) !== (curatedPackPolicies[pack.id] || resolvePackInitialPolicy(pack))"
                 type="button"
-                class="btn primary sm"
+                class="btn sm"
                 :disabled="Boolean(curatedPackBusy[pack.id])"
                 :aria-busy="curatedPackBusy[pack.id] || undefined"
                 :data-testid="`apply-curated-pack-${pack.id}`"
                 @click="applyCuratedPack(pack, true)"
               >
                 <span v-if="curatedPackBusy[pack.id]" class="spinner xs" aria-hidden="true" />
-                {{ isPackInstalled(pack.id) ? tr('更新策略') : tr('一键启用') }}
+                {{ isPackInstalled(pack.id) ? tr('更新策略') : tr('启用') }}
               </button>
               <button
                 v-if="isPackInstalled(pack.id)"
@@ -2549,37 +2539,45 @@ onMounted(() => {
             />
           </div>
         </div>
-        <div class="vp-form-grid">
-          <label class="field">
-            <span class="small muted">{{ tr('更新间隔（秒）') }}</span>
-            <input
-              v-model.number="ruleProviderDraft.interval"
-              type="number"
-              min="60"
-              step="60"
-              class="input mono"
-              data-testid="vrp-interval"
-            />
-          </label>
-          <label class="field">
-            <span class="small muted">{{ tr('备注（可选）') }}</span>
-            <input
-              v-model="ruleProviderDraft.note"
-              type="text"
-              class="input"
-              :placeholder="tr('用途说明')"
-              data-testid="vrp-note"
-            />
-          </label>
-        </div>
-        <div v-if="ruleProviderDraft.behavior !== 'domain'" class="vp-toggle-row">
-          <span class="small">{{ tr('跳过 DNS 解析（no-resolve）') }}</span>
-          <Toggle
-            v-model="ruleProviderDraft.no_resolve"
-            :label="tr('跳过 DNS 解析')"
-            data-testid="vrp-no-resolve"
-          />
-        </div>
+        <details class="vp-more" :open="ruleProviderMoreOpen" data-testid="vrp-more" @toggle="ruleProviderMoreOpen = ($event.target as HTMLDetailsElement).open">
+          <summary class="vp-more-summary small">
+            <Icon name="chevron-right" :size="14" class="vp-more-chevron" />
+            {{ tr('高级选项') }}
+          </summary>
+          <div class="vp-more-body">
+            <div class="vp-form-grid">
+              <label class="field">
+                <span class="small muted">{{ tr('更新间隔（秒）') }}</span>
+                <input
+                  v-model.number="ruleProviderDraft.interval"
+                  type="number"
+                  min="60"
+                  step="60"
+                  class="input mono"
+                  data-testid="vrp-interval"
+                />
+              </label>
+              <label class="field">
+                <span class="small muted">{{ tr('备注（可选）') }}</span>
+                <input
+                  v-model="ruleProviderDraft.note"
+                  type="text"
+                  class="input"
+                  :placeholder="tr('用途说明')"
+                  data-testid="vrp-note"
+                />
+              </label>
+            </div>
+            <div v-if="ruleProviderDraft.behavior !== 'domain'" class="vp-toggle-row">
+              <span class="small">{{ tr('跳过 DNS 解析（no-resolve）') }}</span>
+              <Toggle
+                v-model="ruleProviderDraft.no_resolve"
+                :label="tr('跳过 DNS 解析')"
+                data-testid="vrp-no-resolve"
+              />
+            </div>
+          </div>
+        </details>
         <p v-if="ruleProviderFormError" class="field-error small" role="alert" data-testid="visual-provider-form-error">
           {{ ruleProviderFormError }}
         </p>
@@ -2609,32 +2607,19 @@ onMounted(() => {
       @close="proxyProviderModalOpen = false"
     >
       <form id="visual-proxy-provider-form" novalidate class="vp-form" data-testid="visual-proxy-provider-modal" @submit.prevent="saveProxyProviderForm">
-        <div class="vp-form-grid">
-          <label class="field">
-            <span class="small muted">{{ tr('代理集名称') }}</span>
-            <input
-              v-model="proxyProviderDraft.name"
-              type="text"
-              class="input"
-              :placeholder="tr('例如：backup-airport')"
-              spellcheck="false"
-              autocomplete="off"
-              data-testid="vpp-name"
-              @input="proxyProviderFormError = null"
-            />
-          </label>
-          <label class="field">
-            <span class="small muted">{{ tr('更新间隔（秒）') }}</span>
-            <input
-              v-model.number="proxyProviderDraft.interval"
-              type="number"
-              min="60"
-              step="60"
-              class="input mono"
-              data-testid="vpp-interval"
-            />
-          </label>
-        </div>
+        <label class="field">
+          <span class="small muted">{{ tr('代理集名称') }}</span>
+          <input
+            v-model="proxyProviderDraft.name"
+            type="text"
+            class="input"
+            :placeholder="tr('例如：backup-airport')"
+            spellcheck="false"
+            autocomplete="off"
+            data-testid="vpp-name"
+            @input="proxyProviderFormError = null"
+          />
+        </label>
         <label class="field">
           <span class="small muted">{{ tr('远程代理集订阅 URL') }}</span>
           <input
@@ -2648,101 +2633,120 @@ onMounted(() => {
             @input="proxyProviderFormError = null"
           />
         </label>
-        <div class="vp-toggle-row">
-          <span class="small">{{ tr('启用健康检查') }}</span>
-          <Toggle
-            v-model="proxyProviderDraft.health_check_enable"
-            :label="tr('启用健康检查')"
-            data-testid="vpp-hc-enable"
-          />
-        </div>
-        <div v-if="proxyProviderDraft.health_check_enable" class="vp-form-grid">
-          <label class="field">
-            <span class="small muted">{{ tr('健康检查 URL') }}</span>
-            <input
-              v-model="proxyProviderDraft.health_check_url"
-              type="url"
-              class="input mono"
-              placeholder="https://www.gstatic.com/generate_204"
-              spellcheck="false"
-              data-testid="vpp-hc-url"
-              @input="proxyProviderFormError = null"
-            />
-          </label>
-          <label class="field">
-            <span class="small muted">{{ tr('检查间隔（秒）') }}</span>
-            <input
-              v-model.number="proxyProviderDraft.health_check_interval"
-              type="number"
-              min="30"
-              step="30"
-              class="input mono"
-              data-testid="vpp-hc-interval"
-            />
-          </label>
-        </div>
-        <div class="vp-form-grid">
-          <label class="field">
-            <span class="small muted">{{ tr('包含过滤词（正则，可选）') }}</span>
-            <input
-              v-model="proxyProviderDraft.filter"
-              type="text"
-              class="input mono"
-              placeholder="HK|SG|JP"
-              spellcheck="false"
-              data-testid="vpp-filter"
-            />
-          </label>
-          <label class="field">
-            <span class="small muted">{{ tr('排除过滤词（正则，可选）') }}</span>
-            <input
-              v-model="proxyProviderDraft.exclude_filter"
-              type="text"
-              class="input mono"
-              placeholder="剩余流量|到期"
-              spellcheck="false"
-              data-testid="vpp-exclude-filter"
-            />
-          </label>
-        </div>
-        <div class="vp-form-grid">
-          <label class="field">
-            <span class="small muted">{{ tr('节点名前缀（可选）') }}</span>
-            <input
-              v-model="proxyProviderDraft.override_prefix"
-              type="text"
-              class="input"
-              :placeholder="tr('例如：[备用] ')"
-              data-testid="vpp-prefix"
-            />
-          </label>
-          <label class="field">
-            <span class="small muted">{{ tr('备注（可选）') }}</span>
-            <input
-              v-model="proxyProviderDraft.note"
-              type="text"
-              class="input"
-              :placeholder="tr('用途说明')"
-              data-testid="vpp-note"
-            />
-          </label>
-        </div>
-        <div v-if="manualGroupOptions.length" class="field">
-          <span class="small muted">{{ tr('注入到策略组（留空则注入默认手动策略组）') }}</span>
-          <div class="vp-group-chips">
-            <button
-              v-for="group in manualGroupOptions"
-              :key="group.name"
-              type="button"
-              class="chip-btn"
-              :class="{ active: proxyProviderDraft.target_groups.includes(group.name) }"
-              :aria-pressed="proxyProviderDraft.target_groups.includes(group.name)"
-              @click="toggleProxyTargetGroup(group.name)"
-            >
-              {{ group.name }}
-            </button>
+        <details class="vp-more" :open="proxyProviderMoreOpen" data-testid="vpp-more" @toggle="proxyProviderMoreOpen = ($event.target as HTMLDetailsElement).open">
+          <summary class="vp-more-summary small">
+            <Icon name="chevron-right" :size="14" class="vp-more-chevron" />
+            {{ tr('高级选项') }}
+          </summary>
+          <div class="vp-more-body">
+            <label class="field">
+              <span class="small muted">{{ tr('更新间隔（秒）') }}</span>
+              <input
+                v-model.number="proxyProviderDraft.interval"
+                type="number"
+                min="60"
+                step="60"
+                class="input mono"
+                data-testid="vpp-interval"
+              />
+            </label>
+            <div class="vp-toggle-row">
+              <span class="small">{{ tr('启用健康检查') }}</span>
+              <Toggle
+                v-model="proxyProviderDraft.health_check_enable"
+                :label="tr('启用健康检查')"
+                data-testid="vpp-hc-enable"
+              />
+            </div>
+            <div v-if="proxyProviderDraft.health_check_enable" class="vp-form-grid">
+              <label class="field">
+                <span class="small muted">{{ tr('健康检查 URL') }}</span>
+                <input
+                  v-model="proxyProviderDraft.health_check_url"
+                  type="url"
+                  class="input mono"
+                  placeholder="https://www.gstatic.com/generate_204"
+                  spellcheck="false"
+                  data-testid="vpp-hc-url"
+                  @input="proxyProviderFormError = null"
+                />
+              </label>
+              <label class="field">
+                <span class="small muted">{{ tr('检查间隔（秒）') }}</span>
+                <input
+                  v-model.number="proxyProviderDraft.health_check_interval"
+                  type="number"
+                  min="30"
+                  step="30"
+                  class="input mono"
+                  data-testid="vpp-hc-interval"
+                />
+              </label>
+            </div>
+            <div class="vp-form-grid">
+              <label class="field">
+                <span class="small muted">{{ tr('包含过滤词（正则，可选）') }}</span>
+                <input
+                  v-model="proxyProviderDraft.filter"
+                  type="text"
+                  class="input mono"
+                  placeholder="HK|SG|JP"
+                  spellcheck="false"
+                  data-testid="vpp-filter"
+                />
+              </label>
+              <label class="field">
+                <span class="small muted">{{ tr('排除过滤词（正则，可选）') }}</span>
+                <input
+                  v-model="proxyProviderDraft.exclude_filter"
+                  type="text"
+                  class="input mono"
+                  placeholder="剩余流量|到期"
+                  spellcheck="false"
+                  data-testid="vpp-exclude-filter"
+                />
+              </label>
+            </div>
+            <div class="vp-form-grid">
+              <label class="field">
+                <span class="small muted">{{ tr('节点名前缀（可选）') }}</span>
+                <input
+                  v-model="proxyProviderDraft.override_prefix"
+                  type="text"
+                  class="input"
+                  :placeholder="tr('例如：[备用] ')"
+                  data-testid="vpp-prefix"
+                />
+              </label>
+              <label class="field">
+                <span class="small muted">{{ tr('备注（可选）') }}</span>
+                <input
+                  v-model="proxyProviderDraft.note"
+                  type="text"
+                  class="input"
+                  :placeholder="tr('用途说明')"
+                  data-testid="vpp-note"
+                />
+              </label>
+            </div>
+            <div v-if="manualGroupOptions.length" class="field">
+              <span class="small muted">{{ tr('注入到策略组（留空则注入默认手动策略组）') }}</span>
+              <div class="vp-group-chips">
+                <button
+                  v-for="group in manualGroupOptions"
+                  :key="group.name"
+                  type="button"
+                  class="chip-btn"
+                  :class="{ active: proxyProviderDraft.target_groups.includes(group.name) }"
+                  :aria-pressed="proxyProviderDraft.target_groups.includes(group.name)"
+                  @click="toggleProxyTargetGroup(group.name)"
+                >
+                  {{ group.name }}
+                </button>
           </div>
         </div>
+          </div>
+        </details>
         <p v-if="proxyProviderFormError" class="field-error small" role="alert" data-testid="visual-provider-form-error">
           {{ proxyProviderFormError }}
         </p>
@@ -2773,15 +2777,6 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.res-head-action {
-  color: var(--text-2);
-  font-weight: 550;
-}
-
-.res-head-action:hover:not(:disabled) {
-  color: var(--text);
-}
-
 .res-geo-action {
   color: var(--text-2);
 }
@@ -2817,10 +2812,6 @@ onMounted(() => {
   align-items: center;
   gap: 2px;
   flex: none;
-}
-
-.vp-empty-hint {
-  margin: 8px 0 6px;
 }
 
 .vp-list,
@@ -2928,6 +2919,39 @@ onMounted(() => {
   flex-direction: column;
   gap: 5px;
   min-width: 0;
+}
+
+.vp-more-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--control-h);
+  color: var(--text-2);
+  cursor: pointer;
+  list-style: none;
+}
+
+.vp-more-summary::-webkit-details-marker {
+  display: none;
+}
+
+.compact .vp-more-summary {
+  min-height: var(--touch-min);
+}
+
+.vp-more-chevron {
+  transition: transform var(--dur-fast) var(--ease);
+}
+
+.vp-more[open] .vp-more-chevron {
+  transform: rotate(90deg);
+}
+
+.vp-more-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 8px;
 }
 
 .vp-manual-policy {

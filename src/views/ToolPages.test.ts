@@ -58,7 +58,7 @@ async function mountPage(view: Component, options: { connected?: boolean; os?: s
 const PAGES: { name: string; view: Component; title: string; os?: string; menu: boolean }[] = [
   { name: 'connections', view: ConnectionsView, title: '连接', menu: true },
   { name: 'rules', view: RulesView, title: '规则', menu: true },
-  { name: 'resources', view: ResourcesView, title: '资源', menu: false },
+  { name: 'resources', view: ResourcesView, title: '资源', menu: true },
   { name: 'logs', view: LogsView, title: '日志', menu: true },
   { name: 'apps', view: AppsView, title: '应用访问控制', os: 'android', menu: true },
 ]
@@ -148,14 +148,14 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
   it('keeps mobile ConnectionsView toolbar to one filter group + filter sheet and desktop table full-width fluid', async () => {
     const mobile = await mountPage(ConnectionsView, { connected: true, compact: true })
     const toolbar = mobile.wrapper.get('.page-toolbar')
-    expect(toolbar.findAll('[role="radiogroup"]')).toHaveLength(2)
-    expect(toolbar.findAll('[data-testid="connection-scope"] [role="radiogroup"]')).toHaveLength(2)
+    expect(toolbar.findAll('[role="radiogroup"]')).toHaveLength(1)
+    expect(toolbar.findAll('[data-testid="connection-scope"] [role="radiogroup"]')).toHaveLength(1)
     expect(toolbar.find('.conn-sort, [data-testid="connection-sort"]').exists()).toBe(false)
     expect(toolbar.find('[data-testid="toggle-conn-filters"]').exists()).toBe(true)
     await toolbar.get('[data-testid="toggle-conn-filters"]').trigger('click')
     await flushPromises()
     expect(document.body.querySelector('[data-testid="conn-filter-drawer"] [data-testid="connection-view-mode"]')).not.toBeNull()
-    expect(document.body.querySelector('[data-testid="conn-filter-drawer"] [data-testid="connection-route-filter"]')).toBeNull()
+    expect(document.body.querySelector('[data-testid="conn-filter-drawer"] [data-testid="connection-route-filter"]')).not.toBeNull()
 
     const desktop = await mountPage(ConnectionsView, { connected: true, compact: false })
     expect(desktop.wrapper.find('.conn-table th.col-host').exists()).toBe(true)
@@ -303,19 +303,25 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
   it.each([
     ['desktop', false],
     ['phone', true],
-  ])('exposes the kernel output level directly in the toolbar on %s and leaves the view filter alone (R6)', async (_label, compact) => {
+  ])('keeps the kernel output level in the ··· menu on %s and leaves the view filter alone (R6)', async (_label, compact) => {
     const { wrapper, store } = await mountPage(LogsView, { connected: true, compact })
     await wrapper.get('.log-level-filter [data-value="info"]').trigger('click')
     const setLevel = vi.spyOn(store, 'setRuntimeLogLevel')
-    const select = wrapper.get('[data-testid="runtime-log-level-select"]')
-    expect(select.text()).toContain('信息')
-    await select.trigger('click')
-    await flushPromises()
-    document.body.querySelector<HTMLElement>('[data-option-value="warning"]')!.click()
+    const openLevels = async () => {
+      await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+      await flushPromises()
+      const entry = document.body.querySelector<HTMLElement>('[data-testid="runtime-log-level-select"]')!
+      const label = entry.textContent
+      entry.click()
+      await flushPromises()
+      return label
+    }
+    expect(await openLevels()).toContain('信息')
+    document.body.querySelector<HTMLElement>('[data-testid="runtime-log-level-warning"]')!.click()
     await settle(400)
     expect(setLevel).toHaveBeenCalledWith('warning')
     expect(wrapper.get('.log-level-filter [data-value="info"]').classes()).toContain('active')
-    expect(wrapper.get('[data-testid="runtime-log-level-select"]').text()).toContain('警告')
+    expect(await openLevels()).toContain('警告')
   })
 
   it('shows rule types, policies and log levels as text and colors only warnings and errors', async () => {
@@ -387,6 +393,63 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
   })
 })
 
+describe('low-frequency actions stay reachable from one menu (R6)', () => {
+  const menuIds = () => [...document.body.querySelectorAll<HTMLElement>('[role="menu"] [data-testid]')].map((item) => item.dataset.testid!).filter((id) => id !== 'menu-info')
+  const openMenu = async (wrapper: VueWrapper, trigger: string) => {
+    await wrapper.get(`[data-testid="${trigger}"]`).trigger('click')
+    await flushPromises()
+    return menuIds()
+  }
+
+  it.each([['desktop', false], ['phone', true]])('rules offer routing rules first and re-enable a disabled rule in place on %s', async (_label, compact) => {
+    const { wrapper, store } = await mountPage(RulesView, { connected: true, compact })
+    await settle(100)
+    const { rules } = await store.backend.rules()
+    await store.backend.setRuleDisabled(rules[0]!.key!, true)
+    expect((await openMenu(wrapper, 'page-toolbar-more'))[0]).toBe('open-visual-rules')
+    document.body.querySelector<HTMLElement>('[data-testid="refresh-rules"]')!.click()
+    await settle(300)
+    const row = wrapper.get('[data-rule-disabled="true"]')
+    expect(row.get('[data-testid="rule-off-tag"]').text()).toBe('已禁用')
+    // Unlike the other row actions, this one never waits for a hover.
+    expect(row.get('[data-testid="rule-toggle"]').classes()).toContain('pinned')
+    expect(await openMenu(wrapper, 'page-toolbar-more')).toEqual(expect.arrayContaining(['open-visual-rules', 'rule-restore-all-disabled', 'refresh-rules']))
+  })
+
+  it.each([['desktop', false], ['phone', true]])('resources keep one update, one add menu and one ··· menu on %s', async (_label, compact) => {
+    const { wrapper } = await mountPage(ResourcesView, { connected: true, compact })
+    expect(wrapper.findAll('[data-testid="update-all-resources"]')).toHaveLength(1)
+    expect(wrapper.find('[data-testid="visual-providers-card"]').exists()).toBe(false)
+    expect(await openMenu(wrapper, 'add-resource')).toEqual(['add-visual-rule-provider', 'add-visual-proxy-provider', 'open-curated-packs'])
+    await wrapper.get('[data-testid="add-resource"]').trigger('click')
+    await settle(50)
+    expect(await openMenu(wrapper, 'page-toolbar-more')).toEqual(
+      expect.arrayContaining(['refresh-providers', 'healthcheck-all-proxy', 'update-all-proxy', 'update-all-rule', 'update-all-geo']),
+    )
+  })
+
+  it('shows row actions without hover on touch screens', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/styles/views/tools.css'), 'utf8')
+    const hidden = css.match(/@media not all and \(hover: none\) \{([\s\S]*?)\n\}/)?.[1] ?? ''
+    for (const action of ['.rule-copy', '.provider-actions', '.vp-hover']) expect(hidden, action).toContain(action)
+    expect(hidden).toContain('.rule-toggle:not(.pinned)')
+    expect(hidden).toContain(':focus-within')
+  })
+
+  it('labels only warnings and errors, while every row still names its level to screen readers', async () => {
+    const { wrapper, store } = await mountPage(LogsView, { connected: true })
+    store.stop()
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      logs: (['debug', 'info', 'warning', 'error'] as const).map((level, i) => ({ level, message: `line ${level}`, time_ms: 1000 + i })),
+    }
+    await flushPromises()
+    const visible = wrapper.findAll('.log-line').map((line) => line.findAll('.log-level').some((el) => !el.classes('sr-only')))
+    expect(visible).toEqual([false, false, true, true])
+    expect(wrapper.findAll('.log-line')[0]!.find('.sr-only').exists()).toBe(true)
+  })
+})
+
 describe('Clash keywords keep their config spelling (R3)', () => {
   const RULES = [
     { kind: 'DomainSuffix', payload: 'kernel.com' },
@@ -430,6 +493,7 @@ describe('Clash keywords keep their config spelling (R3)', () => {
       }
       await search.setValue('')
 
+      await wrapper.get('[data-testid="toggle-rule-filters"]').trigger('click')
       await wrapper.get('[data-testid="rule-kind-filter"]').trigger('click')
       await flushPromises()
       const options = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')]
@@ -439,6 +503,14 @@ describe('Clash keywords keep their config spelling (R3)', () => {
       options.find((el) => el.dataset.optionValue === 'DOMAIN-SUFFIX')!.click()
       await flushPromises()
       expect(payloads(wrapper)).toEqual(['kernel.com', 'config.com'])
+
+      // A closed panel still names the active filter and lets it go in one tap.
+      await wrapper.get('[data-testid="toggle-rule-filters"]').trigger('click')
+      expect(wrapper.find('[data-testid="rule-filter-panel"]').exists()).toBe(false)
+      const chips = wrapper.get('[data-testid="rule-active-chips"]')
+      expect(chips.text()).toContain('DOMAIN-SUFFIX')
+      await chips.get('[data-testid^="rule-active-chip-"]').trigger('click')
+      expect(tags(wrapper)).toHaveLength(RULES.length)
     })
   }
 
@@ -488,6 +560,7 @@ describe('Clash keywords keep their config spelling (R3)', () => {
   })
 
   it('connections table stacks the rule type over its content and keeps both reachable on hover', async () => {
+    localStorage.setItem('billow:conn-visible-cols', JSON.stringify({ rule: true }))
     const { wrapper, store, backend } = await mountPage(ConnectionsView, { connected: true })
     const base = store.snapshot.value.connections[0]!
     const rows = [
@@ -515,6 +588,7 @@ describe('Clash keywords keep their config spelling (R3)', () => {
 
   for (const compact of [false, true]) {
     it(`connections show and copy config syntax but export raw values (${compact ? 'phone' : 'desktop'})`, async () => {
+      localStorage.setItem('billow:conn-visible-cols', JSON.stringify({ rule: true }))
       const { wrapper, store, backend } = await mountPage(ConnectionsView, { connected: true, compact })
       const row = { ...store.snapshot.value.connections[0]!, id: 'v6', rule: 'IPCIDR', rule_payload: '2001:db8::/32' }
       const origin = backend.state.bind(backend)
