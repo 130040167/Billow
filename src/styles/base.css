@@ -3040,7 +3040,7 @@ html.compact[data-keyboard] .modal-foot {
   z-index: 160;
   min-width: 204px;
   max-width: min(280px, calc(100vw - 20px));
-  max-height: var(--menu-max-h, min(520px, calc(100dvh - 20px)));
+  max-height: var(--menu-max-h, min(700px, calc(100dvh - 20px)));
   transform-origin: top left;
 }
 .menu button {
@@ -3055,9 +3055,6 @@ html.compact[data-keyboard] .modal-foot {
   font-size: var(--type-footnote);
   line-height: 1.35;
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
-}
-.compact .menu.context-menu {
-  max-height: var(--menu-max-h, min(660px, calc(100dvh - 20px)));
 }
 .compact .menu button {
   min-height: var(--touch-min);

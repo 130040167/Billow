@@ -142,7 +142,7 @@ function clampToViewport() {
   const vw = window.innerWidth || 1024
   const vh = window.innerHeight || 768
   const pad = 10
-  const capH = Math.max(160, Math.min(520, vh - pad * 2))
+  const capH = Math.max(160, Math.min(700, vh - pad * 2))
   let left = props.x
   let top = props.y
   if (rect.width > 0 && left + rect.width > vw - pad) {
@@ -152,14 +152,11 @@ function clampToViewport() {
   let availableH = capH
   if (effectiveH > 0 && top + effectiveH > vh - pad) {
     const roomAbove = Math.max(0, props.y - pad)
-    const roomBelow = Math.max(0, vh - pad - props.y)
     if (roomAbove >= effectiveH) {
       top = props.y - effectiveH
       availableH = Math.min(capH, roomAbove)
-    } else if (roomAbove > roomBelow) {
-      top = pad
-      availableH = Math.max(160, Math.min(capH, roomAbove))
     } else {
+      // Fits on neither side of the pointer: slide up only as far as the full menu needs.
       top = Math.max(pad, vh - pad - effectiveH)
       availableH = Math.max(160, Math.min(capH, vh - pad - top))
     }

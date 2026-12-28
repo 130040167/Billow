@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, nextTick, ref } from 'vue'
 import { applyLocale } from '../lib/i18n'
 import ContextMenu from './ContextMenu.vue'
@@ -541,6 +541,23 @@ describe('menu info block', () => {
 })
 
 describe('ContextMenu', () => {
+  it('slides a long menu up to show every item when it fits on neither side of the pointer', async () => {
+    const size = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 204, 672))
+    const original = window.innerHeight
+    Object.defineProperty(window, 'innerHeight', { value: 844, configurable: true, writable: true })
+    const wrapper = mount(ContextMenu, { attachTo: document.body, props: { x: 40, y: 430, items } })
+    try {
+      await settle()
+      const style = document.body.querySelector<HTMLElement>('[data-testid="context-menu"]')!.style
+      expect(style.top).toBe('162px')
+      expect(Number.parseInt(style.getPropertyValue('--menu-max-h'))).toBeGreaterThanOrEqual(672)
+    } finally {
+      wrapper.unmount()
+      size.mockRestore()
+      Object.defineProperty(window, 'innerHeight', { value: original, configurable: true, writable: true })
+    }
+  })
+
   it('restores focus on Escape, exposes aria-describedby for disabled items, and updates default label on locale switch', async () => {
     applyLocale('en')
     const trigger = document.createElement('button')
