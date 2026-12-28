@@ -561,6 +561,8 @@ fn traffic_rpcs_share_the_app_contract_and_restores_apply_the_switches() {
     // So does a pulled revision on another machine.
     let other = tempfile::tempdir().unwrap();
     let (_other_guard, other_addr) = start_panel(other.path(), &[]);
+    rpc(other_addr, "set_traffic_insights", serde_json::json!({"enabled":false}));
+    rpc(other_addr, "set_traffic_history", serde_json::json!({"enabled":false}));
     rpc(other_addr, "set_webdav_settings", account);
     assert_eq!(rpc(other_addr, "traffic_detail", detail_args.clone())["enabled"], false);
     let pulled = rpc(other_addr, "trigger_webdav_sync", Value::Null);
@@ -602,6 +604,8 @@ fn resolving_a_sync_conflict_applies_the_traffic_switches_at_once() {
         // Local data that was never synced makes the first cycle stop at a conflict.
         let dir = tempfile::tempdir().unwrap();
         let (_guard, addr) = start_panel(dir.path(), &[]);
+        rpc(addr, "set_traffic_insights", serde_json::json!({"enabled":false}));
+        rpc(addr, "set_traffic_history", serde_json::json!({"enabled":false}));
         rpc(addr, "import_custom_nodes", serde_json::json!({"raw":"trojan://secret@example.com:443#Local"}));
         rpc(addr, "set_webdav_settings", account.clone());
         let paused = rpc(addr, "trigger_webdav_sync", Value::Null);
