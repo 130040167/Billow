@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, defineComponent, h, nextTick, ref, watch } from 'vue'
 import { parseHttpUrl } from '../lib/httpUrl'
 import { formatRelative, hostOf } from '../lib/format'
 import { tr } from '../lib/i18n'
@@ -24,11 +24,15 @@ import YamlEditor from './YamlEditor.vue'
 
 const REORDER_MIME = 'application/x-billow-reorder'
 
-const props = defineProps<{
-  open: boolean
-  profileId?: string | null
-  compact?: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    open?: boolean
+    profileId?: string | null
+    compact?: boolean
+    embedded?: boolean
+  }>(),
+  { open: true, embedded: false },
+)
 
 const emit = defineEmits<{
   close: []
@@ -113,6 +117,7 @@ const editorError = ref<string | null>(null)
 /** Unfolded from the start only when it already holds a value of its own. */
 const advancedOpen = ref(false)
 const discardOpen = ref(false)
+let pendingLeave: (() => void) | null = null
 const deleting = ref<OverrideItemView | null>(null)
 const openMenuId = ref<string | null>(null)
 
@@ -214,12 +219,13 @@ function resetTargetProfile() {
 }
 
 watch(
-  () => [props.open, props.profileId] as const,
-  ([open]) => {
+  () => props.open,
+  (open) => {
     if (!open) {
       ++previewSeq
       ++fullPreviewSeq
       discardOpen.value = false
+      pendingLeave = null
       deleting.value = null
       openMenuId.value = null
       draggingId.value = null
@@ -244,6 +250,18 @@ watch(
     resetTargetProfile()
   },
   { immediate: true },
+)
+
+watch(
+  () => props.profileId,
+  (nextId) => {
+    if (!props.open) return
+    if (nextId && profiles.value.some((p) => p.id === nextId)) {
+      selectedProfileId.value = nextId
+    } else if (!selectedProfileId.value) {
+      resetTargetProfile()
+    }
+  },
 )
 
 watch(profiles, (list) => {
@@ -320,6 +338,7 @@ function chooseSource(next: OverrideSourceKind) {
 
 function cancelEdit() {
   if (isEditorDirty.value) {
+    pendingLeave = null
     discardOpen.value = true
     return
   }
@@ -327,9 +346,25 @@ function cancelEdit() {
   editorError.value = null
 }
 
+function cancelDiscard() {
+  discardOpen.value = false
+  pendingLeave = null
+}
+
+function requestLeave(onProceed: () => void): boolean {
+  if (store.busy['overrideLibrary:save']) return false
+  if (isEditorDirty.value) {
+    pendingLeave = onProceed
+    discardOpen.value = true
+    return false
+  }
+  return true
+}
+
 function beforeClose(): boolean {
   if (store.busy['overrideLibrary:save']) return false
   if (isEditorDirty.value) {
+    pendingLeave = null
     discardOpen.value = true
     return false
   }
@@ -337,11 +372,49 @@ function beforeClose(): boolean {
 }
 
 async function confirmDiscard() {
+  const next = pendingLeave
+  pendingLeave = null
   discardOpen.value = false
   editing.value = null
   editorError.value = null
   await nextTick()
+  next?.()
 }
+
+defineExpose({
+  isDirty: isEditorDirty,
+  requestLeave,
+})
+
+const PanelShell = defineComponent({
+  setup(_, { slots }) {
+    return () => {
+      if (props.embedded) {
+        if (!props.open) return null
+        return h('section', { class: 'card ov-workspace', 'data-testid': 'override-library-workspace' }, [
+          editing.value
+            ? h('div', { class: 'ov-embed-head' }, [
+                h('h2', { class: 'ov-embed-title' }, editing.value.id ? tr('编辑覆写条目') : tr('新建覆写条目')),
+              ])
+            : null,
+          slots.default?.(),
+          slots.footer ? h('footer', { class: 'ov-embed-footer' }, slots.footer()) : null,
+        ])
+      }
+      return h(
+        Modal,
+        {
+          open: props.open,
+          wide: true,
+          title: editing.value ? (editing.value.id ? tr('编辑覆写条目') : tr('新建覆写条目')) : tr('覆写库'),
+          beforeClose,
+          onClose: () => emit('close'),
+        },
+        slots,
+      )
+    }
+  },
+})
 
 function chooseDraftLanguage(next: OverrideLanguage) {
   const draft = editing.value
@@ -738,13 +811,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
 </script>
 
 <template>
-  <Modal
-    :open="open"
-    wide
-    :title="editing ? (editing.id ? tr('编辑覆写条目') : tr('新建覆写条目')) : tr('覆写库')"
-    :before-close="beforeClose"
-    @close="emit('close')"
-  >
+  <PanelShell>
     <div class="ov-lib" data-testid="override-library-modal">
       <!-- Editor Sub-view -->
       <form
@@ -1442,12 +1509,12 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
         {{ tr('保存') }}
       </button>
     </template>
-  </Modal>
+  </PanelShell>
 
-  <Modal :open="discardOpen" :title="tr('放弃未保存的修改？')" @close="discardOpen = false">
+  <Modal :open="discardOpen" :title="tr('放弃未保存的修改？')" @close="cancelDiscard">
     <p>{{ tr('关闭后，这次对覆写条目的编辑不会保存。') }}</p>
     <template #footer>
-      <button type="button" class="btn ghost" @click="discardOpen = false">{{ tr('继续编辑') }}</button>
+      <button type="button" class="btn ghost" @click="cancelDiscard">{{ tr('继续编辑') }}</button>
       <button type="button" class="btn danger" data-testid="discard-override-item" @click="confirmDiscard">{{ tr('放弃修改') }}</button>
     </template>
   </Modal>
@@ -1471,6 +1538,49 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
 </template>
 
 <style scoped>
+.ov-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.ov-embed-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ov-embed-title {
+  margin: 0;
+  font-size: var(--type-title-3);
+  font-weight: 640;
+}
+
+.ov-embed-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 12px;
+  padding-bottom: var(--ime-lift, 0px);
+  border-top: 1px solid var(--separator);
+  background: var(--card-bg);
+}
+
+.ov-workspace .ov-editor-box {
+  height: min(52vh, 460px);
+  min-height: 240px;
+}
+
+.ov-workspace .override-diff-lines {
+  max-height: min(46vh, 420px);
+}
+
 .ov-lib {
   display: flex;
   flex-direction: column;

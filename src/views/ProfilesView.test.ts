@@ -233,36 +233,38 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     await settle(1500)
   })
 
-  it('promotes update-all to the header alongside ··· and 添加, and separates warning counts from normal counts in ··· (R4)', async () => {
+  it('promotes update-all to the header alongside ··· and 添加, promotes 覆写 to a top-level tab, and keeps snapshots in ··· (R4)', async () => {
     const { wrapper, store } = await mountProfiles()
     expect(wrapper.findAll('.page-head .head-actions button').map((item) => item.attributes('data-testid'))).toEqual(['update-all-profiles', 'profiles-more-trigger', 'add-profile'])
     expect(wrapper.findAll('.page-head .btn.primary').map((item) => item.attributes('data-testid'))).toEqual(['add-profile'])
+    expect(wrapper.find('[data-testid="profiles-tab-subscriptions"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="profiles-tab-overrides"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="profiles-tab-custom"]').exists()).toBe(false)
     const more = wrapper.get('[data-testid="profiles-more-trigger"]')
 
-    // Enabled rules are only counted on their entry: the trigger is marked for problems alone.
-    const rule = { id: 'vr-1', enabled: true, scope: { kind: 'global' as const }, rule_type: 'DOMAIN-SUFFIX' as const, value: 'one.example', policy: 'DIRECT', no_resolve: false, note: '' }
-    const saveTask = store.saveVisualRules([rule])
-    await settle(250)
-    await saveTask
     expect(wrapper.find('[data-testid="profiles-more-badge"]').exists()).toBe(false)
     await more.trigger('click')
     await flushPromises()
     const entries = Array.from(document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')).map((el) => el.dataset.testid)
-    // Composites and QR scans live in 添加, not here as well.
-    expect(entries).toEqual(['open-override-library', 'open-visual-rules', 'open-snapshots'])
-    expect(document.querySelector('[data-testid="open-visual-rules"] .menu-badge')?.textContent).toBe('1')
-    expect(document.querySelector('[data-testid="open-visual-rules"] .menu-badge')?.classList.contains('warn')).toBe(false)
+    // Overrides live in the 覆写 tab, custom rules live in RulesView; ··· keeps low-frequency snapshots & retries.
+    expect(entries).toEqual(['open-snapshots'])
 
     document.querySelector<HTMLElement>('[data-testid="open-snapshots"]')!.click()
     await vi.dynamicImportSettled()
     await settle(200)
     expect(document.querySelector('[data-testid="snapshots-modal"]')).not.toBeNull()
 
-    // A rule that lost its policy group shows on the trigger, in its name and on the entry with warn styling (separate from normal count).
+    // An override needing confirmation marks the 覆写 tab with a quiet dot instead of hiding in ···.
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      override_library: [{ id: 'ov-warn', name: 'Remote JS', enabled: false, global: true, needs_script_confirmation: true }] as never,
+    }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="profiles-tab-overrides-dot"]').exists()).toBe(true)
+
+    // Visual rule warnings still surface the top warning banner and jump straight to Rules -> Custom Rules.
     store.snapshot.value = { ...store.snapshot.value, visual_rule_warnings: [{ rule_id: 'vr-1', policy: 'Gone', reason: '目标策略不存在' }] }
     await flushPromises()
-    expect(wrapper.get('[data-testid="profiles-more-badge"]').text()).toBe('1')
-    expect(more.attributes('aria-label')).toBe('更多操作，1 项需要处理')
     expect(wrapper.find('[data-testid="profiles-visual-rule-warnings"]').exists()).toBe(true)
   })
 
@@ -294,10 +296,11 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     }
     await flushPromises()
     const card = wrapper.get('[data-profile="p1"]')
-    // Two lines of text and the usage bar.
+    // Up to 3 lines of text and 1 usage bar: header, usage+expiry, updated+override link.
     expect(card.get('.profile-name').text()).toBe('星河云使用中')
     expect(card.get('.usage-text').text()).toMatch(/^86\.4 GB \/ 200 GB\s*\d{4}\/\d\d\/\d\d 到期$/)
-    expect(card.element.children).toHaveLength(2)
+    expect(card.element.children).toHaveLength(3)
+    expect(card.get('[data-testid="profile-override-count"]').text()).toBe('1 项覆写')
     expect(card.get('[role="progressbar"]').attributes('aria-valuetext')).toBe('剩余 114 GB')
     expect(card.find('.profile-kind').exists()).toBe(false)
 
@@ -481,7 +484,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(document.querySelector('[data-testid="override-library-modal"]')).not.toBeNull()
   })
 
-  it('compact header keeps the title, ··· and 添加 on one row, with update-all and tools in ···', async () => {
+  it('compact header keeps tabs, ··· and 添加 on one row, with update-all and snapshots in ···', async () => {
     vi.useFakeTimers()
     document.documentElement.classList.add('compact')
     const backend = createDemoBackend()
@@ -498,7 +501,9 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(add.text()).toBe('')
     expect(add.attributes('aria-label')).toBe('添加')
     expect(wrapper.findAll('.page-head .head-actions button').map((item) => item.attributes('data-testid'))).toEqual(['profiles-more-trigger', 'add-profile'])
-    // One button per card: everything else is in its menu.
+    expect(wrapper.find('[data-testid="profiles-tab-subscriptions"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="profiles-tab-overrides"]').exists()).toBe(true)
+    // One button per card (excluding optional override count link when bound): everything else is in its menu.
     expect(wrapper.findAll('[data-profile="p1"] button')).toHaveLength(1)
     await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
     await flushPromises()
@@ -508,8 +513,8 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(refreshAll).toHaveBeenCalledTimes(1)
     await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
     await flushPromises()
-    expect(document.querySelector('[data-testid="open-override-library"]')).not.toBeNull()
-    expect(document.querySelector('[data-testid="open-visual-rules"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="open-override-library"]')).toBeNull()
+    expect(document.querySelector('[data-testid="open-visual-rules"]')).toBeNull()
     expect(document.querySelector('[data-testid="open-snapshots"]')).not.toBeNull()
   })
 
@@ -633,11 +638,11 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
     expect(sharedCss).toMatch(/\.compact \.profiles \.page-head\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) auto;/)
     expect(sharedCss).toContain("grid-template-areas: 'title actions' 'toolbar toolbar'")
-    // The text mark alone identifies the active profile: no edge, tint or gradient.
+    // Active profile uses subtle accent border + faint accent tint, without gradient or shadow (R1, R6).
     expect(source).not.toContain('var(--hero-glow)')
     expect(sharedCss).not.toContain('var(--hero-glow)')
     expect(source).not.toMatch(/\.card\.profile\.current\s*\{/)
-    expect(sharedCss).toMatch(/\n\.profile\.current\s*\{\s*cursor: default;\s*\}/)
+    expect(sharedCss).toMatch(/\n\.profile\.current\s*\{[^}]*border-color:\s*var\(--accent-border\);[^}]*background:\s*var\(--accent-tint\);/)
     expect(sharedCss.match(/\.profile\.current\b/g)).toHaveLength(1)
     expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head \.head-actions \.btn\)\s*\{[^}]*min-width:\s*var\(--touch-min,\s*44px\);[^}]*min-height:\s*var\(--touch-min,\s*44px\);/)
     // Row actions wait for hover or keyboard focus, and stay visible where nothing can hover.
@@ -795,8 +800,7 @@ describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions,
   })
 
   it.each([
-    ['visual-rules', '[role="dialog"]'],
-    ['override-library', '[role="dialog"]'],
+    ['override-library', '[data-testid="override-library-workspace"]'],
     ['snapshots', '[data-testid="snapshots-modal"]'],
     ['custom-nodes', '[role="dialog"]'],
     ['composite', '[data-testid="composite-modal-form"]'],
@@ -815,6 +819,24 @@ describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions,
     await settle(200)
     expect(store.profilesActionRequest.value).toBeNull()
     expect(document.querySelector(selector)).not.toBeNull()
+  })
+
+  it('routes legacy visual-rules profilesActionRequest directly to Rules page custom tab (R4)', async () => {
+    vi.useFakeTimers()
+    const store = createStore(createDemoBackend())
+    store.start()
+    await settle(200)
+    store.openProfilesAction('visual-rules', 'p2')
+    const wrapper = mount(ProfilesView, { attachTo: document.body, global: { provide: { [STORE]: store } } })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+    expect(store.profilesActionRequest.value).toBeNull()
+    expect(store.page.value).toBe('rules')
+    expect(store.rulesActionRequest.value?.tab).toBe('custom')
+    expect(store.rulesActionRequest.value?.profileId).toBe('p2')
   })
 
   it('runs full override pipeline preview inside the inline override editor with stage switching and truncation notice', async () => {
@@ -1222,5 +1244,124 @@ describe('ProfilesView R4 & R8 upgrades: type filter, single-banner priority, WK
     const source = readFileSync(resolve(process.cwd(), 'src/views/ProfilesView.vue'), 'utf8')
     expect(source).toMatch(/\.pf-card\s*\{[^}]*border:\s*0;[^}]*background:\s*transparent;/)
     expect(source).not.toMatch(/\.profiles-clipboard-banner\s*\{[^}]*box-shadow:/)
+  })
+
+  it('hides the search bar for <= 4 healthy profiles, expands on `/` key, and shows automatically for 5+ profiles (R6)', async () => {
+    const { wrapper, store } = await mountProfiles()
+    expect(store.snapshot.value.profiles).toHaveLength(3)
+    expect(wrapper.find('[data-testid="profile-search"]').exists()).toBe(false)
+
+    // Pressing `/` expands and focuses the search bar
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }))
+    await flushPromises()
+    const input = wrapper.find<HTMLInputElement>('[data-testid="profile-search"]')
+    expect(input.exists()).toBe(true)
+    expect(document.activeElement).toBe(input.element)
+
+    // Blurring an empty search bar collapses it again
+    await input.trigger('blur')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="profile-search"]').exists()).toBe(false)
+
+    // Adding profiles past 4 shows search bar automatically
+    const base = store.snapshot.value
+    store.snapshot.value = {
+      ...base,
+      profiles: [
+        ...base.profiles,
+        { ...base.profiles[1]!, id: 'p4', name: 'Sub Four' },
+        { ...base.profiles[1]!, id: 'p5', name: 'Sub Five' },
+      ],
+    }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="profile-search"]').exists()).toBe(true)
+  })
+
+  it('renders fallback pseudo-node quota on the active profile card when HTTP header quota is absent (R6)', async () => {
+    const { wrapper, store } = await mountProfiles()
+    const base = store.snapshot.value
+    const active = base.profiles.find((p) => p.current)!
+    store.snapshot.value = {
+      ...base,
+      profiles: base.profiles.map((p) =>
+        p.id === active.id ? { ...p, used: null, total: null, expire: null } : p,
+      ),
+      node_catalog: [
+        {
+          name: '节点选择',
+          kind: 'manual',
+          group_type: 'select',
+          now: 'HK 01',
+          fixed: null,
+          pinnable: true,
+          sort: 'default',
+          icon: null,
+          hidden: false,
+          nodes: [
+            { name: '【VIP】170 GB | 200 GB', node_type: 'ss', delay_ms: null, failed: false, selected: false, tags: [] },
+            { name: '套餐到期：2030-06-15', node_type: 'ss', delay_ms: null, failed: false, selected: false, tags: [] },
+            { name: 'HK 01', node_type: 'ss', delay_ms: 42, failed: false, selected: true, tags: [] },
+          ],
+        },
+      ],
+    }
+    await flushPromises()
+
+    const card = wrapper.get(`[data-profile="${active.id}"]`)
+    const infoQuota = card.find('[data-testid="profile-info-quota"]')
+    expect(infoQuota.exists()).toBe(true)
+    expect(infoQuota.get('[role="progressbar"]').attributes('aria-valuenow')).toBe('85')
+    expect(infoQuota.text()).toContain('170 GB')
+    expect(infoQuota.text()).toContain('200 GB')
+    expect(infoQuota.get('[data-testid="profile-quota-low"]').text()).toBe('流量不足 · 已用 85%')
+  })
+
+  it('embeds OverrideLibraryModal in the 覆写 tab, jumps via card override count, and guards unsaved edits on tab switch & page leave (R4, R6)', async () => {
+    const { wrapper, store } = await mountProfiles()
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      override_library: [{ id: 'lib-1', name: 'DNS Override', enabled: true, global: false, source_kind: 'local', kind: 'yaml', content: '', url: '', user_agent: '', interval_hours: 0, updated_ms: 0, content_sha256: '', needs_script_confirmation: false, failure: null }] as never,
+      profiles: store.snapshot.value.profiles.map((p) => (p.id === 'p2' ? { ...p, override_ids: ['lib-1'] } : p)),
+    }
+    await flushPromises()
+
+    // Clicking the card override count jumps directly to 覆写 tab targeting p2
+    await wrapper.get('[data-profile="p2"] [data-testid="profile-override-count"]').trigger('click')
+    await vi.dynamicImportSettled()
+    await settle(100)
+    expect(wrapper.get('[data-testid="profiles-tab-overrides"]').attributes('aria-selected')).toBe('true')
+    expect(document.querySelector('[data-testid="override-library-workspace"]')).not.toBeNull()
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+
+    // Start creating an override and type a draft name -> dirty
+    document.querySelector<HTMLButtonElement>('[data-testid="add-local-override"]')!.click()
+    await flushPromises()
+    const nameInput = document.querySelector<HTMLInputElement>('[data-testid="override-item-name"]')!
+    nameInput.value = 'Unsaved Draft'
+    nameInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+
+    // Switching back to Subscriptions tab is intercepted by discard modal
+    await wrapper.get('[data-testid="profiles-tab-subscriptions"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="discard-override-item"]')).not.toBeNull()
+    expect(wrapper.get('[data-testid="profiles-tab-overrides"]').attributes('aria-selected')).toBe('true')
+
+    // Cancelling discard keeps user on 覆写 tab with draft intact
+    document.querySelector<HTMLButtonElement>('[role="dialog"] .modal-foot .btn.ghost')!.click()
+    await flushPromises()
+    expect(document.querySelector<HTMLInputElement>('[data-testid="override-item-name"]')?.value).toBe('Unsaved Draft')
+
+    // Navigating away via store.go('home') is also intercepted by store.registerLeaveGuard
+    store.page.value = 'profiles'
+    store.go('home')
+    await flushPromises()
+    expect(store.page.value).toBe('profiles')
+    expect(document.querySelector('[data-testid="discard-override-item"]')).not.toBeNull()
+
+    // Confirming discard completes navigation to home
+    document.querySelector<HTMLButtonElement>('[data-testid="discard-override-item"]')!.click()
+    await flushPromises()
+    expect(store.page.value).toBe('home')
   })
 })

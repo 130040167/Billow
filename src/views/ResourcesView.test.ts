@@ -536,7 +536,7 @@ describe('RulesView & LogsView R6 closures and VisualRulesModal frameless list',
     await flushPromises()
     expect(wrapper.find('[data-testid="rule-matcher-panel"]').exists()).toBe(true)
 
-    // Run rule match and click one-click "Create Visual Rule"
+    // Run rule match and click one-click "Create Visual Rule" -> switches directly to Custom Rules tab with prefill
     await wrapper.get('[data-testid="rule-match-target"]').setValue('api.openai.com')
     await wrapper.get('[data-testid="rule-match-form"]').trigger('submit')
     await vi.waitFor(() => {
@@ -544,10 +544,21 @@ describe('RulesView & LogsView R6 closures and VisualRulesModal frameless list',
     })
     await wrapper.get('[data-testid="rule-match-create-visual-rule"]').trigger('click')
     await vi.waitFor(() => {
+      expect(wrapper.get('[data-testid="rules-tab-custom"]').attributes('aria-selected')).toBe('true')
+      expect(document.querySelector('[data-testid="visual-rules-workspace"]')).not.toBeNull()
       expect(document.querySelector('[data-testid="visual-rule-form"]')).not.toBeNull()
     })
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
     expect(document.querySelector<HTMLInputElement>('[data-testid="visual-rule-value"]')?.value).toBe('api.openai.com')
     expect(document.querySelector('[data-testid="visual-rule-type"]')?.textContent).toContain('DOMAIN-SUFFIX')
+
+    // Attempting to switch back to Running Rules tab while form has prefilled value triggers dirty leave guard
+    await wrapper.get('[data-testid="rules-tab-running"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="discard-visual-rules"]')).not.toBeNull()
+    document.querySelector<HTMLButtonElement>('[data-testid="discard-visual-rules"]')!.click()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="rules-tab-running"]').attributes('aria-selected')).toBe('true')
 
     // Verify VisualRulesModal drops --table-frame border from .vr-list (R1)
     const { readFileSync } = await import('node:fs')
@@ -584,6 +595,46 @@ describe('RulesView & LogsView R6 closures and VisualRulesModal frameless list',
     expect(atomicSpy).toHaveBeenCalledTimes(1)
     expect(singleSpy).not.toHaveBeenCalled()
     expect(store.snapshot.value.connected).toBe(true)
+  })
+
+  it('RulesView offers unified Running/Custom tabs offline & online, consumes openRulesAction, and guards dirty edits on page leave (R4)', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    store.start()
+    await flushPromises()
+    expect(store.snapshot.value.kernel_running).toBe(false)
+
+    // Pre-stage an openRulesAction('custom') request (e.g. from Command Palette or ProfilesView) before RulesView mounts
+    store.openRulesAction('custom', { prefill: { rule_type: 'DOMAIN-SUFFIX', value: 'palette.example', policy: 'DIRECT' } })
+    const wrapper = mount(RulesView, {
+      attachTo: document.body,
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await vi.dynamicImportSettled()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="rules-tab-running"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="rules-tab-custom"]').attributes('aria-selected')).toBe('true')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="visual-rules-workspace"]')).not.toBeNull()
+      expect(document.querySelector<HTMLInputElement>('[data-testid="visual-rule-value"]')?.value).toBe('palette.example')
+    })
+
+    // Navigating away via store.go('home') is intercepted by store.registerLeaveGuard while dirty
+    store.page.value = 'rules'
+    store.go('home')
+    await flushPromises()
+    expect(store.page.value).toBe('rules')
+    expect(document.querySelector('[data-testid="discard-visual-rules"]')).not.toBeNull()
+
+    // Confirming discard clears dirty state and completes navigation
+    document.querySelector<HTMLButtonElement>('[data-testid="discard-visual-rules"]')!.click()
+    await flushPromises()
+    expect(store.page.value).toBe('home')
   })
 
   it('LogsView keeps the kernel level in the ··· menu, multi-select levels, -term exclusion, and removes traffic stats action (R6)', async () => {

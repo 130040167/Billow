@@ -521,4 +521,67 @@ describe('VisualRulesModal redesign (R4)', () => {
     // Never two filled buttons: the footer saves, the panel only adds.
     expect(document.querySelectorAll('.modal .btn.primary')).toHaveLength(1)
   })
+
+  it('supports embedded full-page workspace mode with leave guard and dirty check before jumping to Resources (R4)', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    await store.start()
+    const goSpy = vi.spyOn(store, 'go')
+    const wrapper = mount(VisualRulesModal, {
+      attachTo: document.body,
+      props: {
+        open: true,
+        embedded: true,
+        profileId: 'p1',
+      },
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    // Embedded renders inline card workspace with no outer modal dialog
+    expect(document.querySelector('[data-testid="visual-rules-workspace"]')).not.toBeNull()
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    const vm = wrapper.vm as unknown as { isDirty: boolean; requestLeave: (cb: () => void) => boolean }
+    expect(vm.isDirty).toBe(false)
+
+    // Add a draft rule -> becomes dirty, save keeps workspace mounted and clears isDirty
+    await click('[data-testid="visual-rules-add-toggle"]')
+    await setInput('[data-testid="visual-rule-value"]', 'embed.example')
+    await click('[data-testid="visual-rule-add"]')
+    expect(vm.isDirty).toBe(true)
+
+    // requestLeave intercepts while dirty, cancelling keeps draft, confirming discards and invokes callback
+    const proceed = vi.fn()
+    expect(vm.requestLeave(proceed)).toBe(false)
+    await flushPromises()
+    expect(document.querySelector('[data-testid="discard-visual-rules"]')).not.toBeNull()
+    // Cancel discard -> stays dirty
+    document.querySelector<HTMLButtonElement>('[role="dialog"] .modal-foot .btn.ghost')!.click()
+    await flushPromises()
+    expect(proceed).not.toHaveBeenCalled()
+    expect(vm.isDirty).toBe(true)
+
+    // Save persists rules without closing embedded workspace and clears isDirty
+    await click('[data-testid="visual-rules-save"]')
+    await vi.waitFor(() => expect(store.visualRules.value.rules.some((r) => r.value === 'embed.example')).toBe(true))
+    expect(document.querySelector('[data-testid="visual-rules-workspace"]')).not.toBeNull()
+    expect(vm.isDirty).toBe(false)
+
+    // Dirty jump to Resources via linked rule-sets button asks confirmation first
+    await click('[data-testid="visual-rules-add-toggle"]')
+    await setInput('[data-testid="visual-rule-value"]', 'unsaved.example')
+    await click('[data-testid="visual-rule-add"]')
+    expect(vm.isDirty).toBe(true)
+
+    await more('visual-rules-manage-providers')
+    expect(goSpy).not.toHaveBeenCalled()
+    expect(document.querySelector('[data-testid="discard-visual-rules"]')).not.toBeNull()
+    await click('[data-testid="discard-visual-rules"]')
+    expect(goSpy).toHaveBeenCalledWith('resources')
+    expect(vm.isDirty).toBe(false)
+  })
 })

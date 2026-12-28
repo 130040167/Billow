@@ -153,12 +153,15 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 6px;
   height: var(--control-h-sm);
-  padding: 0 12px;
+  padding: 0 11px;
   border-radius: var(--radius-control);
   color: var(--text-2);
   font-size: var(--type-body);
   font-weight: 520;
+  white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .profiles-tab:hover:not(.active) {
   background: var(--hover);
@@ -203,13 +206,18 @@
   justify-content: center;
 }
 .compact .profiles-tabs {
-  gap: var(--space-4);
+  gap: var(--space-3);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.compact .profiles-tabs::-webkit-scrollbar {
+  display: none;
 }
 .compact .profiles-tab {
   height: var(--touch-min);
   min-width: 0;
   padding: 0;
-  font-size: var(--type-title-3);
+  font-size: var(--type-body);
   white-space: nowrap;
 }
 .profile-grid {
@@ -234,7 +242,7 @@
   gap: var(--space-3);
   padding: var(--space-5);
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
 .compact .profile {
   gap: var(--space-2);
@@ -251,6 +259,8 @@
 }
 .profile.current {
   cursor: default;
+  border-color: var(--accent-border);
+  background: var(--accent-tint);
 }
 .profile.busy {
   opacity: 0.72;
@@ -346,6 +356,48 @@
   margin: 0;
   color: var(--text-3);
   font-size: var(--type-secondary);
+}
+.profile-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  min-width: 0;
+}
+.profile-meta-source {
+  max-width: 100%;
+}
+.profile-meta-sep {
+  color: var(--text-4);
+}
+.profile-override-link {
+  padding: 0;
+  font-size: inherit;
+  font-weight: 560;
+}
+.profile-info-usage {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.profile-info-usage .usage-bar {
+  background: var(--control-track);
+}
+.profile-info-usage .usage-text {
+  align-items: baseline;
+  gap: 4px 10px;
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--type-secondary);
+}
+.profile-info-usage .usage-text strong {
+  color: var(--text);
+  font-weight: 620;
+}
+.profile-info-usage .text-warn,
+.profile-info-usage .text-error {
+  font-weight: 600;
 }
 /* What went wrong, in the card's own flow: no box inside the box. */
 .profile-notice {

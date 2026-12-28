@@ -22,7 +22,7 @@ import SelectField from '../components/SelectField.vue'
 import SubscriptionUsage from '../components/SubscriptionUsage.vue'
 import Toggle from '../components/Toggle.vue'
 import YamlEditor from '../components/YamlEditor.vue'
-import { formatBytes, formatDate, formatRelative, hostOf, redactSecretUrl, usagePercent } from '../lib/format'
+import { daysLeft, formatBytes, formatDate, formatRelative, hostOf, redactSecretUrl, usagePercent } from '../lib/format'
 import { t, tr } from '../lib/i18n'
 import { computeLineDiff } from '../lib/lineDiff'
 import { takeProfileEdit, useProfileRecovery } from '../lib/profileRecovery'
@@ -36,6 +36,12 @@ import {
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore, type ProfilesActionRequest } from '../lib/store'
 import { subscriptionUserAgent } from '../lib/subscription'
+import {
+  lowQuotaMessage,
+  parseInfoNodeQuota,
+  resetDaysText,
+  resolveProfileExpireSeconds,
+} from '../lib/subscriptionQuota'
 import type {
   CompositeConfig,
   CompositeDedupStrategy,
@@ -49,7 +55,6 @@ import { mergeOverrideAppend } from '../lib/yaml/mergeOverride'
 import { overrideLanguage, scriptTemplate, yamlTemplate, type OverrideLanguage } from '../lib/yaml/script'
 
 const OverrideLibraryModal = defineAsyncComponent(() => import('../components/OverrideLibraryModal.vue'))
-const VisualRulesModal = defineAsyncComponent(() => import('../components/VisualRulesModal.vue'))
 const SnapshotsModal = defineAsyncComponent(() => import('../components/SnapshotsModal.vue'))
 const REORDER_MIME = 'application/x-billow-reorder'
 
@@ -89,6 +94,8 @@ const ordered = computed(() => snap.value.profiles)
 const profileQuery = ref('')
 const profileNeedle = computed(() => profileQuery.value.trim().toLowerCase())
 const profileQueryTokens = computed(() => splitQueryTokens(profileQuery.value))
+const searchExpanded = ref(false)
+const profileSearchRef = ref<HTMLInputElement | null>(null)
 type ProfileTypeFilter = 'all' | 'subscription' | 'local' | 'composite' | 'failed'
 const profileTypeFilter = ref<ProfileTypeFilter>('all')
 const profilesEmpty = computed(() => !snap.value.profiles.length)
@@ -120,6 +127,15 @@ const profileTypeOptions = computed<{ id: ProfileTypeFilter; label: string; coun
 /** A handful of healthy profiles needs no filter (R4). */
 const showTypeFilter = computed(
   () => profileTypeOptions.value.length > 2 && (ordered.value.length > 6 || ordered.value.some(isProfileFailed)),
+)
+/** Hide the search bar for <= 4 healthy profiles until `/` or a filter needs it (R6). */
+const showProfileSearch = computed(
+  () =>
+    snap.value.profiles.length > 4 ||
+    Boolean(profileQuery.value) ||
+    profileTypeFilter.value !== 'all' ||
+    showTypeFilter.value ||
+    searchExpanded.value,
 )
 const typeFilterOpen = ref(false)
 const typeFilterAnchor = ref<HTMLElement | null>(null)
@@ -170,10 +186,8 @@ const dragOverProfileId = ref<string | null>(null)
 /** Which edge of the card under the pointer the dragged one lands on. */
 const dropClass = ref('')
 
-const overrideLibraryOpen = ref(false)
+const overrideLibRef = ref<{ isDirty: boolean; requestLeave: (onProceed: () => void) => boolean } | null>(null)
 const overrideLibraryProfileId = ref<string | null>(null)
-const visualRulesOpen = ref(false)
-const visualRulesProfileId = ref<string | null>(null)
 const snapshotsOpen = ref(false)
 const snapshotsProfileId = ref<string | null>(null)
 
@@ -183,20 +197,16 @@ const enabledOverrideLibraryCount = computed(
 const overrideLibraryAttentionCount = computed(
   () => store.overrideLibrary.value.filter((item) => item.needs_script_confirmation || Boolean(item.failure)).length,
 )
-const enabledVisualRulesCount = computed(
-  () => store.visualRules.value.rules.filter((rule) => rule.enabled).length,
-)
 
 function openOverrideLibrary(profileId?: string | null) {
   menuFor.value = null
   overrideLibraryProfileId.value = profileId ?? store.current.value?.id ?? null
-  overrideLibraryOpen.value = true
+  activeTab.value = 'overrides'
 }
 
 function openVisualRules(profileId?: string | null) {
   menuFor.value = null
-  visualRulesProfileId.value = profileId ?? store.current.value?.id ?? null
-  visualRulesOpen.value = true
+  store.openRulesAction('custom', { profileId: profileId ?? store.current.value?.id ?? null })
 }
 
 function openSnapshots(profileId?: string | null) {
@@ -294,10 +304,8 @@ const pageDragging = ref(false)
 const moreMenuOpen = ref(false)
 const qrBusy = ref(false)
 
-/** Everything that waits for the user behind ···; each one is also marked on its own entry. */
-const profilesAttentionCount = computed(
-  () => failedSubscriptionIds.value.length + overrideLibraryAttentionCount.value + store.visualRuleWarnings.value.length,
-)
+/** Everything that waits for the user behind ···; override issues sit on the 覆写 tab (R4). */
+const profilesAttentionCount = computed(() => failedSubscriptionIds.value.length)
 const profilesMoreLabel = computed(() => {
   if (qrBusy.value) return tr('正在识别二维码…')
   return profilesAttentionCount.value > 0
@@ -329,41 +337,13 @@ const profilesMoreItems = computed<MenuItem[]>(() => {
       testId: 'retry-failed-profiles',
     })
   }
-  items.push(
-    {
-      id: 'override-library',
-      label: tr('覆写库'),
-      icon: 'layers',
-      badge:
-        overrideLibraryAttentionCount.value > 0
-          ? overrideLibraryAttentionCount.value
-          : enabledOverrideLibraryCount.value > 0
-            ? enabledOverrideLibraryCount.value
-            : undefined,
-      warn: overrideLibraryAttentionCount.value > 0,
-      divider: items.length > 0,
-      testId: 'open-override-library',
-    },
-    {
-      id: 'visual-rules',
-      label: tr('分流规则'),
-      icon: 'route',
-      badge:
-        store.visualRuleWarnings.value.length > 0
-          ? store.visualRuleWarnings.value.length
-          : enabledVisualRulesCount.value > 0
-            ? enabledVisualRulesCount.value
-            : undefined,
-      warn: store.visualRuleWarnings.value.length > 0,
-      testId: 'open-visual-rules',
-    },
-    {
-      id: 'snapshots',
-      label: tr('快照'),
-      icon: 'clock',
-      testId: 'open-snapshots',
-    },
-  )
+  items.push({
+    id: 'snapshots',
+    label: tr('快照'),
+    icon: 'clock',
+    divider: items.length > 0,
+    testId: 'open-snapshots',
+  })
   return items
 })
 
@@ -373,17 +353,37 @@ const customEditOpen = ref(false)
 const editingCustomNode = ref<CustomNode | null>(null)
 const landingRulesOpen = ref(false)
 const customActions = ref<HTMLElement | null>(null)
-const activeTab = ref<'profiles' | 'custom'>(store.customProfileActive.value ? 'custom' : 'profiles')
-const showCustomTabs = computed(
+type ProfilesTab = 'profiles' | 'overrides' | 'custom'
+const activeTab = ref<ProfilesTab>(store.customProfileActive.value ? 'custom' : 'profiles')
+const showCustomTab = computed(
   () => store.customNodesVisible.value && (store.hasCustomNodes.value || store.customProfileActive.value),
 )
+
+function switchTab(next: ProfilesTab, onSwitched?: () => void) {
+  if (activeTab.value === next) {
+    onSwitched?.()
+    return
+  }
+  const commit = () => {
+    activeTab.value = next
+    if (next === 'overrides' && !overrideLibraryProfileId.value) {
+      overrideLibraryProfileId.value = store.current.value?.id ?? snap.value.profiles[0]?.id ?? null
+    }
+    onSwitched?.()
+  }
+  if (activeTab.value === 'overrides' && overrideLibRef.value?.isDirty) {
+    overrideLibRef.value.requestLeave(commit)
+    return
+  }
+  commit()
+}
 
 watch(
   () => store.hasCustomNodes.value,
   (has, prev) => {
     if (has && !prev && store.customNodesVisible.value) {
-      activeTab.value = 'custom'
-    } else if (!has && !store.customProfileActive.value) {
+      switchTab('custom')
+    } else if (!has && !store.customProfileActive.value && activeTab.value === 'custom') {
       activeTab.value = 'profiles'
     }
   },
@@ -391,13 +391,13 @@ watch(
 watch(
   () => store.customProfileActive.value,
   (active) => {
-    if (active) activeTab.value = 'custom'
+    if (active) switchTab('custom')
   },
 )
 watch(
   () => store.customNodesVisible.value,
   (visible) => {
-    if (!visible) activeTab.value = 'profiles'
+    if (!visible && activeTab.value === 'custom') activeTab.value = 'profiles'
   },
 )
 
@@ -427,11 +427,44 @@ function profileStatus(profile: ProfileItem) {
   if (fresh && !recovery.value[profile.id]?.reason && !profile.override_error) return { id: 'success', label: tr('已更新') }
   return null
 }
-const profileRows = computed(() => filteredProfiles.value.map((profile) => ({
-  profile,
-  status: profileStatus(profile),
-  updatedLabel: profileUpdatedLabel(profile),
-})))
+/** Fallback pseudo-node quota shared with HomeView for the active profile (R6). */
+const activeInfoQuota = computed(() => parseInfoNodeQuota(store.current.value, store.nodeCatalog.value))
+const activeInfoQuotaView = computed(() => {
+  const info = activeInfoQuota.value
+  const current = store.current.value
+  if (!info || !current) return null
+  const percent = info.usage?.percent ?? null
+  const expireSeconds = resolveProfileExpireSeconds(current, info)
+  let expiry: { date: string; state: 'expired' | 'expiring' | 'valid'; text: string } | null = null
+  if (expireSeconds != null) {
+    const left = daysLeft(expireSeconds)
+    const date = formatDate(current.expire ? expireSeconds : expireSeconds - 1)
+    if (left < 0) expiry = { date, state: 'expired', text: date + ' · ' + tr('已过期') }
+    else if (left === 1) expiry = { date, state: 'expiring', text: tr('{0} 到期 · 剩 1 天', { 0: date }) }
+    else if (left <= 7) expiry = { date, state: 'expiring', text: tr('{0} 到期 · 剩 {1} 天', { 0: date, 1: left }) }
+    else expiry = { date, state: 'valid', text: tr('{0} 到期', { 0: date }) }
+  } else if (info.expire?.value) {
+    expiry = { date: info.expire.value, state: 'valid', text: tr('{0} 到期', { 0: info.expire.value }) }
+  }
+  const notice = lowQuotaMessage(percent)
+  const resetText = info.resetDays ? resetDaysText(info.resetDays.value) : null
+  const danger = expiry?.state === 'expired' || (percent ?? 0) >= 98
+  const warn = !danger && (percent ?? 0) >= 85
+  return { info, percent, expiry, notice, resetText, danger, warn }
+})
+
+const profileRows = computed(() => filteredProfiles.value.map((profile) => {
+  const hasHeaderQuota = Boolean(profile.expire || (profile.total ?? 0) > 0)
+  const hasInfoQuota = Boolean(profile.current && !hasHeaderQuota && activeInfoQuotaView.value)
+  return {
+    profile,
+    status: profileStatus(profile),
+    updatedLabel: profileUpdatedLabel(profile),
+    boundOverrides: boundOverrideCount(profile),
+    hasHeaderQuota,
+    hasInfoQuota,
+  }
+}))
 
 function openCustomImport(initial = '') {
   customImportInitial.value = initial
@@ -574,8 +607,6 @@ function onProfilesMoreSelect(item: MenuItem) {
   moreMenuOpen.value = false
   if (item.id === 'retry-failed') void store.refreshAll(failedSubscriptionIds.value)
   else if (item.id === 'update-all') void store.refreshAll()
-  else if (item.id === 'override-library') openOverrideLibrary()
-  else if (item.id === 'visual-rules') openVisualRules()
   else if (item.id === 'snapshots') openSnapshots()
 }
 
@@ -822,33 +853,29 @@ async function saveCompositeModal() {
   compositeModalError.value = null
 }
 
-// Consume cross-page command palette actions (R3, R8)
+// Consume cross-page command palette actions (R3, R4, R8)
 function consumeProfilesAction(request: ProfilesActionRequest | null) {
   if (!request) return
   store.clearProfilesAction()
   if (request.action === 'visual-rules') {
-    activeTab.value = 'profiles'
     openVisualRules(request.profileId ?? null)
   } else if (request.action === 'override-library') {
-    activeTab.value = 'profiles'
     openOverrideLibrary(request.profileId ?? null)
   } else if (request.action === 'snapshots') {
-    activeTab.value = 'profiles'
-    openSnapshots(request.profileId ?? null)
+    switchTab('profiles', () => openSnapshots(request.profileId ?? null))
   } else if (request.action === 'custom-nodes') {
     if (!store.customNodesVisible.value) {
       store.openSettings('general', 'custom-nodes')
     } else if (store.hasCustomNodes.value || store.customProfileActive.value) {
-      activeTab.value = 'custom'
+      switchTab('custom')
     } else {
       openCustomImport()
     }
   } else if (request.action === 'composite') {
-    activeTab.value = 'profiles'
     const existing = request.profileId
       ? snap.value.profiles.find((p) => p.id === request.profileId && p.kind === 'composite')
       : null
-    openCompositeEditor(existing ?? null)
+    switchTab('profiles', () => openCompositeEditor(existing ?? null))
   }
 }
 
@@ -863,8 +890,6 @@ function hasOpenModal(): boolean {
     customImportOpen.value ||
     customEditOpen.value ||
     landingRulesOpen.value ||
-    overrideLibraryOpen.value ||
-    visualRulesOpen.value ||
     snapshotsOpen.value ||
     discardOpen.value ||
     editDiscardOpen.value ||
@@ -1972,7 +1997,60 @@ function onProfilesVisibilityChange() {
   }
 }
 
+function onProfilesKeydown(event: KeyboardEvent) {
+  if (
+    event.key !== '/' ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.altKey ||
+    event.defaultPrevented ||
+    activeTab.value !== 'profiles' ||
+    profilesEmpty.value ||
+    hasOpenModal()
+  ) {
+    return
+  }
+  const target = event.target as HTMLElement | null
+  if (
+    target &&
+    (target.tagName === 'INPUT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.tagName === 'SELECT' ||
+      target.isContentEditable)
+  ) {
+    return
+  }
+  event.preventDefault()
+  searchExpanded.value = true
+  void nextTick(() => {
+    profileSearchRef.value?.focus({ preventScroll: true })
+    profileSearchRef.value?.select?.()
+  })
+}
+
+function onProfileSearchBlur() {
+  if (!profileQuery.value.trim()) {
+    searchExpanded.value = false
+  }
+}
+
+function onProfileSearchEsc() {
+  if (!profileQuery.value.trim()) {
+    searchExpanded.value = false
+    profileSearchRef.value?.blur()
+  }
+}
+
+let unregisterLeaveGuard: (() => void) | null = null
+
 onMounted(() => {
+  unregisterLeaveGuard = store.registerLeaveGuard((proceed) => {
+    if (activeTab.value === 'overrides' && overrideLibRef.value?.isDirty) {
+      return overrideLibRef.value.requestLeave(proceed)
+    }
+    return true
+  })
+  window.addEventListener('keydown', onProfilesKeydown)
   window.addEventListener('paste', onPagePaste)
   window.addEventListener('focus', onProfilesWindowFocus)
   document.addEventListener('visibilitychange', onProfilesVisibilityChange)
@@ -1986,8 +2064,11 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  unregisterLeaveGuard?.()
+  unregisterLeaveGuard = null
   clipboardSeq += 1
   qrShareSeq += 1
+  window.removeEventListener('keydown', onProfilesKeydown)
   window.removeEventListener('paste', onPagePaste)
   window.removeEventListener('focus', onProfilesWindowFocus)
   document.removeEventListener('visibilitychange', onProfilesVisibilityChange)
@@ -2065,10 +2146,9 @@ watch(
         <span>{{ tr('释放即可导入 YAML 配置文件') }}</span>
       </div>
     </Teleport>
-    <header class="page-head" :class="{ tabbed: showCustomTabs }">
-      <h1 :class="{ 'sr-only': compact && showCustomTabs }">{{ tr('配置') }}</h1>
+    <header class="page-head tabbed">
+      <h1 :class="{ 'sr-only': compact }">{{ tr('配置') }}</h1>
       <div
-        v-if="showCustomTabs"
         class="profiles-tabs"
         role="tablist"
         :aria-label="tr('配置视图切换')"
@@ -2081,7 +2161,7 @@ watch(
           :class="{ active: activeTab === 'profiles' }"
           :aria-selected="activeTab === 'profiles'"
           data-testid="profiles-tab-subscriptions"
-          @click="activeTab = 'profiles'"
+          @click="switchTab('profiles')"
         >
           <span>{{ tr('订阅配置') }}</span>
           <span class="sr-only">{{ snap.profiles.length }} {{ tr('份配置') }}</span>
@@ -2090,29 +2170,55 @@ watch(
           type="button"
           role="tab"
           class="profiles-tab"
+          :class="{ active: activeTab === 'overrides' }"
+          :aria-selected="activeTab === 'overrides'"
+          data-testid="profiles-tab-overrides"
+          @click="switchTab('overrides')"
+        >
+          <span>{{ tr('覆写') }}</span>
+          <span
+            v-if="overrideLibraryAttentionCount > 0"
+            class="page-tab-dot"
+            data-testid="profiles-tab-overrides-dot"
+            aria-hidden="true"
+          />
+          <span
+            v-else-if="enabledOverrideLibraryCount > 0"
+            class="page-tab-count mono"
+            aria-hidden="true"
+          >{{ enabledOverrideLibraryCount }}</span>
+        </button>
+        <button
+          v-if="showCustomTab"
+          type="button"
+          role="tab"
+          class="profiles-tab"
           :class="{ active: activeTab === 'custom' }"
           :aria-selected="activeTab === 'custom'"
           data-testid="profiles-tab-custom"
-          @click="activeTab = 'custom'"
+          @click="switchTab('custom')"
         >
           <span>{{ tr('自建节点') }}</span>
           <span class="sr-only">{{ tr('{0} 个节点', { 0: store.customNodes.value.nodes.length }) }}</span>
         </button>
       </div>
       <div
-        v-if="activeTab === 'profiles' && (snap.profiles.length > 1 || profileQuery)"
+        v-if="activeTab === 'profiles' && showProfileSearch"
         class="profiles-toolbar"
         data-testid="profiles-toolbar"
       >
         <div class="search profiles-search">
           <Icon name="search" :size="15" />
           <input
+            ref="profileSearchRef"
             v-model="profileQuery"
             type="search"
             :aria-label="tr('筛选配置名称或域名')"
             :placeholder="tr('名称或域名')"
             data-testid="profile-search"
             data-page-search
+            @blur="onProfileSearchBlur"
+            @keydown.esc="onProfileSearchEsc"
           />
           <span
             v-if="(profileNeedle || profileTypeFilter !== 'all') && filteredProfiles.length > 0"
@@ -2215,7 +2321,7 @@ watch(
           <Icon name="plus" :size="compact ? 18 : 15" /><template v-if="!compact"> {{ tr('添加') }} </template>
         </button>
       </div>
-      <div v-else ref="customActions" class="head-actions" />
+      <div v-else-if="activeTab === 'custom'" ref="customActions" class="head-actions" />
     </header>
     <p v-if="activeTab === 'profiles' && !profilesEmpty && !store.current.value" class="muted small profiles-note">
       {{ store.customProfileActive.value ? t('customNodes.standaloneActive') : tr('同一时间启用一份') }}
@@ -2408,7 +2514,7 @@ watch(
 
     <div v-else-if="filteredProfiles.length" class="profile-grid" :class="{ single: filteredProfiles.length === 1 }">
       <article
-        v-for="{ profile, status, updatedLabel } in profileRows"
+        v-for="{ profile, status, updatedLabel, boundOverrides, hasHeaderQuota, hasInfoQuota } in profileRows"
         :key="profile.id"
         class="card profile"
         :class="[
@@ -2506,10 +2612,73 @@ watch(
             </div>
           </div>
         </header>
-        <SubscriptionUsage v-if="profile.expire || (profile.total ?? 0) > 0" :profile="profile" quota-notice>
+        <SubscriptionUsage v-if="hasHeaderQuota" :profile="profile" quota-notice />
+        <div
+          v-else-if="hasInfoQuota && activeInfoQuotaView"
+          class="usage profile-info-usage"
+          data-testid="profile-info-quota"
+        >
+          <div
+            v-if="activeInfoQuotaView.percent != null"
+            class="usage-bar"
+            role="progressbar"
+            :aria-label="tr('订阅流量用量')"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            :aria-valuenow="Math.round(activeInfoQuotaView.percent)"
+          >
+            <span
+              :style="{ width: `${activeInfoQuotaView.percent > 0 ? Math.max(activeInfoQuotaView.percent, 1.5) : 0}%` }"
+              :class="{ danger: activeInfoQuotaView.danger, warn: activeInfoQuotaView.warn }"
+            />
+          </div>
+          <div class="usage-text">
+            <span v-if="activeInfoQuotaView.info.usage" class="mono">
+              <strong>{{ activeInfoQuotaView.info.usage.used }}</strong> / {{ activeInfoQuotaView.info.usage.total }}
+            </span>
+            <span v-else-if="activeInfoQuotaView.info.remaining" class="mono">
+              {{ tr('剩余 {0}', { 0: activeInfoQuotaView.info.remaining.value }) }}
+            </span>
+            <span v-else>{{ tr('不限流量') }}</span>
+            <span
+              v-if="activeInfoQuotaView.notice"
+              :class="(activeInfoQuotaView.percent ?? 0) >= 98 ? 'text-error' : 'text-warn'"
+              data-testid="profile-quota-low"
+            >{{ activeInfoQuotaView.notice }}</span>
+            <span
+              v-if="activeInfoQuotaView.expiry && !(activeInfoQuotaView.notice && activeInfoQuotaView.expiry.state === 'valid')"
+              :class="{
+                'text-error': activeInfoQuotaView.expiry.state === 'expired',
+                'text-warn': activeInfoQuotaView.expiry.state === 'expiring',
+              }"
+              :data-status="activeInfoQuotaView.expiry.state"
+              :title="activeInfoQuotaView.expiry.date"
+              data-testid="profile-expiry"
+            >{{ activeInfoQuotaView.expiry.text }}</span>
+            <span v-else-if="activeInfoQuotaView.resetText && !activeInfoQuotaView.notice">
+              {{ activeInfoQuotaView.resetText }}
+            </span>
+          </div>
+        </div>
+        <p class="profile-meta profile-meta-row">
+          <template v-if="!hasHeaderQuota && !hasInfoQuota">
+            <span class="profile-meta-source ellipsis">{{ profileSubtitle(profile) }}</span>
+            <span class="profile-meta-sep" aria-hidden="true">·</span>
+          </template>
           <span data-testid="profile-updated">{{ updatedLabel }}</span>
-        </SubscriptionUsage>
-        <p v-else class="profile-meta" data-testid="profile-updated">{{ updatedLabel }}</p>
+          <template v-if="boundOverrides > 0">
+            <span class="profile-meta-sep" aria-hidden="true">·</span>
+            <button
+              type="button"
+              class="link-btn profile-override-link"
+              data-testid="profile-override-count"
+              :title="tr('管理覆写')"
+              @click.stop="openOverrideLibrary(profile.id)"
+            >
+              {{ boundOverrides === 1 ? tr('1 项覆写') : tr('{0} 项覆写', { 0: boundOverrides }) }}
+            </button>
+          </template>
+        </p>
 
         <p
           v-if="profile.kind === 'composite' && profile.composite?.missing_members?.length"
@@ -2566,6 +2735,15 @@ watch(
     </div>
 
     </template>
+
+    <OverrideLibraryModal
+      v-else-if="activeTab === 'overrides'"
+      ref="overrideLibRef"
+      embedded
+      :open="activeTab === 'overrides'"
+      :profile-id="overrideLibraryProfileId"
+      :compact="compact"
+    />
 
     <CustomNodesPanel
       v-else
@@ -3482,22 +3660,6 @@ watch(
       :open="landingRulesOpen"
       :compact="compact"
       @close="landingRulesOpen = false"
-    />
-
-    <OverrideLibraryModal
-      v-if="overrideLibraryOpen"
-      :open="overrideLibraryOpen"
-      :profile-id="overrideLibraryProfileId"
-      :compact="compact"
-      @close="overrideLibraryOpen = false"
-    />
-
-    <VisualRulesModal
-      v-if="visualRulesOpen"
-      :open="visualRulesOpen"
-      :profile-id="visualRulesProfileId"
-      :compact="compact"
-      @close="visualRulesOpen = false"
     />
 
     <SnapshotsModal

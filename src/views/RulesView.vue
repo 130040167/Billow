@@ -27,18 +27,37 @@ const VisualRulesModal = defineAsyncComponent(() => import('../components/Visual
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
-const visualRulesOpen = ref(false)
+type RulesTab = 'running' | 'custom'
+const activeTab = ref<RulesTab>('running')
+const visualRulesRef = ref<{ isDirty: boolean; requestLeave: (onProceed: () => void) => boolean } | null>(null)
+const visualRulesProfileId = ref<string | null>(null)
 const visualRulePrefill = ref<VisualRulePrefill | null>(null)
 const warningCount = computed(() => store.visualRuleWarnings.value.length)
+const customRulesCount = computed(() => store.visualRules.value.rules.filter((rule) => rule.enabled).length)
 
-function openVisualRules(prefill: VisualRulePrefill | null = null) {
-  visualRulePrefill.value = prefill
-  visualRulesOpen.value = true
+function switchTab(next: RulesTab, onSwitched?: () => void) {
+  if (activeTab.value === next) {
+    onSwitched?.()
+    return
+  }
+  const commit = () => {
+    activeTab.value = next
+    if (next === 'running') {
+      visualRulePrefill.value = null
+    }
+    onSwitched?.()
+  }
+  if (activeTab.value === 'custom' && visualRulesRef.value?.isDirty) {
+    visualRulesRef.value.requestLeave(commit)
+    return
+  }
+  commit()
 }
 
-function closeVisualRules() {
-  visualRulesOpen.value = false
-  visualRulePrefill.value = null
+function openVisualRules(prefill: VisualRulePrefill | null = null, profileId?: string | null) {
+  visualRulePrefill.value = prefill
+  visualRulesProfileId.value = profileId ?? snap.value.active_id
+  activeTab.value = 'custom'
 }
 
 function buildPrefillFromMatch(): VisualRulePrefill {
@@ -723,10 +742,23 @@ async function restoreAllDisabled() {
   }
 }
 
+function consumeRulesActionRequest(): boolean {
+  const req = store.rulesActionRequest.value
+  if (!req) return false
+  store.clearRulesAction()
+  if (req.tab === 'custom') {
+    openVisualRules(req.prefill ?? null, req.profileId ?? null)
+  } else {
+    switchTab('running')
+  }
+  return true
+}
+
 function consumeRulesMatcherRequest(): boolean {
   const req = store.rulesMatcherRequest.value
   if (!req) return false
   store.clearRulesMatcher()
+  activeTab.value = 'running'
   matcherOpen.value = true
   if (req.target !== undefined) matchTarget.value = req.target ?? ''
   if (req.dstPort !== undefined) matchPort.value = req.dstPort != null ? String(req.dstPort) : ''
@@ -753,6 +785,7 @@ function consumeDiagnosticTarget(): boolean {
   const target = store.diagnosticTarget.value
   if (!target || target.kind !== 'rule-match') return false
   store.diagnosticTarget.value = null
+  activeTab.value = 'running'
   matcherOpen.value = true
   matchTarget.value = target.target
   matchPort.value = target.dstPort != null ? String(target.dstPort) : ''
@@ -810,6 +843,15 @@ watch(
 )
 
 watch(
+  () => store.rulesActionRequest.value,
+  (req) => {
+    if (req) {
+      consumeRulesActionRequest()
+    }
+  },
+)
+
+watch(
   () => store.rulesMatcherRequest.value,
   (req) => {
     if (req) {
@@ -857,9 +899,18 @@ watch(
   },
 )
 
+let unregisterLeaveGuard: (() => void) | null = null
+
 onMounted(() => {
+  unregisterLeaveGuard = store.registerLeaveGuard((proceed) => {
+    if (activeTab.value === 'custom' && visualRulesRef.value?.isDirty) {
+      return visualRulesRef.value.requestLeave(proceed)
+    }
+    return true
+  })
+  const consumedAction = consumeRulesActionRequest()
   const consumedMatcher = consumeRulesMatcherRequest()
-  const consumedTarget = consumedMatcher || consumeDiagnosticTarget()
+  const consumedTarget = consumedAction || consumedMatcher || consumeDiagnosticTarget()
   if (!consumedTarget) {
     restoreRuleReturn()
   }
@@ -873,6 +924,8 @@ onMounted(() => {
   })
 })
 onBeforeUnmount(() => {
+  unregisterLeaveGuard?.()
+  unregisterLeaveGuard = null
   ++loadId
   ++matchGen
   clearHighlight()
@@ -890,18 +943,9 @@ const menuInfo = computed<MenuInfo[]>(() => {
 })
 
 const moreItems = computed<MenuItem[]>(() => {
-  // Offline, rule editing is the only action and sits in the toolbar itself.
+  // Custom rules live in the top-level tab; this menu holds running-rules actions only (R4).
   if (!snap.value.kernel_running) return []
-  const items: MenuItem[] = [
-    {
-      id: 'visual-rules',
-      label: tr('分流规则'),
-      icon: 'sliders',
-      warn: warningCount.value > 0,
-      badge: warningCount.value || undefined,
-      testId: 'open-visual-rules',
-    },
-  ]
+  const items: MenuItem[] = []
   if (props.compact && hasHits.value) {
     items.push({ id: 'sort-hits', label: tr('按命中次数排序'), icon: 'sort', checked: sort.value === 'hits', testId: 'rule-sort-hits' })
   }
@@ -922,7 +966,7 @@ const moreItems = computed<MenuItem[]>(() => {
     icon: 'refresh',
     disabled: loading.value,
     reason: tr('刷新中'),
-    divider: true,
+    divider: items.length > 0,
     testId: 'refresh-rules',
   })
   if (!props.compact && ruleCols.customized.value) {
@@ -932,8 +976,7 @@ const moreItems = computed<MenuItem[]>(() => {
 })
 
 function onMore(item: MenuItem) {
-  if (item.id === 'visual-rules') openVisualRules()
-  else if (item.id === 'sort-hits') sort.value = sort.value === 'hits' ? 'order' : 'hits'
+  if (item.id === 'sort-hits') sort.value = sort.value === 'hits' ? 'order' : 'hits'
   else if (item.id === 'restore-all') void restoreAllDisabled()
   else if (item.id === 'refresh') void load()
   else if (item.id === 'reset-cols') ruleCols.resetAll()
@@ -945,22 +988,62 @@ function onMore(item: MenuItem) {
     <PageToolbar
       v-model="query"
       class="rule-toolbar"
+      :class="{ 'is-custom-tab': activeTab === 'custom' }"
       data-testid="rule-toolbar"
-      :hide-search="!rules.length"
+      :hide-search="activeTab !== 'running' || !rules.length"
       :placeholder="tr('搜索规则')"
       :search-label="tr('搜索规则内容或策略')"
-      :count="isFiltered ? `${filtered.length} / ${rules.length}` : undefined"
+      :count="activeTab === 'running' && isFiltered ? `${filtered.length} / ${rules.length}` : undefined"
       menu-in-back-bar
-      :menu-items="moreItems"
-      :menu-info="menuInfo"
+      :menu-items="activeTab === 'running' ? moreItems : []"
+      :menu-info="activeTab === 'running' ? menuInfo : []"
       @select="onMore"
     >
       <template #heading>
         <LargeTitleHeader :title="tr('规则')" />
+        <div
+          class="page-tabs rules-tabs"
+          role="tablist"
+          :aria-label="tr('规则视图切换')"
+          data-testid="rules-tabs"
+        >
+          <button
+            type="button"
+            role="tab"
+            class="page-tab"
+            :class="{ active: activeTab === 'running' }"
+            :aria-selected="activeTab === 'running'"
+            data-testid="rules-tab-running"
+            @click="switchTab('running')"
+          >
+            <span>{{ tr('运行规则') }}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="page-tab"
+            :class="{ active: activeTab === 'custom' }"
+            :aria-selected="activeTab === 'custom'"
+            data-testid="rules-tab-custom"
+            @click="switchTab('custom')"
+          >
+            <span>{{ tr('自定义规则') }}</span>
+            <span
+              v-if="warningCount > 0"
+              class="page-tab-dot"
+              data-testid="rules-tab-custom-dot"
+              aria-hidden="true"
+            />
+            <span
+              v-else-if="customRulesCount > 0"
+              class="page-tab-count mono"
+              aria-hidden="true"
+            >{{ customRulesCount }}</span>
+          </button>
+        </div>
       </template>
-      <template #headerActions>
+      <template v-if="activeTab === 'running' && snap.kernel_running" #headerActions>
         <button
-          v-if="snap.kernel_running"
           type="button"
           class="btn ghost sm rule-matcher-toggle"
           :class="{ active: matcherOpen }"
@@ -972,12 +1055,8 @@ function onMore(item: MenuItem) {
           <Icon name="locate" :size="14" />
           {{ tr('匹配测试') }}
         </button>
-        <button v-else type="button" class="btn ghost sm" data-testid="open-visual-rules" @click="openVisualRules()">
-          <Icon name="sliders" :size="14" />
-          {{ tr('分流规则') }}
-        </button>
       </template>
-      <template v-if="rules.length" #actions>
+      <template v-if="activeTab === 'running' && rules.length" #actions>
         <button
           type="button"
           class="btn ghost sm conn-filter-toggle"
@@ -993,6 +1072,8 @@ function onMore(item: MenuItem) {
         </button>
       </template>
     </PageToolbar>
+
+    <template v-if="activeTab === 'running'">
 
     <div
       v-if="rules.length && filtersOpen"
@@ -1644,20 +1725,36 @@ function onMore(item: MenuItem) {
       @select="onContextSelect"
       @close="closeCtxMenu"
     />
+    </template>
 
     <VisualRulesModal
-      v-if="visualRulesOpen"
-      :open="visualRulesOpen"
-      :profile-id="snap.active_id"
+      v-else
+      ref="visualRulesRef"
+      embedded
+      :open="activeTab === 'custom'"
+      :profile-id="visualRulesProfileId ?? snap.active_id"
       :compact="compact"
       :prefill="visualRulePrefill"
-      @close="closeVisualRules"
       @saved="onVisualRulesSaved"
     />
   </div>
 </template>
 
 <style scoped>
+.rule-toolbar :deep(.large-title-header) {
+  margin-right: var(--space-2);
+}
+
+.rules-tabs {
+  flex: none;
+  margin-right: auto;
+}
+
+.compact .rules-tabs {
+  flex: 1 0 100%;
+  margin-right: 0;
+}
+
 .rule-matcher {
   display: flex;
   flex-direction: column;

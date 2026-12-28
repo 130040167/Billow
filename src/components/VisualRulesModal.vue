@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineComponent, h, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { locale, tr } from '../lib/i18n'
 import { ruleKindSearchText } from '../lib/clashKeywords'
 import { useStore } from '../lib/store'
@@ -54,12 +54,16 @@ export interface VisualRulePrefill {
   note?: string
 }
 
-const props = defineProps<{
-  open: boolean
-  profileId?: string | null
-  compact?: boolean
-  prefill?: VisualRulePrefill | null
-}>()
+const props = withDefaults(
+  defineProps<{
+    open?: boolean
+    profileId?: string | null
+    compact?: boolean
+    prefill?: VisualRulePrefill | null
+    embedded?: boolean
+  }>(),
+  { open: true, embedded: false },
+)
 
 const emit = defineEmits<{
   close: []
@@ -99,8 +103,12 @@ async function removeLinkedRuleProvider(item: VisualRuleProvider) {
 }
 
 function openResourcesForProviders() {
-  emit('close')
-  store.go('resources')
+  const goResources = () => {
+    if (!props.embedded) emit('close')
+    store.go('resources')
+  }
+  if (!requestLeave(goResources)) return
+  goResources()
 }
 
 const targetProfileId = computed<string | null>(() => {
@@ -115,6 +123,7 @@ const targetProfile = computed(() =>
 const draftRules = ref<VisualRule[]>([])
 const initialSnapshot = ref('')
 const discardOpen = ref(false)
+let pendingLeave: (() => void) | null = null
 const activePanel = ref<ActivePanel>('none')
 const formError = ref<string | null>(null)
 const formErrorField = ref<'value' | 'policy' | 'note' | 'general' | null>(null)
@@ -789,25 +798,30 @@ function applyPrefill(prefill: VisualRulePrefill | null | undefined) {
   }
 }
 
+function syncFromStore(source: readonly VisualRule[] = store.visualRules.value.rules) {
+  draftRules.value = source.map((r) => ({
+    ...r,
+    id: r.id || `draft-${tempRuleSeq++}`,
+    scope: r.scope.kind === 'global' ? { kind: 'global' } : { kind: 'profile', profile_id: r.scope.profile_id },
+    position: r.position === 'before_match' ? 'before_match' : 'prepend',
+  }))
+  initialSnapshot.value = serializeRules(draftRules.value)
+}
+
 watch(
   () => props.open,
   (open) => {
     if (!open) {
       ++previewSeq
       discardOpen.value = false
+      pendingLeave = null
       openRuleMenuId.value = null
       draggingRuleId.value = null
       dragOverRuleId.value = null
       closeTypePicker(false)
       return
     }
-    draftRules.value = store.visualRules.value.rules.map((r) => ({
-      ...r,
-      id: r.id || `draft-${tempRuleSeq++}`,
-      scope: r.scope.kind === 'global' ? { kind: 'global' } : { kind: 'profile', profile_id: r.scope.profile_id },
-      position: r.position === 'before_match' ? 'before_match' : 'prepend',
-    }))
-    initialSnapshot.value = serializeRules(draftRules.value)
+    syncFromStore()
     resetFilters()
     filterOpen.value = false
     moreOpen.value = false
@@ -831,6 +845,15 @@ watch(
     }
   },
   { immediate: true },
+)
+
+watch(
+  () => store.visualRules.value.rules,
+  (next) => {
+    if (props.open && props.embedded && !isDirty.value) {
+      syncFromStore(next)
+    }
+  },
 )
 
 watch(
@@ -1341,9 +1364,25 @@ async function copyPreviewLines() {
   await store.copyText(allPreviewLines.value.join('\n'), tr('已复制规则列表'))
 }
 
+function cancelDiscard() {
+  discardOpen.value = false
+  pendingLeave = null
+}
+
+function requestLeave(onProceed: () => void): boolean {
+  if (store.busy['visualRules:save']) return false
+  if (isDirty.value) {
+    pendingLeave = onProceed
+    discardOpen.value = true
+    return false
+  }
+  return true
+}
+
 function beforeClose(): boolean {
   if (store.busy['visualRules:save']) return false
   if (isDirty.value) {
+    pendingLeave = null
     discardOpen.value = true
     return false
   }
@@ -1353,16 +1392,29 @@ function beforeClose(): boolean {
 function requestClose() {
   if (store.busy['visualRules:save']) return
   if (isDirty.value) {
+    pendingLeave = null
     discardOpen.value = true
     return
   }
-  emit('close')
+  if (!props.embedded) {
+    emit('close')
+  }
 }
 
 async function confirmDiscard() {
+  const next = pendingLeave
+  pendingLeave = null
   discardOpen.value = false
+  syncFromStore()
+  resetForm()
+  batchText.value = ''
+  activePanel.value = 'none'
   await nextTick()
-  emit('close')
+  if (next) {
+    next()
+  } else if (!props.embedded) {
+    emit('close')
+  }
 }
 
 async function saveAll() {
@@ -1385,20 +1437,47 @@ async function saveAll() {
     formErrorField.value = 'general'
     return
   }
+  syncFromStore(res.visual_rules.rules)
   emit('saved')
-  emit('close')
+  if (!props.embedded) {
+    emit('close')
+  }
 }
+
+defineExpose({
+  isDirty,
+  requestLeave,
+})
+
+const PanelShell = defineComponent({
+  setup(_, { slots }) {
+    return () => {
+      if (props.embedded) {
+        if (!props.open) return null
+        return h('section', { class: 'card vr-workspace', 'data-testid': 'visual-rules-workspace' }, [
+          slots.default?.(),
+          slots.footer ? h('footer', { class: 'vr-embed-footer' }, slots.footer()) : null,
+        ])
+      }
+      return h(
+        Modal,
+        {
+          open: props.open,
+          wide: !emptyState.value,
+          detent: emptyState.value ? 'auto' : 'tall',
+          title: tr('可视化分流规则'),
+          beforeClose,
+          onClose: () => emit('close'),
+        },
+        slots,
+      )
+    }
+  },
+})
 </script>
 
 <template>
-  <Modal
-    :open="open"
-    :wide="!emptyState"
-    :detent="emptyState ? 'auto' : 'tall'"
-    :title="tr('可视化分流规则')"
-    :before-close="beforeClose"
-    @close="emit('close')"
-  >
+  <PanelShell>
     <div ref="root" class="vr-modal stack" data-testid="visual-rules-modal">
       <!-- Missing target policy banner -->
       <div
@@ -2282,7 +2361,7 @@ async function saveAll() {
         {{ tr('保存规则') }}
       </button>
     </template>
-  </Modal>
+  </PanelShell>
 
   <!-- Grouped Rule Type Picker: Desktop Popover -->
   <Teleport to="body">
@@ -2390,16 +2469,37 @@ async function saveAll() {
     </div>
   </Modal>
 
-  <Modal :open="discardOpen" :title="tr('放弃未保存的修改？')" @close="discardOpen = false">
+  <Modal :open="discardOpen" :title="tr('放弃未保存的修改？')" @close="cancelDiscard">
     <p>{{ tr('关闭后，这次对可视化分流规则的修改不会保存。') }}</p>
     <template #footer>
-      <button type="button" class="btn ghost" @click="discardOpen = false">{{ tr('继续编辑') }}</button>
+      <button type="button" class="btn ghost" @click="cancelDiscard">{{ tr('继续编辑') }}</button>
       <button type="button" class="btn danger" data-testid="discard-visual-rules" @click="confirmDiscard">{{ tr('放弃修改') }}</button>
     </template>
   </Modal>
 </template>
 
 <style scoped>
+.vr-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.vr-embed-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 12px;
+  padding-bottom: var(--ime-lift, 0px);
+  border-top: 1px solid var(--separator);
+  background: var(--card-bg);
+}
+
 .vr-modal {
   min-width: 0;
   gap: 12px;

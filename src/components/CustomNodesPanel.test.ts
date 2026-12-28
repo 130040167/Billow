@@ -136,7 +136,9 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(store.hasCustomNodes.value).toBe(false)
     expect(document.querySelector('[data-testid="custom-nodes-panel"]')).toBeNull()
     expect(document.querySelector('[data-testid="custom-nodes-entry"]')).toBeNull()
-    expect(document.querySelector('[data-testid="profiles-tabs"]')).toBeNull()
+    expect(document.querySelector('[data-testid="profiles-tab-subscriptions"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="profiles-tab-overrides"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="profiles-tab-custom"]')).toBeNull()
 
     await addNode('entry')
     expect(document.querySelector('[data-testid="add-profile-dialog"]')).toBeNull()
@@ -602,13 +604,13 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await waitDemo()
     expect(store.customNodesFeatureEnabled.value).toBe(false)
     expect(store.customNodes.value.overlay_enabled).toBe(false)
-    expect(document.querySelector('[data-testid="profiles-tabs"]')).toBeNull()
+    expect(document.querySelector('[data-testid="profiles-tab-custom"]')).toBeNull()
     expect(document.querySelector('[data-testid="custom-nodes-panel"]')).toBeNull()
 
-    // Re-enabling restores tabs immediately
+    // Re-enabling restores the Custom Nodes tab immediately
     await finishDemo(store.setCustomNodesFeatureEnabled(true))
     await flushPromises()
-    expect(document.querySelector('[data-testid="profiles-tabs"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="profiles-tab-custom"]')).not.toBeNull()
   })
 
   it('upgrades YAML mode in CustomNodeEditModal to lazy CodeMirror YamlEditor and preserves save flow (R7)', async () => {
@@ -1529,8 +1531,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
         ? { ...p, name: 'Sub.example.net', source: 'https://sub.example.net/path?token=private' }
         : p),
     }
-    await click('[data-testid="profiles-more-trigger"]')
-    await click('[data-testid="open-override-library"]')
+    await click('[data-testid="profiles-tab-overrides"]')
     await vi.dynamicImportSettled()
     await waitDemo(100)
     const picker = find('[data-testid="override-target-profile"]')
@@ -1546,10 +1547,10 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
   it('T7: manages OverrideLibraryModal local/remote overrides, remote JS SHA-256 confirmation, and profile binding', async () => {
     const { store } = await setupProfiles()
 
-    await click('[data-testid="profiles-more-trigger"]')
-    await click('[data-testid="open-override-library"]')
+    await click('[data-testid="profiles-tab-overrides"]')
     await vi.dynamicImportSettled()
     await waitDemo(100)
+    expect(find('[data-testid="override-library-workspace"]')).toBeTruthy()
     expect(find('[data-testid="override-library-modal"]')).toBeTruthy()
 
     // Create a local global YAML override
@@ -1611,9 +1612,10 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     })
     await flushPromises()
 
-    await click('[data-testid="open-visual-rules"]')
+    await click('[data-testid="rules-tab-custom"]')
     await vi.dynamicImportSettled()
     await waitDemo(100)
+    expect(find('[data-testid="visual-rules-workspace"]')).toBeTruthy()
     expect(find('[data-testid="visual-rules-modal"]')).toBeTruthy()
 
     // Apply LAN preset template (on-demand presets panel)
@@ -1745,9 +1747,17 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
       },
     ]))
 
-    // Open VisualRulesModal while p1 is active
-    await click('[data-testid="profiles-more-trigger"]')
-    await click('[data-testid="open-visual-rules"]')
+    // Open RulesView Custom Rules workspace while p1 is active
+    const RulesHarness = defineComponent({
+      setup() {
+        provide(STORE, store)
+        return () => h(RulesView)
+      },
+    })
+    const rulesMount = mount(RulesHarness, { attachTo: document.body })
+    cleanups.push(() => rulesMount.unmount())
+    await flushPromises()
+    await click('[data-testid="rules-tab-custom"]')
     await vi.dynamicImportSettled()
     await waitDemo(100)
 
@@ -1772,6 +1782,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
 
     await click('[data-testid="visual-rules-save"]')
     await waitDemo(120)
+    rulesMount.unmount()
 
     const savedA = store.visualRules.value.rules.find((r) => r.value === 'rule-a.example')!
     const savedB = store.visualRules.value.rules.find((r) => r.value === 'rule-b.example')!
@@ -1842,8 +1853,10 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
         note: '',
       },
     ]))
-    await click('[data-testid="profiles-more-trigger"]')
-    await click('[data-testid="open-visual-rules"]')
+    const rulesMount2 = mount(RulesHarness, { attachTo: document.body })
+    cleanups.push(() => rulesMount2.unmount())
+    await flushPromises()
+    await click('[data-testid="rules-tab-custom"]')
     await vi.dynamicImportSettled()
     await waitDemo(100)
     expect(document.querySelector('[data-testid="visual-rule-warning-0"]')).not.toBeNull()
@@ -1855,15 +1868,16 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(document.querySelector('[data-testid="visual-rule-warning-0"]')).toBeNull()
   })
 
-  it('T3: streamlines ProfilesView and CustomNodesPanel headers/cards and marks warnings on the overflow trigger', async () => {
+  it('T3: streamlines ProfilesView and CustomNodesPanel headers/cards and keeps overrides in top-level tab and snapshots in ···', async () => {
     const { store } = await setupProfiles()
 
-    // The header promotes update-all alongside ··· and 添加; secondary tools stay in ··· (R4).
+    // The header promotes update-all alongside ··· and 添加; overrides live in 覆写 tab, snapshots in ··· (R4).
     const headActions = find('.page-head .head-actions')
     expect(Array.from(headActions.querySelectorAll('button')).map((el) => el.dataset.testid)).toEqual(['update-all-profiles', 'profiles-more-trigger', 'add-profile'])
     expect(document.querySelector('form.quick-import')).toBeNull()
+    expect(document.querySelector('[data-testid="profiles-tab-overrides"]')).not.toBeNull()
 
-    // Enabling a visual rule with missing policy marks both ··· and the rules entry.
+    // Enabling a visual rule with missing policy surfaces the warning banner on ProfilesView.
     await finishDemo(store.saveVisualRules([
       {
         id: '',
@@ -1876,14 +1890,11 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
         note: '',
       },
     ]))
-    expect(find('[data-testid="profiles-more-badge"]').textContent?.trim()).toBe('1')
-    expect(find('[data-testid="profiles-more-trigger"]').getAttribute('aria-label')).toBe('更多操作，1 项需要处理')
+    expect(document.querySelector('[data-testid="profiles-visual-rule-warnings"]')).not.toBeNull()
 
     await click('[data-testid="profiles-more-trigger"]')
-    const visualRules = find('[data-testid="open-visual-rules"]')
-    expect(visualRules.classList.contains('warn')).toBe(true)
-    expect(visualRules.querySelector('.menu-badge')?.textContent?.trim()).toBe('1')
-    expect(document.querySelector('[data-testid="open-override-library"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="open-override-library"]')).toBeNull()
+    expect(document.querySelector('[data-testid="open-visual-rules"]')).toBeNull()
     expect(document.querySelector('[data-testid="open-snapshots"]')).not.toBeNull()
     // Composites and scans are created from 添加 alone.
     expect(document.querySelector('[data-testid="open-create-composite"]')).toBeNull()
@@ -2081,7 +2092,9 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
 
     const decodeSpy = vi.spyOn(qrImport, 'importQrFromClipboardEvent')
 
-    // 2. Plain text paste in profile-search must NOT be prevented or trigger QR decoding
+    // 2. Plain text paste in profile-search (expanded via `/`) must NOT be prevented or trigger QR decoding
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }))
+    await flushPromises()
     const searchInput = find<HTMLInputElement>('[data-testid="profile-search"]')
     const textPaste = makePasteEvent({
       items: [{ type: 'text/plain', getAsFile: () => null }],
