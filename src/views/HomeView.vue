@@ -18,12 +18,16 @@ import {
   effectiveGroupDelay,
   formatBytes,
   formatSpeed,
-  canPickNode,
-  isInfoNode,
-  parseSubscriptionInfo,
   usagePercent,
-  type SubscriptionInfo,
 } from '../lib/format'
+import { orderPickableGroups, pickPrimaryGroup } from '../lib/homeTelemetry'
+import {
+  isProfileExpiringSoon,
+  lowQuotaMessage,
+  parseInfoNodeQuota,
+  resetDaysText,
+  resolveProfileExpireSeconds,
+} from '../lib/subscriptionQuota'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { requestProfileEdit, useProfileRecovery } from '../lib/profileRecovery'
 import { useServerMode } from '../lib/webSession'
@@ -75,8 +79,8 @@ const MODES: { id: Mode; label: string }[] = [
   { id: 'global', get label() { return tr('全局') } },
   { id: 'direct', get label() { return tr('直连') } },
 ]
-/** Desktop lists up to 5 groups before the expand row; compact keeps a focused 3 + "查看全部" (R3). */
-const HOME_GROUP_LIMIT = 5
+/** Desktop shows up to 6 secondary groups (2x3 or 3x2 balanced grid); compact keeps 3 + "查看全部" (R5). */
+const HOME_GROUP_LIMIT = 6
 const MOBILE_HOME_GROUP_LIMIT = 3
 const homeGroupLimit = computed(() => (props.compact ? MOBILE_HOME_GROUP_LIMIT : HOME_GROUP_LIMIT))
 /** Read the label getters on every render so a language switch relabels the mode control. */
@@ -311,40 +315,12 @@ function onGroupCardKeydown(event: KeyboardEvent, groupName: string) {
 
 const showAllGroups = ref(false)
 /** Config `hidden: true` groups stay out of the picker; chains below still pass through them (R29). The groups card also lists url-test / fallback groups, which can be pinned like select groups (R28). */
-const allPickableGroups = computed(() => {
-  const list = store.nodeCatalog.value.filter(
-    (group) => canPickNode(group) && !group.hidden && (snap.value.mode === 'global' || group.name !== 'GLOBAL'),
-  )
-  const byName = new Map(list.map((group) => [group.name, group]))
-  const pinned: NodeGroup[] = []
-  const pinnedSeen = new Set<string>()
-  for (const name of pinnedGroups.value) {
-    const match = byName.get(name)
-    if (match && !pinnedSeen.has(name)) {
-      pinned.push(match)
-      pinnedSeen.add(name)
-    }
-  }
-  const rest = list.filter((group) => !pinnedSeen.has(group.name))
-  if (snap.value.mode === 'global') {
-    const globalGroup = rest.find((group) => group.name === 'GLOBAL')
-    if (globalGroup) {
-      return [...pinned, globalGroup, ...rest.filter((group) => group.name !== 'GLOBAL')]
-    }
-  }
-  return [...pinned, ...rest]
-})
-const primaryGroup = computed(() => {
-  const groups = allPickableGroups.value
-  if (!groups.length) return null
-  if (snap.value.mode === 'global') {
-    return groups.find((group) => group.name === 'GLOBAL') ?? groups[0]!
-  }
-  if (isGroupPinned(groups[0]!.name)) {
-    return groups[0]!
-  }
-  return groups.find((group) => Boolean(group.now)) ?? groups[0]!
-})
+const allPickableGroups = computed(() =>
+  orderPickableGroups(store.nodeCatalog.value, snap.value.mode, pinnedGroups.value),
+)
+const primaryGroup = computed(() =>
+  pickPrimaryGroup(store.nodeCatalog.value, snap.value.mode, pinnedGroups.value),
+)
 /** Avoid duplicating the primary group already displayed in `.home-telemetry` (R2). */
 const secondaryPickableGroups = computed(() => {
   if (snap.value.mode === 'direct' || !primaryGroup.value) return allPickableGroups.value
@@ -550,50 +526,18 @@ async function onWelcomeDrop(event: DragEvent) {
 
 const usage = computed(() => (profile.value ? usagePercent(profile.value.used, profile.value.total) : null))
 
-function stripInfoPrefix(name: string): string {
-  return name.replace(/^\s*[【\[][^】\]]*[】\]]\s*/, '').trim() || name
-}
-
-function resetDaysText(days: number): string {
-  if (days <= 0) return tr('今天重置')
-  if (days === 1) return tr('明天重置')
-  return tr('{0} 天后重置', { 0: days })
-}
-
-/** Fallback quota parsed from subscription info pseudo-nodes when HTTP subscription-userinfo header is absent (R4). */
-const infoNodeQuota = computed<SubscriptionInfo | null>(() => {
-  if (!profile.value || usage.value != null || profile.value.expire) return null
-  const seen = new Set<string>()
-  const texts: string[] = []
-  for (const group of store.nodeCatalog.value) {
-    for (const node of group.nodes) {
-      if (!isInfoNode(node.name)) continue
-      const text = stripInfoPrefix(node.name)
-      if (!seen.has(text)) {
-        seen.add(text)
-        texts.push(text)
-      }
-    }
-  }
-  if (!texts.length) return null
-  const parsed = parseSubscriptionInfo(texts)
-  if (!parsed.usage && !parsed.remaining && !parsed.expire && !parsed.resetDays) return null
-  return parsed
-})
+/** Fallback quota parsed from subscription info pseudo-nodes when HTTP subscription-userinfo header is absent (shared with ProfilesView). */
+const infoNodeQuota = computed(() => parseInfoNodeQuota(profile.value, store.nodeCatalog.value))
 
 /** End of the plan in Unix seconds, from the subscription header or an info node such as `套餐到期：2027-06-01`. */
-const expireSeconds = computed(() => {
-  if (profile.value?.expire) return profile.value.expire
-  const date = /(\d{4})\D(\d{1,2})\D(\d{1,2})/.exec(infoNodeQuota.value?.expire?.value ?? '')
-  return date ? new Date(Number(date[1]), Number(date[2]) - 1, Number(date[3]) + 1).getTime() / 1000 : null
-})
+const expireSeconds = computed(() => resolveProfileExpireSeconds(profile.value, infoNodeQuota.value))
 /** Expiry only matters close to the end; re-read at each day boundary while Home stays open (R2). */
 const expiresSoon = ref(false)
 watch(expireSeconds, (expire, _, onCleanup) => {
   let timer: ReturnType<typeof setTimeout> | undefined
   function refresh() {
     const now = Date.now()
-    expiresSoon.value = expire != null && daysLeft(expire, now) <= 7
+    expiresSoon.value = isProfileExpiringSoon(expire, now)
     if (expire == null || expire * 1000 <= now) return
     const day = 86_400_000
     timer = setTimeout(refresh, (expire * 1000 - now) % day || day)
@@ -603,12 +547,7 @@ watch(expireSeconds, (expire, _, onCleanup) => {
 }, { immediate: true })
 
 const usedPercent = computed(() => usage.value ?? infoNodeQuota.value?.usage?.percent ?? null)
-const lowQuotaText = computed(() => {
-  const percent = usedPercent.value
-  if (percent == null || percent < 85) return null
-  if (percent >= 100) return tr('流量已用完')
-  return tr('流量不足 · 已用 {0}%', { 0: Math.floor(percent) })
-})
+const lowQuotaText = computed(() => lowQuotaMessage(usedPercent.value))
 const showHeaderQuota = computed(() => usage.value != null || Boolean(profile.value?.expire && expiresSoon.value))
 const showInfoQuota = computed(() => {
   const info = infoNodeQuota.value
@@ -854,31 +793,32 @@ function toggleTunTile() {
       <LargeTitleHeader :title="compact ? 'Billow' : tr('首页')" class="home-title">
         <template #actions>
           <button
-            v-if="compact && activeProfileLabel"
+            v-if="activeProfileLabel"
             type="button"
             class="home-pill home-profile-pill"
-            data-testid="mobile-profile-trigger"
+            :data-testid="compact ? 'mobile-profile-trigger' : 'home-profile-switch'"
             :aria-label="tr('当前配置：{0}，点击切换配置', { 0: activeProfileLabel })"
             :title="tr('当前配置：{0}（点击切换配置）', { 0: activeProfileLabel })"
             @click="snap.profiles.length ? openProfileSheet() : store.go('profiles')"
           >
+            <Icon v-if="!compact" name="layers" :size="14" class="home-pill-icon" aria-hidden="true" />
             <span class="home-pill-text">{{ activeProfileLabel }}</span>
             <Icon name="chevron-down" :size="13" />
           </button>
         </template>
       </LargeTitleHeader>
 
-      <!-- Keep the phone reading order when arranging sections into desktop columns. -->
+      <!-- Bento Modular Cockpit (R5): top dual cards -> full-width group tiles -> adaptive data card strip. -->
       <div class="home-grid">
         <div
-          class="home-connect"
+          class="home-connect home-bento-top"
           :class="[status.tone, {
             bare: snap.kernel_running && !takeoverOn,
           }]"
           data-testid="home-status"
         >
           <section
-            class="home-panel home-control-center"
+            class="home-panel home-control-center home-hero-card"
             :class="[status.tone, { bare: snap.kernel_running && !takeoverOn }]"
             data-testid="home-hero"
           >
@@ -975,7 +915,7 @@ function toggleTunTile() {
               </div>
             </div>
 
-            <!-- Docked Mode & (desktop) Takeover Bands inside the single Control Center -->
+            <!-- Docked Mode & (desktop) side-by-side Takeover Switch Tiles (R5) -->
             <div class="home-controls-dock" data-testid="control-card">
               <div class="home-dock-band home-mode-band" data-testid="mode-card">
                 <div data-testid="mode-segmented">
@@ -1004,14 +944,6 @@ function toggleTunTile() {
                     <div class="home-takeover-head">
                       <span class="home-takeover-title">{{ tr('局域网共享') }}</span>
                       <span class="home-takeover-actions" @click.stop>
-                        <button
-                          type="button"
-                          class="icon-btn xs home-reveal"
-                          :aria-label="tr('网络设置')"
-                          @click="store.openSettings('network', 'allow-lan')"
-                        >
-                          <Icon name="sliders" :size="13" />
-                        </button>
                         <Toggle
                           :model-value="lanOn"
                           :busy="store.busy.settings"
@@ -1021,35 +953,36 @@ function toggleTunTile() {
                         />
                       </span>
                     </div>
-                    <button
-                      v-if="lanEndpoint && connected"
-                      type="button"
-                      class="home-takeover-sub web-lan-copy"
-                      :title="tr('复制局域网代理地址')"
-                      data-testid="web-lan-copy"
-                      @click.stop="store.copyText(lanEndpoint, tr('已复制局域网代理地址'))"
-                    >{{ lanEndpoint }} <Icon name="copy" :size="12" /></button>
-                    <span v-else class="home-takeover-sub">{{ lanOn ? tr('局域网连接') : tr('仅本机代理') }}</span>
+                    <div class="home-takeover-foot">
+                      <button
+                        v-if="lanEndpoint && connected"
+                        type="button"
+                        class="home-takeover-sub web-lan-copy"
+                        :title="tr('复制局域网代理地址')"
+                        data-testid="web-lan-copy"
+                        @click.stop="store.copyText(lanEndpoint, tr('已复制局域网代理地址'))"
+                      >{{ lanEndpoint }} <Icon name="copy" :size="12" /></button>
+                      <span v-else class="home-takeover-sub">{{ lanOn ? tr('局域网连接') : tr('仅本机代理') }}</span>
+                      <button
+                        type="button"
+                        class="icon-btn xs home-reveal"
+                        :aria-label="tr('网络设置')"
+                        @click.stop="store.openSettings('network', 'allow-lan')"
+                      >
+                        <Icon name="sliders" :size="13" />
+                      </button>
+                    </div>
                   </div>
                   <div
                     v-else
                     class="home-takeover-cell"
                     :class="{ active: snap.system_proxy, busy: Boolean(store.busy.proxy) }"
+                    data-testid="takeover-tile-proxy"
                     @click="toggleSystemProxyTile"
                   >
                     <div class="home-takeover-head">
                       <span class="home-takeover-title">{{ tr('系统代理') }}</span>
                       <span class="home-takeover-actions" @click.stop>
-                        <button
-                          type="button"
-                          class="icon-btn xs home-reveal"
-                          :title="tr('系统代理设置')"
-                          :aria-label="tr('系统代理设置')"
-                          data-testid="proxy-settings-link"
-                          @click="store.openSettings('proxy')"
-                        >
-                          <Icon name="sliders" :size="13" />
-                        </button>
                         <Toggle
                           :model-value="snap.system_proxy"
                           :busy="store.busy.proxy"
@@ -1060,26 +993,30 @@ function toggleTunTile() {
                         />
                       </span>
                     </div>
-                    <span v-if="proxyDetail" class="home-takeover-sub">{{ proxyDetail }}</span>
+                    <div class="home-takeover-foot">
+                      <span v-if="proxyDetail" class="home-takeover-sub" :title="proxyDetail">{{ proxyDetail }}</span>
+                      <span v-else class="home-takeover-state">{{ snap.system_proxy ? tr('已开启') : tr('未开启') }}</span>
+                      <button
+                        type="button"
+                        class="icon-btn xs home-reveal"
+                        :title="tr('系统代理设置')"
+                        :aria-label="tr('系统代理设置')"
+                        data-testid="proxy-settings-link"
+                        @click.stop="store.openSettings('proxy')"
+                      >
+                        <Icon name="sliders" :size="13" />
+                      </button>
+                    </div>
                   </div>
                   <div
                     class="home-takeover-cell"
                     :class="{ active: snap.tun, busy: Boolean(store.busy.tun) }"
+                    data-testid="takeover-tile-tun"
                     @click="toggleTunTile"
                   >
                     <div class="home-takeover-head">
                       <span class="home-takeover-title">{{ tr('TUN 模式') }}</span>
                       <span class="home-takeover-actions" @click.stop>
-                        <button
-                          type="button"
-                          class="icon-btn xs home-reveal"
-                          :title="tr('TUN 设置')"
-                          :aria-label="tr('TUN 设置')"
-                          data-testid="tun-settings-link"
-                          @click="store.openSettings('tun')"
-                        >
-                          <Icon name="sliders" :size="13" />
-                        </button>
                         <Toggle
                           :model-value="snap.tun"
                           :busy="store.busy.tun"
@@ -1090,17 +1027,30 @@ function toggleTunTile() {
                         />
                       </span>
                     </div>
+                    <div class="home-takeover-foot">
+                      <span class="home-takeover-state">{{ snap.tun ? tr('已开启') : tr('未开启') }}</span>
+                      <button
+                        type="button"
+                        class="icon-btn xs home-reveal"
+                        :title="tr('TUN 设置')"
+                        :aria-label="tr('TUN 设置')"
+                        data-testid="tun-settings-link"
+                        @click.stop="store.openSettings('tun')"
+                      >
+                        <Icon name="sliders" :size="13" />
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
-              <!-- Below the switches, so turning one off never moves it (R2). -->
+              <!-- Below the switches, so turning one off never moves it (R2/R5). -->
               <div v-if="showBareTakeoverActions && showDesktopTakeoverCard" class="home-bare-actions" data-testid="hero-bare-actions">
                 <button type="button" class="btn sm" data-testid="stop-bare-kernel" @click="store.disconnect()">{{ tr('停止') }}</button>
               </div>
             </div>
           </section>
 
-          <section v-if="showTelemetryCard" class="home-panel home-telemetry" data-testid="home-telemetry">
+          <section v-if="showTelemetryCard" class="home-panel home-telemetry home-telemetry-card" data-testid="home-telemetry">
             <div v-if="primaryNode && snap.mode !== 'direct'" class="home-node-row">
               <div class="home-node-main" :class="{ testable: canTest }">
                 <button
@@ -1111,13 +1061,19 @@ function toggleTunTile() {
                   @click="openNodePicker(primaryNode.group.name)"
                 >
                   <span class="home-node-text">
+                    <span class="home-node-kicker">
+                      <span>{{ tr('当前出口') }}</span>
+                      <template v-if="primaryNode.group.now">
+                        <span aria-hidden="true">·</span>
+                        <span class="home-node-group">{{ primaryNode.group.name }}</span>
+                      </template>
+                    </span>
                     <ChainPath
                       class="home-node-name"
                       :hops="primaryNode.hops"
                       :groups="groupNames"
                       fold
                     />
-                    <span v-if="primaryNode.group.now" class="home-node-group">{{ primaryNode.group.name }}</span>
                   </span>
                   <span
                     v-if="primaryNode.delay.tone !== 'none'"
@@ -1182,42 +1138,46 @@ function toggleTunTile() {
                 </div>
               </div>
               <div class="home-live-meta" data-testid="home-live-meta">
+                <div class="home-live-meta-left">
+                  <button
+                    type="button"
+                    class="home-live-link"
+                    data-testid="home-active-connections"
+                    :title="tr('查看实时连接')"
+                    @click="store.go('connections')"
+                  >
+                    {{ tr('{0} 个活跃连接', { 0: activeConnectionCount }) }}
+                  </button>
+                  <span
+                    v-if="hasSessionTraffic"
+                    class="home-live-session"
+                    :title="tr('本次连接累计流量')"
+                    data-testid="home-session-total"
+                  >
+                    <span>↓ {{ formatBytes(snap.download_total ?? 0) }}</span>
+                    <span>↑ {{ formatBytes(snap.upload_total ?? 0) }}</span>
+                  </span>
+                </div>
                 <button
+                  v-if="trafficHistoryEnabled"
                   type="button"
-                  class="home-live-link"
-                  data-testid="home-active-connections"
-                  :title="tr('查看实时连接')"
-                  @click="store.go('connections')"
+                  class="home-live-stats-link"
+                  data-testid="open-traffic-stats"
+                  @click="store.openTrafficStats()"
                 >
-                  {{ tr('{0} 个活跃连接', { 0: activeConnectionCount }) }}
+                  {{ t('settings.traffic.open') }}<Icon name="chevron-right" :size="12" />
                 </button>
-                <span
-                  v-if="hasSessionTraffic"
-                  class="home-live-session"
-                  :title="tr('本次连接累计流量')"
-                  data-testid="home-session-total"
-                >
-                  <span>↓ {{ formatBytes(snap.download_total ?? 0) }}</span>
-                  <span>↑ {{ formatBytes(snap.upload_total ?? 0) }}</span>
-                </span>
               </div>
               <div class="home-chart" data-testid="traffic-card">
                 <TrafficChart
                   :up="store.traffic.value.up"
                   :down="store.traffic.value.down"
-                  :height="compact ? 48 : 64"
+                  :height="compact ? 48 : 66"
                   scale="sqrt"
                   :samples="store.trafficSamples.value"
                   :live="{ up: snap.upload, down: snap.download }"
                   hide-legend
-                >
-                  <!-- History entry sits in the chart header only while traffic history recording is enabled (R4). -->
-                  <template v-if="trafficHistoryEnabled" #head-end>
-                    <button type="button" class="chart-link" data-testid="open-traffic-stats" @click="store.openTrafficStats()">
-                      {{ t('settings.traffic.open') }}<Icon name="chevron-right" :size="12" />
-                    </button>
-                  </template>
-                </TrafficChart>
+                />
               </div>
             </div>
           </section>
@@ -1252,113 +1212,105 @@ function toggleTunTile() {
               <button type="button" class="link-btn" @click="store.go('proxies')">{{ tr('查看全部') }}</button>
             </div>
           </header>
-          <div class="card home-list" data-testid="home-group-list">
+          <div class="home-group-grid" :class="{ card: compact, 'home-list': compact }" data-testid="home-group-list">
             <p v-if="!manualGroups.length" class="home-empty">{{ snap.nodes_notice ? tr(snap.nodes_notice) : tr('这份配置没有可手动选择的代理组') }}</p>
             <div
               v-for="{ group, hops, delay, pinned } in groupRows"
               :key="group.name"
               role="button"
               tabindex="0"
-              class="group-row"
-              :class="{ pinned }"
+              class="group-tile group-row"
+              :class="{ pinned, 'has-actions': canTest || !compact }"
               :data-group="group.name"
               @click="openNodePicker(group.name)"
               @keydown="onGroupCardKeydown($event, group.name)"
             >
-              <span class="group-row-text">
+              <div class="group-tile-top">
                 <span class="group-row-head">
                   <span class="group-row-name" :title="group.name">{{ group.name }}</span>
+                  <Icon v-if="pinned && !compact" name="pin" :size="11" class="group-pinned-dot" aria-hidden="true" />
                   <span
                     v-if="group.fixed"
                     class="plain-tag"
                     :title="tr('已固定使用 {0}', { 0: group.fixed })"
                     data-testid="home-group-fixed"
                   >{{ tr('已固定') }}</span>
-                  <button
-                    v-if="canTest"
-                    type="button"
-                    class="icon-btn xs home-reveal touch-elsewhere"
-                    :disabled="store.testing.value"
-                    :aria-busy="store.activeTest.value?.group === group.name || undefined"
-                    :aria-label="tr('测试「{0}」延迟', { 0: group.name })"
-                    :title="tr('测试「{0}」延迟', { 0: group.name })"
-                    :data-testid="`home-test-group-${group.name}`"
-                    @click.stop="store.testGroup(group.name)"
-                    @keydown.stop
+                </span>
+                <span class="group-tile-slot group-row-side" :class="{ 'has-delay': delay.tone !== 'none' }">
+                  <span
+                    v-if="delay.tone !== 'none'"
+                    class="delay home-group-delay mono"
+                    :class="delay.tone"
+                    :title="delay.delayKind === 'tcping' ? tr('TCPing 握手延迟：{0}', { 0: delay.text }) : undefined"
+                    data-testid="home-group-delay"
                   >
-                    <span v-if="store.activeTest.value?.group === group.name" class="spinner xs" aria-hidden="true" />
-                    <Icon v-else name="zap" :size="12" />
-                  </button>
-                  <button
-                    v-if="!compact"
-                    type="button"
-                    class="icon-btn xs group-pin-btn home-reveal"
-                    :class="{ active: pinned }"
-                    :aria-pressed="pinned"
-                    :aria-label="pinned ? tr('取消置顶') : tr('置顶')"
-                    :title="pinned ? tr('取消置顶') : tr('置顶')"
-                    :data-testid="`pin-group-${group.name}`"
-                    @click.stop="togglePinGroup(group.name)"
-                    @keydown.stop
-                  >
-                    <Icon name="pin" :size="12" />
-                  </button>
+                    <span v-if="delay.delayKind === 'tcping'" class="home-delay-kind">TCP</span>
+                    {{ delay.text }}
+                  </span>
+                  <span v-if="canTest || !compact" class="group-tile-actions" @click.stop>
+                    <button
+                      v-if="canTest"
+                      type="button"
+                      class="icon-btn xs home-reveal touch-elsewhere"
+                      :disabled="store.testing.value"
+                      :aria-busy="store.activeTest.value?.group === group.name || undefined"
+                      :aria-label="tr('测试「{0}」延迟', { 0: group.name })"
+                      :title="tr('测试「{0}」延迟', { 0: group.name })"
+                      :data-testid="`home-test-group-${group.name}`"
+                      @click.stop="store.testGroup(group.name)"
+                      @keydown.stop
+                    >
+                      <span v-if="store.activeTest.value?.group === group.name" class="spinner xs" aria-hidden="true" />
+                      <Icon v-else name="zap" :size="12" />
+                    </button>
+                    <button
+                      v-if="!compact"
+                      type="button"
+                      class="icon-btn xs group-pin-btn home-reveal"
+                      :class="{ active: pinned }"
+                      :aria-pressed="pinned"
+                      :aria-label="pinned ? tr('取消置顶') : tr('置顶')"
+                      :title="pinned ? tr('取消置顶') : tr('置顶')"
+                      :data-testid="`pin-group-${group.name}`"
+                      @click.stop="togglePinGroup(group.name)"
+                      @keydown.stop
+                    >
+                      <Icon name="pin" :size="12" />
+                    </button>
+                  </span>
                 </span>
-                <span v-if="hops.length" class="group-row-now">
-                  <ChainPath :hops="hops" :groups="groupNames" fold data-testid="home-group-now" />
-                </span>
-              </span>
-              <span v-if="delay.tone !== 'none'" class="group-row-side">
-                <span
-                  class="delay home-group-delay mono"
-                  :class="delay.tone"
-                  :title="delay.delayKind === 'tcping' ? tr('TCPing 握手延迟：{0}', { 0: delay.text }) : undefined"
-                  data-testid="home-group-delay"
-                >
-                  <span v-if="delay.delayKind === 'tcping'" class="home-delay-kind">TCP</span>
-                  {{ delay.text }}
-                </span>
+              </div>
+              <span v-if="hops.length" class="group-row-now">
+                <ChainPath :hops="hops" :groups="groupNames" fold data-testid="home-group-now" />
               </span>
             </div>
-            <button
-              v-if="hiddenGroupCount > 0"
-              type="button"
-              class="home-more"
-              data-testid="home-groups-expand"
-              :aria-expanded="showAllGroups"
-              @click="showAllGroups = !showAllGroups"
-            >
-              {{ showAllGroups ? tr('收起其余代理组') : tr('展开其余 {0} 个代理组', { 0: hiddenGroupCount }) }}
-              <Icon :name="showAllGroups ? 'up' : 'chevron-down'" :size="14" />
-            </button>
           </div>
+          <button
+            v-if="hiddenGroupCount > 0"
+            type="button"
+            class="home-more"
+            data-testid="home-groups-expand"
+            :aria-expanded="showAllGroups"
+            @click="showAllGroups = !showAllGroups"
+          >
+            {{ showAllGroups ? tr('收起其余代理组') : tr('展开其余 {0} 个代理组', { 0: hiddenGroupCount }) }}
+            <Icon :name="showAllGroups ? 'up' : 'chevron-down'" :size="14" />
+          </button>
         </section>
 
         <section class="home-section home-info">
-          <div class="card home-list">
-            <!-- The switcher already names the profile. Keep its usage and any recovery actions together. -->
+          <div class="home-info-grid" :class="{ card: compact, 'home-list': compact }">
+            <!-- Subscription Usage / Active Profile card (switching lives once in the header, R5). -->
             <div
               v-if="profile"
-              class="home-row home-row-btn home-profile"
+              class="home-info-card home-row home-row-btn home-profile"
               data-testid="profile-card"
               @click="onProfileCardClick"
             >
               <div class="home-row-main">
                 <div class="home-profile-head">
-                  <!-- The phone header already names the profile. -->
                   <h2 class="home-row-title" :title="profile.name">
-                    <button
-                      v-if="!compact && snap.profiles.length > 0"
-                      type="button"
-                      class="home-profile-switch"
-                      :title="tr('当前配置：{0}（点击切换配置）', { 0: profile.name })"
-                      :aria-label="tr('当前配置：{0}，点击切换配置', { 0: profile.name })"
-                      data-testid="home-profile-switch"
-                      @click.stop="openProfileSheet()"
-                    >
-                      <span>{{ profile.name }}</span>
-                      <Icon name="chevron-down" :size="14" />
-                    </button>
+                    <template v-if="!compact">{{ profile.name }}</template>
                     <template v-else>
                       {{ hasQuota ? tr('订阅用量') : tr('当前配置') }}<span class="sr-only"> · {{ profile.name }}</span>
                     </template>
@@ -1441,7 +1393,7 @@ function toggleTunTile() {
             <button
               v-else-if="snap.custom_profile_active"
               type="button"
-              class="home-row home-row-btn home-profile home-profile-row"
+              class="home-info-card home-row home-row-btn home-profile home-profile-row home-data-card"
               data-testid="profile-card"
               @click="store.go('profiles')"
             >
@@ -1454,7 +1406,7 @@ function toggleTunTile() {
             <button
               v-else
               type="button"
-              class="home-row home-row-btn home-profile-row"
+              class="home-info-card home-row home-row-btn home-profile home-profile-row home-data-card"
               data-testid="profile-card"
               @click="store.go('profiles')"
             >
@@ -1465,32 +1417,49 @@ function toggleTunTile() {
               <Icon name="chevron-right" :size="16" class="home-chevron" />
             </button>
 
-            <!-- Restrained Tailscale status entry (R7): shown only when configured. -->
+            <!-- 今日用量 (R5/R7): only while the Home preference is on. -->
             <button
-              v-if="tailscaleEntry"
+              v-if="todayUsageOn && todaySummary && (trafficHistoryEnabled || todaySummary.total)"
               type="button"
-              class="home-row home-row-btn"
-              data-testid="home-tailscale-row"
-              @click="store.openSettings('tailscale')"
+              class="home-info-card home-row home-row-btn home-data-card"
+              :aria-label="t('settings.traffic.open')"
+              data-testid="today-usage-card"
+              @click="store.openTrafficStats()"
             >
               <span class="home-row-main">
-                <span class="home-row-title">
-                  Tailscale
-                  <span
-                    :class="[['warn', 'danger'].includes(tailscaleEntry.tone) ? 'tag sm' : 'plain-tag', tailscaleEntry.tone]"
-                    data-testid="home-tailscale-badge"
-                  >{{ tailscaleEntry.badge }}</span>
+                <span class="home-row-title">{{ tr('今日用量') }}</span>
+                <span v-if="todaySummary.proxyShare != null" class="home-row-sub" data-testid="today-usage-share">
+                  {{ tr('代理 {0}% · 直连 {1}%', { 0: todaySummary.proxyShare, 1: 100 - todaySummary.proxyShare }) }}
                 </span>
-                <span class="home-row-sub" data-testid="home-tailscale-summary">{{ tailscaleEntry.summary }}</span>
+                <span v-else class="home-row-sub" data-testid="today-usage-empty">{{ tr('今天还没有记录到流量') }}</span>
               </span>
-              <Icon name="chevron-right" :size="16" class="home-chevron" />
+              <span class="home-row-value home-today mono">
+                <span><Icon name="down" :size="11" class="home-rate-icon down" /><span data-testid="today-usage-download">{{ formatBytes(todaySummary.download) }}</span></span>
+                <span><Icon name="up" :size="11" class="home-rate-icon up" /><span data-testid="today-usage-upload">{{ formatBytes(todaySummary.upload) }}</span></span>
+              </span>
+              <span class="home-chevron" data-testid="today-usage-open" aria-hidden="true">
+                <Icon name="chevron-right" :size="16" />
+              </span>
             </button>
+            <div v-else-if="todayUsageOn" class="home-info-card home-row home-data-card" data-testid="today-usage-card">
+              <span class="home-row-main">
+                <span class="home-row-title">{{ tr('今日用量') }}</span>
+                <span v-if="todayUsage" class="home-row-sub" data-testid="today-usage-off">{{ tr('今日用量来自流量历史，开启记录后开始统计') }}</span>
+              </span>
+              <button
+                v-if="todayUsage"
+                type="button"
+                class="link-btn home-data-action"
+                data-testid="today-usage-enable"
+                @click="store.setTrafficRecording(true)"
+              >{{ t('traffic.enable') }}</button>
+            </div>
 
-            <!-- Exit IP (R3, R7): one row; the sheet holds copy, details and re-query. -->
+            <!-- Exit IP (R3/R5/R7): one card; the sheet holds copy, details and re-query. -->
             <button
               v-if="showExitIpRow"
               type="button"
-              class="home-row home-row-btn"
+              class="home-info-card home-row home-row-btn home-data-card"
               :class="{ stale: store.exitIpStale.value }"
               data-testid="exit-ip-row"
               @click="store.openExitIpSheet()"
@@ -1517,53 +1486,38 @@ function toggleTunTile() {
               <Icon name="chevron-right" :size="16" class="home-chevron" />
             </button>
 
-            <!-- 今日用量 (R7): only while the Home preference is on. -->
+            <!-- Restrained Tailscale status entry (R5/R7): shown only when configured. -->
             <button
-              v-if="todayUsageOn && todaySummary && (trafficHistoryEnabled || todaySummary.total)"
+              v-if="tailscaleEntry"
               type="button"
-              class="home-row home-row-btn"
-              :aria-label="t('settings.traffic.open')"
-              data-testid="today-usage-card"
-              @click="store.openTrafficStats()"
+              class="home-info-card home-row home-row-btn home-data-card"
+              data-testid="home-tailscale-row"
+              @click="store.openSettings('tailscale')"
             >
               <span class="home-row-main">
-                <span class="home-row-title">{{ tr('今日用量') }}</span>
-                <span v-if="todaySummary.proxyShare != null" class="home-row-sub" data-testid="today-usage-share">
-                  {{ tr('代理 {0}% · 直连 {1}%', { 0: todaySummary.proxyShare, 1: 100 - todaySummary.proxyShare }) }}
+                <span class="home-row-title">
+                  Tailscale
+                  <span
+                    :class="[['warn', 'danger'].includes(tailscaleEntry.tone) ? 'tag sm' : 'plain-tag', tailscaleEntry.tone]"
+                    data-testid="home-tailscale-badge"
+                  >{{ tailscaleEntry.badge }}</span>
                 </span>
-                <span v-else class="home-row-sub" data-testid="today-usage-empty">{{ tr('今天还没有记录到流量') }}</span>
+                <span class="home-row-sub" data-testid="home-tailscale-summary">{{ tailscaleEntry.summary }}</span>
               </span>
-              <span class="home-row-value home-today mono">
-                <span><Icon name="down" :size="11" class="home-rate-icon down" /><span data-testid="today-usage-download">{{ formatBytes(todaySummary.download) }}</span></span>
-                <span><Icon name="up" :size="11" class="home-rate-icon up" /><span data-testid="today-usage-upload">{{ formatBytes(todaySummary.upload) }}</span></span>
-              </span>
-              <span class="home-chevron" data-testid="today-usage-open" aria-hidden="true">
-                <Icon name="chevron-right" :size="16" />
-              </span>
+              <Icon name="chevron-right" :size="16" class="home-chevron" />
             </button>
-            <div v-else-if="todayUsageOn" class="home-row" data-testid="today-usage-card">
-              <span class="home-row-main">
-                <span class="home-row-title">{{ tr('今日用量') }}</span>
-                <span v-if="todayUsage" class="home-row-sub" data-testid="today-usage-off">{{ tr('今日用量来自流量历史，开启记录后开始统计') }}</span>
-              </span>
-              <button
-                v-if="todayUsage"
-                type="button"
-                class="link-btn"
-                data-testid="today-usage-enable"
-                @click="store.setTrafficRecording(true)"
-              >{{ t('traffic.enable') }}</button>
-            </div>
 
-            <!-- Traffic stats while disconnected; when connected the chart header carries the entry. -->
+            <!-- Traffic stats while disconnected; when connected the telemetry meta carries the entry. -->
             <button
               v-if="trafficHistoryEnabled && !snap.connected"
               type="button"
-              class="home-row home-row-btn"
+              class="home-info-card home-row home-row-btn home-data-card"
               data-testid="home-traffic-stats"
               @click="store.openTrafficStats()"
             >
-              <span class="home-row-main"><span class="home-row-title">{{ t('traffic.viewStats') }}</span></span>
+              <span class="home-row-main">
+                <span class="home-row-title">{{ t('traffic.viewStats') }}</span>
+              </span>
               <Icon name="chevron-right" :size="16" class="home-chevron" />
             </button>
           </div>

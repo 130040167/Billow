@@ -658,41 +658,40 @@ describe('HomeView one-screen layout (R3)', () => {
     expect(store.connected.value).toBe(false)
   })
 
-  it('orders cards by template: connect stack, proxy groups, then info rows; fixes desktop blank-hole rows with no reordering hooks', async () => {
+  it('orders Bento bands by template: dual top cards, full-width group tiles, then adaptive data strip with no blank-hole columns or reordering hooks', async () => {
     const { wrapper } = await mountHome({}, true)
     const grid = wrapper.find('.home-grid')
     const order = grid.findAll(':scope > *').map((el) => el.attributes('data-testid') ?? (el.classes().includes('home-info') ? 'home-info' : el.classes()[0]))
     expect(order).toEqual(['home-status', 'groups-card', 'home-info'])
     const { readFileSync } = await import('node:fs')
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
-    // Only the wide panel layouts may lift cards out of their wrappers; elsewhere the template order is the layout.
-    const narrow = css.replace(/@container main[^{]*\{(?:[^{}]|\{[^{}]*\})*\}/g, '')
-    expect(narrow).not.toMatch(/display:\s*contents/)
+    expect(css).not.toMatch(/display:\s*contents/)
     expect(css).not.toMatch(/(^|[;{\s])order:/m)
-    expect(css).toMatch(/@container main \(min-width: 520px\) \{\s*\.shell:not\(\.compact\) \.home-grid/)
-    expect(css).toMatch(/@container main \(min-width: 1400px\) \{[^@]*'connect connect groups'\s*'info info groups'/)
-    // Desktop grid prevents giant vertical blank hole under connect when proxy groups expand.
-    expect(css).toMatch(/\.shell:not\(\.compact\)\s+\.home-grid\s*\{[^}]*grid-template-areas:\s*'connect connect'\s*'groups info'/s)
-    expect(css).toMatch(/\n\.home-grid\s*\{[^}]*align-items:\s*start/s)
+    // Top Bento row pairs Control + Telemetry at >=640px; groups span full width in 2-3 columns (zero right-column blank hole).
+    expect(css).toMatch(/\n\.home-grid\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/s)
+    expect(css).toMatch(/@container main \(min-width: 640px\)\s*\{\s*\.shell:not\(\.compact\) \.home-connect\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);[^}]*align-items:\s*stretch;/s)
+    expect(css).toMatch(/@container main \(min-width: 640px\)\s*\{\s*\.shell:not\(\.compact\) \.home-group-grid\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/s)
+    expect(css).toMatch(/@container main \(min-width: 920px\)\s*\{\s*\.shell:not\(\.compact\) \.home-group-grid\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\);/s)
+    expect(css).toMatch(/\.home-info-grid\s*\{[^}]*grid-template-columns:\s*repeat\(auto-fit,\s*minmax\(min\(100%,\s*260px\),\s*1fr\)\);[^}]*align-items:\s*stretch;/s)
   })
 
-  it('lists at most five secondary groups on Home without repeating primaryNode and expands the rest in place', async () => {
+  it('lists at most six secondary groups on Home without repeating primaryNode and expands the rest in place', async () => {
     const { wrapper, store } = await mountHome()
     const base = store.snapshot.value.node_catalog.find((group) => group.kind === 'manual' && !group.hidden)!
     store.snapshot.value = {
       ...store.snapshot.value,
-      node_catalog: Array.from({ length: 7 }, (_, index) => ({ ...base, name: `组 ${index + 1}` })),
+      node_catalog: Array.from({ length: 8 }, (_, index) => ({ ...base, name: `组 ${index + 1}` })),
     }
     await flushPromises()
-    // 组 1 is shown in hero-node-pill; the 6 remaining groups show 5 + expand 1 (zero duplication, R2).
+    // 组 1 is shown in hero-node-pill; the 7 remaining groups show 6 (balanced 2x3 / 3x2 grid) + expand 1 (zero duplication, R5).
     expect(wrapper.get('[data-testid="hero-node-pill"]').text()).toContain('组 1')
     const rows = () => wrapper.findAll('[data-testid="groups-card"] .group-row')
-    expect(rows()).toHaveLength(5)
+    expect(rows()).toHaveLength(6)
     expect(rows().map((r) => r.attributes('data-group'))).not.toContain('组 1')
     const expand = wrapper.find('[data-testid="home-groups-expand"]')
     expect(expand.text()).toContain('1')
     await expand.trigger('click')
-    expect(rows()).toHaveLength(6)
+    expect(rows()).toHaveLength(7)
   })
 })
 
@@ -801,7 +800,7 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
     expect(exitSpy).not.toHaveBeenCalled()
 
     // home.css abolishes wispy --hero-glow washes, scrolling backdrop-filter overhead, and setup display:contents jump,
-    // honors >=44pt mobile touch targets, and draws no edge, shadow or divider on the main card and the lists.
+    // honors >=44pt mobile touch targets, uses subtle 1px card borders (--card-border-subtle) with zero outer shadows (R1/R5).
     const { readFileSync } = await import('node:fs')
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
     expect(css).not.toContain('var(--hero-glow)')
@@ -810,7 +809,8 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
     expect(css).not.toMatch(/\.home-connect[^{]*\.home-control-center[^{]*\{[^}]*display:\s*contents/)
     expect(css).toMatch(/\.compact \.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
     expect(css).toMatch(/\n\.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
-    expect(css).not.toMatch(/--card-border|--card-shadow|var\(--separator\)/)
+    expect(css).not.toContain('--card-shadow')
+    expect(css).toMatch(/\.home-hero-card,\s*\.home-telemetry-card\s*\{[^}]*border:\s*1px solid var\(--card-border-subtle\);/s)
     // The status line has its room before connecting, so the switches below never move.
     expect(css).toMatch(/\.home-connect-top\s*\{[^}]*min-height:\s*calc\(/s)
     expect(controlCenter.find('.home-takeover-cell > .home-takeover-head').exists()).toBe(true)
@@ -1070,13 +1070,18 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
     expect(card.findAll('[data-testid="home-group-delay"]').every((delay) => delay.text() !== '—')).toBe(true)
   })
 
-  it('keeps desktop 5-group secondary list, pins, and expand row alongside the unified smooth sqrt TrafficChart', async () => {
+  it('keeps desktop 6-group balanced Bento tile grid, pins, and expand bar alongside the unified smooth sqrt TrafficChart', async () => {
     const { wrapper, store } = await mountHome()
     expect(wrapper.find('.page.home').classes()).not.toContain('home-soft')
-    sevenGroups(store)
+    const base = store.snapshot.value.node_catalog.find((group) => group.kind === 'manual' && !group.hidden)!
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      node_catalog: Array.from({ length: 8 }, (_, index) => ({ ...base, name: `组 ${index + 1}` })),
+    }
     await flushPromises()
     expect(wrapper.get('[data-testid="hero-node-pill"]').text()).toContain('组 1')
-    expect(wrapper.findAll('[data-testid="groups-card"] .group-row')).toHaveLength(5)
+    expect(wrapper.findAll('[data-testid="groups-card"] .group-row')).toHaveLength(6)
+    expect(wrapper.find('[data-testid="home-group-list"]').classes()).toContain('home-group-grid')
     expect(wrapper.find('[data-testid="home-group-list"]').classes()).not.toContain('home-group-rail')
     expect(wrapper.find('[data-testid="pin-group-组 2"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="home-groups-expand"]').exists()).toBe(true)
@@ -1622,5 +1627,115 @@ describe('HomeView R2 upgrades: live connections, session totals, quick retest a
     expect(visibleTitle()).toBe('当前配置')
     // Screen readers still hear which profile the card is about.
     expect(title().text()).toContain(name)
+  })
+})
+
+describe('HomeView Bento Modular Cockpit (R1, R5, R7)', () => {
+  it('places a single profile switcher in the page header on desktop and removes duplicate switch controls from profile-card', async () => {
+    const { wrapper, store } = await mountHome()
+    const headerSwitch = wrapper.find('.home-title [data-testid="home-profile-switch"]')
+    expect(headerSwitch.exists()).toBe(true)
+    expect(headerSwitch.text()).toContain(store.current.value!.name)
+    expect(wrapper.findAll('[data-testid="home-profile-switch"]')).toHaveLength(1)
+    expect(wrapper.find('[data-testid="profile-card"] [data-testid="home-profile-switch"]').exists()).toBe(false)
+
+    await headerSwitch.trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="home-profile-sheet"]')).not.toBeNull()
+  })
+
+  it('decouples top Bento cards with fixed side-by-side takeover tiles and inline space-between telemetry meta + stats link', async () => {
+    const { wrapper, store } = await mountHome({ statistics: true })
+    const status = wrapper.get('[data-testid="home-status"]')
+    const heroCard = status.get('[data-testid="home-hero"]')
+    const telemetryCard = status.get('[data-testid="home-telemetry"]')
+
+    expect(heroCard.classes()).toContain('home-hero-card')
+    expect(telemetryCard.classes()).toContain('home-telemetry-card')
+
+    // Horizontal side-by-side takeover tiles stay in place and show clear active state.
+    const proxyTile = heroCard.get('[data-testid="takeover-tile-proxy"]')
+    const tunTile = heroCard.get('[data-testid="takeover-tile-tun"]')
+    expect(proxyTile.text()).toContain('未开启')
+    expect(tunTile.text()).toContain('未开启')
+
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    expect(store.connected.value).toBe(true)
+    expect(proxyTile.classes()).toContain('active')
+    expect(proxyTile.text()).toContain('已开启')
+
+    // Telemetry meta places active connections + session totals and "查看统计" on the exact same row.
+    const meta = telemetryCard.get('[data-testid="home-live-meta"]')
+    const statsBtn = meta.get('[data-testid="open-traffic-stats"]')
+    expect(meta.find('[data-testid="home-active-connections"]').exists()).toBe(true)
+    expect(telemetryCard.find('[data-testid="traffic-card"] [data-testid="open-traffic-stats"]').exists()).toBe(false)
+    await statsBtn.trigger('click')
+    await flushPromises()
+    expect(store.trafficStatsOpen.value).toBe(true)
+  })
+
+  it('renders two-row proxy group Bento tiles with fixed hover action slot (zero name squeezing) and full-width exit node line', async () => {
+    const { wrapper } = await mountHome()
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+
+    const grid = wrapper.get('[data-testid="home-group-list"]')
+    expect(grid.classes()).toContain('home-group-grid')
+    expect(grid.classes()).not.toContain('card')
+
+    const tile = grid.get('[data-group="流媒体"]')
+    expect(tile.classes()).toContain('group-tile')
+    const top = tile.get('.group-tile-top')
+    const slot = top.get('.group-tile-slot')
+    expect(top.find('.group-row-name').text()).toBe('流媒体')
+    expect(slot.find('[data-testid="home-test-group-流媒体"]').exists()).toBe(true)
+    expect(slot.find('[data-testid="pin-group-流媒体"]').exists()).toBe(true)
+    // Exit node sits on its own full-width second row outside .group-tile-top.
+    expect(top.find('[data-testid="home-group-now"]').exists()).toBe(false)
+    expect(tile.find('.group-row-now [data-testid="home-group-now"]').exists()).toBe(true)
+
+    const { readFileSync } = await import('node:fs')
+    const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
+    // Fixed slot swaps delay for absolute-positioned actions without changing slot width or squeezing group-row-name.
+    expect(css).toMatch(/\.shell:not\(\.compact\) \.group-row\.has-actions \.group-tile-slot\s*\{[^}]*min-width:\s*54px;/s)
+    expect(css).toMatch(/\.group-tile-actions\s*\{[^}]*position:\s*absolute;/s)
+    expect(css).toMatch(/\.home-groups \.group-row-now \.chain-box\s*\{[^}]*text-align:\s*left;/s)
+  })
+
+  it('renders bottom data cards as equal-height Bento strip on desktop and single inset card on compact mobile', async () => {
+    const desktop = await mountHome({ statistics: true }, false)
+    await desktop.store.setAutoExitIp(true)
+    await desktop.store.setHomeTodayUsage(true)
+    await settle(150)
+    const desktopGrid = desktop.wrapper.get('.home-info-grid')
+    expect(desktopGrid.classes()).not.toContain('card')
+    const desktopCards = desktopGrid.findAll(':scope > .home-info-card')
+    expect(desktopCards.length).toBeGreaterThanOrEqual(4)
+    expect(desktopCards.map((card) => card.attributes('data-testid'))).toEqual([
+      'profile-card',
+      'today-usage-card',
+      'exit-ip-row',
+      'home-traffic-stats',
+    ])
+
+    const mobile = await mountHome({ statistics: true }, true)
+    await mobile.store.setAutoExitIp(true)
+    await settle(100)
+    expect(mobile.wrapper.get('[data-testid="home-group-list"]').classes()).toContain('card')
+    expect(mobile.wrapper.get('.home-info-grid').classes()).toContain('card')
+  })
+
+  it('leaves zero untranslated Chinese text on English desktop Home across disconnected and connected states', async () => {
+    const { wrapper, store } = await mountHome({ systemLocale: 'en', statistics: true }, false)
+    expect(wrapper.get('.home-title h1').text()).toBe('Home')
+    const switchAria = wrapper.get('[data-testid="home-profile-switch"]').attributes('aria-label') ?? ''
+    expect(switchAria.replace(store.current.value!.name, '')).not.toMatch(/[\u4e00-\u9fff]/)
+    expect(wrapper.get('[data-testid="home-hero"]').text()).not.toMatch(/[\u4e00-\u9fff]/)
+    expect(wrapper.get('[data-testid="home-telemetry"] .home-node-kicker').text()).toContain('Current exit')
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    expect(wrapper.get('[data-testid="home-hero"]').text()).not.toMatch(/[\u4e00-\u9fff]/)
+    expect(wrapper.get('[data-testid="home-live-meta"]').text()).not.toMatch(/[\u4e00-\u9fff]/)
   })
 })
