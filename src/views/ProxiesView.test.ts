@@ -71,6 +71,23 @@ async function openMore(wrapper: Awaited<ReturnType<typeof mountProxies>>['wrapp
   await flushPromises()
 }
 
+/** Opens a group's ··· menu and returns one of its items (teleported or in place). */
+async function groupMenuItem(wrapper: Awaited<ReturnType<typeof mountProxies>>['wrapper'], name: string, testId: string) {
+  if (wrapper.get(`[data-testid="group-more-${name}"]`).attributes('aria-expanded') !== 'true') {
+    await wrapper.get(`[data-testid="group-more-${name}"]`).trigger('click')
+    await flushPromises()
+  }
+  return document.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`)
+}
+
+async function openDisplay(wrapper: Awaited<ReturnType<typeof mountProxies>>['wrapper'], filters = false) {
+  await wrapper.get('[data-testid="toggle-proxy-filters"]').trigger('click')
+  await flushPromises()
+  const section = wrapper.find('[data-testid="toggle-filter-section"]')
+  if (filters && section.attributes('aria-expanded') === 'false') await section.trigger('click')
+  await flushPromises()
+}
+
 describe('proxy group navigation', () => {
   async function mountStrip(compact = false) {
     let measure!: () => void
@@ -180,11 +197,15 @@ describe('proxy group navigation', () => {
 })
 
 describe('ProxiesView native layout', () => {
-  it('summarises each group in one header row: icon, name, current node · latency, test and expand', async () => {
+  it('summarises each group in one header row: name, current node · latency, test, menu and expand', async () => {
     const { wrapper } = await mountProxies()
     const head = wrapper.get('[data-group-card="节点选择"] .group-head')
     const toggle = head.get('.group-toggle')
-    expect(toggle.find('.group-head-icon .group-icon').exists()).toBe(true)
+    // Built-in type glyphs are decoration; only an icon from the config is shown.
+    expect(toggle.find('.group-icon').exists()).toBe(false)
+    expect(head.findAll('button').map((button) => button.attributes('data-testid'))).toEqual([
+      'group-toggle-节点选择', 'test-group-节点选择', 'group-more-节点选择',
+    ])
     expect(toggle.get('.group-name strong').text()).toBe('节点选择')
     expect(toggle.get('.group-now .group-now-name').text()).toContain('日本 01')
     const delay = toggle.get('.group-now .group-delay')
@@ -196,6 +217,22 @@ describe('ProxiesView native layout', () => {
 
     await head.get('.group-chevron').trigger('click')
     expect(wrapper.get('[data-group-card="节点选择"]').classes()).not.toContain('open')
+  })
+
+  it('shows an icon from the config and leaves no gap or glyph when it cannot load', async () => {
+    const { wrapper, store } = await mountProxies()
+    const [first, ...rest] = store.snapshot.value.node_catalog
+    store.snapshot.value = { ...store.snapshot.value, node_catalog: [{ ...first!, icon: 'https://icons.example.com/a.png' }, ...rest] }
+    await flushPromises()
+    const icon = () => wrapper.find('[data-group-card="节点选择"] .group-toggle .group-icon')
+    expect(icon().classes()).toContain('pending')
+    expect(icon().get('img').attributes('src')).toBe('https://icons.example.com/a.png')
+    expect(icon().find('svg').exists()).toBe(false)
+    Object.defineProperty(icon().get('img').element, 'naturalWidth', { value: 32 })
+    await icon().get('img').trigger('load')
+    expect(icon().classes()).not.toContain('pending')
+    await icon().get('img').trigger('error')
+    expect(icon().exists()).toBe(false)
   })
 
   it('refreshes a chained group header when the nested group entry measurement arrives', async () => {
@@ -246,10 +283,10 @@ describe('ProxiesView native layout', () => {
     expect(card.get('.delay').text()).toBe('128 ms')
     expect(card.get('.delay').classes()).not.toContain('untested')
     const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
-    const hover = proxiesVue.slice(proxiesVue.indexOf('@media (hover: hover) {\n  .page.proxies .node .node-fav'))
+    const hover = proxiesVue.slice(proxiesVue.indexOf('@media (hover: hover) {\n  .page.proxies .node :is(.node-fav'))
     const block = hover.slice(0, hover.indexOf('\n}\n'))
-    expect(block).toMatch(/\.node-fav:not\(\.active\),\s*\.page\.proxies \.node \.delay\.untested:not\(\.busy\)\s*\{[^}]*opacity:\s*0;/)
-    expect(block).toMatch(/\.node:is\(:hover, :focus-within\) \.delay\.untested:not\(\.busy\)\s*\{[^}]*opacity:\s*1;/)
+    expect(block).toMatch(/\.node :is\(\.node-fav, \.node-open-auto, \.delay\.untested:not\(\.busy\)\)\s*\{[^}]*opacity:\s*0;/)
+    expect(block).toMatch(/\.node:is\(:hover, :focus-within\) :is\(\.node-fav, \.node-open-auto, \.delay\.untested:not\(\.busy\)\)\s*\{[^}]*opacity:\s*1;/)
     expect(block).not.toMatch(/margin[^:]*:\s*-/)
     // Only untested slots fade; measured tones (good/fair/poor/fail) are never hidden, and the button is never removed from the tab order.
     expect(block).not.toMatch(/\.delay(?!\.untested)[^{]*\{[^}]*opacity:\s*0;/)
@@ -342,7 +379,7 @@ describe('ProxiesView native layout', () => {
     expect(select).toHaveBeenCalledWith('节点选择', remote)
   })
 
-  it('keeps a tested favourite identifiable in the two-column phone view and restores the source in the default view', async () => {
+  it('keeps a tested favourite manageable from the two-column phone view and restores the source in the default view', async () => {
     localStorage.setItem('billow:proxy-view', JSON.stringify('dense'))
     const { wrapper, store } = await mountProxies(true)
     const first = '🇯🇵 日本实验性 IEPL 专线 11 | x1.5 | Netflix'
@@ -362,17 +399,24 @@ describe('ProxiesView native layout', () => {
     store.testResults.value[first] = { delay: 1290, failed: false }
     await flushPromises()
     expect(row().get('.delay').text()).toBe('1290 ms')
-    expect(row().get('.node-fav').attributes('aria-pressed')).toBe('true')
+    // Phones keep favouriting in the sheet; the state is still read out with the name.
+    expect(row().find('.node-fav').exists()).toBe(false)
     expect(row().get('.node-name-tail').text()).toContain('11')
-    expect(row().get('.node-select').attributes('aria-label')).toContain(`${first}, AAA · VLESS`)
+    expect(row().get('.node-select').attributes('aria-label')).toContain(`已收藏, ${first}, AAA · VLESS`)
     await row().get('.node-more').trigger('click')
     await flushPromises()
     expect(document.querySelector('[data-testid="mobile-node-sheet"]')?.closest('.modal')?.textContent).toContain('AAA · VLESS')
     document.querySelector<HTMLButtonElement>('[data-testid="mobile-sheet-favorite"]')!.click()
     await flushPromises()
-    await openMore(wrapper)
-    document.querySelector<HTMLButtonElement>('[data-testid="toggle-dense"]')!.click()
+    expect(store.isFavoriteNode('节点选择', first)).toBe(false)
+    await wrapper.get('[data-testid="toggle-options"]').trigger('click')
     await flushPromises()
+    const view = document.querySelector('[data-testid="proxy-view-switch"]')!
+    expect(view.querySelector('[data-value="dense"]')?.getAttribute('aria-checked')).toBe('true')
+    view.querySelector<HTMLButtonElement>('[data-value="card"]')!.click()
+    document.querySelector<HTMLButtonElement>('[data-testid="close-proxy-filters"]')!.click()
+    await flushPromises()
+    expect(localStorage.getItem('billow:proxy-view')).toBe('"card"')
     expect(wrapper.get('.nodes').classes()).not.toContain('dense')
     expect(row().get('.node-provider').text()).toBe('AAA')
     expect(row().get('.node-type').text()).toBe('VLESS')
@@ -494,23 +538,71 @@ describe('ProxiesView native layout', () => {
     expect(cancel).toHaveBeenCalledTimes(1)
   })
 
-  it('exposes direct desktop toolbar controls (sort, locate, expand/collapse, view switch, test URL) plus inline filter drawer', async () => {
-    const { wrapper } = await mountProxies()
+  it('keeps search, locate and one 显示 menu in the toolbar, with every option and its current value inside', async () => {
+    const { wrapper, store } = await mountProxies()
     const toolbar = wrapper.get('[data-testid="proxy-toolbar"]')
-    expect(toolbar.find('[data-testid="node-search"]').exists()).toBe(true)
-    expect(toolbar.find('[data-testid="proxy-sort"]').exists()).toBe(true)
-    expect(toolbar.find('[data-testid="locate-active-node"]').exists()).toBe(true)
-    expect(toolbar.find('[data-testid="toggle-all"]').exists()).toBe(true)
-    expect(toolbar.find('[data-testid="node-view-card"]').exists()).toBe(true)
-    expect(toolbar.find('[data-testid="node-view-list"]').exists()).toBe(true)
-    expect(toolbar.find('[data-testid="proxy-test-url-btn"]').exists()).toBe(true)
-    expect(toolbar.find('[data-testid="toggle-proxy-filters"]').exists()).toBe(true)
+    expect(toolbar.findAll('button').filter((button) => !button.classes().includes('group-pill')).map((button) => button.attributes('data-testid')))
+      .toEqual(['locate-active-node', 'toggle-proxy-filters'])
     expect(toolbar.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
+    // The primary action is the only filled button.
+    expect(wrapper.findAll('.btn.primary').map((button) => button.attributes('data-testid'))).toEqual(['test-all'])
 
-    await toolbar.get('[data-testid="toggle-proxy-filters"]').trigger('click')
-    const drawer = toolbar.get('[data-testid="proxy-filter-drawer"]')
-    expect(drawer.classes()).not.toContain('sheet')
-    expect(document.querySelector('[role="dialog"][aria-modal="true"]')).toBeNull()
+    const trigger = toolbar.get('[data-testid="toggle-proxy-filters"]')
+    await openDisplay(wrapper)
+    expect(trigger.attributes('aria-expanded')).toBe('true')
+    const panel = () => toolbar.find('[data-testid="proxy-filter-drawer"]')
+    expect(panel().attributes('role')).toBe('dialog')
+    expect(panel().element).toBe(document.activeElement)
+    expect(document.querySelector('[aria-modal="true"]')).toBeNull()
+    expect(panel().get('[data-testid="proxy-test-url-btn"]').text()).toContain('HTTP · gstatic.com')
+
+    // Changes apply at once, keep the menu open and are remembered under the same keys.
+    await panel().get('[data-testid="proxy-sort"] [data-value="delay"]').trigger('click')
+    expect(localStorage.getItem('billow:proxy-sort')).toBe('"delay"')
+    expect(panel().get('[data-testid="proxy-sort"] [data-value="delay"]').attributes('aria-checked')).toBe('true')
+    await panel().get('[data-testid="proxy-view-switch"] [data-value="list"]').trigger('click')
+    expect(localStorage.getItem('billow:proxy-view')).toBe('"list"')
+    expect(wrapper.get('.nodes').classes()).toContain('list')
+    const expand = panel().get('[data-testid="toggle-all"]')
+    expect(expand.attributes('aria-checked')).toBe('false')
+    await expand.trigger('click')
+    expect(expand.attributes('aria-checked')).toBe('true')
+    expect(wrapper.findAll('.group.open')).toHaveLength(store.snapshot.value.node_catalog.length)
+
+    await panel().trigger('keydown', { key: 'Escape' })
+    expect(panel().exists()).toBe(false)
+    expect(document.activeElement).toBe(trigger.element)
+
+    await trigger.trigger('click')
+    await flushPromises()
+    document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+    await flushPromises()
+    expect(panel().exists()).toBe(false)
+    expect(closeTopLayer()).toBe(false)
+  })
+
+  it('counts active filters on the 显示 button, clears them in one click and keeps the search', async () => {
+    const { wrapper } = await mountProxies()
+    expect(wrapper.find('[data-testid="clear-active-filters"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="node-search"]').setValue('01')
+    await openDisplay(wrapper)
+    // The filters stay folded until asked for, and that choice is remembered.
+    expect(wrapper.find('[data-testid="hide-failed-nodes"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="toggle-filter-section"]').trigger('click')
+    expect(localStorage.getItem('billow:proxy-filters-open')).toBe('true')
+    await wrapper.get('[data-testid="hide-failed-nodes"]').trigger('click')
+    await wrapper.get('[data-testid="region-filter-HK"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="active-filter-count"]').text()).toBe('2')
+    expect(wrapper.get('[data-testid="toggle-proxy-filters"]').attributes('aria-label')).toBe('显示选项，已筛选：香港、隐藏超时')
+    expect(localStorage.getItem('billow:proxy-hide-failed')).toBe('true')
+
+    await wrapper.get('[data-testid="clear-active-filters"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="active-filter-count"]').exists()).toBe(false)
+    expect(localStorage.getItem('billow:proxy-hide-failed')).toBe('false')
+    expect((wrapper.get('[data-testid="node-search"]').element as HTMLInputElement).value).toBe('01')
+    expect(wrapper.findAll('[data-group-card="节点选择"] .node')).toHaveLength(5)
   })
 
   it('opens phone filters in the shared Modal sheet that closes from Done, the backdrop, Escape, a swipe down or system back', async () => {
@@ -529,7 +621,7 @@ describe('ProxiesView native layout', () => {
       expect(sheet.classes()).toContain('sheet')
       // Rendered through the shared Modal, outside the sticky toolbar.
       expect(toolbar.find('[data-testid="proxy-filter-drawer"]').exists()).toBe(false)
-      expect(dialog.get('.modal-head h2').text()).toBe('筛选')
+      expect(dialog.get('.modal-head h2').text()).toBe('显示')
       expect(sheet.find('[data-testid="proxy-sort"]').exists()).toBe(true)
       expect(sheet.find('[data-testid="proxy-region-filters"]').exists()).toBe(true)
       return dialog
@@ -582,12 +674,14 @@ describe('ProxiesView native layout', () => {
     await closed()
     expect(closeTopLayer()).toBe(false)
 
-    // A filter chosen in the sheet stays visible as a removable pill once it closes.
+    // A filter chosen in the sheet stays announced on the button and can be cleared there.
     const withFilter = await open()
     await withFilter.get('[data-testid="hide-failed-nodes"]').trigger('click')
     await withFilter.get('[data-testid="close-proxy-filters"]').trigger('click')
     await closed()
-    expect(toolbar.find('[data-testid="active-hide-failed-pill"]').exists()).toBe(true)
+    expect(toolbar.get('[data-testid="active-filter-count"]').text()).toBe('1')
+    await toolbar.get('[data-testid="clear-active-filters"]').trigger('click')
+    expect(toolbar.find('[data-testid="active-filter-count"]').exists()).toBe(false)
   })
 
   it('never restores a phone filter sheet left open on a previous visit', async () => {
@@ -666,8 +760,8 @@ describe('ProxiesView native layout', () => {
   it('keeps desktop auto/smart group cues flush beside ChainPath and strips box fill from chained node metadata', () => {
     const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
     const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
-    expect(proxiesVue).toMatch(/\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.group-now\s*\{[^}]*container-type:\s*inline-size;/)
-    expect(proxiesVue).toMatch(/\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.group-now\s+\.chain-box\s*\{[^}]*flex:\s*0 1 auto;[^}]*container-type:\s*normal;/)
+    expect(proxiesVue).toMatch(/\n\.page\.proxies\s+\.group-now\s*\{[^}]*container-type:\s*inline-size;/)
+    expect(proxiesVue).toMatch(/\n\.page\.proxies\s+\.group-now\s+\.chain-box\s*\{[^}]*flex:\s*0 1 auto;[^}]*container-type:\s*normal;/)
     expect(sharedCss).toMatch(/\.node-tag\.chained\s*\{[^}]*background:\s*transparent;/)
   })
 
@@ -675,23 +769,20 @@ describe('ProxiesView native layout', () => {
     const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
     expect(proxiesVue).not.toContain('var(--hero-glow)')
     expect(proxiesVue).toMatch(/\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.group-name\s*\{[^}]*max-width:\s*52%;/)
-    // Cards have their own edges. Stacked rows share the group's edge and an inset divider.
-    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node \{[^}]*border: 1px solid var\(--card-border\);/)
+    // Cards stand on their surface; only the selected one draws an edge. Stacked rows share an inset divider.
+    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node \{[^}]*border: 1px solid transparent;/)
+    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node\.selected \{[^}]*border-color: var\(--accent-border\);/)
     expect(proxiesVue).toMatch(/\.nodes\.list \.node \+ \.node,[^{}]*\{[^}]*inset 0 1px var\(--separator\)/)
     expect(proxiesVue).toMatch(/\n\.page\.proxies \.node\.selected \{[^}]*--node-tint: var\(--accent-tint\);[^}]*background: var\(--node-tint\);/)
     expect(proxiesVue).not.toMatch(/\.node\.selected::before/)
     // Compact interactive controls expand effective touch hit areas without breaking ProxyNodeGrid NODE_ROW height.
-    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node-fav::after\s*\{[^}]*position:\s*absolute;/)
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node-insecure::after\s*\{[^}]*position:\s*absolute;/)
-    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-pin::after,\s*\.compact\s+\.page\.proxies\s+\.group-test::after\s*\{/)
+    expect(proxiesVue).toMatch(/\.compact \.page\.proxies :is\(\.group-test, \.group-more, \.group-chevron\)\s*\{[^}]*height:\s*var\(--touch-min\);/)
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node\s+\.delay::after\s*\{[^}]*position:\s*absolute;/)
-    // Compact group headers use clean flex-wrap flow (no absolute positioning or hardcoded padding-right) (R3).
-    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-head\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;/)
+    // Compact group headers stay on one flex line (no absolute positioning or hardcoded padding-right) (R3).
+    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-head\s*\{[^}]*display:\s*flex;/)
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-toggle\s*\{[^}]*flex:\s*1 1 0;/)
     expect(proxiesVue).not.toMatch(/\.compact\s+\.page\.proxies\s+\.group-name\s*\{[^}]*padding-right:\s*92px/)
-    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-pill-actions\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;[^}]*gap:\s*6px;/)
-    expect(proxiesVue).not.toMatch(/\.compact\s+\.page\.proxies\s+\.group-head:has\(\.group-unfix\)\s+\.group-retest-failed/)
-    expect(proxiesVue).not.toMatch(/\.compact\s+\.page\.proxies\s+\.group-head:has\(\.group-unfix\)\s+\.group-fastest/)
     // Adaptive 2/3/4 column grid aligns with .main container breakpoints (<860px 2 cols, 860–1199px 3 cols, >=1200px 4+ cols)
     // and frameless groups drop sticky group-head (R3).
     expect(proxiesVue).toMatch(/\.page\.proxies\s+\.nodes\s*\{[^}]*minmax\(min\(100%, var\(--node-min\)\), 1fr\)/)
@@ -760,7 +851,7 @@ describe('ProxiesView focused rows (R3)', () => {
     expect(direct.find('.node-meta').exists()).toBe(false)
   })
 
-  it('disables toolbar locate button when nothing is selected and lists locate first in compact ···', async () => {
+  it('disables the toolbar locate button on desktop and phones when nothing is selected', async () => {
     const { wrapper, store } = await mountProxies()
     store.snapshot.value = {
       ...store.snapshot.value,
@@ -771,18 +862,15 @@ describe('ProxiesView focused rows (R3)', () => {
     expect(locateBtn.attributes('disabled')).toBeDefined()
     expect(locateBtn.attributes('title')).toBe('未选择')
 
-    // Compact mode keeps locate first inside ··· menu.
     const mobile = await mountProxies(true)
+    const locate = () => mobile.wrapper.get('[data-testid="proxy-toolbar"] [data-testid="locate-active-node"]')
+    expect(locate().attributes('disabled')).toBeUndefined()
     mobile.store.snapshot.value = {
       ...mobile.store.snapshot.value,
       node_catalog: mobile.store.snapshot.value.node_catalog.map((item) => ({ ...item, now: '', nodes: item.nodes.map((node) => ({ ...node, selected: false })) })),
     }
     await flushPromises()
-    await openMore(mobile.wrapper)
-    const first = mobile.wrapper.get('[role="menu"] [role="menuitem"]')
-    expect(first.attributes('data-testid')).toBe('locate-active-node')
-    expect(first.attributes('aria-disabled')).toBe('true')
-    expect(first.text()).toContain('未选择')
+    expect(locate().attributes('disabled')).toBeDefined()
   })
 
   it.each([{ key: 'F10', shiftKey: true }, { key: 'ContextMenu' }])('opens the node menu from the keyboard ($key), enters the detail and returns focus', async (keys) => {
@@ -821,56 +909,73 @@ describe('ProxiesView pin to Home (R4)', () => {
   afterEach(() => applyLocale('zh-CN'))
 
   for (const compact of [false, true]) {
-    it(`toggles the Home pin from each group header (${compact ? 'phone' : 'desktop'})`, async () => {
+    it(`toggles the Home pin from the menu of a folded group (${compact ? 'phone' : 'desktop'})`, async () => {
       const { wrapper, store } = await mountProxies(compact)
       const toggle = vi.spyOn(store, 'toggleHomePinnedGroup')
-      const pin = () => wrapper.get('[data-group-card="流媒体"] .group-head [data-testid="proxies-pin-group-流媒体"]')
-      expect(wrapper.find('[data-testid="proxies-pin-group-节点选择"]').exists()).toBe(true)
-      expect(pin().attributes('aria-pressed')).toBe('false')
-      expect(pin().attributes('aria-label')).toBe('在首页置顶 流媒体')
-
-      await pin().trigger('click')
+      expect(wrapper.get('[data-group-card="流媒体"]').classes()).not.toContain('open')
+      const pin = () => groupMenuItem(wrapper, '流媒体', 'proxies-pin-group-流媒体')
+      expect((await pin())!.textContent).toContain('在首页置顶')
+      ;(await pin())!.click()
       await flushPromises()
       expect(toggle).toHaveBeenCalledWith('流媒体')
       expect(store.homePinnedGroups.value).toEqual(['流媒体'])
-      expect(pin().attributes('aria-pressed')).toBe('true')
-      expect(pin().classes()).toContain('active')
-      expect(pin().attributes('aria-label')).toBe('取消在首页置顶 流媒体')
+      expect((await pin())!.textContent).toContain('取消在首页置顶')
 
-      // External changes (Home, sync) are reflected in the header.
+      // External changes (Home, sync) are reflected in the open menu.
       store.setHomePinnedGroups([])
       await flushPromises()
-      expect(pin().attributes('aria-pressed')).toBe('false')
+      expect((await pin())!.textContent).not.toContain('取消')
     })
   }
 
   it('labels the pin in English', async () => {
     applyLocale('en')
     const { wrapper } = await mountProxies()
-    const pin = wrapper.get('[data-testid="proxies-pin-group-OpenAI"]')
-    expect(pin.attributes('aria-label')).toBe('Pin OpenAI to Home')
-    expect(pin.attributes('title')).toBe('Pin to Home')
-    await pin.trigger('click')
+    const pin = await groupMenuItem(wrapper, 'OpenAI', 'proxies-pin-group-OpenAI')
+    expect(pin!.textContent).toContain('Pin to Home')
+    pin!.click()
     await flushPromises()
-    expect(pin.attributes('aria-label')).toBe('Unpin OpenAI from Home')
+    expect((await groupMenuItem(wrapper, 'OpenAI', 'proxies-pin-group-OpenAI'))!.textContent).toContain('Unpin from Home')
   })
 })
 
 describe('ProxiesView competitive parity enhancements (R2)', () => {
-  it('offers per-group retest failed button only on groups with failed nodes and calls store.retestFailedNodes(group)', async () => {
+  it('offers retest failed in the group menu only for groups with failed nodes and calls store.retestFailedNodes(group)', async () => {
     const { wrapper, store } = await mountProxies()
     // 节点选择 has 新加坡 01 failed; 流媒体 has no failed nodes
-    const retestBtn = wrapper.find('[data-testid="retest-failed-group-节点选择"]')
-    expect(retestBtn.exists()).toBe(true)
-    expect(retestBtn.text()).toContain('重测失败')
-    expect(wrapper.find('[data-testid="retest-failed-group-流媒体"]').exists()).toBe(false)
+    expect(await groupMenuItem(wrapper, '流媒体', 'retest-failed-group-流媒体')).toBeNull()
+    await wrapper.get('[data-testid="group-more-流媒体"]').trigger('click')
+    const retest = await groupMenuItem(wrapper, '节点选择', 'retest-failed-group-节点选择')
+    expect(retest!.textContent).toContain('重测失败')
 
     const spy = vi.spyOn(store, 'retestFailedNodes').mockResolvedValue(undefined as never)
-    await retestBtn.trigger('click')
+    retest!.click()
     expect(spy).toHaveBeenCalledWith('节点选择')
   })
 
-  it('hides auto strategy groups by default and reveals them via the show-auto-groups toggle', async () => {
+  it('tests the group and switches to its fastest node from the menu, also while folded', async () => {
+    const { wrapper, store } = await mountProxies()
+    const testGroup = vi.spyOn(store, 'testGroup').mockResolvedValue(undefined as never)
+    const select = vi.spyOn(store, 'selectNode').mockResolvedValue(undefined)
+    await wrapper.get('[data-testid="group-toggle-节点选择"]').trigger('click')
+    ;(await groupMenuItem(wrapper, '节点选择', 'group-menu-test-节点选择'))!.click()
+    expect(testGroup).toHaveBeenCalledWith('节点选择')
+    await flushPromises()
+    const fastest = await groupMenuItem(wrapper, '节点选择', 'pick-fastest-节点选择')
+    expect(fastest!.textContent).toContain('120 ms')
+    // What used to sit in the header is read at the top of the menu.
+    expect(document.querySelector('[data-testid="menu-info"]')!.textContent).toContain('可用 3/4')
+    fastest!.click()
+    await flushPromises()
+    expect(select).toHaveBeenCalledWith('节点选择', '香港 01')
+
+    // Already on the fastest: the item says so instead of vanishing.
+    const done = await groupMenuItem(wrapper, '流媒体', 'pick-fastest-流媒体')
+    expect(done!.getAttribute('aria-disabled')).toBe('true')
+    expect(done!.textContent).toContain('已是最快')
+  })
+
+  it('hides auto strategy groups by default and reveals them via the 显示 menu switch', async () => {
     const store = createStore(createDemoBackend())
     store.snapshot.value = {
       ...store.snapshot.value,
@@ -910,14 +1015,13 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
     // Default off: auto group is hidden
     expect(wrapper.find('[data-group-card="自动选择"]').exists()).toBe(false)
 
-    // Open filter drawer and enable show auto groups
-    await wrapper.get('[data-testid="toggle-proxy-filters"]').trigger('click')
-    await flushPromises()
+    await openDisplay(wrapper)
     const toggle = wrapper.get('[data-testid="toggle-show-auto-groups"]')
-    expect(toggle.attributes('aria-pressed')).toBe('false')
+    expect(toggle.attributes('aria-checked')).toBe('false')
     await toggle.trigger('click')
     await flushPromises()
-    expect(toggle.attributes('aria-pressed')).toBe('true')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    expect(localStorage.getItem('billow:proxy-show-auto-groups')).toBe('true')
     expect(wrapper.find('[data-group-card="自动选择"]').exists()).toBe(true)
 
     // Turn off again -> hides auto group
@@ -1122,7 +1226,7 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
     }
   })
 
-  it('keeps per-group retest-failed button visible with unfiltered count when hideFailed is enabled (R2)', async () => {
+  it('keeps the retest-failed item of a group with its unfiltered count when hideFailed is enabled (R2)', async () => {
     const store = createStore(createDemoBackend())
     store.snapshot.value = {
       ...store.snapshot.value,
@@ -1149,27 +1253,21 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
     })
     await flushPromises()
 
-    expect(wrapper.get('[data-testid="retest-failed-group-节点选择"]').text()).toContain('2')
-
-    // Enable hideFailed -> both failed nodes are filtered out of the visible list,
-    // yet the group header retest-failed button must still show the full catalog failed count (2).
-    await wrapper.get('[data-testid="toggle-proxy-filters"]').trigger('click')
-    await flushPromises()
+    // Both failed nodes leave the visible list, yet the menu still counts and retests them.
+    await openDisplay(wrapper, true)
     await wrapper.get('[data-testid="hide-failed-nodes"]').trigger('click')
     await flushPromises()
-
     expect(wrapper.find('[data-group-card="节点选择"] [data-node="新加坡 01"]').exists()).toBe(false)
     expect(wrapper.find('[data-group-card="节点选择"] [data-node="德国 01"]').exists()).toBe(false)
-    const retestBtn = wrapper.find('[data-testid="retest-failed-group-节点选择"]')
-    expect(retestBtn.exists()).toBe(true)
-    expect(retestBtn.text()).toContain('2')
+    const retest = await groupMenuItem(wrapper, '节点选择', 'retest-failed-group-节点选择')
+    expect(retest!.querySelector('.menu-badge')!.textContent).toBe('2')
 
     const spy = vi.spyOn(store, 'retestFailedNodes').mockResolvedValue(undefined as never)
-    await retestBtn.trigger('click')
+    retest!.click()
     expect(spy).toHaveBeenCalledWith('节点选择')
   })
 
-  it('renders compact group-head pill actions in a single non-overlapping flex container across ZH and EN (R2)', async () => {
+  it('resumes automatic selection of a pinned group from its menu, open or folded, in ZH and EN', async () => {
     const store = createStore(createDemoBackend())
     store.snapshot.value = {
       ...store.snapshot.value,
@@ -1223,66 +1321,40 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
     })
     await flushPromises()
 
-    // Reveal the auto group via the filter sheet so both manual (3-pill stress) and pinned auto group are mounted
     await wrapper.get('[data-testid="toggle-options"]').trigger('click')
     await flushPromises()
     document.querySelector<HTMLButtonElement>('[data-testid="toggle-show-auto-groups"]')!.click()
     document.querySelector<HTMLButtonElement>('[data-testid="close-proxy-filters"]')!.click()
     await flushPromises()
 
-    // Collapsed auto group stays a clean 2-row card without rendering group-pill-actions as a 3rd row.
-    expect(wrapper.find('[data-testid="group-pill-actions-自动选择"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="retest-failed-group-自动选择"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="unfix-group-自动选择"]').exists()).toBe(false)
-
-    // Expanding the group reveals its compact action bar cleanly.
-    await wrapper.get('[data-testid="group-toggle-自动选择"]').trigger('click')
-    await flushPromises()
-
-    for (const locale of ['zh-CN', 'en'] as const) {
+    const head = wrapper.get('[data-group-card="自动选择"] .group-head')
+    expect(head.get('[data-testid="group-fixed-自动选择"]').text()).toBe('已固定')
+    const unfix = vi.spyOn(store, 'unfixGroup').mockResolvedValue(undefined as never)
+    for (const [index, [locale, label]] of ([['zh-CN', '恢复自动'], ['en', 'Resume automatic']] as const).entries()) {
       applyLocale(locale)
       await flushPromises()
-
-      // 3-pill combination on expanded card: retest-failed + fastest + unfix live in the flex container outside .group-toggle
-      const manualHead = wrapper.get('[data-group-card="节点选择"] .group-head')
-      const manualRow = manualHead.get('[data-testid="group-pill-actions-节点选择"]')
-      expect(manualRow.classes()).toContain('group-pill-actions')
-      expect(manualRow.find('[data-testid="retest-failed-group-节点选择"]').exists()).toBe(true)
-      expect(manualRow.find('[data-testid="pick-fastest-节点选择"]').exists()).toBe(true)
-      expect(manualRow.find('[data-testid="unfix-group-节点选择"]').exists()).toBe(true)
-      expect(manualHead.get('.group-toggle').find('.group-pill-actions').exists()).toBe(false)
-
-      // Expanded pinned auto group with failed nodes: retest-failed + unfix live together in the flex container
-      const autoHead = wrapper.get('[data-group-card="自动选择"] .group-head')
-      const autoRow = autoHead.get('[data-testid="group-pill-actions-自动选择"]')
-      expect(autoRow.find('[data-testid="retest-failed-group-自动选择"]').exists()).toBe(true)
-      expect(autoRow.find('[data-testid="unfix-group-自动选择"]').exists()).toBe(true)
-      expect(autoHead.get('.group-toggle').find('.group-pill-actions').exists()).toBe(false)
+      // The header itself keeps the same three buttons whatever state the group is in.
+      expect(head.findAll('button').filter((button) => !button.element.closest('.menu'))).toHaveLength(3)
+      const item = await groupMenuItem(wrapper, '自动选择', 'unfix-group-自动选择')
+      expect(item!.textContent).toContain(label)
+      // An automatic group has no manual fastest pick.
+      expect(document.querySelector('[data-testid="pick-fastest-自动选择"]')).toBeNull()
+      item!.click()
+      await flushPromises()
+      expect(unfix).toHaveBeenCalledTimes(index + 1)
+      expect(unfix).toHaveBeenLastCalledWith('自动选择')
+      await wrapper.get('[data-testid="group-toggle-自动选择"]').trigger('click')
     }
-
-    // Collapsing a manual group hides its group-pill-actions row again.
-    await wrapper.get('[data-testid="group-toggle-节点选择"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="group-pill-actions-节点选择"]').exists()).toBe(false)
   })
 
-  it('hides group-pill-actions on collapsed desktop cards and keeps unpinned group-pin visually quieter (R5)', async () => {
-    const { wrapper } = await mountProxies(false)
-    // Open card (节点选择) shows its pill actions; collapsing it hides them cleanly.
-    expect(wrapper.find('[data-testid="group-pill-actions-节点选择"]').exists()).toBe(true)
-    await wrapper.get('[data-testid="group-toggle-节点选择"]').trigger('click')
+  it('opens the same group menu by right-clicking a header', async () => {
+    const { wrapper, store } = await mountProxies(false)
+    await wrapper.get('[data-group-card="流媒体"] .group-head').trigger('contextmenu')
     await flushPromises()
-    expect(wrapper.find('[data-testid="group-pill-actions-节点选择"]').exists()).toBe(false)
-
-    // Re-expanding brings all pill actions back.
-    await wrapper.get('[data-testid="group-toggle-节点选择"]').trigger('click')
+    const pin = document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="pin"]')!
+    pin.click()
     await flushPromises()
-    expect(wrapper.find('[data-testid="group-pill-actions-节点选择"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="retest-failed-group-节点选择"]').exists()).toBe(true)
-
-    const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
-    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.group-pin\s*\{[^}]*opacity:\s*0\.45;/)
-    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.group-pin\.active\s*\{[^}]*opacity:\s*1;/)
+    expect(store.homePinnedGroups.value).toEqual(['流媒体'])
   })
 })
 
@@ -1351,12 +1423,16 @@ describe('ProxiesView R3/R8/R10 upgrades: TCPing badge, in-place probe enable, t
     expect(store.page.value).toBe('home') // never navigated away to settings
   })
 
-  it('supports editing global test URL, delay test mode and per-group test URL directly from the toolbar', async () => {
+  it('supports editing global test URL, delay test mode and per-group test URL from the 显示 menu', async () => {
     const { wrapper, store } = await mountProxies(false)
     const saveSpy = vi.spyOn(store, 'saveSettings').mockResolvedValue(store.snapshot.value)
 
+    await openDisplay(wrapper)
     await wrapper.get('[data-testid="proxy-test-url-btn"]').trigger('click')
     await flushPromises()
+    expect(wrapper.find('[data-testid="proxy-filter-drawer"]').exists()).toBe(false)
+    // The optional per-group address starts folded.
+    expect(document.querySelector<HTMLDetailsElement>('.proxy-group-url')!.open).toBe(false)
     expect(document.querySelector('[data-testid="proxy-test-config-modal"]')).not.toBeNull()
 
     const modeTcp = document.querySelector<HTMLElement>('[data-testid="proxy-test-mode"] [data-value="tcping"]')!
@@ -1418,41 +1494,5 @@ describe('ProxiesView R3/R8/R10 upgrades: TCPing badge, in-place probe enable, t
       start: true,
       nodes: expect.arrayContaining(['香港 01', '日本 01', '美国 01']),
     })
-  })
-
-  it('reveals hidden auto strategy groups directly from the toolbar auto-groups toggle chip', async () => {
-    const store = createStore(createDemoBackend())
-    store.snapshot.value = {
-      ...store.snapshot.value,
-      connected: true,
-      kernel_running: true,
-      active_id: 'demo',
-      node_catalog: [
-        group('节点选择', '香港 01', [['香港 01', 80]]),
-        {
-          ...group('自动选择', '香港 01', [['香港 01', 80]]),
-          kind: 'auto',
-          group_type: 'url-test',
-        },
-      ],
-    }
-    const wrapper = mount(ProxiesView, {
-      attachTo: document.body,
-      props: { compact: false },
-      global: { provide: { [STORE]: store } },
-    })
-    cleanups.push(() => {
-      wrapper.unmount()
-      store.stop()
-    })
-    await flushPromises()
-
-    expect(wrapper.find('[data-group-card="自动选择"]').exists()).toBe(false)
-    const autoChip = wrapper.get('[data-testid="toolbar-toggle-auto-groups"]')
-    expect(autoChip.attributes('aria-pressed')).toBe('false')
-    await autoChip.trigger('click')
-    await flushPromises()
-    expect(autoChip.attributes('aria-pressed')).toBe('true')
-    expect(wrapper.find('[data-group-card="自动选择"]').exists()).toBe(true)
   })
 })

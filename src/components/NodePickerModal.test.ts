@@ -85,6 +85,16 @@ function findEl(selector: string): HTMLElement {
   return el
 }
 
+async function openFilters() {
+  findEl('[data-testid="node-picker-filter-toggle"]').click()
+  await flushPromises()
+}
+
+async function openMenu() {
+  findEl('[data-testid="node-picker-more"]').click()
+  await flushPromises()
+}
+
 afterEach(() => {
   cleanups.splice(0).forEach((cleanup) => cleanup())
   applyLocale('zh-CN')
@@ -159,6 +169,7 @@ describe('NodePickerModal R6 parity (name sort, protocol/region chips, favorites
     store.snapshot.value = { ...store.snapshot.value, connected: false, kernel_running: false, offline_node_test: true }
     await flushPromises()
     const retestSpy = vi.spyOn(store, 'retestFailedNodes').mockResolvedValue(undefined)
+    await openMenu()
     findEl('[data-testid="node-picker-retest-failed"]').click()
     expect(retestSpy).toHaveBeenCalledWith('节点选择')
   })
@@ -167,6 +178,7 @@ describe('NodePickerModal R6 parity (name sort, protocol/region chips, favorites
     localStorage.setItem('billow:node-picker-sort', 'not-valid-json')
     await mountPicker()
 
+    await openFilters()
     const sortBar = findEl('[data-testid="node-picker-sort"]')
     expect(sortBar.querySelector('[data-value="default"]')).not.toBeNull()
     expect(sortBar.querySelector('[data-value="delay"]')).not.toBeNull()
@@ -197,6 +209,7 @@ describe('NodePickerModal R6 parity (name sort, protocol/region chips, favorites
     })
     expect(pickerNodeOrder()[0]).toBe('🇺🇸 洛杉矶 01')
 
+    await openFilters()
     // Switching to delay sort keeps favorited node pinned at index 0, then sorts remaining by live latency.
     findEl('[data-testid="node-picker-sort"] [data-value="delay"]').click()
     await flushPromises()
@@ -256,13 +269,19 @@ describe('NodePickerModal R6 parity (name sort, protocol/region chips, favorites
     await flushPromises()
     expect(pickerNodeOrder()).toEqual(['🇯🇵 东京 02'])
 
-    // Collapsing the chooser keeps the two applied filters visible and removable.
+    // Collapsing the chooser keeps the applied filters announced, with one button to clear them.
     filters.click()
     await flushPromises()
-    expect(findEl('[data-testid="node-picker-active-region-pill"]').getAttribute('aria-label')).toContain('日本')
-    expect(findEl('[data-testid="node-picker-active-protocol-pill"]').getAttribute('aria-label')).toContain('VLESS')
+    const clear = findEl('[data-testid="node-picker-clear-active"]')
+    expect(clear.getAttribute('aria-label')).toBe('清除筛选：日本、VLESS')
     expect(pickerNodeOrder()).toEqual(['🇯🇵 东京 02'])
+    clear.click()
+    await flushPromises()
+    expect(pickerNodeOrder()).toHaveLength(6)
+    expect(document.querySelector('[data-testid="node-picker-clear-active"]')).toBeNull()
     filters.click()
+    await flushPromises()
+    findEl('[data-testid="picker-region-JP"]').click()
     await flushPromises()
 
     // Switch protocol to Trojan while JP region is active -> empty state with one-click reset.
@@ -414,7 +433,7 @@ describe('NodePickerModal T4 virtualization, keyboard nav, anti-jump & compact h
     expect(selectSpy).toHaveBeenCalledWith('大分组', '🇭🇰 香港 001')
   })
 
-  it('slims compact mobile sticky head by keeping summary scrollable and folding secondary filter chips', async () => {
+  it('keeps one title and one tool row on phones, with row actions in a sheet and secondary tools folded', async () => {
     const backend = createDemoBackend()
     const store = createStore(backend)
     const group = makeGroup()
@@ -430,10 +449,26 @@ describe('NodePickerModal T4 virtualization, keyboard nav, anti-jump & compact h
     })
     await flushPromises()
 
-    // Summary sits outside sticky .node-picker-head so it scrolls away naturally.
-    const head = findEl('[data-testid="node-picker-head"]')
-    expect(head.querySelector('[data-testid="node-picker-summary"]')).toBeNull()
-    expect(document.querySelector('[data-testid="node-picker-summary"]')).not.toBeNull()
+    // The selected row already says which node is current; nothing repeats it above the list.
+    expect(findEl('.modal h2').textContent).toBe(group.name)
+    expect(findEl('[data-testid="node-picker-head"]').textContent).not.toContain(group.now)
+    expect(document.querySelector('.modal-foot')).toBeNull()
+
+    // Untested rows show no idle buttons; the row menu tests and favourites the node.
+    const name = '🇯🇵 东京 02'
+    expect(document.querySelector(`[data-testid="picker-fav-node-${name}"]`)).toBeNull()
+    expect(document.querySelector('[data-testid="picker-test-node-DIRECT"]')).toBeNull()
+    const testNode = vi.spyOn(store, 'testNode').mockResolvedValue(undefined as never)
+    findEl(`[data-testid="picker-row-more-${name}"]`).click()
+    await flushPromises()
+    findEl('[data-testid="picker-row-test"]').click()
+    await flushPromises()
+    expect(testNode).toHaveBeenCalledWith(name)
+    findEl(`[data-testid="picker-row-more-${name}"]`).click()
+    await flushPromises()
+    findEl('[data-testid="picker-row-favorite"]').click()
+    await flushPromises()
+    expect(store.isFavoriteNode(group.name, name)).toBe(true)
 
     // Secondary filters are folded behind a toggle on compact viewports.
     expect(document.querySelector('[data-testid="node-picker-filters"]')).toBeNull()
@@ -444,11 +479,13 @@ describe('NodePickerModal T4 virtualization, keyboard nav, anti-jump & compact h
 
   it('freezes delay sort while testing and offers cancel & retest-failed controls', async () => {
     const { store } = await mountPicker()
+    await openFilters()
     findEl('[data-testid="node-picker-sort"] [data-value="delay"]').click()
     await flushPromises()
 
     const beforeOrder = pickerNodeOrder()
     const retestSpy = vi.spyOn(store, 'retestFailedNodes').mockResolvedValue(undefined)
+    await openMenu()
     findEl('[data-testid="node-picker-retest-failed"]').click()
     expect(retestSpy).toHaveBeenCalledWith('节点选择')
 
@@ -512,8 +549,33 @@ describe('NodePickerModal T4 virtualization, keyboard nav, anti-jump & compact h
     expect(source).not.toMatch(/\.node-picker-node-test\.(good|fair|poor|fail)\s*\{[^}]*background:/)
     expect(source).not.toContain('class="icon-btn xs node-picker-fav"')
     expect(source).toMatch(/\.icon-btn\.node-picker-fav\s*\{[^}]*width:\s*28px;[^}]*height:\s*28px;/)
-    expect(source).toMatch(/:global\(\.compact \.icon-btn\.node-picker-fav\)\s*\{[^}]*width:\s*34px;[^}]*height:\s*34px;/)
-    expect(source).toMatch(/:global\(\.compact \.node-picker-fav::after\)\s*\{[^}]*position:\s*absolute;/)
+    expect(source).toMatch(/:global\(\.compact \.node-picker \.icon-btn\.node-picker-touch\)\s*\{[^}]*width:\s*var\(--touch-min\);[^}]*height:\s*var\(--touch-min\);/)
+    expect(source).toMatch(/@media \(hover: hover\) \{\s*\.node-picker-fav,\s*\.node-picker-node-test\.untested:not\(\.busy\) \{\s*opacity:\s*0;/)
     expect(source).toMatch(/:global\(\.compact \.node-picker-node-test::after\)\s*\{[^}]*position:\s*absolute;/)
+  })
+
+  it('reaches the fastest node and the Proxies page from the menu, and shows 恢复自动 only for a fixed group', async () => {
+    const { store, onClose } = await mountPicker()
+    expect(document.querySelector('[data-testid="node-picker-unfix"]')).toBeNull()
+    const select = vi.spyOn(store, 'selectNode').mockResolvedValue(undefined)
+    await openMenu()
+    const fastest = findEl('[data-testid="node-picker-fastest"]')
+    expect(fastest.textContent).toContain('90 ms')
+    fastest.click()
+    await flushPromises()
+    expect(select).toHaveBeenCalledWith('节点选择', '🇯🇵 东京 02')
+    await openMenu()
+    findEl('[data-testid="node-picker-open-proxies"]').click()
+    await flushPromises()
+    expect(onClose).toHaveBeenCalled()
+    expect(store.page.value).toBe('proxies')
+
+    cleanups.splice(0).forEach((cleanup) => cleanup())
+    document.body.innerHTML = ''
+    const fixed = await mountPicker({ ...makeGroup(), kind: 'auto', group_type: 'url-test', pinnable: true, fixed: '🇭🇰 香港 01' })
+    const unfix = vi.spyOn(fixed.store, 'unfixGroup').mockResolvedValue(undefined as never)
+    findEl('.modal-foot [data-testid="node-picker-unfix"]').click()
+    await flushPromises()
+    expect(unfix).toHaveBeenCalledWith('节点选择')
   })
 })

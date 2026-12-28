@@ -1,4 +1,4 @@
-<script setup lang="ts">import { locale, tr } from '../lib/i18n'
+<script setup lang="ts">import { tr } from '../lib/i18n'
 
 import { computed, defineAsyncComponent, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ChainPath from '../components/ChainPath.vue'
@@ -10,10 +10,11 @@ import NodeNameParts from '../components/NodeNameParts.vue'
 import { nodeNameLayout, splitNodeName, type NameParts } from '../lib/ui/nodeName'
 import ProxyNodeGrid from '../components/ProxyNodeGrid.vue'
 import Icon from '../components/Icon.vue'
-import Menu, { type MenuItem } from '../components/Menu.vue'
+import Menu, { type MenuInfo, type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import Segmented from '../components/Segmented.vue'
 import SelectField from '../components/SelectField.vue'
+import Toggle from '../components/Toggle.vue'
 import { autoTypeLabel, canPickNode, compareText, delayText, delayTone, effectiveGroupDelay, formatRelative, groupStrategy, groupTypeLabel, isInfoNode, isSmartGroup, listedGroups, parseSubscriptionInfo, protocolLabel, protocolSearchTerms, rowProtocol, type SubscriptionInfo } from '../lib/format'
 import {
   buildFrozenNodeOrder,
@@ -26,6 +27,7 @@ import {
   type ProxyNodeSort,
 } from '../lib/proxyFilters'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
+import { registerLayer } from '../lib/ui/focus'
 import { insecureReasonLabel } from '../lib/i18n/diagnostics'
 import { useStore } from '../lib/store'
 import type { DelayKind, Mode, NodeGroup, NodeItem, NodeTestMode } from '../lib/types'
@@ -101,11 +103,15 @@ function writePref(key: string, value: unknown) {
 const query = ref('')
 const toolbarEl = ref<HTMLElement | null>(null)
 /**
- * Phones fold sort and filter options into a bottom sheet behind one button so the sticky
- * bar stays one row. A sheet is a transient layer, so it always starts closed.
+ * Sorting, layout, test method and filters live in one 显示 menu: a popover next to its
+ * button on desktop, the shared bottom sheet on phones. It is a transient layer, so it
+ * always starts closed.
  */
-const optionsOpen = ref(false)
-/** Desktop renders the filter options in place; this frame adds no markup around them. */
+const displayOpen = ref(false)
+const displayAnchorEl = ref<HTMLElement | null>(null)
+const displayTriggerEl = ref<HTMLButtonElement | null>(null)
+const displayPanelEl = ref<HTMLElement | null>(null)
+/** The popover brings its own frame; this adds no markup around it. */
 const InlineFrame = defineComponent({
   name: 'InlineFrame',
   inheritAttrs: false,
@@ -113,16 +119,62 @@ const InlineFrame = defineComponent({
     return () => slots.default?.()
   },
 })
-/** Escape folds the inline desktop drawer; the phone sheet closes through Modal's own trap. */
-function onDrawerEscape(event: KeyboardEvent) {
-  if (props.compact) return
-  event.stopPropagation()
-  event.preventDefault()
-  filtersOpen.value = false
-}
-/** Desktop keeps the sticky bar a calm single row by default; sort & filter chips fold behind a persisted toggle. */
+/** Whether the desktop menu lists the filters right away; the last choice is remembered. */
 const filtersOpen = ref<boolean>(readPref<unknown>('proxy-filters-open', false) === true)
 watch(filtersOpen, (value) => writePref('proxy-filters-open', value))
+const filtersShown = ref(false)
+
+function toggleDisplay() {
+  if (displayOpen.value) {
+    closeDisplay()
+    return
+  }
+  // Whatever currently hides nodes must be visible as soon as the menu opens.
+  filtersShown.value = filtersOpen.value || activeFilters.value.length > 0 || autoHiddenCount.value > 0
+  displayOpen.value = true
+}
+
+function toggleFilters() {
+  filtersShown.value = !filtersShown.value
+  filtersOpen.value = filtersShown.value
+}
+
+function closeDisplay(restoreFocus = false) {
+  if (!displayOpen.value) return
+  displayOpen.value = false
+  if (restoreFocus && !props.compact) displayTriggerEl.value?.focus({ preventScroll: true })
+}
+
+/** Escape closes the popover; the phone sheet closes through Modal's own trap. */
+function onDisplayEscape(event: KeyboardEvent) {
+  if (props.compact || !displayOpen.value) return
+  event.stopPropagation()
+  event.preventDefault()
+  closeDisplay(true)
+}
+
+function onDisplayFocusOut(event: FocusEvent) {
+  const next = event.relatedTarget
+  if (props.compact || !(next instanceof Node) || displayAnchorEl.value?.contains(next)) return
+  closeDisplay()
+}
+
+watch(displayPanelEl, (panel, _, cleanup) => {
+  if (!panel || props.compact) return
+  const onOutside = (event: MouseEvent) => {
+    if (event.target instanceof Node && !displayAnchorEl.value?.contains(event.target)) closeDisplay()
+  }
+  document.addEventListener('mousedown', onOutside)
+  const releaseLayer = registerLayer(() => closeDisplay(true))
+  cleanup(() => {
+    document.removeEventListener('mousedown', onOutside)
+    releaseLayer()
+  })
+  const below = window.innerHeight - (displayTriggerEl.value?.getBoundingClientRect().bottom ?? 0) - 24
+  panel.style.maxHeight = `${Math.max(200, Math.floor(below))}px`
+  panel.focus({ preventScroll: true })
+}, { flush: 'post' })
+
 /** Open group headers stick under the toolbar; its height can change when options open. */
 const toolbarHeight = ref(0)
 let toolbarObserver: ResizeObserver | null = null
@@ -138,6 +190,12 @@ const view = ref<NodeView>(readView())
 /** The retired desktop 紧凑 view reads as cards; phones still use it as their two-column grid. */
 const desktopView = computed<NodeView>(() => (view.value === 'list' ? 'list' : 'card'))
 const dense = computed(() => Boolean(props.compact) && view.value === 'dense')
+const viewOptions = computed<{ id: NodeView; label: string }[]>(() =>
+  props.compact
+    ? [{ id: 'card', label: tr('单列') }, { id: 'dense', label: tr('双列') }]
+    : [{ id: 'card', label: tr('卡片') }, { id: 'list', label: tr('列表') }],
+)
+const viewChoice = computed<NodeView>(() => (props.compact ? (dense.value ? 'dense' : 'card') : desktopView.value))
 /** Phones already list one node per row; there 列表 is simply their default view. */
 const listView = computed(() => !props.compact && view.value === 'list')
 /**
@@ -283,7 +341,6 @@ const MAX_PROTOCOL_QUICK_FILTERS = 4
 const activeTag = ref<string | null>(null)
 const activeRegion = ref<NodeRegionId | null>(null)
 const favoritesOnly = ref(false)
-const regionRowLabel = computed(() => (locale.value === 'en' ? 'Region' : '地区'))
 
 function isUdpNode(node: NodeItem): boolean {
   return node.tags.some((tag) => tag.toUpperCase() === 'UDP')
@@ -403,25 +460,42 @@ const hasSearchOrTag = computed(() =>
   Boolean(needle.value || activeTag.value || activeRegion.value || (favoritesOnly.value && favoriteCount.value > 0)),
 )
 const hidingInsecure = computed(() => insecureMarks.value && hideInsecure.value && insecureNodeCount.value > 0)
-const hasActiveFilter = computed(() =>
-  Boolean(hasSearchOrTag.value || (hideFailed.value && failedNodeCount.value > 0) || hidingInsecure.value),
-)
 const activeQuickFilter = computed(() =>
   activeTag.value ? (quickFilters.value.find((chip) => chip.id === activeTag.value) ?? null) : null,
 )
 const activeRegionFilter = computed(() =>
   activeRegion.value ? (regionFilters.value.find((region) => region.id === activeRegion.value) ?? null) : null,
 )
-const drawerExpanded = computed(() => (props.compact ? optionsOpen.value : filtersOpen.value))
-const hasHiddenSortCue = computed(() => !drawerExpanded.value && sort.value !== 'default')
+const activeFilters = computed<string[]>(() => {
+  const labels: string[] = []
+  if (activeRegionFilter.value) labels.push(nodeRegionLabel(activeRegionFilter.value.id))
+  if (activeQuickFilter.value) labels.push(activeQuickFilter.value.label)
+  if (favoritesOnly.value && favoriteCount.value > 0) labels.push(tr('仅看收藏'))
+  if (hideFailed.value && failedNodeCount.value > 0) labels.push(tr('隐藏超时'))
+  if (hidingInsecure.value) labels.push(tr('隐藏不安全节点'))
+  return labels
+})
+const hasFilterOptions = computed(() =>
+  quickFilters.value.length > 0 || regionFilters.value.length > 0 || favoriteCount.value > 0 ||
+  failedNodeCount.value > 0 || insecureNodeCount.value > 0 || autoHiddenCount.value > 0,
+)
+const displayTitle = computed(() => {
+  if (activeFilters.value.length) return tr('显示选项，已筛选：{0}', { 0: activeFilters.value.join('、') })
+  if (autoHiddenCount.value > 0 && !showAutoHidden.value) return tr('显示选项，已自动隐藏 {0} 个节点', { 0: autoHiddenCount.value })
+  return tr('显示选项')
+})
 
-function resetFilters() {
-  query.value = ''
+function clearFilters() {
   activeTag.value = null
   activeRegion.value = null
   favoritesOnly.value = false
   hideFailed.value = false
   hideInsecure.value = false
+}
+
+function resetFilters() {
+  query.value = ''
+  clearFilters()
 }
 
 type ViewGroup = NodeGroup & { info?: NodeItem[]; hiddenFailedCount?: number }
@@ -952,18 +1026,19 @@ const testConfigMode = ref<NodeTestMode>('http')
 const testConfigGroup = ref('')
 const testConfigGroupUrl = ref('')
 const testConfigGroupUrls = ref<Record<string, string>>({})
+/** The per-group address is optional: folded unless one is set or a group menu asked for it. */
+const testConfigGroupOpen = ref(false)
 
 const testConfigSummary = computed(() => {
   const settings = snap.value.settings
   const modeVal = settings?.test_mode ?? 'http'
   if (modeVal === 'tcping') return 'TCPing'
-  const rawUrl = (settings?.test_url || '').trim()
-  if (!rawUrl) return 'HTTP'
+  const label = modeVal === 'http_fallback_tcping' ? 'HTTP / TCPing' : 'HTTP'
+  const rawUrl = (settings?.test_url || '').trim() || TEST_URL_PRESETS[0].url
   try {
-    const host = new URL(rawUrl).hostname.replace(/^www\./, '')
-    return modeVal === 'http_fallback_tcping' ? `${host} · TCP` : host
+    return `${label} · ${new URL(rawUrl).hostname.replace(/^www\./, '')}`
   } catch {
-    return rawUrl.slice(0, 22)
+    return `${label} · ${rawUrl.slice(0, 22)}`
   }
 })
 
@@ -983,7 +1058,15 @@ function openTestConfigModal(groupName?: string) {
   const targetGroup = groupName ?? currentManualGroup()?.name ?? groups.value[0]?.name ?? ''
   testConfigGroup.value = targetGroup
   testConfigGroupUrl.value = targetGroup ? (testConfigGroupUrls.value[targetGroup] ?? '') : ''
+  testConfigGroupOpen.value = Boolean(groupName) || Object.keys(testConfigGroupUrls.value).length > 0
   testConfigOpen.value = true
+}
+
+/** The menu hands over to the dialog, so closing the dialog returns to the menu button. */
+async function openTestConfigFromDisplay() {
+  closeDisplay(true)
+  await nextTick()
+  openTestConfigModal()
 }
 
 function onTestConfigGroupChange(nextGroup: string) {
@@ -1119,6 +1202,7 @@ function nodeLabel(group: NodeGroup, node: NodeItem): string {
   const auto = autoOf(node)
   return [
     isSmartGroup(group) && node.selected ? tr('最近常用') : '',
+    store.isFavoriteNode(group.name, node.name) ? tr('已收藏') : '',
     groupStrategy(group.group_type)?.ordered ? tr('优先级 {0}', { 0: rankOf(group, node) }) : '',
     node.name,
     auto ? `${groupTypeLabel(auto)} ${viaText(node)}` : metaTitle(node),
@@ -1129,7 +1213,7 @@ function copyNodeName(node: NodeItem) {
   void store.copyText(node.name, tr('已复制节点名称：{0}', { 0: node.name }))
 }
 
-const ctxMenu = ref<{ x: number; y: number; items: MenuItem[]; group: NodeGroup; node: NodeItem | null } | null>(null)
+const ctxMenu = ref<{ x: number; y: number; items: MenuItem[]; info?: MenuInfo[]; group: NodeGroup; node: NodeItem | null } | null>(null)
 const shareNodeName = ref<string | null>(null)
 const mobileSheetTarget = ref<{ group: NodeGroup; node: NodeItem } | null>(null)
 
@@ -1244,17 +1328,82 @@ function probeMenuItem(): MenuItem {
   }
 }
 
+/** Group type, health and last test: facts that do not need a place in the header. */
+function groupMenuInfo(group: NodeGroup): MenuInfo[] {
+  const health = groupHealthStats(group)
+  const testedAt = groupTestedAt(group)
+  const text = [
+    autoTypeLabel(group),
+    health ? tr('可用 {0}/{1}', { 0: health.ok, 1: health.tested }) : '',
+    testedAt ? `${tr('测速')} ${formatRelative(testedAt)}` : '',
+  ].filter(Boolean).join(' · ')
+  return text ? [{ id: 'status', text }] : []
+}
+
 function groupMenuItems(group: NodeGroup): MenuItem[] {
   const targets = probeTargets(group)
-  const items: MenuItem[] = []
+  const failed = groupFailedCount(group)
+  const selecting = Boolean(store.busy[`select:${group.name}`])
+  const offline = kernelRunning.value ? undefined : tr('未连接')
+  const items: MenuItem[] = [{
+    id: 'test',
+    label: tr('测试该组延迟'),
+    icon: 'zap',
+    disabled: !canTest.value || store.testing.value,
+    reason: !canTest.value ? tr('未连接') : store.testing.value ? tr('测速中') : undefined,
+    testId: `group-menu-test-${group.name}`,
+  }]
+  if (failed > 0) {
+    items.push({
+      id: 'retest-failed',
+      label: tr('重测失败'),
+      icon: 'refresh',
+      badge: failed,
+      disabled: !canTest.value || store.testing.value,
+      reason: !canTest.value ? tr('未连接') : store.testing.value ? tr('测速中') : undefined,
+      testId: `retest-failed-group-${group.name}`,
+    })
+  }
+  if (group.kind === 'manual' && canPickNode(group)) {
+    const best = fastestCandidate(group)
+    items.push({
+      id: 'fastest',
+      label: tr('选最快'),
+      icon: 'check',
+      badge: best ? delayText(best.delay, false) : undefined,
+      disabled: !best || selecting,
+      reason: offline ?? (selecting ? tr('切换中') : best ? undefined : groupHealthStats(group)?.ok ? tr('已是最快') : tr('尚未测速')),
+      testId: `pick-fastest-${group.name}`,
+    })
+  }
+  if (group.fixed) {
+    items.push({
+      id: 'unfix',
+      label: tr('恢复自动'),
+      icon: 'refresh',
+      disabled: Boolean(offline) || selecting,
+      reason: offline ?? (selecting ? tr('切换中') : undefined),
+      testId: `unfix-group-${group.name}`,
+    })
+  }
+  if (canPickNode(group) && !group.hidden) {
+    items.push({
+      id: 'pin',
+      label: store.isHomeGroupPinned(group.name) ? tr('取消在首页置顶') : tr('在首页置顶'),
+      icon: 'pin',
+      divider: true,
+      testId: `proxies-pin-group-${group.name}`,
+    })
+  }
   if (targets.length > 0) {
     items.push({
       id: 'batch-bandwidth',
       label: tr('该组批量带宽测速'),
       icon: 'url-test',
       disabled: !kernelRunning.value,
-      reason: !kernelRunning.value ? tr('未连接') : undefined,
+      reason: offline,
       groupLabel: probeOffNote.value,
+      divider: true,
       testId: `group-batch-bandwidth-${group.name}`,
     })
     items.push(probeMenuItem())
@@ -1263,27 +1412,34 @@ function groupMenuItems(group: NodeGroup): MenuItem[] {
     id: 'group-test-url',
     label: snap.value.settings?.group_test_urls?.[group.name] ? tr('修改该组测速 URL') : tr('自定义该组测速 URL'),
     icon: 'link',
-    divider: targets.length > 0,
     testId: `group-test-url-${group.name}`,
   })
   return items
 }
 
 function openGroupContextMenu(event: MouseEvent, group: NodeGroup) {
-  if (isTouchOrCompact() || !probeTargets(group).length) return
+  if (isTouchOrCompact()) return
   event.preventDefault()
-  ctxMenu.value = { x: event.clientX, y: event.clientY, items: groupMenuItems(group), group, node: null }
+  ctxMenu.value = { x: event.clientX, y: event.clientY, items: groupMenuItems(group), info: groupMenuInfo(group), group, node: null }
 }
 
 const openGroupMenuName = ref<string | null>(null)
 function toggleGroupMoreMenu(name: string) {
   openGroupMenuName.value = openGroupMenuName.value === name ? null : name
 }
+function runGroupAction(group: NodeGroup, id: string) {
+  if (id === 'test') void store.testGroup(group.name)
+  else if (id === 'retest-failed') void store.retestFailedNodes(group.name)
+  else if (id === 'fastest') void pickFastest(group)
+  else if (id === 'unfix') void store.unfixGroup(group.name)
+  else if (id === 'pin') store.toggleHomePinnedGroup(group.name)
+  else if (id === 'probe') probeNodes(probeTargets(group), group.name)
+  else if (id === 'batch-bandwidth') startGroupBatchBandwidth(group)
+  else if (id === 'group-test-url') openTestConfigModal(group.name)
+}
 function onGroupMoreSelect(group: NodeGroup, item: MenuItem) {
   openGroupMenuName.value = null
-  if (item.id === 'probe') probeNodes(probeTargets(group), group.name)
-  else if (item.id === 'batch-bandwidth') startGroupBatchBandwidth(group)
-  else if (item.id === 'group-test-url') openTestConfigModal(group.name)
+  runGroupAction(group, item.id)
 }
 
 function isTouchOrCompact(): boolean {
@@ -1397,21 +1553,11 @@ function onNodeContextSelect(item: MenuItem) {
   const target = ctxMenu.value
   ctxMenu.value = null
   if (!target) return
-  if (item.id === 'probe') {
-    if (target.node) probeNodes([target.node.name], target.node.name)
-    else probeNodes(probeTargets(target.group), target.group.name)
-    return
-  }
-  if (item.id === 'batch-bandwidth') {
-    startGroupBatchBandwidth(target.group)
-    return
-  }
-  if (item.id === 'group-test-url') {
-    openTestConfigModal(target.group.name)
-    return
-  }
   const node = target.node
-  if (!node) return
+  if (!node) {
+    runGroupAction(target.group, item.id)
+    return
+  }
   if (item.id === 'pick') pick(target.group, node)
   else if (item.id === 'unfix') void store.unfixGroup(target.group.name)
   else if (item.id === 'test') void store.testNode(node.name)
@@ -1420,6 +1566,7 @@ function onNodeContextSelect(item: MenuItem) {
   else if (item.id === 'open-auto') openAuto(node.name)
   else if (item.id === 'detail') openNodeDetail(node)
   else if (item.id === 'bandwidth') startNodeBandwidth(node.name)
+  else if (item.id === 'probe') probeNodes([node.name], node.name)
 }
 
 const pendingSelectByGroup = ref<Record<string, string>>({})
@@ -1693,16 +1840,6 @@ onBeforeUnmount(() => {
 const moreMenuOpen = ref(false)
 const proxiesMoreItems = computed<MenuItem[]>(() => {
   const items: MenuItem[] = []
-  if (props.compact && listed.value.length > 0) {
-    items.push({
-      id: 'locate',
-      label: tr('定位当前选中节点'),
-      icon: 'locate',
-      disabled: !canLocateActive.value,
-      reason: tr('未选择'),
-      testId: 'locate-active-node',
-    })
-  }
   if (listed.value.length > 0) {
     items.push({
       id: 'batch-bandwidth',
@@ -1724,23 +1861,6 @@ const proxiesMoreItems = computed<MenuItem[]>(() => {
       testId: 'retest-failed',
     })
   }
-  if (props.compact && listed.value.length > 0) {
-    items.push({
-      id: 'test-config',
-      label: tr('测速模式与 URL'),
-      icon: 'link',
-      testId: 'menu-test-config',
-    })
-  }
-  // Phones have no right-click menus, so the group check sits here (R1).
-  const probeGroup = props.compact ? currentManualGroup() : null
-  if (probeGroup && probeTargets(probeGroup).length) {
-    items.push({
-      ...probeMenuItem(),
-      groupLabel: probeOffNote.value,
-      label: tr('检测「{0}」服务可用性', { 0: probeGroup.name }),
-    })
-  }
   if (showSmartHistory.value) {
     items.push({
       id: 'clear-smart-history',
@@ -1750,50 +1870,14 @@ const proxiesMoreItems = computed<MenuItem[]>(() => {
       testId: 'clear-smart-history',
     })
   }
-  if (props.compact && listed.value.length > 0) {
-    items.push({
-      id: 'toggle-dense',
-      label: tr('双列视图'),
-      icon: 'grid',
-      checked: dense.value,
-      divider: true,
-      testId: 'toggle-dense',
-    })
-    if (hasAutoGroups.value) {
-      items.push({
-        id: 'toggle-auto-groups',
-        label: tr('显示自动策略组'),
-        icon: 'cpu',
-        badge: totalAutoGroupCount.value,
-        checked: showAutoGroups.value,
-        divider: true,
-        testId: 'menu-toggle-auto-groups',
-      })
-    }
-    items.push({
-      id: 'toggle-all',
-      label: allExpanded.value ? tr('收起全部') : tr('展开全部'),
-      icon: allExpanded.value ? 'collapse-all' : 'expand-all',
-      divider: !hasAutoGroups.value,
-      testId: 'toggle-all',
-    })
-  }
   return items
 })
 
 function onProxiesMoreSelect(item: MenuItem) {
   moreMenuOpen.value = false
-  if (item.id === 'probe') {
-    const group = currentManualGroup()
-    if (group) probeNodes(probeTargets(group), group.name)
-  } else if (item.id === 'batch-bandwidth') enterBatchBandwidthMode()
-  else if (item.id === 'test-config') openTestConfigModal()
-  else if (item.id === 'locate') void locateActiveNode()
+  if (item.id === 'batch-bandwidth') enterBatchBandwidthMode()
   else if (item.id === 'retest-failed') void store.retestFailedNodes()
   else if (item.id === 'clear-smart-history') void store.clearSmartHistory()
-  else if (item.id === 'toggle-dense') view.value = dense.value ? 'card' : 'dense'
-  else if (item.id === 'toggle-auto-groups') showAutoGroups.value = !showAutoGroups.value
-  else if (item.id === 'toggle-all') toggleAll()
 }
 
 const groupPillsEl = ref<HTMLElement | null>(null)
@@ -1853,7 +1937,7 @@ function onGroupKeydown(event: KeyboardEvent, index: number) {
   button?.focus({ preventScroll: true })
   revealGroupPill(target.name)
 }
-/** The horizontal chip row (group jump bar, tag or region filters) being mouse-dragged. */
+/** The group jump bar while it is being mouse-dragged. */
 const draggingRow = ref<HTMLElement | null>(null)
 let pillsDragCleanup: (() => void) | null = null
 let clickSuppressCleanup: (() => void) | null = null
@@ -1882,7 +1966,7 @@ function suppressClickAfterDrag(row: HTMLElement) {
   }
 }
 
-/** Left-button drag scrolls any overflowing horizontal chip row. */
+/** Left-button drag scrolls the overflowing group jump bar. */
 function onPillsMouseDown(event: MouseEvent) {
   if (event.button !== 0) return
   const el = event.currentTarget as HTMLElement | null
@@ -1948,19 +2032,10 @@ function onHorizontalScroll(event: Event) {
   updateScrollFade(event.currentTarget as HTMLElement | null)
 }
 
-const quickFiltersEl = ref<HTMLElement | null>(null)
-const regionFiltersEl = ref<HTMLElement | null>(null)
-
-function refreshAllFades() {
-  updateScrollFade(groupPillsEl.value)
-  updateScrollFade(quickFiltersEl.value)
-  updateScrollFade(regionFiltersEl.value)
-}
-
 watch(
-  [groupPillsEl, quickFiltersEl, regionFiltersEl, () => groups.value.length, () => quickFilters.value.length, () => regionFilters.value.length],
+  [groupPillsEl, () => groups.value.length],
   () => {
-    void nextTick(refreshAllFades)
+    void nextTick(() => updateScrollFade(groupPillsEl.value))
   },
   { flush: 'post' },
 )
@@ -1980,17 +2055,19 @@ onBeforeUnmount(() => {
       </h1>
       <div class="head-actions">
         <Segmented
-          v-if="(snap.active_id || snap.custom_profile_active) && !compact"
+          v-if="(snap.active_id || snap.custom_profile_active) && (!compact || snap.node_catalog.length)"
           :model-value="snap.mode"
           :options="MODES"
           size="sm"
           :label="tr('出站模式')"
           :disabled="store.busy.mode"
+          :data-testid="compact ? 'proxies-mobile-mode' : undefined"
           @update:model-value="store.setMode"
         />
         <span
           v-if="store.testing.value && store.testProgress.value.total > 0"
           class="test-progress small mono"
+          :class="{ 'sr-only': compact }"
           data-testid="test-progress"
           aria-live="polite"
         >{{ tr('已测') }} {{ store.testProgress.value.tested }}/{{ store.testProgress.value.total }}</span>
@@ -2003,28 +2080,27 @@ onBeforeUnmount(() => {
         <button
           v-if="store.testing.value"
           type="button"
-          class="btn ghost sm"
+          :class="compact ? 'icon-btn' : 'btn ghost sm'"
           :title="tr('取消当前测速')"
           data-testid="cancel-node-test"
           @click="store.cancelNodeTest()"
         >
-          <Icon name="x" :size="14" />
-          {{ compact ? tr('取消') : tr('取消测速') }}
+          <Icon name="x" :size="compact ? 18 : 14" />
+          <span :class="{ 'sr-only': compact }">{{ tr('取消测速') }}</span>
         </button>
         <!-- Without groups there is nothing to test; the empty state below owns the next step.
              Disconnected, the connect bar's 「立即连接」 is the only primary action. -->
         <button
           v-else-if="canTest && snap.node_catalog.length"
           type="button"
-          class="btn sm"
-          :class="kernelRunning ? 'primary' : 'ghost'"
+          :class="compact ? 'icon-btn test-all-icon' : ['btn sm', kernelRunning && !batchSelectMode ? 'primary' : 'ghost']"
           :aria-describedby="!kernelRunning && offlineProbe ? 'proxy-test-hint' : undefined"
           :title="tr('测试全部节点延迟')"
           data-testid="test-all"
           @click="store.testAll()"
         >
-          <Icon name="zap" :size="15" />
-          {{ compact ? tr('测速') : tr('全部测速') }}
+          <Icon name="zap" :size="compact ? 18 : 15" />
+          <span :class="{ 'sr-only': compact }">{{ tr('全部测速') }}</span>
         </button>
         <div
           v-if="proxiesMoreItems.length > 0"
@@ -2042,12 +2118,6 @@ onBeforeUnmount(() => {
             @click="moreMenuOpen = !moreMenuOpen"
           >
             <Icon name="more" :size="15" />
-            <span
-              v-if="kernelRunning && failedNodeCount > 0"
-              class="menu-trigger-badge warn mono"
-              data-testid="proxies-more-failed-badge"
-              aria-hidden="true"
-            >{{ failedNodeCount }}</span>
           </button>
           <Menu
             :open="moreMenuOpen"
@@ -2059,21 +2129,6 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </header>
-
-    <div
-      v-if="compact && (snap.active_id || snap.custom_profile_active) && snap.node_catalog.length"
-      class="proxies-mobile-mode"
-      data-testid="proxies-mobile-mode"
-    >
-      <Segmented
-        :model-value="snap.mode"
-        :options="MODES"
-        size="sm"
-        :label="tr('出站模式')"
-        :disabled="store.busy.mode"
-        @update:model-value="store.setMode"
-      />
-    </div>
 
     <div
       v-if="!kernelRunning && snap.node_catalog.length"
@@ -2102,7 +2157,7 @@ onBeforeUnmount(() => {
       data-testid="proxies-direct-bar"
     >
       <span class="proxies-connect-text small">
-        <Icon name="zap" :size="15" /> {{ tr('当前为直连模式，选择的代理节点不会生效') }} </span>
+        {{ tr('当前为直连模式，选择的代理节点不会生效') }} </span>
       <button
         type="button"
         class="btn ghost sm"
@@ -2117,414 +2172,248 @@ onBeforeUnmount(() => {
         <Icon name="search" :size="15" />
         <input v-model="query" type="search" :aria-label="tr('搜索节点、来源、协议或标签')" :placeholder="tr('名称、来源或协议')" data-testid="node-search" data-page-search />
         <span
-          v-if="!compact && hasSearchOrTag && matchCount > 0"
-          class="toolbar-count search-match-count small mono"
+          v-if="hasSearchOrTag && matchCount > 0"
+          class="search-match-count small mono"
           data-testid="match-count"
           aria-live="polite"
-        >{{ tr('匹配') }} {{ matchCount }} {{ tr('个节点') }}</span>
-        <kbd v-if="!compact && !query" class="search-kbd" aria-hidden="true">/</kbd>
+        ><span class="sr-only">{{ `${tr('匹配')} ` }}</span>{{ matchCount }}<span class="sr-only">{{ ` ${tr('个节点')}` }}</span></span>
         <button v-if="query" type="button" class="icon-btn sm" :aria-label="tr('清空搜索')" data-testid="clear-search" @click="query = ''">
           <Icon name="x" :size="14" />
         </button>
       </div>
       <button
-        v-if="!drawerExpanded && activeQuickFilter"
         type="button"
-        class="chip-btn active proxy-active-filter-pill"
-        :aria-label="tr('清除筛选：{0}', { 0: activeQuickFilter.label })"
-        :title="tr('点击清除筛选')"
-        data-testid="active-quick-filter-pill"
-        @click="activeTag = null"
+        class="icon-btn proxy-locate"
+        :disabled="!canLocateActive"
+        :title="canLocateActive ? tr('定位当前选中节点') : tr('未选择')"
+        :aria-label="tr('定位当前选中节点')"
+        data-testid="locate-active-node"
+        @click="locateActiveNode"
       >
-        <span>{{ activeQuickFilter.label }}</span>
-        <span class="proxy-quick-count">{{ activeQuickFilter.count }}</span>
-        <Icon name="x" :size="12" />
+        <Icon name="locate" :size="compact ? 18 : 16" />
       </button>
-      <button
-        v-if="!drawerExpanded && activeRegionFilter"
-        type="button"
-        class="chip-btn active proxy-active-filter-pill"
-        :aria-label="tr('清除筛选：{0}', { 0: nodeRegionLabel(activeRegionFilter.id) })"
-        :title="tr('点击清除筛选')"
-        data-testid="active-region-filter-pill"
-        @click="activeRegion = null"
-      >
-        <span>{{ nodeRegionLabel(activeRegionFilter.id) }}</span>
-        <span class="proxy-quick-count">{{ activeRegionFilter.count }}</span>
-        <Icon name="x" :size="12" />
-      </button>
-      <button
-        v-if="!drawerExpanded && favoritesOnly && favoriteCount > 0"
-        type="button"
-        class="chip-btn active proxy-active-filter-pill"
-        :aria-label="tr('清除筛选：{0}', { 0: tr('仅看收藏') })"
-        :title="tr('点击清除筛选')"
-        data-testid="active-favorites-filter-pill"
-        @click="favoritesOnly = false"
-      >
-        <span>{{ tr('仅看收藏') }}</span>
-        <span class="proxy-quick-count">{{ favoriteCount }}</span>
-        <Icon name="x" :size="12" />
-      </button>
-      <button
-        v-if="!drawerExpanded && hideFailed && failedNodeCount > 0"
-        type="button"
-        class="chip-btn active proxy-active-filter-pill"
-        :aria-label="tr('显示超时节点')"
-        :title="tr('显示超时节点')"
-        data-testid="active-hide-failed-pill"
-        @click="hideFailed = false"
-      >
-        <span>{{ tr('隐藏超时') }}</span>
-        <span class="proxy-quick-count">{{ failedNodeCount }}</span>
-        <Icon name="x" :size="12" />
-      </button>
-      <button
-        v-if="!drawerExpanded && hidingInsecure"
-        type="button"
-        class="chip-btn active proxy-active-filter-pill"
-        :aria-label="tr('显示不安全节点')"
-        :title="tr('显示不安全节点')"
-        data-testid="active-hide-insecure-pill"
-        @click="hideInsecure = false"
-      >
-        <span>{{ tr('隐藏不安全节点') }}</span>
-        <span class="proxy-quick-count">{{ insecureNodeCount }}</span>
-        <Icon name="x" :size="12" />
-      </button>
-      <button
-        v-if="!drawerExpanded && showAutoGroups && hasAutoGroups && compact"
-        type="button"
-        class="chip-btn active proxy-active-filter-pill"
-        :aria-label="tr('显示自动策略组')"
-        :title="tr('点击清除筛选')"
-        data-testid="active-show-auto-groups-pill"
-        @click="showAutoGroups = false"
-      >
-        <span>{{ tr('显示自动策略组') }}</span>
-        <span class="proxy-quick-count">{{ totalAutoGroupCount }}</span>
-        <Icon name="x" :size="12" />
-      </button>
-      <button
-        v-if="!drawerExpanded && autoHiddenCount > 0"
-        type="button"
-        class="chip-btn proxy-active-filter-pill"
-        :class="{ active: !showAutoHidden }"
-        :title="tr('连续测速超时的节点已从视图隐藏，可在筛选中查看或恢复')"
-        data-testid="active-auto-hidden-pill"
-        @click="compact ? (optionsOpen = true) : (filtersOpen = true)"
-      >
-        <span>{{ tr('已自动隐藏 {0} 个', { 0: autoHiddenCount }) }}</span>
-      </button>
-      <div v-if="!compact" class="proxy-direct-tools" data-testid="proxy-direct-tools">
-        <Segmented
-          v-model="sort"
-          :options="SORTS"
-          size="sm"
-          :label="tr('排序')"
-          class="proxy-toolbar-sort"
-          data-testid="proxy-sort"
-        />
-        <button
-          v-if="hasAutoGroups"
-          type="button"
-          class="chip-btn proxy-auto-groups-chip"
-          :class="{ active: showAutoGroups }"
-          :aria-pressed="showAutoGroups"
-          :title="showAutoGroups ? tr('隐藏自动策略组') : tr('显示 {0} 个自动策略组', { 0: totalAutoGroupCount })"
-          data-testid="toolbar-toggle-auto-groups"
-          @click="showAutoGroups = !showAutoGroups"
-        >
-          <Icon name="cpu" :size="12" />
-          <span>{{ tr('自动组') }}</span>
-          <span class="proxy-quick-count">{{ totalAutoGroupCount }}</span>
-        </button>
-        <button
-          type="button"
-          class="btn ghost sm tool-btn proxy-test-url-btn"
-          :title="testConfigTitle"
-          :aria-label="testConfigTitle"
-          data-testid="proxy-test-url-btn"
-          @click="openTestConfigModal()"
-        >
-          <Icon name="link" :size="13" />
-          <span class="proxy-test-url-label">{{ testConfigSummary }}</span>
-        </button>
-        <button
-          type="button"
-          class="icon-btn sm tool-icon-btn"
-          :disabled="!canLocateActive"
-          :title="canLocateActive ? tr('定位当前选中节点') : tr('未选择')"
-          :aria-label="tr('定位当前选中节点')"
-          data-testid="locate-active-node"
-          @click="locateActiveNode"
-        >
-          <Icon name="locate" :size="15" />
-        </button>
-        <button
-          type="button"
-          class="icon-btn sm tool-icon-btn"
-          :title="allExpanded ? tr('收起全部') : tr('展开全部')"
-          :aria-label="allExpanded ? tr('收起全部') : tr('展开全部')"
-          data-testid="toggle-all"
-          @click="toggleAll"
-        >
-          <Icon :name="allExpanded ? 'collapse-all' : 'expand-all'" :size="15" />
-        </button>
-        <div class="proxy-view-switch" role="radiogroup" :aria-label="tr('视图切换')" data-testid="proxy-view-switch">
-          <button
-            type="button"
-            class="icon-btn sm proxy-view-btn"
-            role="radio"
-            :aria-checked="desktopView === 'card'"
-            :class="{ active: desktopView === 'card' }"
-            :title="tr('{0}视图', { 0: tr('卡片') })"
-            :aria-label="tr('{0}视图', { 0: tr('卡片') })"
-            data-testid="node-view-card"
-            @click="view = 'card'"
-          >
-            <Icon name="grid" :size="14" />
-          </button>
-          <button
-            type="button"
-            class="icon-btn sm proxy-view-btn"
-            role="radio"
-            :aria-checked="desktopView === 'list'"
-            :class="{ active: desktopView === 'list' }"
-            :title="tr('{0}视图', { 0: tr('列表') })"
-            :aria-label="tr('{0}视图', { 0: tr('列表') })"
-            data-testid="node-view-list"
-            @click="view = 'list'"
-          >
-            <Icon name="list" :size="14" />
-          </button>
-        </div>
-      </div>
-      <button
-        v-if="compact"
-        type="button"
-        class="icon-btn options-btn menu-trigger"
-        :class="{ active: optionsOpen }"
-        :aria-expanded="optionsOpen"
-        aria-controls="proxy-filter-drawer"
-        :aria-label="tr('筛选')"
-        :title="tr('筛选')"
-        data-testid="toggle-options"
-        @click="optionsOpen = !optionsOpen"
-      >
-        <Icon name="sliders" />
-        <span v-if="hasHiddenSortCue" class="menu-trigger-dot accent" aria-hidden="true" />
-      </button>
-      <button
-        v-else
-        type="button"
-        class="btn ghost sm tool-btn filter-drawer-toggle menu-trigger"
-        :class="{ active: filtersOpen }"
-        :aria-expanded="filtersOpen"
-        :aria-pressed="filtersOpen"
-        aria-controls="proxy-filter-drawer"
-        :aria-label="filtersOpen ? tr('收起筛选') : tr('筛选')"
-        :title="filtersOpen ? tr('收起筛选') : tr('筛选')"
-        data-testid="toggle-proxy-filters"
-        @click="filtersOpen = !filtersOpen"
-      >
-        <Icon name="filter" :size="14" />
-        <span class="filter-toggle-label">{{ tr('筛选') }}</span>
-      </button>
-      <span v-if="compact && hasSearchOrTag && matchCount > 0" class="toolbar-count small" data-testid="match-count" aria-live="polite"> {{ tr('匹配') }} {{ matchCount }} {{ tr('个节点') }} </span>
-
-      <!--
-        Phones show the options in the shared Modal bottom sheet (drag handle, swipe-down,
-        focus trap, Escape and system back); desktop keeps the same content inline.
-      -->
-      <component
-        :is="compact ? Modal : InlineFrame"
-        v-if="drawerExpanded"
-        :title="tr('筛选')"
-        :detent="compact ? 'medium' : undefined"
-        @close="optionsOpen = false"
-      >
       <div
-        id="proxy-filter-drawer"
-        class="proxy-filter-drawer"
-        :class="{ sheet: compact }"
-        data-testid="proxy-filter-drawer"
-        @keydown.esc="onDrawerEscape"
+        ref="displayAnchorEl"
+        class="menu-anchor proxy-display"
+        :class="{ filtered: activeFilters.length > 0, open: displayOpen }"
+        @keydown.esc="onDisplayEscape"
+        @focusout="onDisplayFocusOut"
       >
-        <template v-if="compact">
-          <div class="proxy-sheet-label">{{ tr('排序') }}</div>
-          <div class="proxy-quick-row proxy-sort-row">
-            <Segmented v-model="sort" :options="SORTS" size="sm" :label="tr('排序')" data-testid="proxy-sort" />
-          </div>
-        </template>
-
-        <div
-          v-if="quickFilters.length || favoriteCount > 0 || failedNodeCount > 0 || insecureNodeCount > 0 || autoHiddenCount > 0 || hasAutoGroups"
-          class="proxy-quick-row"
+        <button
+          ref="displayTriggerEl"
+          type="button"
+          class="btn ghost options-btn menu-trigger"
+          aria-haspopup="dialog"
+          :aria-expanded="displayOpen"
+          :aria-label="displayTitle"
+          :title="displayTitle"
+          :data-testid="compact ? 'toggle-options' : 'toggle-proxy-filters'"
+          @click="toggleDisplay"
         >
-          <span class="drawer-row-label">{{ tr('标签') }}</span>
+          <Icon name="sliders" :size="compact ? 18 : 15" />
+          <span v-if="!compact">{{ tr('显示') }}</span>
+          <span v-if="activeFilters.length" class="proxy-filter-count mono" data-testid="active-filter-count">{{ activeFilters.length }}</span>
+          <span v-else-if="autoHiddenCount > 0 && !showAutoHidden" class="menu-trigger-dot accent" data-testid="auto-hidden-cue" aria-hidden="true" />
+        </button>
+        <button
+          v-if="activeFilters.length"
+          type="button"
+          class="icon-btn proxy-clear-filters"
+          :aria-label="tr('清除筛选：{0}', { 0: activeFilters.join('、') })"
+          :title="tr('清除筛选：{0}', { 0: activeFilters.join('、') })"
+          data-testid="clear-active-filters"
+          @click="clearFilters"
+        >
+          <Icon name="x" :size="14" />
+        </button>
+
+        <!-- Phones reuse the shared bottom sheet (swipe-down, focus trap, system back). -->
+        <component
+          :is="compact ? Modal : InlineFrame"
+          v-if="displayOpen"
+          :title="tr('显示')"
+          detent="medium"
+          @close="closeDisplay()"
+        >
           <div
-            ref="quickFiltersEl"
-            class="proxy-quick-filters"
-            :class="{ dragging: draggingRow !== null && draggingRow === quickFiltersEl }"
-            role="group"
-            :aria-label="tr('筛选')"
-            data-testid="proxy-quick-filters"
-            @mousedown="onPillsMouseDown"
-            @wheel="onHorizontalWheel"
-            @scroll.passive="onHorizontalScroll"
+            id="proxy-filter-drawer"
+            ref="displayPanelEl"
+            class="proxy-filter-drawer"
+            :class="compact ? 'sheet' : 'popover'"
+            :role="compact ? undefined : 'dialog'"
+            :aria-label="compact ? undefined : tr('显示选项')"
+            tabindex="-1"
+            data-testid="proxy-filter-drawer"
           >
+            <div class="display-row">
+              <span>{{ tr('排序') }}</span>
+              <Segmented v-model="sort" :options="SORTS" size="sm" :label="tr('排序')" data-testid="proxy-sort" />
+            </div>
+            <div class="display-row">
+              <span>{{ tr('视图') }}</span>
+              <Segmented
+                :model-value="viewChoice"
+                :options="viewOptions"
+                size="sm"
+                :label="tr('视图')"
+                data-testid="proxy-view-switch"
+                @update:model-value="view = $event"
+              />
+            </div>
+            <div class="display-row">
+              <span>{{ tr('展开全部分组') }}</span>
+              <Toggle :model-value="allExpanded" :label="tr('展开全部分组')" data-testid="toggle-all" @update:model-value="toggleAll" />
+            </div>
+            <div v-if="hasAutoGroups" class="display-row">
+              <span>{{ tr('显示自动策略组') }} <span class="proxy-quick-count">{{ totalAutoGroupCount }}</span></span>
+              <Toggle v-model="showAutoGroups" :label="tr('显示自动策略组')" data-testid="toggle-show-auto-groups" />
+            </div>
             <button
-              v-if="hasAutoGroups"
               type="button"
-              class="chip-btn proxy-quick-chip show-auto-groups-chip"
-              :class="{ active: showAutoGroups }"
-              :aria-pressed="showAutoGroups"
-              data-testid="toggle-show-auto-groups"
-              @click="showAutoGroups = !showAutoGroups"
+              class="display-row display-link"
+              :title="testConfigTitle"
+              data-testid="proxy-test-url-btn"
+              @click="openTestConfigFromDisplay"
             >
-              <span>{{ tr('显示自动策略组') }}</span>
-              <span class="proxy-quick-count">{{ totalAutoGroupCount }}</span>
+              <span>{{ tr('测速方式') }}</span>
+              <span class="display-value">{{ testConfigSummary }}</span>
+              <Icon name="chevron-right" :size="14" />
             </button>
-            <button
-              v-if="failedNodeCount > 0"
-              type="button"
-              class="chip-btn proxy-quick-chip hide-failed-chip"
-              :class="{ active: hideFailed }"
-              :aria-pressed="hideFailed"
-              data-testid="hide-failed-nodes"
-              @click="hideFailed = !hideFailed"
-            >
-              <span>{{ tr('隐藏超时') }}</span>
-              <span class="proxy-quick-count">{{ failedNodeCount }}</span>
-            </button>
-            <button
-              v-if="insecureNodeCount > 0"
-              type="button"
-              class="chip-btn proxy-quick-chip hide-insecure-chip"
-              :class="{ active: hideInsecure }"
-              :aria-pressed="hideInsecure"
-              data-testid="hide-insecure-nodes"
-              @click="hideInsecure = !hideInsecure"
-            >
-              <span>{{ tr('隐藏不安全节点') }}</span>
-              <span class="proxy-quick-count">{{ insecureNodeCount }}</span>
-            </button>
-            <template v-if="autoHiddenCount > 0">
-              <button
-                type="button"
-                class="chip-btn proxy-quick-chip auto-hidden-chip"
-                :class="{ active: !showAutoHidden }"
-                :aria-pressed="!showAutoHidden"
-                :title="showAutoHidden ? tr('再次隐藏连续超时的节点') : tr('暂时显示自动隐藏的节点')"
-                data-testid="auto-hidden-nodes"
-                @click="showAutoHidden = !showAutoHidden"
-              >
-                <span>{{ tr('已自动隐藏 {0} 个', { 0: autoHiddenCount }) }}</span>
-              </button>
-              <button
-                v-if="snap.active_id"
-                type="button"
-                class="btn ghost sm proxy-quick-reset"
-                :disabled="Boolean(store.busy[`restoreHidden:${snap.active_id}`])"
-                data-testid="restore-auto-hidden"
-                @click="restoreAutoHiddenNodes"
-              >
-                <Icon name="refresh" :size="13" />
-                {{ tr('恢复') }}
-              </button>
+
+            <template v-if="hasFilterOptions">
+              <div class="display-row display-filter-head">
+                <span v-if="compact">{{ tr('筛选') }}</span>
+                <button
+                  v-else
+                  type="button"
+                  class="display-disclosure"
+                  :aria-expanded="filtersShown"
+                  aria-controls="proxy-display-filters"
+                  data-testid="toggle-filter-section"
+                  @click="toggleFilters"
+                >
+                  <span>{{ tr('筛选') }}</span>
+                  <Icon name="chevron-down" class="chevron" :size="14" />
+                </button>
+                <button
+                  v-if="activeFilters.length"
+                  type="button"
+                  class="btn ghost sm proxy-quick-reset"
+                  data-testid="clear-proxy-quick-filters"
+                  @click="clearFilters"
+                >{{ tr('清除筛选') }}</button>
+              </div>
+              <div v-if="compact || filtersShown" id="proxy-display-filters" class="display-filters">
+                <div
+                  v-if="quickFilters.length || favoriteCount > 0 || failedNodeCount > 0 || insecureNodeCount > 0 || autoHiddenCount > 0"
+                  class="proxy-quick-filters"
+                  role="group"
+                  :aria-label="tr('筛选')"
+                  data-testid="proxy-quick-filters"
+                >
+                  <button
+                    v-if="favoriteCount > 0"
+                    type="button"
+                    class="chip-btn proxy-quick-chip"
+                    :class="{ active: favoritesOnly }"
+                    :aria-pressed="favoritesOnly"
+                    data-testid="quick-filter-favorites"
+                    @click="favoritesOnly = !favoritesOnly"
+                  >
+                    <span>{{ tr('仅看收藏') }}</span>
+                    <span class="proxy-quick-count">{{ favoriteCount }}</span>
+                  </button>
+                  <button
+                    v-if="failedNodeCount > 0"
+                    type="button"
+                    class="chip-btn proxy-quick-chip"
+                    :class="{ active: hideFailed }"
+                    :aria-pressed="hideFailed"
+                    data-testid="hide-failed-nodes"
+                    @click="hideFailed = !hideFailed"
+                  >
+                    <span>{{ tr('隐藏超时') }}</span>
+                    <span class="proxy-quick-count">{{ failedNodeCount }}</span>
+                  </button>
+                  <button
+                    v-if="insecureNodeCount > 0"
+                    type="button"
+                    class="chip-btn proxy-quick-chip"
+                    :class="{ active: hideInsecure }"
+                    :aria-pressed="hideInsecure"
+                    data-testid="hide-insecure-nodes"
+                    @click="hideInsecure = !hideInsecure"
+                  >
+                    <span>{{ tr('隐藏不安全节点') }}</span>
+                    <span class="proxy-quick-count">{{ insecureNodeCount }}</span>
+                  </button>
+                  <template v-if="autoHiddenCount > 0">
+                    <button
+                      type="button"
+                      class="chip-btn proxy-quick-chip"
+                      :class="{ active: !showAutoHidden }"
+                      :aria-pressed="!showAutoHidden"
+                      :title="showAutoHidden ? tr('再次隐藏连续超时的节点') : tr('暂时显示自动隐藏的节点')"
+                      data-testid="auto-hidden-nodes"
+                      @click="showAutoHidden = !showAutoHidden"
+                    >
+                      <span>{{ tr('已自动隐藏 {0} 个', { 0: autoHiddenCount }) }}</span>
+                    </button>
+                    <button
+                      v-if="snap.active_id"
+                      type="button"
+                      class="btn ghost sm proxy-quick-reset"
+                      :disabled="Boolean(store.busy[`restoreHidden:${snap.active_id}`])"
+                      data-testid="restore-auto-hidden"
+                      @click="restoreAutoHiddenNodes"
+                    >{{ tr('恢复') }}</button>
+                  </template>
+                  <button
+                    v-for="chip in quickFilters"
+                    :key="chip.id"
+                    type="button"
+                    class="chip-btn proxy-quick-chip"
+                    :class="{ active: activeTag === chip.id }"
+                    :aria-pressed="activeTag === chip.id"
+                    :data-testid="`quick-filter-${chip.id}`"
+                    @click="toggleQuickTag(chip.id)"
+                  >
+                    <span>{{ chip.label }}</span>
+                    <span class="proxy-quick-count">{{ chip.count }}</span>
+                  </button>
+                </div>
+                <div
+                  v-if="regionFilters.length"
+                  class="proxy-quick-filters"
+                  role="group"
+                  :aria-label="tr('按地区筛选')"
+                  data-testid="proxy-region-filters"
+                >
+                  <button
+                    v-for="region in regionFilters"
+                    :key="region.id"
+                    type="button"
+                    class="chip-btn proxy-quick-chip"
+                    :class="{ active: activeRegion === region.id }"
+                    :aria-pressed="activeRegion === region.id"
+                    :data-testid="`region-filter-${region.id}`"
+                    @click="toggleRegionFilter(region.id)"
+                  >
+                    <span>{{ nodeRegionLabel(region.id) }}</span>
+                    <span class="proxy-quick-count">{{ region.count }}</span>
+                  </button>
+                </div>
+              </div>
             </template>
-            <button
-              v-if="favoriteCount > 0"
-              type="button"
-              class="chip-btn proxy-quick-chip proxy-fav-chip"
-              :class="{ active: favoritesOnly }"
-              :aria-pressed="favoritesOnly"
-              data-testid="quick-filter-favorites"
-              @click="favoritesOnly = !favoritesOnly"
-            >
-              <Icon name="star" class="star-icon" :size="12" :stroke="2" :filled="favoritesOnly" />
-              <span>{{ tr('仅看收藏') }}</span>
-              <span class="proxy-quick-count">{{ favoriteCount }}</span>
-            </button>
-            <button
-              v-for="chip in quickFilters"
-              :key="chip.id"
-              type="button"
-              class="chip-btn proxy-quick-chip"
-              :class="{ active: activeTag === chip.id }"
-              :aria-pressed="activeTag === chip.id"
-              :data-testid="`quick-filter-${chip.id}`"
-              @click="toggleQuickTag(chip.id)"
-            >
-              <span>{{ chip.label }}</span>
-              <span class="proxy-quick-count">{{ chip.count }}</span>
-            </button>
-            <button
-              v-if="hasActiveFilter"
-              type="button"
-              class="btn ghost sm proxy-quick-reset"
-              data-testid="clear-proxy-quick-filters"
-              @click="resetFilters"
-            >
-              <Icon name="x" :size="13" />
-              {{ tr('重置筛选') }}
-            </button>
           </div>
-        </div>
-
-        <div v-if="regionFilters.length" class="proxy-quick-row proxy-region-row">
-          <span class="drawer-row-label">{{ regionRowLabel }}</span>
-          <div
-            ref="regionFiltersEl"
-            class="proxy-quick-filters proxy-region-filters"
-            :class="{ dragging: draggingRow !== null && draggingRow === regionFiltersEl }"
-            role="group"
-            :aria-label="tr('按地区筛选')"
-            data-testid="proxy-region-filters"
-            @mousedown="onPillsMouseDown"
-            @wheel="onHorizontalWheel"
-            @scroll.passive="onHorizontalScroll"
-          >
-            <button
-              v-for="region in regionFilters"
-              :key="region.id"
-              type="button"
-              class="chip-btn proxy-quick-chip proxy-region-chip"
-              :class="{ active: activeRegion === region.id }"
-              :aria-pressed="activeRegion === region.id"
-              :data-testid="`region-filter-${region.id}`"
-              @click="toggleRegionFilter(region.id)"
-            >
-              <span>{{ nodeRegionLabel(region.id) }}</span>
-              <span class="proxy-quick-count">{{ region.count }}</span>
-            </button>
-            <button
-              v-if="hasActiveFilter && !quickFilters.length && favoriteCount === 0 && failedNodeCount === 0 && insecureNodeCount === 0 && autoHiddenCount === 0"
-              type="button"
-              class="btn ghost sm proxy-quick-reset"
-              data-testid="clear-proxy-quick-filters"
-              @click="resetFilters"
-            >
-              <Icon name="x" :size="13" />
-              {{ tr('重置筛选') }}
-            </button>
-          </div>
-        </div>
+          <template v-if="compact" #footer>
+            <button type="button" class="btn primary" data-testid="close-proxy-filters" @click="closeDisplay()">{{ tr('完成') }}</button>
+          </template>
+        </component>
       </div>
-        <template v-if="compact" #footer>
-          <button
-            type="button"
-            class="btn primary"
-            data-testid="close-proxy-filters"
-            @click="optionsOpen = false"
-          >{{ tr('完成') }}</button>
-        </template>
-      </component>
 
-      <div v-if="groups.length > 2 || (compact && hasAutoGroups)" class="proxy-group-nav-row proxy-group-nav-standalone">
+      <div v-if="groups.length > 2" class="proxy-group-nav-row">
         <nav
-          v-if="groups.length > 2"
           ref="groupPillsEl"
           class="group-pills"
           :class="{ dragging: draggingRow !== null && draggingRow === groupPillsEl }"
@@ -2559,18 +2448,6 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </nav>
-        <button
-          v-if="compact && hasAutoGroups"
-          type="button"
-          class="chip-btn proxy-auto-groups-chip"
-          :class="{ active: showAutoGroups }"
-          :aria-pressed="showAutoGroups"
-          data-testid="toolbar-toggle-auto-groups"
-          @click="showAutoGroups = !showAutoGroups"
-        >
-          <span>{{ tr('自动组') }}</span>
-          <span class="proxy-quick-count">{{ totalAutoGroupCount }}</span>
-        </button>
         <SelectField
           v-if="groupOverflow"
           class="group-jump-all"
@@ -2597,8 +2474,7 @@ onBeforeUnmount(() => {
       data-testid="batch-bandwidth-bar"
     >
       <span class="proxies-connect-text small">
-        <Icon name="url-test" :size="14" />
-        <span>{{ tr('点选节点加入批量带宽测速队列 · 已选 {0} 个', { 0: batchSelected.size }) }}</span>
+        {{ tr('点选节点加入批量带宽测速队列 · 已选 {0} 个', { 0: batchSelected.size }) }}
       </span>
       <div class="batch-bandwidth-actions">
         <button
@@ -2659,7 +2535,7 @@ onBeforeUnmount(() => {
       <template #action>
         <button
           type="button"
-          class="btn primary sm"
+          class="btn sm"
           data-testid="show-failed-nodes-empty"
           @click="hideFailed = false"
         >{{ tr('显示超时节点') }}</button>
@@ -2713,11 +2589,11 @@ onBeforeUnmount(() => {
           :data-testid="`group-toggle-${group.name}`"
           @click="toggle(group.name)"
         >
-          <span class="group-head-icon"><GroupIcon :icon="group.icon" :type="group.group_type" :size="22" /></span>
+          <GroupIcon v-if="group.icon" :icon="group.icon" :size="22" custom-only />
           <span class="group-title">
             <span class="group-name">
               <strong :title="group.name"><NodeNameParts :parts="groupLabels.get(group.name)!" /></strong>
-              <span v-if="autoTypeLabel(group)" class="plain-tag group-kind" data-testid="group-kind">{{ autoTypeLabel(group) }}</span>
+              <span v-if="autoTypeLabel(group)" class="sr-only group-kind" data-testid="group-kind">{{ autoTypeLabel(group) }}</span>
               <span
                 v-if="group.fixed"
                 class="plain-tag fixed-tag"
@@ -2726,8 +2602,7 @@ onBeforeUnmount(() => {
               >{{ tr('已固定') }}</span>
               <span
                 v-if="isOpen(group.name) && groupHealthText(group)"
-                class="group-health muted small mono"
-                :title="groupTestedAt(group) ? tr('测速') + ' ' + formatRelative(groupTestedAt(group)!) : undefined"
+                class="group-health sr-only"
               >{{ groupHealthText(group) }}</span>
             </span>
             <span class="group-now small">
@@ -2748,62 +2623,7 @@ onBeforeUnmount(() => {
             </span>
           </span>
         </button>
-        <div
-          v-if="isOpen(group.name) && ((canTest && groupFailedCount(group) > 0) || fastestCandidate(group) || group.fixed)"
-          class="group-pill-actions"
-          :data-testid="`group-pill-actions-${group.name}`"
-        >
-          <button
-            v-if="canTest && groupFailedCount(group) > 0"
-            type="button"
-            class="btn ghost sm group-retest-failed"
-            :disabled="store.testing.value"
-            :title="tr('仅重测该组失败节点')"
-            :aria-label="tr('仅重测该组失败节点')"
-            :data-testid="`retest-failed-group-${group.name}`"
-            @click="store.retestFailedNodes(group.name)"
-          >
-            <Icon name="refresh" :size="13" />
-            <span class="group-retest-failed-label">{{ tr('重测失败') }}</span>
-            <span class="mono">{{ groupFailedCount(group) }}</span>
-          </button>
-          <button
-            v-if="fastestCandidate(group)"
-            type="button"
-            class="btn ghost sm group-fastest"
-            :disabled="Boolean(store.busy[`select:${group.name}`])"
-            :title="tr('切换至当前最快的节点：{0} ({1})', { 0: fastestCandidate(group)!.node.name, 1: delayText(fastestCandidate(group)!.delay, false) })"
-            :data-testid="`pick-fastest-${group.name}`"
-            @click="pickFastest(group)"
-          >
-            <Icon name="zap" :size="13" />
-            <span class="group-fastest-label">{{ compact ? tr('最快') : tr('选最快') }}</span>
-          </button>
-          <button
-            v-if="group.fixed"
-            type="button"
-            class="btn ghost sm group-unfix"
-            :disabled="!kernelRunning || Boolean(store.busy[`select:${group.name}`])"
-            :title="kernelRunning ? tr('解除固定，由组策略重新选择节点') : tr('内核没有运行')"
-            :data-testid="`unfix-group-${group.name}`"
-            @click="store.unfixGroup(group.name)"
-          > {{ tr('恢复自动') }} </button>
-        </div>
         <div class="group-head-controls">
-          <!-- Pin the group to the top of Home's group list; on phones this is the only pin entry (R4). -->
-          <button
-            v-if="canPickNode(group) && !group.hidden"
-            type="button"
-            class="icon-btn group-pin"
-            :class="{ active: store.isHomeGroupPinned(group.name) }"
-            :aria-pressed="store.isHomeGroupPinned(group.name)"
-            :aria-label="store.isHomeGroupPinned(group.name) ? tr('取消在首页置顶 {0}', { 0: group.name }) : tr('在首页置顶 {0}', { 0: group.name })"
-            :title="store.isHomeGroupPinned(group.name) ? tr('取消在首页置顶') : tr('在首页置顶')"
-            :data-testid="`proxies-pin-group-${group.name}`"
-            @click="store.toggleHomePinnedGroup(group.name)"
-          >
-            <Icon name="pin" :size="15" />
-          </button>
           <button
             type="button"
             class="icon-btn group-test"
@@ -2819,7 +2639,6 @@ onBeforeUnmount(() => {
             <Icon v-else name="zap" :size="16" />
           </button>
           <div
-            v-if="isOpen(group.name)"
             class="menu-anchor group-more-anchor"
             @keydown.esc.stop.prevent="openGroupMenuName = null"
           >
@@ -2837,7 +2656,8 @@ onBeforeUnmount(() => {
             </button>
             <Menu
               :open="openGroupMenuName === group.name"
-              :items="groupMenuItems(group)"
+              :items="openGroupMenuName === group.name ? groupMenuItems(group) : []"
+              :info="openGroupMenuName === group.name ? groupMenuInfo(group) : []"
               :label="tr('{0} 更多操作', { 0: group.name })"
               @select="(item) => onGroupMoreSelect(group, item)"
               @close="openGroupMenuName = null"
@@ -2864,7 +2684,6 @@ onBeforeUnmount(() => {
       >
         <template v-if="groupStrategy(group.group_type) || (group.info?.length && quotaShownGroups.has(group.name))" #header>
           <p v-if="groupStrategy(group.group_type)" class="group-strategy small" data-testid="group-strategy">
-            <Icon :name="groupStrategy(group.group_type)!.icon" :size="14" />
             <span>{{ groupStrategy(group.group_type)!.hint }}<template v-if="group.pinnable">{{ group.fixed ? tr('当前已固定为 {0}。', { 0: group.fixed }) : tr('点选节点可固定使用。') }}</template></span>
           </p>
           <div v-if="group.info?.length && quotaShownGroups.has(group.name)" class="group-quota small" data-testid="group-info">
@@ -3004,9 +2823,9 @@ onBeforeUnmount(() => {
               <span class="spinner xs" aria-hidden="true" />
               <span>{{ tr('切换中') }}</span>
             </span>
-            <!-- Phones show the star only for favourites; the node sheet toggles it. -->
+            <!-- Secondary actions appear on hover or focus; phones keep them in the node sheet. -->
             <button
-              v-else-if="!compact || (store.isFavoriteNode(group.name, node.name) && !(dense && insecureOf(node).length))"
+              v-else-if="!compact"
               type="button"
               class="icon-btn xs node-fav"
               :class="{ active: store.isFavoriteNode(group.name, node.name) }"
@@ -3019,7 +2838,7 @@ onBeforeUnmount(() => {
               <Icon name="star" class="star-icon" :size="13" :stroke="2" :filled="store.isFavoriteNode(group.name, node.name)" />
             </button>
             <button
-              v-if="!dense && !isNodeSwitching(group.name, node.name) && autoOf(node) && !autoOf(node)!.hidden"
+              v-if="!compact && !isNodeSwitching(group.name, node.name) && autoOf(node) && !autoOf(node)!.hidden"
               type="button"
               class="icon-btn sm node-open-auto"
               :aria-label="tr('查看{0}组 {1}', { 0: groupTypeLabel(autoOf(node)!), 1: node.name })"
@@ -3071,7 +2890,8 @@ onBeforeUnmount(() => {
       :x="ctxMenu?.x ?? 0"
       :y="ctxMenu?.y ?? 0"
       :items="ctxMenu?.items ?? []"
-      :label="tr('节点操作')"
+      :info="ctxMenu?.info"
+      :label="ctxMenu && !ctxMenu.node ? tr('{0} 更多操作', { 0: ctxMenu.group.name }) : tr('节点操作')"
       @select="onNodeContextSelect"
       @close="ctxMenu = null"
     />
@@ -3184,15 +3004,11 @@ onBeforeUnmount(() => {
           <span class="grow">{{ tr('复制节点名称') }}</span>
         </button>
       </div>
-      <template #footer>
-        <button type="button" class="btn ghost" @click="mobileSheetTarget = null">{{ tr('关闭') }}</button>
-      </template>
     </Modal>
 
     <Modal
       :open="Boolean(pendingProbeAction)"
       :title="tr('开启节点探针')"
-      :subtitle="tr('启用后立即继续当前检测')"
       detent="auto"
       :before-close="() => !probeEnabling"
       @close="pendingProbeAction = null"
@@ -3221,7 +3037,6 @@ onBeforeUnmount(() => {
     <Modal
       :open="testConfigOpen"
       :title="tr('测速模式与 URL')"
-      :subtitle="tr('在代理页直接调整延迟测速方式与测试地址')"
       detent="auto"
       :before-close="() => !testConfigSaving"
       @close="testConfigOpen = false"
@@ -3258,8 +3073,13 @@ onBeforeUnmount(() => {
             >{{ preset.label }}</button>
           </div>
         </div>
-        <div v-if="groups.length > 0" class="field">
-          <label for="proxy-group-test-url-input">{{ tr('单组自定义测速 URL（可选）') }}</label>
+        <details
+          v-if="groups.length > 0"
+          class="proxy-group-url"
+          :open="testConfigGroupOpen"
+          @toggle="testConfigGroupOpen = ($event.target as HTMLDetailsElement).open"
+        >
+          <summary>{{ tr('单组自定义测速 URL（可选）') }}</summary>
           <div class="proxy-group-url-row">
             <select
               class="input proxy-group-url-select"
@@ -3276,10 +3096,11 @@ onBeforeUnmount(() => {
               type="url"
               class="input mono"
               :placeholder="tr('留空使用全局测速 URL')"
+              :aria-label="tr('单组自定义测速 URL（可选）')"
               data-testid="proxy-group-test-url-input"
             />
           </div>
-        </div>
+        </details>
       </div>
       <template #footer>
         <button type="button" class="btn ghost" :disabled="testConfigSaving" @click="testConfigOpen = false">{{ tr('取消') }}</button>
@@ -3322,27 +3143,43 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.compact .page.proxies .head-actions .btn,
+/* Phones keep the title, mode and actions on one line. */
+.compact .page.proxies .page-head {
+  flex-wrap: nowrap;
+  gap: var(--space-2);
+}
+.compact .page.proxies .page-head h1 {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.compact .page.proxies .head-actions {
+  gap: 0;
+  margin-right: -8px;
+}
+.compact .page.proxies .head-actions .segmented {
+  margin-right: var(--space-1);
+}
+.compact .page.proxies .head-actions .segment {
+  min-width: var(--touch-min);
+  padding-inline: 5px;
+}
+@media (max-width: 379px) {
+  .compact .page.proxies .page-head h1 {
+    font-size: 22px;
+  }
+}
 .compact .page.proxies .head-actions .menu-trigger {
   min-height: var(--touch-min);
   min-width: var(--touch-min);
 }
-.compact .page.proxies .head-actions .btn {
-  padding-inline: 14px;
+.compact .page.proxies .head-actions > .icon-btn {
+  width: var(--touch-min);
+  height: var(--touch-min);
 }
-
-.page.proxies .proxies-mobile-mode {
-  display: flex;
-  align-items: center;
-}
-.page.proxies .proxies-mobile-mode .segmented {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  width: 100%;
-}
-.page.proxies .proxies-mobile-mode .segmented .segment {
-  justify-content: center;
-  min-width: 0;
+.page.proxies .test-all-icon {
+  color: var(--accent-ink);
 }
 
 /* Connection and routing exceptions stay next to their actions. */
@@ -3370,12 +3207,8 @@ onBeforeUnmount(() => {
 .page.proxies .proxies-connect-bar .btn {
   flex: none;
 }
-.page.proxies .proxies-connect-bar.direct-bar .proxies-connect-text .icon {
-  flex: none;
-  color: var(--fair-ink);
-}
 
-/* ───────────── Sticky toolbar: streamlined search + filter + jump bar ───────────── */
+/* ───────────── Sticky toolbar: search, locate and 显示, then the group jump bar ───────────── */
 .page.proxies .proxies-toolbar {
   position: sticky;
   top: 0;
@@ -3383,10 +3216,10 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 8px;
+  gap: 6px;
   min-width: 0;
   margin: 0 calc(var(--page-pad-x) * -1);
-  padding: 6px var(--page-pad-x) 7px;
+  padding: 6px var(--page-pad-x) 0;
   /* Match the scrolling surface so the toolbar can cover rows beneath it. */
   background: var(--bg);
 }
@@ -3395,7 +3228,7 @@ onBeforeUnmount(() => {
 }
 .compact .page.proxies .proxies-toolbar {
   top: var(--safe-top);
-  gap: 4px 8px;
+  gap: 4px 0;
   padding-block: 0;
   background: var(--bg);
 }
@@ -3410,64 +3243,182 @@ onBeforeUnmount(() => {
   flex: 1;
   min-width: 0;
 }
-.page.proxies .proxy-direct-tools {
-  display: inline-flex;
+.page.proxies .search-match-count {
   flex: none;
-  flex-wrap: wrap;
-  align-items: center;
+  color: var(--text-2);
+  font-size: max(var(--font-min), 11px);
+  font-variant-numeric: tabular-nums;
+}
+.page.proxies .proxy-locate {
+  color: var(--text-2);
+}
+.page.proxies .proxies-toolbar .options-btn {
+  flex: none;
   gap: 6px;
+  min-width: var(--control-h);
+  min-height: var(--control-h);
 }
-.page.proxies .proxy-direct-tools .tool-icon-btn {
-  width: var(--control-h-sm);
-  height: var(--control-h-sm);
+.compact .page.proxies .proxies-toolbar .options-btn {
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
+  padding: 0 10px;
+  background: transparent;
   color: var(--text-2);
 }
-.page.proxies .proxy-direct-tools .tool-icon-btn:hover:not(:disabled) {
-  color: var(--text);
+.compact .page.proxies .proxy-locate {
+  width: var(--touch-min);
+  height: var(--touch-min);
 }
-.page.proxies .proxy-view-switch {
-  display: inline-flex;
+
+/* One 显示 button; an active filter colours it and adds a clear button at its edge. */
+.page.proxies .proxy-display {
+  display: flex;
+  flex: none;
   align-items: center;
-  gap: 2px;
-  padding: 2px;
   border-radius: var(--radius-control);
-  background: var(--control-track);
 }
-.page.proxies .proxy-view-btn {
-  width: calc(var(--control-h-sm) - 4px);
-  height: calc(var(--control-h-sm) - 4px);
-  border-radius: calc(var(--radius-control) - 2px);
-  color: var(--text-3);
+.page.proxies .proxy-display.open {
+  z-index: var(--z-menu);
 }
-.page.proxies .proxy-view-btn.active {
-  background: var(--surface);
+.page.proxies .proxies-toolbar .proxy-display.filtered {
+  background: var(--accent-soft);
+}
+.page.proxies .proxies-toolbar .proxy-display.filtered > button {
+  background: transparent;
   color: var(--accent-ink);
-  box-shadow: var(--shadow-sm);
 }
-.page.proxies .proxy-test-url-btn {
-  gap: 5px;
-  max-width: 170px;
-  height: var(--control-h-sm);
-  padding-inline: 8px;
-  color: var(--text-2);
+.page.proxies .proxy-filter-count {
   font-size: var(--type-caption);
+  font-variant-numeric: tabular-nums;
 }
-.page.proxies .proxy-test-url-label {
+.page.proxies .proxy-clear-filters {
+  height: var(--control-h);
+}
+.compact .page.proxies .proxy-clear-filters {
+  width: 40px;
+  height: var(--touch-min);
+}
+
+/* ───────────── 显示 menu (desktop popover, phone bottom sheet) ───────────── */
+.proxy-filter-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+  outline: none;
+}
+.page.proxies .proxy-filter-drawer.popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: var(--z-menu);
+  width: 340px;
+  max-width: calc(100vw - 32px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px 6px;
+  border: 1px solid var(--border-input);
+  border-radius: 14px;
+  background: var(--overlay-surface);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: var(--shadow-lg);
+}
+.proxy-filter-drawer .display-row {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  width: 100%;
+  min-height: 40px;
+  padding: 0 10px;
+  border-radius: 9px;
+  color: var(--text);
+  font-size: var(--type-secondary);
+  text-align: left;
+}
+.proxy-filter-drawer.sheet .display-row {
+  min-height: 48px;
+  padding: 0;
+  font-size: var(--type-body);
+}
+.proxy-filter-drawer .display-value {
+  flex: 1;
   min-width: 0;
   overflow: hidden;
+  color: var(--text-3);
+  text-align: right;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.page.proxies .proxy-auto-groups-chip {
+.proxy-filter-drawer .display-link > .icon {
+  flex: none;
+  margin-left: -6px;
+  color: var(--text-3);
+}
+@media (hover: hover) {
+  .proxy-filter-drawer .display-link:hover {
+    background: var(--hover);
+  }
+}
+.proxy-filter-drawer .display-filter-head {
+  margin-top: 4px;
+}
+.proxy-filter-drawer .display-disclosure {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  color: inherit;
+  text-align: left;
+}
+.proxy-filter-drawer .display-disclosure[aria-expanded='true'] .chevron {
+  transform: rotate(180deg);
+}
+.proxy-filter-drawer .display-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px 10px 8px;
+}
+.proxy-filter-drawer.sheet .display-filters {
+  padding: 0 0 8px;
+}
+.proxy-filter-drawer .proxy-quick-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.proxy-filter-drawer :is(.proxy-quick-chip, .proxy-quick-reset) {
   display: inline-flex;
   flex: none;
   align-items: center;
   gap: 5px;
   height: var(--segment-h-sm);
-  padding: 0 9px;
+  padding: 0 10px;
   border-radius: var(--radius-control);
   font-size: var(--type-caption);
 }
+.proxy-filter-drawer.sheet .proxy-quick-filters {
+  gap: 8px;
+}
+.proxy-filter-drawer.sheet :is(.proxy-quick-chip, .proxy-quick-reset) {
+  min-height: var(--touch-min);
+  padding: 0 12px;
+  font-size: var(--type-footnote);
+}
+.proxy-filter-drawer .proxy-quick-count {
+  color: inherit;
+  font-size: max(var(--font-min), 11px);
+  font-variant-numeric: tabular-nums;
+  opacity: 0.72;
+}
+
 .page.proxies .batch-bandwidth-bar {
   padding: 8px 12px;
   border-radius: var(--radius-control);
@@ -3495,227 +3446,55 @@ onBeforeUnmount(() => {
   gap: 6px;
   margin-top: 6px;
 }
+.proxy-group-url summary {
+  padding-block: 6px;
+  color: var(--text-2);
+  font-size: var(--type-footnote);
+  cursor: pointer;
+}
 .proxy-group-url-row {
   display: grid;
   grid-template-columns: minmax(120px, 160px) minmax(0, 1fr);
   gap: 8px;
+  margin-top: 6px;
 }
 @media (max-width: 560px) {
   .proxy-group-url-row {
     grid-template-columns: minmax(0, 1fr);
   }
 }
-.page.proxies .search-match-count {
-  flex: none;
-  color: var(--text-2);
-  font-size: max(var(--font-min), 11px);
-  font-variant-numeric: tabular-nums;
-}
-.page.proxies .toolbar-count {
-  color: var(--text-3);
-  font-size: var(--type-caption);
-  white-space: nowrap;
-}
-.compact .page.proxies .toolbar-count {
-  flex-basis: 100%;
-  order: 3;
-}
 
-/* The filter button aligns visually with the search field on desktop and compact. */
-.page.proxies .proxies-toolbar .filter-drawer-toggle,
-.page.proxies .proxies-toolbar .options-btn {
-  flex: none;
-  gap: 6px;
-  min-height: var(--control-h);
-  min-width: var(--control-h);
-}
-.compact .page.proxies .proxies-toolbar .options-btn {
-  order: 2;
-  width: var(--touch-min);
-  min-height: var(--touch-min);
-  color: var(--text-2);
-}
-.page.proxies .proxies-toolbar .options-btn.active {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-}
-@media (max-width: 900px) {
-  .page.proxies .proxies-toolbar .filter-drawer-toggle {
-    width: var(--control-h);
-    padding: 0;
-  }
-  .page.proxies .filter-toggle-label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
-    white-space: nowrap;
-  }
-}
-
-/* Active filters stay visible (and removable) while the drawer is folded. */
-.page.proxies .proxy-active-filter-pill {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 5px;
-  height: var(--segment-h-sm);
-  padding: 0 9px 0 11px;
-  border-radius: var(--radius-control);
-  font-size: var(--type-caption);
-}
-.compact .page.proxies .proxy-active-filter-pill {
-  order: 3;
-  height: 36px;
-}
-
-/* ───────────── Filter drawer (desktop inline card, phone bottom sheet) ───────────── */
-.page.proxies .proxy-filter-drawer {
-  flex: 1 1 100%;
-  order: 4;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  width: 100%;
-  min-width: 0;
-  max-width: 100%;
-  overflow: hidden;
-  padding-block: 8px;
-}
-/* Phone: the same options inside the shared Modal sheet (teleported out of .page.proxies). */
-.proxy-filter-drawer.sheet {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  min-width: 0;
-}
-.proxy-filter-drawer.sheet .proxy-sheet-label,
-.proxy-filter-drawer.sheet .drawer-row-label {
-  color: var(--text-3);
-  font-size: var(--type-caption);
-  font-weight: 620;
-}
-:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-row,
+/* ───────────── Group jump bar (compact height to keep node cards prominent) ───────────── */
 .page.proxies .proxy-group-nav-row {
   display: flex;
+  flex: 1 1 100%;
   align-items: center;
   gap: 6px;
   width: 100%;
   min-width: 0;
   max-width: 100%;
 }
-/* Phones stack each sheet section under its caption and wrap chips instead of scrolling. */
-.proxy-filter-drawer.sheet .proxy-quick-row {
-  flex-direction: column;
-  align-items: stretch;
-}
-:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-sort-row {
-  gap: 8px;
-}
-.compact :is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-sort-row .segmented {
-  width: 100%;
-}
-.compact :is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-sort-row .segmented .segment {
-  flex: 1 1 0;
-  justify-content: center;
-}
-:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-filters {
-  flex: 1 1 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 0;
-  min-width: 0;
-  max-width: 100%;
-  padding: 1px 0;
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-  touch-action: pan-x;
-  scrollbar-width: none;
-}
-:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-filters::-webkit-scrollbar,
 .page.proxies .group-pills::-webkit-scrollbar {
   display: none;
 }
-:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-filters.dragging,
 .page.proxies .group-pills.dragging,
-:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-filters.dragging *,
 .page.proxies .group-pills.dragging * {
   cursor: grabbing;
   user-select: none;
 }
-:is(.page.proxies, .proxy-filter-drawer.sheet) .drawer-row-label {
-  flex: none;
-  padding-right: 2px;
-  color: var(--text-3);
-  font-size: var(--type-caption);
-  font-weight: 580;
-  user-select: none;
-}
-.page.proxies .drawer-close-btn {
-  flex: none;
-  width: 26px;
-  height: 26px;
-  margin-left: auto;
-  color: var(--text-3);
-}
-:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-chip,
-:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-reset {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 5px;
-  height: var(--segment-h-sm);
-  padding: 0 11px;
-  border-radius: var(--radius-control);
-  font-size: var(--type-caption);
-}
-.proxy-filter-drawer.sheet .proxy-quick-chip,
-.proxy-filter-drawer.sheet .proxy-quick-reset {
-  min-height: 40px;
-  padding: 0 12px;
-}
-:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-count {
-  font-size: max(var(--font-min), 11px);
-  font-variant-numeric: tabular-nums;
-  opacity: 0.72;
-}
-:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-fav-chip.active .star-icon {
-  color: var(--fair-ink);
-}
-:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-filters[data-fade='right'],
 .page.proxies .group-pills[data-fade='right'] {
   mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
   -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
 }
-:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-filters[data-fade='left'],
 .page.proxies .group-pills[data-fade='left'] {
   mask-image: linear-gradient(to left, #000 calc(100% - 22px), transparent);
   -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 22px), transparent);
 }
-:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-filters[data-fade='both'],
 .page.proxies .group-pills[data-fade='both'] {
   mask-image: linear-gradient(to right, transparent, #000 18px, #000 calc(100% - 22px), transparent);
   -webkit-mask-image: linear-gradient(to right, transparent, #000 18px, #000 calc(100% - 22px), transparent);
 }
-
-/* Placed after the fade masks so the wrapped sheet chips never fade (also outranks them). */
-.modal .proxy-filter-drawer.sheet .proxy-quick-filters {
-  width: 100%;
-  flex-wrap: wrap;
-  overflow: visible;
-  mask-image: none;
-  -webkit-mask-image: none;
-}
-
-/* ───────────── Group jump bar (compact height to keep node cards prominent) ───────────── */
-.page.proxies .proxy-group-nav-standalone {
-  flex: 1 1 100%;
-  order: 5;
-  width: 100%;
-}
+/* Names line up with the title; their hit area reaches into the page margin. */
 .page.proxies .proxy-group-nav-row .group-pills {
   flex: 1 1 0;
   position: relative;
@@ -3723,8 +3502,7 @@ onBeforeUnmount(() => {
   align-items: center;
   width: 0;
   min-width: 0;
-  max-width: 100%;
-  margin: 0;
+  margin: 0 0 0 -10px;
   padding: 0;
   overflow-x: auto;
   overscroll-behavior-x: contain;
@@ -3774,13 +3552,6 @@ onBeforeUnmount(() => {
   background: var(--accent-soft);
   color: var(--accent-ink);
 }
-/* Keep toolbar to at most two clean strips: search + direct tools, then group nav (R3). */
-@container main (min-width: 1120px) {
-  .page.proxies .proxies-toolbar .search {
-    flex: 1 1 220px;
-    max-width: 340px;
-  }
-}
 .page.proxies .group-pill {
   display: inline-flex;
   flex: none;
@@ -3794,6 +3565,9 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   -webkit-tap-highlight-color: transparent;
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.compact .page.proxies .proxy-group-nav-row .group-pills {
+  margin-left: -8px;
 }
 .compact .page.proxies .group-pill {
   min-height: var(--touch-min);
@@ -3861,6 +3635,10 @@ onBeforeUnmount(() => {
   background: transparent;
   border-bottom: 1px solid var(--separator);
 }
+/* The nodes below already close an open header. */
+.page.proxies .group.open .group-head {
+  border-bottom-color: transparent;
+}
 .page.proxies .group-head-controls {
   display: inline-flex;
   align-items: center;
@@ -3883,7 +3661,8 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 11px;
   min-width: 0;
-  min-height: calc(46px - 2 * var(--tighten));
+  min-height: calc(42px - 2 * var(--tighten));
+  margin-left: -8px;
   padding: 4px 8px;
   border: 0;
   border-radius: var(--radius-control);
@@ -3900,20 +3679,6 @@ onBeforeUnmount(() => {
 }
 .page.proxies .group-toggle:active {
   background: var(--hover);
-}
-.page.proxies .group-head-icon {
-  display: inline-grid;
-  flex: none;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  color: var(--text-2);
-}
-.page.proxies .group.open .group-head-icon {
-  color: var(--accent-ink);
-}
-.page.proxies .group-head-icon .group-icon {
-  color: inherit;
 }
 .page.proxies .group-title {
   display: flex;
@@ -3941,14 +3706,10 @@ onBeforeUnmount(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.page.proxies .group-health {
-  flex: none;
-  color: var(--text-3);
-  font-size: var(--type-caption);
-  font-variant-numeric: tabular-nums;
-}
+/* The row is the inline-size container: the path folds by its width and the latency sits right beside it. */
 .page.proxies .group-now {
   display: flex;
+  container-type: inline-size;
   align-items: center;
   gap: 7px;
   min-width: 0;
@@ -3966,10 +3727,12 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* Compact: .chain-box is the inline-size container so @container (max-width: 299px) folds exit-first. */
 .page.proxies .group-now .chain-box {
-  flex: 1 1 0;
+  display: inline-flex;
+  flex: 0 1 auto;
   min-width: 0;
+  max-width: 100%;
+  container-type: normal;
 }
 .page.proxies .group-now .chain-exit {
   color: var(--text-2);
@@ -3986,18 +3749,9 @@ onBeforeUnmount(() => {
   max-width: 52%;
   overflow: hidden;
 }
-/* Desktop: .group-now owns inline-size containment so the 最近常用 cue sits beside the node name. */
 .shell:not(.compact) .page.proxies .group-now {
   flex: 1 1 auto;
   justify-content: flex-end;
-  container-type: inline-size;
-}
-.shell:not(.compact) .page.proxies .group-now .chain-box {
-  display: inline-flex;
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 100%;
-  container-type: normal;
 }
 .page.proxies .group-delay,
 .page.proxies .node .delay {
@@ -4053,15 +3807,13 @@ onBeforeUnmount(() => {
 .page.proxies .node .delay.untested:disabled {
   opacity: 0.4;
 }
-/* Keep controls in the same place while hovering, tabbing or testing. */
+/* Secondary actions wait for hover or focus and keep their place, so nothing shifts. */
 @media (hover: hover) {
-  .page.proxies .node .node-fav:not(.active),
-  .page.proxies .node .delay.untested:not(.busy) {
+  .page.proxies .node :is(.node-fav, .node-open-auto, .delay.untested:not(.busy)) {
     opacity: 0;
     transition: opacity var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
   }
-  .page.proxies .node:is(:hover, :focus-within) .node-fav:not(.active),
-  .page.proxies .node:is(:hover, :focus-within) .delay.untested:not(.busy) {
+  .page.proxies .node:is(:hover, :focus-within) :is(.node-fav, .node-open-auto, .delay.untested:not(.busy)) {
     opacity: 1;
   }
   .page.proxies .node:is(:hover, :focus-within) .delay.untested:not(.busy):disabled {
@@ -4069,7 +3821,6 @@ onBeforeUnmount(() => {
   }
 }
 
-.page.proxies .group-pin,
 .page.proxies .group-test,
 .page.proxies .group-chevron {
   position: relative;
@@ -4084,29 +3835,6 @@ onBeforeUnmount(() => {
 .page.proxies .group-test:not(:disabled) {
   color: var(--accent-ink);
 }
-.page.proxies .group-pin {
-  color: var(--text-3);
-  opacity: 0.45;
-  transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
-}
-.page.proxies .group-pin:hover,
-.page.proxies .group-pin:focus-visible {
-  opacity: 1;
-  color: var(--text-2);
-}
-.page.proxies .group-pin.active {
-  opacity: 1;
-  color: var(--accent-ink);
-}
-@media (hover: hover) {
-  .page.proxies .group-pin:not(.active) {
-    opacity: 0;
-  }
-  .page.proxies .group-head:hover .group-pin:not(.active),
-  .page.proxies .group-pin:focus-visible {
-    opacity: 1;
-  }
-}
 .page.proxies .group-chevron {
   width: 26px;
   cursor: pointer;
@@ -4117,40 +3845,6 @@ onBeforeUnmount(() => {
 }
 .page.proxies .group.open .group-head .chevron {
   transform: rotate(180deg);
-}
-/* Leave the full first line to the route when translated actions need more space. */
-@container main (max-width: 899px) {
-  .page.proxies .group-head:has(.group-pill-actions > :not(:only-child)) {
-    display: flex;
-    flex-wrap: wrap;
-    row-gap: 2px;
-  }
-  .page.proxies .group-head:has(.group-pill-actions > :not(:only-child)) .group-pill-actions {
-    flex: 1 1 100%;
-    order: 3;
-    justify-content: flex-end;
-    flex-wrap: wrap;
-  }
-}
-.page.proxies .group-pill-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-}
-.page.proxies .group-fastest,
-.page.proxies .group-unfix,
-.page.proxies .group-retest-failed {
-  position: relative;
-  flex: none;
-  gap: 4px;
-  padding-inline: 8px;
-  color: var(--accent-ink);
-  font-size: var(--type-secondary);
-  font-weight: 540;
-}
-.page.proxies .group-retest-failed {
-  color: var(--fair-ink);
 }
 .compact .page.proxies .node-more {
   width: 28px;
@@ -4193,31 +3887,23 @@ onBeforeUnmount(() => {
 }
 .compact .page.proxies .group-head {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 2px;
-  padding: 4px 0;
+  padding: 2px 0;
 }
 .compact .page.proxies .group-toggle {
   flex: 1 1 0;
   width: auto;
   min-width: 0;
   gap: 10px;
-  min-height: 54px;
-  padding: 6px 4px;
-}
-.compact .page.proxies .group-head:has(.group-pill-actions) .group-toggle {
   min-height: 52px;
-  padding-bottom: 4px;
+  padding: 4px 8px;
 }
 .compact .page.proxies .group-title {
   gap: 2px;
 }
 .compact .page.proxies .group-name {
   min-height: 22px;
-}
-.compact .page.proxies .group-name:has(.fixed-tag) .group-health {
-  display: none;
 }
 .compact .page.proxies .group-now {
   min-height: 22px;
@@ -4229,51 +3915,12 @@ onBeforeUnmount(() => {
   gap: 2px;
   flex: none;
 }
-.compact .page.proxies .group-pin,
-.compact .page.proxies .group-test,
-.compact .page.proxies .group-more,
-.compact .page.proxies .group-chevron {
-  position: relative;
-  height: 32px;
-  min-height: 32px;
+.compact .page.proxies :is(.group-test, .group-more, .group-chevron) {
+  width: var(--touch-min);
+  height: var(--touch-min);
 }
 .compact .page.proxies .group-chevron {
-  width: 24px;
-}
-.compact .page.proxies .group-pin,
-.compact .page.proxies .group-test,
-.compact .page.proxies .group-more {
   width: 32px;
-  min-width: 32px;
-}
-.compact .page.proxies .group-pin::after,
-.compact .page.proxies .group-test::after {
-  content: '';
-  position: absolute;
-  inset: -6px -2px -1px -2px;
-}
-.compact .page.proxies .group-pill-actions {
-  flex: 1 1 100%;
-  order: 3;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-  margin: 0 4px 2px 34px;
-}
-.compact .page.proxies .group-pill-actions :is(.group-retest-failed, .group-fastest, .group-unfix) {
-  position: relative;
-  min-height: 36px;
-  padding-inline: 6px;
-  font-size: var(--type-footnote);
-  max-width: 100%;
-  white-space: nowrap;
-}
-.compact .page.proxies .group-pill-actions :is(.group-retest-failed, .group-fastest, .group-unfix)::after {
-  content: '';
-  position: absolute;
-  inset: -4px -2px;
 }
 
 /* ───────────── Nodes (strictly synced with ProxyNodeGrid NODE_ROW height) ───────────── */
@@ -4322,7 +3969,8 @@ onBeforeUnmount(() => {
   gap: 6px;
   min-width: 0;
   padding: 0 var(--space-4);
-  border: 1px solid var(--card-border);
+  /* Only the selected card draws its edge; the rest stand on their surface. */
+  border: 1px solid transparent;
   border-radius: var(--radius-control);
   background: var(--surface);
   cursor: pointer;
@@ -4466,6 +4114,10 @@ onBeforeUnmount(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* One column of figures, tested or not, keeps the protocols aligned. */
+.page.proxies .nodes.list .node .delay.untested {
+  width: 50px;
+}
 .page.proxies .nodes.list .node-meta {
   flex: 0 1 auto;
   max-width: 30%;
@@ -4499,7 +4151,7 @@ onBeforeUnmount(() => {
 }
 .page.proxies .node-fav:hover,
 .page.proxies .node-fav.active {
-  color: var(--fair-ink);
+  color: var(--accent-ink);
 }
 .page.proxies .node-insecure {
   width: 24px;
@@ -4515,17 +4167,6 @@ onBeforeUnmount(() => {
   }
 }
 /* Compact mobile touch targets: comfortable >=44px effective tap hit areas without breaking row height. */
-.compact .page.proxies .node-fav {
-  width: 32px;
-  height: 32px;
-  min-width: 32px;
-  min-height: 32px;
-}
-.compact .page.proxies .node-fav::after {
-  content: '';
-  position: absolute;
-  inset: -6px -4px;
-}
 .compact .page.proxies .node-insecure {
   width: 28px;
   height: 28px;
@@ -4536,17 +4177,6 @@ onBeforeUnmount(() => {
   content: '';
   position: absolute;
   inset: -8px -4px;
-}
-.compact .page.proxies .node-open-auto {
-  width: 32px;
-  height: 32px;
-  min-width: 32px;
-  min-height: 32px;
-}
-.compact .page.proxies .node-open-auto::after {
-  content: '';
-  position: absolute;
-  inset: -6px -4px;
 }
 .compact .page.proxies .node .delay {
   min-height: 28px;
@@ -4639,7 +4269,7 @@ onBeforeUnmount(() => {
   inset: 0;
   padding: 0 44px 7px 9px;
 }
-.compact .page.proxies .nodes.dense .node:has(.node-fav, .node-insecure) .node-select {
+.compact .page.proxies .nodes.dense .node:has(.node-insecure) .node-select {
   padding-right: 88px;
 }
 .compact .page.proxies .nodes.dense .node-name {
@@ -4661,19 +4291,19 @@ onBeforeUnmount(() => {
   font-size: var(--type-caption);
   white-space: nowrap;
 }
-.compact .page.proxies .nodes.dense .node:has(.node-fav, .node-insecure) .delay {
+.compact .page.proxies .nodes.dense .node:has(.node-insecure) .delay {
   padding-inline: 3px;
 }
 .compact .page.proxies .nodes.dense .node > :is(.delay, .node-more) {
   min-width: 44px;
 }
-.compact .page.proxies .nodes.dense .node > :is(.node-fav, .node-insecure) {
+.compact .page.proxies .nodes.dense .node > .node-insecure {
   flex: 0 1 44px;
   min-width: 26px;
   min-height: 28px;
   background: transparent;
 }
-.compact .page.proxies .nodes.dense .node > :is(.delay, .node-fav, .node-more, .node-insecure)::after {
+.compact .page.proxies .nodes.dense .node > :is(.delay, .node-more, .node-insecure)::after {
   inset: -9px 0 -7px;
 }
 .compact .page.proxies .nodes.dense .node-switching-state {
@@ -4696,9 +4326,6 @@ onBeforeUnmount(() => {
   margin: 0;
   color: var(--text-3);
   font-size: var(--type-caption);
-}
-.page.proxies .group-strategy .icon {
-  flex: none;
 }
 .page.proxies .group-quota {
   grid-column: 1 / -1;
@@ -4771,8 +4398,8 @@ onBeforeUnmount(() => {
     animation: none;
     box-shadow: inset 0 0 0 2px var(--accent);
   }
-  :is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-chip,
-  :is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-reset,
+  .proxy-filter-drawer .proxy-quick-chip,
+  .proxy-filter-drawer .proxy-quick-reset,
   .page.proxies .node,
   .page.proxies .node .node-fav,
   .page.proxies .node .delay,

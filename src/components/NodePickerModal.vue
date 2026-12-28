@@ -1,19 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import ChainPath from './ChainPath.vue'
 import EmptyState from './EmptyState.vue'
-import GroupIcon from './GroupIcon.vue'
 import HighlightText from './HighlightText.vue'
 import Icon from './Icon.vue'
+import Menu, { type MenuItem } from './Menu.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
 import {
-  autoTypeLabel,
   canPickNode,
   compareText,
   delayText,
   delayTone,
-  effectiveGroupDelay,
   isSmartGroup,
   groupTypeLabel,
   isInfoNode,
@@ -37,7 +34,6 @@ import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { nodeNameTails, splitNodeName, type NameParts } from '../lib/ui/nodeName'
 import NodeNameParts from './NodeNameParts.vue'
 import { useStore } from '../lib/store'
-import { vDragScroll } from '../lib/ui/dragScroll'
 import { listContentTop, useVirtualList } from '../lib/ui/virtual'
 import type { DelayKind, NodeGroup, NodeItem } from '../lib/types'
 
@@ -124,7 +120,6 @@ const kernelRunning = computed(() => snap.value.kernel_running)
 /** Backend capability: offline latency testing via a temporary probe kernel (desktop / Android). */
 const offlineProbe = computed(() => snap.value.offline_node_test)
 const canTest = computed(() => kernelRunning.value || offlineProbe.value)
-const connected = computed(() => snap.value.connected)
 const modalOpen = computed(() => props.open && Boolean(props.group))
 
 const query = ref('')
@@ -132,6 +127,9 @@ const activeProtocol = ref<string | null>(null)
 const activeRegion = ref<NodeRegionId | null>(null)
 const favoritesOnly = ref(false)
 const filtersOpen = ref(false)
+const menuOpen = ref(false)
+/** Phones: the node whose action sheet is open. */
+const rowMenuNode = ref<NodeItem | null>(null)
 const sortMode = ref<PickerSort>(readSortPref())
 const hideFailed = ref<boolean>(readBoolPref(PICKER_HIDE_FAILED_KEY, false))
 const switchingNode = ref<string | null>(null)
@@ -153,6 +151,8 @@ watch(
       activeRegion.value = null
       favoritesOnly.value = false
       filtersOpen.value = false
+      menuOpen.value = false
+      rowMenuNode.value = null
       switchingNode.value = null
       unfixing.value = false
       failedNode.value = null
@@ -225,7 +225,6 @@ const offlineAutoGroup = computed(() => Boolean(props.group) && !kernelRunning.v
 const rowDisabled = computed(() => isSwitching.value || offlineAutoGroup.value)
 
 const catalogByName = computed(() => store.nodeIndex.value.byName)
-const groupNames = computed(() => new Set(store.nodeCatalog.value.map((item) => item.name)))
 
 function nestedGroupOf(node: NodeItem): NodeGroup | null {
   return catalogByName.value.get(node.name) ?? null
@@ -244,22 +243,6 @@ function tagLabel(node: NodeItem, tag: string): string {
   }
   return tag
 }
-
-const currentHops = computed(() => {
-  const group = props.group
-  if (!group) return []
-  const chain = store.nodeIndex.value.resolve(group.name)
-  return chain.length ? chain : group.now ? [group.now] : []
-})
-
-const currentDelay = computed(() => {
-  const none = { text: '—', tone: 'none' }
-  const group = props.group
-  if (!group || !connected.value) return none
-  const state = effectiveGroupDelay(group, store.nodeIndex.value, store.testResults.value)
-  if (!state.target || (!state.failed && state.delay == null)) return none
-  return { text: delayText(state.delay, state.failed), tone: delayTone(state.delay, state.failed) }
-})
 
 const subtitle = computed(() => {
   const group = props.group
@@ -379,12 +362,28 @@ const hasActiveFilter = computed(
     (hideFailed.value && failedNodeCount.value > 0),
 )
 
-function resetFilters() {
-  query.value = ''
+const activeFilters = computed<string[]>(() => {
+  const labels: string[] = []
+  if (activeRegion.value) labels.push(nodeRegionLabel(activeRegion.value))
+  if (activeProtocol.value) labels.push(activeProtocol.value)
+  if (favoritesOnly.value && favoriteCount.value > 0) labels.push(tr('仅看收藏'))
+  if (hideFailed.value && failedNodeCount.value > 0) labels.push(tr('隐藏超时'))
+  return labels
+})
+const displayTitle = computed(() =>
+  activeFilters.value.length ? tr('显示选项，已筛选：{0}', { 0: activeFilters.value.join('、') }) : tr('显示选项'),
+)
+
+function clearFilters() {
   activeProtocol.value = null
   activeRegion.value = null
   favoritesOnly.value = false
   hideFailed.value = false
+}
+
+function resetFilters() {
+  query.value = ''
+  clearFilters()
 }
 
 function canTestNode(node: NodeItem): boolean {
@@ -627,19 +626,6 @@ watch([query, activeProtocol, activeRegion, favoritesOnly, hideFailed, sortMode,
   vlist.reset(activeScroller)
 })
 
-const activeRegionMeta = computed(() =>
-  activeRegion.value ? (regionFilters.value.find((item) => item.id === activeRegion.value) ?? null) : null,
-)
-
-function onChipRowWheel(event: WheelEvent) {
-  const el = event.currentTarget as HTMLElement | null
-  if (!el || el.scrollWidth <= el.clientWidth) return
-  if (Math.abs(event.deltaY) > Math.abs(event.deltaX) && event.deltaY !== 0) {
-    el.scrollLeft += event.deltaY
-    event.preventDefault()
-  }
-}
-
 const fastestCandidate = computed<{ node: NodeItem; delay: number } | null>(() => {
   const group = props.group
   if (!group || !canPickNode(group) || !kernelRunning.value) return null
@@ -756,6 +742,79 @@ async function unfix() {
   }
 }
 
+const menuItems = computed<MenuItem[]>(() => {
+  const group = props.group
+  if (!group) return []
+  const items: MenuItem[] = []
+  const best = fastestCandidate.value
+  if (best) {
+    items.push({
+      id: 'fastest',
+      label: tr('选最快'),
+      icon: 'check',
+      badge: delayText(best.delay, false),
+      disabled: isSwitching.value,
+      reason: tr('切换中'),
+      testId: 'node-picker-fastest',
+    })
+  }
+  if (failedNodeCount.value > 0) {
+    const reason = !canTest.value ? tr('未连接') : store.testing.value ? tr('测速中') : isSwitching.value ? tr('切换中') : undefined
+    items.push({
+      id: 'retest-failed',
+      label: tr('重测超时'),
+      icon: 'refresh',
+      badge: failedNodeCount.value,
+      disabled: Boolean(reason),
+      reason,
+      testId: 'node-picker-retest-failed',
+    })
+  }
+  items.push({
+    id: 'open-proxies',
+    label: tr('前往代理页'),
+    icon: 'globe',
+    disabled: isSwitching.value,
+    reason: tr('切换中'),
+    testId: 'node-picker-open-proxies',
+  })
+  return items
+})
+
+function onMenuSelect(item: MenuItem) {
+  menuOpen.value = false
+  if (item.id === 'fastest') pickFastest()
+  else if (item.id === 'retest-failed' && props.group) void store.retestFailedNodes(props.group.name)
+  else if (item.id === 'open-proxies') openInProxies()
+}
+
+/** Phones have no hover: one button per row opens what the desktop reveals in place. */
+const rowMenuItems = computed<MenuItem[]>(() => {
+  const node = rowMenuNode.value
+  const group = props.group
+  if (!node || !group) return []
+  const items: MenuItem[] = []
+  if (canTestNode(node)) {
+    const reason = !canTest.value ? tr('未连接') : store.testing.value ? tr('测速中') : undefined
+    items.push({ id: 'test', label: tr('测试延迟'), icon: 'zap', disabled: Boolean(reason), reason, testId: 'picker-row-test' })
+  }
+  items.push({
+    id: 'favorite',
+    label: groupFavorites.value.has(node.name) ? tr('取消收藏') : tr('收藏节点'),
+    icon: 'star',
+    testId: 'picker-row-favorite',
+  })
+  return items
+})
+
+function onRowMenuSelect(item: MenuItem) {
+  const node = rowMenuNode.value
+  rowMenuNode.value = null
+  if (!node) return
+  if (item.id === 'test') void store.testNode(node.name)
+  else if (item.id === 'favorite') toggleFavorite(node)
+}
+
 function openInProxies() {
   const group = props.group
   if (!group || isSwitching.value) return
@@ -856,55 +915,6 @@ function onSearchKeydown(event: KeyboardEvent) {
     @close="requestClose"
   >
     <div v-if="group" class="node-picker" data-testid="home-node-picker" :data-group="group.name">
-      <div class="node-picker-summary" data-testid="node-picker-summary">
-        <span class="group-row-icon"><GroupIcon :icon="group.icon" :type="group.group_type" :size="18" /></span>
-        <div class="node-picker-summary-body">
-          <span v-if="autoTypeLabel(group)" class="plain-tag">{{ autoTypeLabel(group) }}</span>
-          <span v-if="group.fixed" class="plain-tag" data-testid="node-picker-fixed-tag">{{ tr('已固定') }}</span>
-          <ChainPath
-            v-if="currentHops.length"
-            class="node-picker-chain"
-            :hops="currentHops"
-            :groups="groupNames"
-            fold
-            expandable
-          />
-          <span v-else class="muted small">{{ tr('未选择节点') }}</span>
-          <span
-            v-if="currentDelay.tone !== 'none'"
-            class="delay mono"
-            :class="currentDelay.tone"
-            data-testid="node-picker-current-delay"
-          >{{ currentDelay.text }}</span>
-        </div>
-        <div class="node-picker-summary-actions">
-          <button
-            v-if="group.fixed"
-            type="button"
-            class="btn ghost sm node-picker-unfix"
-            :disabled="unfixDisabled"
-            :aria-busy="unfixing || undefined"
-            :title="kernelRunning ? tr('解除固定，由组策略重新选择节点') : tr('内核没有运行')"
-            data-testid="node-picker-unfix"
-            @click="unfix"
-          >
-            <span v-if="unfixing" class="spinner xs" aria-hidden="true" />
-            {{ tr('恢复自动') }}
-          </button>
-          <button
-            type="button"
-            class="btn ghost sm node-picker-open"
-            :disabled="isSwitching"
-            :aria-label="tr('前往代理页')"
-            :title="tr('在代理页查看该组全部节点与选项')"
-            data-testid="node-picker-open-proxies"
-            @click="openInProxies"
-          >
-            <span>{{ tr('代理页') }}</span><Icon name="chevron-right" :size="14" />
-          </button>
-        </div>
-      </div>
-
       <div class="node-picker-head" data-testid="node-picker-head">
         <div class="node-picker-toolbar">
           <label class="search node-picker-search">
@@ -964,21 +974,52 @@ function onSearchKeydown(event: KeyboardEvent) {
             <span v-else>{{ tr('测速') }}</span>
           </button>
 
-          <button
-            v-if="fastestCandidate"
-            type="button"
-            class="btn ghost sm node-picker-tool group-fastest"
-            :disabled="isSwitching"
-            :title="tr('切换至当前最快的节点：{0} ({1})', { 0: fastestCandidate.node.name, 1: delayText(fastestCandidate.delay, false) })"
-            data-testid="node-picker-fastest"
-            @click="pickFastest"
-          >
-            <Icon name="zap" :size="13" />
-            {{ tr('最快') }}
-          </button>
+          <div class="node-picker-display" :class="{ filtered: activeFilters.length > 0 }">
+            <button
+              type="button"
+              class="icon-btn node-picker-touch"
+              :class="{ active: filtersOpen }"
+              :aria-expanded="filtersOpen"
+              aria-controls="node-picker-display"
+              :aria-label="displayTitle"
+              :title="displayTitle"
+              data-testid="node-picker-filter-toggle"
+              @click="filtersOpen = !filtersOpen"
+            >
+              <Icon name="sliders" :size="16" />
+            </button>
+            <button
+              v-if="activeFilters.length"
+              type="button"
+              class="node-picker-clear"
+              :aria-label="tr('清除筛选：{0}', { 0: activeFilters.join('、') })"
+              :title="tr('清除筛选：{0}', { 0: activeFilters.join('、') })"
+              data-testid="node-picker-clear-active"
+              @click="clearFilters"
+            >
+              <span class="picker-number">{{ activeFilters.length }}</span>
+              <Icon name="x" :size="13" />
+            </button>
+          </div>
+
+          <div class="menu-anchor">
+            <button
+              type="button"
+              class="icon-btn node-picker-touch menu-trigger"
+              :aria-label="tr('更多操作')"
+              :title="tr('更多操作')"
+              aria-haspopup="menu"
+              :aria-expanded="menuOpen"
+              data-testid="node-picker-more"
+              @click="menuOpen = !menuOpen"
+            >
+              <Icon name="more" :size="16" />
+            </button>
+            <Menu :open="menuOpen" :items="menuItems" :label="tr('更多操作')" @select="onMenuSelect" @close="menuOpen = false" />
+          </div>
         </div>
 
-        <div class="node-picker-controls">
+        <div v-if="filtersOpen" id="node-picker-display" class="node-picker-filters" data-testid="node-picker-filters">
           <Segmented
             v-model="sortMode"
             :options="SORT_OPTIONS"
@@ -987,131 +1028,33 @@ function onSearchKeydown(event: KeyboardEvent) {
             :disabled="isSwitching"
             data-testid="node-picker-sort"
           />
-          <button
-            v-if="protocolFilters.length || regionFilters.length"
-            type="button"
-            class="chip sm node-picker-hide-failed"
-            :class="{ active: filtersOpen }"
-            :aria-expanded="filtersOpen"
-            data-testid="node-picker-filter-toggle"
-            @click="filtersOpen = !filtersOpen"
-          >
-            <Icon name="filter" :size="12" />
-            <span>{{ tr('筛选') }}</span>
-          </button>
-          <button
-            v-if="!filtersOpen && activeRegionMeta"
-            type="button"
-            class="chip sm node-picker-hide-failed active"
-            :aria-label="tr('清除筛选：{0}', { 0: nodeRegionLabel(activeRegionMeta.id) })"
-            data-testid="node-picker-active-region-pill"
-            @click="activeRegion = null"
-          >
-            <span>{{ nodeRegionLabel(activeRegionMeta.id) }}</span>
-            <Icon name="x" :size="11" />
-          </button>
-          <button
-            v-if="!filtersOpen && activeProtocol"
-            type="button"
-            class="chip sm node-picker-hide-failed active"
-            :aria-label="tr('清除筛选：{0}', { 0: activeProtocol })"
-            data-testid="node-picker-active-protocol-pill"
-            @click="activeProtocol = null"
-          >
-            <span>{{ activeProtocol }}</span>
-            <Icon name="x" :size="11" />
-          </button>
-          <button
-            v-if="favoriteCount > 0"
-            type="button"
-            class="chip sm node-picker-hide-failed node-picker-fav-only"
-            :class="{ active: favoritesOnly }"
-            :aria-pressed="favoritesOnly"
-            :disabled="isSwitching"
-            data-testid="node-picker-favorites-only"
-            @click="favoritesOnly = !favoritesOnly"
-          >
-            <Icon name="star" class="star-icon" :size="12" :stroke="2" :filled="favoritesOnly" />
-            <span>{{ tr('仅看收藏') }}</span>
-            <span class="picker-number">{{ favoriteCount }}</span>
-          </button>
-          <button
-            v-if="failedNodeCount > 0 || hideFailed"
-            type="button"
-            class="chip sm node-picker-hide-failed"
-            :class="{ active: hideFailed }"
-            :aria-pressed="hideFailed"
-            :disabled="isSwitching"
-            data-testid="node-picker-hide-failed"
-            @click="hideFailed = !hideFailed"
-          >
-            <Icon name="eye-off" :size="13" />
-            <span>{{ tr('隐藏超时') }}</span>
-            <span v-if="failedNodeCount > 0" class="picker-number">{{ failedNodeCount }}</span>
-          </button>
-          <button
-            v-if="canTest && !store.testing.value && failedNodeCount > 0"
-            type="button"
-            class="chip sm node-picker-hide-failed"
-            :disabled="isSwitching"
-            :title="tr('仅重测当前超时的 {0} 个节点', { 0: failedNodeCount })"
-            data-testid="node-picker-retest-failed"
-            @click="store.retestFailedNodes(group.name)"
-          >
-            <Icon name="refresh" :size="12" />
-            <span>{{ tr('重测超时') }}</span>
-          </button>
-        </div>
-
-        <div
-          v-if="filtersOpen && (protocolFilters.length || regionFilters.length)"
-          class="node-picker-filters"
-          data-testid="node-picker-filters"
-        >
-          <div
-            v-if="regionFilters.length"
-            v-drag-scroll
-            class="node-picker-chip-row"
-            role="group"
-            :aria-label="tr('按地区筛选')"
-            data-testid="node-picker-region-filters"
-            @wheel="onChipRowWheel"
-          >
+          <div v-if="favoriteCount > 0 || failedNodeCount > 0 || hideFailed || protocolFilters.length" class="node-picker-chip-row" role="group" :aria-label="tr('筛选')" data-testid="node-picker-protocol-filters">
             <button
-              v-for="region in regionFilters"
-              :key="region.id"
+              v-if="favoriteCount > 0"
               type="button"
               class="chip-btn node-picker-chip"
-              :class="{ active: activeRegion === region.id }"
-              :aria-pressed="activeRegion === region.id"
+              :class="{ active: favoritesOnly }"
+              :aria-pressed="favoritesOnly"
               :disabled="isSwitching"
-              :data-testid="`picker-region-${region.id}`"
-              @click="toggleRegionFilter(region.id)"
+              data-testid="node-picker-favorites-only"
+              @click="favoritesOnly = !favoritesOnly"
             >
-              <span>{{ nodeRegionLabel(region.id) }}</span>
-              <span class="node-picker-chip-count">{{ region.count }}</span>
+              <span>{{ tr('仅看收藏') }}</span>
+              <span class="node-picker-chip-count">{{ favoriteCount }}</span>
             </button>
             <button
-              v-if="hasActiveFilter && !protocolFilters.length"
+              v-if="failedNodeCount > 0 || hideFailed"
               type="button"
-              class="btn ghost sm node-picker-chip-reset"
+              class="chip-btn node-picker-chip"
+              :class="{ active: hideFailed }"
+              :aria-pressed="hideFailed"
               :disabled="isSwitching"
-              data-testid="node-picker-reset-chips"
-              @click="resetFilters"
+              data-testid="node-picker-hide-failed"
+              @click="hideFailed = !hideFailed"
             >
-              <Icon name="x" :size="12" />
-              {{ tr('重置筛选') }}
+              <span>{{ tr('隐藏超时') }}</span>
+              <span v-if="failedNodeCount > 0" class="node-picker-chip-count">{{ failedNodeCount }}</span>
             </button>
-          </div>
-          <div
-            v-if="protocolFilters.length"
-            v-drag-scroll
-            class="node-picker-chip-row"
-            role="group"
-            :aria-label="tr('筛选')"
-            data-testid="node-picker-protocol-filters"
-            @wheel="onChipRowWheel"
-          >
             <button
               v-for="proto in protocolFilters"
               :key="proto.label"
@@ -1126,16 +1069,21 @@ function onSearchKeydown(event: KeyboardEvent) {
               <span>{{ proto.label }}</span>
               <span class="node-picker-chip-count">{{ proto.count }}</span>
             </button>
+          </div>
+          <div v-if="regionFilters.length" class="node-picker-chip-row" role="group" :aria-label="tr('按地区筛选')" data-testid="node-picker-region-filters">
             <button
-              v-if="hasActiveFilter"
+              v-for="region in regionFilters"
+              :key="region.id"
               type="button"
-              class="btn ghost sm node-picker-chip-reset"
+              class="chip-btn node-picker-chip"
+              :class="{ active: activeRegion === region.id }"
+              :aria-pressed="activeRegion === region.id"
               :disabled="isSwitching"
-              data-testid="node-picker-reset-chips"
-              @click="resetFilters"
+              :data-testid="`picker-region-${region.id}`"
+              @click="toggleRegionFilter(region.id)"
             >
-              <Icon name="x" :size="12" />
-              {{ tr('重置筛选') }}
+              <span>{{ nodeRegionLabel(region.id) }}</span>
+              <span class="node-picker-chip-count">{{ region.count }}</span>
             </button>
           </div>
         </div>
@@ -1264,7 +1212,7 @@ function onSearchKeydown(event: KeyboardEvent) {
             </button>
 
             <button
-              v-if="switchingNode !== row.node.name"
+              v-if="!compact && switchingNode !== row.node.name"
               type="button"
               class="icon-btn node-picker-fav"
               :class="{ active: row.favorited }"
@@ -1279,7 +1227,7 @@ function onSearchKeydown(event: KeyboardEvent) {
             </button>
 
             <button
-              v-if="switchingNode !== row.node.name && row.canTest"
+              v-if="switchingNode !== row.node.name && row.canTest && (!compact || row.testing || row.delayLabel)"
               type="button"
               class="delay node-picker-node-test"
               :class="[
@@ -1312,6 +1260,20 @@ function onSearchKeydown(event: KeyboardEvent) {
               <span v-if="row.delayKind === 'tcping'" class="delay-kind">TCP</span>
               {{ row.delayLabel }}
             </span>
+            <button
+              v-if="compact && switchingNode !== row.node.name"
+              type="button"
+              class="icon-btn node-picker-touch node-picker-row-more"
+              :disabled="isSwitching"
+              :aria-label="row.node.name + ' · ' + tr('更多操作')"
+              :title="tr('更多操作')"
+              aria-haspopup="menu"
+              :aria-expanded="rowMenuNode?.name === row.node.name"
+              :data-testid="`picker-row-more-${row.node.name}`"
+              @click.stop="rowMenuNode = row.node"
+            >
+              <Icon name="more" :size="15" />
+            </button>
           </div>
 
           <div
@@ -1339,7 +1301,29 @@ function onSearchKeydown(event: KeyboardEvent) {
           aria-hidden="true"
         />
       </div>
+      <Menu
+        v-if="compact"
+        :open="Boolean(rowMenuNode)"
+        :items="rowMenuItems"
+        :label="rowMenuNode ? rowMenuNode.name + ' · ' + tr('更多操作') : undefined"
+        @select="onRowMenuSelect"
+        @close="rowMenuNode = null"
+      />
     </div>
+    <template v-if="group?.fixed" #footer>
+      <button
+        type="button"
+        class="btn ghost node-picker-unfix"
+        :disabled="unfixDisabled"
+        :aria-busy="unfixing || undefined"
+        :title="kernelRunning ? tr('解除固定，由组策略重新选择节点') : tr('内核没有运行')"
+        data-testid="node-picker-unfix"
+        @click="unfix"
+      >
+        <span v-if="unfixing" class="spinner xs" aria-hidden="true" />
+        {{ tr('恢复自动') }}
+      </button>
+    </template>
   </Modal>
 </template>
 
@@ -1349,61 +1333,59 @@ function onSearchKeydown(event: KeyboardEvent) {
   background: color-mix(in srgb, var(--overlay-surface) 96%, var(--surface));
 }
 
-.node-picker-controls {
+/* Room for the ··· menu below the toolbar when a group has only a few nodes. */
+.node-picker {
+  min-height: 220px;
+}
+
+.node-picker-display {
   display: flex;
-  flex-wrap: wrap;
+  flex: none;
   align-items: center;
-  gap: 7px;
+  border-radius: var(--radius-control);
 }
 
-.node-picker-hide-failed {
-  gap: 5px;
-  min-height: 28px;
-  padding: 0 8px;
-  background: transparent;
-  font-size: var(--text-xs);
-  font-variant-numeric: tabular-nums;
+.node-picker-display .icon-btn {
+  color: var(--text-2);
 }
 
-.node-picker-hide-failed:hover:not(:disabled) {
-  background: var(--hover);
-}
-
-.node-picker-hide-failed.active {
-  background: var(--accent-soft);
+.node-picker-display .icon-btn.active,
+.node-picker-display.filtered > button {
   color: var(--accent-ink);
-  font-weight: 620;
 }
 
-.node-picker-hide-failed:focus-visible,
-.node-picker-chip:focus-visible,
-.node-picker-fav:focus-visible,
-.node-picker-node-test:focus-visible {
-  outline: 2px solid var(--accent-ring);
-  outline-offset: 2px;
+.node-picker-display.filtered {
+  background: var(--accent-soft);
+}
+
+.node-picker-display.filtered .icon-btn {
+  background: transparent;
+}
+
+.node-picker-clear {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: var(--input-h);
+  padding: 0 9px 0 2px;
+  border-radius: var(--radius-control);
+  font-size: var(--text-xs);
 }
 
 .node-picker-filters {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  align-items: flex-start;
+  gap: 10px;
   min-width: 0;
 }
 
 .node-picker-chip-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   min-width: 0;
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-  touch-action: pan-x;
-  scrollbar-width: none;
-  padding: 1px 0;
-}
-
-.node-picker-chip-row::-webkit-scrollbar {
-  display: none;
 }
 
 .node-picker-chip {
@@ -1411,41 +1393,27 @@ function onSearchKeydown(event: KeyboardEvent) {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 27px;
+  height: 28px;
   padding: 0 10px;
   font-size: var(--text-xs);
-  background: transparent;
 }
 
-.node-picker-chip:hover {
-  background: var(--hover);
+.node-picker-chip:focus-visible,
+.node-picker-clear:focus-visible,
+.node-picker-fav:focus-visible,
+.node-picker-node-test:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
 }
 
-.node-picker-chip.active {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-}
-
-.picker-number {
+.picker-number,
+.node-picker-chip-count {
   font-variant-numeric: tabular-nums;
 }
 
 .node-picker-chip-count {
   font-size: max(var(--font-min), 11px);
-  font-variant-numeric: tabular-nums;
   opacity: 0.72;
-}
-
-.node-picker-chip-reset {
-  flex: none;
-  height: 27px;
-  padding: 0 9px;
-  font-size: var(--text-xs);
-}
-
-
-.node-picker-fav-only.active .star-icon {
-  color: var(--fair-ink);
 }
 
 .node-picker-warning {
@@ -1461,23 +1429,24 @@ function onSearchKeydown(event: KeyboardEvent) {
   height: 28px;
   border-radius: 8px;
   color: var(--text-3);
-  opacity: 0.45;
-  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 
-.node-picker-item:hover .node-picker-fav,
-.node-picker-item:focus-within .node-picker-fav,
+.node-picker-fav:hover:not(:disabled),
 .node-picker-fav.active {
-  opacity: 1;
+  color: var(--accent-ink);
 }
 
-.node-picker-fav:hover:not(:disabled) {
-  color: var(--fair-ink);
-  background: var(--hover);
-}
+/* Row actions wait for hover or focus; screens without hover keep them visible. */
+@media (hover: hover) {
+  .node-picker-fav,
+  .node-picker-node-test.untested:not(.busy) {
+    opacity: 0;
+    transition: opacity var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+  }
 
-.node-picker-fav.active {
-  color: var(--fair-ink);
+  .node-picker-item:is(:hover, :focus-within) :is(.node-picker-fav, .node-picker-node-test.untested) {
+    opacity: 1;
+  }
 }
 
 .node-picker-line {
@@ -1545,6 +1514,11 @@ function onSearchKeydown(event: KeyboardEvent) {
   margin-right: 10px;
 }
 
+.node-picker-row-more {
+  flex: none;
+  color: var(--text-3);
+}
+
 .node-picker .delay-kind {
   margin-right: 3px;
   font-size: max(var(--font-min), 10px);
@@ -1563,17 +1537,34 @@ function onSearchKeydown(event: KeyboardEvent) {
   margin: 0;
 }
 
-:global(.compact .icon-btn.node-picker-fav) {
-  width: 34px;
-  height: 34px;
-  min-width: 34px;
-  min-height: 34px;
+:global(.compact .node-picker-toolbar .node-picker-search) {
+  height: var(--touch-min);
 }
 
-:global(.compact .node-picker-fav::after) {
-  content: '';
-  position: absolute;
-  inset: -5px;
+:global(.compact .node-picker-toolbar .btn.node-picker-tool) {
+  height: var(--touch-min);
+}
+
+:global(.compact .node-picker-toolbar .node-picker-clear) {
+  height: var(--touch-min);
+}
+
+:global(.compact .node-picker .icon-btn.node-picker-touch) {
+  width: var(--touch-min);
+  height: var(--touch-min);
+}
+
+:global(.compact .node-picker-toolbar) {
+  gap: 2px;
+}
+
+:global(.compact .node-picker-chip) {
+  height: 40px;
+  padding: 0 12px;
+}
+
+:global(.compact .node-picker-node-test) {
+  margin-right: 0;
 }
 
 :global(.compact .node-picker-node-test) {
@@ -1588,7 +1579,6 @@ function onSearchKeydown(event: KeyboardEvent) {
 
 @media (prefers-reduced-motion: reduce) {
   .node-picker-item,
-  .node-picker-hide-failed,
   .node-picker-fav,
   .node-picker-node-test {
     transition: none;

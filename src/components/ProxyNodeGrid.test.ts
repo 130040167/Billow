@@ -464,6 +464,15 @@ describe('off-screen grids', () => {
   })
 })
 
+/** Opens or closes the 显示 menu; opening it also unfolds the filters. */
+async function toggleDisplay(wrapper: ReturnType<typeof mount>) {
+  await wrapper.get('[data-testid="toggle-proxy-filters"]').trigger('click')
+  await flushPromises()
+  const section = wrapper.find('[data-testid="toggle-filter-section"]')
+  if (section.exists() && section.attributes('aria-expanded') === 'false') await section.trigger('click')
+  await flushPromises()
+}
+
 describe('ProxiesView favorites, region filter chips & live latency sort (R6)', () => {
   async function mountProxies() {
     const backend = createDemoBackend()
@@ -539,8 +548,7 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
     })
 
     // Open filter drawer and switch to delay sort -> favorite stays pinned first; remaining sort by live testResults latency.
-    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
-    await flushPromises()
+    await toggleDisplay(wrapper)
     await wrapper.find('[data-testid="proxy-sort"] [data-value="delay"]').trigger('click')
     await flushPromises()
     expect(groupNodeOrder(wrapper, '节点选择')).toEqual(['🇺🇸 美国 01', '🇯🇵 日本 01', '🇭🇰 香港 01', '🇸🇬 新加坡 01'])
@@ -564,8 +572,7 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
   it('renders dynamic region filter chips, combines with protocol filter, and clears empty results in one click', async () => {
     const { wrapper } = await mountProxies()
 
-    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
-    await flushPromises()
+    await toggleDisplay(wrapper)
 
     const regionBar = wrapper.find('[data-testid="proxy-region-filters"]')
     expect(regionBar.exists()).toBe(true)
@@ -580,14 +587,13 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
     await flushPromises()
     expect(groupNodeOrder(wrapper, '节点选择')).toEqual(['🇯🇵 日本 01'])
 
-    // Collapse drawer -> removable inline active region pill appears in toolbar.
-    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="active-region-filter-pill"]').exists()).toBe(true)
+    // Closing the menu leaves the filter announced on its button.
+    await toggleDisplay(wrapper)
+    expect(wrapper.find('[data-testid="proxy-region-filters"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="active-filter-count"]').text()).toBe('1')
 
     // Re-open drawer and combine JP region with Trojan protocol (only US is Trojan) -> empty state with one-click reset.
-    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
-    await flushPromises()
+    await toggleDisplay(wrapper)
     await wrapper.find('[data-testid="quick-filter-proto:Trojan"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="no-match"]').exists()).toBe(true)
@@ -602,19 +608,18 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
     const { wrapper, store } = await mountProxies()
 
     // Open filter drawer, switch to delay sort and hide failed -> SG (already failed) is hidden.
-    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
-    await flushPromises()
+    await toggleDisplay(wrapper)
     await wrapper.find('[data-testid="proxy-sort"] [data-value="delay"]').trigger('click')
     await wrapper.find('[data-testid="hide-failed-nodes"]').trigger('click')
     await flushPromises()
     expect(groupNodeOrder(wrapper, '节点选择')).toEqual(['🇯🇵 日本 01', '🇭🇰 香港 01', '🇺🇸 美国 01'])
 
     // Retest-failed item is available inside the proxies-more-trigger overflow menu when failed nodes exist.
-    expect(wrapper.find('[data-testid="proxies-more-failed-badge"]').text()).toBe('1')
     await wrapper.find('[data-testid="proxies-more-trigger"]').trigger('click')
     await flushPromises()
     const retestBtn = wrapper.find('[data-testid="retest-failed"]')
     expect(retestBtn.exists()).toBe(true)
+    expect(retestBtn.get('.menu-badge').text()).toBe('1')
     const retestSpy = vi.spyOn(store, 'retestFailedNodes').mockResolvedValue(undefined)
     await retestBtn.trigger('click')
     await flushPromises()
@@ -854,8 +859,7 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
     expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇯🇵 日本 01', '🇭🇰 香港 01'])
 
     // Open filter drawer; switching sort to default then back to delay mid-test captures the current delay order and keeps it frozen.
-    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
-    await flushPromises()
+    await toggleDisplay(wrapper)
     await wrapper.find('[data-testid="proxy-sort"] [data-value="default"]').trigger('click')
     await flushPromises()
     expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇭🇰 香港 01', '🇯🇵 日本 01'])
@@ -942,11 +946,10 @@ describe('ProxiesView insecure marks, auto-hidden nodes and per-node checks (R1,
   it('renders no insecure/auto-hidden marks while off and offers in-place node_probe enable on probe actions (R8)', async () => {
     const { wrapper, store, backend } = await mountWith()
     expect(wrapper.find('[data-testid^="node-insecure-"]').exists()).toBe(false)
-    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
-    await flushPromises()
+    await toggleDisplay(wrapper)
     expect(wrapper.find('[data-testid="hide-insecure-nodes"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="auto-hidden-nodes"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="active-auto-hidden-pill"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="auto-hidden-cue"]').exists()).toBe(false)
 
     await wrapper.find('[data-node="日本 01"]').trigger('contextmenu')
     await flushPromises()
@@ -998,8 +1001,7 @@ describe('ProxiesView insecure marks, auto-hidden nodes and per-node checks (R1,
     expect(toast).toHaveBeenCalledWith(expect.stringContaining('跳过证书验证'), 'info')
     expect(store.snapshot.value.node_catalog[0]!.now).toBe('香港 01')
 
-    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
-    await flushPromises()
+    await toggleDisplay(wrapper)
     const chip = wrapper.find('[data-testid="hide-insecure-nodes"]')
     expect(chip.text()).toContain('2')
     await chip.trigger('click')
@@ -1015,14 +1017,17 @@ describe('ProxiesView insecure marks, auto-hidden nodes and per-node checks (R1,
     expect(wrapper.find('[data-testid^="node-insecure-"]').exists()).toBe(false)
   })
 
-  it('filters auto-hidden nodes with a pill, lets the user peek and restores them', async () => {
+  it('marks auto-hidden nodes on the 显示 button, lets the user peek and restores them', async () => {
     const { wrapper, backend } = await mountWith({ hiddenCount: 1 })
     expect(nodeNames(wrapper)).not.toContain('新加坡 01')
-    const pill = wrapper.find('[data-testid="active-auto-hidden-pill"]')
-    expect(pill.text()).toContain('已自动隐藏 1 个')
-    await pill.trigger('click')
+    const trigger = wrapper.get('[data-testid="toggle-proxy-filters"]')
+    expect(trigger.find('[data-testid="auto-hidden-cue"]').exists()).toBe(true)
+    expect(trigger.attributes('aria-label')).toContain('已自动隐藏 1 个节点')
+    // The filters unfold by themselves while something is hidden.
+    await trigger.trigger('click')
     await flushPromises()
     const peek = wrapper.find('[data-testid="auto-hidden-nodes"]')
+    expect(peek.text()).toContain('已自动隐藏 1 个')
     await peek.trigger('click')
     await flushPromises()
     expect(nodeNames(wrapper)).toContain('新加坡 01')
@@ -1065,12 +1070,12 @@ describe('ProxiesView insecure marks, auto-hidden nodes and per-node checks (R1,
     expect(item?.getAttribute('aria-disabled') ?? String((item as HTMLButtonElement | null)?.disabled)).toMatch(/true/)
   })
 
-  it('puts the group check in the phone more menu while per-node checks are on', async () => {
+  it('offers the group check in the group menu on phones', async () => {
     const { wrapper, store } = await mountWith({ probe: true, compact: true })
-    await wrapper.find('[data-testid="proxies-more-trigger"]').trigger('click')
+    await wrapper.find('[data-testid="group-more-节点选择"]').trigger('click')
     await flushPromises()
     const entry = document.querySelector<HTMLElement>('[data-menu-item="probe"]')
-    expect(entry?.textContent).toContain('检测「节点选择」服务可用性')
+    expect(entry?.textContent).toContain('检测服务可用性')
     entry!.click()
     await flushPromises()
     expect(store.networkCheck.value?.nodes).toEqual(['香港 01', '日本 01', '美国 01', '新加坡 01'])

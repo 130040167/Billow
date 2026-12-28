@@ -9,8 +9,10 @@ const props = withDefaults(
     /** Kernel group type, used to pick the built-in fallback glyph. */
     type?: string
     size?: number
+    /** Show the config's own image only: no glyph or gap while it loads or when it fails. */
+    customOnly?: boolean
   }>(),
-  { icon: null, type: '', size: 24 },
+  { icon: null, type: '', size: 24, customOnly: false },
 )
 
 // A remote icon can fail at any time (offline, hot-link protection). One failure
@@ -51,7 +53,7 @@ const glyphSize = computed(() => Math.max(12, Math.round(props.size * 0.7)))
 </script>
 
 <template>
-  <span class="group-icon" :style="{ width: `${size}px`, height: `${size}px` }" aria-hidden="true">
+  <span v-if="source || !customOnly" class="group-icon" :class="{ pending: customOnly && !ready }" :style="{ width: `${size}px`, height: `${size}px` }" aria-hidden="true">
     <img
       v-if="source"
       :key="source"
@@ -60,13 +62,13 @@ const glyphSize = computed(() => Math.max(12, Math.round(props.size * 0.7)))
       :width="size"
       :height="size"
       :class="{ ready }"
-      loading="lazy"
+      :loading="customOnly ? 'eager' : 'lazy'"
       decoding="async"
       alt=""
       aria-hidden="true"
       @load="onLoad"
       @error="broken = true"
     />
-    <Icon v-if="!source || !ready" :name="fallback" :size="glyphSize" />
+    <Icon v-if="!customOnly && (!source || !ready)" :name="fallback" :size="glyphSize" />
   </span>
 </template>
