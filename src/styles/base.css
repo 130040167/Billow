@@ -3056,6 +3056,12 @@ html.compact[data-keyboard] .modal-foot {
   line-height: 1.35;
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
+.compact .menu.context-menu {
+  max-height: var(--menu-max-h, min(660px, calc(100dvh - 20px)));
+}
+.compact .menu button {
+  min-height: var(--touch-min);
+}
 .menu button:hover {
   background: var(--hover);
 }
@@ -4440,6 +4446,11 @@ details.cfg-section[open] .cfg-fold-icon {
 .compact .cfg-row {
   grid-template-columns: minmax(84px, 40%) minmax(0, 1fr);
 }
+/* The whole row opens the setting. */
+.compact .cfg-row.link {
+  min-height: calc(var(--touch-min) + 1px);
+  padding-block: 0;
+}
 
 /* Diff Viewer, Settings Editor Dialogs & Forms */
 .diff-line {
@@ -4704,7 +4715,7 @@ details.cfg-section[open] .cfg-fold-icon {
   [data-ios-compact] .compact .tab {
     flex-direction: row;
     gap: 6px;
-    min-height: 40px;
+    min-height: var(--touch-min);
     font-size: 12px;
   }
 }
@@ -4758,6 +4769,11 @@ html[data-keyboard] .toasts {
   height: var(--touch-min);
 }
 .compact .palette-option {
+  min-height: var(--touch-min);
+}
+
+/* Wrapped rows sit closer than the tap area reaches, so these grow instead. */
+.compact :is(.vp-group-chips .chip-btn, .conn-quick-rule-groups .btn, .editor-meta .link-btn) {
   min-height: var(--touch-min);
 }
 

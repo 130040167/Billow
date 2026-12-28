@@ -678,18 +678,15 @@ html[data-col-resizing] * {
 .compact .conn-quick-group {
   gap: 10px 8px;
 }
-.compact :is(.conn-quick-chip, .conn-active-chip, .conn-active-reset, .conn-filter-toggle, .conn-card-menu, .conn-tab-select, .conn-filter-sheet .segment, .log-time, .log-level, .chain-expandable, .rule-toggle, .geo-strip > button) {
+.compact :is(.conn-quick-chip, .conn-active-chip, .conn-active-reset, .conn-filter-toggle, .conn-tab-select, .conn-filter-sheet .segment, .log-time, .log-level, .chain-expandable) {
   position: relative;
 }
-.compact :is(.conn-quick-chip, .conn-active-chip, .conn-active-reset, .conn-filter-toggle, .conn-card-menu, .conn-tab-select, .conn-filter-sheet .segment, .log-time, .log-level, .chain-expandable, .rule-toggle, .geo-strip > button)::after {
+.compact :is(.conn-quick-chip, .conn-active-chip, .conn-active-reset, .conn-filter-toggle, .conn-tab-select, .conn-filter-sheet .segment, .log-time, .log-level, .chain-expandable)::after {
   content: '';
   position: absolute;
   inset: 50% 0 auto;
   height: var(--touch-min);
   transform: translateY(-50%);
-}
-.compact .conn-card-menu::after {
-  inset-inline: -8px;
 }
 .conn-quick-label {
   min-width: 0;
@@ -891,13 +888,17 @@ html[data-col-resizing] * {
 .conn-rule-write {
   padding-inline: 6px;
 }
+.compact :is(.conn-detail-actions button, .conn-rule-head, .conn-policy, .conn-rule-write, .conn-detail-grid .detail-val-row) {
+  min-height: var(--touch-min);
+}
+.compact .conn-detail-grid {
+  row-gap: 2px;
+}
+.compact .detail-val-row .detail-copy-inline {
+  width: 36px;
+  height: 36px;
+}
 @media (max-width: 759px) {
-  .conn-detail-actions button,
-  .conn-rule-head,
-  .conn-policy,
-  .conn-rule-write {
-    min-height: var(--touch-min);
-  }
   .conn-rule-row {
     grid-template-columns: auto 1fr;
     gap: 0 10px;
@@ -907,17 +908,6 @@ html[data-col-resizing] * {
   }
   .conn-rule-write {
     justify-self: start;
-  }
-  .conn-detail-grid {
-    row-gap: 2px;
-  }
-  .conn-detail-grid .detail-val-row {
-    min-height: var(--touch-min);
-  }
-  .detail-val-row .detail-copy-inline {
-    width: 36px;
-    height: 36px;
-    margin: 0;
   }
 }
 

@@ -102,6 +102,9 @@ describe('tool view virtualization pitch & layout alignment', () => {
   })
 })
 
+/** One start for every row: read per row, two of them can straddle a millisecond and swap places in the time order. */
+const STARTED = Date.now() - 10_000
+
 function makeConn(id: string, host: string, process = 'curl'): ConnectionRow {
   return {
     id,
@@ -117,7 +120,7 @@ function makeConn(id: string, host: string, process = 'curl'): ConnectionRow {
     outbound: '香港 01',
     upload: 1200,
     download: 34000,
-    start: new Date(Date.now() - 10_000).toISOString(),
+    start: new Date(STARTED).toISOString(),
   }
 }
 
@@ -183,7 +186,7 @@ describe('ConnectionsView quick-add rules, >500 search & export (R1)', () => {
     const customConnections = [
       makeConn('c1', 'api.openai.com', 'Cursor'),
       // The table sorts newest first. Target the host by id even when it moves.
-      { ...makeConn('c2', 'cdn.example.net', 'Chrome'), start: new Date(Date.now() - 9_999).toISOString() },
+      { ...makeConn('c2', 'cdn.example.net', 'Chrome'), start: new Date(STARTED + 1).toISOString() },
     ]
     const origAddVisualRule = backend.addVisualRule.bind(backend)
     vi.spyOn(backend, 'addVisualRule').mockImplementation(async (rule, prepend) => {

@@ -3863,7 +3863,7 @@ onBeforeUnmount(() => {
 .compact .page.proxies .node-more::after {
   content: '';
   position: absolute;
-  inset: -8px -2px;
+  inset: -8px;
 }
 .mobile-node-sheet {
   display: flex;
