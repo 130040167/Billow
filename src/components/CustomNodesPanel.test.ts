@@ -14,6 +14,7 @@ import ProfilesView from '../views/ProfilesView.vue'
 import ProxiesView from '../views/ProxiesView.vue'
 import ResourcesView from '../views/ResourcesView.vue'
 import RulesView from '../views/RulesView.vue'
+import AddProfileDialog from './AddProfileDialog.vue'
 import CustomNodesPanel from './CustomNodesPanel.vue'
 import ConfigViewer from './ConfigViewer.vue'
 import YamlEditor from './YamlEditor.vue'
@@ -50,7 +51,8 @@ async function setupProfiles(options?: { profiles?: boolean }) {
   const Harness = defineComponent({
     setup() {
       provide(STORE, store)
-      return () => h(ProfilesView)
+      // App hosts the add dialog, where nodes are added by hand or imported.
+      return () => [h(ProfilesView), h(AddProfileDialog)]
     },
   })
   const wrapper = mount(Harness, { attachTo: document.body })
@@ -79,6 +81,18 @@ async function setInput(selector: string, value: string) {
 async function click(selector: string) {
   find(selector).click()
   await flushPromises()
+}
+
+/** 添加 → 节点 → 手动添加 / 导入节点链接 */
+async function addNode(entry: 'manual' | 'entry') {
+  await click('[data-testid="add-profile"]')
+  await click('[data-testid="add-profile-kind"] [data-value="node"]')
+  await click(`[data-testid="add-custom-node-${entry}"]`)
+}
+
+async function chooseNodeView(testId: string) {
+  await click('[data-testid="custom-view-trigger"]')
+  await click(`[data-testid="${testId}"]`)
 }
 
 async function openCustomNodesMoreItem(testId: string) {
@@ -116,16 +130,26 @@ it('windows custom cards and keeps the original node identity after scrolling an
 })
 
 describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
-  it('shows compact custom-nodes entry card while hiding full management panel for pure subscription users', async () => {
+  it('shows no custom-nodes block to pure subscription users and adds nodes from 添加', async () => {
     const { store } = await setupProfiles()
     expect(store.hasProfiles.value).toBe(true)
     expect(store.hasCustomNodes.value).toBe(false)
     expect(document.querySelector('[data-testid="custom-nodes-panel"]')).toBeNull()
-    const entry = find('[data-testid="custom-nodes-entry"]')
-    expect(entry.querySelector('h2')?.textContent).toBe('自建节点')
-    expect(entry.querySelector('h2')?.title).toContain('订阅')
-    expect(entry.querySelector('[data-testid="add-custom-node-entry"]')).not.toBeNull()
-    expect(entry.querySelector('[data-testid="add-custom-node-manual"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="custom-nodes-entry"]')).toBeNull()
+    expect(document.querySelector('[data-testid="profiles-tabs"]')).toBeNull()
+
+    await addNode('entry')
+    expect(document.querySelector('[data-testid="add-profile-dialog"]')).toBeNull()
+    expect(document.querySelector('[data-testid="custom-node-import-input"]')).not.toBeNull()
+    await click('.modal-head .icon-btn')
+    await addNode('manual')
+    expect(document.querySelector('[data-testid="custom-node-save"]')).not.toBeNull()
+    await click('.modal-head .icon-btn')
+
+    // Turning the feature off takes the entry with it.
+    await finishDemo(store.setCustomNodesFeatureEnabled(false))
+    await click('[data-testid="add-profile"]')
+    expect(document.querySelector('[data-testid="add-profile-kind"] [data-value="node"]')).toBeNull()
   })
 
   it('renders proxy group icons in dialer dropdown and clamps/flips popover height near viewport bottom', async () => {
@@ -135,7 +159,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     const manualGroup = catalog.find((group) => group.kind === 'manual' && !group.hidden)
     expect(manualGroup).toBeTruthy()
 
-    await click('[data-testid="add-custom-node-manual"]')
+    await addNode('manual')
     const dialerTrigger = find<HTMLButtonElement>('[data-testid="custom-node-dialer"] button')
     // Simulate trigger sitting near the bottom of a 768px viewport
     vi.spyOn(dialerTrigger, 'getBoundingClientRect').mockReturnValue({
@@ -205,7 +229,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
   it('creates a SOCKS5 node via quick form and toggles subscription overlay off/on', async () => {
     const { store } = await setupProfiles()
 
-    await click('[data-testid="add-custom-node-entry"]')
+    await addNode('entry')
     await click('[data-testid="custom-import-to-form"]')
 
     await setInput('[data-testid="custom-node-name"]', '美国家宽')
@@ -457,7 +481,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
   it('supports the inline chain toggle and selects direct or relay from one import control', async () => {
     const { store } = await setupProfiles()
 
-    await click('[data-testid="add-custom-node-entry"]')
+    await addNode('entry')
     const dialer = find('[data-testid="custom-import-dialer"]')
     expect(dialer.textContent).toContain('通过当前订阅中转')
     expect(find('[data-testid="custom-node-import-input"]').getAttribute('aria-label')).toBe('导入节点链接')
@@ -503,22 +527,32 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
   it('offers only filters that narrow the list and resets a route filter when it stops doing so', async () => {
     const { store } = await setupProfiles()
     await finishDemo(store.importCustomNodes('socks5://1.2.3.4:1080#A\nsocks5://1.2.3.5:1080#B', { kind: 'direct' }))
+    await click('[data-testid="custom-view-trigger"]')
     expect(document.querySelector('[data-testid="custom-filter-all"]')).toBeNull()
     expect(document.querySelector('[data-testid="custom-filter-direct"]')).toBeNull()
+    expect(find('[data-testid="custom-nodes-sort"]').getAttribute('aria-checked')).toBe('false')
+    await click('[data-testid="custom-view-trigger"]')
     expect(find('[data-page-search]').getAttribute('aria-label')).toContain('地址')
     expect(find('.page-head [data-testid="test-all-custom-nodes"]')).toBeTruthy()
     expect(find('.page-head [data-testid="open-custom-import"]')).toBeTruthy()
-    expect(find('[data-testid="custom-nodes-sort"]').getAttribute('aria-pressed')).toBe('false')
     const node = store.customNodes.value.nodes[0]!
     await click(`[data-testid="quick-chain-toggle-${node.id}"]`)
     await waitDemo()
-    await click('[data-testid="custom-filter-direct"]')
-    expect(find('[data-testid="custom-filter-direct"]').getAttribute('aria-pressed')).toBe('true')
+    await chooseNodeView('custom-filter-direct')
+    // The button names the active filter and takes the focus back.
+    expect(find('[data-testid="custom-view-trigger"]').textContent).toContain('直连')
+    expect(document.activeElement).toBe(find('[data-testid="custom-view-trigger"]'))
+    await click('[data-testid="custom-view-trigger"]')
+    expect(find('[data-testid="custom-filter-direct"]').getAttribute('aria-checked')).toBe('true')
+    await click('[data-testid="custom-view-trigger"]')
     expect(document.querySelectorAll('[data-custom-node]')).toHaveLength(1)
     await click('[data-testid^="quick-chain-toggle-"]')
     await waitDemo()
     expect(document.querySelectorAll('[data-custom-node]')).toHaveLength(2)
+    expect(find('[data-testid="custom-view-trigger"]').textContent).toContain('显示')
+    await click('[data-testid="custom-view-trigger"]')
     expect(document.querySelector('[data-testid="custom-filter-chain"]')).toBeNull()
+    await click('[data-testid="custom-view-trigger"]')
     expect(find('[data-custom-node]').getAttribute('draggable')).toBe('true')
   })
 
@@ -539,11 +573,11 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
 
     // Filter chips work for many nodes
     expect(find('[data-testid="custom-filter-bar"]')).toBeTruthy()
-    await click('[data-testid="custom-filter-direct"]')
+    await chooseNodeView('custom-filter-direct')
     expect(document.querySelectorAll('[data-custom-node]')).toHaveLength(1)
-    await click('[data-testid="custom-filter-chain"]')
+    await chooseNodeView('custom-filter-chain')
     expect(document.querySelectorAll('[data-custom-node]')).toHaveLength(2)
-    await click('[data-testid="custom-filter-all"]')
+    await chooseNodeView('custom-filter-all')
     expect(document.querySelectorAll('[data-custom-node]')).toHaveLength(3)
 
     // Switch to Subscriptions tab -> the active profile's menu says how many nodes are overlaid
@@ -671,9 +705,14 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
       },
     }
 
+    const scanFromAdd = async () => {
+      if (!document.querySelector('[data-testid="add-profile-dialog"]')) await click('[data-testid="add-profile"]')
+      await click('[data-testid="add-profile-kind"] [data-value="qr"]')
+      await click('[data-testid="add-qr-camera"]')
+    }
+
     // 1. Camera scan clash:// link -> App install confirmation modal shows pending_name & URL
-    await click('[data-testid="profiles-more-trigger"]')
-    await click('[data-menu-item="camera"]')
+    await scanFromAdd()
     await waitDemo(150)
 
     expect(find('[data-testid="pending-install-name"]').textContent).toContain('Star Sub')
@@ -688,8 +727,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
       status: 'ok',
       text: 'vless://11111111-1111-1111-1111-111111111111@qr.example.com:443?security=tls#QR-VLESS',
     }
-    await click('[data-testid="profiles-more-trigger"]')
-    await click('[data-menu-item="camera"]')
+    await scanFromAdd()
     await waitDemo(160)
 
     expect(find('[data-testid="custom-import-preview"]').textContent).toContain('QR-VLESS')
@@ -705,14 +743,11 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await click('[data-testid="cancel-install"]')
     await waitDemo(150)
 
-    // 4. Camera permission denied shows standalone QR error banner without crashing
+    // 4. Camera permission denied is explained where the scan started
     nextPayload = { status: 'denied' }
-    await click('[data-testid="profiles-more-trigger"]')
-    await click('[data-menu-item="camera"]')
+    await scanFromAdd()
     await waitDemo(100)
-    expect(find('[data-testid="profiles-qr-error"]').textContent).toContain('未获得相机权限')
-    await click('[data-testid="profiles-qr-error-dismiss"]')
-    expect(document.querySelector('[data-testid="profiles-qr-error"]')).toBeNull()
+    expect(find('[data-testid="add-qr-error"]').textContent).toContain('未获得相机权限')
 
     // 5. Add Profile modal in App.vue exposes QR import actions and routes clipboard QR errors & clash:// links
     Object.defineProperty(navigator, 'clipboard', {
@@ -721,8 +756,6 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
         read: vi.fn().mockResolvedValue([]),
       },
     })
-    await click('[data-testid="add-profile"]')
-    await flushPromises()
     // QR import lives in the dialog's 扫码 section.
     await click('[data-testid="add-profile-kind"] [data-value="qr"]')
     expect(find('[data-testid="add-qr-camera"]')).toBeTruthy()
@@ -746,7 +779,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     const { store } = await setupProfiles()
 
     // 1. CustomNodeEditModal: mode switch preserves typed fields & unsaved leave guard intercepts cancel
-    await click('[data-testid="add-custom-node-manual"]')
+    await addNode('manual')
     await setInput('[data-testid="custom-node-name"]', 'Keep-Fields')
     await setInput('[data-testid="custom-node-server"]', '198.51.100.5')
     await setInput('[data-testid="custom-node-port"]', '10809')
@@ -883,7 +916,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     const { store } = await setupProfiles()
 
     // Import modal: paste appends instead of overwriting, and shows failed source line
-    await click('[data-testid="add-custom-node-entry"]')
+    await addNode('entry')
     await setInput('[data-testid="custom-node-import-input"]', 'socks5://1.1.1.1:1080#Node-A\nbad-link-source')
     await waitDemo(160)
     expect(find('[data-testid="custom-import-errors"]').textContent).toContain('bad-link-source')
@@ -901,7 +934,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     // Auto-reset disabled filter when last disabled node is re-enabled
     const [nodeA, nodeB] = store.customNodes.value.nodes
     await finishDemo(store.setCustomNodeEnabled(nodeA!.id, false))
-    await click('[data-testid="custom-filter-disabled"]')
+    await chooseNodeView('custom-filter-disabled')
     expect(document.querySelectorAll('[data-custom-node]')).toHaveLength(1)
     await click(`[data-testid="toggle-custom-node-${nodeA!.id}"]`)
     await waitDemo()
@@ -913,7 +946,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
       [nodeB!.id]: { id: nodeB!.id, name: nodeB!.name, runtime_name: null, delay_ms: 45, failed: false, error: null },
     }
     await flushPromises()
-    await click('[data-testid="custom-nodes-sort"]')
+    await chooseNodeView('custom-nodes-sort')
     const sortedIds = [...document.querySelectorAll<HTMLElement>('[data-custom-node]')].map((el) => el.dataset.customNode)
     expect(sortedIds).toEqual([nodeB!.id, nodeA!.id])
 
@@ -1136,13 +1169,16 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     ruleScrollerEl.dispatchEvent(new Event('scroll'))
     await flushPromises()
 
-    // Disable a rule, then restore all disabled rules in one click
+    // Disable a rule, then restore all disabled rules from ···
     await click('[data-testid="rule-toggle"]')
     await waitDemo(200)
+    await click('[data-testid="page-toolbar-more"]')
     expect(document.querySelector('[data-testid="rule-restore-all-disabled"]')).not.toBeNull()
     await click('[data-testid="rule-restore-all-disabled"]')
     await waitDemo(250)
+    await click('[data-testid="page-toolbar-more"]')
     expect(document.querySelector('[data-testid="rule-restore-all-disabled"]')).toBeNull()
+    await click('[data-testid="page-toolbar-more"]')
 
     // Filter survives background profile updated_ms refresh
     await setInput('.rule-toolbar input[type="search"]', 'google')
@@ -1256,11 +1292,11 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     const active = store.current.value!
 
     // 1. CustomNodeEditModal: discard closes child modal before parent modal and restores focus to trigger
-    const manualTrigger = find<HTMLButtonElement>('[data-testid="add-custom-node-manual"]')
+    // The add dialog in between hands the focus back to its own trigger first.
+    const manualTrigger = find<HTMLButtonElement>('[data-testid="add-profile"]')
     manualTrigger.focus()
     expect(document.activeElement).toBe(manualTrigger)
-    manualTrigger.click()
-    await flushPromises()
+    await addNode('manual')
     await setInput('[data-testid="custom-node-name"]', 'Unsaved Node')
     find<HTMLButtonElement>('.modal-head .icon-btn').click()
     await flushPromises()
@@ -1274,11 +1310,10 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(document.activeElement).toBe(manualTrigger)
 
     // 2. CustomNodeImportModal: discard closes child modal before parent modal and restores focus to trigger
-    const importTrigger = find<HTMLButtonElement>('[data-testid="add-custom-node-entry"]')
+    const importTrigger = find<HTMLButtonElement>('[data-testid="add-profile"]')
     importTrigger.focus()
     expect(document.activeElement).toBe(importTrigger)
-    importTrigger.click()
-    await flushPromises()
+    await addNode('entry')
     await setInput('[data-testid="custom-node-import-input"]', 'socks5://1.1.1.1:1080#Temp')
     find<HTMLButtonElement>('.modal-head .icon-btn').click()
     await flushPromises()
@@ -1338,7 +1373,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
 
   it('T6: preserves clean root indentation when switching a 2-space-indented Clash list snippet from YAML to Quick Form and back', async () => {
     const { store, wrapper } = await setupProfiles()
-    await click('[data-testid="add-custom-node-manual"]')
+    await addNode('manual')
     await click('[data-testid="custom-node-edit-mode"] [data-value="yaml"]')
     await waitDemo(120)
 
@@ -1525,7 +1560,9 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(store.overrideLibrary.value.some((o) => o.name === 'Global DNS' && o.global)).toBe(true)
 
     // Create a remote JS override (non-global), fetch & confirm SHA-256 via preview
-    await click('[data-testid="add-remote-override"]')
+    await click('[data-testid="add-local-override"]')
+    document.querySelectorAll<HTMLElement>('[data-testid="override-item-source"] button')[1]!.click()
+    await flushPromises()
     await setInput('[data-testid="override-item-name"]', 'Remote Script')
     await click('[data-testid="override-item-global"]')
     await setInput('[data-testid="override-item-url"]', 'https://example.com/override-script.js')
@@ -1672,6 +1709,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
 
     // Reversible rollback restores state before the rule was added and records a manual_rollback snapshot
     const countBeforeRollback = document.querySelectorAll('[data-snapshot-id]').length
+    await click(`[data-testid="snapshot-more-${snapId}"]`)
     await click(`[data-testid="snapshot-rollback-${snapId}"]`)
     await click('[data-testid="confirm-rollback-snapshot"]')
     await waitDemo(150)
@@ -1847,8 +1885,9 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(visualRules.querySelector('.menu-badge')?.textContent?.trim()).toBe('1')
     expect(document.querySelector('[data-testid="open-override-library"]')).not.toBeNull()
     expect(document.querySelector('[data-testid="open-snapshots"]')).not.toBeNull()
-    expect(document.querySelector('[data-testid="open-create-composite"]')).not.toBeNull()
-    expect(document.querySelector('[data-menu-item="image"]')).not.toBeNull()
+    // Composites and scans are created from 添加 alone.
+    expect(document.querySelector('[data-testid="open-create-composite"]')).toBeNull()
+    expect(document.querySelector('[data-menu-item="image"]')).toBeNull()
     // Close menu
     await click('[data-testid="profiles-more-trigger"]')
 
@@ -1893,7 +1932,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(cardActions.querySelector(`[data-testid="delete-custom-node-${node.id}"]`)).toBeNull()
   })
 
-  it('T3: streamlines ProxiesView desktop & compact headers/toolbar and routes view/retest/expand/smart actions through proxies-more-trigger', async () => {
+  it('T3: streamlines ProxiesView desktop & compact headers/toolbar and keeps view/expand/filter in 显示, retest/smart in ··· and group actions in the group menu', async () => {
     const backend = createDemoBackend()
     const store = createStore(backend)
     await finishDemo(store.start())
@@ -1933,36 +1972,41 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(headActions.querySelector('[data-testid="test-all"]')).not.toBeNull()
     expect(headActions.querySelector('[data-testid="proxies-more-trigger"]')).not.toBeNull()
     expect(headActions.querySelector('[data-testid="retest-failed"]')).toBeNull()
-    expect(find('[data-testid="proxies-more-failed-badge"]').textContent?.trim()).toBe('1')
 
-    // Desktop toolbar exposes search, direct sort/locate/expand/view controls & filter drawer toggle (R3); hide-failed folds into drawer
+    // The toolbar keeps search, locate and one 显示 button; every option waits inside it (R3).
     const toolbar = find('[data-testid="proxy-toolbar"]')
     expect(toolbar.querySelector('[data-testid="node-search"]')).not.toBeNull()
-    expect(toolbar.querySelector('[data-testid="toggle-proxy-filters"]')).not.toBeNull()
-    expect(toolbar.querySelector('[data-testid="proxy-sort"]')).not.toBeNull()
     expect(toolbar.querySelector('[data-testid="locate-active-node"]')).not.toBeNull()
-    expect(toolbar.querySelector('[data-testid="node-view-card"]')).not.toBeNull()
-    expect(toolbar.querySelector('[data-testid="node-view-list"]')).not.toBeNull()
-    expect(toolbar.querySelector('[data-testid="toggle-all"]')).not.toBeNull()
-    expect(toolbar.querySelector('[data-testid="hide-failed-nodes"]')).toBeNull()
+    for (const id of ['proxy-sort', 'proxy-view-switch', 'toggle-all', 'hide-failed-nodes']) {
+      expect(toolbar.querySelector(`[data-testid="${id}"]`), id).toBeNull()
+    }
 
-    // Open desktop filter drawer -> hide-failed lives inside; toggling hide-failed shows summary pill when closed
+    // 显示: view and expand apply at once; hide-failed sits in the filter section and is counted on the button
     await click('[data-testid="toggle-proxy-filters"]')
+    expect(toolbar.querySelector('[data-testid="proxy-sort"]')).not.toBeNull()
+    const view = (value: string) => find(`[data-testid="proxy-view-switch"] [data-value="${value}"]`)
+    expect(view('card').getAttribute('aria-checked')).toBe('true')
+    view('list').click()
+    await flushPromises()
+    expect(view('list').getAttribute('aria-checked')).toBe('true')
+    const expanded = find('[data-testid="toggle-all"]').getAttribute('aria-checked')
+    await click('[data-testid="toggle-all"]')
+    expect(find('[data-testid="toggle-all"]').getAttribute('aria-checked')).not.toBe(expanded)
+    await click('[data-testid="toggle-filter-section"]')
     await click('[data-testid="hide-failed-nodes"]')
     await click('[data-testid="toggle-proxy-filters"]')
-    expect(find('[data-testid="active-hide-failed-pill"]')).toBeTruthy()
-    await click('[data-testid="active-hide-failed-pill"]')
-    expect(document.querySelector('[data-testid="active-hide-failed-pill"]')).toBeNull()
+    expect(find('[data-testid="active-filter-count"]').textContent).toBe('1')
+    await click('[data-testid="clear-active-filters"]')
+    expect(document.querySelector('[data-testid="active-filter-count"]')).toBeNull()
 
-    // Direct toolbar view switch & toggle-all work, while proxies-more-trigger keeps retest-failed
+    // ··· retests every failed node, the group menu only its own
     const retestSpy = vi.spyOn(store, 'retestFailedNodes').mockResolvedValue(undefined)
-    expect(find('[data-testid="node-view-card"]').getAttribute('aria-checked')).toBe('true')
-    await click('[data-testid="node-view-list"]')
-    expect(find('[data-testid="node-view-list"]').getAttribute('aria-checked')).toBe('true')
-    await click('[data-testid="toggle-all"]')
     await click('[data-testid="proxies-more-trigger"]')
     await click('[data-testid="retest-failed"]')
     expect(retestSpy).toHaveBeenCalledTimes(1)
+    await click(`[data-testid="group-more-${firstManual.name}"]`)
+    await click(`[data-testid="retest-failed-group-${firstManual.name}"]`)
+    expect(retestSpy).toHaveBeenLastCalledWith(firstManual.name)
     retestSpy.mockRestore()
 
     // While testing is active, test-all switches to cancel-node-test in the header
@@ -2003,17 +2047,17 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     clearSmartSpy.mockRestore()
     desktopWrap.unmount()
 
-    // Compact mode: proxies-more-trigger exposes locate, toggle-dense & toggle-all; toolbar exposes toggle-options
+    // Compact mode: the same options open as a sheet from toggle-options, and locate stays beside the search
     const compactWrap = await mountProxies(true)
     cleanups.push(() => compactWrap.unmount())
-    expect(find('[data-testid="toggle-options"]')).toBeTruthy()
-    await click('[data-testid="proxies-more-trigger"]')
-    expect(find('[data-testid="locate-active-node"]')).toBeTruthy()
-    expect(find('[data-testid="toggle-dense"]')).toBeTruthy()
+    expect(find('[data-testid="proxy-toolbar"] [data-testid="locate-active-node"]')).toBeTruthy()
+    await click('[data-testid="toggle-options"]')
     expect(find('[data-testid="toggle-all"]')).toBeTruthy()
-    await click('[data-testid="toggle-dense"]')
-    await click('[data-testid="proxies-more-trigger"]')
-    expect(find('[data-testid="toggle-dense"]').getAttribute('aria-checked')).toBe('true')
+    find('[data-testid="proxy-view-switch"] [data-value="dense"]').click()
+    await flushPromises()
+    expect(find('[data-testid="proxy-view-switch"] [data-value="dense"]').getAttribute('aria-checked')).toBe('true')
+    await click('[data-testid="close-proxy-filters"]')
+    expect(document.querySelector('[data-testid="proxy-view-switch"]')).toBeNull()
   })
 
   it('T3-A2: supports image-only clipboard QR paste on ProfilesView without blocking text paste or modals, and prevents card menu clipping in CustomNodesPanel', async () => {
@@ -2106,6 +2150,42 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(card.querySelector('[role="menu"]')).not.toBeNull()
   })
 
+  it('phones test, re-route and pause the overlay from the menus, leaving a switch and ··· on each node', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    await finishDemo(store.start())
+    await finishDemo(store.importCustomNodes('socks5://1.2.3.4:1080#A\nsocks5://1.2.3.5:1080#B', { kind: 'direct' }))
+    const wrapper = mount(ProfilesView, { props: { compact: true }, attachTo: document.body, global: { provide: { [STORE]: store } } })
+    cleanups.push(() => { wrapper.unmount(); store.stop() })
+    await flushPromises()
+    if (!document.querySelector('[data-testid="custom-nodes-panel"]')) await click('[data-testid="profiles-tab-custom"]')
+    const node = store.customNodes.value.nodes[0]!
+    expect([...find(`[data-custom-node="${node.id}"]`).querySelectorAll('button')].map((el) => el.dataset.testid)).toEqual([
+      `toggle-custom-node-${node.id}`, `custom-node-more-${node.id}`,
+    ])
+    expect([...document.querySelectorAll<HTMLElement>('.page-head .head-actions button')].map((el) => el.dataset.testid)).toEqual([
+      'custom-nodes-more', 'open-custom-import',
+    ])
+
+    const test = vi.spyOn(store, 'testCustomNode').mockResolvedValue(undefined as never)
+    await Promise.all([store.connect(), waitDemo(1500)])
+    await openCustomNodeMenuItem(node.id, `menu-test-custom-node-${node.id}`)
+    expect(test).toHaveBeenCalledWith(node.id)
+    await openCustomNodeMenuItem(node.id, `menu-chain-custom-node-${node.id}`)
+    await waitDemo()
+    expect(store.customNodes.value.nodes[0]!.dialer.kind).toBe('profile_group')
+
+    // The switch row returns only while the overlay is paused.
+    expect(document.querySelector('[data-testid="custom-overlay-toggle"]')).toBeNull()
+    await openCustomNodesMoreItem('menu-custom-overlay')
+    await waitDemo()
+    expect(store.customNodes.value.overlay_enabled).toBe(false)
+    expect(find('[data-testid="custom-overlay-paused-badge"]')).toBeTruthy()
+    await click('[data-testid="custom-overlay-toggle"]')
+    await waitDemo()
+    expect(store.customNodes.value.overlay_enabled).toBe(true)
+  })
+
   it('T3: resolves compact .custom-hero-actions layout conflict and separates custom node title from secondary meta row', async () => {
     const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
     const panelSource = readFileSync(resolve(process.cwd(), 'src/components/CustomNodesPanel.vue'), 'utf8')
@@ -2134,7 +2214,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     const { store } = await setupProfiles()
 
     // 1. Open manual add modal and switch protocol to Tailscale
-    await click('[data-testid="add-custom-node-manual"]')
+    await addNode('manual')
     find<HTMLButtonElement>('[data-testid="custom-node-protocol"]').click()
     await flushPromises()
     find<HTMLElement>('[role="option"][data-option-value="tailscale"]').click()

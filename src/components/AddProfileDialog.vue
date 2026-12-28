@@ -134,8 +134,8 @@ export function parseCompositeKeywords(raw: string): string[] {
 </script>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { tr } from '../lib/i18n'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { t, tr } from '../lib/i18n'
 import { looksLikeCustomNodeInput } from '../lib/links'
 import {
   canScanNativeQr,
@@ -148,6 +148,8 @@ import {
 } from '../lib/qrImport'
 import { useStore } from '../lib/store'
 import type { CompositeConfig, CompositeDedupStrategy } from '../lib/types'
+import CustomNodeEditModal from './CustomNodeEditModal.vue'
+import CustomNodeImportModal from './CustomNodeImportModal.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
@@ -157,24 +159,29 @@ import Toggle from './Toggle.vue'
 /**
  * The one way in for new configurations: a link (subscription, billow:// /
  * clash:// install link or node share links, told apart automatically), a local
- * YAML file, or a QR code. Opened by `store.adding` from every entry point.
+ * YAML file, a QR code, a composite, or the user's own nodes. Opened by `store.adding` from every entry point.
  */
 defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 
-type AddKind = 'url' | 'file' | 'qr' | 'composite'
-const KINDS = computed<{ id: AddKind; label: string; icon: string }[]>(() => [
-  { id: 'url', label: tr('链接'), icon: 'link' },
-  { id: 'file', label: tr('文件'), icon: 'file' },
-  { id: 'qr', label: tr('扫码'), icon: 'locate' },
-  { id: 'composite', label: tr('组合配置'), icon: 'layers' },
+type AddKind = 'url' | 'file' | 'qr' | 'composite' | 'node'
+const KINDS = computed<{ id: AddKind; label: string }[]>(() => [
+  { id: 'url', label: tr('链接') },
+  { id: 'file', label: tr('文件') },
+  { id: 'qr', label: tr('扫码') },
+  { id: 'composite', label: tr('组合') },
+  ...(store.customNodesVisible.value ? [{ id: 'node' as const, label: tr('节点') }] : []),
 ])
 
 const addTab = ref<AddKind>('url')
 const url = ref('')
 const subAlias = ref('')
 const subInterval = ref<number>(-1)
+/** Optional fields stay folded until asked for, or while they hold a value. */
+const subMoreOpen = ref(false)
+const compositeMoreOpen = ref(false)
+const blankOpen = ref(false)
 const dragging = ref(false)
 const addErrorCleared = ref(true)
 const qrBusy = ref(false)
@@ -392,6 +399,13 @@ watch(
       compositeError.value = null
       blankError.value = null
       pruneCompositeMemberIds()
+      subMoreOpen.value = Boolean(subAlias.value.trim()) || subInterval.value >= 0
+      compositeMoreOpen.value = Boolean(
+        compositeIncludeKeywords.value || compositeExcludeKeywords.value ||
+        compositeDedup.value !== 'prefix_source' || !compositeAutoResync.value,
+      )
+      blankOpen.value = Boolean(blankName.value.trim())
+      if (!KINDS.value.some((kind) => kind.id === addTab.value)) addTab.value = 'url'
       dragging.value = false
       bindFocusListeners()
       void checkClipboardOnce()
@@ -440,6 +454,17 @@ function close() {
   store.adding.value = false
 }
 
+/** The user's own nodes: filled in by hand, or a batch of share links. */
+const nodeDialog = ref<'form' | 'import' | null>(null)
+
+async function openNodeDialog(kind: 'form' | 'import') {
+  close()
+  store.go('profiles')
+  // Focus returns to the button behind this dialog first, so the next one hands it back there.
+  await nextTick()
+  nodeDialog.value = kind
+}
+
 async function handoffCustomNodeImport(raw = url.value) {
   const value = raw.trim()
   if (!value) return
@@ -454,7 +479,7 @@ async function handoffCustomNodeImport(raw = url.value) {
 
 async function submitUrl() {
   const value = url.value.trim()
-  if (!value) return
+  if (!value || store.busy.add) return
   qrError.value = null
   if (/^(billow|clash):\/\//i.test(value)) {
     addErrorCleared.value = false
@@ -497,6 +522,7 @@ async function submitUrl() {
 }
 
 async function submitBlankLocal() {
+  if (store.busy.add) return
   const cleanName = blankName.value.trim()
   if (!cleanName) {
     blankError.value = tr('请填写配置名称')
@@ -700,17 +726,14 @@ function onDragLeave(event: DragEvent) {
         role="status"
         data-testid="add-clipboard-banner"
       >
-        <div class="clipboard-banner-main min0">
-          <Icon name="clipboard" :size="15" />
-          <div class="clipboard-banner-text min0">
-            <strong class="small">{{ clipboardLabel }}</strong>
-            <span class="muted small mono ellipsis" data-testid="add-clipboard-preview">{{ clipboardCandidate.preview }}</span>
-          </div>
+        <div class="clipboard-banner-text min0">
+          <strong class="small">{{ clipboardLabel }}</strong>
+          <span class="muted small mono ellipsis" data-testid="add-clipboard-preview">{{ clipboardCandidate.preview }}</span>
         </div>
         <div class="clipboard-banner-actions">
           <button
             type="button"
-            class="btn primary sm"
+            class="btn tonal sm"
             :disabled="store.busy.add"
             data-testid="add-clipboard-import"
             @click="importFromClipboardCandidate"
@@ -728,50 +751,61 @@ function onDragLeave(event: DragEvent) {
         </div>
       </div>
 
-      <form v-if="addTab === 'url'" class="add-section" data-testid="add-url" novalidate @submit.prevent="submitUrl">
-        <div class="add-card">
-          <div class="add-field">
-            <div class="add-input-row">
-              <!-- Phones open the sheet without the keyboard; paste or tap the field to type. -->
-              <input
-                v-model="url"
-                type="text"
-                inputmode="url"
-                enterkeyhint="go"
-                :aria-label="tr('订阅或节点分享链接')"
-                :placeholder="tr('订阅或节点分享链接')"
-                autocomplete="off"
-                spellcheck="false"
-                :autofocus="!compact"
-                :aria-invalid="snap.input_error && !addErrorCleared ? 'true' : undefined"
-                :aria-describedby="urlLooksLikeNode ? undefined : 'add-url-help'"
-                data-testid="add-url-input"
-                @input="addErrorCleared = true; qrError = null"
-              />
-              <button type="button" class="btn ghost sm" :title="tr('从剪贴板粘贴')" data-testid="paste-url" @click="pasteUrl">
-                <Icon name="clipboard" :size="15" />{{ tr('粘贴') }}
-              </button>
-            </div>
-          </div>
+      <form v-if="addTab === 'url'" id="add-url-form" class="add-section" data-testid="add-url" novalidate @submit.prevent="submitUrl">
+        <div class="add-input-row">
+          <!-- Phones open the sheet without the keyboard; paste or tap the field to type. -->
+          <input
+            v-model="url"
+            class="input"
+            type="text"
+            inputmode="url"
+            enterkeyhint="go"
+            :aria-label="tr('订阅或节点分享链接')"
+            :placeholder="tr('订阅或节点分享链接')"
+            autocomplete="off"
+            spellcheck="false"
+            :autofocus="!compact"
+            :aria-invalid="snap.input_error && !addErrorCleared ? 'true' : undefined"
+            :aria-describedby="urlLooksLikeNode ? 'add-node-help' : 'add-url-help'"
+            data-testid="add-url-input"
+            @input="addErrorCleared = true; qrError = null"
+          />
+          <button type="button" class="btn ghost sm" :title="tr('从剪贴板粘贴')" data-testid="paste-url" @click="pasteUrl">
+            {{ tr('粘贴') }}
+          </button>
         </div>
         <p
           v-if="!urlLooksLikeNode"
           id="add-url-help"
           class="add-help"
-          :class="{ 'sr-only': linkKind === 'empty', detected: linkKind === 'subscription' || linkKind === 'install' }"
+          :class="{ 'sr-only': linkKind === 'empty' }"
           :data-link-kind="linkKind"
           data-testid="add-url-kind"
         >
           {{ linkHint }}
         </p>
+        <p v-else id="add-node-help" class="add-help" data-testid="add-node-detected" role="status">
+          {{
+            store.customNodesVisible.value
+              ? tr('这不是订阅地址，将转入自建节点导入并自动预填内容。')
+              : tr('将自动启用自建节点功能，并转入导入预填内容。')
+          }}
+        </p>
         <p v-if="snap.input_error && !addErrorCleared" class="field-error add-error" role="alert">
           <Icon name="alert" :size="13" />
           <span>{{ tr(snap.input_error) }}</span>
         </p>
-        <div v-if="!urlLooksLikeNode && linkKind !== 'install'" class="add-card add-sub-options">
-          <label class="add-field">
-            <span class="add-label">{{ tr('配置别名（可选）') }}</span>
-            <span class="add-input-row">
+        <details
+          v-if="!urlLooksLikeNode && linkKind !== 'install'"
+          class="add-fold"
+          :open="subMoreOpen || undefined"
+          data-testid="add-sub-more"
+          @toggle="subMoreOpen = ($event.target as HTMLDetailsElement).open"
+        >
+          <summary><Icon name="chevron-right" :size="14" />{{ tr('更多选项') }}</summary>
+          <div class="add-fold-body">
+            <label class="field">
+              <span>{{ tr('配置别名') }}</span>
               <input
                 v-model="subAlias"
                 type="text"
@@ -780,88 +814,63 @@ function onDragLeave(event: DragEvent) {
                 autocomplete="off"
                 data-testid="add-sub-alias"
               />
-            </span>
-          </label>
-          <div class="add-composite-row">
-            <span class="add-composite-row-label">{{ tr('自动更新') }}</span>
-            <SelectField
-              :model-value="subInterval"
-              :options="SUB_INTERVAL_OPTIONS"
-              :sheet="compact"
-              size="sm"
-              :label="tr('自动更新')"
-              class="add-composite-select"
-              data-testid="add-sub-interval"
-              @update:model-value="(value) => { subInterval = Number(value) }"
-            />
+            </label>
+            <div class="add-row">
+              <span>{{ tr('自动更新') }}</span>
+              <SelectField
+                :model-value="subInterval"
+                :options="SUB_INTERVAL_OPTIONS"
+                :sheet="compact"
+                size="sm"
+                :label="tr('自动更新')"
+                class="add-select"
+                data-testid="add-sub-interval"
+                @update:model-value="(value) => { subInterval = Number(value) }"
+              />
+            </div>
           </div>
-        </div>
-        <div v-if="urlLooksLikeNode" class="add-node-notice" data-testid="add-node-detected" role="status">
-          <Icon name="sparkles" :size="16" />
-          <div class="add-node-notice-body">
-            <strong>{{ tr('识别为自建节点链接') }}</strong>
-            <p class="muted small">
-              {{
-                store.customNodesVisible.value
-                  ? tr('这不是订阅地址，将转入自建节点导入并自动预填内容。')
-                  : tr('将自动启用自建节点功能，并转入导入预填内容。')
-              }}
-            </p>
-          </div>
-        </div>
-        <button
-          v-if="urlLooksLikeNode"
-          type="submit"
-          class="btn primary block"
-          data-testid="add-to-custom-nodes"
-        >
-          {{ store.customNodesVisible.value ? tr('转入自建节点导入') : tr('启用并导入自建节点') }}
-        </button>
-        <button
-          v-else
-          type="submit"
-          class="btn primary block"
-          data-testid="add-submit"
-          :disabled="!url.trim() || store.busy.add"
-        >
-          <span v-if="store.busy.add" class="spinner sm" />
-          {{ linkKind === 'install' ? tr('导入订阅') : tr('添加订阅') }}
-        </button>
+        </details>
+        <button type="submit" hidden aria-hidden="true" tabindex="-1" />
       </form>
 
       <div v-else-if="addTab === 'file'" class="add-section" data-testid="add-file">
         <label class="dropzone add-dropzone" :class="{ over: dragging }">
-          <Icon name="download" :size="26" />
           <strong>{{ compact ? tr('选择 YAML 配置文件') : tr('拖入 YAML 配置文件') }}</strong>
           <span class="muted small">{{ compact ? tr('支持 .yaml / .yml / .txt 文件') : tr('或点击选择文件') }}</span>
           <input type="file" accept=".yaml,.yml,.txt,text/yaml" class="sr-only" data-testid="add-file-input" @change="onFile" />
         </label>
-        <p class="add-help">{{ tr('导入的本地配置不会自动更新，可随时在配置页编辑。') }}</p>
         <p v-if="snap.input_error && !addErrorCleared" class="field-error add-error" role="alert">
           <Icon name="alert" :size="13" />
           <span>{{ tr(snap.input_error) }}</span>
         </p>
 
-        <div class="add-divider" aria-hidden="true"><span>{{ tr('或新建本地配置') }}</span></div>
-
-        <form class="add-blank-form" data-testid="add-blank-profile" novalidate @submit.prevent="submitBlankLocal">
-          <div class="add-card add-composite-card">
-            <label class="add-field">
-              <span class="add-label">{{ tr('配置名称') }}</span>
-              <span class="add-input-row">
-                <input
-                  v-model="blankName"
-                  type="text"
-                  maxlength="80"
-                  :placeholder="tr('例如：自定义配置')"
-                  autocomplete="off"
-                  data-testid="blank-profile-name"
-                  @input="blankError = null"
-                />
-              </span>
+        <details
+          class="add-fold"
+          :open="blankOpen || undefined"
+          data-testid="add-blank-fold"
+          @toggle="blankOpen = ($event.target as HTMLDetailsElement).open"
+        >
+          <summary><Icon name="chevron-right" :size="14" />{{ tr('新建本地配置') }}</summary>
+          <form id="add-blank-form" class="add-fold-body" data-testid="add-blank-profile" novalidate @submit.prevent="submitBlankLocal">
+            <label class="field">
+              <span>{{ tr('配置名称') }}</span>
+              <input
+                v-model="blankName"
+                type="text"
+                maxlength="80"
+                :placeholder="tr('例如：自定义配置')"
+                autocomplete="off"
+                :aria-invalid="blankError ? 'true' : undefined"
+                data-testid="blank-profile-name"
+                @input="blankError = null"
+              />
             </label>
-            <div class="add-composite-row">
-              <span class="add-composite-row-label">{{ tr('初始模板') }}</span>
+            <p v-if="blankError" class="field-error add-error" role="alert" data-testid="blank-profile-error">
+              <Icon name="alert" :size="13" />
+              <span>{{ blankError }}</span>
+            </p>
+            <div class="add-row">
+              <span>{{ tr('初始模板') }}</span>
               <Segmented
                 v-model="blankTemplate"
                 :options="BLANK_TEMPLATE_OPTIONS"
@@ -870,41 +879,27 @@ function onDragLeave(event: DragEvent) {
                 data-testid="blank-profile-template"
               />
             </div>
-          </div>
-          <p v-if="blankError" class="field-error add-error" role="alert" data-testid="blank-profile-error">
-            <Icon name="alert" :size="13" />
-            <span>{{ blankError }}</span>
-          </p>
-          <button
-            type="submit"
-            class="btn tonal block"
-            :disabled="store.busy.add"
-            data-testid="blank-profile-submit"
-          >
-            <Icon name="plus" :size="15" />
-            {{ tr('新建本地配置') }}
-          </button>
-        </form>
+            <button type="submit" hidden aria-hidden="true" tabindex="-1" />
+          </form>
+        </details>
       </div>
 
       <div v-else-if="addTab === 'qr'" class="add-section" data-testid="add-qr-actions">
-        <div class="add-card add-qr-list">
+        <div class="add-list">
           <button
             v-if="showCameraScan"
             type="button"
-            class="add-qr-row"
+            class="add-list-row"
             :disabled="qrBusy"
             data-testid="add-qr-camera"
             @click="scanCamera"
           >
-            <span class="add-qr-icon" aria-hidden="true"><Icon name="locate" :size="16" /></span>
-            <span class="add-qr-text">{{ tr('相机扫码') }}</span>
-            <Icon name="chevron-right" :size="16" class="add-qr-chevron" />
+            <span class="grow">{{ tr('相机扫码') }}</span>
+            <Icon name="chevron-right" :size="16" />
           </button>
-          <label class="add-qr-row" :class="{ disabled: qrBusy }" data-testid="add-qr-image">
-            <span class="add-qr-icon" aria-hidden="true"><Icon name="grid" :size="16" /></span>
-            <span class="add-qr-text">{{ tr('从图片识别') }}</span>
-            <Icon name="chevron-right" :size="16" class="add-qr-chevron" />
+          <label class="add-list-row" :class="{ disabled: qrBusy }" data-testid="add-qr-image">
+            <span class="grow">{{ tr('从图片识别') }}</span>
+            <Icon name="chevron-right" :size="16" />
             <input
               type="file"
               accept="image/*"
@@ -917,139 +912,141 @@ function onDragLeave(event: DragEvent) {
           <button
             v-if="showClipboardScan"
             type="button"
-            class="add-qr-row"
+            class="add-list-row"
             :disabled="qrBusy"
             :title="tr('从剪贴板识别二维码')"
             data-testid="add-qr-clipboard"
             @click="scanClipboard"
           >
-            <span class="add-qr-icon" aria-hidden="true"><Icon name="clipboard" :size="16" /></span>
-            <span class="add-qr-text">{{ tr('粘贴二维码截图') }}</span>
-            <Icon name="chevron-right" :size="16" class="add-qr-chevron" />
+            <span class="grow">{{ tr('粘贴二维码截图') }}</span>
+            <Icon name="chevron-right" :size="16" />
           </button>
         </div>
         <p v-if="qrBusy" class="add-help" data-testid="add-qr-busy" aria-live="polite">
           <span class="spinner xs" aria-hidden="true" /> {{ tr('正在识别二维码…') }}
         </p>
-        <p v-else class="add-help">{{ tr('订阅二维码会先确认再添加；节点二维码转入自建节点导入。') }}</p>
       </div>
 
-      <form v-else class="add-section" data-testid="add-composite" novalidate @submit.prevent="submitComposite">
-        <div class="add-card">
-          <label class="add-field">
-            <span class="add-label">{{ tr('名称') }}</span>
-            <span class="add-input-row">
+      <div v-else-if="addTab === 'node'" class="add-section" data-testid="add-node">
+        <div class="add-list">
+          <button type="button" class="add-list-row" data-testid="add-custom-node-manual" @click="openNodeDialog('form')">
+            <span class="grow">{{ tr('手动添加') }}</span>
+            <Icon name="chevron-right" :size="16" />
+          </button>
+          <button type="button" class="add-list-row" data-testid="add-custom-node-entry" @click="openNodeDialog('import')">
+            <span class="grow">{{ t('customNodes.import') }}</span>
+            <Icon name="chevron-right" :size="16" />
+          </button>
+        </div>
+      </div>
+
+      <form v-else id="add-composite-form" class="add-section" data-testid="add-composite" novalidate @submit.prevent="submitComposite">
+        <label class="field">
+          <span>{{ tr('名称') }}</span>
+          <input
+            v-model="compositeName"
+            type="text"
+            maxlength="80"
+            :placeholder="tr('组合配置')"
+            autocomplete="off"
+            data-testid="composite-name-input"
+            @input="compositeError = null"
+          />
+        </label>
+
+        <div class="field">
+          <span>{{ tr('选择成员配置') }}</span>
+          <div v-if="compositeMemberCandidates.length" class="composite-member-list" data-testid="composite-members">
+            <label
+              v-for="item in compositeMemberCandidates"
+              :key="item.id"
+              class="composite-member-row"
+            >
               <input
-                v-model="compositeName"
+                type="checkbox"
+                :checked="compositeMemberIds.includes(item.id)"
+                :data-testid="`composite-member-${item.id}`"
+                @change="toggleCompositeMember(item.id)"
+              />
+              <span class="grow min0 ellipsis">{{ item.name }}</span>
+              <span class="muted small">{{ tr('{0} 节点', { 0: item.proxy_count }) }}</span>
+            </label>
+          </div>
+          <p v-else class="muted small">{{ tr('还没有配置') }}</p>
+        </div>
+        <div class="add-row">
+          <span>
+            {{ tr('纳入启用的自建节点') }}
+            <span v-if="store.enabledCustomNodes.value.length" class="muted">({{ store.enabledCustomNodes.value.length }})</span>
+          </span>
+          <Toggle
+            :model-value="compositeIncludeCustom"
+            :label="tr('纳入启用的自建节点')"
+            data-testid="composite-include-custom"
+            @update:model-value="(on) => { compositeIncludeCustom = on; compositeError = null }"
+          />
+        </div>
+
+        <details
+          class="add-fold"
+          :open="compositeMoreOpen || undefined"
+          data-testid="composite-more"
+          @toggle="compositeMoreOpen = ($event.target as HTMLDetailsElement).open"
+        >
+          <summary><Icon name="chevron-right" :size="14" />{{ tr('更多选项') }}</summary>
+          <div class="add-fold-body">
+            <label class="field">
+              <span>{{ tr('包含关键词（逗号或换行分隔）') }}</span>
+              <input
+                v-model="compositeIncludeKeywords"
                 type="text"
-                maxlength="80"
-                :placeholder="tr('组合配置')"
-                autocomplete="off"
-                data-testid="composite-name-input"
+                placeholder="HK, JP, SG"
+                spellcheck="false"
+                data-testid="composite-include-keywords"
                 @input="compositeError = null"
               />
-            </span>
-          </label>
-        </div>
-
-        <div class="add-card add-composite-card">
-          <div class="add-field">
-            <span class="add-label">{{ tr('选择成员配置') }}</span>
-            <div v-if="compositeMemberCandidates.length" class="composite-member-list" data-testid="composite-members">
-              <label
-                v-for="item in compositeMemberCandidates"
-                :key="item.id"
-                class="composite-member-row"
-              >
-                <input
-                  type="checkbox"
-                  :checked="compositeMemberIds.includes(item.id)"
-                  :data-testid="`composite-member-${item.id}`"
-                  @change="toggleCompositeMember(item.id)"
-                />
-                <span class="grow min0 ellipsis">{{ item.name }}</span>
-                <span class="muted small mono">{{ item.proxy_count }} {{ tr('节点') }}</span>
-              </label>
+            </label>
+            <label class="field">
+              <span>{{ tr('排除关键词（逗号或换行分隔）') }}</span>
+              <input
+                v-model="compositeExcludeKeywords"
+                type="text"
+                placeholder="expire, traffic"
+                spellcheck="false"
+                data-testid="composite-exclude-keywords"
+                @input="compositeError = null"
+              />
+            </label>
+            <div class="add-row">
+              <span>{{ tr('重名节点去重策略') }}</span>
+              <SelectField
+                :model-value="compositeDedup"
+                :options="DEDUP_OPTIONS"
+                :sheet="compact"
+                size="sm"
+                :label="tr('重名节点去重策略')"
+                class="add-select"
+                data-testid="composite-dedup"
+                @update:model-value="(value) => { compositeDedup = value as CompositeDedupStrategy }"
+              />
             </div>
-            <p v-else class="muted small">{{ tr('还没有配置') }}</p>
+            <div class="add-row">
+              <span>{{ tr('成员订阅刷新后自动重新合成') }}</span>
+              <Toggle
+                :model-value="compositeAutoResync"
+                :label="tr('成员订阅刷新后自动重新合成')"
+                data-testid="composite-auto-resync"
+                @update:model-value="(on) => { compositeAutoResync = on }"
+              />
+            </div>
           </div>
-          <div class="add-composite-row">
-            <span class="add-composite-row-label">
-              <span>{{ tr('纳入启用的自建节点') }}</span>
-              <span v-if="store.enabledCustomNodes.value.length" class="muted small mono">({{ store.enabledCustomNodes.value.length }})</span>
-            </span>
-            <Toggle
-              :model-value="compositeIncludeCustom"
-              :label="tr('纳入启用的自建节点')"
-              data-testid="composite-include-custom"
-              @update:model-value="(on) => { compositeIncludeCustom = on; compositeError = null }"
-            />
-          </div>
-        </div>
-
-        <div class="add-card add-composite-card">
-          <label class="add-field">
-            <span class="add-label">{{ tr('包含关键词（逗号或换行分隔）') }}</span>
-            <input
-              v-model="compositeIncludeKeywords"
-              type="text"
-              class="add-composite-input"
-              placeholder="HK, JP, SG"
-              spellcheck="false"
-              data-testid="composite-include-keywords"
-              @input="compositeError = null"
-            />
-          </label>
-          <label class="add-field add-composite-divider">
-            <span class="add-label">{{ tr('排除关键词（逗号或换行分隔）') }}</span>
-            <input
-              v-model="compositeExcludeKeywords"
-              type="text"
-              class="add-composite-input"
-              placeholder="expire, traffic"
-              spellcheck="false"
-              data-testid="composite-exclude-keywords"
-              @input="compositeError = null"
-            />
-          </label>
-          <div class="add-composite-row">
-            <span class="add-composite-row-label">{{ tr('重名节点去重策略') }}</span>
-            <SelectField
-              :model-value="compositeDedup"
-              :options="DEDUP_OPTIONS"
-              :sheet="compact"
-              size="sm"
-              :label="tr('重名节点去重策略')"
-              class="add-composite-select"
-              data-testid="composite-dedup"
-              @update:model-value="(value) => { compositeDedup = value as CompositeDedupStrategy }"
-            />
-          </div>
-          <div class="add-composite-row">
-            <span class="add-composite-row-label">{{ tr('成员订阅刷新后自动重新合成') }}</span>
-            <Toggle
-              :model-value="compositeAutoResync"
-              :label="tr('成员订阅刷新后自动重新合成')"
-              data-testid="composite-auto-resync"
-              @update:model-value="(on) => { compositeAutoResync = on }"
-            />
-          </div>
-        </div>
+        </details>
 
         <p v-if="compositeError" class="field-error add-error" role="alert" data-testid="composite-error">
           <Icon name="alert" :size="13" />
           <span>{{ tr(compositeError) }}</span>
         </p>
-
-        <button
-          type="submit"
-          class="btn primary block"
-          :disabled="store.busy['composite:save']"
-          data-testid="composite-submit"
-        >
-          <span v-if="store.busy['composite:save']" class="spinner sm" aria-hidden="true" />
-          {{ tr('创建组合配置') }}
-        </button>
+        <button type="submit" hidden aria-hidden="true" tabindex="-1" />
       </form>
 
       <p v-if="qrError" class="field-error add-error" role="alert" data-testid="add-qr-error">
@@ -1057,88 +1054,86 @@ function onDragLeave(event: DragEvent) {
         <span>{{ qrError }}</span>
       </p>
     </div>
+
+    <!-- Picking a file, a scan or a node dialog acts at once; only forms need a button. -->
+    <template v-if="addTab === 'url' || addTab === 'composite' || (addTab === 'file' && blankOpen)" #footer>
+      <button type="button" class="btn ghost" @click="close">{{ tr('取消') }}</button>
+      <button
+        v-if="addTab === 'url'"
+        type="submit"
+        form="add-url-form"
+        class="btn primary"
+        :disabled="!url.trim() || store.busy.add"
+        :data-testid="urlLooksLikeNode ? 'add-to-custom-nodes' : 'add-submit'"
+        @click.prevent="submitUrl"
+      >
+        <span v-if="store.busy.add" class="spinner sm" />
+        <template v-if="urlLooksLikeNode">{{ store.customNodesVisible.value ? tr('转入自建节点导入') : tr('启用并导入自建节点') }}</template>
+        <template v-else>{{ linkKind === 'install' ? tr('导入订阅') : tr('添加订阅') }}</template>
+      </button>
+      <button
+        v-else-if="addTab === 'file'"
+        type="submit"
+        form="add-blank-form"
+        class="btn primary"
+        :disabled="store.busy.add"
+        data-testid="blank-profile-submit"
+        @click.prevent="submitBlankLocal"
+      >
+        {{ tr('新建本地配置') }}
+      </button>
+      <button
+        v-else
+        type="submit"
+        form="add-composite-form"
+        class="btn primary"
+        :disabled="store.busy['composite:save']"
+        data-testid="composite-submit"
+        @click.prevent="submitComposite"
+      >
+        <span v-if="store.busy['composite:save']" class="spinner sm" aria-hidden="true" />
+        {{ tr('创建组合配置') }}
+      </button>
+    </template>
   </Modal>
+
+  <CustomNodeEditModal :open="nodeDialog === 'form'" :node="null" :compact="compact" @close="nodeDialog = null" />
+  <CustomNodeImportModal
+    :open="nodeDialog === 'import'"
+    initial-text=""
+    :compact="compact"
+    @close="nodeDialog = null"
+    @switch-to-form="nodeDialog = 'form'"
+  />
 </template>
 
 <style scoped>
-.add-profile {
+.add-profile,
+.add-section,
+.add-fold-body {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  border-radius: var(--radius-card, 16px);
-  transition: box-shadow var(--dur-fast) var(--ease);
 }
 
-/* Prevent .segmented.block .segment { width: 100% } from forcing each segment to full track width in flex scrollable mode. */
-.add-profile :deep(.segmented.scrollable.block .segment) {
-  width: auto;
-}
-/* Phone sheets: tighter segments keep all four kinds visible in longer languages (R10). */
-@media (max-width: 480px) {
-  .add-profile :deep(.segmented.scrollable.block .segment) {
-    padding: 0 8px;
-    gap: 4px;
-  }
+.add-profile {
+  border-radius: var(--radius-control);
+  transition: box-shadow var(--dur-fast) var(--ease);
 }
 
 .add-profile.drop-over {
   box-shadow: 0 0 0 2px var(--accent), 0 0 0 6px var(--accent-soft);
 }
 
-.add-section {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+/* Prevent .segmented.block .segment { width: 100% } from forcing each segment to full track width in flex scrollable mode. */
+.add-profile :deep(.segmented.scrollable.block .segment) {
+  width: auto;
 }
-
-/* Flat inset surface inside Modal: avoids nested bordered boxes (R1). */
-.add-card {
-  overflow: hidden;
-  border: 0;
-  border-radius: var(--radius-control);
-  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
-  transition: box-shadow var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
-}
-
-.add-sub-options {
-  display: flex;
-  flex-direction: column;
-}
-
-.add-divider {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 4px 0 2px;
-  font-size: var(--type-caption, 12px);
-  color: var(--text-3);
-}
-
-.add-divider::before,
-.add-divider::after {
-  content: '';
-  flex: 1;
-  height: 1px;
-  background: var(--separator, var(--border));
-}
-
-.add-blank-form {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.add-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 12px 12px 12px 16px;
-}
-
-.add-label {
-  font-size: var(--type-footnote, 12.5px);
-  font-weight: 580;
-  color: var(--text-3);
+/* Phone sheets: tighter segments keep every kind visible in longer languages (R10). */
+@media (max-width: 480px) {
+  .add-profile :deep(.segmented.scrollable.block .segment) {
+    padding: 0 8px;
+  }
 }
 
 .add-input-row {
@@ -1148,31 +1143,12 @@ function onDragLeave(event: DragEvent) {
   min-width: 0;
 }
 
-.add-input-row input {
+.add-input-row .input {
   flex: 1;
-  min-width: 0;
-  height: var(--input-h-sm);
-  padding: 0;
-  border: 0;
-  outline: 0;
-  background: transparent;
-  color: var(--text);
-  font: inherit;
-  font-size: var(--type-body, 14.5px);
 }
 
 .add-input-row .btn {
   flex: none;
-  border-radius: var(--radius-pill);
-}
-
-.add-card:focus-within {
-  background: color-mix(in srgb, var(--surface-2) 92%, var(--surface));
-  box-shadow: 0 0 0 2px var(--accent-soft);
-}
-
-.add-card:has(input[aria-invalid='true']) {
-  box-shadow: inset 2px 0 0 var(--poor);
 }
 
 .add-help {
@@ -1180,103 +1156,101 @@ function onDragLeave(event: DragEvent) {
   align-items: center;
   gap: 6px;
   margin: 0;
-  padding: 0 4px;
-  font-size: var(--type-caption, 11.5px);
+  font-size: var(--type-caption);
   line-height: 1.45;
   color: var(--text-3);
 }
 
-.add-help.detected {
-  color: var(--accent-ink, var(--accent));
-  font-weight: 560;
-}
-
 .add-error {
   margin: 0;
-  padding: 0 4px;
-  font-size: var(--type-footnote, 12.5px);
+  font-size: var(--type-footnote);
 }
 
-.add-node-notice {
-  border-radius: var(--radius-control);
-  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
+.add-fold > summary {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: fit-content;
+  min-height: var(--control-h-sm);
+  border-radius: 6px;
+  color: var(--text-2);
+  font-size: var(--type-footnote);
+  font-weight: 560;
+  list-style: none;
+  cursor: pointer;
+}
+
+.add-fold > summary::-webkit-details-marker {
+  display: none;
+}
+
+.add-fold > summary > .icon {
+  transition: transform var(--dur-fast) var(--ease);
+}
+
+.add-fold[open] > summary > .icon {
+  transform: rotate(90deg);
+}
+
+.add-fold-body {
+  padding-top: 8px;
+}
+
+.add-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: var(--control-h);
+  font-size: var(--type-footnote);
+}
+
+.add-select {
+  min-width: 132px;
+  max-width: 55%;
 }
 
 .add-dropzone {
-  padding: 34px 18px;
-  border-radius: var(--radius-card, 16px);
-  border: 1.5px dashed var(--border-input);
-  background: color-mix(in srgb, var(--surface-2) 68%, transparent);
-  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+  padding: 30px 18px;
 }
 
-.add-dropzone:hover,
-.add-dropzone.over {
-  border-color: var(--accent);
-  background: var(--accent-tint);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
-
-.add-qr-row {
-  position: relative;
+.add-list-row {
   display: flex;
   align-items: center;
   gap: 12px;
   width: 100%;
-  min-height: 52px;
-  padding: 10px 14px 10px 16px;
-  border: 0;
-  background-color: transparent;
+  min-height: 48px;
+  padding: 8px 4px;
   color: var(--text);
-  font: inherit;
+  font-size: var(--type-body);
   text-align: left;
   cursor: pointer;
   transition: background-color var(--dur-fast) var(--ease);
 }
 
-/* Hairline inset to the text column, like the grouped lists. */
-.add-qr-row + .add-qr-row {
-  background-image: linear-gradient(var(--separator, var(--border)), var(--separator, var(--border)));
-  background-position: right top;
-  background-repeat: no-repeat;
-  background-size: calc(100% - 52px) 0.5px;
+.add-list-row + .add-list-row {
+  border-top: 1px solid var(--separator);
 }
 
-.add-qr-row:hover:not(:disabled):not(.disabled) {
+.add-list-row > .icon {
+  flex: none;
+  color: var(--text-3);
+}
+
+.add-list-row:hover:not(:disabled, .disabled) {
   background-color: var(--hover);
 }
 
-.add-qr-row:disabled,
-.add-qr-row.disabled {
+.add-list-row:disabled,
+.add-list-row.disabled {
   opacity: 0.5;
   cursor: default;
 }
 
-.add-qr-row:focus-within,
-.add-qr-row:focus-visible {
+.add-list-row:focus-within,
+.add-list-row:focus-visible {
   outline: 2px solid var(--accent-ring);
   outline-offset: -2px;
-}
-
-.add-qr-icon {
-  display: inline-grid;
-  place-items: center;
-  flex: none;
-  width: 24px;
-  height: 24px;
-  color: var(--text-2);
-}
-
-.add-qr-text {
-  flex: 1;
-  min-width: 0;
-  font-size: var(--type-body, 14.5px);
-  font-weight: 540;
-}
-
-.add-qr-chevron {
-  flex: none;
-  color: var(--text-3);
 }
 
 .clipboard-banner {
@@ -1287,22 +1261,14 @@ function onDragLeave(event: DragEvent) {
   gap: 10px;
   padding: 10px 12px;
   border-radius: var(--radius-control);
-  background: color-mix(in srgb, var(--accent-soft) 58%, var(--surface));
-}
-
-.clipboard-banner-main {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1 1 180px;
-  color: var(--accent-ink, var(--accent));
+  background: var(--accent-tint);
 }
 
 .clipboard-banner-text {
   display: flex;
+  flex: 1 1 180px;
   flex-direction: column;
   gap: 2px;
-  color: var(--text);
 }
 
 .clipboard-banner-actions {
@@ -1312,74 +1278,38 @@ function onDragLeave(event: DragEvent) {
   flex: none;
 }
 
-.add-composite-card {
-  display: flex;
-  flex-direction: column;
-}
-
-.add-composite-divider,
-.add-composite-row {
-  border-top: 0.5px solid var(--separator, var(--border));
-}
-
-.add-composite-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  min-height: 44px;
-  padding: 8px 12px 8px 16px;
-}
-
-.add-composite-row-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--type-footnote, 13px);
-  color: var(--text);
-}
-
-.add-composite-input {
-  width: 100%;
-  min-width: 0;
-  height: var(--chip-h);
-  padding: 0;
-  border: 0;
-  outline: 0;
-  background: transparent;
-  color: var(--text);
-  font: inherit;
-  font-size: var(--type-body, 14px);
-}
-
-.add-composite-select {
-  min-width: 132px;
-  max-width: 55%;
-}
-
 .composite-member-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  max-height: 150px;
+  max-height: 170px;
   overflow-y: auto;
-  padding-top: 2px;
 }
 
 .composite-member-row {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 2px;
-  font-size: var(--type-footnote, 13px);
+  min-height: var(--control-h-sm);
+  font-size: var(--type-footnote);
   cursor: pointer;
+}
+
+/* The shared field style is for text inputs. */
+.composite-member-row input {
+  flex: none;
+  height: auto;
+}
+
+:global(.compact .add-fold > summary),
+:global(.compact .composite-member-row),
+:global(.compact .add-input-row .btn.sm) {
+  min-height: var(--touch-min);
 }
 
 @media (prefers-reduced-motion: reduce) {
   .add-profile,
-  .add-card,
-  .add-dropzone,
-  .add-qr-row {
+  .add-fold > summary > .icon,
+  .add-list-row {
     transition: none;
   }
 }

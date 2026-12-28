@@ -1,3 +1,18 @@
+<script lang="ts">
+/**
+ * Edge of a card a dragged one lands on: past the target when it moves forward, before it when it
+ * moves back. One-column grids draw the mark above or below instead of beside the card.
+ */
+export function dropMark(event: DragEvent, ids: readonly string[], source: string | null, target: string): string {
+  const from = source ? ids.indexOf(source) : -1
+  const to = ids.indexOf(target)
+  if (from < 0 || to < 0 || from === to) return ''
+  const grid = (event.currentTarget as HTMLElement | null)?.parentElement
+  const columns = grid ? getComputedStyle(grid).gridTemplateColumns.split(' ').length : 1
+  return `${from < to ? 'drop-after' : 'drop-before'}${columns > 1 ? '' : ' drop-stacked'}`
+}
+</script>
+
 <script setup lang="ts">
 import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { parseTailscaleNodeMeta, type TailscaleNodeMeta } from '../lib/customNodeForm'
@@ -57,6 +72,7 @@ const batchBusy = ref(false)
 const batchDeleteConfirm = ref(false)
 const draggingNodeId = ref<string | null>(null)
 const dragOverNodeId = ref<string | null>(null)
+const dropClass = ref('')
 
 const canReorder = computed(
   () =>
@@ -95,6 +111,7 @@ function onNodeDragOver(event: DragEvent, targetId: string) {
   event.preventDefault()
   event.stopPropagation()
   dragOverNodeId.value = targetId
+  dropClass.value = dropMark(event, nodes.value.map((node) => node.id), draggingNodeId.value, targetId)
 }
 
 async function onNodeDrop(event: DragEvent, targetId: string) {
@@ -136,6 +153,39 @@ const routeOptions = computed(() => {
   if (options.length) options.unshift({ id: 'all', label: tr('全部'), count: total })
   return options
 })
+
+const viewOpen = ref(false)
+const viewAnchor = ref<HTMLElement | null>(null)
+/** Filters that narrow the list, then the order: one menu instead of a row of chips. */
+const viewItems = computed<MenuItem[]>(() => [
+  ...routeOptions.value.map((option, index) => ({
+    id: `filter:${option.id}`,
+    label: option.label,
+    badge: option.count,
+    checked: routeFilter.value === option.id,
+    groupLabel: index === 0 ? tr('筛选') : undefined,
+    testId: `custom-filter-${option.id}`,
+  })),
+  {
+    id: 'sort',
+    label: tr('按延迟排序'),
+    checked: sortBy.value === 'delay',
+    groupLabel: routeOptions.value.length ? tr('排序') : undefined,
+    testId: 'custom-nodes-sort',
+  },
+])
+const showOverlayRow = computed(() => !props.compact || store.customProfileActive.value || overlayPaused.value)
+const showFilterBar = computed(() => nodes.value.length >= 2 || Boolean(query.value) || routeFilter.value !== 'all')
+const viewState = computed(() => [
+  routeFilter.value === 'all' ? '' : routeOptions.value.find((option) => option.id === routeFilter.value)?.label ?? '',
+  sortBy.value === 'delay' ? tr('按延迟') : '',
+].filter(Boolean).join(' · '))
+
+function onViewSelect(item: MenuItem) {
+  viewOpen.value = false
+  if (item.id === 'sort') sortBy.value = sortBy.value === 'delay' ? 'default' : 'delay'
+  else routeFilter.value = item.id.slice('filter:'.length) as RouteFilter
+}
 
 watch(routeOptions, (options) => {
   if (!options.some((option) => option.id === routeFilter.value)) routeFilter.value = 'all'
@@ -226,6 +276,11 @@ function tailscaleBadge(node: CustomNode): { label: string; tone: string } | nul
   }
 }
 
+/** Sign-in and errors keep the way to the workspace in sight. */
+function needsTailscale(state: { tone: string } | null): boolean {
+  return state?.tone === 'fair' || state?.tone === 'poor'
+}
+
 function openTailscaleWorkspace() {
   store.openSettings('tailscale', 'tailscale')
 }
@@ -275,7 +330,29 @@ async function testAllNodes() {
 }
 
 const moreItems = computed<MenuItem[]>(() => {
-  const items: MenuItem[] = [
+  const items: MenuItem[] = []
+  if (props.compact) {
+    items.push({
+      id: 'test-all',
+      label: store.busy['customNodes:testAll'] ? t('customNodes.testing') : t('customNodes.testAll'),
+      icon: 'zap',
+      disabled: Boolean(store.busy['customNodes:testAll']),
+      reason: '',
+      testId: 'test-all-custom-nodes',
+    })
+    if (hasSubscription.value) {
+      items.push({
+        id: 'overlay',
+        label: t('customNodes.overlay'),
+        icon: 'layers',
+        checked: customNodes.value.overlay_enabled,
+        disabled: Boolean(store.busy['customNodes:overlay']),
+        reason: '',
+        testId: 'menu-custom-overlay',
+      })
+    }
+  }
+  items.push(
     {
       id: 'add',
       label: tr('手动添加'),
@@ -289,7 +366,7 @@ const moreItems = computed<MenuItem[]>(() => {
       badge: activeRuleCount.value > 0 ? activeRuleCount.value : undefined,
       testId: 'open-landing-rules',
     },
-  ]
+  )
   const hasBatch = nodes.value.length >= 2
   if (hasBatch) {
     items.push({
@@ -321,7 +398,11 @@ const moreItems = computed<MenuItem[]>(() => {
 
 function onMoreSelect(item: MenuItem) {
   moreOpen.value = false
-  if (item.id === 'add') {
+  if (item.id === 'test-all') {
+    void testAllNodes()
+  } else if (item.id === 'overlay') {
+    void toggleOverlay(!customNodes.value.overlay_enabled)
+  } else if (item.id === 'add') {
     emit('openAdd')
   } else if (item.id === 'rules') {
     emit('openRules')
@@ -342,12 +423,41 @@ function closeNodeMenu(restoreFocus = false) {
   nodeMenuFor.value = null
 }
 
+function canToggleChain(node: CustomNode): boolean {
+  return hasSubscription.value && node.enabled
+}
+
+function chainLabel(node: CustomNode): string {
+  return node.dialer.kind === 'direct' ? tr('改链式') : tr('改直连')
+}
+
 function nodeMenuItems(node: CustomNode, index: number): MenuItem[] {
   const items: MenuItem[] = [
+    {
+      id: 'test',
+      label: t('customNodes.test'),
+      icon: 'zap',
+      disabled: isTestingNode(node.id),
+      reason: '',
+      testId: `menu-test-custom-node-${node.id}`,
+    },
+    ...(canToggleChain(node)
+      ? [
+          {
+            id: 'chain',
+            label: chainLabel(node),
+            icon: 'route',
+            disabled: Boolean(store.busy['customNodes:save']),
+            reason: '',
+            testId: `menu-chain-custom-node-${node.id}`,
+          } satisfies MenuItem,
+        ]
+      : []),
     {
       id: 'edit',
       label: tr('编辑'),
       icon: 'edit',
+      divider: true,
       testId: `edit-custom-node-${node.id}`,
     },
     ...(isTailscaleNode(node)
@@ -398,7 +508,11 @@ function nodeMenuItems(node: CustomNode, index: number): MenuItem[] {
 
 function onNodeMenuSelect(node: CustomNode, index: number, item: MenuItem) {
   nodeMenuFor.value = null
-  if (item.id === 'edit') {
+  if (item.id === 'test') {
+    void testSingleNode(node)
+  } else if (item.id === 'chain') {
+    void quickToggleChain(node)
+  } else if (item.id === 'edit') {
     emit('openEdit', node)
   } else if (item.id === 'tailscale-workspace') {
     openTailscaleWorkspace()
@@ -704,8 +818,9 @@ async function confirmDelete() {
     <Teleport :to="actionsHost ?? 'body'" :disabled="!actionsHost">
       <div class="custom-hero-actions">
         <button
+          v-if="!compact"
           type="button"
-          :class="compact ? 'icon-btn' : 'btn ghost sm'"
+          class="btn ghost sm"
           :disabled="Boolean(store.busy['customNodes:testAll'])"
           :aria-busy="Boolean(store.busy['customNodes:testAll']) || undefined"
           :title="kernelConnected ? t('customNodes.testAll') : t('customNodes.connectFirst')"
@@ -713,8 +828,8 @@ async function confirmDelete() {
           @click="testAllNodes"
         >
           <span v-if="store.busy['customNodes:testAll']" class="spinner xs" aria-hidden="true" />
-          <Icon v-else name="zap" :size="16" />
-          <span :class="{ 'sr-only': compact }">{{ store.busy['customNodes:testAll'] ? t('customNodes.testing') : t('customNodes.testAll') }}</span>
+          <Icon v-else name="zap" :size="15" />
+          {{ store.busy['customNodes:testAll'] ? t('customNodes.testing') : t('customNodes.testAll') }}
         </button>
         <div class="menu-anchor" @keydown.esc.stop.prevent="moreOpen = false">
           <button
@@ -727,7 +842,7 @@ async function confirmDelete() {
             data-testid="custom-nodes-more"
             @click="moreOpen = !moreOpen"
           >
-            <Icon name="more" :size="15" />
+            <Icon name="more" :size="compact ? 18 : 15" />
           </button>
           <Menu
             :open="moreOpen"
@@ -740,17 +855,20 @@ async function confirmDelete() {
         <button
           type="button"
           class="btn primary sm"
+          :class="{ 'profiles-icon-action': compact }"
+          :title="compact ? tr('导入链接') : undefined"
+          :aria-label="compact ? tr('导入链接') : undefined"
           data-testid="open-custom-import"
           @click="emit('openImport')"
         >
-          <Icon v-if="!compact" name="link" :size="14" />
-          {{ compact ? tr('导入') : tr('导入链接') }}
+          <Icon name="plus" :size="compact ? 18 : 15" /><template v-if="!compact"> {{ tr('导入链接') }} </template>
         </button>
       </div>
     </Teleport>
 
-    <div class="custom-workspace-bar">
-      <div class="custom-workspace-status grow min0">
+    <div v-if="showOverlayRow || showFilterBar" class="custom-workspace-bar">
+      <!-- Phones keep the switch in ··· and bring it back only while the overlay is paused. -->
+      <div v-if="showOverlayRow" class="custom-workspace-status grow min0">
         <template v-if="store.customProfileActive.value">
           <span class="plain-tag" data-testid="custom-profile-active-badge">
             {{ t('customNodes.standaloneActive') }}
@@ -779,7 +897,7 @@ async function confirmDelete() {
         </template>
       </div>
 
-      <div v-if="nodes.length >= 2 || query || routeFilter !== 'all'" class="custom-filter-bar" data-testid="custom-filter-bar">
+      <div v-if="showFilterBar" class="custom-filter-bar" data-testid="custom-filter-bar">
         <div class="search custom-node-search grow">
           <Icon name="search" :size="15" />
           <input
@@ -800,32 +918,29 @@ async function confirmDelete() {
             <Icon name="x" :size="14" />
           </button>
         </div>
-        <div class="custom-filter-chips" role="group" :aria-label="tr('按状态筛选')">
-          <button
-            v-for="option in routeOptions"
-            :key="option.id"
-            type="button"
-            class="chip-btn"
-            :class="{ active: routeFilter === option.id }"
-            :aria-pressed="routeFilter === option.id"
-            :title="tr('{0} 个节点', { 0: option.count })"
-            :data-testid="`custom-filter-${option.id}`"
-            @click="routeFilter = option.id"
-          >
-            {{ option.label }}<span class="sr-only">{{ tr('{0} 个节点', { 0: option.count }) }}</span>
-          </button>
+        <div ref="viewAnchor" class="menu-anchor" @keydown.esc.stop.prevent="viewOpen = false">
           <button
             type="button"
-            class="btn ghost sm custom-sort"
-            :class="{ active: sortBy === 'delay' }"
-            :aria-pressed="sortBy === 'delay'"
-            :title="tr('按测速延迟升序排列')"
-            data-testid="custom-nodes-sort"
-            @click="sortBy = sortBy === 'delay' ? 'default' : 'delay'"
+            class="btn ghost sm profiles-filter-btn"
+            :class="{ active: viewState }"
+            :title="tr('筛选与排序')"
+            :aria-label="viewState ? `${tr('筛选与排序')} · ${viewState}` : tr('筛选与排序')"
+            aria-haspopup="menu"
+            :aria-expanded="viewOpen"
+            data-testid="custom-view-trigger"
+            @click="viewOpen = !viewOpen"
           >
-            <Icon name="sort" :size="15" />
-            <span :class="{ 'sr-only': compact && routeOptions.length }">{{ tr('按延迟') }}</span>
+            <Icon name="sliders" :size="compact ? 18 : 15" />
+            <template v-if="!compact || viewState">{{ viewState || tr('显示') }}</template>
           </button>
+          <Menu
+            :open="viewOpen"
+            :items="viewItems"
+            :label="tr('筛选与排序')"
+            :anchor="viewAnchor"
+            @select="onViewSelect"
+            @close="viewOpen = false"
+          />
         </div>
       </div>
     </div>
@@ -899,11 +1014,10 @@ async function confirmDelete() {
         :data-window-index="index"
         :key="node.id"
         class="custom-node-card"
-        :class="{
-          disabled: !node.enabled,
-          'drag-over': dragOverNodeId === node.id,
-          'menu-open': nodeMenuFor === node.id,
-        }"
+        :class="[
+          { disabled: !node.enabled, dragging: draggingNodeId === node.id, 'menu-open': nodeMenuFor === node.id },
+          dragOverNodeId === node.id ? dropClass : '',
+        ]"
         :draggable="canReorder"
         :data-custom-node="node.id"
         @dragstart="onNodeDragStart($event, node.id)"
@@ -953,9 +1067,11 @@ async function confirmDelete() {
               :data-testid="`toggle-custom-node-${node.id}`"
               @update:model-value="(value) => toggleNode(node, value)"
             />
+            <!-- Phones test and re-route from the card menu. -->
             <button
+              v-if="!compact"
               type="button"
-              class="icon-btn sm custom-node-tool"
+              class="icon-btn sm custom-node-tool profile-reveal"
               :disabled="testing"
               :aria-busy="testing || undefined"
               :title="kernelConnected ? t('customNodes.test') : t('customNodes.connectFirst')"
@@ -995,12 +1111,14 @@ async function confirmDelete() {
 
         <div class="custom-node-meta-row min0" data-testid="custom-node-secondary">
           <div class="custom-node-meta-main grow min0">
-            <button
-              type="button"
+            <!-- Too small a target for a finger: phones edit from the card menu. -->
+            <component
+              :is="compact ? 'span' : 'button'"
+              :type="compact ? undefined : 'button'"
               class="custom-route-trigger min0"
-              :aria-describedby="`custom-name-${node.id}`"
-              :title="tr('{0} · 点击调整中转方式', { 0: route.label })"
-              @click="emit('openEdit', node)"
+              :aria-describedby="compact ? undefined : `custom-name-${node.id}`"
+              :title="compact ? route.label : tr('{0} · 点击调整中转方式', { 0: route.label })"
+              @click="!compact && emit('openEdit', node)"
             >
               <span v-if="route.warning" class="custom-hop-warning">
                 <Icon name="alert" :size="12" />
@@ -1008,7 +1126,7 @@ async function confirmDelete() {
                 <span class="sr-only">{{ route.label }}</span>
               </span>
               <span v-else class="ellipsis">{{ route.label }}</span>
-            </button>
+            </component>
             <span
               v-if="endpoint"
               class="custom-node-endpoint mono muted ellipsis"
@@ -1024,33 +1142,32 @@ async function confirmDelete() {
             <span v-if="rules.length" class="custom-rule-hit-inline ellipsis" :title="rules.join('、')">
               {{ rules.length === 1 ? rules[0] : tr('{0} 条落地', { 0: rules.length }) }}
             </span>
-            <span v-if="!node.enabled" class="custom-node-disabled-inline">{{ tr('已停用') }}</span>
           </div>
 
-          <div v-if="isTailscaleNode(node) || (hasSubscription && node.enabled)" class="custom-node-meta-actions">
+          <div v-if="!compact || needsTailscale(state)" class="custom-node-meta-actions">
             <button
               v-if="isTailscaleNode(node)"
               type="button"
               class="custom-quick-chain-btn custom-ts-workspace-btn"
+              :class="{ 'profile-reveal': !needsTailscale(state) }"
               :title="tr('前往 Tailscale 工作区查看状态、授权或管理 Peer')"
               :data-testid="`open-tailscale-workspace-${node.id}`"
               @click="openTailscaleWorkspace"
             >
-              <Icon name="network" :size="14" />
-              <span :class="{ 'sr-only': compact }">{{ tr('Tailscale 工作区') }}</span>
+              {{ tr('Tailscale 工作区') }}
             </button>
 
             <button
-              v-if="hasSubscription && node.enabled"
+              v-if="!compact && canToggleChain(node)"
               type="button"
-              class="custom-quick-chain-btn"
+              class="custom-quick-chain-btn profile-reveal"
               :disabled="Boolean(store.busy['customNodes:save'])"
               :title="node.dialer.kind === 'direct' ? tr('一键切换为通过当前订阅链式落地') : tr('切换为直连出口')"
               :aria-describedby="`custom-name-${node.id}`"
               :data-testid="`quick-chain-toggle-${node.id}`"
               @click="quickToggleChain(node)"
             >
-              <span>{{ node.dialer.kind === 'direct' ? tr('改链式') : tr('改直连') }}</span>
+              {{ chainLabel(node) }}
             </button>
           </div>
         </div>
@@ -1264,25 +1381,8 @@ async function confirmDelete() {
   height: var(--touch-min);
 }
 
-.is-compact .custom-quick-chain-btn,
-.is-compact .custom-route-trigger,
-.is-compact .custom-sort {
+.is-compact .custom-quick-chain-btn {
   min-height: var(--touch-min);
-}
-
-.is-compact .custom-ts-workspace-btn {
-  justify-content: center;
-  width: var(--touch-min);
-}
-
-.is-compact .custom-filter-chips {
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.is-compact .custom-filter-chips::-webkit-scrollbar {
-  display: none;
 }
 
 .custom-node-grid.windowed .custom-node-card {
@@ -1342,8 +1442,7 @@ async function confirmDelete() {
   flex: none;
 }
 
-.custom-rule-hit-inline,
-.custom-node-disabled-inline {
+.custom-rule-hit-inline {
   flex: 0 1 auto;
   font-size: var(--text-xs);
   color: var(--text-3);
@@ -1392,9 +1491,5 @@ async function confirmDelete() {
 
 .custom-node-card[draggable="true"] {
   cursor: grab;
-}
-
-.custom-node-card.drag-over {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
 }
 </style>

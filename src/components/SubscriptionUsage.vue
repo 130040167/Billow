@@ -4,7 +4,11 @@ import { daysLeft, formatBytes, formatDate, usagePercent } from '../lib/format'
 import { tr } from '../lib/i18n'
 import type { ProfileItem } from '../lib/types'
 
-const props = defineProps<{ profile: Pick<ProfileItem, 'used' | 'total' | 'expire'> }>()
+const props = defineProps<{
+  profile: Pick<ProfileItem, 'used' | 'total' | 'expire'>
+  /** Spell out a quota of 85% and above in place of a distant expiry; pages with their own notice leave it off. */
+  quotaNotice?: boolean
+}>()
 const percent = computed(() => usagePercent(props.profile.used, props.profile.total))
 const remaining = computed(() => {
   const { used, total } = props.profile
@@ -35,6 +39,11 @@ const expiry = computed(() => {
   if (days.value <= 7) return { date, state: 'expiring', text: tr('{0} 到期 · 剩 {1} 天', { 0: date, 1: days.value }) }
   return { date, state: 'valid', text: tr('{0} 到期', { 0: date }) }
 })
+const notice = computed(() => {
+  const value = percent.value
+  if (!props.quotaNotice || value == null || value < 85) return null
+  return value >= 100 ? tr('流量已用完') : tr('流量不足 · 已用 {0}%', { 0: Math.floor(value) })
+})
 const danger = computed(() => expiry.value?.state === 'expired' || (percent.value ?? 0) >= 98)
 </script>
 
@@ -52,7 +61,7 @@ const danger = computed(() => expiry.value?.state === 'expired' || (percent.valu
     >
       <span
         :style="{ width: `${percent > 0 ? Math.max(percent, 1.5) : 0}%` }"
-        :class="{ danger, warn: percent > 85 && !danger }"
+        :class="{ danger, warn: percent >= 85 && !danger }"
       />
     </div>
     <div class="usage-text">
@@ -61,12 +70,19 @@ const danger = computed(() => expiry.value?.state === 'expired' || (percent.valu
       </span>
       <span v-else>{{ tr('不限流量') }}</span>
       <span
-        v-if="expiry"
+        v-if="notice"
+        :class="(percent ?? 0) >= 98 ? 'text-error' : 'text-warn'"
+        data-testid="profile-quota-low"
+      >{{ notice }}</span>
+      <span
+        v-if="expiry && !(notice && expiry.state === 'valid')"
         :class="{ 'text-error': expiry.state === 'expired', 'text-warn': expiry.state === 'expiring' }"
         :data-status="expiry.state"
         :title="expiry.date"
         data-testid="profile-expiry"
       >{{ expiry.text }}</span>
+      <!-- Shown in place of an unknown expiry. -->
+      <slot v-else-if="!notice" />
     </div>
   </div>
 </template>

@@ -41,7 +41,7 @@ function q<T extends HTMLElement = HTMLElement>(selector: string): T | null {
   return document.body.querySelector<T>(selector)
 }
 
-async function chooseKind(kind: 'url' | 'file' | 'qr' | 'composite') {
+async function chooseKind(kind: 'url' | 'file' | 'qr' | 'composite' | 'node') {
   q(`[data-testid="add-profile-kind"] [data-value="${kind}"]`)!.click()
   await flushPromises()
 }
@@ -54,14 +54,15 @@ async function typeLink(value: string) {
 }
 
 describe('AddProfileDialog: one entry for links, files and QR codes (R5, R8)', () => {
-  it('offers link, file, scan and composite sections in one scrollable segmented control, starting on the link form', async () => {
+  it('offers link, file, scan, composite and node sections in one scrollable segmented control, starting on the link form', async () => {
     await mountDialog()
     expect(q('[role="dialog"]')?.dataset.detent).toBe('auto')
     const kindControl = q('[data-testid="add-profile-kind"]')!
     expect(kindControl.classList.contains('block')).toBe(true)
     expect(kindControl.classList.contains('scrollable')).toBe(true)
     const segments = [...document.body.querySelectorAll<HTMLElement>('[data-testid="add-profile-kind"] [role="radio"]')]
-    expect(segments.map((item) => item.dataset.value)).toEqual(['url', 'file', 'qr', 'composite'])
+    expect(segments.map((item) => item.dataset.value)).toEqual(['url', 'file', 'qr', 'composite', 'node'])
+    expect(kindControl.querySelector('svg')).toBeNull()
     expect(segments[0]!.getAttribute('aria-checked')).toBe('true')
     expect(q('[data-testid="add-url"]')).not.toBeNull()
     expect(q('[data-testid="add-url-kind"]')!.dataset.linkKind).toBe('empty')
@@ -79,6 +80,68 @@ describe('AddProfileDialog: one entry for links, files and QR codes (R5, R8)', (
     await chooseKind('composite')
     expect(q('[data-testid="add-composite"]')).not.toBeNull()
     expect(q('[data-testid="composite-name-input"]')).not.toBeNull()
+
+    await chooseKind('node')
+    expect(q('[data-testid="add-custom-node-manual"]')).not.toBeNull()
+    expect(q('[data-testid="add-custom-node-entry"]')).not.toBeNull()
+  })
+
+  it('folds optional fields, opens them again while they hold a value and shows one primary button at most', async () => {
+    const { store } = await mountDialog()
+    const primaries = () => [...document.body.querySelectorAll<HTMLElement>('.modal .btn.primary')].map((el) => el.dataset.testid)
+    const fold = (id: string) => q<HTMLDetailsElement>(`[data-testid="${id}"]`)!
+    expect(fold('add-sub-more').open).toBe(false)
+    expect(primaries()).toEqual(['add-submit'])
+    await chooseKind('composite')
+    expect(fold('composite-more').open).toBe(false)
+    expect(primaries()).toEqual(['composite-submit'])
+    await chooseKind('qr')
+    expect(primaries()).toEqual([])
+    await chooseKind('node')
+    expect(primaries()).toEqual([])
+    await chooseKind('file')
+    expect(fold('add-blank-fold').open).toBe(false)
+    expect(primaries()).toEqual([])
+    fold('add-blank-fold').open = true
+    fold('add-blank-fold').dispatchEvent(new Event('toggle'))
+    await flushPromises()
+    expect(primaries()).toEqual(['blank-profile-submit'])
+
+    await chooseKind('url')
+    const alias = q<HTMLInputElement>('[data-testid="add-sub-alias"]')!
+    alias.value = '备用'
+    alias.dispatchEvent(new Event('input', { bubbles: true }))
+    store.adding.value = false
+    await flushPromises()
+    store.adding.value = true
+    await flushPromises()
+    expect(fold('add-sub-more').open).toBe(true)
+  })
+
+  it('opens the node form and the node import on the profiles page', async () => {
+    const { store } = await mountDialog()
+    for (const [entry, opened] of [['manual', 'custom-node-save'], ['entry', 'custom-node-import-input']]) {
+      store.adding.value = true
+      await flushPromises()
+      await chooseKind('node')
+      q(`[data-testid="add-custom-node-${entry}"]`)!.click()
+      await flushPromises()
+      expect(store.adding.value).toBe(false)
+      expect(store.page.value).toBe('profiles')
+      expect(q(`[data-testid="${opened}"]`)).not.toBeNull()
+      q('.modal-head .icon-btn')!.click()
+      await flushPromises()
+      expect(q('[role="dialog"]')).toBeNull()
+    }
+
+    // Reopening after the feature was turned off falls back to the link form.
+    const disabled = store.setCustomNodesFeatureEnabled(false)
+    await settle(400)
+    await disabled
+    store.adding.value = true
+    await flushPromises()
+    expect(q('[data-testid="add-profile-kind"] [data-value="node"]')).toBeNull()
+    expect(q('[data-testid="add-url"]')).not.toBeNull()
   })
 
   it('recognises subscription, install and node links in the same field', async () => {
@@ -221,12 +284,9 @@ describe('AddProfileDialog: one entry for links, files and QR codes (R5, R8)', (
 
   it('keeps flat borderless inset sections inside the modal, scrollable segment width reset, and reduced-motion opt-out (R1)', () => {
     const source = readFileSync(resolve(process.cwd(), 'src/components/AddProfileDialog.vue'), 'utf8')
-    // No nested bordered card inside Modal.
-    expect(source).toMatch(/\.add-card\s*\{[^}]*border:\s*0;/)
-    expect(source).not.toMatch(/\.add-card\s*\{[^}]*border:\s*1px solid/)
-    expect(source).not.toMatch(/\.add-card\s*\{[^}]*box-shadow:/)
-    expect(source).toMatch(/\.add-node-notice\s*\{[^}]*var\(--accent-soft\)/)
-    expect(source).not.toMatch(/\.add-node-notice\s*\{[^}]*border:/)
+    // No nested card inside Modal: fields and rows sit on the dialog itself.
+    expect(source).not.toMatch(/\badd-(card|node-notice)\b/)
+    expect(source).toMatch(/\.add-list-row\s*\{(?![^}]*(?:background:|border:|box-shadow:))/)
     expect(source).toMatch(/\.add-profile\s+:deep\(\.segmented\.scrollable\.block\s+\.segment\)\s*\{[^}]*width:\s*auto/)
     expect(source).toMatch(/@media \(prefers-reduced-motion: reduce\)/)
   })

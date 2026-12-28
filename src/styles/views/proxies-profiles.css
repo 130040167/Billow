@@ -111,34 +111,43 @@
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   grid-template-areas: 'title toolbar actions';
-  gap: var(--space-4);
+  gap: var(--space-2) var(--space-4);
 }
-.profiles .page-head > .min0 { grid-area: title; }
-.profiles .page-head > .head-actions { grid-area: actions; }
-.profiles-nav-row {
+.profiles .page-head.tabbed {
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  grid-template-areas: 'title tabs toolbar actions';
+}
+.profiles .page-head > h1 {
+  grid-area: title;
+}
+.profiles .page-head > .head-actions {
+  grid-area: actions;
+}
+.profiles-toolbar {
   grid-area: toolbar;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-2) var(--space-4);
+  justify-content: flex-end;
+  gap: var(--space-2);
   min-width: 0;
 }
-.profiles-search-wrap {
-  display: flex;
-  flex: 0 1 290px;
-  align-items: center;
-  gap: var(--space-2);
-  max-width: 100%;
-  margin-left: auto;
-}
 .profiles-search {
-  width: 100%;
+  flex: 0 1 290px;
+  min-width: 0;
   height: var(--search-h);
 }
+.profiles-filter-btn.active {
+  color: var(--accent-ink);
+}
+.profiles-note {
+  margin: 0;
+}
 .profiles-tabs {
+  grid-area: tabs;
   display: flex;
   align-items: center;
   gap: var(--space-1);
+  min-width: 0;
 }
 .profiles-tab {
   display: inline-flex;
@@ -163,34 +172,45 @@
   text-decoration-thickness: 2px;
 }
 @container main (max-width: 859px) {
-  .profiles .page-head:has(.profiles-tabs) {
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas: 'title actions' 'toolbar toolbar';
-    row-gap: var(--space-2);
+  .profiles .page-head.tabbed {
+    grid-template-areas: 'title tabs . actions' 'toolbar toolbar toolbar toolbar';
+  }
+  .profiles .page-head.tabbed .profiles-search {
+    flex: 1 1 auto;
   }
 }
 .compact .profiles .page-head {
   grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-areas: 'title actions';
+  grid-template-areas: 'title actions' 'toolbar toolbar';
   gap: var(--space-3);
 }
-.compact .profiles .page-head:has(.profiles-nav-row) {
-  grid-template-areas: 'title actions' 'toolbar toolbar';
+.compact .profiles .page-head:not(:has(.profiles-toolbar)) {
+  row-gap: 0;
 }
-.compact .profiles-nav-row {
-  flex-direction: column;
-  align-items: stretch;
+/* With tabs the page title is for screen readers only: the tabs take its line. */
+.compact .profiles .page-head.tabbed {
+  grid-template-areas: 'tabs actions' 'toolbar toolbar';
 }
-.compact .profiles-search-wrap {
-  flex: auto;
-  width: 100%;
-  margin-left: 0;
+.compact .profiles .page-head .head-actions {
+  flex-wrap: nowrap;
+}
+.compact .profiles-search {
+  flex: 1 1 auto;
+}
+.compact .profiles-filter-btn {
+  min-width: var(--touch-min);
+  height: var(--touch-min);
+  justify-content: center;
+}
+.compact .profiles-tabs {
+  gap: var(--space-4);
 }
 .compact .profiles-tab {
-  flex: 1 1 0;
   height: var(--touch-min);
   min-width: 0;
-  padding-inline: 4px;
+  padding: 0;
+  font-size: var(--type-title-3);
+  white-space: nowrap;
 }
 .profile-grid {
   display: grid;
@@ -207,22 +227,18 @@
   gap: var(--space-3);
 }
 .profile {
-  container-type: inline-size;
   position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
-  gap: var(--space-4);
+  gap: var(--space-3);
   padding: var(--space-5);
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease);
 }
-.profile > .usage {
-  margin-top: auto;
-}
 .compact .profile {
-  gap: var(--space-3);
-  padding: 14px var(--space-4) var(--space-4);
+  gap: var(--space-2);
+  padding: 10px var(--space-4) var(--space-4);
 }
 @media (hover: hover) {
   .profile:hover:not(.current) {
@@ -234,54 +250,73 @@
   outline-offset: 2px;
 }
 .profile.current {
-  border-color: var(--accent-border);
-  background: linear-gradient(100deg, var(--accent-tint), transparent 55%), var(--surface);
   cursor: default;
 }
 .profile.busy {
   opacity: 0.72;
 }
+/* Dragging to reorder: a bar in the gap where the card will land. */
+:is(.profile, .custom-node-card)[draggable='true'] {
+  cursor: grab;
+}
+:is(.profile, .custom-node-card).dragging {
+  opacity: 0.45;
+}
+:is(.profile, .custom-node-card):is(.drop-before, .drop-after)::after {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  width: 4px;
+  border-radius: 2px;
+  background: var(--accent);
+  pointer-events: none;
+}
+:is(.profile, .custom-node-card).drop-before::after {
+  left: calc(var(--space-4) / -2 - 2px);
+}
+:is(.profile, .custom-node-card).drop-after::after {
+  right: calc(var(--space-4) / -2 - 2px);
+}
+:is(.profile, .custom-node-card).drop-stacked::after {
+  inset: auto 0;
+  width: auto;
+  height: 4px;
+}
+:is(.profile, .custom-node-card).drop-stacked.drop-before::after {
+  top: calc(var(--space-4) / -2 - 2px);
+}
+:is(.profile, .custom-node-card).drop-stacked.drop-after::after {
+  bottom: calc(var(--space-4) / -2 - 2px);
+}
+/* Row actions wait for the pointer or the keyboard; screens without hover always show them. */
+.profile-reveal {
+  transition: opacity var(--dur-fast) var(--ease);
+}
+@media not all and (hover: none) {
+  :is(.profile, .custom-node-card):not(:hover, :focus-visible, :has(:focus-visible)) .profile-reveal:not([aria-busy]) {
+    opacity: 0;
+  }
+}
 .profile-switch-hint {
-  display: inline;
-  flex-shrink: 1000;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-size: var(--text-xs);
-  font-weight: 560;
+  flex: none;
+  font-size: var(--type-caption);
+  font-weight: 600;
   color: var(--text-3);
   white-space: nowrap;
 }
-@media (hover: hover) {
-  .profile-switch-hint {
-    font-weight: 620;
-    color: var(--accent-ink);
-    opacity: 0;
-    transition: opacity var(--dur-fast) var(--ease);
-  }
-  .profile:hover .profile-switch-hint,
-  .profile:focus-visible .profile-switch-hint {
-    opacity: 1;
-  }
-}
 .profile-head {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  gap: var(--space-3);
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-2);
   align-items: center;
   min-width: 0;
-}
-.profile-kind {
-  color: var(--text-3);
-}
-.profile.current .profile-kind {
-  color: var(--accent-ink);
 }
 .profile-actions {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  align-self: start;
   gap: 4px;
+  margin: -4px -8px -4px 0;
 }
 .profile-name {
   display: flex;
@@ -297,58 +332,50 @@
   letter-spacing: -0.01em;
   overflow-wrap: anywhere;
 }
-.profile-active-tag {
+.profile-active-tag,
+.profile-status {
   flex: none;
   color: var(--accent-ink);
   font-size: var(--type-caption);
   font-weight: 600;
 }
-.compact .profile-name {
-  display: block;
-}
-.compact .profile-name > span {
-  margin-inline-start: var(--space-2);
-  white-space: nowrap;
+.profile-status {
+  color: var(--text-3);
 }
 .profile-meta {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin-top: 2px;
+  margin: 0;
   color: var(--text-3);
-  font-size: var(--type-footnote);
+  font-size: var(--type-secondary);
 }
-.profile-status {
+/* What went wrong, in the card's own flow: no box inside the box. */
+.profile-notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--poor-ink);
+  overflow-wrap: anywhere;
+}
+.profile-notice.warn {
+  color: var(--fair-ink);
+}
+.profile-notice > .icon,
+.profile-notice > .btn {
   flex: none;
-  font-weight: 580;
 }
-@container (max-width: 287px) {
-  .profile-head {
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: var(--space-2);
-  }
-  .profile-kind {
-    display: none;
-  }
-}
-.compact .profile-head {
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: var(--space-3) var(--space-2);
-}
-.compact .profile-kind {
-  display: none;
+.profile-notice-note {
+  display: block;
+  color: var(--text-2);
 }
 .compact .profile-actions {
-  align-self: start;
   gap: 0;
-  margin-right: -8px;
 }
 .compact .profile-actions .icon-btn {
   width: var(--touch-min);
   height: var(--touch-min);
 }
-.compact .profile-head:has(.profile-status) .profile-switch-hint {
-  display: none;
+.compact .profile-notice > .btn {
+  min-height: var(--touch-min);
 }
 
 .age-input {
@@ -396,40 +423,6 @@
 }
 
 /* ───────────── Custom Nodes & Chain Proxy Workspace ───────────── */
-.custom-nodes-entry {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-  padding: var(--space-3) var(--space-4);
-}
-.custom-nodes-entry h2 {
-  margin: 0;
-  font-size: var(--type-title-3);
-  font-weight: 620;
-}
-.compact .custom-nodes-entry {
-  padding: var(--space-2) var(--space-1);
-}
-.compact .custom-nodes-entry h2 {
-  padding-left: var(--space-4);
-}
-.compact .custom-entry-actions .btn,
-.compact .custom-entry-actions .icon-btn {
-  min-width: var(--touch-min);
-  min-height: var(--touch-min);
-}
-.compact .custom-entry-actions .btn {
-  padding-inline: var(--space-2);
-}
-.custom-entry-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-1);
-  min-width: 0;
-}
 .custom-nodes-workspace {
   display: flex;
   flex-direction: column;
@@ -444,8 +437,7 @@
   padding: 4px 0;
 }
 .custom-workspace-status,
-.custom-filter-bar,
-.custom-filter-chips {
+.custom-filter-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -462,23 +454,9 @@
   color: var(--text);
 }
 .custom-filter-bar {
-  width: max-content;
-  justify-content: flex-end;
+  flex-wrap: nowrap;
   min-width: 0;
   max-width: 100%;
-}
-.custom-filter-chips {
-  gap: var(--space-1);
-  max-width: 100%;
-}
-.custom-filter-chips .chip-btn:not(.active, :hover) {
-  background: transparent;
-}
-.custom-filter-chips .chip-btn {
-  padding-inline: 9px;
-}
-.custom-sort {
-  flex: none;
 }
 .custom-panel-title-row {
   display: flex;
@@ -518,13 +496,6 @@
 }
 .compact .custom-filter-bar {
   width: 100%;
-  justify-content: flex-start;
-}
-.compact .custom-filter-bar:not(:has(.chip-btn)) .custom-node-search {
-  flex-basis: 0;
-}
-.compact .custom-filter-bar:has(.chip-btn) .custom-node-search {
-  flex-basis: 100%;
 }
 .compact .custom-workspace-bar {
   gap: var(--space-2);
@@ -902,10 +873,6 @@
   .custom-login-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     align-items: end;
-  }
-  .custom-entry-actions {
-    width: 100%;
-    justify-content: flex-end;
   }
   .custom-domain-add-row > input,
   .custom-domain-edit-row > input {

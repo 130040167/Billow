@@ -10,7 +10,7 @@ import {
 import ContextMenu from '../components/ContextMenu.vue'
 import CustomNodeEditModal from '../components/CustomNodeEditModal.vue'
 import CustomNodeImportModal from '../components/CustomNodeImportModal.vue'
-import CustomNodesPanel from '../components/CustomNodesPanel.vue'
+import CustomNodesPanel, { dropMark } from '../components/CustomNodesPanel.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
 import QrPreview from '../components/QrPreview.vue'
@@ -22,16 +22,13 @@ import SelectField from '../components/SelectField.vue'
 import SubscriptionUsage from '../components/SubscriptionUsage.vue'
 import Toggle from '../components/Toggle.vue'
 import YamlEditor from '../components/YamlEditor.vue'
-import { formatBytes, formatRelative, hostOf, redactSecretUrl } from '../lib/format'
+import { formatBytes, formatDate, formatRelative, hostOf, redactSecretUrl, usagePercent } from '../lib/format'
 import { t, tr } from '../lib/i18n'
 import { computeLineDiff } from '../lib/lineDiff'
 import { takeProfileEdit, useProfileRecovery } from '../lib/profileRecovery'
 import { encodeQrMatrix, matrixToSvgPath } from '../lib/qrEncode'
 import {
-  canScanNativeQr,
   extractImageFromClipboardData,
-  importQrFromCamera,
-  importQrFromClipboard,
   importQrFromClipboardEvent,
   importQrFromImage,
   type QrImportOutcome,
@@ -66,10 +63,18 @@ const recovery = useProfileRecovery(store)
 
 function recover(profile: ProfileItem) {
   const { action } = recovery.value[profile.id]!
+  if (profile.kind === 'local') return void openYaml(profile, 'content')
+  if (profile.kind === 'composite') return void store.resyncCompositeProfile(profile.id)
   if (action === 'retry') void store.update(profile.id)
   else if (action === 'logs') store.go('logs')
   else if (action === 'override') void openYaml(profile, 'override')
   else openEdit(profile, action === 'key')
+}
+
+function recoveryLabel(profile: ProfileItem) {
+  if (profile.kind === 'local') return tr('编辑配置文件')
+  if (profile.kind === 'composite') return tr('重新合成')
+  return recovery.value[profile.id]!.label
 }
 
 function recoveryTestId(id: string) {
@@ -112,9 +117,34 @@ const profileTypeOptions = computed<{ id: ProfileTypeFilter; label: string; coun
   return options
 })
 
-watch(profileTypeOptions, (options) => {
-  if (!options.some((opt) => opt.id === profileTypeFilter.value)) {
+/** A handful of healthy profiles needs no filter (R4). */
+const showTypeFilter = computed(
+  () => profileTypeOptions.value.length > 2 && (ordered.value.length > 6 || ordered.value.some(isProfileFailed)),
+)
+const typeFilterOpen = ref(false)
+const typeFilterAnchor = ref<HTMLElement | null>(null)
+const typeFilterItems = computed<MenuItem[]>(() => profileTypeOptions.value.map((option) => ({
+  id: option.id,
+  label: option.label,
+  badge: option.count,
+  checked: profileTypeFilter.value === option.id,
+  testId: `profile-filter-${option.id}`,
+})))
+const typeFilterLabel = computed(() =>
+  profileTypeFilter.value === 'all'
+    ? tr('筛选')
+    : profileTypeOptions.value.find((option) => option.id === profileTypeFilter.value)?.label ?? tr('筛选'),
+)
+
+function selectTypeFilter(item: MenuItem) {
+  typeFilterOpen.value = false
+  profileTypeFilter.value = item.id as ProfileTypeFilter
+}
+
+watch([profileTypeOptions, showTypeFilter], ([options, visible]) => {
+  if (!visible || !options.some((opt) => opt.id === profileTypeFilter.value)) {
     profileTypeFilter.value = 'all'
+    typeFilterOpen.value = false
   }
 })
 
@@ -136,6 +166,8 @@ const canReorderProfiles = computed(
 )
 const draggingProfileId = ref<string | null>(null)
 const dragOverProfileId = ref<string | null>(null)
+/** Which edge of the card under the pointer the dragged one lands on. */
+const dropClass = ref('')
 
 const overrideLibraryOpen = ref(false)
 const overrideLibraryProfileId = ref<string | null>(null)
@@ -179,25 +211,12 @@ function boundOverrideCount(profile: ProfileItem): number {
   return ids.filter((id) => valid.has(id)).length
 }
 
-function profileOverrideCount(profile: ProfileItem): number {
-  return (profile.override_text.trim() ? 1 : 0) + boundOverrideCount(profile)
-}
-
 function profileVisualRuleCount(profile: ProfileItem): number {
   return store.visualRules.value.rules.filter(
     (rule) =>
       rule.enabled &&
       (rule.scope.kind === 'global' || (rule.scope.kind === 'profile' && rule.scope.profile_id === profile.id)),
   ).length
-}
-
-function openProfileOverrides(profile: ProfileItem) {
-  const bound = boundOverrideCount(profile)
-  if (bound > 0 && !profile.override_text.trim()) {
-    openOverrideLibrary(profile.id)
-  } else {
-    void openYaml(profile, 'override')
-  }
 }
 
 function profileUpdatedLabel(profile: ProfileItem): string {
@@ -207,11 +226,6 @@ function profileUpdatedLabel(profile: ProfileItem): string {
       : tr('尚未更新')
   }
   return tr('更新于 {0}', { 0: formatRelative(profile.updated_ms ?? profile.last_success_ms) })
-}
-
-function profileAutoUpdateLabel(profile: ProfileItem): string {
-  if (profile.kind !== 'subscription') return ''
-  return profile.interval_hours > 0 ? intervalText(profile.interval_hours) : tr('手动更新')
 }
 
 async function moveProfile(index: number, delta: -1 | 1) {
@@ -243,6 +257,7 @@ function onProfileDragOver(event: DragEvent, targetId: string) {
   event.preventDefault()
   event.stopPropagation()
   dragOverProfileId.value = targetId
+  dropClass.value = dropMark(event, snap.value.profiles.map((item) => item.id), draggingProfileId.value, targetId)
 }
 
 async function onProfileDrop(event: DragEvent, targetId: string) {
@@ -277,8 +292,6 @@ const qrError = ref<string | null>(null)
 const pageDragging = ref(false)
 const moreMenuOpen = ref(false)
 const qrBusy = ref(false)
-const qrFileInput = ref<HTMLInputElement | null>(null)
-const showClipboardScan = computed(() => !store.isAndroid.value && !store.isIos.value)
 
 /** Everything that waits for the user behind ···; each one is also marked on its own entry. */
 const profilesAttentionCount = computed(
@@ -293,6 +306,17 @@ const profilesMoreLabel = computed(() => {
 const profilesMoreItems = computed<MenuItem[]>(() => {
   void moreMenuOpen.value
   const items: MenuItem[] = []
+  // Phones keep only 添加 and ··· in the header.
+  if (props.compact && subscriptions.value > 0) {
+    items.push({
+      id: 'update-all',
+      label: updateAllLabel.value,
+      icon: 'refresh',
+      disabled: Boolean(store.busy.refreshAll),
+      reason: '',
+      testId: 'update-all-profiles',
+    })
+  }
   const hasRetry = failedSubscriptionIds.value.length > 0 && !store.busy.refreshAll
   if (hasRetry) {
     items.push({
@@ -316,7 +340,7 @@ const profilesMoreItems = computed<MenuItem[]>(() => {
             ? enabledOverrideLibraryCount.value
             : undefined,
       warn: overrideLibraryAttentionCount.value > 0,
-      divider: hasRetry,
+      divider: items.length > 0,
       testId: 'open-override-library',
     },
     {
@@ -338,42 +362,7 @@ const profilesMoreItems = computed<MenuItem[]>(() => {
       icon: 'clock',
       testId: 'open-snapshots',
     },
-    {
-      id: 'create-composite',
-      label: tr('创建组合配置'),
-      icon: 'plus',
-      divider: true,
-      testId: 'open-create-composite',
-    },
   )
-  const hasCamera = canScanNativeQr() || store.isAndroid.value || store.isIos.value
-  if (hasCamera) {
-    items.push({
-      id: 'camera',
-      label: tr('相机扫码'),
-      icon: 'locate',
-      disabled: qrBusy.value,
-      divider: true,
-      testId: 'profiles-qr-camera',
-    })
-  }
-  items.push({
-    id: 'image',
-    label: tr('从图片识别'),
-    icon: 'grid',
-    disabled: qrBusy.value,
-    divider: !hasCamera,
-    testId: 'profiles-qr-image',
-  })
-  if (showClipboardScan.value) {
-    items.push({
-      id: 'clipboard',
-      label: tr('从剪贴板识别二维码'),
-      icon: 'clipboard',
-      disabled: qrBusy.value,
-      testId: 'profiles-qr-clipboard',
-    })
-  }
   return items
 })
 
@@ -425,23 +414,22 @@ function profileSubtitle(profile: ProfileItem): string {
   return tr('远程订阅')
 }
 
-/** Keep updates beside the source. Expiry stays visible next to the quota during a refresh. */
+/** Progress sits beside the name; failures are named with their reason further down. */
 function profileStatus(profile: ProfileItem) {
-  const update = store.profileUpdates[profile.id]?.state
-  if (store.busy[`update:${profile.id}`] || update === 'updating') return { id: 'updating', label: tr('更新中') }
-  if (recovery.value[profile.id]?.reason) return { id: 'failed', label: tr('更新失败') }
-  if (profile.override_error) return { id: 'override', label: tr('覆写有误') }
-  if (update === 'success') return { id: 'success', label: tr('已更新') }
+  const update = store.profileUpdates[profile.id]
+  if (
+    store.busy[`update:${profile.id}`] ||
+    store.busy[`composite:resync:${profile.id}`] ||
+    update?.state === 'updating'
+  ) return { id: 'updating', label: tr('更新中') }
+  const fresh = update?.state === 'success' && Date.now() - (update.attemptedMs ?? 0) < 60_000
+  if (fresh && !recovery.value[profile.id]?.reason && !profile.override_error) return { id: 'success', label: tr('已更新') }
   return null
 }
 const profileRows = computed(() => filteredProfiles.value.map((profile) => ({
   profile,
-  source: profileSubtitle(profile),
   status: profileStatus(profile),
   updatedLabel: profileUpdatedLabel(profile),
-  autoUpdateLabel: profileAutoUpdateLabel(profile),
-  overrideCount: profileOverrideCount(profile),
-  visualRuleCount: profileVisualRuleCount(profile),
 })))
 
 function openCustomImport(initial = '') {
@@ -489,7 +477,10 @@ async function importLocalFile(file: File | undefined) {
 }
 
 function onPageDragOver(event: DragEvent) {
-  if (isReorderDrag(event)) return
+  if (isReorderDrag(event)) {
+    dragOverProfileId.value = null
+    return
+  }
   event.preventDefault()
   pageDragging.value = true
 }
@@ -514,18 +505,14 @@ function onPageDrop(event: DragEvent) {
   void importLocalFile(file)
 }
 
+/** Pictures dropped or pasted on the page; scanning itself lives in 添加. */
 function formatQrOutcomeError(outcome: Exclude<QrImportOutcome, { status: 'ok' }>): string | null {
   switch (outcome.status) {
     case 'cancelled':
       return null
     case 'denied':
-      return outcome.source === 'camera'
-        ? tr('未获得相机权限，请在系统设置中允许访问相机，或改为从图片识别')
-        : tr('无法读取剪贴板图片，请直接粘贴截图或选择本地图片')
     case 'unavailable':
-      return outcome.source === 'camera'
-        ? tr('当前设备不支持相机扫码，请改为从图片识别')
-        : tr('无法读取剪贴板图片，请直接粘贴截图或选择本地图片')
+      return tr('无法读取剪贴板图片，请直接粘贴截图或选择本地图片')
     case 'not_found':
       if (outcome.source === 'clipboard') {
         return store.isMac.value
@@ -571,41 +558,12 @@ async function handleQrOutcome(outcome: QrImportOutcome) {
   }
 }
 
-async function scanQrCamera() {
-  if (qrBusy.value) return
-  qrBusy.value = true
-  qrError.value = null
-  try {
-    await handleQrOutcome(await importQrFromCamera())
-  } finally {
-    qrBusy.value = false
-  }
-}
-
 async function scanQrImageFile(file: File) {
   if (qrBusy.value) return
   qrBusy.value = true
   qrError.value = null
   try {
     await handleQrOutcome(await importQrFromImage(file))
-  } finally {
-    qrBusy.value = false
-  }
-}
-
-function onQrFileChange(event: Event) {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
-  if (file) void scanQrImageFile(file)
-}
-
-async function scanQrClipboard() {
-  if (qrBusy.value) return
-  qrBusy.value = true
-  qrError.value = null
-  try {
-    await handleQrOutcome(await importQrFromClipboard())
   } finally {
     qrBusy.value = false
   }
@@ -618,10 +576,6 @@ function onProfilesMoreSelect(item: MenuItem) {
   else if (item.id === 'override-library') openOverrideLibrary()
   else if (item.id === 'visual-rules') openVisualRules()
   else if (item.id === 'snapshots') openSnapshots()
-  else if (item.id === 'create-composite') openCompositeEditor(null)
-  else if (item.id === 'camera') void scanQrCamera()
-  else if (item.id === 'image') qrFileInput.value?.click()
-  else if (item.id === 'clipboard') void scanQrClipboard()
 }
 
 // One-shot clipboard import detection (R3): runs once on mount, zero polling, silent on error.
@@ -773,6 +727,7 @@ const compositeForm = reactive<{
   autoResync: true,
 })
 const compositeModalError = ref<string | null>(null)
+const compositeMoreOpen = ref(false)
 
 const compositeMemberCandidates = computed(() =>
   snap.value.profiles.filter((item) => item.kind !== 'composite' && item.id !== compositeEditingId.value),
@@ -810,6 +765,11 @@ function openCompositeEditor(profile: ProfileItem | null) {
     compositeForm.autoResync = true
     compositeMissingMembers.value = []
   }
+  // Options that already differ from the defaults stay in sight.
+  compositeMoreOpen.value = Boolean(
+    compositeForm.includeKeywords || compositeForm.excludeKeywords ||
+    compositeForm.dedup !== 'prefix_source' || !compositeForm.autoResync,
+  )
   compositeModalOpen.value = true
 }
 
@@ -905,7 +865,6 @@ function hasOpenModal(): boolean {
     overrideLibraryOpen.value ||
     visualRulesOpen.value ||
     snapshotsOpen.value ||
-    dismissCustomNodesOpen.value ||
     discardOpen.value ||
     editDiscardOpen.value ||
     Boolean(languageSwitch.value)
@@ -946,23 +905,28 @@ function intervalText(hours: number): string {
   return hours % 24 === 0 ? tr('每 {0} 天', { 0: hours / 24 }) : tr('每 {0} 小时', { 0: hours })
 }
 
-/** What the card leaves out: update history, size, schedule and what is applied on top (R4). */
+/** What the card leaves out: source, update history, size, schedule and what is applied on top (R4). */
 function profileInfo(profile: ProfileItem): MenuInfo[] {
-  const info: MenuInfo[] = []
+  const info: MenuInfo[] = [{ id: 'source', text: tr('来源：{0}', { 0: profileSubtitle(profile) }) }]
   if (profile.kind === 'subscription') {
-    const { success, attempt } = recovery.value[profile.id]!
-    info.push({ id: 'success', text: success }, { id: 'attempt', text: attempt })
+    const { success, attempt, reason } = recovery.value[profile.id]!
+    info.push({ id: 'success', text: success })
+    if (reason) info.push({ id: 'attempt', text: attempt })
     if (profile.total != null && profile.used != null && profile.total > 0) {
       info.push({ id: 'remaining', text: tr('剩余 {0}', { 0: formatBytes(Math.max(0, profile.total - profile.used)) }) })
     }
   } else {
     info.push({ id: 'success', text: tr('更新于 {0}', { 0: formatRelative(profile.updated_ms ?? profile.last_success_ms) }) })
   }
+  // A low quota takes the place of a distant expiry on the card.
+  if (profile.expire && (usagePercent(profile.used, profile.total) ?? 0) >= 85) info.push({ id: 'expiry', text: tr('{0} 到期', { 0: formatDate(profile.expire) }) })
   if (profile.proxy_count) info.push({ id: 'nodes', text: tr('节点数：{0}', { 0: profile.proxy_count }) })
   if (profile.kind === 'subscription') info.push({ id: 'interval', text: tr('自动更新：{0}', { 0: intervalText(profile.interval_hours) }) })
   if (profile.override_text.trim()) info.push({ id: 'override', text: tr('已设置本配置覆写') })
   const bound = boundOverrideCount(profile)
   if (bound > 0) info.push({ id: 'override-library', text: tr('关联覆写库：{0} 条', { 0: bound }) })
+  const rules = profileVisualRuleCount(profile)
+  if (rules > 0) info.push({ id: 'rules', text: tr('生效分流规则：{0} 条', { 0: rules }) })
   if (profile.age_recipients.length) info.push({ id: 'age', text: tr('订阅内容使用 age 私钥解密') })
   if (profile.current && overlayActiveCount.value > 0) {
     info.push({ id: 'overlay', text: tr('已叠加 {0} 个自建节点到当前订阅', { 0: overlayActiveCount.value }) })
@@ -974,25 +938,33 @@ function menuItems(profile: ProfileItem): MenuItem[] {
   const items: MenuItem[] = []
   // Card clicks are pointer-only; the menu gives keyboard and screen-reader users the same switch.
   if (!profile.current) items.push({ id: 'enable', get label() { return tr('启用此配置') }, icon: 'check' })
+  if (profile.kind === 'subscription') {
+    items.push({
+      id: 'update',
+      get label() { return tr('更新订阅') },
+      icon: 'refresh',
+      disabled: Boolean(store.busy[`update:${profile.id}`]),
+      testId: `update-profile-${profile.id}`,
+    })
+  } else if (profile.kind === 'composite') {
+    items.push({
+      id: 'resync-composite',
+      get label() { return tr('重新合成') },
+      icon: 'refresh',
+      disabled: Boolean(store.busy[`composite:resync:${profile.id}`]),
+      testId: `menu-resync-composite-${profile.id}`,
+    })
+  }
 
   // Group 1: Edit & Config
   const editGroupStart = items.length
   if (profile.kind === 'composite') {
-    items.push(
-      {
-        id: 'edit-composite',
-        get label() { return tr('编辑组合源') },
-        icon: 'layers',
-        testId: `edit-composite-${profile.id}`,
-      },
-      {
-        id: 'resync-composite',
-        get label() { return tr('重新合成') },
-        icon: 'refresh',
-        disabled: Boolean(store.busy[`composite:resync:${profile.id}`]),
-        testId: `menu-resync-composite-${profile.id}`,
-      },
-    )
+    items.push({
+      id: 'edit-composite',
+      get label() { return tr('编辑组合源') },
+      icon: 'layers',
+      testId: `edit-composite-${profile.id}`,
+    })
   }
   items.push(
     { id: 'edit', get label() { return tr('编辑信息') }, icon: 'edit' },
@@ -1098,6 +1070,7 @@ function menuItems(profile: ProfileItem): MenuItem[] {
 function selectMenuItem(profile: ProfileItem, item: MenuItem) {
   menuFor.value = null
   if (item.id === 'enable') activate(profile)
+  else if (item.id === 'update') void store.update(profile.id)
   else if (item.id === 'edit-composite') openCompositeEditor(profile)
   else if (item.id === 'resync-composite') void store.resyncCompositeProfile(profile.id)
   else if (item.id === 'edit') openEdit(profile)
@@ -1176,7 +1149,6 @@ const ageFocus = ref(false)
 const advancedOpen = ref(false)
 const savingEdit = ref(false)
 const editDiscardOpen = ref(false)
-const dismissCustomNodesOpen = ref(false)
 const saveAttemptFailed = ref(false)
 const fieldErrors = reactive<Partial<Record<EditFieldKey, string>>>({})
 const savedFields = reactive<Partial<Record<EditFieldKey, boolean>>>({})
@@ -1377,11 +1349,6 @@ function requestEditClose() {
     return
   }
   closeEdit()
-}
-
-function confirmDismissCustomNodes() {
-  dismissCustomNodesOpen.value = false
-  void store.setCustomNodesFeatureEnabled(false)
 }
 
 function changeAgeKey() {
@@ -2097,126 +2064,118 @@ watch(
         <span>{{ tr('释放即可导入 YAML 配置文件') }}</span>
       </div>
     </Teleport>
-    <header class="page-head">
-      <div class="min0">
-        <h1>{{ tr('配置') }}</h1>
-        <p v-if="activeTab === 'profiles' && !profilesEmpty && !store.current.value" class="muted small">
-          {{ store.customProfileActive.value ? t('customNodes.standaloneActive') : tr('同一时间启用一份') }}
-        </p>
+    <header class="page-head" :class="{ tabbed: showCustomTabs }">
+      <h1 :class="{ 'sr-only': compact && showCustomTabs }">{{ tr('配置') }}</h1>
+      <div
+        v-if="showCustomTabs"
+        class="profiles-tabs"
+        role="tablist"
+        :aria-label="tr('配置视图切换')"
+        data-testid="profiles-tabs"
+      >
+        <button
+          type="button"
+          role="tab"
+          class="profiles-tab"
+          :class="{ active: activeTab === 'profiles' }"
+          :aria-selected="activeTab === 'profiles'"
+          data-testid="profiles-tab-subscriptions"
+          @click="activeTab = 'profiles'"
+        >
+          <span>{{ tr('订阅配置') }}</span>
+          <span class="sr-only">{{ snap.profiles.length }} {{ tr('份配置') }}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="profiles-tab"
+          :class="{ active: activeTab === 'custom' }"
+          :aria-selected="activeTab === 'custom'"
+          data-testid="profiles-tab-custom"
+          @click="activeTab = 'custom'"
+        >
+          <span>{{ tr('自建节点') }}</span>
+          <span class="sr-only">{{ tr('{0} 个节点', { 0: store.customNodes.value.nodes.length }) }}</span>
+        </button>
       </div>
       <div
-        v-if="showCustomTabs || (activeTab === 'profiles' && (snap.profiles.length > 1 || profileQuery))"
-        class="profiles-nav-row"
+        v-if="activeTab === 'profiles' && (snap.profiles.length > 1 || profileQuery)"
+        class="profiles-toolbar"
         data-testid="profiles-toolbar"
       >
-        <div
-          v-if="showCustomTabs"
-          class="profiles-tabs"
-          role="tablist"
-          :aria-label="tr('配置视图切换')"
-          data-testid="profiles-tabs"
-        >
-          <button
-            type="button"
-            role="tab"
-            class="profiles-tab"
-            :class="{ active: activeTab === 'profiles' }"
-            :aria-selected="activeTab === 'profiles'"
-            data-testid="profiles-tab-subscriptions"
-            @click="activeTab = 'profiles'"
+        <div class="search profiles-search">
+          <Icon name="search" :size="15" />
+          <input
+            v-model="profileQuery"
+            type="search"
+            :aria-label="tr('筛选配置名称或域名')"
+            :placeholder="tr('名称或域名')"
+            data-testid="profile-search"
+            data-page-search
+          />
+          <span
+            v-if="(profileNeedle || profileTypeFilter !== 'all') && filteredProfiles.length > 0"
+            class="page-toolbar-count"
+            data-testid="profile-match-count"
+            aria-live="polite"
           >
-            <span>{{ tr('订阅配置') }}</span>
-            <span class="sr-only">{{ snap.profiles.length }} {{ tr('份配置') }}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="profiles-tab"
-            :class="{ active: activeTab === 'custom' }"
-            :aria-selected="activeTab === 'custom'"
-            data-testid="profiles-tab-custom"
-            @click="activeTab = 'custom'"
-          >
-            <span>{{ tr('自建节点') }}</span>
-            <span class="sr-only">{{ tr('{0} 个节点', { 0: store.customNodes.value.nodes.length }) }}</span>
-          </button>
-        </div>
-
-        <div
-          v-if="activeTab === 'profiles' && (snap.profiles.length > 1 || profileQuery)"
-          class="profiles-search-wrap"
-        >
-          <div class="search profiles-search">
-            <Icon name="search" :size="15" />
-            <input
-              v-model="profileQuery"
-              type="search"
-              :aria-label="tr('筛选配置名称或域名')"
-              :placeholder="tr('筛选配置名称或域名')"
-              data-testid="profile-search"
-              data-page-search
-            />
-            <kbd v-if="!compact && !profileQuery" class="search-kbd" aria-hidden="true">/</kbd>
-            <button
-              v-if="profileQuery"
-              type="button"
-              class="icon-btn sm"
-              :aria-label="tr('清空筛选')"
-              data-testid="clear-profile-search"
-              @click="profileQuery = ''"
-            >
-              <Icon name="x" :size="14" />
-            </button>
-          </div>
-          <span v-if="(profileNeedle || profileTypeFilter !== 'all') && filteredProfiles.length > 0" class="toolbar-count small" data-testid="profile-match-count" aria-live="polite">
-            {{ tr('匹配 {0} / {1}', { 0: filteredProfiles.length, 1: ordered.length }) }}
+            <span class="sr-only">{{ tr('匹配 {0} / {1}', { 0: filteredProfiles.length, 1: ordered.length }) }}</span>
+            <span aria-hidden="true">{{ filteredProfiles.length }} / {{ ordered.length }}</span>
           </span>
-        </div>
-
-        <div
-          v-if="activeTab === 'profiles' && profileTypeOptions.length > 2"
-          class="profiles-type-filter"
-          role="group"
-          :aria-label="tr('按类型筛选')"
-          data-testid="profile-type-filter"
-        >
           <button
-            v-for="opt in profileTypeOptions"
-            :key="opt.id"
+            v-if="profileQuery"
             type="button"
-            class="chip-btn"
-            :class="{ active: profileTypeFilter === opt.id, 'is-warn': opt.id === 'failed' }"
-            :aria-pressed="profileTypeFilter === opt.id"
-            :data-testid="`profile-filter-${opt.id}`"
-            @click="profileTypeFilter = opt.id"
+            class="icon-btn sm"
+            :aria-label="tr('清空筛选')"
+            data-testid="clear-profile-search"
+            @click="profileQuery = ''"
           >
-            <span>{{ opt.label }}</span>
-            <span v-if="opt.id !== 'all'" class="mono profiles-filter-count">{{ opt.count }}</span>
+            <Icon name="x" :size="14" />
           </button>
+        </div>
+        <div v-if="showTypeFilter" ref="typeFilterAnchor" class="menu-anchor" @keydown.esc.stop.prevent="typeFilterOpen = false">
+          <button
+            type="button"
+            class="btn ghost sm profiles-filter-btn"
+            :class="{ active: profileTypeFilter !== 'all' }"
+            :title="tr('按类型筛选')"
+            :aria-label="`${tr('按类型筛选')} · ${profileTypeOptions.find((option) => option.id === profileTypeFilter)?.label}`"
+            aria-haspopup="menu"
+            :aria-expanded="typeFilterOpen"
+            data-testid="profile-type-filter"
+            @click="typeFilterOpen = !typeFilterOpen"
+          >
+            <Icon name="sliders" :size="compact ? 18 : 15" />
+            <template v-if="!compact || profileTypeFilter !== 'all'">{{ typeFilterLabel }}</template>
+          </button>
+          <Menu
+            :open="typeFilterOpen"
+            :items="typeFilterItems"
+            :label="tr('按类型筛选')"
+            :anchor="typeFilterAnchor"
+            @select="selectTypeFilter"
+            @close="typeFilterOpen = false"
+          />
         </div>
       </div>
       <div v-if="activeTab === 'profiles'" class="head-actions">
         <button
-          v-if="subscriptions > 0"
+          v-if="subscriptions > 0 && !compact"
           type="button"
           class="btn ghost sm"
-          :class="{ 'profiles-icon-action': compact }"
           :disabled="Boolean(store.busy.refreshAll)"
           :aria-busy="Boolean(store.busy.refreshAll) || undefined"
-          :title="updateAllLabel"
-          :aria-label="updateAllLabel"
           data-testid="update-all-profiles"
           @click="store.refreshAll()"
         >
           <span v-if="store.busy.refreshAll" class="spinner xs" aria-hidden="true" />
           <Icon v-else name="refresh" :size="14" />
-          <template v-if="!compact">{{ updateAllLabel }}</template>
+          {{ updateAllLabel }}
         </button>
         <div class="menu-anchor" @keydown.esc.stop.prevent="moreMenuOpen = false">
           <button
             type="button"
             class="btn ghost sm menu-trigger profiles-more-btn"
-            :class="{ 'has-warn': profilesAttentionCount > 0 }"
             :title="profilesMoreLabel"
             :aria-label="profilesMoreLabel"
             :aria-busy="qrBusy || undefined"
@@ -2226,7 +2185,7 @@ watch(
             @click="moreMenuOpen = !moreMenuOpen"
           >
             <span v-if="qrBusy" class="spinner xs" aria-hidden="true" />
-            <Icon v-else name="more" :size="15" />
+            <Icon v-else name="more" :size="compact ? 18 : 15" />
             <span
               v-if="profilesAttentionCount > 0"
               class="menu-trigger-badge mono warn"
@@ -2241,14 +2200,6 @@ watch(
             @select="onProfilesMoreSelect"
             @close="moreMenuOpen = false"
           />
-          <input
-            ref="qrFileInput"
-            type="file"
-            accept="image/*"
-            hidden
-            data-testid="profiles-qr-file"
-            @change="onQrFileChange"
-          />
         </div>
         <button
           v-if="!profilesEmpty"
@@ -2260,11 +2211,14 @@ watch(
           :aria-label="compact ? tr('添加') : undefined"
           @click="store.adding.value = true"
         >
-          <Icon name="plus" :size="15" /><template v-if="!compact"> {{ tr('添加') }} </template>
+          <Icon name="plus" :size="compact ? 18 : 15" /><template v-if="!compact"> {{ tr('添加') }} </template>
         </button>
       </div>
       <div v-else ref="customActions" class="head-actions" />
     </header>
+    <p v-if="activeTab === 'profiles' && !profilesEmpty && !store.current.value" class="muted small profiles-note">
+      {{ store.customProfileActive.value ? t('customNodes.standaloneActive') : tr('同一时间启用一份') }}
+    </p>
 
     <template v-if="activeTab === 'profiles'">
 
@@ -2453,15 +2407,17 @@ watch(
 
     <div v-else-if="filteredProfiles.length" class="profile-grid" :class="{ single: filteredProfiles.length === 1 }">
       <article
-        v-for="{ profile, source, status, updatedLabel, autoUpdateLabel, overrideCount, visualRuleCount } in profileRows"
+        v-for="{ profile, status, updatedLabel } in profileRows"
         :key="profile.id"
         class="card profile"
-        :class="{
-          current: profile.current,
-          failed: recovery[profile.id]?.reason || profile.override_error,
-          busy: store.busy[`enable:${profile.id}`],
-          'drag-over': dragOverProfileId === profile.id,
-        }"
+        :class="[
+          {
+            current: profile.current,
+            busy: store.busy[`enable:${profile.id}`],
+            dragging: draggingProfileId === profile.id,
+          },
+          dragOverProfileId === profile.id ? dropClass : '',
+        ]"
         :draggable="canReorderProfiles"
         :data-profile="profile.id"
         :aria-labelledby="'profile-name-' + profile.id"
@@ -2477,45 +2433,31 @@ watch(
         @dragend="onProfileDragEnd"
       >
         <header class="profile-head">
-          <Icon
-            class="profile-kind"
-            :name="profile.kind === 'composite' ? 'layers' : profile.kind === 'local' ? 'file' : 'link'"
-            :size="19"
-            aria-hidden="true"
-          />
-          <div class="profile-identity min0">
-            <div class="profile-name">
-              <strong :id="'profile-name-' + profile.id" :title="profile.name">{{ profile.name }}</strong>
-              <span v-if="profile.current" class="profile-active-tag">{{ tr('使用中') }}</span>
-              <span v-else-if="store.busy[`enable:${profile.id}`]" role="status">
-                <span class="spinner xs" aria-hidden="true" />
-                <span class="sr-only">{{ tr('正在启用') }}</span>
-              </span>
-              <span v-else class="profile-switch-hint" data-testid="profile-switch-hint" aria-hidden="true">{{ tr('启用') }}</span>
-            </div>
-            <div class="profile-meta">
-              <span class="profile-source ellipsis" :title="source" data-testid="profile-source">{{ source }}</span>
-              <span
-                v-if="status"
-                class="profile-status"
-                :class="{
-                  'text-error': status.id === 'failed' || status.id === 'override',
-                  'text-ok': status.id === 'success',
-                }"
-                :data-status="status.id"
-                :data-update-state="status.id === 'updating' || status.id === 'success' ? status.id : undefined"
-                aria-live="polite"
-                data-testid="profile-status"
-              >{{ status.label }}</span>
-            </div>
+          <div class="profile-name">
+            <strong :id="'profile-name-' + profile.id" :title="profile.name">{{ profile.name }}</strong>
+            <span v-if="profile.current" class="profile-active-tag">{{ tr('使用中') }}</span>
+            <span v-else-if="store.busy[`enable:${profile.id}`]" role="status">
+              <span class="spinner xs" aria-hidden="true" />
+              <span class="sr-only">{{ tr('正在启用') }}</span>
+            </span>
+            <span v-else-if="!compact && !status" class="profile-switch-hint profile-reveal" data-testid="profile-switch-hint" aria-hidden="true">{{ tr('启用') }}</span>
+            <span
+              v-if="status"
+              class="profile-status"
+              :data-status="status.id"
+              :data-update-state="status.id"
+              aria-live="polite"
+              data-testid="profile-status"
+            >{{ status.label }}</span>
           </div>
           <div class="profile-actions">
+            <!-- Phones update from the card menu. -->
             <button
-              v-if="profile.kind === 'subscription'"
+              v-if="profile.kind === 'subscription' && !compact"
               type="button"
-              class="icon-btn"
-              :title="store.busy[`update:${profile.id}`] ? tr('更新中') : tr('更新订阅')"
-              :aria-label="store.busy[`update:${profile.id}`] ? tr('更新中') : tr('更新订阅')"
+              class="icon-btn profile-reveal"
+              :title="tr('更新订阅')"
+              :aria-label="tr('更新订阅')"
               :aria-describedby="'profile-name-' + profile.id"
               :aria-busy="store.busy[`update:${profile.id}`] || undefined"
               :disabled="store.busy[`update:${profile.id}`]"
@@ -2525,10 +2467,10 @@ watch(
               <Icon v-else name="refresh" />
             </button>
             <button
-              v-else-if="profile.kind === 'composite'"
+              v-else-if="profile.kind === 'composite' && !compact"
               type="button"
-              class="icon-btn"
-              :title="store.busy[`composite:resync:${profile.id}`] ? tr('更新中') : tr('重新合成')"
+              class="icon-btn profile-reveal"
+              :title="tr('重新合成')"
               :aria-label="tr('重新合成')"
               :aria-describedby="'profile-name-' + profile.id"
               :aria-busy="store.busy[`composite:resync:${profile.id}`] || undefined"
@@ -2563,31 +2505,14 @@ watch(
             </div>
           </div>
         </header>
-        <SubscriptionUsage :profile="profile" />
-
-        <div class="profile-facts small muted" data-testid="profile-facts">
-          <span class="profile-fact mono" data-testid="profile-fact-nodes">{{ tr('{0} 节点', { 0: profile.proxy_count }) }}</span>
-          <span class="profile-fact" data-testid="profile-fact-updated">{{ updatedLabel }}</span>
-          <span v-if="autoUpdateLabel" class="profile-fact" data-testid="profile-fact-interval">{{ autoUpdateLabel }}</span>
-          <button
-            v-if="overrideCount > 0"
-            type="button"
-            class="profile-fact-link"
-            data-testid="profile-fact-overrides"
-            @click.stop="openProfileOverrides(profile)"
-          >{{ tr('覆写 {0}', { 0: overrideCount }) }}</button>
-          <button
-            v-if="visualRuleCount > 0"
-            type="button"
-            class="profile-fact-link"
-            data-testid="profile-fact-rules"
-            @click.stop="openVisualRules(profile.id)"
-          >{{ tr('规则 {0}', { 0: visualRuleCount }) }}</button>
-        </div>
+        <SubscriptionUsage v-if="profile.expire || (profile.total ?? 0) > 0" :profile="profile" quota-notice>
+          <span data-testid="profile-updated">{{ updatedLabel }}</span>
+        </SubscriptionUsage>
+        <p v-else class="profile-meta" data-testid="profile-updated">{{ updatedLabel }}</p>
 
         <p
           v-if="profile.kind === 'composite' && profile.composite?.missing_members?.length"
-          class="banner warn small profile-composite-warning"
+          class="small profile-notice warn"
           role="status"
           data-testid="composite-missing-members"
         >
@@ -2602,29 +2527,33 @@ watch(
         </p>
         <p
           v-if="recovery[profile.id]?.reason && store.profileUpdates[profile.id]?.state !== 'updating'"
-          class="field-error small profile-inline-error"
+          class="small profile-notice"
           :data-update-state="store.profileUpdates[profile.id]?.state === 'failure' ? 'failure' : undefined"
           role="alert"
         >
           <Icon name="alert" :size="13" />
           <span class="grow min0">
+            <strong v-if="profile.kind === 'subscription'" data-testid="profile-status" data-status="failed">{{ tr('更新失败') }}</strong>
             {{ tr(recovery[profile.id]!.reason!) }}
-            <strong v-if="profile.kind === 'subscription'">{{ recovery[profile.id]!.version }}</strong>
+            <span v-if="profile.kind === 'subscription'" class="profile-notice-note">{{ recovery[profile.id]!.version }}</span>
           </span>
           <button
-            v-if="profile.kind === 'subscription' && !(profile.override_error && recovery[profile.id]?.action === 'override')"
+            v-if="!(profile.override_error && recovery[profile.id]?.action === 'override')"
             type="button"
             class="btn ghost sm"
             :data-testid="recoveryTestId(profile.id)"
             :disabled="store.busy[`update:${profile.id}`]"
             @click.stop="recover(profile)"
           >
-            {{ recovery[profile.id]!.label }}
+            {{ recoveryLabel(profile) }}
           </button>
         </p>
-        <p v-if="profile.override_error" class="field-error small profile-inline-error">
+        <p v-if="profile.override_error" class="small profile-notice" role="alert">
           <Icon name="alert" :size="13" />
-          <span class="grow min0">{{ profile.override_error }}</span>
+          <span class="grow min0">
+            <strong data-status="override">{{ tr('覆写有误') }}</strong>
+            {{ profile.override_error }}
+          </span>
           <button
             type="button"
             class="btn ghost sm"
@@ -2635,41 +2564,6 @@ watch(
       </article>
     </div>
 
-      <section
-        v-if="store.customNodesVisible.value && !store.hasCustomNodes.value && !store.customProfileActive.value"
-        class="card custom-nodes-entry"
-        data-testid="custom-nodes-entry"
-      >
-        <h2 :title="t('customNodes.subtitle')">{{ tr('自建节点') }}</h2>
-        <div class="custom-entry-actions">
-          <button
-            type="button"
-            class="btn ghost sm"
-            data-testid="add-custom-node-manual"
-            @click="openCustomAdd"
-          >
-            <Icon name="plus" :size="14" /> {{ tr('手动添加') }}
-          </button>
-          <button
-            type="button"
-            class="btn ghost sm"
-            data-testid="add-custom-node-entry"
-            @click="openCustomImport()"
-          >
-            <Icon name="link" :size="14" /> {{ t('customNodes.import') }}
-          </button>
-          <button
-            type="button"
-            class="icon-btn sm"
-            :title="tr('关闭自建节点')"
-            :aria-label="tr('关闭自建节点')"
-            data-testid="dismiss-custom-nodes"
-            @click="dismissCustomNodesOpen = true"
-          >
-            <Icon name="x" :size="14" />
-          </button>
-        </div>
-      </section>
     </template>
 
     <CustomNodesPanel
@@ -2708,7 +2602,6 @@ watch(
         </div>
 
         <section class="pf-group" data-testid="profile-edit-basic">
-          <h3 class="pf-group-title">{{ tr('基本信息') }}</h3>
           <div class="pf-card">
             <label class="pf-field">
               <span class="pf-label-row">
@@ -3314,14 +3207,6 @@ watch(
       </template>
     </Modal>
 
-    <Modal :open="dismissCustomNodesOpen" :title="tr('关闭自建节点功能？')" @close="dismissCustomNodesOpen = false">
-      <p>{{ tr('关闭后会隐藏自建节点入口并停止叠加自建节点，已保存的节点数据会保留，随时可在设置中重新开启。') }}</p>
-      <template #footer>
-        <button type="button" class="btn ghost" @click="dismissCustomNodesOpen = false">{{ tr('取消') }}</button>
-        <button type="button" class="btn danger" data-testid="confirm-dismiss-custom-nodes" @click="confirmDismissCustomNodes">{{ tr('确认关闭') }}</button>
-      </template>
-    </Modal>
-
     <Modal :open="Boolean(removing)" :title="tr('删除配置')" @close="removing = null">
       <div v-if="removing" class="stack-sm">
         <p>{{ tr('确定删除「') }}{{ removing.name }}{{ tr('」？此操作无法撤销。') }}</p>
@@ -3483,7 +3368,11 @@ watch(
           </div>
         </section>
 
-        <section class="pf-group">
+        <details class="pf-group pf-fold" data-testid="composite-modal-more" :open="compositeMoreOpen || undefined" @toggle="compositeMoreOpen = ($event.target as HTMLDetailsElement).open">
+          <summary class="pf-group-title pf-fold-summary">
+            <Icon name="chevron-right" :size="13" class="pf-fold-chevron" />
+            <span class="grow">{{ tr('更多选项') }}</span>
+          </summary>
           <div class="pf-card">
             <label class="pf-field">
               <span class="pf-label">{{ tr('包含关键词（逗号或换行分隔）') }}</span>
@@ -3536,7 +3425,7 @@ watch(
               />
             </div>
           </div>
-        </section>
+        </details>
 
         <p v-if="compositeModalError" class="field-error pf-error" role="alert" data-testid="composite-modal-error">
           <Icon name="alert" :size="13" />
@@ -3829,26 +3718,6 @@ textarea.pf-input {
   margin: 2px 0;
 }
 
-.profile-inline-error {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin: 0;
-  padding: 0;
-  overflow-wrap: anywhere;
-}
-
-.profile-inline-error strong {
-  display: block;
-  color: var(--text);
-}
-
-.profile-inline-error .btn {
-  flex: none;
-  margin-left: 0;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .pf-field,
   .pf-row,
@@ -4009,19 +3878,6 @@ textarea.pf-input {
   align-items: center;
 }
 
-.head-actions .btn.has-warn {
-  border-color: color-mix(in srgb, var(--fair) 55%, var(--border));
-}
-
-.profile[draggable="true"] {
-  cursor: grab;
-}
-
-.profile.drag-over {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
-}
-
 .preview-steps-list {
   list-style: none;
   margin: 0;
@@ -4054,53 +3910,6 @@ textarea.pf-input {
   background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
 }
 
-.profiles-type-filter {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-}
-
-.profiles-type-filter .chip-btn.is-warn:not(.active) {
-  color: var(--poor-ink);
-}
-
-.profiles-filter-count {
-  font-size: max(var(--font-min), 11px);
-  opacity: 0.78;
-}
-
-.profile-facts {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 10px;
-  padding-top: 2px;
-  font-size: var(--text-xs);
-  line-height: 1.4;
-}
-
-.profile-fact {
-  color: var(--text-3);
-  white-space: nowrap;
-}
-
-.profile-fact-link {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--accent-ink, var(--accent));
-  font: inherit;
-  font-size: var(--text-xs);
-  font-weight: 540;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.profile-fact-link:hover {
-  text-decoration: underline;
-}
-
 .profiles-clipboard-main {
   display: flex;
   align-items: center;
@@ -4121,11 +3930,6 @@ textarea.pf-input {
   align-items: center;
   gap: 6px;
   flex: none;
-}
-
-.profile-composite-warning {
-  margin: 0;
-  align-items: center;
 }
 
 .sub-qr-modal {

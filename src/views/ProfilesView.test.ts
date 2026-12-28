@@ -92,7 +92,10 @@ describe('subscription failure recovery', () => {
     const card = wrapper.get(`[data-profile="${profile.id}"]`)
     expect(card.text()).toContain('仍在使用上次成功的配置')
     expect(card.get('[data-testid="recovery-logs"]').text()).toContain('重载日志')
-    refresh.mockClear().mockResolvedValue(before)
+    refresh.mockClear().mockResolvedValue({
+      ...before,
+      profiles: before.profiles.map((item) => item.id === profile.id ? { ...item, updated_ms: Date.now(), last_success_ms: Date.now() } : item),
+    })
     await wrapper.get('[data-testid="refresh-banner-retry"]').trigger('click')
     await flushPromises()
     expect(refresh).toHaveBeenCalledExactlyOnceWith(profile.id)
@@ -194,11 +197,10 @@ describe('ProfilesView subscription auto test and timeout hiding (R6, R9)', () =
 })
 
 describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', () => {
-  it('shows source host, one status tag per card and an inline retry after a failed update', async () => {
+  it('names a failed update once with an inline retry, and keeps the expiry warning throughout', async () => {
     const { wrapper, store, backend } = await mountProfiles()
     const expiring = store.snapshot.value.profiles.find((item) => item.id === 'p2')!
     const card = () => wrapper.find('[data-profile="p2"]')
-    expect(card().find('[data-testid="profile-source"]').text()).not.toBe('')
     expect(card().find('[data-testid="profile-status"]').exists()).toBe(false)
     const expiry = () => card().get('[data-testid="profile-expiry"]')
     expect(expiry().attributes('data-status')).toBe('expiring')
@@ -221,7 +223,8 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     fail(new Error('订阅没有取回'))
     await settle(1500)
     expect(card().find('[data-testid="profile-status"]').attributes('data-status')).toBe('failed')
-    expect(card().find('[data-testid="profile-status"]').classes()).toContain('text-error')
+    expect(card().find('[data-testid="profile-status"]').element.closest('[role="alert"]')!.textContent).toContain('订阅没有取回')
+    expect(card().text().match(/更新失败/g)).toHaveLength(1)
     expect(expiry().classes()).toContain('text-warn')
     expect(card().find('[data-testid="profile-status"]').text()).toBe('更新失败')
     backend.refresh = vi.fn(original)
@@ -245,7 +248,8 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     await more.trigger('click')
     await flushPromises()
     const entries = Array.from(document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')).map((el) => el.dataset.testid)
-    expect(entries.slice(0, 4)).toEqual(['open-override-library', 'open-visual-rules', 'open-snapshots', 'open-create-composite'])
+    // Composites and QR scans live in 添加, not here as well.
+    expect(entries).toEqual(['open-override-library', 'open-visual-rules', 'open-snapshots'])
     expect(document.querySelector('[data-testid="open-visual-rules"] .menu-badge')?.textContent).toBe('1')
     expect(document.querySelector('[data-testid="open-visual-rules"] .menu-badge')?.classList.contains('warn')).toBe(false)
 
@@ -273,7 +277,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(refresh.mock.calls.map(([id]) => id)).toEqual(expect.arrayContaining(['p1', 'p2']))
   })
 
-  it('surfaces node count, relative update time, auto-update status and clickable override/rule counts directly on cards while keeping full details in ··· (R4)', async () => {
+  it('keeps a healthy card to its name, usage and expiry, with source, nodes, schedule, overrides and rules in ··· (R4)', async () => {
     const { wrapper, store } = await mountProfiles()
     const task = store.saveOverride('p1', '+rules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n')
     await settle(300)
@@ -290,24 +294,12 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     }
     await flushPromises()
     const card = wrapper.get('[data-profile="p1"]')
-    expect(card.find('[data-testid="profile-facts"]').exists()).toBe(true)
-    expect(card.get('[data-testid="profile-fact-nodes"]').text()).toContain('19 节点')
-    expect(card.get('[data-testid="profile-fact-updated"]').text()).toContain('更新于')
-    expect(card.get('[data-testid="profile-fact-interval"]').text()).toBe('每 2 天')
-    expect(card.get('[data-testid="profile-fact-overrides"]').text()).toBe('覆写 2')
-    expect(card.get('[data-testid="profile-fact-rules"]').text()).toBe('规则 1')
-    expect(card.text()).toContain('86.4 GB / 200 GB')
-    expect(card.text()).not.toContain('剩 114 GB')
+    // Two lines of text and the usage bar.
+    expect(card.get('.profile-name').text()).toBe('星河云使用中')
+    expect(card.get('.usage-text').text()).toMatch(/^86\.4 GB \/ 200 GB\s*\d{4}\/\d\d\/\d\d 到期$/)
+    expect(card.element.children).toHaveLength(2)
     expect(card.get('[role="progressbar"]').attributes('aria-valuetext')).toBe('剩余 114 GB')
-    expect(card.text()).toContain('到期')
-
-    // Clicking the direct rules count opens VisualRulesModal without switching active profile.
-    await card.get('[data-testid="profile-fact-rules"]').trigger('click')
-    await vi.dynamicImportSettled()
-    await settle(150)
-    expect(document.querySelector('[role="dialog"]')).not.toBeNull()
-    document.querySelector<HTMLButtonElement>('[role="dialog"] .modal-head .icon-btn')!.click()
-    await flushPromises()
+    expect(card.find('.profile-kind').exists()).toBe(false)
 
     // One visible mark for the profile in use, plus aria-current.
     expect(card.attributes('aria-current')).toBe('true')
@@ -315,22 +307,96 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(card.findAll('.tag')).toHaveLength(0)
 
     await openMenu('p1')
+    expect(menuInfo('source')).toBe('来源：sub.example.com')
     expect(menuInfo('success')).toMatch(/^上次成功 /)
-    expect(menuInfo('attempt')).toMatch(/^最近尝试 \d/)
+    // The last attempt only differs from the last success after a failure.
+    expect(menuInfo('attempt')).toBeUndefined()
     expect(menuInfo('remaining')).toBe('剩余 114 GB')
     expect(menuInfo('nodes')).toBe('节点数：19')
     expect(menuInfo('interval')).toBe('自动更新：每 2 天')
     expect(menuInfo('override')).toBe('已设置本配置覆写')
     expect(menuInfo('override-library')).toBe('关联覆写库：1 条')
+    expect(menuInfo('rules')).toBe('生效分流规则：1 条')
     const menu = document.querySelector('[role="menu"]')!
     const info = document.getElementById(menu.getAttribute('aria-describedby')!)!
-    expect(info.nextElementSibling?.textContent).toContain('编辑与配置')
+    expect((info.nextElementSibling as HTMLElement).dataset.menuItem).toBe('update')
     expect(info.querySelector('button')).toBeNull()
     await openMenu('p1')
 
     await card.trigger('contextmenu', { clientX: 40, clientY: 40 })
     await flushPromises()
     expect(document.querySelector('[data-testid="context-menu"] [data-menu-info="nodes"]')?.textContent).toBe('节点数：19')
+  })
+
+  it('updates a single subscription from its menu, on phones too', async () => {
+    const { store, backend, profile } = await mountProfiles()
+    const refresh = vi.spyOn(backend, 'refresh')
+    await openMenu(profile.id)
+    menuItem('update')!.click()
+    await flushPromises()
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(profile.id)
+    await settle(1500)
+    const local = store.snapshot.value.profiles.find((item) => item.kind === 'local')!
+    await openMenu(local.id)
+    expect(menuItem('update')).toBeNull()
+    expect(menuInfo('source')).toBe('来源：本地文件')
+  })
+
+  it('spells out a quota from 85% and offers a way out of every failure', async () => {
+    const { wrapper, store } = await mountProfiles()
+    const change = async (id: string, patch: object) => {
+      store.snapshot.value = {
+        ...store.snapshot.value,
+        profiles: store.snapshot.value.profiles.map((item) => (item.id === id ? { ...item, ...patch } : item)),
+      }
+      await flushPromises()
+    }
+    const card = (id: string) => wrapper.get(`[data-profile="${id}"]`)
+    await change('p1', { used: 84.9, total: 100 })
+    expect(card('p1').find('[data-testid="profile-quota-low"]').exists()).toBe(false)
+    await change('p1', { used: 85, total: 100 })
+    expect(card('p1').get('[data-testid="profile-quota-low"]').text()).toBe('流量不足 · 已用 85%')
+    // The distant expiry gives way on the card and moves to the menu.
+    expect(card('p1').find('[data-testid="profile-expiry"]').exists()).toBe(false)
+    await openMenu('p1')
+    expect(menuInfo('expiry')).toMatch(/到期$/)
+    await openMenu('p1')
+    await change('p1', { used: 100, total: 100 })
+    expect(card('p1').get('[data-testid="profile-quota-low"]').text()).toBe('流量已用完')
+    // An expiry within seven days is shown next to it.
+    await change('p2', { used: 90, total: 100 })
+    expect(card('p2').get('[data-testid="profile-quota-low"]').text()).toContain('90%')
+    expect(card('p2').get('[data-testid="profile-expiry"]').attributes('data-status')).toBe('expiring')
+
+    await change('p3', { failure: '配置无法应用' })
+    expect(card('p3').get('[role="alert"]').text()).toContain('配置无法应用')
+    expect(card('p3').get('[role="alert"] button').text()).toBe('编辑配置文件')
+    await card('p3').get('[role="alert"] button').trigger('click')
+    await settle(100)
+    expect(document.querySelector('[role="dialog"] h2')?.textContent).toContain('编辑 · ')
+  })
+
+  it('marks the edge a dragged card will land on', async () => {
+    const { wrapper, store } = await mountProfiles()
+    const dataTransfer = { types: ['application/x-billow-reorder'], setData: () => {}, getData: () => '', effectAllowed: 'move' }
+    const card = (id: string) => wrapper.get(`[data-profile="${id}"]`)
+    await card('p1').trigger('dragstart', { dataTransfer })
+    expect(card('p1').classes()).toContain('dragging')
+    await card('p1').trigger('dragover', { dataTransfer })
+    expect(card('p1').classes().some((name) => name.startsWith('drop-'))).toBe(false)
+    await card('p3').trigger('dragover', { dataTransfer })
+    expect(card('p3').classes()).toContain('drop-after')
+    await wrapper.get('.page.profiles').trigger('dragover', { dataTransfer })
+    expect(wrapper.find('.drop-after').exists()).toBe(false)
+    await card('p3').trigger('drop', { dataTransfer })
+    await settle(200)
+    // Moving forward lands past the target, moving back lands before it.
+    expect(store.snapshot.value.profiles.map((item) => item.id)).toEqual(['p2', 'p3', 'p1'])
+    await card('p1').trigger('dragstart', { dataTransfer })
+    await card('p2').trigger('dragover', { dataTransfer })
+    expect(card('p2').classes()).toContain('drop-before')
+    await card('p1').trigger('dragend')
+    expect(wrapper.find('.dragging, .drop-before').exists()).toBe(false)
   })
 
   it('closes the right-click menu when its profile disappears in the background', async () => {
@@ -378,7 +444,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     }
   })
 
-  it('uses an adaptive single-card layout for 1 visible profile, and lightweight custom-nodes callout (R3)', async () => {
+  it('uses an adaptive single-card layout for 1 visible profile, and no custom-nodes block without nodes (R3, R4)', async () => {
     const { wrapper, store } = await mountProfiles()
     expect(wrapper.get('.profile-grid').classes()).not.toContain('single')
 
@@ -391,14 +457,12 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(wrapper.get('.profile-grid').classes()).toContain('single')
     expect(wrapper.get('.profile-name strong').text()).toBe('sub.124536.xyz')
 
-    // Empty custom-nodes callout omits redundant pill and heavy dashed border chrome.
-    const entry = wrapper.get('[data-testid="custom-nodes-entry"]')
-    expect(entry.find('.custom-stat-pill').exists()).toBe(false)
+    expect(store.customNodesVisible.value).toBe(true)
+    expect(wrapper.find('[data-testid="custom-nodes-entry"]').exists()).toBe(false)
 
     const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
     expect(sharedCss).toMatch(/\.profile-grid\s*\{[^}]*repeat\(auto-fill, minmax\(min\(100%, var\(--profile-min\)\), 1fr\)\)/)
     expect(sharedCss).toMatch(/\.profile-grid\.single\s*\{[^}]*minmax\(0,\s*1fr\)/s)
-    expect(sharedCss).not.toMatch(/\.custom-nodes-entry\s*\{[^}]*border:\s*1px dashed/s)
   })
 
   it('names the card menu entries so own override and linked library are distinguishable, matching page-level names', async () => {
@@ -417,7 +481,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(document.querySelector('[data-testid="override-library-modal"]')).not.toBeNull()
   })
 
-  it('compact header keeps title and icon actions on one row, with tools reachable through ···', async () => {
+  it('compact header keeps the title, ··· and 添加 on one row, with update-all and tools in ···', async () => {
     vi.useFakeTimers()
     document.documentElement.classList.add('compact')
     const backend = createDemoBackend()
@@ -433,7 +497,15 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(add.classes()).toContain('primary')
     expect(add.text()).toBe('')
     expect(add.attributes('aria-label')).toBe('添加')
-    expect(wrapper.find('[data-testid="update-all-profiles"]').exists()).toBe(true)
+    expect(wrapper.findAll('.page-head .head-actions button').map((item) => item.attributes('data-testid'))).toEqual(['profiles-more-trigger', 'add-profile'])
+    // One button per card: everything else is in its menu.
+    expect(wrapper.findAll('[data-profile="p1"] button')).toHaveLength(1)
+    await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+    await flushPromises()
+    const refreshAll = vi.spyOn(store, 'refreshAll').mockResolvedValue(undefined as never)
+    document.querySelector<HTMLElement>('[data-testid="update-all-profiles"]')!.click()
+    await flushPromises()
+    expect(refreshAll).toHaveBeenCalledTimes(1)
     await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
     await flushPromises()
     expect(document.querySelector('[data-testid="open-override-library"]')).not.toBeNull()
@@ -441,7 +513,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(document.querySelector('[data-testid="open-snapshots"]')).not.toBeNull()
   })
 
-  it.each([false, true])('a non-current local profile shows the same non-badge switch cue on desktop and compact (compact=%s)', async (compact) => {
+  it.each([false, true])('a non-current local profile keeps the switch in its menu, with a plain-text hover cue on desktop only (compact=%s)', async (compact) => {
     vi.useFakeTimers()
     if (compact) document.documentElement.classList.add('compact')
     const backend = createDemoBackend()
@@ -456,12 +528,15 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     const local = store.snapshot.value.profiles.find((item) => item.kind === 'local' && !item.current)!
     expect(local).toBeTruthy()
     const name = wrapper.get(`[data-profile="${local.id}"] .profile-name`)
-    // Only real status tags render as badges; the switch cue is plain text with identical wording on both layouts.
+    // Only real status tags render as badges.
     expect(name.findAll('.tag')).toHaveLength(0)
     expect(name.find('.profile-touch-cue').exists()).toBe(false)
-    const hint = name.get('[data-testid="profile-switch-hint"]')
-    expect(hint.classes()).not.toContain('tag')
-    expect(hint.text()).toBe('启用')
+    const hint = name.find('[data-testid="profile-switch-hint"]')
+    expect(hint.exists()).toBe(!compact)
+    if (!compact) expect(hint.text()).toBe('启用')
+    await openMenu(local.id)
+    expect(menuItem('enable')).not.toBeNull()
+    await openMenu(local.id)
     const current = store.snapshot.value.profiles.find((item) => item.current)!
     const currentName = wrapper.get(`[data-profile="${current.id}"] .profile-name`)
     expect(currentName.find('.profile-active-tag').text()).toBe('使用中')
@@ -558,18 +633,15 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
     expect(sharedCss).toMatch(/\.compact \.profiles \.page-head\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) auto;/)
     expect(sharedCss).toContain("grid-template-areas: 'title actions' 'toolbar toolbar'")
-    // A subtle tint and the existing card edge identify the active profile.
+    // The text mark alone identifies the active profile: no edge, tint or gradient.
     expect(source).not.toContain('var(--hero-glow)')
     expect(sharedCss).not.toContain('var(--hero-glow)')
     expect(source).not.toMatch(/\.card\.profile\.current\s*\{/)
-    expect(sharedCss).toMatch(/\.profile\.current\s*\{[^}]*border-color:\s*var\(--accent-border\);[^}]*background:\s*linear-gradient\([^;]*var\(--accent-tint\)/)
+    expect(sharedCss).toMatch(/\n\.profile\.current\s*\{\s*cursor: default;\s*\}/)
+    expect(sharedCss.match(/\.profile\.current\b/g)).toHaveLength(1)
     expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head \.head-actions \.btn\)\s*\{[^}]*min-width:\s*var\(--touch-min,\s*44px\);[^}]*min-height:\s*var\(--touch-min,\s*44px\);/)
-    // Compact cards with a status badge hide the switch cue across all locales (including zh-CN); the badge-styled touch cue is gone, and compact header chrome stays tight with >=44px hit targets.
-    expect(sharedCss).not.toContain('.profile-touch-cue')
-    expect(sharedCss).not.toMatch(/:root\[lang\^='en'\]\s+\.compact\s+\.profile-head:has\(\.profile-status\)\s+\.profile-switch-hint/)
-    expect(sharedCss).toMatch(/^\.compact\s+\.profile-head:has\(\.profile-status\)\s+\.profile-switch-hint\s*\{\s*display:\s*none;/m)
-    // Touch devices show the cue as muted text (no hover-only reveal), hover devices reveal it on hover/focus.
-    expect(sharedCss).toMatch(/^\.profile-switch-hint\s*\{[^}]*display:\s*inline;[^}]*color:\s*var\(--text-3\);/m)
+    // Row actions wait for hover or keyboard focus, and stay visible where nothing can hover.
+    expect(sharedCss).toMatch(/@media not all and \(hover: none\) \{\s*:is\(\.profile, \.custom-node-card\):not\(:hover, :focus-visible, :has\(:focus-visible\)\) \.profile-reveal:not\(\[aria-busy\]\) \{\s*opacity: 0;/)
     expect(sharedCss).toMatch(/\.compact \.profile-actions \.icon-btn\s*\{[^}]*width:\s*var\(--touch-min\);[^}]*height:\s*var\(--touch-min\);/)
   })
 })
@@ -822,9 +894,12 @@ describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions,
     const composite = store.snapshot.value.profiles.find((p) => p.kind === 'composite')!
     expect(composite).toBeDefined()
     const card = () => wrapper.get(`[data-profile="${composite.id}"]`)
-    expect(card().get('[data-testid="profile-source"]').text()).toBe('组合配置')
+    await openMenu(composite.id)
+    expect(menuInfo('source')).toBe('来源：组合配置')
+    expect(menuItem('resync-composite')).not.toBeNull()
+    await openMenu(composite.id)
 
-    // Resync button on card
+    // Resync button on card, and the same action in its menu
     const resyncSpy = vi.spyOn(backend, 'resyncCompositeProfile')
     await card().get(`[data-testid="resync-composite-${composite.id}"]`).trigger('click')
     await settle(200)
@@ -869,6 +944,8 @@ describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions,
     // Open checkpoint composer & submit custom note
     document.querySelector<HTMLButtonElement>('[data-testid="snapshots-create-checkpoint-toggle"]')!.click()
     await flushPromises()
+    document.querySelector<HTMLButtonElement>('[data-testid="snapshot-checkpoint-add-note"]')!.click()
+    await flushPromises()
     const noteInput = document.querySelector<HTMLInputElement>('[data-testid="snapshot-checkpoint-note"]')!
     noteInput.value = '修改分流规则前'
     noteInput.dispatchEvent(new Event('input', { bubbles: true }))
@@ -894,6 +971,8 @@ describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions,
     await settle(150)
     expect(document.querySelector('[data-testid="snapshot-diff-view"]')!.textContent).toContain('# edited-after-checkpoint')
 
+    document.querySelector<HTMLButtonElement>(`[data-testid="snapshot-more-${snapId}"]`)!.click()
+    await flushPromises()
     document.querySelector<HTMLButtonElement>(`[data-testid="snapshot-rollback-${snapId}"]`)!.click()
     await flushPromises()
     document.querySelector<HTMLButtonElement>('[data-testid="confirm-rollback-snapshot"]')!.click()
@@ -1020,29 +1099,51 @@ describe('empty profiles page (R1)', () => {
 })
 
 describe('ProfilesView R4 & R8 upgrades: type filter, single-banner priority, WKWebView clipboard focus refresh, auto-enable custom nodes & flat modal groups', () => {
-  it('filters profiles by type (all/subscription/local/failed) and updates match counts', async () => {
+  it('offers the type filter only past six profiles or when one needs attention, and resets it when it goes', async () => {
     const { wrapper, store } = await mountProfiles()
-    expect(wrapper.find('[data-testid="profile-type-filter"]').exists()).toBe(true)
-    expect(wrapper.findAll('[data-profile]').length).toBe(3)
+    const trigger = () => wrapper.find('[data-testid="profile-type-filter"]')
+    const ids = () => wrapper.findAll('[data-profile]').map((el) => el.attributes('data-profile'))
+    const choose = async (id: string) => {
+      await trigger().trigger('click')
+      await flushPromises()
+      document.querySelector<HTMLElement>(`[data-testid="profile-filter-${id}"]`)!.click()
+      await flushPromises()
+    }
+    expect(ids()).toHaveLength(3)
+    expect(trigger().exists()).toBe(false)
 
-    await wrapper.get('[data-testid="profile-filter-local"]').trigger('click')
+    const before = store.snapshot.value
+    const extra = Array.from({ length: 4 }, (_, index) => ({ ...before.profiles[1]!, id: `x${index}`, name: `X${index}` }))
+    store.snapshot.value = { ...before, profiles: [...before.profiles, ...extra.slice(1)] }
     await flushPromises()
-    expect(wrapper.findAll('[data-profile]').length).toBe(1)
-    expect(wrapper.get('[data-testid="profile-match-count"]').text()).toContain('1 / 3')
-
-    await wrapper.get('[data-testid="profile-filter-subscription"]').trigger('click')
+    expect(trigger().exists()).toBe(false)
+    store.snapshot.value = { ...before, profiles: [...before.profiles, ...extra] }
     await flushPromises()
-    expect(wrapper.findAll('[data-profile]').length).toBe(2)
+    expect(trigger().text()).toBe('筛选')
 
-    // Failing profile exposes the 异常 filter chip
+    await choose('local')
+    expect(ids()).toHaveLength(1)
+    expect(wrapper.get('[data-testid="profile-match-count"]').text()).toContain('1 / 7')
+    // The button names the active filter and takes the focus back.
+    expect(trigger().text()).toBe('本地')
+    expect(document.activeElement).toBe(trigger().element)
+    await choose('subscription')
+    expect(ids()).toHaveLength(6)
+    await choose('all')
+    expect(ids()).toHaveLength(7)
+
+    // One failure is reason enough on a short list; once it is gone nothing stays hidden.
     store.snapshot.value = {
-      ...store.snapshot.value,
-      profiles: store.snapshot.value.profiles.map((p) => (p.id === 'p2' ? { ...p, failure: 'HTTP 502' } : p)),
+      ...before,
+      profiles: before.profiles.map((p) => (p.id === 'p2' ? { ...p, failure: 'HTTP 502' } : p)),
     }
     await flushPromises()
-    await wrapper.get('[data-testid="profile-filter-failed"]').trigger('click')
+    await choose('failed')
+    expect(ids()).toEqual(['p2'])
+    store.snapshot.value = before
     await flushPromises()
-    expect(wrapper.findAll('[data-profile]').map((el) => el.attributes('data-profile'))).toEqual(['p2'])
+    expect(trigger().exists()).toBe(false)
+    expect(ids()).toHaveLength(3)
   })
 
   it('shows only one top notification banner at a time by priority and reveals lower priority on dismiss', async () => {
