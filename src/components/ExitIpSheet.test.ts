@@ -14,7 +14,8 @@ const mounted: { unmount: () => void }[] = []
 
 async function mountApp(width = 1200) {
   vi.useFakeTimers()
-  const backend = createDemoBackend({})
+  // The sheet answers on demand, so these start with the automatic lookup off.
+  const backend = createDemoBackend({ statistics: false })
   const wrapper = mount(App, { props: { backend, width }, attachTo: document.body })
   mounted.push(wrapper)
   await settle(80)

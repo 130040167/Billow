@@ -873,7 +873,7 @@ describe('App command palette Ctrl+K toggle', () => {
 
   it('opens TrafficStatsDialog directly and runs on-demand Exit IP lookup from the command palette', async () => {
     vi.useFakeTimers()
-    const backend = createDemoBackend()
+    const backend = createDemoBackend({ statistics: false })
     const exitSpy = vi.spyOn(backend, 'exitIp')
     const wrapper = mount(App, { props: { backend }, attachTo: document.body })
     try {

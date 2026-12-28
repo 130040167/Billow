@@ -35,8 +35,8 @@ afterEach(() => {
   applyLocale('zh-CN')
 })
 
-async function mountPage(view: Component, options: { connected?: boolean; os?: string; compact?: boolean } = {}) {
-  const backend = createDemoBackend({ os: options.os, platform: options.os === 'android' ? 'android' : 'desktop' })
+async function mountPage(view: Component, options: { connected?: boolean; os?: string; compact?: boolean; statistics?: boolean } = {}) {
+  const backend = createDemoBackend({ os: options.os, platform: options.os === 'android' ? 'android' : 'desktop', statistics: options.statistics })
   const store = createStore(backend)
   store.start()
   await settle()
@@ -195,7 +195,7 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
   })
 
   it('puts troubleshooting first and shows the last results with their time, without a request (R10)', async () => {
-    const { wrapper, store, backend } = await mountPage(ToolsView, { connected: true, compact: true })
+    const { wrapper, store, backend } = await mountPage(ToolsView, { connected: true, compact: true, statistics: false })
     expect(wrapper.findAll('[data-testid="tool-grid"] .srow-title')[0]!.text()).toBe('连接排障')
     expect(wrapper.find('[data-testid="tool-grid"] .sgroup-head').exists()).toBe(false)
     expect(wrapper.get('[data-testid="tool-service-recent"]').text()).toContain('Netflix')

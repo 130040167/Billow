@@ -44,7 +44,7 @@ afterEach(() => {
 
 describe('Exit IP lookup (R40)', () => {
   it('hides the exit IP card without automatic requests while auto-query is off, and queries once turned on', async () => {
-    const { wrapper, backend } = await mountApp()
+    const { wrapper, backend } = await mountApp({ statistics: false })
     const store = storeOf(wrapper)
     const exitSpy = vi.spyOn(backend, 'exitIp')
 
@@ -220,7 +220,7 @@ describe('Exit IP lookup (R40)', () => {
   })
 
   it('looks up on demand from Diagnostics while auto-query stays off, without a Home row or background calls', async () => {
-    const { wrapper, backend } = await mountApp()
+    const { wrapper, backend } = await mountApp({ statistics: false })
     const store = storeOf(wrapper)
     const exitSpy = vi.spyOn(backend, 'exitIp')
 
@@ -267,13 +267,13 @@ describe('Exit IP lookup (R40)', () => {
     const setting = network.find('[data-testid="auto-exit-ip-setting"]')
     expect(setting.text()).toContain('ip.sb')
     expect(setting.text()).toContain('ipinfo.io')
-    expect(setting.find('[data-testid="auto-exit-ip-toggle"]').attributes('aria-checked')).toBe('false')
+    expect(setting.find('[data-testid="auto-exit-ip-toggle"]').attributes('aria-checked')).toBe('true')
     expect(wrapper.find('[data-testid="node-switch-settings"] [data-testid="auto-exit-ip-setting"]').exists()).toBe(false)
 
-    // Traffic history lives under Home & Stats too (R43): off by default, stats entry reachable, no duplicate row.
+    // Traffic history lives under Home & Stats too (R43): on by default, stats entry reachable, no duplicate row.
     const traffic = network.find('[data-testid="traffic-history-setting"]')
     expect(traffic.exists()).toBe(true)
-    expect(traffic.find('[data-testid="traffic-history-toggle"]').attributes('aria-checked')).toBe('false')
+    expect(traffic.find('[data-testid="traffic-history-toggle"]').attributes('aria-checked')).toBe('true')
     expect(traffic.find('[data-testid="open-traffic-stats"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="node-switch-settings"] [data-testid="traffic-history-setting"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="traffic-history-setting"]')).toHaveLength(1)
@@ -296,13 +296,13 @@ describe('Exit IP lookup (R40)', () => {
     expect(setting.exists()).toBe(true)
     expect(setting.text()).toContain('ip.sb')
     expect(setting.text()).toContain('ipinfo.io')
-    expect(setting.find('[data-testid="auto-exit-ip-toggle"]').attributes('aria-checked')).toBe('false')
+    expect(setting.find('[data-testid="auto-exit-ip-toggle"]').attributes('aria-checked')).toBe('true')
     expect(wrapper.find('[data-testid="node-switch-settings"] [data-testid="auto-exit-ip-setting"]').exists()).toBe(false)
 
-    // Traffic history sits beside it (R43), still off by default and reachable.
+    // Traffic history sits beside it (R43), also on by default and reachable.
     const traffic = network.find('[data-testid="traffic-history-setting"]')
     expect(traffic.exists()).toBe(true)
-    expect(traffic.find('[data-testid="traffic-history-toggle"]').attributes('aria-checked')).toBe('false')
+    expect(traffic.find('[data-testid="traffic-history-toggle"]').attributes('aria-checked')).toBe('true')
     expect(traffic.find('[data-testid="open-traffic-stats"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="node-switch-settings"] [data-testid="traffic-history-setting"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="traffic-history-setting"]')).toHaveLength(1)

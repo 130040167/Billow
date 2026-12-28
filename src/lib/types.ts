@@ -2459,20 +2459,20 @@ export interface AppInfo {
   silent_start: boolean
   /** Desktop only; hidden while `close_to_tray` is off (R44). */
   release_ui_on_close: boolean
-  /** Query the exit IP automatically; off by default (R40). */
+  /** Query the exit IP automatically; on for new installations (R40). */
   auto_exit_ip: boolean
-  /** Keep a daily traffic history; off by default (R43). */
+  /** Keep a daily traffic history; on for new installations (R43). */
   traffic_history: boolean
   /** macOS menu bar live speed display; off by default (R3). */
   show_tray_speed: boolean
   data_dir: string | null
-  /** ASN organisation, IP type, risk and flag on the exit IP card; off by default (R3). */
+  /** ASN organisation, IP type, risk and flag on the exit IP card; on for new installations (R3). */
   exit_ip_details?: boolean
   /** Mark nodes with insecure settings; off by default (R4). */
   insecure_node_marks?: boolean
-  /** Per-app / per-domain traffic insights; off by default (R7). */
+  /** Per-app / per-domain traffic insights; on for new installations (R7). */
   traffic_insights?: boolean
-  /** Today's usage card on Home; off by default (R7). */
+  /** Today's usage card on Home; on for new installations (R7). */
   home_today_usage?: boolean
 }
 

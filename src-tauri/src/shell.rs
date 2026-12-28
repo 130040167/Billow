@@ -325,11 +325,11 @@ pub struct ShellState {
     #[serde(default)]
     pub hotkeys: BTreeMap<String, String>,
     /// Query the exit IP automatically after connecting or switching (R40).
-    /// Off by default; the tray and background tasks never query.
+    /// On for new installations; the tray and background tasks never query.
     #[serde(default)]
     pub auto_exit_ip: bool,
-    /// Keep a daily traffic history per profile, group and node (R43). Off by
-    /// default; turning it off leaves the existing history in place.
+    /// Keep a daily traffic history per profile, group and node (R43). On for new
+    /// installations; turning it off leaves the existing history in place.
     #[serde(default)]
     pub traffic_history: bool,
     /// Show live upload/download speed next to the macOS menu bar icon (R3).
@@ -357,8 +357,8 @@ pub struct ShellState {
     /// Machine-local flag for encrypted WebDAV auto-sync (passphrase lives only in OS keystore).
     #[serde(default)]
     pub webdav_sync_encrypted: bool,
-    /// Fetch ASN organisation / IP type / risk for the exit IP (R3). Off by
-    /// default; when off the exit IP query makes exactly the request it made before.
+    /// Fetch ASN organisation / IP type / risk for the exit IP (R3). On for new
+    /// installations; when off the exit IP query makes exactly the request it made before.
     #[serde(default)]
     pub exit_ip_details: bool,
     /// Mark nodes whose YAML is statically insecure (R4). Off by default; when
@@ -366,10 +366,10 @@ pub struct ShellState {
     #[serde(default)]
     pub insecure_node_marks: bool,
     /// Record per-app / per-domain traffic insights on top of the traffic
-    /// history (R7). Off by default; needs `traffic_history` to record.
+    /// history (R7). On for new installations; needs `traffic_history` to record.
     #[serde(default)]
     pub traffic_insights: bool,
-    /// Show the "today's usage" card on Home (R7). Off by default.
+    /// Show the "today's usage" card on Home (R7). On for new installations.
     #[serde(default)]
     pub home_today_usage: bool,
 }
@@ -410,6 +410,9 @@ fn default_sync_max_remote() -> u32 {
     DEFAULT_SYNC_MAX_REMOTE
 }
 
+/// A new installation. Everything under Home & statistics starts on here only: a
+/// state file or backup without these fields predates the change, and an update
+/// must not start recording or looking up addresses by itself.
 impl Default for ShellState {
     fn default() -> Self {
         Self {
@@ -426,8 +429,8 @@ impl Default for ShellState {
             webdav_user: String::new(),
             webdav_password: String::new(),
             hotkeys: BTreeMap::new(),
-            auto_exit_ip: false,
-            traffic_history: false,
+            auto_exit_ip: true,
+            traffic_history: true,
             show_tray_speed: false,
             favorite_nodes: BTreeMap::new(),
             home_pinned_groups: Vec::new(),
@@ -436,10 +439,10 @@ impl Default for ShellState {
             webdav_sync_interval_mins: DEFAULT_SYNC_INTERVAL_MINS,
             webdav_sync_max_remote: DEFAULT_SYNC_MAX_REMOTE,
             webdav_sync_encrypted: false,
-            exit_ip_details: false,
+            exit_ip_details: true,
             insecure_node_marks: false,
-            traffic_insights: false,
-            home_today_usage: false,
+            traffic_insights: true,
+            home_today_usage: true,
         }
     }
 }
@@ -1129,7 +1132,26 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_and_insights_switches_default_off_and_travel_with_backups() {
+    fn home_and_statistics_start_on_for_new_installations_and_keep_a_saved_choice() {
+        let switches = |state: &ShellState| {
+            [state.auto_exit_ip, state.exit_ip_details, state.traffic_history, state.traffic_insights, state.home_today_usage]
+        };
+        let (dir, path) = temporary_file("stats-default");
+        let fresh = read_shell_state(&path);
+        assert_eq!(switches(&fresh), [true; 5]);
+        // Files written before the change keep what they say, and missing fields stay off.
+        fs::write(&path, r#"{"theme":"dark","traffic_history":false}"#).unwrap();
+        assert_eq!(switches(&read_shell_state(&path)), [false; 5]);
+        // The same goes for an older backup, even when restored on a new installation.
+        let backup: ShellBackup = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(switches(&backup.apply(&fresh)), [false; 5]);
+        write_shell_state(&path, &ShellState { auto_exit_ip: false, ..fresh }).unwrap();
+        assert_eq!(switches(&read_shell_state(&path)), [false, true, true, true, true]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn switches_missing_from_older_files_stay_off_and_travel_with_backups() {
         // Older state / backup files carry none of the new switches (R9).
         let legacy: ShellState = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
         assert!(!legacy.exit_ip_details);

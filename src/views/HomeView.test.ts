@@ -124,7 +124,7 @@ describe('Home troubleshooting and subscription recovery', () => {
 
 describe('HomeView switch-gated Exit IP & Traffic Stats entries (R4, T9)', () => {
   it('hides traffic stats entries while traffic_history is off and shows a single non-duplicated entry when enabled', async () => {
-    const { wrapper, store } = await mountHome()
+    const { wrapper, store } = await mountHome({ statistics: false })
 
     expect(store.connected.value).toBe(false)
     expect(store.app.value?.traffic_history).toBe(false)
@@ -166,7 +166,7 @@ describe('HomeView switch-gated Exit IP & Traffic Stats entries (R4, T9)', () =>
   })
 
   it('keeps the Exit IP row request-free while auto_exit_ip is off and auto-queries only when enabled', async () => {
-    const { wrapper, store, backend } = await mountHome()
+    const { wrapper, store, backend } = await mountHome({ statistics: false })
     const exitSpy = vi.spyOn(backend, 'exitIp')
     const row = () => wrapper.find('[data-testid="exit-ip-row"]')
 
@@ -606,7 +606,7 @@ describe('HomeView competitive parity upgrades (R5, R6, R7)', () => {
 
 describe('HomeView one-screen layout (R3)', () => {
   it('keeps status, power, node, mode and live rates in the connect card with two-step switching', async () => {
-    const { wrapper, store, backend } = await mountHome()
+    const { wrapper, store, backend } = await mountHome({ statistics: false })
     const card = () => wrapper.find('[data-testid="home-status"]')
 
     expect(card().find('[data-testid="status"]').text()).toBe('未连接')
@@ -698,7 +698,7 @@ describe('HomeView one-screen layout (R3)', () => {
 
 describe('HomeView exit IP details and today usage (R3, R7, R9)', () => {
   it('keeps the exit IP row to region and carrier, adding the flag only while details are on', async () => {
-    const { wrapper, store } = await mountHome()
+    const { wrapper, store } = await mountHome({ statistics: false })
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
     await store.setAutoExitIp(true)
@@ -723,7 +723,7 @@ describe('HomeView exit IP details and today usage (R3, R7, R9)', () => {
   })
 
   it('renders no today usage card and reads nothing until the Home card is turned on', async () => {
-    const { wrapper, store, backend } = await mountHome()
+    const { wrapper, store, backend } = await mountHome({ statistics: false })
     const history = vi.spyOn(backend, 'trafficHistory')
     await settle(100)
     expect(wrapper.find('[data-testid="today-usage-card"]').exists()).toBe(false)
@@ -763,7 +763,7 @@ describe('HomeView exit IP details and today usage (R3, R7, R9)', () => {
 
 describe('HomeView Native Control Center & strict deduplication (R3, R6)', () => {
   it('unifies hero status, power, mode and desktop takeover into one Control Center panel, pairs node+live traffic in one telemetry card, and keeps tools, runtime figures and exit IP off Home', async () => {
-    const { wrapper, store, backend } = await mountHome({}, false)
+    const { wrapper, store, backend } = await mountHome({ statistics: false }, false)
     const exitSpy = vi.spyOn(backend, 'exitIp')
 
     // 1. Unified Control Center houses status, power, mode selector, and desktop System Proxy/TUN switches in one panel.

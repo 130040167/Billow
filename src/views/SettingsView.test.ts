@@ -993,7 +993,7 @@ describe('SettingsView & panes (T7)', () => {
     }
 
     // Mobile SettingsView -> Tools sub-page: tool-exit-ip opens the in-place sheet (offline hint, or one manual exitIp when connected) without leaving the page; AboutPane hides open-data-dir on mobile.
-    const mobileBackend = createDemoBackend({ platform: 'android' })
+    const mobileBackend = createDemoBackend({ platform: 'android', statistics: false })
     const exitIpSpy = vi.spyOn(mobileBackend, 'exitIp')
     const mobileStore = createStore(mobileBackend)
     const mobileWrapper = mount(SettingsView, {
@@ -1306,8 +1306,8 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('adds default-off toggles to the settings groups (R3, R4, R7, R9)', async () => {
-    const backend = createDemoBackend({ os: 'macos' })
+  it('shows the statistics extras once history is on and adds the protection toggles (R3, R4, R7, R9)', async () => {
+    const backend = createDemoBackend({ os: 'macos', statistics: false })
     const store = createStore(backend)
     const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: false }, global: { provide: { [STORE]: store } } })
     try {
@@ -1324,7 +1324,8 @@ describe('SettingsView & panes (T7)', () => {
       await wrapper.get('[data-testid="exit-ip-details-toggle"]').trigger('click')
       await flushPromises()
       expect(store.app.value?.exit_ip_details).toBe(true)
-      expect(wrapper.get('[data-testid="stats-advanced"]').text()).toContain('已自定义 1 项')
+      // Saved choices from before the defaults changed are not flagged as customized.
+      expect(wrapper.get('[data-testid="stats-advanced"]').text()).not.toContain('已自定义')
 
       await store.setTrafficRecording(true)
       await flushPromises()
@@ -1382,7 +1383,7 @@ describe('SettingsView & panes (T7)', () => {
   })
 
   it('opens the exit IP sheet in place from 首页与统计 instead of jumping to the home page (R7)', async () => {
-    const backend = createDemoBackend({ os: 'macos' })
+    const backend = createDemoBackend({ os: 'macos', statistics: false })
     const exitIpSpy = vi.spyOn(backend, 'exitIp')
     const store = createStore(backend)
     const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: false }, global: { provide: { [STORE]: store } } })

@@ -487,7 +487,7 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
   })
 
   it('R7: opens TrafficStatsDialog and queries Exit IP directly from CommandPalette and mobile tool grid while auto_exit_ip stays off', async () => {
-    const { wrapper, backend } = await mountApp()
+    const { wrapper, backend } = await mountApp({ statistics: false })
     const store = storeOf(wrapper)
     const exitSpy = vi.spyOn(backend, 'exitIp')
 

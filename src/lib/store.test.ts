@@ -55,8 +55,8 @@ function setup() {
   return { backend, state, store }
 }
 
-function setupLiveDemo(profiles = true) {
-  const backend = createDemoBackend({ profiles })
+function setupLiveDemo(profiles = true, statistics = true) {
+  const backend = createDemoBackend({ profiles, statistics })
   const scope = effectScope()
   const store = scope.run(() => createStore(backend))!
   cleanup.push(() => { store.stop(); scope.stop() })
@@ -1260,7 +1260,7 @@ describe('custom nodes & chain proxy store + demo parity', () => {
 
 describe('UX parity & polish store + demo contract (T7)', () => {
   it('decouples manual exit IP lookup from autoExitIp and tracks stale state on switches', async () => {
-    const { backend, store } = setupLiveDemo(true)
+    const { backend, store } = setupLiveDemo(true, false)
     await store.start()
     await flushPromises()
     const exitSpy = vi.spyOn(backend, 'exitIp')
@@ -2301,7 +2301,7 @@ describe('Competitive parity & UX upgrade store + demo + catalog contract (T6)',
   })
 
   it('preserves manual exit IP results when turning off auto_exit_ip and supports explicit clearExitIp', async () => {
-    const { store } = setupLiveDemo(true)
+    const { store } = setupLiveDemo(true, false)
     await store.start()
     await flushPromises()
 
@@ -2628,15 +2628,15 @@ describe('diagnostics and protection data layer (R1–R7, R9)', () => {
     expect(store.snapshot.value.connected).toBe(true)
   }
 
-  it('keeps every new preference off and the payload shapes unchanged by default', async () => {
+  it('starts with home statistics on, protection extras off and the payload shapes unchanged', async () => {
     const { store } = setupLiveDemo()
     await store.start()
     await flushPromises()
     const app = store.app.value!
-    expect(app.exit_ip_details).toBe(false)
+    expect(app).toMatchObject({
+      auto_exit_ip: true, exit_ip_details: true, traffic_history: true, traffic_insights: true, home_today_usage: true,
+    })
     expect(app.insecure_node_marks).toBe(false)
-    expect(app.traffic_insights).toBe(false)
-    expect(app.home_today_usage).toBe(false)
     const snap = store.snapshot.value
     expect(snap.settings.node_probe).toBe(false)
     expect(snap.settings.kill_switch).toBe(false)
@@ -2690,7 +2690,7 @@ describe('diagnostics and protection data layer (R1–R7, R9)', () => {
   })
 
   it('reads insights only while they are on, and clearing the history clears them too', async () => {
-    const { backend, store } = setupLiveDemo()
+    const { backend, store } = setupLiveDemo(true, false)
     await store.start()
     await flushPromises()
     const read = vi.spyOn(backend, 'trafficInsights')

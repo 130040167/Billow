@@ -8,21 +8,13 @@ import { useStore } from '../../lib/store'
 
 /**
  * 首页与统计: what the home page shows (exit IP, today's usage) and the local
- * traffic history. The default-off extras (exit IP details, insights, today's
- * usage) stay folded, so the defaults read as before (R7.7, R10.1).
+ * traffic history. All of it is on for new installations; the extras (exit IP
+ * details, insights, today's usage) stay folded.
  */
 defineProps<{ compact?: boolean }>()
 const store = useStore()
 const app = computed(() => store.app.value)
 
-const advancedCount = computed(() => {
-  const prefs = app.value
-  if (!prefs) return 0
-  let count = prefs.exit_ip_details ? 1 : 0
-  if (prefs.traffic_history && prefs.traffic_insights) count += 1
-  if (prefs.home_today_usage) count += 1
-  return count
-})
 const advancedSummary = computed(() => tr('出口 IP 详情、流量洞察与首页今日用量'))
 
 /** Query now in the in-place exit IP sheet; offline the sheet explains why and offers to connect. */
@@ -87,11 +79,10 @@ function queryExitIpNow() {
       </SettingsSection>
     </div>
     <div class="settings-col">
-      <!-- Default-off extras stay folded; search opens the fold (R3, R7, R9). -->
+      <!-- Extras stay folded; search opens the fold (R3, R7, R9). -->
       <SettingsSection
         v-if="app"
         collapsible
-        :custom-count="advancedCount"
         :summary="advancedSummary"
         data-testid="stats-advanced"
       >

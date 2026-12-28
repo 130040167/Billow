@@ -214,6 +214,8 @@ function nodeNames(regions: readonly string[] = REGIONS): string[] {
 }
 
 interface DemoOptions {
+  /** False: an installation that keeps everything under Home & statistics off. */
+  statistics?: boolean
   profiles?: boolean
   platform?: 'desktop' | 'android'
   /** Desktop OS reported as `AppInfo.platform` (`windows` / `macos` / `linux`); defaults to `demo`. */
@@ -568,14 +570,14 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     close_to_tray: true,
     silent_start: false,
     release_ui_on_close: false,
-    auto_exit_ip: false,
-    traffic_history: false,
+    auto_exit_ip: options.statistics !== false,
+    traffic_history: options.statistics !== false,
     show_tray_speed: false,
     data_dir: demoDataDir,
-    exit_ip_details: false,
+    exit_ip_details: options.statistics !== false,
     insecure_node_marks: false,
-    traffic_insights: false,
-    home_today_usage: false,
+    traffic_insights: options.statistics !== false,
+    home_today_usage: options.statistics !== false,
   }
   /** Kill Switch (R5): device preference, platform support and the current block. */
   const killSwitchReason = options.killSwitchUnsupported ?? null

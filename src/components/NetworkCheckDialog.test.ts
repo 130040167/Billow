@@ -1011,7 +1011,7 @@ describe('single rechecks, saved results and node comparison (R7)', () => {
   })
 
   it('shows each exit once and keeps the old IP with the leak result after a node switch', async () => {
-    const { store } = await setup()
+    const { store } = await setup({ statistics: false })
     store.openNetworkCheck('leak')
     open(store)
     await settle(800)

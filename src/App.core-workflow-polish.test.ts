@@ -1321,7 +1321,7 @@ describe('T3: Home takeover, profile sheet search/refresh, group pinning & NodeP
   })
 
   it('R3/R4: supports cancelling in-flight latency test, retesting timed-out nodes, and gating Home traffic stats entry', async () => {
-    const { wrapper, backend } = await mountApp()
+    const { wrapper, backend } = await mountApp({ statistics: false })
     const store = storeOf(wrapper)
 
     // Traffic stats entry stays hidden on Home while traffic_history is off (disconnected and connected).

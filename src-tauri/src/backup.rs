@@ -1908,6 +1908,10 @@ mod tests {
             auto_exit_ip: true,
             hotkeys: [("proxy".to_string(), "Ctrl+Alt+P".to_string())].into_iter().collect(),
             traffic_history: true,
+            // Older than these switches, which a new installation starts with on.
+            exit_ip_details: false,
+            traffic_insights: false,
+            home_today_usage: false,
             ..ShellState::default()
         }
     }

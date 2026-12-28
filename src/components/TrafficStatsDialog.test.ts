@@ -435,7 +435,7 @@ describe('demo traffic history (R43)', () => {
 
   it('records only while enabled and resumes without counting old bytes twice', async () => {
     vi.useFakeTimers()
-    const backend = createDemoBackend()
+    const backend = createDemoBackend({ statistics: false })
     const connected = backend.connect()
     await vi.advanceTimersByTimeAsync(700)
     await connected
