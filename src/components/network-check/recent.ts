@@ -1,7 +1,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { finalTransfer, rateNumber, rateUnitLabel, targetName } from '../../lib/bandwidthSummary'
 import { formatRelative } from '../../lib/format'
-import { tr } from '../../lib/i18n'
+import { t, tr } from '../../lib/i18n'
 import type { Store } from '../../lib/store'
 import { bandwidthHistory, bandwidthUnit, findServiceCheck, isMeasured, lastLeakCheck } from '../../lib/toolResults'
 import { leakSummary } from './leak'
@@ -94,5 +94,17 @@ export function useRecentResults(store: Store) {
     }
   })
 
-  return { bandwidth, services, leak }
+  /** The store drops the address with the connection, so there is nothing to show offline. */
+  const exitIp = computed<RecentResult | null>(() => {
+    const info = store.snapshot.value.connected ? store.exitIp.value : null
+    if (!info?.ip) return null
+    return {
+      text: line(info.ip, info.time_ms),
+      tag: store.exitIpStale.value
+        ? { text: t('exitIp.changed'), tone: 'warn', title: tr('出口已变化，结果可能已过期') }
+        : null,
+    }
+  })
+
+  return { bandwidth, services, leak, exitIp }
 }

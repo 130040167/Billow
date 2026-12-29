@@ -3,7 +3,7 @@ import { computed, watch } from 'vue'
 import GroupedList from '../components/GroupedList.vue'
 import ListRow from '../components/ListRow.vue'
 import { useRecentResults, type RecentResult } from '../components/network-check/recent'
-import { t, tr } from '../lib/i18n'
+import { tr } from '../lib/i18n'
 import type { DiagnosticsTab } from '../lib/navigation'
 import { useStore } from '../lib/store'
 import { haptic } from '../lib/ui/haptics'
@@ -11,7 +11,7 @@ import { haptic } from '../lib/ui/haptics'
 /** The diagnostic tools beside troubleshooting: one row each, with the last result and its age. */
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
-const { bandwidth, services, leak } = useRecentResults(store)
+const { bandwidth, services, leak, exitIp } = useRecentResults(store)
 const connected = computed(() => store.snapshot.value.connected)
 
 interface Tool {
@@ -26,7 +26,6 @@ interface Tool {
 }
 
 const tools = computed<Tool[]>(() => {
-  const ip = connected.value && store.exitIp.value?.ip
   return [
     {
       id: 'dns-query', icon: 'search', title: tr('DNS 查询'), hint: tr('解析域名与记录'),
@@ -34,13 +33,7 @@ const tools = computed<Tool[]>(() => {
     },
     {
       id: 'exit-ip', icon: 'globe', title: tr('出口 IP'), hint: tr('当前出口与归属地'),
-      open: () => store.openExitIpSheet(), resultId: 'exit-ip',
-      recent: ip ? {
-        text: ip,
-        tag: store.exitIpStale.value
-          ? { text: t('exitIp.changed'), tone: 'warn', title: tr('出口已变化，结果可能已过期') }
-          : null,
-      } : null,
+      open: () => store.openExitIpSheet(), resultId: 'exit-ip', recent: exitIp.value,
     },
     {
       id: 'service-check', icon: 'check-circle', title: tr('服务可用性检测'), hint: tr('ChatGPT、Netflix 等能否使用'),

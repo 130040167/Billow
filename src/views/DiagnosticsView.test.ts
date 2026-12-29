@@ -159,6 +159,21 @@ describe('Diagnostics page on desktop (R2, R7)', () => {
     await settle(800)
     expect(bwBtn()).toContain('可能已过期')
   })
+
+  it('shows the last exit IP with its age and drops both with the connection (R8)', async () => {
+    const { wrapper, store } = await mountPage()
+    void store.connect()
+    await settle(1500)
+    store.openExitIpSheet()
+    await settle(1500)
+    const recent = () => wrapper.get('[data-testid="tool-exit-ip-recent"]').text().replace(/\u00a0/g, ' ')
+    expect(recent()).toBe('203.0.113.42 · 刚刚')
+    await settle(3 * 60_000)
+    expect(recent()).toBe('203.0.113.42 · 3 分钟前')
+    void store.disconnect()
+    await settle(1500)
+    expect(recent()).toBe('当前出口与归属地')
+  })
 })
 
 describe('Diagnostics across the phone breakpoint (R2)', () => {
