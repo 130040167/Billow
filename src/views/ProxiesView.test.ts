@@ -80,6 +80,19 @@ async function groupMenuItem(wrapper: Awaited<ReturnType<typeof mountProxies>>['
   return document.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`)
 }
 
+type Wrapper = Awaited<ReturnType<typeof mountProxies>>['wrapper']
+
+/** Shows a group the way a user does: from the list, or on phones from the list behind the group's name. */
+async function openGroup(wrapper: Wrapper, name: string) {
+  const switcher = wrapper.find('[data-testid="group-switch"]')
+  if (switcher.exists()) await switcher.trigger('click')
+  await flushPromises()
+  document.querySelector<HTMLElement>(`[data-testid="jump-group-${name}"]`)!.click()
+  await flushPromises()
+}
+
+const shownGroups = (wrapper: Wrapper) => wrapper.findAll('[data-group-card]').map((item) => item.attributes('data-group-card'))
+
 async function openDisplay(wrapper: Awaited<ReturnType<typeof mountProxies>>['wrapper'], filters = false) {
   await wrapper.get('[data-testid="toggle-proxy-filters"]').trigger('click')
   await flushPromises()
@@ -89,137 +102,220 @@ async function openDisplay(wrapper: Awaited<ReturnType<typeof mountProxies>>['wr
 }
 
 describe('proxy group navigation', () => {
-  async function mountStrip(compact = false) {
-    let measure!: () => void
+  it('lists every group with its server and latency beside the nodes of one group', async () => {
+    const { wrapper, store } = await mountProxies()
+    const list = wrapper.get('[data-testid="proxy-group-list"]')
+    expect(list.attributes('aria-label')).toBe('3 个代理组')
+    expect(list.findAll('.group-item').map((item) => item.text().replace(/\s+/g, ' '))).toEqual(['节点选择日本 01450 ms', '流媒体香港 01120 ms', 'OpenAI美国 01900 ms'])
+    expect(shownGroups(wrapper)).toEqual(['节点选择'])
+    expect(list.get('[aria-current]').attributes('data-testid')).toBe('jump-group-节点选择')
+
+    const testGroup = vi.spyOn(store, 'selectNode').mockResolvedValue(undefined)
+    await openGroup(wrapper, '流媒体')
+    expect(shownGroups(wrapper)).toEqual(['流媒体'])
+    expect(list.get('.selected').text()).toContain('流媒体')
+    expect(wrapper.findAll('.node')).toHaveLength(2)
+    // One click switches the node of the group on show.
+    await wrapper.get('[data-testid="node-select-日本 01"]').trigger('click')
+    expect(testGroup).toHaveBeenCalledWith('流媒体', '日本 01')
+  })
+
+  it('comes back to the last group and reads what older versions left expanded without changing it', async () => {
+    const legacy = JSON.stringify(['已删除的组', '节点选择', 'OpenAI'])
+    localStorage.setItem('billow:proxy-open', legacy)
+    const first = await mountProxies()
+    expect(shownGroups(first.wrapper)).toEqual(['OpenAI'])
+    await openGroup(first.wrapper, '流媒体')
+    expect(localStorage.getItem('billow:proxy-group')).toBe('"流媒体"')
+    expect(localStorage.getItem('billow:proxy-open')).toBe(legacy)
+    expect(shownGroups((await mountProxies()).wrapper)).toEqual(['流媒体'])
+
+    for (const damaged of ['{ not json', '42', '["没有这个组"]']) {
+      localStorage.setItem('billow:proxy-group', damaged)
+      localStorage.setItem('billow:proxy-open', damaged)
+      expect(shownGroups((await mountProxies()).wrapper)).toEqual(['节点选择'])
+    }
+  })
+
+  it('moves the focus through the list with the arrow keys and opens a group on activation', async () => {
+    const { wrapper } = await mountProxies()
+    const rows = wrapper.findAll('[data-testid^="jump-group-"]')
+    expect(rows.map((item) => item.attributes('tabindex'))).toEqual(['0', '-1', '-1'])
+    ;(rows[0]!.element as HTMLElement).focus()
+    await rows[0]!.trigger('keydown', { key: 'End' })
+    expect(document.activeElement).toBe(rows[2]!.element)
+    await rows[2]!.trigger('keydown', { key: 'ArrowUp' })
+    expect(document.activeElement).toBe(rows[1]!.element)
+    expect(shownGroups(wrapper)).toEqual(['节点选择'])
+    await rows[1]!.trigger('click')
+    expect(shownGroups(wrapper)).toEqual(['流媒体'])
+    expect(rows.map((item) => item.attributes('tabindex'))).toEqual(['-1', '0', '-1'])
+
+    await rows[1]!.trigger('keydown', { key: 'F10', shiftKey: true })
+    await flushPromises()
+    expect(document.querySelector('[data-testid="context-menu"]')!.getAttribute('aria-label')).toContain('流媒体')
+  })
+
+  it('opens the last group on phones and switches from the list behind its name', async () => {
+    localStorage.setItem('billow:proxy-group', '"流媒体"')
+    const { wrapper, store } = await mountProxies(true)
+    const switcher = wrapper.get('[data-testid="group-switch"]')
+    expect(switcher.text().replace(/\s+/g, ' ')).toBe('流媒体香港 01120 ms')
+    expect(document.querySelector('[data-testid="proxy-group-list"]')).toBeNull()
+    await openGroup(wrapper, 'OpenAI')
+    expect(shownGroups(wrapper)).toEqual(['OpenAI'])
+    expect(document.querySelector('[data-testid="proxy-group-list"]')).toBeNull()
+
+    // A long list can be narrowed by name; hidden groups stay out of it.
+    const names = Array.from({ length: 48 }, (_, i) => '🇸🇬 新加坡实验性 IEPL 专线 · 流媒体加速 ' + String(i + 1).padStart(2, '0'))
+    const catalog = names.map((name) => group(name, '香港 01', [['香港 01', 30], ['东京 01', 60]]))
+    store.snapshot.value = { ...store.snapshot.value, node_catalog: [...catalog, { ...catalog[0]!, name: '隐藏分组', hidden: true }] }
+    await flushPromises()
+    await wrapper.get('[data-testid="group-switch"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelectorAll('.group-item')).toHaveLength(48)
+    await new DOMWrapper(document.querySelector<HTMLInputElement>('[data-testid="group-filter"]')!).setValue('加速 47')
+    const matches = document.querySelectorAll<HTMLElement>('.group-item')
+    expect(matches).toHaveLength(1)
+    expect(matches[0]!.querySelector('.node-name-tail')!.textContent).toContain('47')
+    matches[0]!.querySelector('button')!.click()
+    await flushPromises()
+    expect(shownGroups(wrapper)).toEqual([names[46]])
+  })
+
+  it('gives the list its own column only when the panel has room for it', async () => {
+    let resize!: () => void
     vi.stubGlobal('ResizeObserver', class {
       constructor(private callback: () => void) {}
-      observe(element: Element) {
-        if (element.classList.contains('group-pills-track')) measure = this.callback
-      }
+      observe(element: Element) { if (element.classList.contains('proxies')) resize = this.callback }
       unobserve() {}
       disconnect() {}
     })
-    const { wrapper, store } = await mountProxies(compact)
-    const bar = wrapper.get('[data-testid="group-jump-bar"]')
-    const track = bar.get('.group-pills-track')
-    const row = wrapper.get('.proxy-group-nav-row')
-    async function resize(content: number, width: number) {
-      Object.defineProperty(track.element, 'scrollWidth', { configurable: true, value: content })
-      Object.defineProperty(row.element, 'clientWidth', { configurable: true, value: width })
-      measure()
+    const { wrapper } = await mountProxies()
+    const width = async (value: number) => {
+      Object.defineProperty(wrapper.element, 'clientWidth', { configurable: true, value })
+      resize()
       await flushPromises()
     }
-    return { wrapper, store, bar, resize }
-  }
-
-  it('shows the jump menu only when the names exceed the whole available width', async () => {
-    const { wrapper, resize } = await mountStrip()
-    const trigger = () => wrapper.find('[data-testid="group-jump-all"]')
-    await resize(320, 330)
-    expect(trigger().exists()).toBe(false)
-    expect(wrapper.get('.proxy-group-nav-row').classes()).not.toContain('overflowing')
-    await resize(360, 330)
-    expect(trigger().text()).toBe('全部')
-    expect(wrapper.get('.proxy-group-nav-row').classes()).toContain('overflowing')
-    await trigger().trigger('click')
-    await flushPromises()
-    expect(document.querySelector('[role="listbox"]')).not.toBeNull()
-    await resize(360, 361)
-    expect(trigger().exists()).toBe(false)
-    expect(wrapper.get('.proxy-group-nav-row').classes()).not.toContain('overflowing')
-    expect(document.querySelector('[role="listbox"]')).toBeNull()
-    expect(closeTopLayer()).toBe(false)
+    await width(648)
+    expect(wrapper.find('[data-testid="proxy-group-list"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="group-switch"]').exists()).toBe(true)
+    expect(wrapper.find('.group-head [role="radiogroup"]').exists()).toBe(true)
+    await width(828)
+    expect(wrapper.find('[data-testid="proxy-group-list"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="group-switch"]').exists()).toBe(false)
   })
 
-  it.each([false, true])('jumps by group name without replacing the node filter or exposing hidden groups (compact %s)', async (compact) => {
-    const { wrapper, store, bar, resize } = await mountStrip(compact)
-    const names = Array.from({ length: 48 }, (_, i) => '🇸🇬 新加坡实验性 IEPL 专线 · 流媒体加速 ' + String(i + 1).padStart(2, '0'))
-    const catalog = names.map((name) => group(name, '香港 01', [['香港 01', 30], ['东京 01', 60]]))
-    const hidden = { ...catalog[0]!, name: '隐藏分组', hidden: true }
-    const auto = { ...catalog[0]!, name: '自动选择', kind: 'auto' as const, group_type: 'url-test' }
-    store.snapshot.value = { ...store.snapshot.value, node_catalog: [...catalog, hidden, auto] }
-    await flushPromises()
-    const nodeSearch = wrapper.get('[data-testid="node-search"]')
-    await nodeSearch.setValue('香港')
-    await flushPromises()
-    await resize(3800, 340)
-    expect(bar.findAll('.group-pill')).toHaveLength(48)
-    expect(bar.findAll('[aria-current]')).toHaveLength(1)
-    const trigger = wrapper.get('[data-testid="group-jump-all"]')
-    const target = wrapper.get(`[data-group-card="${names[46]}"]`)
-    const scrollCard = vi.fn()
-    const scrollTab = vi.fn()
-    Object.defineProperty(target.element, 'scrollIntoView', { value: scrollCard })
-    Object.defineProperty(bar.findAll('button')[46]!.element, 'scrollIntoView', { value: scrollTab })
-    await trigger.trigger('click')
-    await flushPromises()
-    expect(document.querySelectorAll('[role="option"]')).toHaveLength(48)
-    const field = new DOMWrapper(document.querySelector<HTMLInputElement>('input[role="combobox"]')!)
-    expect(field.attributes('placeholder')).toBe('搜索分组')
-    await field.setValue('加速 47')
-    await flushPromises()
-    const matches = document.querySelectorAll<HTMLElement>('[role="option"]')
-    expect(matches).toHaveLength(1)
-    expect(matches[0]!.dataset.optionValue).toBe(names[46])
-    expect(matches[0]!.querySelector('mark')?.textContent).toBe('加速 47')
-    await field.trigger('keydown', { key: 'Enter' })
-    await flushPromises()
-    expect(trigger.attributes('aria-expanded')).toBe('false')
-    expect((nodeSearch.element as HTMLInputElement).value).toBe('香港')
-    expect(bar.get('[aria-current] .node-name-tail').text()).toBe('47')
-    // A second scrollIntoView on a tab would cancel the main page's scroll.
-    expect(scrollCard).toHaveBeenCalledWith({ block: 'start', behavior: 'instant' })
-    expect(scrollTab).not.toHaveBeenCalled()
-    expect(target.get('.group-name strong').text()).toBe(names[46])
-    expect(target.get('.group-name .node-name-tail').text()).toBe('47')
-    await nodeSearch.setValue('')
-    await flushPromises()
-    expect(target.classes()).toContain('open')
-    await trigger.trigger('click')
-    await flushPromises()
-    document.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')!.click()
-    await flushPromises()
-    expect(scrollCard).toHaveBeenCalledTimes(2)
+  it('searches every group, lists the matches by group and leaves the search when a group is picked', async () => {
+    const { wrapper, store } = await mountProxies()
+    const search = wrapper.get<HTMLInputElement>('[data-testid="node-search"]')
+    await search.setValue('日本')
+    expect(shownGroups(wrapper)).toEqual(['节点选择', '流媒体'])
+    expect(wrapper.findAll('.node').map((node) => node.attributes('data-node'))).toEqual(['日本 01', '日本 01'])
+    expect(wrapper.get('.page-header-count').text()).toBe('2')
+    // The list keeps every group but marks none: the results are not one group's.
+    expect(wrapper.findAll('.group-item')).toHaveLength(3)
+    expect(wrapper.find('.group-item.selected').exists()).toBe(false)
+
+    const select = vi.spyOn(store, 'selectNode').mockResolvedValue(undefined)
+    await wrapper.get('[data-group-card="流媒体"] [data-testid="node-select-日本 01"]').trigger('click')
+    expect(select).toHaveBeenCalledWith('流媒体', '日本 01')
+    await wrapper.get('[data-testid="open-group-流媒体"]').trigger('click')
+    expect(search.element.value).toBe('')
+    expect(shownGroups(wrapper)).toEqual(['流媒体'])
+
+    // A group's own name finds it too.
+    await search.setValue('openai')
+    expect(shownGroups(wrapper)).toEqual(['OpenAI'])
+    expect(wrapper.find('.node').exists()).toBe(false)
+    await search.setValue('没有这个节点')
+    expect(wrapper.get('[data-testid="no-match"]').text()).toContain('没有匹配的节点')
+    await wrapper.get('[data-testid="reset-proxy-filters"]').trigger('click')
+    expect(shownGroups(wrapper)).toEqual(['流媒体'])
   })
 
-  it('moves keyboard focus across the strip without expanding a group until activation', async () => {
-    const { bar, resize } = await mountStrip()
-    await resize(800, 320)
-    const jumps = bar.findAll('button')
-    expect(jumps.map((item) => item.attributes('tabindex'))).toEqual(['0', '-1', '-1'])
-    await jumps[0]!.trigger('keydown', { key: 'End' })
-    expect(document.activeElement).toBe(jumps[2]!.element)
-    expect(jumps[2]!.attributes('aria-expanded')).toBe('false')
-    await jumps[2]!.trigger('keydown', { key: 'ArrowLeft' })
-    expect(document.activeElement).toBe(jumps[1]!.element)
-    await jumps[1]!.trigger('click')
-    expect(jumps[0]!.attributes('aria-expanded')).toBe('true')
-    expect(bar.findAll('[aria-current]')).toHaveLength(1)
-    expect(bar.get('[aria-current]').element).toBe(jumps[1]!.element)
+  it('shows a linked group with all its nodes, also an automatic one that is not listed', async () => {
+    const { wrapper, store } = await mountProxies()
+    const auto = { ...group('自动选择', '香港 01', [['香港 01', 120], ['日本 01', 450]]), kind: 'auto' as const, group_type: 'url-test' }
+    store.snapshot.value = { ...store.snapshot.value, node_catalog: [...store.snapshot.value.node_catalog, auto] }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="jump-group-自动选择"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="reveal-auto-groups"]').text()).toBe('显示 1 个自动组')
+
+    await wrapper.get('[data-testid="node-search"]').setValue('美国')
+    store.focusGroup.value = '自动选择'
+    await flushPromises()
+    expect((wrapper.get('[data-testid="node-search"]').element as HTMLInputElement).value).toBe('')
+    expect(shownGroups(wrapper)).toEqual(['自动选择'])
+    expect(wrapper.findAll('.node')).toHaveLength(2)
+    expect(wrapper.find('[data-testid="jump-group-自动选择"]').exists()).toBe(true)
+    // A detour: the next visit starts from the group chosen by hand.
+    expect(localStorage.getItem('billow:proxy-group')).toBeNull()
+
+    const linked = createStore(createDemoBackend())
+    linked.snapshot.value = store.snapshot.value
+    linked.focusGroup.value = 'OpenAI'
+    const landing = mount(ProxiesView, { attachTo: document.body, global: { provide: { [STORE]: linked } } })
+    cleanups.push(() => { landing.unmount(); linked.stop() })
+    // Right from the first render, so the page never flashes another group.
+    expect(landing.get('[data-group-card]').attributes('data-group-card')).toBe('OpenAI')
+  })
+
+  it('goes to the global group in global mode, back afterwards, and explains direct mode', async () => {
+    const { wrapper, store } = await mountProxies()
+    const base = store.snapshot.value
+    const node_catalog = [...base.node_catalog, group('GLOBAL', '节点选择', [['节点选择', null], ['香港 01', 120]])]
+    store.snapshot.value = { ...base, node_catalog }
+    await openGroup(wrapper, '流媒体')
+    expect(wrapper.find('[data-testid="jump-group-GLOBAL"]').exists()).toBe(false)
+
+    store.snapshot.value = { ...base, node_catalog, mode: 'global' }
+    await flushPromises()
+    expect(shownGroups(wrapper)).toEqual(['GLOBAL'])
+    expect(wrapper.findAll('.group-item')[0]!.text()).toContain('GLOBAL')
+    // An entry that is a group shows where it leads and opens in place.
+    expect(wrapper.get('[data-node="节点选择"] [data-testid="node-via"]').text()).toBe('→ 日本 01')
+    await wrapper.get('[data-testid="open-auto-节点选择"]').trigger('click')
+    expect(shownGroups(wrapper)).toEqual(['节点选择'])
+
+    const setMode = vi.spyOn(store, 'setMode').mockResolvedValue(undefined as never)
+    store.snapshot.value = { ...base, node_catalog, mode: 'direct' }
+    await flushPromises()
+    expect(shownGroups(wrapper)).toEqual(['流媒体'])
+    expect(wrapper.get('[data-testid="proxies-direct-bar"]').text()).toContain('直连模式')
+    await wrapper.get('[data-testid="proxies-switch-rule"]').trigger('click')
+    expect(setMode).toHaveBeenCalledWith('rule')
+  })
+
+  it('starts a newly chosen group from its top', async () => {
+    const main = document.createElement('main')
+    main.className = 'main'
+    document.body.append(main)
+    const store = createStore(createDemoBackend())
+    store.snapshot.value = { ...store.snapshot.value, node_catalog: [group('节点选择', 'A', [['A', 1]]), group('流媒体', 'A', [['A', 1]])] }
+    const wrapper = mount(ProxiesView, { attachTo: main, global: { provide: { [STORE]: store } } })
+    cleanups.push(() => { wrapper.unmount(); store.stop() })
+    main.scrollTop = 900
+    await openGroup(wrapper, '流媒体')
+    expect(main.scrollTop).toBe(0)
   })
 })
 
 describe('ProxiesView native layout', () => {
-  it('summarises each group in one header row: name, current node · latency, test, menu and expand', async () => {
+  it('heads the group with its name, node count, locate, test and menu', async () => {
     const { wrapper } = await mountProxies()
     const head = wrapper.get('[data-group-card="节点选择"] .group-head')
-    const toggle = head.get('.group-toggle')
-    expect(toggle.get('.group-mark').attributes('aria-hidden')).toBe('true')
-    expect(toggle.find('.group-now .region-flag').exists()).toBe(false)
+    expect(head.get('h2').text()).toBe('节点选择5 个节点')
     expect(head.findAll('button').map((button) => button.attributes('data-testid'))).toEqual([
-      'group-toggle-节点选择', 'test-group-节点选择', 'group-more-节点选择',
+      'locate-active-node', 'test-group-节点选择', 'group-more-节点选择',
     ])
-    expect(toggle.get('.group-name strong').text()).toBe('节点选择')
-    expect(toggle.get('.group-now .group-now-name').text()).toContain('日本 01')
-    const delay = toggle.get('.group-now .group-delay')
-    expect(delay.text()).toBe('450 ms')
-    expect(delay.classes()).toContain('fair')
-    expect(head.find('[data-testid="test-group-节点选择"]').exists()).toBe(true)
-    expect(head.find('.group-chevron').exists()).toBe(true)
-    expect(toggle.attributes('aria-expanded')).toBe('true')
-
-    await head.get('.group-chevron').trigger('click')
-    expect(wrapper.get('[data-group-card="节点选择"]').classes()).not.toContain('open')
+    const row = wrapper.get('[data-testid="jump-group-节点选择"]')
+    expect(row.get('.group-mark').attributes('aria-hidden')).toBe('true')
+    expect(row.get('.group-row-now').text()).toBe('日本 01')
+    expect(row.get('.group-delay').text()).toBe('450 ms')
+    expect(row.get('.group-delay').classes()).toContain('fair')
+    // A plain choice needs no explanation under the name.
+    expect(wrapper.find('.group-notes').exists()).toBe(false)
   })
 
   it('shows the image from the config once painted and falls back to the built-in sign', async () => {
@@ -227,7 +323,7 @@ describe('ProxiesView native layout', () => {
     const [first, ...rest] = store.snapshot.value.node_catalog
     store.snapshot.value = { ...store.snapshot.value, node_catalog: [{ ...first!, icon: 'https://icons.example.com/a.png' }, ...rest] }
     await flushPromises()
-    const mark = () => wrapper.get('[data-group-card="节点选择"] .group-toggle .group-mark')
+    const mark = () => wrapper.get('[data-testid="jump-group-节点选择"] .group-mark')
     expect(mark().get('img').attributes('src')).toBe('https://icons.example.com/a.png')
     expect(mark().find('svg').exists()).toBe(true)
     Object.defineProperty(mark().get('img').element, 'naturalWidth', { value: 32 })
@@ -238,16 +334,15 @@ describe('ProxiesView native layout', () => {
     expect(mark().find('svg').exists()).toBe(true)
   })
 
-  it('keeps regular nodes free of hand-drawn flags and shares nodes out by latency', async () => {
+  it('keeps regular nodes free of hand-drawn flags and counts them by latency in the group menu', async () => {
     const { wrapper } = await mountProxies()
     expect(wrapper.find('[data-node="日本 01"] .node-flag').exists()).toBe(false)
     expect(wrapper.find('[data-node="日本 01"] .region-flag').exists()).toBe(false)
-    const spread = wrapper.get('[data-group-card="节点选择"] [data-testid="latency-spread"]')
-    expect(spread.attributes('aria-hidden')).toBe('true')
-    expect(spread.find('.fair').exists()).toBe(true)
+    await groupMenuItem(wrapper, '节点选择', 'group-menu-test-节点选择')
+    expect(document.querySelector('[data-testid="menu-info"]')!.textContent).toContain('快 1 · 中等 1 · 慢 1 · 超时 1 · 未测 1')
   })
 
-  it('refreshes a chained group header when the nested group entry measurement arrives', async () => {
+  it('refreshes a chained group in the list when the nested group entry measurement arrives', async () => {
     const { wrapper, store } = await mountProxies()
     const available = group('Available', '自建落地', [['自建落地', null]])
     const landing = group('自建落地', '香港|exit-01', [['香港|exit-01', 305]])
@@ -258,7 +353,7 @@ describe('ProxiesView native layout', () => {
     }
     await flushPromises()
 
-    const delay = () => wrapper.get('[data-group-card="Available"] .group-head .group-delay')
+    const delay = () => wrapper.get('[data-testid="jump-group-Available"] .group-delay')
     expect(delay().text()).toBe('305 ms')
 
     store.activeTest.value = { kind: 'node' }
@@ -285,7 +380,7 @@ describe('ProxiesView native layout', () => {
   it('keeps the idle star and zap in the action row as hover or keyboard focus reveals them', async () => {
     const { wrapper, store } = await mountProxies()
     const card = wrapper.get('[data-node="德国 01"]')
-    expect(wrapper.get('.nodes').classes()).toContain('stacked')
+    expect(wrapper.get('.nodes').classes()).not.toContain('stacked')
     expect(card.get('.node-select .node-name').text()).toBe('德国 01')
     expect(card.findAll('button').map((button) => button.classes()[0])).toEqual(['node-select', 'icon-btn', 'delay'])
     expect(card.get('.node-fav').attributes('tabindex')).toBeUndefined()
@@ -295,11 +390,10 @@ describe('ProxiesView native layout', () => {
     expect(card.get('.delay').text()).toBe('128 ms')
     expect(card.get('.delay').classes()).not.toContain('untested')
     const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
-    const hover = proxiesVue.slice(proxiesVue.indexOf('@media (hover: hover) {\n  .page.proxies .node :is(.node-fav'))
+    const hover = proxiesVue.slice(proxiesVue.indexOf('@media (hover: hover) {\n  .page.proxies .node :is(.node-fav:not'))
     const block = hover.slice(0, hover.indexOf('\n}\n'))
-    expect(block).toMatch(/\.node :is\(\.node-fav, \.node-open-auto, \.delay\.untested:not\(\.busy\)\)\s*\{[^}]*opacity:\s*0;/)
+    expect(block).toMatch(/\.node :is\(\.node-fav:not\(\.active\), \.node-open-auto, \.delay\.untested:not\(\.busy\)\)\s*\{[^}]*opacity:\s*0;/)
     expect(block).toMatch(/\.node:is\(:hover, :focus-within\) :is\(\.node-fav, \.node-open-auto, \.delay\.untested:not\(\.busy\)\)\s*\{[^}]*opacity:\s*1;/)
-    expect(block).not.toMatch(/margin[^:]*:\s*-/)
     // Only untested slots fade; measured tones (good/fair/poor/fail) are never hidden, and the button is never removed from the tab order.
     expect(block).not.toMatch(/\.delay(?!\.untested)[^{]*\{[^}]*opacity:\s*0;/)
     expect(block).not.toMatch(/visibility|display:\s*none|tabindex/)
@@ -486,7 +580,7 @@ describe('ProxiesView native layout', () => {
     expect(testNode).toHaveBeenCalledWith('德国 01')
   })
 
-  it('highlights the current node and locates it directly from the toolbar, clearing filters that hide it', async () => {
+  it('highlights the current node and locates it from the group header, clearing filters that hide it', async () => {
     vi.useFakeTimers()
     try {
       const { wrapper } = await mountProxies()
@@ -494,12 +588,13 @@ describe('ProxiesView native layout', () => {
       expect(selected.classes()).toContain('selected')
       expect(selected.get('[data-testid="node-select-日本 01"]').attributes('aria-pressed')).toBe('true')
 
-      await wrapper.get('[data-testid="node-search"]').setValue('香港')
+      await openDisplay(wrapper, true)
+      await wrapper.get('[data-testid="region-filter-HK"]').trigger('click')
       expect(wrapper.find('[data-group-card="节点选择"] [data-node="日本 01"]').exists()).toBe(false)
 
       await wrapper.get('[data-testid="locate-active-node"]').trigger('click')
       await flushPromises()
-      expect((wrapper.get('[data-testid="node-search"]').element as HTMLInputElement).value).toBe('')
+      expect(wrapper.find('[data-testid="active-filter-count"]').exists()).toBe(false)
       const located = wrapper.get('[data-group-card="节点选择"] [data-node="日本 01"]')
       expect(located.classes()).toContain('located')
 
@@ -515,7 +610,7 @@ describe('ProxiesView native layout', () => {
     const { wrapper, store } = await mountProxies()
     store.snapshot.value = { ...store.snapshot.value, connected: false, kernel_running: false, offline_node_test: true }
     await flushPromises()
-    expect(wrapper.get('[data-testid="test-all"]').classes()).toContain('ghost')
+    expect(wrapper.get('[data-testid="test-all"]').classes()).not.toContain('primary')
     expect(wrapper.get('[data-testid="proxies-connect-bar"]').text()).toContain('测速可用')
     expect(wrapper.get('[data-testid="test-group-节点选择"]').attributes('disabled')).toBeUndefined()
     expect(wrapper.get('[data-testid="test-node-香港 01"]').attributes('disabled')).toBeUndefined()
@@ -540,8 +635,7 @@ describe('ProxiesView native layout', () => {
     store.testProgress.value = { tested: 2, total: 5 }
     await flushPromises()
     expect(wrapper.get('[data-testid="test-progress"]').text()).toContain('2/5')
-    expect(wrapper.get('[data-group-card="节点选择"] [data-testid="group-test-progress"]').text()).toContain('2/5')
-    const fill = wrapper.get('[data-testid="proxy-toolbar"] .test-progress-fill').element as HTMLElement
+    const fill = wrapper.get('[data-group-card="节点选择"] .test-progress-fill').element as HTMLElement
     expect(fill.style.width).toBe('40%')
     expect(wrapper.find('[data-testid="test-all"]').exists()).toBe(false)
 
@@ -550,12 +644,11 @@ describe('ProxiesView native layout', () => {
     expect(cancel).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps search, locate and one 显示 menu in the toolbar, with every option and its current value inside', async () => {
-    const { wrapper, store } = await mountProxies()
+  it('keeps search, one 显示 menu and the test in the header, with every option and its current value inside', async () => {
+    const { wrapper } = await mountProxies()
     const toolbar = wrapper.get('[data-testid="proxy-toolbar"]')
-    expect(toolbar.findAll('button').filter((button) => !button.classes().includes('group-pill')).map((button) => button.attributes('data-testid')))
-      .toEqual(['locate-active-node', 'toggle-proxy-filters'])
-    expect(toolbar.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
+    expect(toolbar.findAll('button').map((button) => button.attributes('data-testid')))
+      .toEqual(['toggle-proxy-filters', 'test-all', 'proxies-more-trigger'])
     // The primary action is the only filled button.
     expect(wrapper.findAll('.btn.primary').map((button) => button.attributes('data-testid'))).toEqual(['test-all'])
 
@@ -575,11 +668,6 @@ describe('ProxiesView native layout', () => {
     await panel().get('[data-testid="proxy-view-switch"] [data-value="list"]').trigger('click')
     expect(localStorage.getItem('billow:proxy-view')).toBe('"list"')
     expect(wrapper.get('.nodes').classes()).toContain('list')
-    const expand = panel().get('[data-testid="toggle-all"]')
-    expect(expand.attributes('aria-checked')).toBe('false')
-    await expand.trigger('click')
-    expect(expand.attributes('aria-checked')).toBe('true')
-    expect(wrapper.findAll('.group.open')).toHaveLength(store.snapshot.value.node_catalog.length)
 
     await panel().trigger('keydown', { key: 'Escape' })
     expect(panel().exists()).toBe(false)
@@ -615,6 +703,18 @@ describe('ProxiesView native layout', () => {
     expect(localStorage.getItem('billow:proxy-hide-failed')).toBe('false')
     expect((wrapper.get('[data-testid="node-search"]').element as HTMLInputElement).value).toBe('01')
     expect(wrapper.findAll('[data-group-card="节点选择"] .node')).toHaveLength(5)
+  })
+
+  it('keeps filters while moving between groups and says so when one leaves nothing', async () => {
+    const { wrapper } = await mountProxies()
+    await openDisplay(wrapper, true)
+    await wrapper.get('[data-testid="region-filter-HK"]').trigger('click')
+    expect(wrapper.get('[data-testid="group-count"]').text()).toBe('1 / 5 个节点')
+    await openGroup(wrapper, 'OpenAI')
+    expect(wrapper.get('[data-testid="group-count"]').text()).toBe('0 / 1 个节点')
+    expect(wrapper.get('[data-testid="no-match"]').text()).toContain('当前筛选：香港')
+    await wrapper.get('[data-testid="reset-proxy-filters"]').trigger('click')
+    expect(wrapper.findAll('.node')).toHaveLength(1)
   })
 
   it('opens phone filters in the shared Modal sheet that closes from Done, the backdrop, Escape, a swipe down or system back', async () => {
@@ -702,7 +802,7 @@ describe('ProxiesView native layout', () => {
     expect(wrapper.find('[data-testid="proxy-filter-drawer"]').exists()).toBe(false)
   })
 
-  it('renders exit-first ChainPath headers with fold enabled and expandable relay details', async () => {
+  it('explains a chained route under the group name with expandable relay details', async () => {
     const store = createStore(createDemoBackend())
     store.snapshot.value = {
       ...store.snapshot.value,
@@ -745,11 +845,9 @@ describe('ProxiesView native layout', () => {
     })
     await flushPromises()
 
-    const head = wrapper.get('[data-group-card="节点选择"] .group-head')
-    // Exit-first fold container is active on both desktop and compact so @container rules govern legibility.
-    expect(head.find('.group-now .chain-box').exists()).toBe(true)
-    expect(head.get('.group-now .chain-exit').text()).toContain('落地 01')
-    const relayBadge = head.get('[data-testid="chain-relay-badge"]')
+    const path = wrapper.get('[data-group-card="节点选择"] [data-testid="group-path"]')
+    expect(path.get('.chain-exit').text()).toContain('落地 01')
+    const relayBadge = path.get('[data-testid="chain-relay-badge"]')
     expect(relayBadge.text()).toBe('链式')
 
     await relayBadge.trigger('click')
@@ -758,8 +856,6 @@ describe('ProxiesView native layout', () => {
     expect(detail).not.toBeNull()
     expect(detail!.textContent).toContain('中转 01')
     expect(detail!.textContent).toContain('落地 01')
-    // Expanding chain details must not toggle the group card closed.
-    expect(wrapper.get('[data-group-card="节点选择"]').classes()).toContain('open')
   })
 
   it('keeps proxies styling isolated from shared tokens, palettes, and base sheets', () => {
@@ -769,102 +865,31 @@ describe('ProxiesView native layout', () => {
     expect(shared).not.toMatch(/\.page\.proxies|\.proxies-toolbar|\.group-toggle|\.nodes[\s.:{]/)
   })
 
-  it('keeps desktop auto/smart group cues flush beside ChainPath and strips box fill from chained node metadata', () => {
-    const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
-    const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies.css'), 'utf8')
-    expect(proxiesVue).toMatch(/\n\.page\.proxies\s+\.group-now\s*\{[^}]*container-type:\s*inline-size;/)
-    expect(proxiesVue).toMatch(/\n\.page\.proxies\s+\.group-now\s+\.chain-box\s*\{[^}]*flex:\s*0 1 auto;[^}]*container-type:\s*normal;/)
-    expect(sharedCss).toMatch(/\.node-tag\.chained\s*\{[^}]*background:\s*transparent;/)
+  it('draws the nodes as cells of one plain group with the current one tinted', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
+    expect(css).toMatch(/\n\.page\.proxies \.node-card \{[^}]*border-radius: var\(--radius-card\);[^}]*background: var\(--card-bg\);/)
+    const cell = css.match(/\n\.page\.proxies \.node \{([^}]*)\}/)![1]!
+    expect(cell).toContain('inset -1px -1px 0 var(--separator)')
+    expect(cell).not.toMatch(/border|background:/)
+    expect(css).toMatch(/\.node:is\(\.selected, \.switching, \.batch-selected\):hover \{\s*background: var\(--accent-soft\);/)
+    expect(css.slice(css.indexOf('<style>'))).not.toMatch(/gradient\(/)
+    // As many columns as fit, never one narrower than a usual name with its latency.
+    expect(css).toMatch(/\n\.page\.proxies \.nodes \{[^}]*repeat\(auto-fill, minmax\(min\(100%, 230px\), 1fr\)\)/)
+    // The header and, on phones, the group's name stay on screen over an opaque canvas.
+    expect(css).toMatch(/\.shell:not\(\.compact\) \.page\.proxies \.proxies-toolbar \{[^}]*position: sticky;[^}]*background: var\(--bg\);/)
+    expect(css).toMatch(/\.compact \.page\.proxies \.group-head:has\(> \.group-head-controls\) \{[^}]*position: sticky;\s*top: var\(--safe-top\);[^}]*background: var\(--bg\);/)
+    // Phone buttons answer across the full touch height whatever they look like.
+    expect(css).toMatch(/\.compact \.page\.proxies \.node > button:not\(\.node-select\)::after \{[^}]*var\(--touch-min\)/)
   })
 
-  it('de-crowds group headers, upgrades selected node cues, and provides compliant mobile touch targets', () => {
-    const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
-    expect(proxiesVue).not.toContain('var(--hero-glow)')
-    // The group is the card; servers are tints inside it, and the one in use gets the accent edge. List rows share an inset divider.
-    expect(proxiesVue).toMatch(/\n\.page\.proxies \.group \{[^}]*border: 1px solid var\(--card-border-subtle\);/)
-    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node \{[^}]*border: 1px solid var\(--card-border-subtle\);/)
-    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node\.selected \{[^}]*border-color: var\(--accent-border\);/)
-    expect(proxiesVue).toMatch(/\.nodes\.list \.node \+ \.node,[^{}]*\{[^}]*inset 0 1px var\(--separator\)/)
-    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node\.selected \{[^}]*--node-tint: var\(--accent-tint\);[^}]*background: var\(--node-tint\);/)
-    expect(proxiesVue).not.toMatch(/\.node\.selected::before/)
-    expect(proxiesVue).toMatch(/\.page\.proxies \.nodes\.stacked \.node \{[^}]*padding: 0 11px 6px;/)
-    expect(proxiesVue).toMatch(/\.page\.proxies \.nodes\.stacked \.node-name \{[^}]*top: 32%;/)
-    // Compact interactive controls expand effective touch hit areas without breaking ProxyNodeGrid NODE_ROW height.
-    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node-insecure::after\s*\{[^}]*position:\s*absolute;/)
-    expect(proxiesVue).toMatch(/\.compact \.page\.proxies :is\(\.group-test, \.group-more, \.group-chevron\)\s*\{[^}]*height:\s*var\(--touch-min\);/)
-    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node\s+\.delay::after\s*\{[^}]*position:\s*absolute;/)
-    // Compact group headers stay on one flex line (no absolute positioning or hardcoded padding-right) (R3).
-    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-head\s*\{[^}]*display:\s*flex;/)
-    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-toggle\s*\{[^}]*flex:\s*1 1 0;/)
-    expect(proxiesVue).not.toMatch(/\.compact\s+\.page\.proxies\s+\.group-name\s*\{[^}]*padding-right:\s*92px/)
-    // Adaptive 2/3/4/5+ column grid aligns with .main container breakpoints (<640px 2 cols, 640-919px 3 cols, 920-1259px 4 cols, >=1260px 5+ cols)
-    // and open group headers stick cleanly below the toolbar (R3).
-    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.nodes\s*\{[^}]*minmax\(min\(100%, var\(--node-min\)\), 1fr\)/)
-    expect(proxiesVue).toMatch(/\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\);/)
-    expect(proxiesVue).toMatch(/@container main \(min-width: 780px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(3, minmax\(0, 1fr\)\);/)
-    expect(proxiesVue).toMatch(/@container main \(min-width: 1080px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(4, minmax\(0, 1fr\)\);/)
-    expect(proxiesVue).toMatch(/@container main \(min-width: 1400px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(auto-fill, minmax\(min\(100%, 260px\), 1fr\)\);/)
-    // Verify batch-selected rule overrides active .node.selected at equal specificity (R10).
-    const selectedIdx = proxiesVue.indexOf('\n.page.proxies .node.selected {')
-    const batchSelectedIdx = proxiesVue.indexOf('\n.page.proxies .node.batch-selected {')
-    expect(selectedIdx).toBeGreaterThan(-1)
-    expect(batchSelectedIdx).toBeGreaterThan(selectedIdx)
-    expect(proxiesVue).not.toContain('36cqi')
-    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.group\.open\s+\.group-head\s*\{[^}]*position:\s*sticky;[^}]*top:\s*var\(--toolbar-h\);[^}]*z-index:\s*3;[^}]*background:\s*var\(--surface\);/s)
-    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group\.open\s+\.group-head\s*\{[^}]*top:\s*calc\(var\(--safe-top\) \+ var\(--toolbar-h\)\);/)
-    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.proxies-toolbar\s*\{[^}]*background:\s*var\(--bg\);/)
-    expect(proxiesVue).toMatch(/\.compact \.page\.proxies \.proxies-toolbar\s*\{[^}]*background:\s*var\(--bg\);/)
-  })
-
-  it('shows the node count as a bare number on phones', async () => {
-    const { wrapper } = await mountProxies(true)
-    const card = wrapper.get('[data-group-card="节点选择"]')
-    expect(card.find('.group-health').exists()).toBe(true)
-    expect(card.get('.group-count').text()).toBe('5')
-  })
-
-  it('clears the sticky group header height in locateActiveNode, docks open groups in scrollToGroup, and raises z-index while group menu is open', async () => {
-    const { wrapper } = await mountProxies(false)
-    const toolbar = wrapper.get('[data-testid="proxy-toolbar"]').element as HTMLElement
-    const groupCard = wrapper.get('[data-group-card="节点选择"]').element as HTMLElement
-    const groupHead = wrapper.get('[data-group-card="节点选择"] .group-head').element as HTMLElement
-    const activeNode = wrapper.get('[data-group-card="节点选择"] [data-node="日本 01"]').element as HTMLElement
-
-    vi.spyOn(toolbar, 'getBoundingClientRect').mockReturnValue({ height: 84, top: 0, bottom: 84 } as DOMRect)
-    vi.spyOn(groupHead, 'getBoundingClientRect').mockReturnValue({ height: 54, top: 84, bottom: 138 } as DOMRect)
-    const scrollNode = vi.fn()
-    Object.defineProperty(activeNode, 'scrollIntoView', { value: scrollNode })
-
+  it('locates the current node in the middle of the panel', async () => {
+    const { wrapper } = await mountProxies()
+    const node = wrapper.get('[data-node="日本 01"]').element
+    const scroll = vi.fn()
+    Object.defineProperty(node, 'scrollIntoView', { value: scroll })
     await wrapper.get('[data-testid="locate-active-node"]').trigger('click')
     await flushPromises()
-    // 84 (toolbar) + 54 (sticky group head) + 12 (TOOLBAR_GAP) = 150px
-    expect(activeNode.style.scrollMarginTop).toBe('150px')
-    expect(scrollNode).toHaveBeenCalledWith({ block: 'center', behavior: 'smooth' })
-
-    // Jumping to an open group docks its sticky header flush under the toolbar (84px).
-    const secondCard = wrapper.get('[data-group-card="流媒体"]').element as HTMLElement
-    const scrollGroup = vi.fn()
-    Object.defineProperty(secondCard, 'scrollIntoView', { value: scrollGroup })
-    await wrapper.get('[data-testid="jump-group-流媒体"]').trigger('click')
-    await flushPromises()
-    expect(secondCard.style.scrollMarginTop).toBe('84px')
-    expect(scrollGroup).toHaveBeenCalledWith({ block: 'start', behavior: 'smooth' })
-
-    // Collapsing a scrolled-past open group snaps it below the toolbar with breathing room (84 + 12 = 96px).
-    vi.spyOn(groupCard, 'getBoundingClientRect').mockReturnValue({ top: -120, bottom: 200, height: 320 } as DOMRect)
-    const scrollFirst = vi.fn()
-    Object.defineProperty(groupCard, 'scrollIntoView', { value: scrollFirst })
-    await wrapper.get('[data-testid="group-toggle-节点选择"]').trigger('click')
-    await flushPromises()
-    expect(groupCard.style.scrollMarginTop).toBe('96px')
-    expect(scrollFirst).toHaveBeenCalledWith({ block: 'start', behavior: 'instant' })
-
-    // Opening a group menu marks its sticky header with .menu-open so the menu paints above later sticky headers.
-    const secondHead = wrapper.get('[data-group-card="流媒体"] .group-head')
-    expect(secondHead.classes()).not.toContain('menu-open')
-    await wrapper.get('[data-testid="group-more-流媒体"]').trigger('click')
-    await flushPromises()
-    expect(secondHead.classes()).toContain('menu-open')
+    expect(scroll).toHaveBeenCalledWith({ block: 'center', behavior: 'smooth' })
   })
 
   it('keeps hover-free touch action triggers and long-press sheet on wide-screen landscape tablets (compact=false)', async () => {
@@ -916,17 +941,23 @@ describe('ProxiesView focused rows (R3)', () => {
     expect(row.get('.node-select').attributes('aria-label')).toBe(`日本 01, ${full}`)
   })
 
-  it('keeps counts in the accessible names and titles without crowding the group navigation', async () => {
-    const { wrapper } = await mountProxies()
-    expect(wrapper.find('.page-head p').exists()).toBe(false)
-    expect(wrapper.get('.page-head h1 .sr-only').text()).toBe('3 个代理组')
-    expect(wrapper.find('.group-pill-count').exists()).toBe(false)
-    const jumps = wrapper.findAll('.group-pill')
-    expect(jumps.map((item) => item.get('.sr-only').text())).toEqual(['5 个节点', '2 个节点', '1 个节点'])
-    expect(jumps[0]!.attributes('title')).toBe('节点选择 · 5 个节点')
-    expect(jumps[1]!.attributes('aria-expanded')).toBe('false')
-    await jumps[1]!.trigger('click')
-    expect(jumps[1]!.attributes('aria-expanded')).toBe('true')
+  it('says how a phone tests: the group from its header, everything from the page menu', async () => {
+    const { wrapper, store } = await mountProxies(true)
+    expect(wrapper.find('.btn.primary').exists()).toBe(false)
+    const testGroup = vi.spyOn(store, 'testGroup').mockResolvedValue(undefined as never)
+    await wrapper.get('[data-testid="test-group-节点选择"]').trigger('click')
+    expect(testGroup).toHaveBeenCalledWith('节点选择')
+    const testAll = vi.spyOn(store, 'testAll').mockResolvedValue(undefined as never)
+    await openMore(wrapper)
+    document.querySelector<HTMLElement>('[data-testid="test-all"]')!.click()
+    expect(testAll).toHaveBeenCalledTimes(1)
+    await flushPromises()
+
+    store.activeTest.value = { kind: 'all' }
+    await flushPromises()
+    const cancel = vi.spyOn(store, 'cancelNodeTest').mockResolvedValue(true)
+    await wrapper.get('.group-head [data-testid="cancel-node-test"]').trigger('click')
+    expect(cancel).toHaveBeenCalledTimes(1)
   })
 
   it('marks groups with long names and avoids repeating DIRECT on the protocol line', async () => {
@@ -956,7 +987,7 @@ describe('ProxiesView focused rows (R3)', () => {
     expect(locateBtn.attributes('title')).toBe('未选择')
 
     const mobile = await mountProxies(true)
-    const locate = () => mobile.wrapper.get('[data-testid="proxy-toolbar"] [data-testid="locate-active-node"]')
+    const locate = () => mobile.wrapper.get('[data-testid="locate-active-node"]')
     expect(locate().attributes('disabled')).toBeUndefined()
     mobile.store.snapshot.value = {
       ...mobile.store.snapshot.value,
@@ -1002,10 +1033,10 @@ describe('ProxiesView pin to Home (R4)', () => {
   afterEach(() => applyLocale('zh-CN'))
 
   for (const compact of [false, true]) {
-    it(`toggles the Home pin from the menu of a folded group (${compact ? 'phone' : 'desktop'})`, async () => {
+    it(`toggles the Home pin from the group menu (${compact ? 'phone' : 'desktop'})`, async () => {
       const { wrapper, store } = await mountProxies(compact)
       const toggle = vi.spyOn(store, 'toggleHomePinnedGroup')
-      expect(wrapper.get('[data-group-card="流媒体"]').classes()).not.toContain('open')
+      await openGroup(wrapper, '流媒体')
       const pin = () => groupMenuItem(wrapper, '流媒体', 'proxies-pin-group-流媒体')
       expect((await pin())!.textContent).toContain('在首页置顶')
       ;(await pin())!.click()
@@ -1024,6 +1055,7 @@ describe('ProxiesView pin to Home (R4)', () => {
   it('labels the pin in English', async () => {
     applyLocale('en')
     const { wrapper } = await mountProxies()
+    await openGroup(wrapper, 'OpenAI')
     const pin = await groupMenuItem(wrapper, 'OpenAI', 'proxies-pin-group-OpenAI')
     expect(pin!.textContent).toContain('Pin to Home')
     pin!.click()
@@ -1036,8 +1068,9 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
   it('offers retest failed in the group menu only for groups with failed nodes and calls store.retestFailedNodes(group)', async () => {
     const { wrapper, store } = await mountProxies()
     // 节点选择 has 新加坡 01 failed; 流媒体 has no failed nodes
+    await openGroup(wrapper, '流媒体')
     expect(await groupMenuItem(wrapper, '流媒体', 'retest-failed-group-流媒体')).toBeNull()
-    await wrapper.get('[data-testid="group-more-流媒体"]').trigger('click')
+    await openGroup(wrapper, '节点选择')
     const retest = await groupMenuItem(wrapper, '节点选择', 'retest-failed-group-节点选择')
     expect(retest!.textContent).toContain('重测失败')
 
@@ -1046,11 +1079,10 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
     expect(spy).toHaveBeenCalledWith('节点选择')
   })
 
-  it('tests the group and switches to its fastest node from the menu, also while folded', async () => {
+  it('tests the group and switches to its fastest node from the menu', async () => {
     const { wrapper, store } = await mountProxies()
     const testGroup = vi.spyOn(store, 'testGroup').mockResolvedValue(undefined as never)
     const select = vi.spyOn(store, 'selectNode').mockResolvedValue(undefined)
-    await wrapper.get('[data-testid="group-toggle-节点选择"]').trigger('click')
     ;(await groupMenuItem(wrapper, '节点选择', 'group-menu-test-节点选择'))!.click()
     expect(testGroup).toHaveBeenCalledWith('节点选择')
     await flushPromises()
@@ -1063,6 +1095,7 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
     expect(select).toHaveBeenCalledWith('节点选择', '香港 01')
 
     // Already on the fastest: the item says so instead of vanishing.
+    await openGroup(wrapper, '流媒体')
     const done = await groupMenuItem(wrapper, '流媒体', 'pick-fastest-流媒体')
     expect(done!.getAttribute('aria-disabled')).toBe('true')
     expect(done!.textContent).toContain('已是最快')
@@ -1106,7 +1139,7 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
     await flushPromises()
 
     // Default off: auto group is hidden
-    expect(wrapper.find('[data-group-card="自动选择"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="jump-group-自动选择"]').exists()).toBe(false)
 
     await openDisplay(wrapper)
     const toggle = wrapper.get('[data-testid="toggle-show-auto-groups"]')
@@ -1115,12 +1148,12 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
     await flushPromises()
     expect(toggle.attributes('aria-checked')).toBe('true')
     expect(localStorage.getItem('billow:proxy-show-auto-groups')).toBe('true')
-    expect(wrapper.find('[data-group-card="自动选择"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="jump-group-自动选择"]').exists()).toBe(true)
 
     // Turn off again -> hides auto group
     await toggle.trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-group-card="自动选择"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="jump-group-自动选择"]').exists()).toBe(false)
   })
 
   it('opens node detail/share modal and bandwidth test from desktop context menu (with in-place probe enable when off)', async () => {
@@ -1360,7 +1393,7 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
     expect(spy).toHaveBeenCalledWith('节点选择')
   })
 
-  it('resumes automatic selection of a pinned group from its menu, open or folded, in ZH and EN', async () => {
+  it('resumes automatic selection of a pinned group from its menu or the note under its name, in ZH and EN', async () => {
     const store = createStore(createDemoBackend())
     store.snapshot.value = {
       ...store.snapshot.value,
@@ -1420,14 +1453,16 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
     document.querySelector<HTMLButtonElement>('[data-testid="close-proxy-filters"]')!.click()
     await flushPromises()
 
+    await openGroup(wrapper, '自动选择')
     const head = wrapper.get('[data-group-card="自动选择"] .group-head')
-    expect(head.get('[data-testid="group-fixed-自动选择"]').text()).toBe('已固定')
+    const note = wrapper.get('[data-testid="group-fixed-自动选择"]')
+    expect(note.text()).toContain('已固定使用 日本 01')
     const unfix = vi.spyOn(store, 'unfixGroup').mockResolvedValue(undefined as never)
     for (const [index, [locale, label]] of ([['zh-CN', '恢复自动'], ['en', 'Resume automatic']] as const).entries()) {
       applyLocale(locale)
       await flushPromises()
-      // The header itself keeps the same three buttons whatever state the group is in.
-      expect(head.findAll('button').filter((button) => !button.element.closest('.menu'))).toHaveLength(3)
+      // The header itself keeps the same buttons whatever state the group is in: switch, locate, test, menu.
+      expect(head.findAll('button').filter((button) => !button.element.closest('.menu'))).toHaveLength(4)
       const item = await groupMenuItem(wrapper, '自动选择', 'unfix-group-自动选择')
       expect(item!.textContent).toContain(label)
       // An automatic group has no manual fastest pick.
@@ -1436,13 +1471,14 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
       await flushPromises()
       expect(unfix).toHaveBeenCalledTimes(index + 1)
       expect(unfix).toHaveBeenLastCalledWith('自动选择')
-      await wrapper.get('[data-testid="group-toggle-自动选择"]').trigger('click')
     }
+    await note.get('button').trigger('click')
+    expect(unfix).toHaveBeenCalledTimes(3)
   })
 
-  it('opens the same group menu by right-clicking a header', async () => {
+  it('opens the same group menu by right-clicking a group in the list', async () => {
     const { wrapper, store } = await mountProxies(false)
-    await wrapper.get('[data-group-card="流媒体"] .group-head').trigger('contextmenu')
+    await wrapper.get('[data-testid="jump-group-流媒体"]').trigger('contextmenu')
     await flushPromises()
     const pin = document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="pin"]')!
     pin.click()

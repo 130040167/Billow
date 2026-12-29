@@ -1,12 +1,4 @@
 /* Proxies: group icons, node names, protocols and latency. */
-.toolbar-count {
-  color: var(--text-3);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.test-hint {
-  white-space: nowrap;
-}
 .group-icon {
   display: inline-grid;
   place-items: center;
@@ -34,8 +26,10 @@
 }
 .group-delay {
   flex: none;
+  color: var(--text-3);
+  font-size: var(--type-footnote);
   font-variant-numeric: tabular-nums;
-  font-weight: 620;
+  font-weight: 500;
 }
 .group-delay.good { color: var(--good-ink); }
 .group-delay.fair { color: var(--fair-ink); }
