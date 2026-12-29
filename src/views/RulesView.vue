@@ -579,15 +579,19 @@ function saveRuleReturn(targetPage: 'resources' | 'proxies') {
 function openRuleSet(name: string) {
   const trimmed = name.trim()
   if (!trimmed) return
-  saveRuleReturn('resources')
-  store.openProvider('rule', trimmed)
+  // Only once the page is really left: an unsaved form can still keep the user here.
+  store.go('rule-providers', undefined, {
+    onCommit() {
+      saveRuleReturn('resources')
+      store.focusProvider.value = { kind: 'rule', name: trimmed }
+    },
+  })
 }
 
 function openProxyGroup(name: string) {
   const trimmed = name.trim()
   if (!trimmed) return
-  saveRuleReturn('proxies')
-  store.go('proxies', trimmed)
+  store.go('proxies', trimmed, { onCommit: () => saveRuleReturn('proxies') })
 }
 
 function onPolicyClick(policyName: string) {

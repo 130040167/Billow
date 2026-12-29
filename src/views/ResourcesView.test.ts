@@ -275,6 +275,20 @@ describe('ResourcesView R6 & R9 workflows', () => {
     expect(modal.querySelectorAll('.srow').length).toBeGreaterThanOrEqual(4)
   })
 
+  it('hides the GEO row when the search leaves it out (R6, R12)', async () => {
+    const { wrapper } = await setupConnected('rule')
+    const geo = () => (wrapper.get('[data-testid="geo-card"]').element as HTMLElement).style.display
+    const search = wrapper.get('[data-page-search]')
+    expect(geo()).toBe('')
+    await search.setValue('zzzz')
+    expect(geo()).toBe('none')
+    expect(wrapper.text()).toContain('没有匹配的规则集')
+    await search.setValue('geoip')
+    expect(geo()).toBe('')
+    await search.setValue('')
+    expect(geo()).toBe('')
+  })
+
   it('starts GEO after the sets of both pages when 全部更新 runs on both at once, and retries failures (R5, R6)', async () => {
     const { backend, store, wrapper } = await setupConnected('rule')
     const providerAction = vi.spyOn(backend, 'providerAction')
@@ -572,6 +586,14 @@ describe('RulesView & LogsView R6 closures and VisualRulesModal frameless list',
     await flushPromises()
     expect(wrapper.get<HTMLInputElement>('[data-testid="visual-rule-value"]').element.value).toBe('openai.com')
 
+    // A jump the user took back leaves no way back behind, which would later reset the list
+    await wrapper.get('[data-testid="rule-open-provider"]').trigger('click')
+    await flushPromises()
+    document.querySelector<HTMLButtonElement>('[data-testid="keep-editing"]')!.click()
+    await flushPromises()
+    expect(store.isAt('rule-providers')).toBe(false)
+    expect(store.ruleReturn.value).toBeNull()
+
     // Saving stores the rule and matches the same address again
     const match = vi.spyOn(store, 'matchRule')
     await wrapper.get('[data-testid="visual-rule-add"]').trigger('click')
@@ -645,8 +667,17 @@ describe('RulesView & LogsView R6 closures and VisualRulesModal frameless list',
       expect(document.querySelector<HTMLInputElement>('[data-testid="visual-rule-value"]')?.value).toBe('palette.example')
     })
 
+    // A form that was only filled in for the user holds nothing to lose
+    store.go('home')
+    await flushPromises()
+    expect(store.page.value).toBe('home')
+
     // Navigating away via store.go('home') is intercepted by store.registerLeaveGuard while dirty
     store.page.value = 'rules'
+    const value = document.querySelector<HTMLInputElement>('[data-testid="visual-rule-value"]')!
+    value.value = 'edited.example'
+    value.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
     store.go('home')
     await flushPromises()
     expect(store.page.value).toBe('rules')

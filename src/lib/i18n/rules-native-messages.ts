@@ -26,4 +26,6 @@ export default {
   '其中的节点会从代理组中移除。': 'Its nodes are removed from the proxy groups.',
   '生效规则': 'Active rules',
   '规则集条目': 'Rule set entry',
+  '域名、IP 或网址': 'Domain, IP or URL',
+  '按匹配值自动判断': 'Set from the match value',
 } satisfies Record<string, string>

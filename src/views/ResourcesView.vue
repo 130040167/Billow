@@ -322,7 +322,7 @@ onBeforeUnmount(() => {
       <button type="button" class="btn ghost sm" :disabled="updating" data-testid="retry-all-failed" @click="updateAll(true)">{{ tr('重试') }}</button>
     </div>
 
-    <GeoPanel v-if="isRule" v-show="showGeo" :compact="compact" :query="query" />
+    <GeoPanel v-if="isRule" :hidden="!showGeo" :compact="compact" :query="query" />
 
     <GroupedList v-if="shownCustom.length" :title="tr('自定义')" data-testid="visual-providers-card">
       <ListRow

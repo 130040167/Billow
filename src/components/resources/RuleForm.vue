@@ -36,7 +36,7 @@ export interface VisualRulePrefill {
 }
 
 /**
- * One custom rule: type, value and policy, the rest folded. It starts from `rule` or `prefill`
+ * One custom rule: target and policy, a type that follows the target, the rest folded. It starts from `rule` or `prefill`
  * when created, checks against `rules` and hands the result to the page; it saves nothing.
  */
 const props = defineProps<{
@@ -105,7 +105,15 @@ const filteredTypeGroups = computed(() => {
     .filter((group) => group.types.length > 0)
 })
 
-const smartSuggestion = computed<VisualRuleInputSuggestion | null>(() => analyzeVisualRuleInput(type.value, value.value))
+/** The type follows the target until the user picks one; a rule that already has a type keeps it. */
+const AUTO_TYPES: readonly VisualRuleType[] = ['DOMAIN', 'DOMAIN-SUFFIX', 'IP-CIDR', 'IP-CIDR6', 'IP-ASN']
+const typeManual = ref(Boolean(start) || Boolean(wanted?.rule_type && !AUTO_TYPES.includes(wanted.rule_type)))
+
+const suggestion = computed<VisualRuleInputSuggestion | null>(() => analyzeVisualRuleInput(type.value, value.value))
+/** A whole rule line also changes the policy, so filling that in stays a choice. */
+const smartSuggestion = computed(() =>
+  typeManual.value || suggestion.value?.kind === 'standard-line' ? suggestion.value : null,
+)
 
 const noteCharCount = computed(() => visualRuleNoteCharCount(note.value))
 
@@ -228,6 +236,7 @@ function toggleTypePicker() {
 }
 
 function selectRuleType(nextType: VisualRuleType) {
+  typeManual.value = true
   const changed = type.value !== nextType
   type.value = nextType
   if (!visualRuleSupportsNoResolve(nextType)) {
@@ -274,17 +283,37 @@ function onPolicySelect(next: string | number) {
   if (!policyManual.value) policy.value = String(next)
 }
 
+/** Typing only changes the type; the text itself waits for `tidyValue`, so the caret never jumps. */
+function detectType() {
+  clearError()
+  if (typeManual.value) return
+  const found = analyzeVisualRuleInput('DOMAIN-SUFFIX', value.value)
+  if (found?.kind === 'standard-line') return
+  const next = found?.suggestedType ?? 'DOMAIN-SUFFIX'
+  if (next === type.value) return
+  type.value = next
+  noResolve.value = visualRuleSupportsNoResolve(next) && (found?.suggestedNoResolve ?? false)
+}
+
+/** `https://claude.ai/chat` → `claude.ai`, `1.2.3.4` → `1.2.3.4/32`, once the user is done typing. */
+function tidyValue() {
+  if (typeManual.value) return
+  const found = analyzeVisualRuleInput(type.value, value.value)
+  if (found && found.kind !== 'standard-line' && found.suggestedType === type.value) value.value = found.suggestedValue
+}
+
 function applySmartSuggestion() {
-  const suggestion = smartSuggestion.value
-  if (!suggestion) return
-  type.value = suggestion.suggestedType
-  value.value = suggestion.suggestedValue
-  if (suggestion.suggestedPolicy) {
+  const chosen = smartSuggestion.value
+  if (!chosen) return
+  if (chosen.kind === 'standard-line') typeManual.value = true
+  type.value = chosen.suggestedType
+  value.value = chosen.suggestedValue
+  if (chosen.suggestedPolicy) {
     policyManual.value = false
-    policy.value = suggestion.suggestedPolicy
+    policy.value = chosen.suggestedPolicy
   }
-  if (!visualRuleSupportsNoResolve(suggestion.suggestedType)) noResolve.value = false
-  else if (suggestion.suggestedNoResolve !== undefined) noResolve.value = suggestion.suggestedNoResolve
+  if (!visualRuleSupportsNoResolve(chosen.suggestedType)) noResolve.value = false
+  else if (chosen.suggestedNoResolve !== undefined) noResolve.value = chosen.suggestedNoResolve
   clearError()
 }
 
@@ -296,6 +325,7 @@ function currentScope(): VisualRuleScope {
 /** False when the rule is not valid; the reason is shown. */
 function submit(): boolean {
   clearError()
+  tidyValue()
   const prepared = prepareVisualRuleCandidate(
     {
       enabled: props.rule?.enabled ?? true,
@@ -342,27 +372,6 @@ defineExpose({ submit, filled, changed, scope: currentScope })
     </div>
 
     <div class="vr-form-primary-grid">
-      <!-- Grouped Rule Type Picker -->
-      <div class="field">
-        <span>{{ tr('规则类型') }}</span>
-        <button
-          ref="typeTriggerRef"
-          type="button"
-          role="combobox"
-          class="input select-trigger vr-type-trigger"
-          :class="{ open: typePickerOpen }"
-          :aria-haspopup="compact ? 'dialog' : 'listbox'"
-          :aria-expanded="typePickerOpen"
-          :aria-label="`${tr('规则类型')}：${selectedTypeMeta.type}（${selectedTypeMeta.description}）`"
-          data-testid="visual-rule-type"
-          @click="toggleTypePicker"
-        >
-          <span class="vr-type-trigger-code mono">{{ selectedTypeMeta.type }}</span>
-          <span class="vr-type-trigger-desc" :title="selectedTypeMeta.description">{{ selectedTypeMeta.description }}</span>
-          <Icon name="chevron-down" :size="14" class="select-chevron" />
-        </button>
-      </div>
-
       <!-- Match Value -->
       <label class="field">
         <span>{{ tr('匹配值') }}</span>
@@ -371,12 +380,48 @@ defineExpose({ submit, filled, changed, scope: currentScope })
           type="text"
           class="mono"
           spellcheck="false"
-          :placeholder="selectedTypeMeta.example"
+          :placeholder="typeManual ? selectedTypeMeta.example : tr('域名、IP 或网址')"
           :aria-invalid="errorField === 'value' ? 'true' : undefined"
           data-testid="visual-rule-value"
-          @input="clearError"
+          @input="detectType"
+          @change="tidyValue"
         />
       </label>
+
+      <!-- Target Policy -->
+      <div class="field">
+        <div class="field-label-row">
+          <span>{{ tr('目标策略') }}</span>
+          <button
+            v-if="policyManual"
+            type="button"
+            class="link-btn small"
+            @click="policyManual = false"
+          >
+            {{ tr('从列表选择') }}
+          </button>
+        </div>
+        <SelectField
+          v-if="!policyManual"
+          :model-value="policy"
+          :options="policyOptions"
+          :sheet="compact"
+          :label="tr('目标策略')"
+          class="field-select"
+          data-testid="visual-rule-policy"
+          @update:model-value="onPolicySelect"
+        />
+        <input
+          v-else
+          v-model="policy"
+          type="text"
+          spellcheck="false"
+          :placeholder="tr('例如：节点选择 或 DIRECT')"
+          :aria-invalid="errorField === 'policy' ? 'true' : undefined"
+          data-testid="visual-rule-policy-manual"
+          @input="clearError"
+        />
+      </div>
     </div>
 
     <!-- Smart Input Suggestion Bar -->
@@ -397,39 +442,28 @@ defineExpose({ submit, filled, changed, scope: currentScope })
       </button>
     </div>
 
-    <!-- Target Policy -->
+    <!-- Grouped Rule Type Picker -->
     <div class="field">
       <div class="field-label-row">
-        <span>{{ tr('目标策略') }}</span>
-        <button
-          v-if="policyManual"
-          type="button"
-          class="link-btn small"
-          @click="policyManual = false"
-        >
-          {{ tr('从列表选择') }}
-        </button>
+        <span>{{ tr('规则类型') }}</span>
+        <span v-if="!typeManual && filled" class="muted small vr-type-auto" data-testid="visual-rule-type-auto">{{ tr('按匹配值自动判断') }}</span>
       </div>
-      <SelectField
-        v-if="!policyManual"
-        :model-value="policy"
-        :options="policyOptions"
-        :sheet="compact"
-        :label="tr('目标策略')"
-        class="field-select"
-        data-testid="visual-rule-policy"
-        @update:model-value="onPolicySelect"
-      />
-      <input
-        v-else
-        v-model="policy"
-        type="text"
-        spellcheck="false"
-        :placeholder="tr('例如：节点选择 或 DIRECT')"
-        :aria-invalid="errorField === 'policy' ? 'true' : undefined"
-        data-testid="visual-rule-policy-manual"
-        @input="clearError"
-      />
+      <button
+        ref="typeTriggerRef"
+        type="button"
+        role="combobox"
+        class="input select-trigger vr-type-trigger"
+        :class="{ open: typePickerOpen }"
+        :aria-haspopup="compact ? 'dialog' : 'listbox'"
+        :aria-expanded="typePickerOpen"
+        :aria-label="`${tr('规则类型')}：${selectedTypeMeta.type}（${selectedTypeMeta.description}）`"
+        data-testid="visual-rule-type"
+        @click="toggleTypePicker"
+      >
+        <span class="vr-type-trigger-code mono">{{ selectedTypeMeta.type }}</span>
+        <span class="vr-type-trigger-desc" :title="selectedTypeMeta.description">{{ selectedTypeMeta.description }}</span>
+        <Icon name="chevron-down" :size="14" class="select-chevron" />
+      </button>
     </div>
 
     <!-- Progressive Disclosure: Advanced Options -->
@@ -664,6 +698,18 @@ defineExpose({ submit, filled, changed, scope: currentScope })
   gap: 8px;
 }
 
+/* The arrow lines up with the fields below, not its larger pointer target. */
+.vr-panel-head > .icon-btn {
+  margin-left: -7px;
+}
+:global(.compact .vr-panel-head > .icon-btn) {
+  margin-left: -14px;
+}
+
+.vr-type-auto {
+  font-weight: 400;
+}
+
 .vr-panel-head h3 {
   flex: 1;
   min-width: 0;
@@ -688,7 +734,7 @@ defineExpose({ submit, filled, changed, scope: currentScope })
 
 .vr-form-primary-grid {
   display: grid;
-  grid-template-columns: minmax(190px, 1fr) minmax(220px, 1.45fr);
+  grid-template-columns: minmax(220px, 1.45fr) minmax(190px, 1fr);
   gap: 10px;
 }
 

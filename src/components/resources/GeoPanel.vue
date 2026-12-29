@@ -21,7 +21,12 @@ import { useUnsavedGuard } from './unsaved'
 import UnsavedDialog from './UnsavedDialog.vue'
 
 /** The GEO databases as one row: state, update, and a sheet with files, schedule, source and addresses. */
-const props = defineProps<{ compact?: boolean; query?: string }>()
+const props = defineProps<{
+  compact?: boolean
+  query?: string
+  /** The row is filtered out. The sheet and its questions stay, in case one is open. */
+  hidden?: boolean
+}>()
 const store = useStore()
 const resources = useResources(store)
 const { geoFiles, geoStatus, geoBusy, activationFailed, failedGeo } = resources
@@ -218,7 +223,7 @@ onMounted(() => void resources.loadGeo())
 </script>
 
 <template>
-  <GroupedList class="geo-card" data-testid="geo-card">
+  <GroupedList v-show="!hidden" class="geo-card" data-testid="geo-card">
     <ListRow :title="tr('GEO 数据库')" :nav="!missingFiles.length && !geoBusy" clickable data-testid="open-geo-settings" @click="openSettings">
       <template #subtitle>
         <span :class="{ 'geo-missing': missingFiles.length }" data-testid="geo-summary">{{ summary }}</span>

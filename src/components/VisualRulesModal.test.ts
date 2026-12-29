@@ -107,7 +107,7 @@ describe('VisualRulesModal redesign (R4)', () => {
     await vi.waitFor(() => expect(store.visualRules.value.rules).toHaveLength(0))
   })
 
-  it('renders grouped Chinese rule types, applies smart URL/IP/ASN suggestions, and keeps advanced options folded by default', async () => {
+  it('renders grouped Chinese rule types, sets the type from the target, and keeps advanced options folded by default', async () => {
     const { store } = await mountModal()
 
     // Modal starts clean with all collapsible panels closed
@@ -134,14 +134,12 @@ describe('VisualRulesModal redesign (R4)', () => {
     ).map((el) => el.dataset.optionValue)
     expect(filteredOpts).toEqual(['PROCESS-NAME', 'PROCESS-PATH'])
 
-    // Clear search and pick DOMAIN-SUFFIX
     await setInput('[data-testid="visual-rule-type-search"]', '')
-    await click('[role="option"][data-option-value="DOMAIN-SUFFIX"]')
+    await click('[data-testid="visual-rule-type"]')
 
-    // Smart URL suggestion: paste URL -> 1-click apply extracts hostname
+    // A pasted address becomes its site without another click
     await setInput('[data-testid="visual-rule-value"]', 'https://api.openai.com/v1/responses')
-    expect(find('[data-testid="visual-rule-smart-hint"]').textContent).toContain('api.openai.com')
-    await click('[data-testid="visual-rule-smart-apply"]')
+    expect(document.querySelector('[data-testid="visual-rule-smart-hint"]')).toBeNull()
     expect(find<HTMLInputElement>('[data-testid="visual-rule-value"]').value).toBe('api.openai.com')
 
     // Add rule and verify semantic row (config type + monospace value + semantic tone)
@@ -151,11 +149,16 @@ describe('VisualRulesModal redesign (R4)', () => {
     expect(firstRow.textContent).toContain('api.openai.com')
     expect(firstRow.querySelector('.vr-policy-badge.tone-direct')).not.toBeNull()
 
-    // Smart IP suggestion: entering bare IP switches type to IP-CIDR and adds /32
+    // So does an IP, and typing it neither moves the caret nor adds the mask early
     await click('[data-testid="visual-rules-add-toggle"]')
-    await setInput('[data-testid="visual-rule-value"]', '192.168.10.2')
-    expect(find('[data-testid="visual-rule-smart-hint"]').textContent).toContain('192.168.10.2/32')
-    await click('[data-testid="visual-rule-smart-apply"]')
+    const target = find<HTMLInputElement>('[data-testid="visual-rule-value"]')
+    target.value = '192.168.10.2'
+    target.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+    expect(target.value).toBe('192.168.10.2')
+    expect(find('[data-testid="visual-rule-type-auto"]').textContent).toBe('按匹配值自动判断')
+    target.dispatchEvent(new Event('change', { bubbles: true }))
+    await flushPromises()
     expect(find('[data-testid="visual-rule-type"]').textContent).toContain('IP-CIDR匹配 IPv4 地址或网段')
     expect(find<HTMLInputElement>('[data-testid="visual-rule-value"]').value).toBe('192.168.10.2/32')
     await click('[data-testid="visual-rule-add"]')
@@ -165,6 +168,36 @@ describe('VisualRulesModal redesign (R4)', () => {
       expect(store.visualRules.value.rules.some((r) => r.value === 'api.openai.com')).toBe(true)
       expect(store.visualRules.value.rules.some((r) => r.rule_type === 'IP-CIDR' && r.value === '192.168.10.2/32')).toBe(true)
     })
+  })
+
+  it('sets the type from the target until the user picks one (R6)', async () => {
+    await mountModal()
+    await click('[data-testid="visual-rules-add-toggle"]')
+    // Target and policy come first, the type after them
+    const order = [...document.querySelectorAll<HTMLElement>('[data-testid="visual-rule-form"] .field')].map((field) =>
+      field.querySelector<HTMLElement>('[data-testid^="visual-rule-"]:not([data-testid="visual-rule-type-auto"])')!.dataset.testid)
+    expect(order).toEqual(['visual-rule-value', 'visual-rule-policy', 'visual-rule-type'])
+
+    const type = () => find('[data-testid="visual-rule-type"] .vr-type-trigger-code').textContent
+    const value = () => find<HTMLInputElement>('[data-testid="visual-rule-value"]').value
+    for (const [input, wantedType, wantedValue] of [
+      ['1.2.3.4', 'IP-CIDR', '1.2.3.4/32'],
+      ['10.0.0.0/8', 'IP-CIDR', '10.0.0.0/8'],
+      ['AS13335', 'IP-ASN', '13335'],
+      ['2001:db8::1', 'IP-CIDR6', '2001:db8::1/128'],
+      ['https://claude.ai/chat', 'DOMAIN-SUFFIX', 'claude.ai'],
+    ]) {
+      await setInput('[data-testid="visual-rule-value"]', input!)
+      expect([type(), value()]).toEqual([wantedType, wantedValue])
+    }
+
+    // The user's own choice stays, whatever is typed next
+    await click('[data-testid="visual-rule-type"]')
+    await click('[role="option"][data-option-value="DOMAIN-KEYWORD"]')
+    await setInput('[data-testid="visual-rule-value"]', '5.6.7.8')
+    expect([type(), value()]).toEqual(['DOMAIN-KEYWORD', '5.6.7.8'])
+    expect(document.querySelector('[data-testid="visual-rule-type-auto"]')).toBeNull()
+    expect(find('[data-testid="visual-rule-smart-hint"]').textContent).toContain('IP-CIDR')
   })
 
   it('enforces mutually exclusive panels and parses batch paste import with duplicate and invalid feedback', async () => {

@@ -79,8 +79,10 @@ const editingRuleId = ref<string | null>(null)
 const openRuleMenuId = ref<string | null>(null)
 
 /** The open form and what it starts from; a new key starts it afresh. */
-const ruleForm = ref<{ submit: () => boolean; filled: boolean; scope: () => VisualRuleScope } | null>(null)
+const ruleForm = ref<{ submit: () => boolean; filled: boolean; changed: boolean; scope: () => VisualRuleScope } | null>(null)
 const formFilled = computed(() => Boolean(ruleForm.value?.filled))
+/** A form filled in from elsewhere, e.g. a connection, holds no work of the user's until it is changed. */
+const formTouched = computed(() => Boolean(formPrefill.value ? ruleForm.value?.changed : ruleForm.value?.filled))
 const formKey = ref(0)
 const formPrefill = ref<VisualRulePrefill | null>(null)
 const editingRule = computed(() => draftRules.value.find((rule) => rule.id === editingRuleId.value) ?? null)
@@ -252,7 +254,7 @@ const isDirty = computed(
   () =>
     props.open &&
     (currentDraftSignature.value !== initialSnapshot.value ||
-      (formOpen.value && (formFilled.value || editingRuleId.value !== null)) ||
+      (formOpen.value && (formTouched.value || editingRuleId.value !== null)) ||
       (batchOpen.value && Boolean(batchText.value.trim()))),
 )
 
