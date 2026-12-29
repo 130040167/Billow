@@ -444,179 +444,173 @@ void props
 </script>
 
 <template>
-  <div class="settings-cols">
-    <div class="settings-col">
-      <SettingsSection>
-        <SettingsRow
-          :title="tr('混合代理端口')"
-          :badge="settings.mixed_port ? overridden : undefined"
-          setting="mixed-port"
-          class="port-setting-row"
-          :class="{ 'has-error': Boolean(portError) }"
-        >
-          <template v-if="showEffectivePort" #description>
-            <span data-testid="mixed-port-effective">{{ tr('当前生效 {0}', { 0: effectiveMixedPort }) }}</span>
-          </template>
-          <template #below>
-            <span v-if="portError" id="mixed-port-error" class="field-error small" role="alert" data-testid="mixed-port-error">
-              <Icon name="alert" :size="13" /><span>{{ portError }}</span>
-            </span>
-          </template>
-          <div class="inline-field">
-            <input
-              ref="portInputEl"
-              v-model="port"
-              class="input sm mono srow-input short"
-              inputmode="numeric"
-              :placeholder="String(config.mixed_port ?? 7890)"
-              :aria-label="tr('混合代理端口')"
-              :aria-invalid="portError ? 'true' : undefined"
-              :aria-describedby="portError ? 'mixed-port-error' : undefined"
-              data-testid="mixed-port-input"
-              @focus="portFocused = true"
-              @input="onPortInput"
-              @blur="portFocused = false; commitPort()"
-              @keydown.enter.prevent="commitPort(false, true)"
-            />
-            <button
-              v-if="portDirty || portError"
-              type="button"
-              class="btn primary sm"
-              :disabled="busy"
-              data-testid="save-port"
-              @mousedown.prevent
-              @click="commitPort(false, true)"
-            >{{ tr('保存') }}</button>
-          </div>
-        </SettingsRow>
-        <SettingsRow
-          :title="tr('局域网连接')"
-          :description="tr('允许同网设备使用本机代理')"
-          :badge="settings.allow_lan != null ? overridden : undefined"
-          setting="allow-lan"
-        >
-          <Toggle :model-value="lanOn" :busy="busy" :label="tr('局域网连接')" @update:model-value="(on) => save({ allow_lan: on })" />
-        </SettingsRow>
-        <template v-if="lanOn">
-          <div class="srow srow-info nested" data-testid="lan-block">
-            <div class="srow-main">
-              <span class="lan-addresses" role="group" :aria-label="tr('在其他设备上填写')">
-                <button
-                  v-if="lanAddress"
-                  type="button"
-                  class="lan-endpoint mono"
-                  :title="tr('复制')"
-                  :aria-label="tr('复制 {0}', { 0: lanAddress + ':' + effectiveMixedPort })"
-                  data-testid="lan-address"
-                  @click="copyLanAddress"
-                >{{ lanAddress }}:{{ effectiveMixedPort }}<Icon name="copy" :size="12" /></button>
-                <span v-else>{{ tr('本机局域网 IP 与端口') }} {{ effectiveMixedPort }}</span>
-                <button
-                  type="button"
-                  class="icon-btn sm lan-refresh"
-                  :disabled="lanRefreshing"
-                  :title="tr('刷新局域网地址')"
-                  :aria-label="tr('刷新局域网地址')"
-                  data-testid="lan-refresh"
-                  @click="refreshLanAddress"
-                ><Icon name="refresh" :size="15" :class="{ spin: lanRefreshing }" /></button>
-                <button
-                  type="button"
-                  class="lan-qr-btn"
-                  :aria-label="tr('扫码配置局域网代理')"
-                  :title="tr('扫码配置局域网代理')"
-                  data-testid="lan-qr-open"
-                  @click="openLanQr"
-                >{{ tr('扫码配置') }}</button>
-                <span v-for="extra in lanExtraPorts" :key="extra.label" class="lan-endpoint mono" data-testid="lan-extra-address">
-                  {{ extra.label }} {{ lanAddress ?? tr('本机局域网 IP') }}:{{ extra.port }}
-                </span>
-              </span>
-            </div>
-          </div>
-          <SettingsRow
-            nav
-            nested
-            :title="tr('访问控制')"
-            :description="lanSummary"
-            setting="lan-access"
-            data-testid="open-lan-access"
-            @open="openLan"
-          />
-        </template>
-        <WifiSceneSection v-if="!serverMode" :compact="compact" />
-        <TailscaleGuide v-if="store.tailscaleFeatureEnabled.value" />
-      </SettingsSection>
-    </div>
-    <div class="settings-col">
-      <SettingsSection
-        collapsible
-        :open="clashCount > 0"
-        :warning="clashCount ? tr('端口冲突') : undefined"
-        :custom-count="networkAdvancedCount"
-        :summary="networkAdvancedSummary"
-        data-testid="network-advanced"
-      >
-        <!-- Default-off since the last round, so it keeps its place in the advanced fold (R10.1).
-             VPN platforms and the macOS system VPN keep it here; desktop TUN has it under TUN (R5). -->
-        <KillSwitchRow v-if="vpnTakeover" setting="kill-switch-vpn" :title="tr('VPN 断开时阻断网络')" />
-        <SettingsRow
-          v-if="showNetBlock"
-          nav
-          :title="tr('更多端口与出口')"
-          :value="clashCount ? tr('端口冲突') : netCustomCount ? tr('已自定义 {0} 项', { 0: netCustomCount }) : tr('跟随配置')"
-          :class="{ 'srow-warn': clashCount > 0 }"
-          setting="extra-ports"
-          data-testid="open-extra-ports"
-          @open="openNet"
+  <SettingsSection>
+    <SettingsRow
+      :title="tr('混合代理端口')"
+      :badge="settings.mixed_port ? overridden : undefined"
+      setting="mixed-port"
+      class="port-setting-row"
+      :class="{ 'has-error': Boolean(portError) }"
+    >
+      <template v-if="showEffectivePort" #description>
+        <span data-testid="mixed-port-effective">{{ tr('当前生效 {0}', { 0: effectiveMixedPort }) }}</span>
+      </template>
+      <template #below>
+        <span v-if="portError" id="mixed-port-error" class="field-error small" role="alert" data-testid="mixed-port-error">
+          <Icon name="alert" :size="13" /><span>{{ portError }}</span>
+        </span>
+      </template>
+      <div class="inline-field">
+        <input
+          ref="portInputEl"
+          v-model="port"
+          class="input sm mono srow-input short"
+          inputmode="numeric"
+          :placeholder="String(config.mixed_port ?? 7890)"
+          :aria-label="tr('混合代理端口')"
+          :aria-invalid="portError ? 'true' : undefined"
+          :aria-describedby="portError ? 'mixed-port-error' : undefined"
+          data-testid="mixed-port-input"
+          @focus="portFocused = true"
+          @input="onPortInput"
+          @blur="portFocused = false; commitPort()"
+          @keydown.enter.prevent="commitPort(false, true)"
         />
-        <SettingsRow title="IPv6" :badge="settings.ipv6 != null ? overridden : undefined" setting="ipv6">
-          <Toggle :model-value="effective('ipv6')" :busy="busy" label="IPv6" @update:model-value="(on) => save({ ipv6: on })" />
-        </SettingsRow>
-        <SettingsRow
-          :title="tr('TCP 并发')"
-          :badge="settings.tcp_concurrent != null ? overridden : undefined"
-          setting="tcp-concurrent"
-        >
-          <Toggle :model-value="effective('tcp_concurrent')" :busy="busy" :label="tr('TCP 并发')" @update:model-value="(on) => save({ tcp_concurrent: on })" />
-        </SettingsRow>
-        <!-- mihomo always disables TCP keep-alive on mobile platforms, so the choice would do nothing there. -->
-        <SettingsRow
-          v-if="!isMobile"
-          :title="tr('TCP 保活')"
-          :badge="settings.keep_alive_interval != null ? overridden : undefined"
-          setting="keep-alive"
-        >
-          <template #description>{{ profileKeepAlive }}</template>
-          <SelectField
-            :model-value="settings.keep_alive_interval == null ? '' : String(settings.keep_alive_interval)"
-            :options="KEEP_ALIVE"
-            :sheet="compact"
-            size="sm"
-            :label="tr('TCP 保活')"
-            data-testid="keep-alive-select"
-            @update:model-value="(value) => save({ keep_alive_interval: value === '' ? null : Number(value) })"
-          />
-        </SettingsRow>
-        <SettingsRow
-          v-if="processMatching"
-          :title="tr('进程匹配')"
-          :badge="settings.find_process_mode ? overridden : undefined"
-          setting="process-mode"
-        >
-          <SelectField
-            :model-value="settings.find_process_mode ?? ''"
-            :options="PROCESS_MODES"
-            :sheet="compact"
-            size="sm"
-            :label="tr('进程匹配')"
-            data-testid="process-mode-select"
-            @update:model-value="(value) => save({ find_process_mode: String(value) || null })"
-          />
-        </SettingsRow>
-      </SettingsSection>
-    </div>
-  </div>
+        <button
+          v-if="portDirty || portError"
+          type="button"
+          class="btn primary sm"
+          :disabled="busy"
+          data-testid="save-port"
+          @mousedown.prevent
+          @click="commitPort(false, true)"
+        >{{ tr('保存') }}</button>
+      </div>
+    </SettingsRow>
+    <SettingsRow
+      :title="tr('局域网连接')"
+      :description="tr('允许同网设备使用本机代理')"
+      :badge="settings.allow_lan != null ? overridden : undefined"
+      setting="allow-lan"
+    >
+      <Toggle :model-value="lanOn" :busy="busy" :label="tr('局域网连接')" @update:model-value="(on) => save({ allow_lan: on })" />
+    </SettingsRow>
+    <template v-if="lanOn">
+      <div class="srow srow-info nested" data-testid="lan-block">
+        <div class="srow-main">
+          <span class="lan-addresses" role="group" :aria-label="tr('在其他设备上填写')">
+            <button
+              v-if="lanAddress"
+              type="button"
+              class="lan-endpoint mono"
+              :title="tr('复制')"
+              :aria-label="tr('复制 {0}', { 0: lanAddress + ':' + effectiveMixedPort })"
+              data-testid="lan-address"
+              @click="copyLanAddress"
+            >{{ lanAddress }}:{{ effectiveMixedPort }}<Icon name="copy" :size="12" /></button>
+            <span v-else>{{ tr('本机局域网 IP 与端口') }} {{ effectiveMixedPort }}</span>
+            <button
+              type="button"
+              class="icon-btn sm lan-refresh"
+              :disabled="lanRefreshing"
+              :title="tr('刷新局域网地址')"
+              :aria-label="tr('刷新局域网地址')"
+              data-testid="lan-refresh"
+              @click="refreshLanAddress"
+            ><Icon name="refresh" :size="15" :class="{ spin: lanRefreshing }" /></button>
+            <button
+              type="button"
+              class="lan-qr-btn"
+              :aria-label="tr('扫码配置局域网代理')"
+              :title="tr('扫码配置局域网代理')"
+              data-testid="lan-qr-open"
+              @click="openLanQr"
+            >{{ tr('扫码配置') }}</button>
+            <span v-for="extra in lanExtraPorts" :key="extra.label" class="lan-endpoint mono" data-testid="lan-extra-address">
+              {{ extra.label }} {{ lanAddress ?? tr('本机局域网 IP') }}:{{ extra.port }}
+            </span>
+          </span>
+        </div>
+      </div>
+      <SettingsRow
+        nav
+        nested
+        :title="tr('访问控制')"
+        :description="lanSummary"
+        setting="lan-access"
+        data-testid="open-lan-access"
+        @open="openLan"
+      />
+    </template>
+    <WifiSceneSection v-if="!serverMode" :compact="compact" />
+    <TailscaleGuide v-if="store.tailscaleFeatureEnabled.value" />
+  </SettingsSection>
+  <SettingsSection
+    collapsible
+    :open="clashCount > 0"
+    :warning="clashCount ? tr('端口冲突') : undefined"
+    :custom-count="networkAdvancedCount"
+    :summary="networkAdvancedSummary"
+    data-testid="network-advanced"
+  >
+    <!-- Default-off since the last round, so it keeps its place in the advanced fold (R10.1).
+         VPN platforms and the macOS system VPN keep it here; desktop TUN has it under TUN (R5). -->
+    <KillSwitchRow v-if="vpnTakeover" setting="kill-switch-vpn" :title="tr('VPN 断开时阻断网络')" />
+    <SettingsRow
+      v-if="showNetBlock"
+      nav
+      :title="tr('更多端口与出口')"
+      :value="clashCount ? tr('端口冲突') : netCustomCount ? tr('已自定义 {0} 项', { 0: netCustomCount }) : tr('跟随配置')"
+      :class="{ 'srow-warn': clashCount > 0 }"
+      setting="extra-ports"
+      data-testid="open-extra-ports"
+      @open="openNet"
+    />
+    <SettingsRow title="IPv6" :badge="settings.ipv6 != null ? overridden : undefined" setting="ipv6">
+      <Toggle :model-value="effective('ipv6')" :busy="busy" label="IPv6" @update:model-value="(on) => save({ ipv6: on })" />
+    </SettingsRow>
+    <SettingsRow
+      :title="tr('TCP 并发')"
+      :badge="settings.tcp_concurrent != null ? overridden : undefined"
+      setting="tcp-concurrent"
+    >
+      <Toggle :model-value="effective('tcp_concurrent')" :busy="busy" :label="tr('TCP 并发')" @update:model-value="(on) => save({ tcp_concurrent: on })" />
+    </SettingsRow>
+    <!-- mihomo always disables TCP keep-alive on mobile platforms, so the choice would do nothing there. -->
+    <SettingsRow
+      v-if="!isMobile"
+      :title="tr('TCP 保活')"
+      :badge="settings.keep_alive_interval != null ? overridden : undefined"
+      setting="keep-alive"
+    >
+      <template #description>{{ profileKeepAlive }}</template>
+      <SelectField
+        :model-value="settings.keep_alive_interval == null ? '' : String(settings.keep_alive_interval)"
+        :options="KEEP_ALIVE"
+        :sheet="compact"
+        size="sm"
+        :label="tr('TCP 保活')"
+        data-testid="keep-alive-select"
+        @update:model-value="(value) => save({ keep_alive_interval: value === '' ? null : Number(value) })"
+      />
+    </SettingsRow>
+    <SettingsRow
+      v-if="processMatching"
+      :title="tr('进程匹配')"
+      :badge="settings.find_process_mode ? overridden : undefined"
+      setting="process-mode"
+    >
+      <SelectField
+        :model-value="settings.find_process_mode ?? ''"
+        :options="PROCESS_MODES"
+        :sheet="compact"
+        size="sm"
+        :label="tr('进程匹配')"
+        data-testid="process-mode-select"
+        @update:model-value="(value) => save({ find_process_mode: String(value) || null })"
+      />
+    </SettingsRow>
+  </SettingsSection>
 
   <EditorDialog
     :open="lanOpen"

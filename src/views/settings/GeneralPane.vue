@@ -72,144 +72,138 @@ function confirmDisableTailscaleAction() {
 </script>
 
 <template>
-  <div class="settings-cols">
-    <div class="settings-col">
-      <SettingsSection v-if="desktopWindow && app" :title="tr('启动与窗口')" data-testid="startup-settings">
-        <SettingsRow :title="tr('打开时自动启动内核')" :description="autoConnectDescription" setting="auto-connect">
-          <Toggle
-            :model-value="current.auto_connect"
-            :label="tr('打开时自动启动内核')"
-            data-testid="auto-connect-toggle"
-            @update:model-value="(on) => save({ auto_connect: on })"
-          />
-        </SettingsRow>
-        <template v-if="app.autostart != null">
-          <SettingsRow :title="tr('开机自启')" setting="autostart">
-            <Toggle :model-value="Boolean(app.autostart)" :busy="store.busy.autostart" :label="tr('开机自启')" @update:model-value="store.setAutostart" />
-          </SettingsRow>
-          <SettingsRow
-            v-if="app.autostart"
-            nested
-            :title="tr('静默启动')"
-            :description="tr('仅在托盘显示，不打开主窗口')"
-            setting="silent-start"
-          >
-            <Toggle
-              :model-value="app.silent_start"
-              :label="tr('静默启动')"
-              @update:model-value="(on) => store.setBehavior(app!.close_to_tray, on, app!.release_ui_on_close, app!.show_tray_speed)"
-            />
-          </SettingsRow>
-        </template>
-        <SettingsRow :title="tr('关闭时最小化到托盘')" setting="close-to-tray">
-          <Toggle
-            :model-value="app.close_to_tray"
-            :label="tr('关闭时最小化到托盘')"
-            @update:model-value="(on) => store.setBehavior(on, app!.silent_start, app!.release_ui_on_close, app!.show_tray_speed)"
-          />
-        </SettingsRow>
-        <!-- Lightweight mode only exists while the window stays in the tray (R44). -->
-        <SettingsRow
-          v-if="app.close_to_tray"
-          nested
-          :title="t('settings.behavior.releaseUi')"
-          :description="t('settings.behavior.releaseUiDetail')"
-          setting="release-ui"
-          data-testid="release-ui-setting"
-        >
-          <Toggle
-            :model-value="app.release_ui_on_close"
-            :label="t('settings.behavior.releaseUi')"
-            data-testid="release-ui-toggle"
-            @update:model-value="(on) => store.setBehavior(app!.close_to_tray, app!.silent_start, on, app!.show_tray_speed)"
-          />
-        </SettingsRow>
-        <SettingsRow
-          v-if="store.isMac.value"
-          :title="t('settings.behavior.traySpeed')"
-          setting="tray-speed"
-          data-testid="tray-speed-setting"
-        >
-          <Toggle
-            :model-value="Boolean(app.show_tray_speed)"
-            :label="t('settings.behavior.traySpeed')"
-            data-testid="tray-speed-toggle"
-            @update:model-value="(on) => store.setBehavior(app!.close_to_tray, app!.silent_start, app!.release_ui_on_close, on)"
-          />
-        </SettingsRow>
-      </SettingsSection>
-    </div>
-    <div class="settings-col">
-      <SettingsSection :title="desktopWindow ? tr('界面与功能') : undefined" data-testid="settings-features">
-        <!-- Phones have no window options, so startup joins this group instead of standing alone. -->
-        <SettingsRow
-          v-if="!serverMode && !desktopWindow"
-          :title="tr('打开时自动启动内核')"
-          :description="autoConnectDescription"
-          setting="auto-connect"
-        >
-          <Toggle
-            :model-value="current.auto_connect"
-            :label="tr('打开时自动启动内核')"
-            data-testid="auto-connect-toggle"
-            @update:model-value="(on) => save({ auto_connect: on })"
-          />
-        </SettingsRow>
-        <SettingsRow
-          :title="t('settings.language.title')"
-          setting="language"
-          :stacked="compact"
-          data-testid="language-setting"
-        >
-          <Segmented
-            class="language-control"
-            :model-value="store.language.value"
-            :options="LANGUAGES"
-            size="sm"
-            :label="t('settings.language.title')"
-            data-testid="language-select"
-            @update:model-value="store.setLanguage"
-          />
-        </SettingsRow>
-        <SettingsRow
-          :title="t('customNodes.title')"
-          :description="tr('关闭后停用并隐藏入口')"
-          setting="custom-nodes"
-          data-testid="custom-nodes-feature-setting"
-        >
-          <Toggle
-            :model-value="store.customNodesFeatureEnabled.value"
-            :busy="Boolean(store.busy['customNodes:overlay'])"
-            :label="t('customNodes.title')"
-            data-testid="custom-nodes-feature-toggle"
-            @update:model-value="onToggleCustomNodes"
-          />
-        </SettingsRow>
-        <SettingsRow
-          title="Tailscale"
-          :description="tr('开启后在首页和设置中显示')"
-          setting="tailscale-feature"
-          data-testid="tailscale-feature-setting"
-        >
-          <Toggle
-            :model-value="store.tailscaleFeatureEnabled.value"
-            :busy="Boolean(store.busy['tailscale:feature'])"
-            label="Tailscale"
-            data-testid="tailscale-feature-toggle"
-            @update:model-value="onToggleTailscale"
-          />
-        </SettingsRow>
-        <SettingsRow
-          v-if="openShortcuts && !compact"
-          nav
-          :title="tr('键盘快捷键')"
-          setting="shortcuts"
-          data-testid="settings-shortcuts"
-          @open="openShortcuts()"
+  <SettingsSection v-if="desktopWindow && app" :title="tr('启动与窗口')" data-testid="startup-settings">
+    <SettingsRow :title="tr('打开时自动启动内核')" :description="autoConnectDescription" setting="auto-connect">
+      <Toggle
+        :model-value="current.auto_connect"
+        :label="tr('打开时自动启动内核')"
+        data-testid="auto-connect-toggle"
+        @update:model-value="(on) => save({ auto_connect: on })"
+      />
+    </SettingsRow>
+    <template v-if="app.autostart != null">
+      <SettingsRow :title="tr('开机自启')" setting="autostart">
+        <Toggle :model-value="Boolean(app.autostart)" :busy="store.busy.autostart" :label="tr('开机自启')" @update:model-value="store.setAutostart" />
+      </SettingsRow>
+      <SettingsRow
+        v-if="app.autostart"
+        nested
+        :title="tr('静默启动')"
+        :description="tr('仅在托盘显示，不打开主窗口')"
+        setting="silent-start"
+      >
+        <Toggle
+          :model-value="app.silent_start"
+          :label="tr('静默启动')"
+          @update:model-value="(on) => store.setBehavior(app!.close_to_tray, on, app!.release_ui_on_close, app!.show_tray_speed)"
         />
-      </SettingsSection>
-    </div>
-  </div>
+      </SettingsRow>
+    </template>
+    <SettingsRow :title="tr('关闭时最小化到托盘')" setting="close-to-tray">
+      <Toggle
+        :model-value="app.close_to_tray"
+        :label="tr('关闭时最小化到托盘')"
+        @update:model-value="(on) => store.setBehavior(on, app!.silent_start, app!.release_ui_on_close, app!.show_tray_speed)"
+      />
+    </SettingsRow>
+    <!-- Lightweight mode only exists while the window stays in the tray (R44). -->
+    <SettingsRow
+      v-if="app.close_to_tray"
+      nested
+      :title="t('settings.behavior.releaseUi')"
+      :description="t('settings.behavior.releaseUiDetail')"
+      setting="release-ui"
+      data-testid="release-ui-setting"
+    >
+      <Toggle
+        :model-value="app.release_ui_on_close"
+        :label="t('settings.behavior.releaseUi')"
+        data-testid="release-ui-toggle"
+        @update:model-value="(on) => store.setBehavior(app!.close_to_tray, app!.silent_start, on, app!.show_tray_speed)"
+      />
+    </SettingsRow>
+    <SettingsRow
+      v-if="store.isMac.value"
+      :title="t('settings.behavior.traySpeed')"
+      setting="tray-speed"
+      data-testid="tray-speed-setting"
+    >
+      <Toggle
+        :model-value="Boolean(app.show_tray_speed)"
+        :label="t('settings.behavior.traySpeed')"
+        data-testid="tray-speed-toggle"
+        @update:model-value="(on) => store.setBehavior(app!.close_to_tray, app!.silent_start, app!.release_ui_on_close, on)"
+      />
+    </SettingsRow>
+  </SettingsSection>
+  <SettingsSection :title="desktopWindow ? tr('界面与功能') : undefined" data-testid="settings-features">
+    <!-- Phones have no window options, so startup joins this group instead of standing alone. -->
+    <SettingsRow
+      v-if="!serverMode && !desktopWindow"
+      :title="tr('打开时自动启动内核')"
+      :description="autoConnectDescription"
+      setting="auto-connect"
+    >
+      <Toggle
+        :model-value="current.auto_connect"
+        :label="tr('打开时自动启动内核')"
+        data-testid="auto-connect-toggle"
+        @update:model-value="(on) => save({ auto_connect: on })"
+      />
+    </SettingsRow>
+    <SettingsRow
+      :title="t('settings.language.title')"
+      setting="language"
+      :stacked="compact"
+      data-testid="language-setting"
+    >
+      <Segmented
+        class="language-control"
+        :model-value="store.language.value"
+        :options="LANGUAGES"
+        size="sm"
+        :label="t('settings.language.title')"
+        data-testid="language-select"
+        @update:model-value="store.setLanguage"
+      />
+    </SettingsRow>
+    <SettingsRow
+      :title="t('customNodes.title')"
+      :description="tr('关闭后停用并隐藏入口')"
+      setting="custom-nodes"
+      data-testid="custom-nodes-feature-setting"
+    >
+      <Toggle
+        :model-value="store.customNodesFeatureEnabled.value"
+        :busy="Boolean(store.busy['customNodes:overlay'])"
+        :label="t('customNodes.title')"
+        data-testid="custom-nodes-feature-toggle"
+        @update:model-value="onToggleCustomNodes"
+      />
+    </SettingsRow>
+    <SettingsRow
+      title="Tailscale"
+      :description="tr('开启后在首页和设置中显示')"
+      setting="tailscale-feature"
+      data-testid="tailscale-feature-setting"
+    >
+      <Toggle
+        :model-value="store.tailscaleFeatureEnabled.value"
+        :busy="Boolean(store.busy['tailscale:feature'])"
+        label="Tailscale"
+        data-testid="tailscale-feature-toggle"
+        @update:model-value="onToggleTailscale"
+      />
+    </SettingsRow>
+    <SettingsRow
+      v-if="openShortcuts && !compact"
+      nav
+      :title="tr('键盘快捷键')"
+      setting="shortcuts"
+      data-testid="settings-shortcuts"
+      @open="openShortcuts()"
+    />
+  </SettingsSection>
 
   <Modal
     :open="confirmDisableCustomNodes"

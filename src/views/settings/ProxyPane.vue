@@ -227,161 +227,154 @@ const uwpOpen = ref(false)
 
 <template>
   <div class="pane-root" data-testid="proxy-settings">
-    <div class="settings-cols">
-      <div class="settings-col">
-        <SettingsSection>
-          <SettingsRow :title="tr('启用系统代理')" setting="system-proxy" class="srow-master">
-            <template v-if="statusText" #description>{{ statusText }}</template>
-            <Toggle :model-value="snap.system_proxy" :busy="store.busy.proxy" :label="tr('启用系统代理')" @update:model-value="store.setSystemProxy" />
-          </SettingsRow>
-          <div
-            v-if="linuxWmUnsupported"
-            class="srow srow-info linux-wm-guidance"
-            role="status"
-            data-testid="linux-wm-proxy-guidance"
+    <SettingsSection>
+      <SettingsRow :title="tr('启用系统代理')" setting="system-proxy" class="srow-master">
+        <template v-if="statusText" #description>{{ statusText }}</template>
+        <Toggle :model-value="snap.system_proxy" :busy="store.busy.proxy" :label="tr('启用系统代理')" @update:model-value="store.setSystemProxy" />
+      </SettingsRow>
+      <div
+        v-if="linuxWmUnsupported"
+        class="srow srow-info linux-wm-guidance"
+        role="status"
+        data-testid="linux-wm-proxy-guidance"
+      >
+        <div class="linux-wm-head">
+          <Icon name="info" :size="15" />
+          <strong class="small">{{ tr('当前窗口管理器暂不支持自动设置系统代理') }}</strong>
+          <span v-if="linuxProxyStatus?.wm_name || linuxProxyStatus?.desktop" class="srow-badge mono" data-testid="linux-wm-name">
+            {{ linuxProxyStatus.wm_name || linuxProxyStatus.desktop }}
+          </span>
+        </div>
+        <p v-if="linuxProxyStatus?.reason" class="muted small linux-wm-reason">{{ tr(linuxProxyStatus.reason) }}</p>
+        <p class="small linux-wm-desc">{{ tr('建议使用 TUN 模式，或在终端中执行以下环境变量命令：') }}</p>
+        <code class="linux-wm-cmd mono small" data-testid="linux-wm-env-command">{{ linuxWmEnvCommand }}</code>
+        <div class="linux-wm-actions">
+          <button
+            type="button"
+            class="btn sm"
+            data-setting="copy-proxy-env"
+            data-testid="linux-wm-copy-env"
+            @click="copyLinuxWmEnvCommand"
           >
-            <div class="linux-wm-head">
-              <Icon name="info" :size="15" />
-              <strong class="small">{{ tr('当前窗口管理器暂不支持自动设置系统代理') }}</strong>
-              <span v-if="linuxProxyStatus?.wm_name || linuxProxyStatus?.desktop" class="srow-badge mono" data-testid="linux-wm-name">
-                {{ linuxProxyStatus.wm_name || linuxProxyStatus.desktop }}
-              </span>
-            </div>
-            <p v-if="linuxProxyStatus?.reason" class="muted small linux-wm-reason">{{ tr(linuxProxyStatus.reason) }}</p>
-            <p class="small linux-wm-desc">{{ tr('建议使用 TUN 模式，或在终端中执行以下环境变量命令：') }}</p>
-            <code class="linux-wm-cmd mono small" data-testid="linux-wm-env-command">{{ linuxWmEnvCommand }}</code>
-            <div class="linux-wm-actions">
-              <button
-                type="button"
-                class="btn sm"
-                data-setting="copy-proxy-env"
-                data-testid="linux-wm-copy-env"
-                @click="copyLinuxWmEnvCommand"
-              >
-                <Icon name="copy" :size="14" />{{ tr('复制终端代理命令') }}
-              </button>
-              <button
-                type="button"
-                class="btn ghost sm"
-                data-testid="linux-wm-open-tun"
-                @click="store.openSettings('tun')"
-              >
-                {{ tr('前往「{0}」', { 0: tr('TUN 设置') }) }}
-              </button>
-            </div>
-          </div>
-          <SettingsRow
-            :title="tr('代理模式')"
-            setting="proxy-mode"
-            :stacked="compact"
+            <Icon name="copy" :size="14" />{{ tr('复制终端代理命令') }}
+          </button>
+          <button
+            type="button"
+            class="btn ghost sm"
+            data-testid="linux-wm-open-tun"
+            @click="store.openSettings('tun')"
           >
-            <Segmented
-              :model-value="proxy.mode"
-              :options="PROXY_MODES"
-              size="sm"
-              :label="tr('代理模式')"
-              :disabled="busy"
-              data-testid="proxy-mode"
-              @update:model-value="(mode) => saveProxy({ mode })"
-            />
-          </SettingsRow>
-          <SettingsRow
-            v-if="proxy.mode === 'pac'"
-            nav
-            nested
-            :title="tr('PAC 脚本')"
-            :value="proxy.pac_script && proxy.pac_script !== DEFAULT_PAC_SCRIPT ? tr('已自定义') : tr('默认')"
-            setting="pac-script"
-            data-testid="open-pac"
-            @open="openPac"
-          />
-          <SettingsRow
-            nav
-            :title="tr('代理绕过列表')"
-            :value="tr('{0} 条', { 0: proxy.bypass.length })"
-            setting="proxy-bypass"
-            data-testid="open-bypass"
-            @open="openBypass"
-          />
-          <!-- The unsupported window manager notice above already carries this command. -->
-          <SettingsRow v-if="!linuxWmUnsupported" :title="tr('终端代理命令')" setting="copy-proxy-env">
-            <button
-              type="button"
-              class="btn ghost sm"
-              :aria-label="tr('复制终端代理命令')"
-              data-testid="copy-proxy-env"
-              @click="store.copyProxyEnv()"
-            >{{ tr('复制') }}</button>
-          </SettingsRow>
-        </SettingsSection>
+            {{ tr('前往「{0}」', { 0: tr('TUN 设置') }) }}
+          </button>
+        </div>
       </div>
-      <div class="settings-col">
-        <SettingsSection
-          collapsible
-          :custom-count="proxyAdvancedCount"
-          :summary="isWindows ? tr('系统代理守卫、代理主机与 UWP 工具') : tr('系统代理守卫与代理主机')"
-          data-testid="proxy-advanced"
-        >
-          <SettingsRow
-            :title="tr('系统代理守卫')"
-            :description="proxy.guard ? tr('只守护 Billow 开启的系统代理，手动关闭或断开后停止') : tr('被其他程序改动时自动恢复')"
-            setting="proxy-guard"
-            data-testid="proxy-guard-setting"
-          >
-            <Toggle
-              :model-value="Boolean(proxy.guard)"
-              :disabled="busy"
-              :label="tr('系统代理守卫')"
-              data-testid="proxy-guard-toggle"
-              @update:model-value="(on) => saveProxy({ guard: on })"
-            />
-          </SettingsRow>
-          <SettingsRow :title="tr('代理主机')" :description="tr('留空使用 127.0.0.1')" setting="proxy-host" :stacked="compact">
-            <template #below>
-              <span v-if="hostError" id="proxy-host-error" class="field-error small" role="alert" data-testid="proxy-host-error">
-                <Icon name="alert" :size="13" /><span>{{ hostError }}</span>
-              </span>
-            </template>
-            <div class="inline-field">
-              <input
-                v-model="host"
-                class="input sm mono srow-input"
-                placeholder="127.0.0.1"
-                spellcheck="false"
-                :aria-label="tr('代理主机')"
-                :aria-invalid="hostError ? 'true' : undefined"
-                :aria-describedby="hostError ? 'proxy-host-error' : undefined"
-                data-testid="proxy-host-input"
-                @focus="hostFocused = true"
-                @input="onHostInput"
-                @blur="commitHost()"
-                @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-              />
-              <button
-                v-if="hostDirty || hostError"
-                type="button"
-                class="btn primary sm"
-                :disabled="busy"
-                data-testid="save-proxy-host"
-                @mousedown.prevent
-                @click="commitHost()"
-              >{{ tr('保存') }}</button>
-            </div>
-          </SettingsRow>
-          <SettingsRow
-            v-if="isWindows"
-            nav
-            :title="tr('UWP 工具')"
-            :description="tr('允许 Windows 商店应用使用本地代理')"
-            setting="uwp"
-            data-testid="open-uwp-tool"
-            @open="uwpOpen = true"
+      <SettingsRow
+        :title="tr('代理模式')"
+        setting="proxy-mode"
+        :stacked="compact"
+      >
+        <Segmented
+          :model-value="proxy.mode"
+          :options="PROXY_MODES"
+          size="sm"
+          :label="tr('代理模式')"
+          :disabled="busy"
+          data-testid="proxy-mode"
+          @update:model-value="(mode) => saveProxy({ mode })"
+        />
+      </SettingsRow>
+      <SettingsRow
+        v-if="proxy.mode === 'pac'"
+        nav
+        nested
+        :title="tr('PAC 脚本')"
+        :value="proxy.pac_script && proxy.pac_script !== DEFAULT_PAC_SCRIPT ? tr('已自定义') : tr('默认')"
+        setting="pac-script"
+        data-testid="open-pac"
+        @open="openPac"
+      />
+      <SettingsRow
+        nav
+        :title="tr('代理绕过列表')"
+        :value="tr('{0} 条', { 0: proxy.bypass.length })"
+        setting="proxy-bypass"
+        data-testid="open-bypass"
+        @open="openBypass"
+      />
+      <!-- The unsupported window manager notice above already carries this command. -->
+      <SettingsRow v-if="!linuxWmUnsupported" :title="tr('终端代理命令')" setting="copy-proxy-env">
+        <button
+          type="button"
+          class="btn ghost sm"
+          :aria-label="tr('复制终端代理命令')"
+          data-testid="copy-proxy-env"
+          @click="store.copyProxyEnv()"
+        >{{ tr('复制') }}</button>
+      </SettingsRow>
+    </SettingsSection>
+    <SettingsSection
+      collapsible
+      :custom-count="proxyAdvancedCount"
+      :summary="isWindows ? tr('系统代理守卫、代理主机与 UWP 工具') : tr('系统代理守卫与代理主机')"
+      data-testid="proxy-advanced"
+    >
+      <SettingsRow
+        :title="tr('系统代理守卫')"
+        :description="proxy.guard ? tr('只守护 Billow 开启的系统代理，手动关闭或断开后停止') : tr('被其他程序改动时自动恢复')"
+        setting="proxy-guard"
+        data-testid="proxy-guard-setting"
+      >
+        <Toggle
+          :model-value="Boolean(proxy.guard)"
+          :disabled="busy"
+          :label="tr('系统代理守卫')"
+          data-testid="proxy-guard-toggle"
+          @update:model-value="(on) => saveProxy({ guard: on })"
+        />
+      </SettingsRow>
+      <SettingsRow :title="tr('代理主机')" :description="tr('留空使用 127.0.0.1')" setting="proxy-host" :stacked="compact">
+        <template #below>
+          <span v-if="hostError" id="proxy-host-error" class="field-error small" role="alert" data-testid="proxy-host-error">
+            <Icon name="alert" :size="13" /><span>{{ hostError }}</span>
+          </span>
+        </template>
+        <div class="inline-field">
+          <input
+            v-model="host"
+            class="input sm mono srow-input"
+            placeholder="127.0.0.1"
+            spellcheck="false"
+            :aria-label="tr('代理主机')"
+            :aria-invalid="hostError ? 'true' : undefined"
+            :aria-describedby="hostError ? 'proxy-host-error' : undefined"
+            data-testid="proxy-host-input"
+            @focus="hostFocused = true"
+            @input="onHostInput"
+            @blur="commitHost()"
+            @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
           />
-        </SettingsSection>
-      </div>
-    </div>
-
-    <ResetSection name="proxy" :title="tr('恢复系统代理默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetProxy" />
+          <button
+            v-if="hostDirty || hostError"
+            type="button"
+            class="btn primary sm"
+            :disabled="busy"
+            data-testid="save-proxy-host"
+            @mousedown.prevent
+            @click="commitHost()"
+          >{{ tr('保存') }}</button>
+        </div>
+      </SettingsRow>
+      <SettingsRow
+        v-if="isWindows"
+        nav
+        :title="tr('UWP 工具')"
+        :description="tr('允许 Windows 商店应用使用本地代理')"
+        setting="uwp"
+        data-testid="open-uwp-tool"
+        @open="uwpOpen = true"
+      />
+      <ResetSection name="proxy" :title="tr('恢复系统代理默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetProxy" />
+    </SettingsSection>
 
     <EditorDialog
       :open="pacOpen"

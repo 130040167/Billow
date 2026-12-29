@@ -78,7 +78,7 @@ function sessionOf(store: Store): BandwidthSession {
 </script>
 
 <script setup lang="ts">
-import { computed, defineComponent, h, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import BandwidthCompare from './bandwidth/BandwidthCompare.vue'
 import BandwidthFiguresPanel from './bandwidth/BandwidthFiguresPanel.vue'
 import BandwidthHistory from './bandwidth/BandwidthHistory.vue'
@@ -131,34 +131,14 @@ import {
 
 /**
  * Speed test (R4-R7, R10): supports single-target test and sequential batch
- * node bandwidth queue. Closing the dialog or switching workbench tabs lets an
- * active test continue in the background unless explicitly cancelled.
+ * node bandwidth queue. Closing the dialog lets an active test continue in the background unless explicitly cancelled.
  */
-const props = withDefaults(defineProps<{ embedded?: boolean }>(), { embedded: false })
-const emit = defineEmits<{ close: []; openServiceCheck: [] }>()
+const emit = defineEmits<{ close: [] }>()
 const store = useStore()
 const bi = (zh: string, en: string) => (locale.value === 'en' ? en : zh)
 const session = sessionOf(store)
 const root = ref<HTMLElement | null>(null)
 const compact = typeof document !== 'undefined' && document.documentElement.classList.contains('compact')
-
-const PanelShell = defineComponent({
-  setup(_, { slots }) {
-    return () =>
-      props.embedded
-        ? h('div', { class: 'diag-embed-shell' }, slots.default?.())
-        : h(
-            Modal,
-            {
-              title: tr('带宽测速'),
-              wide: true,
-              detent: running.value || session.batchRunning || mode.value === 'batch' ? 'tall' : 'auto',
-              onClose: () => emit('close'),
-            },
-            slots,
-          )
-  },
-})
 
 // ── Mode: single target vs batch queue (R10) ──
 type TestMode = 'single' | 'batch'
@@ -696,10 +676,6 @@ const shownStale = computed(() => {
 
 /** The service check of the same target; this dialog gives way to it. */
 function openServiceCheck() {
-  if (props.embedded) {
-    emit('openServiceCheck')
-    return
-  }
   const node = target.value
   const label = targetLabel.value ?? node
   emit('close')
@@ -821,7 +797,7 @@ function clearHistory() {
 </script>
 
 <template>
-  <PanelShell>
+  <Modal open :title="tr('带宽测速')" wide :detent="running || session.batchRunning || mode === 'batch' ? 'tall' : 'auto'" @close="emit('close')">
     <div ref="root" class="bandwidth" data-testid="bandwidth-test-dialog">
       <p class="sr-only" role="status" data-testid="bandwidth-announcement">{{ announcement }}</p>
 
@@ -916,7 +892,6 @@ function clearHistory() {
                   {{ session.batchStopping ? tr('正在取消…') : tr('取消队列') }}
                 </button>
                 <button
-                  v-if="!embedded"
                   type="button"
                   class="btn ghost"
                   data-testid="bandwidth-background"
@@ -1017,7 +992,7 @@ function clearHistory() {
                 {{ startLabel }}
               </button>
               <button
-                v-if="running && !embedded"
+                v-if="running"
                 type="button"
                 class="btn ghost"
                 data-testid="bandwidth-background"
@@ -1184,7 +1159,7 @@ function clearHistory() {
         </div>
       </section>
     </div>
-  </PanelShell>
+  </Modal>
 
   <Modal :open="confirmingClear" :title="tr('清空测速历史')" @close="confirmingClear = false">
     <p class="small">{{ tr('将删除本机保存的全部测速结果，无法恢复。') }}</p>

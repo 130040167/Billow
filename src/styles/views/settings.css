@@ -1,72 +1,119 @@
-/* Settings navigation, grouped controls and platform-specific panels. */
-.settings-head {
+/* Settings: categories on the left, the chosen one on the right; phones go one page at a time. */
+.settings-layout {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.settings-desktop .settings-layout {
+  display: grid;
+  grid-template-columns: 184px minmax(0, 1fr);
+  gap: 32px;
+  align-items: start;
+}
+.settings-nav {
+  position: sticky;
+  top: var(--page-pad);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  max-height: calc(100dvh - 2 * var(--page-pad));
+  /* The labels line up with the page title, the highlight hangs over to the left. */
+  margin-left: -10px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+.settings-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.settings-tab {
+  display: flex;
   align-items: center;
-  gap: 16px;
-  flex-wrap: wrap;
-}
-.settings-head-search {
-  width: min(300px, 100%);
   flex: none;
+  gap: 10px;
+  min-width: 0;
+  height: var(--tab-h);
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  color: var(--text-2);
+  font-size: var(--type-body);
+  text-align: left;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
-
-/* Desktop underline category bar; ScrollTabs owns scrolling, edges and arrows. */
-.settings-nav-bar {
-  gap: clamp(12px, 1.6vw, 22px);
-  box-shadow: inset 0 -1px var(--table-row);
+.settings-tab > .icon {
+  flex: none;
+  color: var(--text-3);
+}
+.settings-tab:hover:not(.active) {
+  background: var(--hover);
+  color: var(--text);
+}
+.settings-tab.active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.settings-tab.active > .icon {
+  color: inherit;
+}
+.settings-tab:focus-visible {
+  outline-offset: -2px;
+}
+.settings-tab-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.settings-tab-state {
+  flex: none;
+  color: var(--text-3);
+  font-size: var(--type-caption);
+  font-weight: 400;
+  white-space: nowrap;
+}
+.settings-tab-state.on {
+  color: var(--good-ink);
+}
+.settings-tab-state.warn {
+  color: var(--fair-ink);
+}
+.settings-tab-state.accent {
+  color: var(--accent-ink);
+}
+@container main (min-width: 1200px) {
+  .settings-desktop .settings-layout {
+    grid-template-columns: 208px minmax(0, 1fr);
+    gap: 40px;
+  }
+}
+/* Too narrow for two columns: the categories become one row that scrolls sideways. */
+@container main (max-width: 679px) {
+  .settings-desktop .settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+  .settings-nav {
+    position: static;
+    flex-direction: row;
+    gap: 4px;
+    overflow-x: auto;
+  }
+  .settings-nav-group {
+    display: contents;
+  }
 }
 .settings .settings-update {
   color: var(--accent-ink);
-  font-size: var(--text-sm);
 }
 .settings .settings-alert {
   color: var(--fair-ink);
 }
-.settings-tab {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  height: var(--tab-h);
-  padding: 0 6px;
-  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
-  color: var(--text-3);
-  font-size: var(--text-md);
-  font-weight: 540;
-  text-align: center;
-  white-space: nowrap;
-  transition:
-    background var(--dur-fast) var(--ease),
-    color var(--dur-fast) var(--ease),
-    box-shadow var(--dur-fast) var(--ease);
-}
-.settings-tab::after {
-  content: '';
-  position: absolute;
-  right: 4px;
-  bottom: 0;
-  left: 4px;
-  height: 2px;
-  border-radius: var(--radius-pill);
-  background: transparent;
-  transition: background var(--dur-fast) var(--ease);
-}
-.settings-tab.active::after {
-  background: var(--accent);
-}
-.settings-tab:focus-visible {
-  outline-offset: -3px;
-  border-radius: var(--radius-sm);
-}
-.settings-tab:hover:not(.active) {
-  color: var(--text);
-}
-.settings-tab.active {
-  color: var(--accent-ink);
-  font-weight: 620;
-}
 
-/* Unified Flagship Search Field */
 .settings-search {
   height: var(--search-h);
   cursor: text;
@@ -100,11 +147,6 @@
   gap: var(--group-gap);
   min-width: 0;
 }
-.settings-pane-foot {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: -6px;
-}
 .settings-note {
   display: flex;
   align-items: flex-start;
@@ -120,50 +162,13 @@
   flex-direction: column;
   gap: 18px;
 }
-.settings-empty {
-  padding: 40px 12px;
-  text-align: center;
-  color: var(--text-3);
-}
-.pane-root,
-.settings-cols,
-.settings-col {
+/* A pane root is only a hook for tests and search; its groups belong to the page. */
+.pane-root {
   display: contents;
 }
-/* One column keeps labels near their controls; the category bar still spans the page. */
-.settings-desktop .settings-pane,
-.settings-desktop .settings-results,
-.settings-desktop .settings-save-error {
+/* One column keeps labels near their controls. */
+.settings-desktop .settings-content {
   max-width: var(--settings-col-max);
-}
-/* Wide panels: each pane names its two columns, so opening a fold only moves its own column. */
-@container main (min-width: 1200px) {
-  .settings-desktop .settings-pane:has(.settings-cols) {
-    max-width: none;
-  }
-  .settings-desktop .settings-cols {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--group-gap) 20px;
-    align-items: start;
-  }
-  .settings-desktop .settings-col {
-    display: flex;
-    flex-direction: column;
-    gap: var(--group-gap);
-    min-width: 0;
-    max-width: var(--settings-col-max);
-  }
-  /* Stacked panes stand side by side; their groups stay in one column each. */
-  .settings-desktop .settings-pane.settings-flat-stack {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--group-gap) 20px;
-    align-items: start;
-  }
-  .settings-desktop .settings-flat-stack :is(.settings-cols, .settings-col) {
-    display: contents;
-  }
 }
 
 /* Settings rows & unified input controls */
@@ -288,6 +293,13 @@
   text-align: left;
 }
 
+/* An action in a row reads as a link, not as a stray label. */
+.settings .srow > .srow-control > .btn.ghost.sm:not(.danger-text) {
+  margin-right: -10px;
+  color: var(--accent-ink);
+  font-weight: 500;
+}
+
 /* Master switch row & ambient active emphasis */
 .srow-master {
   min-height: calc(var(--row-min-h) + 16px);
@@ -377,83 +389,19 @@
   display: none;
 }
 
-
-/* Sub-tabs & stacked panes (PaneStack) */
-.settings-subtabs-wrap,
+/* Two subjects on one page (PaneStack): each has its name above its groups. */
 .settings-pane-block {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: var(--space-2);
   min-width: 0;
 }
-.settings-subtabs {
-  gap: 4px;
-  padding: 3px;
-  border-radius: calc(var(--radius-control) + 3px);
-  border: 0;
-  background: var(--control-track);
-}
-.tail-mode-bar {
-  display: flex;
-}
-.settings-desktop .tail-mode-bar {
-  align-self: flex-start;
-}
-/* Desktop sub-tabs hug their labels; phone segments share the row and scroll once they no longer fit. */
-.settings-desktop .settings-subtabs {
-  flex: 0 1 auto;
-}
-.settings-phone .settings-subtabs > .settings-subtab {
-  flex: 1 0 auto;
-}
-.settings-desktop .settings-subtab {
-  min-height: var(--segment-h);
-  padding: 0 14px;
-  font-size: var(--type-footnote);
-}
-.settings-subtab {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-height: 36px;
-  padding: 0 10px;
-  border-radius: var(--radius-control);
-  color: var(--text-2);
-  font-size: var(--text-md);
-  font-weight: 560;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
-}
-.settings-subtab:hover:not(.active) {
-  color: var(--text);
-}
-.settings-subtab.active {
-  background: var(--segment-active-bg);
-  color: var(--text);
-  font-weight: 640;
-}
-.settings-subtab-state {
-  flex: none;
-  color: var(--text-3);
-  font-size: var(--text-xs);
-  font-weight: 600;
-  white-space: nowrap;
-}
-.settings-subtab-state.on {
-  color: var(--good-ink);
-}
-.settings-subtab-state.warn {
-  color: var(--fair-ink);
-}
-.settings-subtab-state.accent {
-  color: var(--accent-ink);
-}
-.settings-flat-stack {
-  gap: 24px;
-}
-/* The block gap sits under its heading; later groups keep the normal distance. */
-.settings-pane-block .settings-col + .settings-col > .sgroup:first-child {
+/* The first group sits under the name; later ones keep the normal distance. */
+.settings-pane-block > .sgroup + .sgroup {
   margin-top: calc(var(--group-gap) - var(--space-2));
+}
+.settings-desktop .tail-mode {
+  align-self: flex-start;
 }
 
 /* Kernel, About, LAN, Wi-Fi, Sync & DataDir */
@@ -631,25 +579,9 @@ button.lan-endpoint:hover,
 .settings-phone {
   gap: 14px;
 }
-.settings-phone-head {
-  gap: 16px;
-}
 .settings-phone .settings-search {
   height: var(--touch-min);
   min-height: var(--touch-min);
-}
-.settings-phone-head .settings-search {
-  flex: 1 1 auto;
-  max-width: 320px;
-}
-.settings-phone-head:has(.btn) {
-  flex-wrap: wrap;
-  row-gap: 10px;
-}
-.settings-phone-head:has(.btn) .settings-search {
-  flex-basis: 100%;
-  max-width: none;
-  order: 1;
 }
 .settings-phone .settings-search .icon-btn {
   width: var(--touch-min);
@@ -727,9 +659,6 @@ button.lan-endpoint:hover,
   font-weight: 660;
   letter-spacing: -0.015em;
   text-align: center;
-}
-.settings-phone .settings-subtab {
-  min-height: var(--touch-min);
 }
 
 /* Mobile Settings Row Controls & Refined Input Proportions (>=44px touch height, compact horizontal numeric width) */
@@ -809,7 +738,7 @@ button.lan-endpoint:hover,
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  padding: 0 8px 8px;
+  padding: 0 var(--row-pad-x) 12px;
 }
 .ios-vpn-actions .btn {
   flex: 1 1 auto;
@@ -845,11 +774,6 @@ button.lan-endpoint:hover,
 .compact .port-field-wrap .inline-field .input {
   flex: 1;
   width: auto;
-}
-.tool-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
 }
 
 /* Tailscale Dedicated Workspace (R1, R3, R4) */
@@ -1296,14 +1220,6 @@ button.tail-peer-head:hover .tail-peer-name {
   margin-top: 8px;
 }
 
-.settings-phone .settings-subtab {
-  padding: 0 12px;
-  gap: 4px;
-  font-size: var(--text-sm);
-}
-.settings-phone .settings-subtab-state {
-  padding: 1px 5px;
-}
 .settings-phone .tail-node-actions {
   width: 100%;
 }
@@ -1404,7 +1320,6 @@ button.tail-peer-head:hover .tail-peer-name {
     box-shadow: inset 3px 0 0 var(--accent);
   }
   .settings-tab,
-  .settings-subtab,
   .sgroup-fold-chevron,
   .tail-subnet-chip {
     transition: none;
@@ -1414,7 +1329,6 @@ button.tail-peer-head:hover .tail-peer-name {
 /* Settings sub-page switch: short fade-in; no animation when the system asks for reduced motion (R9). */
 @media (prefers-reduced-motion: no-preference) {
   .settings-content > .settings-pane,
-  .settings-content > .settings-subtabs-wrap > .settings-pane,
   .settings-phone .settings-pane {
     animation: fade var(--dur-base) var(--ease);
   }

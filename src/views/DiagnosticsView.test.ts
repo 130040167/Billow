@@ -52,7 +52,7 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-const TOOLS = ['troubleshoot', 'dns-query', 'exit-ip', 'service-check', 'leak-test', 'bandwidth-test']
+const TOOLS = ['dns-query', 'exit-ip', 'service-check', 'leak-test', 'bandwidth-test']
 
 describe('Diagnostics page on desktop (R2, R7)', () => {
   it('opens from the foot of the sidebar without a standalone desktop apps item, expanded or collapsed', async () => {
@@ -78,54 +78,68 @@ describe('Diagnostics page on desktop (R2, R7)', () => {
     expect(store.page.value).toBe('diagnostics')
   })
 
-  it('embeds all six tools inline in the desktop workbench (R7)', async () => {
+  it('troubleshoots on the page and lists the other tools below, each opening as a dialog (R8)', async () => {
     const { wrapper, store } = await mountPage()
-    expect(wrapper.find('[data-testid="diagnostics-workbench"]').exists()).toBe(true)
-    expect(wrapper.findAll('[data-testid="tool-grid"] button').map((row) => row.attributes('data-testid'))).toEqual(
-      TOOLS.map((id) => `tool-${id}`),
-    )
-    // Default tool is inline troubleshooting without popping a modal.
     await vi.dynamicImportSettled()
     await flushPromises()
-    expect(wrapper.find('[data-testid="troubleshooting"]').exists()).toBe(true)
+    expect(wrapper.findAll('.grouped-list').map((group) => group.attributes('data-testid'))).toEqual(['diagnostics-troubleshooting', 'tool-grid'])
+    expect(wrapper.get('[data-testid="diagnostics-troubleshooting"]').find('[data-testid="troubleshooting"]').exists()).toBe(true)
+    expect(wrapper.find('[role="tab"]').exists()).toBe(false)
     expect(document.body.querySelector('.modal')).toBeNull()
+    expect(wrapper.findAll('[data-testid="tool-grid"] [data-tool]').map((row) => row.attributes('data-tool'))).toEqual(TOOLS)
 
-    void store.connect()
-    await settle(1500)
-    const select = async (id: string) => {
-      await wrapper.get(`[data-testid="tool-${id}"]`).trigger('click')
-      await vi.dynamicImportSettled()
-      await flushPromises()
-    }
+    const select = (id: string) => wrapper.get(`[data-testid="tool-${id}"] button`).trigger('click')
     await select('dns-query')
-    expect(wrapper.find('[data-testid="dns-query-form"]').exists()).toBe(true)
-    expect(store.dnsQueryOpen.value).toBe(false)
-
+    expect(store.dnsQueryOpen.value).toBe(true)
     await select('exit-ip')
-    expect(wrapper.find('[data-testid="exit-ip-sheet"]').exists()).toBe(true)
-    expect(store.exitIpSheetOpen.value).toBe(false)
-
+    expect(store.exitIpSheetOpen.value).toBe(true)
     await select('service-check')
-    expect(wrapper.find('[data-testid="network-check-services"]').exists()).toBe(true)
-
+    expect(store.networkCheck.value?.tab).toBe('services')
     await select('leak-test')
-    expect(wrapper.find('[data-testid="network-check-leak"]').exists()).toBe(true)
-
+    expect(store.networkCheck.value?.tab).toBe('leak')
     await select('bandwidth-test')
-    expect(wrapper.find('[data-testid="bandwidth-test-dialog"]').exists()).toBe(true)
+    expect(store.bandwidthTestRequest.value).not.toBeNull()
   })
 
-  it('opens the shared troubleshooting panel from Diagnostics without starting checks', async () => {
-    const { wrapper, store } = await mountApp()
+  it('opens the tool a link names and leaves the page on troubleshooting', async () => {
+    const { store } = await mountPage()
+    store.setTab('diagnostics', 'dns-query')
+    await flushPromises()
+    expect(store.dnsQueryOpen.value).toBe(true)
+    expect(store.tabs.diagnostics).toBe('troubleshooting')
+  })
+
+  it('opens troubleshooting from the sidebar without starting checks', async () => {
+    const { wrapper, store, backend } = await mountApp()
+    const probes = (['dnsQuery', 'serviceProbe'] as const).map((name) => vi.spyOn(backend, name))
     await wrapper.get('.sidebar [data-page="diagnostics"]').trigger('click')
-    await wrapper.get('[data-testid="tool-troubleshoot"]').trigger('click')
     await vi.dynamicImportSettled()
     await flushPromises()
     expect(store.troubleshootingRequest.value).toBeNull()
     expect(document.querySelector('[data-testid="troubleshooting"]')).not.toBeNull()
+    for (const probe of probes) expect(probe).not.toHaveBeenCalled()
   })
 
-  it('shows the speed test that just finished in the rail, keeps its age current and marks it after a node switch', async () => {
+  it('keeps one main button: connecting while offline, then the check, then the way out of a found cause', async () => {
+    const { wrapper, store, backend } = await mountPage()
+    await vi.dynamicImportSettled()
+    await flushPromises()
+    const main = () => wrapper.findAll('.btn.primary').map((button) => button.attributes('data-testid'))
+    expect(main()).toEqual(['trouble-connect'])
+    void store.connect()
+    await settle(1500)
+    expect(main()).toEqual(['trouble-start'])
+    vi.spyOn(backend, 'dnsQuery').mockRejectedValue(new Error('timeout'))
+    vi.spyOn(backend, 'exitIp').mockResolvedValue({ ip: '192.0.2.7', region: '', isp: '', service: '', time_ms: 0 })
+    vi.spyOn(backend, 'serviceProbe').mockResolvedValue([])
+    await wrapper.get('[data-testid="trouble-start"]').trigger('click')
+    await settle(500)
+    expect(wrapper.get('[data-testid="trouble-conclusion"]').text()).toContain('连接有问题')
+    expect((wrapper.get('[data-testid="trouble-details"]').element as HTMLDetailsElement).open).toBe(false)
+    expect(main()).toEqual(['trouble-dns'])
+  })
+
+  it('shows the speed test that just finished in its row, keeps its age current and marks it after a node switch', async () => {
     const { wrapper, store, backend } = await mountPage()
     void store.connect()
     await settle(1500)
@@ -161,13 +175,13 @@ describe('Diagnostics across the phone breakpoint (R2)', () => {
     expect(store.page.value).toBe('diagnostics')
     expect(wrapper.get('.back-bar-title').text()).toBe('诊断')
     expect(wrapper.find('[data-testid="troubleshooting"]').exists()).toBe(true)
-    expect(wrapper.findAll('[data-testid="tool-grid"] [data-tool]').map((row) => row.attributes('data-tool'))).toEqual(TOOLS.slice(1))
+    expect(wrapper.findAll('[data-testid="tool-grid"] [data-tool]').map((row) => row.attributes('data-tool'))).toEqual(TOOLS)
     expect(wrapper.findAll('.tabbar [data-page]').map((tab) => tab.attributes('data-page'))).toEqual(['home', 'proxies', 'profiles', 'settings'])
     expect(wrapper.get('.tabbar [aria-current="page"]').attributes('data-page')).toBe('settings')
 
     await resize(1200)
     expect(store.page.value).toBe('diagnostics')
-    expect(wrapper.find('[data-testid="diagnostics-workbench"]').exists()).toBe(true)
+    expect(wrapper.findAll('[data-testid="tool-grid"] [data-tool]').map((row) => row.attributes('data-tool'))).toEqual(TOOLS)
 
     // Narrow again: back leads to the settings list it was opened from.
     await resize(390)

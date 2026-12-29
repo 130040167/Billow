@@ -76,7 +76,11 @@ describe('guided connection checks', () => {
     const { store, backend, mountTools } = setup()
     store.app.value = { ...await backend.appInfo(), platform: 'ios' }
     store.snapshot.value = { ...store.snapshot.value, platform: 'desktop', system_proxy: false }
+    fastDns(backend)
+    vi.spyOn(backend, 'exitIp').mockResolvedValue({ ip: '192.0.2.7', region: '', isp: '', service: '', time_ms: 0 })
+    vi.spyOn(backend, 'serviceProbe').mockResolvedValue([])
     await mountTools()
+    await click('trouble-start')
     const panel = body().get('[data-testid="troubleshooting"]')
     expect(panel.text()).toContain('VPN 已连接')
     expect(panel.text()).not.toContain('系统代理和 TUN')
@@ -112,9 +116,13 @@ describe('guided connection checks', () => {
     const exit = vi.spyOn(backend, 'exitIp')
     store.diagnosticTarget.value = { kind: 'connection-search', query: 'private.test' }
     await mountTools()
+    // Nothing is claimed before the first run: one address and one button.
+    expect(body().find('[data-testid="trouble-conclusion"]').exists()).toBe(false)
+    expect(body().find('[data-check]').exists()).toBe(false)
+    expect([dns, service, exit].every((spy) => !spy.mock.calls.length)).toBe(true)
+    await click('trouble-start')
     expect(check('records').text()).toContain('筛选或暂停')
     expect(check('kernel').attributes('data-status')).toBe('ok')
-    expect([dns, service, exit].every((spy) => !spy.mock.calls.length)).toBe(true)
     await click('trouble-connections')
     expect(store.diagnosticTarget.value).toBeNull()
     expect(store.isAt('connections')).toBe(true)
@@ -211,8 +219,7 @@ describe('guided connection checks', () => {
     // Without a connection the way out takes the place of the start button.
     expect(body().find('[data-testid="trouble-start"]').exists()).toBe(false)
     expect(body().get('[data-testid="trouble-connect"]').text()).toBe('添加配置')
-    await body().get('.checks form').trigger('submit')
-    await flushPromises()
+    expect(body().find('[data-testid="trouble-domain"]').exists()).toBe(false)
     expect(dns).not.toHaveBeenCalled()
   })
 

@@ -3,8 +3,8 @@ import type { NetworkCheckTab, SettingsTab } from '../store'
 import type { KernelEngine } from '../types'
 
 /**
- * Settings information architecture (v8): seven categories by purpose, plus
- * opt-in Tailscale, shared by the desktop category bar and the phone list. They
+ * Settings information architecture (v9): one category per subject, shared by the
+ * desktop category list and the phone root, so every page is one step away. They
  * own all twelve panes (`SETTINGS_PANES`) and every searchable row
  * (`SETTINGS_INDEX`). Each row carries a stable id that the page renders as
  * `data-setting`, so search results, error banners and the effective-config
@@ -13,7 +13,7 @@ import type { KernelEngine } from '../types'
  */
 
 export type CategoryId = Exclude<SettingsTab, 'home'>
-/** Groups on the phone root list and the desktop source list. */
+/** Groups of the phone root and the desktop category list. */
 export type CategoryGroup = 'connection' | 'app' | 'system'
 
 export interface PlatformContext {
@@ -42,10 +42,8 @@ export interface SettingsCategory {
   label: () => string
   description: (ctx?: PlatformContext) => string
   icon: string
-  /** Panes shown on this page, in order. */
+  /** Panes shown on this page, one below the other. */
   panes: readonly CategoryId[]
-  /** How multi-pane categories present their panes: segmented sub-tabs or flat stacked sections. */
-  layout?: 'tabs' | 'stack'
   /** Optional platform visibility guard (e.g., System Proxy & TUN is desktop-only). */
   when?: (ctx: PlatformContext) => boolean
   /** Grouping on the phone root list and the desktop source list. */
@@ -65,12 +63,13 @@ const desktop = (ctx: PlatformContext) => !ctx.android && !ctx.ios
 const desktopTakeover = (ctx: PlatformContext) => desktop(ctx) && !ctx.packetTunnel
 const applePacketTunnel = (ctx: PlatformContext) => Boolean(ctx.ios || ctx.packetTunnel)
 const tunEditable = (ctx: PlatformContext) => desktopTakeover(ctx) || applePacketTunnel(ctx)
+const systemProxyEditable = (ctx: PlatformContext) => !ctx.server && desktopTakeover(ctx)
 
 export const SETTINGS_PANES: readonly SettingsPane[] = [
   { id: 'general', label: () => tr('常规'), description: () => tr('启动、窗口、语言与功能开关') },
   { id: 'appearance', label: () => tr('外观'), description: () => tr('主题、配色与界面密度') },
   { id: 'stats', label: () => tr('首页与统计'), description: () => tr('出口 IP、流量历史与洞察') },
-  { id: 'proxy', label: () => tr('系统代理'), description: () => tr('代理主机、PAC 与绕过列表'), when: (ctx) => !ctx.server && desktopTakeover(ctx) },
+  { id: 'proxy', label: () => tr('系统代理'), description: () => tr('代理主机、PAC 与绕过列表'), when: systemProxyEditable },
   { id: 'tun', label: () => tr('TUN 模式'), description: () => tr('用虚拟网卡接管全部流量'), when: tunEditable },
   { id: 'network', label: () => tr('网络'), description: () => tr('代理端口、局域网、Wi-Fi 场景与 IPv6') },
   { id: 'nodes', label: () => tr('节点与订阅'), description: () => tr('节点切换、延迟测试与订阅') },
@@ -96,26 +95,40 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
     description: () => tr('主题、配色、首页信息与流量统计'),
     icon: 'sun',
     panes: ['appearance', 'stats'],
-    layout: 'stack',
     group: 'app',
   },
   {
     id: 'proxy',
-    label: () => tr('代理与接管'),
-    description: (ctx) => (ctx && applePacketTunnel(ctx) ? tr('隧道路由排除、MTU 与 DNS 劫持') : tr('系统代理与 TUN 虚拟网卡')),
+    label: () => tr('系统代理'),
+    description: () => tr('代理主机、PAC 与绕过列表'),
+    icon: 'monitor',
+    panes: ['proxy'],
+    when: systemProxyEditable,
+    group: 'connection',
+  },
+  {
+    id: 'tun',
+    label: () => tr('TUN 模式'),
+    description: (ctx) => (ctx && applePacketTunnel(ctx) ? tr('隧道路由排除、MTU 与 DNS 劫持') : tr('用虚拟网卡接管全部流量')),
     icon: 'shield',
-    panes: ['proxy', 'tun'],
-    layout: 'tabs',
+    panes: ['tun'],
     when: tunEditable,
     group: 'connection',
   },
   {
     id: 'network',
-    label: () => tr('网络与 DNS'),
-    description: () => tr('端口、局域网、Wi-Fi 场景、DNS 与嗅探'),
+    label: () => tr('网络'),
+    description: () => tr('代理端口、局域网、Wi-Fi 场景与 IPv6'),
     icon: 'network',
-    panes: ['network', 'dns'],
-    layout: 'tabs',
+    panes: ['network'],
+    group: 'connection',
+  },
+  {
+    id: 'dns',
+    label: () => tr('DNS 与嗅探'),
+    description: () => tr('上游服务器、解析策略、Hosts 与域名嗅探'),
+    icon: 'server',
+    panes: ['dns'],
     group: 'connection',
   },
   {
@@ -161,7 +174,7 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   },
 ]
 
-/** Category groups in display order (phone root list and desktop source list). */
+/** Category groups in display order. */
 export const CATEGORY_GROUPS: readonly { id: CategoryGroup; label: () => string }[] = [
   { id: 'connection', label: () => tr('连接') },
   { id: 'app', label: () => tr('应用') },

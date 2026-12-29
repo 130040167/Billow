@@ -521,383 +521,376 @@ watch(
 
 <template>
   <div class="pane-root" data-testid="tun-settings">
-    <div class="settings-cols">
-      <div class="settings-col">
-        <!-- Apple Packet Tunnel (iOS & macOS Packet Tunnel): expose only effective tunnel parameters (R6). -->
-        <SettingsSection>
-          <div v-if="isAppleTunnel" class="sgroup-part" data-testid="apple-tunnel-section">
-            <SettingsRow
-              nav
-              :title="tr('不走 TUN 的地址')"
-              :badge="tun.route_exclude_address != null ? tr('已覆盖') : undefined"
-              :value="routeValue('route_exclude_address', snap.config_values.tun_route_exclude_address)"
-              setting="tun-route-exclude"
-              data-testid="open-tun-route-exclude"
-              @open="editing = 'route_exclude_address'"
-            />
-            <SettingsRow
-              title="MTU"
-              :description="tr('576–9000，填 0 使用默认值 9000')"
-              setting="tun-mtu"
-            >
-              <template #below>
-                <span v-if="mtuError" id="tun-mtu-error" class="field-error small" role="alert" data-testid="tun-error"><Icon name="alert" :size="13" />{{ mtuError }}</span>
-              </template>
-              <div class="inline-field">
-                <input
-                  v-model="mtu"
-                  class="input sm mono srow-input short"
-                  inputmode="numeric"
-                  placeholder="9000"
-                  aria-label="MTU"
-                  :aria-invalid="mtuError ? 'true' : undefined"
-                  :aria-describedby="mtuError ? 'tun-mtu-error' : undefined"
-                  data-testid="tun-mtu"
-                  @focus="focused = 'mtu'"
-                  @input="mtuError = null"
-                  @blur="commitMtu()"
-                  @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-                />
-                <button
-                  v-if="mtuDirty || mtuError"
-                  type="button"
-                  class="btn primary sm"
-                  :disabled="busy"
-                  data-testid="save-tun-mtu"
-                  @mousedown.prevent
-                  @click="commitMtu()"
-                >{{ tr('保存') }}</button>
-              </div>
-            </SettingsRow>
-            <SettingsRow
-              nav
-              :title="tr('DNS 劫持')"
-              :value="listSummary(tun.dns_hijack, tr('未设置'))"
-              setting="tun-dns-hijack"
-              data-testid="open-tun-dns-hijack"
-              @open="editing = 'dns_hijack'"
-            />
-          </div>
-          <template v-else>
-            <SettingsRow :title="tr('启用 TUN')" setting="tun" class="srow-master">
-              <template v-if="statusText" #description>{{ statusText }}</template>
-              <Toggle :model-value="snap.tun" :busy="store.busy.tun || winServiceBusy" :label="tr('启用 TUN')" @update:model-value="store.setTun" />
-            </SettingsRow>
-            <SettingsRow
-              v-if="showWinService"
-              :title="tr('后台服务模式')"
-              :description="winServiceDescription"
-              :badge="winServiceBadge"
-              setting="win-service"
-              :stacked="compact"
-              data-testid="win-service-row"
-            >
-              <template #below>
-                <p v-if="store.winServiceStage.value" class="small" role="status" data-testid="win-service-progress">
-                  {{ serviceProgressText(store.winServiceStage.value) }}
-                </p>
-                <div v-else-if="serviceError" data-testid="win-service-failure">
-                  <p role="alert" class="field-error small">{{ serviceFailureText(serviceError) }}</p>
-                  <button
-                    type="button"
-                    class="btn sm"
-                    data-testid="win-service-copy"
-                    @click="store.copyText(store.winServiceHistory.value[0]!, tr('已复制脱敏诊断'))"
-                  >{{ tr('复制脱敏诊断') }}</button>
-                </div>
-                <p
-                  v-else-if="!pendingService && winServiceStatus?.state === 'needs_repair'"
-                  class="field-error small linux-tun-note"
-                  role="alert"
-                  data-testid="win-service-repair-hint"
-                >
-                  <Icon name="alert" :size="13" />
-                  <span v-if="winServiceVersionMismatch">
-                    {{ tr('当前服务版本为 {0}，主程序版本为 {1}，请修复后再托管内核', { 0: winServiceStatus.installed_version ?? '—', 1: winServiceStatus.expected_version || '—' }) }}
-                  </span>
-                  <span v-else>{{ tr('请点击「修复服务」以重新注册并校验后台服务') }}</span>
-                </p>
-                <p v-if="showWinServiceMeta && !winServiceBusy" class="muted small mono win-service-meta" data-testid="win-service-meta">
-                  {{ winServiceMeta }}
-                </p>
-                <details v-if="!winServiceBusy && store.winServiceHistory.value.length" class="small muted">
-                  <summary>{{ tr('近期服务错误记录') }}</summary>
-                  <p v-for="entry in store.winServiceHistory.value" :key="entry">{{ entry }}</p>
-                </details>
-              </template>
-              <div class="linux-tun-actions" data-testid="win-service-actions">
-                <button
-                  v-if="!winServiceInstalled && !retryRepair"
-                  type="button"
-                  class="btn sm"
-                  :disabled="winServiceBusy || winServiceChecking"
-                  data-testid="win-service-install"
-                  @click="store.installWinService()"
-                >
-                  <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
-                  {{ winServiceBusy ? tr('正在处理…') : tr('安装服务') }}
-                </button>
-                <button
-                  v-else-if="retryRepair || winServiceStatus?.state === 'needs_repair'"
-                  type="button"
-                  class="btn primary sm"
-                  :disabled="winServiceBusy || winServiceChecking"
-                  data-testid="win-service-repair"
-                  @click="store.repairWinService()"
-                >
-                  <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
-                  <Icon v-else name="shield" :size="14" />{{ retryRepair ? tr('重试修复') : tr('修复服务') }}
-                </button>
-                <button
-                  v-else
-                  type="button"
-                  class="btn sm"
-                  :disabled="winServiceBusy || winServiceChecking"
-                  data-testid="win-service-restart"
-                  @click="store.restartWinService()"
-                >
-                  <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
-                  <Icon v-else name="refresh" :size="14" />{{ tr('重启服务') }}
-                </button>
-                <div ref="winServiceMenuAnchor" class="menu-anchor">
-                  <button
-                    type="button"
-                    class="icon-btn sm menu-trigger"
-                    :disabled="winServiceBusy"
-                    :title="tr('更多操作')"
-                    :aria-label="tr('更多操作')"
-                    aria-haspopup="menu"
-                    :aria-expanded="winServiceMenuOpen"
-                    data-testid="win-service-more"
-                    @click="winServiceMenuOpen = !winServiceMenuOpen"
-                  >
-                    <Icon name="more" :size="15" />
-                  </button>
-                  <Menu
-                    :open="winServiceMenuOpen"
-                    :items="winServiceMenuItems"
-                    :anchor="winServiceMenuAnchor"
-                    :label="tr('后台服务模式')"
-                    @select="onWinServiceMenuSelect"
-                    @close="winServiceMenuOpen = false"
-                  />
-                </div>
-              </div>
-            </SettingsRow>
-            <SettingsRow
-              v-if="showLinuxAuth"
-              :title="tr('Linux TUN 权限授权')"
-              :description="linuxAuthDescription"
-              :badge="linuxAuthBadge"
-              setting="tun-linux-auth"
-              :stacked="compact"
-              data-testid="linux-tun-auth"
-            >
-              <template #below>
-                <p v-if="tunDeniedHint" class="field-error small linux-tun-note" role="alert" data-testid="linux-tun-denied">
-                  <Icon name="alert" :size="13" /><span>{{ tunDeniedHint }}</span>
-                </p>
-                <p v-if="linuxError" class="field-error small linux-tun-note" role="alert" data-testid="linux-tun-error">
-                  <Icon name="alert" :size="13" /><span>{{ tr(linuxError) }}</span>
-                </p>
-                <p v-else-if="linuxStatus && !linuxStatus.ready && !linuxStatus.pkexec_available" class="muted small linux-tun-note" data-testid="linux-tun-no-pkexec">
-                  <Icon name="info" :size="13" /><span>{{ tr('未找到 pkexec，请复制下方命令在终端中执行授权') }}</span>
-                </p>
-                <code v-if="linuxStatus?.sudo_command && !linuxStatus.ready" class="linux-tun-cmd mono small" data-testid="linux-tun-command">{{ linuxStatus.sudo_command }}</code>
-              </template>
-              <div class="linux-tun-actions">
-                <button
-                  v-if="linuxStatus && !linuxStatus.ready && linuxStatus.pkexec_available"
-                  type="button"
-                  class="btn primary sm"
-                  :disabled="Boolean(store.busy.linuxTun) || linuxChecking"
-                  data-testid="linux-tun-authorize"
-                  @click="authorizeLinux"
-                >
-                  <span v-if="store.busy.linuxTun" class="spinner xs" aria-hidden="true" />
-                  <Icon v-else name="shield" :size="14" />{{ store.busy.linuxTun ? tr('正在授权…') : tr('图形授权') }}
-                </button>
-                <button
-                  v-if="linuxStatus?.sudo_command"
-                  type="button"
-                  class="btn sm"
-                  data-testid="linux-tun-copy-cmd"
-                  @click="copyLinuxCommand"
-                >
-                  <Icon name="copy" :size="14" />{{ tr('复制授权命令') }}
-                </button>
-                <button
-                  type="button"
-                  class="icon-btn sm"
-                  :disabled="linuxChecking || Boolean(store.busy.linuxTun)"
-                  :title="tr('重新检测')"
-                  :aria-label="tr('重新检测')"
-                  data-testid="linux-tun-recheck"
-                  @click="refreshLinuxTunStatus"
-                >
-                  <Icon name="refresh" :size="14" :class="{ spin: linuxChecking }" />
-                </button>
-              </div>
-            </SettingsRow>
-            <div class="sgroup-part" data-testid="kill-switch-section">
-              <KillSwitchRow setting="kill-switch" />
-            </div>
+    <!-- Apple Packet Tunnel (iOS & macOS Packet Tunnel): expose only effective tunnel parameters (R6). -->
+    <SettingsSection>
+      <div v-if="isAppleTunnel" class="sgroup-part" data-testid="apple-tunnel-section">
+        <SettingsRow
+          nav
+          :title="tr('不走 TUN 的地址')"
+          :badge="tun.route_exclude_address != null ? tr('已覆盖') : undefined"
+          :value="routeValue('route_exclude_address', snap.config_values.tun_route_exclude_address)"
+          setting="tun-route-exclude"
+          data-testid="open-tun-route-exclude"
+          @open="editing = 'route_exclude_address'"
+        />
+        <SettingsRow
+          title="MTU"
+          :description="tr('576–9000，填 0 使用默认值 9000')"
+          setting="tun-mtu"
+        >
+          <template #below>
+            <span v-if="mtuError" id="tun-mtu-error" class="field-error small" role="alert" data-testid="tun-error"><Icon name="alert" :size="13" />{{ mtuError }}</span>
           </template>
-          <!-- Desktop per-app / per-process split routing (managed in place via modal) -->
-          <div v-if="showDesktopAppSplit" class="sgroup-part" data-testid="desktop-app-split-section">
-            <SettingsRow
-              :title="tr('应用分流')"
-              setting="desktop-app-split"
-              data-testid="desktop-app-split-row"
-            >
-              <template #below>
-                <p
-                  v-if="!splitSupported"
-                  class="small app-split-note"
-                  role="status"
-                  data-testid="desktop-app-split-unsupported"
-                >
-                  <Icon name="info" :size="13" />
-                  <span>{{ splitUnsupportedMessage }}</span>
-                </p>
-              </template>
-              <Toggle
-                :model-value="splitSupported && desktopSplit.enabled"
-                :disabled="!splitSupported || desktopSplitBusy"
-                :label="tr('应用分流')"
-                data-testid="desktop-app-split-toggle"
-                @update:model-value="toggleDesktopSplitEnabled"
-              />
-            </SettingsRow>
-            <SettingsRow
-              v-if="splitSupported"
-              nav
-              nested
-              :title="tr('管理应用分流')"
-              :value="splitSummaryValue"
-              data-testid="desktop-app-split-open"
-              @open="openDesktopAppSplitDialog"
+          <div class="inline-field">
+            <input
+              v-model="mtu"
+              class="input sm mono srow-input short"
+              inputmode="numeric"
+              placeholder="9000"
+              aria-label="MTU"
+              :aria-invalid="mtuError ? 'true' : undefined"
+              :aria-describedby="mtuError ? 'tun-mtu-error' : undefined"
+              data-testid="tun-mtu"
+              @focus="focused = 'mtu'"
+              @input="mtuError = null"
+              @blur="commitMtu()"
+              @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
             />
+            <button
+              v-if="mtuDirty || mtuError"
+              type="button"
+              class="btn primary sm"
+              :disabled="busy"
+              data-testid="save-tun-mtu"
+              @mousedown.prevent
+              @click="commitMtu()"
+            >{{ tr('保存') }}</button>
           </div>
-        </SettingsSection>
+        </SettingsRow>
+        <SettingsRow
+          nav
+          :title="tr('DNS 劫持')"
+          :value="listSummary(tun.dns_hijack, tr('未设置'))"
+          setting="tun-dns-hijack"
+          data-testid="open-tun-dns-hijack"
+          @open="editing = 'dns_hijack'"
+        />
       </div>
-      <div class="settings-col">
-        <SettingsSection v-if="!isAppleTunnel" collapsible :custom-count="tunAdvancedCount" :summary="tunAdvancedSummary" data-testid="tun-advanced">
-          <SettingsRow :title="tr('自动设置路由')" :description="tr('关闭后需手动配置路由')" setting="tun-auto-route">
-            <Toggle :model-value="tun.auto_route" :label="tr('自动设置路由')" :disabled="busy" @update:model-value="(on) => saveTun({ auto_route: on })" />
-          </SettingsRow>
-          <SettingsRow v-if="rustKernel" :title="tr('协议栈')" setting="tun-stack">
-            <span class="small muted">{{ tr('内置用户态 IP 协议栈') }}</span>
-          </SettingsRow>
-          <SettingsRow v-else :title="tr('协议栈')" :description="STACK_HINTS[tun.stack]" setting="tun-stack" stacked>
-            <Segmented
-              :model-value="tun.stack"
-              :options="STACKS"
-              size="sm"
-              :label="tr('协议栈')"
-              :disabled="busy"
-              data-testid="tun-stack"
-              @update:model-value="(stack) => saveTun({ stack })"
-            />
-          </SettingsRow>
-          <SettingsRow :title="tr('严格路由')" :description="strictRouteHint" setting="tun-strict-route">
-            <Toggle :model-value="tun.strict_route" :label="tr('严格路由')" :disabled="busy" @update:model-value="(on) => saveTun({ strict_route: on })" />
-          </SettingsRow>
-          <template v-if="!store.isAndroid.value">
-            <SettingsRow
-              v-for="route in ROUTES"
-              :key="route.key"
-              nav
-              :title="route.title"
-              :badge="tun[route.key] != null ? tr('已覆盖') : undefined"
-              :value="routeValue(route.key, route.config)"
-              :setting="route.setting"
-              :data-testid="`open-${route.setting}`"
-              @open="editing = route.key"
-            />
+      <template v-else>
+        <SettingsRow :title="tr('启用 TUN')" setting="tun" class="srow-master">
+          <template v-if="statusText" #description>{{ statusText }}</template>
+          <Toggle :model-value="snap.tun" :busy="store.busy.tun || winServiceBusy" :label="tr('启用 TUN')" @update:model-value="store.setTun" />
+        </SettingsRow>
+        <SettingsRow
+          v-if="showWinService"
+          :title="tr('后台服务模式')"
+          :description="winServiceDescription"
+          :badge="winServiceBadge"
+          setting="win-service"
+          :stacked="compact"
+          data-testid="win-service-row"
+        >
+          <template #below>
+            <p v-if="store.winServiceStage.value" class="small" role="status" data-testid="win-service-progress">
+              {{ serviceProgressText(store.winServiceStage.value) }}
+            </p>
+            <div v-else-if="serviceError" data-testid="win-service-failure">
+              <p role="alert" class="field-error small">{{ serviceFailureText(serviceError) }}</p>
+              <button
+                type="button"
+                class="btn sm"
+                data-testid="win-service-copy"
+                @click="store.copyText(store.winServiceHistory.value[0]!, tr('已复制脱敏诊断'))"
+              >{{ tr('复制脱敏诊断') }}</button>
+            </div>
+            <p
+              v-else-if="!pendingService && winServiceStatus?.state === 'needs_repair'"
+              class="field-error small linux-tun-note"
+              role="alert"
+              data-testid="win-service-repair-hint"
+            >
+              <Icon name="alert" :size="13" />
+              <span v-if="winServiceVersionMismatch">
+                {{ tr('当前服务版本为 {0}，主程序版本为 {1}，请修复后再托管内核', { 0: winServiceStatus.installed_version ?? '—', 1: winServiceStatus.expected_version || '—' }) }}
+              </span>
+              <span v-else>{{ tr('请点击「修复服务」以重新注册并校验后台服务') }}</span>
+            </p>
+            <p v-if="showWinServiceMeta && !winServiceBusy" class="muted small mono win-service-meta" data-testid="win-service-meta">
+              {{ winServiceMeta }}
+            </p>
+            <details v-if="!winServiceBusy && store.winServiceHistory.value.length" class="small muted">
+              <summary>{{ tr('近期服务错误记录') }}</summary>
+              <p v-for="entry in store.winServiceHistory.value" :key="entry">{{ entry }}</p>
+            </details>
           </template>
-          <SettingsRow :title="tr('自动选择出口网卡')" :description="tr('关闭后可能造成流量回环')" setting="tun-auto-detect">
-            <Toggle
-              :model-value="tun.auto_detect_interface"
-              :label="tr('自动选择出口网卡')"
-              :disabled="busy"
-              @update:model-value="(on) => saveTun({ auto_detect_interface: on })"
-            />
-          </SettingsRow>
-          <SettingsRow
-            nav
-            :title="tr('DNS 劫持')"
-            :value="listSummary(tun.dns_hijack, tr('未设置'))"
-            setting="tun-dns-hijack"
-            data-testid="open-tun-dns-hijack"
-            @open="editing = 'dns_hijack'"
+          <div class="linux-tun-actions" data-testid="win-service-actions">
+            <button
+              v-if="!winServiceInstalled && !retryRepair"
+              type="button"
+              class="btn sm"
+              :disabled="winServiceBusy || winServiceChecking"
+              data-testid="win-service-install"
+              @click="store.installWinService()"
+            >
+              <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
+              {{ winServiceBusy ? tr('正在处理…') : tr('安装服务') }}
+            </button>
+            <button
+              v-else-if="retryRepair || winServiceStatus?.state === 'needs_repair'"
+              type="button"
+              class="btn primary sm"
+              :disabled="winServiceBusy || winServiceChecking"
+              data-testid="win-service-repair"
+              @click="store.repairWinService()"
+            >
+              <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
+              <Icon v-else name="shield" :size="14" />{{ retryRepair ? tr('重试修复') : tr('修复服务') }}
+            </button>
+            <button
+              v-else
+              type="button"
+              class="btn sm"
+              :disabled="winServiceBusy || winServiceChecking"
+              data-testid="win-service-restart"
+              @click="store.restartWinService()"
+            >
+              <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
+              <Icon v-else name="refresh" :size="14" />{{ tr('重启服务') }}
+            </button>
+            <div ref="winServiceMenuAnchor" class="menu-anchor">
+              <button
+                type="button"
+                class="icon-btn sm menu-trigger"
+                :disabled="winServiceBusy"
+                :title="tr('更多操作')"
+                :aria-label="tr('更多操作')"
+                aria-haspopup="menu"
+                :aria-expanded="winServiceMenuOpen"
+                data-testid="win-service-more"
+                @click="winServiceMenuOpen = !winServiceMenuOpen"
+              >
+                <Icon name="more" :size="15" />
+              </button>
+              <Menu
+                :open="winServiceMenuOpen"
+                :items="winServiceMenuItems"
+                :anchor="winServiceMenuAnchor"
+                :label="tr('后台服务模式')"
+                @select="onWinServiceMenuSelect"
+                @close="winServiceMenuOpen = false"
+              />
+            </div>
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          v-if="showLinuxAuth"
+          :title="tr('Linux TUN 权限授权')"
+          :description="linuxAuthDescription"
+          :badge="linuxAuthBadge"
+          setting="tun-linux-auth"
+          :stacked="compact"
+          data-testid="linux-tun-auth"
+        >
+          <template #below>
+            <p v-if="tunDeniedHint" class="field-error small linux-tun-note" role="alert" data-testid="linux-tun-denied">
+              <Icon name="alert" :size="13" /><span>{{ tunDeniedHint }}</span>
+            </p>
+            <p v-if="linuxError" class="field-error small linux-tun-note" role="alert" data-testid="linux-tun-error">
+              <Icon name="alert" :size="13" /><span>{{ tr(linuxError) }}</span>
+            </p>
+            <p v-else-if="linuxStatus && !linuxStatus.ready && !linuxStatus.pkexec_available" class="muted small linux-tun-note" data-testid="linux-tun-no-pkexec">
+              <Icon name="info" :size="13" /><span>{{ tr('未找到 pkexec，请复制下方命令在终端中执行授权') }}</span>
+            </p>
+            <code v-if="linuxStatus?.sudo_command && !linuxStatus.ready" class="linux-tun-cmd mono small" data-testid="linux-tun-command">{{ linuxStatus.sudo_command }}</code>
+          </template>
+          <div class="linux-tun-actions">
+            <button
+              v-if="linuxStatus && !linuxStatus.ready && linuxStatus.pkexec_available"
+              type="button"
+              class="btn primary sm"
+              :disabled="Boolean(store.busy.linuxTun) || linuxChecking"
+              data-testid="linux-tun-authorize"
+              @click="authorizeLinux"
+            >
+              <span v-if="store.busy.linuxTun" class="spinner xs" aria-hidden="true" />
+              <Icon v-else name="shield" :size="14" />{{ store.busy.linuxTun ? tr('正在授权…') : tr('图形授权') }}
+            </button>
+            <button
+              v-if="linuxStatus?.sudo_command"
+              type="button"
+              class="btn sm"
+              data-testid="linux-tun-copy-cmd"
+              @click="copyLinuxCommand"
+            >
+              <Icon name="copy" :size="14" />{{ tr('复制授权命令') }}
+            </button>
+            <button
+              type="button"
+              class="icon-btn sm"
+              :disabled="linuxChecking || Boolean(store.busy.linuxTun)"
+              :title="tr('重新检测')"
+              :aria-label="tr('重新检测')"
+              data-testid="linux-tun-recheck"
+              @click="refreshLinuxTunStatus"
+            >
+              <Icon name="refresh" :size="14" :class="{ spin: linuxChecking }" />
+            </button>
+          </div>
+        </SettingsRow>
+        <div class="sgroup-part" data-testid="kill-switch-section">
+          <KillSwitchRow setting="kill-switch" />
+        </div>
+      </template>
+      <!-- Desktop per-app / per-process split routing (managed in place via modal) -->
+      <div v-if="showDesktopAppSplit" class="sgroup-part" data-testid="desktop-app-split-section">
+        <SettingsRow
+          :title="tr('应用分流')"
+          setting="desktop-app-split"
+          data-testid="desktop-app-split-row"
+        >
+          <template #below>
+            <p
+              v-if="!splitSupported"
+              class="small app-split-note"
+              role="status"
+              data-testid="desktop-app-split-unsupported"
+            >
+              <Icon name="info" :size="13" />
+              <span>{{ splitUnsupportedMessage }}</span>
+            </p>
+          </template>
+          <Toggle
+            :model-value="splitSupported && desktopSplit.enabled"
+            :disabled="!splitSupported || desktopSplitBusy"
+            :label="tr('应用分流')"
+            data-testid="desktop-app-split-toggle"
+            @update:model-value="toggleDesktopSplitEnabled"
           />
-          <SettingsRow title="MTU" setting="tun-mtu">
-            <template #below>
-              <span v-if="mtuError" id="tun-mtu-error" class="field-error small" role="alert" data-testid="tun-error"><Icon name="alert" :size="13" />{{ mtuError }}</span>
-            </template>
-            <div class="inline-field">
-              <input
-                v-model="mtu"
-                class="input sm mono srow-input short"
-                inputmode="numeric"
-                placeholder="1500"
-                aria-label="MTU"
-                :aria-invalid="mtuError ? 'true' : undefined"
-                :aria-describedby="mtuError ? 'tun-mtu-error' : undefined"
-                data-testid="tun-mtu"
-                @focus="focused = 'mtu'"
-                @input="mtuError = null"
-                @blur="commitMtu()"
-                @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-              />
-              <button
-                v-if="mtuDirty || mtuError"
-                type="button"
-                class="btn primary sm"
-                :disabled="busy"
-                data-testid="save-tun-mtu"
-                @mousedown.prevent
-                @click="commitMtu()"
-              >{{ tr('保存') }}</button>
-            </div>
-          </SettingsRow>
-          <SettingsRow :title="tr('网卡名称')" :description="store.isMac.value ? tr('需以 utun 开头') : undefined" setting="tun-device" :stacked="compact">
-            <template #below>
-              <span v-if="deviceError" id="tun-device-error" class="field-error small" role="alert" data-testid="tun-device-error"><Icon name="alert" :size="13" />{{ deviceError }}</span>
-            </template>
-            <div class="inline-field">
-              <input
-                v-model="device"
-                class="input sm mono srow-input"
-                :placeholder="tr('自动')"
-                spellcheck="false"
-                :aria-label="tr('网卡名称')"
-                :aria-invalid="deviceError ? 'true' : undefined"
-                :aria-describedby="deviceError ? 'tun-device-error' : undefined"
-                data-testid="tun-device"
-                @focus="focused = 'device'"
-                @input="deviceError = null"
-                @blur="commitDevice()"
-                @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-              />
-              <button
-                v-if="deviceDirty || deviceError"
-                type="button"
-                class="btn primary sm"
-                :disabled="busy"
-                data-testid="save-tun-device"
-                @mousedown.prevent
-                @click="commitDevice()"
-              >{{ tr('保存') }}</button>
-            </div>
-          </SettingsRow>
-        </SettingsSection>
+        </SettingsRow>
+        <SettingsRow
+          v-if="splitSupported"
+          nav
+          nested
+          :title="tr('管理应用分流')"
+          :value="splitSummaryValue"
+          data-testid="desktop-app-split-open"
+          @open="openDesktopAppSplitDialog"
+        />
       </div>
-    </div>
-
-    <!-- Anchored uniformly at the bottom of the pane (R7). -->
-    <ResetSection name="tun" :title="tr('恢复 TUN 默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetTun" />
+      <ResetSection v-if="isAppleTunnel" name="tun" :title="tr('恢复 TUN 默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetTun" />
+    </SettingsSection>
+    <SettingsSection v-if="!isAppleTunnel" collapsible :custom-count="tunAdvancedCount" :summary="tunAdvancedSummary" data-testid="tun-advanced">
+      <SettingsRow :title="tr('自动设置路由')" :description="tr('关闭后需手动配置路由')" setting="tun-auto-route">
+        <Toggle :model-value="tun.auto_route" :label="tr('自动设置路由')" :disabled="busy" @update:model-value="(on) => saveTun({ auto_route: on })" />
+      </SettingsRow>
+      <SettingsRow v-if="rustKernel" :title="tr('协议栈')" setting="tun-stack">
+        <span class="small muted">{{ tr('内置用户态 IP 协议栈') }}</span>
+      </SettingsRow>
+      <SettingsRow v-else :title="tr('协议栈')" :description="STACK_HINTS[tun.stack]" setting="tun-stack" :stacked="compact">
+        <Segmented
+          :model-value="tun.stack"
+          :options="STACKS"
+          size="sm"
+          :label="tr('协议栈')"
+          :disabled="busy"
+          data-testid="tun-stack"
+          @update:model-value="(stack) => saveTun({ stack })"
+        />
+      </SettingsRow>
+      <SettingsRow :title="tr('严格路由')" :description="strictRouteHint" setting="tun-strict-route">
+        <Toggle :model-value="tun.strict_route" :label="tr('严格路由')" :disabled="busy" @update:model-value="(on) => saveTun({ strict_route: on })" />
+      </SettingsRow>
+      <template v-if="!store.isAndroid.value">
+        <SettingsRow
+          v-for="route in ROUTES"
+          :key="route.key"
+          nav
+          :title="route.title"
+          :badge="tun[route.key] != null ? tr('已覆盖') : undefined"
+          :value="routeValue(route.key, route.config)"
+          :setting="route.setting"
+          :data-testid="`open-${route.setting}`"
+          @open="editing = route.key"
+        />
+      </template>
+      <SettingsRow :title="tr('自动选择出口网卡')" :description="tr('关闭后可能造成流量回环')" setting="tun-auto-detect">
+        <Toggle
+          :model-value="tun.auto_detect_interface"
+          :label="tr('自动选择出口网卡')"
+          :disabled="busy"
+          @update:model-value="(on) => saveTun({ auto_detect_interface: on })"
+        />
+      </SettingsRow>
+      <SettingsRow
+        nav
+        :title="tr('DNS 劫持')"
+        :value="listSummary(tun.dns_hijack, tr('未设置'))"
+        setting="tun-dns-hijack"
+        data-testid="open-tun-dns-hijack"
+        @open="editing = 'dns_hijack'"
+      />
+      <SettingsRow title="MTU" setting="tun-mtu">
+        <template #below>
+          <span v-if="mtuError" id="tun-mtu-error" class="field-error small" role="alert" data-testid="tun-error"><Icon name="alert" :size="13" />{{ mtuError }}</span>
+        </template>
+        <div class="inline-field">
+          <input
+            v-model="mtu"
+            class="input sm mono srow-input short"
+            inputmode="numeric"
+            placeholder="1500"
+            aria-label="MTU"
+            :aria-invalid="mtuError ? 'true' : undefined"
+            :aria-describedby="mtuError ? 'tun-mtu-error' : undefined"
+            data-testid="tun-mtu"
+            @focus="focused = 'mtu'"
+            @input="mtuError = null"
+            @blur="commitMtu()"
+            @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+          />
+          <button
+            v-if="mtuDirty || mtuError"
+            type="button"
+            class="btn primary sm"
+            :disabled="busy"
+            data-testid="save-tun-mtu"
+            @mousedown.prevent
+            @click="commitMtu()"
+          >{{ tr('保存') }}</button>
+        </div>
+      </SettingsRow>
+      <SettingsRow :title="tr('网卡名称')" :description="store.isMac.value ? tr('需以 utun 开头') : undefined" setting="tun-device" :stacked="compact">
+        <template #below>
+          <span v-if="deviceError" id="tun-device-error" class="field-error small" role="alert" data-testid="tun-device-error"><Icon name="alert" :size="13" />{{ deviceError }}</span>
+        </template>
+        <div class="inline-field">
+          <input
+            v-model="device"
+            class="input sm mono srow-input"
+            :placeholder="tr('自动')"
+            spellcheck="false"
+            :aria-label="tr('网卡名称')"
+            :aria-invalid="deviceError ? 'true' : undefined"
+            :aria-describedby="deviceError ? 'tun-device-error' : undefined"
+            data-testid="tun-device"
+            @focus="focused = 'device'"
+            @input="deviceError = null"
+            @blur="commitDevice()"
+            @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+          />
+          <button
+            v-if="deviceDirty || deviceError"
+            type="button"
+            class="btn primary sm"
+            :disabled="busy"
+            data-testid="save-tun-device"
+            @mousedown.prevent
+            @click="commitDevice()"
+          >{{ tr('保存') }}</button>
+        </div>
+      </SettingsRow>
+      <ResetSection name="tun" :title="tr('恢复 TUN 默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetTun" />
+    </SettingsSection>
 
     <DesktopAppSplitDialog :open="appSplitOpen" @close="appSplitOpen = false" />
 

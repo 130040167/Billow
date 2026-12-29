@@ -554,282 +554,275 @@ async function resetDns() {
 
 <template>
   <div class="pane-root" data-testid="dns-settings">
-    <div class="settings-cols">
-      <div class="settings-col">
-        <SettingsSection>
-          <SettingsRow :title="tr('DNS 覆写')" setting="dns-override" class="srow-master" :class="{ on: snap.settings.dns_override }">
-            <template v-if="!dnsOverrideOn" #description>
-              <span data-testid="dns-override-note">{{ tr('DNS 设置在开启覆写或 TUN 兜底时生效') }}</span>
-            </template>
-            <Toggle
-              :model-value="snap.settings.dns_override"
-              :busy="busy"
-              :label="tr('DNS 覆写')"
-              data-testid="dns-override"
-              @update:model-value="toggleOverride"
-            />
-          </SettingsRow>
-          <div class="sgroup-part" data-testid="dns-dependent">
-            <SettingsRow :title="tr('域名映射模式')" :description="modeHint" setting="dns-mode" :stacked="compact">
-              <Segmented
-                :model-value="dns.enhanced_mode"
-                :options="MODES"
-                size="sm"
-                :label="tr('增强模式')"
-                :disabled="busy"
-                data-testid="dns-enhanced-mode"
-                @update:model-value="(mode) => saveDns({ enhanced_mode: mode })"
-              />
-            </SettingsRow>
-            <SettingsRow
-              v-for="list in PRIMARY_SERVER_LISTS"
-              :key="list.key"
-              nav
-              :title="list.title()"
-              :description="list.key === 'default_nameserver' ? tr('仅填 IP') : undefined"
-              :value="listSummary(dns[list.key], list.empty())"
-              :setting="list.setting"
-              :data-testid="`open-${list.setting}`"
-              @open="openList(list)"
-            />
-          </div>
-        </SettingsSection>
+    <SettingsSection>
+      <SettingsRow :title="tr('DNS 覆写')" setting="dns-override" class="srow-master" :class="{ on: snap.settings.dns_override }">
+        <template v-if="!dnsOverrideOn" #description>
+          <span data-testid="dns-override-note">{{ tr('DNS 设置在开启覆写或 TUN 兜底时生效') }}</span>
+        </template>
+        <Toggle
+          :model-value="snap.settings.dns_override"
+          :busy="busy"
+          :label="tr('DNS 覆写')"
+          data-testid="dns-override"
+          @update:model-value="toggleOverride"
+        />
+      </SettingsRow>
+      <div class="sgroup-part" data-testid="dns-dependent">
+        <SettingsRow :title="tr('域名映射模式')" :description="modeHint" setting="dns-mode" :stacked="compact">
+          <Segmented
+            :model-value="dns.enhanced_mode"
+            :options="MODES"
+            size="sm"
+            :label="tr('增强模式')"
+            :disabled="busy"
+            data-testid="dns-enhanced-mode"
+            @update:model-value="(mode) => saveDns({ enhanced_mode: mode })"
+          />
+        </SettingsRow>
+        <SettingsRow
+          v-for="list in PRIMARY_SERVER_LISTS"
+          :key="list.key"
+          nav
+          :title="list.title()"
+          :description="list.key === 'default_nameserver' ? tr('仅填 IP') : undefined"
+          :value="listSummary(dns[list.key], list.empty())"
+          :setting="list.setting"
+          :data-testid="`open-${list.setting}`"
+          @open="openList(list)"
+        />
       </div>
-      <div class="settings-col">
-        <!-- Sniffing feeds domain-based rules the same way DNS does, so it lives on this page (R7). -->
-        <SettingsSection>
-          <SnifferSection />
-          <SettingsRow nav :title="tr('DNS 查询')" setting="dns-query" data-testid="open-dns-query" @open="store.openDnsQuery()" />
-          <SettingsRow :title="tr('Fake-IP 缓存')" setting="dns-flush-fakeip">
-            <button type="button" class="btn ghost sm" :aria-label="tr('清除 FakeIP 缓存')" :disabled="!snap.kernel_running || store.busy['flush:fakeip']" @click="store.flushCache('fakeip')">{{ tr('清除') }}</button>
-          </SettingsRow>
-          <SettingsRow :title="tr('DNS 缓存')" setting="dns-flush">
-            <button type="button" class="btn ghost sm" :aria-label="tr('清除 DNS 缓存')" :disabled="!snap.kernel_running || store.busy['flush:dns']" @click="store.flushCache('dns')">{{ tr('清除') }}</button>
-          </SettingsRow>
-        </SettingsSection>
+    </SettingsSection>
+    <!-- Sniffing feeds domain-based rules the same way DNS does, so it lives on this page (R7). -->
+    <SettingsSection>
+      <SnifferSection />
+      <SettingsRow nav :title="tr('DNS 查询')" setting="dns-query" data-testid="open-dns-query" @open="store.openDnsQuery()" />
+      <SettingsRow :title="tr('Fake-IP 缓存')" setting="dns-flush-fakeip">
+        <button type="button" class="btn ghost sm" :aria-label="tr('清除 FakeIP 缓存')" :disabled="!snap.kernel_running || store.busy['flush:fakeip']" @click="store.flushCache('fakeip')">{{ tr('清除') }}</button>
+      </SettingsRow>
+      <SettingsRow :title="tr('DNS 缓存')" setting="dns-flush">
+        <button type="button" class="btn ghost sm" :aria-label="tr('清除 DNS 缓存')" :disabled="!snap.kernel_running || store.busy['flush:dns']" @click="store.flushCache('dns')">{{ tr('清除') }}</button>
+      </SettingsRow>
+    </SettingsSection>
 
-        <SettingsSection
-          collapsible
-          :custom-count="dnsAdvancedCount"
-          :summary="dnsAdvancedSummary"
-          data-testid="dns-advanced"
-        >
-          <div class="dns-adv-subhead" data-testid="dns-adv-group-upstream">{{ tr('上游与回退') }}</div>
-          <SettingsRow
-            v-for="list in SECONDARY_SERVER_LISTS"
-            :key="list.key"
-            nav
-            :title="list.title()"
-            :value="listSummary(dns[list.key], list.empty())"
-            :setting="list.setting"
-            :data-testid="`open-${list.setting}`"
-            @open="openList(list)"
-          />
-          <SettingsRow
-            nav
-            :title="tr('节点域名解析策略')"
-            :value="proxyPolicyCount ? tr('{0} 条', { 0: proxyPolicyCount }) : tr('未设置')"
-            setting="dns-proxy-nameserver-policy"
-            data-testid="open-dns-proxy-nameserver-policy"
-            @open="openKv('proxy_policy')"
-          />
-          <SettingsRow
-            nav
-            :title="tr('备用 DNS 过滤')"
-            :value="fallbackFilterSummary"
-            setting="dns-fallback-filter"
-            data-testid="open-dns-fallback-filter"
-            @open="openFallbackFilter"
-          />
-          <SettingsRow
-            nav
-            :title="tr('域名解析策略')"
-            :value="policyCount ? tr('{0} 条', { 0: policyCount }) : tr('未设置')"
-            setting="dns-policy"
-            data-testid="open-dns-policy"
-            @open="openKv('policy')"
-          />
-          <SettingsRow :title="tr('遵循分流规则')" setting="dns-respect-rules">
-            <Toggle :model-value="dns.respect_rules" :label="tr('遵循分流规则')" :disabled="busy" @update:model-value="(on) => saveDns({ respect_rules: on })" />
-          </SettingsRow>
-          <SettingsRow :title="tr('直连遵循解析策略')" setting="dns-direct-follow">
-            <Toggle
-              :model-value="dns.direct_nameserver_follow_policy"
-              :label="tr('直连遵循解析策略')"
-              :disabled="busy"
-              data-testid="dns-direct-follow-policy"
-              @update:model-value="(on) => saveDns({ direct_nameserver_follow_policy: on })"
-            />
-          </SettingsRow>
+    <SettingsSection
+      collapsible
+      :custom-count="dnsAdvancedCount"
+      :summary="dnsAdvancedSummary"
+      data-testid="dns-advanced"
+    >
+      <div class="dns-adv-subhead" data-testid="dns-adv-group-upstream">{{ tr('上游与回退') }}</div>
+      <SettingsRow
+        v-for="list in SECONDARY_SERVER_LISTS"
+        :key="list.key"
+        nav
+        :title="list.title()"
+        :value="listSummary(dns[list.key], list.empty())"
+        :setting="list.setting"
+        :data-testid="`open-${list.setting}`"
+        @open="openList(list)"
+      />
+      <SettingsRow
+        nav
+        :title="tr('节点域名解析策略')"
+        :value="proxyPolicyCount ? tr('{0} 条', { 0: proxyPolicyCount }) : tr('未设置')"
+        setting="dns-proxy-nameserver-policy"
+        data-testid="open-dns-proxy-nameserver-policy"
+        @open="openKv('proxy_policy')"
+      />
+      <SettingsRow
+        nav
+        :title="tr('备用 DNS 过滤')"
+        :value="fallbackFilterSummary"
+        setting="dns-fallback-filter"
+        data-testid="open-dns-fallback-filter"
+        @open="openFallbackFilter"
+      />
+      <SettingsRow
+        nav
+        :title="tr('域名解析策略')"
+        :value="policyCount ? tr('{0} 条', { 0: policyCount }) : tr('未设置')"
+        setting="dns-policy"
+        data-testid="open-dns-policy"
+        @open="openKv('policy')"
+      />
+      <SettingsRow :title="tr('遵循分流规则')" setting="dns-respect-rules">
+        <Toggle :model-value="dns.respect_rules" :label="tr('遵循分流规则')" :disabled="busy" @update:model-value="(on) => saveDns({ respect_rules: on })" />
+      </SettingsRow>
+      <SettingsRow :title="tr('直连遵循解析策略')" setting="dns-direct-follow">
+        <Toggle
+          :model-value="dns.direct_nameserver_follow_policy"
+          :label="tr('直连遵循解析策略')"
+          :disabled="busy"
+          data-testid="dns-direct-follow-policy"
+          @update:model-value="(on) => saveDns({ direct_nameserver_follow_policy: on })"
+        />
+      </SettingsRow>
 
-          <template v-if="dns.enhanced_mode === 'fake-ip'">
-            <div class="dns-adv-subhead" data-testid="dns-adv-group-fakeip">Fake-IP</div>
-            <SettingsRow :title="tr('Fake-IP 地址段')" :description="tr('不要与本地网络冲突')" setting="dns-fake-ip-range" :stacked="compact">
-              <template #below>
-                <span v-if="rangeError" id="dns-range-error" class="field-error small" role="alert" data-testid="dns-range-error">
-                  <Icon name="alert" :size="13" /><span>{{ rangeError }}</span>
-                </span>
-              </template>
-              <div class="inline-field">
-                <input
-                  v-model="fakeIpRange"
-                  class="input sm mono srow-input"
-                  spellcheck="false"
-                  :aria-label="tr('Fake-IP 地址段')"
-                  :aria-invalid="rangeError ? 'true' : undefined"
-                  :aria-describedby="rangeError ? 'dns-range-error' : undefined"
-                  data-testid="dns-fake-ip-range"
-                  @focus="focused = 'range'"
-                  @input="rangeError = null"
-                  @blur="commitRange()"
-                  @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-                />
-                <button
-                  v-if="rangeDirty || rangeError"
-                  type="button"
-                  class="btn primary sm"
-                  :disabled="busy"
-                  data-testid="save-dns-range"
-                  @mousedown.prevent
-                  @click="commitRange()"
-                >{{ tr('保存') }}</button>
-              </div>
-            </SettingsRow>
-            <SettingsRow
-              :title="tr('Fake-IP IPv6 地址段')"
-              :description="tr('留空不启用')"
-              setting="dns-fake-ip-range6"
-              :stacked="compact"
-            >
-              <template #below>
-                <span v-if="range6Error" id="dns-range6-error" class="field-error small" role="alert" data-testid="dns-range6-error">
-                  <Icon name="alert" :size="13" /><span>{{ range6Error }}</span>
-                </span>
-              </template>
-              <div class="inline-field">
-                <input
-                  v-model="fakeIpRange6"
-                  class="input sm mono srow-input wide"
-                  spellcheck="false"
-                  placeholder="fdfe:dcba:9876::1/64"
-                  :aria-label="tr('Fake-IP IPv6 地址段')"
-                  :aria-invalid="range6Error ? 'true' : undefined"
-                  :aria-describedby="range6Error ? 'dns-range6-error' : undefined"
-                  data-testid="dns-fake-ip-range6"
-                  @focus="focused = 'range6'"
-                  @input="range6Error = null"
-                  @blur="commitRange6()"
-                  @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-                />
-                <button
-                  v-if="range6Dirty || range6Error"
-                  type="button"
-                  class="btn primary sm"
-                  :disabled="busy"
-                  data-testid="save-dns-range6"
-                  @mousedown.prevent
-                  @click="commitRange6()"
-                >{{ tr('保存') }}</button>
-              </div>
-            </SettingsRow>
-            <SettingsRow :title="tr('过滤列表模式')" :description="FILTER_MODE_HINTS[dns.fake_ip_filter_mode]" setting="dns-filter-mode" stacked>
-              <Segmented
-                :model-value="dns.fake_ip_filter_mode"
-                :options="FILTER_MODES"
-                size="sm"
-                :label="tr('过滤列表模式')"
-                :disabled="busy"
-                data-testid="dns-filter-mode"
-                @update:model-value="(mode) => saveDns({ fake_ip_filter_mode: mode })"
-              />
-            </SettingsRow>
-            <SettingsRow
-              nav
-              :title="FAKE_IP_FILTER.title()"
-              :value="listSummary(dns.fake_ip_filter, FAKE_IP_FILTER.empty())"
-              setting="dns-fake-ip-filter"
-              data-testid="open-dns-fake-ip-filter"
-              @open="openList(FAKE_IP_FILTER)"
-            />
+      <template v-if="dns.enhanced_mode === 'fake-ip'">
+        <div class="dns-adv-subhead" data-testid="dns-adv-group-fakeip">Fake-IP</div>
+        <SettingsRow :title="tr('Fake-IP 地址段')" :description="tr('不要与本地网络冲突')" setting="dns-fake-ip-range" :stacked="compact">
+          <template #below>
+            <span v-if="rangeError" id="dns-range-error" class="field-error small" role="alert" data-testid="dns-range-error">
+              <Icon name="alert" :size="13" /><span>{{ rangeError }}</span>
+            </span>
           </template>
-
-          <div class="dns-adv-subhead" data-testid="dns-adv-group-hosts">Hosts</div>
-          <SettingsRow :title="tr('使用 hosts')" setting="dns-use-hosts">
-            <Toggle :model-value="dns.use_hosts" :label="tr('使用 hosts')" :disabled="busy" @update:model-value="(on) => saveDns({ use_hosts: on })" />
-          </SettingsRow>
-          <SettingsRow :title="tr('读取系统 Hosts')" setting="dns-system-hosts">
-            <Toggle
-              :model-value="dns.use_system_hosts"
-              :label="tr('读取系统 Hosts')"
-              :disabled="busy"
-              data-testid="dns-system-hosts"
-              @update:model-value="(on) => saveDns({ use_system_hosts: on })"
+          <div class="inline-field">
+            <input
+              v-model="fakeIpRange"
+              class="input sm mono srow-input"
+              spellcheck="false"
+              :aria-label="tr('Fake-IP 地址段')"
+              :aria-invalid="rangeError ? 'true' : undefined"
+              :aria-describedby="rangeError ? 'dns-range-error' : undefined"
+              data-testid="dns-fake-ip-range"
+              @focus="focused = 'range'"
+              @input="rangeError = null"
+              @blur="commitRange()"
+              @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
             />
-          </SettingsRow>
-          <SettingsRow
-            nav
-            :title="tr('自定义 Hosts')"
-            :value="hostsCount ? tr('{0} 条', { 0: hostsCount }) : tr('未设置')"
-            setting="dns-hosts"
-            data-testid="open-dns-hosts"
-            @open="openKv('hosts')"
+            <button
+              v-if="rangeDirty || rangeError"
+              type="button"
+              class="btn primary sm"
+              :disabled="busy"
+              data-testid="save-dns-range"
+              @mousedown.prevent
+              @click="commitRange()"
+            >{{ tr('保存') }}</button>
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          :title="tr('Fake-IP IPv6 地址段')"
+          :description="tr('留空不启用')"
+          setting="dns-fake-ip-range6"
+          :stacked="compact"
+        >
+          <template #below>
+            <span v-if="range6Error" id="dns-range6-error" class="field-error small" role="alert" data-testid="dns-range6-error">
+              <Icon name="alert" :size="13" /><span>{{ range6Error }}</span>
+            </span>
+          </template>
+          <div class="inline-field">
+            <input
+              v-model="fakeIpRange6"
+              class="input sm mono srow-input wide"
+              spellcheck="false"
+              placeholder="fdfe:dcba:9876::1/64"
+              :aria-label="tr('Fake-IP IPv6 地址段')"
+              :aria-invalid="range6Error ? 'true' : undefined"
+              :aria-describedby="range6Error ? 'dns-range6-error' : undefined"
+              data-testid="dns-fake-ip-range6"
+              @focus="focused = 'range6'"
+              @input="range6Error = null"
+              @blur="commitRange6()"
+              @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+            />
+            <button
+              v-if="range6Dirty || range6Error"
+              type="button"
+              class="btn primary sm"
+              :disabled="busy"
+              data-testid="save-dns-range6"
+              @mousedown.prevent
+              @click="commitRange6()"
+            >{{ tr('保存') }}</button>
+          </div>
+        </SettingsRow>
+        <SettingsRow :title="tr('过滤列表模式')" :description="FILTER_MODE_HINTS[dns.fake_ip_filter_mode]" setting="dns-filter-mode" :stacked="compact">
+          <Segmented
+            :model-value="dns.fake_ip_filter_mode"
+            :options="FILTER_MODES"
+            size="sm"
+            :label="tr('过滤列表模式')"
+            :disabled="busy"
+            data-testid="dns-filter-mode"
+            @update:model-value="(mode) => saveDns({ fake_ip_filter_mode: mode })"
           />
+        </SettingsRow>
+        <SettingsRow
+          nav
+          :title="FAKE_IP_FILTER.title()"
+          :value="listSummary(dns.fake_ip_filter, FAKE_IP_FILTER.empty())"
+          setting="dns-fake-ip-filter"
+          data-testid="open-dns-fake-ip-filter"
+          @open="openList(FAKE_IP_FILTER)"
+        />
+      </template>
 
-          <div class="dns-adv-subhead" data-testid="dns-adv-group-cache">{{ tr('缓存与监听') }}</div>
-          <SettingsRow :title="tr('DNS 监听地址')" setting="dns-listen" :stacked="compact">
-            <template #below>
-              <span v-if="listenError" id="dns-listen-error" class="field-error small" role="alert" data-testid="dns-listen-error">
-                <Icon name="alert" :size="13" /><span>{{ listenError }}</span>
-              </span>
-            </template>
-            <div class="inline-field">
-              <input
-                v-model="listen"
-                class="input sm mono srow-input"
-                spellcheck="false"
-                :placeholder="tr('留空不监听')"
-                :aria-label="tr('DNS 监听地址')"
-                :aria-invalid="listenError ? 'true' : undefined"
-                :aria-describedby="listenError ? 'dns-listen-error' : undefined"
-                data-testid="dns-listen"
-                @focus="focused = 'listen'"
-                @input="listenError = null"
-                @blur="commitListen()"
-                @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-              />
-              <button
-                v-if="listenDirty || listenError"
-                type="button"
-                class="btn primary sm"
-                :disabled="busy"
-                data-testid="save-dns-listen"
-                @mousedown.prevent
-                @click="commitListen()"
-              >{{ tr('保存') }}</button>
-            </div>
-          </SettingsRow>
-          <SettingsRow :title="tr('IPv6 解析')" setting="dns-ipv6">
-            <Toggle :model-value="dns.ipv6" :label="tr('IPv6 解析')" :disabled="busy" @update:model-value="(on) => saveDns({ ipv6: on })" />
-          </SettingsRow>
-          <SettingsRow :title="tr('DoH 优先 HTTP/3')" setting="dns-prefer-h3">
-            <Toggle :model-value="dns.prefer_h3" :label="tr('DoH 优先 HTTP/3')" :disabled="busy" data-testid="dns-prefer-h3" @update:model-value="(on) => saveDns({ prefer_h3: on })" />
-          </SettingsRow>
-          <SettingsRow :title="tr('缓存算法')" setting="dns-cache-algorithm">
-            <Segmented
-              :model-value="dns.cache_algorithm"
-              :options="CACHE_ALGOS"
-              size="sm"
-              :label="tr('缓存算法')"
-              :disabled="busy"
-              data-testid="dns-cache-algorithm"
-              @update:model-value="(algo) => saveDns({ cache_algorithm: algo })"
-            />
-          </SettingsRow>
-        </SettingsSection>
-      </div>
-    </div>
+      <div class="dns-adv-subhead" data-testid="dns-adv-group-hosts">Hosts</div>
+      <SettingsRow :title="tr('使用 hosts')" setting="dns-use-hosts">
+        <Toggle :model-value="dns.use_hosts" :label="tr('使用 hosts')" :disabled="busy" @update:model-value="(on) => saveDns({ use_hosts: on })" />
+      </SettingsRow>
+      <SettingsRow :title="tr('读取系统 Hosts')" setting="dns-system-hosts">
+        <Toggle
+          :model-value="dns.use_system_hosts"
+          :label="tr('读取系统 Hosts')"
+          :disabled="busy"
+          data-testid="dns-system-hosts"
+          @update:model-value="(on) => saveDns({ use_system_hosts: on })"
+        />
+      </SettingsRow>
+      <SettingsRow
+        nav
+        :title="tr('自定义 Hosts')"
+        :value="hostsCount ? tr('{0} 条', { 0: hostsCount }) : tr('未设置')"
+        setting="dns-hosts"
+        data-testid="open-dns-hosts"
+        @open="openKv('hosts')"
+      />
 
-    <ResetSection name="dns" :title="tr('恢复 DNS 默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetDns" />
+      <div class="dns-adv-subhead" data-testid="dns-adv-group-cache">{{ tr('缓存与监听') }}</div>
+      <SettingsRow :title="tr('DNS 监听地址')" setting="dns-listen" :stacked="compact">
+        <template #below>
+          <span v-if="listenError" id="dns-listen-error" class="field-error small" role="alert" data-testid="dns-listen-error">
+            <Icon name="alert" :size="13" /><span>{{ listenError }}</span>
+          </span>
+        </template>
+        <div class="inline-field">
+          <input
+            v-model="listen"
+            class="input sm mono srow-input"
+            spellcheck="false"
+            :placeholder="tr('留空不监听')"
+            :aria-label="tr('DNS 监听地址')"
+            :aria-invalid="listenError ? 'true' : undefined"
+            :aria-describedby="listenError ? 'dns-listen-error' : undefined"
+            data-testid="dns-listen"
+            @focus="focused = 'listen'"
+            @input="listenError = null"
+            @blur="commitListen()"
+            @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+          />
+          <button
+            v-if="listenDirty || listenError"
+            type="button"
+            class="btn primary sm"
+            :disabled="busy"
+            data-testid="save-dns-listen"
+            @mousedown.prevent
+            @click="commitListen()"
+          >{{ tr('保存') }}</button>
+        </div>
+      </SettingsRow>
+      <SettingsRow :title="tr('IPv6 解析')" setting="dns-ipv6">
+        <Toggle :model-value="dns.ipv6" :label="tr('IPv6 解析')" :disabled="busy" @update:model-value="(on) => saveDns({ ipv6: on })" />
+      </SettingsRow>
+      <SettingsRow :title="tr('DoH 优先 HTTP/3')" setting="dns-prefer-h3">
+        <Toggle :model-value="dns.prefer_h3" :label="tr('DoH 优先 HTTP/3')" :disabled="busy" data-testid="dns-prefer-h3" @update:model-value="(on) => saveDns({ prefer_h3: on })" />
+      </SettingsRow>
+      <SettingsRow :title="tr('缓存算法')" setting="dns-cache-algorithm">
+        <Segmented
+          :model-value="dns.cache_algorithm"
+          :options="CACHE_ALGOS"
+          size="sm"
+          :label="tr('缓存算法')"
+          :disabled="busy"
+          data-testid="dns-cache-algorithm"
+          @update:model-value="(algo) => saveDns({ cache_algorithm: algo })"
+        />
+      </SettingsRow>
+      <ResetSection name="dns" :title="tr('恢复 DNS 默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetDns" />
+    </SettingsSection>
 
     <ListEditorDialog
       :open="Boolean(activeList)"

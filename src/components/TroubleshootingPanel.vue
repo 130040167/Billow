@@ -31,7 +31,7 @@ function progressOf(store: Store): Progress {
 </script>
 
 <script setup lang="ts">
-import { computed, defineComponent, h, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { formatClock } from '../lib/format'
 import { tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
@@ -52,57 +52,20 @@ import { parseDnsInput } from '../lib/types'
 import { useServerMode } from '../lib/webSession'
 import Icon from './Icon.vue'
 import Menu, { type MenuItem } from './Menu.vue'
-import Modal from './Modal.vue'
 import ConnectButton from './network-check/ConnectButton.vue'
 import { useRunFocus } from './network-check/keepFocus'
 
 /**
- * Connection troubleshooting (R8). Kernel and takeover are judged from the live
- * state as soon as it opens; one click then checks DNS, the exit and the
- * services. It never switches nodes or changes settings.
+ * Connection troubleshooting (R8): an optional address and one button. The answer
+ * is one sentence first, then the cause with its way out; every single check stays
+ * folded below. Kernel and takeover are judged from the live state, so a problem
+ * there shows before anything runs. The checks never switch nodes or settings.
  */
-const props = withDefaults(defineProps<{ embedded?: boolean }>(), { embedded: false })
 const store = useStore()
 const server = useServerMode()
 const snap = store.snapshot
 const state = progressOf(store)
-const opened = ref(props.embedded)
 const root = ref<HTMLElement | null>(null)
-
-const PanelShell = defineComponent({
-  setup(_, { slots }) {
-    return () =>
-      props.embedded
-        ? h('div', { class: 'diag-embed-shell' }, [
-            slots.default?.(),
-            slots.footer ? h('footer', { class: 'diag-embed-footer' }, slots.footer()) : null,
-          ])
-        : h(
-            Modal,
-            {
-              open: opened.value,
-              title: tr('连接排障'),
-              detent: 'medium',
-              onClose: () => close(),
-            },
-            slots,
-          )
-  },
-})
-/** One button: connect, start or cancel. Beside the field on the page, in the footer of the dialog. */
-const RunButton = defineComponent({
-  setup: () => () => {
-    if (state.running) {
-      return h('button', { type: 'button', class: 'btn', 'data-run-button': '', 'data-testid': 'trouble-cancel', onClick: cancel }, [
-        h(Icon, { name: 'stop', size: 14 }), tr('取消检查'),
-      ])
-    }
-    if (!snap.value.connected) return h(ConnectButton, { 'data-testid': 'trouble-connect', onLeave: close })
-    return h('button', {
-      type: 'button', class: 'btn primary', 'data-run-button': '', 'data-testid': 'trouble-start', disabled: !canProbe.value, onClick: start,
-    }, hasFindings.value ? tr('重新检查') : tr('开始检查'))
-  },
-})
 useRunFocus(root, () => state.running !== null)
 const inputError = ref('')
 
@@ -123,6 +86,24 @@ const report = computed(() => assess({
   running: state.running,
   stale: hasFindings.value && state.session !== session.value,
 }))
+
+const conclusion = computed(() => report.value.conclusion)
+const connected = computed(() => snap.value.connected)
+/** Before the first run there is nothing to say, unless the live state already shows a problem. */
+const answered = computed(() => conclusion.value.status !== 'todo' || !connected.value)
+/** Whether it works, in a few words; the cause follows on its own line. */
+const verdict = computed(() => {
+  const { status, text } = conclusion.value
+  if (status === 'fail') return tr('连接有问题')
+  if (status === 'ok') return tr('连接正常')
+  if (status === 'running') return tr('正在检查：{0}', { 0: report.value.items.find((item) => item.status === 'running')?.title ?? '' })
+  return text
+})
+const cause = computed(() => (verdict.value === conclusion.value.text ? '' : conclusion.value.text))
+const issues = computed(() => report.value.items.filter((item) => item.status === 'fail' || item.status === 'warn').length)
+const detailsOpen = ref(false)
+/** A page has one main button: once a cause is found, that is its way out. */
+const fixLeads = computed(() => conclusion.value.status === 'fail' && Boolean(conclusion.value.fix))
 
 /** Checks that have not run share one line. */
 const listed = computed(() => report.value.items.filter((item) => item.status !== 'todo'))
@@ -226,15 +207,10 @@ function cancel() {
 }
 
 watch(canProbe, (ready) => {
-  if (ready || !opened.value || !state.running) return
+  if (ready || !state.running) return
   cancel()
   state.interrupted = true
 })
-
-function close() {
-  cancel()
-  if (!props.embedded) opened.value = false
-}
 
 // Consume the initial request after the async chunk has loaded, then subsequent
 // requests from Home, Diagnostics, the command palette or the tray.
@@ -244,20 +220,19 @@ watch(
     if (!request) return
     store.clearTroubleshooting()
     inputError.value = ''
-    opened.value = true
     if (request.start) void start()
   },
   { immediate: true },
 )
 
 onBeforeUnmount(() => {
-  if (opened.value) cancel()
+  cancel()
 })
 
 // ── Follow-ups ──
 
 function visit(navigate: () => void) {
-  close()
+  cancel()
   navigate()
 }
 
@@ -311,58 +286,71 @@ function onMore(item: MenuItem) {
   if (item.id === 'copy') copy()
   else FIXES[item.id as FixId].run()
 }
-/** Beside the run button in both layouts. */
-const MoreMenu = defineComponent({
-  setup: () => () => h('div', { ref: moreAnchor, class: 'menu-anchor' }, [
-    h('button', {
-      type: 'button', class: 'icon-btn menu-trigger', 'aria-haspopup': 'menu', 'aria-expanded': moreOpen.value,
-      'aria-label': tr('更多操作'), title: tr('更多操作'), 'data-testid': 'trouble-more', onClick: () => { moreOpen.value = !moreOpen.value },
-    }, h(Icon, { name: 'more', size: 16 })),
-    h(Menu, {
-      open: moreOpen.value, items: moreItems.value, label: tr('更多操作'), anchor: moreAnchor.value,
-      onSelect: onMore, onClose: () => { moreOpen.value = false },
-    }),
-  ]),
-})
 </script>
 
 <template>
-  <PanelShell>
-    <div ref="root" class="checks" :class="{ embedded }" data-testid="troubleshooting">
-      <div class="conclusion" :class="report.conclusion.status" :data-status="report.conclusion.status" role="status" data-testid="trouble-conclusion">
-        <span v-if="state.running" class="spinner sm" aria-hidden="true" />
-        <Icon v-else :name="ICONS[report.conclusion.status]" :size="18" />
-        <div class="min0">
-          <strong>{{ report.conclusion.text }}</strong>
-          <p v-if="state.interrupted" class="small" data-testid="trouble-interrupted">{{ tr('连接中途断开，检查已停止，已完成的结果保留在下方') }}</p>
-          <p v-else-if="state.at && !state.running" class="small muted">{{ tr('检查于 {0}', { 0: formatClock(state.at) }) }}</p>
+  <div ref="root" class="trouble" data-testid="troubleshooting">
+    <!-- Without a connection there is nothing to check yet; the answer below says so and connects. -->
+    <form v-if="connected" class="trouble-form" @submit.prevent="start">
+      <label class="sr-only" for="trouble-domain">{{ tr('打不开的网址（可选）') }}</label>
+      <input
+        id="trouble-domain" v-model="state.input" class="input" type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false"
+        :placeholder="tr('打不开的网址（可选）')" :disabled="!!state.running" :aria-invalid="inputError ? 'true' : undefined" data-testid="trouble-domain"
+        :aria-describedby="inputError ? 'trouble-domain-error' : undefined"
+        @input="inputError = ''"
+      />
+      <button v-if="state.running" type="button" class="btn" data-run-button data-testid="trouble-cancel" @click="cancel">{{ tr('取消检查') }}</button>
+      <button v-else type="submit" class="btn" :class="{ primary: !fixLeads }" data-run-button data-testid="trouble-start" :disabled="!canProbe">
+        {{ hasFindings ? tr('重新检查') : tr('开始检查') }}
+      </button>
+      <p v-if="inputError" id="trouble-domain-error" class="field-error small" role="alert" data-testid="trouble-domain-error"><Icon name="alert" :size="13" /> {{ inputError }}</p>
+    </form>
+
+    <div v-if="answered" class="trouble-answer" :class="conclusion.status" :data-status="conclusion.status" data-testid="trouble-conclusion">
+      <span v-if="state.running" class="spinner sm" aria-hidden="true" />
+      <Icon v-else :name="ICONS[conclusion.status]" :size="20" class="mark" />
+      <div class="trouble-answer-main">
+        <div role="status">
+          <strong>{{ verdict }}</strong>
+          <p v-if="cause" class="trouble-cause">{{ cause }}</p>
+        </div>
+        <p v-if="state.interrupted" class="small" data-testid="trouble-interrupted">{{ tr('连接中途断开，检查已停止，已完成的结果保留在下方') }}</p>
+        <p v-else-if="state.at && !state.running" class="small muted">{{ tr('检查于 {0}', { 0: formatClock(state.at) }) }}</p>
+        <div v-if="!connected || conclusion.fix" class="trouble-fixes">
+          <ConnectButton v-if="!connected" data-testid="trouble-connect" />
+          <button v-else-if="conclusion.fix === 'tun'" type="button" class="btn primary" :disabled="store.busy.proxy" data-testid="trouble-system-proxy" @click="store.setSystemProxy(true)">
+            {{ tr('开启系统代理') }}
+          </button>
           <button
-            v-if="report.conclusion.fix"
-            class="link-btn small next"
+            v-if="conclusion.fix"
             type="button"
-            :data-testid="`trouble-${report.conclusion.fix}`"
-            @click="FIXES[report.conclusion.fix].run()"
-          >{{ FIXES[report.conclusion.fix].label() }}</button>
+            class="btn"
+            :class="{ primary: fixLeads && connected && conclusion.fix !== 'tun' }"
+            :data-testid="`trouble-${conclusion.fix}`"
+            @click="FIXES[conclusion.fix].run()"
+          >{{ FIXES[conclusion.fix].label() }}</button>
         </div>
       </div>
+      <div v-if="!state.running" ref="moreAnchor" class="menu-anchor">
+        <button
+          type="button" class="icon-btn menu-trigger" aria-haspopup="menu" :aria-expanded="moreOpen" :aria-label="tr('更多操作')" :title="tr('更多操作')"
+          data-testid="trouble-more" @click="moreOpen = !moreOpen"
+        ><Icon name="more" :size="16" /></button>
+        <Menu :open="moreOpen" :items="moreItems" :label="tr('更多操作')" :anchor="moreAnchor" @select="onMore" @close="moreOpen = false" />
+      </div>
+    </div>
 
-      <form :class="{ inline: embedded }" @submit.prevent="start">
-        <label class="sr-only" for="trouble-domain">{{ tr('无法访问的域名（可选）') }}</label>
-        <input
-          id="trouble-domain" v-model="state.input" class="input" type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false"
-          :placeholder="tr('无法访问的域名（可选）')" :disabled="!!state.running" :aria-invalid="inputError ? 'true' : undefined" data-testid="trouble-domain"
-          :aria-describedby="inputError ? 'trouble-domain-error' : undefined"
-          @input="inputError = ''"
-        />
-        <template v-if="embedded"><RunButton /><MoreMenu /></template>
-        <p v-if="inputError" id="trouble-domain-error" class="field-error small" role="alert" data-testid="trouble-domain-error"><Icon name="alert" :size="13" /> {{ inputError }}</p>
-      </form>
-
+    <details v-if="answered" class="trouble-details" :open="detailsOpen" data-testid="trouble-details" @toggle="detailsOpen = ($event.target as HTMLDetailsElement).open">
+      <summary>
+        <span class="grow">{{ tr('检查详情') }}</span>
+        <span v-if="issues" class="small muted">{{ tr('{0} 项有问题', { 0: issues }) }}</span>
+        <Icon name="chevron-right" :size="16" class="trouble-chevron" />
+      </summary>
       <ul>
         <li v-for="item in listed" :key="item.id" :class="item.status" :data-check="item.id" :data-status="item.status">
           <span v-if="item.status === 'running'" class="spinner xs mark" aria-hidden="true" />
-          <Icon v-else :name="ICONS[item.status]" :size="15" class="mark" :title="checkStatusLabel(item.status)" />
-          <strong>{{ item.title }}</strong>
+          <Icon v-else :name="ICONS[item.status]" :size="16" class="mark" :title="checkStatusLabel(item.status)" />
+          <span class="trouble-check">{{ item.title }}</span>
           <span :class="!item.text || item.status === 'running' ? 'small state' : 'sr-only'">{{ checkStatusLabel(item.status) }}</span>
           <p v-if="item.text && item.status !== 'running'" class="small">{{ item.text }}</p>
           <button v-if="item.fix && inline(item)" class="link-btn small" type="button" :data-testid="`trouble-${item.fix}`" @click="FIXES[item.fix].run()">
@@ -370,108 +358,142 @@ const MoreMenu = defineComponent({
           </button>
         </li>
       </ul>
-      <p v-if="pending" class="small muted" data-testid="trouble-pending">{{ pending }}</p>
-    </div>
-    <template v-if="!embedded" #footer>
-      <MoreMenu />
-      <RunButton />
-    </template>
-  </PanelShell>
+      <p v-if="pending" class="small muted trouble-pending" data-testid="trouble-pending">{{ pending }}</p>
+    </details>
+  </div>
 </template>
 
 <style scoped>
-.checks {
+.trouble {
   container-type: inline-size;
-  display: grid;
-  gap: 14px;
   min-width: 0;
   overflow-wrap: anywhere;
 }
-/* On the page the finding stays close to its action on wide windows. */
-.checks.embedded {
-  max-width: 760px;
-}
-.checks p {
+.trouble p {
   margin: 0;
 }
-.conclusion {
-  display: flex;
-  gap: 9px;
-  align-items: flex-start;
-}
-.conclusion .icon,
-.conclusion .spinner {
-  flex: none;
-  margin-top: 2px;
-}
-.conclusion strong {
-  display: block;
-  text-wrap: balance;
-  font-size: var(--text-lg);
-  font-weight: 620;
-  line-height: 1.4;
-}
-.conclusion p {
-  margin-top: 4px;
-}
-.checks form {
+.trouble-form {
   display: grid;
-  gap: 6px;
-  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px 10px;
+  padding: 16px var(--row-pad-x);
 }
-.checks form .input {
+.trouble-form .input {
   width: 100%;
   min-width: 0;
 }
-.checks form.inline {
-  grid-template-columns: minmax(0, 420px) auto auto;
-  align-items: center;
-  justify-content: start;
+.trouble-form .btn {
+  min-width: 104px;
 }
-.checks form.inline .field-error {
+.trouble-form .field-error {
   grid-column: 1 / -1;
 }
-.next {
-  margin-top: 6px;
+.trouble-answer {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 18px var(--row-pad-x);
 }
-.checks ul {
-  margin: 0;
-  padding: 0;
-  list-style: none;
+.trouble-form + .trouble-answer {
+  border-top: 1px solid var(--separator);
 }
-.checks li {
+.trouble-answer > .mark,
+.trouble-answer > .spinner {
+  flex: none;
+  margin-top: 2px;
+}
+.trouble-answer-main {
   display: grid;
-  grid-template-columns: 15px minmax(0, 1fr) auto;
-  gap: 2px 8px;
-  align-items: center;
-  min-height: 36px;
-  padding: 7px 0;
+  flex: 1 1 0;
+  gap: 4px;
+  min-width: 0;
+}
+.trouble-answer strong {
+  display: block;
+  font-size: var(--text-lg);
+  font-weight: 620;
+  line-height: 1.4;
+  text-wrap: pretty;
+}
+.trouble-cause {
+  color: var(--text-2);
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+.trouble-fixes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.trouble-answer > .menu-anchor {
+  flex: none;
+  margin: -4px -8px 0 0;
 }
 .mark {
   color: var(--text-3);
 }
-.checks li strong {
-  font-weight: 560;
+.fail > .mark {
+  color: var(--poor-ink);
+}
+:is(.warn, .unknown) > .mark {
+  color: var(--fair-ink);
+}
+.ok > .mark {
+  color: var(--good-ink);
+}
+.trouble-details {
+  border-top: 1px solid var(--separator);
+}
+.trouble-details summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--row-min-h);
+  padding: 8px var(--row-pad-x);
+  cursor: pointer;
+  list-style: none;
+}
+.trouble-details summary::-webkit-details-marker {
+  display: none;
+}
+.trouble-details summary:hover {
+  background: var(--hover);
+}
+.trouble-details summary:focus-visible {
+  outline-offset: -3px;
+  border-radius: var(--radius-card);
+}
+.trouble-chevron {
+  flex: none;
+  color: var(--text-4);
+  transition: transform var(--dur-base) var(--ease);
+}
+.trouble-details[open] .trouble-chevron {
+  transform: rotate(90deg);
+}
+.trouble-details ul {
+  margin: 0;
+  padding: 0 var(--row-pad-x) 10px;
+  list-style: none;
+}
+.trouble-details li {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  gap: 2px 12px;
+  align-items: center;
+  min-height: 38px;
+  padding: 7px 0;
 }
 .state,
-.checks li p {
-  color: var(--text-2);
+.trouble-details li p {
+  color: var(--text-3);
 }
-.checks li p {
+.trouble-details li p {
   grid-column: 2 / -1;
   grid-row: 2;
 }
-.fail .icon {
-  color: var(--poor-ink);
-}
-.warn .icon,
-.unknown .icon {
-  color: var(--fair-ink);
-}
-.ok .icon {
-  color: var(--good-ink);
-}
-.checks li .link-btn {
+.trouble-details li .link-btn {
   grid-area: 1 / 3;
   max-width: min(40vw, 180px);
   min-height: 32px;
@@ -479,28 +501,49 @@ const MoreMenu = defineComponent({
   font-size: var(--text-sm);
   text-align: right;
 }
+.trouble-pending {
+  padding: 0 var(--row-pad-x) 14px calc(var(--row-pad-x) + 28px);
+}
 /* With room to spare, name and finding share a line. */
 @container (min-width: 560px) {
-  .checks li {
-    grid-template-columns: 15px 7em minmax(0, 1fr) auto;
+  .trouble-details li {
+    grid-template-columns: 16px 8.5em minmax(0, 1fr) auto;
   }
-  .checks li p {
+  .trouble-details li p {
     grid-area: 1 / 3;
   }
-  .checks li .state {
+  .trouble-details li .state {
     grid-column: 3 / -1;
   }
-  .checks li .link-btn {
+  .trouble-details li .link-btn {
     grid-area: 1 / 4;
   }
 }
+/* Phones give the address and the button a line each. */
+@container (max-width: 480px) {
+  .trouble-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .trouble-form .input,
+  .trouble .btn {
+    min-height: var(--touch-min);
+  }
+  .trouble-fixes .btn {
+    flex: 1 1 auto;
+  }
+}
 @media (pointer: coarse), (max-width: 759px) {
-  .checks li {
+  .trouble-details li {
     padding-block: 10px;
   }
-  .checks li .link-btn {
+  .trouble-details li .link-btn {
     min-height: var(--touch-min);
     margin-block: -9px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .trouble-chevron {
+    transition: none;
   }
 }
 </style>

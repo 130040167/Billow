@@ -25,116 +25,110 @@ function queryExitIpNow() {
 </script>
 
 <template>
-  <div class="settings-cols">
-    <div class="settings-col">
-      <SettingsSection v-if="app" class="traffic-settings" data-testid="settings-network">
-        <SettingsRow
-          :title="t('settings.exitIp.auto')"
-          :description="tr('连接或切换节点时查询 ip.sb（备用 ipinfo.io）')"
-          setting="exit-ip"
-          data-testid="auto-exit-ip-setting"
+  <SettingsSection v-if="app" class="traffic-settings" data-testid="settings-network">
+    <SettingsRow
+      :title="t('settings.exitIp.auto')"
+      :description="tr('连接或切换节点时查询 ip.sb（备用 ipinfo.io）')"
+      setting="exit-ip"
+      data-testid="auto-exit-ip-setting"
+    >
+      <template #below>
+        <button
+          type="button"
+          class="traffic-action"
+          :disabled="store.exitIpBusy.value"
+          :title="store.connected.value ? t('exitIp.query') : t('exitIp.offline')"
+          data-testid="manual-exit-ip-btn"
+          @click="queryExitIpNow"
         >
-          <template #below>
-            <button
-              type="button"
-              class="traffic-action"
-              :disabled="store.exitIpBusy.value"
-              :title="store.connected.value ? t('exitIp.query') : t('exitIp.offline')"
-              data-testid="manual-exit-ip-btn"
-              @click="queryExitIpNow"
-            >
-              {{ store.exitIpBusy.value ? t('exitIp.querying') : t('exitIp.query') }}
-            </button>
-          </template>
-          <Toggle
-            :model-value="app.auto_exit_ip"
-            :label="t('settings.exitIp.auto')"
-            data-testid="auto-exit-ip-toggle"
-            @update:model-value="store.setAutoExitIp"
-          />
-        </SettingsRow>
-        <SettingsRow
-          :title="t('settings.traffic.record')"
-          :description="tr('仅存于本机，保留 {0} 天', { 0: store.trafficStats.value?.retention_days ?? 90 })"
-          setting="traffic-history"
-          data-testid="traffic-history-setting"
+          {{ store.exitIpBusy.value ? t('exitIp.querying') : t('exitIp.query') }}
+        </button>
+      </template>
+      <Toggle
+        :model-value="app.auto_exit_ip"
+        :label="t('settings.exitIp.auto')"
+        data-testid="auto-exit-ip-toggle"
+        @update:model-value="store.setAutoExitIp"
+      />
+    </SettingsRow>
+    <SettingsRow
+      :title="t('settings.traffic.record')"
+      :description="tr('仅存于本机，保留 {0} 天', { 0: store.trafficStats.value?.retention_days ?? 90 })"
+      setting="traffic-history"
+      data-testid="traffic-history-setting"
+    >
+      <template #below>
+        <button
+          type="button"
+          class="traffic-action"
+          data-testid="open-traffic-stats"
+          @click="store.openTrafficStats"
         >
-          <template #below>
-            <button
-              type="button"
-              class="traffic-action"
-              data-testid="open-traffic-stats"
-              @click="store.openTrafficStats"
-            >
-              {{ t('settings.traffic.viewButton') }}
-            </button>
-          </template>
-          <Toggle
-            :model-value="app.traffic_history"
-            :label="t('settings.traffic.record')"
-            data-testid="traffic-history-toggle"
-            @update:model-value="store.setTrafficRecording"
-          />
-        </SettingsRow>
-      </SettingsSection>
-    </div>
-    <div class="settings-col">
-      <!-- Extras stay folded; search opens the fold (R3, R7, R9). -->
-      <SettingsSection
-        v-if="app"
-        collapsible
-        :summary="advancedSummary"
-        data-testid="stats-advanced"
-      >
-        <SettingsRow
-          :title="tr('出口 IP 详情')"
-          :description="tr('查询出口 IP 时额外显示机构、IP 类型、风险与国旗（多一次第三方查询）')"
-          setting="exit-ip-details"
-          data-testid="exit-ip-details-setting"
-        >
-          <Toggle
-            :model-value="Boolean(app.exit_ip_details)"
-            :busy="Boolean(store.busy['pref:exitIpDetails'])"
-            :label="tr('出口 IP 详情')"
-            data-testid="exit-ip-details-toggle"
-            @update:model-value="store.setExitIpDetails"
-          />
-        </SettingsRow>
-        <!-- Insights read the traffic history, so they only appear while it records (R7). -->
-        <SettingsRow
-          v-if="app.traffic_history"
-          :title="tr('流量洞察')"
-          :description="tr('按应用、域名和节点统计用量，并记录三者的关联；仅存于本机，保留 30 天')"
-          setting="traffic-insights"
-          data-testid="traffic-insights-setting"
-        >
-          <Toggle
-            :model-value="Boolean(app.traffic_insights)"
-            :busy="Boolean(store.busy['pref:insights'])"
-            :label="tr('流量洞察')"
-            data-testid="traffic-insights-toggle"
-            @update:model-value="store.setTrafficInsights"
-          />
-        </SettingsRow>
-        <!-- Today's usage reads the history, but stays reachable while its card is on
-             so the card can always be turned off after the history is (R7, R9). -->
-        <SettingsRow
-          v-if="app.traffic_history || app.home_today_usage"
-          :title="tr('首页今日用量')"
-          setting="home-today-usage"
-          data-testid="home-today-usage-setting"
-        >
-          <Toggle
-            :model-value="Boolean(app.home_today_usage)"
-            :busy="Boolean(store.busy['pref:todayUsage'])"
-            :label="tr('首页今日用量')"
-            data-testid="home-today-usage-toggle"
-            @update:model-value="store.setHomeTodayUsage"
-          />
-        </SettingsRow>
-      </SettingsSection>
-    </div>
-  </div>
+          {{ t('settings.traffic.viewButton') }}
+        </button>
+      </template>
+      <Toggle
+        :model-value="app.traffic_history"
+        :label="t('settings.traffic.record')"
+        data-testid="traffic-history-toggle"
+        @update:model-value="store.setTrafficRecording"
+      />
+    </SettingsRow>
+  </SettingsSection>
+  <!-- Extras stay folded; search opens the fold (R3, R7, R9). -->
+  <SettingsSection
+    v-if="app"
+    collapsible
+    :summary="advancedSummary"
+    data-testid="stats-advanced"
+  >
+    <SettingsRow
+      :title="tr('出口 IP 详情')"
+      :description="tr('查询出口 IP 时额外显示机构、IP 类型、风险与国旗（多一次第三方查询）')"
+      setting="exit-ip-details"
+      data-testid="exit-ip-details-setting"
+    >
+      <Toggle
+        :model-value="Boolean(app.exit_ip_details)"
+        :busy="Boolean(store.busy['pref:exitIpDetails'])"
+        :label="tr('出口 IP 详情')"
+        data-testid="exit-ip-details-toggle"
+        @update:model-value="store.setExitIpDetails"
+      />
+    </SettingsRow>
+    <!-- Insights read the traffic history, so they only appear while it records (R7). -->
+    <SettingsRow
+      v-if="app.traffic_history"
+      :title="tr('流量洞察')"
+      :description="tr('按应用、域名和节点统计用量，并记录三者的关联；仅存于本机，保留 30 天')"
+      setting="traffic-insights"
+      data-testid="traffic-insights-setting"
+    >
+      <Toggle
+        :model-value="Boolean(app.traffic_insights)"
+        :busy="Boolean(store.busy['pref:insights'])"
+        :label="tr('流量洞察')"
+        data-testid="traffic-insights-toggle"
+        @update:model-value="store.setTrafficInsights"
+      />
+    </SettingsRow>
+    <!-- Today's usage reads the history, but stays reachable while its card is on
+         so the card can always be turned off after the history is (R7, R9). -->
+    <SettingsRow
+      v-if="app.traffic_history || app.home_today_usage"
+      :title="tr('首页今日用量')"
+      setting="home-today-usage"
+      data-testid="home-today-usage-setting"
+    >
+      <Toggle
+        :model-value="Boolean(app.home_today_usage)"
+        :busy="Boolean(store.busy['pref:todayUsage'])"
+        :label="tr('首页今日用量')"
+        data-testid="home-today-usage-toggle"
+        @update:model-value="store.setHomeTodayUsage"
+      />
+    </SettingsRow>
+  </SettingsSection>
 </template>
 
 <style scoped>

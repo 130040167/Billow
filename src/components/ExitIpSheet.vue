@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineComponent, h, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { t, tr } from '../lib/i18n'
 import { ipRiskLabel, ipTypeLabel } from '../lib/i18n/diagnostics'
 import { formatClock } from '../lib/format'
@@ -10,30 +10,14 @@ import Toggle from './Toggle.vue'
 import ConnectButton from './network-check/ConnectButton.vue'
 import FlagText from './FlagText.vue'
 
-/**
- * In-place exit IP sheet (R7, R8). Opens over the current page from Tools, the
- * command palette or the home row; or embeds directly inside desktop Diagnostics.
- */
-const props = withDefaults(defineProps<{ embedded?: boolean }>(), { embedded: false })
-const emit = defineEmits<{ close: []; openTool: [tool: 'service-check' | 'bandwidth-test'] }>()
+/** In-place exit IP sheet (R7, R8): opens over the current page from Diagnostics, the command palette or the home row. */
+const emit = defineEmits<{ close: [] }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 const info = computed(() => store.exitIp.value)
 const connected = computed(() => snap.value.connected)
 const detailsOn = computed(() => Boolean(store.app.value?.exit_ip_details))
 const detailsBusy = computed(() => Boolean(store.busy['pref:exitIpDetails']))
-
-const PanelShell = defineComponent({
-  setup(_, { slots }) {
-    return () =>
-      props.embedded
-        ? h('div', { class: 'diag-embed-shell' }, [
-            slots.footer ? h('footer', { class: 'diag-embed-footer' }, slots.footer()) : null,
-            slots.default?.(),
-          ])
-        : h(Modal, { open: true, title: t('exitIp.title'), detent: 'auto', onClose: () => emit('close') }, slots)
-  },
-})
 
 async function onToggleDetails(on: boolean) {
   await store.setExitIpDetails(on)
@@ -93,19 +77,15 @@ function requery() {
 }
 
 /** The other checks of this same exit; the sheet gives way to them. */
-function openTool(tool: 'service-check' | 'bandwidth-test', open: () => void) {
-  if (props.embedded) {
-    emit('openTool', tool)
-    return
-  }
+function openTool(open: () => void) {
   emit('close')
   open()
 }
 </script>
 
 <template>
-  <PanelShell>
-    <div class="exit-sheet" :class="{ embedded }" data-testid="exit-ip-sheet">
+  <Modal open :title="t('exitIp.title')" detent="auto" @close="emit('close')">
+    <div class="exit-sheet" data-testid="exit-ip-sheet">
       <template v-if="!connected">
         <div class="exit-sheet-offline" data-testid="exit-ip-sheet-offline">
           <p class="exit-sheet-offline-text">{{ t('exitIp.offline') }}</p>
@@ -170,12 +150,11 @@ function openTool(tool: 'service-check' | 'bandwidth-test', open: () => void) {
       </template>
     </div>
     <template v-if="connected" #footer>
-      <!-- On the page the tool list next to this already leads there. -->
-      <div v-if="!embedded" class="exit-sheet-next">
-        <button type="button" class="btn ghost" data-testid="exit-ip-sheet-check" @click="openTool('service-check', () => store.openNetworkCheck('services'))">
+      <div class="exit-sheet-next">
+        <button type="button" class="btn ghost" data-testid="exit-ip-sheet-check" @click="openTool(() => store.openNetworkCheck('services'))">
           {{ tr('网络检测') }}
         </button>
-        <button type="button" class="btn ghost" data-testid="exit-ip-sheet-bandwidth" @click="openTool('bandwidth-test', () => store.openBandwidthTest())">
+        <button type="button" class="btn ghost" data-testid="exit-ip-sheet-bandwidth" @click="openTool(() => store.openBandwidthTest())">
           {{ tr('带宽测速') }}
         </button>
       </div>
@@ -191,7 +170,7 @@ function openTool(tool: 'service-check' | 'bandwidth-test', open: () => void) {
         {{ store.exitIpBusy.value ? t('exitIp.querying') : info ? tr('重新查询') : store.exitIpError.value ? t('exitIp.retry') : t('exitIp.query') }}
       </button>
     </template>
-  </PanelShell>
+  </Modal>
 </template>
 
 <style scoped>
@@ -334,24 +313,6 @@ function openTool(tool: 'service-check' | 'bandwidth-test', open: () => void) {
   align-items: center;
   justify-content: center;
   gap: 10px;
-}
-.exit-sheet.embedded .exit-sheet-result {
-  align-items: flex-start;
-  text-align: left;
-}
-.exit-sheet.embedded .exit-sheet-ip {
-  margin-left: -12px;
-  font-size: 28px;
-}
-.exit-sheet.embedded .exit-sheet-chips,
-.exit-sheet.embedded .exit-sheet-details-toggle {
-  justify-content: flex-start;
-}
-.exit-sheet.embedded .exit-sheet-details-toggle {
-  justify-content: space-between;
-  margin-top: 8px;
-  padding-top: 18px;
-  border-top: 1px solid var(--separator);
 }
 .exit-sheet-loading {
   display: flex;

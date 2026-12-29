@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineComponent, h, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { tr } from '../lib/i18n'
 import { STORE, type DnsHistoryItem } from '../lib/store'
 import {
@@ -33,32 +33,11 @@ const props = withDefaults(
     initialName?: string | null
     /** Phones pick the record type from a bottom sheet and wrap controls cleanly. */
     compact?: boolean
-    /** Render inline inside desktop Diagnostics workbench without Modal shell (R7). */
-    embedded?: boolean
   }>(),
-  { open: true, embedded: false },
+  { open: true },
 )
 const emit = defineEmits<{ close: []; testRule: [target: string] }>()
 const store = inject(STORE, null)
-
-const PanelShell = defineComponent({
-  setup(_, { slots }) {
-    return () =>
-      props.embedded
-        ? h('div', { class: 'diag-embed-shell' }, slots.default?.())
-        : h(
-            Modal,
-            {
-              open: props.open,
-              title: tr('DNS 查询'),
-              wide: mode.value === 'compare',
-              initialFocus: initialFocusTarget,
-              onClose: () => emit('close'),
-            },
-            slots,
-          )
-  },
-})
 
 const DNS_RCODES: Record<number, string> = {
   0: 'NOERROR',
@@ -452,7 +431,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <PanelShell>
+  <Modal :open="open" :title="tr('DNS 查询')" :wide="mode === 'compare'" :initial-focus="initialFocusTarget" @close="emit('close')">
     <form class="dns-query" data-testid="dns-query-form" @submit.prevent="submit">
       <Segmented
         v-if="compareFn"
@@ -748,7 +727,7 @@ onBeforeUnmount(() => {
         ><span class="mono">{{ item }}</span></button>
       </div>
     </section>
-  </PanelShell>
+  </Modal>
 </template>
 
 <style scoped>

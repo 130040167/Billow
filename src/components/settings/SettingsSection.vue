@@ -39,7 +39,7 @@ defineProps<{
       <summary class="srow srow-nav sgroup-fold-summary">
         <div class="srow-main">
           <span class="srow-title">
-            {{ title || tr('高级设置') }}
+            {{ title || tr('高级') }}
             <span v-if="customCount" class="srow-badge">{{ tr('已自定义 {0} 项', { 0: customCount }) }}</span>
           </span>
           <span v-if="summary || warning" class="srow-desc">{{ warning || summary }}</span>

@@ -2,7 +2,7 @@ import { nextTick, watch, type Ref } from 'vue'
 
 /**
  * Starting and ending a run swaps or disables buttons, which would drop the keyboard focus
- * out of the dialog. It moves to the button that stops the run and back to where it was.
+ * out of the dialog or the page section. It moves to the button that stops the run and back to where it was.
  * A focus that is still on a usable control is left alone.
  */
 export function useRunFocus(root: Ref<HTMLElement | null>, running: () => boolean) {
@@ -16,8 +16,11 @@ export function useRunFocus(root: Ref<HTMLElement | null>, running: () => boolea
     await nextTick()
     if (!lost(document.activeElement)) return
     const dialog = root.value?.closest<HTMLElement>('.modal')
-    const back = !on && origin && dialog?.contains(origin) && !lost(origin) ? origin : null
-    const target = back ?? dialog?.querySelector<HTMLElement>('[data-run-button]:not(:disabled)')
+    // A dialog always holds the focus; a page section only takes back what it had.
+    if (!dialog && (!before || before === document.body)) return
+    const scope = dialog ?? root.value
+    const back = !on && origin && scope?.contains(origin) && !lost(origin) ? origin : null
+    const target = back ?? scope?.querySelector<HTMLElement>('[data-run-button]:not(:disabled)')
     target?.focus({ preventScroll: true })
   })
 }

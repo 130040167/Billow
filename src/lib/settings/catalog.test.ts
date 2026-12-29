@@ -74,23 +74,24 @@ describe('settings catalog (categories & opt-in Tailscale)', () => {
     expect(SETTINGS_CATEGORIES.map((category) => [category.id, category.label(), category.group, [...category.panes]])).toEqual([
       ['general', '通用', 'app', ['general']],
       ['appearance', '外观与首页', 'app', ['appearance', 'stats']],
-      ['proxy', '代理与接管', 'connection', ['proxy', 'tun']],
-      ['network', '网络与 DNS', 'connection', ['network', 'dns']],
+      ['proxy', '系统代理', 'connection', ['proxy']],
+      ['tun', 'TUN 模式', 'connection', ['tun']],
+      ['network', '网络', 'connection', ['network']],
+      ['dns', 'DNS 与嗅探', 'connection', ['dns']],
       ['nodes', '节点与订阅', 'connection', ['nodes']],
       ['tailscale', 'Tailscale', 'connection', ['tailscale']],
       ['kernel', '内核', 'system', ['kernel']],
       ['backup', '备份与同步', 'system', ['backup']],
       ['about', '关于', 'system', ['about']],
     ])
-    expect(SETTINGS_CATEGORIES.find((c) => c.id === 'appearance')?.layout).toBe('stack')
     expect(SETTINGS_PANES).toHaveLength(12)
 
     const grouped = (ctx: PlatformContext) => groupedCategories(ctx).map((group) => [group.id, group.items.map((item) => item.id)])
     const rest = [['app', ['general', 'appearance']], ['system', ['kernel', 'backup', 'about']]]
-    expect(grouped({ ...CONTEXTS.mac!, tailscaleEnabled: false })).toEqual([['connection', ['proxy', 'network', 'nodes']], ...rest])
-    expect(grouped(CONTEXTS.mac!)).toEqual([['connection', ['proxy', 'network', 'nodes', 'tailscale']], ...rest])
-    expect(grouped({ ...CONTEXTS.android!, tailscaleEnabled: false })).toEqual([['connection', ['network', 'nodes']], ...rest])
-    expect(grouped(CONTEXTS.android!)).toEqual([['connection', ['network', 'nodes', 'tailscale']], ...rest])
+    expect(grouped({ ...CONTEXTS.mac!, tailscaleEnabled: false })).toEqual([['connection', ['proxy', 'tun', 'network', 'dns', 'nodes']], ...rest])
+    expect(grouped(CONTEXTS.mac!)).toEqual([['connection', ['proxy', 'tun', 'network', 'dns', 'nodes', 'tailscale']], ...rest])
+    expect(grouped({ ...CONTEXTS.android!, tailscaleEnabled: false })).toEqual([['connection', ['network', 'dns', 'nodes']], ...rest])
+    expect(grouped(CONTEXTS.android!)).toEqual([['connection', ['network', 'dns', 'nodes', 'tailscale']], ...rest])
   })
 
   it('keeps all 103 earlier row ids and adds density, the terminal command, R10 test controls and R12 external controller', () => {
@@ -169,10 +170,10 @@ describe('settings catalog (categories & opt-in Tailscale)', () => {
     expect(resolveSettingsTab('general', 'tailscale-feature')).toBe('general')
     expect(resolveSettingsTab('backup', 'webdav-auto-sync')).toBe('backup')
     expect(resolveSettingsTab('tun', 'kill-switch')).toBe('tun')
-    expect(categoryOf(resolveSettingsTab('tun')).id).toBe('proxy')
+    expect(categoryOf(resolveSettingsTab('tun')).id).toBe('tun')
     expect(categoryOf('appearance').id).toBe('appearance')
     expect(categoryOf('stats').id).toBe('appearance')
-    expect(categoryOf('dns').id).toBe('network')
+    expect(categoryOf('dns').id).toBe('dns')
     expect(categoryOf('nodes').id).toBe('nodes')
     expect(categoryOf('backup').id).toBe('backup')
     expect(categoryOf('about').id).toBe('about')
