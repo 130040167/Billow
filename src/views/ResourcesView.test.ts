@@ -270,20 +270,29 @@ describe('ResourcesView R6 & R9 workflows', () => {
     expect(modal.querySelectorAll('.srow').length).toBeGreaterThanOrEqual(4)
   })
 
-  it('updates proxy providers, rule providers, and GEO concurrently from top-bar Update All and retries failures (R6)', async () => {
+  it('updates proxy providers, rule providers, and GEO from top-bar Update All without reloading GEO mid-provider, and retries failures (R6)', async () => {
     const { backend, wrapper } = await setupConnected()
     const providerAction = vi.spyOn(backend, 'providerAction')
     const upgradeGeo = vi.spyOn(backend, 'upgradeGeo')
 
+    let activeProviders = 0
+    let geoStartedDuringProvider = false
     // Inject one failure on first proxy provider update to verify aggregated retry banner
     let firstProxyFailed = false
     providerAction.mockImplementation(async (kind, _name, action) => {
-      if (kind === 'proxy' && action === 'update' && !firstProxyFailed) {
-        firstProxyFailed = true
-        throw new Error('upstream timeout')
+      activeProviders += 1
+      try {
+        await Promise.resolve()
+        if (kind === 'proxy' && action === 'update' && !firstProxyFailed) {
+          firstProxyFailed = true
+          throw new Error('upstream timeout')
+        }
+      } finally {
+        activeProviders -= 1
       }
     })
     upgradeGeo.mockImplementation(async (keys) => {
+      if (activeProviders > 0) geoStartedDuringProvider = true
       const files = await backend.geoFiles()
       return {
         files,
@@ -300,6 +309,7 @@ describe('ResourcesView R6 & R9 workflows', () => {
     await vi.waitFor(() => {
       expect(wrapper.find('[data-testid="update-all-report"]').exists()).toBe(true)
     })
+    expect(geoStartedDuringProvider).toBe(false)
     expect(providerAction).toHaveBeenCalledWith('proxy', expect.any(String), 'update')
     expect(providerAction).toHaveBeenCalledWith('rule', expect.any(String), 'update')
     expect(upgradeGeo).toHaveBeenCalledTimes(1)

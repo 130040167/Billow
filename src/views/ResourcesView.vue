@@ -691,6 +691,7 @@ const updateAllRun = reactive({
   proxyTotal: 0,
   ruleTotal: 0,
   geoKeys: [] as GeoKey[],
+  geoStarted: false,
 })
 
 const hasUpdatableProviders = computed(() =>
@@ -713,9 +714,11 @@ const updateAllProgress = computed(() => {
     ? (batchState.rule.running ? batchState.rule.done : updateAllRun.ruleTotal)
     : 0
   const geoDone = updateAllRun.geoKeys.length
-    ? (geoBusy.value
-        ? updateAllRun.geoKeys.filter((k) => geoStatus[k] && geoStatus[k].state !== 'pending').length
-        : updateAllRun.geoKeys.length)
+    ? (!updateAllRun.geoStarted
+        ? 0
+        : geoBusy.value
+          ? updateAllRun.geoKeys.filter((k) => geoStatus[k] && geoStatus[k].state !== 'pending').length
+          : updateAllRun.geoKeys.length)
     : 0
   return { done: Math.min(total, proxyDone + ruleDone + geoDone), total }
 })
@@ -737,20 +740,27 @@ async function updateAllResources() {
   updateAllRun.proxyTotal = proxyTargets.length
   updateAllRun.ruleTotal = ruleTargets.length
   updateAllRun.geoKeys = geoTargets
+  updateAllRun.geoStarted = false
   updateAllRun.active = true
   const epoch = batchEpoch
   try {
-    const tasks: Promise<unknown>[] = []
+    // Run proxy & rule provider updates first; GEO activation reloads kernel config
+    // (PUT /configs), which aborts in-flight provider routes ("provider route stopped").
+    const providerTasks: Promise<unknown>[] = []
     if (proxyTargets.length) {
-      tasks.push(runBatch(proxySets.value, 'proxy', 'update', false, true))
+      providerTasks.push(runBatch(proxySets.value, 'proxy', 'update', false, true))
     }
     if (ruleTargets.length) {
-      tasks.push(runBatch(ruleSets.value, 'rule', 'update', false, true))
+      providerTasks.push(runBatch(ruleSets.value, 'rule', 'update', false, true))
     }
+    if (providerTasks.length) {
+      await Promise.allSettled(providerTasks)
+    }
+    if (disposed || epoch !== batchEpoch) return
     if (geoTargets.length) {
-      tasks.push(upgradeGeo(geoTargets))
+      updateAllRun.geoStarted = true
+      await Promise.allSettled([upgradeGeo(geoTargets)])
     }
-    await Promise.allSettled(tasks)
     if (disposed || epoch !== batchEpoch) return
     updateAllDone.value = true
     const failed = allFailedCount.value
@@ -763,6 +773,7 @@ async function updateAllResources() {
     if (!disposed) {
       updatingAll.value = false
       updateAllRun.active = false
+      updateAllRun.geoStarted = false
     }
   }
 }
@@ -824,20 +835,25 @@ async function retryAllFailed() {
   updateAllRun.proxyTotal = proxyTargets.length
   updateAllRun.ruleTotal = ruleTargets.length
   updateAllRun.geoKeys = geoTargets
+  updateAllRun.geoStarted = false
   updateAllRun.active = true
   const epoch = batchEpoch
   try {
-    const tasks: Promise<unknown>[] = []
+    const providerTasks: Promise<unknown>[] = []
     if (proxyTargets.length) {
-      tasks.push(runBatch(proxySets.value, 'proxy', 'update', true, true))
+      providerTasks.push(runBatch(proxySets.value, 'proxy', 'update', true, true))
     }
     if (ruleTargets.length) {
-      tasks.push(runBatch(ruleSets.value, 'rule', 'update', true, true))
+      providerTasks.push(runBatch(ruleSets.value, 'rule', 'update', true, true))
     }
+    if (providerTasks.length) {
+      await Promise.allSettled(providerTasks)
+    }
+    if (disposed || epoch !== batchEpoch) return
     if (geoTargets.length) {
-      tasks.push(upgradeGeo(geoTargets))
+      updateAllRun.geoStarted = true
+      await Promise.allSettled([upgradeGeo(geoTargets)])
     }
-    await Promise.allSettled(tasks)
     if (disposed || epoch !== batchEpoch) return
     const failed = allFailedCount.value
     if (failed === 0) {
@@ -850,6 +866,7 @@ async function retryAllFailed() {
     if (!disposed) {
       updatingAll.value = false
       updateAllRun.active = false
+      updateAllRun.geoStarted = false
     }
   }
 }
