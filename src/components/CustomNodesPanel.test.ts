@@ -469,8 +469,12 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(find('[data-testid="status"]').textContent).toContain('已连接')
     expect(document.querySelector('[data-testid="add-profile-modal"]')).toBeNull()
 
+    // Home shows the connection itself; the sidebar block belongs to the other pages.
+    expect(document.querySelector('[data-testid="side-status"]')).toBeNull()
+    await click('.sidebar [data-page="proxies"]')
     await click('[data-testid="side-power"]')
     await waitDemo(400)
+    await click('.sidebar [data-page="home"]')
     expect(find('[data-testid="status"]').textContent).toContain('未连接')
 
     const state = await finishDemo(backend.state())

@@ -194,9 +194,11 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
     expect(store.bandwidthTestRequest.value).toMatchObject({ node: null })
   })
 
-  it('puts troubleshooting first and shows the last results with their time, without a request (R10)', async () => {
+  it('lists the tools below troubleshooting and shows the last results with their time, without a request (R10)', async () => {
     const { wrapper, store, backend } = await mountPage(ToolsView, { connected: true, compact: true, statistics: false })
-    expect(wrapper.findAll('[data-testid="tool-grid"] .srow-title')[0]!.text()).toBe('连接排障')
+    expect(wrapper.findAll('[data-testid="tool-grid"] [data-tool]').map((item) => item.attributes('data-tool'))).toEqual([
+      'dns-query', 'exit-ip', 'service-check', 'leak-test', 'bandwidth-test',
+    ])
     expect(wrapper.find('[data-testid="tool-grid"] .sgroup-head').exists()).toBe(false)
     expect(wrapper.get('[data-testid="tool-service-recent"]').text()).toContain('Netflix')
     expect(wrapper.get('[data-testid="tool-leak-recent"]').text()).toContain('WebRTC')

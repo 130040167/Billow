@@ -12,11 +12,13 @@ import PageToolbar from '../components/PageToolbar.vue'
 import { formatClock } from '../lib/format'
 import { locale, tr } from '../lib/i18n'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
+import { useTabMemory } from '../lib/navigation'
 import { useStore } from '../lib/store'
 import { RUNTIME_LOG_LEVELS, type LogLevel, type LogLine, type RuntimeLogLevel } from '../lib/types'
 import { useDynamicVirtualList, type DynamicHeightUpdate } from '../lib/ui/dynamicVirtual'
 
-const props = defineProps<{ compact?: boolean }>()
+/** `embedded`: a tab of the activity page, which shows the title. */
+const props = defineProps<{ compact?: boolean; embedded?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 
@@ -142,6 +144,7 @@ function isDomainTarget(target: string): boolean {
 /** Empty array means all levels are shown; otherwise only the selected levels are shown (multi-select). */
 const selectedLevels = ref<LogLevel[]>([])
 const query = ref('')
+useTabMemory('logs', { selectedLevels, query })
 const paused = ref(false)
 const pausedAt = ref<number | null>(null)
 const frozen = shallowRef<LogLine[]>([])
@@ -541,6 +544,18 @@ watch(wrap, () => {
   if (follow.value) void toBottom()
 })
 
+/** A connection asks for the lines about its host. */
+watch(
+  store.diagnosticTarget,
+  (target) => {
+    if (target?.kind !== 'log-search') return
+    store.diagnosticTarget.value = null
+    query.value = target.query
+    selectedLevels.value = []
+  },
+  { immediate: true },
+)
+
 onMounted(() => {
   const el = scroller.value
   if (el) {
@@ -769,7 +784,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
       @select="onMore"
     >
       <template #heading>
-        <LargeTitleHeader :title="tr('日志')" />
+        <LargeTitleHeader v-if="!embedded" :title="tr('日志')" />
         <div
           v-if="(!idleEmpty || isFiltered) && (!compact || filtersOpen)"
           id="log-level-filter"

@@ -3,6 +3,27 @@ import { inTauri, type Backend, type NodeTestEvent, type RulesSnapshot } from '.
 import { createAppUpdater, nativeUpdateDriver } from './appUpdate'
 import { createNodeIndex, formatKernelVersion, hostOf } from './format'
 import { applyLocale, normalizeLanguage, normalizeLocale, t, tr } from './i18n'
+import {
+  entryOf,
+  inReturnTarget,
+  isTabbedPage,
+  PAGE_TABS,
+  PAGES,
+  readPlaces,
+  rememberPlaces,
+  resolveTarget,
+  samePlace,
+  startPlace,
+  type NavTarget,
+  type PageId,
+  type PageTabId,
+  type PageTabs,
+  type Place,
+  type ProfilesTab,
+  type ReturnTarget,
+  type RulesTab,
+  type TabbedPage,
+} from './navigation'
 import { runPool } from './pool'
 import {
   serviceFailure,
@@ -122,15 +143,14 @@ import {
 
 export { formatVisualRuleLine, visualRuleSupportsNoResolve }
 
-export type PageId = 'home' | 'proxies' | 'profiles' | 'connections' | 'rules' | 'resources' | 'logs' | 'diagnostics' | 'settings' | 'apps'
+export { PAGES, type PageId }
+
 /**
- * Settings panes. `home` is the phone's category list; `tools` is the phone's
- * Diagnostics sub-page, a page of its own on desktop; desktop Settings shows the general page for both. `behavior` is
- * the legacy name of `nodes` (节点与订阅) and stays accepted.
+ * Settings panes. `home` is the phone's category list; desktop Settings shows the
+ * general page for it. `behavior` is the legacy name of `nodes` (节点与订阅) and stays accepted.
  */
 export type SettingsTab =
   | 'home'
-  | 'tools'
   | 'general'
   | 'appearance'
   | 'stats'
@@ -149,7 +169,7 @@ export { SETTINGS_TAB_ALIASES }
 
 /** Tabs the settings catalog can show: category ids plus the panes they contain. */
 function catalogKnowsTab(tab: SettingsTab): boolean {
-  if (tab === 'home' || tab === 'tools') return true
+  if (tab === 'home') return true
   return SETTINGS_CATEGORIES.some((category) => category.id === tab || (category.panes as readonly string[]).includes(tab))
 }
 
@@ -218,12 +238,12 @@ export interface RulesVisualPrefill {
 /** Cross-page launch signal for RulesView tab switching (R4). */
 export interface RulesActionRequest {
   id: number
-  tab: 'running' | 'custom'
+  tab: RulesTab
   profileId?: string | null
   prefill?: RulesVisualPrefill | null
 }
 
-/** Guard invoked before leaving the current page; return false to defer navigation until `proceed()` runs. */
+/** Asked before the current page or tab is left; return false to hold navigation until `proceed()` runs. */
 export type LeaveGuard = (proceed: () => void) => boolean
 
 /** Cross-page launch signal for the lazily loaded BandwidthTestDialog (R8, R10). */
@@ -319,33 +339,6 @@ export function hasActiveTailscaleConfig(snap: Snapshot): boolean {
     Boolean((snap.settings.system_proxy?.tailscale_bypass || '').trim())
   )
 }
-/** Desktop sidebar grouping; settings is pinned below both groups (R25). */
-export type PageGroup = 'core' | 'tools' | null
-
-export const PAGES: { id: PageId; label: string; icon: string; mobile: boolean; group: PageGroup }[] = [
-  { id: 'home', get label() { return tr('首页') }, icon: 'home', mobile: true, group: 'core' },
-  { id: 'proxies', get label() { return tr('代理') }, icon: 'globe', mobile: true, group: 'core' },
-  { id: 'profiles', get label() { return tr('配置') }, icon: 'layers', mobile: true, group: 'core' },
-  // Phones keep four tabs; connections joins the tools reached from Settings.
-  { id: 'connections', get label() { return tr('连接') }, icon: 'activity', mobile: false, group: 'core' },
-  { id: 'rules', get label() { return tr('规则') }, icon: 'route', mobile: false, group: 'tools' },
-  { id: 'resources', get label() { return tr('资源') }, icon: 'database', mobile: false, group: 'tools' },
-  { id: 'logs', get label() { return tr('日志') }, icon: 'terminal', mobile: false, group: 'tools' },
-  // Desktop only: phones open the same tools from Settings → 诊断工具.
-  { id: 'diagnostics', get label() { return tr('诊断') }, icon: 'locate', mobile: false, group: 'tools' },
-  { id: 'settings', get label() { return tr('设置') }, icon: 'settings', mobile: true, group: null },
-  // Android only, opened from Settings; never in a nav bar.
-  { id: 'apps', get label() { return tr('应用访问控制') }, icon: 'apps', mobile: false, group: null },
-]
-
-/** Saved entries. Diagnostics is not restored: the backend keeps its own list and starts at Home instead. */
-export function resolvePage(value: string | null | undefined): PageId {
-  if (value === 'nodes') return 'proxies'
-  if (value === 'troubleshooting') return 'logs'
-  if (value === 'diagnostics') return 'home'
-  return PAGES.some((page) => page.id === value) ? (value as PageId) : 'home'
-}
-
 export interface ToastAction {
   label: string
   onClick: () => void
@@ -397,7 +390,7 @@ export type ConnectionProtocolFilter = 'all' | 'tcp' | 'udp'
 /** Saved ConnectionsView state when drilling into a proxy group, rule-set or rule matcher (R4, R5). */
 export interface ConnectionReturnState {
   sessionId: number
-  targetPage: 'proxies' | 'resources' | 'rules'
+  targetPage: ReturnTarget
   tab: 'active' | 'closed'
   query: string
   routeFilter: ConnectionRouteFilter
@@ -453,6 +446,10 @@ export type DiagnosticTarget =
     }
   | {
       kind: 'connection-search'
+      query: string
+    }
+  | {
+      kind: 'log-search'
       query: string
     }
 
@@ -602,6 +599,18 @@ export function createStore(backend: Backend) {
   /** Stored language preference; the dictionary locale comes from the backend (R42). */
   const language = ref<LanguagePreference>('system')
   const page = ref<PageId>('home')
+  /** Open tab of every page that has tabs; change it through `go`, `openPage` or `setTab`. */
+  const tabs = reactive<PageTabs>({
+    profiles: 'subscriptions',
+    rules: 'running',
+    activity: 'connections',
+    diagnostics: 'troubleshooting',
+  })
+  /** The current page and tab. */
+  const place = computed<Place>(() => (isTabbedPage(page.value) ? { page: page.value, tab: tabs[page.value] } : { page: page.value }))
+  const isAt = (target: NavTarget) => samePlace(place.value, resolveTarget(target))
+  /** Counts jumps between tabs of one page, which the back button undoes; choosing a tab does not count. */
+  const tabJumps = ref(0)
   const focusGroup = ref<string | null>(null)
   const focusProvider = ref<{ kind: 'proxy' | 'rule'; name: string } | null>(null)
   const connectionReturn = ref<ConnectionReturnState | null>(null)
@@ -622,7 +631,7 @@ export function createStore(backend: Backend) {
   /** Cross-page launch signal for RulesView tabs (R4). */
   const rulesActionRequest = ref<RulesActionRequest | null>(null)
   let rulesActionSeq = 0
-  let activeLeaveGuard: LeaveGuard | null = null
+  const leaveGuards = new Set<LeaveGuard>()
   /** Cross-page launch signal for the on-demand BandwidthTestDialog (R8); `null` keeps it unmounted. */
   const bandwidthTestRequest = ref<BandwidthTestRequest | null>(null)
   /** Cross-page launch signal for opening TroubleshootingPanel from tray or palette (R3). */
@@ -666,8 +675,10 @@ export function createStore(backend: Backend) {
   const exitIpManual = ref(false)
   /** How long the last successful lookup took, in milliseconds. */
   const exitIpElapsed = ref<number | null>(null)
-  /** Traffic stats dialog and its last read (R43). */
-  const trafficStatsOpen = ref(false)
+  /** Traffic stats are on screen, so switching the recording has to read them again (R43). */
+  const trafficStatsOpen = computed(() => isAt('traffic'))
+  /** Changes with every request for a period, so the same period can be asked for twice. */
+  const trafficStatsRequest = ref(0)
   /** The period it was asked to open with, instead of the last used one. */
   const trafficStatsPeriod = ref<'day' | 'week' | 'month' | null>(null)
   /** In-place exit IP sheet; opening it never changes the current page (R7). */
@@ -764,7 +775,7 @@ export function createStore(backend: Backend) {
   let unlistenLeakTestItem: (() => void) | null = null
   let unlistenBandwidthProgress: (() => void) | null = null
   let unlistenBandwidthBatchProgress: (() => void) | null = null
-  let pendingEntry: PageId | null = null
+  let pendingEntry: string | null = null
   let savingEntry = false
   const lastRunError = ref<string | null>(null)
   /**
@@ -1299,10 +1310,16 @@ export function createStore(backend: Backend) {
     }
   }
 
-  /** Open the dialog; it reads the rows itself on mount (R43). Also used as a plain click handler. */
+  /** Open 活动 · 流量统计, optionally on a period. Also used as a plain click handler. */
   function openTrafficStats(period?: unknown) {
-    trafficStatsPeriod.value = period === 'day' || period === 'week' || period === 'month' ? period : null
-    trafficStatsOpen.value = true
+    const wanted = period === 'day' || period === 'week' || period === 'month' ? period : null
+    go('traffic', undefined, {
+      onCommit() {
+        if (!wanted) return
+        trafficStatsPeriod.value = wanted
+        trafficStatsRequest.value += 1
+      },
+    })
   }
 
   /** The switch is stored with the other app settings; turning it off keeps rows (R43). */
@@ -1369,6 +1386,14 @@ export function createStore(backend: Backend) {
     cancelling: Promise<boolean> | null
   } | null = null
 
+  const PROFILES_ACTION_TABS: Record<ProfilesActionKind, ProfilesTab> = {
+    'visual-rules': 'subscriptions',
+    'override-library': 'overrides',
+    snapshots: 'subscriptions',
+    'custom-nodes': 'nodes',
+    composite: 'subscriptions',
+  }
+
   /** Open ProfilesView and immediately open one of its sub-modals/panels (R3, R8). */
   function openProfilesAction(action: ProfilesActionKind, profileId?: string | null) {
     const commit = () => {
@@ -1378,7 +1403,7 @@ export function createStore(backend: Backend) {
         profileId: profileId ?? null,
       }
     }
-    go('profiles', undefined, { onCommit: commit })
+    go({ page: 'profiles', tab: PROFILES_ACTION_TABS[action] }, undefined, { onCommit: commit })
   }
 
   function clearProfilesAction() {
@@ -1393,16 +1418,16 @@ export function createStore(backend: Backend) {
         ...(payload ?? {}),
       }
     }
-    go('rules', undefined, { onCommit: commit })
+    go({ page: 'rules', tab: 'running' }, undefined, { onCommit: commit })
   }
 
   function clearRulesMatcher() {
     rulesMatcherRequest.value = null
   }
 
-  /** Open RulesView directly on a specific tab (`running` or `custom`) with optional prefill (R4). */
+  /** Open RulesView directly on a specific tab (`running`, `custom` or `sets`) with optional prefill (R4). */
   function openRulesAction(
-    tab: 'running' | 'custom',
+    tab: RulesTab,
     options?: { profileId?: string | null; prefill?: RulesVisualPrefill | null },
   ) {
     const commit = () => {
@@ -1413,19 +1438,39 @@ export function createStore(backend: Backend) {
         prefill: options?.prefill ?? null,
       }
     }
-    go('rules', undefined, { onCommit: commit })
+    go({ page: 'rules', tab }, undefined, { onCommit: commit })
   }
 
   function clearRulesAction() {
     rulesActionRequest.value = null
   }
 
-  /** Register a dirty-state leave guard for the active page; returns an unregister callback. */
-  function registerLeaveGuard(guard: LeaveGuard | null): () => void {
-    activeLeaveGuard = guard
+  /**
+   * Register an editor that may hold unsaved work; returns an unregister callback.
+   * Any number can be registered. They are asked one after the other before the
+   * page or its tab changes, whatever caused the change.
+   */
+  function registerLeaveGuard(guard: LeaveGuard): () => void {
+    leaveGuards.add(guard)
     return () => {
-      if (activeLeaveGuard === guard) activeLeaveGuard = null
+      leaveGuards.delete(guard)
     }
+  }
+
+  /** Run `commit` once every registered guard has let go. */
+  function whenFree(commit: () => void) {
+    const pending = [...leaveGuards]
+    let done = false
+    const next = () => {
+      if (done) return
+      for (let guard = pending.shift(); guard; guard = pending.shift()) {
+        if (leaveGuards.has(guard) && !guard(next)) return
+        if (done) return
+      }
+      done = true
+      commit()
+    }
+    next()
   }
 
   /** Open the lazily loaded BandwidthTestDialog for the current exit, one node, or a batch of nodes (R8, R10). */
@@ -1452,9 +1497,13 @@ export function createStore(backend: Backend) {
     bandwidthTestRequest.value = null
   }
 
-  /** Open the Troubleshooting panel from tray navigation or global commands (R3). */
+  /** Open 诊断 · 连接排障, optionally running the whole check right away (R3). */
   function openTroubleshooting(options?: { start?: boolean }) {
-    troubleshootingRequest.value = { id: ++troubleshootingRequestSeq, start: options?.start === true }
+    go('troubleshooting', undefined, {
+      onCommit() {
+        troubleshootingRequest.value = { id: ++troubleshootingRequestSeq, start: options?.start === true }
+      },
+    })
   }
 
   function clearTroubleshooting() {
@@ -2091,7 +2140,7 @@ export function createStore(backend: Backend) {
     if (disconnected || profileSwitched) {
       if (diagnosticTarget.value) diagnosticTarget.value = null
       if (ruleReturn.value) {
-        const onTarget = page.value === ruleReturn.value.targetPage
+        const onTarget = inReturnTarget(ruleReturn.value.targetPage, place.value)
         ruleReturn.value = null
         if (onTarget) {
           toast(
@@ -2312,7 +2361,7 @@ export function createStore(backend: Backend) {
         toast(
           changed,
           'error',
-          page.value !== 'logs' ? { label: tr('查看日志'), onClick: () => go('logs') } : undefined,
+          !isAt('logs') ? { label: tr('查看日志'), onClick: () => go('logs') } : undefined,
         )
       }
       if (backend.live) void backend.syncTray()
@@ -2397,7 +2446,7 @@ export function createStore(backend: Backend) {
         toast(
           changed,
           'error',
-          page.value !== 'logs' ? { label: tr('查看日志'), onClick: () => go('logs') } : undefined,
+          !isAt('logs') ? { label: tr('查看日志'), onClick: () => go('logs') } : undefined,
         )
       }
     } else if (!failed && success) {
@@ -2640,14 +2689,14 @@ export function createStore(backend: Backend) {
 
   async function poll(session: number, source: 'timer' | 'event' | 'confirmation' = 'timer') {
     if (!isCurrent(session) || !isVisible()) return
-    const watchConnections = page.value === 'connections' && snapshot.value.connected
+    const watchConnections = isAt('connections') && snapshot.value.connected
     const connectionSession = connectionSessionId.value
     if (pollingSession !== session && (watchConnections || !hasBlockingBusy())) {
       pollingSession = session
       const asked = actionSnapshots
       try {
         const current = nativeSnapshot.value
-        const connectionDetails = page.value === 'connections'
+        const connectionDetails = isAt('connections')
         const next = current.node_catalog_revision
           ? await backend.state(connectionDetails, current)
           : await backend.state(connectionDetails)
@@ -2693,7 +2742,7 @@ export function createStore(backend: Backend) {
       pushTraffic(snapshot.value)
     }
     const fast = snapshot.value.kernel_running || connected.value
-    const liveView = page.value === 'home' || page.value === 'connections' || page.value === 'logs'
+    const liveView = page.value === 'home' || isAt('connections') || isAt('logs')
     const mobile = isIos.value || isAndroid.value
     schedulePoll(session, mobile && !liveView && fast ? 5000 : fast ? 1000 : 3000)
   }
@@ -2706,7 +2755,11 @@ export function createStore(backend: Backend) {
       palette.value = normalizePalette(shell.palette)
       language.value = normalizeLanguage(shell.language)
       applyLocale(normalizeLocale(shell.locale))
-      page.value = resolvePage(shell.last_entry)
+      const saved = readPlaces()
+      Object.assign(tabs, saved.tabs)
+      const first = startPlace(shell.last_entry, saved)
+      if (isTabbedPage(first.page)) Object.assign(tabs, { [first.page]: first.tab })
+      page.value = first.page
       applyShellPreferences(shell, true)
     } catch (error) {
       console.error(error)
@@ -2977,7 +3030,7 @@ export function createStore(backend: Backend) {
     profilesActionRequest.value = null
     rulesMatcherRequest.value = null
     rulesActionRequest.value = null
-    activeLeaveGuard = null
+    leaveGuards.clear()
     bandwidthTestRequest.value = null
     resetTrafficInsights(null)
     closeTrafficDetail()
@@ -3007,12 +3060,15 @@ export function createStore(backend: Backend) {
     configView.value = tab ?? readConfigTab()
   }
 
-  /** Jump to Resources and open a specific rule-set or proxy-provider sheet. */
+  /** Open 配置 · 代理集 or 规则 · 规则集 with the details of one set. */
   function openProvider(kind: 'proxy' | 'rule', name: string) {
     const trimmed = name.trim()
     if (!trimmed) return
-    focusProvider.value = { kind, name: trimmed }
-    go('resources')
+    go(kind === 'proxy' ? 'proxy-providers' : 'rule-providers', undefined, {
+      onCommit() {
+        focusProvider.value = { kind, name: trimmed }
+      },
+    })
   }
 
   /** Jump to Rules and run a one-shot static rule match evaluation (R5). */
@@ -3024,33 +3080,41 @@ export function createStore(backend: Backend) {
   }) {
     const target = payload.target.trim()
     if (!target) return
-    diagnosticTarget.value = {
+    openDiagnosticTarget('rules', {
       kind: 'rule-match',
       target,
       dstPort: payload.dstPort ?? null,
       process: payload.process?.trim() || null,
-    }
-    go('rules')
+    })
   }
 
   /** Jump to Connections and prefill the search box with a domain/IP from Logs (R5). */
   function openConnectionSearch(query: string) {
     const trimmed = query.trim()
-    if (!trimmed) return
-    diagnosticTarget.value = {
-      kind: 'connection-search',
-      query: trimmed,
-    }
-    go('connections')
+    if (trimmed) openDiagnosticTarget('connections', { kind: 'connection-search', query: trimmed })
   }
 
-  async function saveEntry(next: PageId) {
+  /** Jump to Logs and search for a domain/IP, e.g. from a connection (R7). */
+  function openLogSearch(query: string) {
+    const trimmed = query.trim()
+    if (trimmed) openDiagnosticTarget('logs', { kind: 'log-search', query: trimmed })
+  }
+
+  function openDiagnosticTarget(target: NavTarget, payload: DiagnosticTarget) {
+    go(target, undefined, {
+      onCommit() {
+        diagnosticTarget.value = payload
+      },
+    })
+  }
+
+  async function saveEntry(next: string) {
     pendingEntry = next
     if (savingEntry) return
     savingEntry = true
     try {
       while (pendingEntry !== null) {
-        const entry: PageId = pendingEntry
+        const entry: string = pendingEntry
         pendingEntry = null
         await backend.setEntry(entry).catch(console.error)
       }
@@ -3059,53 +3123,85 @@ export function createStore(backend: Backend) {
     }
   }
 
-  function go(next: PageId, group?: string, options?: { bypassGuard?: boolean; onCommit?: () => void }) {
-    const changed = page.value !== next
-    if (changed && !options?.bypassGuard && activeLeaveGuard) {
-      const guard = activeLeaveGuard
-      const allowed = guard(() => {
-        activeLeaveGuard = null
-        go(next, group, { bypassGuard: true, onCommit: options?.onCommit })
-      })
-      if (!allowed) return
+  /** Tabs of features that are switched off fall back to the first tab of their page. */
+  function availablePlace(target: NavTarget): Place {
+    const next = resolveTarget(target)
+    if (next.page === 'profiles' && next.tab === 'nodes' && !customNodesVisible.value) return { page: 'profiles', tab: PAGE_TABS.profiles[0] }
+    return next
+  }
+
+  /**
+   * Go to a page and tab, or to one of the former page names (`connections`,
+   * `logs`, `resources`, …). A page without a tab opens its first tab. `onCommit`
+   * runs once unsaved work has let go, right before the change; it also runs when
+   * the app is already there.
+   */
+  function go(target: NavTarget, group?: string, options?: { onCommit?: () => void }) {
+    move(availablePlace(target), group, options?.onCommit, true)
+  }
+
+  /** What a navigation bar does: open a page on the tab it was left on. */
+  function openPage(next: PageId) {
+    if (page.value === next) return
+    go(isTabbedPage(next) && next !== 'diagnostics' ? { page: next, tab: tabs[next] } : next)
+  }
+
+  /** What an in-page tab bar does. Unlike `go`, it adds no step for the back button. */
+  function setTab<P extends TabbedPage>(target: P, tab: PageTabId<P>, onCommit?: () => void) {
+    const next = availablePlace({ page: target, tab })
+    if (page.value === target) {
+      move(next, focusGroup.value ?? undefined, onCommit, false)
+      return
     }
-    options?.onCommit?.()
-    // Preserve connectionReturn across nested connections -> rules -> resources/proxies hops (R5).
+    const commit = () => {
+      onCommit?.()
+      Object.assign(tabs, { [target]: next.tab })
+    }
+    if (tabs[target] === next.tab) commit()
+    else whenFree(commit)
+  }
+
+  function move(next: Place, group: string | undefined, onCommit: (() => void) | undefined, jump: boolean) {
+    const changed = !samePlace(place.value, next)
+    const commit = () => {
+      onCommit?.()
+      dropStaleReturns(next)
+      if (jump && page.value === next.page && !samePlace(place.value, next)) tabJumps.value += 1
+      if (isTabbedPage(next.page)) Object.assign(tabs, { [next.page]: next.tab })
+      page.value = next.page
+      focusGroup.value = group ?? null
+      if (!changed) return
+      rememberPlaces({ last: next, tabs: { profiles: tabs.profiles, rules: tabs.rules, activity: tabs.activity } })
+      // Native writes run off the UI thread. Serialize/coalesce them so rapid
+      // navigation cannot save an older page after the latest one.
+      void saveEntry(entryOf(next))
+      if (!loaded.value) return
+      if (isAt('connections')) requestVisiblePoll(true)
+      else if ((isIos.value || isAndroid.value) && (next.page === 'home' || isAt('logs'))) requestVisiblePoll()
+    }
+    if (changed) whenFree(commit)
+    else commit()
+  }
+
+  /** Forget the ways back and the handoffs that the next place no longer belongs to. */
+  function dropStaleReturns(next: Place) {
+    const toConnections = samePlace(next, resolveTarget('connections'))
+    const toRules = inReturnTarget('rules', next)
+    // Preserve connectionReturn across nested connections -> rules -> sets/proxies hops (R5).
     const nestedFromRules =
       connectionReturn.value?.targetPage === 'rules' &&
       ruleReturn.value != null &&
-      next === ruleReturn.value.targetPage
-    if (
-      connectionReturn.value &&
-      next !== 'connections' &&
-      next !== connectionReturn.value.targetPage &&
-      !nestedFromRules
-    ) {
+      inReturnTarget(ruleReturn.value.targetPage, next)
+    if (connectionReturn.value && !toConnections && !inReturnTarget(connectionReturn.value.targetPage, next) && !nestedFromRules) {
       connectionReturn.value = null
     }
-    if (
-      ruleReturn.value &&
-      next !== 'rules' &&
-      next !== ruleReturn.value.targetPage
-    ) {
+    if (ruleReturn.value && !toRules && !inReturnTarget(ruleReturn.value.targetPage, next)) {
       ruleReturn.value = null
     }
-    if (
-      diagnosticTarget.value &&
-      ((diagnosticTarget.value.kind === 'rule-match' && next !== 'rules') ||
-        (diagnosticTarget.value.kind === 'connection-search' && next !== 'connections'))
-    ) {
-      diagnosticTarget.value = null
-    }
-    page.value = next
-    focusGroup.value = group ?? null
-    // Native writes run off the UI thread. Serialize/coalesce them so rapid
-    // navigation cannot save an older page after the latest one.
-    if (changed) {
-      void saveEntry(next)
-      if (loaded.value && next === 'connections') requestVisiblePoll(true)
-      else if ((isIos.value || isAndroid.value) && loaded.value && (next === 'home' || next === 'logs')) requestVisiblePoll()
-    }
+    const handoff = diagnosticTarget.value?.kind
+    const expected = handoff === 'rule-match' ? toRules : handoff === 'log-search' ? samePlace(next, resolveTarget('logs')) : toConnections
+    if (handoff && !expected) diagnosticTarget.value = null
+    if (!samePlace(next, resolveTarget('traffic'))) trafficStatsPeriod.value = null
   }
 
   function setTheme(next: ThemePreference) {
@@ -3475,6 +3571,12 @@ export function createStore(backend: Backend) {
     palette,
     language,
     page,
+    tabs,
+    place,
+    tabJumps,
+    isAt,
+    openPage,
+    setTab,
     focusGroup,
     focusProvider,
     openProvider,
@@ -3483,6 +3585,7 @@ export function createStore(backend: Backend) {
     diagnosticTarget,
     openRuleMatch,
     openConnectionSearch,
+    openLogSearch,
     connectionSessionId,
     settingsTab,
     settingsFocus,
@@ -4291,6 +4394,7 @@ export function createStore(backend: Backend) {
     closeExitIpSheet,
     /** Traffic stats dialog, recording switch and clear-all (R43). */
     trafficStatsOpen,
+    trafficStatsRequest,
     trafficStatsPeriod,
     trafficStats,
     trafficStatsBusy,

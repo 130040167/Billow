@@ -6,6 +6,7 @@ import GroupIcon from './components/GroupIcon.vue'
 import { createDemoBackend } from './lib/demo'
 import { applyLocale } from './lib/i18n'
 import type { Store } from './lib/store'
+import { openPlace } from './lib/testing'
 import type { ConnectionRow, LogLine } from './lib/types'
 
 async function settle(ms = 1000) {
@@ -56,8 +57,7 @@ async function openPage(
   wrapper: Awaited<ReturnType<typeof mountApp>>['wrapper'],
   page: string,
 ) {
-  await wrapper.find(`.sidebar [data-page="${page}"]`).trigger('click')
-  await flushPromises()
+  await openPlace(wrapper, page)
 }
 
 function stubClipboard(ok = true) {
@@ -200,13 +200,13 @@ describe('App', () => {
   it('shows the sidebar with every page on desktop and a tab bar on narrow screens', async () => {
     const { wrapper } = await mountApp()
     const pages = wrapper.findAll('.sidebar [data-page]').map((item) => item.attributes('data-page'))
-    expect(pages).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'settings'])
+    expect(pages).toEqual(['home', 'proxies', 'profiles', 'rules', 'activity', 'diagnostics', 'settings'])
     expect(wrapper.find('.tabbar').exists()).toBe(false)
     wrapper.unmount()
 
     const narrow = await mountApp({}, 390)
     expect(narrow.wrapper.find('.sidebar').exists()).toBe(false)
-    // Phones keep four tabs; tools sit inside Settings -> Tools sub-page.
+    // Phones keep four tabs; the rest is reached from the top of Settings.
     expect(narrow.wrapper.findAll('.tabbar [data-page]').map((item) => item.attributes('data-page'))).toEqual([
       'home',
       'proxies',
@@ -344,7 +344,7 @@ describe('App', () => {
     const state = backend.state.bind(backend)
     backend.state = async () => ({ ...await state(), packet_tunnel: true, system_proxy: false, tun: false, vpn: true, connected: true, kernel_running: true })
     const wrapper = await mountWith(backend)
-    expect(wrapper.find('.sidebar [data-page="connections"]').exists()).toBe(true)
+    expect(wrapper.find('.sidebar [data-page="activity"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="hero-eyebrow"]').text()).toBe('VPN 已接管设备流量')
     expect(wrapper.find('[data-testid="takeover-card"]').exists()).toBe(false)
     await openPalette()
@@ -377,7 +377,7 @@ describe('App', () => {
 
   it('connects and disconnects from the sidebar on any page', async () => {
     const { wrapper } = await mountApp()
-    await wrapper.find('.sidebar [data-page="rules"]').trigger('click')
+    await openPage(wrapper, 'rules')
     await settle(50)
     expect(wrapper.find('[data-testid="side-status"]').text()).toContain('未连接')
     await wrapper.find('[data-testid="side-power"]').trigger('click')
@@ -872,8 +872,8 @@ describe('App', () => {
     await wrapper.find('.tabbar [data-page="settings"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="settings-tabs"]').exists()).toBe(false)
-    // Eight categories (About independent per R7, Tailscale off by default) + diagnostics and traffic stats.
-    expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(10)
+    // Eight categories (About independent per R7, Tailscale off by default).
+    expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(8)
     expect(wrapper.find('[data-testid="open-network"]').text()).toContain('端口 7890')
     await wrapper.find('[data-testid="open-network"]').trigger('click')
     await flushPromises()
@@ -927,25 +927,26 @@ describe('App', () => {
     const { wrapper } = await mountApp()
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
-    await wrapper.find('.sidebar [data-page="resources"]').trigger('click')
+    await openPage(wrapper, 'proxy-providers')
     await settle(500)
     expect(wrapper.find('[data-provider="机场订阅"]').exists()).toBe(true)
+    // Each tab lists its own kind; GEO data comes with the rule sets.
+    expect(wrapper.find('[data-provider="cn-domains"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="upgrade-geo"]').exists()).toBe(false)
+    await openPage(wrapper, 'rule-providers')
+    await settle(500)
+    expect(wrapper.find('[data-provider="机场订阅"]').exists()).toBe(false)
     expect(wrapper.find('[data-provider="cn-domains"]').text()).toContain('112,480 条规则')
     expect(wrapper.find('[data-testid="upgrade-geo"]').attributes('disabled')).toBeUndefined()
   })
 
-  it('groups the desktop sidebar into core and tools with settings pinned last', async () => {
+  it('keeps five main pages in the desktop sidebar and pins diagnostics and settings at the bottom', async () => {
     const { wrapper } = await mountApp()
-    // The groups are named for screen readers only.
-    const groups = wrapper.findAll('.sidebar [role="group"]')
-    expect(groups.map((group) => group.attributes('aria-label'))).toEqual(['核心', '工具'])
-    // Core and tools groups keep four pages each (per-app split lives inside TUN settings, not as a standalone sidebar item).
-    expect(groups.map((group) => group.findAll('[data-page]').length)).toEqual([4, 4])
-    expect(wrapper.get('.sidebar').text()).not.toMatch(/核心|工具/)
-    expect(wrapper.find('.side-foot [data-page="settings"]').exists()).toBe(true)
-    expect(wrapper.find('.nav [data-page="settings"]').exists()).toBe(false)
+    const pagesIn = (part: string) => wrapper.findAll(`.sidebar ${part} [data-page]`).map((item) => item.attributes('data-page'))
+    expect(pagesIn('.nav')).toEqual(['home', 'proxies', 'profiles', 'rules', 'activity'])
+    expect(pagesIn('.side-foot')).toEqual(['diagnostics', 'settings'])
     const order = wrapper.findAll('.sidebar [data-page]').map((item) => item.attributes('data-page'))
-    expect(order).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'settings'])
+    expect(order).toEqual(['home', 'proxies', 'profiles', 'rules', 'activity', 'diagnostics', 'settings'])
     expect(order[order.length - 1]).toBe('settings')
   })
 
@@ -958,13 +959,13 @@ describe('App', () => {
     expect(wrapper.find('.main').attributes('data-page')).toBe('settings')
     expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(false)
     const shortcuts = wrapper.findAll('.settings-root [data-tool]').map((tile) => tile.attributes('data-tool'))
-    expect(shortcuts).toEqual(['connections', 'logs', 'rules', 'resources', 'traffic-stats'])
-    await wrapper.get('[data-testid="open-tools"]').trigger('click')
+    expect(shortcuts).toEqual(['activity', 'rules', 'diagnostics'])
+    await wrapper.get('[data-tool="diagnostics"]').trigger('click')
     await flushPromises()
 
     const tools = wrapper.findAll('[data-testid="tool-grid"] [data-tool]').map((tile) => tile.attributes('data-tool'))
     expect(tools).toEqual(['dns-query', 'exit-ip', 'service-check', 'leak-test', 'bandwidth-test'])
-    await wrapper.get('[data-testid="settings-back"]').trigger('click')
+    await wrapper.get('[data-testid="page-back"]').trigger('click')
     await settle(50)
     await wrapper.find('[data-tool="rules"]').trigger('click')
     await flushPromises()
@@ -1026,7 +1027,7 @@ describe('App', () => {
     let input = await searchPalette('打开日志')
     press(input, 'Enter')
     await flushPromises()
-    expect(wrapper.find('.main').attributes('data-page')).toBe('logs')
+    expect(storeOf(wrapper).isAt('logs')).toBe(true)
 
     await openPalette()
     input = await searchPalette('Fake-IP')
@@ -1177,7 +1178,7 @@ describe('App', () => {
       const wrapper = mount(App, { props: { backend }, attachTo: document.body })
       mounted.push(wrapper)
       await settle(50)
-      await wrapper.find('.sidebar [data-page="logs"]').trigger('click')
+      await openPage(wrapper, 'logs')
       await flushPromises()
       const main = wrapper.find('.main').element as HTMLElement
       main.scrollTop = 180
@@ -1259,14 +1260,14 @@ describe('App', () => {
 
   it('closes a dialog on back and keeps the page history for the next back', async () => {
     const { wrapper } = await mountApp()
-    await wrapper.find('.sidebar [data-page="logs"]').trigger('click')
+    await openPage(wrapper, 'logs')
     await flushPromises()
     await openPalette()
     expect(document.body.querySelector('.palette')).not.toBeNull()
 
     await goBack()
     expect(document.body.querySelector('.palette')).toBeNull()
-    expect(wrapper.find('.main').attributes('data-page')).toBe('logs')
+    expect(storeOf(wrapper).isAt('logs')).toBe(true)
 
     await goBack()
     expect(wrapper.find('.main').attributes('data-page')).toBe('home')
@@ -2066,7 +2067,7 @@ describe('App', () => {
     const { wrapper } = await mountApp()
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
-    await openPage(wrapper, 'resources')
+    await openPage(wrapper, 'proxy-providers')
     await settle(400)
 
     await wrapper.find('[data-testid="open-provider-机场订阅"]').trigger('click')
@@ -2091,6 +2092,8 @@ describe('App', () => {
     bodyClick('.modal-head .icon-btn[aria-label="关闭"]')
     await flushPromises()
 
+    await openPage(wrapper, 'rule-providers')
+    await settle(400)
     await wrapper.find('[data-testid="open-provider-private"]').trigger('click')
     await settle(300)
     expect(sheet()?.querySelectorAll('.detail-rules li')).toHaveLength(6)
@@ -2331,7 +2334,7 @@ describe('App', () => {
     await settle(1500)
     await wrapper.find('.tabbar [data-page="settings"]').trigger('click')
     await flushPromises()
-    await wrapper.get('[data-tool="connections"]').trigger('click')
+    await wrapper.get('[data-tool="activity"]').trigger('click')
     await settle(1100)
 
     const card = wrapper.find('.conn')
@@ -2508,7 +2511,7 @@ describe('App', () => {
     // The empty state connects in place instead of sending the user back home.
     await first.wrapper.find('[data-testid="empty-connect"]').trigger('click')
     await settle(1500)
-    expect(first.wrapper.find('.main').attributes('data-page')).toBe('connections')
+    expect(storeOf(first.wrapper).isAt('connections')).toBe(true)
     expect(first.wrapper.find('[data-testid="connection-summary"]').text()).not.toBe('未连接')
     first.wrapper.unmount()
 
@@ -2547,7 +2550,7 @@ describe('App', () => {
     })
     const wrapper = await mountWith(demo)
     await settle(1100)
-    expect(wrapper.get('.sidebar [data-page="connections"]').text()).toBe('连接')
+    expect(wrapper.get('.sidebar [data-page="activity"]').text()).toBe('活动')
     await openPage(wrapper, 'connections')
     expect(wrapper.get('[data-testid="connection-summary"]').text()).toContain('15')
   })
@@ -2558,10 +2561,11 @@ describe('App', () => {
       applyLocale('en')
       await flushPromises()
       expect(wrapper.get('[data-testid="power"]').text()).toBe('Connect')
-      expect(wrapper.get('[data-testid="side-power"]').attributes()).toMatchObject({ 'aria-label': 'Connect', title: 'Connect' })
-      expect(wrapper.get('.sidebar [data-page="connections"]').text()).toBe('Connections')
+      expect(wrapper.get('.sidebar [data-page="activity"]').text()).toBe('Activity')
       await openPage(wrapper, 'connections')
-      expect(wrapper.get('.main h1').text()).toBe('Connections')
+      expect(wrapper.get('[data-testid="side-power"]').attributes()).toMatchObject({ 'aria-label': 'Connect', title: 'Connect' })
+      expect(wrapper.get('.main h1').text()).toBe('Activity')
+      expect(wrapper.get('.main [data-testid="page-tab-connections"]').text()).toBe('Connections')
 
       await openPalette()
       expect(paletteOption('action:connect')!.textContent).toMatch(/Connect(?!ions)/)
@@ -2580,7 +2584,7 @@ describe('App', () => {
     const { wrapper } = await mountApp()
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
-    await wrapper.find('.sidebar [data-page="rules"]').trigger('click')
+    await openPage(wrapper, 'rules')
     expect(wrapper.find('.skeleton').exists()).toBe(true)
 
     await settle(400)
@@ -2960,6 +2964,8 @@ describe('App', () => {
     expect(inline.find('.provider-actions').exists()).toBe(false)
     expect(inline.find('[data-testid="open-provider-private"]').exists()).toBe(true)
 
+    await openPage(wrapper, 'proxy-providers')
+    await settle(500)
     const action = vi.spyOn(backend, 'providerAction')
     action.mockImplementationOnce(async () => {
       await new Promise((resolve) => setTimeout(resolve, 300))
@@ -2979,14 +2985,14 @@ describe('App', () => {
 
     const issues = wrapper.get('[data-testid="provider-filter"] [data-value="failed"]')
     await issues.trigger('click')
-    // The failed update and missing GEO file count as separate problems.
-    expect(issues.text()).toContain('(2)')
+    // Only this tab's problems count; the missing GEO file belongs to the rule sets.
+    expect(issues.text()).toContain('(1)')
     await wrapper.get('[data-provider="机场订阅"] [data-testid="retry-provider"]').trigger('click')
     await settle(50)
     expect(wrapper.get('[data-provider="机场订阅"] [data-provider-state="pending"]').text()).toContain('更新中')
-    expect(issues.text()).toContain('(2)')
-    await settle(1300)
     expect(issues.text()).toContain('(1)')
+    await settle(1300)
+    expect(issues.text()).not.toContain('(')
     expect(wrapper.find('[data-provider="机场订阅"]').exists()).toBe(false)
     await wrapper.get('[data-testid="provider-filter"] [data-value="all"]').trigger('click')
     expect(wrapper.get('[data-provider="机场订阅"] [data-provider-state="success"]').text()).toContain('已更新')
@@ -2997,7 +3003,7 @@ describe('App', () => {
     const { wrapper } = await mountApp()
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
-    await openPage(wrapper, 'resources')
+    await openPage(wrapper, 'proxy-providers')
     await settle(500)
 
     await (await menuItem('page-toolbar-more', 'update-all-proxy')).trigger('click')
@@ -3029,7 +3035,7 @@ describe('App', () => {
     const wrapper = await mountWith(demo)
     await wrapper.get('[data-testid="power"]').trigger('click')
     await settle(1500)
-    await openPage(wrapper, 'resources')
+    await openPage(wrapper, 'proxy-providers')
     await settle(400)
     const row = wrapper.get('[data-provider="机场订阅"]')
     expect(row.text()).toContain('无需更新')
@@ -3046,7 +3052,7 @@ describe('App', () => {
     const { wrapper } = await mountApp()
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
-    await openPage(wrapper, 'resources')
+    await openPage(wrapper, 'proxy-providers')
     await settle(500)
 
     const row = wrapper.find('[data-provider="机场订阅"]')
@@ -3725,17 +3731,19 @@ describe('App', () => {
     await settle(1500)
     expect(store.snapshot.value.connected).toBe(true)
 
-    await openPage(wrapper, 'resources')
+    await openPage(wrapper, 'proxy-providers')
     await settle(500)
     expect(wrapper.find('[data-provider="机场订阅"]').exists()).toBe(true)
 
+    await openPage(wrapper, 'rule-providers')
+    await settle(500)
     await wrapper.find('[data-testid="open-geo-settings"]').trigger('click')
     await flushPromises()
     document.body.querySelector<HTMLElement>('[data-testid="geo-source"] [data-value="jsdelivr"]')!.click()
     await settle(400)
     expect(store.snapshot.value.connected).toBe(true)
     expect(store.snapshot.value.kernel_running).toBe(true)
-    expect(wrapper.find('[data-provider="机场订阅"]').exists()).toBe(true)
+    expect(wrapper.find('[data-provider="cn-domains"]').exists()).toBe(true)
   })
 
   it('collapses and expands the desktop sidebar and persists the state', async () => {
@@ -3771,18 +3779,18 @@ describe('App', () => {
     const { wrapper } = await mountApp({}, 1200)
     const store = storeOf(wrapper)
 
-    // Disconnected: compact status without live rate strip
-    expect(wrapper.find('[data-testid="side-status-meta"]').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="side-status"]').classes()).toContain('quiet')
-
-    // Connect and navigate off Home: sidebar status card becomes active and shows exit + takeover + live speeds
-    await wrapper.get('[data-testid="side-power"]').trigger('click')
-    await settle(1500)
+    // Home has its own connect button and status, so the card shows on every other page.
+    expect(wrapper.find('[data-testid="side-status"]').exists()).toBe(false)
     store.go('profiles')
     await flushPromises()
 
-    const statusCard = wrapper.get('[data-testid="side-status"]')
-    expect(statusCard.classes()).not.toContain('quiet')
+    // Disconnected: compact status without live rate strip
+    expect(wrapper.find('[data-testid="side-status"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="side-status-meta"]').exists()).toBe(false)
+
+    // Connected: the card shows exit + takeover + live speeds
+    await wrapper.get('[data-testid="side-power"]').trigger('click')
+    await settle(1500)
     const routeBtn = wrapper.get('[data-testid="side-status-route"]')
     expect(routeBtn.text()).toContain('规则')
     const ratesBtn = wrapper.get('[data-testid="side-status-rates"]')
@@ -3791,7 +3799,7 @@ describe('App', () => {
     // Clicking rates jumps to Connections; clicking route jumps to Proxies
     await ratesBtn.trigger('click')
     await flushPromises()
-    expect(wrapper.find('.main').attributes('data-page')).toBe('connections')
+    expect(storeOf(wrapper).isAt('connections')).toBe(true)
 
     await wrapper.get('[data-testid="side-status-route"]').trigger('click')
     await flushPromises()
@@ -3949,7 +3957,7 @@ describe('App', () => {
     expect(wrapper.find('[data-group-card="GLOBAL"]').exists()).toBe(false)
   })
 
-  it('T10: mounts TrafficStatsDialog as a single global instance from Home and Settings and resets reused DnsQueryDialog on reopen', async () => {
+  it('T10: opens one traffic stats tab from Home and Settings, comes back with Back, and resets reused DnsQueryDialog on reopen', async () => {
     const { wrapper } = await mountApp({}, 1280)
     const store = storeOf(wrapper)
 
@@ -3958,22 +3966,20 @@ describe('App', () => {
     await store.setTrafficRecording(true)
     await settle(100)
 
-    // Open from Home -> exactly one TrafficStatsDialog instance in body.
+    // Open from Home -> the Activity tab, without a dialog on top.
     const homeStatsBtn = wrapper.get('[data-testid="home-traffic-stats"]')
     ;(homeStatsBtn.element as HTMLButtonElement).focus()
     await homeStatsBtn.trigger('click')
     await vi.dynamicImportSettled()
     await settle(100)
+    expect(store.isAt('traffic')).toBe(true)
     expect(document.body.querySelectorAll('[data-testid="traffic-stats"]')).toHaveLength(1)
-    expect(document.body.querySelectorAll('.modal')).toHaveLength(1)
+    expect(document.body.querySelectorAll('.modal')).toHaveLength(0)
 
-    press(document, 'Escape')
-    await settle(50)
-    expect(document.body.querySelectorAll('[data-testid="traffic-stats"]')).toHaveLength(0)
-    expect(wrapper.find('.shell').attributes('inert')).toBeUndefined()
-    expect(document.activeElement).toBe(homeStatsBtn.element)
+    await goBack()
+    expect(store.page.value).toBe('home')
 
-    // Open from Settings -> still exactly one TrafficStatsDialog instance (no duplicate mount).
+    // Open from Settings -> the same tab, and Back returns to that settings category.
     await openPage(wrapper, 'settings')
     storeOf(wrapper).openSettings('stats')
     await settle(50)
@@ -3981,14 +3987,12 @@ describe('App', () => {
     ;(settingsStatsBtn.element as HTMLButtonElement).focus()
     await settingsStatsBtn.trigger('click')
     await settle(100)
+    expect(store.isAt('traffic')).toBe(true)
     expect(document.body.querySelectorAll('[data-testid="traffic-stats"]')).toHaveLength(1)
-    expect(document.body.querySelectorAll('.modal')).toHaveLength(1)
+    expect(document.body.querySelectorAll('.modal')).toHaveLength(0)
 
-    press(document, 'Escape')
-    await settle(50)
-    expect(document.body.querySelectorAll('[data-testid="traffic-stats"]')).toHaveLength(0)
-    expect(wrapper.find('.shell').attributes('inert')).toBeUndefined()
-    expect(document.activeElement).toBe(settingsStatsBtn.element)
+    await goBack()
+    expect([store.page.value, store.settingsTab.value]).toEqual(['settings', 'stats'])
 
     // Connect and exercise DnsQueryDialog close & reopen reset through the persistent App.vue host.
     await openPage(wrapper, 'home')
@@ -4153,7 +4157,7 @@ describe('App', () => {
     await settle(50)
     expect(document.body.querySelector('[data-testid="bandwidth-test-dialog"]')).toBeNull()
 
-    // Tray navigation to 'troubleshooting' opens TroubleshootingPanel lazily without altering nav bars.
+    // Tray navigation to 'troubleshooting' opens its place on the diagnostics page without altering nav bars.
     expect(trayHandler).not.toBeNull()
     trayHandler!('troubleshooting')
     await vi.dynamicImportSettled()
@@ -4161,6 +4165,6 @@ describe('App', () => {
     expect(document.body.querySelector('[data-testid="troubleshooting"]')).not.toBeNull()
 
     const pages = wrapper.findAll('.sidebar [data-page]').map((item) => item.attributes('data-page'))
-    expect(pages).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'diagnostics', 'settings'])
+    expect(pages).toEqual(['home', 'proxies', 'profiles', 'rules', 'activity', 'diagnostics', 'settings'])
   })
 })

@@ -144,6 +144,7 @@ import {
   smartDecisionLabel,
 } from '../lib/format'
 import { ruleKindLabel, ruleKindSearchText, rulePayloadLabel } from '../lib/clashKeywords'
+import { useTabMemory } from '../lib/navigation'
 import { useStore, type ConnectionProtocolFilter, type ConnectionRouteFilter } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
 import { useDynamicVirtualList, type DynamicHeightUpdate } from '../lib/ui/dynamicVirtual'
@@ -159,7 +160,8 @@ import {
   type VisualRuleType,
 } from '../lib/types'
 
-const props = defineProps<{ compact?: boolean }>()
+/** `embedded`: a tab of the activity page, which shows the title. */
+const props = defineProps<{ compact?: boolean; embedded?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 
@@ -570,6 +572,10 @@ const sortKey = ref<SortKey>('time')
 const sortDir = ref<'asc' | 'desc'>('desc')
 const aggSortKey = ref<AggregateSortKey>('total')
 const aggSortDir = ref<'asc' | 'desc'>('desc')
+useTabMemory('connections', {
+  tab, viewMode, routeFilter, protocolFilter, activeOnly, quickProcess, quickHost, quickNode, quickRule,
+  query, sortKey, sortDir, aggSortKey, aggSortDir,
+})
 
 const viewModeOptions = computed<{ id: ViewMode; label: string }[]>(() => [
   { id: 'details', label: tr('明细') },
@@ -2886,7 +2892,7 @@ function onMore(item: MenuItem) {
       @select="onMore"
     >
       <template #heading>
-        <LargeTitleHeader :title="tr('连接')" />
+        <LargeTitleHeader v-if="!embedded" :title="tr('连接')" />
         <template v-if="showToolbar && !compact">
           <div class="conn-scope" role="group" :aria-label="tr('连接范围')" aria-describedby="connection-summary" data-testid="connection-scope">
             <Segmented

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from './App.vue'
 import { DEMO_LONG_NAMES, createDemoBackend } from './lib/demo'
 import type { Store } from './lib/store'
+import { openPlace } from './lib/testing'
 
 // Regression coverage for docs/requirements/2026-11-08-ui-ux-polish.md (R1–R8, R10–R24).
 
@@ -31,8 +32,7 @@ function storeOf(wrapper: Wrapper) {
 }
 
 async function openPage(wrapper: Wrapper, page: string) {
-  await wrapper.find(`.sidebar [data-page="${page}"]`).trigger('click')
-  await flushPromises()
+  await openPlace(wrapper, page)
 }
 
 /** Open a ··· menu and hand back one of its entries. */
@@ -363,7 +363,8 @@ describe('UI/UX polish', () => {
     await settle(1100)
 
     const more = wrapper.get('.conn-toolbar [data-testid="page-toolbar-more"]')
-    expect(wrapper.find('.conn-toolbar .large-title-header').exists()).toBe(true)
+    // The page title and tabs belong to Activity; the toolbar carries none of its own.
+    expect(wrapper.findAll('.main h1')).toHaveLength(1)
     await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="connection-route-filter"]').text()).not.toMatch(/\d/)
@@ -438,17 +439,17 @@ describe('UI/UX polish', () => {
     press('2')
     await flushPromises()
     expect(store.page.value).toBe('proxies')
-    press('7')
+    press('5')
     await flushPromises()
-    expect(store.page.value).toBe('logs')
+    expect(store.page.value).toBe('activity')
     press(',')
     await flushPromises()
     expect(store.page.value).toBe('settings')
-    press('8')
+    press('6')
     await flushPromises()
     expect(store.page.value).toBe('diagnostics')
     // Nothing is bound past the sidebar list.
-    press('9')
+    press('7')
     await flushPromises()
     expect(store.page.value).toBe('diagnostics')
     press(',')
@@ -1298,7 +1299,7 @@ describe('UI/UX polish', () => {
       expect(jumpProvider.exists()).toBe(true)
       await jumpProvider.trigger('click')
       await settle(500)
-      expect(store.page.value).toBe('resources')
+      expect(store.isAt('resources')).toBe(true)
       expect(body().find('[data-testid="provider-detail"]').exists()).toBe(true)
       expect(body().find('.modal').text()).toContain('telegram')
       await body().find('.modal-head .icon-btn[aria-label="关闭"]').trigger('click')
@@ -1352,7 +1353,7 @@ describe('UI/UX polish', () => {
       expect(rulesetChip.exists()).toBe(true)
       await rulesetChip.trigger('click')
       await settle(500)
-      expect(store.page.value).toBe('resources')
+      expect(store.isAt('resources')).toBe(true)
       expect(body().find('[data-testid="provider-detail"]').exists()).toBe(true)
     })
 
@@ -1493,7 +1494,7 @@ describe('UI/UX polish', () => {
 
       // Global contextmenu guard blocks browser Back/Reload on non-editable elements, but spares inputs.
       const blocked = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
-      wrapper.find('.page-head h1').element.dispatchEvent(blocked)
+      wrapper.get('.main h1').element.dispatchEvent(blocked)
       expect(blocked.defaultPrevented).toBe(true)
 
       const allowed = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
@@ -1930,24 +1931,22 @@ describe('UI/UX polish', () => {
   describe('home-proxies polish: one emphasised connect and no redundant toasts', () => {
     const successToasts = (wrapper: Wrapper) => storeOf(wrapper).toasts.value.filter((item) => item.tone === 'success' && item.text === '已连接')
 
-    it('keeps the Home connect button the only primary while the sidebar power stays quiet but usable', async () => {
+    it('keeps one connect button: on Home its own, elsewhere the one in the sidebar', async () => {
       const { wrapper } = await mountApp()
       const home = wrapper.find('.page.home')
       expect(home.findAll('.btn.primary')).toHaveLength(0)
       expect(home.find('[data-testid="power"]').exists()).toBe(true)
       expect(home.findAll('[data-testid="home-group-delay"]')).toHaveLength(0)
 
-      const side = () => wrapper.get('[data-testid="side-power"]')
-      expect(side().classes()).toContain('quiet')
-      await side().trigger('click')
+      expect(wrapper.find('[data-testid="side-power"]').exists()).toBe(false)
+      await openPage(wrapper, 'proxies')
+      await wrapper.get('[data-testid="side-power"]').trigger('click')
       await settle(1500)
       expect(storeOf(wrapper).snapshot.value.connected).toBe(true)
-      expect(side().classes()).toContain('quiet')
+      await openPage(wrapper, 'home')
+      expect(wrapper.find('[data-testid="side-power"]').exists()).toBe(false)
 
-      await openPage(wrapper, 'proxies')
-      expect(side().classes()).not.toContain('quiet')
       const css = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
-      expect(css).toMatch(/\.sidebar:not\(\.collapsed\) \.side-status\.on \.side-power\.quiet:not\(:hover\)\s*\{[^}]*background:\s*var\(--control-track\)/)
       expect(css).toMatch(/\.side-status\.on \.side-status-head::before\s*\{[^}]*background:\s*var\(--good\)/)
       expect(css).toMatch(/\.side-status\.on \.side-power\s*\{[^}]*color:\s*var\(--accent-ink\)/)
     })

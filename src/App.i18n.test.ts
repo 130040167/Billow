@@ -155,34 +155,41 @@ describe('R42 language setting', () => {
       await settle(400)
       expect(document.body.querySelector('.modal')).toBeNull()
     }
+    /** Traffic stats and troubleshooting are places, not dialogs. */
+    const visit = async (label: string, target: string, open: () => void, ms = 200) => {
+      open()
+      await vi.dynamicImportSettled()
+      await settle(ms)
+      expect(store.isAt(target), label).toBe(true)
+      expect(document.body.querySelector('.modal'), label).toBeNull()
+      expectEnglish(label)
+    }
     const tools: [string, () => void][] = [
       ['speed test', () => store.openBandwidthTest()],
       ['service check', () => store.openNetworkCheck('services')],
       ['leak check', () => store.openNetworkCheck('leak')],
       ['exit IP', () => store.openExitIpSheet()],
-      ['troubleshooting', () => store.openTroubleshooting()],
       ['DNS query', () => store.openDnsQuery()],
     ]
     for (const [name, open] of tools) {
       await show(`${name}, disconnected`, open)
       await close()
     }
+    await visit('troubleshooting, disconnected', 'troubleshooting', () => store.openTroubleshooting())
 
     void store.connect()
     await settle(1500)
     await store.setTrafficInsights(true)
     for (const period of ['day', 'week', 'month']) {
-      await show(`traffic stats, ${period}`, () => store.openTrafficStats(period), 600)
-      await close()
+      await visit(`traffic stats, ${period}`, 'traffic', () => store.openTrafficStats(period), 600)
     }
-    await show('traffic stats, apps', () => store.openTrafficStats(), 600)
+    await visit('traffic stats, apps', 'traffic', () => store.openTrafficStats(), 600)
     document.body.querySelector<HTMLElement>('[data-testid="traffic-grouping"] [data-value="app"]')!.click()
     await settle(300)
     expectEnglish('traffic stats by app')
     document.body.querySelector<HTMLElement>('.traffic-stats tr[data-key] button')!.click()
     await settle(500)
     expectEnglish('traffic detail')
-    await close()
 
     await show('speed test, running', () => store.openBandwidthTest({ start: true }), 100)
     await settle(1500)
@@ -200,25 +207,29 @@ describe('R42 language setting', () => {
     await close()
     await show('exit IP, found', () => store.openExitIpSheet(), 800)
     await close()
-    await show('troubleshooting, finished', () => store.openTroubleshooting({ start: true }), 2500)
-    await close()
+    await visit('troubleshooting, finished', 'troubleshooting', () => store.openTroubleshooting({ start: true }), 2500)
     await show('DNS query, answered', () => store.openDnsQuery('example.com'))
     await click('dns-query-submit')
     expectEnglish('DNS answer')
     await close()
 
-    // Check Resources curated packs modal in English (R9)
-    store.go('resources')
-    await settle(80)
-    await settle(300)
+    // Proxy providers in Profiles, then rule sets with the curated packs modal in Rules (R9)
     const menuText = () => document.body.querySelector('[role="menu"]')!.textContent
+    store.go('proxy-providers')
+    await settle(380)
+    expectEnglish('Proxy providers tab')
     await click('page-toolbar-more', 80)
     expect(menuText()).toContain('Check all proxy providers')
-    expectEnglish('Resources ··· menu')
+    expectEnglish('Proxy providers ··· menu')
+    await click('page-toolbar-more', 80)
+    store.go('rule-providers')
+    await settle(380)
+    expectEnglish('Rule sets tab')
+    await click('page-toolbar-more', 80)
+    expectEnglish('Rule sets ··· menu')
     await click('page-toolbar-more', 80)
     await click('add-resource', 80)
-    expect(menuText()).toContain('Add proxy provider')
-    expectEnglish('Resources add menu')
+    expectEnglish('Rule sets add menu')
     await click('open-curated-packs', 80)
     await settle(80)
     expectEnglish('Curated Rule Packs modal')
@@ -244,8 +255,6 @@ describe('R42 language setting', () => {
       ['service check', () => store.openNetworkCheck('services')],
       ['leak check', () => store.openNetworkCheck('leak')],
       ['exit IP', () => store.openExitIpSheet()],
-      ['troubleshooting', () => store.openTroubleshooting({ start: true })],
-      ['traffic stats', () => store.openTrafficStats()],
     ]
     for (const [name, open] of failures) {
       open()
@@ -255,6 +264,17 @@ describe('R42 language setting', () => {
       expectEnglish(`${name}, failed`)
       document.body.querySelector<HTMLElement>('.modal-close, .modal-head .icon-btn')?.click()
       await settle(400)
+    }
+    const places: [string, () => void][] = [
+      ['troubleshooting', () => store.openTroubleshooting({ start: true })],
+      ['traffic', () => store.openTrafficStats()],
+    ]
+    for (const [target, open] of places) {
+      open()
+      await vi.dynamicImportSettled()
+      await settle(4000)
+      expect(store.isAt(target), target).toBe(true)
+      expectEnglish(`${target}, failed`)
     }
   })
 
@@ -278,9 +298,9 @@ describe('R42 language setting', () => {
     await wrapper.find('.tabbar [data-page="settings"]').trigger('click')
     await settle(60)
     expectEnglish('mobile settings root')
-    await wrapper.get('[data-testid="open-tools"]').trigger('click')
+    await wrapper.get('[data-tool="diagnostics"]').trigger('click')
     await settle(60)
-    expectEnglish('mobile settings tools sub-page')
+    expectEnglish('mobile diagnostics page')
     expect(wrapper.find('[data-testid="tool-grid"] [data-tool="dns-query"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="tool-grid"] [data-tool="exit-ip"]').exists()).toBe(true)
   })

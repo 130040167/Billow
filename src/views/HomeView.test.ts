@@ -149,7 +149,7 @@ describe('HomeView switch-gated Exit IP & Traffic Stats entries (R4, T9)', () =>
     await chartBtn.trigger('click')
     await flushPromises()
     expect(store.trafficStatsOpen.value).toBe(true)
-    store.trafficStatsOpen.value = false
+    store.go('home')
     await flushPromises()
 
     // Recording on + disconnected: topbar entry appears and opens the dialog.
@@ -1500,9 +1500,9 @@ describe('HomeView R2 upgrades: live connections, session totals, quick retest a
     expect(total.text()).toContain('512')
     expect(total.element.parentElement).toBe(connBtn.element.parentElement)
 
-    // Clicking active connections jumps straight to ConnectionsView.
+    // Clicking active connections jumps straight to the connection list.
     await connBtn.trigger('click')
-    expect(store.page.value).toBe('connections')
+    expect(store.isAt('connections')).toBe(true)
   })
 
   it('retests current exit node and individual secondary groups in place without opening NodePickerModal', async () => {

@@ -272,7 +272,7 @@
 
     --text: #f5f5f7;
     --text-2: #d2d2d7;
-    --text-3: #a4a4ab;
+    --text-3: #acacb3;
     --text-4: rgba(235, 235, 245, 0.36);
 
     --accent: #6ea8fe;
@@ -310,7 +310,7 @@
 
     --flag-edge: rgba(255, 255, 255, 0.10);
     --logo-tile: #36363b;
-    --segment-active-bg: #4a4a50;
+    --segment-active-bg: #47474d;
     --toast-bg: rgba(58, 58, 63, 0.97);
     --toast-fg: #f5f5f7;
     --toast-border: rgba(255, 255, 255, 0.12);
@@ -360,7 +360,7 @@
 
   --text: #f5f5f7;
   --text-2: #d2d2d7;
-  --text-3: #a4a4ab;
+  --text-3: #acacb3;
   --text-4: rgba(235, 235, 245, 0.36);
 
   --accent: #6ea8fe;
@@ -398,7 +398,7 @@
 
   --flag-edge: rgba(255, 255, 255, 0.10);
   --logo-tile: #36363b;
-  --segment-active-bg: #4a4a50;
+  --segment-active-bg: #47474d;
   --toast-bg: rgba(58, 58, 63, 0.97);
   --toast-fg: #f5f5f7;
   --toast-border: rgba(255, 255, 255, 0.12);

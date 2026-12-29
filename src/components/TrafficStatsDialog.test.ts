@@ -598,7 +598,7 @@ describe('TrafficStatsDialog browsing and drill-down (R1-R3)', () => {
     const store = createStore(backend)
     store.app.value = await backend.appInfo()
     const close = vi.fn(() => {
-      store.trafficStatsOpen.value = false
+      if (store.trafficStatsOpen.value) store.go('home')
     })
     store.openTrafficStats()
     const Harness = defineComponent({
@@ -772,7 +772,7 @@ describe('TrafficStatsDialog browsing and drill-down (R1-R3)', () => {
     await choose('traffic-range', 'week')
     await choose('traffic-grouping', 'node')
     await click('traffic-prev')
-    store.trafficStatsOpen.value = false
+    store.go('home')
     await flushPromises()
     store.openTrafficStats()
     await flushPromises()

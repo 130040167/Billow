@@ -9,6 +9,7 @@ import { entryById } from '../lib/settings/catalog'
 import { createStore, STORE } from '../lib/store'
 import { holdState } from '../lib/testing'
 import { WEB_SESSION } from '../lib/webSession'
+import DiagnosticsView from './DiagnosticsView.vue'
 import SettingsView from './SettingsView.vue'
 
 afterEach(() => {
@@ -217,7 +218,7 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('drills into single-title Diagnostics from mobile settings root and keeps search accessible on sub-pages', async () => {
+  it('opens Activity, Rules and Diagnostics from the mobile settings root and keeps search accessible on sub-pages', async () => {
     const backend = createDemoBackend()
     const store = createStore(backend)
     const wrapper = mount(SettingsView, {
@@ -229,34 +230,18 @@ describe('SettingsView & panes (T7)', () => {
       store.start()
       await flushPromises()
 
-      // Settings root removes the top segmented hub switch and shows a Diagnostics entry.
+      // Settings root removes the top segmented hub switch and shows the pages without a tab bar item.
       expect(wrapper.find('[data-testid="settings-overview"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="settings-tool-grid"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="settings-hub-switch"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(false)
-      expect(wrapper.find('[data-testid="open-tools"]').exists()).toBe(true)
-
-      await wrapper.get('[data-testid="open-tools"]').trigger('click')
-      await flushPromises()
-      expect(wrapper.findAll('.settings-phone h1')).toHaveLength(1)
-      expect(wrapper.get('.settings-subhead h1').text()).toBe('诊断工具')
-      expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(true)
-      const grid = wrapper.get('[data-testid="tool-grid"]')
-      expect(grid.find('.icon-pill').exists()).toBe(false)
-      expect(grid.findAll('button.srow-nav .srow-chevron')).toHaveLength(6)
-
-      await wrapper.get('[data-testid="tool-dns-query"]').trigger('click')
-      expect(store.dnsQueryOpen.value).toBe(true)
-      store.dnsQueryOpen.value = false
-
-      // Return to Settings root via subpage back button; traffic stats opens from there.
-      expect(wrapper.find('[data-testid="tool-traffic-stats"]').exists()).toBe(false)
-      await wrapper.get('[data-testid="settings-back"]').trigger('click')
-      await flushPromises()
-      expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(false)
-      await wrapper.get('[data-testid="tool-traffic-stats"]').trigger('click')
-      expect(store.trafficStatsOpen.value).toBe(true)
-      store.trafficStatsOpen.value = false
+      expect(wrapper.findAll('[data-tool]').map((item) => item.text())).toEqual(['活动', '规则', '诊断'])
+      for (const page of ['activity', 'rules', 'diagnostics']) {
+        await wrapper.get(`[data-tool="${page}"]`).trigger('click')
+        expect(store.page.value).toBe(page)
+        store.go('settings')
+        await flushPromises()
+      }
 
       // Drill into a sub-page and search from the sub-page header.
       await wrapper.get('[data-testid="open-network"]').trigger('click')
@@ -992,10 +977,15 @@ describe('SettingsView & panes (T7)', () => {
       deskStore.stop()
     }
 
-    // Mobile SettingsView -> Tools sub-page: tool-exit-ip opens the in-place sheet (offline hint, or one manual exitIp when connected) without leaving the page; AboutPane hides open-data-dir on mobile.
+    // Mobile Diagnostics: tool-exit-ip opens the in-place sheet (offline hint, or one manual exitIp when connected) without leaving the page; AboutPane hides open-data-dir on mobile.
     const mobileBackend = createDemoBackend({ platform: 'android', statistics: false })
     const exitIpSpy = vi.spyOn(mobileBackend, 'exitIp')
     const mobileStore = createStore(mobileBackend)
+    const mobileTools = mount(DiagnosticsView, {
+      attachTo: document.body,
+      props: { compact: true },
+      global: { provide: { [STORE]: mobileStore } },
+    })
     const mobileWrapper = mount(SettingsView, {
       attachTo: document.body,
       props: { compact: true },
@@ -1004,11 +994,9 @@ describe('SettingsView & panes (T7)', () => {
     try {
       mobileStore.start()
       await flushPromises()
-      await mobileWrapper.get('[data-testid="open-tools"]').trigger('click')
-      await flushPromises()
       // Disconnected: the exit-ip tool opens the in-place sheet (which explains it needs a connection) and does not query.
       const pageBefore = mobileStore.page.value
-      await mobileWrapper.get('[data-testid="tool-exit-ip"]').trigger('click')
+      await mobileTools.get('[data-testid="tool-exit-ip"]').trigger('click')
       await flushPromises()
       expect(exitIpSpy).not.toHaveBeenCalled()
       expect(mobileStore.exitIpSheetOpen.value).toBe(true)
@@ -1018,7 +1006,7 @@ describe('SettingsView & panes (T7)', () => {
       // Connected with auto_exit_ip off: the tool opens the sheet in place and triggers one manual query.
       await mobileStore.connect()
       await flushPromises()
-      await mobileWrapper.get('[data-testid="tool-exit-ip"]').trigger('click')
+      await mobileTools.get('[data-testid="tool-exit-ip"]').trigger('click')
       await vi.waitFor(() => {
         expect(exitIpSpy).toHaveBeenCalledTimes(1)
         expect(mobileStore.exitIpManual.value).toBe(true)
@@ -1026,17 +1014,15 @@ describe('SettingsView & panes (T7)', () => {
       })
       expect(mobileStore.exitIpSheetOpen.value).toBe(true)
       expect(mobileStore.page.value).toBe(pageBefore)
-      expect(mobileStore.settingsTab.value).toBe('tools')
 
       // AboutPane on Android shows copy-data-dir without desktop open-data-dir.
-      await mobileWrapper.get('[data-testid="settings-back"]').trigger('click')
-      await flushPromises()
       await mobileWrapper.get('[data-testid="open-about"]').trigger('click')
       await flushPromises()
       expect(mobileWrapper.find('[data-testid="open-data-dir"]').exists()).toBe(false)
       expect(mobileWrapper.find('[data-testid="copy-data-dir"]').exists()).toBe(true)
     } finally {
       mobileWrapper.unmount()
+      mobileTools.unmount()
       mobileStore.stop()
     }
   })
@@ -1208,7 +1194,7 @@ describe('SettingsView & panes (T7)', () => {
       const groups = androidWrapper.findAll('section.sgroup[data-group]')
       expect(groups.map((group) => group.attributes('data-group'))).toEqual(['tools', 'connection', 'app', 'system'])
       expect(groups.map((group) => group.findAll('[data-testid^="open-"]').map((row) => row.attributes('data-testid')))).toEqual([
-        ['open-tools'],
+        [],
         ['open-network', 'open-nodes', 'open-apps'],
         ['open-general', 'open-appearance'],
         ['open-kernel', 'open-backup', 'open-about'],
@@ -1441,7 +1427,7 @@ describe('SettingsView & panes (T7)', () => {
       // Identify the running engine without repeating app and preference defaults.
       expect(wrapper.get('[data-testid="open-kernel"] .srow-value').text()).toContain('Mihomo')
       expect(wrapper.get('[data-testid="open-network"] .srow-value').text()).toBe('端口 7890')
-      for (const id of ['general', 'nodes', 'appearance', 'backup', 'tools']) {
+      for (const id of ['general', 'nodes', 'appearance', 'backup']) {
         const row = wrapper.get('[data-testid="open-' + id + '"]')
         expect(row.find('.srow-value').exists(), id).toBe(false)
         expect(row.get('.cat-icon svg').attributes('aria-hidden'), id).toBe('true')
@@ -1451,29 +1437,23 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.get('[data-testid="open-about"] .srow-value').text()).toContain('更新')
       store.appUpdate.offer.value = null
 
-      // Tool pages and traffic stats are one tap away on the root.
+      // The pages without a tab bar item are one tap away on the root.
       const rootTools = wrapper.findAll('.settings-root [data-tool]')
-      expect(rootTools.map((row) => row.attributes('data-tool'))).toEqual(['connections', 'logs', 'rules', 'resources', 'traffic-stats'])
-      for (const page of ['connections', 'logs', 'rules', 'resources']) {
+      expect(rootTools.map((row) => row.attributes('data-tool'))).toEqual(['activity', 'rules', 'diagnostics'])
+      for (const page of ['activity', 'rules', 'diagnostics']) {
         await wrapper.get(`[data-tool="${page}"]`).trigger('click')
         expect(store.page.value).toBe(page)
         store.go('settings')
       }
-      await wrapper.get('[data-tool="traffic-stats"]').trigger('click')
-      expect(store.trafficStatsOpen.value).toBe(true)
-      store.trafficStatsOpen.value = false
 
       // Diagnostics lists on-demand checks only and says once that they need a connection.
-      await wrapper.get('[data-testid="open-tools"]').trigger('click')
-      await flushPromises()
-      expect(wrapper.findAll('.settings-phone h1')).toHaveLength(1)
-      expect(wrapper.get('.settings-subhead h1').text()).toBe('诊断工具')
-      const grid = wrapper.get('[data-testid="tool-grid"]')
+      const tools = mount(DiagnosticsView, { attachTo: document.body, props: { compact: true }, global: { provide: { [STORE]: store } } })
+      expect(tools.findAll('h1').map((title) => title.text())).toEqual(['诊断'])
+      const grid = tools.get('[data-testid="tool-grid"]')
       expect(grid.findAll('[data-tool]').map((row) => row.attributes('data-tool'))).toEqual([
         'dns-query', 'exit-ip', 'service-check', 'leak-test', 'bandwidth-test',
       ])
       expect(grid.find('[data-tool="apps"]').exists()).toBe(false)
-      expect(grid.find('[data-testid="tool-troubleshoot"]').exists()).toBe(true)
       expect(grid.findAll('[data-testid="tools-offline"]')).toHaveLength(1)
       expect(grid.text()).not.toContain('连接后可用')
       expect(grid.text().match(/连接后/g)).toHaveLength(1)
@@ -1490,10 +1470,7 @@ describe('SettingsView & panes (T7)', () => {
       expect(store.page.value).toBe(pageBefore)
       store.closeExitIpSheet()
 
-      // Return to Settings root via subpage back button.
-      await wrapper.get('[data-testid="settings-back"]').trigger('click')
-      await flushPromises()
-      expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(false)
+      tools.unmount()
 
       // Search from the root reaches a row on a sub page and highlights it (merged appearance stack).
       await wrapper.get('[data-testid="settings-search"]').setValue('配色')

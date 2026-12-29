@@ -12,7 +12,7 @@ import type { KernelEngine } from '../types'
  * stay accepted and resolve to their owning category.
  */
 
-export type CategoryId = Exclude<SettingsTab, 'home' | 'tools'>
+export type CategoryId = Exclude<SettingsTab, 'home'>
 /** Groups on the phone root list and the desktop source list. */
 export type CategoryGroup = 'connection' | 'app' | 'system'
 
@@ -197,7 +197,7 @@ export function visiblePanes(category: SettingsCategory, ctx: PlatformContext): 
 
 /** The page that shows a tab. Pane ids (`tun`) and legacy names (`behavior`) resolve to their page. */
 export function categoryOf(tab: SettingsTab): SettingsCategory {
-  if (tab === 'home' || tab === 'tools') return SETTINGS_CATEGORIES[0]!
+  if (tab === 'home') return SETTINGS_CATEGORIES[0]!
   const resolved = SETTINGS_TAB_ALIASES[tab] ?? tab
   return (
     SETTINGS_CATEGORIES.find((category) => category.id === resolved || category.panes.includes(resolved)) ?? SETTINGS_CATEGORIES[0]!

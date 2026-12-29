@@ -581,6 +581,20 @@ pub fn resolve_entry(value: &str) -> &'static str {
     }
 }
 
+/// The page a released window starts on when the tray asks for `target`.
+///
+/// Troubleshooting is a tool, not a page to return to later: the value only has
+/// to reach the window that is about to open, and reading a stored state turns it
+/// back into Home.
+#[cfg_attr(mobile, allow(dead_code))]
+pub fn released_entry(target: &str) -> &'static str {
+    match target {
+        "add-profile" => "profiles",
+        "troubleshooting" => "diagnostics",
+        other => resolve_entry(other),
+    }
+}
+
 /// Closing the window frees the webview only when the window would otherwise
 /// stay in the tray (R44). With "stay in tray" off the option is hidden in the
 /// settings and must not change what closing does.
@@ -758,6 +772,19 @@ mod tests {
         assert_eq!(resolve_language("en"), "en");
         assert_eq!(resolve_language("zh-TW"), "system");
         assert_eq!(resolve_language("en-US"), "system");
+    }
+
+    #[test]
+    fn a_released_window_starts_where_the_tray_points() {
+        assert_eq!(released_entry("troubleshooting"), "diagnostics");
+        assert_eq!(released_entry("add-profile"), "profiles");
+        // The page itself maps the former page names to its tabs.
+        for target in ["connections", "logs", "rules", "settings"] {
+            assert_eq!(released_entry(target), target);
+        }
+        assert_eq!(released_entry("unknown"), "home");
+        // Diagnostics is never a stored entry of its own.
+        assert_eq!(resolve_entry(released_entry("troubleshooting")), "home");
     }
 
     #[test]

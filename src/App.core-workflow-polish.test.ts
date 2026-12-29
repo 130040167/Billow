@@ -957,10 +957,14 @@ describe('Core workflow polish (R5–R6)', () => {
       expect(wrapper.find('[data-testid="sidebar-theme-toggle"]').exists()).toBe(false)
 
       // The status card shows state and profile when disconnected, and adds exit, mode/takeover, and live rates once connected (R2).
+      // Home shows all of this itself, so the card belongs to the other pages.
       const status = () => wrapper.get('[data-testid="side-status"]')
       const profile = store.current.value!.name
+      await openPage(wrapper, 'proxies')
       expect(status().text()).toBe(`未连接${profile}`)
+      await openPage(wrapper, 'home')
       await connect(wrapper)
+      await openPage(wrapper, 'proxies')
       expect(status().text()).toContain('已连接')
       expect(status().text()).toContain(profile)
       expect(wrapper.get('[data-testid="side-status-route"]').text()).toContain('规则')

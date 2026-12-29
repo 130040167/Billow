@@ -92,7 +92,7 @@ describe('phone layout', () => {
     await flushPromises()
     await back()
     expect(store.adding.value).toBe(false)
-    expect(store.page.value).toBe('resources')
+    expect(store.isAt('resources')).toBe(true)
     await back()
     expect(store.page.value).toBe(buttonDestination)
 
@@ -254,7 +254,7 @@ describe('phone layout', () => {
     // The root keeps the port visible and omits defaults and static descriptions.
     expect(wrapper.find('[data-testid="open-network"] .srow-value').text()).toBe('端口 7890')
     expect(wrapper.find('[data-testid="open-general"] .srow-value').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="open-tools"]').text()).toBe('诊断工具')
+    expect(wrapper.get('[data-tool="diagnostics"]').text()).toBe('诊断')
     expect(wrapper.findAll('.page.settings > section.card')).toHaveLength(0)
 
     await wrapper.find('[data-testid="open-nodes"]').trigger('click')
@@ -728,7 +728,7 @@ describe('phone layout', () => {
     }
   })
 
-  it.each([{ os: 'ios' }, { platform: 'android' as const }])('keeps Tools and its single entry after rotation on %o', async (options) => {
+  it.each([{ os: 'ios' }, { platform: 'android' as const }])('keeps Diagnostics and its single entry after rotation on %o', async (options) => {
     vi.useFakeTimers()
     const original = [window.innerWidth, window.innerHeight]
     try {
@@ -739,7 +739,7 @@ describe('phone layout', () => {
       await settle(50)
       storeOf(wrapper).go('settings')
       await flushPromises()
-      await wrapper.get('[data-testid="open-tools"]').trigger('click')
+      await wrapper.get('[data-tool="diagnostics"]').trigger('click')
       expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(true)
       window.innerWidth = 844
       window.innerHeight = 390
@@ -747,10 +747,10 @@ describe('phone layout', () => {
       await flushPromises()
       expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(true)
       expect(wrapper.findAll('.tabbar .tab')).toHaveLength(4)
-      await wrapper.get('[data-testid="settings-back"]').trigger('click')
+      await wrapper.get('[data-testid="page-back"]').trigger('click')
       await settle(50)
-      expect(wrapper.findAll('[data-testid="open-tools"]')).toHaveLength(1)
-      await wrapper.get('[data-testid="open-tools"]').trigger('click')
+      expect(wrapper.findAll('[data-tool="diagnostics"]')).toHaveLength(1)
+      await wrapper.get('[data-tool="diagnostics"]').trigger('click')
       expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(true)
     } finally {
       window.innerWidth = original[0]
@@ -1049,7 +1049,7 @@ describe('phone layout', () => {
 
     store.go('settings')
     await flushPromises()
-    await wrapper.get('[data-testid="open-tools"]').trigger('click')
+    await wrapper.get('[data-tool="diagnostics"]').trigger('click')
     await flushPromises()
 
     // Mobile tool grid opens DNS query dialog while keeping [data-toast-layer] non-inert.
@@ -1065,10 +1065,12 @@ describe('phone layout', () => {
     await flushPromises()
     expect(body().find('[data-testid="dns-query-form"]').exists()).toBe(false)
 
-    // Traffic stats opens from the settings root.
-    await wrapper.get('[data-testid="settings-back"]').trigger('click')
+    // Traffic stats is a tab of Activity, one tap from the settings root.
+    await wrapper.get('[data-testid="page-back"]').trigger('click')
     await settle(50)
-    await wrapper.get('.settings-root [data-tool="traffic-stats"]').trigger('click')
+    await wrapper.get('.settings-root [data-tool="activity"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="page-tab-traffic"]').trigger('click')
     await vi.dynamicImportSettled()
     await flushPromises()
     expect(body().find('[data-testid="traffic-stats"]').exists()).toBe(true)
@@ -1080,11 +1082,10 @@ describe('phone layout', () => {
     store.go('connections')
     await settle(60)
 
-    expect(wrapper.get('.back-bar-title').text()).toBe('连接')
+    expect(wrapper.get('.back-bar-title').text()).toBe('活动')
     expect(wrapper.find('#mobile-back-actions').exists()).toBe(true)
-    const header = wrapper.get('.large-title-header')
-    expect(header.classes()).toContain('is-compact-bar')
-    expect(header.get('h1').classes()).toContain('sr-only')
+    expect(wrapper.findAll('.main h1')).toHaveLength(1)
+    expect(wrapper.get('.main h1').classes()).toContain('sr-only')
   })
 
   it('renders ChainPath expanded detail as a teleported floating step list with non-wrapping role badges', async () => {
@@ -1163,18 +1164,18 @@ describe('phone settings back path (R2)', () => {
     const store = storeOf(wrapper)
     const back = async () => {
       if (press) press()
-      else await wrapper.get('[data-testid="settings-back"]').trigger('click')
+      else await wrapper.get('[data-testid="settings-back"], [data-testid="page-back"]').trigger('click')
       await settle(50)
     }
     await wrapper.get('.tab[data-page="settings"]').trigger('click')
     await flushPromises()
-    await wrapper.get('[data-testid="open-tools"]').trigger('click')
+    await wrapper.get('[data-tool="diagnostics"]').trigger('click')
     await flushPromises()
     store.openSettings('kernel', 'log-level')
     await settle(50)
     expect(store.settingsTab.value).toBe('kernel')
     await back()
-    expect([store.page.value, store.settingsTab.value]).toEqual(['settings', 'tools'])
+    expect(store.page.value).toBe('diagnostics')
     await back()
     expect([store.page.value, store.settingsTab.value]).toEqual(['settings', 'home'])
   })

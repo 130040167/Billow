@@ -32,6 +32,9 @@ describe('ListRow', () => {
     expect(wrapper.classes()).toContain('selected')
     expect(wrapper.get('button').attributes('aria-current')).toBe('true')
     expect(wrapper.find('.list-row-check').exists()).toBe(true)
+    // The hover fill has to lose against the tint of the current choice.
+    const css = readFileSync(resolve(process.cwd(), 'src/styles/components.css'), 'utf8')
+    expect(css).toMatch(/\.list-row\.selected:has\(> button\.list-row-hit:is\(:hover, :active\):not\(:disabled\)\) \{\s*background: var\(--accent-soft\)/)
   })
 
   it('does nothing while disabled', async () => {

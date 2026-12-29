@@ -78,17 +78,17 @@ describe('CommandPalette', () => {
     desktop.wrapper.unmount()
   })
 
-  it('lists Diagnostics with its shortcut beside the sidebar, never in the phone layout', async () => {
+  it('lists Diagnostics on every form, with its shortcut beside the sidebar', async () => {
     const desktop = mountPalette({ platform: 'desktop' })
     await settle()
     expect(option('page:diagnostics')?.textContent).toContain('诊断')
-    expect(option('page:diagnostics')?.textContent).toContain(shortcutKeyLabel('mod+8'))
+    expect(option('page:diagnostics')?.textContent).toContain(shortcutKeyLabel('mod+6'))
     desktop.wrapper.unmount()
 
     for (const platform of ['android', 'ios', 'desktop']) {
       const phone = mountPalette({ platform, compact: true })
       await settle()
-      expect(option('page:diagnostics')).toBeNull()
+      expect(option('page:diagnostics')).not.toBeNull()
       expect(option('page:logs')).not.toBeNull()
       phone.wrapper.unmount()
     }
@@ -855,14 +855,13 @@ describe('App command palette Ctrl+K toggle', () => {
       await run('troubleshooting')
       expect(find('troubleshooting')).not.toBeNull()
       expect(dns).toHaveBeenCalledTimes(1)
-      await escape()
+      expect(wrapper.find('.sidebar [data-page="diagnostics"].active').exists()).toBe(true)
 
       await run('traffic-week')
       expect(find('traffic-period-title')!.textContent).toBe('本周')
-      await escape()
+      expect(wrapper.find('.sidebar [data-page="activity"].active').exists()).toBe(true)
       await run('traffic-month')
       expect(find('traffic-period-title')!.textContent).toBe('本月')
-      await escape()
       await run('traffic-day')
       expect(find('traffic-period-title')!.textContent).toBe('今天')
     } finally {
@@ -871,7 +870,7 @@ describe('App command palette Ctrl+K toggle', () => {
     }
   })
 
-  it('opens TrafficStatsDialog directly and runs on-demand Exit IP lookup from the command palette', async () => {
+  it('opens 活动 · 流量统计 and runs on-demand Exit IP lookup from the command palette', async () => {
     vi.useFakeTimers()
     const backend = createDemoBackend({ statistics: false })
     const exitSpy = vi.spyOn(backend, 'exitIp')
@@ -880,7 +879,7 @@ describe('App command palette Ctrl+K toggle', () => {
       await vi.advanceTimersByTimeAsync(100)
       await settle()
 
-      // Open palette and trigger traffic-stats -> opens TrafficStatsDialog without navigating to settings.
+      // Open palette and trigger traffic-stats -> the traffic tab of the activity page.
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))
       await settle()
       option('action:traffic-stats')?.click()
@@ -888,10 +887,11 @@ describe('App command palette Ctrl+K toggle', () => {
       await vi.dynamicImportSettled()
       await settle()
       expect(document.body.querySelector('[data-testid="traffic-stats"]')).not.toBeNull()
-      expect(wrapper.find('[data-page="home"].active').exists()).toBe(true)
+      expect(wrapper.find('.sidebar [data-page="activity"].active').exists()).toBe(true)
+      expect(wrapper.get('[data-testid="page-tab-traffic"]').attributes('aria-selected')).toBe('true')
 
-      // Close TrafficStatsDialog, connect with auto_exit_ip off, switch to profiles, then trigger query-exit-ip.
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      // Back home, connect with auto_exit_ip off, switch to profiles, then trigger query-exit-ip.
+      await wrapper.find('.sidebar [data-page="home"]').trigger('click')
       await settle()
       expect(document.body.querySelector('[data-testid="traffic-stats"]')).toBeNull()
 

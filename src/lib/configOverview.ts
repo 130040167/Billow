@@ -1,5 +1,6 @@
 import { tr } from './i18n'
-import type { PageId, SettingsTab } from './store'
+import type { LegacyTarget, PageId } from './navigation'
+import type { SettingsTab } from './store'
 import { groupTypeLabel } from './format'
 import { matchesTokens, splitQueryTokens } from './search'
 import type { ConfigOverview } from './types'
@@ -15,7 +16,7 @@ import type { ConfigOverview } from './types'
 export type OverviewSource = 'billow' | 'override' | 'profile' | 'default'
 
 export interface OverviewTarget {
-  page: PageId
+  page: PageId | LegacyTarget
   tab?: SettingsTab
   /** Row to scroll to and highlight (`data-setting` id). */
   focus?: string
@@ -57,7 +58,9 @@ const KERNEL: OverviewTarget = { page: 'settings', tab: 'kernel' }
 const at = (tab: SettingsTab, focus?: string): OverviewTarget => ({ page: 'settings', tab, focus })
 const DNS: OverviewTarget = { page: 'settings', tab: 'dns' }
 const TUN: OverviewTarget = { page: 'settings', tab: 'tun' }
-const RESOURCES: OverviewTarget = { page: 'resources' }
+const PROXY_SETS: OverviewTarget = { page: 'proxy-providers' }
+/** Rule sets share their tab with the GEO databases. */
+const RULE_SETS: OverviewTarget = { page: 'rule-providers' }
 
 const ENUMS: Record<string, string> = {
   rule: tr('规则'),
@@ -225,11 +228,11 @@ const SECTIONS: { id: string; title: string; fields: Field[]; desktopOnly?: bool
       { path: 'sniffer.force-domain', get label() { return tr('强制嗅探域名') }, to: at('dns', 'sniffer-options') },
       { path: 'sniffer.skip-domain', get label() { return tr('跳过嗅探域名') }, to: at('dns', 'sniffer-options') },
       { path: 'sniffer.override-destination', get label() { return tr('嗅探结果覆盖目标') }, to: at('dns', 'sniffer-options') },
-      { path: 'geodata-mode', get label() { return tr('GeoIP 格式') }, format: geodata, fallback: 'mmdb', to: RESOURCES },
-      { path: 'geodata-loader', get label() { return tr('GEO 加载方式') }, format: loader, get fallback() { return tr('低内存') }, to: RESOURCES },
-      { path: 'geo-auto-update', get label() { return tr('自动更新 GEO') }, to: RESOURCES },
-      { path: 'geo-update-interval', get label() { return tr('GEO 更新间隔') }, format: hours, to: RESOURCES },
-      { path: 'geox-url', get label() { return tr('GEO 下载地址') }, format: entries, to: RESOURCES },
+      { path: 'geodata-mode', get label() { return tr('GeoIP 格式') }, format: geodata, fallback: 'mmdb', to: RULE_SETS },
+      { path: 'geodata-loader', get label() { return tr('GEO 加载方式') }, format: loader, get fallback() { return tr('低内存') }, to: RULE_SETS },
+      { path: 'geo-auto-update', get label() { return tr('自动更新 GEO') }, to: RULE_SETS },
+      { path: 'geo-update-interval', get label() { return tr('GEO 更新间隔') }, format: hours, to: RULE_SETS },
+      { path: 'geox-url', get label() { return tr('GEO 下载地址') }, format: entries, to: RULE_SETS },
     ],
   },
   {
@@ -337,9 +340,9 @@ export function buildOverview(data: ConfigOverview, options: { android?: boolean
       const counted = [
         countRow(data, 'proxies', tr('节点'), { page: 'proxies' }),
         countRow(data, 'proxy-groups', tr('代理组'), { page: 'proxies' }, groupDetail(data.group_types)),
-        countRow(data, 'proxy-providers', tr('代理集'), RESOURCES),
+        countRow(data, 'proxy-providers', tr('代理集'), PROXY_SETS),
         countRow(data, 'rules', tr('规则'), { page: 'rules' }),
-        countRow(data, 'rule-providers', tr('规则集'), RESOURCES),
+        countRow(data, 'rule-providers', tr('规则集'), RULE_SETS),
       ].filter((row): row is OverviewRow => row !== null)
       rows.splice(1, 0, ...counted)
     }

@@ -64,6 +64,7 @@ const SCREENS = [
   'logs',
   'rules',
   'resources',
+  'proxy-providers',
   'settings',
   'settings-sub',
   'tools',
@@ -347,7 +348,6 @@ async function settle(page, ms = 450) {
 async function resetOverlays(page) {
   await withStore(page, (store) => {
     store.exitIpSheetOpen.value = false
-    store.trafficStatsOpen.value = false
     store.dnsQueryOpen.value = false
     store.closeNetworkCheck()
     store.settingsTab.value = 'home'
@@ -482,23 +482,15 @@ async function isWideShell(page) {
   return page.evaluate(() => !document.querySelector('.shell.compact'))
 }
 
+/** A page, or one of the names the store maps to a page and tab (`connections`, `rule-providers`, …). */
 async function goToolPage(page, variant, target) {
-  const wide = await isWideShell(page)
-  await withStore(
-    page,
-    (store, { desktop, next }) => {
-      if (!desktop) store.settingsTab.value = 'tools'
-      store.go(next)
-    },
-    { desktop: wide, next: target },
-  )
+  await withStore(page, (store, next) => store.go(next), target)
   await settle(page, 600)
 }
 
-/** Diagnostics: its own page on wide/desktop & landscape tablet shells, Settings → 诊断工具 on compact phones. */
+/** Diagnostics is one page on every form; phones reach it from the top of Settings. */
 async function openTools(page) {
-  const wide = await isWideShell(page)
-  await withStore(page, (store, desktop) => (desktop ? store.go('diagnostics') : store.openSettings('tools')), wide)
+  await withStore(page, (store) => store.go('diagnostics'))
   await page.waitForSelector('[data-testid="tool-grid"]', { timeout: 5000 })
 }
 
@@ -511,7 +503,8 @@ const SCREEN_ACTIONS = {
   rules: (page, variant) => goToolPage(page, variant, 'rules'),
   settings: (page) => withStore(page, (store) => store.openSettings('home')),
   'settings-sub': (page) => withStore(page, (store) => store.openSettings('network')),
-  resources: (page, variant) => goToolPage(page, variant, 'resources'),
+  resources: (page, variant) => goToolPage(page, variant, 'rule-providers'),
+  'proxy-providers': (page, variant) => goToolPage(page, variant, 'proxy-providers'),
   tools: openTools,
   'network-check': async (page) => {
     await withStore(page, (store) => store.go('home'))
@@ -519,7 +512,6 @@ const SCREEN_ACTIONS = {
     await settle(page, 900)
   },
   'traffic-stats': async (page) => {
-    await withStore(page, (store) => store.go('home'))
     await withStore(page, (store) => store.openTrafficStats())
     await settle(page, 600)
   },
@@ -595,7 +587,7 @@ const SCREEN_ACTIONS = {
     await openByClick(page, '[data-testid="page-toolbar-more"]', '.menu')
   },
   'resources-menu': async (page, variant) => {
-    await goToolPage(page, variant, 'resources')
+    await goToolPage(page, variant, 'rule-providers')
     await openByClick(page, '[data-testid="page-toolbar-more"]', '.menu')
   },
   'node-detail': async (page) => {
@@ -838,10 +830,10 @@ async function openTraffic(page, period, grouping) {
   await settle(page, 400)
 }
 
-/** Clicks the fully visible row nearest to the middle of the dialog; returns its key. */
+/** Clicks the fully visible row nearest to the middle of the page; returns its key. */
 function openMiddleRow(page) {
   return page.evaluate(() => {
-    const body = document.querySelector('.modal-body').getBoundingClientRect()
+    const body = document.querySelector('.main').getBoundingClientRect()
     const level = [...document.querySelectorAll('[data-level]')].at(-1)
     const middle = body.top + body.height / 2
     const row = [...level.querySelectorAll('tr[data-key].openable')]
@@ -857,7 +849,7 @@ function openMiddleRow(page) {
 async function checkTrafficReturn(page) {
   const found = []
   const state = () => page.evaluate(() => ({
-    top: document.querySelector('.modal-body').scrollTop,
+    top: document.querySelector('.main').scrollTop,
     focus: document.activeElement?.closest('tr')?.dataset.key ?? null,
     open: document.querySelectorAll('[data-testid="traffic-detail"]').length,
   }))
@@ -865,11 +857,11 @@ async function checkTrafficReturn(page) {
     await press(page, 'traffic-grouping', grouping)
     await press(page, 'traffic-show-all')
     const max = await page.evaluate(() => {
-      const body = document.querySelector('.modal-body')
+      const body = document.querySelector('.main')
       return body.scrollHeight - body.clientHeight
     })
     for (const [index, share] of [0.25, 0.5, 0.8, 1].entries()) {
-      await page.evaluate((top) => { document.querySelector('.modal-body').scrollTop = top }, Math.round(max * share))
+      await page.evaluate((top) => { document.querySelector('.main').scrollTop = top }, Math.round(max * share))
       await settle(page, 200)
       const before = await state()
       const key = await openMiddleRow(page)

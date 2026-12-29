@@ -69,11 +69,13 @@ describe('settings catalog', () => {
 describe('settings page', () => {
   it('uses single-color icons for desktop navigation and power while retaining accessible labels', async () => {
     const { wrapper } = await mountApp()
-    // 9 desktop sidebar entries: 4 core + 4 tools + settings.
-    expect(wrapper.findAll('.sidebar .nav-item .nav-icon')).toHaveLength(9)
+    // Five main pages, then diagnostics and settings.
+    expect(wrapper.findAll('.sidebar .nav-item .nav-icon')).toHaveLength(7)
     expect(wrapper.get('.sidebar [aria-current="page"]').text()).toContain('首页')
-    expect(wrapper.get('[data-testid="side-power"]').attributes('aria-label')).toBe('连接')
-    for (const action of ['side-power', 'power']) {
+    for (const [page, action] of [['home', 'power'], ['proxies', 'side-power']] as const) {
+      storeOf(wrapper).go(page)
+      await flushPromises()
+      if (action === 'side-power') expect(wrapper.get(`[data-testid="${action}"]`).attributes('aria-label')).toBe('连接')
       const icon = wrapper.get(`[data-testid="${action}"] .icon`)
       expect(icon.attributes('aria-hidden')).toBe('true')
       expect(icon.attributes('stroke')).toBe('currentColor')
@@ -89,7 +91,7 @@ describe('settings page', () => {
     store.go('settings')
     await flushPromises()
     expect(wrapper.find('[data-testid="open-apps"]').exists()).toBe(false)
-    expect(wrapper.get('[data-tool="connections"]').text()).toBe('连接')
+    expect(wrapper.get('[data-tool="activity"]').text()).toBe('活动')
     // R7 gives About its own independent root entry instead of nesting under Backup.
     await wrapper.get('[data-testid="open-about"]').trigger('click')
     await flushPromises()
@@ -314,21 +316,20 @@ describe('settings page', () => {
     expect(wrapper.find('[data-testid="open-tun"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="open-apps"]')).toHaveLength(1)
     expect(wrapper.find('[data-testid="open-network"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="open-tools"]').exists()).toBe(true)
+    expect(wrapper.findAll('[data-tool="diagnostics"]')).toHaveLength(1)
     expect(wrapper.findAll('.tabbar .nav-icon')).toHaveLength(4)
-    expect(wrapper.find('[data-group="tools"] [data-testid="open-tools"]').exists()).toBe(true)
-    expect(wrapper.find('.settings-root').text().match(/诊断工具/g)).toHaveLength(1)
+    expect(wrapper.findAll('[data-group="tools"] [data-tool]').map((item) => item.text())).toEqual(['活动', '规则', '诊断'])
     expect(wrapper.find('.settings-foot').exists()).toBe(false)
-    // Seven mobile categories (Tailscale off, About independent per R7), per-app access, diagnostics and traffic stats.
-    expect(wrapper.findAll('.srow-cat')).toHaveLength(10)
+    // Seven mobile categories (Tailscale off, About independent per R7) and per-app access.
+    expect(wrapper.findAll('.srow-cat')).toHaveLength(8)
     expect(wrapper.findAll('.settings-root .srow-cat .srow-desc')).toHaveLength(0)
-    await wrapper.find('[data-testid="open-tools"]').trigger('click')
+    await wrapper.find('[data-tool="diagnostics"]').trigger('click')
     await flushPromises()
-    expect(wrapper.findAll('.settings-phone h1')).toHaveLength(1)
-    expect(wrapper.find('.settings-subhead h1').text()).toBe('诊断工具')
+    expect(wrapper.findAll('.main h1')).toHaveLength(1)
+    expect(wrapper.get('.back-bar-title').text()).toBe('诊断')
     expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="tool-grid"] [data-tool="apps"]').exists()).toBe(false)
-    await wrapper.find('[data-testid="settings-back"]').trigger('click')
+    await wrapper.find('[data-testid="page-back"]').trigger('click')
     await settle(50)
     expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(false)
     await wrapper.find('[data-testid="open-network"]').trigger('click')

@@ -34,6 +34,7 @@ import {
   type QrImportOutcome,
 } from '../lib/qrImport'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
+import type { ProfilesTab } from '../lib/navigation'
 import { useStore, type ProfilesActionRequest } from '../lib/store'
 import { hasOpenOverlay, isEditableElement } from '../lib/ui/focus'
 import { subscriptionUserAgent } from '../lib/subscription'
@@ -56,6 +57,7 @@ import { mergeOverrideAppend } from '../lib/yaml/mergeOverride'
 import { overrideLanguage, scriptTemplate, yamlTemplate, type OverrideLanguage } from '../lib/yaml/script'
 
 const OverrideLibraryModal = defineAsyncComponent(() => import('../components/OverrideLibraryModal.vue'))
+const ResourcesView = defineAsyncComponent(() => import('./ResourcesView.vue'))
 const SnapshotsModal = defineAsyncComponent(() => import('../components/SnapshotsModal.vue'))
 const REORDER_MIME = 'application/x-billow-reorder'
 
@@ -202,7 +204,7 @@ const overrideLibraryAttentionCount = computed(
 function openOverrideLibrary(profileId?: string | null) {
   menuFor.value = null
   overrideLibraryProfileId.value = profileId ?? store.current.value?.id ?? null
-  activeTab.value = 'overrides'
+  switchTab('overrides')
 }
 
 function openVisualRules(profileId?: string | null) {
@@ -354,51 +356,38 @@ const customEditOpen = ref(false)
 const editingCustomNode = ref<CustomNode | null>(null)
 const landingRulesOpen = ref(false)
 const customActions = ref<HTMLElement | null>(null)
-type ProfilesTab = 'profiles' | 'overrides' | 'custom'
-const activeTab = ref<ProfilesTab>(store.customProfileActive.value ? 'custom' : 'profiles')
 const showCustomTab = computed(
   () => store.customNodesVisible.value && (store.hasCustomNodes.value || store.customProfileActive.value),
 )
+const activeTab = computed<ProfilesTab>(() =>
+  store.tabs.profiles === 'nodes' && !showCustomTab.value ? 'subscriptions' : store.tabs.profiles,
+)
 
 function switchTab(next: ProfilesTab, onSwitched?: () => void) {
-  if (activeTab.value === next) {
-    onSwitched?.()
-    return
-  }
-  const commit = () => {
-    activeTab.value = next
-    if (next === 'overrides' && !overrideLibraryProfileId.value) {
+  store.setTab('profiles', next, onSwitched)
+}
+watch(
+  activeTab,
+  (tab) => {
+    if (tab === 'overrides' && !overrideLibraryProfileId.value) {
       overrideLibraryProfileId.value = store.current.value?.id ?? snap.value.profiles[0]?.id ?? null
     }
-    onSwitched?.()
-  }
-  if (activeTab.value === 'overrides' && overrideLibRef.value?.isDirty) {
-    overrideLibRef.value.requestLeave(commit)
-    return
-  }
-  commit()
-}
+  },
+  { immediate: true },
+)
 
 watch(
   () => store.hasCustomNodes.value,
   (has, prev) => {
     if (has && !prev && store.customNodesVisible.value) {
-      switchTab('custom')
-    } else if (!has && !store.customProfileActive.value && activeTab.value === 'custom') {
-      activeTab.value = 'profiles'
+      switchTab('nodes')
     }
   },
 )
 watch(
   () => store.customProfileActive.value,
   (active) => {
-    if (active) switchTab('custom')
-  },
-)
-watch(
-  () => store.customNodesVisible.value,
-  (visible) => {
-    if (!visible && activeTab.value === 'custom') activeTab.value = 'profiles'
+    if (active) switchTab('nodes')
   },
 )
 
@@ -869,12 +858,12 @@ function consumeProfilesAction(request: ProfilesActionRequest | null) {
   } else if (request.action === 'override-library') {
     openOverrideLibrary(request.profileId ?? null)
   } else if (request.action === 'snapshots') {
-    switchTab('profiles', () => openSnapshots(request.profileId ?? null))
+    switchTab('subscriptions', () => openSnapshots(request.profileId ?? null))
   } else if (request.action === 'custom-nodes') {
     if (!store.customNodesVisible.value) {
       store.openSettings('general', 'custom-nodes')
     } else if (store.hasCustomNodes.value || store.customProfileActive.value) {
-      switchTab('custom')
+      switchTab('nodes')
     } else {
       openCustomImport()
     }
@@ -882,7 +871,7 @@ function consumeProfilesAction(request: ProfilesActionRequest | null) {
     const existing = request.profileId
       ? snap.value.profiles.find((p) => p.id === request.profileId && p.kind === 'composite')
       : null
-    switchTab('profiles', () => openCompositeEditor(existing ?? null))
+    switchTab('subscriptions', () => openCompositeEditor(existing ?? null))
   }
 }
 
@@ -908,7 +897,7 @@ function hasOpenModal(): boolean {
 }
 
 async function onPagePaste(event: ClipboardEvent) {
-  if (event.defaultPrevented || qrBusy.value || activeTab.value !== 'profiles' || hasOpenModal()) return
+  if (event.defaultPrevented || qrBusy.value || activeTab.value !== 'subscriptions' || hasOpenModal()) return
   if (!extractImageFromClipboardData(event.clipboardData)) return
   event.preventDefault()
   qrBusy.value = true
@@ -1988,7 +1977,7 @@ watch(
 )
 
 function onProfilesWindowFocus() {
-  if (activeTab.value === 'profiles' && !hasOpenModal()) {
+  if (activeTab.value === 'subscriptions' && !hasOpenModal()) {
     void checkClipboardOnce()
   }
 }
@@ -1997,7 +1986,7 @@ function onProfilesVisibilityChange() {
   if (
     typeof document !== 'undefined' &&
     document.visibilityState === 'visible' &&
-    activeTab.value === 'profiles' &&
+    activeTab.value === 'subscriptions' &&
     !hasOpenModal()
   ) {
     void checkClipboardOnce()
@@ -2013,7 +2002,7 @@ function onProfilesKeydown(event: KeyboardEvent) {
     event.isComposing ||
     event.repeat ||
     event.defaultPrevented ||
-    activeTab.value !== 'profiles' ||
+    activeTab.value !== 'subscriptions' ||
     profilesEmpty.value ||
     hasOpenOverlay() ||
     hasOpenModal() ||
@@ -2106,7 +2095,7 @@ const refreshSucceededCount = computed(() =>
 
 const showRefreshBanner = computed(() => {
   const { done, total } = store.refreshProgress.value
-  if (activeTab.value !== 'profiles' || total <= 0) return false
+  if (activeTab.value !== 'subscriptions' || total <= 0) return false
   if (store.busy.refreshAll) return true
   return !refreshBannerDismissed.value && done >= total
 })
@@ -2159,10 +2148,10 @@ watch(
           type="button"
           role="tab"
           class="profiles-tab"
-          :class="{ active: activeTab === 'profiles' }"
-          :aria-selected="activeTab === 'profiles'"
+          :class="{ active: activeTab === 'subscriptions' }"
+          :aria-selected="activeTab === 'subscriptions'"
           data-testid="profiles-tab-subscriptions"
-          @click="switchTab('profiles')"
+          @click="switchTab('subscriptions')"
         >
           <span>{{ tr('订阅配置') }}</span>
           <span class="sr-only">{{ snap.profiles.length }} {{ tr('份配置') }}</span>
@@ -2190,21 +2179,32 @@ watch(
           >{{ enabledOverrideLibraryCount }}</span>
         </button>
         <button
+          type="button"
+          role="tab"
+          class="profiles-tab"
+          :class="{ active: activeTab === 'providers' }"
+          :aria-selected="activeTab === 'providers'"
+          data-testid="profiles-tab-providers"
+          @click="switchTab('providers')"
+        >
+          <span>{{ tr('代理集') }}</span>
+        </button>
+        <button
           v-if="showCustomTab"
           type="button"
           role="tab"
           class="profiles-tab"
-          :class="{ active: activeTab === 'custom' }"
-          :aria-selected="activeTab === 'custom'"
+          :class="{ active: activeTab === 'nodes' }"
+          :aria-selected="activeTab === 'nodes'"
           data-testid="profiles-tab-custom"
-          @click="switchTab('custom')"
+          @click="switchTab('nodes')"
         >
           <span>{{ tr('自建节点') }}</span>
           <span class="sr-only">{{ tr('{0} 个节点', { 0: store.customNodes.value.nodes.length }) }}</span>
         </button>
       </div>
       <div
-        v-if="activeTab === 'profiles' && showProfileSearch"
+        v-if="activeTab === 'subscriptions' && showProfileSearch"
         class="profiles-toolbar"
         data-testid="profiles-toolbar"
       >
@@ -2266,7 +2266,7 @@ watch(
           />
         </div>
       </div>
-      <div v-if="activeTab === 'profiles'" class="head-actions">
+      <div v-if="activeTab === 'subscriptions'" class="head-actions">
         <button
           v-if="subscriptions > 0 && !compact"
           type="button"
@@ -2322,13 +2322,13 @@ watch(
           <Icon name="plus" :size="compact ? 18 : 15" /><template v-if="!compact"> {{ tr('添加') }} </template>
         </button>
       </div>
-      <div v-else-if="activeTab === 'custom'" ref="customActions" class="head-actions" />
+      <div v-else-if="activeTab === 'nodes'" ref="customActions" class="head-actions" />
     </header>
-    <p v-if="activeTab === 'profiles' && !profilesEmpty && !store.current.value" class="muted small profiles-note">
+    <p v-if="activeTab === 'subscriptions' && !profilesEmpty && !store.current.value" class="muted small profiles-note">
       {{ store.customProfileActive.value ? t('customNodes.standaloneActive') : tr('同一时间启用一份') }}
     </p>
 
-    <template v-if="activeTab === 'profiles'">
+    <template v-if="activeTab === 'subscriptions'">
 
     <div
       v-if="activeTopBanner === 'qr-error'"
@@ -2748,6 +2748,10 @@ watch(
       :profile-id="overrideLibraryProfileId"
       :compact="compact"
     />
+
+    <div v-else-if="activeTab === 'providers'" class="tab-panel">
+      <ResourcesView scope="proxy" :compact="compact" />
+    </div>
 
     <CustomNodesPanel
       v-else

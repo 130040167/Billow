@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest'
+import { SHORTCUT_PAGES } from '../navigation'
 import {
   comboFromEvent,
   comboSignature,
   getShortcut,
   inWindowShortcut,
+  PAGE_SHORTCUT_COUNT,
   pageShortcutCombo,
   SHORTCUTS,
   shortcutBindings,
@@ -26,7 +28,7 @@ describe('shortcut registry', () => {
     expect(shortcutKeyLabel('mod+k', true)).toBe('⌘K')
     expect(shortcutKeyLabel('mod+k', false)).toBe('Ctrl + K')
     expect(shortcutKeyLabel('Escape', false)).toBe('Escape')
-    expect(shortcutKeyLabel(getShortcut('pages').combo, true)).toBe('⌘1…8')
+    expect(shortcutKeyLabel(getShortcut('pages').combo, true)).toBe('⌘1…6')
     expect(shortcutKeyLabel(getShortcut('settings').combo, false)).toBe('Ctrl + ,')
     expect(shortcutKeyLabel('Ctrl+Alt+Super+P', false)).toBe('Ctrl + Alt + Win + P')
     expect(shortcutKeyLabel('Ctrl+Alt+Super+P', true)).toBe('⌃⌥⌘P')
@@ -34,9 +36,11 @@ describe('shortcut registry', () => {
 
   it('numbers the sidebar pages and stops after the listed range', () => {
     expect(pageShortcutCombo(0)).toBe('mod+1')
-    expect(pageShortcutCombo(6)).toBe('mod+7')
-    expect(pageShortcutCombo(7)).toBe('mod+8')
-    expect(pageShortcutCombo(8)).toBeNull()
+    expect(pageShortcutCombo(5)).toBe('mod+6')
+    expect(pageShortcutCombo(6)).toBeNull()
+    // Five main pages, then diagnostics; settings keeps its own combination.
+    expect(SHORTCUT_PAGES).toEqual(['home', 'proxies', 'profiles', 'rules', 'activity', 'diagnostics'])
+    expect(SHORTCUT_PAGES).toHaveLength(PAGE_SHORTCUT_COUNT)
     expect(pageShortcutCombo(-1)).toBeNull()
   })
 

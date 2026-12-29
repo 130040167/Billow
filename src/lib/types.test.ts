@@ -54,7 +54,8 @@ import {
 import { createDemoBackend } from './demo'
 import { applyLocale } from './i18n'
 import { leakPhaseLabel, probeCategoryLabel, probeElapsedLabel } from './i18n/diagnostics'
-import { createStore, resolvePage } from './store'
+import { resolveTarget } from './navigation'
+import { createStore } from './store'
 
 describe('normalizeSnapshot', () => {
   it('keeps the controller provider independent of any bracketed text in the name', () => {
@@ -255,10 +256,10 @@ describe('normalizeSnapshot', () => {
   })
 
   it('maps saved entries onto pages and falls back to home', () => {
-    expect(resolvePage('nodes')).toBe('proxies')
-    expect(resolvePage('logs')).toBe('logs')
-    expect(resolvePage('diagnostics')).toBe('home')
-    expect(resolvePage(null)).toBe('home')
+    expect(resolveTarget('nodes')).toEqual({ page: 'proxies' })
+    expect(resolveTarget('logs')).toEqual({ page: 'activity', tab: 'logs' })
+    expect(resolveTarget('diagnostics')).toEqual({ page: 'diagnostics', tab: 'troubleshooting' })
+    expect(resolveTarget(null)).toEqual({ page: 'home' })
   })
 
   it('normalizes system proxy, DNS policy/hosts, and GEO URL overrides safely', () => {

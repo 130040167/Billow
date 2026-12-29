@@ -43,14 +43,30 @@ function onKeydown(event: KeyboardEvent) {
   emit('close')
 }
 
+/** Called before the panel or the sheet takes the focus, so both know where it has to return. */
+function remember() {
+  const active = document.activeElement
+  origin = active instanceof HTMLElement && active !== document.body ? active : null
+}
+
+/** Below the page header the panel starts lower than where it sticks, so its height follows its real top. */
+function fit() {
+  const el = panel.value
+  if (el) el.style.setProperty('--detail-top', `${Math.max(0, Math.round(el.getBoundingClientRect().top))}px`)
+}
+
 function start() {
   if (listening) return
   listening = true
-  const active = document.activeElement
-  origin = active instanceof HTMLElement && active !== document.body ? active : null
   document.addEventListener('focusin', onFocusIn)
   document.addEventListener('keydown', onKeydown)
-  void nextTick(() => panel.value?.focus({ preventScroll: true }))
+  // Scroll events do not bubble; capturing catches the page scroller.
+  document.addEventListener('scroll', fit, { capture: true, passive: true })
+  window.addEventListener('resize', fit)
+  void nextTick(() => {
+    fit()
+    panel.value?.focus({ preventScroll: true })
+  })
 }
 
 /** Runs before the panel leaves the page, while it can still tell whether it holds the focus. */
@@ -59,21 +75,37 @@ function stop() {
   listening = false
   document.removeEventListener('focusin', onFocusIn)
   document.removeEventListener('keydown', onKeydown)
+  document.removeEventListener('scroll', fit, true)
+  window.removeEventListener('resize', fit)
   const active = document.activeElement
-  const held = !active || active === document.body || Boolean(panel.value?.contains(active))
+  if (active && active !== document.body && !panel.value?.contains(active)) return
   const target = origin
-  origin = null
-  if (!held) return
-  void nextTick(() => {
+  const restore = () => {
     const next = target?.isConnected ? target : props.returnFocus?.()
     next?.focus({ preventScroll: true })
-  })
+  }
+  // The sheet that takes over returns focus to whatever has it when it opens.
+  if (props.open && props.compact) restore()
+  else void nextTick(restore)
 }
 
 // The sheet manages its own focus and Escape.
-watch(() => props.open && !props.compact, (side) => (side ? start() : stop()), { flush: 'pre' })
+watch(
+  () => [props.open, props.compact] as const,
+  ([open, compact], [wasOpen]) => {
+    if (open && !wasOpen) remember()
+    if (open && !compact) start()
+    else stop()
+  },
+  { flush: 'pre' },
+)
 onMounted(() => {
-  if (props.open && !props.compact) start()
+  if (!props.open) return
+  // A sheet that opens with the page has already taken the focus and returns it itself.
+  if (!props.compact) {
+    remember()
+    start()
+  }
 })
 onBeforeUnmount(stop)
 </script>

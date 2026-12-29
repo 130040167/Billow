@@ -515,6 +515,7 @@ describe('design system & stylesheet guards', () => {
       'logs',
       'rules',
       'resources',
+      'proxy-providers',
       'settings',
       'settings-sub',
       'tools',
@@ -524,9 +525,9 @@ describe('design system & stylesheet guards', () => {
     ]) {
       expect(uiShots, `screen ${screen}`).toContain(`'${screen}'`)
     }
-    // `tools` is the Diagnostics page itself on desktop, not a stand-in.
+    // `tools` is the Diagnostics page itself, not a stand-in.
     expect(uiShots).toMatch(/tools: openTools,/)
-    expect(uiShots).toMatch(/desktop \? store\.go\('diagnostics'\) : store\.openSettings\('tools'\)/)
+    expect(uiShots).toMatch(/async function openTools\(page\) \{\s*await withStore\(page, \(store\) => store\.go\('diagnostics'\)\)/)
   })
 })
 

@@ -70,19 +70,6 @@ const TOOL_TONES: Record<string, string> = {
 
 <template>
   <div class="sgroup-card tools-sections" data-testid="tool-grid">
-    <button
-      type="button"
-      class="srow srow-nav"
-      data-testid="tool-troubleshoot"
-      @click="launch(store.openTroubleshooting)"
-    >
-      <span class="icon-tile tone-accent"><Icon name="activity" :size="17" /></span>
-      <span class="srow-main">
-        <span class="srow-title">{{ tr('连接排障') }}</span>
-        <span class="sr-only">{{ tr('检查接管、DNS、出口与服务') }}</span>
-      </span>
-      <Icon name="chevron-right" :size="16" class="srow-chevron" />
-    </button>
     <p v-if="!connected" class="settings-note tools-offline" role="note" data-testid="tools-offline">
       <Icon name="info" :size="14" />
       <span>{{ tr('当前未连接，以下工具需连接后使用，上次结果仍可查看') }}</span>

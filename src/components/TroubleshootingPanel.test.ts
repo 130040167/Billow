@@ -1,12 +1,10 @@
 import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
-import { h } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createBackend } from '../lib/backend'
 import { createDemoBackend } from '../lib/demo'
 import { createStore, STORE } from '../lib/store'
 import type { ServiceProbeResult } from '../lib/types'
-import ToolsView from '../views/ToolsView.vue'
-import TroubleshootingPanel from './TroubleshootingPanel.vue'
+import DiagnosticsView from '../views/DiagnosticsView.vue'
 
 const cleanups: (() => void)[] = []
 const body = () => new DOMWrapper(document.body)
@@ -31,12 +29,15 @@ function setup() {
     ...store.snapshot.value, kernel_running: true, connected: true, connection_total: 7, system_proxy: true, mode: 'rule',
     logs: [{ message: '/home/secret/client', time_ms: 0, level: 'error' }],
   }
-  const mountTools = () => {
-    const wrapper = mount({ render: () => [h(ToolsView), h(TroubleshootingPanel)] }, {
+  /** The panel is what Diagnostics opens with. */
+  const mountTools = async () => {
+    const wrapper = mount(DiagnosticsView, {
       attachTo: document.body,
       global: { provide: { [STORE]: store } },
     })
     cleanups.push(() => wrapper.unmount())
+    await vi.dynamicImportSettled()
+    await flushPromises()
     return wrapper
   }
   return { backend, store, mountTools }
@@ -75,8 +76,7 @@ describe('guided connection checks', () => {
     const { store, backend, mountTools } = setup()
     store.app.value = { ...await backend.appInfo(), platform: 'ios' }
     store.snapshot.value = { ...store.snapshot.value, platform: 'desktop', system_proxy: false }
-    mountTools()
-    await click('tool-troubleshoot')
+    await mountTools()
     const panel = body().get('[data-testid="troubleshooting"]')
     expect(panel.text()).toContain('VPN 已连接')
     expect(panel.text()).not.toContain('系统代理和 TUN')
@@ -89,8 +89,7 @@ describe('guided connection checks', () => {
     let resolve!: (value: Awaited<ReturnType<typeof backend.exitIp>>) => void
     const lookup = vi.spyOn(backend, 'exitIp').mockReturnValue(new Promise((done) => { resolve = done }))
     const service = vi.spyOn(backend, 'serviceProbe')
-    mountTools()
-    await click('tool-troubleshoot')
+    await mountTools()
     await click('trouble-start')
     const signal = lookup.mock.calls[0]![0]!
     expect(signal.aborted).toBe(false)
@@ -112,14 +111,13 @@ describe('guided connection checks', () => {
     const service = vi.spyOn(backend, 'serviceProbe')
     const exit = vi.spyOn(backend, 'exitIp')
     store.diagnosticTarget.value = { kind: 'connection-search', query: 'private.test' }
-    mountTools()
-    await click('tool-troubleshoot')
+    await mountTools()
     expect(check('records').text()).toContain('筛选或暂停')
     expect(check('kernel').attributes('data-status')).toBe('ok')
     expect([dns, service, exit].every((spy) => !spy.mock.calls.length)).toBe(true)
     await click('trouble-connections')
     expect(store.diagnosticTarget.value).toBeNull()
-    expect(store.page.value).toBe('connections')
+    expect(store.isAt('connections')).toBe(true)
   })
 
   it('finishes every check with one click, summarizes it, copies no details and keeps it across a page jump', async () => {
@@ -132,8 +130,7 @@ describe('guided connection checks', () => {
       { id: 'b', name: 'B', status: 'restricted', reason: 'secret', region: null, elapsed_ms: 5 },
     ])
     const before = store.snapshot.value
-    const tools = mountTools()
-    await click('tool-troubleshoot')
+    const tools = await mountTools()
     await click('trouble-start')
     expect(dns).toHaveBeenCalledWith('example.com', 'A')
     expect(service).toHaveBeenCalledWith(null, null, expect.any(Number))
@@ -158,8 +155,7 @@ describe('guided connection checks', () => {
     expect(store.page.value).toBe('settings')
     tools.unmount()
     cleanups.pop()
-    mountTools()
-    await click('tool-troubleshoot')
+    await mountTools()
     expect(check('services').text()).toContain('B')
     expect(check('dns').text()).toContain('DNS 查询失败')
   })
@@ -179,8 +175,7 @@ describe('guided connection checks', () => {
       }],
     })
     const copy = vi.spyOn(store, 'copyText').mockResolvedValue(true)
-    mountTools()
-    await click('tool-troubleshoot')
+    await mountTools()
     await body().get('[data-testid="trouble-domain"]').setValue('https://private.test/path')
     await click('trouble-start')
     expect(read).toHaveBeenCalledWith(true)
@@ -200,8 +195,7 @@ describe('guided connection checks', () => {
   it('sends nothing while the kernel is down or the input is an address', async () => {
     const { store, backend, mountTools } = setup()
     const dns = vi.spyOn(backend, 'dnsQuery')
-    mountTools()
-    await click('tool-troubleshoot')
+    await mountTools()
     await body().get('[data-testid="trouble-domain"]').setValue('192.0.2.1')
     await click('trouble-start')
     expect(body().get('[data-testid="trouble-domain-error"]').text()).toContain('IP 地址')
@@ -226,8 +220,7 @@ describe('guided connection checks', () => {
     const { store, backend, mountTools } = setup()
     fastDns(backend)
     vi.spyOn(backend, 'exitIp').mockReturnValue(new Promise(() => {}))
-    mountTools()
-    await click('tool-troubleshoot')
+    await mountTools()
     await click('trouble-start')
     store.snapshot.value = { ...store.snapshot.value, kernel_running: false, connected: false }
     await flushPromises()
@@ -246,8 +239,7 @@ describe('guided connection checks', () => {
     vi.spyOn(backend, 'serviceProbe').mockResolvedValue([
       { id: 'a', name: 'A', status: 'failed', reason: 'cancelled', region: null, elapsed_ms: 0 },
     ])
-    mountTools()
-    await click('tool-troubleshoot')
+    await mountTools()
     await click('trouble-start')
     expect(check('exit').attributes('data-status')).toBe('cancelled')
     expect(check('services').attributes('data-status')).toBe('cancelled')
@@ -265,8 +257,7 @@ describe('guided connection checks', () => {
     let finish!: (rows: ServiceProbeResult[]) => void
     vi.spyOn(backend, 'serviceProbe').mockReturnValue(new Promise((resolve) => { finish = resolve }))
     const cancel = vi.spyOn(backend, 'cancelServiceProbe').mockResolvedValue(true)
-    mountTools()
-    await click('tool-troubleshoot')
+    await mountTools()
     await click('trouble-start')
     await click('trouble-cancel')
     expect(cancel).toHaveBeenCalledOnce()

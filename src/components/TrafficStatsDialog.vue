@@ -25,6 +25,7 @@ import { historyRows, insightRowsOf, sortRows, sumUsage, type TrafficRow, type T
 import { formatBytes } from '../lib/format'
 import { t, tr } from '../lib/i18n'
 import { insightNameLabel } from '../lib/i18n/diagnostics'
+import { useTabMemory } from '../lib/navigation'
 import { useStore } from '../lib/store'
 import { trafficPreferences, type TrafficPeriodKind, type TrafficStatsGrouping } from '../lib/toolResults'
 import { trafficCsv, trafficExportName, trafficJson, type TrafficExport } from '../lib/trafficExport'
@@ -94,6 +95,9 @@ const anchor = ref(today.value)
 const custom = ref<DateSpan>({ from: addDays(today.value, -6), to: today.value })
 /** The dates were typed in, so they no longer move along with today. */
 const customChosen = ref(false)
+useTabMemory('traffic-period', { anchor, custom, customChosen })
+// "This week" asked for from the command palette means this week, not the one left open.
+if (store.trafficStatsPeriod.value) anchor.value = today.value
 
 const latest = computed(() => store.trafficStats.value)
 const retention = computed(() => latest.value?.retention_days ?? 90)
@@ -399,6 +403,7 @@ const insightKind = computed(() => (grouping.value === 'app' || grouping.value =
 const query = ref('')
 const sort = ref<TrafficSort>('total')
 const route = ref<'all' | 'proxy' | 'direct'>('all')
+useTabMemory('traffic', { query, sort, route })
 const routeOptions = computed(() => [
   { id: 'all' as const, label: tr('全部') },
   { id: 'proxy' as const, label: tr('经代理') },
@@ -451,7 +456,7 @@ interface Level {
 }
 const levels = ref<Level[]>([])
 let nextLevel = 0
-const scroller = () => root.value?.closest<HTMLElement>('.modal-body') ?? null
+const scroller = () => root.value?.closest<HTMLElement>('.modal-body, .main') ?? null
 const topPage = () => root.value?.querySelector<HTMLElement>(`[data-level="${levels.value.at(-1)?.id ?? 'root'}"]`) ?? null
 
 async function openRow(row: TrafficRow) {

@@ -61,7 +61,7 @@ const listed = computed(() => (foldable.value && !expanded.value ? matched.value
 const largest = computed(() => Math.max(1, ...matched.value.map((row) => row[sortKey.value] ?? row.total)))
 const barWidth = (row: TrafficRow) => `${Math.max(1.5, ((row[sortKey.value] ?? row.total) / largest.value) * 100)}%`
 
-// ── Windowing against the dialog's own scroller ──
+// ── Windowing against the page, or the dialog's own scroller ──
 const rowHeight = ref(44)
 const windowed = computed(() => listed.value.length > WINDOW_FROM)
 const list = useVirtualList(computed(() => listed.value.length), () => rowHeight.value)
@@ -71,7 +71,7 @@ const visible = computed(() =>
 const first = computed(() => (windowed.value ? list.window.value.start : 0))
 
 function measure() {
-  const scroller = root.value?.closest<HTMLElement>('.modal-body')
+  const scroller = root.value?.closest<HTMLElement>('.modal-body, .main')
   if (!props.active || !windowed.value || !body.value || !scroller) return
   const height = body.value.querySelector('tr[data-key]')?.getBoundingClientRect().height
   if (height && Math.abs(height - rowHeight.value) > 0.5) rowHeight.value = height
@@ -79,7 +79,7 @@ function measure() {
 }
 
 watch([body, windowed], ([element, on], _, onCleanup) => {
-  const scroller = element?.closest<HTMLElement>('.modal-body')
+  const scroller = element?.closest<HTMLElement>('.modal-body, .main')
   if (!scroller || !on) return
   measure()
   scroller.addEventListener('scroll', measure, { passive: true })

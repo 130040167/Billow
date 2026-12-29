@@ -3600,4 +3600,11 @@ const featureMessages = import.meta.glob<Record<string, string>>('./*-messages.t
   eager: true,
   import: 'default',
 })
-Object.assign(UI_EN, ...Object.values(featureMessages))
+/** One file per page (`home-native-messages.ts`, …). They come last, so a page can reword what an older file says. */
+const isPageFile = (path: string) => path.endsWith('-native-messages.ts')
+const files = Object.entries(featureMessages)
+Object.assign(
+  UI_EN,
+  ...files.filter(([path]) => !isPageFile(path)).map(([, messages]) => messages),
+  ...files.filter(([path]) => isPageFile(path)).map(([, messages]) => messages),
+)

@@ -6,7 +6,7 @@ import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
 import { categoryOf, paneOf, searchSettings, SETTINGS_INDEX, type PlatformContext } from '../lib/settings/catalog'
 import { getFocusable, useFocusTrap } from '../lib/ui/focus'
 import { getShortcut, pageShortcutCombo, shortcutKeyLabel } from '../lib/ui/shortcuts'
-import { PAGES } from '../lib/store'
+import { PAGES, SHORTCUT_PAGES, type PageId } from '../lib/navigation'
 import { DEFAULT_BANDWIDTH_MAX_BYTES, type KernelEngine, type NodeGroup, type ProfileItem } from '../lib/types'
 import Icon from './Icon.vue'
 
@@ -75,7 +75,14 @@ const props = withDefaults(
     debugLogging: undefined,
     os: null,
     pages: () =>
-      PAGES.map((page) => ({ id: page.id, get label() { return page.label } })),
+      // Pages first, then the tabs that used to be pages. Traffic stats is an action, with its periods.
+      [
+        ...PAGES.map((page) => ({ id: page.id as string, get label() { return page.label } })),
+        { id: 'connections', get label() { return tr('连接') } },
+        { id: 'logs', get label() { return tr('日志') } },
+        { id: 'proxy-providers', get label() { return tr('代理集') } },
+        { id: 'rule-providers', get label() { return tr('规则集') } },
+      ],
     settings: () => [
       { id: 'general', get label() { return tr('通用设置') }, get description() { return tr('启动、窗口、快捷键与功能开关') } },
       { id: 'appearance', get label() { return tr('外观') }, get description() { return tr('主题、配色与界面密度') } },
@@ -138,10 +145,7 @@ const query = ref('')
 const active = ref(0)
 const availablePages = computed(() =>
   props.pages.filter((page) => {
-    if (page.id === 'apps') return props.platform === 'android'
-    // Phones open these tools from Settings; the page exists only beside the sidebar.
-    if (page.id === 'diagnostics') return !props.compact
-    return true
+    return page.id !== 'apps' || props.platform === 'android'
   }),
 )
 const platformCtx = computed<PlatformContext>(() => ({
@@ -358,12 +362,10 @@ const PREVIEW_ACTION_IDS = new Set([
 /** Concise settings categories shown in the empty-query preview (R7). */
 const PREVIEW_SETTING_IDS = new Set(['general', 'proxy', 'tun', 'network', 'dns', 'kernel'])
 
-const sidebarPageIds = PAGES.filter((page) => page.group === 'core' || page.group === 'tools').map((page) => page.id)
 function pageKeyHint(id: string): string | undefined {
   if (props.platform !== 'desktop') return undefined
   if (id === 'settings') return shortcutKeyLabel(getShortcut('settings').combo)
-  const idx = sidebarPageIds.indexOf(id as (typeof sidebarPageIds)[number])
-  const combo = pageShortcutCombo(idx)
+  const combo = pageShortcutCombo(SHORTCUT_PAGES.indexOf(id as PageId))
   return combo ? shortcutKeyLabel(combo) : undefined
 }
 
@@ -396,7 +398,8 @@ function readRecent(): RecentRecord[] | null {
       if (rec.groupName !== undefined && typeof rec.groupName !== 'string') continue
       result.push({
         kind: rec.kind as EntryKind,
-        id: rec.id,
+        // The resources page is split now; its rule sets are the closest match.
+        id: rec.kind === 'page' && rec.id === 'resources' ? 'rule-providers' : rec.id,
         ...(rec.groupName ? { groupName: rec.groupName } : {}),
       })
       if (result.length >= MAX_RECENT) break

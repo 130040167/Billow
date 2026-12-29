@@ -487,7 +487,7 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     expect(store.syncStatus.value.conflict).toBeNull()
   })
 
-  it('R7: opens TrafficStatsDialog and queries Exit IP directly from CommandPalette and mobile tool grid while auto_exit_ip stays off', async () => {
+  it('R7: opens the traffic stats tab and queries Exit IP directly from CommandPalette and mobile tool grid while auto_exit_ip stays off', async () => {
     const { wrapper, backend } = await mountApp({ statistics: false })
     const store = storeOf(wrapper)
     const exitSpy = vi.spyOn(backend, 'exitIp')
@@ -496,7 +496,7 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     expect(store.app.value?.auto_exit_ip).toBe(false)
     expect(exitSpy).not.toHaveBeenCalled()
 
-    // CommandPalette -> Traffic Stats opens TrafficStatsDialog directly (no settings navigation)
+    // CommandPalette -> Traffic Stats opens its tab on the Activity page
     await openPalette(wrapper)
     await body().get('input[aria-label="搜索命令"]').setValue('流量统计')
     await flushPromises()
@@ -506,9 +506,8 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     await vi.dynamicImportSettled()
     await settleAsync(200)
     expect(body().find('[data-testid="traffic-stats"]').exists()).toBe(true)
-    expect(store.page.value).toBe('home')
-    document.body.querySelector<HTMLElement>('.modal-close')?.click()
-    await settle(40)
+    expect(store.isAt('traffic')).toBe(true)
+    expect(body().find('.modal').exists()).toBe(false)
 
     // CommandPalette -> Query Exit IP opens the in-place sheet with an on-demand lookup,
     // without enabling auto_exit_ip and without leaving the current page (R7).
@@ -530,13 +529,13 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
 
     wrapper.unmount()
 
-    // Mobile settings -> Tools sub-page exposes on-demand Exit IP row
+    // Mobile settings -> Diagnostics exposes on-demand Exit IP row
     const mobile = await mountApp({}, 390)
     const mobileExitSpy = vi.spyOn(mobile.backend, 'exitIp')
     await connect(mobile.wrapper)
     await mobile.wrapper.get('.tabbar [data-page="settings"]').trigger('click')
     await flushPromises()
-    await mobile.wrapper.get('[data-testid="open-tools"]').trigger('click')
+    await mobile.wrapper.get('[data-tool="diagnostics"]').trigger('click')
     await flushPromises()
     const exitTile = mobile.wrapper.find('[data-testid="tool-grid"] [data-tool="exit-ip"]')
     expect(exitTile.exists()).toBe(true)
@@ -544,9 +543,8 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     await vi.dynamicImportSettled()
     await settle(600)
     expect(mobileExitSpy).toHaveBeenCalledTimes(1)
-    // The sheet opens in place: the tools sub-page stays put instead of jumping Home.
-    expect(storeOf(mobile.wrapper).page.value).toBe('settings')
-    expect(storeOf(mobile.wrapper).settingsTab.value).toBe('tools')
+    // The sheet opens in place: the diagnostics page stays put instead of jumping Home.
+    expect(storeOf(mobile.wrapper).page.value).toBe('diagnostics')
     expect(body().find('[data-testid="exit-ip-sheet"]').exists()).toBe(true)
     expect(body().find('[data-testid="exit-ip-sheet-ip"]').text()).toContain('203.0.113.42')
   })
@@ -700,7 +698,7 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     await connect(wrapper)
     await wrapper.get('.tabbar [data-page="settings"]').trigger('click')
     await flushPromises()
-    await wrapper.get('[data-testid="open-tools"]').trigger('click')
+    await wrapper.get('[data-tool="diagnostics"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="tool-grid"] [data-tool="dns-query"]').trigger('click')
     await vi.dynamicImportSettled()

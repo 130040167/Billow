@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import App from './App.vue'
 import { createDemoBackend } from './lib/demo'
-import type { PageId, Store } from './lib/store'
+import type { NavTarget } from './lib/navigation'
+import type { Store } from './lib/store'
 import type { ConnectionRow, LogLine } from './lib/types'
 
 async function settle(ms = 1000) {
@@ -40,8 +41,9 @@ async function connect(wrapper: Wrapper) {
   await settle(1500)
 }
 
-async function openPage(wrapper: Wrapper, page: PageId) {
+async function openPage(wrapper: Wrapper, page: NavTarget) {
   storeOf(wrapper).go(page)
+  await vi.dynamicImportSettled()
   await settle(150)
 }
 
@@ -268,10 +270,10 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       await storeOf(wrapper).refresh()
       await settle(100)
 
-      // Single visible title in back-bar; LargeTitleHeader h1 collapses to sr-only.
-      expect(wrapper.get('.back-bar-title').text()).toBe('连接')
-      expect(wrapper.get('.large-title-header').classes()).toContain('is-compact-bar')
-      expect(wrapper.get('.large-title-header h1').classes()).toContain('sr-only')
+      // Single visible title in back-bar; the page h1 collapses to sr-only.
+      expect(wrapper.get('.back-bar-title').text()).toBe('活动')
+      expect(wrapper.findAll('.main h1')).toHaveLength(1)
+      expect(wrapper.get('.main h1').classes()).toContain('sr-only')
 
       // Pause & overflow more live inline in #mobile-back-actions with zero toolbar duplicate.
       const backActions = wrapper.get('#mobile-back-actions')
@@ -337,10 +339,10 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       const { wrapper } = await mountApp({ platform: 'android' }, 390)
       await connect(wrapper)
 
-      const checks: { page: PageId; title: string; backActionTestId?: string; menuTestId?: string }[] = [
-        { page: 'logs', title: '日志', backActionTestId: 'pause-logs' },
+      const checks: { page: NavTarget; title: string; backActionTestId?: string; menuTestId?: string }[] = [
+        { page: 'logs', title: '活动', backActionTestId: 'pause-logs' },
         { page: 'rules', title: '规则', backActionTestId: 'rule-match-toggle', menuTestId: 'refresh-rules' },
-        { page: 'resources', title: '资源', backActionTestId: 'add-resource', menuTestId: 'refresh-providers' },
+        { page: 'resources', title: '规则', backActionTestId: 'add-resource', menuTestId: 'refresh-providers' },
         { page: 'apps', title: '应用访问控制', backActionTestId: 'page-toolbar-more' },
       ]
 
@@ -348,8 +350,8 @@ describe('Diagnostic tools polish (R1–R5)', () => {
         await openPage(wrapper, item.page)
         await settle(150)
         expect(wrapper.get('.back-bar-title').text()).toBe(item.title)
-        expect(wrapper.get('.large-title-header').classes()).toContain('is-compact-bar')
-        expect(wrapper.get('.large-title-header h1').classes()).toContain('sr-only')
+        expect(wrapper.findAll('.main h1')).toHaveLength(1)
+        expect(wrapper.get('.main h1').classes()).toContain('sr-only')
         if (item.backActionTestId) {
           expect(wrapper.get('#mobile-back-actions').find(`[data-testid="${item.backActionTestId}"]`).exists()).toBe(true)
           expect(wrapper.findAll(`[data-testid="${item.backActionTestId}"]`)).toHaveLength(1)
@@ -576,21 +578,16 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(wrapper.find('[data-testid="provider-search"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="provider-filter"]').exists()).toBe(true)
 
-      // Category filter: rule only.
-      await wrapper.find('[data-testid="provider-filter"] [data-value="rule"]').trigger('click')
-      await settle(40)
+      // The tab is the category: rule sets and GEO data only.
+      expect(wrapper.find('[data-testid="provider-filter"] [data-value="proxy"]').exists()).toBe(false)
       expect(wrapper.find('[data-section="proxy"]').exists()).toBe(false)
       expect(wrapper.find('[data-section="rule"]').exists()).toBe(true)
-      // GEO data is not a rule set, so a category filter hides it.
-      expect(wrapper.find('[data-testid="geo-card"]').exists()).toBe(false)
-      await wrapper.get('[data-testid="provider-filter"] [data-value="all"]').trigger('click')
-      await settle(40)
       expect(wrapper.find('[data-testid="geo-card"]').exists()).toBe(true)
       // A search that names GEO data keeps the card; unrelated searches hide it.
       await wrapper.find('[data-testid="provider-search"]').setValue('geosite')
       await settle(40)
       expect(wrapper.find('[data-testid="geo-card"]').exists()).toBe(true)
-      expect(wrapper.get('.res-toolbar .page-toolbar-count').text()).toBe('1/6')
+      expect(wrapper.get('.res-toolbar .page-toolbar-count').text()).toBe('1/4')
       expect(wrapper.findAll('[data-testid="geo-files"] li')).toHaveLength(1)
       expect(wrapper.get('[data-testid="geo-files"] li').text()).toContain('GeoSite')
       await wrapper.find('[data-testid="provider-search"]').setValue('zzz-no-such-provider')
@@ -610,6 +607,8 @@ describe('Diagnostic tools polish (R1–R5)', () => {
         return origAction(kind, name, action)
       })
 
+      await openPage(wrapper, 'proxy-providers')
+      await settle(300)
       await (await menuItem(wrapper, 'healthcheck-all-proxy')).trigger('click')
       await settle(1500)
       expect(actionSpy).toHaveBeenCalledWith('proxy', expect.any(String), 'healthcheck')
@@ -620,6 +619,8 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(wrapper.find('[data-testid="retry-failed-proxy"]').exists()).toBe(false)
 
       // Open the large MRS rule provider (cn-domains, > 400 rows) -> virtualized list & single-row copy.
+      await openPage(wrapper, 'rule-providers')
+      await settle(300)
       const largeRuleBtn = wrapper.find('[data-testid="open-provider-cn-domains"]')
       expect(largeRuleBtn.exists()).toBe(true)
       await largeRuleBtn.trigger('click')
@@ -666,7 +667,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(openProviderBtn.exists()).toBe(true)
       await openProviderBtn.trigger('click')
       await settle(300)
-      expect(storeOf(wrapper).page.value).toBe('resources')
+      expect(storeOf(wrapper).isAt('resources')).toBe(true)
       expect(storeOf(wrapper).ruleReturn.value?.targetPage).toBe('resources')
 
       // Detail modal footer offers "返回规则".
@@ -872,7 +873,7 @@ describe('Smart connection diagnostics', () => {
     expect(setLogLevelSpy).toHaveBeenCalledWith('debug')
   })
 
-  it('T10: opens single-instance TrafficStatsDialog from Connections & Logs menus and hands off stacked focus from Logs detail', async () => {
+  it('T10: opens the traffic stats tab from the Connections menu and hands off stacked focus from Logs detail', async () => {
     const { wrapper, backend } = await mountApp({ stableConnections: 1 })
     const origState = backend.state.bind(backend)
     const sampleLogs: LogLine[] = [
@@ -888,7 +889,7 @@ describe('Smart connection diagnostics', () => {
     await openPage(wrapper, 'connections')
     await settle(100)
 
-    // 1. Connections desktop context menu opens a single global TrafficStatsDialog.
+    // 1. Connections desktop context menu goes to the traffic stats tab next to it.
     await wrapper.get('[data-testid="connection-row"]').trigger('contextmenu', { clientX: 120, clientY: 160 })
     await settle(40)
     const connTrafficItem = body()
@@ -898,11 +899,8 @@ describe('Smart connection diagnostics', () => {
     await connTrafficItem!.trigger('click')
     await vi.dynamicImportSettled()
     await settle(60)
+    expect(storeOf(wrapper).isAt('traffic')).toBe(true)
     expect(body().findAll('[data-testid="traffic-stats"]')).toHaveLength(1)
-
-    await body().find('.modal-head .icon-btn').trigger('click')
-    await settle(40)
-    expect(body().findAll('[data-testid="traffic-stats"]')).toHaveLength(0)
 
     // 2. Per R6, Logs row menu and detail modal drop the unrelated 查看流量统计 action.
     await openPage(wrapper, 'logs')
@@ -933,14 +931,11 @@ describe('Smart connection diagnostics', () => {
     expect(wrapper.find('.shell').attributes('inert')).toBeUndefined()
     expect(document.activeElement).toBe(firstMoreBtn.element)
 
-    // 3. Per R7, desktop Diagnostics workbench integrates Traffic Stats directly.
+    // 3. Traffic stats has one home: Activity, not the Diagnostics workbench.
     await openPage(wrapper, 'diagnostics')
     await vi.dynamicImportSettled()
     await settle(80)
-    await wrapper.get('[data-testid="tool-traffic-stats"]').trigger('click')
-    await vi.dynamicImportSettled()
-    await settle(80)
-    expect(wrapper.find('[data-testid="diagnostics-stage"] [data-testid="traffic-stats"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="tool-traffic-stats"]').exists()).toBe(false)
   })
 
   it('T10: omits unrelated Traffic Stats action from mobile Logs detail sheet cleanly', async () => {

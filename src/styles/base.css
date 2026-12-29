@@ -517,22 +517,10 @@ pre,
   min-height: 0;
   overflow-y: auto;
 }
-.nav-group {
+.nav-foot {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-}
-.nav-group-label {
-  padding: 2px 11px 4px;
-  color: var(--text-3);
-  font-size: var(--text-xs);
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  opacity: 0.85;
-}
-.nav-group + .nav-group {
-  padding-top: var(--nav-gap);
-  border-top: 1px solid var(--separator);
+  gap: var(--nav-gap);
 }
 .nav-item {
   position: relative;
@@ -600,16 +588,6 @@ pre,
 .side-status.bare {
   border-color: color-mix(in srgb, var(--fair) 28%, var(--card-border-subtle));
 }
-.side-status.quiet {
-  border-color: transparent;
-  background: transparent;
-  border-radius: 11px;
-  padding: 7px 8px 7px 11px;
-}
-/* Home already displays live exit, mode, and throughput; keep the rail status ultra-quiet there. */
-.sidebar:not(.collapsed) .side-status.quiet .side-status-meta {
-  display: none;
-}
 .side-status-top {
   display: flex;
   align-items: center;
@@ -639,13 +617,10 @@ pre,
   flex-direction: column;
   gap: 1px;
   min-width: 0;
-  cursor: default;
-}
-.side-status-body.clickable {
   cursor: pointer;
   border-radius: var(--radius-xs);
 }
-.side-status-body.clickable:hover .side-status-head {
+.side-status-body:hover .side-status-head {
   color: var(--accent-ink);
 }
 .side-status-head {
@@ -763,10 +738,6 @@ pre,
   background: var(--poor-soft);
   color: var(--poor-ink);
 }
-/* Let the Home action lead while keeping the same connection colour on the rail. */
-.sidebar:not(.collapsed) .side-status.on .side-power.quiet:not(:hover) {
-  background: var(--control-track);
-}
 .side-power:disabled {
   opacity: 0.65;
 }
@@ -809,7 +780,7 @@ pre,
   border-radius: var(--radius-control);
 }
 .sidebar.collapsed .nav,
-.sidebar.collapsed .nav-group,
+.sidebar.collapsed .nav-foot,
 .sidebar.collapsed .side-foot {
   width: 100%;
   align-items: center;
@@ -967,9 +938,6 @@ pre,
 .compact pre,
 .compact .code-block {
   touch-action: pan-x pan-y;
-}
-.mobile-bottom-veil {
-  display: none;
 }
 .mobile-status-veil {
   position: fixed;
@@ -1223,9 +1191,7 @@ html[data-keyboard] .compact .tabbar {
 .compact .back-bar + .page {
   padding-top: 8px;
 }
-.compact .back-bar + .page.rules,
-.compact .back-bar + .page.logs,
-.compact .back-bar + .page.connections {
+.compact .back-bar + .page:is(.rules, .activity) {
   min-height: calc(100% - var(--safe-top) - 46px);
 }
 
@@ -1305,10 +1271,25 @@ html[data-keyboard] .compact .tabbar {
   flex-wrap: wrap;
 }
 /* Let long tool panels extend the page so the final rows stay above the mobile dock. */
-.page.rules,
-.page.logs,
-.page.connections {
+.page:is(.rules, .activity, .logs, .connections) {
   min-height: 100%;
+}
+.shell:not(.compact) .page.activity {
+  max-width: none;
+  padding-bottom: var(--page-pad);
+}
+/* A tab that is a page of its own (connections, logs, resources) sits in the frame of the page around it. */
+.tab-panel {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  min-width: 0;
+}
+.shell .page > .tab-panel > .page.page {
+  flex: 1 0 auto;
+  min-height: 0;
+  max-width: none;
+  padding: 0;
 }
 .rule-scroll,
 .log-card,
@@ -2494,12 +2475,15 @@ button.delay:hover:not(:disabled) {
   position: absolute;
   margin: 0;
 }
-.shell:not(.compact) .page-toolbar:has(> .large-title-header) {
+/* With or without a title of its own: narrow windows move controls to a second row instead of cutting them off. */
+.shell:not(.compact) .page-toolbar {
   flex-wrap: wrap;
 }
-.shell:not(.compact) .page-toolbar:has(> .large-title-header) > .search {
+.shell:not(.compact) .page-toolbar > .search {
   flex: 1 1 150px;
   min-width: 150px;
+}
+.shell:not(.compact) .page-toolbar:has(> .large-title-header) > .search {
   max-width: 300px;
 }
 .shell:not(.compact) .page-toolbar:has(> .large-title-header) > .page-toolbar-filters {

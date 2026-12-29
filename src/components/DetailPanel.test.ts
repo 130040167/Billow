@@ -1,5 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { afterEach, describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import DetailPanel from './DetailPanel.vue'
 import Modal from './Modal.vue'
 
@@ -127,6 +129,59 @@ describe('DetailPanel beside the list', () => {
     wrapper.unmount()
     await flushPromises()
     expect(document.activeElement).toBe(row)
+  })
+})
+
+describe('DetailPanel while the window is resized', () => {
+  it('returns focus to the row when it turned into a sheet before closing', async () => {
+    const row = button('row')
+    const wrapper = mountPanel()
+    row.focus()
+    await wrapper.setProps({ open: true })
+    await flushPromises()
+    document.getElementById('inside')!.focus()
+    await wrapper.setProps({ compact: true })
+    await flushPromises()
+    expect(document.querySelector('aside')).toBeNull()
+    expect(document.querySelector('[role="dialog"]')!.contains(document.activeElement)).toBe(true)
+    press('Escape')
+    await flushPromises()
+    expect(wrapper.props('open')).toBe(false)
+    expect(document.activeElement).toBe(row)
+    wrapper.unmount()
+  })
+
+  it('returns focus to the row when the sheet turned into a panel before closing', async () => {
+    const row = button('row')
+    const wrapper = mountPanel({ compact: true })
+    row.focus()
+    await wrapper.setProps({ open: true })
+    await flushPromises()
+    await wrapper.setProps({ compact: false })
+    await flushPromises()
+    expect(document.querySelector('aside')).not.toBeNull()
+    press('Escape')
+    await flushPromises()
+    expect(wrapper.props('open')).toBe(false)
+    expect(document.activeElement).toBe(row)
+    wrapper.unmount()
+  })
+
+  it('measures where it starts, so its actions stay inside the window under a page header', async () => {
+    const wrapper = mountPanel()
+    let top = 150
+    const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => ({ top }) as DOMRect)
+    await wrapper.setProps({ open: true })
+    await flushPromises()
+    const panel = document.querySelector<HTMLElement>('aside')!
+    expect(panel.style.getPropertyValue('--detail-top')).toBe('150px')
+    top = 28
+    document.body.dispatchEvent(new Event('scroll'))
+    expect(panel.style.getPropertyValue('--detail-top')).toBe('28px')
+    const css = readFileSync(resolve(process.cwd(), 'src/styles/components.css'), 'utf8')
+    expect(css).toMatch(/\.detail-panel \{[^}]*max-height: max\(200px, calc\(100dvh - var\(--detail-top,/)
+    rect.mockRestore()
+    wrapper.unmount()
   })
 })
 

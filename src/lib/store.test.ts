@@ -22,7 +22,7 @@ import {
 } from './proxyFilters'
 import { entryById, searchSettings } from './settings/catalog'
 import { classifySettingsEffect, settingsEffectMessage, useSettingsSave } from './settings/save'
-import { STORE, SETTINGS_TAB_ALIASES, createStore, resolvePage, resolveSettingsTab, type Store } from './store'
+import { STORE, SETTINGS_TAB_ALIASES, createStore, resolveSettingsTab, type Store } from './store'
 import {
   CUSTOM_PROFILE_ID,
   LANDING_GROUP_NAME,
@@ -200,20 +200,20 @@ describe('store lifecycle', () => {
     }
     store.ruleReturn.value = ruleReturn
     store.openProvider('rule', 'cn-domains')
-    expect(store.page.value).toBe('resources')
+    expect(store.place.value).toEqual({ page: 'rules', tab: 'sets' })
     expect(store.ruleReturn.value?.targetPage).toBe('resources')
     // connectionReturn MUST survive the nested rules -> resources hop
     expect(store.connectionReturn.value?.query).toBe('openai.com')
 
     // Return 1: resources -> rules
     store.go('rules')
-    expect(store.page.value).toBe('rules')
+    expect(store.place.value).toEqual({ page: 'rules', tab: 'running' })
     expect(store.ruleReturn.value?.query).toBe('cn')
     expect(store.connectionReturn.value?.query).toBe('openai.com')
 
     // Return 2: rules -> connections
     store.go('connections')
-    expect(store.page.value).toBe('connections')
+    expect(store.place.value).toEqual({ page: 'activity', tab: 'connections' })
     expect(store.connectionReturn.value?.query).toBe('openai.com')
     expect(store.ruleReturn.value).toBeNull()
 
@@ -368,7 +368,7 @@ describe('store lifecycle', () => {
     store.go('rules')
     store.go('logs')
     store.go('logs')
-    expect(store.page.value).toBe('logs')
+    expect(store.place.value).toEqual({ page: 'activity', tab: 'logs' })
     expect(save.mock.calls).toEqual([['proxies']])
     first.resolve()
     await vi.advanceTimersByTimeAsync(0)
@@ -2857,11 +2857,9 @@ describe('diagnostics and protection data layer (R1–R7, R9)', () => {
     store.closeBandwidthTest()
     expect(store.bandwidthTestRequest.value).toBeNull()
 
-    expect(resolvePage('troubleshooting')).toBe('logs')
-    expect(resolvePage('nodes')).toBe('proxies')
-    expect(resolvePage('unknown-page')).toBe('home')
     expect(store.troubleshootingRequest.value).toBeNull()
     store.openTroubleshooting()
+    expect(store.place.value).toEqual({ page: 'diagnostics', tab: 'troubleshooting' })
     const firstTroubleId = store.troubleshootingRequest.value?.id ?? 0
     expect(firstTroubleId).toBeGreaterThan(0)
     store.openTroubleshooting()

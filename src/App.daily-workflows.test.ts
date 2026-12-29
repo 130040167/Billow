@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from './App.vue'
 import { createDemoBackend } from './lib/demo'
 import type { Store } from './lib/store'
+import { openPlace } from './lib/testing'
 import type { ConnectionRow, Snapshot } from './lib/types'
 import { applyInsets } from './lib/ui/insets'
 
@@ -45,8 +46,7 @@ function body() {
 }
 
 async function openPage(wrapper: Wrapper, page: string) {
-  await wrapper.find(`.sidebar [data-page="${page}"]`).trigger('click')
-  await flushPromises()
+  await openPlace(wrapper, page)
 }
 
 async function connect(wrapper: Wrapper) {
@@ -473,7 +473,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       // Return along the contextual return bar.
       await wrapper.find('[data-testid="connection-return"]').trigger('click')
       await flushPromises()
-      expect(storeOf(wrapper).page.value).toBe('connections')
+      expect(storeOf(wrapper).isAt('connections')).toBe(true)
 
       // Still shows original conn-5 detail (source 54005), NOT conn-same-host-new (source 59999).
       expect(body().find('.modal').exists()).toBe(true)
@@ -531,7 +531,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       // Jump to rule-set while connection stays active, and download grows.
       await body().find('[data-testid="open-conn-ruleset"]').trigger('click')
       await settle(500)
-      expect(storeOf(wrapper).page.value).toBe('resources')
+      expect(storeOf(wrapper).isAt('resources')).toBe(true)
       expect(body().find('[data-testid="provider-detail"]').exists()).toBe(true)
 
       downloadBytes = 65536
@@ -539,7 +539,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       await body().find('[data-testid="provider-return-connection"]').trigger('click')
       await flushPromises()
 
-      expect(storeOf(wrapper).page.value).toBe('connections')
+      expect(storeOf(wrapper).isAt('connections')).toBe(true)
       expect(body().find('[data-testid="detail-disconnected"]').exists()).toBe(false)
       expect(body().find('[data-testid="detail-stats"]').text()).toContain('64.0 KB')
       expect((body().find('[data-testid="disconnect-connection"]').element as HTMLButtonElement).disabled).toBe(false)
@@ -553,7 +553,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       await body().find('[data-testid="provider-return-connection"]').trigger('click')
       await flushPromises()
 
-      expect(storeOf(wrapper).page.value).toBe('connections')
+      expect(storeOf(wrapper).isAt('connections')).toBe(true)
       expect(body().find('.modal').text()).toContain('web.telegram.org')
       expect(body().find('[data-testid="detail-stats"]').text()).toContain('64.0 KB')
       expect(body().find('[data-testid="detail-disconnected"]').text()).toContain('已关闭')
@@ -723,7 +723,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       ;(returnBtn.element as HTMLElement).focus()
       await returnBtn.trigger('click')
       await flushPromises()
-      expect(store.page.value).toBe('connections')
+      expect(store.isAt('connections')).toBe(true)
       expect(body().find('.modal').exists()).toBe(true)
       expect(document.activeElement).not.toBe(document.body)
 
@@ -831,7 +831,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
 
       await wrapper.find('.tabbar [data-page="settings"]').trigger('click')
       await flushPromises()
-      await wrapper.get('[data-tool="connections"]').trigger('click')
+      await wrapper.get('[data-tool="activity"]').trigger('click')
       await settle(1100)
 
       await wrapper.find('[data-testid="connection-search"]').setValue('t.me')
@@ -841,18 +841,18 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       await body().find('[data-testid="open-conn-ruleset"]').trigger('click')
       await settle(500)
 
-      expect(store.page.value).toBe('resources')
+      expect(store.isAt('resources')).toBe(true)
       expect(body().find('[data-testid="provider-detail"]').exists()).toBe(true)
 
       // 1st hardware back exits rule-set detail modal while staying on Resources.
       await hardwareBack()
       expect(body().find('[data-testid="provider-detail"]').exists()).toBe(false)
-      expect(store.page.value).toBe('resources')
+      expect(store.isAt('resources')).toBe(true)
 
       // 2nd hardware back returns to Connections and restores filter + android-rs-1 detail modal!
       await hardwareBack()
       await flushPromises()
-      expect(store.page.value).toBe('connections')
+      expect(store.isAt('connections')).toBe(true)
       expect((wrapper.find('[data-testid="connection-search"]').element as HTMLInputElement).value).toBe('t.me')
       expect(body().find('.modal').exists()).toBe(true)
       expect(body().find('.modal').text()).toContain('t.me')

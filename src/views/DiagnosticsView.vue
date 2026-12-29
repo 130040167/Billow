@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref } from 'vue'
+import { computed, defineAsyncComponent } from 'vue'
 import Icon from '../components/Icon.vue'
 import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import ScrollTabs from '../components/ScrollTabs.vue'
 import { useRecentResults } from '../components/network-check/recent'
 import { t, tr } from '../lib/i18n'
+import type { DiagnosticsTab } from '../lib/navigation'
 import { useStore } from '../lib/store'
 import ToolsView from './ToolsView.vue'
 
@@ -12,30 +13,19 @@ const BandwidthTestDialog = defineAsyncComponent(() => import('../components/Ban
 const DnsQueryDialog = defineAsyncComponent(() => import('../components/DnsQueryDialog.vue'))
 const ExitIpSheet = defineAsyncComponent(() => import('../components/ExitIpSheet.vue'))
 const NetworkCheckDialog = defineAsyncComponent(() => import('../components/NetworkCheckDialog.vue'))
-const TrafficStatsDialog = defineAsyncComponent(() => import('../components/TrafficStatsDialog.vue'))
 const TroubleshootingPanel = defineAsyncComponent(() => import('../components/TroubleshootingPanel.vue'))
 
 /**
- * Desktop inline diagnostics workbench (R7): integrates troubleshooting,
- * DNS query, exit IP, service availability, leak test, bandwidth test and
- * traffic stats directly in the main viewport without nested modal layers.
- * Compact/phone viewports keep the list + bottom sheet ToolsView.
+ * Troubleshooting first, the other tools beside it (R7, R8). Wide windows show
+ * them all in the page; phones list them below and open them as bottom sheets.
  */
 defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 const { bandwidth, services, leak } = useRecentResults(store)
 
-type WorkbenchToolId =
-  | 'troubleshoot'
-  | 'dns-query'
-  | 'exit-ip'
-  | 'service-check'
-  | 'leak-test'
-  | 'bandwidth-test'
-  | 'traffic-stats'
-
-const activeTool = ref<WorkbenchToolId>('troubleshoot')
+type WorkbenchToolId = DiagnosticsTab
+const activeTool = computed(() => store.tabs.diagnostics)
 
 interface WorkbenchNavItem {
   id: WorkbenchToolId
@@ -50,7 +40,7 @@ const navItems = computed<WorkbenchNavItem[]>(() => {
   const ip = connected && store.exitIp.value?.ip ? store.exitIp.value.ip : null
   return [
     {
-      id: 'troubleshoot',
+      id: 'troubleshooting',
       icon: 'activity',
       title: tr('连接排障'),
     },
@@ -87,11 +77,6 @@ const navItems = computed<WorkbenchNavItem[]>(() => {
       recent: bandwidth.value?.text ?? null,
       tag: bandwidth.value?.tag ?? null,
     },
-    {
-      id: 'traffic-stats',
-      icon: 'bar-chart',
-      title: tr('流量统计'),
-    },
   ]
 })
 
@@ -100,7 +85,7 @@ const currentMeta = computed(
 )
 
 function selectTool(id: WorkbenchToolId) {
-  activeTool.value = id
+  store.setTab('diagnostics', id)
 }
 </script>
 
@@ -108,7 +93,12 @@ function selectTool(id: WorkbenchToolId) {
   <div class="page diagnostics">
     <LargeTitleHeader :title="tr('诊断')" />
 
-    <ToolsView v-if="compact" />
+    <template v-if="compact">
+      <section class="diag-stage" :aria-label="tr('连接排障')">
+        <TroubleshootingPanel embedded />
+      </section>
+      <ToolsView />
+    </template>
 
     <div v-else class="diag-workbench" data-testid="diagnostics-workbench">
       <ScrollTabs
@@ -127,7 +117,7 @@ function selectTool(id: WorkbenchToolId) {
           :class="{ active: activeTool === item.id }"
           :aria-current="activeTool === item.id ? 'page' : undefined"
           :data-tool="item.id"
-          :data-testid="'tool-' + item.id"
+          :data-testid="item.id === 'troubleshooting' ? 'tool-troubleshoot' : 'tool-' + item.id"
           :title="item.recent ? `${item.title} · ${item.recent}` : undefined"
           @click="selectTool(item.id)"
         >
@@ -140,7 +130,7 @@ function selectTool(id: WorkbenchToolId) {
 
       <section class="diag-stage" :aria-label="currentMeta.title" data-testid="diagnostics-stage">
         <h2 class="diag-stage-title">{{ currentMeta.title }}</h2>
-        <TroubleshootingPanel v-if="activeTool === 'troubleshoot'" embedded />
+        <TroubleshootingPanel v-if="activeTool === 'troubleshooting'" embedded />
         <DnsQueryDialog
           v-else-if="activeTool === 'dns-query'"
           embedded
@@ -175,7 +165,6 @@ function selectTool(id: WorkbenchToolId) {
           embedded
           @open-service-check="() => selectTool('service-check')"
         />
-        <TrafficStatsDialog v-else-if="activeTool === 'traffic-stats'" embedded />
       </section>
     </div>
   </div>

@@ -52,14 +52,13 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-const TOOLS = ['troubleshoot', 'dns-query', 'exit-ip', 'service-check', 'leak-test', 'bandwidth-test', 'traffic-stats']
+const TOOLS = ['troubleshoot', 'dns-query', 'exit-ip', 'service-check', 'leak-test', 'bandwidth-test']
 
 describe('Diagnostics page on desktop (R2, R7)', () => {
-  it('opens from the sidebar tools group without a standalone desktop apps item, expanded or collapsed', async () => {
+  it('opens from the foot of the sidebar without a standalone desktop apps item, expanded or collapsed', async () => {
     const { wrapper, store } = await mountApp()
-    const entries = wrapper.findAll('.nav-group-tools [data-page]').map((item) => item.attributes('data-page'))
-    expect(entries).toContain('diagnostics')
-    expect(entries).not.toContain('apps')
+    const entries = wrapper.findAll('.nav-foot [data-page]').map((item) => item.attributes('data-page'))
+    expect(entries).toEqual(['diagnostics', 'settings'])
     await wrapper.get('[data-testid="sidebar-toggle"]').trigger('click')
     const entry = wrapper.get('.sidebar [data-page="diagnostics"]')
     expect(entry.attributes('aria-label')).toBe('诊断')
@@ -79,7 +78,7 @@ describe('Diagnostics page on desktop (R2, R7)', () => {
     expect(store.page.value).toBe('diagnostics')
   })
 
-  it('embeds all seven tools inline in the desktop workbench including traffic stats (R7)', async () => {
+  it('embeds all six tools inline in the desktop workbench (R7)', async () => {
     const { wrapper, store } = await mountPage()
     expect(wrapper.find('[data-testid="diagnostics-workbench"]').exists()).toBe(true)
     expect(wrapper.findAll('[data-testid="tool-grid"] button').map((row) => row.attributes('data-testid'))).toEqual(
@@ -114,10 +113,6 @@ describe('Diagnostics page on desktop (R2, R7)', () => {
 
     await select('bandwidth-test')
     expect(wrapper.find('[data-testid="bandwidth-test-dialog"]').exists()).toBe(true)
-
-    await select('traffic-stats')
-    expect(wrapper.find('[data-testid="traffic-stats"]').exists()).toBe(true)
-    expect(store.trafficStatsOpen.value).toBe(false)
   })
 
   it('opens the shared troubleshooting panel from Diagnostics without starting checks', async () => {
@@ -153,38 +148,48 @@ describe('Diagnostics page on desktop (R2, R7)', () => {
 })
 
 describe('Diagnostics across the phone breakpoint (R2)', () => {
-  it('moves to Settings → 诊断工具 when the window narrows and back when it widens', async () => {
+  it('stays the same page when the window narrows, with troubleshooting on top and the other tools below', async () => {
     const { wrapper, store, resize } = await mountApp()
-    store.go('diagnostics')
+    store.openPage('settings')
+    await flushPromises()
+    store.openPage('diagnostics')
     await flushPromises()
 
     await resize(390)
-    expect(store.page.value).toBe('settings')
-    expect(wrapper.get('.settings-subhead h1').text()).toBe('诊断工具')
+    await vi.dynamicImportSettled()
+    await flushPromises()
+    expect(store.page.value).toBe('diagnostics')
+    expect(wrapper.get('.back-bar-title').text()).toBe('诊断')
+    expect(wrapper.find('[data-testid="troubleshooting"]').exists()).toBe(true)
+    expect(wrapper.findAll('[data-testid="tool-grid"] [data-tool]').map((row) => row.attributes('data-tool'))).toEqual(TOOLS.slice(1))
     expect(wrapper.findAll('.tabbar [data-page]').map((tab) => tab.attributes('data-page'))).toEqual(['home', 'proxies', 'profiles', 'settings'])
     expect(wrapper.get('.tabbar [aria-current="page"]').attributes('data-page')).toBe('settings')
 
     await resize(1200)
     expect(store.page.value).toBe('diagnostics')
-    expect(wrapper.get('.main h1').text()).toBe('诊断')
+    expect(wrapper.find('[data-testid="diagnostics-workbench"]').exists()).toBe(true)
 
-    // Narrow again: back leads to the settings list, not to a page without a way out.
+    // Narrow again: back leads to the settings list it was opened from.
     await resize(390)
-    await wrapper.get('[data-testid="settings-back"]').trigger('click')
+    await wrapper.get('[data-testid="page-back"]').trigger('click')
     await flushPromises()
     expect(store.page.value).toBe('settings')
     expect(store.settingsTab.value).toBe('home')
+    // And from there to where Settings was opened, not to Diagnostics again.
+    window.dispatchEvent(new PopStateEvent('popstate'))
+    await flushPromises()
+    expect(store.page.value).toBe('home')
   })
 
   it('leaves other pages and settings where they are', async () => {
     const { store, resize } = await mountApp()
-    for (const page of ['home', 'logs'] as const) {
-      store.go(page)
+    for (const target of ['home', 'logs'] as const) {
+      store.go(target)
       await flushPromises()
       await resize(390)
-      expect(store.page.value).toBe(page)
+      expect(store.isAt(target)).toBe(true)
       await resize(1200)
-      expect(store.page.value).toBe(page)
+      expect(store.isAt(target)).toBe(true)
     }
     store.openSettings('network')
     await flushPromises()
@@ -193,13 +198,13 @@ describe('Diagnostics across the phone breakpoint (R2)', () => {
     expect([store.page.value, store.settingsTab.value]).toEqual(['settings', 'network'])
   })
 
-  it('opens the sub-page when a narrow window asks for the page, and remembers where it came from', async () => {
+  it('opens with its shortcut in a narrow window and remembers where it came from', async () => {
     const { wrapper, store } = await mountApp(640)
     store.go('proxies')
     await flushPromises()
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: '8', ctrlKey: true, bubbles: true, cancelable: true }))
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: '6', ctrlKey: true, bubbles: true, cancelable: true }))
     await flushPromises()
-    expect([store.page.value, store.settingsTab.value]).toEqual(['settings', 'tools'])
+    expect(store.page.value).toBe('diagnostics')
     expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(true)
     window.dispatchEvent(new PopStateEvent('popstate'))
     await flushPromises()

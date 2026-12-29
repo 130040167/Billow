@@ -46,8 +46,10 @@ import {
 
 const NodeShareModal = defineAsyncComponent(() => import('../components/NodeShareModal.vue'))
 
-const props = defineProps<{ compact?: boolean }>()
+/** `scope` shows one kind inside another page: proxy sets in 配置, rule sets with GEO in 规则. */
+const props = defineProps<{ compact?: boolean; scope?: 'proxy' | 'rule' }>()
 const store = useStore()
+const inScope = (kind: 'proxy' | 'rule') => !props.scope || props.scope === kind
 const snap = computed(() => store.snapshot.value)
 const connectionBack = inject<(() => void) | null>('connectionBack', null)
 const ruleBack = inject<(() => void) | null>('ruleBack', null)
@@ -126,13 +128,13 @@ const isFiltered = computed(() => Boolean(needle.value) || providerFilter.value 
 const visualProviders = computed(() => snap.value.visual_providers)
 const visualRuleProviders = computed(() => visualProviders.value.rule_providers)
 const visualProxyProviders = computed(() => visualProviders.value.proxy_providers)
-const visualProviderWarnings = computed(() => snap.value.visual_provider_warnings)
+const visualProviderWarnings = computed(() => snap.value.visual_provider_warnings.filter((item) => inScope(item.kind)))
 const visualProvidersTotal = computed(
-  () => visualRuleProviders.value.length + visualProxyProviders.value.length,
+  () => (inScope('rule') ? visualRuleProviders.value.length : 0) + (inScope('proxy') ? visualProxyProviders.value.length : 0),
 )
 
 const filteredVisualRuleProviders = computed(() => {
-  if (providerFilter.value === 'proxy') return []
+  if (!inScope('rule') || providerFilter.value === 'proxy') return []
   if (providerFilter.value === 'failed') {
     const warned = new Set(visualProviderWarnings.value.filter((w) => w.kind === 'rule').map((w) => w.provider_id))
     return visualRuleProviders.value.filter((item) => warned.has(item.id))
@@ -143,7 +145,7 @@ const filteredVisualRuleProviders = computed(() => {
   )
 })
 const filteredVisualProxyProviders = computed(() => {
-  if (providerFilter.value === 'rule') return []
+  if (!inScope('proxy') || providerFilter.value === 'rule') return []
   if (providerFilter.value === 'failed') {
     const warned = new Set(visualProviderWarnings.value.filter((w) => w.kind === 'proxy').map((w) => w.provider_id))
     return visualProxyProviders.value.filter((item) => warned.has(item.id))
@@ -166,15 +168,17 @@ const needsAttention = (row: ProviderRow) => stateOf(row)?.state === 'error' || 
 const failedTotal = computed(() =>
   providers.value.filter(needsAttention).length +
   visualProviderWarnings.value.length +
-  Number(geoNeedsAttention.value),
+  Number(inScope('rule') && geoNeedsAttention.value),
 )
 /** Phones and the longer English names use one word each; the full name stays as the accessible label. */
 const shortFilters = computed(() => props.compact || locale.value === 'en')
 const filtersOpen = ref(false)
 const PROVIDER_FILTER_OPTIONS = computed(() => [
   { id: 'all' as const, label: tr('全部') },
-  { id: 'proxy' as const, label: shortFilters.value ? tr('代理') : tr('代理集'), accessibleLabel: tr('代理集') },
-  { id: 'rule' as const, label: shortFilters.value ? tr('规则') : tr('规则集'), accessibleLabel: tr('规则集') },
+  ...(props.scope ? [] : [
+    { id: 'proxy' as const, label: shortFilters.value ? tr('代理') : tr('代理集'), accessibleLabel: tr('代理集') },
+    { id: 'rule' as const, label: shortFilters.value ? tr('规则') : tr('规则集'), accessibleLabel: tr('规则集') },
+  ]),
   ...(failedTotal.value > 0 || providerFilter.value === 'failed'
     ? [{ id: 'failed' as const, label: failedTotal.value > 0 ? `${tr('异常')} (${failedTotal.value})` : tr('异常') }]
     : []),
@@ -193,7 +197,7 @@ const sections = computed(() => [
   { kind: 'rule' as const, get title() { return tr('规则集') }, all: ruleSets.value, rows: ruleSets.value.filter(matches) },
 ])
 // GEO counts as one result, including when a filename is the only hit; custom visual providers count too.
-const totalResourceCount = computed(() => providers.value.length + visualProvidersTotal.value + 1)
+const totalResourceCount = computed(() => providers.value.length + visualProvidersTotal.value + Number(inScope('rule')))
 const visibleCount = computed(
   () =>
     sections.value.reduce((sum, section) => sum + section.rows.length, Number(showGeoCard.value)) +
@@ -282,7 +286,7 @@ async function load(quiet = false) {
       error.value = result.error
       providers.value = []
     } else {
-      providers.value = result.providers
+      providers.value = result.providers.filter((row) => inScope(row.kind))
       error.value = null
       consumeFocusProvider()
     }
@@ -499,6 +503,7 @@ const geoSummary = computed(() => {
   return parts.join(' · ')
 })
 const showGeoCard = computed(() => {
+  if (!inScope('rule')) return false
   // When the kernel stops or loading fails, hidden filters must not hide GEO.
   if (!canFilter.value) return true
   if (providerFilter.value === 'proxy' || providerFilter.value === 'rule') return false
@@ -698,7 +703,7 @@ const hasUpdatableProviders = computed(() =>
   snap.value.kernel_running && providers.value.some((row) => !isInline(row)),
 )
 const canUpdateAll = computed(() =>
-  hasUpdatableProviders.value || (!downloadBlocked.value && shownGeoFiles.value.length > 0),
+  hasUpdatableProviders.value || (inScope('rule') && !downloadBlocked.value && shownGeoFiles.value.length > 0),
 )
 const updateAllBusy = computed(() =>
   updatingAll.value || batchState.proxy.running || batchState.rule.running || geoBusy.value,
@@ -732,7 +737,7 @@ async function updateAllResources() {
   if (updateAllBusy.value || !canUpdateAll.value) return
   const proxyTargets = snap.value.kernel_running ? proxySets.value.filter((row) => !isInline(row)) : []
   const ruleTargets = snap.value.kernel_running ? ruleSets.value.filter((row) => !isInline(row)) : []
-  const geoTargets: GeoKey[] = !downloadBlocked.value && shownGeoFiles.value.length > 0 ? [...geoKeys] : []
+  const geoTargets: GeoKey[] = inScope('rule') && !downloadBlocked.value && shownGeoFiles.value.length > 0 ? [...geoKeys] : []
   if (!proxyTargets.length && !ruleTargets.length && !geoTargets.length) return
 
   updatingAll.value = true
@@ -767,7 +772,10 @@ async function updateAllResources() {
     if (failed > 0) {
       store.toast(tr('全部更新完成，有 {0} 项失败，可点击重试', { 0: failed }), 'error')
     } else {
-      store.toast(tr('已更新全部代理集、规则集与 GEO 数据库'), 'success')
+      store.toast(
+        !props.scope ? tr('已更新全部代理集、规则集与 GEO 数据库') : props.scope === 'proxy' ? tr('已更新全部代理集') : tr('已更新全部规则集与 GEO 数据库'),
+        'success',
+      )
     }
   } finally {
     if (!disposed) {
@@ -782,9 +790,9 @@ async function updateAllResources() {
 const addOpen = ref(false)
 const addAnchor = ref<HTMLElement | null>(null)
 const addItems = computed<MenuItem[]>(() => [
-  { id: 'rule', label: tr('添加规则集'), icon: 'route', testId: 'add-visual-rule-provider' },
-  { id: 'proxy', label: tr('添加代理集'), icon: 'globe', testId: 'add-visual-proxy-provider' },
-  { id: 'packs', label: tr('精选规则包'), icon: 'layers', testId: 'open-curated-packs' },
+  ...(inScope('rule') ? [{ id: 'rule', label: tr('添加规则集'), icon: 'route', testId: 'add-visual-rule-provider' }] : []),
+  ...(inScope('proxy') ? [{ id: 'proxy', label: tr('添加代理集'), icon: 'globe', testId: 'add-visual-proxy-provider' }] : []),
+  ...(inScope('rule') ? [{ id: 'packs', label: tr('精选规则包'), icon: 'layers', testId: 'open-curated-packs' }] : []),
 ])
 function onAdd(item: MenuItem) {
   addOpen.value = false
@@ -810,7 +818,7 @@ const moreItems = computed<MenuItem[]>(() => {
   if (running && ruleSets.value.some((row) => !isInline(row))) {
     updates.push({ id: 'update-rule', label: tr('仅更新规则集'), icon: 'download', disabled: sectionBusy('rule'), reason: busyReason('rule'), testId: 'update-all-rule' })
   }
-  if (shownGeoFiles.value.length) {
+  if (inScope('rule') && shownGeoFiles.value.length) {
     updates.push({ id: 'update-geo', label: tr('仅更新 GEO 数据库'), icon: 'download', disabled: downloadBlocked.value, reason: tr('更新中'), testId: 'update-all-geo' })
   }
   if (updates[0]) updates[0].divider = true
@@ -1506,7 +1514,7 @@ function ruleParts(rule: string): { type: string; rest: string } {
 
 function consumeFocusProvider() {
   const req = store.focusProvider.value
-  if (!req || !providers.value.length) return
+  if (!req || !inScope(req.kind) || !providers.value.length) return
   const lower = req.name.toLowerCase()
   const target =
     providers.value.find((row) => row.kind === req.kind && row.name === req.name) ??
@@ -1560,7 +1568,7 @@ onBeforeUnmount(() => {
   loadVersion++
   detailVersion++
   batchEpoch++
-  if (store.focusProvider.value) store.focusProvider.value = null
+  if (store.focusProvider.value && inScope(store.focusProvider.value.kind)) store.focusProvider.value = null
 })
 
 onMounted(() => {
@@ -1576,7 +1584,7 @@ onMounted(() => {
       class="res-toolbar"
       data-testid="provider-toolbar"
       :hide-search="!canFilter"
-      :placeholder="tr('搜索资源')"
+      :placeholder="!scope ? tr('搜索资源') : scope === 'proxy' ? tr('搜索代理集') : tr('搜索规则集')"
       :search-label="tr('搜索代理集、规则集或 GEO 数据库')"
       :count="isFiltered ? visibleCount + '/' + totalResourceCount : undefined"
       search-test-id="provider-search"
@@ -1585,9 +1593,9 @@ onMounted(() => {
       @select="onMore"
     >
       <template #heading>
-        <LargeTitleHeader :title="tr('资源')" />
+        <LargeTitleHeader v-if="!scope" :title="tr('资源')" />
         <Segmented
-          v-if="canFilter && (!compact || filtersOpen)"
+          v-if="canFilter && PROVIDER_FILTER_OPTIONS.length > 1 && (!compact || filtersOpen)"
           id="resource-filter"
           v-model="providerFilter"
           class="res-filter"
@@ -1633,7 +1641,7 @@ onMounted(() => {
           <Menu :open="addOpen" :items="addItems" :label="tr('添加')" :anchor="addAnchor" @select="onAdd" @close="addOpen = false" />
         </div>
       </template>
-      <template v-if="compact && canFilter" #actions>
+      <template v-if="compact && canFilter && PROVIDER_FILTER_OPTIONS.length > 1" #actions>
         <FilterToggle
           v-model:open="filtersOpen"
           controls="resource-filter"
@@ -1701,7 +1709,7 @@ onMounted(() => {
         <button type="button" class="btn ghost sm" data-testid="retry-providers" @click="load()">{{ tr('重试') }}</button>
       </template>
     </EmptyState>
-    <EmptyState v-else-if="loaded && !providers.length && !loading" compact variant="no-data" :title="tr('这份配置没有使用外部资源')" />
+    <EmptyState v-else-if="loaded && !providers.length && !loading" compact variant="no-data" :title="!scope ? tr('这份配置没有使用外部资源') : scope === 'proxy' ? tr('这份配置没有使用代理集') : tr('这份配置没有使用规则集')" />
 
     <EmptyState
       v-if="noMatch"

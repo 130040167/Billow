@@ -26,7 +26,8 @@ import { WEB_SESSION } from './lib/webSession'
 import { getPlatformSurfaceBg, paletteFaviconDataUrl } from './lib/palettes'
 import { formatSpeed } from './lib/format'
 import { resolvePrimaryRoute, resolveTakeoverBadge } from './lib/homeTelemetry'
-import { createStore, PAGES, resolvePage, setNativeSystemDark, STORE, type PageId, type SettingsTab, type Toast } from './lib/store'
+import { inReturnTarget, isPage, PAGES, placeKey, resolveTarget, samePlace, SHORTCUT_PAGES, type NavTarget, type PageId, type Place } from './lib/navigation'
+import { createStore, setNativeSystemDark, STORE, type SettingsTab, type Toast } from './lib/store'
 import { closeTopLayer as dismissTopLayer, layerDepth, onLayerChange } from './lib/ui/focus'
 import { haptic } from './lib/ui/haptics'
 import { useHotkeys } from './lib/ui/hotkeys'
@@ -34,14 +35,12 @@ import { installInsets, onNativeSystemDark, readNativeSystemDark, syncSystemBars
 import { detectPlatform } from './lib/ui/platform'
 import { detectChrome, isWindowDecorated, type WindowChrome } from './lib/ui/windowChrome'
 import { getShortcut, pageShortcutCombo, SHORTCUTS, shortcutBindings, shortcutKeyLabel } from './lib/ui/shortcuts'
+import ActivityView from './views/ActivityView.vue'
 import AppsView from './views/AppsView.vue'
-import ConnectionsView from './views/ConnectionsView.vue'
 import DiagnosticsView from './views/DiagnosticsView.vue'
 import HomeView from './views/HomeView.vue'
-import LogsView from './views/LogsView.vue'
 import ProfilesView from './views/ProfilesView.vue'
 import ProxiesView from './views/ProxiesView.vue'
-import ResourcesView from './views/ResourcesView.vue'
 import RulesView from './views/RulesView.vue'
 import SettingsView from './views/SettingsView.vue'
 
@@ -115,25 +114,15 @@ provide(WEB_SESSION, {
 
 // Diagnostics dialogs are their own chunks and load the first time they open (R9).
 const DnsQueryDialog = defineAsyncComponent(() => import('./components/DnsQueryDialog.vue'))
-const TrafficStatsDialog = defineAsyncComponent(() => import('./components/TrafficStatsDialog.vue'))
 const NetworkCheckDialog = defineAsyncComponent(() => import('./components/NetworkCheckDialog.vue'))
 const BandwidthTestDialog = defineAsyncComponent(() => import('./components/BandwidthTestDialog.vue'))
 const ExitIpSheet = defineAsyncComponent(() => import('./components/ExitIpSheet.vue'))
-const TroubleshootingPanel = defineAsyncComponent(() => import('./components/TroubleshootingPanel.vue'))
 /** The DNS dialog stays mounted after its first open so it can animate closed and keep its state. */
 const dnsQueryMounted = ref(false)
 watch(
   () => store.dnsQueryOpen.value,
   (open) => {
     if (open) dnsQueryMounted.value = true
-  },
-  { immediate: true },
-)
-const troubleshootingMounted = ref(false)
-watch(
-  () => store.troubleshootingRequest.value,
-  (request) => {
-    if (request) troubleshootingMounted.value = true
   },
   { immediate: true },
 )
@@ -241,23 +230,18 @@ const views = {
   home: HomeView,
   proxies: ProxiesView,
   profiles: ProfilesView,
-  connections: ConnectionsView,
   rules: RulesView,
-  resources: ResourcesView,
-  logs: LogsView,
+  activity: ActivityView,
   diagnostics: DiagnosticsView,
   settings: SettingsView,
   apps: AppsView,
 } as const
 const view = computed(() => views[store.page.value])
 const mobilePages = PAGES.filter((page) => page.mobile)
-const navGroups = [
-  { id: 'core', get label() { return tr('核心') }, pages: PAGES.filter((page) => page.group === 'core') },
-  { id: 'tools', get label() { return tr('工具') }, pages: PAGES.filter((page) => page.group === 'tools') },
-]
+/** The five main pages, then diagnostics and settings at the bottom. */
+const mainPages = PAGES.filter((page) => page.group === 'main')
+const footPages = PAGES.filter((page) => page.group === 'foot')
 const settingsPage = PAGES.find((page) => page.id === 'settings')!
-/** Sidebar order doubles as the mod+1 … mod+8 order. */
-const sidebarPages = navGroups.flatMap((group) => group.pages)
 const settingsKey = shortcutKeyLabel(getShortcut('settings').combo)
 const settingsUpdate = computed(() => {
   if (store.page.value === 'settings' || !store.appUpdate.needsAction.value) return ''
@@ -268,27 +252,29 @@ const settingsNavLabel = computed(() =>
 )
 
 function pageKeyLabel(id: PageId): string | null {
-  const combo = pageShortcutCombo(sidebarPages.findIndex((page) => page.id === id))
+  if (id === 'settings') return settingsKey
+  const combo = pageShortcutCombo(SHORTCUT_PAGES.indexOf(id))
   return combo ? shortcutKeyLabel(combo) : null
 }
 
 /** Nav tooltip: the page name with its keycap. */
 function navTitle(item: { id: PageId; label: string }): string {
   const key = pageKeyLabel(item.id)
-  return `${item.label}${key ? ` (${key})` : ''}`
+  const label = item.id === 'settings' ? settingsNavLabel.value : item.label
+  return `${label}${key ? ` (${key})` : ''}`
 }
-const TOOL_PAGES: readonly PageId[] = ['connections', 'rules', 'resources', 'logs', 'diagnostics', 'apps']
+/** Phones reach these from Settings (Activity from Home as well), so Settings is the current tab there. */
+const TOOL_PAGES: readonly PageId[] = PAGES.filter((page) => !page.mobile).map((page) => page.id)
 
-/** Connections/rules/resources/logs/diagnostics/apps live behind Settings on mobile, so Settings is the current tab there. */
 function isTabCurrent(id: PageId): boolean {
   return store.page.value === id || (id === 'settings' && TOOL_PAGES.includes(store.page.value))
 }
 
 const hasConnectionReturn = computed(
-  () => Boolean(store.connectionReturn.value && store.page.value === store.connectionReturn.value.targetPage),
+  () => Boolean(store.connectionReturn.value && inReturnTarget(store.connectionReturn.value.targetPage, store.place.value)),
 )
 const hasRuleReturn = computed(
-  () => Boolean(store.ruleReturn.value && store.page.value === store.ruleReturn.value.targetPage),
+  () => Boolean(store.ruleReturn.value && inReturnTarget(store.ruleReturn.value.targetPage, store.place.value)),
 )
 /** Phones reach tool pages from Settings, so they get a visible way back besides the system gesture. */
 const showBack = computed(
@@ -306,7 +292,6 @@ const backTo = computed(() => backStep.value?.page ?? null)
 const backLabel = computed(() => {
   if (hasConnectionReturn.value) return tr('返回连接')
   if (hasRuleReturn.value) return tr('返回规则')
-  if (backStep.value?.tab === 'tools') return tr('诊断工具')
   return PAGES.find((page) => page.id === backTo.value)?.label ?? tr('设置')
 })
 const backTitle = computed(() => PAGES.find((page) => page.id === store.page.value)?.label ?? '')
@@ -326,25 +311,32 @@ const largeTitlePage = computed(() => {
 const largeTitleLabel = computed(() => PAGES.find((page) => page.id === store.page.value)?.label ?? '')
 const titleCollapsed = computed(() => largeTitlePage.value && pastLargeTitle.value)
 
+/** The connection list and the rule list bring back their own state, wherever they are in the stack. */
+function returnStep(): BackStep | null {
+  if (hasConnectionReturn.value) return resolveTarget('connections')
+  if (hasRuleReturn.value) return resolveTarget('rules')
+  return backStep.value
+}
+
 function goBack() {
-  const previous = hasConnectionReturn.value ? 'connections' : hasRuleReturn.value ? 'rules' : backTo.value
+  const previous = returnStep()
   if (store.isIos.value) {
-    const target = previous ?? (showBack.value ? 'settings' : null)
+    const target = previous ?? (showBack.value ? { page: 'settings' as const, tab: 'home' as const } : null)
     if (target === null) return
-    const index = pageStack.map((step) => step.page).lastIndexOf(target)
+    const index = pageStack.map((step) => sameStep(step, target)).lastIndexOf(true)
     const step = index >= 0 ? pageStack[index] : undefined
-    restoreStep(step ?? { page: target }, () => {
+    restoreStep(step ?? target, () => {
       pageStack.splice(index < 0 ? 0 : index)
     })
     return
   }
-  if (historyReady && previous != null && guardActive && layerDepth() === 0) {
+  if (historyReady && previous && guardActive && layerDepth() === 0) {
     window.history.back()
     return
   }
   const top = pageStack.at(-1)
-  const matchTop = previous != null && top?.page === previous
-  restoreStep(matchTop ? top! : { page: previous ?? 'settings' }, matchTop ? () => { pageStack.pop() } : undefined)
+  const matchTop = Boolean(previous && top && sameStep(top, previous))
+  restoreStep(matchTop ? top! : (previous ?? { page: 'settings', tab: 'home' }), matchTop ? () => { pageStack.pop() } : undefined)
 }
 provide('connectionBack', goBack)
 provide('ruleBack', goBack)
@@ -450,22 +442,16 @@ watch(
   { immediate: true },
 )
 
-function onPaletteNavigate(page: string) {
+function onPaletteNavigate(target: string) {
   paletteOpen.value = false
-  store.go(page === 'diagnostics' ? page : resolvePage(page))
+  if (isPage(target)) store.openPage(target)
+  else store.go(resolveTarget(target))
 }
 
-/** Tray menu targets: a page id, troubleshooting panel, or the add-profile dialog. */
+/** Tray menu targets: a page, one of the former page names, troubleshooting or the add-profile dialog. */
 function onTrayNavigate(target: string) {
-  if (target === 'add-profile') {
-    store.adding.value = true
-    return
-  }
-  if (target === 'troubleshooting') {
-    store.openTroubleshooting()
-    return
-  }
-  store.go(resolvePage(target))
+  if (target === 'add-profile') store.adding.value = true
+  else store.go(resolveTarget(target))
 }
 
 async function onPaletteSettings(tab: string, focus?: string) {
@@ -569,17 +555,12 @@ function onPaletteAction(id: string) {
       })
       break
     case 'traffic-stats':
-      // Opens TrafficStatsDialog directly after the palette releases focus (R7).
-      void nextTick(() => {
-        store.openTrafficStats()
-      })
+      store.openTrafficStats()
       break
     case 'traffic-day':
     case 'traffic-week':
     case 'traffic-month':
-      void nextTick(() => {
-        store.openTrafficStats(id.slice('traffic-'.length))
-      })
+      store.openTrafficStats(id.slice('traffic-'.length))
       break
     case 'service-check':
       void nextTick(() => {
@@ -602,9 +583,7 @@ function onPaletteAction(id: string) {
       })
       break
     case 'troubleshooting':
-      void nextTick(() => {
-        store.openTroubleshooting({ start: true })
-      })
+      store.openTroubleshooting({ start: true })
       break
     case 'visual-rules':
       store.openRulesAction('custom')
@@ -687,7 +666,7 @@ useHotkeys(
       sidebar: () => {
         if (!compact.value) toggleSidebar()
       },
-      settings: () => store.go('settings'),
+      settings: () => store.openPage('settings'),
       search: focusSearch,
       escape: clearSearch,
       help: () => {
@@ -697,9 +676,9 @@ useHotkeys(
     { allowInInput: ['escape'] },
   )
     .concat(
-      sidebarPages.flatMap((page, index) => {
+      SHORTCUT_PAGES.flatMap((id, index) => {
         const combo = pageShortcutCombo(index)
-        return combo ? [{ combo, handler: () => store.go(page.id), allowInInput: true }] : []
+        return combo ? [{ combo, handler: () => store.openPage(id), allowInInput: true }] : []
       }),
     )
     .map((binding) => ({
@@ -718,7 +697,7 @@ const mainScrolled = ref(false)
 /** The page's large title has scrolled away; phones then show the small centered title bar. */
 const pastLargeTitle = ref(false)
 const LARGE_TITLE_HEIGHT = 44
-const scrollPositions = new Map<PageId, number>()
+const scrollPositions = new Map<string, number>()
 
 function syncScrollState() {
   const top = mainEl.value?.scrollTop ?? 0
@@ -742,14 +721,14 @@ function scrollMainToTop(smooth = true) {
   }
 }
 
-async function restorePageScroll(page: PageId) {
+async function restorePageScroll(place: Place) {
   await nextTick()
-  if (store.page.value !== page) return
+  if (!samePlace(store.place.value, place)) return
   const main = mainEl.value
   if (!main) return
   // A group target owns the landing position on the proxy page (D2). If the
   // requested group does not exist, fall back to the top instead of the old offset.
-  if (page === 'proxies' && store.focusGroup.value) {
+  if (place.page === 'proxies' && store.focusGroup.value) {
     const target = document.querySelector(`[data-group-card="${CSS.escape(store.focusGroup.value)}"]`)
     if (target) {
       syncScrollState()
@@ -759,17 +738,15 @@ async function restorePageScroll(page: PageId) {
     syncScrollState()
     return
   }
-  main.scrollTop = scrollPositions.get(page) ?? 0
+  main.scrollTop = scrollPositions.get(placeKey(place)) ?? 0
   syncScrollState()
 }
 
-watch(
-  () => store.page.value,
-  (next, prev) => {
-    if (mainEl.value && prev) scrollPositions.set(prev, mainEl.value.scrollTop)
-    void restorePageScroll(next)
-  },
-)
+watch(store.place, (next, prev) => {
+  if (samePlace(next, prev)) return
+  if (mainEl.value) scrollPositions.set(placeKey(prev), mainEl.value.scrollTop)
+  void restorePageScroll(next)
+})
 
 function onResize() {
   const nextWidth = props.width ?? window.innerWidth
@@ -797,10 +774,19 @@ interface BillowHistoryState {
   billow: 'base' | 'guard'
 }
 
-/** One place back can return to. Settings steps carry the sub-page that was open (phone). */
+/** One place back can return to: a page with its tab, or Settings with the sub-page that was open (phone). */
 interface BackStep {
   page: PageId
-  tab?: SettingsTab
+  tab?: Place['tab'] | SettingsTab
+}
+
+function currentStep(): BackStep {
+  return store.page.value === 'settings' ? { page: 'settings', tab: store.settingsTab.value } : store.place.value
+}
+
+/** A Settings step stands for the page, whichever sub-page it was on. */
+function sameStep(a: BackStep, b: BackStep): boolean {
+  return a.page === b.page && (a.page === 'settings' || a.tab === b.tab)
 }
 
 let historyReady = false
@@ -813,9 +799,9 @@ let unmounted = false
 const MAX_PAGE_HISTORY = 100
 const pageStack: BackStep[] = []
 
-function rememberStep(page: PageId, tab: SettingsTab) {
+function rememberStep(step: BackStep) {
   if (pageStack.length === MAX_PAGE_HISTORY) pageStack.shift()
-  pageStack.push(page === 'settings' ? { page, tab } : { page })
+  pageStack.push(step)
 }
 
 function pushHistory(state: BillowHistoryState) {
@@ -841,62 +827,58 @@ function ensureGuard() {
   pushHistory({ billow: 'guard' })
 }
 
-/** The diagnostic tools are a page beside the sidebar and a Settings sub-page on phones. */
-function fitLayout(step: BackStep): BackStep {
-  if (compact.value && step.page === 'diagnostics') return { page: 'settings', tab: 'tools' }
-  if (!compact.value && step.page === 'settings' && step.tab === 'tools') return { page: 'diagnostics', tab: 'home' }
-  return step
-}
-
 /** Go to an earlier step without recording it as a new one; commit stack & tab only after leave guards allow it. */
 function restoreStep(step: BackStep, commitStack?: () => void) {
-  const { page, tab = store.settingsTab.value } = fitLayout(step)
-  store.go(page, undefined, {
+  const target: NavTarget = step.page === 'settings' ? 'settings' : (step as Place)
+  store.go(target, undefined, {
     onCommit() {
       commitStack?.()
-      // An unchanged location triggers no watcher, so the flag would swallow the next real step.
-      ignoreHistory = page !== store.page.value || tab !== store.settingsTab.value
-      store.settingsTab.value = tab
+      ignoreHistory = true
+      // The history watcher clears the flag. An unchanged location never triggers it, and the flag
+      // would swallow the next real step. The microtask lets the change happen before waiting for it.
+      queueMicrotask(() => void nextTick(() => {
+        ignoreHistory = false
+      }))
+      if (step.page === 'settings') store.settingsTab.value = (step.tab as SettingsTab | undefined) ?? 'home'
       backStep.value = pageStack.at(-1) ?? null
     },
   })
 }
 
+let here = currentStep()
+let seenJumps = store.tabJumps.value
 /**
- * Record where the user came from. Pages always count; on phones so do the
- * settings list and Diagnostics, which drill into sub-pages. Arriving on a
- * sub-page from another page puts the settings list in between.
+ * Record where the user came from. Pages always count, and so do links into
+ * another tab of the same page; choosing a tab does not. On phones the settings
+ * list counts too, because it drills into sub-pages. Arriving on a sub-page from
+ * a tab bar page puts the settings list in between; the pages behind Settings
+ * (diagnostics, activity, …) get the user back directly.
  */
-watch(
-  [store.page, store.settingsTab] as const,
-  ([page, tab], [prevPage, prevTab]) => {
-    if (!historyReady || ignoreHistory) {
-      ignoreHistory = false
-    } else {
-      const drills = compact.value && page === 'settings' && tab !== 'home'
-      if (prevPage !== page) {
-        rememberStep(prevPage, prevTab)
-        if (drills) rememberStep('settings', 'home')
-      } else if (drills && (prevTab === 'home' || prevTab === 'tools')) {
-        rememberStep('settings', prevTab)
-      }
-      if (pageStack.length > 0) ensureGuard()
+watch([store.place, store.settingsTab, store.tabJumps], () => {
+  const prev = here
+  here = currentStep()
+  const jumped = store.tabJumps.value !== seenJumps
+  seenJumps = store.tabJumps.value
+  if (prev.page === here.page && prev.tab === here.tab) return
+  if (ignoreHistory) {
+    ignoreHistory = false
+  } else if (historyReady) {
+    const drills = compact.value && here.page === 'settings' && here.tab !== 'home'
+    if (prev.page !== here.page) {
+      rememberStep(prev)
+      if (drills && !TOOL_PAGES.includes(prev.page)) rememberStep({ page: 'settings', tab: 'home' })
+    } else if (here.page === 'settings' ? drills && prev.tab === 'home' : jumped) {
+      rememberStep(prev)
     }
-    backStep.value = pageStack.at(-1) ?? null
-  },
-)
-
-// Resizing across the breakpoint keeps the tools open in the form the new layout has.
-// Registered after the history watcher, which must record the page the user came from first.
-watch([compact, store.page] as const, ([, page], [wasCompact]) => {
-  const here: BackStep = { page, tab: store.settingsTab.value }
-  if (page === 'diagnostics' ? compact.value : wasCompact && !compact.value && fitLayout(here) !== here) restoreStep(here)
+    if (pageStack.length > 0) ensureGuard()
+  }
+  backStep.value = pageStack.at(-1) ?? null
 })
 
 /** Phone settings sub-page back: return to the step that opened it, else the settings list. */
 function settingsBack() {
   const top = pageStack.at(-1)
-  if (top?.page !== 'settings') {
+  if (!top || (top.page !== 'settings' && !TOOL_PAGES.includes(top.page))) {
     restoreStep({ page: 'settings', tab: 'home' })
     return
   }
@@ -908,7 +890,10 @@ function settingsBack() {
   restoreStep(top)
 }
 /** Name of the page a settings sub-page goes back to. */
-provide('settingsBackLabel', computed(() => (backStep.value?.tab === 'tools' ? tr('诊断工具') : tr('设置'))))
+provide('settingsBackLabel', computed(() => {
+  const from = PAGES.find((page) => page.id === backTo.value)
+  return from && TOOL_PAGES.includes(from.id) ? from.label : tr('设置')
+}))
 
 /** Re-tapping Settings pops to its list and drops the steps recorded inside it. */
 function popToSettingsRoot() {
@@ -976,7 +961,7 @@ function selectMobileTab(id: PageId) {
     return
   }
   if (store.isIos.value) haptic('selection')
-  store.go(id)
+  store.openPage(id)
 }
 
 /** Layer depth is the single source of truth; never infer it from popstate state. */
@@ -1163,7 +1148,6 @@ defineExpose({ store })
     ]"
   >
     <div v-if="compact" class="mobile-status-veil" aria-hidden="true" />
-    <div v-if="compact" class="mobile-bottom-veil" aria-hidden="true" />
     <!-- Collapsed large title: the page's h1 stays the accessible heading. -->
     <div
       v-if="largeTitlePage"
@@ -1218,46 +1202,41 @@ defineExpose({ store })
         <kbd class="palette-kbd" aria-hidden="true">{{ paletteKey }}</kbd>
       </button>
       <nav class="nav" :aria-label="tr('主导航')">
-        <div
-          v-for="group in navGroups"
-          :key="group.id"
-          class="nav-group"
-          :class="`nav-group-${group.id}`"
-          role="group"
-          :aria-label="group.label"
+        <button
+          v-for="item in mainPages"
+          :key="item.id"
+          type="button"
+          class="nav-item"
+          :class="{ active: store.page.value === item.id }"
+          :aria-current="store.page.value === item.id ? 'page' : undefined"
+          :aria-label="sidebarCollapsed ? item.label : undefined"
+          :title="navTitle(item)"
+          :data-page="item.id"
+          @click="store.openPage(item.id)"
         >
+          <Icon navigation :name="item.icon" :size="18" :stroke="store.page.value === item.id ? 2.0 : 1.75" />
+          <span class="nav-item-label">{{ item.label }}</span>
+        </button>
+      </nav>
+      <div class="side-foot">
+        <nav class="nav-foot" :aria-label="tr('诊断与设置')">
           <button
-            v-for="item in group.pages"
+            v-for="item in footPages"
             :key="item.id"
             type="button"
             class="nav-item"
             :class="{ active: store.page.value === item.id }"
             :aria-current="store.page.value === item.id ? 'page' : undefined"
-            :aria-label="sidebarCollapsed ? item.label : undefined"
+            :aria-label="sidebarCollapsed ? (item.id === 'settings' ? settingsNavLabel : item.label) : undefined"
             :title="navTitle(item)"
             :data-page="item.id"
-            @click="store.go(item.id)"
+            @click="store.openPage(item.id)"
           >
             <Icon navigation :name="item.icon" :size="18" :stroke="store.page.value === item.id ? 2.0 : 1.75" />
             <span class="nav-item-label">{{ item.label }}</span>
+            <span v-if="item.id === 'settings' && settingsUpdate" class="plain-tag nav-update-tag">{{ settingsUpdate }}</span>
           </button>
-        </div>
-      </nav>
-      <div class="side-foot">
-        <button
-          type="button"
-          class="nav-item"
-          :class="{ active: store.page.value === settingsPage.id }"
-          :aria-current="store.page.value === settingsPage.id ? 'page' : undefined"
-          :aria-label="sidebarCollapsed ? settingsNavLabel : undefined"
-          :title="settingsNavLabel + ' (' + settingsKey + ')'"
-          :data-page="settingsPage.id"
-          @click="store.go(settingsPage.id)"
-        >
-          <Icon navigation :name="settingsPage.icon" :size="18" :stroke="store.page.value === settingsPage.id ? 2.0 : 1.75" />
-          <span class="nav-item-label">{{ settingsPage.label }}</span>
-          <span v-if="settingsUpdate" class="plain-tag nav-update-tag">{{ settingsUpdate }}</span>
-        </button>
+        </nav>
         <button
           v-if="canWebLogout"
           type="button"
@@ -1271,13 +1250,14 @@ defineExpose({ store })
           <Icon navigation name="log-out" :size="18" />
           <span class="nav-item-label">{{ tr('退出登录') }}</span>
         </button>
+        <!-- Home shows all of this itself. -->
         <div
+          v-if="store.page.value !== 'home'"
           class="side-status"
           :class="{
             on: snap.connected && !store.connecting.value,
             bare: sideBareKernel && !store.connecting.value,
             pending: store.connecting.value || store.restarting.value,
-            quiet: store.page.value === 'home',
           }"
           :role="!store.hasProfiles.value && sidebarCollapsed ? 'status' : undefined"
           :aria-label="!store.hasProfiles.value && sidebarCollapsed ? sideStatusTitle : undefined"
@@ -1287,13 +1267,12 @@ defineExpose({ store })
           <div class="side-status-top">
             <div
               class="side-status-body"
-              :class="{ clickable: store.page.value !== 'home' }"
-              :role="store.page.value !== 'home' ? 'button' : undefined"
-              :tabindex="store.page.value !== 'home' ? 0 : undefined"
-              :aria-label="store.page.value !== 'home' ? tr('返回首页') : undefined"
-              @click="store.page.value !== 'home' && store.go('home')"
-              @keydown.enter.prevent="store.page.value !== 'home' && store.go('home')"
-              @keydown.space.prevent="store.page.value !== 'home' && store.go('home')"
+              role="button"
+              tabindex="0"
+              :aria-label="tr('返回首页')"
+              @click="store.go('home')"
+              @keydown.enter.prevent="store.go('home')"
+              @keydown.space.prevent="store.go('home')"
             >
               <div class="side-status-head">
                 <span>{{ sideStatusWord }}</span>
@@ -1309,7 +1288,6 @@ defineExpose({ store })
               v-if="store.hasProfiles.value"
               type="button"
               class="side-power"
-              :class="{ quiet: store.page.value === 'home' }"
               :disabled="store.connecting.value"
               :aria-label="sidebarCollapsed && sideStatusTitle ? `${sideStatusTitle} · ${snap.connected ? tr('断开') : t('action.connect')}` : (snap.connected ? tr('断开') : t('action.connect'))"
               :title="sidebarCollapsed ? sideStatusTitle : (snap.connected ? tr('断开') : t('action.connect'))"
@@ -1386,30 +1364,6 @@ defineExpose({ store })
         <button type="button" class="back-btn" data-testid="rule-return" @click="goBack">
           <Icon name="chevron-left" :size="18" />
           <span>{{ tr('返回规则') }}</span>
-        </button>
-      </div>
-      <!-- Kill Switch block (R5): only exists while the network is held closed. -->
-      <div
-        v-if="store.loaded.value && store.page.value === 'home' && store.killSwitchBlock.value.blocking"
-        class="banner error kill-switch-banner"
-        role="alert"
-        data-testid="kill-switch-banner"
-      >
-        <Icon name="shield" :size="16" />
-        <div class="grow min0">
-          <div>{{ tr('Kill Switch 正在阻断网络') }}</div>
-          <div class="small kill-switch-reason">
-            {{ store.killSwitchBlock.value.reason ? tr(store.killSwitchBlock.value.reason) : tr('内核异常退出，已阻断全部流量以防真实 IP 泄漏') }}
-          </div>
-        </div>
-        <button
-          type="button"
-          class="btn sm"
-          :disabled="Boolean(store.busy.restoreNetwork)"
-          data-testid="kill-switch-restore"
-          @click="store.restoreNetwork()"
-        >
-          {{ tr('恢复网络') }}
         </button>
       </div>
       <DnsImpactNotice v-if="store.loaded.value && snap.settings.dns_override" />
@@ -1530,11 +1484,6 @@ defineExpose({ store })
       @close="store.dnsQueryOpen.value = false"
     />
 
-    <TrafficStatsDialog
-      v-if="store.trafficStatsOpen.value"
-      @close="store.trafficStatsOpen.value = false"
-    />
-
     <NetworkCheckDialog
       v-if="store.networkCheck.value"
       @close="store.closeNetworkCheck()"
@@ -1544,8 +1493,6 @@ defineExpose({ store })
       v-if="store.bandwidthTestRequest.value"
       @close="store.closeBandwidthTest()"
     />
-
-    <TroubleshootingPanel v-if="troubleshootingMounted" />
 
     <ExitIpSheet
       v-if="store.exitIpSheetOpen.value"
@@ -1661,14 +1608,5 @@ defineExpose({ store })
 
 .side-logout:hover:not(:disabled) {
   color: var(--poor-ink);
-}
-
-.kill-switch-banner {
-  margin: var(--space-4) var(--page-pad-x, 24px) 0;
-}
-
-.kill-switch-reason {
-  font-weight: 450;
-  opacity: 0.9;
 }
 </style>

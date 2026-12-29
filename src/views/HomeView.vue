@@ -720,6 +720,25 @@ function toggleTunTile() {
 
 <template>
   <div class="page home">
+    <!-- Only exists while the network is held closed (R5). -->
+    <div v-if="store.killSwitchBlock.value.blocking" class="banner error kill-switch-banner" role="alert" data-testid="kill-switch-banner">
+      <Icon name="shield" :size="16" />
+      <div class="grow min0">
+        <div>{{ tr('Kill Switch 正在阻断网络') }}</div>
+        <div class="small kill-switch-reason">
+          {{ store.killSwitchBlock.value.reason ? tr(store.killSwitchBlock.value.reason) : tr('内核异常退出，已阻断全部流量以防真实 IP 泄漏') }}
+        </div>
+      </div>
+      <button
+        type="button"
+        class="btn sm"
+        :disabled="Boolean(store.busy.restoreNetwork)"
+        data-testid="kill-switch-restore"
+        @click="store.restoreNetwork()"
+      >
+        {{ tr('恢复网络') }}
+      </button>
+    </div>
     <div v-if="store.hasProfiles.value && failureText" class="banner error" role="alert" data-testid="home-failure">
       <Icon name="alert" />
       <span class="grow">{{ tr(failureText) }}</span>

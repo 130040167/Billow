@@ -18,18 +18,18 @@ import {
   type SettingsEntry,
 } from '../lib/settings/catalog'
 import { tr } from '../lib/i18n'
+import { PAGES, type PageId } from '../lib/navigation'
 import { useStore } from '../lib/store'
 import { tailscaleSummaryOf } from '../lib/tailscaleStage'
 import { WEB_SESSION } from '../lib/webSession'
 import { haptic } from '../lib/ui/haptics'
 import PaneStack from './settings/PaneStack.vue'
-import ToolsView from './ToolsView.vue'
 
 /**
  * Settings shell:
  * - Desktop: aligned header + search, one scrollable row of text-only categories, and
  *   grouped cards without duplicate titles.
- * - Phone: search, a tools area with one-tap shortcuts, then the same
+ * - Phone: search, one-tap entries to the pages without a tab bar item, then the same
  *   categories in groups with their current values. Sub-pages have one title.
  */
 const props = defineProps<{ compact?: boolean }>()
@@ -64,9 +64,8 @@ function categoryState(id: CategoryId): { label: string; on: boolean; warn: bool
   return { label, on: tone === 'good', warn: tone === 'warn' || tone === 'poor' }
 }
 
-/** Phone root lists the tools area and grouped categories; desktop always shows a category. */
+/** Phone root lists the page entries and grouped categories; desktop always shows a category. */
 const atRoot = computed(() => props.compact && store.settingsTab.value === 'home')
-const atTools = computed(() => props.compact && store.settingsTab.value === 'tools')
 const active = computed<SettingsCategory>(() => {
   const cat = categoryOf(store.settingsTab.value)
   if (!cat.when || cat.when(platform.value)) return cat
@@ -93,33 +92,12 @@ function openCategory(id: CategoryId) {
   void nextTick(() => setScrollPosition(0))
 }
 
-function openTools() {
-  if (props.compact && store.isIos.value) haptic('light')
-  query.value = ''
-  subSearchOpen.value = false
-  store.settingsFocus.value = null
-  if (store.settingsTab.value !== 'tools') {
-    store.settingsTab.value = 'tools'
-    void nextTick(() => setScrollPosition(0))
-  }
-}
+/** Pages without a tab bar item, one tap away on the phone root. */
+const SHORTCUTS = (['activity', 'rules', 'diagnostics'] as const).map((id) => PAGES.find((page) => page.id === id)!)
 
-/** Tool pages reachable in one tap from the phone root. */
-const SHORTCUTS = computed(() => [
-  { page: 'connections' as const, label: tr('连接'), icon: 'activity' },
-  { page: 'logs' as const, label: tr('日志'), icon: 'terminal' },
-  { page: 'rules' as const, label: tr('规则'), icon: 'route' },
-  { page: 'resources' as const, label: tr('资源'), icon: 'database' },
-])
-
-function openShortcut(page: 'connections' | 'logs' | 'rules' | 'resources') {
+function openShortcut(page: PageId) {
   if (store.isIos.value) haptic('light')
-  store.go(page)
-}
-
-function openTrafficStats() {
-  if (store.isIos.value) haptic('light')
-  store.openTrafficStats()
+  store.openPage(page)
 }
 
 function openApps() {
@@ -364,7 +342,7 @@ onBeforeUnmount(() => clearTimeout(flashTimer))
  * While it is, settings save failures show only there (no duplicate toast); leaving
  * Settings clears it so failures elsewhere never leave a stale alert (R9).
  */
-const saveErrorInline = computed(() => !atRoot.value && !atTools.value)
+const saveErrorInline = computed(() => !atRoot.value)
 provide('settingsSaveError', store.settingsSaveError)
 watch(saveErrorInline, (visible) => {
   store.settingsSaveErrorInline.value = visible
@@ -381,10 +359,9 @@ const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
 
 /** Tile colours of the phone overview; ids are settings categories and tool pages. */
 const CATEGORY_TONES: Record<string, string> = {
-  connections: 'accent',
-  logs: 'amber',
+  activity: 'accent',
   rules: 'violet',
-  resources: 'cyan',
+  diagnostics: 'cyan',
   general: 'neutral',
   appearance: 'amber',
   proxy: 'accent',
@@ -405,15 +382,14 @@ const CATEGORY_TONES: Record<string, string> = {
           type="button"
           class="back-btn"
           data-testid="settings-back"
-          :aria-label="atTools ? tr('设置') : backLabel"
+          :aria-label="backLabel"
           @click="onSettingsBack"
         >
           <Icon name="chevron-left" :size="19" :stroke="2.2" />
-          <span class="ellipsis">{{ atTools ? tr('设置') : backLabel }}</span>
+          <span class="ellipsis">{{ backLabel }}</span>
         </button>
-        <h1 class="ellipsis">{{ atTools ? tr('诊断工具') : active.label() }}</h1>
+        <h1 class="ellipsis">{{ active.label() }}</h1>
         <button
-          v-if="!atTools"
           ref="searchToggle"
           type="button"
           class="icon-btn sm settings-subhead-search"
@@ -428,7 +404,7 @@ const CATEGORY_TONES: Record<string, string> = {
       </template>
       <h1 v-else>{{ tr('设置') }}</h1>
       <label
-        v-if="!subpage || (!atTools && (subSearchOpen || searching))"
+        v-if="!subpage || subSearchOpen || searching"
         class="settings-search search"
         :class="{ 'settings-head-search': !compact, 'settings-sub-search': subpage }"
       >
@@ -515,40 +491,22 @@ const CATEGORY_TONES: Record<string, string> = {
       </button>
     </ScrollTabs>
 
-    <ToolsView v-if="atTools" />
-    <template v-else-if="atRoot && !searching">
+    <template v-if="atRoot && !searching">
       <section class="sgroup" data-group="tools" :aria-label="tr('工具')">
         <div class="sgroup-card">
           <div class="tool-shortcuts">
             <button
               v-for="item in SHORTCUTS"
-              :key="item.page"
+              :key="item.id"
               type="button"
               class="tool-shortcut"
-              :data-tool="item.page"
-              @click="openShortcut(item.page)"
+              :data-tool="item.id"
+              @click="openShortcut(item.id)"
             >
-              <span class="cat-icon icon-tile tool-tile" :class="`tone-${CATEGORY_TONES[item.page]}`"><Icon navigation :name="item.icon" :size="20" /></span>
+              <span class="cat-icon icon-tile tool-tile" :class="`tone-${CATEGORY_TONES[item.id]}`"><Icon navigation :name="item.icon" :size="20" /></span>
               <span class="tool-shortcut-label">{{ item.label }}</span>
             </button>
           </div>
-          <button type="button" class="srow srow-nav srow-cat" data-testid="open-tools" @click="openTools">
-            <span class="cat-icon icon-tile tone-accent"><Icon name="activity" :size="17" /></span>
-            <div class="srow-main"><span class="srow-title">{{ tr('诊断工具') }}</span></div>
-            <Icon name="chevron-right" :size="16" class="srow-chevron" />
-          </button>
-          <button
-            type="button"
-            class="srow srow-nav srow-cat"
-            data-tool="traffic-stats"
-            data-testid="tool-traffic-stats"
-            @click="openTrafficStats"
-          >
-            <span class="cat-icon icon-tile tone-cyan"><Icon name="bar-chart" :size="17" /></span>
-            <div class="srow-main"><span class="srow-title">{{ tr('流量统计') }}</span></div>
-            <span class="srow-value">{{ store.app.value?.traffic_history ? tr('记录中') : tr('未记录') }}</span>
-            <Icon name="chevron-right" :size="16" class="srow-chevron" />
-          </button>
         </div>
       </section>
       <section v-for="group in groups" :key="group.id" class="sgroup" :data-group="group.id" :aria-label="group.label">

@@ -47,7 +47,7 @@
     padding-inline: 7px;
   }
   /* Outranks the shared 150px minimum in base.css, so the menu stays on the same row. */
-  .shell:not(.compact) .page-toolbar:is(.conn-toolbar, .log-toolbar, .res-toolbar):has(> .large-title-header) > .search {
+  .shell:not(.compact) .page-toolbar:is(.conn-toolbar, .log-toolbar, .res-toolbar) > .search {
     min-width: 120px;
     flex-basis: 120px;
   }
@@ -59,7 +59,7 @@
     font-size: var(--text-xs);
     padding-inline: 7px;
   }
-  :lang(en) .shell:not(.compact) .page-toolbar:is(.log-toolbar, .res-toolbar):has(> .large-title-header) > .search {
+  :lang(en) .shell:not(.compact) .page-toolbar:is(.log-toolbar, .res-toolbar) > .search {
     min-width: 100px;
     flex-basis: 100px;
   }

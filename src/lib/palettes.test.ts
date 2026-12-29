@@ -473,6 +473,23 @@ describe('palette metadata single source of truth', () => {
           }
           expect(contrastRatio(tokens['--accent']!, background), `${id}.${mode} focus ring on ${name}`).toBeGreaterThanOrEqual(3)
         }
+        // Tinted choices also sit on the second fill level, e.g. selected nodes.
+        const share = Number(tokens['--accent-tint']!.match(/([\d.]+)%/)![1]) / 100
+        const accent = tokens['--accent']!.slice(1).match(/.{2}/g)!.map((pair) => parseInt(pair, 16)).join(', ')
+        for (const [name, fill] of [['--accent-soft', tokens['--accent-soft']!], ['--accent-tint', `rgba(${accent}, ${share})`]] as const) {
+          for (const base of ['--surface', '--surface-2']) {
+            const background = over(fill, tokens[base]!)
+            for (const ink of ['--text', '--text-2', '--text-3', '--accent-ink']) {
+              expect(contrastRatio(tokens[ink]!, background), `${id}.${mode} ${ink} on ${name} over ${base}`).toBeGreaterThanOrEqual(4.5)
+            }
+          }
+        }
+        // The active segment is a fill of its own in dark mode and the group color in light mode.
+        const segment = tokens['--segment-active-bg']!
+        expect(segment, `${id}.${mode} segment`).toMatch(HEX_COLOR)
+        for (const ink of ['--text', '--accent-ink']) {
+          expect(contrastRatio(tokens[ink]!, segment), `${id}.${mode} ${ink} on the active segment`).toBeGreaterThanOrEqual(4.5)
+        }
         for (const ink of ['--good-ink', '--fair-ink', '--poor-ink']) {
           for (const [name, background] of solid) {
             expect(contrastRatio(tokens[ink]!, background), `${id}.${mode} ${ink} on ${name}`).toBeGreaterThanOrEqual(4.5)

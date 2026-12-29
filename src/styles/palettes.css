@@ -220,7 +220,8 @@
     --accent: #e2e8f0;
     --accent-hover: #f8fafc;
     --accent-ink: #f1f5f9;
-    --accent-soft: rgba(226, 232, 240, 0.12);
+    --accent-soft: rgba(226, 232, 240, 0.10);
+    --accent-tint: color-mix(in srgb, var(--accent) 9%, transparent);
     --on-accent: #0f172a;
 
     --brand-tile: linear-gradient(145deg, #64748b 0%, #334155 54%, #1e293b 100%);
@@ -236,7 +237,8 @@
   --accent: #e2e8f0;
   --accent-hover: #f8fafc;
   --accent-ink: #f1f5f9;
-  --accent-soft: rgba(226, 232, 240, 0.12);
+  --accent-soft: rgba(226, 232, 240, 0.10);
+  --accent-tint: color-mix(in srgb, var(--accent) 9%, transparent);
   --on-accent: #0f172a;
 
   --brand-tile: linear-gradient(145deg, #64748b 0%, #334155 54%, #1e293b 100%);

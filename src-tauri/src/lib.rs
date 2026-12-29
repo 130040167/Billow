@@ -79,7 +79,7 @@ use profile::{
     ProfileSnapshot, ProvidersSnapshot, RuleToggle, RulesSnapshot,
 };
 use shell::{
-    ShellState, read_shell_state, resolve_entry, resolve_language, resolve_palette, resolve_theme,
+    ShellState, read_shell_state, released_entry, resolve_entry, resolve_language, resolve_palette, resolve_theme,
     write_shell_state,
 };
 
@@ -6585,12 +6585,7 @@ fn navigate_main(app: &AppHandle, target: &str) {
         // A released window restores the stored page while it boots, so the page
         // the tray asked for is written first; a fresh page cannot hear the
         // navigation event yet (R44).
-        let page = match target {
-            "add-profile" => "profiles",
-            "troubleshooting" => "logs",
-            other => other,
-        };
-        let entry = resolve_entry(page);
+        let entry = released_entry(target);
         let store = app.state::<Store>();
         let mut state = lock(&store.state);
         if state.last_entry != entry {

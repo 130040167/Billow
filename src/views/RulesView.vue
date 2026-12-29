@@ -17,6 +17,7 @@ import Skeleton from '../components/Skeleton.vue'
 import { compareText, formatRelative } from '../lib/format'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { ruleKindLabel, ruleKindSearchText, rulePayloadLabel } from '../lib/clashKeywords'
+import type { RulesTab } from '../lib/navigation'
 import { useStore } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
 import { densityRows } from '../lib/ui/density'
@@ -25,13 +26,13 @@ import type { VisualRulePrefill } from '../components/VisualRulesModal.vue'
 import type { RuleMatchResult, RuleRow, VisualRuleType } from '../lib/types'
 import { LANDING_GROUP_NAME } from '../lib/types'
 
+const ResourcesView = defineAsyncComponent(() => import('./ResourcesView.vue'))
 const VisualRulesModal = defineAsyncComponent(() => import('../components/VisualRulesModal.vue'))
 
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
-type RulesTab = 'running' | 'custom'
-const activeTab = ref<RulesTab>('running')
+const activeTab = computed(() => store.tabs.rules)
 const visualRulesRef = ref<{ isDirty: boolean; requestLeave: (onProceed: () => void) => boolean } | null>(null)
 const visualRulesProfileId = ref<string | null>(null)
 const visualRulePrefill = ref<VisualRulePrefill | null>(null)
@@ -39,28 +40,22 @@ const warningCount = computed(() => store.visualRuleWarnings.value.length)
 const customRulesCount = computed(() => store.visualRules.value.rules.filter((rule) => rule.enabled).length)
 
 function switchTab(next: RulesTab, onSwitched?: () => void) {
-  if (activeTab.value === next) {
-    onSwitched?.()
-    return
-  }
-  const commit = () => {
-    activeTab.value = next
-    if (next === 'running') {
-      visualRulePrefill.value = null
-    }
-    onSwitched?.()
-  }
-  if (activeTab.value === 'custom' && visualRulesRef.value?.isDirty) {
-    visualRulesRef.value.requestLeave(commit)
-    return
-  }
-  commit()
+  store.setTab('rules', next, onSwitched)
 }
+watch(activeTab, async (next) => {
+  if (next !== 'custom') visualRulePrefill.value = null
+  // Back from a rule set: the filters are still here, the list comes back where it was.
+  if (next !== 'running' || !restoreRuleReturn()) return
+  await nextTick()
+  if (scroller.value && pendingRestoreScrollTop != null) scroller.value.scrollTop = pendingRestoreScrollTop
+  pendingRestoreScrollTop = null
+  virtual.measure(scroller.value)
+})
 
 function openVisualRules(prefill: VisualRulePrefill | null = null, profileId?: string | null) {
   visualRulePrefill.value = prefill
   visualRulesProfileId.value = profileId ?? snap.value.active_id
-  activeTab.value = 'custom'
+  switchTab('custom')
 }
 
 function buildPrefillFromMatch(): VisualRulePrefill {
@@ -753,7 +748,7 @@ function consumeRulesActionRequest(): boolean {
   if (req.tab === 'custom') {
     openVisualRules(req.prefill ?? null, req.profileId ?? null)
   } else {
-    switchTab('running')
+    switchTab(req.tab)
   }
   return true
 }
@@ -994,7 +989,7 @@ function onMore(item: MenuItem) {
     <PageToolbar
       v-model="query"
       class="rule-toolbar"
-      :class="{ 'is-custom-tab': activeTab === 'custom' }"
+      :class="{ 'is-custom-tab': activeTab !== 'running' }"
       data-testid="rule-toolbar"
       :hide-search="activeTab !== 'running' || !rules.length"
       :placeholder="tr('搜索规则')"
@@ -1045,6 +1040,17 @@ function onMore(item: MenuItem) {
               class="page-tab-count mono"
               aria-hidden="true"
             >{{ customRulesCount }}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="page-tab"
+            :class="{ active: activeTab === 'sets' }"
+            :aria-selected="activeTab === 'sets'"
+            data-testid="rules-tab-sets"
+            @click="switchTab('sets')"
+          >
+            <span>{{ tr('规则集') }}</span>
           </button>
         </div>
       </template>
@@ -1734,6 +1740,10 @@ function onMore(item: MenuItem) {
       @close="closeCtxMenu"
     />
     </template>
+
+    <div v-else-if="activeTab === 'sets'" class="tab-panel">
+      <ResourcesView scope="rule" :compact="compact" />
+    </div>
 
     <VisualRulesModal
       v-else
