@@ -8,6 +8,7 @@ import type { ConnectionRow, FullOverridePreview } from '../lib/types'
 import ConnectionSpeed from '../components/ConnectionSpeed.vue'
 import OverrideLibraryModal from '../components/OverrideLibraryModal.vue'
 import VisualRulesModal from '../components/VisualRulesModal.vue'
+import LogsView from './LogsView.vue'
 import ConnectionsView, { computeConnTableMinWidth, matchesConnectionQuery, parseConnectionQuery } from './ConnectionsView.vue'
 import RulesView from './RulesView.vue'
 
@@ -208,6 +209,39 @@ describe('Connection summaries and folded paths', () => {
     document.querySelector<HTMLElement>('[data-testid="find-conn-logs"]')!.click()
     await flushPromises()
     expect(store.isAt('logs')).toBe(true)
+  })
+
+  it('says why a connection is not in the logs when the kernel level leaves connections out', async () => {
+    const { store } = await mountRows([makeConn('a', 'api.example.com')])
+    const setLevel = vi.spyOn(store, 'setRuntimeLogLevel').mockResolvedValue(undefined as never)
+    const state = store.snapshot.value
+    store.snapshot.value = { ...state, logs: [{ time_ms: 1, level: 'warning', message: 'dial error' }], settings: { ...state.settings, log_level: 'warning' } }
+    store.openLogSearch('api.example.com')
+    const logs = mount(LogsView, { attachTo: document.body, global: { provide: { [STORE]: store } } })
+    cleanups.push(() => logs.unmount())
+    await flushPromises()
+    expect(logs.get('[data-testid="logs-info-empty"]').text()).toContain('内核输出级别为「警告」')
+    await logs.get('[data-testid="logs-enable-info"]').trigger('click')
+    expect(setLevel).toHaveBeenCalledWith('info')
+
+    store.snapshot.value = { ...store.snapshot.value, settings: { ...state.settings, log_level: 'info' } }
+    await flushPromises()
+    expect(logs.find('[data-testid="logs-info-empty"]').exists()).toBe(false)
+    expect(logs.text()).toContain('没有匹配的日志')
+  })
+
+  it('reads local-network and incomplete rules sensibly', async () => {
+    const { wrapper } = await mountRows([
+      { ...makeConn('lan', '192.168.1.2'), rule: 'GeoIP', rule_payload: 'LAN' },
+      { ...makeConn('bare', 'b.example.com'), rule: 'RuleSet', rule_payload: '' },
+    ])
+    const sentence = async (id: string) => {
+      await wrapper.get(`[data-connection-id="${id}"]`).trigger('click')
+      await flushPromises()
+      return document.querySelectorAll('[data-testid="connection-inspector"] .detail-step-value')[1]!.textContent!.trim()
+    }
+    expect(await sentence('lan')).toBe('目标是局域网地址')
+    expect(await sentence('bare')).toBe('RULE-SET')
   })
 
   it('stays windowed, searchable and sortable with 10,000 connections', async () => {
@@ -744,8 +778,14 @@ describe('ConnectionsView text-only list (R5)', () => {
     // The four default columns fit beside the panel without scrolling sideways.
     expect(Number(minWMatch![1])).toBeLessThanOrEqual(1280 - 284 - 336)
 
-    // Without it they open over the page
+    // The default window has it too
     Object.defineProperty(window, 'innerWidth', { value: 960, configurable: true, writable: true })
+    window.dispatchEvent(new Event('resize'))
+    await flushPromises()
+    expect(wrapper.find('.conn-workspace [data-testid="connection-inspector"]').exists()).toBe(true)
+
+    // Without it they open over the page
+    Object.defineProperty(window, 'innerWidth', { value: 900, configurable: true, writable: true })
     window.dispatchEvent(new Event('resize'))
     await flushPromises()
     expect(wrapper.find('.conn-workspace [data-testid="connection-inspector"]').exists()).toBe(false)
@@ -775,6 +815,8 @@ describe('ConnectionsView text-only list (R5)', () => {
     // The default columns fit the narrowest split pane without sideways scrolling.
     const leanCols = { ...defaultCols, process: false, rule: false, download: false, upload: false }
     expect(computeConnTableMinWidth({ containerWidth: 496, batchMode: false, visibleCols: leanCols })).toBeLessThanOrEqual(496)
+    // The default window with the panel open: only the site and its speed are left, without sideways scrolling.
+    expect(computeConnTableMinWidth({ containerWidth: 348, batchMode: false, visibleCols: leanCols })).toBeLessThanOrEqual(348)
     // 960px no split (~700px container): exceeds 700px so .table-card scrolls horizontally instead of collapsing host
     expect(computeConnTableMinWidth({ containerWidth: 700, batchMode: false, visibleCols: defaultCols })).toBeGreaterThan(700)
     // 1280px no split (~1020px) with optional endpoints + network enabled: exceeds 1020px so host keeps >= 180px

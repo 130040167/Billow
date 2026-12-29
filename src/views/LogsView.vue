@@ -212,6 +212,12 @@ const canPause = computed(() => paused.value || snap.value.connected || snap.val
 const debugFilterMuted = computed(
   () => selectedLevels.value.includes('debug') && kernelLogLevel.value !== 'debug',
 )
+/** Connections are written at info level: above it, looking one up finds nothing however long you wait. */
+const connectionsMuted = computed(() =>
+  snap.value.connected
+  && !['debug', 'info'].includes(kernelLogLevel.value)
+  && (isAllLevels.value || selectedLevels.value.includes('info')))
+const LOG_CAP = 1000
 /** Disconnected with nothing buffered: the card shrinks to the empty state instead of a full-height blank panel. */
 const idleEmpty = computed(() => !snap.value.connected && !snap.value.logs.length && !paused.value && !debugFilterMuted.value)
 
@@ -941,12 +947,34 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
           </template>
         </EmptyState>
         <EmptyState
+          v-else-if="!lines.length && connectionsMuted"
+          compact
+          variant="no-match"
+          icon="terminal"
+          :title="tr('当前级别不记录连接')"
+          :description="tr('内核输出级别为「{0}」。切换到信息级别后，新的连接会出现在这里。', { 0: RUNTIME_LEVEL_LABELS[kernelLogLevel]() })"
+          data-testid="logs-info-empty"
+        >
+          <template #action>
+            <div class="log-empty-actions">
+              <button
+                type="button"
+                class="btn primary sm"
+                :disabled="Boolean(store.busy.logLevel)"
+                data-testid="logs-enable-info"
+                @click="onRuntimeLogLevelChange('info')"
+              >{{ tr('切换为信息级别') }}</button>
+              <button v-if="source.length" type="button" class="btn ghost sm" data-testid="clear-log-filter" @click="resetFilters">{{ tr('清空筛选') }}</button>
+            </div>
+          </template>
+        </EmptyState>
+        <EmptyState
           v-else-if="!lines.length"
           compact
           :variant="source.length ? 'no-match' : 'no-data'"
           :icon="source.length ? undefined : 'terminal'"
           :title="source.length ? tr('没有匹配的日志') : tr('暂无日志')"
-          :description="source.length ? tr('换一个关键词或级别，或清空当前筛选。') : tr('内核输出会实时出现在这里。')"
+          :description="source.length >= LOG_CAP ? tr('只保留最近 1000 条日志，较早的记录可能已被清除。') : source.length ? tr('换一个关键词或级别，或清空当前筛选。') : tr('内核输出会实时出现在这里。')"
         >
           <template v-if="source.length" #action>
             <button type="button" class="btn ghost sm" data-testid="clear-log-filter" @click="resetFilters">{{ tr('清空筛选') }}</button>

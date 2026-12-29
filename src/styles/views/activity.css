@@ -471,6 +471,23 @@
     display: none;
   }
 }
+/* With the duration gone the speed is the last figure, so the close button takes its place instead. */
+@media (hover: hover) {
+  @container (max-width: 460px) {
+    .conn-table .table:not(.custom-cols) tr:is(:hover, :focus-within):has(.conn-close) > td:has(+ .col-time) {
+      color: transparent;
+    }
+    .conn-table .table:not(.custom-cols) tr:is(:hover, :focus-within):has(.conn-close) > td:has(+ .col-time) > * {
+      visibility: hidden;
+    }
+  }
+}
+/* The default window: the panel also tells the route, the list keeps the site and its speed. */
+@container (max-width: 400px) {
+  .table:not(.custom-cols) :is(.col-chain, .conn-route-cell) {
+    display: none;
+  }
+}
 
 /* Sticky table cells paint above the preceding cell. Keep the complete
    pointer target inside its own header, with the highlight on the seam. */

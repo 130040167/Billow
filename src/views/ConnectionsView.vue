@@ -80,6 +80,8 @@ const LEAN_NARROW_HOST_WIDTH = 150
 
 /** A table this narrow sits beside an open detail panel, which shows the duration instead (`.col-time` in activity.css). */
 const NO_TIME_WIDTH = 460
+/** Narrower still, as in the default window, the node is left to the panel too (`.col-chain`). */
+const NO_CHAIN_WIDTH = 400
 
 /** No optional text or byte column is shown, so the node can take more room (`.lean-cols`). */
 export function isLeanConnTable(cols: ConnTableMinWidthInput['visibleCols']): boolean {
@@ -102,7 +104,7 @@ export function computeConnTableMinWidth({ containerWidth, batchMode, visibleCol
     if (cw > 1150) pct += 0.13
     else if (cw > 656) fixedPx += 150
   }
-  if (visibleCols.chain) {
+  if (visibleCols.chain && cw > NO_CHAIN_WIDTH) {
     if (lean) pct += cw > 656 ? 0.28 : 0.24
     else pct += cw > 656 ? 0.19 : 0.26
   }
@@ -399,7 +401,7 @@ const windowWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1024
 const workspace = ref<HTMLElement | null>(null)
 const workspaceWidth = ref(0)
 /** Room for the list and the panel side by side; narrower windows show the detail as a dialog. */
-const SPLIT_MIN_WIDTH = 720
+const SPLIT_MIN_WIDTH = 660
 const PANEL_SPACE = 336
 const contentWidth = computed(() => workspaceWidth.value || Math.max(360, windowWidth.value - 284))
 const splitInspector = computed(() => !props.compact && contentWidth.value >= SPLIT_MIN_WIDTH)
@@ -1948,15 +1950,18 @@ const detailSubtitle = computed(() => {
 /** The matched rule as a sentence; types without a common reading keep the config spelling. */
 function ruleSentence(row: ConnectionRow): string {
   if (!row.rule) return tr('内核没有提供规则信息')
-  const value = { 0: payloadOf(row) }
-  switch (kindOf(row)) {
+  const kind = kindOf(row)
+  const payload = payloadOf(row)
+  if (!payload && kind !== 'MATCH') return ruleText(row)
+  const value = { 0: payload }
+  switch (kind) {
     case 'DOMAIN': return tr('域名是 {0}', value)
     case 'DOMAIN-SUFFIX': return tr('域名属于 {0}', value)
     case 'DOMAIN-KEYWORD': return tr('域名包含 {0}', value)
     case 'DOMAIN-WILDCARD':
     case 'DOMAIN-REGEX': return tr('域名符合 {0}', value)
     case 'GEOSITE': return tr('网站分类 {0}', value)
-    case 'GEOIP': return tr('目标地区 {0}', value)
+    case 'GEOIP': return /^(lan|private)$/i.test(payload) ? tr('目标是局域网地址') : tr('目标地区 {0}', value)
     case 'IP-CIDR':
     case 'IP-CIDR6': return tr('目标 IP 属于 {0}', value)
     case 'SRC-IP-CIDR': return tr('来源 IP 属于 {0}', value)
