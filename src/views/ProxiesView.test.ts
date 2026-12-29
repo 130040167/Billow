@@ -1625,3 +1625,165 @@ describe('ProxiesView R3/R8/R10 upgrades: TCPing badge, in-place probe enable, t
     })
   })
 })
+
+describe('ProxiesView actions on hidden nodes', () => {
+  async function pickForBandwidth(wrapper: Wrapper) {
+    await openMore(wrapper)
+    document.querySelector<HTMLElement>('[data-testid="proxies-batch-bandwidth"]')!.click()
+    await flushPromises()
+  }
+  const selectShown = (wrapper: Wrapper) => wrapper.get<HTMLButtonElement>('[data-testid="batch-select-current-group"]')
+  const picked = (wrapper: Wrapper) => wrapper.findAll('.node.batch-selected').map((item) => item.attributes('data-node'))
+
+  async function start(wrapper: Wrapper, store: Awaited<ReturnType<typeof mountProxies>>['store']) {
+    store.snapshot.value = { ...store.snapshot.value, settings: { ...store.snapshot.value.settings, node_probe: true } }
+    await flushPromises()
+    await wrapper.get('[data-testid="start-batch-bandwidth"]').trigger('click')
+    await flushPromises()
+    return store.bandwidthTestRequest.value?.nodes
+  }
+
+  it('selects only the filtered nodes of the current group for a bandwidth test', async () => {
+    const { wrapper, store } = await mountProxies()
+    await openDisplay(wrapper, true)
+    await wrapper.get('[data-testid="region-filter-JP"]').trigger('click')
+    await pickForBandwidth(wrapper)
+    expect(selectShown(wrapper).text()).toBe('选当前组1')
+    await selectShown(wrapper).trigger('click')
+    expect(wrapper.get('[data-testid="batch-bandwidth-bar"]').text()).toContain('已选 1 个')
+    expect(await start(wrapper, store)).toEqual(['日本 01'])
+  })
+
+  it('selects every search result, across groups and once each, instead of the group shown before', async () => {
+    const { wrapper, store } = await mountProxies()
+    await pickForBandwidth(wrapper)
+    await wrapper.get('[data-testid="node-search"]').setValue('美国')
+    expect(shownGroups(wrapper)).toEqual(['节点选择', 'OpenAI'])
+    expect(selectShown(wrapper).text()).toBe('选搜索结果1')
+    await selectShown(wrapper).trigger('click')
+    expect(picked(wrapper)).toEqual(['美国 01', '美国 01'])
+
+    // A pick stays when it leaves the list, and the bar says so.
+    await wrapper.get('[data-testid="node-search"]').setValue('香港')
+    expect(wrapper.get('[data-testid="batch-bandwidth-bar"]').text()).toContain('已选 1 个，其中 1 个不在当前列表')
+    expect(await start(wrapper, store)).toEqual(['美国 01'])
+  })
+
+  it('leaves nodes hidden by 隐藏超时 out of the bandwidth test', async () => {
+    const { wrapper, store } = await mountProxies()
+    await openDisplay(wrapper, true)
+    await wrapper.get('[data-testid="hide-failed-nodes"]').trigger('click')
+    await pickForBandwidth(wrapper)
+    await selectShown(wrapper).trigger('click')
+    expect(await start(wrapper, store)).toEqual(['香港 01', '日本 01', '美国 01', '德国 01'])
+  })
+
+  it('turns the selection off and says why when nothing on show can be tested', async () => {
+    const { wrapper, store } = await mountProxies()
+    const reason = () => wrapper.get('[data-testid="batch-empty-reason"]').text()
+    await pickForBandwidth(wrapper)
+    expect(selectShown(wrapper).element.disabled).toBe(false)
+    expect(wrapper.find('[data-testid="batch-empty-reason"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="node-search"]').setValue('没有这个节点')
+    expect(selectShown(wrapper).element.disabled).toBe(true)
+    expect(reason()).toBe('搜索结果中没有可测速的节点')
+    expect(selectShown(wrapper).attributes('aria-describedby')).toBe('batch-empty-reason')
+
+    await wrapper.get('[data-testid="node-search"]').setValue('')
+    await openDisplay(wrapper, true)
+    await wrapper.get('[data-testid="region-filter-JP"]').trigger('click')
+    await openGroup(wrapper, 'OpenAI')
+    expect(selectShown(wrapper).element.disabled).toBe(true)
+    expect(reason()).toBe('当前筛选下没有可测速的节点')
+
+    await wrapper.get('[data-testid="region-filter-JP"]').trigger('click')
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      node_catalog: [...store.snapshot.value.node_catalog, group('嵌套', '节点选择', [['节点选择', null], ['DIRECT', null]])],
+    }
+    await flushPromises()
+    await openGroup(wrapper, '嵌套')
+    expect(reason()).toBe('这个组没有可测速的节点')
+  })
+
+  it('keeps hidden nodes out of the bandwidth test and 选最快 of a group opened from the list', async () => {
+    const { wrapper, store } = await mountProxies()
+    store.snapshot.value = { ...store.snapshot.value, settings: { ...store.snapshot.value.settings, node_probe: true } }
+    await openDisplay(wrapper, true)
+    await wrapper.get('[data-testid="region-filter-US"]').trigger('click')
+    const item = async (name: string, testId: string) => {
+      await wrapper.get(`[data-testid="jump-group-${name}"]`).trigger('contextmenu')
+      await flushPromises()
+      return document.querySelector<HTMLButtonElement>(`[data-testid="${testId}-${name}"]`)!
+    }
+
+    const batch = await item('节点选择', 'group-batch-bandwidth')
+    expect(batch.querySelector('.menu-badge')!.textContent).toBe('1')
+    batch.click()
+    await flushPromises()
+    expect(store.bandwidthTestRequest.value?.nodes).toEqual(['美国 01'])
+    store.closeBandwidthTest()
+
+    // 香港 01 is faster, but the filter hides it.
+    const selectNode = vi.spyOn(store, 'selectNode').mockResolvedValue(undefined)
+    ;(await item('节点选择', 'pick-fastest')).click()
+    expect(selectNode).toHaveBeenCalledWith('节点选择', '美国 01')
+
+    for (const testId of ['group-batch-bandwidth', 'pick-fastest']) {
+      const blocked = await item('流媒体', testId)
+      expect(blocked.getAttribute('aria-disabled') === 'true' || blocked.disabled).toBe(true)
+      expect(blocked.textContent).toContain('没有显示的节点')
+    }
+  })
+})
+
+describe('ProxiesView on phones while something is running', () => {
+  it('keeps a way to cancel the latency test while searching, also without results', async () => {
+    const { wrapper, store } = await mountProxies(true)
+    const cancel = vi.spyOn(store, 'cancelNodeTest').mockResolvedValue(true)
+    store.activeTest.value = { kind: 'all' }
+    store.testProgress.value = { tested: 2, total: 5 }
+    await flushPromises()
+    for (const text of ['', '日本', '没有这个节点']) {
+      await wrapper.get('[data-testid="node-search"]').setValue(text)
+      const buttons = wrapper.findAll('[data-testid="cancel-node-test"]')
+      expect(buttons).toHaveLength(1)
+      await buttons[0]!.trigger('click')
+    }
+    expect(cancel).toHaveBeenCalledTimes(3)
+    expect(wrapper.get('.search-test-cancel').text()).toContain('2/5')
+
+    store.snapshot.value = { ...store.snapshot.value, node_catalog: store.snapshot.value.node_catalog.map((item) => ({ ...item, hidden: true })) }
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="cancel-node-test"]')).toHaveLength(1)
+
+    store.activeTest.value = null
+    await flushPromises()
+    expect(wrapper.find('[data-testid="cancel-node-test"]').exists()).toBe(false)
+  })
+
+  it('docks the bandwidth selection at the bottom, away from the group header at the top', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
+    expect(css).toMatch(/\n\.compact \.page\.proxies \.batch-bandwidth-bar \{\s*top: auto;\s*bottom: calc\(var\(--dock-clearance\)[^}]*order: 1;/)
+  })
+})
+
+describe('ProxiesView repeated links to one group', () => {
+  it('follows a second link to the same group right after the user moved on', async () => {
+    const { wrapper, store } = await mountProxies()
+    store.go('proxies')
+    const link = async () => {
+      store.go('proxies', 'OpenAI')
+      await flushPromises()
+      expect(shownGroups(wrapper)).toEqual(['OpenAI'])
+      expect((wrapper.get('[data-testid="node-search"]').element as HTMLInputElement).value).toBe('')
+    }
+    await link()
+    await openGroup(wrapper, '流媒体')
+    expect(store.focusGroup.value).toBeNull()
+    await link()
+    await wrapper.get('[data-testid="node-search"]').setValue('日本')
+    await link()
+  })
+})

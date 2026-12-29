@@ -260,6 +260,7 @@ function rankOf(group: NodeGroup, node: NodeItem): number {
 function openAuto(name: string) {
   const group = catalogByName.value.get(name)
   if (!group) return
+  dropGroupLink()
   showGroup(name)
 }
 
@@ -910,12 +911,25 @@ function enterBatchBandwidthMode() {
   batchSelected.value = new Set()
 }
 
-function selectCurrentGroupForBatch() {
-  const preferred = currentGroup.value
-  if (!preferred) return
-  const next = new Set(batchSelected.value)
-  for (const name of probeTargets(preferred)) next.add(name)
-  batchSelected.value = next
+/** A bandwidth test costs real traffic, so 选当前组 / 选搜索结果 only ever adds nodes the page is showing. */
+const batchCandidates = computed(() => new Set(batchSelectMode.value ? sections.value.flatMap(probeTargets) : []))
+const batchEmptyReason = computed(() => {
+  if (batchCandidates.value.size) return ''
+  if (searching.value) return tr('搜索结果中没有可测速的节点')
+  return currentGroup.value && probeTargets(currentGroup.value).length
+    ? tr('当前筛选下没有可测速的节点')
+    : tr('这个组没有可测速的节点')
+})
+/** Picks survive a change of group, search or filter; the bar says how many are out of sight. */
+const batchStatus = computed(() => {
+  const away = [...batchSelected.value].filter((name) => !batchCandidates.value.has(name)).length
+  return away
+    ? tr('点选节点加入批量带宽测速队列 · 已选 {0} 个，其中 {1} 个不在当前列表', { 0: batchSelected.value.size, 1: away })
+    : tr('点选节点加入批量带宽测速队列 · 已选 {0} 个', { 0: batchSelected.value.size })
+})
+
+function selectShownForBatch() {
+  batchSelected.value = new Set([...batchSelected.value, ...batchCandidates.value])
 }
 
 function clearBatchSelection() {
@@ -1243,13 +1257,13 @@ function runMobileSheetAction(action: 'pick' | 'unfix' | 'test' | 'probe' | 'ban
 const probeOffNote = computed(() => (kernelRunning.value && !nodeProbe.value ? tr('需开启节点探针') : undefined))
 
 /** 检测服务可用性 (R1): needs a running kernel. */
-function probeMenuItem(): MenuItem {
+function probeMenuItem(reason = kernelRunning.value ? undefined : tr('未连接')): MenuItem {
   return {
     id: 'probe',
     label: tr('检测服务可用性'),
     icon: 'globe',
-    disabled: !kernelRunning.value,
-    reason: !kernelRunning.value ? tr('未连接') : undefined,
+    disabled: Boolean(reason),
+    reason,
     testId: 'probe-service',
   }
 }
@@ -1272,8 +1286,14 @@ function groupMenuInfo(group: NodeGroup): MenuInfo[] {
   ]
 }
 
+/**
+ * `group` is the group as shown: bandwidth, service checks and 选最快 leave out what search and
+ * filters hide. Latency tests go by the group's name and cover all of it.
+ */
 function groupMenuItems(group: NodeGroup): MenuItem[] {
+  const original = catalogByName.value.get(group.name) ?? group
   const targets = probeTargets(group)
+  const allTargets = probeTargets(original)
   const stats = statsOf(group)
   const failed = stats.retry
   const selecting = Boolean(store.busy[`select:${group.name}`])
@@ -1305,7 +1325,8 @@ function groupMenuItems(group: NodeGroup): MenuItem[] {
       icon: 'check',
       badge: best ? delayText(best.delay, false) : undefined,
       disabled: !best || selecting,
-      reason: offline ?? (selecting ? tr('切换中') : best ? undefined : stats.health?.ok ? tr('已是最快') : tr('尚未测速')),
+      reason: offline ?? (selecting ? tr('切换中') : best ? undefined : stats.health?.ok ? tr('已是最快')
+        : !targets.length && allTargets.length ? tr('没有显示的节点') : tr('尚未测速')),
       testId: `pick-fastest-${group.name}`,
     })
   }
@@ -1328,18 +1349,21 @@ function groupMenuItems(group: NodeGroup): MenuItem[] {
       testId: `proxies-pin-group-${group.name}`,
     })
   }
-  if (targets.length > 0) {
+  if (allTargets.length > 0) {
+    const blocked = offline ?? (targets.length ? undefined : tr('没有显示的节点'))
     items.push({
       id: 'batch-bandwidth',
       label: tr('该组批量带宽测速'),
       icon: 'url-test',
-      disabled: !kernelRunning.value,
-      reason: offline,
+      // How many of the group are left to test while the rest is hidden.
+      badge: targets.length && targets.length < allTargets.length ? targets.length : undefined,
+      disabled: Boolean(blocked),
+      reason: blocked,
       groupLabel: probeOffNote.value,
       divider: true,
       testId: `group-batch-bandwidth-${group.name}`,
     })
-    items.push(probeMenuItem())
+    items.push(probeMenuItem(blocked))
   }
   items.push({
     id: 'group-test-url',
@@ -1580,6 +1604,11 @@ function scheduleLocateClear(name: string) {
   }, LOCATE_CUE_MS)
 }
 
+/** Once the user moves on from a linked group, a new link to the same group has to count as a change. */
+function dropGroupLink() {
+  if (store.focusGroup.value) store.focusGroup.value = null
+}
+
 const canLocateActive = computed(() => Boolean(currentGroup.value?.now))
 
 /** Filters that could hide what the user asks to see; 隐藏超时 never hides the selected node. */
@@ -1619,6 +1648,7 @@ function showGroup(name: string): boolean {
 
 /** Picking a group ends the search; the filters stay as they are. */
 function chooseGroup(group: NodeGroup) {
+  dropGroupLink()
   query.value = ''
   setCurrentGroup(group)
   groupPickerOpen.value = false
@@ -1643,7 +1673,13 @@ watch(() => store.focusGroup.value, (name) => {
   if (name && showGroup(name)) scheduleLocateClear(name)
 })
 
+// Searching or filtering also leaves the linked view, which shows the whole group.
+watch(() => Boolean(needle.value || activeTag.value || activeRegion.value || favoritesOnly.value), (narrowed) => {
+  if (narrowed) dropGroupLink()
+})
+
 watch(mode, () => {
+  dropGroupLink()
   globalChoice.value = GLOBAL_GROUP
   resetScroll()
 })
@@ -1686,7 +1722,7 @@ function onGroupKeydown(event: KeyboardEvent, group: NodeGroup, index: number) {
     event.preventDefault()
     if (touchInteractions.value) return
     const box = row.getBoundingClientRect()
-    openGroupMenuAt(box.left + 16, box.bottom - 6, group)
+    openGroupMenuAt(box.left + 16, box.bottom - 6, viewOf(group))
     return
   }
   if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return
@@ -2035,29 +2071,28 @@ function hasNotes(group: ViewGroup): boolean {
             class="sr-only"
             data-testid="test-hint"
           > {{ tr('未连接时测速会临时启动探测内核，完成后自动停止，不会建立连接。') }} </span>
-          <template v-if="!compact">
-            <button
-              v-if="store.testing.value"
-              type="button"
-              class="btn"
-              :title="tr('取消当前测速')"
-              data-testid="cancel-node-test"
-              @click="store.cancelNodeTest()"
-            >{{ tr('取消测速') }}</button>
-            <!-- Without groups there is nothing to test; the empty state below owns the next step.
-                 Disconnected, the 「立即连接」 beside the notice is the only primary action. -->
-            <button
-              v-else-if="canTest && snap.node_catalog.length"
-              type="button"
-              class="btn"
-              :class="{ primary: kernelRunning && !batchSelectMode }"
-              :aria-describedby="!kernelRunning && offlineProbe ? 'proxy-test-hint' : undefined"
-              :aria-label="tr('全部测速')"
-              :title="tr('测试全部节点延迟')"
-              data-testid="test-all"
-              @click="store.testAll()"
-            >{{ tr('测速') }}</button>
-          </template>
+          <!-- Phones cancel from the group's header, or from the floating button while searching. -->
+          <button
+            v-if="store.testing.value && (!compact || !currentGroup)"
+            type="button"
+            class="btn"
+            :title="tr('取消当前测速')"
+            data-testid="cancel-node-test"
+            @click="store.cancelNodeTest()"
+          >{{ tr('取消测速') }}</button>
+          <!-- Without groups there is nothing to test; the empty state below owns the next step.
+               Disconnected, the 「立即连接」 beside the notice is the only primary action. -->
+          <button
+            v-else-if="!compact && canTest && snap.node_catalog.length"
+            type="button"
+            class="btn"
+            :class="{ primary: kernelRunning && !batchSelectMode }"
+            :aria-describedby="!kernelRunning && offlineProbe ? 'proxy-test-hint' : undefined"
+            :aria-label="tr('全部测速')"
+            :title="tr('测试全部节点延迟')"
+            data-testid="test-all"
+            @click="store.testAll()"
+          >{{ tr('测速') }}</button>
           <div
             v-if="proxiesMoreItems.length > 0"
             class="menu-anchor"
@@ -2124,43 +2159,6 @@ function hasNotes(group: ViewGroup): boolean {
       > {{ tr('切回规则模式') }} </button>
     </div>
 
-    <div
-      v-if="batchSelectMode"
-      class="proxies-connect-bar batch-bandwidth-bar"
-      data-testid="batch-bandwidth-bar"
-    >
-      <span class="proxies-connect-text small">
-        {{ tr('点选节点加入批量带宽测速队列 · 已选 {0} 个', { 0: batchSelected.size }) }}
-      </span>
-      <div class="batch-bandwidth-actions">
-        <button
-          type="button"
-          class="btn ghost sm"
-          data-testid="batch-select-current-group"
-          @click="selectCurrentGroupForBatch"
-        >{{ tr('选当前组') }}</button>
-        <button
-          v-if="batchSelected.size > 0"
-          type="button"
-          class="btn ghost sm"
-          @click="clearBatchSelection"
-        >{{ tr('清空') }}</button>
-        <button
-          type="button"
-          class="btn primary sm"
-          :disabled="batchSelected.size === 0 || !kernelRunning"
-          data-testid="start-batch-bandwidth"
-          @click="startBatchBandwidth"
-        >{{ tr('开始测速') }}</button>
-        <button
-          type="button"
-          class="btn ghost sm"
-          data-testid="cancel-batch-bandwidth"
-          @click="cancelBatchBandwidth"
-        >{{ tr('取消') }}</button>
-      </div>
-    </div>
-
     <EmptyState
       v-if="!snap.node_catalog.length"
       variant="no-data"
@@ -2217,7 +2215,7 @@ function hasNotes(group: ViewGroup): boolean {
               :key="group.name"
               class="list-row group-item"
               :class="{ selected: !searching && group.name === currentGroup?.name }"
-              @contextmenu="openGroupContextMenu($event, group)"
+              @contextmenu="openGroupContextMenu($event, viewOf(group))"
             >
               <button
                 type="button"
@@ -2265,6 +2263,62 @@ function hasNotes(group: ViewGroup): boolean {
       </component>
 
       <div class="proxy-pane">
+        <div v-if="compact && searching && store.testing.value && currentGroup" class="search-test-cancel">
+          <button
+            type="button"
+            class="btn"
+            :title="tr('取消当前测速')"
+            :aria-label="tr('取消测速')"
+            data-testid="cancel-node-test"
+            @click="store.cancelNodeTest()"
+          >
+            <Icon name="x" :size="16" />
+            {{ tr('取消测速') }}
+            <span v-if="store.testProgress.value.total > 0" class="proxy-quick-count">{{ store.testProgress.value.tested }}/{{ store.testProgress.value.total }}</span>
+          </button>
+        </div>
+
+        <div
+          v-if="batchSelectMode"
+          class="proxies-connect-bar batch-bandwidth-bar"
+          data-testid="batch-bandwidth-bar"
+        >
+          <span class="proxies-connect-text small">
+            {{ batchStatus }}
+            <span v-if="batchEmptyReason" id="batch-empty-reason" class="batch-empty-reason" data-testid="batch-empty-reason">{{ batchEmptyReason }}</span>
+          </span>
+          <div class="batch-bandwidth-actions">
+            <button
+              type="button"
+              class="btn ghost sm"
+              :disabled="!batchCandidates.size"
+              :title="batchEmptyReason || tr('选中正在显示的 {0} 个节点', { 0: batchCandidates.size })"
+              :aria-describedby="batchEmptyReason ? 'batch-empty-reason' : undefined"
+              data-testid="batch-select-current-group"
+              @click="selectShownForBatch"
+            >{{ searching ? tr('选搜索结果') : tr('选当前组') }}<span v-if="batchCandidates.size" class="proxy-quick-count">{{ batchCandidates.size }}</span></button>
+            <button
+              v-if="batchSelected.size > 0"
+              type="button"
+              class="btn ghost sm"
+              @click="clearBatchSelection"
+            >{{ tr('清空') }}</button>
+            <button
+              type="button"
+              class="btn primary sm"
+              :disabled="batchSelected.size === 0 || !kernelRunning"
+              data-testid="start-batch-bandwidth"
+              @click="startBatchBandwidth"
+            >{{ tr('开始测速') }}</button>
+            <button
+              type="button"
+              class="btn ghost sm"
+              data-testid="cancel-batch-bandwidth"
+              @click="cancelBatchBandwidth"
+            >{{ tr('取消') }}</button>
+          </div>
+        </div>
+
         <section
           v-for="group in sections"
           :key="group.name"
@@ -3005,6 +3059,9 @@ function hasNotes(group: ViewGroup): boolean {
   gap: 2px;
   min-width: 0;
   max-width: 100%;
+}
+/* Opening the menu focuses the panel itself; only the controls inside show a focus ring. */
+.proxy-filter-drawer:focus-visible {
   outline: none;
 }
 .page.proxies .proxy-filter-drawer.popover {
@@ -3138,7 +3195,8 @@ function hasNotes(group: ViewGroup): boolean {
 .page.proxies .proxies-connect-bar .btn {
   flex: none;
 }
-/* The start button stays in reach while picking nodes further down. */
+/* The start button stays in reach while picking nodes further down: above the nodes on desktop, clear of
+   the group list beside them; above the tab bar on phones, where the group's name keeps the top edge. */
 .page.proxies .batch-bandwidth-bar {
   position: sticky;
   top: var(--proxy-head-h);
@@ -3146,8 +3204,49 @@ function hasNotes(group: ViewGroup): boolean {
   flex-wrap: wrap;
 }
 .compact .page.proxies .batch-bandwidth-bar {
-  top: calc(var(--safe-top) + 4px);
+  top: auto;
+  bottom: calc(var(--dock-clearance) - 2px);
+  order: 1;
+  padding: 8px 8px 8px 12px;
+  box-shadow: var(--shadow-lg);
+}
+html[data-keyboard] .compact .page.proxies .batch-bandwidth-bar {
+  bottom: calc(var(--ime-lift, 0px) + 8px);
+}
+.compact .page.proxies .batch-bandwidth-actions {
+  gap: 2px;
+}
+.compact .page.proxies .batch-bandwidth-actions .btn {
+  height: var(--touch-min);
+  padding-inline: 8px;
+}
+/* Messages appear above the bar, not on its buttons. */
+.compact:has(.batch-bandwidth-bar) .toasts {
+  bottom: calc(var(--dock-clearance) + 128px);
+}
+.page.proxies .batch-empty-reason {
+  display: block;
+  color: var(--text-3);
+}
+.page.proxies .batch-bandwidth-actions .proxy-quick-count {
+  margin-left: 5px;
+}
+/* Phone search results have no group controls. Floats over them without taking room, so starting and
+   ending a test moves nothing. */
+.page.proxies .search-test-cancel {
+  position: sticky;
+  top: calc(var(--safe-top) + 6px);
   z-index: 5;
+  display: flex;
+  justify-content: flex-end;
+  height: 0;
+  margin-bottom: -24px;
+}
+.page.proxies .search-test-cancel > .btn {
+  flex: none;
+  height: var(--touch-min);
+  background: var(--overlay-surface);
+  box-shadow: var(--shadow-lg);
 }
 .page.proxies .batch-bandwidth-actions {
   display: flex;
@@ -3520,6 +3619,10 @@ function hasNotes(group: ViewGroup): boolean {
   text-align: left;
   cursor: inherit;
   scroll-margin-block: calc(var(--proxy-head-h, 120px) + 8px) 24px;
+}
+/* A node reached with the keyboard also clears the selection bar. */
+.page.proxies .batch-bandwidth-bar ~ .group .node-select {
+  scroll-margin-block: calc(var(--proxy-head-h, 120px) + 80px) 128px;
 }
 /* The whole cell answers; the buttons on it sit above. */
 .page.proxies .node-select::before {
