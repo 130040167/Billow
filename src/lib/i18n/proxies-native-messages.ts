@@ -20,4 +20,12 @@ export default {
   '这个组没有符合筛选条件的节点': 'No nodes in this group match the filters',
   '当前筛选：{0}': 'Filters: {0}',
   '自动隐藏连续超时的节点': 'Nodes that keep timing out are hidden',
+  '选搜索结果': 'Select results',
+  '选中正在显示的 {0} 个节点': 'Select the {0} nodes shown',
+  '点选节点加入批量带宽测速队列 · 已选 {0} 个，其中 {1} 个不在当前列表':
+    'Click nodes to queue for batch speed test · {0} selected, {1} not in this list',
+  '搜索结果中没有可测速的节点': 'No nodes to test in the search results',
+  '当前筛选下没有可测速的节点': 'No nodes to test match the filters',
+  '这个组没有可测速的节点': 'This group has no nodes to test',
+  '没有显示的节点': 'No nodes shown',
 } satisfies Record<string, string>

@@ -137,10 +137,11 @@ function togglePinGroup(name: string) {
 
 const wifiSceneActive = computed(() => Boolean(store.wifiScene.value.active))
 const wifiSceneSsid = computed(() => store.wifiScene.value.active_ssid || store.wifiScene.value.current_ssid || '')
+/** What the scene did comes first; a long network name is cut before it. */
 const wifiSceneDetail = computed(() => {
   const action = store.wifiScene.value.overridden ? tr('已手动覆盖')
     : store.wifiScene.value.action === 'disconnect' ? tr('自动断开') : tr('自动切直连')
-  return [wifiSceneSsid.value, action].filter(Boolean).join(' · ')
+  return [action, wifiSceneSsid.value].filter(Boolean).join(' · ')
 })
 
 const hasSyncConflict = computed(
@@ -621,7 +622,8 @@ const plan = computed<{ label: string; value: string; note: string; tone: '' | '
   const ending = days == null ? ''
     : days < 0 ? tr('已过期')
       : days <= 1 ? tr('1 天内到期')
-        : days <= 7 ? tr('{0} 天后到期', { 0: days })
+        // Same wording as the profiles page: today counts, so an info node dated tomorrow has 2 days left.
+        : days <= 7 ? tr('剩 {0} 天到期', { 0: days })
           : tr('{0}到期', { 0: planDate(lastDay) })
   const reset = info?.resetDays ? resetDaysText(info.resetDays.value) : ''
   return {
@@ -650,11 +652,25 @@ const profileFailure = computed(() => {
   if (current.action === 'retry' && failureText.value && tr(failureText.value) === tr(current.reason)) return null
   return current
 })
-const hasNotice = computed(() =>
-  store.killSwitchBlock.value.blocking || hasSyncConflict.value
-  || (store.hasProfiles.value && Boolean(
-    failureText.value || profileFailure.value || profile.value?.override_error || wifiSceneActive.value)),
-)
+type NoticeId = 'kill-switch' | 'failure' | 'profile' | 'override' | 'sync'
+/** Most severe first, in the order of the template. */
+const notices = computed<NoticeId[]>(() => {
+  const own = store.hasProfiles.value
+  const active: [NoticeId, boolean][] = [
+    ['kill-switch', store.killSwitchBlock.value.blocking],
+    ['failure', own && Boolean(failureText.value)],
+    ['profile', own && Boolean(profileFailure.value)],
+    ['override', own && Boolean(profile.value?.override_error)],
+    ['sync', hasSyncConflict.value],
+  ]
+  return active.filter(([, on]) => on).map(([id]) => id)
+})
+/** Two rows keep the connect button on the first screen of a phone; Kill Switch and a failed connection are always among them. */
+const NOTICE_LIMIT = 2
+const showAllNotices = ref(false)
+const foldedNoticeCount = computed(() => Math.max(0, notices.value.length - NOTICE_LIMIT))
+const shownNotices = computed(() => new Set(showAllNotices.value ? notices.value : notices.value.slice(0, NOTICE_LIMIT)))
+watch(foldedNoticeCount, (count) => { if (!count) showAllNotices.value = false })
 
 /** Session length sits on the status line, next to how traffic is taken over. */
 const uptimeLabel = computed(() =>
@@ -716,6 +732,13 @@ const heroEyebrow = computed(() => {
   if (takeoverOn.value) return takeoverSummary.value
   const port = snap.value.mixed_port
   return port ? tr('未接管系统流量 · 仅端口 {0} 可用', { 0: port }) : tr('未接管系统流量')
+})
+
+/** Beside 仅内核运行 and 启用 VPN the line only has to add that traffic is not covered; screen readers get it in full. */
+const eyebrowParts = computed(() => {
+  const text = heroEyebrow.value
+  const cut = store.isAndroid.value && showRouteSummary.value ? text.indexOf(' · ') + 3 : 0
+  return cut > 3 ? { lead: text.slice(0, cut), text: text.slice(cut) } : { lead: '', text }
 })
 
 /** "930 KB/s" → value + unit, so the number carries the weight and the unit stays quiet. */
@@ -833,8 +856,8 @@ function onPrimary() {
     </PageHeader>
 
     <!-- What needs attention, one row each, above everything else (R3). -->
-    <div v-if="hasNotice" class="grouped-list-body home-notices">
-      <div v-if="store.killSwitchBlock.value.blocking" class="home-notice error" role="alert" data-testid="kill-switch-banner">
+    <div v-if="notices.length" class="grouped-list-body home-notices">
+      <div v-if="shownNotices.has('kill-switch')" class="home-notice error" role="alert" data-testid="kill-switch-banner">
         <Icon name="shield" :size="18" class="home-notice-icon" />
         <div class="home-notice-text">
           <strong>{{ tr('Kill Switch 正在阻断网络') }}</strong>
@@ -852,7 +875,7 @@ function onPrimary() {
       </div>
 
       <template v-if="store.hasProfiles.value">
-        <div v-if="failureText" class="home-notice error" role="alert" data-testid="home-failure">
+        <div v-if="shownNotices.has('failure') && failureText" class="home-notice error" role="alert" data-testid="home-failure">
           <Icon name="alert" :size="18" class="home-notice-icon" />
           <div class="home-notice-text"><strong>{{ tr(failureText) }}</strong></div>
           <div class="home-notice-actions">
@@ -870,7 +893,7 @@ function onPrimary() {
           </div>
         </div>
 
-        <div v-if="profile && profileFailure" class="home-notice warn" role="alert" data-testid="home-profile-failure">
+        <div v-if="shownNotices.has('profile') && profile && profileFailure" class="home-notice warn" role="alert" data-testid="home-profile-failure">
           <Icon name="alert" :size="18" class="home-notice-icon" />
           <div class="home-notice-text">
             <strong>{{ profile.kind === 'subscription' ? tr('订阅更新失败') : tr('配置加载失败') }}</strong>
@@ -900,7 +923,7 @@ function onPrimary() {
           </div>
         </div>
 
-        <div v-if="profile?.override_error" class="home-notice warn" role="alert" data-testid="home-override-error">
+        <div v-if="shownNotices.has('override') && profile?.override_error" class="home-notice warn" role="alert" data-testid="home-override-error">
           <Icon name="alert" :size="18" class="home-notice-icon" />
           <div class="home-notice-text">
             <strong>{{ tr('覆写没有生效') }}</strong>
@@ -912,7 +935,7 @@ function onPrimary() {
         </div>
       </template>
 
-      <div v-if="hasSyncConflict" class="home-notice warn" role="status" data-testid="home-sync-conflict">
+      <div v-if="shownNotices.has('sync')" class="home-notice warn" role="status" data-testid="home-sync-conflict">
         <Icon name="alert" :size="18" class="home-notice-icon" />
         <div class="home-notice-text">
           <strong>{{ tr('云同步有冲突') }}</strong>
@@ -923,23 +946,17 @@ function onPrimary() {
         </div>
       </div>
 
-      <!-- The whole row leads to the scene settings; the button names the way for the keyboard. -->
-      <div
-        v-if="wifiSceneActive && store.hasProfiles.value"
-        class="home-notice"
-        role="status"
-        data-testid="home-wifi-scene-badge"
-        @click="store.openSettings('network', 'wifi-scene')"
+      <button
+        v-if="foldedNoticeCount"
+        type="button"
+        class="home-notices-more"
+        :aria-expanded="showAllNotices"
+        data-testid="home-notices-more"
+        @click="showAllNotices = !showAllNotices"
       >
-        <Icon name="wifi" :size="18" class="home-notice-icon" />
-        <div class="home-notice-text">
-          <strong>{{ tr('Wi-Fi 场景已生效') }}</strong>
-          <span>{{ wifiSceneDetail }}</span>
-        </div>
-        <div class="home-notice-actions">
-          <button type="button" class="btn sm">{{ tr('管理') }}</button>
-        </div>
-      </div>
+        {{ showAllNotices ? tr('收起') : tr('另有 {0} 项', { 0: foldedNoticeCount }) }}
+        <Icon name="chevron-down" :size="14" />
+      </button>
     </div>
 
     <section
@@ -989,10 +1006,23 @@ function onPrimary() {
             </div>
             <!-- Keeps its line in every state, so the controls below never move (R3). -->
             <div class="home-status-line" :data-testid="bare ? 'takeover-hint' : undefined">
-              <span v-if="store.connectStage.value" role="status">{{ store.connectStage.value }}</span>
-              <span :class="{ 'sr-only': !showRouteSummary }" data-testid="hero-eyebrow">{{ heroEyebrow }}</span>
+              <span v-if="store.connectStage.value" class="home-status-text" role="status">{{ store.connectStage.value }}</span>
+              <span :class="showRouteSummary ? 'home-status-text' : 'sr-only'" data-testid="hero-eyebrow"><span v-if="eyebrowParts.lead" class="sr-only">{{ eyebrowParts.lead }}</span>{{ eyebrowParts.text }}</span>
               <span v-if="uptimeLabel && !store.connectStage.value && !showRouteSummary" data-testid="runtime-uptime">{{ uptimeLabel }}</span>
-              <span v-if="snap.connected && hasSessionTraffic && !store.connectStage.value && !showRouteSummary" class="home-session" :title="sessionTitle" data-testid="home-session-total">{{ sessionTotal }}</span>
+              <span v-if="snap.connected && hasSessionTraffic && !store.connectStage.value && !showRouteSummary && !(compact && wifiSceneActive)" class="home-session" :title="sessionTitle" data-testid="home-session-total">{{ sessionTotal }}</span>
+              <!-- A Wi-Fi scene explains the state, so it stays on this line and leads to its settings. -->
+              <button
+                v-if="wifiSceneActive && !store.connectStage.value"
+                type="button"
+                class="home-scene"
+                :title="`${tr('Wi-Fi 场景已生效')} · ${wifiSceneDetail}`"
+                data-testid="home-wifi-scene-badge"
+                @click="store.openSettings('network', 'wifi-scene')"
+              >
+                <Icon name="wifi" :size="14" />
+                <span class="sr-only">{{ `${tr('Wi-Fi 场景已生效')} · ` }}</span>
+                <span :class="showRouteSummary ? 'sr-only' : 'home-scene-text'">{{ wifiSceneDetail }}</span>
+              </button>
               <span v-if="showBareTakeoverActions" class="home-bare-actions" data-testid="hero-bare-actions">
                 <button
                   v-if="store.isAndroid.value"
@@ -1111,6 +1141,7 @@ function onPrimary() {
 
             <div v-if="showDesktopTakeoverCard" class="home-takeover" :class="{ web: serverMode }" data-testid="takeover-card">
               <div v-if="serverMode" class="home-takeover-cell" data-testid="web-lan">
+                <span class="home-takeover-label">{{ tr('局域网共享') }}</span>
                 <button
                   type="button"
                   class="icon-btn home-takeover-settings home-reveal"
@@ -1120,18 +1151,6 @@ function onPrimary() {
                 >
                   <Icon name="sliders" :size="13" />
                 </button>
-                <span class="home-takeover-label">
-                  <span>{{ tr('局域网共享') }}</span>
-                  <button
-                    v-if="lanEndpoint && connected"
-                    type="button"
-                    class="link-btn home-takeover-sub"
-                    :title="tr('复制局域网代理地址')"
-                    data-testid="web-lan-copy"
-                    @click="store.copyText(lanEndpoint, tr('已复制局域网代理地址'))"
-                  >{{ lanEndpoint }} <Icon name="copy" :size="11" /></button>
-                  <span v-else-if="!lanOn" class="home-takeover-sub">{{ tr('仅本机代理') }}</span>
-                </span>
                 <Toggle
                   :model-value="lanOn"
                   :busy="store.busy.settings"
@@ -1141,6 +1160,10 @@ function onPrimary() {
                 />
               </div>
               <div v-else class="home-takeover-cell" data-testid="takeover-tile-proxy">
+                <span class="home-takeover-label">
+                  <span>{{ tr('系统代理') }}</span>
+                  <span v-if="proxyDetail" class="home-takeover-sub" :title="proxyDetail">{{ proxyDetail }}</span>
+                </span>
                 <button
                   type="button"
                   class="icon-btn home-takeover-settings home-reveal"
@@ -1151,10 +1174,6 @@ function onPrimary() {
                 >
                   <Icon name="sliders" :size="13" />
                 </button>
-                <span class="home-takeover-label">
-                  <span>{{ tr('系统代理') }}</span>
-                  <span v-if="proxyDetail" class="home-takeover-sub" :title="proxyDetail">{{ proxyDetail }}</span>
-                </span>
                 <Toggle
                   :model-value="snap.system_proxy"
                   :busy="store.busy.proxy"
@@ -1165,6 +1184,7 @@ function onPrimary() {
                 />
               </div>
               <div class="home-takeover-cell" data-testid="takeover-tile-tun">
+                <span class="home-takeover-label">TUN</span>
                 <button
                   type="button"
                   class="icon-btn home-takeover-settings home-reveal"
@@ -1175,7 +1195,6 @@ function onPrimary() {
                 >
                   <Icon name="sliders" :size="13" />
                 </button>
-                <span class="home-takeover-label">TUN</span>
                 <Toggle
                   :model-value="snap.tun"
                   :busy="store.busy.tun"
@@ -1184,6 +1203,18 @@ function onPrimary() {
                   data-testid="toggle-tun"
                   @update:model-value="store.setTun"
                 />
+              </div>
+              <!-- Its line stays while empty, so the address moves nothing when it appears. -->
+              <div v-if="serverMode" class="home-lan">
+                <button
+                  v-if="lanEndpoint && connected"
+                  type="button"
+                  class="link-btn"
+                  :title="tr('复制局域网代理地址')"
+                  data-testid="web-lan-copy"
+                  @click="store.copyText(lanEndpoint, tr('已复制局域网代理地址'))"
+                >{{ lanEndpoint }} <Icon name="copy" :size="11" /></button>
+                <span v-else-if="!lanOn">{{ tr('仅本机代理') }}</span>
               </div>
             </div>
           </div>
@@ -1367,7 +1398,7 @@ function onPrimary() {
               </span>
             </span>
           </template>
-          <!-- Phones test and pin from the node picker the row opens. -->
+          <!-- Phones test from the node picker the row opens, and pin from the group's menu on the proxies page. -->
           <template v-if="!compact" #reveal>
             <button
               v-if="canTest"

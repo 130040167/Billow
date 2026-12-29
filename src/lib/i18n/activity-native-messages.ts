@@ -31,6 +31,7 @@ export default {
   '域名符合 {0}': 'Domain matches {0}',
   '网站分类 {0}': 'Site category {0}',
   '目标地区 {0}': 'Destination region {0}',
+  '目标是局域网地址': 'Destination is a local network address',
   '目标 IP 属于 {0}': 'Destination IP is in {0}',
   '来源 IP 属于 {0}': 'Source IP is in {0}',
   '应用是 {0}': 'App is {0}',
@@ -39,4 +40,9 @@ export default {
 
   // Logs
   '只看{0}级别': 'Show {0} only',
+  '当前级别不记录连接': 'Connections are not logged at this level',
+  '内核输出级别为「{0}」。切换到信息级别后，新的连接会出现在这里。':
+    'The kernel output level is “{0}”. Switch to Info and new connections will show up here.',
+  '切换为信息级别': 'Switch to Info',
+  '只保留最近 1000 条日志，较早的记录可能已被清除。': 'Only the latest 1000 lines are kept, so older ones may be gone.',
 } satisfies Record<string, string>

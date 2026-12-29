@@ -395,11 +395,62 @@ describe('HomeView T4 refinements (R1, R3, R4)', () => {
     await vi.advanceTimersByTimeAsync(86_400_000)
     expect(note().text()).toBe('6月1日到期')
     expect(note().classes()).not.toContain('warn')
-    // The last seven days count down, also when the date comes from an info node.
-    vi.setSystemTime(new Date(2027, 4, 28))
-    await vi.advanceTimersByTimeAsync(86_400_000)
-    expect(note().text()).toMatch(/^\d 天后到期$/)
-    expect(note().classes()).toContain('warn')
+  })
+
+  it('counts the days left with today included, as the profiles page does, when an info node names the last day', async () => {
+    const noteAt = async (now: Date) => {
+      vi.useFakeTimers({ now })
+      const { wrapper, store } = await mountHome()
+      store.stop()
+      store.snapshot.value = {
+        ...store.snapshot.value,
+        profiles: store.snapshot.value.profiles.map((item) => (item.current ? { ...item, used: null, total: null, expire: null } : item)),
+        node_catalog: store.snapshot.value.node_catalog.map((group, index) => index ? group : {
+          ...group,
+          nodes: [...group.nodes, { name: '套餐到期：2027-06-01', node_type: 'ss', tags: [], selected: false, delay_ms: null, failed: false }],
+        }),
+      }
+      vi.setSystemTime(now)
+      await flushPromises()
+      return wrapper.get('[data-testid="home-plan-note"]')
+    }
+    const cases: [Date, string, string][] = [
+      [new Date(2027, 4, 25, 12), '6月1日到期', ''],
+      [new Date(2027, 4, 26, 12), '剩 7 天到期', 'warn'],
+      [new Date(2027, 4, 31, 0), '剩 2 天到期', 'warn'],
+      [new Date(2027, 4, 31, 12), '剩 2 天到期', 'warn'],
+      [new Date(2027, 5, 1, 0), '1 天内到期', 'warn'],
+      [new Date(2027, 5, 1, 23, 59), '1 天内到期', 'warn'],
+      [new Date(2027, 5, 2, 0), '已过期', 'danger'],
+    ]
+    for (const [now, text, tone] of cases) {
+      const note = await noteAt(now)
+      expect(note.text(), now.toString()).toBe(text)
+      expect(note.classes().filter((name) => name === 'warn' || name === 'danger')).toEqual(tone ? [tone] : [])
+      cleanups.splice(0).forEach((cleanup) => cleanup())
+    }
+
+    // At midnight after the last day an open page turns by itself.
+    const open = await noteAt(new Date(2027, 5, 1, 23, 59))
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(open.text()).toBe('已过期')
+  })
+
+  it('judges a header expiry by its exact moment', async () => {
+    const { wrapper, store } = await mountHome()
+    store.stop()
+    vi.setSystemTime(new Date(2027, 4, 31, 12))
+    const noteFor = async (expire: Date) => {
+      store.snapshot.value = {
+        ...store.snapshot.value,
+        profiles: store.snapshot.value.profiles.map((item) => (item.current ? { ...item, used: null, total: null, expire: expire.getTime() / 1000 } : item)),
+      }
+      await flushPromises()
+      return wrapper.get('[data-testid="home-plan-note"]').text()
+    }
+    expect(await noteFor(new Date(2027, 5, 1, 12, 1))).toBe('剩 2 天到期')
+    expect(await noteFor(new Date(2027, 5, 1, 11))).toBe('1 天内到期')
+    expect(await noteFor(new Date(2027, 4, 31, 11, 59))).toBe('已过期')
   })
 
   it('colors the plan only when data or time runs out', async () => {
@@ -420,11 +471,11 @@ describe('HomeView T4 refinements (R1, R3, R4)', () => {
     // The countdown reaches its last week while Home stays open, without any state update.
     store.stop()
     await vi.advanceTimersByTimeAsync(86_400_000 + 1000)
-    expect(note().text()).toBe('共 100 B，7 天后到期')
+    expect(note().text()).toBe('共 100 B，剩 7 天到期')
     expect(note().classes()).toContain('warn')
 
     await setProfile({ used: 85 })
-    expect(note().text()).toBe('流量不足 · 已用 85%，7 天后到期')
+    expect(note().text()).toBe('流量不足 · 已用 85%，剩 7 天到期')
     await setProfile({ used: 100, expire: inDays(-2) })
     expect(note().text()).toBe('流量已用完，已过期')
     expect(note().classes()).toContain('danger')
@@ -588,6 +639,9 @@ describe('HomeView competitive parity upgrades (R5, R6, R7)', () => {
     expect(badge.exists()).toBe(true)
     expect(badge.text()).toContain('Wi-Fi 场景已生效')
     expect(badge.text()).toContain('HomeRouter-5G')
+    // A state, not a problem: it shares the status line and opens no notice row.
+    expect(badge.element.closest('.home-status-line')).not.toBeNull()
+    expect(wrapper.find('.home-notices').exists()).toBe(false)
     await badge.trigger('click')
     // The focused row decides the settings tab (catalog-owned), so only page and focus are asserted here.
     expect(store.page.value).toBe('settings')
@@ -686,27 +740,42 @@ describe('HomeView one-screen layout (R3)', () => {
     expect(css).not.toMatch(/(^|[;{\s])order:/m)
   })
 
-  it('lists every notice above the connection with its cause and a way out, and nothing in a normal state', async () => {
+  it('opens the two most severe notices above the connection and folds the rest into one row', async () => {
     const { wrapper, store } = await mountHome()
     expect(wrapper.find('.home-notices').exists()).toBe(false)
     const profile = store.current.value!
-    store.lastActionError.value = '端口 7890 已被占用'
-    store.wifiScene.value = { ...store.wifiScene.value, active: true, active_ssid: 'Office', action: 'direct' }
+    const rows = () => wrapper.findAll('.home-notice').map((row) => row.attributes('data-testid'))
+    const more = () => wrapper.find('[data-testid="home-notices-more"]')
+
     store.syncStatus.value = { ...store.syncStatus.value, phase: 'conflict' }
     store.snapshot.value = {
       ...store.snapshot.value,
       failure_hint: 'port',
       profiles: store.snapshot.value.profiles.map((item) =>
-        item.id === profile.id ? { ...item, failure: 'HTTP 401', override_error: 'YAML 第 3 行有误' } : item),
+        item.id === profile.id ? { ...item, override_error: 'YAML 第 3 行有误' } : item),
     }
+    await flushPromises()
+    expect(rows()).toEqual(['home-override-error', 'home-sync-conflict'])
+    expect(more().exists()).toBe(false)
+
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      profiles: store.snapshot.value.profiles.map((item) => (item.id === profile.id ? { ...item, failure: 'HTTP 401' } : item)),
+    }
+    store.lastActionError.value = '端口 7890 已被占用'
+    store.killSwitchBlock.value = { blocking: true, reason: null }
     await flushPromises()
     const notices = wrapper.get('.home-notices')
     expect(notices.element.compareDocumentPosition(wrapper.get('.home-grid').element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    const rows = notices.findAll('.home-notice')
-    expect(rows.map((row) => row.attributes('data-testid'))).toEqual([
-      'home-failure', 'home-profile-failure', 'home-override-error', 'home-sync-conflict', 'home-wifi-scene-badge',
-    ])
-    for (const row of rows) {
+    // Kill Switch and the failed connection are never folded.
+    expect(rows()).toEqual(['kill-switch-banner', 'home-failure'])
+    expect(more().text()).toBe('另有 3 项')
+    expect(more().attributes('aria-expanded')).toBe('false')
+
+    await more().trigger('click')
+    expect(rows()).toEqual(['kill-switch-banner', 'home-failure', 'home-profile-failure', 'home-override-error', 'home-sync-conflict'])
+    expect(more().text()).toBe('收起')
+    for (const row of notices.findAll('.home-notice')) {
       expect(row.get('strong').text()).not.toBe('')
       expect(row.findAll('.home-notice-actions button').length).toBeGreaterThan(0)
     }
@@ -715,6 +784,23 @@ describe('HomeView one-screen layout (R3)', () => {
     store.go('home')
     await notices.get('[data-testid="home-override-fix"]').trigger('click')
     expect(store.overrideRequest.value?.id).toBe(profile.id)
+
+    await more().trigger('click')
+    expect(rows()).toHaveLength(2)
+
+    // Once two or fewer are left nothing is folded, and a later one folds again.
+    await more().trigger('click')
+    const conflict = store.syncStatus.value
+    store.killSwitchBlock.value = { blocking: false, reason: null }
+    store.lastActionError.value = null
+    store.syncStatus.value = { ...conflict, phase: 'idle' }
+    await flushPromises()
+    expect(rows()).toEqual(['home-profile-failure', 'home-override-error'])
+    expect(more().exists()).toBe(false)
+    store.syncStatus.value = conflict
+    await flushPromises()
+    expect(rows()).toEqual(['home-profile-failure', 'home-override-error'])
+    expect(more().text()).toBe('另有 1 项')
   })
 
   it('lists one row of three secondary groups on Home without repeating primaryNode and expands the rest in place', async () => {
@@ -838,9 +924,30 @@ describe('HomeView connection block (R3)', () => {
 
     const { readFileSync } = await import('node:fs')
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
-    // The line under the status keeps its room while it is empty.
-    expect(css).toMatch(/\n\.home-status-line\s*\{[^}]*min-height:\s*20px/)
+    // The line under the status is one line high, empty or not, and never wraps its items.
+    expect(css).toMatch(/\n\.home-status-line\s*\{[^}]*\n  height:\s*20px/)
+    expect(css).not.toMatch(/\n\.home-status-line\s*\{[^}]*flex-wrap/)
     expect(css).not.toMatch(/box-shadow|gradient|backdrop-filter/)
+  })
+
+  it('puts each settings button after the label it belongs to and before its switch', async () => {
+    const { wrapper } = await mountHome()
+    for (const [tile, label] of [['takeover-tile-proxy', '系统代理'], ['takeover-tile-tun', 'TUN']] as const) {
+      const [name, settings, toggle] = [...wrapper.get(`[data-testid="${tile}"]`).element.children]
+      expect(name!.textContent).toContain(label)
+      expect(settings!.classList).toContain('home-takeover-settings')
+      expect(toggle!.getAttribute('role')).toBe('switch')
+    }
+  })
+
+  it('says on Android only that traffic is not covered, with the full state for screen readers', async () => {
+    const { wrapper, store } = await mountHome({ platform: 'android' }, true)
+    store.stop()
+    store.snapshot.value = { ...store.snapshot.value, kernel_running: true, connected: false, vpn: false }
+    await flushPromises()
+    const line = wrapper.get('[data-testid="hero-eyebrow"]')
+    expect(line.text()).toBe('VPN 未开启 · 未接管设备流量')
+    expect(line.get('.sr-only').text()).toBe('VPN 未开启 ·')
   })
 
   it('leaves no untranslated text on an English phone Home, disconnected or connected', async () => {
@@ -1168,13 +1275,19 @@ describe('HomeView across desktop and mobile (R3)', () => {
     }
   })
 
-  it('gives phone controls a full touch target', async () => {
+  it('gives the controls of phones and touch tablets a full touch target', async () => {
     const { readFileSync } = await import('node:fs')
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
-    // The visible button is 36px high; its hit area reaches the touch minimum.
-    expect(css).toMatch(/\.compact \.home-power::after\s*\{[^}]*inset:\s*calc\(\(36px - var\(--touch-min\)\) \/ 2\) 0/)
     expect(css).toMatch(/\.compact \.home-profile-switch\s*\{[^}]*min-height:\s*var\(--touch-min\)/)
-    expect(css).toMatch(/\.compact \.home-live-link::after\s*\{[^}]*inset:\s*-12px/)
+    const start = css.indexOf('@media (hover: none), (max-width: 759px) {')
+    expect(start).toBeGreaterThan(-1)
+    const touch = css.slice(start, css.indexOf('\n}\n', start))
+    // The visible button is 36px high; its area reaches the touch minimum.
+    expect(touch).toMatch(/\.home-power::after\s*\{[^}]*inset:\s*calc\(36px - var\(--touch-min\)\) 0 0/)
+    expect(touch).toMatch(/\.home-live-link::after\s*\{[^}]*inset:\s*-12px/)
+    for (const target of ['.icon-btn', '.link-btn', '.home-lan > .link-btn', '.list-row-reveal', '.home-node-actions', '.grouped-list-action > .link-btn', '.toggle::before']) {
+      expect(touch).toContain(target)
+    }
   })
 })
 

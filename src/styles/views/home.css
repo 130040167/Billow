@@ -55,6 +55,7 @@
 /* ───────────── Notices ───────────── */
 .home-notice {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   min-width: 0;
@@ -63,8 +64,23 @@
 .home-notice + .home-notice {
   border-top: 1px solid var(--separator);
 }
-.home-notice[data-testid='home-wifi-scene-badge'] {
-  cursor: pointer;
+.home-notices-more {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-height: var(--row-min-h);
+  padding: 0 var(--row-pad-x) 0 calc(var(--row-pad-x) + 30px);
+  border-top: 1px solid var(--separator);
+  color: var(--text-2);
+  font-size: var(--type-body);
+  text-align: left;
+}
+.home-notices-more:hover {
+  background: var(--hover);
+}
+.home-notices-more:focus-visible {
+  outline-offset: -4px;
 }
 .home-notice-icon {
   flex: none;
@@ -78,7 +94,8 @@
 }
 .home-notice-text {
   display: flex;
-  flex: 1 1 0;
+  /* The buttons go below before they squeeze the text. */
+  flex: 1 1 200px;
   flex-direction: column;
   gap: 1px;
   min-width: 0;
@@ -94,14 +111,14 @@
 }
 .home-notice-actions {
   display: flex;
-  flex: none;
+  flex: 0 1 auto;
   flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
+  margin-left: auto;
 }
 .compact .home-notice {
-  flex-wrap: wrap;
   align-items: flex-start;
   padding-right: var(--row-pad-x);
 }
@@ -206,31 +223,73 @@
   letter-spacing: -0.01em;
   line-height: 1.2;
 }
+/* One line high in every state. A longer text runs into the gap below it, so the controls never move. */
 .home-status-line {
   display: flex;
-  flex-wrap: wrap;
   grid-column: 1 / -1;
-  gap: 0 6px;
+  gap: 6px;
   min-width: 0;
-  min-height: 20px;
+  height: 20px;
   padding-left: 21px;
   color: var(--text-3);
   font-size: var(--type-body);
   font-variant-numeric: tabular-nums;
   line-height: 20px;
+  white-space: nowrap;
 }
 .home-control-center.bare .home-status-line {
+  gap: 14px;
   color: var(--fair-ink);
   font-size: var(--text-md);
+}
+.home-status-text {
+  display: -webkit-box;
+  flex: 0 1 auto;
+  align-self: flex-start;
+  min-width: 0;
+  overflow: hidden;
+  padding-top: 1.5px;
+  line-height: 17px;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 .home-session::before {
   content: '· ';
 }
-.home-control-center.bare .home-status-line {
-  column-gap: 14px;
+.home-scene {
+  position: relative;
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  margin-left: 6px;
+  color: var(--text-2);
+}
+.home-scene:first-child,
+.sr-only + .home-scene {
+  margin-left: 0;
+}
+.home-scene > .icon {
+  flex: none;
+}
+.home-scene:hover {
+  color: var(--accent-ink);
+}
+.home-scene-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.home-control-center.bare .home-scene {
+  flex: none;
+  justify-content: center;
+  min-width: 26px;
+  margin: 0;
 }
 .home-bare-actions {
   display: inline-flex;
+  flex: none;
   gap: 14px;
 }
 .home-power {
@@ -271,7 +330,6 @@
   color: var(--text-3);
 }
 .compact .home-power {
-  position: relative;
   padding: 0 16px;
 }
 .compact:lang(en) .home-power {
@@ -287,11 +345,6 @@
   .compact:lang(en) .home-status-word {
     font-size: 20px;
   }
-}
-.compact .home-power::after {
-  content: '';
-  position: absolute;
-  inset: calc((36px - var(--touch-min)) / 2) 0;
 }
 
 /* Current node */
@@ -391,6 +444,7 @@
 /* Mode and takeover switches */
 .home-controls {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -403,6 +457,10 @@
   padding: 0 14px;
   font-size: var(--type-body);
 }
+/* Leaves room for the longer names of the switches beside it. */
+:lang(en) .home-mode .segment {
+  padding: 0 10px;
+}
 .home-mode .segment:not(.active) {
   color: var(--text-3);
 }
@@ -413,16 +471,34 @@
   gap: 20px;
   min-width: 0;
 }
-/* Room for the LAN address, which only shows while connected. */
+/* The LAN address has its own line under the switches, which stay level with the mode. */
 .home-takeover.web {
-  min-height: 34px;
+  display: grid;
+  grid-template-rows: calc(var(--segment-h) + 4px) auto;
+  grid-template-columns: auto auto;
+}
+.home-controls:has(> :where(.home-takeover.web)) {
+  align-items: flex-start;
+}
+.home-lan {
+  grid-column: 1 / -1;
+  width: 0;
+  min-width: 100%;
+  height: 16px;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: var(--text-xs);
+  line-height: 16px;
+  white-space: nowrap;
 }
 .home-takeover-cell {
-  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+.home-takeover-cell[data-testid='takeover-tile-tun'] {
+  flex: none;
 }
 .home-takeover-label {
   display: flex;
@@ -437,19 +513,13 @@
   overflow: hidden;
   color: var(--text-3);
   font-size: var(--text-xs);
-  text-align: left;
   text-overflow: ellipsis;
 }
-.home-takeover-sub.link-btn {
-  max-width: none;
-  color: var(--accent-ink);
-}
-/* Sits in the gap before its label. */
+/* Right after the label it belongs to. */
 .home-takeover-settings.icon-btn {
-  position: absolute;
-  right: 100%;
   width: 20px;
   height: 24px;
+  margin: 0 -2px 0 -6px;
 }
 /* Two rows once mode and switches no longer fit side by side. */
 @container home-pane (max-width: 439px) {
@@ -461,6 +531,9 @@
     justify-content: space-between;
     padding-left: 2px;
   }
+  .home-takeover.web {
+    grid-template-rows: auto auto;
+  }
 }
 .compact .home-controls {
   flex-direction: column;
@@ -468,6 +541,9 @@
 }
 .compact .home-takeover {
   justify-content: space-between;
+}
+.compact .home-takeover.web {
+  grid-template-rows: auto auto;
 }
 
 /* Secondary actions appear on hover or keyboard focus, and always where there is no hover. */
@@ -567,11 +643,6 @@
 }
 .home-live-link:hover {
   color: var(--accent-ink);
-}
-.compact .home-live-link::after {
-  content: '';
-  position: absolute;
-  inset: -12px -10px;
 }
 .home-chart {
   position: relative;
@@ -810,7 +881,7 @@
 @media (hover: none) {
   .home-groups .list-row-actions {
     position: static;
-    padding-right: calc(var(--row-pad-x) - 6px);
+    padding-right: calc(var(--touch-min) - var(--icon-btn-sm) - 1px);
     transform: none;
   }
   .home-groups .list-row:has(> .list-row-actions) > .list-row-hit {
@@ -842,8 +913,107 @@
 .home-groups-expand:focus-visible {
   outline-offset: -4px;
 }
-.home-groups-expand[aria-expanded='true'] .icon {
+:is(.home-groups-expand, .home-notices-more)[aria-expanded='true'] .icon {
   transform: rotate(180deg);
+}
+
+/* ───────────── Touch targets ───────────── */
+/* Phones (the compact shell starts below 760px) and touch tablets. The controls look the same;
+   a transparent area answers taps across at least 44px and ends where the next one begins. */
+@media (hover: none), (max-width: 759px) {
+  :where(.page.home) :where(.btn, .icon-btn, .link-btn, .home-power, .home-profile-switch, .segment) {
+    position: relative;
+  }
+  :where(.page.home) :where(.btn, .icon-btn, .link-btn, .home-power, .home-profile-switch, .segment)::after {
+    content: '';
+    position: absolute;
+    inset: min(0px, calc((100% - var(--touch-min)) / 2)) 0;
+  }
+  :where(.page.home) :where(.icon-btn)::after {
+    inset: min(0px, calc((100% - var(--touch-min)) / 2));
+  }
+  .shell:not(.compact) .home-notice-actions {
+    row-gap: 16px;
+  }
+  .home-notices-more {
+    min-height: max(var(--row-min-h), var(--touch-min));
+  }
+
+  /* Upwards for the button and down to the node for the line, so the two never meet. */
+  .home-power::after {
+    inset: calc(36px - var(--touch-min)) 0 0;
+  }
+  .home-node-row {
+    margin-top: 20px;
+  }
+  .home-control-center.bare .home-status-line,
+  .home-bare-actions {
+    gap: 20px;
+  }
+  .home-scene::after,
+  .home-bare-actions > .link-btn::after {
+    content: '';
+    position: absolute;
+    inset: -4px -10px -20px;
+  }
+
+  /* Test and pin stand side by side; each reaches outwards. */
+  :is(.home-node-actions, .list-row-reveal) > .icon-btn:first-child:not(:last-child)::after {
+    right: -1px;
+    left: calc(var(--icon-btn-sm) + 1px - var(--touch-min));
+  }
+  :is(.home-node-actions, .list-row-reveal) > .icon-btn:last-child:not(:first-child)::after {
+    right: calc(var(--icon-btn-sm) + 1px - var(--touch-min));
+    left: -1px;
+  }
+
+  .home-controls {
+    row-gap: 14px;
+  }
+  .home-takeover {
+    column-gap: 16px;
+  }
+  .home-takeover-cell {
+    min-height: 30px;
+  }
+  .home-takeover-settings.icon-btn {
+    margin: 0 8px 0 -4px;
+  }
+  .compact .home-takeover-settings.icon-btn {
+    margin-right: 4px;
+  }
+  .home-takeover-cell > .toggle::before {
+    inset: calc((100% - var(--touch-min)) / 2) min(0px, calc((100% - var(--touch-min)) / 2));
+  }
+  /* Below the reach of the switches, and inside the card. */
+  .home-takeover.web {
+    row-gap: 7px;
+    padding-bottom: 6px;
+  }
+  .home-lan {
+    overflow: visible;
+  }
+  .home-lan > .link-btn::after {
+    inset: 0 0 calc(16px - var(--touch-min));
+  }
+
+  .home-live-link::after {
+    content: '';
+    position: absolute;
+    inset: -12px -10px;
+  }
+  .home-update::after {
+    inset-inline: -10px;
+  }
+
+  /* The header line sits 8px above the rows. */
+  .home-groups .grouped-list-action > .link-btn {
+    min-width: calc(var(--touch-min) - 18px);
+    line-height: 20px;
+  }
+  .home-groups .grouped-list-action > .link-btn::after {
+    inset: calc(28px - var(--touch-min)) -9px -8px;
+  }
 }
 
 /* ───────────── Welcome ───────────── */
