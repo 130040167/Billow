@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // T25 differential probe: the Billow-consumed control API against the pinned
-// Mihomo v1.19.34 binary.
+// Mihomo binary.
 //
 // Both engines get the same YAML (only ports/paths differ) and the same HTTP
 // sequence: auth failures, routing/status codes, CORS preflight, configs
@@ -22,10 +22,8 @@ import net from 'node:net'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { pathToFileURL } from 'node:url'
 import { reserveMixedPort, reservePort } from './ports.mjs'
-
-const here = dirname(fileURLToPath(import.meta.url))
 
 const SECRET = 't25-secret'
 const localTransport = process.platform === 'win32' ? 'pipe' : 'unix'
@@ -382,6 +380,42 @@ function jsonOf(result) {
   }
 }
 
+// This fixture has a single classical provider entry and has not sent
+// traffic yet. The pinned controller only reports sizes for GEO rules.
+export function compareRuleSnapshot(left, right) {
+  const snapshot = (rules) => {
+    if (!Array.isArray(rules)) return null
+    return rules.map((rule) => ({
+      index: rule?.index,
+      type: rule?.type,
+      payload: rule?.payload,
+      proxy: rule?.proxy,
+      size: rule?.size,
+      hitCount: rule?.extra?.hitCount,
+    }))
+  }
+  const expected = (size) => [
+    { index: 0, type: 'RuleSet', payload: 'rp', proxy: 'DIRECT', size, hitCount: 0 },
+    { index: 1, type: 'Match', payload: '', proxy: 'Sel', size: -1, hitCount: 0 },
+  ]
+  const mihomo = snapshot(jsonOf(left)?.rules)
+  const rows = jsonOf(right)?.rules
+  const rust = snapshot(rows)
+  const lastHit = Array.isArray(rows) ? rows.map((rule) => rule?.extra?.lastHit) : []
+  const valid = left.status === 200 && right.status === 200 &&
+    stable(rust) === stable(expected(1)) && lastHit.every((time) => time === '')
+  return {
+    id: 'rules-shape',
+    equal: valid && stable(mihomo) === stable(rust),
+    knownDivergence: valid && stable(mihomo) === stable(expected(-1)),
+    mihomo,
+    rust,
+    status: { mihomo: left.status, rust: right.status },
+    lastHit,
+    note: 'Billow reports the actual RuleSet entry count. The pinned Mihomo reports -1. Both expose hitCount and Billow also returns lastHit.',
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -619,23 +653,7 @@ async function main() {
     {
       const left = await engines.mihomo.authed('GET', '/rules')
       const right = await engines.rust.authed('GET', '/rules')
-      const lm = jsonOf(left)
-      const rm = jsonOf(right)
-      const shape = (json) =>
-        (json?.rules ?? []).map((rule) => ({
-          index: rule.index,
-          type: rule.type,
-          payload: rule.payload,
-          proxy: rule.proxy,
-          size: rule.size,
-        }))
-      results.push({
-        id: 'rules-shape',
-        equal: left.status === right.status && stable(shape(lm)) === stable(shape(rm)),
-        mihomo: shape(lm),
-        rust: shape(rm),
-        note: 'Pinned `extra` hit counters are not reported by the Rust kernel (rule hit statistics are not tracked).',
-      })
+      results.push(compareRuleSnapshot(left, right))
     }
 
     {
@@ -1226,7 +1244,9 @@ async function main() {
   if (differ !== 0) process.exit(1)
 }
 
-main().catch((error) => {
-  console.error(error)
-  process.exit(1)
-})
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    console.error(error)
+    process.exit(1)
+  })
+}

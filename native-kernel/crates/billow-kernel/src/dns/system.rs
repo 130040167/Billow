@@ -290,6 +290,41 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_mismatched_system_dns_reply_cannot_win_or_trigger_tcp() {
+        use crate::dns::{
+            build_query, encode_message, fake_answer, query_local_resolvers, Question,
+            DNS_MAX_MESSAGE, FLAG_TC, TYPE_A,
+        };
+        use tokio::net::{TcpListener, UdpSocket};
+
+        let (udp, tcp) = crate::dns::bind_dns_listeners("127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer = UdpSocket::from_std(udp).unwrap();
+        let tcp = TcpListener::from_std(tcp).unwrap();
+        let addr = peer.local_addr().unwrap();
+        let question = Question { name: "local.test".into(), qtype: TYPE_A };
+        let query = build_query(19, &question, 0).unwrap();
+        let wrong = Question { name: "other.test".into(), qtype: TYPE_A };
+        for flags in [0, FLAG_TC] {
+            let mut answer = fake_answer(19, &wrong, [192, 0, 2, 5].into(), 60);
+            answer.flags |= flags;
+            let exchange = async {
+                let mut buf = [0; 512];
+                let (n, client) = peer.recv_from(&mut buf).await.unwrap();
+                assert_eq!(buf[..n], query);
+                let reply = encode_message(&answer, &wrong, 0, DNS_MAX_MESSAGE);
+                peer.send_to(&reply, client).await.unwrap();
+                let _ = tcp.accept().await.unwrap();
+                panic!("unexpected DNS TCP retry");
+            };
+            tokio::select! {
+                result = query_local_resolvers([addr], None, &query) => assert!(result.is_none()),
+                _ = exchange => unreachable!(),
+                _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("no DNS reply"),
+            }
+        }
+    }
+
     #[cfg(not(target_os = "android"))] // This fixture injects discovered UDP endpoints.
     #[tokio::test]
     async fn dns_change_uses_the_new_system_server_and_preserves_its_mapping() {
@@ -299,24 +334,16 @@ mod tests {
         };
         use tokio::net::{TcpListener, UdpSocket};
 
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let config = format!(
-            "mixed-port: {port}\nipv6: false\ndns: {{enable: true, nameserver: [system], enhanced-mode: redir-host}}\n"
-        );
+        let config = "mixed-port: 0\nipv6: false\ndns: {enable: true, nameserver: [system], enhanced-mode: redir-host}\n";
         let (mut kernel, _) =
-            crate::Kernel::start_from_yaml(&config, None, crate::Limits::default()).unwrap();
+            crate::Kernel::start_from_yaml(config, None, crate::Limits::default()).unwrap();
         let dns = kernel.dns().unwrap();
         let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (udp, tcp) = crate::dns::bind_dns_listeners("127.0.0.1:0".parse().unwrap()).unwrap();
+        let second = UdpSocket::from_std(udp).unwrap();
+        let tcp = TcpListener::from_std(tcp).unwrap();
         let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let refused = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let tcp = TcpListener::bind(second.local_addr().unwrap())
-            .await
-            .unwrap();
         // Install controlled OS-discovery results. All subsequent queries use
         // the real cache, network-event handler and UDP/TCP data paths.
         let install = |servers| {
@@ -332,7 +359,7 @@ mod tests {
         let old = "192.0.2.1".parse().unwrap();
         let new = "192.0.2.2".parse().unwrap();
         let retried = "192.0.2.3".parse().unwrap();
-        let query = |id, name: &str| build_query(id, &Question { name: name.into(), qtype: TYPE_A }, 0);
+        let query = |id, name: &str| build_query(id, &Question { name: name.into(), qtype: TYPE_A }, 0).unwrap();
         let (started, received) = tokio::sync::oneshot::channel();
         let peers = async {
             let mut buf = [0u8; 512];
@@ -375,7 +402,7 @@ mod tests {
             let (n, peer) = refused.recv_from(&mut buf).await.unwrap();
             let q = parse_query(&buf[..n]).unwrap();
             let question = q.question.unwrap();
-            let refusal = crate::dns::Message::rcode_answer(q.id, &question, 5);
+            let refusal = crate::dns::Message::rcode_answer(q.id, 5);
             refused
                 .send_to(&encode_message(&refusal, &question, 0, DNS_MAX_MESSAGE), peer)
                 .await
@@ -389,7 +416,7 @@ mod tests {
                 .send_to(&encode_message(&stray, &question, 0, DNS_MAX_MESSAGE), peer)
                 .await
                 .unwrap();
-            let mut truncated = crate::dns::Message::empty_answer(q.id, &question);
+            let mut truncated = crate::dns::Message::empty_answer(q.id);
             truncated.flags |= crate::dns::FLAG_TC;
             second
                 .send_to(&encode_message(&truncated, &question, 0, DNS_MAX_MESSAGE), peer)
@@ -406,7 +433,7 @@ mod tests {
         let queries = async {
             let request = query(1, "roam.test");
             let answer = dns.answer_query(&request).await;
-            assert_eq!(parse_message(&answer).unwrap().ips(), [old]);
+            assert_eq!(parse_message(&answer, &request).unwrap().ips(), [old]);
             let late = tokio::spawn({
                 let dns = dns.clone();
                 async move { dns.answer_query(&query(2, "before-roam.test")).await }
@@ -420,10 +447,11 @@ mod tests {
                 refused.local_addr().unwrap(),
                 second.local_addr().unwrap(),
             ]));
-            assert_eq!(parse_message(&late.await.unwrap()).unwrap().ips(), [retried]);
+            let answer = late.await.unwrap();
+            assert_eq!(parse_message(&answer, &query(2, "before-roam.test")).unwrap().ips(), [retried]);
             assert_eq!(dns.find_host_by_ip(retried).as_deref(), Some("before-roam.test"));
             let answer = dns.answer_query(&request).await;
-            assert_eq!(parse_message(&answer).unwrap().ips(), [new]);
+            assert_eq!(parse_message(&answer, &request).unwrap().ips(), [new]);
             assert_eq!(dns.find_host_by_ip(new).as_deref(), Some("roam.test"));
             assert_eq!(dns.pre_handle("", Some(new)).unwrap(), ("roam.test".into(), Some(new)));
             assert_eq!(dns.find_host_by_ip(old).as_deref(), Some("roam.test"));
@@ -495,12 +523,12 @@ mod tests {
             ));
             let mut stream = tokio::net::TcpStream::connect(listen).await.unwrap();
             for (host, qtype, ip) in [(&alias, 1, "192.0.2.41"), (&name, 28, "2001:db8::41")] {
-                let request = build_query(qtype, &Question { name: host.clone(), qtype }, 0);
+                let request = build_query(qtype, &Question { name: host.clone(), qtype }, 0).unwrap();
                 let reply = tokio::time::timeout(Duration::from_secs(3), async {
                     write_dns_stream(&mut stream, &request).await.unwrap();
                     read_dns_stream(&mut stream).await.unwrap()
                 }).await.expect("DNS listener reply");
-                let message = parse_message(&reply).unwrap();
+                let message = parse_message(&reply, &request).unwrap();
                 if enabled {
                     assert_eq!(message.ips(), [ip.parse::<std::net::IpAddr>().unwrap()]);
                 } else {

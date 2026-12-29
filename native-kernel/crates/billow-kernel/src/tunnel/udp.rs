@@ -17,12 +17,12 @@
 //! Memory is bounded: at most [`crate::tunnel::TunnelOptions::max_udp_flows`]
 //! tracked device flows. Each flow owns its DIRECT socket or at most one
 //! proxy association, so replies are delivered by the exact
-//! `(device src, device dst)` key. DIRECT readers, and SOCKS5 and
-//! Shadowsocks readers on a socket or a stream relay, share receive scratch
-//! per worker thread. Other proxy associations own one full-size buffer.
+//! `(device src, device dst)` key. DIRECT sockets, whole-datagram readers
+//! and framing codecs that retain their own partial input share receive
+//! scratch per worker. QUIC and L3 readers keep their wakeups across polls
+//! and grow the output buffer only when a packet is available.
 //! Expired flows abort their reader and drop the association channel.
 
-use std::cell::RefCell;
 use std::future::{poll_fn, Future};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -42,26 +42,16 @@ use crate::outbound::{
     snell_v6::SnellUdp,
     trusttunnel::TrustTunnelUdp,
     udp::{
-        connect_stream_udp, stream_udp, Hysteria2Udp, HysteriaUdp, SsUdp, SsrUdp, StreamReader, StreamWriter,
-        SudokuUdp, TrojanUdp, MAX_DATAGRAM,
+        connect_stream_udp, stream_udp, with_udp_read_buffer, DatagramBuffer, DatagramEvent, DatagramTurns,
+        Hysteria2Udp, HysteriaUdp,
+        SsUdp, SsrUdp, StreamReader, StreamWriter, SudokuUdp, TrojanUdp,
     },
 };
 use crate::proxies::{Protocol, Proxy};
 use crate::smart_udp::PreparedAssociation;
 
-use crate::tunnel::{udp_flow::Feedback, udp_sniff::QueueReservation, Inner, UdpEpoch};
-
-fn with_udp_read_buffer<T>(read: impl FnOnce(&mut [u8]) -> T) -> T {
-    thread_local! {
-        static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    }
-    BUFFER.with_borrow_mut(|scratch| {
-        if scratch.is_empty() {
-            scratch.resize(MAX_DATAGRAM, 0);
-        }
-        read(scratch)
-    })
-}
+use crate::tunnel::{udp_flow::Feedback, Inner, UdpEpoch, UdpIn, UdpReservation};
+use crate::udp_queue::PacketBudget;
 
 pub(super) fn remote_io_failure(error: &io::Error) -> bool {
     matches!(
@@ -120,14 +110,9 @@ async fn stream_association_task(
     let smart = &replies.smart;
     let mut association: Option<StreamAssociation> = None;
     let timeout = session.limits.dial_timeout;
-    let ip_only = match &proxy.protocol {
-        Protocol::Vless(option) => option.packet_addr && !option.xudp,
-        Protocol::Vmess(option) => option.packet_addr && !option.xudp,
-        Protocol::Mieru(_) => true,
-        _ => false,
-    };
+    let ip_only = outbound::udp::requires_ip_destination(&proxy.protocol);
     let mut resolved = None;
-    while let Some(AssocCommand::Send { mut target, payload, reservation: _reservation }) = commands.recv().await {
+    while let Some(AssocCommand { mut target, payload, _reservation }) = commands.recv().await {
         if !inner.udp_epoch_current(epoch) {
             break;
         }
@@ -271,9 +256,6 @@ impl L3Association {
         self.socket.send(SocketAddr::new(ip, target.port), payload).await
     }
 
-    async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(SocketAddr, usize)>> {
-        self.socket.recv(buffer).await.map(Some)
-    }
 }
 
 /// Device 4-tuple of one UDP flow.
@@ -327,59 +309,55 @@ fn reply_source(
     source.map(|ip| ReplySource::verified(SocketAddr::new(ip, from.port)))
 }
 
-pub(super) struct ReplyPath {
-    pub flow: UdpFlowKey,
-    id: u64,
-    from_smart: bool,
-    epoch: UdpEpoch,
-    pub source: ReplySource,
-}
-
-impl ReplyPath {
-    pub fn received(&self, inner: &Inner, payload: &[u8]) -> Option<SocketAddr> {
-        if !inner.udp_epoch_current(&self.epoch) {
-            return None;
-        }
-        let mut flows = inner.udp_flows.lock().unwrap_or_else(|e| e.into_inner());
-        let flow = flows.get_mut(&self.flow)?;
-        let now = tokio::time::Instant::now();
-        if flow.id != self.id || flow.deadline <= now {
-            return None;
-        }
-        let address = if let Some(binding) = &flow.smart {
-            if !self.from_smart || !binding.feedback.flow.is_current() {
-                return None;
-            }
-            binding.feedback.received(self.flow.1, self.source, payload)
-        } else {
-            self.source.address
-        };
-        flow.deadline = now + inner.udp_idle();
-        Some(address)
-    }
-}
-
-pub(super) struct UdpReply {
-    pub path: ReplyPath,
-    pub payload: Vec<u8>,
-}
-
 #[derive(Clone)]
 pub(super) struct ReplySender {
     pub inner: Arc<Inner>,
     pub flow: UdpFlowKey,
     pub id: u64,
     pub smart: Option<Feedback>,
-    pub fixed_traffic: Option<Arc<crate::engine::UdpChainTraffic>>,
+    pub fixed: Option<Arc<crate::engine::ConnectionGuard>>,
     pub counters: Arc<crate::engine::Counters>,
     pub epoch: UdpEpoch,
-    pub replies: mpsc::Sender<UdpReply>,
 }
 
 impl ReplySender {
+    fn connection(&self) -> Option<&Arc<crate::engine::ConnectionGuard>> {
+        self.fixed.as_ref().or_else(|| self.smart.as_ref().map(|binding| &binding.connection))
+    }
+
+    pub(super) fn received(&self, source: ReplySource, payload: &[u8]) -> Option<SocketAddr> {
+        if !self.inner.udp_epoch_current(&self.epoch) {
+            return None;
+        }
+        let mut flows = self.inner.udp_flows.lock().unwrap_or_else(|e| e.into_inner());
+        let flow = flows.get_mut(&self.flow)?;
+        let now = tokio::time::Instant::now();
+        if flow.id != self.id || flow.deadline <= now {
+            return None;
+        }
+        // A selector change can replace a transport on the same device tuple.
+        // A late reader still owns its counters, never the replacement's replies.
+        if let Some(connection) = self.connection() {
+            if flow.connection.as_ptr() != Arc::as_ptr(connection)
+                || connection.entry.close_requested.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return None;
+            }
+        }
+        let address = if let Some(binding) = &flow.smart {
+            if self.smart.is_none() || !binding.feedback.flow.is_current() {
+                return None;
+            }
+            binding.feedback.received(self.flow.1, source, payload)
+        } else {
+            source.address
+        };
+        flow.deadline = now + self.inner.udp_idle();
+        Some(address)
+    }
+
     fn record_upload(&self, bytes: u64) {
-        let route = self.smart.as_ref().map(|smart| smart.upload.as_ref())
-            .or_else(|| self.fixed_traffic.as_ref().map(|traffic| &traffic.upload));
+        let route = self.connection().map(|guard| guard.entry.upload.as_ref());
         self.counters.record_upload(bytes, route);
     }
 
@@ -395,37 +373,60 @@ impl ReplySender {
     /// device queue is a local drop. An actual upstream reply still rules out
     /// a black hole even when the device cannot consume it.
     ///
-    /// The flow index check in [`ReplyPath::received`] is the only state the
-    /// reply needs, so it does not serialize through the UDP control task.
+    /// A reader validates the current flow before emitting a packet directly
+    /// to the device, without serializing replies through the UDP control task.
     pub(super) fn send(&self, source: ReplySource, payload: &[u8]) -> bool {
-        // Count the payload read from the outbound once, before the
-        // device queue can discard it. Forwarding and Smart feedback are separate.
-        let bytes = payload.len() as u64;
-        let route = self.smart.as_ref().map(|smart| smart.download.as_ref())
-            .or_else(|| self.fixed_traffic.as_ref().map(|traffic| &traffic.download));
-        self.counters.record_download(bytes, route);
-        let path = ReplyPath {
-            flow: self.flow,
-            id: self.id,
-            from_smart: self.smart.is_some(),
-            epoch: self.epoch.clone(),
-            source,
-        };
-        if self.replies.is_closed() {
+        // Count each payload once, even if the device queue is full.
+        let route = self.connection().map(|guard| guard.entry.download.as_ref());
+        self.counters.record_download(payload.len() as u64, route);
+        if self.inner.closed.load(std::sync::atomic::Ordering::Relaxed) {
             return false;
         }
-        super::emit_udp_reply(&self.inner, &path, payload);
+        super::emit_udp_reply(self, source, payload);
         true
     }
 }
 
-/// Outgoing work for one association task.
-pub(crate) enum AssocCommand {
-    Send {
-        target: outbound::Target,
-        payload: Vec<u8>,
-        reservation: Option<QueueReservation>,
-    },
+pub(super) struct AssocCommand {
+    target: outbound::Target,
+    payload: Vec<u8>,
+    _reservation: UdpReservation,
+}
+
+pub(super) struct AssocPermit<'a> {
+    slot: mpsc::Permit<'a, AssocCommand>,
+    payload: Vec<u8>,
+    reservation: UdpReservation,
+}
+
+impl AssocCommand {
+    /// Leave the packet intact on either error so a closed worker can be
+    /// replaced and a rejected datagram counted exactly once.
+    pub(super) fn reserve<'a>(
+        sender: &'a mpsc::Sender<Self>,
+        budget: &PacketBudget,
+        datagram: &mut UdpIn,
+    ) -> Result<AssocPermit<'a>, mpsc::error::TrySendError<()>> {
+        let backlogged = sender.capacity() < sender.max_capacity();
+        let slot = sender.try_reserve()?;
+        let reservation = datagram.take_reservation(budget, backlogged)
+            .ok_or(mpsc::error::TrySendError::Full(()))?;
+        Ok(AssocPermit {
+            slot,
+            payload: std::mem::take(&mut datagram.payload),
+            reservation,
+        })
+    }
+}
+
+impl AssocPermit<'_> {
+    pub(super) fn send(self, target: outbound::Target) {
+        self.slot.send(AssocCommand {
+            target,
+            payload: self.payload,
+            _reservation: self.reservation,
+        });
+    }
 }
 
 enum Transport {
@@ -453,6 +454,11 @@ impl Transport {
         match self {
             Self::Socks5(transport) => transport.shares_read_scratch(),
             Self::Ss(transport) => transport.shares_read_scratch(),
+            Self::Ssr(transport) => transport.shares_read_scratch(),
+            // These stream decoders retain incomplete frames internally.
+            // Their AsyncRead waker is registered on the stream itself.
+            Self::Trojan(_) | Self::Sudoku(_) | Self::GostRelay(_)
+            | Self::TrustTunnel(_) | Self::Snell(_) => true,
             _ => false,
         }
     }
@@ -478,9 +484,9 @@ impl Transport {
     }
 
     /// One reply, already mapped to the remote address. `None` on EOF.
-    async fn recv(
+    async fn recv<B: DatagramBuffer + ?Sized>(
         &mut self,
-        buffer: &mut [u8],
+        buffer: &mut B,
         destination: SocketAddr,
         fake_host: Option<&str>,
         resolved_peer: Option<IpAddr>,
@@ -489,45 +495,49 @@ impl Transport {
             let result = match self {
                 // SOCKS5 uses None for an unrelated or malformed packet.
                 Transport::Socks5(transport) => {
-                    let Some(reply) = transport.recv(buffer).await? else { continue };
+                    let Some(reply) = transport.recv(buffer.socket_buffer()).await? else { continue };
                     Ok(Some(reply))
                 }
                 Transport::Ss(transport) => {
-                    let Some(reply) = transport.recv(buffer).await? else {
+                    let Some(reply) = transport.recv(buffer.socket_buffer()).await? else {
                         continue;
                     };
                     Ok(Some(reply))
                 }
-                Transport::Trojan(transport) => transport.recv(buffer).await,
-                Transport::Sudoku(transport) => transport.recv(buffer).await,
-                Transport::Snell(transport) => transport.recv(buffer).await,
+                Transport::Trojan(transport) => transport.recv(buffer.socket_buffer()).await,
+                Transport::Sudoku(transport) => transport.recv(buffer.socket_buffer()).await,
+                Transport::Snell(transport) => {
+                    // EOF is an error. None drops an invalid address record.
+                    let Some(reply) = transport.recv(buffer.socket_buffer()).await? else { continue };
+                    Ok(Some(reply))
+                }
                 Transport::GostRelay(transport) => transport
-                    .recv(buffer)
+                    .recv(buffer.socket_buffer())
                     .await
                     .map(|read| read.map(|len| (transport.target().clone(), len))),
-                Transport::TrustTunnel(transport) => transport.recv(buffer).await,
+                Transport::TrustTunnel(transport) => transport.recv(buffer.socket_buffer()).await,
                 Transport::Ssr(transport) => {
-                    let Some(reply) = transport.recv(buffer).await? else {
+                    let Some(reply) = transport.recv(buffer.socket_buffer()).await? else {
                         continue;
                     };
                     Ok(Some(reply))
                 }
-                Transport::Masque(transport) => transport.recv(buffer).await,
-                Transport::ShadowQuic(transport) => transport.recv(buffer).await,
-                Transport::Hysteria(transport) => transport.recv(buffer).await,
-                Transport::Hysteria2(transport) => transport.recv(buffer).await,
-                Transport::Tailscale(transport) => transport.recv(buffer).await,
-                Transport::Tuic(transport) => transport.recv(buffer).await,
+                Transport::Masque(transport) => transport.recv_into(buffer).await,
+                Transport::ShadowQuic(transport) => transport.recv_into(buffer).await,
+                Transport::Hysteria(transport) => transport.recv_into(buffer).await,
+                Transport::Hysteria2(transport) => transport.recv_into(buffer).await,
+                Transport::Tailscale(transport) => transport.recv_into(buffer).await,
+                Transport::Tuic(transport) => transport.recv_into(buffer).await,
                 // The smoltcp socket already supplies a parsed address.
                 Transport::L3(transport) => {
-                    return transport.recv(buffer).await.map(|received| received.map(|(from, read)| {
+                    return transport.socket.recv_into(buffer).await.map(|(from, read)| {
                         let source = if fake_host.is_some() {
                             ReplySource::numeric_proxy(destination, from, resolved_peer)
                         } else {
                             ReplySource::verified(from)
                         };
-                        (source, read)
-                    }));
+                        Some((source, read))
+                    });
                 }
             };
             let Some((target, read)) = result? else { return Ok(None) };
@@ -554,21 +564,15 @@ async fn forward_reply(
             .await
             .map(|reply| reply.map(|(source, len)| replies.send(source, &buffer[..len])));
     }
-    // A pending socket, stream relay channel or SOCKS5 control read has
-    // consumed no partial datagram. Decode and enqueue a ready reply before
-    // releasing the scratch.
+    // A pending read leaves no partial datagram in the borrowed buffer.
+    // Decode and enqueue a ready reply before releasing the scratch.
     poll_fn(|cx| {
-        with_udp_read_buffer(|buffer| loop {
-            let packet = match transport {
-                Transport::Socks5(transport) => ready!(pin!(transport.recv(buffer)).poll(cx))?,
-                Transport::Ss(transport) => ready!(pin!(transport.recv(buffer)).poll(cx))?,
-                _ => unreachable!("only SOCKS5 and Shadowsocks with whole-datagram reads share scratch"),
+        with_udp_read_buffer(|buffer| {
+            let packet = {
+                let read = pin!(transport.recv(buffer, destination, fake_host, resolved_peer));
+                ready!(read.poll(cx))?
             };
-            if let Some((target, len)) = packet {
-                if let Some(source) = reply_source(destination, fake_host, resolved_peer, &target) {
-                    return Poll::Ready(Ok(Some(replies.send(source, &buffer[..len]))));
-                }
-            }
+            Poll::Ready(Ok(packet.map(|(source, len)| replies.send(source, &buffer[..len]))))
         })
     })
     .await
@@ -623,7 +627,8 @@ pub(super) async fn association_task(
     let ipv6 = session.runtime.groups.ipv6.clone();
     let hosts = session.runtime.hosts.clone();
     let proxy_dns = session.runtime.dns.clone();
-    let run = association_task_inner(session, proxy, replies, fake_host, commands, prepared);
+    // The optional DNS scope only needs a reference to the pinned task.
+    let run = pin!(association_task_inner(session, proxy, replies, fake_host, commands, prepared));
     let run = async move {
         match proxy_dns {
             Some(dns) => outbound::with_proxy_dns(dns, run).await,
@@ -767,35 +772,9 @@ async fn association_task_inner(
             )
             .await
             .map(Transport::Tuic),
-            Protocol::Wireguard(option) => {
-                let stack = crate::outbound::wireguard::connect_stack(option, timeout)
-                    .await
-                    .map_err(|error| crate::outbound::DialError::Handshake {
-                        protocol: "wireguard",
-                        source: io::Error::other(error.to_string()),
-                    })?;
-                stack
-                    .udp_socket()
-                    .map(|socket| Transport::L3(L3Association::new(socket, "wireguard")))
-                    .map_err(|source| crate::outbound::DialError::Handshake {
-                        protocol: "wireguard",
-                        source,
-                    })
-            }
-            Protocol::OpenVpn(option) => {
-                let stack = crate::outbound::openvpn::connect_stack(option, timeout)
-                    .await
-                    .map_err(|error| crate::outbound::DialError::Handshake {
-                        protocol: "openvpn",
-                        source: io::Error::other(error.to_string()),
-                    })?;
-                stack
-                    .udp_socket()
-                    .map(|socket| Transport::L3(L3Association::new(socket, "openvpn")))
-                    .map_err(|source| crate::outbound::DialError::Handshake {
-                        protocol: "openvpn",
-                        source,
-                    })
+            Protocol::Wireguard(_) | Protocol::OpenVpn(_) => {
+                let socket = outbound::udp::connect_l3_udp(exit, timeout).await?;
+                Ok(Transport::L3(L3Association::new(socket, family)))
             }
             _ => unreachable!("supported was checked above"),
         }
@@ -824,14 +803,22 @@ async fn association_task_inner(
     };
     inner.note_udp_association_ready(name);
     // Thousands of idle proxy flows must not each pin a 64 KiB buffer.
-    let mut buffer = (!transport.shares_read_scratch()).then(|| vec![0u8; MAX_DATAGRAM]);
+    let mut buffer = (!transport.shares_read_scratch()).then(Vec::new);
     let mut resolved_peer = None;
     let idle_limit = inner.udp_idle();
     let mut idle = tokio::time::Instant::now() + idle_limit;
+    let mut turns = DatagramTurns::default();
     loop {
-        tokio::select! {
+        let event = tokio::select! {
             biased;
-            reply = forward_reply(&mut transport, &mut buffer, &replies, fake_host.as_deref(), resolved_peer) => match reply {
+            event = turns.next(
+                commands.recv(),
+                forward_reply(&mut transport, &mut buffer, &replies, fake_host.as_deref(), resolved_peer),
+            ) => event,
+            _ = tokio::time::sleep_until(idle) => break,
+        };
+        match event {
+            DatagramEvent::Reply(reply) => match reply {
                 Ok(Some(true)) => {
                     idle = tokio::time::Instant::now() + idle_limit;
                 }
@@ -856,8 +843,8 @@ async fn association_task_inner(
                     break;
                 }
             },
-            command = commands.recv() => match command {
-                Some(AssocCommand::Send { target, payload, reservation: _reservation }) => {
+            DatagramEvent::Upload(command) => match command {
+                Some(AssocCommand { target, payload, _reservation }) => {
                     if !inner.udp_epoch_current(epoch) {
                         break;
                     }
@@ -891,7 +878,6 @@ async fn association_task_inner(
                 }
                 None => break,
             },
-            _ = tokio::time::sleep_until(idle) => break,
         }
     }
     inner.note_udp_association_closed(name);

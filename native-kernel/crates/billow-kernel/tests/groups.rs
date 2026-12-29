@@ -242,6 +242,22 @@ rules: ['MATCH,DIRECT']
 }
 
 #[test]
+fn shared_group_paths_keep_the_cycle_diagnostic_local_to_the_loop() {
+    use std::fmt::Write as _;
+    let mut yaml = String::from("mixed-port: 0\nproxy-groups:\n");
+    for i in 0..32 {
+        writeln!(yaml, "  - {{name: g{i}, type: select, proxies: [g{}, g{}]}}", i + 1, i + 2).unwrap();
+    }
+    yaml.push_str("  - {name: g32, type: select, proxies: [g33]}\n");
+    yaml.push_str("  - {name: g33, type: select, proxies: [DIRECT]}\nrules: ['MATCH,g0']\n");
+    let loaded = billow_kernel::load_config(&yaml, "shared.yaml").unwrap();
+    assert_eq!(loaded.config.proxy_groups[0].proxies, ["g1", "g2"]);
+    let cycle = yaml.replace("proxies: [DIRECT]", "proxies: [g31]");
+    let error = billow_kernel::load_config(&cycle, "cycle.yaml").unwrap_err().to_string();
+    assert!(error.contains("ProxyGroup g31: loop detected: g31 -> g32 -> g33 -> g31"), "{error}");
+}
+
+#[test]
 fn include_all_expands_sorted_proxy_and_provider_names() {
     let yaml = r#"mixed-port: 1
 proxies:
@@ -251,6 +267,7 @@ proxy-groups:
   - {name: all, type: select, include-all: true, filter: '^A'}
   - {name: all-no-filter, type: select, include-all-proxies: true}
   - {name: all-filtered, type: select, include-all-proxies: true, filter: '^Z`^A`^Al'}
+  - {name: custom, type: select, proxies: [Zebra, Alpha], empty-fallback: Alpha}
 rules: ['MATCH,DIRECT']
 "#;
     let loaded = billow_kernel::load_config(yaml, "g.yaml").expect("include-all loads");
@@ -261,6 +278,8 @@ rules: ['MATCH,DIRECT']
         ["Alpha", "Zebra"]
     );
     assert_eq!(loaded.config.proxy_groups[2].proxies, ["Alpha", "Alpha", "Zebra"]);
+    assert_eq!(loaded.config.proxy_groups[3].proxies, ["Zebra", "Alpha"]);
+    assert_eq!(loaded.config.proxy_groups[3].empty_fallback, EmptyFallback::Proxy(1));
 }
 
 #[test]
@@ -1681,6 +1700,52 @@ async fn load_balance_consistent_hashing_pins_one_destination() {
 // ---------------------------------------------------------------------------
 // Runtime: providers and filters
 // ---------------------------------------------------------------------------
+
+#[test]
+fn selector_follows_the_chosen_name_across_provider_reordering_and_removal() {
+    let dir = temp_dir("selector-membership");
+    let write_nodes = |names: &[&str]| {
+        let mut nodes = String::from("proxies:\n");
+        for name in names {
+            nodes.push_str(&http_proxy_line(name, 9));
+        }
+        std::fs::write(dir.join("nodes.yaml"), nodes).unwrap();
+    };
+    write_nodes(&["A", "B", "C"]);
+    let yaml = format!(
+        "mixed-port: {}\nlog-level: silent\nproxy-providers:\n  remote: {{type: file, path: nodes.yaml}}\nproxy-groups:\n  - {{name: Manual, type: select, use: [remote], default-selected: B}}\nrules: ['MATCH,Manual']\n",
+        free_port()
+    );
+    let (mut kernel, _) = start(&yaml, &dir, None);
+    let groups = kernel.groups();
+    let action = Action::Group(groups.group_index("Manual").unwrap());
+    let target = billow_kernel::Target::new("test.example", None);
+    let check = |expected: &str| {
+        for touch in [false, true] {
+            let plan = groups.resolve_dial_plan(action, &target, touch, false).unwrap();
+            assert_eq!(plan.primary.leaf, expected);
+        }
+        assert_eq!(groups.group_status("Manual").unwrap().now, expected);
+    };
+
+    check("B");
+    groups.select("Manual", "C").unwrap();
+    check("C");
+    assert!(groups.select("Manual", "missing").is_err());
+    check("C");
+    for (names, expected) in [
+        (&["C", "A", "B"][..], "C"),
+        (&["B", "A"][..], "B"),
+        (&["A", "C", "B"][..], "C"),
+    ] {
+        write_nodes(names);
+        kernel.update_proxy_provider("remote").unwrap();
+        check(expected);
+        assert_eq!(groups.group_status("Manual").unwrap().fixed.as_deref(), Some("C"));
+    }
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn use_provider_members_are_filtered_by_the_group() {

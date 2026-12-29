@@ -53,6 +53,7 @@ pub mod ssh;
 pub mod ssr;
 pub mod quic;
 pub(crate) mod quic_pool;
+mod queued_read;
 mod reality;
 mod system_lookup;
 pub mod tls;
@@ -115,6 +116,11 @@ pub enum SocksAddr {}
 impl SocksAddr {
     pub fn encode(target: &Target) -> Vec<u8> {
         let mut out = Vec::with_capacity(target.host.len() + 20);
+        Self::append(&mut out, target);
+        out
+    }
+
+    fn append(out: &mut Vec<u8>, target: &Target) {
         if let Ok(ip) = target.host.parse::<IpAddr>() {
             match ip {
                 IpAddr::V4(v4) => {
@@ -132,7 +138,6 @@ impl SocksAddr {
             out.extend_from_slice(&target.host.as_bytes()[..target.host.len().min(255)]);
         }
         out.extend_from_slice(&target.port.to_be_bytes());
-        out
     }
 }
 
@@ -769,8 +774,11 @@ tokio::task_local! {
 }
 
 /// Run `future` with `dns` as the resolver for proxy server names.
-pub(crate) async fn with_proxy_dns<F: Future>(dns: Arc<crate::dns::DnsService>, future: F) -> F::Output {
-    PROXY_DNS.scope(dns, future).await
+pub(crate) fn with_proxy_dns<F: Future>(
+    dns: Arc<crate::dns::DnsService>,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    PROXY_DNS.scope(dns, future)
 }
 
 /// Per-generation resolution policy. A PATCH affects the next lookup, even
@@ -1507,7 +1515,31 @@ pub(crate) async fn connect_resolved(
 ) -> io::Result<TcpStream> {
     let addr = socket_dial_address(addr, options.ip_version)?;
     let options = tcp_options(options, addr.ip());
-    connect_socket(addr, &options).await
+    #[cfg(windows)]
+    {
+        connect_ephemeral(|| connect_socket(addr, &options)).await
+    }
+    #[cfg(not(windows))]
+    {
+        connect_socket(addr, &options).await
+    }
+}
+
+#[cfg(windows)]
+async fn connect_ephemeral<F>(mut attempt: impl FnMut() -> F) -> io::Result<TcpStream>
+where
+    F: Future<Output = io::Result<TcpStream>>,
+{
+    // Winsock can report an ephemeral local port collision at connect.
+    // Reopen once inside the original dial deadline, before any handshake
+    // or application data. Each attempt applies the same egress options.
+    match attempt().await {
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+            tracing::debug!(%error, "retrying TCP connect with a fresh local port");
+            attempt().await
+        }
+        result => result,
+    }
 }
 
 fn tcp_options(options: &DialerOptions, address: IpAddr) -> DialerOptions {
@@ -1573,8 +1605,7 @@ async fn connect_direct_candidates(
 /// routing-mark; tfo/mptcp are TCP-only).
 pub(crate) async fn bind_udp(addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
     let options = current_dialer().unwrap_or_default();
-    let socket = udp_socket_std(addr, &options)?;
-    tokio::net::UdpSocket::from_std(socket)
+    bind_udp_with_options(addr, merge_egress_defaults(&options, addr.ip())).await
 }
 
 /// Bind a local UDP socket for a direct route. Mihomo chooses the interface
@@ -1585,12 +1616,12 @@ pub(crate) async fn bind_direct_udp(
 ) -> io::Result<tokio::net::UdpSocket> {
     let default = DialerOptions::default();
     let options = proxy.map_or(&default, |proxy| &proxy.dialer);
-    tokio::net::UdpSocket::from_std(peer_udp_socket(destination, options)?)
+    bind_peer_udp(destination, options).await
 }
 
-/// A datagram socket for a known peer. A loopback peer stays accessible even
-/// when the profile or desktop TUN selects a physical uplink.
-pub(crate) fn peer_udp_socket(destination: SocketAddr, options: &DialerOptions) -> io::Result<std::net::UdpSocket> {
+/// Resolve task-local egress settings before leaving the runtime thread.
+/// Loopback stays accessible even if the profile selects a physical uplink.
+fn peer_udp_options(destination: SocketAddr, options: &DialerOptions) -> (SocketAddr, DialerOptions) {
     let bind = if destination.is_ipv4() {
         SocketAddr::from(([0; 4], 0))
     } else {
@@ -1600,31 +1631,43 @@ pub(crate) fn peer_udp_socket(destination: SocketAddr, options: &DialerOptions) 
     if destination.ip().to_canonical().is_loopback() {
         options.interface_name = None;
     }
-    let socket = udp_socket_with_options(bind, &options)?;
+    (bind, options)
+}
+
+pub(crate) async fn bind_peer_udp(
+    destination: SocketAddr,
+    options: &DialerOptions,
+) -> io::Result<tokio::net::UdpSocket> {
+    let (addr, options) = peer_udp_options(destination, options);
+    bind_udp_with_options(addr, options).await
+}
+
+async fn bind_udp_with_options(
+    addr: SocketAddr,
+    options: DialerOptions,
+) -> io::Result<tokio::net::UdpSocket> {
+    crate::udp_queue::bind_socket(addr, move |addr| udp_socket_std(addr, &options)).await
+}
+
+/// QUIC endpoints and synchronous callers need ownership of the raw socket.
+pub(crate) fn peer_udp_socket(destination: SocketAddr, options: &DialerOptions) -> io::Result<std::net::UdpSocket> {
+    let (bind, options) = peer_udp_options(destination, options);
+    udp_socket_std(bind, &options)
+}
+
+fn udp_socket_std(addr: SocketAddr, options: &DialerOptions) -> io::Result<std::net::UdpSocket> {
+    let socket = udp_socket_with_options(addr, options)?;
     socket.set_nonblocking(true)?;
     Ok(socket.into())
 }
 
-/// The raw bound socket for QUIC endpoints, which need to own the socket.
-pub(crate) fn udp_socket_std(addr: SocketAddr, options: &DialerOptions) -> io::Result<std::net::UdpSocket> {
-    let socket = build_udp_socket(addr, options)?;
-    socket.set_nonblocking(true)?;
-    Ok(socket.into())
-}
-
-/// A bound UDP socket that stays in blocking mode (mKCP's packet loop uses
-/// `set_read_timeout` + blocking reads).
+/// A bound UDP socket for OpenVPN's blocking packet loop.
 pub(crate) fn udp_socket_std_blocking(
     addr: SocketAddr,
     options: &DialerOptions,
 ) -> io::Result<std::net::UdpSocket> {
-    let socket = build_udp_socket(addr, options)?;
-    Ok(socket.into())
-}
-
-fn build_udp_socket(addr: SocketAddr, options: &DialerOptions) -> io::Result<socket2::Socket> {
     let options = merge_egress_defaults(options, addr.ip());
-    udp_socket_with_options(addr, &options)
+    Ok(udp_socket_with_options(addr, &options)?.into())
 }
 
 fn udp_socket_with_options(addr: SocketAddr, options: &DialerOptions) -> io::Result<socket2::Socket> {
@@ -1634,6 +1677,10 @@ fn udp_socket_with_options(addr: SocketAddr, options: &DialerOptions) -> io::Res
         socket2::Domain::IPV6
     };
     let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    // Winsock can otherwise give a later interface-specific listener the
+    // port of this wildcard socket, redirecting replies to that listener.
+    #[cfg(windows)]
+    socket.set_exclusive_address(true)?;
     enlarge_udp_buffers(&socket);
     apply_interface(&socket, addr, options.interface_name.as_deref())?;
     apply_routing_mark(&socket, options.routing_mark)?;
@@ -1749,6 +1796,14 @@ pub(crate) fn apply_interface(
         return Ok(());
     };
     let bytes = name.as_bytes();
+    // SO_BINDTODEVICE copies at most IFNAMSIZ - 1 bytes and stops at NUL.
+    // A truncated name can select another device or remove the binding.
+    if bytes.len() >= libc::IFNAMSIZ || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid Linux interface-name {name:?}"),
+        ));
+    }
     let result = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
@@ -2056,6 +2111,118 @@ pub(crate) fn base64(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_tcp_reopens_on_a_local_port_collision_only_once() {
+        use tokio::net::{TcpListener, TcpSocket};
+
+        for ipv6 in [false, true] {
+            let (bind, fresh): (SocketAddr, fn() -> io::Result<TcpSocket>) = if ipv6 {
+                ("[::1]:0".parse().unwrap(), TcpSocket::new_v6)
+            } else {
+                ("127.0.0.1:0".parse().unwrap(), TcpSocket::new_v4)
+            };
+            let listener = TcpListener::bind(bind).await.unwrap();
+            let destination = listener.local_addr().unwrap();
+            // Deliberately collide at connect time while keeping the first
+            // connection alive. Only the fixture permits sharing a local port.
+            let first = fresh().unwrap();
+            first.set_reuseaddr(true).unwrap();
+            first.bind(bind).unwrap();
+            let live = first.connect(destination).await.unwrap();
+            let (_original, occupied) = listener.accept().await.unwrap();
+            assert_eq!(occupied, live.local_addr().unwrap());
+            let mut attempts = 0;
+            let next = connect_ephemeral(|| {
+                attempts += 1;
+                let socket = fresh().unwrap();
+                if attempts == 1 {
+                    socket.set_reuseaddr(true).unwrap();
+                    socket.bind(occupied).unwrap();
+                }
+                socket.connect(destination)
+            }).await.unwrap();
+            assert_eq!(attempts, 2);
+            assert_ne!(next.local_addr().unwrap(), occupied);
+            assert_eq!(listener.accept().await.unwrap().1, next.local_addr().unwrap());
+        }
+        for (kind, expected) in [
+            (io::ErrorKind::AddrInUse, 2),
+            (io::ErrorKind::ConnectionRefused, 1),
+            (io::ErrorKind::TimedOut, 1),
+            (io::ErrorKind::PermissionDenied, 1),
+        ] {
+            let mut attempts = 0;
+            let error = connect_ephemeral(|| {
+                attempts += 1;
+                std::future::ready(Err(io::Error::from(kind)))
+            }).await.unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(attempts, expected);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_udp_bind_yields_and_preserves_the_callers_interface() {
+        use futures_util::FutureExt;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Make scheduling deterministic even if Winsock can bind instantly.
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let occupied = tokio::task::spawn_blocking(move || wait.recv());
+            let defaults = Arc::new(EgressDefaults::default());
+            defaults.set_interface("billow-nonexistent-interface".into());
+            let peer = "192.0.2.5:53".parse().unwrap();
+            let bind = defaults.scope(bind_direct_udp(peer, None));
+            tokio::pin!(bind);
+            assert!(bind.as_mut().now_or_never().is_none(), "bind ran on the event loop");
+            release.send(()).unwrap();
+            occupied.await.unwrap().unwrap();
+            assert_eq!(bind.await.unwrap_err().kind(), io::ErrorKind::NotFound);
+
+            let local = "127.0.0.1:53".parse().unwrap();
+            let socket = defaults.scope(bind_direct_udp(local, None)).await.unwrap();
+            assert_ne!(socket.local_addr().unwrap().port(), 0);
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wildcard_udp_peer_keeps_its_local_port_until_close() {
+        // A later loopback listener on the outbound socket's port must not
+        // capture replies which belong to the active association.
+        for loopback in [
+            IpAddr::from([127, 0, 0, 1]),
+            IpAddr::from(std::net::Ipv6Addr::LOCALHOST),
+        ] {
+            let server = std::net::UdpSocket::bind((loopback, 0)).unwrap();
+            let destination = server.local_addr().unwrap();
+            let socket = peer_udp_socket(destination, &DialerOptions::default()).unwrap();
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let local = SocketAddr::new(loopback, socket.local_addr().unwrap().port());
+            let collision = std::net::UdpSocket::bind(local);
+            let error = collision.expect_err("a live UDP port was shared with a later listener");
+            assert!(matches!(
+                error.kind(),
+                io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+            ));
+            server.send_to(b"reply", local).unwrap();
+            let mut buffer = [0; 16];
+            let (len, peer) = socket.recv_from(&mut buffer).unwrap();
+            assert_eq!(peer, destination);
+            assert_eq!(&buffer[..len], b"reply");
+            drop(socket);
+            std::net::UdpSocket::bind(local).expect("the port is available after close");
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
@@ -2389,8 +2556,31 @@ mod tests {
             routing_mark: 32,
             ..Default::default()
         };
-        let dialed = dial_named_direct_address(target, &options).await.unwrap();
+        let destination = Target { host: target.ip().to_string(), port: target.port() };
+        let dialed = with_dialer(options, dial_direct(&destination, TcpDestination::Client))
+            .await
+            .unwrap();
         assert_eq!(dialed.server, target);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_unicast_rejects_truncated_interface_names_before_tcp_or_udp_traffic() {
+        let peer: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        for name in ["lo\0wrong", "\0ignored", "0123456789abcdef", "一二三四五六"] {
+            let options = DialerOptions {
+                interface_name: Some(name.to_owned()),
+                routing_mark: 32,
+                ..Default::default()
+            };
+            let tcp = tcp_options(&options, peer.ip());
+            assert_eq!(tcp.interface_name.as_deref(), Some(name));
+            assert_eq!(tcp.routing_mark, 32);
+            let result = dial_socket(peer, &tcp, apply_tfo);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            let udp = peer_udp_socket(peer, &options);
+            assert_eq!(udp.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

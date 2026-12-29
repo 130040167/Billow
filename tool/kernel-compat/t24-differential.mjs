@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // T24 differential probe: runs the same rule/provider/geodata configuration
-// against the pinned Mihomo v1.19.34 binary and the Rust kernel, records what
+// against the pinned Mihomo binary and the Rust kernel, records what
 // each CONNECT attempt actually did, and fails when the two engines disagree.
 //
 // Offline resources: every provider URL is served by a loopback HTTP server
@@ -24,7 +24,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { gzipSync } from 'node:zlib'
 import { reserveMixedPort, reservePort } from './ports.mjs'
-import { openTunnel } from './process.mjs'
+import { openTunnel, tunnelFailure } from './process.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(here, '../..')
@@ -62,9 +62,9 @@ function startEchoServer() {
     socket.on('error', () => socket.destroy())
   })
   return new Promise((resolveServer) => {
-    server.listen(0, '0.0.0.0', () => {
+    server.listen(0, '127.0.0.1', () => {
       const { port } = server.address()
-      resolveServer({ host: '0.0.0.0', port, close: () => new Promise((done) => server.close(done)) })
+      resolveServer({ host: '127.0.0.1', port, close: () => new Promise((done) => server.close(done)) })
     })
   })
 }
@@ -81,6 +81,7 @@ function startProviderServer(routes) {
       response.writeHead(404).end('not found')
       return
     }
+    route.userAgents?.push(request.headersDistinct['user-agent'] ?? [])
     if (route.acceptEncoding) {
       const encoding = request.headersDistinct['accept-encoding'] ?? []
       route.observedEncodings.push(encoding)
@@ -102,6 +103,7 @@ function startProviderServer(routes) {
         port: server.address().port,
         set(path, value) { state.set(path, { ...value }) },
         observedEncodings(path) { return state.get(path)?.observedEncodings ?? [] },
+        userAgents(path) { return state.get(path)?.userAgents ?? [] },
         close: () => new Promise((done) => server.close(done)),
       })
     })
@@ -173,7 +175,7 @@ async function attempt(mixedPort, host, targetPort) {
       reply: reply.includes('t24ok') ? null : reply.slice(0, 240),
     }
   } catch (error) {
-    return { category: 'timeout', connectStatus: status, error: error.message }
+    return { category: tunnelFailure(error), connectStatus: status, error: error.message }
   } finally {
     await exchange.close()
   }
@@ -535,6 +537,7 @@ async function prepareCase(item, dir, server) {
       headers: gzip ? { 'content-encoding': 'gzip' } : {},
       acceptEncoding: item.httpProviderEncoding,
       observedEncodings: [],
+      userAgents: [],
     })
   }
   if (item.geodata === 'dat') {
@@ -616,6 +619,7 @@ async function main() {
       }
       const entry = { id: item.id, expect: item.expect, engines: {} }
       if (item.httpProviderEncoding) entry.providerRequests = {}
+      if (item.httpProvider) entry.providerUserAgents = {}
       for (const engine of ['mihomo', 'rust']) {
         const context = {
           echoPort: echo.port,
@@ -624,10 +628,15 @@ async function main() {
           providerPort: server.port,
         }
         mixedByEngine[engine] = context.mixedPort
-        const engineDir = item.httpProviderEncoding ? join(dir, engine) : dir
+        // A shared provider cache could let the second engine skip its request.
+        const engineDir = item.httpProvider ? join(dir, engine) : dir
         const previousRequests = server.observedEncodings(item.httpProvider).length
-        if (item.httpProviderEncoding) await mkdir(engineDir, { recursive: true })
+        const previousAgents = server.userAgents(item.httpProvider).length
+        if (item.httpProvider) await mkdir(engineDir, { recursive: true })
         entry.engines[engine] = await runKernel(engine, engine === 'mihomo' ? args.mihomo : args.rust, item, engineDir, context)
+        if (item.httpProvider) {
+          entry.providerUserAgents[engine] = server.userAgents(item.httpProvider).slice(previousAgents)
+        }
         if (item.httpProviderEncoding) {
           entry.providerRequests[engine] = server.observedEncodings(item.httpProvider).slice(previousRequests)
         }
@@ -656,8 +665,13 @@ async function main() {
         const requests = entry.providerRequests[engine]
         return requests.length > 0 && requests.every((values) => values.length === 1 && values[0] === item.httpProviderEncoding)
       })
+      const baselineAgent = entry.providerUserAgents?.mihomo[0]?.[0]
+      const matchesUserAgent = !item.httpProvider || (Boolean(baselineAgent) && ['mihomo', 'rust'].every((engine) => {
+        const requests = entry.providerUserAgents[engine]
+        return requests.length > 0 && requests.every((values) => values.length === 1 && values[0] === baselineAgent)
+      }))
       entry.status = !mihomo.ready || !rust.ready ? 'startup-failed'
-        : normalized.mihomo === normalized.rust && matchesExpect(normalized.rust) && matchesEncoding ? 'pass'
+        : normalized.mihomo === normalized.rust && matchesExpect(normalized.rust) && matchesEncoding && matchesUserAgent ? 'pass'
         : normalized.mihomo !== normalized.rust ? 'differ'
           : 'unexpected'
       results.push(entry)

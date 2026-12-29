@@ -2032,13 +2032,7 @@ mod platform {
         pipe.write_all(line.as_bytes())
     }
 
-    fn spawn_validated_kernel(
-        launch: &ValidatedLaunch,
-        pipe: Arc<OverlappedPipe>,
-        state: &'static ServiceRuntimeState,
-        session_id: u64,
-    ) -> io::Result<(ManagedKernel, u32)> {
-        let job = create_kill_on_close_job()?;
+    pub(super) fn kernel_command(launch: &ValidatedLaunch) -> Command {
         let mut command = Command::new(&launch.kernel);
         match launch.engine {
             Engine::Rust => {
@@ -2052,11 +2046,20 @@ mod platform {
                 }
             }
             Engine::Mihomo => {
-                command.arg("-d").arg(&launch.home);
-                command.arg("-f").arg(&launch.config);
+                crate::engine::add_mihomo_args(&mut command, &launch.home, &launch.config);
             }
         }
-        let mut child = command
+        command
+    }
+
+    fn spawn_validated_kernel(
+        launch: &ValidatedLaunch,
+        pipe: Arc<OverlappedPipe>,
+        state: &'static ServiceRuntimeState,
+        session_id: u64,
+    ) -> io::Result<(ManagedKernel, u32)> {
+        let job = create_kill_on_close_job()?;
+        let mut child = kernel_command(launch)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -4510,6 +4513,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok_m.kernel, mihomo_exe);
+        assert_eq!(ok_m.home, home_dir);
+        #[cfg(windows)]
+        {
+            let command = platform::kernel_command(&ok_m);
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(command.get_program(), mihomo_exe.as_os_str());
+            assert_eq!(args.len(), 4);
+            assert_eq!(args[0], "-d");
+            let home_arg = Path::new(args[1]);
+            assert!(home_arg.is_absolute());
+            assert!(!home_arg.as_os_str().to_string_lossy().starts_with(r"\\?\"));
+            assert_eq!(home_arg.canonicalize().unwrap(), ok_m.home);
+            assert_eq!(args[2], "-f");
+            assert_eq!(args[3], cfg_yaml.as_os_str());
+        }
 
         // Spoofed %TEMP%/kernels/files/<64hex>/core.exe is REJECTED.
         assert!(
@@ -4536,6 +4554,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok_r.kernel, pinned_rust_exe);
+        #[cfg(windows)]
+        {
+            let command = platform::kernel_command(&ok_r);
+            assert_eq!(command.get_args().nth(2), Some(home_dir.as_os_str()));
+        }
 
         // Missing wintun.dll next to the pinned Rust kernel fails runtime validation and TUN launch.
         std::fs::remove_file(&pinned_rust_wintun).unwrap();

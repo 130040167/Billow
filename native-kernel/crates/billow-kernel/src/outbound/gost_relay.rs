@@ -21,6 +21,7 @@
 use std::io;
 use std::net::IpAddr;
 
+use bytes::BytesMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{connect_tcp, handshake, smux, tls, BoxStream, DialError, DialSetup, Dialed, Target};
@@ -68,7 +69,7 @@ pub async fn dial(
 /// `relayPacketConn` (a datagram for another address is refused).
 pub struct GostRelayUdp {
     stream: BoxStream,
-    read_buf: Vec<u8>,
+    read_buf: BytesMut,
     target: Target,
 }
 
@@ -115,7 +116,7 @@ impl GostRelayUdp {
             .map_err(|e| handshake("gost-relay", e))?;
         Ok(GostRelayUdp {
             stream,
-            read_buf: Vec::new(),
+            read_buf: BytesMut::new(),
             target: target.clone(),
         })
     }
@@ -141,28 +142,25 @@ impl GostRelayUdp {
     /// One reply datagram; a datagram larger than `buffer` is truncated, as the
     /// pinned `ReadFrom` does.
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+        self.read_frame(buffer).await
+    }
+
+    pub(crate) async fn recv_vec(&mut self, buffer: &mut Vec<u8>) -> io::Result<Option<usize>> {
+        self.read_frame(buffer).await
+    }
+
+    async fn read_frame<B: super::udp::DatagramBuffer + ?Sized>(&mut self, buffer: &mut B) -> io::Result<Option<usize>> {
         loop {
-            if self.read_buf.len() >= 2 {
-                let length = u16::from_be_bytes([self.read_buf[0], self.read_buf[1]]) as usize;
-                if self.read_buf.len() >= 2 + length {
-                    let payload = &self.read_buf[2..2 + length];
-                    let copied = payload.len().min(buffer.len());
-                    buffer[..copied].copy_from_slice(&payload[..copied]);
-                    self.read_buf.drain(..2 + length);
+            if let Some(&len) = self.read_buf.first_chunk::<2>() {
+                let end = 2 + usize::from(u16::from_be_bytes(len));
+                if let Some(payload) = self.read_buf.get(2..end) {
+                    let copied = buffer.put_truncated(payload);
+                    super::udp::consume_frame(&mut self.read_buf, end);
                     return Ok(Some(copied));
                 }
             }
-            let mut chunk = [0u8; 4096];
-            let read = self.stream.read(&mut chunk).await?;
-            if read == 0 {
+            if !super::udp::read_frame_bytes(&mut self.stream, &mut self.read_buf).await? {
                 return Ok(None);
-            }
-            self.read_buf.extend_from_slice(&chunk[..read]);
-            if self.read_buf.len() > 4 * 65_535 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "gost relay udp frame buffer exceeded",
-                ));
             }
         }
     }
@@ -348,6 +346,33 @@ fn status_text(status: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn udp_cancellation_preserves_split_lengths_and_truncates_one_reply() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+
+        let (stream, mut peer) = tokio::io::duplex(64);
+        let mut relay = GostRelayUdp {
+            stream: Box::new(stream),
+            read_buf: BytesMut::new(),
+            target: Target { host: "127.0.0.1".into(), port: 53 },
+        };
+        let mut tiny = [0; 2];
+        peer.write_all(&[0]).await.unwrap();
+        poll_fn(|cx| {
+            assert!(std::pin::pin!(relay.recv(&mut tiny)).poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        peer.write_all(b"\x03abc\x00\x05hello\x00").await.unwrap();
+        peer.shutdown().await.unwrap();
+        assert_eq!(relay.recv(&mut tiny).await.unwrap(), Some(2));
+        assert_eq!(&tiny, b"ab");
+        let mut out = Vec::new();
+        assert_eq!(relay.recv_vec(&mut out).await.unwrap(), Some(5));
+        assert_eq!(out, b"hello");
+        assert_eq!(relay.recv_vec(&mut out).await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
     use crate::keys::Secret;
 
     fn option(forward: bool, user: Option<&str>, pass: Option<&str>) -> GostRelayOutbound {

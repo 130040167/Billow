@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // T23 differential probe: proxy groups, selection, health checks and the
-// selection cache against the pinned Mihomo v1.19.34 binary.
+// selection cache against the pinned Mihomo binary.
 //
 // Every outbound node is a loopback HTTP CONNECT proxy started here. A health
 // node answers the probe HEAD itself with a fixed delay/status and forwards
@@ -16,18 +16,16 @@ import { spawn } from 'node:child_process'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { reservePort } from './ports.mjs'
-import { openTunnel } from './process.mjs'
-
-const here = dirname(fileURLToPath(import.meta.url))
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { reserveMixedPort, reservePort } from './ports.mjs'
+import { openTunnel, tunnelFailure } from './process.mjs'
 
 // ---------------------------------------------------------------------------
 // Loopback endpoints
 // ---------------------------------------------------------------------------
 
-function startEchoServer() {
+export function startEchoServer() {
   const server = net.createServer((socket) => {
     let buffered = Buffer.alloc(0)
     socket.on('data', (chunk) => {
@@ -48,21 +46,22 @@ function startEchoServer() {
     socket.on('error', () => socket.destroy())
   })
   return new Promise((resolveServer) => {
-    server.listen(0, '0.0.0.0', () => {
-      resolveServer({ host: '0.0.0.0', port: server.address().port, close: () => new Promise((done) => server.close(done)) })
+    server.listen(0, '127.0.0.1', () => {
+      resolveServer({ host: '127.0.0.1', port: server.address().port, close: () => new Promise((done) => server.close(done)) })
     })
   })
 }
 
 /**
  * HTTP CONNECT node. `delayMs`/`status` configure the health-check HEAD reply;
- * other tunnels are forwarded to their CONNECT target.
+ * only tagged POST traffic reaches the local echo port.
  */
-function startNode({ delayMs = 0, headDelays = null, status = 204, echoPort = null } = {}) {
+export function startNode({ delayMs = 0, headDelays = null, status = 204, echoPort }) {
   const counters = { connects: 0, heads: 0 }
   const server = net.createServer((socket) => {
     let head = Buffer.alloc(0)
-    let target = null
+    let targetPort
+    let prefix = Buffer.alloc(0)
     const onHead = (chunk) => {
       head = Buffer.concat([head, chunk])
       const end = head.indexOf('\r\n\r\n')
@@ -76,14 +75,20 @@ function startNode({ delayMs = 0, headDelays = null, status = 204, echoPort = nu
         socket.end('HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n')
         return
       }
-      target = authority
+      targetPort = Number(authority?.slice(authority.lastIndexOf(':') + 1))
       socket.write('HTTP/1.1 200 Connection Established\r\nX-T23-Node: yes\r\n\r\n')
-      if (rest.length) handleTunnel(rest)
       socket.on('data', handleTunnel)
+      if (rest.length) handleTunnel(rest)
     }
-    const handleTunnel = (chunk) => {
+    const handleTunnel = (more) => {
+      const chunk = prefix.length ? Buffer.concat([prefix, more]) : more
+      if (chunk.length < 5) {
+        prefix = chunk
+        return
+      }
       socket.off('data', handleTunnel)
-      if (chunk.subarray(0, 5).toString('ascii') === 'HEAD ') {
+      const method = chunk.subarray(0, 5).toString('latin1')
+      if (method === 'HEAD ') {
         let request = chunk
         const waitForHead = (more) => {
           request = Buffer.concat([request, more])
@@ -105,16 +110,19 @@ function startNode({ delayMs = 0, headDelays = null, status = 204, echoPort = nu
         else socket.on('data', waitForHead)
         return
       }
-      const [host, port] = splitAuthority(target)
+      if (method !== 'POST ' || targetPort !== echoPort) {
+        socket.destroy()
+        return
+      }
       counters.connects += 1
       // Synthetic destination names reach only the local echo server.
-      const upstream = net.connect({ host: port === echoPort ? '127.0.0.1' : host, port }, () => {
+      socket.pause()
+      const upstream = net.connect({ host: '127.0.0.1', port: echoPort }, () => {
         upstream.write(chunk)
         socket.pipe(upstream)
         upstream.pipe(socket)
-        socket.on('error', () => upstream.destroy())
-        upstream.on('error', () => socket.destroy())
       })
+      socket.once('close', () => upstream.destroy())
       upstream.on('error', () => socket.destroy())
     }
     socket.on('data', onHead)
@@ -132,11 +140,6 @@ function startNode({ delayMs = 0, headDelays = null, status = 204, echoPort = nu
   })
 }
 
-function splitAuthority(authority) {
-  const index = authority.lastIndexOf(':')
-  return [authority.slice(0, index).replace(/^\[|\]$/g, ''), Number(authority.slice(index + 1))]
-}
-
 // ---------------------------------------------------------------------------
 // Child processes
 // ---------------------------------------------------------------------------
@@ -150,7 +153,7 @@ function startProcess(command, args, cwd) {
   return { child, logs, exited }
 }
 
-async function waitPort(port, timeoutMs = 15000) {
+async function waitPort(port, timeoutMs = 15000, checkTraffic = null) {
   const started = performance.now()
   while (performance.now() - started < timeoutMs) {
     const ok = await new Promise((resolveProbe) => {
@@ -161,7 +164,7 @@ async function waitPort(port, timeoutMs = 15000) {
       socket.once('error', () => resolveProbe(false))
       socket.connect(port, '127.0.0.1')
     })
-    if (ok) return true
+    if (ok && (!checkTraffic || await checkTraffic())) return true
     await new Promise((done) => setTimeout(done, 100))
   }
   return false
@@ -200,7 +203,7 @@ async function attempt(mixedPort, host, targetPort, marker, credentials) {
     const reply = await exchange.write(payload, 4000)
     return { category: reply.includes(marker) ? 'echoed' : 'empty', connectStatus: status, replyBytes: reply.length }
   } catch (error) {
-    return { category: 'timeout', connectStatus: status, error: error.message }
+    return { category: tunnelFailure(error), connectStatus: status, error: error.message }
   } finally {
     await exchange.close()
   }
@@ -232,6 +235,7 @@ function buildConfig(item, context, engine) {
   lines.push('proxy-groups:')
   for (const group of item.groups) lines.push('  - ' + group)
   lines.push('rules:')
+  if (item.traffic) lines.push(`  - DST-PORT,${context.readyPort},DIRECT`)
   for (const rule of item.rules) lines.push('  - ' + rule)
   return lines.join('\n') + '\n'
 }
@@ -350,7 +354,14 @@ async function trafficObservation(engine, item, root, context, echo) {
   // a delay sequence starts at its first value for each engine.
   for (const node of item.resetNodes ?? item.nodes) node.resetHeads?.()
   const handle = startProcess(engine === 'mihomo' ? context.mihomo : context.rust, args, dir)
-  const ready = await waitPort(context.mixedPort)
+  // The pinned engine opens its mixed port before accepting routed
+  // traffic. Use a separate DIRECT target so readiness never advances a
+  // round-robin group, touches a lazy member or retries a measured flow.
+  const ready = await waitPort(context.mixedPort, 15000, async () => {
+    const credentials = item.users?.length ? item.users[0] + ':fixture' : null
+    const probe = await attempt(context.mixedPort, '127.0.0.1', context.readyPort, 't23ready', credentials)
+    return probe.category === 'echoed'
+  })
   const result = { engine, ready, attempts: [] }
   if (!ready) {
     await stopProcess(handle)
@@ -407,7 +418,7 @@ async function trafficObservation(engine, item, root, context, echo) {
 // ---------------------------------------------------------------------------
 
 async function contextFor(root, id) {
-  const mixedPort = await reservePort()
+  const mixedPort = await reserveMixedPort()
   const controllerPort = await reservePort()
   return { mixedPort, controllerPort, dir: join(root, id) }
 }
@@ -415,27 +426,32 @@ async function contextFor(root, id) {
 async function main() {
   const args = parseArgs(process.argv.slice(2))
   const echo = await startEchoServer()
+  const readiness = await startEchoServer()
   const sandbox = await mkdtemp(join(tmpdir(), 'billow-t23-diff-'))
   const results = []
   try {
     // Shared node pool. Each case rebuilds configs around these ports.
-    const nodeSlow = await startNode({ delayMs: 300, status: 204, echoPort: echo.port })
-    const nodeFast = await startNode({ delayMs: 10, status: 204, echoPort: echo.port })
-    const nodeHttpError = await startNode({ delayMs: 5, status: 500 })
-    const nodeMid = await startNode({ delayMs: 100, status: 204 })
-    // First HEAD 200 ms, every later HEAD 90 ms: used to establish a previous
-    // `fastNode` and then place a faster node inside/outside `tolerance`.
-    const nodeChanging = await startNode({ headDelays: [200, 90], status: 204 })
+    const node = options => startNode({ ...options, echoPort: echo.port })
+    const nodeSlow = await node({ delayMs: 300 })
+    const nodeFast = await node({ delayMs: 10 })
+    const nodeHttpError = await node({ delayMs: 5, status: 500 })
+    const nodeMid = await node({ delayMs: 100 })
+    // A 25 ms lead over the steady node sits halfway between the two
+    // tolerances. A 10 ms lead can disappear in a single Windows timer tick.
+    const nodeChanging = await node({ headDelays: [200, 75] })
+    // Isolate cache expiry from the tolerance boundary. The cached member
+    // must still win at 9 s even when its competitor is ten times faster.
+    const nodeCached = await node({ headDelays: [200, 10] })
     // Nested-group touch case: a zero-delay leaf, a member whose first two
     // HEADs are 10 ms and every later one 500 ms, and a 300 ms member that
     // only wins once the touch-driven lazy tick re-probes n1.
-    const nodeLeaf = await startNode({ delayMs: 0, status: 204 })
-    const nodeN1 = await startNode({ headDelays: [10, 10, 500], status: 204 })
-    const nodeN2 = await startNode({ delayMs: 300, status: 204 })
+    const nodeLeaf = await node({})
+    const nodeN1 = await node({ headDelays: [10, 10, 500] })
+    const nodeN2 = await node({ delayMs: 300 })
     const deadPort = await reservePort()
-    const nodes = [nodeSlow, nodeFast, nodeHttpError, nodeMid, nodeChanging, nodeLeaf, nodeN1, nodeN2]
+    const nodes = [nodeSlow, nodeFast, nodeHttpError, nodeMid, nodeChanging, nodeCached, nodeLeaf, nodeN1, nodeN2]
     try {
-      const base = { rust: args.rust, mihomo: args.mihomo }
+      const base = { rust: args.rust, mihomo: args.mihomo, readyPort: readiness.port }
       const cases = [
         {
           id: 'select-default-first',
@@ -589,7 +605,7 @@ async function main() {
         },
         {
           id: 'tolerance-keeps-previous-fast',
-          reason: 'the first resolution sets the 100 ms member; the other member then becomes 90 ms, inside tolerance 50, so the previous fastNode stays (two attempts: startup and after the pinned 10 s fastSingle cache)',
+          reason: 'the first resolution sets the 100 ms member. The other member then takes 75 ms, inside tolerance 50, so the previous fastNode stays at startup and after the pinned 10 s fastSingle cache expires',
           group: 'AUTO',
           proxies: [nodeLine('changing', nodeChanging.port), nodeLine('steady', nodeMid.port)],
           groups: [`{name: AUTO, type: url-test, proxies: [changing, steady], url: 'http://127.0.0.1:${echo.port}/generate_204', interval: 4, lazy: false, timeout: 1000, tolerance: 50}`],
@@ -602,7 +618,7 @@ async function main() {
         },
         {
           id: 'tolerance-zero-switches',
-          reason: 'same changing delays with tolerance 0: the second resolution switches the previous 100 ms fastNode to the 90 ms member',
+          reason: 'with tolerance 0 the second resolution switches the previous 100 ms fastNode to the 75 ms member',
           group: 'AUTO',
           proxies: [nodeLine('changing', nodeChanging.port), nodeLine('steady', nodeMid.port)],
           groups: [`{name: AUTO, type: url-test, proxies: [changing, steady], url: 'http://127.0.0.1:${echo.port}/generate_204', interval: 4, lazy: false, timeout: 1000}`],
@@ -615,16 +631,16 @@ async function main() {
         },
         {
           id: 'url-test-cache-window',
-          reason: 'pinned URLTest.fastSingle caches the first computation for 10 s: the 90 ms member appears during the second health round (t≈7 s), but the 9 s dial still serves the cached 100 ms choice; the 12.5 s dial, after the window and away from the next probe boundary, switches to it',
+          reason: 'pinned URLTest.fastSingle caches the first computation for 10 s. The 10 ms member appears during the second health round (t≈7 s), but the 9 s dial still serves the cached 100 ms choice. The 12.5 s dial switches after the cache expires',
           group: 'AUTO',
-          proxies: [nodeLine('changing', nodeChanging.port), nodeLine('steady', nodeMid.port)],
+          proxies: [nodeLine('changing', nodeCached.port), nodeLine('steady', nodeMid.port)],
           groups: [`{name: AUTO, type: url-test, proxies: [changing, steady], url: 'http://127.0.0.1:${echo.port}/generate_204', interval: 7, lazy: false, timeout: 1000}`],
           rules: ['MATCH,AUTO'],
           traffic: true,
           attemptAtMs: [900, 9000, 12500],
           expectSequence: 'steady,steady,changing',
           nodeNames: ['changing', 'steady'],
-          nodeServers: [nodeChanging, nodeMid],
+          nodeServers: [nodeCached, nodeMid],
         },
         {
           id: 'nested-group-inner-selection',
@@ -762,7 +778,7 @@ async function main() {
           reason: 'round-robin cycles members in order',
           group: 'LB',
           proxies: [nodeLine('A', nodeFast.port), nodeLine('B', nodeSlow.port)],
-          groups: ['{name: LB, type: load-balance, proxies: [A, B], strategy: round-robin}'],
+          groups: [`{name: LB, type: load-balance, proxies: [A, B], strategy: round-robin, url: http://127.0.0.1:${echo.port}/generate_204}`],
           rules: ['MATCH,LB'],
           traffic: true,
           requests: 4,
@@ -783,7 +799,7 @@ async function main() {
         },
         {
           id: 'relay-rejected',
-          reason: 'pinned v1.19.34 removed the relay group type; the Rust kernel rejects it with the same reason',
+          reason: 'Both engines reject the removed relay group type for the same reason',
           group: 'G',
           proxies: [nodeLine('A', nodeFast.port)],
           groups: ['{name: G, type: relay, proxies: [A]}'],
@@ -799,8 +815,8 @@ async function main() {
         if (item.traffic) {
           const trafficItem = { ...item, nodes: item.nodeServers }
           const trafficContext = { ...context, mixedPort: context.mixedPort }
-          const mixedMihomo = await reservePort()
-          const mixedRust = await reservePort()
+          const mixedMihomo = await reserveMixedPort()
+          const mixedRust = await reserveMixedPort()
           const mihomo = await trafficObservation('mihomo', trafficItem, sandbox, { ...trafficContext, mixedPort: mixedMihomo }, echo)
           const rust = await trafficObservation('rust', trafficItem, sandbox, { ...trafficContext, mixedPort: mixedRust }, echo)
           entry.engines = { mihomo, rust }
@@ -885,8 +901,8 @@ async function main() {
         }
 
         const [mihomo, rust] = await Promise.all([
-          mihomoSnapshot(item, sandbox, { ...context, mixedPort: await reservePort() }),
-          rustSnapshot(item, sandbox, { ...context, mixedPort: await reservePort() }),
+          mihomoSnapshot(item, sandbox, { ...context, mixedPort: await reserveMixedPort() }),
+          rustSnapshot(item, sandbox, { ...context, mixedPort: await reserveMixedPort() }),
         ])
         entry.engines = { mihomo, rust }
         const mihomoGroup = mihomo.group
@@ -988,7 +1004,7 @@ async function main() {
           'The `empty-fallback: REJECT` traffic case compares the blocked outcome class: a rejected CONNECT surfaces as 403, a close before the head or a timeout depending on the race, and no echo is accepted.',
           'Pinned load-balance consistent-hashing uses a per-process random maphash seed, so hash strategies compare per-account and per-domain affinity plus member distribution within each process. Round-robin compares the exact sequence.',
           'The Rust selection cache is `<cache-dir>/cache.yaml` (the selected map); pinned stores the same map in bbolt `cache.db`. Only the persistence effect is compared.',
-          'Relay is rejected by both engines: pinned v1.19.34 removed the type ("please using dialer-proxy instead") and the Rust kernel reproduces that named rejection.',
+          'Both engines reject relay groups with the message "please using dialer-proxy instead".',
         ],
         results,
         exitOk: summary.differ === 0 && summary.unexpected === 0,
@@ -1000,7 +1016,7 @@ async function main() {
       for (const node of nodes) await node.close().catch(() => null)
     }
   } finally {
-    await echo.close()
+    await Promise.all([echo.close(), readiness.close()])
     await rm(sandbox, { recursive: true, force: true }).catch(() => null)
   }
 }
@@ -1018,7 +1034,9 @@ function parseArgs(argv) {
   return args
 }
 
-main().catch((error) => {
-  console.error(error)
-  process.exitCode = 2
-})
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    console.error(error)
+    process.exitCode = 2
+  })
+}

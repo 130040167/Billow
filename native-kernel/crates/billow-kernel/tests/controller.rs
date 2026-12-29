@@ -13,23 +13,9 @@ use std::time::{Duration, Instant};
 
 use billow_kernel::{Kernel, KernelOptions, Limits};
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
-fn bind_tcp_udp() -> (TcpListener, UdpSocket, SocketAddr) {
-    for _ in 0..50 {
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let address = udp.local_addr().unwrap();
-        match TcpListener::bind(address) {
-            Ok(tcp) => return (tcp, udp, address),
-            Err(error) if matches!(error.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AddrInUse) => continue,
-            Err(error) => panic!("cannot bind TCP at {address}: {error}"),
-        }
-    }
-    panic!("cannot allocate a shared TCP and UDP port");
-}
+#[path = "common/ports.rs"]
+mod ports;
+use ports::{bind_tcp_udp, free_port};
 
 struct Harness {
     kernel: Kernel,
@@ -579,8 +565,16 @@ fn group_routes_list_groups_and_measure_all_reachable_members() {
     let addr = target.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = target.accept().unwrap();
-        let mut buffer = [0u8; 1024];
-        stream.read(&mut buffer).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0, "incomplete delay request");
+            if line == "\r\n" {
+                break;
+            }
+        }
         stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").unwrap();
     });
     let response = harness.authed(
@@ -891,7 +885,7 @@ fn tun_and_listener_patch_roll_back_together() {
 
 #[test]
 fn active_embedded_tun_options_require_the_device_owner() {
-    let harness = Harness::start(&format!("{}tun: {{enable: true, mtu: 1400}}\n", sample_yaml(free_port(), 0)));
+    let harness = Harness::start(&format!("{}tun: {{enable: true, mtu: 1400}}\n", sample_yaml(0, 0)));
     let patch = |body| harness.authed("PATCH", "/configs", body, SECRET);
     assert_eq!(patch(r#"{"tun":{"enable":true,"mtu":1400}}"#).status, 204);
     let response = patch(r#"{"tun":{"enable":true,"mtu":1440}}"#);
@@ -1089,10 +1083,10 @@ impl ReloadHttpFixture {
                 body.len(),
             ).and_then(|()| stream.write_all(&body));
             if let Err(error) = result {
-                use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+                use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
                 // Reload cancellation can close the socket while the fixture
                 // releases an old response.
-                assert!(matches!(error.kind(), BrokenPipe | ConnectionReset), "{error}");
+                assert!(matches!(error.kind(), BrokenPipe | ConnectionReset | ConnectionAborted), "{error}");
             }
         });
         Self { addr, stop, worker: Some(worker) }
@@ -1218,8 +1212,9 @@ fn rejected_config_reload_preserves_provider_caches_and_offline_routing() {
     assert_eq!(hits.load(Ordering::SeqCst), 4);
 
     phase.store(2, Ordering::SeqCst);
-    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
-    let moved = occupied.local_addr().unwrap().port();
+    let (occupied, udp, address) = bind_tcp_udp();
+    let moved = address.port();
+    drop(udp); // Only TCP should prevent this mixed listener from starting.
     let candidate = reload_resource_config(moved, controller, provider.addr, provider.addr);
     let response = put_reload_resources(&harness, &candidate);
     assert_eq!(response.status, 400, "{}", response.body);
@@ -2347,6 +2342,7 @@ fn kernel_failure_diagnostics_reach_the_controller_and_allow_later_traffic() {
         "mixed-port: {mixed}
 external-controller: 127.0.0.1:0
 secret: {SECRET}
+ipv6: false
 dns:
   enable: true
   ipv6: false
@@ -2610,6 +2606,7 @@ fn tunnel_direct_timeout_diagnostics(
     let dns_port = dns.local_addr().unwrap().port();
     let config = format!(
         "mixed-port: {mixed}
+ipv6: false
 dns:
   enable: true
   ipv6: false
@@ -3362,9 +3359,19 @@ fn lan_toggle_rebinds_the_same_port_and_restores_it_after_a_conflict() {
         assert_eq!(&buffer[10..len], b"pong");
     };
     let enable = || harness.request("PATCH", "/configs", &[], r#"{"allow-lan":true}"#);
-    let blocker = UdpSocket::bind(ipv6).ok();
-    let has_ipv6 = blocker.is_some();
-    if let Some(blocker) = blocker {
+    let has_ipv6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_ok();
+    if has_ipv6 {
+        // Winsock can bind a dual-stack wildcard alongside a socket bound
+        // specifically to ::1. Occupy the exact address the reload will need.
+        #[cfg(windows)]
+        let blocker = {
+            let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None).unwrap();
+            socket.set_only_v6(false).unwrap();
+            socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into()).unwrap();
+            socket
+        };
+        #[cfg(not(windows))]
+        let blocker = UdpSocket::bind(ipv6).unwrap();
         let failed = enable();
         assert_eq!(failed.status, 400, "{}", failed.body);
         assert_eq!(harness.request("GET", "/configs", &[], "").json()["allow-lan"], false);
@@ -3451,12 +3458,9 @@ fn standard_ports_can_be_enabled_and_disabled_without_losing_the_controller() {
         let body = harness.request("GET", "/configs", &[], "").json();
         [body["mixed-port"].as_u64().unwrap(), body["port"].as_u64().unwrap(), body["socks-port"].as_u64().unwrap()]
     };
-    let http = TcpListener::bind("127.0.0.1:0").unwrap();
-    let socks = TcpListener::bind("127.0.0.1:0").unwrap();
-    let http_port = http.local_addr().unwrap().port();
-    let socks_port = socks.local_addr().unwrap().port();
-    drop(http);
-    drop(socks);
+    // Both ports become SOCKS (TCP + UDP) during the swap.
+    let http_port = free_port();
+    let socks_port = free_port();
     let response = patch(serde_json::json!({"port": http_port, "socks-port": socks_port}));
     assert_eq!(response.status, 204, "{}", response.body);
     assert_eq!(port_state(), [0, u64::from(http_port), u64::from(socks_port)]);
@@ -3943,7 +3947,22 @@ fn smart_exhaustion_names_the_candidate_that_produced_the_final_error() {
             }
         }
     });
-    let yaml = format!("mixed-port: {}\nexternal-controller: 127.0.0.1:0\nproxies: [{{name: A, type: http, server: 127.0.0.1, port: {port}}}]\nproxy-groups: [{{name: Daily, type: smart, proxies: [A,DIRECT]}}]\nrules: ['MATCH,Daily']\n", free_port());
+    // Keep the ordering under this test's control. An automatic startup
+    // probe would race the manual observations and the real CONNECT.
+    let yaml = format!(
+        r#"mixed-port: {}
+external-controller: 127.0.0.1:0
+proxy-providers:
+  peers:
+    type: inline
+    payload:
+      - {{name: A, type: http, server: 127.0.0.1, port: {port}}}
+      - {{name: backup, type: direct}}
+proxy-groups: [{{name: Daily, type: smart, use: [peers]}}]
+rules: ['MATCH,Daily']
+"#,
+        free_port()
+    );
     let harness = Harness::start(&yaml);
     let groups = harness.kernel.groups();
     let group = Action::Group(groups.group_index("Daily").unwrap());
@@ -3985,7 +4004,7 @@ fn smart_exhaustion_names_the_candidate_that_produced_the_final_error() {
     {
         ("A", "handshake_failed")
     } else {
-        ("DIRECT", "transport_failed")
+        ("backup", "transport_failed")
     };
     assert_eq!(event["member"], member);
     assert_eq!(event["phase"], phase);

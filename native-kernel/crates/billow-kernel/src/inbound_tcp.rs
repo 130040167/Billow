@@ -9,6 +9,22 @@ pub(crate) struct Options {
     pub multipath: bool,
 }
 
+/// Port zero is selected independently for TCP and UDP. The first bind may
+/// pick a port that the other transport cannot use. Never move a fixed port.
+pub(crate) fn retry_ephemeral_pair(addr: SocketAddr, retries: usize, error: &io::Error) -> bool {
+    // Windows can exclude a consecutive block on only one transport, and
+    // reports WSAEACCES when another socket owns the port exclusively.
+    let limit = if cfg!(windows) { 512 } else { 8 };
+    if addr.port() != 0 || retries >= limit {
+        return false;
+    }
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEACCES) {
+        return true;
+    }
+    error.kind() == io::ErrorKind::AddrInUse
+}
+
 pub(crate) fn bind(addr: SocketAddr, mark: u32, options: Options) -> io::Result<TcpListener> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if options.multipath {
@@ -193,4 +209,28 @@ fn set_fast_open_before_listen(_socket: &Socket, _backlog: i32) -> io::Result<()
 ))]
 fn fast_open_error(option: &str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("inbound-tfo: {option}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ephemeral_pair_retries_only_port_conflicts_and_stays_bounded() {
+        let ephemeral = SocketAddr::from(([127, 0, 0, 1], 0));
+        let fixed = SocketAddr::from(([127, 0, 0, 1], 8053));
+        let busy = io::Error::from(io::ErrorKind::AddrInUse);
+        assert!(retry_ephemeral_pair(ephemeral, 0, &busy));
+        assert!(!retry_ephemeral_pair(ephemeral, 512, &busy));
+        assert!(!retry_ephemeral_pair(fixed, 0, &busy));
+        assert!(!retry_ephemeral_pair(ephemeral, 0, &io::ErrorKind::AddrNotAvailable.into()));
+        assert!(!retry_ephemeral_pair(ephemeral, 0, &io::ErrorKind::PermissionDenied.into()));
+        #[cfg(windows)]
+        {
+            let excluded = io::Error::from_raw_os_error(windows_sys::Win32::Networking::WinSock::WSAEACCES);
+            assert!(retry_ephemeral_pair(ephemeral, 100, &excluded));
+            assert!(!retry_ephemeral_pair(fixed, 0, &excluded));
+            assert!(!retry_ephemeral_pair(ephemeral, 512, &excluded));
+        }
+    }
 }

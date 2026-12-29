@@ -5,10 +5,10 @@
   "engine": "mihomo",
   "upstream": {
     "repository": "MetaCubeX/mihomo",
-    "version": "v1.19.34",
-    "commit": "0455d0d28c4526937380505153e65a843d8612e8",
-    "archiveSha256": "db0cc4145fe4024e9c2386bd4768bf23a69c8789610d56d7243819e2f77c0cfe",
-    "treeSha256": "6c5b1ab2e42716fbd99fb549fc37cec1ded55e257b12b74cd3e25b415c294269",
+    "version": "v1.19.35",
+    "commit": "af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0",
+    "archiveSha256": "d30a404516000f336457e2e06af3b810b9296795e8ec5ff108da38fbb18b5715",
+    "treeSha256": "c288c680c71dfa21de1fd91f5889a381853cd2dccabfed678e2fe346f36dc6a3",
     "goDirective": "1.20",
     "androidBuildTags": [
       "with_gvisor",
@@ -18,37 +18,43 @@
       "the desktop manifest pins only release binaries; the source identity here comes from the Android manifest and the observed archive checksum",
       "static extraction reads declarations; it cannot prove runtime behaviour of a field, which is what the differential fixtures are for"
     ],
-    "desktopVersion": "v1.19.34",
-    "androidCommit": "0455d0d28c4526937380505153e65a843d8612e8"
+    "desktopVersion": "v1.19.35",
+    "androidCommit": "af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0"
   },
   "configFields": [
     {
       "name": "port",
       "goName": "Port",
       "goType": "int",
-      "source": "config/config.go:405",
+      "source": "config/config.go:407",
       "nested": null,
       "rustMapping": {
         "status": "implemented",
-        "reason": "An independent HTTP listener accepts CONNECT and forward requests with DEFAULT-HTTP routing identity. Zero disables the listener, including through PATCH /configs."
+        "reason": "An independent HTTP listener accepts CONNECT and forward requests with DEFAULT-HTTP routing identity. Zero disables the listener, including through PATCH /configs.",
+        "evidence": [
+          "tool/kernel-compat/inbound-ports.py"
+        ]
       }
     },
     {
       "name": "socks-port",
       "goName": "SocksPort",
       "goType": "int",
-      "source": "config/config.go:406",
+      "source": "config/config.go:408",
       "nested": null,
       "rustMapping": {
         "status": "implemented",
-        "reason": "SOCKS4/4a and SOCKS5 CONNECT, UDP ASSOCIATE and address-framed UDP on the configured port use DEFAULT-SOCKS routing identity."
+        "reason": "SOCKS4/4a and SOCKS5 CONNECT, UDP ASSOCIATE and address-framed UDP on the configured port use DEFAULT-SOCKS routing identity.",
+        "evidence": [
+          "tool/kernel-compat/inbound-ports.py"
+        ]
       }
     },
     {
       "name": "redir-port",
       "goName": "RedirPort",
       "goType": "int",
-      "source": "config/config.go:407",
+      "source": "config/config.go:409",
       "nested": null,
       "rustMapping": {
         "status": "partial",
@@ -59,7 +65,7 @@
       "name": "tproxy-port",
       "goName": "TProxyPort",
       "goType": "int",
-      "source": "config/config.go:408",
+      "source": "config/config.go:410",
       "nested": null,
       "rustMapping": {
         "status": "partial",
@@ -70,18 +76,21 @@
       "name": "mixed-port",
       "goName": "MixedPort",
       "goType": "int",
-      "source": "config/config.go:409",
+      "source": "config/config.go:411",
       "nested": null,
       "rustMapping": {
         "status": "implemented",
-        "reason": "Mixed TCP accepts HTTP, SOCKS4/4a CONNECT and SOCKS5. SOCKS5 datagrams use the configured UDP port or a negotiated relay."
+        "reason": "Mixed TCP accepts HTTP, SOCKS4/4a CONNECT and SOCKS5. SOCKS5 datagrams use the configured UDP port or a negotiated relay. A wildcard LAN bind accepts IPv4 and IPv6 TCP and UDP on the same port.",
+        "evidence": [
+          "tool/kernel-compat/inbound-ports.py"
+        ]
       }
     },
     {
       "name": "ss-config",
       "goName": "ShadowSocksConfig",
       "goType": "string",
-      "source": "config/config.go:410",
+      "source": "config/config.go:412",
       "nested": null,
       "rustMapping": {
         "status": "unimplemented",
@@ -92,7 +101,7 @@
       "name": "vmess-config",
       "goName": "VmessConfig",
       "goType": "string",
-      "source": "config/config.go:411",
+      "source": "config/config.go:413",
       "nested": null,
       "rustMapping": {
         "status": "unimplemented",
@@ -103,7 +112,7 @@
       "name": "inbound-tfo",
       "goName": "InboundTfo",
       "goType": "bool",
-      "source": "config/config.go:412",
+      "source": "config/config.go:414",
       "nested": null,
       "rustMapping": {
         "status": "partial",
@@ -114,7 +123,7 @@
       "name": "inbound-mptcp",
       "goName": "InboundMPTCP",
       "goType": "bool",
-      "source": "config/config.go:413",
+      "source": "config/config.go:415",
       "nested": null,
       "rustMapping": {
         "status": "partial",
@@ -125,21 +134,22 @@
       "name": "authentication",
       "goName": "Authentication",
       "goType": "[]string",
-      "source": "config/config.go:414",
+      "source": "config/config.go:416",
       "referenceDefault": {
         "expression": "[]string{}",
-        "source": "config/config.go:496"
+        "source": "config/config.go:498"
       },
       "nested": null,
       "rustMapping": {
-        "status": "implemented"
+        "status": "implemented",
+        "reason": "Global credentials apply to new HTTP and SOCKS sessions. Billow also accepts credential changes through PATCH /configs with the LAN admission fields. Named listeners with explicit users keep their own policy. Existing SOCKS5 UDP associations must renegotiate when their old authentication no longer satisfies the active policy."
       }
     },
     {
       "name": "skip-auth-prefixes",
       "goName": "SkipAuthPrefixes",
       "goType": "[]netip.Prefix",
-      "source": "config/config.go:415",
+      "source": "config/config.go:417",
       "nested": null,
       "rustMapping": {
         "status": "partial",
@@ -150,10 +160,10 @@
       "name": "lan-allowed-ips",
       "goName": "LanAllowedIPs",
       "goType": "[]netip.Prefix",
-      "source": "config/config.go:416",
+      "source": "config/config.go:418",
       "referenceDefault": {
         "expression": "[]netip.Prefix{netip.MustParsePrefix(\"0.0.0.0/0\"), netip.MustParsePrefix(\"::/0\")}",
-        "source": "config/config.go:488"
+        "source": "config/config.go:490"
       },
       "nested": null,
       "rustMapping": {
@@ -165,7 +175,7 @@
       "name": "lan-disallowed-ips",
       "goName": "LanDisAllowedIPs",
       "goType": "[]netip.Prefix",
-      "source": "config/config.go:417",
+      "source": "config/config.go:419",
       "nested": null,
       "rustMapping": {
         "status": "partial",
@@ -176,24 +186,25 @@
       "name": "allow-lan",
       "goName": "AllowLan",
       "goType": "bool",
-      "source": "config/config.go:418",
+      "source": "config/config.go:420",
       "referenceDefault": {
         "expression": "false",
-        "source": "config/config.go:486"
+        "source": "config/config.go:488"
       },
       "nested": null,
       "rustMapping": {
-        "status": "implemented"
+        "status": "implemented",
+        "reason": "Startup, PATCH and full profile reload control the actual bind address for the standard proxy ports. An overlapping wildcard change on the same port retires the old listening sockets before rebinding. Established TCP connections keep their sockets. A failed bind preserves the previous config generation and restores its listeners when the ports remain available. The management listener keeps its own bind address."
       }
     },
     {
       "name": "bind-address",
       "goName": "BindAddress",
       "goType": "string",
-      "source": "config/config.go:419",
+      "source": "config/config.go:421",
       "referenceDefault": {
         "expression": "\"*\"",
-        "source": "config/config.go:487"
+        "source": "config/config.go:489"
       },
       "nested": null,
       "rustMapping": {
@@ -204,10 +215,10 @@
       "name": "mode",
       "goName": "Mode",
       "goType": "T.TunnelMode",
-      "source": "config/config.go:420",
+      "source": "config/config.go:422",
       "referenceDefault": {
         "expression": "T.Rule",
-        "source": "config/config.go:490"
+        "source": "config/config.go:492"
       },
       "nested": null,
       "rustMapping": {
@@ -219,10 +230,10 @@
       "name": "unified-delay",
       "goName": "UnifiedDelay",
       "goType": "bool",
-      "source": "config/config.go:421",
+      "source": "config/config.go:423",
       "referenceDefault": {
         "expression": "false",
-        "source": "config/config.go:495"
+        "source": "config/config.go:497"
       },
       "nested": null,
       "rustMapping": {
@@ -234,25 +245,28 @@
       "name": "log-level",
       "goName": "LogLevel",
       "goType": "log.LogLevel",
-      "source": "config/config.go:422",
+      "source": "config/config.go:424",
       "referenceDefault": {
         "expression": "log.INFO",
-        "source": "config/config.go:497"
+        "source": "config/config.go:499"
       },
       "nested": null,
       "rustMapping": {
         "status": "implemented",
-        "reason": "The console level applies at startup and after PATCH or profile reload. An open /logs subscription has its own threshold. YAML also accepts the Billow warn alias."
+        "reason": "The console level applies at startup and after PATCH or profile reload. An open /logs subscription has its own threshold. YAML also accepts the Billow warn alias.",
+        "evidence": [
+          "tool/kernel-compat/log-runtime.mjs"
+        ]
       }
     },
     {
       "name": "ipv6",
       "goName": "IPv6",
       "goType": "bool",
-      "source": "config/config.go:423",
+      "source": "config/config.go:425",
       "referenceDefault": {
         "expression": "true",
-        "source": "config/config.go:489"
+        "source": "config/config.go:491"
       },
       "nested": null,
       "rustMapping": {
@@ -264,62 +278,77 @@
       "name": "external-controller",
       "goName": "ExternalController",
       "goType": "string",
-      "source": "config/config.go:424",
+      "source": "config/config.go:426",
       "nested": null,
       "rustMapping": {
         "status": "implemented",
-        "reason": "TCP RESTful controller on the configured host:port; starts automatically when set. Billow-consumed endpoints and pinned status/JSON shapes are implemented (see controller)."
+        "reason": "TCP RESTful controller on the configured host:port; starts automatically when set. Billow-consumed endpoints and pinned status/JSON shapes are implemented (see controller).",
+        "evidence": [
+          "tool/kernel-compat/t25-differential.mjs"
+        ]
       }
     },
     {
       "name": "external-controller-routing-mark",
       "goName": "ExternalControllerRoutingMark",
       "goType": "int",
-      "source": "config/config.go:425",
+      "source": "config/config.go:427",
       "nested": null,
       "rustMapping": {
         "status": "implemented",
-        "reason": "TCP and TLS controllers apply the mark when binding on Linux and Android. Reloads that retain the socket keep its mark. Other platforms accept the setting without modifying their sockets."
+        "reason": "TCP and TLS controllers apply the mark when binding on Linux and Android. Reloads that retain the socket keep its mark. Other platforms accept the setting without modifying their sockets.",
+        "evidence": [
+          "tool/kernel-compat/linux-dns-listen-mark.py"
+        ]
       }
     },
     {
       "name": "external-controller-pipe",
       "goName": "ExternalControllerPipe",
       "goType": "string",
-      "source": "config/config.go:426",
+      "source": "config/config.go:428",
       "nested": null,
       "rustMapping": {
         "status": "implemented",
-        "reason": "Windows named pipe using the operating system's local access controls. The pipe address is set at startup."
+        "reason": "Windows named pipe using the operating system's local access controls. The pipe address is set at startup.",
+        "evidence": [
+          "tool/kernel-compat/t25-differential.mjs"
+        ]
       }
     },
     {
       "name": "external-controller-unix",
       "goName": "ExternalControllerUnix",
       "goType": "string",
-      "source": "config/config.go:427",
+      "source": "config/config.go:429",
       "nested": null,
       "rustMapping": {
         "status": "implemented",
-        "reason": "Unix socket listener; starts with the pinned empty secret semantics (socket permission 0666) and is removed before binding."
+        "reason": "Unix socket listener; starts with the pinned empty secret semantics (socket permission 0666) and is removed before binding.",
+        "evidence": [
+          "tool/kernel-compat/t25-differential.mjs"
+        ]
       }
     },
     {
       "name": "external-controller-tls",
       "goName": "ExternalControllerTLS",
       "goType": "string",
-      "source": "config/config.go:428",
+      "source": "config/config.go:430",
       "nested": null,
       "rustMapping": {
         "status": "implemented",
-        "reason": "Negotiates HTTP/2 and HTTP/1.1 with ALPN using the top-level server identity and client certificate policy. Both use the same controller routes and authentication. HTTP/2 multiplexes REST and NDJSON streams."
+        "reason": "Negotiates HTTP/2 and HTTP/1.1 with ALPN using the top-level server identity and client certificate policy. Both use the same controller routes and authentication. HTTP/2 multiplexes REST and NDJSON streams.",
+        "evidence": [
+          "tool/kernel-compat/t25-differential.mjs"
+        ]
       }
     },
     {
       "name": "external-controller-cors",
       "goName": "ExternalControllerCors",
       "goType": "RawCors",
-      "source": "config/config.go:429",
+      "source": "config/config.go:431",
       "nested": {
         "struct": "RawCors",
         "fields": [
@@ -328,10 +357,10 @@
             "goType": "[]string",
             "yaml": "allow-origins",
             "json": "allow-origins",
-            "line": 217,
+            "line": 218,
             "referenceDefault": {
               "expression": "[]string{\"*\"}",
-              "source": "config/config.go:602"
+              "source": "config/config.go:604"
             }
           },
           {
@@ -339,24 +368,27 @@
             "goType": "bool",
             "yaml": "allow-private-network",
             "json": "allow-private-network",
-            "line": 218,
+            "line": 219,
             "referenceDefault": {
               "expression": "true",
-              "source": "config/config.go:603"
+              "source": "config/config.go:605"
             }
           }
         ]
       },
       "rustMapping": {
         "status": "implemented",
-        "reason": "allow-origins/allow-private-network; defaults match pinned (['*'], true). Preflight is unauthenticated and always adds Vary: Origin."
+        "reason": "allow-origins/allow-private-network; defaults match pinned (['*'], true). Preflight is unauthenticated and always adds Vary: Origin.",
+        "evidence": [
+          "tool/kernel-compat/t25-differential.mjs"
+        ]
       }
     },
     {
       "name": "external-ui",
       "goName": "ExternalUI",
       "goType": "string",
-      "source": "config/config.go:430",
+      "source": "config/config.go:432",
       "nested": null,
       "rustMapping": {
         "status": "implemented",
@@ -367,10 +399,10 @@
       "name": "external-ui-url",
       "goName": "ExternalUIURL",
       "goType": "string",
-      "source": "config/config.go:431",
+      "source": "config/config.go:433",
       "referenceDefault": {
         "expression": "\"https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip\"",
-        "source": "config/config.go:600"
+        "source": "config/config.go:602"
       },
       "nested": null,
       "rustMapping": {
@@ -382,7 +414,7 @@
       "name": "external-ui-name",
       "goName": "ExternalUIName",
       "goType": "string",
-      "source": "config/config.go:432",
+      "source": "config/config.go:434",
       "nested": null,
       "rustMapping": {
         "status": "implemented",
@@ -393,7 +425,7 @@
       "name": "external-doh-server",
       "goName": "ExternalDohServer",
       "goType": "string",
-      "source": "config/config.go:433",
+      "source": "config/config.go:435",
       "nested": null,
       "rustMapping": {
         "status": "implemented",
@@ -404,18 +436,21 @@
       "name": "secret",
       "goName": "Secret",
       "goType": "string",
-      "source": "config/config.go:434",
+      "source": "config/config.go:436",
       "nested": null,
       "rustMapping": {
         "status": "implemented",
-        "reason": "Bearer authentication on TCP/TLS plus ?token= for WebSocket upgrades; 401 {\"message\":\"Unauthorized\"} before route handlers. Routing precedes auth, like pinned chi."
+        "reason": "Bearer authentication on TCP/TLS plus ?token= for WebSocket upgrades; 401 {\"message\":\"Unauthorized\"} before route handlers. Routing precedes auth, like pinned chi.",
+        "evidence": [
+          "tool/kernel-compat/t25-differential.mjs"
+        ]
       }
     },
     {
       "name": "interface-name",
       "goName": "Interface",
       "goType": "string",
-      "source": "config/config.go:435",
+      "source": "config/config.go:437",
       "nested": null,
       "rustMapping": {
         "status": "partial",
@@ -426,7 +461,7 @@
       "name": "routing-mark",
       "goName": "RoutingMark",
       "goType": "int",
-      "source": "config/config.go:436",
+      "source": "config/config.go:438",
       "nested": null,
       "rustMapping": {
         "status": "partial",
@@ -437,51 +472,57 @@
       "name": "tunnels",
       "goName": "Tunnels",
       "goType": "[]LC.Tunnel",
-      "source": "config/config.go:437",
+      "source": "config/config.go:439",
       "nested": null,
       "rustMapping": {
         "status": "partial",
-        "reason": "TCP and UDP forwarding accept the compact list and mapping forms, an optional forced outbound, IPv4 and IPv6 listen addresses, and host or IP destinations. Configuration reload preserves active TCP tunnels. Billow requires an IP listen address and shares a 64-port budget with named listeners."
+        "reason": "TCP and UDP forwarding accept the compact list and mapping forms, an optional forced outbound, hostname or IP listen addresses, and host or IP destinations. A hostless address or explicit 0.0.0.0 uses both address families where available. The OS resolves each distinct bind hostname on startup and full reload. The first IPv4 address is preferred and an IPv6-only name binds IPv6. A failed resolution or bind preserves the active configuration. Configuration reload preserves active TCP tunnels. Forwarding and named listeners share a 64-port budget."
       }
     },
     {
       "name": "geo-auto-update",
       "goName": "GeoAutoUpdate",
       "goType": "bool",
-      "source": "config/config.go:438",
+      "source": "config/config.go:440",
       "referenceDefault": {
         "expression": "false",
-        "source": "config/config.go:491"
+        "source": "config/config.go:493"
       },
       "nested": null,
       "rustMapping": {
         "status": "implemented",
-        "reason": "Opt-in scheduler refreshes referenced databases, checks their age on start and cancels retired downloads on reload or stop."
+        "reason": "Opt-in scheduler refreshes referenced databases, checks their age on start and cancels retired downloads on reload or stop.",
+        "evidence": [
+          "tool/kernel-compat/geodata-update.mjs"
+        ]
       }
     },
     {
       "name": "geo-update-interval",
       "goName": "GeoUpdateInterval",
       "goType": "int",
-      "source": "config/config.go:439",
+      "source": "config/config.go:441",
       "referenceDefault": {
         "expression": "24",
-        "source": "config/config.go:492"
+        "source": "config/config.go:494"
       },
       "nested": null,
       "rustMapping": {
         "status": "implemented",
-        "reason": "Hours between updates, default 24. Zero disables the timer. Expired files can refresh immediately."
+        "reason": "Hours between updates, default 24. Zero disables the timer. Expired files can refresh immediately.",
+        "evidence": [
+          "tool/kernel-compat/geodata-update.mjs"
+        ]
       }
     },
     {
       "name": "geodata-mode",
       "goName": "GeodataMode",
       "goType": "bool",
-      "source": "config/config.go:440",
+      "source": "config/config.go:442",
       "referenceDefault": {
         "expression": "geodata.GeodataMode()",
-        "source": "config/config.go:493"
+        "source": "config/config.go:495"
       },
       "nested": null,
       "rustMapping": {
@@ -493,10 +534,10 @@
       "name": "geodata-loader",
       "goName": "GeodataLoader",
       "goType": "string",
-      "source": "config/config.go:441",
+      "source": "config/config.go:443",
       "referenceDefault": {
         "expression": "\"memconservative\"",
-        "source": "config/config.go:494"
+        "source": "config/config.go:496"
       },
       "nested": null,
       "rustMapping": {
@@ -508,7 +549,7 @@
       "name": "geosite-matcher",
       "goName": "GeositeMatcher",
       "goType": "string",
-      "source": "config/config.go:442",
+      "source": "config/config.go:444",
       "nested": null,
       "rustMapping": {
         "status": "implemented",
@@ -519,10 +560,10 @@
       "name": "tcp-concurrent",
       "goName": "TCPConcurrent",
       "goType": "bool",
-      "source": "config/config.go:443",
+      "source": "config/config.go:445",
       "referenceDefault": {
         "expression": "false",
-        "source": "config/config.go:502"
+        "source": "config/config.go:504"
       },
       "nested": null,
       "rustMapping": {
@@ -534,22 +575,25 @@
       "name": "find-process-mode",
       "goName": "FindProcessMode",
       "goType": "process.FindProcessMode",
-      "source": "config/config.go:444",
+      "source": "config/config.go:446",
       "referenceDefault": {
         "expression": "process.FindProcessStrict",
-        "source": "config/config.go:503"
+        "source": "config/config.go:505"
       },
       "nested": null,
       "rustMapping": {
         "status": "partial",
-        "reason": "Profile loading and PATCH /configs support strict, always and off. Linux, Windows, macOS and the Android VPN host support local socket owner lookup. iOS lacks a socket-owner source."
+        "reason": "Profile loading and PATCH /configs support strict, always and off. Linux, Windows, macOS and the Android VPN host support local socket owner lookup. iOS lacks a socket-owner source.",
+        "evidence": [
+          "tool/kernel-compat/process-mode.py"
+        ]
       }
     },
     {
       "name": "global-client-fingerprint",
       "goName": "GlobalClientFingerprint",
       "goType": "string",
-      "source": "config/config.go:445",
+      "source": "config/config.go:447",
       "nested": null,
       "rustMapping": {
         "status": "implemented",
@@ -560,10 +604,10 @@
       "name": "global-ua",
       "goName": "GlobalUA",
       "goType": "string",
-      "source": "config/config.go:446",
+      "source": "config/config.go:448",
       "referenceDefault": {
         "expression": "\"clash.meta/\" + C.Version",
-        "source": "config/config.go:504"
+        "source": "config/config.go:506"
       },
       "nested": null,
       "rustMapping": {
@@ -575,10 +619,10 @@
       "name": "etag-support",
       "goName": "ETagSupport",
       "goType": "bool",
-      "source": "config/config.go:447",
+      "source": "config/config.go:449",
       "referenceDefault": {
         "expression": "true",
-        "source": "config/config.go:505"
+        "source": "config/config.go:507"
       },
       "nested": null,
       "rustMapping": {
@@ -590,7 +634,7 @@
       "name": "keep-alive-idle",
       "goName": "KeepAliveIdle",
       "goType": "int",
-      "source": "config/config.go:448",
+      "source": "config/config.go:450",
       "nested": null,
       "rustMapping": {
         "status": "partial",
@@ -601,7 +645,7 @@
       "name": "keep-alive-interval",
       "goName": "KeepAliveInterval",
       "goType": "int",
-      "source": "config/config.go:449",
+      "source": "config/config.go:451",
       "nested": null,
       "rustMapping": {
         "status": "partial",
@@ -612,7 +656,7 @@
       "name": "disable-keep-alive",
       "goName": "DisableKeepAlive",
       "goType": "bool",
-      "source": "config/config.go:450",
+      "source": "config/config.go:452",
       "nested": null,
       "rustMapping": {
         "status": "partial",
@@ -623,7 +667,7 @@
       "name": "proxy-providers",
       "goName": "ProxyProvider",
       "goType": "map[string]map[string]any",
-      "source": "config/config.go:452",
+      "source": "config/config.go:454",
       "referenceOptions": [
         {
           "name": "type",
@@ -720,7 +764,7 @@
       "name": "rule-providers",
       "goName": "RuleProvider",
       "goType": "map[string]map[string]any",
-      "source": "config/config.go:453",
+      "source": "config/config.go:455",
       "referenceOptions": [
         {
           "name": "type",
@@ -777,10 +821,10 @@
       "name": "proxies",
       "goName": "Proxy",
       "goType": "[]map[string]any",
-      "source": "config/config.go:454",
+      "source": "config/config.go:456",
       "referenceDefault": {
         "expression": "[]map[string]any{}",
-        "source": "config/config.go:500"
+        "source": "config/config.go:502"
       },
       "nested": null,
       "rustMapping": {
@@ -792,25 +836,28 @@
       "name": "proxy-groups",
       "goName": "ProxyGroup",
       "goType": "[]map[string]any",
-      "source": "config/config.go:455",
+      "source": "config/config.go:457",
       "referenceDefault": {
         "expression": "[]map[string]any{}",
-        "source": "config/config.go:501"
+        "source": "config/config.go:503"
       },
       "nested": null,
       "rustMapping": {
         "status": "implemented",
-        "reason": "T23: select/url-test/fallback/load-balance with nested groups, `proxies` (inline/DIRECT/REJECT/REJECT-DROP/COMPATIBLE/PASS/PASS-RULE), `use` providers, include-all/include-all-proxies/include-all-providers (an empty include-all-proxies expansion uses the configured empty-fallback name (REJECT blocks instead of dialing COMPATIBLE, and DIRECT keeps the DIRECT member name; the default is COMPATIBLE)), backtick-separated filter/exclude-filter, `|`-separated exclude-type compared against the pinned adapter name, interval/timeout/lazy/max-failed-times/expected-status/tolerance, default-selected, disable-udp/hidden/icon and empty-fallback. Health checks probe once at startup and again after a provider snapshot swap regardless of lazy; group tasks use the group lastTouch, provider tasks use the provider's own lazy/lastTouch, real dials touch every group on the path (including nested groups) and their use providers. An explicit group URL registers on each `use` provider's single `HealthCheck` (one interval/ticker per provider, extra URLs deduped by URL with merged filters); registration activates a provider whose `health-check.enable` is false and the same check also probes the provider's own `hc.url`. `relay` is rejected with the pinned v1.19.34 removal message. Load-balance supports round-robin, consistent hashing and sticky sessions. Verified inbound users can pin their exit across destinations with hash-key: in-user. Anonymous flows use the default key for their strategy. Rule targets may name a group. Dials, status and probes share an immutable member list for the current provider versions. Automatic inline expansion preserves proxy-name order through multiple filters."
+        "reason": "T23: select/url-test/fallback/load-balance with nested groups, `proxies` (inline/DIRECT/REJECT/REJECT-DROP/COMPATIBLE/PASS/PASS-RULE), `use` providers, include-all/include-all-proxies/include-all-providers (an empty include-all-proxies expansion uses the configured empty-fallback name (REJECT blocks instead of dialing COMPATIBLE, and DIRECT keeps the DIRECT member name; the default is COMPATIBLE)), backtick-separated filter/exclude-filter, `|`-separated exclude-type compared against the pinned adapter name, interval/timeout/lazy/max-failed-times/expected-status/tolerance, default-selected, disable-udp/hidden/icon and empty-fallback. Health checks probe once at startup and again after a provider snapshot swap regardless of lazy; group tasks use the group lastTouch, provider tasks use the provider's own lazy/lastTouch, real dials touch every group on the path (including nested groups) and their use providers. An explicit group URL registers on each `use` provider's single `HealthCheck` (one interval/ticker per provider, extra URLs deduped by URL with merged filters); registration activates a provider whose `health-check.enable` is false and the same check also probes the provider's own `hc.url`. `relay` is rejected with the pinned v1.19.34 removal message. Load-balance supports round-robin, consistent hashing and sticky sessions. Verified inbound users can pin their exit across destinations with hash-key: in-user. Anonymous flows use the default key for their strategy. Rule targets may name a group. Dials, status and probes share an immutable member list for the current provider versions. Automatic inline expansion preserves proxy-name order through multiple filters.",
+        "evidence": [
+          "native-kernel/README.md#t23-proxy-groups-selection-and-health-checks"
+        ]
       }
     },
     {
       "name": "rules",
       "goName": "Rule",
       "goType": "[]string",
-      "source": "config/config.go:456",
+      "source": "config/config.go:458",
       "referenceDefault": {
         "expression": "[]string{}",
-        "source": "config/config.go:499"
+        "source": "config/config.go:501"
       },
       "nested": null,
       "rustMapping": {
@@ -822,7 +869,7 @@
       "name": "sub-rules",
       "goName": "SubRules",
       "goType": "map[string][]string",
-      "source": "config/config.go:457",
+      "source": "config/config.go:459",
       "nested": null,
       "rustMapping": {
         "status": "implemented",
@@ -833,11 +880,11 @@
       "name": "listeners",
       "goName": "Listeners",
       "goType": "[]map[string]any",
-      "source": "config/config.go:458",
+      "source": "config/config.go:460",
       "nested": null,
       "rustMapping": {
         "status": "partial",
-        "reason": "Named mixed, SOCKS, HTTP and TCP/UDP tunnel listeners are available, with REDIR and TPROXY on Linux. Named listeners accept numeric and string ports, lists, inclusive ranges and ephemeral ports. One name and rule scope are shared across the expanded ports. Known rule scopes replace the global rules in rule mode and fall through to DIRECT when exhausted. Unknown scopes use the global rules. Live reload updates the policy for new flows and preserves active TCP flows. Linux and Android apply routing-mark to the mixed, SOCKS, HTTP and tunnel listener sockets and to Billow's private SOCKS UDP relay. It is a no-op for REDIR and TPROXY and on other hosts. Billow limits the combined listeners and tunnels to 64 additional port entries and rejects duplicates within a list. Named mixed, HTTP and SOCKS listeners support TLS with client certificates, and rotate matching file pairs without closing active streams.",
+        "reason": "Named mixed, SOCKS, HTTP and TCP/UDP tunnel listeners are available, with REDIR and TPROXY on Linux. Named listeners accept numeric and string ports, lists, inclusive ranges and ephemeral ports. One name and rule scope are shared across the expanded ports. Known rule scopes replace the global rules in rule mode and fall through to DIRECT when exhausted. Unknown scopes use the global rules. Live reload updates the policy for new flows and preserves active TCP flows. Linux and Android apply routing-mark to the mixed, SOCKS, HTTP and tunnel listener sockets and to Billow's private SOCKS UDP relay. It is a no-op for REDIR and TPROXY and on other hosts. Billow limits the combined listeners and tunnels to 64 additional port entries and rejects duplicates within a list. Named mixed, HTTP and SOCKS listeners support TLS with client certificates, and rotate matching file pairs without closing active streams. The ordinary named listeners accept an empty or omitted listen address as a dual-stack wildcard. An explicit 0.0.0.0 also accepts both families, with IPv4 fallback if IPv6 sockets are unavailable.",
         "notImplemented": [
           "listener ECH and Reality",
           "additional listener types listed in the capability index"
@@ -848,10 +895,10 @@
       "name": "hosts",
       "goName": "Hosts",
       "goType": "map[string]any",
-      "source": "config/config.go:459",
+      "source": "config/config.go:461",
       "referenceDefault": {
         "expression": "map[string]any{}",
-        "source": "config/config.go:498"
+        "source": "config/config.go:500"
       },
       "nested": null,
       "rustMapping": {
@@ -863,7 +910,7 @@
       "name": "dns",
       "goName": "DNS",
       "goType": "RawDNS",
-      "source": "config/config.go:460",
+      "source": "config/config.go:462",
       "nested": {
         "struct": "RawDNS",
         "fields": [
@@ -872,10 +919,10 @@
             "goType": "bool",
             "yaml": "enable",
             "json": "enable",
-            "line": 222,
+            "line": 223,
             "referenceDefault": {
               "expression": "false",
-              "source": "config/config.go:507"
+              "source": "config/config.go:509"
             }
           },
           {
@@ -883,17 +930,17 @@
             "goType": "bool",
             "yaml": "prefer-h3",
             "json": "prefer-h3",
-            "line": 223
+            "line": 224
           },
           {
             "name": "IPv6",
             "goType": "bool",
             "yaml": "ipv6",
             "json": "ipv6",
-            "line": 224,
+            "line": 225,
             "referenceDefault": {
               "expression": "false",
-              "source": "config/config.go:508"
+              "source": "config/config.go:510"
             }
           },
           {
@@ -901,10 +948,10 @@
             "goType": "uint",
             "yaml": "ipv6-timeout",
             "json": "ipv6-timeout",
-            "line": 225,
+            "line": 226,
             "referenceDefault": {
               "expression": "100",
-              "source": "config/config.go:511"
+              "source": "config/config.go:513"
             }
           },
           {
@@ -912,10 +959,10 @@
             "goType": "bool",
             "yaml": "use-hosts",
             "json": "use-hosts",
-            "line": 226,
+            "line": 227,
             "referenceDefault": {
               "expression": "true",
-              "source": "config/config.go:509"
+              "source": "config/config.go:511"
             }
           },
           {
@@ -923,10 +970,10 @@
             "goType": "bool",
             "yaml": "use-system-hosts",
             "json": "use-system-hosts",
-            "line": 227,
+            "line": 228,
             "referenceDefault": {
               "expression": "true",
-              "source": "config/config.go:510"
+              "source": "config/config.go:512"
             }
           },
           {
@@ -934,17 +981,17 @@
             "goType": "bool",
             "yaml": "respect-rules",
             "json": "respect-rules",
-            "line": 228
+            "line": 229
           },
           {
             "name": "NameServer",
             "goType": "[]string",
             "yaml": "nameserver",
             "json": "nameserver",
-            "line": 229,
+            "line": 230,
             "referenceDefault": {
               "expression": "[]string{ \"https://doh.pub/dns-query\", \"tls://223.5.5.5:853\", }",
-              "source": "config/config.go:527"
+              "source": "config/config.go:529"
             }
           },
           {
@@ -952,24 +999,24 @@
             "goType": "[]string",
             "yaml": "fallback",
             "json": "fallback",
-            "line": 230
+            "line": 231
           },
           {
             "name": "FallbackFilter",
             "goType": "RawFallbackFilter",
             "yaml": "fallback-filter",
             "json": "fallback-filter",
-            "line": 231,
+            "line": 232,
             "nested": [
               {
                 "name": "GeoIP",
                 "goType": "bool",
                 "yaml": "geoip",
                 "json": "geoip",
-                "line": 252,
+                "line": 254,
                 "referenceDefault": {
                   "expression": "true",
-                  "source": "config/config.go:516"
+                  "source": "config/config.go:518"
                 }
               },
               {
@@ -977,10 +1024,10 @@
                 "goType": "string",
                 "yaml": "geoip-code",
                 "json": "geoip-code",
-                "line": 253,
+                "line": 255,
                 "referenceDefault": {
                   "expression": "\"CN\"",
-                  "source": "config/config.go:517"
+                  "source": "config/config.go:519"
                 }
               },
               {
@@ -988,10 +1035,10 @@
                 "goType": "[]string",
                 "yaml": "ipcidr",
                 "json": "ipcidr",
-                "line": 254,
+                "line": 256,
                 "referenceDefault": {
                   "expression": "[]string{}",
-                  "source": "config/config.go:518"
+                  "source": "config/config.go:520"
                 }
               },
               {
@@ -999,17 +1046,17 @@
                 "goType": "[]string",
                 "yaml": "domain",
                 "json": "domain",
-                "line": 255
+                "line": 257
               },
               {
                 "name": "GeoSite",
                 "goType": "[]string",
                 "yaml": "geosite",
                 "json": "geosite",
-                "line": 256,
+                "line": 258,
                 "referenceDefault": {
                   "expression": "[]string{}",
-                  "source": "config/config.go:519"
+                  "source": "config/config.go:521"
                 }
               }
             ]
@@ -1019,31 +1066,31 @@
             "goType": "bool",
             "yaml": "fallback-lazy-query",
             "json": "fallback-lazy-query",
-            "line": 232
+            "line": 233
           },
           {
             "name": "Listen",
             "goType": "string",
             "yaml": "listen",
             "json": "listen",
-            "line": 233
+            "line": 234
           },
           {
             "name": "ListenRoutingMark",
             "goType": "int",
             "yaml": "listen-routing-mark",
             "json": "listen-routing-mark",
-            "line": 234
+            "line": 235
           },
           {
             "name": "EnhancedMode",
             "goType": "C.DNSMode",
             "yaml": "enhanced-mode",
             "json": "enhanced-mode",
-            "line": 235,
+            "line": 236,
             "referenceDefault": {
               "expression": "C.DNSMapping",
-              "source": "config/config.go:512"
+              "source": "config/config.go:514"
             }
           },
           {
@@ -1051,10 +1098,10 @@
             "goType": "string",
             "yaml": "fake-ip-range",
             "json": "fake-ip-range",
-            "line": 236,
+            "line": 237,
             "referenceDefault": {
               "expression": "\"198.18.0.1/16\"",
-              "source": "config/config.go:513"
+              "source": "config/config.go:515"
             }
           },
           {
@@ -1062,17 +1109,17 @@
             "goType": "string",
             "yaml": "fake-ip-range6",
             "json": "fake-ip-range6",
-            "line": 237
+            "line": 238
           },
           {
             "name": "FakeIPFilter",
             "goType": "[]string",
             "yaml": "fake-ip-filter",
             "json": "fake-ip-filter",
-            "line": 238,
+            "line": 239,
             "referenceDefault": {
-              "expression": "[]string{ \"dns.msftnsci.com\", \"www.msftnsci.com\", \"www.msftconnecttest.com\", }",
-              "source": "config/config.go:531"
+              "expression": "[]string{ \"dns.msftncsi.com\", \"www.msftncsi.com\", \"www.msftconnecttest.com\", }",
+              "source": "config/config.go:533"
             }
           },
           {
@@ -1080,21 +1127,28 @@
             "goType": "C.FilterMode",
             "yaml": "fake-ip-filter-mode",
             "json": "fake-ip-filter-mode",
-            "line": 239,
+            "line": 240,
             "referenceDefault": {
               "expression": "C.FilterBlackList",
-              "source": "config/config.go:536"
+              "source": "config/config.go:538"
             }
+          },
+          {
+            "name": "FakeIPDisableMapping",
+            "goType": "bool",
+            "yaml": "fake-ip-disable-mapping",
+            "json": "fake-ip-disable-mapping",
+            "line": 241
           },
           {
             "name": "FakeIPTTL",
             "goType": "int",
             "yaml": "fake-ip-ttl",
             "json": "fake-ip-ttl",
-            "line": 240,
+            "line": 242,
             "referenceDefault": {
               "expression": "1",
-              "source": "config/config.go:514"
+              "source": "config/config.go:516"
             }
           },
           {
@@ -1102,10 +1156,10 @@
             "goType": "[]string",
             "yaml": "default-nameserver",
             "json": "default-nameserver",
-            "line": 241,
+            "line": 243,
             "referenceDefault": {
               "expression": "[]string{ \"114.114.114.114\", \"223.5.5.5\", \"8.8.8.8\", \"1.0.0.1\", }",
-              "source": "config/config.go:521"
+              "source": "config/config.go:523"
             }
           },
           {
@@ -1113,49 +1167,49 @@
             "goType": "string",
             "yaml": "cache-algorithm",
             "json": "cache-algorithm",
-            "line": 242
+            "line": 244
           },
           {
             "name": "CacheMaxSize",
             "goType": "int",
             "yaml": "cache-max-size",
             "json": "cache-max-size",
-            "line": 243
+            "line": 245
           },
           {
             "name": "NameServerPolicy",
             "goType": "*orderedmap.OrderedMap[string,",
             "yaml": null,
             "json": null,
-            "line": 244
+            "line": 246
           },
           {
             "name": "ProxyServerNameserver",
             "goType": "[]string",
             "yaml": "proxy-server-nameserver",
             "json": "proxy-server-nameserver",
-            "line": 245
+            "line": 247
           },
           {
             "name": "ProxyServerNameserverPolicy",
             "goType": "*orderedmap.OrderedMap[string,",
             "yaml": null,
             "json": null,
-            "line": 246
+            "line": 248
           },
           {
             "name": "DirectNameServer",
             "goType": "[]string",
             "yaml": "direct-nameserver",
             "json": "direct-nameserver",
-            "line": 247
+            "line": 249
           },
           {
             "name": "DirectNameServerFollowPolicy",
             "goType": "bool",
             "yaml": "direct-nameserver-follow-policy",
             "json": "direct-nameserver-follow-policy",
-            "line": 248
+            "line": 250
           }
         ]
       },
@@ -1168,7 +1222,7 @@
       "name": "ntp",
       "goName": "NTP",
       "goType": "RawNTP",
-      "source": "config/config.go:461",
+      "source": "config/config.go:463",
       "nested": {
         "struct": "RawNTP",
         "fields": [
@@ -1177,10 +1231,10 @@
             "goType": "bool",
             "yaml": "enable",
             "json": "enable",
-            "line": 265,
+            "line": 267,
             "referenceDefault": {
               "expression": "false",
-              "source": "config/config.go:539"
+              "source": "config/config.go:541"
             }
           },
           {
@@ -1188,10 +1242,10 @@
             "goType": "string",
             "yaml": "server",
             "json": "server",
-            "line": 266,
+            "line": 268,
             "referenceDefault": {
               "expression": "\"time.apple.com\"",
-              "source": "config/config.go:541"
+              "source": "config/config.go:543"
             }
           },
           {
@@ -1199,10 +1253,10 @@
             "goType": "int",
             "yaml": "port",
             "json": "port",
-            "line": 267,
+            "line": 269,
             "referenceDefault": {
               "expression": "123",
-              "source": "config/config.go:542"
+              "source": "config/config.go:544"
             }
           },
           {
@@ -1210,10 +1264,10 @@
             "goType": "int",
             "yaml": "interval",
             "json": "interval",
-            "line": 268,
+            "line": 270,
             "referenceDefault": {
               "expression": "30",
-              "source": "config/config.go:543"
+              "source": "config/config.go:545"
             }
           },
           {
@@ -1221,17 +1275,17 @@
             "goType": "string",
             "yaml": "dialer-proxy",
             "json": "dialer-proxy",
-            "line": 269
+            "line": 271
           },
           {
             "name": "WriteToSystem",
             "goType": "bool",
             "yaml": "write-to-system",
             "json": "write-to-system",
-            "line": 270,
+            "line": 272,
             "referenceDefault": {
               "expression": "false",
-              "source": "config/config.go:540"
+              "source": "config/config.go:542"
             }
           }
         ]
@@ -1245,7 +1299,7 @@
       "name": "tun",
       "goName": "Tun",
       "goType": "RawTun",
-      "source": "config/config.go:462",
+      "source": "config/config.go:464",
       "nested": {
         "struct": "RawTun",
         "fields": [
@@ -1254,10 +1308,10 @@
             "goType": "bool",
             "yaml": "enable",
             "json": "enable",
-            "line": 274,
+            "line": 276,
             "referenceDefault": {
               "expression": "false",
-              "source": "config/config.go:546"
+              "source": "config/config.go:548"
             }
           },
           {
@@ -1265,10 +1319,10 @@
             "goType": "string",
             "yaml": "device",
             "json": "device",
-            "line": 275,
+            "line": 277,
             "referenceDefault": {
               "expression": "\"\"",
-              "source": "config/config.go:547"
+              "source": "config/config.go:549"
             }
           },
           {
@@ -1276,10 +1330,10 @@
             "goType": "C.TUNStack",
             "yaml": "stack",
             "json": "stack",
-            "line": 276,
+            "line": 278,
             "referenceDefault": {
               "expression": "C.TunMips",
-              "source": "config/config.go:548"
+              "source": "config/config.go:550"
             }
           },
           {
@@ -1287,17 +1341,17 @@
             "goType": "string",
             "yaml": "dns-mode",
             "json": "dns-mode",
-            "line": 277
+            "line": 279
           },
           {
             "name": "DNSHijack",
             "goType": "[]string",
             "yaml": "dns-hijack",
             "json": "dns-hijack",
-            "line": 278,
+            "line": 280,
             "referenceDefault": {
               "expression": "[]string{\"0.0.0.0:53\"}",
-              "source": "config/config.go:549"
+              "source": "config/config.go:551"
             }
           },
           {
@@ -1305,10 +1359,10 @@
             "goType": "bool",
             "yaml": "auto-route",
             "json": "auto-route",
-            "line": 279,
+            "line": 281,
             "referenceDefault": {
               "expression": "true",
-              "source": "config/config.go:550"
+              "source": "config/config.go:552"
             }
           },
           {
@@ -1316,10 +1370,10 @@
             "goType": "bool",
             "yaml": "auto-detect-interface",
             "json": "auto-detect-interface",
-            "line": 280,
+            "line": 282,
             "referenceDefault": {
               "expression": "true",
-              "source": "config/config.go:551"
+              "source": "config/config.go:553"
             }
           },
           {
@@ -1327,31 +1381,31 @@
             "goType": "uint32",
             "yaml": "mtu",
             "json": "mtu",
-            "line": 282
+            "line": 284
           },
           {
             "name": "GSO",
             "goType": "bool",
             "yaml": "gso",
             "json": "gso",
-            "line": 283
+            "line": 285
           },
           {
             "name": "GSOMaxSize",
             "goType": "uint32",
             "yaml": "gso-max-size",
             "json": "gso-max-size",
-            "line": 284
+            "line": 286
           },
           {
             "name": "Inet6Address",
             "goType": "[]netip.Prefix",
             "yaml": "inet6-address",
             "json": "inet6-address",
-            "line": 286,
+            "line": 288,
             "referenceDefault": {
               "expression": "[]netip.Prefix{netip.MustParsePrefix(\"fdfe:dcba:9876::1/126\")}",
-              "source": "config/config.go:552"
+              "source": "config/config.go:554"
             }
           },
           {
@@ -1359,269 +1413,269 @@
             "goType": "int",
             "yaml": "iproute2-table-index",
             "json": "iproute2-table-index",
-            "line": 287
+            "line": 289
           },
           {
             "name": "IPRoute2RuleIndex",
             "goType": "int",
             "yaml": "iproute2-rule-index",
             "json": "iproute2-rule-index",
-            "line": 288
+            "line": 290
           },
           {
             "name": "AutoRedirect",
             "goType": "bool",
             "yaml": "auto-redirect",
             "json": "auto-redirect",
-            "line": 289
+            "line": 291
           },
           {
             "name": "AutoRedirectInputMark",
             "goType": "uint32",
             "yaml": "auto-redirect-input-mark",
             "json": "auto-redirect-input-mark",
-            "line": 290
+            "line": 292
           },
           {
             "name": "AutoRedirectOutputMark",
             "goType": "uint32",
             "yaml": "auto-redirect-output-mark",
             "json": "auto-redirect-output-mark",
-            "line": 291
+            "line": 293
           },
           {
             "name": "AutoRedirectIPRoute2FallbackRuleIndex",
             "goType": "int",
             "yaml": "auto-redirect-iproute2-fallback-rule-index",
             "json": "auto-redirect-iproute2-fallback-rule-index",
-            "line": 292
+            "line": 294
           },
           {
             "name": "LoopbackAddress",
             "goType": "[]netip.Addr",
             "yaml": "loopback-address",
             "json": "loopback-address",
-            "line": 293
+            "line": 295
           },
           {
             "name": "StrictRoute",
             "goType": "bool",
             "yaml": "strict-route",
             "json": "strict-route",
-            "line": 294
+            "line": 296
           },
           {
             "name": "RouteAddress",
             "goType": "[]netip.Prefix",
             "yaml": "route-address",
             "json": "route-address",
-            "line": 295
+            "line": 297
           },
           {
             "name": "RouteAddressSet",
             "goType": "[]string",
             "yaml": "route-address-set",
             "json": "route-address-set",
-            "line": 296
+            "line": 298
           },
           {
             "name": "RouteExcludeAddress",
             "goType": "[]netip.Prefix",
             "yaml": "route-exclude-address",
             "json": "route-exclude-address",
-            "line": 297
+            "line": 299
           },
           {
             "name": "RouteExcludeAddressSet",
             "goType": "[]string",
             "yaml": "route-exclude-address-set",
             "json": "route-exclude-address-set",
-            "line": 298
+            "line": 300
           },
           {
             "name": "IncludeInterface",
             "goType": "[]string",
             "yaml": "include-interface",
             "json": "include-interface",
-            "line": 299
+            "line": 301
           },
           {
             "name": "ExcludeInterface",
             "goType": "[]string",
             "yaml": "exclude-interface",
             "json": "exclude-interface",
-            "line": 300
+            "line": 302
           },
           {
             "name": "IncludeUID",
             "goType": "[]uint32",
             "yaml": "include-uid",
             "json": "include-uid",
-            "line": 301
+            "line": 303
           },
           {
             "name": "IncludeUIDRange",
             "goType": "[]string",
             "yaml": "include-uid-range",
             "json": "include-uid-range",
-            "line": 302
+            "line": 304
           },
           {
             "name": "ExcludeUID",
             "goType": "[]uint32",
             "yaml": "exclude-uid",
             "json": "exclude-uid",
-            "line": 303
+            "line": 305
           },
           {
             "name": "ExcludeUIDRange",
             "goType": "[]string",
             "yaml": "exclude-uid-range",
             "json": "exclude-uid-range",
-            "line": 304
+            "line": 306
           },
           {
             "name": "ExcludeSrcPort",
             "goType": "[]uint16",
             "yaml": "exclude-src-port",
             "json": "exclude-src-port",
-            "line": 305
+            "line": 307
           },
           {
             "name": "ExcludeSrcPortRange",
             "goType": "[]string",
             "yaml": "exclude-src-port-range",
             "json": "exclude-src-port-range",
-            "line": 306
+            "line": 308
           },
           {
             "name": "ExcludeDstPort",
             "goType": "[]uint16",
             "yaml": "exclude-dst-port",
             "json": "exclude-dst-port",
-            "line": 307
+            "line": 309
           },
           {
             "name": "ExcludeDstPortRange",
             "goType": "[]string",
             "yaml": "exclude-dst-port-range",
             "json": "exclude-dst-port-range",
-            "line": 308
+            "line": 310
           },
           {
             "name": "IncludeAndroidUser",
             "goType": "[]int",
             "yaml": "include-android-user",
             "json": "include-android-user",
-            "line": 309
+            "line": 311
           },
           {
             "name": "IncludePackage",
             "goType": "[]string",
             "yaml": "include-package",
             "json": "include-package",
-            "line": 310
+            "line": 312
           },
           {
             "name": "ExcludePackage",
             "goType": "[]string",
             "yaml": "exclude-package",
             "json": "exclude-package",
-            "line": 311
+            "line": 313
           },
           {
             "name": "IncludeMACAddress",
             "goType": "[]string",
             "yaml": "include-mac-address",
             "json": "include-mac-address",
-            "line": 312
+            "line": 314
           },
           {
             "name": "ExcludeMACAddress",
             "goType": "[]string",
             "yaml": "exclude-mac-address",
             "json": "exclude-mac-address",
-            "line": 313
+            "line": 315
           },
           {
             "name": "EndpointIndependentNat",
             "goType": "bool",
             "yaml": "endpoint-independent-nat",
             "json": "endpoint-independent-nat",
-            "line": 314
+            "line": 316
           },
           {
             "name": "UDPTimeout",
             "goType": "int64",
             "yaml": "udp-timeout",
             "json": "udp-timeout",
-            "line": 315
+            "line": 317
           },
           {
             "name": "ICMPTimeout",
             "goType": "int64",
             "yaml": "icmp-timeout",
             "json": "icmp-timeout",
-            "line": 316
+            "line": 318
           },
           {
             "name": "DisableICMPForwarding",
             "goType": "bool",
             "yaml": "disable-icmp-forwarding",
             "json": "disable-icmp-forwarding",
-            "line": 317
+            "line": 319
           },
           {
             "name": "CongestionController",
             "goType": "string",
             "yaml": "congestion-controller",
             "json": "congestion-controller",
-            "line": 318
+            "line": 320
           },
           {
             "name": "FileDescriptor",
             "goType": "int",
             "yaml": "file-descriptor",
             "json": "file-descriptor",
-            "line": 319
+            "line": 321
           },
           {
             "name": "Inet4RouteAddress",
             "goType": "[]netip.Prefix",
             "yaml": "inet4-route-address",
             "json": "inet4-route-address",
-            "line": 321
+            "line": 323
           },
           {
             "name": "Inet6RouteAddress",
             "goType": "[]netip.Prefix",
             "yaml": "inet6-route-address",
             "json": "inet6-route-address",
-            "line": 322
+            "line": 324
           },
           {
             "name": "Inet4RouteExcludeAddress",
             "goType": "[]netip.Prefix",
             "yaml": "inet4-route-exclude-address",
             "json": "inet4-route-exclude-address",
-            "line": 323
+            "line": 325
           },
           {
             "name": "Inet6RouteExcludeAddress",
             "goType": "[]netip.Prefix",
             "yaml": "inet6-route-exclude-address",
             "json": "inet6-route-exclude-address",
-            "line": 324
+            "line": 326
           },
           {
             "name": "RecvMsgX",
             "goType": "bool",
             "yaml": "recvmsgx",
             "json": "recvmsgx",
-            "line": 327,
+            "line": 329,
             "referenceDefault": {
               "expression": "true",
-              "source": "config/config.go:553"
+              "source": "config/config.go:555"
             }
           },
           {
@@ -1629,10 +1683,10 @@
             "goType": "bool",
             "yaml": "sendmsgx",
             "json": "sendmsgx",
-            "line": 328,
+            "line": 330,
             "referenceDefault": {
               "expression": "false",
-              "source": "config/config.go:554"
+              "source": "config/config.go:556"
             }
           },
           {
@@ -1640,24 +1694,29 @@
             "goType": "int",
             "yaml": "processors-per-channel",
             "json": "processors-per-channel",
-            "line": 331,
+            "line": 333,
             "referenceDefault": {
               "expression": "1",
-              "source": "config/config.go:555"
+              "source": "config/config.go:557"
             }
           }
         ]
       },
       "rustMapping": {
         "status": "partial",
-        "reason": "parsed strictly (enable/device/stack/mtu/auto-route/auto-detect-interface/strict-route/dns-hijack/dns-mode/inet6-address/iproute2-table-index (default 2022; 0 and reserved 253/254/255 rejected)/iproute2-rule-index (default 9000; 0 rejected)/route-address/route-exclude-address plus their inet4/inet6 spellings; unknown keys, tun.file-descriptor, dns-mode outside disabled/native/hijack, non-53 dns-hijack entries and non-IPv6 inet6-address are named rejections). `stack: system` maps to `mixed`; `mips|mixed|gvisor` is recorded and served by this kernel's in-tree userspace IP stack, not the pinned MipsSoft/gVisor implementation. dns-hijack is a parsed address-port set with pinned ShouldHijackDns matching (exact target or unspecified entry on any target port 53); unlisted targets use the normal flow. dns-hijack also appends the device DNS addresses (tun4+1:53, tun6+1:53) as pinned does. With `--features desktop-tun` and CLI `--tun` the kernel creates macOS utun (4-byte AF framing; tun.device: utunN maps to Darwin sc_unit N+1, empty/non-matching = auto), Linux /dev/net/tun (IFF_TUN|IFF_NO_PI) or Windows Wintun (open then create; a full send ring is a counted drop). The IPv4 device address follows dns.fake-ip-range (address narrowed to /30; absent = 198.18.0.1/30), IPv6 uses tun.inet6-address (default fdfe:dcba:9876::1/126) and ipv6:false clears IPv6 address/routes/DNS; mtu absent = 9000. Routes follow pinned BuildAutoRouteRanges: a non-empty route-address installs only those prefixes (macOS adds the TUN subnet), otherwise macOS uses 1.0.0.0/8..128.0.0.0/1 (IPv6 100::/8..8000::/1). Linux installs the ranges in a dedicated policy table (default 2022) with rule priorities based at 9000. Its selectors preserve specific main-table routes for non-DNS traffic and honor explicitly bound physical sources. Linux strict-route with auto-route installs an unreachable IPv6 rule if the TUN has no IPv6 address. linux-tun-policy.py --strict compares IPv4 forwarding, rejected IPv6 TCP/UDP, relaxed and manual routing, reloads and teardown. Occupied policy priorities and tables are checked before device creation; Windows sets interface metric 0 and installs prefix=/interface=/metric=0 routes. route-exclude-address is a CIDR set difference that stays covered by the main table, not a gateway route. dns-mode native|hijack points the system resolver at tun4+1/tun6+1 (Linux resolvectl, Windows netsh with saved restore, macOS networksetup service lookup/save; utun has no service so it warns and leaves DNS unchanged). Kernel-originated sockets (proxy-server dials, DIRECT TCP/UDP, DNS queries, mKCP, provider downloads and group/controller DIRECT probes) bind the auto-detected physical interface; WireGuard/OpenVPN/Tailscale/EasyTier server/control connections still use their own direct sockets and remain T35 work, so no blanket all-proxy-server-dials claim is made. The host keeps the tun block for desktop Engine::Rust, writes enable from its switch and passes --tun; --check never creates a device. Tested on macOS arm64 without root: strict config, utun framing, UnixDatagram fd pump, UDP/TCP DNS-hijack targeting, pinned route planning and set-difference exclusion, DNS command/restore plans, Linux policy-table precheck, Windows metric planning, blocking-socket helpers and lo0 binding, and --check/--tun --check; real utun creation is #[ignore]d (needs root or the TunGrant setuid authorization) and Windows device execution remains unverified here. Linux arm64 namespace tests compare IPv4/IPv6 route selection, exclusions, controller readback and TCP delivery across route reloads against v1.19.34 (tool/kernel-compat/tun-route-prefixes.py). linux-tun-policy.py additionally compares real dual-stack LAN and proxy receipts, TCP/UDP DNS answers, live host route changes and policy cleanup. Its --handover case compares real IPv4 DIRECT traffic before and after changing the physical default interface and verifies route cleanup, with auto-detection enabled in a profile without Smart or system DNS. Its --patch probe covers live MTU, strict-route and exclusion changes, failures, TUN disable/resume and rollback on an active desktop device."
+        "reason": "parsed strictly (enable/device/stack/mtu/auto-route/auto-detect-interface/strict-route/dns-hijack/dns-mode/inet6-address/iproute2-table-index (default 2022; 0 and reserved 253/254/255 rejected)/iproute2-rule-index (default 9000; 0 rejected)/route-address/route-exclude-address plus their inet4/inet6 spellings; unknown keys, tun.file-descriptor, dns-mode outside disabled/native/hijack, non-53 dns-hijack entries and non-IPv6 inet6-address are named rejections). `stack: system` maps to `mixed`; `mips|mixed|gvisor` is recorded and served by this kernel's in-tree userspace IP stack, not the pinned MipsSoft/gVisor implementation. dns-hijack is a parsed address-port set with pinned ShouldHijackDns matching (exact target or unspecified entry on any target port 53); unlisted targets use the normal flow. dns-hijack also appends the device DNS addresses (tun4+1:53, tun6+1:53) as pinned does. With `--features desktop-tun` and CLI `--tun` the kernel creates macOS utun (4-byte AF framing; tun.device: utunN maps to Darwin sc_unit N+1, empty/non-matching = auto), Linux /dev/net/tun (IFF_TUN|IFF_NO_PI) or Windows Wintun (open then create; a full send ring is a counted drop). The IPv4 device address follows dns.fake-ip-range (address narrowed to /30; absent = 198.18.0.1/30), IPv6 uses tun.inet6-address (default fdfe:dcba:9876::1/126) and ipv6:false clears IPv6 address/routes/DNS; mtu absent = 9000. Routes follow pinned BuildAutoRouteRanges: a non-empty route-address installs only those prefixes (macOS adds the TUN subnet), otherwise macOS uses 1.0.0.0/8..128.0.0.0/1 (IPv6 100::/8..8000::/1). Linux installs the ranges in a dedicated policy table (default 2022) with rule priorities based at 9000. Its selectors preserve specific main-table routes for non-DNS traffic and honor explicitly bound physical sources. Linux strict-route with auto-route installs an unreachable IPv6 rule if the TUN has no IPv6 address. linux-tun-policy.py --strict compares IPv4 forwarding, rejected IPv6 TCP/UDP, relaxed and manual routing, reloads and teardown. Occupied policy priorities and tables are checked before device creation; Windows sets interface metric 0 and installs prefix=/interface=/metric=0 routes. route-exclude-address is a CIDR set difference that stays covered by the main table, not a gateway route. dns-mode native|hijack points the system resolver at tun4+1/tun6+1 (Linux resolvectl, Windows netsh with saved restore, macOS networksetup service lookup/save; utun has no service so it warns and leaves DNS unchanged). Kernel-originated sockets (proxy-server dials, DIRECT TCP/UDP, DNS queries, mKCP, provider downloads and group/controller DIRECT probes) bind the auto-detected physical interface; WireGuard/OpenVPN/Tailscale/EasyTier server/control connections still use their own direct sockets and remain T35 work, so no blanket all-proxy-server-dials claim is made. The host keeps the tun block for desktop Engine::Rust, writes enable from its switch and passes --tun; --check never creates a device. Tested on macOS arm64 without root: strict config, utun framing, UnixDatagram fd pump, UDP/TCP DNS-hijack targeting, pinned route planning and set-difference exclusion, DNS command/restore plans, Linux policy-table precheck, Windows metric planning, blocking-socket helpers and lo0 binding, and --check/--tun --check; real utun creation is #[ignore]d (needs root or the TunGrant setuid authorization) and Windows device execution remains unverified here. Linux arm64 namespace tests compare IPv4/IPv6 route selection, exclusions, controller readback and TCP delivery across route reloads against v1.19.34 (tool/kernel-compat/tun-route-prefixes.py). linux-tun-policy.py additionally compares real dual-stack LAN and proxy receipts, TCP/UDP DNS answers, live host route changes and policy cleanup. Its --handover case compares real IPv4 DIRECT traffic before and after changing the physical default interface and verifies route cleanup, with auto-detection enabled in a profile without Smart or system DNS. Its --patch probe covers live MTU, strict-route and exclusion changes, failures, TUN disable/resume and rollback on an active desktop device.",
+        "evidence": [
+          "src-tauri/src/profile.rs::tests::desktop_rust_keeps_the_tun_block_and_follows_the_launcher_switch",
+          "src-tauri/src/profile.rs::tests::android_rust_still_strips_the_tun_block_for_the_vpn_fd",
+          "src-tauri/src/profile.rs::tests::android_rust_connect_passes_the_vpn_fd_to_the_launcher_not_yaml"
+        ]
       }
     },
     {
       "name": "tuic-server",
       "goName": "TuicServer",
       "goType": "RawTuicServer",
-      "source": "config/config.go:463",
+      "source": "config/config.go:465",
       "nested": {
         "struct": "RawTuicServer",
         "fields": [
@@ -1666,10 +1725,10 @@
             "goType": "bool",
             "yaml": "enable",
             "json": "enable",
-            "line": 335,
+            "line": 337,
             "referenceDefault": {
               "expression": "false",
-              "source": "config/config.go:558"
+              "source": "config/config.go:560"
             }
           },
           {
@@ -1677,10 +1736,10 @@
             "goType": "string",
             "yaml": "listen",
             "json": "listen",
-            "line": 336,
+            "line": 338,
             "referenceDefault": {
               "expression": "\"\"",
-              "source": "config/config.go:563"
+              "source": "config/config.go:565"
             }
           },
           {
@@ -1688,10 +1747,10 @@
             "goType": "[]string",
             "yaml": "token",
             "json": "token",
-            "line": 337,
+            "line": 339,
             "referenceDefault": {
               "expression": "nil",
-              "source": "config/config.go:559"
+              "source": "config/config.go:561"
             }
           },
           {
@@ -1699,10 +1758,10 @@
             "goType": "map[string]string",
             "yaml": "users",
             "json": "users",
-            "line": 338,
+            "line": 340,
             "referenceDefault": {
               "expression": "nil",
-              "source": "config/config.go:560"
+              "source": "config/config.go:562"
             }
           },
           {
@@ -1710,10 +1769,10 @@
             "goType": "string",
             "yaml": "certificate",
             "json": "certificate",
-            "line": 339,
+            "line": 341,
             "referenceDefault": {
               "expression": "\"\"",
-              "source": "config/config.go:561"
+              "source": "config/config.go:563"
             }
           },
           {
@@ -1721,10 +1780,10 @@
             "goType": "string",
             "yaml": "private-key",
             "json": "private-key",
-            "line": 340,
+            "line": 342,
             "referenceDefault": {
               "expression": "\"\"",
-              "source": "config/config.go:562"
+              "source": "config/config.go:564"
             }
           },
           {
@@ -1732,10 +1791,10 @@
             "goType": "string",
             "yaml": "congestion-controller",
             "json": "congestion-controller",
-            "line": 341,
+            "line": 343,
             "referenceDefault": {
               "expression": "\"\"",
-              "source": "config/config.go:564"
+              "source": "config/config.go:566"
             }
           },
           {
@@ -1743,10 +1802,10 @@
             "goType": "int",
             "yaml": "max-idle-time",
             "json": "max-idle-time",
-            "line": 342,
+            "line": 344,
             "referenceDefault": {
               "expression": "15000",
-              "source": "config/config.go:565"
+              "source": "config/config.go:567"
             }
           },
           {
@@ -1754,10 +1813,10 @@
             "goType": "int",
             "yaml": "authentication-timeout",
             "json": "authentication-timeout",
-            "line": 343,
+            "line": 345,
             "referenceDefault": {
               "expression": "1000",
-              "source": "config/config.go:566"
+              "source": "config/config.go:568"
             }
           },
           {
@@ -1765,10 +1824,10 @@
             "goType": "[]string",
             "yaml": "alpn",
             "json": "alpn",
-            "line": 344,
+            "line": 346,
             "referenceDefault": {
               "expression": "[]string{\"h3\"}",
-              "source": "config/config.go:567"
+              "source": "config/config.go:569"
             }
           },
           {
@@ -1776,10 +1835,10 @@
             "goType": "int",
             "yaml": "max-udp-relay-packet-size",
             "json": "max-udp-relay-packet-size",
-            "line": 345,
+            "line": 347,
             "referenceDefault": {
               "expression": "1500",
-              "source": "config/config.go:568"
+              "source": "config/config.go:570"
             }
           },
           {
@@ -1787,7 +1846,7 @@
             "goType": "int",
             "yaml": "cwnd",
             "json": "cwnd",
-            "line": 346
+            "line": 348
           }
         ]
       },
@@ -1800,7 +1859,7 @@
       "name": "iptables",
       "goName": "IPTables",
       "goType": "RawIPTables",
-      "source": "config/config.go:464",
+      "source": "config/config.go:466",
       "nested": {
         "struct": "RawIPTables",
         "fields": [
@@ -1809,10 +1868,10 @@
             "goType": "bool",
             "yaml": "enable",
             "json": "enable",
-            "line": 350,
+            "line": 352,
             "referenceDefault": {
               "expression": "false",
-              "source": "config/config.go:571"
+              "source": "config/config.go:573"
             }
           },
           {
@@ -1820,10 +1879,10 @@
             "goType": "string",
             "yaml": "inbound-interface",
             "json": "inbound-interface",
-            "line": 351,
+            "line": 353,
             "referenceDefault": {
               "expression": "\"lo\"",
-              "source": "config/config.go:572"
+              "source": "config/config.go:574"
             }
           },
           {
@@ -1831,10 +1890,10 @@
             "goType": "[]string",
             "yaml": "bypass",
             "json": "bypass",
-            "line": 352,
+            "line": 354,
             "referenceDefault": {
               "expression": "[]string{}",
-              "source": "config/config.go:573"
+              "source": "config/config.go:575"
             }
           },
           {
@@ -1842,10 +1901,10 @@
             "goType": "bool",
             "yaml": "dns-redirect",
             "json": "dns-redirect",
-            "line": 353,
+            "line": 355,
             "referenceDefault": {
               "expression": "true",
-              "source": "config/config.go:574"
+              "source": "config/config.go:576"
             }
           }
         ]
@@ -1859,7 +1918,7 @@
       "name": "experimental",
       "goName": "Experimental",
       "goType": "RawExperimental",
-      "source": "config/config.go:465",
+      "source": "config/config.go:467",
       "nested": {
         "struct": "RawExperimental",
         "fields": [
@@ -1868,24 +1927,24 @@
             "goType": "[]string",
             "yaml": "fingerprints",
             "json": "fingerprints",
-            "line": 357
+            "line": 359
           },
           {
             "name": "QUICGoDisableGSO",
             "goType": "bool",
             "yaml": "quic-go-disable-gso",
             "json": "quic-go-disable-gso",
-            "line": 358
+            "line": 360
           },
           {
             "name": "QUICGoDisableECN",
             "goType": "bool",
             "yaml": "quic-go-disable-ecn",
             "json": "quic-go-disable-ecn",
-            "line": 359,
+            "line": 361,
             "referenceDefault": {
               "expression": "true",
-              "source": "config/config.go:579"
+              "source": "config/config.go:581"
             }
           },
           {
@@ -1893,7 +1952,7 @@
             "goType": "bool",
             "yaml": "dialer-ip4p-convert",
             "json": "dialer-ip4p-convert",
-            "line": 360
+            "line": 362
           }
         ]
       },
@@ -1909,7 +1968,7 @@
       "name": "profile",
       "goName": "Profile",
       "goType": "RawProfile",
-      "source": "config/config.go:466",
+      "source": "config/config.go:468",
       "nested": {
         "struct": "RawProfile",
         "fields": [
@@ -1918,10 +1977,10 @@
             "goType": "bool",
             "yaml": "store-selected",
             "json": "store-selected",
-            "line": 364,
+            "line": 366,
             "referenceDefault": {
               "expression": "true",
-              "source": "config/config.go:582"
+              "source": "config/config.go:584"
             }
           },
           {
@@ -1929,7 +1988,7 @@
             "goType": "bool",
             "yaml": "store-fake-ip",
             "json": "store-fake-ip",
-            "line": 365
+            "line": 367
           }
         ]
       },
@@ -1942,7 +2001,7 @@
       "name": "geox-url",
       "goName": "GeoXUrl",
       "goType": "RawGeoXUrl",
-      "source": "config/config.go:467",
+      "source": "config/config.go:469",
       "nested": {
         "struct": "RawGeoXUrl",
         "fields": [
@@ -1951,10 +2010,10 @@
             "goType": "string",
             "yaml": "geoip",
             "json": "geoip",
-            "line": 369,
+            "line": 371,
             "referenceDefault": {
               "expression": "\"https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat\"",
-              "source": "config/config.go:587"
+              "source": "config/config.go:589"
             }
           },
           {
@@ -1962,10 +2021,10 @@
             "goType": "string",
             "yaml": "mmdb",
             "json": "mmdb",
-            "line": 370,
+            "line": 372,
             "referenceDefault": {
               "expression": "\"https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb\"",
-              "source": "config/config.go:585"
+              "source": "config/config.go:587"
             }
           },
           {
@@ -1973,10 +2032,10 @@
             "goType": "string",
             "yaml": "asn",
             "json": "asn",
-            "line": 371,
+            "line": 373,
             "referenceDefault": {
               "expression": "\"https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb\"",
-              "source": "config/config.go:586"
+              "source": "config/config.go:588"
             }
           },
           {
@@ -1984,24 +2043,27 @@
             "goType": "string",
             "yaml": "geosite",
             "json": "geosite",
-            "line": 372,
+            "line": 374,
             "referenceDefault": {
               "expression": "\"https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat\"",
-              "source": "config/config.go:588"
+              "source": "config/config.go:590"
             }
           }
         ]
       },
       "rustMapping": {
         "status": "implemented",
-        "reason": "Four source URLs cover bootstrap, reload repair, and manual or scheduled refresh. Validation precedes disk and live matcher replacement."
+        "reason": "Four source URLs cover bootstrap, reload repair, and manual or scheduled refresh. Validation precedes disk and live matcher replacement.",
+        "evidence": [
+          "tool/kernel-compat/geodata-update.mjs"
+        ]
       }
     },
     {
       "name": "sniffer",
       "goName": "Sniffer",
       "goType": "RawSniffer",
-      "source": "config/config.go:468",
+      "source": "config/config.go:470",
       "nested": {
         "struct": "RawSniffer",
         "fields": [
@@ -2010,10 +2072,10 @@
             "goType": "bool",
             "yaml": "enable",
             "json": "enable",
-            "line": 376,
+            "line": 378,
             "referenceDefault": {
               "expression": "false",
-              "source": "config/config.go:591"
+              "source": "config/config.go:593"
             }
           },
           {
@@ -2021,10 +2083,10 @@
             "goType": "bool",
             "yaml": "override-destination",
             "json": "override-destination",
-            "line": 377,
+            "line": 379,
             "referenceDefault": {
               "expression": "true",
-              "source": "config/config.go:598"
+              "source": "config/config.go:600"
             }
           },
           {
@@ -2032,17 +2094,17 @@
             "goType": "[]string",
             "yaml": "sniffing",
             "json": "sniffing",
-            "line": 378
+            "line": 380
           },
           {
             "name": "ForceDomain",
             "goType": "[]string",
             "yaml": "force-domain",
             "json": "force-domain",
-            "line": 379,
+            "line": 381,
             "referenceDefault": {
               "expression": "[]string{}",
-              "source": "config/config.go:593"
+              "source": "config/config.go:595"
             }
           },
           {
@@ -2050,24 +2112,24 @@
             "goType": "[]string",
             "yaml": "skip-src-address",
             "json": "skip-src-address",
-            "line": 380
+            "line": 382
           },
           {
             "name": "SkipDstAddress",
             "goType": "[]string",
             "yaml": "skip-dst-address",
             "json": "skip-dst-address",
-            "line": 381
+            "line": 383
           },
           {
             "name": "SkipDomain",
             "goType": "[]string",
             "yaml": "skip-domain",
             "json": "skip-domain",
-            "line": 382,
+            "line": 384,
             "referenceDefault": {
               "expression": "[]string{}",
-              "source": "config/config.go:594"
+              "source": "config/config.go:596"
             }
           },
           {
@@ -2075,10 +2137,10 @@
             "goType": "[]string",
             "yaml": "port-whitelist",
             "json": "port-whitelist",
-            "line": 383,
+            "line": 385,
             "referenceDefault": {
               "expression": "[]string{}",
-              "source": "config/config.go:595"
+              "source": "config/config.go:597"
             }
           },
           {
@@ -2086,10 +2148,10 @@
             "goType": "bool",
             "yaml": "force-dns-mapping",
             "json": "force-dns-mapping",
-            "line": 384,
+            "line": 386,
             "referenceDefault": {
               "expression": "true",
-              "source": "config/config.go:596"
+              "source": "config/config.go:598"
             }
           },
           {
@@ -2097,10 +2159,10 @@
             "goType": "bool",
             "yaml": "parse-pure-ip",
             "json": "parse-pure-ip",
-            "line": 385,
+            "line": 387,
             "referenceDefault": {
               "expression": "true",
-              "source": "config/config.go:597"
+              "source": "config/config.go:599"
             }
           },
           {
@@ -2108,10 +2170,10 @@
             "goType": "map[string]RawSniffingConfig",
             "yaml": "sniff",
             "json": "sniff",
-            "line": 387,
+            "line": 389,
             "referenceDefault": {
               "expression": "map[string]RawSniffingConfig{}",
-              "source": "config/config.go:592"
+              "source": "config/config.go:594"
             }
           }
         ]
@@ -2125,7 +2187,7 @@
       "name": "tls",
       "goName": "TLS",
       "goType": "RawTLS",
-      "source": "config/config.go:469",
+      "source": "config/config.go:471",
       "nested": {
         "struct": "RawTLS",
         "fields": [
@@ -2134,55 +2196,58 @@
             "goType": "string",
             "yaml": "certificate",
             "json": "certificate",
-            "line": 396
+            "line": 398
           },
           {
             "name": "PrivateKey",
             "goType": "string",
             "yaml": "private-key",
             "json": "private-key",
-            "line": 397
+            "line": 399
           },
           {
             "name": "ClientAuthType",
             "goType": "string",
             "yaml": "client-auth-type",
             "json": "client-auth-type",
-            "line": 398
+            "line": 400
           },
           {
             "name": "ClientAuthCert",
             "goType": "string",
             "yaml": "client-auth-cert",
             "json": "client-auth-cert",
-            "line": 399
+            "line": 401
           },
           {
             "name": "EchKey",
             "goType": "string",
             "yaml": "ech-key",
             "json": "ech-key",
-            "line": 400
+            "line": 402
           },
           {
             "name": "CustomTrustCert",
             "goType": "[]string",
             "yaml": "custom-certifactes",
             "json": "custom-certifactes",
-            "line": 401
+            "line": 403
           }
         ]
       },
       "rustMapping": {
         "status": "partial",
-        "reason": "Inline PEM entries in tls.custom-certifactes extend client trust. The Rust custom-cert input also accepts PEM files. tls.certificate and tls.private-key configure the controller identity. tls.client-auth-type supports request, require-any, verify-if-given and require-and-verify. tls.client-auth-cert accepts inline PEM or a safe profile path. The server-side ECH key is still unsupported."
+        "reason": "Inline PEM entries in tls.custom-certifactes extend client trust. The Rust custom-cert input also accepts PEM files. tls.certificate and tls.private-key configure the controller identity. tls.client-auth-type supports request, require-any, verify-if-given and require-and-verify. tls.client-auth-cert accepts inline PEM or a safe profile path. The server-side ECH key is still unsupported.",
+        "evidence": [
+          "tool/kernel-compat/t25-differential.mjs"
+        ]
       }
     },
     {
       "name": "clash-for-android",
       "goName": "ClashForAndroid",
       "goType": "RawClashForAndroid",
-      "source": "config/config.go:471",
+      "source": "config/config.go:473",
       "nested": {
         "struct": "RawClashForAndroid",
         "fields": [
@@ -2191,14 +2256,14 @@
             "goType": "bool",
             "yaml": "append-system-dns",
             "json": "append-system-dns",
-            "line": 260
+            "line": 262
           },
           {
             "name": "UiSubtitlePattern",
             "goType": "string",
             "yaml": "ui-subtitle-pattern",
             "json": "ui-subtitle-pattern",
-            "line": 261
+            "line": 263
           }
         ]
       },
@@ -3783,96 +3848,104 @@
           "source": "adapter/outbound/vless.go:116"
         },
         {
-          "name": "xhttp-opts.reuse-settings",
+          "name": "xhttp-opts.max-receive-buffer-per-stream",
           "source": "adapter/outbound/vless.go:117"
         },
         {
-          "name": "xhttp-opts.reuse-settings.max-concurrency",
-          "source": "adapter/outbound/vless.go:122"
-        },
-        {
-          "name": "xhttp-opts.reuse-settings.max-connections",
-          "source": "adapter/outbound/vless.go:123"
-        },
-        {
-          "name": "xhttp-opts.reuse-settings.c-max-reuse-times",
-          "source": "adapter/outbound/vless.go:124"
-        },
-        {
-          "name": "xhttp-opts.reuse-settings.h-max-request-times",
-          "source": "adapter/outbound/vless.go:125"
-        },
-        {
-          "name": "xhttp-opts.reuse-settings.h-max-reusable-secs",
-          "source": "adapter/outbound/vless.go:126"
-        },
-        {
-          "name": "xhttp-opts.reuse-settings.h-keep-alive-period",
-          "source": "adapter/outbound/vless.go:127"
-        },
-        {
-          "name": "xhttp-opts.download-settings",
+          "name": "xhttp-opts.reuse-settings",
           "source": "adapter/outbound/vless.go:118"
         },
         {
-          "name": "xhttp-opts.download-settings.path",
-          "source": "adapter/outbound/vless.go:132"
-        },
-        {
-          "name": "xhttp-opts.download-settings.host",
-          "source": "adapter/outbound/vless.go:133"
-        },
-        {
-          "name": "xhttp-opts.download-settings.headers",
-          "source": "adapter/outbound/vless.go:134"
-        },
-        {
-          "name": "xhttp-opts.download-settings.reuse-settings",
-          "source": "adapter/outbound/vless.go:135"
-        },
-        {
-          "name": "xhttp-opts.download-settings.reuse-settings.max-concurrency",
-          "source": "adapter/outbound/vless.go:122"
-        },
-        {
-          "name": "xhttp-opts.download-settings.reuse-settings.max-connections",
+          "name": "xhttp-opts.reuse-settings.max-concurrency",
           "source": "adapter/outbound/vless.go:123"
         },
         {
-          "name": "xhttp-opts.download-settings.reuse-settings.c-max-reuse-times",
+          "name": "xhttp-opts.reuse-settings.max-connections",
           "source": "adapter/outbound/vless.go:124"
         },
         {
-          "name": "xhttp-opts.download-settings.reuse-settings.h-max-request-times",
+          "name": "xhttp-opts.reuse-settings.c-max-reuse-times",
           "source": "adapter/outbound/vless.go:125"
         },
         {
-          "name": "xhttp-opts.download-settings.reuse-settings.h-max-reusable-secs",
+          "name": "xhttp-opts.reuse-settings.h-max-request-times",
           "source": "adapter/outbound/vless.go:126"
         },
         {
-          "name": "xhttp-opts.download-settings.reuse-settings.h-keep-alive-period",
+          "name": "xhttp-opts.reuse-settings.h-max-reusable-secs",
           "source": "adapter/outbound/vless.go:127"
         },
         {
-          "name": "xhttp-opts.download-settings.server",
+          "name": "xhttp-opts.reuse-settings.h-keep-alive-period",
+          "source": "adapter/outbound/vless.go:128"
+        },
+        {
+          "name": "xhttp-opts.download-settings",
+          "source": "adapter/outbound/vless.go:119"
+        },
+        {
+          "name": "xhttp-opts.download-settings.path",
+          "source": "adapter/outbound/vless.go:133"
+        },
+        {
+          "name": "xhttp-opts.download-settings.host",
+          "source": "adapter/outbound/vless.go:134"
+        },
+        {
+          "name": "xhttp-opts.download-settings.headers",
+          "source": "adapter/outbound/vless.go:135"
+        },
+        {
+          "name": "xhttp-opts.download-settings.reuse-settings",
+          "source": "adapter/outbound/vless.go:136"
+        },
+        {
+          "name": "xhttp-opts.download-settings.reuse-settings.max-concurrency",
+          "source": "adapter/outbound/vless.go:123"
+        },
+        {
+          "name": "xhttp-opts.download-settings.reuse-settings.max-connections",
+          "source": "adapter/outbound/vless.go:124"
+        },
+        {
+          "name": "xhttp-opts.download-settings.reuse-settings.c-max-reuse-times",
+          "source": "adapter/outbound/vless.go:125"
+        },
+        {
+          "name": "xhttp-opts.download-settings.reuse-settings.h-max-request-times",
+          "source": "adapter/outbound/vless.go:126"
+        },
+        {
+          "name": "xhttp-opts.download-settings.reuse-settings.h-max-reusable-secs",
+          "source": "adapter/outbound/vless.go:127"
+        },
+        {
+          "name": "xhttp-opts.download-settings.reuse-settings.h-keep-alive-period",
+          "source": "adapter/outbound/vless.go:128"
+        },
+        {
+          "name": "xhttp-opts.download-settings.max-receive-buffer-per-stream",
           "source": "adapter/outbound/vless.go:137"
         },
         {
-          "name": "xhttp-opts.download-settings.port",
-          "source": "adapter/outbound/vless.go:138"
-        },
-        {
-          "name": "xhttp-opts.download-settings.tls",
+          "name": "xhttp-opts.download-settings.server",
           "source": "adapter/outbound/vless.go:139"
         },
         {
-          "name": "xhttp-opts.download-settings.alpn",
+          "name": "xhttp-opts.download-settings.port",
           "source": "adapter/outbound/vless.go:140"
         },
         {
-          "name": "xhttp-opts.download-settings.ech-opts",
+          "name": "xhttp-opts.download-settings.tls",
           "source": "adapter/outbound/vless.go:141"
+        },
+        {
+          "name": "xhttp-opts.download-settings.alpn",
+          "source": "adapter/outbound/vless.go:142"
+        },
+        {
+          "name": "xhttp-opts.download-settings.ech-opts",
+          "source": "adapter/outbound/vless.go:143"
         },
         {
           "name": "xhttp-opts.download-settings.ech-opts.enable",
@@ -3888,7 +3961,7 @@
         },
         {
           "name": "xhttp-opts.download-settings.shadow-tls-opts",
-          "source": "adapter/outbound/vless.go:142"
+          "source": "adapter/outbound/vless.go:144"
         },
         {
           "name": "xhttp-opts.download-settings.shadow-tls-opts.password",
@@ -3900,7 +3973,7 @@
         },
         {
           "name": "xhttp-opts.download-settings.restls-opts",
-          "source": "adapter/outbound/vless.go:143"
+          "source": "adapter/outbound/vless.go:145"
         },
         {
           "name": "xhttp-opts.download-settings.restls-opts.password",
@@ -3916,7 +3989,7 @@
         },
         {
           "name": "xhttp-opts.download-settings.jls-opts",
-          "source": "adapter/outbound/vless.go:144"
+          "source": "adapter/outbound/vless.go:146"
         },
         {
           "name": "xhttp-opts.download-settings.jls-opts.username",
@@ -3928,7 +4001,7 @@
         },
         {
           "name": "xhttp-opts.download-settings.reality-opts",
-          "source": "adapter/outbound/vless.go:145"
+          "source": "adapter/outbound/vless.go:147"
         },
         {
           "name": "xhttp-opts.download-settings.reality-opts.public-key",
@@ -3944,31 +4017,31 @@
         },
         {
           "name": "xhttp-opts.download-settings.skip-cert-verify",
-          "source": "adapter/outbound/vless.go:146"
-        },
-        {
-          "name": "xhttp-opts.download-settings.name-cert-verify",
-          "source": "adapter/outbound/vless.go:147"
-        },
-        {
-          "name": "xhttp-opts.download-settings.fingerprint",
           "source": "adapter/outbound/vless.go:148"
         },
         {
-          "name": "xhttp-opts.download-settings.certificate",
+          "name": "xhttp-opts.download-settings.name-cert-verify",
           "source": "adapter/outbound/vless.go:149"
         },
         {
-          "name": "xhttp-opts.download-settings.private-key",
+          "name": "xhttp-opts.download-settings.fingerprint",
           "source": "adapter/outbound/vless.go:150"
         },
         {
-          "name": "xhttp-opts.download-settings.servername",
+          "name": "xhttp-opts.download-settings.certificate",
           "source": "adapter/outbound/vless.go:151"
         },
         {
-          "name": "xhttp-opts.download-settings.client-fingerprint",
+          "name": "xhttp-opts.download-settings.private-key",
           "source": "adapter/outbound/vless.go:152"
+        },
+        {
+          "name": "xhttp-opts.download-settings.servername",
+          "source": "adapter/outbound/vless.go:153"
+        },
+        {
+          "name": "xhttp-opts.download-settings.client-fingerprint",
+          "source": "adapter/outbound/vless.go:154"
         },
         {
           "name": "ws-headers",
@@ -4146,43 +4219,47 @@
         },
         {
           "name": "name",
-          "source": "adapter/outbound/snell.go:35"
-        },
-        {
-          "name": "server",
           "source": "adapter/outbound/snell.go:36"
         },
         {
-          "name": "port",
+          "name": "server",
           "source": "adapter/outbound/snell.go:37"
         },
         {
-          "name": "psk",
+          "name": "port",
           "source": "adapter/outbound/snell.go:38"
         },
         {
-          "name": "udp",
+          "name": "psk",
           "source": "adapter/outbound/snell.go:39"
         },
         {
-          "name": "version",
+          "name": "userkey",
           "source": "adapter/outbound/snell.go:40"
         },
         {
-          "name": "reuse",
+          "name": "udp",
           "source": "adapter/outbound/snell.go:41"
         },
         {
-          "name": "mode",
+          "name": "version",
           "source": "adapter/outbound/snell.go:42"
         },
         {
-          "name": "obfs-opts",
+          "name": "reuse",
           "source": "adapter/outbound/snell.go:43"
         },
         {
-          "name": "client-fingerprint",
+          "name": "mode",
           "source": "adapter/outbound/snell.go:44"
+        },
+        {
+          "name": "obfs-opts",
+          "source": "adapter/outbound/snell.go:45"
+        },
+        {
+          "name": "client-fingerprint",
+          "source": "adapter/outbound/snell.go:46"
         },
         {
           "name": "smux.enabled",
@@ -5433,7 +5510,7 @@
       ],
       "rustMapping": {
         "status": "partial",
-        "reason": "The WireGuard transport (Noise IK, cookie reply, pre-shared key, transport keys, padding, replay window, initiator rekey, keepalive) and TCP/UDP through the shared smoltcp userspace stack (src/outbound/l3/) are implemented. Peers are lazy: connect_carrier only resolves endpoints and binds sockets, each peer handshakes on first use, and a failed peer drops only its own packets; dial() selects the peer by allowed-ips and calls ensure_peer without fallback. Verified against the locked metacubex/wireguard-go device: ICMP/UDP/TCP echo, one live peer with one dead endpoint, and two live peers by longest prefix. TCP admission waits for a slot (max 64 waiters) instead of failing at 16; sockets have a 60 s timeout and 30 s keepalive; the strong stack registry caps active stacks at 64 and reaps idle stacks. AmneziaWG, an explicit ip-stack mode, the stack resolver and endpoint refresh are rejected by name.",
+        "reason": "The WireGuard transport (Noise IK, cookie reply, pre-shared key, transport keys, padding, replay window, initiator rekey, keepalive) and TCP/UDP through the shared smoltcp userspace stack (src/outbound/l3/) are implemented. Peers are lazy: connect_carrier only resolves endpoints and binds sockets, each peer handshakes on first use, and a failed peer drops only its own packets; dial() selects the peer by allowed-ips and calls ensure_peer without fallback. Verified against the locked metacubex/wireguard-go device: ICMP/UDP/TCP echo, one live peer with one dead endpoint, and two live peers by longest prefix. TCP admission waits for a slot (max 64 waiters) instead of failing at 16; sockets have a 60 s timeout and 30 s keepalive; the strong stack registry caps active stacks at 64 and reaps idle stacks. AmneziaWG, an explicit ip-stack mode, the stack resolver and endpoint refresh are rejected by name. BasicOption tfo/mptcp/interface-name/routing-mark/ip-version now load: the carrier applies interface/routing to its UDP socket and ip-version to endpoint/target resolution; tfo/mptcp are TCP-only no-ops on this UDP carrier (pinned semantics). ip-stack.mode (auto/mips/gvisor/mixed) and congestion-controller names load; all run the in-tree smoltcp stack, since the pinned mips/gVisor device implementations are not linked.",
         "options": [
           "private-key",
           "ip",
@@ -5983,48 +6060,64 @@
           "source": "adapter/outbound/gost_relay.go:25"
         },
         {
-          "name": "tls",
+          "name": "ws",
           "source": "adapter/outbound/gost_relay.go:26"
         },
         {
-          "name": "mux",
+          "name": "ws-opts",
           "source": "adapter/outbound/gost_relay.go:27"
         },
         {
-          "name": "sni",
+          "name": "ws-opts.path",
+          "source": "adapter/outbound/gost_relay.go:42"
+        },
+        {
+          "name": "ws-opts.headers",
+          "source": "adapter/outbound/gost_relay.go:43"
+        },
+        {
+          "name": "tls",
           "source": "adapter/outbound/gost_relay.go:28"
         },
         {
-          "name": "username",
+          "name": "mux",
           "source": "adapter/outbound/gost_relay.go:29"
         },
         {
-          "name": "password",
+          "name": "sni",
           "source": "adapter/outbound/gost_relay.go:30"
         },
         {
-          "name": "skip-cert-verify",
+          "name": "username",
           "source": "adapter/outbound/gost_relay.go:31"
         },
         {
-          "name": "name-cert-verify",
+          "name": "password",
           "source": "adapter/outbound/gost_relay.go:32"
         },
         {
-          "name": "fingerprint",
+          "name": "skip-cert-verify",
           "source": "adapter/outbound/gost_relay.go:33"
         },
         {
-          "name": "certificate",
+          "name": "name-cert-verify",
           "source": "adapter/outbound/gost_relay.go:34"
         },
         {
-          "name": "private-key",
+          "name": "fingerprint",
           "source": "adapter/outbound/gost_relay.go:35"
         },
         {
-          "name": "client-fingerprint",
+          "name": "certificate",
           "source": "adapter/outbound/gost_relay.go:36"
+        },
+        {
+          "name": "private-key",
+          "source": "adapter/outbound/gost_relay.go:37"
+        },
+        {
+          "name": "client-fingerprint",
+          "source": "adapter/outbound/gost_relay.go:38"
         },
         {
           "name": "smux.enabled",
@@ -6137,7 +6230,7 @@
         },
         {
           "name": "name",
-          "source": "adapter/outbound/direct.go:20"
+          "source": "adapter/outbound/direct.go:22"
         },
         {
           "name": "smux.enabled",
@@ -6463,6 +6556,9 @@
         "options": [
           "target-rematch-name",
           "target-sub-rule"
+        ],
+        "evidence": [
+          "tool/kernel-compat/t24-differential.mjs"
         ]
       }
     },
@@ -7877,7 +7973,7 @@
       ],
       "rustMapping": {
         "status": "partial",
-        "reason": "The control channel (UDP and TCP framing, hard reset, reliable ACKs, TLS 1.2/1.3 client authentication, key-method 2) and the AEAD data channel are implemented in src/outbound/openvpn.rs. TCP/UDP run through the shared smoltcp userspace stack (src/outbound/l3/) with the local address from PUSH_REPLY (multi-segment push-continuation follows the pinned wire format (2=intermediate, 1/absent=final)). Real payload delivery is verified end-to-end against a routable Docker peer (Ubuntu OpenVPN --dev tun0, 10.8.0.1/24): connect_stack assigned 10.8.0.2, TCP echo on 10.8.0.1:7777 and UDP echo on 10.8.0.1:7778 both matched. OpenVPN 2.7.9 --dev null cases still verify control/TLS/key-method/PUSH_REPLY and AEAD keepalives. PUSH_REPLY also parses routes, dns/dhcp-option DNS, redirect-gateway, block-outside-dns, block-ipv6, push-continuation, auth-token (recognized) and ping/ping-restart; the data path sends keepalives on ping, fails on ping-restart silence, drops replayed/out-of-window packets, starts packet-id at 1 and buffers TCP length prefixes. tls-auth/tls-crypt, compression, CBC data ciphers and an explicit mips/gVisor ip-stack are rejected by name.",
+        "reason": "The control channel (UDP and TCP framing, hard reset, reliable ACKs, TLS 1.2/1.3 client authentication, key-method 2) and the AEAD data channel are implemented in src/outbound/openvpn.rs. TCP/UDP run through the shared smoltcp userspace stack (src/outbound/l3/) with the local address from PUSH_REPLY (multi-segment push-continuation follows the pinned wire format (2=intermediate, 1/absent=final)). Real payload delivery is verified end-to-end against a routable Docker peer (Ubuntu OpenVPN --dev tun0, 10.8.0.1/24): connect_stack assigned 10.8.0.2, TCP echo on 10.8.0.1:7777 and UDP echo on 10.8.0.1:7778 both matched. OpenVPN 2.7.9 --dev null cases still verify control/TLS/key-method/PUSH_REPLY and AEAD keepalives. PUSH_REPLY also parses routes, dns/dhcp-option DNS, redirect-gateway, block-outside-dns, block-ipv6, push-continuation, auth-token (recognized) and ping/ping-restart; the data path sends keepalives on ping, fails on ping-restart silence, drops replayed/out-of-window packets, starts packet-id at 1 and buffers TCP length prefixes. tls-auth/tls-crypt, compression, CBC data ciphers and an explicit mips/gVisor ip-stack are rejected by name. BasicOption tfo/mptcp/interface-name/routing-mark/ip-version now load: the blocking control-channel socket applies interface/routing/ip-version (tfo/mptcp for proto tcp) through the shared dialer helpers. ip-stack.mode (auto/mips/gvisor/mixed) and congestion-controller names load; all run the in-tree smoltcp stack, since the pinned mips/gVisor device implementations are not linked.",
         "options": [
           "server",
           "port",
@@ -7919,7 +8015,10 @@
           "renegotiation (reneg-sec)"
         ],
         "notes": "`ca` is an inline PEM and is required; the server chain is verified against it without a hostname check (matching the pinned client). `cert`/`key` are inline PEM and optional. Data ciphers: AES-128-GCM, AES-256-GCM and CHACHA20-POLY1305. The data-channel actor is one dedicated OS thread; control handshake and stack handoff happen outside the registry lock. `ping`/`ping-restart` are enforced from pushed/config values; multi-segment PUSH_REPLY is accumulated (up to 8 segments). `tran-window`, `handshake-timeout` and renegotiation are accepted/recorded but not enforced, as listed in notImplemented. The Docker payload test is default-skipped (KC_OPENVPN_DOCKER=1) and removes its container/certs on success or panic.",
-        "license": "No OpenVPN crate; no OpenVPN/Mihomo source vendored, linked, or copied line-by-line. The GPL-2.0 OpenVPN binary is a test peer only. The pinned transport/openvpn (GPL-3.0) was read for functional wire facts; this is not a certified clean-room. Audit and limits: the local verification report"
+        "license": "No OpenVPN crate; no OpenVPN/Mihomo source vendored, linked, or copied line-by-line. The GPL-2.0 OpenVPN binary is a test peer only. The pinned transport/openvpn (GPL-3.0) was read for functional wire facts; this is not a certified clean-room. Audit and limits: the local verification report",
+        "evidence": [
+          "tool/kernel-compat/peers/openvpn-docker/Dockerfile"
+        ]
       }
     },
     {
@@ -12280,7 +12379,10 @@
       "source": "rules/parser.go:24",
       "rustMapping": {
         "status": "partial",
-        "reason": "Case-insensitive matching supports lookaround, backreferences and comma quantifiers in profile and classical provider rules. Ordinary regexes use the linear-time matcher. Advanced matches have a backtracking limit. The pinned regexp2 accepts additional constructs such as balancing groups."
+        "reason": "Case-insensitive matching supports lookaround, backreferences and comma quantifiers in profile and classical provider rules. Ordinary regexes use the linear-time matcher. Advanced matches have a backtracking limit. The pinned regexp2 accepts additional constructs such as balancing groups.",
+        "evidence": [
+          "tool/kernel-compat/t24-differential.mjs"
+        ]
       }
     },
     {
@@ -12385,7 +12487,10 @@
       "type": "DSCP",
       "source": "rules/parser.go:56",
       "rustMapping": {
-        "status": "implemented"
+        "status": "implemented",
+        "evidence": [
+          "tool/kernel-compat/t24-differential.mjs"
+        ]
       }
     },
     {
@@ -12393,7 +12498,11 @@
       "source": "rules/parser.go:58",
       "rustMapping": {
         "status": "partial",
-        "reason": "Linux, Windows and macOS resolve the executable name. The Android VPN host can resolve a unique package. iOS lacks process lookup."
+        "reason": "Linux, Windows and macOS resolve the executable name. The Android VPN host can resolve a unique package. iOS lacks process lookup.",
+        "evidence": [
+          "tool/kernel-compat/t24-differential.mjs",
+          "tool/kernel-compat/linux-process-tun.py"
+        ]
       }
     },
     {
@@ -12401,7 +12510,10 @@
       "source": "rules/parser.go:60",
       "rustMapping": {
         "status": "partial",
-        "reason": "Linux, Windows and macOS resolve executable paths. Android supplies a package and UID. iOS lacks process lookup."
+        "reason": "Linux, Windows and macOS resolve executable paths. Android supplies a package and UID. iOS lacks process lookup.",
+        "evidence": [
+          "tool/kernel-compat/process-mode.py"
+        ]
       }
     },
     {
@@ -12409,7 +12521,10 @@
       "source": "rules/parser.go:62",
       "rustMapping": {
         "status": "partial",
-        "reason": "Desktop executable names and Android package names can be matched with case-insensitive regexes, including lookaround and backreferences. Advanced matching is bounded and iOS lacks process lookup."
+        "reason": "Desktop executable names and Android package names can be matched with case-insensitive regexes, including lookaround and backreferences. Advanced matching is bounded and iOS lacks process lookup.",
+        "evidence": [
+          "tool/kernel-compat/process-mode.py"
+        ]
       }
     },
     {
@@ -12417,7 +12532,10 @@
       "source": "rules/parser.go:64",
       "rustMapping": {
         "status": "partial",
-        "reason": "Linux, Windows and macOS supply executable paths for case-insensitive regexes, including lookaround and backreferences. Advanced matching is bounded. Android and iOS lack native executable paths."
+        "reason": "Linux, Windows and macOS supply executable paths for case-insensitive regexes, including lookaround and backreferences. Advanced matching is bounded. Android and iOS lack native executable paths.",
+        "evidence": [
+          "tool/kernel-compat/process-mode.py"
+        ]
       }
     },
     {
@@ -12448,7 +12566,10 @@
       "source": "rules/parser.go:72",
       "rustMapping": {
         "status": "partial",
-        "reason": "Linux reads the UID of verified socket owners. Android 10+ VpnService supplies the flow UID. Zero does not match. Unsupported platforms reject UID rules at load time, as in Mihomo."
+        "reason": "Linux reads the UID of verified socket owners. Android 10+ VpnService supplies the flow UID. Zero does not match. Unsupported platforms reject UID rules at load time, as in Mihomo.",
+        "evidence": [
+          "tool/kernel-compat/linux-process-udp.py"
+        ]
       }
     },
     {
@@ -12463,7 +12584,10 @@
       "source": "rules/parser.go:76",
       "rustMapping": {
         "status": "partial",
-        "reason": "Authenticated TCP HTTP and SOCKS5 users are available to the matcher and connection API. Unverified HTTP credentials do not supply metadata."
+        "reason": "Authenticated TCP HTTP and SOCKS5 users are available to the matcher and connection API. Unverified HTTP credentials do not supply metadata.",
+        "evidence": [
+          "tool/kernel-compat/t24-differential.mjs"
+        ]
       }
     },
     {
@@ -12471,7 +12595,10 @@
       "source": "rules/parser.go:78",
       "rustMapping": {
         "status": "partial",
-        "reason": "Matches the default mixed and TUN names and configured listener names. The legacy HTTP and SOCKS ports share the primary mixed listener."
+        "reason": "Matches the default mixed and TUN names and configured listener names. The legacy HTTP and SOCKS ports share the primary mixed listener.",
+        "evidence": [
+          "tool/kernel-compat/t24-differential.mjs"
+        ]
       }
     },
     {
@@ -13244,49 +13371,49 @@
       "kind": "config-field",
       "name": "tunnels",
       "goType": "[]LC.Tunnel",
-      "source": "config/config.go:437",
+      "source": "config/config.go:439",
       "reason": "free-form shape; keys are defined by another parser and are indexed there"
     },
     {
       "kind": "config-field",
       "name": "proxy-providers",
       "goType": "map[string]map[string]any",
-      "source": "config/config.go:452",
+      "source": "config/config.go:454",
       "reason": "free-form shape; keys are defined by another parser and are indexed there"
     },
     {
       "kind": "config-field",
       "name": "rule-providers",
       "goType": "map[string]map[string]any",
-      "source": "config/config.go:453",
+      "source": "config/config.go:455",
       "reason": "free-form shape; keys are defined by another parser and are indexed there"
     },
     {
       "kind": "config-field",
       "name": "proxies",
       "goType": "[]map[string]any",
-      "source": "config/config.go:454",
+      "source": "config/config.go:456",
       "reason": "free-form shape; keys are defined by another parser and are indexed there"
     },
     {
       "kind": "config-field",
       "name": "proxy-groups",
       "goType": "[]map[string]any",
-      "source": "config/config.go:455",
+      "source": "config/config.go:457",
       "reason": "free-form shape; keys are defined by another parser and are indexed there"
     },
     {
       "kind": "config-field",
       "name": "listeners",
       "goType": "[]map[string]any",
-      "source": "config/config.go:458",
+      "source": "config/config.go:460",
       "reason": "free-form shape; keys are defined by another parser and are indexed there"
     },
     {
       "kind": "config-field",
       "name": "hosts",
       "goType": "map[string]any",
-      "source": "config/config.go:459",
+      "source": "config/config.go:461",
       "reason": "free-form shape; keys are defined by another parser and are indexed there"
     },
     {

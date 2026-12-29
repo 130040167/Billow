@@ -23,12 +23,18 @@
 //! dialer, including stream-framed protocols such as AnyTLS. Stream-framed
 //! exits use the chain's TCP dialer to reach their server.
 
+mod framed;
+mod xudp;
+
 use std::future::{poll_fn, Future};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use bytes::{Buf, BytesMut};
+use framed::Format;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::UdpSocket;
 
@@ -39,6 +45,58 @@ use crate::proxies::{Protocol, Proxy, ShadowsocksCipher, ShadowsocksOutbound, Tr
 
 /// Upper bound for one UDP datagram (the IPv4/IPv6 payload limit).
 pub const MAX_DATAGRAM: usize = 65_535;
+
+/// Alternate the first poll when both sides of an association stay busy.
+/// A single-direction transfer never needs to yield or wait for the other
+/// side. Control, retirement and timeout events are handled by the caller.
+#[derive(Default)]
+pub(crate) struct DatagramTurns {
+    reply_first: bool,
+}
+
+pub(crate) enum DatagramEvent<U, D> {
+    Upload(U),
+    Reply(D),
+}
+
+impl DatagramTurns {
+    pub(crate) async fn next<U: Future, D: Future>(
+        &mut self,
+        upload: U,
+        reply: D,
+    ) -> DatagramEvent<U::Output, D::Output> {
+        use DatagramEvent::{Reply, Upload};
+        use std::task::Poll;
+
+        let mut upload = std::pin::pin!(upload);
+        let mut reply = std::pin::pin!(reply);
+        let event = poll_fn(|cx| {
+            if self.reply_first {
+                if let Poll::Ready(value) = reply.as_mut().poll(cx) {
+                    return Poll::Ready(Reply(value));
+                }
+                upload.as_mut().poll(cx).map(Upload)
+            } else {
+                if let Poll::Ready(value) = upload.as_mut().poll(cx) {
+                    return Poll::Ready(Upload(value));
+                }
+                reply.as_mut().poll(cx).map(Reply)
+            }
+        })
+        .await;
+        self.reply_first = matches!(event, Upload(_));
+        event
+    }
+}
+
+/// Lend a full datagram buffer for one poll. A pending read may not keep
+/// references to the scratch or leave partial frame data there.
+pub(crate) fn with_udp_read_buffer<T>(read: impl FnOnce(&mut [u8]) -> T) -> T {
+    thread_local! {
+        static BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; MAX_DATAGRAM]);
+    }
+    BUFFER.with_borrow_mut(|scratch| read(scratch))
+}
 
 /// One SOCKS5 UDP request: the destination and where its payload starts.
 pub struct Datagram {
@@ -91,11 +149,24 @@ pub fn address_header(target: &Target) -> Vec<u8> {
     SocksAddr::encode(target)
 }
 
+fn check_host(target: &Target) -> io::Result<()> {
+    if target.host.is_empty() || target.host.len() > usize::from(u8::MAX) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid UDP hostname length"));
+    }
+    Ok(())
+}
+
 /// The full SOCKS5 UDP reply header: `RSV(2) FRAG(1)` then the source address.
 pub fn reply_header(target: &Target) -> Vec<u8> {
-    let mut header = vec![0u8, 0u8, 0u8];
-    header.extend_from_slice(&address_header(target));
-    header
+    socks_packet(target, &[])
+}
+
+pub(crate) fn socks_packet(target: &Target, payload: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(3 + target.host.len() + 20 + payload.len());
+    packet.extend_from_slice(&[0, 0, 0]);
+    SocksAddr::append(&mut packet, target);
+    packet.extend_from_slice(payload);
+    packet
 }
 
 /// Parse a SOCKS5 address at `bytes[offset..]`; returns the target and the
@@ -167,16 +238,19 @@ fn dial_to_io(error: DialError) -> io::Error {
     }
 }
 
-/// Resolve a UDP destination: names use the system resolver (there is no
-/// in-kernel DNS before T5), literals are used as they are.
+/// A standalone packet-addr writer may receive a name. The mixed and TUN
+/// paths resolve it through the session first and pass a literal here.
 pub async fn resolve(target: &Target) -> io::Result<SocketAddr> {
     if let Ok(ip) = target.host.parse::<IpAddr>() {
         return Ok(SocketAddr::new(ip, target.port));
     }
-    let mut addrs = tokio::net::lookup_host((target.host.as_str(), target.port)).await?;
+    let addrs = tokio::net::lookup_host((target.host.as_str(), target.port)).await?;
+    prefer_ipv4(addrs)
+}
+
+fn prefer_ipv4(addrs: impl Iterator<Item = SocketAddr>) -> io::Result<SocketAddr> {
     addrs
-        .find(|addr| addr.is_ipv4())
-        .or_else(|| addrs.next())
+        .min_by_key(SocketAddr::is_ipv6)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "destination resolved to no address"))
 }
 
@@ -226,7 +300,7 @@ enum PacketSocket {
 
 impl PacketTransport {
     /// A pending read leaves no partial datagram in the caller's buffer, so
-    /// the TUN can lend per-thread scratch for a single poll instead of
+    /// the relay can lend per-thread scratch for a single poll instead of
     /// keeping a full-size buffer per association. A direct socket keeps its
     /// waker on the socket. A stream relay queues whole replies in a channel
     /// and copies one into the buffer only after it is ready.
@@ -282,10 +356,10 @@ impl PacketTransport {
         }))
     }
 
-    async fn direct(server: SocketAddr) -> Result<Self, DialError> {
+    pub(super) async fn direct(server: SocketAddr) -> Result<Self, DialError> {
         let options = super::current_dialer().unwrap_or_default();
-        let socket = super::peer_udp_socket(server, &options)
-            .and_then(UdpSocket::from_std)
+        let socket = super::bind_peer_udp(server, &options)
+            .await
             .map_err(|source| DialError::Connect {
                 addr: server.to_string(),
                 source,
@@ -745,7 +819,7 @@ impl SsUdp {
 /// own), exactly like `transport/sudoku/uot.go`.
 pub struct SudokuUdp {
     stream: BoxStream,
-    read_buf: Vec<u8>,
+    read_buf: BytesMut,
 }
 
 impl SudokuUdp {
@@ -761,7 +835,7 @@ impl SudokuUdp {
                 super::sudoku::connect(option, super::sudoku::Handshake::StartUot, None).await?;
             return Ok(Self {
                 stream,
-                read_buf: Vec::new(),
+                read_buf: BytesMut::new(),
             });
         }
         let stream = server_stream(&option.server, option.port, via, timeout, tls).await?;
@@ -775,7 +849,7 @@ impl SudokuUdp {
         .await?;
         Ok(SudokuUdp {
             stream,
-            read_buf: Vec::new(),
+            read_buf: BytesMut::new(),
         })
     }
 
@@ -786,67 +860,24 @@ impl SudokuUdp {
                 "sudoku UDP payload exceeds the u16 frame length",
             ));
         }
-        let address = address_header(target);
-        let mut frame = Vec::with_capacity(4 + address.len() + payload.len());
-        frame.extend_from_slice(&(address.len() as u16).to_be_bytes());
+        check_host(target)?;
+        let mut frame = Vec::with_capacity(4 + target.host.len() + 20 + payload.len());
+        frame.extend_from_slice(&[0, 0]);
         frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-        frame.extend_from_slice(&address);
+        SocksAddr::append(&mut frame, target);
+        let address_len = (frame.len() - 4) as u16;
+        frame[..2].copy_from_slice(&address_len.to_be_bytes());
         frame.extend_from_slice(payload);
         self.stream.write_all(&frame).await?;
         self.stream.flush().await
     }
 
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
-        loop {
-            if self.read_buf.len() >= 4 {
-                let address_len =
-                    u16::from_be_bytes([self.read_buf[0], self.read_buf[1]]) as usize;
-                let payload_len =
-                    u16::from_be_bytes([self.read_buf[2], self.read_buf[3]]) as usize;
-                if address_len == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "sudoku UoT frame has a zero address length",
-                    ));
-                }
-                if self.read_buf.len() >= 4 + address_len + payload_len {
-                    let address = &self.read_buf[4..4 + address_len];
-                    let Some((target, used)) = parse_address(address, 0) else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "sudoku UoT frame has an undecodable address",
-                        ));
-                    };
-                    // The pinned reader tolerates address padding past the
-                    // encoded form (it only decodes the first MaxAddrLen).
-                    let start = 4 + address_len;
-                    let payload = &self.read_buf[start..start + payload_len];
-                    if payload.len() > buffer.len() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "sudoku UDP payload exceeds the receive buffer",
-                        ));
-                    }
-                    let _ = used;
-                    buffer[..payload.len()].copy_from_slice(payload);
-                    let read = payload.len();
-                    self.read_buf.drain(..start + payload_len);
-                    return Ok(Some((target, read)));
-                }
-            }
-            let mut chunk = [0u8; 4096];
-            let read = self.stream.read(&mut chunk).await?;
-            if read == 0 {
-                return Ok(None);
-            }
-            self.read_buf.extend_from_slice(&chunk[..read]);
-            if self.read_buf.len() > 4 * MAX_DATAGRAM {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "sudoku UoT frame buffer exceeded",
-                ));
-            }
-        }
+        Format::Sudoku.recv(&mut self.stream, &mut self.read_buf, buffer).await
+    }
+
+    pub(crate) async fn recv_vec(&mut self, buffer: &mut Vec<u8>) -> io::Result<Option<(Target, usize)>> {
+        Format::Sudoku.recv(&mut self.stream, &mut self.read_buf, buffer).await
     }
 }
 
@@ -862,6 +893,10 @@ pub struct SsrUdp {
 }
 
 impl SsrUdp {
+    pub(crate) fn shares_read_scratch(&self) -> bool {
+        self.transport.reads_whole_datagrams()
+    }
+
     pub async fn connect(
         option: &crate::proxies::SsrOutbound,
         via: &[&crate::proxies::Proxy],
@@ -923,8 +958,8 @@ impl SsrUdp {
 /// `addr | length(2) | CRLF | payload` in both directions.
 pub struct TrojanUdp {
     stream: BoxStream,
-    read_buf: Vec<u8>,
-    read_pos: usize,
+    read_buf: BytesMut,
+    frame: Vec<u8>,
 }
 
 impl TrojanUdp {
@@ -948,59 +983,33 @@ impl TrojanUdp {
         };
         Ok(TrojanUdp {
             stream,
-            read_buf: Vec::new(),
-            read_pos: 0,
+            read_buf: BytesMut::new(),
+            frame: Vec::new(),
         })
     }
 
     pub async fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
-        let mut frame = address_header(target);
-        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        check_host(target)?;
+        let length = u16::try_from(payload.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "Trojan UDP datagram too long")
+        })?;
+        let frame = &mut self.frame;
+        frame.clear();
+        frame.reserve(target.host.len() + 24 + payload.len());
+        SocksAddr::append(frame, target);
+        frame.extend_from_slice(&length.to_be_bytes());
         frame.extend_from_slice(b"\r\n");
         frame.extend_from_slice(payload);
-        self.stream.write_all(&frame).await?;
+        self.stream.write_all(frame).await?;
         self.stream.flush().await
     }
 
-    /// Read one reply frame (skipping partial reads with the retained buffer).
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
-        loop {
-            if let Some((target, header)) = parse_address(&self.read_buf, self.read_pos) {
-                let after_addr = self.read_pos + header;
-                if self.read_buf.len() >= after_addr + 4 {
-                    let length =
-                        u16::from_be_bytes([self.read_buf[after_addr], self.read_buf[after_addr + 1]])
-                            as usize;
-                    if length > MAX_DATAGRAM - 2 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "trojan UDP frame length out of range",
-                        ));
-                    }
-                    let start = after_addr + 4;
-                    if self.read_buf.len() >= start + length {
-                        let payload = &self.read_buf[start..start + length];
-                        let len = payload.len();
-                        buffer[..len].copy_from_slice(payload);
-                        self.read_buf.drain(..start + length);
-                        self.read_pos = 0;
-                        return Ok(Some((target, len)));
-                    }
-                }
-            }
-            let mut chunk = [0u8; 4096];
-            let read = self.stream.read(&mut chunk).await?;
-            if read == 0 {
-                return Ok(None);
-            }
-            self.read_buf.extend_from_slice(&chunk[..read]);
-            if self.read_buf.len() > 4 * MAX_DATAGRAM {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "trojan UDP frame buffer exceeded",
-                ));
-            }
-        }
+        Format::Trojan.recv(&mut self.stream, &mut self.read_buf, buffer).await
+    }
+
+    pub(crate) async fn recv_vec(&mut self, buffer: &mut Vec<u8>) -> io::Result<Option<(Target, usize)>> {
+        Format::Trojan.recv(&mut self.stream, &mut self.read_buf, buffer).await
     }
 }
 
@@ -1034,15 +1043,19 @@ pub struct VlessUdp(VlessUdpReader, VlessUdpWriter);
 pub(crate) struct VlessUdpWriter {
     stream: tokio::io::WriteHalf<BoxStream>,
     mode: VlessUdpMode,
-    first: bool,
+    bound: Arc<OnceLock<Target>>,
     frame: Vec<u8>,
 }
 
 pub(crate) struct VlessUdpReader {
     stream: tokio::io::ReadHalf<BoxStream>,
-    mode: VlessUdpMode,
-    bound: Option<Target>,
-    extra: Vec<u8>,
+    frames: VlessFrames,
+    bound: Arc<OnceLock<Target>>,
+}
+
+enum VlessFrames {
+    Xudp(xudp::Reader),
+    PacketAddr(BytesMut),
 }
 
 #[derive(Clone, Copy)]
@@ -1059,6 +1072,12 @@ impl VlessUdp {
         tls: &ClientTls,
     ) -> Result<VlessUdp, DialError> {
         debug_assert!(option.udp);
+        let (mode, command, target) = if option.xudp {
+            (VlessUdpMode::Xudp, super::vless::CMD_MUX, None)
+        } else {
+            let target = Target { host: PACKETADDR_MAGIC.into(), port: 443 };
+            (VlessUdpMode::PacketAddr, super::vless::CMD_UDP, Some(target))
+        };
         let vision = option.flow.as_deref() == Some(super::vless::VISION_FLOW);
         if matches!(option.network, crate::proxies::VlessNetwork::Tcp)
             && (vision || option.reality.is_some())
@@ -1067,33 +1086,9 @@ impl VlessUdp {
             if vision && !option.xudp {
                 return Err(handshake("vless vision UDP", io::Error::new(io::ErrorKind::Unsupported, "Vision UDP requires XUDP")));
             }
-            let (mode, command, target) = if option.xudp {
-                (VlessUdpMode::Xudp, super::vless::CMD_MUX, None)
-            } else {
-                (VlessUdpMode::PacketAddr, super::vless::CMD_UDP, Some(Target { host: PACKETADDR_MAGIC.into(), port: 443 }))
-            };
             let stream = super::vless::protected_client(stream, option, target.as_ref(), command, tls).await?;
-            let (read, write) = tokio::io::split(stream);
-            return Ok(VlessUdp(
-                VlessUdpReader {
-                    stream: read,
-                    mode,
-                    bound: None,
-                    extra: Vec::new(),
-                },
-                VlessUdpWriter {
-                    stream: write,
-                    mode,
-                    first: true,
-                    frame: Vec::new(),
-                },
-            ));
+            return Ok(Self::from_stream(stream, mode));
         }
-        let (mode, command, target) = if option.xudp {
-            (VlessUdpMode::Xudp, super::vless::CMD_MUX, None)
-        } else {
-            (VlessUdpMode::PacketAddr, super::vless::CMD_UDP, Some(Target { host: PACKETADDR_MAGIC.into(), port: 443 }))
-        };
         let header = super::vless::request_header_command(&option.uuid, target.as_ref(), command);
         let stream = if let crate::proxies::VlessNetwork::Grpc(settings) = &option.network {
             let (stream, _, _) = super::vless::dial_grpc(option, settings, via.get(1..).unwrap_or_default(), timeout, tls, &header).await?;
@@ -1107,21 +1102,25 @@ impl VlessUdp {
             let stream = server_stream(&option.server, option.port, via, timeout, tls).await?;
             super::vless::open_transport(stream, option, tls, &header).await?
         };
-        let (read, write) = tokio::io::split(super::vless::strip_response(stream));
-        Ok(VlessUdp(
+        Ok(Self::from_stream(super::vless::strip_response(stream), mode))
+    }
+
+    fn from_stream(stream: BoxStream, mode: VlessUdpMode) -> Self {
+        let (read, write) = tokio::io::split(stream);
+        // Replies without an address refer to the original destination even
+        // if a different destination answered first.
+        let bound = Arc::new(OnceLock::new());
+        Self(
             VlessUdpReader {
                 stream: read,
-                mode,
-                bound: None,
-                extra: Vec::new(),
+                bound: bound.clone(),
+                frames: match mode {
+                    VlessUdpMode::Xudp => VlessFrames::Xudp(xudp::Reader::default()),
+                    VlessUdpMode::PacketAddr => VlessFrames::PacketAddr(BytesMut::new()),
+                },
             },
-            VlessUdpWriter {
-                stream: write,
-                mode,
-                first: true,
-                frame: Vec::new(),
-            },
-        ))
+            VlessUdpWriter { stream: write, mode, bound, frame: Vec::new() },
+        )
     }
 
     pub(crate) fn into_halves(self) -> (VlessUdpReader, VlessUdpWriter) {
@@ -1140,35 +1139,25 @@ impl VlessUdp {
 impl VlessUdpWriter {
     pub(crate) async fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
         let frame = &mut self.frame;
-        frame.clear();
         match self.mode {
             VlessUdpMode::Xudp => {
-                let addr = vmess_address(target);
-                frame.extend_from_slice(&((5 + addr.len()) as u16).to_be_bytes());
-                frame.extend_from_slice(&1u16.to_be_bytes());
-                frame.push(if self.first { 1 } else { 2 }); // new | keep
-                frame.push(1); // option data
-                frame.push(2); // network UDP
-                frame.extend_from_slice(&addr);
-                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-                frame.extend_from_slice(payload);
-                self.first = false;
+                let first = self.bound.get().is_none();
+                xudp::encode(frame, first, target, payload)?;
+                if first {
+                    let _ = self.bound.set(target.clone());
+                }
                 self.stream.write_all(frame).await?;
                 self.stream.flush().await
             }
             VlessUdpMode::PacketAddr => {
-                // Packet-addr carries only IP destinations; resolve a name the
-                // way the pinned `ResolveUDP` does before framing.
-                let addr = match resolve(target).await {
-                    Ok(addr) => addr,
-                    Err(error) => return Err(error),
-                };
-                let addr = packet_addr_bytes(addr.ip(), addr.port());
-                let length = u16::try_from(addr.len() + payload.len()).map_err(|_| {
+                let addr = resolve(target).await?;
+                frame.clear();
+                frame.extend_from_slice(&[0, 0]);
+                push_packet_address(frame, addr);
+                let length = u16::try_from(frame.len() - 2 + payload.len()).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidInput, "VLESS packet-addr datagram too long")
                 })?;
-                frame.extend_from_slice(&length.to_be_bytes());
-                frame.extend_from_slice(&addr);
+                frame[..2].copy_from_slice(&length.to_be_bytes());
                 frame.extend_from_slice(payload);
                 self.stream.write_all(frame).await?;
                 self.stream.flush().await
@@ -1177,26 +1166,86 @@ impl VlessUdpWriter {
     }
 }
 
-/// Length-framed transports know the size before reading the payload. Fixed
-/// buffers serve the public receive API; flow workers grow scratch on demand.
-trait DatagramBuffer {
-    fn space(&mut self, length: usize) -> io::Result<&mut [u8]>;
+/// Public receive calls use fixed slices. Relay workers can also take
+/// ownership of an already decoded record and pass it straight to a queue.
+pub(crate) trait DatagramBuffer {
+    /// Only raw socket reads need space for a full datagram before polling.
+    fn socket_buffer(&mut self) -> &mut [u8];
+
+    fn put_payload(&mut self, payload: &[u8]) -> io::Result<()>;
+
+    /// Some adapters deliberately truncate a datagram to the caller's slice.
+    fn put_truncated(&mut self, payload: &[u8]) -> usize;
+
+    fn put_record(&mut self, record: Vec<u8>) -> io::Result<()> {
+        self.put_payload(&record)
+    }
 }
 
 impl DatagramBuffer for [u8] {
-    fn space(&mut self, length: usize) -> io::Result<&mut [u8]> {
-        self.get_mut(..length).ok_or_else(|| io::Error::new(
-            io::ErrorKind::InvalidData, "UDP frame exceeds receive buffer",
-        ))
+    fn socket_buffer(&mut self) -> &mut [u8] {
+        self
+    }
+
+    fn put_truncated(&mut self, payload: &[u8]) -> usize {
+        let len = self.len().min(payload.len());
+        self[..len].copy_from_slice(&payload[..len]);
+        len
+    }
+
+    fn put_payload(&mut self, payload: &[u8]) -> io::Result<()> {
+        let dst = self.get_mut(..payload.len()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "UDP frame exceeds receive buffer")
+        })?;
+        dst.copy_from_slice(payload);
+        Ok(())
     }
 }
 
 impl DatagramBuffer for Vec<u8> {
-    fn space(&mut self, length: usize) -> io::Result<&mut [u8]> {
-        if length > self.len() {
-            self.resize(length, 0);
-        }
-        Ok(&mut self[..length])
+    fn socket_buffer(&mut self) -> &mut [u8] {
+        self.resize(MAX_DATAGRAM, 0);
+        self
+    }
+
+    fn put_truncated(&mut self, payload: &[u8]) -> usize {
+        self.clear();
+        self.extend_from_slice(payload);
+        self.len()
+    }
+
+    fn put_payload(&mut self, payload: &[u8]) -> io::Result<()> {
+        self.put_truncated(payload);
+        Ok(())
+    }
+
+    fn put_record(&mut self, record: Vec<u8>) -> io::Result<()> {
+        *self = record;
+        Ok(())
+    }
+}
+
+/// Keep partial bytes in the association across cancelled reads. The
+/// protocol must validate the declared frame size before requesting more.
+pub(super) async fn read_frame_bytes<R: AsyncRead + Unpin + ?Sized>(
+    stream: &mut R,
+    pending: &mut BytesMut,
+) -> io::Result<bool> {
+    pending.reserve(2048);
+    if stream.read_buf(pending).await? > 0 {
+        return Ok(true);
+    }
+    if !pending.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete UDP frame"));
+    }
+    Ok(false)
+}
+
+pub(super) fn consume_frame(pending: &mut BytesMut, consumed: usize) {
+    if consumed == pending.len() {
+        pending.clear();
+    } else {
+        pending.advance(consumed);
     }
 }
 
@@ -1206,129 +1255,54 @@ impl VlessUdpReader {
     }
 
     async fn read_frame<B: DatagramBuffer + ?Sized>(&mut self, buffer: &mut B) -> io::Result<Option<(Target, usize)>> {
-        match self.mode {
-            VlessUdpMode::PacketAddr => {
-                let mut length = [0u8; 2];
-                if self.stream.read_exact(&mut length).await.is_err() {
-                    return Ok(None);
-                }
-                let length = u16::from_be_bytes(length) as usize;
-                let buffer = buffer.space(length)?;
-                if self.stream.read_exact(&mut buffer[..length]).await.is_err() {
-                    return Ok(None);
-                }
-                let Some((target, header)) = parse_packet_address(&buffer[..length], 0) else {
-                    return Ok(None);
-                };
-                buffer.copy_within(header..length, 0);
-                Ok(Some((target, length - header)))
+        match &mut self.frames {
+            VlessFrames::PacketAddr(pending) => {
+                Format::PacketAddr.recv(&mut self.stream, pending, buffer).await
             }
-            VlessUdpMode::Xudp => loop {
-                let mut header = [0u8; 6];
-                if self.stream.read_exact(&mut header).await.is_err() {
-                    return Ok(None);
+            VlessFrames::Xudp(reader) => loop {
+                match reader.next(self.bound.get(), buffer)? {
+                    xudp::Frame::Datagram(target, len) => return Ok(Some((target, len))),
+                    xudp::Frame::End => return Ok(None),
+                    xudp::Frame::Incomplete => {}
                 }
-                let length = u16::from_be_bytes([header[0], header[1]]) as usize;
-                let status = header[4];
-                let option = header[5];
-                let mut target: Option<Target> = None;
-                if length > 4 {
-                    self.extra.resize(length - 4, 0);
-                    if self.stream.read_exact(&mut self.extra).await.is_err() {
-                        return Ok(None);
-                    }
-                    // extra = network(1) + vmess address (port first).
-                    if self.extra[0] == 2 {
-                        target = parse_vmess_address(&self.extra[1..]);
-                    }
+                let pending = reader.pending();
+                pending.reserve(2048);
+                if self.stream.read_buf(pending).await? == 0 {
+                    return reader.eof();
                 }
-                if status == 3 {
-                    return Ok(None);
-                }
-                if status != 2 || option & 1 == 0 {
-                    continue;
-                }
-                let mut length_bytes = [0u8; 2];
-                if self.stream.read_exact(&mut length_bytes).await.is_err() {
-                    return Ok(None);
-                }
-                let length = u16::from_be_bytes(length_bytes) as usize;
-                let buffer = buffer.space(length)?;
-                self.stream.read_exact(&mut buffer[..length]).await.map_err(|_| {
-                    io::Error::new(io::ErrorKind::UnexpectedEof, "vless xudp frame cut")
-                })?;
-                let target = target.or_else(|| self.bound.clone()).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "vless xudp reply without a destination")
-                })?;
-                if self.bound.is_none() {
-                    self.bound = Some(target.clone());
-                }
-                return Ok(Some((target, length)));
             },
         }
     }
 }
-
 const PACKETADDR_MAGIC: &str = "sp.packet-addr.v2fly.arpa";
-
-/// vlESS request destination is the vmess `AddressSerializer` order: port
-/// first, then ATYP 1/2/3 (v4, fqdn, v6).
-pub(crate) fn vmess_address(target: &Target) -> Vec<u8> {
-    let mut out = Vec::with_capacity(target.host.len() + 9);
-    out.extend_from_slice(&target.port.to_be_bytes());
-    if let Ok(ip) = target.host.parse::<std::net::IpAddr>() {
-        match ip {
-            std::net::IpAddr::V4(v4) => {
-                out.push(1);
-                out.extend_from_slice(&v4.octets());
-            }
-            std::net::IpAddr::V6(v6) => {
-                out.push(3);
-                out.extend_from_slice(&v6.octets());
-            }
-        }
-    } else {
-        out.push(2);
-        out.push(target.host.len() as u8);
-        out.extend_from_slice(target.host.as_bytes());
-    }
-    out
-}
 
 /// UoT `AddrParser` (`sing/common/uot`): family byte 0 IPv4, 1 IPv6, 2 FQDN,
 /// then the address and the port (different from SOCKS5's 1/4/3).
 pub(super) fn push_uot_address(out: &mut Vec<u8>, target: &Target) {
-    if let Ok(ip) = target.host.parse::<std::net::IpAddr>() {
-        match ip {
-            std::net::IpAddr::V4(v4) => {
-                out.push(0);
-                out.extend_from_slice(&v4.octets());
-            }
-            std::net::IpAddr::V6(v6) => {
-                out.push(1);
-                out.extend_from_slice(&v6.octets());
-            }
-        }
-    } else {
-        out.push(2);
-        out.push(target.host.len().min(255) as u8);
-        out.extend_from_slice(&target.host.as_bytes()[..target.host.len().min(255)]);
-    }
-    out.extend_from_slice(&target.port.to_be_bytes());
+    let start = out.len();
+    SocksAddr::append(out, target);
+    out[start] = match out[start] {
+        1 => 0,
+        4 => 1,
+        3 => 2,
+        _ => unreachable!("SOCKS5 address type"),
+    };
 }
 
 /// The v2 unconnected request uses a SOCKS address for the initial target.
 /// Datagram frames use the UoT address families above.
-pub(super) fn uot_v2_request(target: &Target) -> Vec<u8> {
-    let mut request = vec![0];
-    request.extend_from_slice(&SocksAddr::encode(target));
-    request
+pub(super) fn uot_v2_request(target: &Target) -> Result<Vec<u8>, DialError> {
+    check_host(target).map_err(|error| handshake("UoT", error))?;
+    let mut request = Vec::with_capacity(target.host.len() + 21);
+    request.push(0);
+    SocksAddr::append(&mut request, target);
+    Ok(request)
 }
 
-/// Packet-addr serializer (`sing-vmess/packetaddr`): ATYP 1 IPv4, 2 IPv6,/// then the address and port. No domain form exists, so the caller resolves.
-fn packet_addr_bytes(ip: IpAddr, port: u16) -> Vec<u8> {
-    let mut out = Vec::with_capacity(19);
-    match ip {
+/// Packet-addr carries ATYP 1 for IPv4 or 2 for IPv6, then the address
+/// and port. No domain form exists, so the caller resolves.
+fn push_packet_address(out: &mut Vec<u8>, addr: SocketAddr) {
+    match addr.ip() {
         IpAddr::V4(v4) => {
             out.push(1);
             out.extend_from_slice(&v4.octets());
@@ -1338,8 +1312,7 @@ fn packet_addr_bytes(ip: IpAddr, port: u16) -> Vec<u8> {
             out.extend_from_slice(&v6.octets());
         }
     }
-    out.extend_from_slice(&port.to_be_bytes());
-    out
+    out.extend_from_slice(&addr.port().to_be_bytes());
 }
 
 fn parse_packet_address(bytes: &[u8], offset: usize) -> Option<(Target, usize)> {
@@ -1360,34 +1333,6 @@ fn parse_packet_address(bytes: &[u8], offset: usize) -> Option<(Target, usize)> 
     };
     let port = u16::from_be_bytes([*bytes.get(cursor)?, *bytes.get(cursor + 1)?]);
     Some((Target { host, port }, cursor + 2 - offset))
-}
-
-fn parse_vmess_address(bytes: &[u8]) -> Option<Target> {    if bytes.len() < 3 {
-        return None;
-    }
-    let port = u16::from_be_bytes([bytes[0], bytes[1]]);
-    let atyp = bytes[2];
-    let mut pos = 3;
-    let host = match atyp {
-        1 => {
-            let octets = bytes.get(pos..pos + 4)?;
-            pos += 4;
-            std::net::Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]).to_string()
-        }
-        3 => {
-            let octets = bytes.get(pos..pos + 16)?;
-            pos += 16;
-            std::net::Ipv6Addr::from(<[u8; 16]>::try_from(octets).ok()?).to_string()
-        }
-        2 => {
-            let len = *bytes.get(pos)? as usize;
-            pos += 1;
-            let name = bytes.get(pos..pos + len)?;
-            String::from_utf8_lossy(name).to_string()
-        }
-        _ => return None,
-    };
-    Some(Target { host, port })
 }
 
 /// One AnyTLS UoT v2 stream carrying datagrams for multiple destinations.
@@ -1433,8 +1378,7 @@ pub(crate) struct VmessUdpReader {
     packet: super::vmess::VmessPacketReader,
     mode: VmessUdpMode,
     bound: Target,
-    read_buf: Vec<u8>,
-    record: Vec<u8>,
+    xudp: xudp::Reader,
 }
 
 #[derive(Clone, Copy)]
@@ -1482,7 +1426,7 @@ impl VmessUdp {
         };
         let (read, write) = packet.into_halves();
         Ok(VmessUdp(
-            VmessUdpReader { packet: read, mode, bound: target.clone(), read_buf: Vec::new(), record: Vec::new() },
+            VmessUdpReader { packet: read, mode, bound: target.clone(), xudp: xudp::Reader::default() },
             VmessUdpWriter { packet: write, mode, bound: target.clone(), first: true, frame: Vec::new() },
         ))
     }
@@ -1505,31 +1449,27 @@ impl VmessUdp {
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
         self.0.recv(buffer).await
     }
+
+    pub(crate) async fn recv_vec(&mut self, buffer: &mut Vec<u8>) -> io::Result<Option<(Target, usize)>> {
+        self.0.read_frame(buffer).await
+    }
 }
 
 impl VmessUdpWriter {
     pub(crate) async fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
         match self.mode {
             VmessUdpMode::Xudp => {
-                let addr = vmess_address(target);
-                let frame = &mut self.frame;
-                frame.clear();
-                frame.extend_from_slice(&((5 + addr.len()) as u16).to_be_bytes());
-                frame.extend_from_slice(&1u16.to_be_bytes());
-                frame.push(if self.first { 1 } else { 2 });
-                frame.push(1);
-                frame.push(2);
-                frame.extend_from_slice(&addr);
-                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-                frame.extend_from_slice(payload);
+                xudp::encode(&mut self.frame, self.first, target, payload)?;
+                self.packet.send(&self.frame).await?;
                 self.first = false;
-                self.packet.send(frame).await
+                Ok(())
             }
             VmessUdpMode::PacketAddr => {
                 let addr = resolve(target).await?;
-                let mut plain = packet_addr_bytes(addr.ip(), addr.port());
-                plain.extend_from_slice(payload);
-                self.packet.send(&plain).await
+                self.frame.clear();
+                push_packet_address(&mut self.frame, addr);
+                self.frame.extend_from_slice(payload);
+                self.packet.send(&self.frame).await
             }
             VmessUdpMode::Plain => {
                 if target != &self.bound {
@@ -1542,95 +1482,48 @@ impl VmessUdpWriter {
             }
         }
     }
-
 }
 
 impl VmessUdpReader {
     pub(crate) async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
-        match self.mode {
-            VmessUdpMode::Plain => {
-                return self
-                    .packet
-                    .recv(buffer)
-                    .await
-                    .map(|read| read.map(|len| (self.bound.clone(), len)))
-            }
-            VmessUdpMode::PacketAddr => {
-                let Some(read) = self.packet.recv(buffer).await? else {
-                    return Ok(None);
-                };
-                let Some((target, header)) = parse_packet_address(&buffer[..read], 0) else {
-                    return Ok(None);
-                };
-                buffer.copy_within(header..read, 0);
-                return Ok(Some((target, read - header)));
-            }
-            VmessUdpMode::Xudp => loop {
-                if let Some(result) = self.take_xudp_frame(buffer)? {
-                    return Ok(Some(result));
-                }
-                // A VMess body record is limited to 16 KiB plus framing.
-                self.record.resize(super::vmess::MAX_RECORD, 0);
-                let Some(read) = self.packet.recv(&mut self.record).await? else {
-                    return Ok(None);
-                };
-                self.read_buf.extend_from_slice(&self.record[..read]);
-                if self.read_buf.len() > 8 * MAX_DATAGRAM {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "vmess xudp frame buffer exceeded",
-                    ));
-                }
-            },
-        }
+        self.read_frame(buffer).await
     }
 
-    fn take_xudp_frame(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
+    async fn read_frame<B: DatagramBuffer + ?Sized>(
+        &mut self,
+        buffer: &mut B,
+    ) -> io::Result<Option<(Target, usize)>> {
         loop {
-            if self.read_buf.len() < 6 {
-                return Ok(None);
+            if matches!(self.mode, VmessUdpMode::Xudp) {
+                match self.xudp.next(Some(&self.bound), buffer)? {
+                    xudp::Frame::Datagram(target, len) => return Ok(Some((target, len))),
+                    xudp::Frame::End => return Ok(None),
+                    xudp::Frame::Incomplete => {}
+                }
             }
-            let length = u16::from_be_bytes([self.read_buf[0], self.read_buf[1]]) as usize;
-            let status = self.read_buf[4];
-            let option = self.read_buf[5];
-            let extras = length.saturating_sub(4);
-            let mut cursor = 6 + extras;
-            if cursor + 2 > self.read_buf.len() {
-                return Ok(None);
-            }
-            if status == 3 {
-                self.read_buf.clear();
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "vmess xudp stream ended",
-                ));
-            }
-            let data_len =
-                u16::from_be_bytes([self.read_buf[cursor], self.read_buf[cursor + 1]]) as usize;
-            cursor += 2;
-            if cursor + data_len > self.read_buf.len() {
-                return Ok(None);
-            }
-            let target = if extras > 1 {
-                parse_vmess_address(&self.read_buf[7..6 + extras])
-            } else {
-                None
+            let Some(record) = self.packet.recv_record().await? else {
+                return self.xudp.eof();
             };
-            let end = cursor + data_len;
-            if status != 2 || option & 1 == 0 {
-                self.read_buf.drain(..end);
-                continue;
+            let (target, offset) = match self.mode {
+                VmessUdpMode::Plain => (self.bound.clone(), 0),
+                VmessUdpMode::PacketAddr => parse_packet_address(&record, 0).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid VMess packet-addr reply")
+                })?,
+                VmessUdpMode::Xudp => {
+                    self.xudp.push_record(record);
+                    continue;
+                }
+            };
+            let len = record.len() - offset;
+            if offset == 0 {
+                buffer.put_record(record)?;
+            } else {
+                buffer.put_payload(&record[offset..])?;
             }
-            let target = target.unwrap_or_else(|| self.bound.clone());
-            let len = data_len.min(buffer.len());
-            buffer[..len].copy_from_slice(&self.read_buf[cursor..cursor + len]);
-            self.read_buf.drain(..end);
             return Ok(Some((target, len)));
         }
     }
 }
-
-
 /// One Shadowsocks UoT stream carrying datagrams for multiple destinations.
 pub struct SsUot {
     stream: BoxStream,
@@ -1661,7 +1554,7 @@ impl SsUot {
             // Mihomo sends a v2 request with isConnect=0 and the initial
             // destination. Both versions carry the address in each frame.
             stream
-                .write_all(&uot_v2_request(target))
+                .write_all(&uot_v2_request(target)?)
                 .await
                 .map_err(|e| handshake("ss-uot", e))?;
             stream.flush().await.map_err(|e| handshake("ss-uot", e))?;
@@ -1678,12 +1571,12 @@ impl SsUot {
 pub type SsUotReader = AddressedUotReader<BoxStream>;
 pub type SsUotWriter = AddressedUotWriter<BoxStream>;
 
-fn split_addressed_uot<S: AsyncRead + AsyncWrite>(
+pub(crate) fn split_addressed_uot<S: AsyncRead + AsyncWrite>(
     stream: S,
 ) -> (AddressedUotReader<S>, AddressedUotWriter<S>) {
     let (read, write) = tokio::io::split(stream);
     (
-        AddressedUotReader { read },
+        AddressedUotReader { read, pending: BytesMut::new() },
         AddressedUotWriter { write, frame: Vec::new() },
     )
 }
@@ -1691,6 +1584,7 @@ fn split_addressed_uot<S: AsyncRead + AsyncWrite>(
 /// Read half of a UoT stream that carries the source address in every reply.
 pub struct AddressedUotReader<S> {
     read: tokio::io::ReadHalf<S>,
+    pending: BytesMut,
 }
 
 impl<S: AsyncRead + Unpin> AddressedUotReader<S> {
@@ -1699,21 +1593,7 @@ impl<S: AsyncRead + Unpin> AddressedUotReader<S> {
     }
 
     async fn read_frame<B: DatagramBuffer + ?Sized>(&mut self, buffer: &mut B) -> io::Result<Option<(Target, usize)>> {
-        let target = match read_uot_address(&mut self.read).await {
-            Ok(target) => target,
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let mut length = [0u8; 2];
-        if self.read.read_exact(&mut length).await.is_err() {
-            return Ok(None);
-        }
-        let length = u16::from_be_bytes(length) as usize;
-        let buffer = buffer.space(length)?;
-        if self.read.read_exact(&mut buffer[..length]).await.is_err() {
-            return Ok(None);
-        }
-        Ok(Some((target, length)))
+        Format::Uot.recv(&mut self.read, &mut self.pending, buffer).await
     }
 }
 
@@ -1729,7 +1609,8 @@ impl<S: AsyncWrite + Unpin> AddressedUotWriter<S> {
             io::Error::new(io::ErrorKind::InvalidInput, "UDP payload exceeds the UoT frame size")
         })?;
         self.frame.clear();
-        self.frame.reserve(payload.len() + target.host.len().clamp(19, 255) + 6);
+        check_host(target)?;
+        self.frame.reserve(payload.len() + target.host.len().max(19) + 6);
         push_uot_address(&mut self.frame, target);
         self.frame.extend_from_slice(&length.to_be_bytes());
         self.frame.extend_from_slice(payload);
@@ -1779,36 +1660,6 @@ impl TuicUot {
     }
 }
 
-async fn read_uot_address<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> io::Result<Target> {
-    let family = reader.read_u8().await?;
-    let host = match family {
-        0 => {
-            let mut raw = [0u8; 4];
-            reader.read_exact(&mut raw).await?;
-            std::net::Ipv4Addr::from(raw).to_string()
-        }
-        1 => {
-            let mut raw = [0u8; 16];
-            reader.read_exact(&mut raw).await?;
-            std::net::Ipv6Addr::from(raw).to_string()
-        }
-        2 => {
-            let len = reader.read_u8().await? as usize;
-            let mut name = vec![0u8; len];
-            reader.read_exact(&mut name).await?;
-            String::from_utf8_lossy(&name).to_string()
-        }
-        other => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("UoT address family {other} is invalid"),
-            ))
-        }
-    };
-    let port = reader.read_u16().await?;
-    Ok(Target { host, port })
-}
-
 pub(crate) enum StreamReader {
     Bound(UotReader),
     Vless(VlessUdpReader),
@@ -1820,7 +1671,7 @@ impl StreamReader {
         match self {
             Self::Bound(reader) => reader.read_frame(buffer).await,
             Self::Vless(reader) => reader.read_frame(buffer).await,
-            Self::Vmess(reader) => reader.recv(buffer.space(MAX_DATAGRAM)?).await,
+            Self::Vmess(reader) => reader.read_frame(buffer).await,
         }
     }
 }
@@ -1839,6 +1690,44 @@ impl StreamWriter {
             Self::Vmess(writer) => writer.send(target, payload).await,
         }
     }
+}
+
+/// These UDP transports cannot carry a hostname in the destination field.
+/// Resolve it in the session before opening the association or framing data.
+pub(crate) fn requires_ip_destination(protocol: &Protocol) -> bool {
+    match protocol {
+        Protocol::Vless(option) => option.udp && option.packet_addr && !option.xudp,
+        Protocol::Vmess(option) => option.udp && option.packet_addr && !option.xudp,
+        Protocol::Mieru(option) => option.udp,
+        Protocol::TrustTunnel(option) => option.udp,
+        _ => false,
+    }
+}
+
+/// Both userspace VPNs expose the same UDP socket interface. Preserve the
+/// original connection error kind for Smart's remote failure accounting.
+pub(crate) async fn connect_l3_udp(
+    proxy: &Proxy,
+    timeout: Duration,
+) -> Result<super::l3::L3UdpSocket, DialError> {
+    let family = proxy.type_name();
+    let stack = match &proxy.protocol {
+        Protocol::Wireguard(option) => super::wireguard::connect_stack(option, timeout)
+            .await
+            .map_err(|error| match error {
+                super::wireguard::WireguardError::Connect { source, .. } => source,
+                other => io::Error::other(other),
+            }),
+        Protocol::OpenVpn(option) => super::openvpn::connect_stack(option, timeout)
+            .await
+            .map_err(|error| match error {
+                super::openvpn::OpenVpnError::Connect(_, source) => source,
+                other => io::Error::other(other),
+            }),
+        _ => unreachable!("only WireGuard and OpenVPN use an L3 UDP socket"),
+    }
+    .map_err(|source| handshake(family, source))?;
+    stack.udp_socket().map_err(|source| handshake(family, source))
 }
 
 pub(crate) fn addressed_uot(protocol: &Protocol) -> bool {
@@ -1886,7 +1775,7 @@ pub(crate) async fn connect_addressed_uot(
             Ok((
                 UotReader::Mieru(MieruUdpReader {
                     read,
-                    packet: Vec::new(),
+                    pending: BytesMut::new(),
                 }),
                 UotWriter::Mieru(MieruUdpWriter {
                     write,
@@ -1961,7 +1850,10 @@ impl StreamRelay {
             loop {
                 match read.recv(&mut buffer).await {
                     Ok(Some((from, len))) => match tx.try_reserve() {
-                        Ok(slot) => slot.send(Ok((from, buffer[..len].to_vec()))),
+                        Ok(slot) => {
+                            debug_assert_eq!(buffer.len(), len);
+                            slot.send(Ok((from, std::mem::take(&mut buffer))));
+                        }
                         Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {}
                         Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => break,
                     },
@@ -1984,11 +1876,14 @@ impl StreamRelay {
         self.writer.send(target, payload).await
     }
 
+    pub(crate) async fn recv_owned(&mut self) -> io::Result<Option<(Target, Vec<u8>)>> {
+        self.replies.recv().await.transpose()
+    }
+
     pub(crate) async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
-        let Some(reply) = self.replies.recv().await else {
+        let Some((from, payload)) = self.recv_owned().await? else {
             return Ok(None);
         };
-        let (from, payload) = reply?;
         if payload.len() > buffer.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2059,10 +1954,14 @@ impl UotReader {
             UotReader::SsUot(reader) => reader.read_frame(buffer).await,
             UotReader::Tuic(reader) => reader.read_frame(buffer).await,
             UotReader::Mieru(reader) => reader.read_frame(buffer).await,
-            UotReader::Vmess { reader, bound } => reader
-                .recv(buffer.space(MAX_DATAGRAM)?)
-                .await
-                .map(|read| read.map(|length| (bound.clone(), length))),
+            UotReader::Vmess { reader, bound } => {
+                let Some(record) = reader.recv_record().await? else {
+                    return Ok(None);
+                };
+                let length = record.len();
+                buffer.put_record(record)?;
+                Ok(Some((bound.clone(), length)))
+            }
         }
     }
 }
@@ -2076,17 +1975,14 @@ pub struct MieruUdpWriter {
 
 impl MieruUdpWriter {
     async fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
-        let header = reply_header(target);
-        let length = u16::try_from(header.len() + payload.len()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "UDP packet exceeds the Mieru frame size",
-            )
-        })?;
+        check_host(target)?;
         self.packet.clear();
-        self.packet.push(0);
-        self.packet.extend_from_slice(&length.to_be_bytes());
-        self.packet.extend_from_slice(&header);
+        self.packet.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        SocksAddr::append(&mut self.packet, target);
+        let length = u16::try_from(self.packet.len() - 3 + payload.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "UDP packet exceeds the Mieru frame size")
+        })?;
+        self.packet[1..3].copy_from_slice(&length.to_be_bytes());
         self.packet.extend_from_slice(payload);
         self.packet.push(0xff);
         self.write.write_all(&self.packet).await?;
@@ -2096,7 +1992,7 @@ impl MieruUdpWriter {
 
 pub struct MieruUdpReader {
     read: tokio::io::ReadHalf<BoxStream>,
-    packet: Vec<u8>,
+    pending: BytesMut,
 }
 
 impl MieruUdpReader {
@@ -2104,32 +2000,7 @@ impl MieruUdpReader {
         &mut self,
         buffer: &mut B,
     ) -> io::Result<Option<(Target, usize)>> {
-        match self.read.read_u8().await {
-            Ok(0) => {}
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid Mieru UDP frame prefix",
-                ));
-            }
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(error) => return Err(error),
-        }
-        let length = self.read.read_u16().await? as usize;
-        self.read.read_exact(self.packet.space(length)?).await?;
-        if self.read.read_u8().await? != 0xff {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid Mieru UDP frame suffix",
-            ));
-        }
-        let packet = &self.packet[..length];
-        let reply = parse_datagram(packet).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid Mieru SOCKS5 UDP header")
-        })?;
-        let payload = &packet[reply.offset..];
-        buffer.space(payload.len())?.copy_from_slice(payload);
-        Ok(Some((reply.target, payload.len())))
+        Format::Mieru.recv(&mut self.read, &mut self.pending, buffer).await
     }
 }
 
@@ -2142,21 +2013,29 @@ pub fn spawn_uot_reader(
     id: u64,
     events: tokio::sync::mpsc::Sender<UotEvent>,
 ) -> tokio::task::AbortHandle {
+    spawn_uot_reader_with(reader, key, id, events, std::convert::identity)
+}
+
+/// The mixed listener tags both replies and close events with their owning
+/// reader. Dropping a writer cannot retract replies already in the queue.
+pub(crate) fn spawn_uot_reader_with<T: Send + 'static>(
+    reader: UotReader,
+    key: UotKey,
+    id: u64,
+    events: tokio::sync::mpsc::Sender<T>,
+    wrap: impl Fn(UotEvent) -> T + Send + 'static,
+) -> tokio::task::AbortHandle {
     let handle = tokio::spawn(async move {
         let mut reader = reader;
         let mut buffer = Vec::new();
-        loop {
-            match reader.read_frame(&mut buffer).await {
-                Ok(Some((from, length))) => {
-                    let payload = buffer[..length].to_vec();
-                    if events.send(UotEvent::Datagram { from, payload }).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(None) | Err(_) => break,
+        while let Ok(Some((from, length))) = reader.read_frame(&mut buffer).await {
+            debug_assert_eq!(buffer.len(), length);
+            let payload = std::mem::take(&mut buffer);
+            if events.send(wrap(UotEvent::Datagram { from, payload })).await.is_err() {
+                break;
             }
         }
-        let _ = events.send(UotEvent::Closed { key, id }).await;
+        let _ = events.send(wrap(UotEvent::Closed { key, id })).await;
     });
     handle.abort_handle()
 }
@@ -2272,6 +2151,13 @@ impl HysteriaUdp {
 
     /// Receive one reassembled datagram. `Ok(None)` when the association ends.
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
+        self.recv_into(buffer).await
+    }
+
+    pub(crate) async fn recv_into<B: DatagramBuffer + ?Sized>(
+        &mut self,
+        buffer: &mut B,
+    ) -> io::Result<Option<(Target, usize)>> {
         loop {
             let Some(datagram) = self.session.recv_datagram().await else {
                 return Ok(None);
@@ -2282,11 +2168,14 @@ impl HysteriaUdp {
             let Some((target, payload)) = self.fragments.feed(message) else {
                 continue;
             };
-            if payload.len() > buffer.len() {
-                continue;
+            let len = payload.len();
+            let stored = match payload {
+                std::borrow::Cow::Borrowed(data) => buffer.put_payload(data),
+                std::borrow::Cow::Owned(data) => buffer.put_record(data),
+            };
+            if stored.is_ok() {
+                return Ok(Some((target, len)));
             }
-            buffer[..payload.len()].copy_from_slice(&payload);
-            return Ok(Some((target, payload.len())));
         }
     }
 }
@@ -2341,6 +2230,7 @@ struct HysteriaDefragger {
     port: u16,
     frags: Vec<Option<Vec<u8>>>,
     count: u8,
+    size: usize,
 }
 
 impl HysteriaDefragger {
@@ -2367,11 +2257,17 @@ impl HysteriaDefragger {
             self.port = message.port;
             self.frags = vec![None; message.total as usize];
             self.count = 0;
+            self.size = 0;
         } else if self.frags.len() != message.total as usize {
             return None;
         }
         match self.frags.get_mut(message.fragment as usize) {
             Some(slot @ None) => {
+                if message.data.len() > MAX_DATAGRAM - self.size {
+                    self.frags.clear();
+                    return None;
+                }
+                self.size += message.data.len();
                 *slot = Some(message.data.to_vec());
                 self.count += 1;
             }
@@ -2380,8 +2276,7 @@ impl HysteriaDefragger {
         if self.count as usize != self.frags.len() {
             return None;
         }
-        let payload_len = self.frags.iter().flatten().map(Vec::len).sum();
-        let mut payload = Vec::with_capacity(payload_len);
+        let mut payload = Vec::with_capacity(self.size);
         for fragment in self.frags.drain(..).flatten() {
             payload.extend_from_slice(&fragment);
         }
@@ -2531,6 +2426,13 @@ impl Hysteria2Udp {
     /// Receive one reassembled datagram. `Ok(None)` when the QUIC connection
     /// ended.
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
+        self.recv_into(buffer).await
+    }
+
+    pub(crate) async fn recv_into<B: DatagramBuffer + ?Sized>(
+        &mut self,
+        buffer: &mut B,
+    ) -> io::Result<Option<(Target, usize)>> {
         while let Some(datagram) = self.session.incoming.recv().await {
             let Some(message) = decode_hysteria2_datagram(&datagram) else {
                 continue;
@@ -2538,30 +2440,25 @@ impl Hysteria2Udp {
             if message.session != self.session.id {
                 continue;
             }
-            let reassembled;
-            let (address, payload) = if message.total <= 1 {
-                (message.address, message.data)
+            let (target, len, stored) = if message.total <= 1 {
+                let Some(target) = parse_authority(message.address) else { continue };
+                (target, message.data.len(), buffer.put_payload(message.data))
             } else {
-                let Some(packet) = self.fragments.feed(
+                let Some((address, payload)) = self.fragments.feed(
                     message.packet,
                     message.fragment,
                     message.total,
-                    message.address.to_owned(),
-                    message.data.to_vec(),
+                    message.address,
+                    message.data,
                 ) else {
                     continue;
                 };
-                reassembled = packet;
-                (reassembled.0.as_str(), reassembled.1.as_slice())
+                let Some(target) = parse_authority(&address) else { continue };
+                (target, payload.len(), buffer.put_record(payload))
             };
-            let Some(target) = parse_authority(address) else {
-                continue;
-            };
-            if payload.len() > buffer.len() {
-                continue;
+            if stored.is_ok() {
+                return Ok(Some((target, len)));
             }
-            buffer[..payload.len()].copy_from_slice(payload);
-            return Ok(Some((target, payload.len())));
         }
         Ok(None)
     }
@@ -2655,37 +2552,49 @@ fn parse_authority(authority: &str) -> Option<Target> {
 
 /// Reassembly buffers for fragmented datagrams, bounded so a peer cannot grow
 /// memory without limit.
-#[derive(Default)]
 struct Hysteria2Fragments {
-    pending: std::collections::HashMap<u16, Hysteria2Pending>,
-    order: std::collections::VecDeque<u16>,
+    pending: lru::LruCache<u16, Hysteria2Pending>,
+}
+
+impl Default for Hysteria2Fragments {
+    fn default() -> Self {
+        Self {
+            pending: lru::LruCache::sparse(std::num::NonZeroUsize::new(Self::MAX_PENDING).unwrap()),
+        }
+    }
 }
 
 struct Hysteria2Pending {
-    total: u8,
     address: String,
     parts: Vec<Option<Vec<u8>>>,
     received: u8,
-    /// Monotonic time of the last fragment, so an incomplete message ages out
-    /// like the pinned `newUDPDefragger` (a 10-second LRU refreshed on get).
+    size: usize,
     last_seen: std::time::Instant,
+}
+
+impl Hysteria2Pending {
+    fn new(total: u8, now: std::time::Instant) -> Self {
+        Self {
+            address: String::new(),
+            parts: vec![None; usize::from(total)],
+            received: 0,
+            size: 0,
+            last_seen: now,
+        }
+    }
 }
 
 impl Hysteria2Fragments {
     const MAX_PENDING: usize = 64;
-    /// The pinned `newUDPDefragger` drops an entry after 10 s without a
-    /// fragment; without an age an abandoned message would live until 64 newer
-    /// packet ids evicted it.
-    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10);
+    const MAX_AGE: Duration = Duration::from_secs(10);
 
-    /// Feed one datagram; returns the address and payload once complete.
     fn feed(
         &mut self,
         packet: u16,
         fragment: u8,
         total: u8,
-        address: String,
-        data: Vec<u8>,
+        address: &str,
+        data: &[u8],
     ) -> Option<(String, Vec<u8>)> {
         self.feed_at(std::time::Instant::now(), packet, fragment, total, address, data)
     }
@@ -2696,68 +2605,56 @@ impl Hysteria2Fragments {
         packet: u16,
         fragment: u8,
         total: u8,
-        address: String,
-        data: Vec<u8>,
+        address: &str,
+        data: &[u8],
     ) -> Option<(String, Vec<u8>)> {
         if total <= 1 {
-            return Some((address, data));
+            return (data.len() <= MAX_DATAGRAM).then(|| (address.to_owned(), data.to_vec()));
         }
         if fragment >= total {
             return None;
         }
         self.expire(now);
-        let entry = match self.pending.get_mut(&packet) {
-            Some(entry) if entry.total == total => entry,
-            _ => {
-                if !self.pending.contains_key(&packet) {
-                    self.order.push_back(packet);
-                    while self.order.len() > Self::MAX_PENDING {
-                        if let Some(oldest) = self.order.pop_front() {
-                            self.pending.remove(&oldest);
-                        }
-                    }
-                }
-                self.pending.insert(
-                    packet,
-                    Hysteria2Pending {
-                        total,
-                        address: address.clone(),
-                        parts: vec![None; usize::from(total)],
-                        received: 0,
-                        last_seen: now,
-                    },
-                );
-                self.pending.get_mut(&packet).expect("inserted above")
-            }
-        };
+        let entry = self.pending.get_or_insert_mut(packet, || Hysteria2Pending::new(total, now));
+        if entry.parts.len() != usize::from(total) {
+            *entry = Hysteria2Pending::new(total, now);
+        }
         entry.last_seen = now;
-        let slot = entry.parts.get_mut(usize::from(fragment))?;
+        let slot = &mut entry.parts[usize::from(fragment)];
         if slot.is_some() {
             return None;
         }
-        *slot = Some(data);
-        entry.received += 1;
-        if entry.received != entry.total {
+        // Bound the complete reply before copying any more fragments.
+        if data.len() > MAX_DATAGRAM - entry.size {
+            self.pending.pop(&packet);
             return None;
         }
-        let entry = self.pending.remove(&packet)?;
-        self.order.retain(|id| *id != packet);
-        let mut payload = Vec::new();
+        // The source belongs to fragment zero, which may arrive last.
+        if fragment == 0 {
+            entry.address.push_str(address);
+        }
+        *slot = Some(data.to_vec());
+        entry.size += data.len();
+        entry.received += 1;
+        if entry.received != total {
+            return None;
+        }
+        let entry = self.pending.pop(&packet)?;
+        let mut payload = Vec::with_capacity(entry.size);
         for part in entry.parts {
             payload.extend_from_slice(&part?);
         }
         Some((entry.address, payload))
     }
 
-    /// Drop incomplete messages that no fragment refreshed within `MAX_AGE`.
     fn expire(&mut self, now: std::time::Instant) {
-        if self.pending.is_empty() {
-            return;
+        // Access refreshes both the timestamp and LRU position. Only the
+        // oldest consecutive entries can have expired.
+        while self.pending.peek_lru().is_some_and(|(_, entry)| {
+            now.saturating_duration_since(entry.last_seen) >= Self::MAX_AGE
+        }) {
+            self.pending.pop_lru();
         }
-        self.pending.retain(|_, pending| {
-            now.saturating_duration_since(pending.last_seen) < Self::MAX_AGE
-        });
-        self.order.retain(|id| self.pending.contains_key(id));
     }
 }
 
@@ -2766,10 +2663,171 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn udp_turns_follow_the_last_ready_direction_even_across_cancelled_waits() {
+        use std::future::{pending, ready};
+        use DatagramEvent::{Reply, Upload};
+
+        let mut turns = DatagramTurns::default();
+        for _ in 0..4 {
+            assert!(matches!(turns.next(ready(1), ready(2)).await, Upload(1)));
+            cancel_pending(turns.next(pending::<()>(), pending::<()>())).await;
+            assert!(matches!(turns.next(ready(1), ready(2)).await, Reply(2)));
+        }
+        for _ in 0..4 {
+            assert!(matches!(turns.next(pending::<()>(), ready(3)).await, Reply(3)));
+        }
+        assert!(matches!(turns.next(ready(4), ready(5)).await, Upload(4)));
+        for _ in 0..4 {
+            assert!(matches!(turns.next(ready(6), pending::<()>()).await, Upload(6)));
+        }
+        assert!(matches!(turns.next(ready(7), ready(8)).await, Reply(8)));
+    }
+
+    #[test]
+    fn packet_address_resolution_keeps_the_first_ipv6_fallback() {
+        let v6 = "[2001:db8::1]:53".parse().unwrap();
+        let next_v6 = "[2001:db8::2]:53".parse().unwrap();
+        let v4 = "192.0.2.4:53".parse().unwrap();
+        assert_eq!(prefer_ipv4([v6, next_v6].into_iter()).unwrap(), v6);
+        assert_eq!(prefer_ipv4([v6, v4, next_v6].into_iter()).unwrap(), v4);
+        assert_eq!(prefer_ipv4(std::iter::empty()).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    async fn cancel_pending(future: impl Future) {
+        let mut read = std::pin::pin!(future);
+        poll_fn(|cx| {
+            assert!(read.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn packet_addr_reassembles_a_cancelled_read_into_a_payload_sized_buffer() {
+        let wire = b"\0\x0a\x01\x7f\0\0\x01\0\x35abc";
+        for split in 1..wire.len() {
+            let (stream, mut peer) = tokio::io::duplex(128);
+            let mut udp = VlessUdp::from_stream(Box::new(stream), VlessUdpMode::PacketAddr);
+            peer.write_all(&wire[..split]).await.unwrap();
+            let mut out = [0; 3];
+            cancel_pending(udp.recv(&mut out)).await;
+            peer.write_all(&wire[split..]).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let from = Target { host: "127.0.0.1".into(), port: 53 };
+            assert_eq!(udp.recv(&mut out).await.unwrap(), Some((from, 3)), "split {split}");
+            assert_eq!(&out, b"abc");
+            assert!(udp.recv(&mut out).await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn addressed_uot_resumes_partial_reads_and_maintains_frame_boundaries() {
+        let wire = b"\x02\x09echo.test\0\x35\0\x03abc";
+        for split in 1..wire.len() {
+            let (stream, mut peer) = tokio::io::duplex(128);
+            let (mut reader, _) = split_addressed_uot(stream);
+            peer.write_all(&wire[..split]).await.unwrap();
+            cancel_pending(reader.recv(&mut [0; 3])).await;
+            peer.write_all(&wire[split..]).await.unwrap();
+            peer.write_all(wire).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut out = [0; 3];
+            for _ in 0..2 {
+                let from = Target { host: "echo.test".into(), port: 53 };
+                assert_eq!(reader.recv(&mut out).await.unwrap(), Some((from, 3)), "split {split}");
+                assert_eq!(&out, b"abc");
+                out.fill(0);
+            }
+            assert!(reader.recv(&mut out).await.unwrap().is_none());
+        }
+    }
+
+    fn trojan_stream(stream: tokio::io::DuplexStream) -> TrojanUdp {
+        TrojanUdp { stream: Box::new(stream), read_buf: BytesMut::new(), frame: Vec::new() }
+    }
+
+    #[tokio::test]
+    async fn trojan_rejects_invalid_delimiters_and_incomplete_frames() {
+        let wire = b"\x01\x7f\0\0\x01\0\x35\0\x03\r\nabc";
+        for (input, kind) in [
+            (&wire[..wire.len() - 1], io::ErrorKind::UnexpectedEof),
+            (&b"\x01\x7f\0\0\x01\0\x35\0\x03\r abc"[..], io::ErrorKind::InvalidData),
+            (&[0xff], io::ErrorKind::InvalidData),
+        ] {
+            let (stream, mut peer) = tokio::io::duplex(128);
+            let mut udp = trojan_stream(stream);
+            peer.write_all(input).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut out = [0; 3];
+            assert_eq!(udp.recv(&mut out).await.unwrap_err().kind(), kind);
+            assert_eq!(out, [0; 3]);
+        }
+    }
+
+    #[tokio::test]
+    async fn trojan_small_buffer_drops_only_one_frame_without_partial_output() {
+        let wire = b"\x01\x7f\0\0\x01\0\x35\0\x03\r\nabc";
+        let (stream, mut peer) = tokio::io::duplex(128);
+        let mut udp = trojan_stream(stream);
+        peer.write_all(wire).await.unwrap();
+        peer.write_all(wire).await.unwrap();
+        peer.shutdown().await.unwrap();
+        let mut out = [0; 3];
+        assert_eq!(udp.recv(&mut out[..2]).await.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(out, [0; 3]);
+        let from = Target { host: "127.0.0.1".into(), port: 53 };
+        assert_eq!(udp.recv(&mut out).await.unwrap(), Some((from, 3)));
+        assert_eq!(&out, b"abc");
+    }
+
+    #[tokio::test]
+    async fn stream_writers_reject_oversized_payloads_and_hostnames_before_writing() {
+        let (stream, mut peer) = tokio::io::duplex(131072);
+        let mut udp = trojan_stream(stream);
+        let valid = Target { host: "echo.test".into(), port: 53 };
+        let long = Target { host: "a".repeat(256), port: 53 };
+        let too_much = vec![0; MAX_DATAGRAM + 1];
+        assert_eq!(udp.send(&valid, &too_much).await.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(udp.send(&long, b"x").await.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        let (_, mut writer) = split_addressed_uot(udp.stream);
+        assert_eq!(writer.send(&long, b"x").await.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        drop(writer);
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn xudp_preserves_partial_reads_and_the_original_destination() {
+        use std::task::Poll;
+        let (stream, mut peer) = tokio::io::duplex(512);
+        let mut udp = VlessUdp::from_stream(Box::new(stream), VlessUdpMode::Xudp);
+        let first = Target { host: "first.test".into(), port: 53 };
+        let second = Target { host: "2001:db8::2".into(), port: 443 };
+        udp.send(&first, b"one").await.unwrap();
+        udp.send(&second, b"two").await.unwrap();
+        let mut reply = Vec::new();
+        xudp::encode(&mut reply, false, &second, b"two").unwrap();
+        peer.write_all(&reply[..5]).await.unwrap();
+        let mut out = [0; 16];
+        // The caller can select another branch after receiving part of a
+        // header. A subsequent receive must continue at the same byte.
+        poll_fn(|cx| {
+            assert!(std::pin::pin!(udp.recv(&mut out)).poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        peer.write_all(&reply[5..]).await.unwrap();
+        peer.write_all(&[0, 4, 0, 1, 2, 1, 0, 3, b'o', b'n', b'e']).await.unwrap();
+        peer.shutdown().await.unwrap();
+        assert_eq!(udp.recv(&mut out).await.unwrap(), Some((second, 3)));
+        assert_eq!(&out[..3], b"two");
+        assert_eq!(udp.recv(&mut out).await.unwrap(), Some((first, 3)));
+        assert_eq!(&out[..3], b"one");
+        assert_eq!(udp.recv(&mut out).await.unwrap(), None);
+    }
+
+    #[tokio::test]
     async fn stream_scratch_grows_with_the_datagram_and_accepts_the_full_u16_range() {
         let (stream, mut peer) = tokio::io::duplex(1024);
-        let (read, _) = tokio::io::split(Box::new(stream) as BoxStream);
-        let mut reader = StreamReader::Bound(UotReader::SsUot(AddressedUotReader { read }));
+        let (read, _) = split_addressed_uot(Box::new(stream) as BoxStream);
+        let mut reader = StreamReader::Bound(UotReader::SsUot(read));
         let mut scratch = Vec::new();
         for (host, port, len) in [("127.0.0.1", 53, 0), ("::1", 853, 128), ("echo.test", 443, u16::MAX)] {
             let from = Target { host: host.into(), port };
@@ -2893,11 +2951,11 @@ mod tests {
         let (a, b) = tokio::io::duplex(4096);
         let mut client = SudokuUdp {
             stream: Box::new(a),
-            read_buf: Vec::new(),
+            read_buf: BytesMut::new(),
         };
         let mut server = SudokuUdp {
             stream: Box::new(b),
-            read_buf: Vec::new(),
+            read_buf: BytesMut::new(),
         };
         let target = Target {
             host: "example.org".into(),
@@ -2964,17 +3022,66 @@ mod tests {
         let mut fragments = Hysteria2Fragments::default();
         // Out of order: fragment 1 arrives before fragment 0.
         assert!(fragments
-            .feed(7, 1, 2, "1.2.3.4:53".into(), b"world".to_vec())
+            .feed(7, 1, 2, "1.2.3.4:53", b"world")
             .is_none());
         let (address, payload) = fragments
-            .feed(7, 0, 2, "1.2.3.4:53".into(), b"hello ".to_vec())
+            .feed(7, 0, 2, "1.2.3.4:53", b"hello ")
             .expect("complete");
         assert_eq!(address, "1.2.3.4:53");
         assert_eq!(payload, b"hello world");
-        // A duplicate after completion starts no new message.
+        // A duplicate after completion cannot replay the previous payload.
         assert!(fragments
-            .feed(7, 0, 2, "1.2.3.4:53".into(), b"hello ".to_vec())
+            .feed(7, 0, 2, "1.2.3.4:53", b"hello ")
             .is_none());
+    }
+
+    #[test]
+    fn hysteria2_out_of_order_replies_use_the_address_of_fragment_zero() {
+        let mut fragments = Hysteria2Fragments::default();
+        assert!(fragments.feed(42, 1, 2, "", b"b").is_none());
+        let (address, data) = fragments.feed(42, 0, 2, "192.0.2.7:53", b"a").unwrap();
+        assert_eq!(address, "192.0.2.7:53");
+        assert_eq!(data, b"ab");
+    }
+
+    #[test]
+    fn hysteria2_reassembly_evicts_the_least_recently_used_partial_message() {
+        let mut fragments = Hysteria2Fragments::default();
+        let max = Hysteria2Fragments::MAX_PENDING as u16;
+        let mut feed = |id, index| fragments.feed(id, index, 3, "127.0.0.1:53", &[index]);
+        for id in 0..max {
+            assert!(feed(id, 0).is_none());
+        }
+        assert!(feed(0, 1).is_none());
+        assert!(feed(max, 0).is_none());
+        assert_eq!(feed(0, 2).unwrap().1, [0, 1, 2]);
+        assert!(feed(1, 1).is_none());
+        assert!(feed(1, 2).is_none(), "older partial packet should have been evicted");
+    }
+
+    #[test]
+    fn hysteria2_reassembly_drops_oversize_packets_and_releases_the_slot() {
+        let mut fragments = Hysteria2Fragments::default();
+        let address = "192.0.2.4:443";
+        assert!(fragments.feed(1, 0, 3, address, &vec![0; MAX_DATAGRAM]).is_none());
+        assert!(fragments.feed(1, 1, 3, address, &[1]).is_none());
+        assert!(fragments.pending.is_empty(), "an incomplete packet cannot shrink back into the UDP limit");
+        assert!(fragments.feed(1, 0, 2, address, &vec![2; MAX_DATAGRAM - 1]).is_none());
+        let (_, data) = fragments.feed(1, 1, 2, address, &[3]).unwrap();
+        assert_eq!(data.len(), MAX_DATAGRAM);
+        assert_eq!(data.last(), Some(&3));
+    }
+
+    #[test]
+    fn hysteria_reassembly_rejects_packets_larger_than_one_datagram() {
+        let mut fragments = HysteriaDefragger::default();
+        let packet = |index, data| HysteriaMessage {
+            host: "127.0.0.1", port: 53, msg_id: 1, fragment: index, total: 2, data,
+        };
+        let start = vec![0; MAX_DATAGRAM];
+        assert!(fragments.feed(packet(0, &start)).is_none());
+        assert!(fragments.feed(packet(1, b"x")).is_none());
+        assert!(fragments.frags.is_empty());
     }
 
     #[test]
@@ -2999,7 +3106,7 @@ mod tests {
         let mut fragments = Hysteria2Fragments::default();
         let start = std::time::Instant::now();
         assert!(fragments
-            .feed_at(start, 9, 0, 2, "1.2.3.4:53".into(), b"hello ".to_vec())
+            .feed_at(start, 9, 0, 2, "1.2.3.4:53", b"hello ")
             .is_none());
         // A fragment within the 10 s age completes the message.
         let (_, payload) = fragments
@@ -3008,15 +3115,15 @@ mod tests {
                 9,
                 1,
                 2,
-                "1.2.3.4:53".into(),
-                b"world".to_vec(),
+                "1.2.3.4:53",
+                b"world",
             )
             .expect("completes inside the age");
         assert_eq!(payload, b"hello world");
         // An abandoned message is dropped after 10 s: the late fragment must
         // start a new message instead of completing the old one.
         assert!(fragments
-            .feed_at(start, 10, 0, 2, "1.2.3.4:53".into(), b"first".to_vec())
+            .feed_at(start, 10, 0, 2, "1.2.3.4:53", b"first")
             .is_none());
         fragments.expire(start + Hysteria2Fragments::MAX_AGE + std::time::Duration::from_secs(1));
         assert!(fragments.pending.is_empty(), "the expired entry was reaped");
@@ -3026,8 +3133,8 @@ mod tests {
                 10,
                 1,
                 2,
-                "1.2.3.4:53".into(),
-                b"second".to_vec(),
+                "1.2.3.4:53",
+                b"second",
             )
             .is_none());
         assert_eq!(

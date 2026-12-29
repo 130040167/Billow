@@ -15,14 +15,10 @@ pub(crate) struct LongHeader<'a> {
 }
 
 impl<'a> LongHeader<'a> {
+    /// The Initial sniffer needs a destination ID. It authenticates the
+    /// packet with the original flags, including the peer's QUIC bit.
     pub fn parse(wire: &'a [u8]) -> Option<Self> {
-        Self::parse_header(wire, true)
-    }
-
-    /// A peer can use RFC 9287 from a prior connection, including in its
-    /// first resumed Initial. Passive observers still check IDs and version.
-    pub fn parse_observed(wire: &'a [u8]) -> Option<Self> {
-        Self::parse_header(wire, false)
+        Self::parse_observed(wire).filter(|header| !header.dcid.is_empty())
     }
 
     /// Retry integrity covers both the cleartext packet and the original
@@ -72,10 +68,12 @@ impl<'a> LongHeader<'a> {
             .is_ok()
     }
 
-    fn parse_header(wire: &'a [u8], require_fixed_bit: bool) -> Option<Self> {
+    /// RFC 9287 permits a cleared QUIC bit even on a resumed Initial. Both
+    /// observers check the long-header bit, supported version and lengths.
+    pub fn parse_observed(wire: &'a [u8]) -> Option<Self> {
         let mut data = wire;
         let flags = take(&mut data, 1)?[0];
-        if flags & 0x80 == 0 || (require_fixed_bit && flags & 0x40 == 0) {
+        if flags & 0x80 == 0 {
             return None;
         }
         let version = u32::from_be_bytes(take(&mut data, 4)?.try_into().ok()?);
@@ -85,9 +83,6 @@ impl<'a> LongHeader<'a> {
             _ => return None,
         };
         let (dcid, scid) = connection_ids(&mut data)?;
-        if require_fixed_bit && dcid.is_empty() {
-            return None;
-        }
 
         let packet_type = flags & 0x30;
         let initial = packet_type == initial_type;

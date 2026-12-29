@@ -73,6 +73,9 @@ pub const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_IPV6_TIMEOUT: Duration = Duration::from_millis(100);
 const FALLBACK_RECOVERY_WINDOW: Duration = Duration::from_secs(30);
 const FALLBACK_MAIN_GRACE: Duration = Duration::from_secs(1);
+// In steady state, reserve two seconds of the five-second query budget for
+// a lazy fallback. A recovering network uses the shorter grace above.
+const FALLBACK_STEADY_GRACE: Duration = Duration::from_secs(3);
 const FALLBACK_RECOVERY_TTL: u32 = 5;
 const QUIC_ADDRESS_GRACE: Duration = Duration::from_millis(300);
 const MAX_QUIC_HANDSHAKES: usize = 4;
@@ -402,6 +405,14 @@ impl Default for DnsConfig {
 }
 
 impl DnsConfig {
+    fn effective_ipv6_timeout(&self) -> Duration {
+        if self.ipv6_timeout.is_zero() {
+            DEFAULT_IPV6_TIMEOUT
+        } else {
+            self.ipv6_timeout
+        }
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn upstreams(&self) -> impl Iterator<Item = &NameServer> {
         let lists = [&self.nameserver, &self.default_nameserver, &self.fallback,
@@ -1564,7 +1575,6 @@ struct Message {
     // Internal provenance only. A reassigned MagicDNS name can point to
     // another machine, so the first query after expiry must also refresh.
     from_tailnet: bool,
-    question: Option<Question>,
     answers: Vec<Record>,
     authority: Vec<Record>,
     additional: Vec<Record>,
@@ -1590,25 +1600,32 @@ impl Message {
         !matches!(self.rcode, 2 | 5)
     }
 
-    fn empty_answer(id: u16, question: &Question) -> Message {
+    fn empty_answer(id: u16) -> Message {
         Message {
             id,
             flags: FLAG_RD | FLAG_RA,
             rcode: 0,
             from_tailnet: false,
-            question: Some(question.clone()),
             answers: Vec::new(),
             authority: Vec::new(),
             additional: Vec::new(),
         }
     }
 
-    fn rcode_answer(id: u16, question: &Question, rcode: u8) -> Self {
-        Self { rcode, flags: FLAG_RD, ..Self::empty_answer(id, question) }
+    fn rcode_answer(id: u16, rcode: u8) -> Self {
+        Self { rcode, flags: FLAG_RD, ..Self::empty_answer(id) }
     }
 }
 
-fn build_query(id: u16, question: &Question, extra_bytes: usize) -> Vec<u8> {
+fn build_query(id: u16, question: &Question, extra_bytes: usize) -> Result<Vec<u8>, String> {
+    // The QNAME uses one byte per label length plus the root terminator.
+    // A longer label must never be sent as a different, shortened hostname.
+    let name = question.name.strip_suffix('.').unwrap_or(&question.name);
+    if name.len() > 253
+        || (!name.is_empty() && name.split('.').any(|s| s.is_empty() || s.len() > 63))
+    {
+        return Err("invalid DNS name or label length".into());
+    }
     let mut out = Vec::with_capacity(32 + question.name.len() + extra_bytes);
     out.extend_from_slice(&id.to_be_bytes());
     out.extend_from_slice(&0x0100u16.to_be_bytes()); // RD
@@ -1619,7 +1636,7 @@ fn build_query(id: u16, question: &Question, extra_bytes: usize) -> Vec<u8> {
     encode_name(&mut out, &question.name);
     out.extend_from_slice(&question.qtype.to_be_bytes());
     out.extend_from_slice(&CLASS_IN.to_be_bytes());
-    out
+    Ok(out)
 }
 
 fn encode_name(out: &mut Vec<u8>, name: &str) {
@@ -1637,49 +1654,76 @@ fn encode_name(out: &mut Vec<u8>, name: &str) {
     out.push(0);
 }
 
-fn parse_message(raw: &[u8]) -> Result<Message, String> {
+// Both callers have checked the complete header. This resolver only handles
+// single-question IN lookups. In particular, never silently answer just the
+// first question of a multi-question QUERY (RFC 9619 section 4).
+fn read_question<'a>(
+    raw: &[u8],
+    offset: &mut usize,
+    scratch: &'a mut [u8; 255],
+) -> Result<Option<(&'a [u8], u16)>, String> {
+    match u16::from_be_bytes([raw[4], raw[5]]) {
+        0 => return Ok(None),
+        1 => {}
+        _ => return Err("multiple DNS questions".into()),
+    }
+    let wire = read_wire_name(raw, offset, scratch)?;
+    let fields = raw.get(*offset..*offset + 4).ok_or("DNS question is truncated")?;
+    let qtype = u16::from_be_bytes([fields[0], fields[1]]);
+    if u16::from_be_bytes([fields[2], fields[3]]) != CLASS_IN {
+        return Err("unsupported DNS question class".into());
+    }
+    *offset += 4;
+    Ok(Some((wire, qtype)))
+}
+
+fn parse_message(raw: &[u8], query: &[u8]) -> Result<Message, String> {
     if raw.len() < 12 {
         return Err("DNS message is shorter than its header".to_string());
     }
     let id = u16::from_be_bytes([raw[0], raw[1]]);
     let flags = u16::from_be_bytes([raw[2], raw[3]]);
-    if flags & 0x8000 == 0 {
-        return Err("DNS message is not a response".to_string());
+    if flags & 0xf800 != 0x8000 || raw.get(..2) != query.get(..2) {
+        return Err("unexpected DNS response header".into());
     }
-    let qdcount = u16::from_be_bytes([raw[4], raw[5]]) as usize;
+    let rcode = (flags & 0x000f) as u8;
     let ancount = u16::from_be_bytes([raw[6], raw[7]]) as usize;
     let nscount = u16::from_be_bytes([raw[8], raw[9]]) as usize;
     let arcount = u16::from_be_bytes([raw[10], raw[11]]) as usize;
     let mut offset = 12usize;
-    let mut question = None;
-    for index in 0..qdcount {
-        let name = read_name(raw, &mut offset)?;
-        if offset + 4 > raw.len() {
-            return Err("DNS question is truncated".to_string());
+    let mut scratch = [0u8; 255];
+    let question = read_question(raw, &mut offset, &mut scratch)?;
+    if let Some((wire, _)) = question {
+        // Compare the original label boundaries and ignore ASCII case only
+        // in the name. The cache key already owns the question.
+        let name_end = 12 + wire.len();
+        if !query.get(12..name_end).is_some_and(|q| q.eq_ignore_ascii_case(wire))
+            || query.get(name_end..name_end + 4) != Some(&raw[offset - 4..offset])
+        {
+            return Err("response question does not match".into());
         }
-        let qtype = u16::from_be_bytes([raw[offset], raw[offset + 1]]);
-        let _class = u16::from_be_bytes([raw[offset + 2], raw[offset + 3]]);
-        offset += 4;
-        if index == 0 {
-            question = Some(Question { name, qtype });
-        }
+    } else if rcode == 0 || flags & FLAG_TC != 0 || ancount != 0 || nscount != 0 {
+        // A bare error can omit the question. Never use such a response
+        // as an answer or as authorization to start a TCP retry.
+        return Err("missing DNS response question".into());
     }
     let mut section = |count| (0..count)
         .map(|_| parse_record(raw, &mut offset))
         .collect::<Result<Vec<_>, _>>();
     let answers = section(ancount)?;
     let authority = section(nscount)?;
-    let additional = section(arcount)?.into_iter()
+    let additional: Vec<_> = section(arcount)?.into_iter()
         // These belong to the upstream transaction and may not be relayed.
         .filter(|record| !matches!(record.rtype, 41 | 250))
         .collect();
-    let rcode = (flags & 0x000f) as u8;
+    if question.is_none() && !additional.is_empty() {
+        return Err("missing DNS response question".into());
+    }
     Ok(Message {
         id,
         flags,
         rcode,
         from_tailnet: false,
-        question,
         answers,
         authority,
         additional,
@@ -1964,7 +2008,10 @@ fn wire_name_text(wire: &[u8]) -> String {
 
 fn read_name(raw: &[u8], offset: &mut usize) -> Result<String, String> {
     let mut scratch = [0u8; 255];
-    let wire = read_wire_name(raw, offset, &mut scratch)?;
+    decoded_name(read_wire_name(raw, offset, &mut scratch)?)
+}
+
+fn decoded_name(wire: &[u8]) -> Result<String, String> {
     let mut name = String::with_capacity(wire.len().saturating_sub(1));
     for label in wire_labels(wire) {
         if !name.is_empty() {
@@ -2642,15 +2689,15 @@ impl Enhancer {
     fn issue_fake_ip(&mut self, host: &str, question: &Question) -> io::Result<Message> {
         let Self { pool4, pool6, ttl, storage, .. } = self;
         let pool = if question.qtype == TYPE_A { &*pool4 } else { &*pool6 };
-        let Some(pool) = pool else { return Ok(Message::empty_answer(0, question)) };
+        let Some(pool) = pool else { return Ok(Message::empty_answer(0)) };
         let mut state = pool.state();
         if state.parked {
-            return Ok(Message::empty_answer(0, question));
+            return Ok(Message::empty_answer(0));
         }
         if !matches!(storage, FakeIpStorage::Disk(_))
             && (state.persistent || !matches!(storage, FakeIpStorage::Memory))
         {
-            return Ok(Message::rcode_answer(0, question, 2));
+            return Ok(Message::rcode_answer(0, 2));
         }
 
         let now = Instant::now();
@@ -2659,7 +2706,7 @@ impl Enhancer {
             return Ok(fake_answer(0, question, ip, *ttl));
         }
         let Some((ip, cycle)) = state.next_address(now) else {
-            return Ok(Message::rcode_answer(0, question, 2));
+            return Ok(Message::rcode_answer(0, 2));
         };
         let mut leased_until = now + duration;
         if let FakeIpStorage::Disk(store) = storage {
@@ -2783,7 +2830,7 @@ impl Enhancer {
             FakeIpFilterMode::Whitelist => !matched(),
             FakeIpFilterMode::Blacklist => matched(),
             FakeIpFilterMode::Rule => {
-                let result = self.filter_rules.evaluate(&crate::rules::Target::new(host, None));
+                let result = self.filter_rules.evaluate_preview(&crate::rules::Target::new(host, None), None);
                 // Treat the resolver's normal fallthrough as fake-ip.
                 result.index != usize::MAX && result.action == crate::config::Action::Direct
             }
@@ -3101,11 +3148,7 @@ impl DnsService {
                 workers: Arc::downgrade(&workers),
                 dial,
                 ipv6,
-                ipv6_timeout: if config.ipv6_timeout.is_zero() {
-                    DEFAULT_IPV6_TIMEOUT
-                } else {
-                    config.ipv6_timeout
-                },
+                ipv6_timeout: config.effective_ipv6_timeout(),
                 main: config.nameserver.clone(),
                 fallback: config.fallback.clone(),
                 default: Arc::from(config.default_nameserver.as_slice()),
@@ -3392,7 +3435,9 @@ impl DnsService {
         if !self.dial_ipv6().enabled() {
             return ipv4.await;
         }
-        join_address_families(ipv4, self.lookup_type(host, TYPE_AAAA), self.resolver.ipv6_timeout).await
+        join_address_families(
+            ipv4, self.lookup_type(host, TYPE_AAAA), self.resolver.ipv6_timeout, None,
+        ).await
     }
 
     /// One address preferring IPv4 (pinned `ResolveIP`).
@@ -3544,11 +3589,22 @@ async fn join_address_families(
     ipv4: impl Future<Output = Vec<IpAddr>>,
     ipv6: impl Future<Output = Vec<IpAddr>>,
     ipv6_timeout: Duration,
+    ipv4_grace: Option<Duration>,
 ) -> Vec<IpAddr> {
     tokio::pin!(ipv4, ipv6);
     let (mut ipv4, ipv6) = tokio::select! {
         biased;
-        ipv6_result = &mut ipv6 => (ipv4.await, ipv6_result),
+        ipv6_result = &mut ipv6 => {
+            // Bootstrap needs time to connect to the upstream if only AAAA
+            // answers. Ordinary lookups still wait for IPv4 as before.
+            let ipv4_result = match ipv4_grace {
+                Some(grace) if !ipv6_result.is_empty() => {
+                    tokio::time::timeout(grace, ipv4).await.unwrap_or_default()
+                }
+                _ => ipv4.await,
+            };
+            (ipv4_result, ipv6_result)
+        }
         ipv4_result = &mut ipv4 => (
             ipv4_result,
             tokio::time::timeout(ipv6_timeout, ipv6).await.unwrap_or_default(),
@@ -3556,6 +3612,49 @@ async fn join_address_families(
     };
     ipv4.extend(ipv6);
     ipv4
+}
+
+#[cfg(test)]
+mod address_family_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_grants_the_default_ipv6_grace_after_a_finishes() {
+        let v6 = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        for (configured, delay, expected) in [(0, 99, vec![v6]), (0, 102, vec![]), (1, 50, vec![])] {
+            let timeout = DnsConfig {
+                ipv6_timeout: Duration::from_millis(configured),
+                ..Default::default()
+            }.effective_ipv6_timeout();
+            let a = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Vec::new()
+            };
+            let aaaa = async {
+                tokio::time::sleep(Duration::from_millis(200 + delay)).await;
+                vec![v6]
+            };
+            assert_eq!(join_address_families(a, aaaa, timeout, Some(timeout)).await, expected);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_positive_bootstrap_aaaa_bounds_the_wait_for_ipv4() {
+        let v4 = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let v6 = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        let timeout = Duration::from_millis(50);
+        for (grace, first, expected) in [
+            (Some(timeout), vec![v6], vec![v6]),
+            (Some(timeout), vec![], vec![v4]),
+            (None, vec![v6], vec![v4, v6]),
+        ] {
+            let a = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                vec![v4]
+            };
+            assert_eq!(join_address_families(a, async { first }, timeout, grace).await, expected);
+        }
+    }
 }
 
 async fn retry_after_network_change<T, F>(
@@ -3673,7 +3772,9 @@ impl ResolverState {
                 _ => {}
             }
         }
-        self.resolve_once(&key, generation, path, edns).await
+        // Only nested misses reach this path. Ordinary cache hits and
+        // shared lookups need no space for an entire upstream exchange.
+        Box::pin(self.resolve_once(&key, generation, path, edns)).await
     }
 
     async fn resolve_upstream_addr(self: &Arc<Self>, host: &str, port: u16) -> io::Result<SocketAddr> {
@@ -3705,7 +3806,9 @@ impl ResolverState {
         if !self.dial.ipv6.enabled() {
             return ipv4.await;
         }
-        join_address_families(ipv4, self.bootstrap_family(host, TYPE_AAAA), self.ipv6_timeout).await
+        join_address_families(
+            ipv4, self.bootstrap_family(host, TYPE_AAAA), self.ipv6_timeout, Some(self.ipv6_timeout),
+        ).await
     }
 
     fn bootstrap_family<'a>(self: &'a Arc<Self>, host: &'a str, qtype: u16) -> BoxFuture<'a, Vec<IpAddr>> {
@@ -3768,10 +3871,6 @@ impl ResolverState {
             }
         };
         message.id = 0;
-        message.question = Some(Question {
-            name: name.clone(),
-            qtype: *qtype,
-        });
         let message = Arc::new(message);
         let network = self.network.borrow();
         if network.generation != generation.network {
@@ -3803,7 +3902,7 @@ impl ResolverState {
 
     /// A domain filter sends the query directly to the fallback. Otherwise
     /// prefer a usable main answer and retain the configured lazy/eager order.
-    /// During path recovery, a usable fallback can end a stalled main wait.
+    /// A usable fallback can end a stalled main wait, sooner during recovery.
     async fn ip_exchange(
         self: &Arc<Self>, name: &str, qtype: u16, edns: Option<&EdnsQuery>,
     ) -> Result<(Message, bool), DnsError> {
@@ -3812,9 +3911,9 @@ impl ResolverState {
             return self.query_servers(&self.fallback, name, qtype, edns).await;
         }
         let now = tokio::time::Instant::now();
-        let grace = self.network.borrow().recovered_at
-            .filter(|at| now.saturating_duration_since(*at) < FALLBACK_RECOVERY_WINDOW)
-            .map(|_| now + FALLBACK_MAIN_GRACE);
+        let recovering = self.network.borrow().recovered_at
+            .is_some_and(|at| now.saturating_duration_since(at) < FALLBACK_RECOVERY_WINDOW);
+        let deadline = now + if recovering { FALLBACK_MAIN_GRACE } else { FALLBACK_STEADY_GRACE };
         let usable_main = |result: &Result<(Message, bool), DnsError>| {
             result.as_ref().is_ok_and(|(message, _)| !self.needs_fallback(message))
         };
@@ -3823,12 +3922,8 @@ impl ResolverState {
         tokio::pin!(main, fallback);
         if self.fallback_lazy {
             // Keep the fallback unsent until the main returns or spends the
-            // recovery grace without an answer.
-            let primary = match grace {
-                Some(deadline) => tokio::time::timeout_at(deadline, &mut main).await.ok(),
-                None => Some((&mut main).await),
-            };
-            if let Some(result) = primary {
+            // grace period without an answer.
+            if let Ok(result) = tokio::time::timeout_at(deadline, &mut main).await {
                 return if usable_main(&result) { result } else { fallback.await };
             }
         }
@@ -3838,7 +3933,7 @@ impl ResolverState {
                 if usable_main(&primary) { primary } else { fallback.await }
             },
             mut result = &mut fallback => {
-                if let (Some(deadline), Ok((message, _))) = (grace, &mut result) {
+                if let Ok((message, _)) = &mut result {
                     // Keep waiting for the primary after a negative or empty reply.
                     let usable = message.rcode == 0 && !message.truncated()
                         && message.answers.iter().any(|record| {
@@ -3911,13 +4006,13 @@ impl ResolverState {
         edns: Option<&EdnsQuery>,
     ) -> Result<(Message, bool), DnsError> {
         let id: u16 = rand::random();
+        if let Some(rcode) = servers.iter().find_map(NameServer::immediate_rcode) {
+            return Ok((Message::rcode_answer(id, rcode), false));
+        }
         let question = Question {
             name: name.to_string(),
             qtype,
         };
-        if let Some(rcode) = servers.iter().find_map(NameServer::immediate_rcode) {
-            return Ok((Message::rcode_answer(id, &question, rcode), false));
-        }
         if let [server] = servers {
             let message = self.exchange_context().exchange(server, id, &question, edns).await?;
             if message.completes_upstream_race() {
@@ -3983,7 +4078,7 @@ impl DnsService {
     ) -> Result<ListenerAnswer, DnsError> {
         let host = if question.name.is_empty() { "." } else { &question.name };
         if question.qtype == TYPE_AAAA && !self.resolver.ipv6 {
-            return Ok(ListenerAnswer::Local(Message::empty_answer(0, question)));
+            return Ok(ListenerAnswer::Local(Message::empty_answer(0)));
         }
         let answer = self.resolver.exchange_cached_once(host, question.qtype, Resolver::Main, edns).await?;
         if let Some(generation) = mapping_generation {
@@ -4099,7 +4194,7 @@ impl DnsService {
                         }
                     }
                     drop(enhancer);
-                    message = Some(Message { answers, ..Message::empty_answer(query.id, &q) });
+                    message = Some(Message { answers, ..Message::empty_answer(query.id) });
                 }
                 Some((HostValue::Domain(domain), false)) => {
                     // Pinned `withHosts` replaces `Question[0].Name` with the
@@ -4130,7 +4225,7 @@ impl DnsService {
                         }
                         Err(_) => {
                             reply_edns = None;
-                            Message::rcode_answer(query.id, &q, 2)
+                            Message::rcode_answer(query.id, 2)
                         }
                     });
                 }
@@ -4142,7 +4237,7 @@ impl DnsService {
             None => self.resolve_question_pipeline(&q, query.edns.as_ref()).await
                 .unwrap_or_else(|_| {
                     reply_edns = None;
-                    ListenerAnswer::Local(Message::rcode_answer(query.id, &q, 2))
+                    ListenerAnswer::Local(Message::rcode_answer(query.id, 2))
                 }),
         };
         let (message, ttl) = match &answer {
@@ -4178,11 +4273,11 @@ impl DnsService {
                     TYPE_A | TYPE_AAAA => {
                         message = Some(enhancer.issue_fake_ip(&host, q).unwrap_or_else(|error| {
                             tracing::warn!(%error, "could not record the Fake-IP lease");
-                            Message::rcode_answer(0, q, 2)
+                            Message::rcode_answer(0, 2)
                         }));
                     }
                     TYPE_HTTPS | TYPE_SVCB => {
-                        message = Some(Message::empty_answer(0, q))
+                        message = Some(Message::empty_answer(0))
                     }
                     _ => {}
                 }
@@ -4210,7 +4305,7 @@ pub(crate) fn tailnet_query(name: &str, v6: bool) -> io::Result<Vec<u8>> {
         name: name.to_owned(),
         qtype: if v6 { TYPE_AAAA } else { TYPE_A },
     };
-    Ok(build_query(rand::random(), &question, 0))
+    build_query(rand::random(), &question, 0).map_err(io::Error::other)
 }
 
 pub(crate) fn tailnet_question(raw: &[u8]) -> io::Result<Question> {
@@ -4223,7 +4318,7 @@ pub(crate) fn tailnet_question(raw: &[u8]) -> io::Result<Question> {
 pub(crate) fn tailnet_answer(raw: &[u8], q: &Question, ip: Option<IpAddr>) -> Vec<u8> {
     let id = wire_query_id(raw);
     let response = ip.map_or_else(
-        || Message::empty_answer(id, q),
+        || Message::empty_answer(id),
         |ip| fake_answer(id, q, ip, 30),
     );
     encode_message(
@@ -4235,8 +4330,8 @@ pub(crate) fn tailnet_answer(raw: &[u8], q: &Question, ip: Option<IpAddr>) -> Ve
 }
 
 pub(crate) fn tailnet_ips(query: &[u8], reply: &[u8]) -> io::Result<Vec<IpAddr>> {
-    let message = parse_message(reply).map_err(io::Error::other)?;
-    if message.id != wire_query_id(query) || message.question != Some(tailnet_question(query)?) {
+    let message = parse_message(reply, query).map_err(io::Error::other)?;
+    if reply[4..6] != [0, 1] {
         return Err(io::Error::other("mismatched Tailscale DNS response"));
     }
     Ok(message.ips())
@@ -4255,7 +4350,7 @@ fn fake_answer(id: u16, question: &Question, ip: IpAddr, ttl: u32) -> Message {
             ttl,
             data,
         }],
-        ..Message::empty_answer(id, question)
+        ..Message::empty_answer(id)
     }
 }
 
@@ -4392,8 +4487,8 @@ fn build_upstream_query(
         .map(ecs_option)
         .transpose()?;
     let Some(edns) = edns else {
-        let Some(option) = configured.as_deref() else { return Ok(build_query(id, question, 0)) };
-        let mut query = build_query(id, question, 11 + option.len());
+        let Some(option) = configured.as_deref() else { return build_query(id, question, 0) };
+        let mut query = build_query(id, question, 11 + option.len())?;
         query[11] = 1;
         // Mihomo's ECS wrapper creates an OPT without an advertised size.
         write_opt(&mut query, 0, 0, &[option]);
@@ -4409,7 +4504,7 @@ fn build_upstream_query(
         (None, _) => [options, &[], &[]],
     };
     let extra = 11 + pieces.iter().map(|option| option.len()).sum::<usize>();
-    let mut query = build_query(id, question, extra);
+    let mut query = build_query(id, question, extra)?;
     if query.len() + extra > DNS_MAX_MESSAGE {
         return Err("DNS query with EDNS exceeds the wire size limit".into());
     }
@@ -4427,20 +4522,19 @@ fn parse_query(raw: &[u8]) -> Result<ListenerQuery, String> {
     if flags & 0x8000 != 0 {
         return Err("not a query".to_string());
     }
-    let qdcount = u16::from_be_bytes([raw[4], raw[5]]) as usize;
     let mut offset = 12;
-    let mut question = None;
-    for index in 0..qdcount {
-        let name = read_name(raw, &mut offset)?;
-        if offset + 4 > raw.len() {
-            return Err("DNS query is truncated".to_string());
+    let mut scratch = [0u8; 255];
+    let question = match read_question(raw, &mut offset, &mut scratch)? {
+        Some((wire, qtype)) => {
+            // A literal dot in a label cannot be represented by the
+            // dot-separated strings used as hosts and cache keys.
+            if wire_labels(wire).any(|label| label.contains(&b'.')) {
+                return Err("DNS question contains a dot inside a label".into());
+            }
+            Some(Question { name: decoded_name(wire)?, qtype })
         }
-        let qtype = u16::from_be_bytes([raw[offset], raw[offset + 1]]);
-        offset += 4;
-        if index == 0 {
-            question = Some(Question { name, qtype });
-        }
-    }
+        None => None,
+    };
     let answers = usize::from(u16::from_be_bytes([raw[6], raw[7]]));
     let authority = usize::from(u16::from_be_bytes([raw[8], raw[9]]));
     let additional = usize::from(u16::from_be_bytes([raw[10], raw[11]]));
@@ -4474,7 +4568,7 @@ fn form_error_id(id: u16) -> Vec<u8> {
         name: ".".to_string(),
         qtype: TYPE_A,
     };
-    let mut message = Message::empty_answer(id, &question);
+    let mut message = Message::empty_answer(id);
     message.rcode = 1;
     encode_message(&message, &question, 0, DNS_MAX_MESSAGE)
 }
@@ -4548,47 +4642,22 @@ impl ExchangeContext {
         question: &Question,
         edns: Option<&EdnsQuery>,
     ) -> Result<Message, DnsError> {
-        let Question { name, qtype } = question;
-        let qtype = *qtype;
-        if server.disabled_types().contains(&qtype) {
-            return Ok(Message::empty_answer(0, question));
+        let name = &question.name;
+        if server.disabled_types().contains(&question.qtype) {
+            return Ok(Message::empty_answer(0));
         }
         if let NameServerNet::Rcode(rcode) = server.net {
-            return Ok(Message::rcode_answer(0, question, rcode));
+            return Ok(Message::rcode_answer(0, rcode));
         }
         let query = build_upstream_query(id, question, edns, server)
             .map_err(|reason| DnsError::Query { name: name.clone(), reason })?;
         let exchange = crate::outbound::with_egress(
             self.resolver.dial.egress.clone(), self.exchange_once(server, &query),
         );
-        let result = tokio::time::timeout(DNS_TIMEOUT, exchange).await;
-        let mut message = match result {
-            Err(_) => {
-                return Err(DnsError::Timeout(
-                    name.to_string(),
-                    DNS_TIMEOUT,
-                ))
-            }
-            Ok(Err(reason)) => {
-                return Err(DnsError::Query {
-                    name: name.to_string(),
-                    reason,
-                })
-            }
-            Ok(Ok(message)) => message,
-        };
-        if message
-            .question
-            .as_ref()
-            .is_some_and(|question| question.qtype != qtype)
-        {
-            return Err(DnsError::Query {
-                name: name.to_string(),
-                reason: "response question does not match".to_string(),
-            });
-        }
-        message.question = Some(question.clone());
-        Ok(message)
+        tokio::time::timeout(DNS_TIMEOUT, exchange)
+            .await
+            .map_err(|_| DnsError::Timeout(name.clone(), DNS_TIMEOUT))?
+            .map_err(|reason| DnsError::Query { name: name.clone(), reason })
     }
 
     fn exchange_once<'a>(&'a self, server: &'a NameServer, raw: &'a [u8]) -> BoxFuture<'a, Result<Message, String>> {
@@ -4615,7 +4684,7 @@ impl ExchangeContext {
                     self.exchange_doh(server, &self.stream_target(server).await?, raw).await
                 }
             }?;
-            let mut message = parse_message(&reply)?;
+            let mut message = parse_message(&reply, raw)?;
             message.from_tailnet = server.net == NameServerNet::Tailscale;
             Ok(message)
         })
@@ -4653,7 +4722,7 @@ impl ExchangeContext {
     async fn exchange_system(&self, raw: &[u8]) -> Result<Message, String> {
         #[cfg(target_os = "android")]
         if let Some(result) = system::android::exchange(raw).await {
-            return parse_message(&result?);
+            return parse_message(&result?, raw);
         }
         let servers = self.resolver.system_uplinks.servers(self.resolver.listen).await;
         self.exchange_local_resolvers(&servers, None, raw).await
@@ -4738,7 +4807,7 @@ impl ExchangeContext {
             if response.get(2).is_some_and(|flags| flags & 0x02 != 0) {
                 // Validate a truncated response before retrying over TCP.
                 // The caller decodes complete responses after the exchange.
-                parse_message(response)?;
+                parse_message(response, raw)?;
                 drop(socket);
                 let target = self.stream_target(server).await?;
                 return self.exchange_framed(server, &target, raw, false).await;
@@ -4997,12 +5066,13 @@ fn missing_ech_record(name: &str) -> DnsError {
 pub(crate) async fn resolve_system_ech(name: &str) -> Result<Vec<u8>, DnsError> {
     let name = ech_query_name(name)?;
     let id = rand::random();
-    let raw = build_query(id, &Question { name: name.to_owned(), qtype: TYPE_HTTPS }, 0);
+    let raw = build_query(id, &Question { name: name.to_owned(), qtype: TYPE_HTTPS }, 0)
+        .map_err(|reason| DnsError::Query { name: name.to_owned(), reason })?;
     let query = async {
         #[cfg(target_os = "android")]
         if let Some(result) = system::android::exchange(&raw).await {
             let reply = result.ok()?;
-            return parse_message(&reply).ok();
+            return parse_message(&reply, &raw).ok();
         }
         static UPLINKS: std::sync::OnceLock<system::Uplinks> = std::sync::OnceLock::new();
         let servers = UPLINKS.get_or_init(system::Uplinks::default).servers(None).await;
@@ -5012,9 +5082,6 @@ pub(crate) async fn resolve_system_ech(name: &str) -> Result<Vec<u8>, DnsError> 
         .await
         .map_err(|_| DnsError::Timeout(name.to_owned(), DNS_TIMEOUT))?
         .ok_or_else(|| missing_ech_record(name))?;
-    if reply.id != id {
-        return Err(missing_ech_record(name));
-    }
     ech_record(&reply).ok_or_else(|| missing_ech_record(name))
 }
 
@@ -5023,28 +5090,19 @@ async fn query_local_resolvers(
     interface: Option<&str>,
     raw: &[u8],
 ) -> Option<Message> {
-    let raw: Arc<[u8]> = raw.into();
     let options = interface.map(interface_options);
-    let mut pending = tokio::task::JoinSet::new();
-    for addr in servers {
-        let query = raw.clone();
-        let options = options.clone();
-        pending.spawn(crate::outbound::inherit_egress(async move {
-            let mut reply = local_exchange_packet(NameServerNet::Udp, addr, &query, options.as_ref())
-                .await.ok()?;
-            if reply.get(2).is_some_and(|flags| flags & 2 != 0) {
-                reply = local_exchange_packet(NameServerNet::Tcp, addr, &query, options.as_ref())
-                    .await.ok()?;
-            }
-            if reply.get(..2) != query.get(..2) {
-                return None;
-            }
-            let message = parse_message(&reply).ok()?;
-            message.completes_upstream_race().then_some(message)
-        }));
-    }
-    while let Some(result) = pending.join_next().await {
-        if let Ok(Some(reply)) = result {
+    let options = options.as_ref();
+    let mut pending: FuturesUnordered<_> = servers.into_iter().map(|addr| async move {
+        let packet = local_exchange_packet(NameServerNet::Udp, addr, raw, options).await.ok()?;
+        let mut message = parse_message(&packet, raw).ok()?;
+        if message.truncated() {
+            let packet = local_exchange_packet(NameServerNet::Tcp, addr, raw, options).await.ok()?;
+            message = parse_message(&packet, raw).ok()?;
+        }
+        message.completes_upstream_race().then_some(message)
+    }).collect();
+    while let Some(result) = pending.next().await {
+        if let Some(reply) = result {
             return Some(reply);
         }
     }
@@ -5067,8 +5125,8 @@ async fn local_exchange_packet(
         return read_dns_stream(&mut stream).await;
     }
     let default = crate::proxies::DialerOptions::default();
-    let socket = crate::outbound::peer_udp_socket(addr, options.unwrap_or(&default))
-        .and_then(UdpSocket::from_std).map_err(|e| format!("bind UDP: {e}"))?;
+    let socket = crate::outbound::bind_peer_udp(addr, options.unwrap_or(&default))
+        .await.map_err(|e| format!("bind UDP: {e}"))?;
     socket
         .connect(addr)
         .await
@@ -5258,6 +5316,20 @@ pub(crate) fn bind_dns_listeners_marked(
     mark: u32,
     options: crate::inbound_tcp::Options,
 ) -> io::Result<(std::net::UdpSocket, std::net::TcpListener)> {
+    let mut retries = 0;
+    loop {
+        let udp = bind_dns_udp(addr, mark)?;
+        match crate::inbound_tcp::bind(udp.local_addr()?, mark, options) {
+            Ok(tcp) => return Ok((udp, tcp)),
+            Err(error) if crate::inbound_tcp::retry_ephemeral_pair(addr, retries, &error) => {
+                retries += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn bind_dns_udp(addr: SocketAddr, mark: u32) -> io::Result<std::net::UdpSocket> {
     let udp = if mark != 0 && crate::inbound_tcp::MARK_SUPPORTED {
         use socket2::{Domain, Protocol, Socket, Type};
 
@@ -5269,8 +5341,7 @@ pub(crate) fn bind_dns_listeners_marked(
         std::net::UdpSocket::bind(addr)?
     };
     udp.set_nonblocking(true)?;
-    let tcp = crate::inbound_tcp::bind(udp.local_addr()?, mark, options)?;
-    Ok((udp, tcp))
+    Ok(udp)
 }
 
 /// Serve DNS until the stop channel fires.

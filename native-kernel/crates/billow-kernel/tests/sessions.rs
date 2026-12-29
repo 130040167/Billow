@@ -372,9 +372,16 @@ async fn tcp_proxy_sniffing_routes_http_and_tls_and_replays_the_payload() {
     let greeting_port = greeting.local_addr().unwrap().port();
     let greeting = tokio::net::TcpListener::from_std(greeting).unwrap();
     let server = tokio::spawn(async move {
-        for _ in 0..7 {
+        for index in 0..7 {
             let (mut stream, _) = greeting.accept().await.unwrap();
             stream.write_all(b"server-first").await.unwrap();
+            if (1..=5).contains(&index) {
+                // Closing with unread probe bytes can reset the connection
+                // before the greeting reaches the client on Windows.
+                let mut probe = [0; 10];
+                stream.read_exact(&mut probe).await.unwrap();
+                assert_eq!(&probe, b"\x01plain TCP");
+            }
         }
     });
     let yaml = format!(
@@ -1221,7 +1228,7 @@ fn spawn_abort_sensitive_origin(
     let addr = listener.local_addr().unwrap();
     let requests = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let counter = requests.clone();
-    std::mem::forget(tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;

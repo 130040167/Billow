@@ -25,10 +25,9 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    listener.local_addr().expect("addr").port()
-}
+#[path = "common/ports.rs"]
+mod ports;
+use ports::free_port;
 
 fn start(yaml: &str, geodata: Option<PathBuf>) -> Kernel {
     let (kernel, warnings) =
@@ -71,6 +70,95 @@ fn ip_eval(kernel: &Kernel, ip: &str) -> Action {
 
 fn one_rule(rule: &str) -> String {
     format!("mixed-port: {}\nrules:\n  - {rule}\n  - MATCH,DIRECT\n", free_port())
+}
+
+/// Opt-in measurements through the public routing APIs. Use the same release
+/// profile for both revisions. The test checks every decision, not a time limit.
+#[test]
+#[ignore = "large routing benchmark, run with --release --ignored --nocapture"]
+fn benchmark_large_routing_tables() {
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    fn measure(label: &str, mut check: impl FnMut()) {
+        check();
+        let mut iterations = 1;
+        loop {
+            let start = Instant::now();
+            for _ in 0..iterations {
+                check();
+            }
+            if start.elapsed() >= Duration::from_millis(50) {
+                break;
+            }
+            iterations *= 2;
+        }
+        let mut samples = [0u128; 7];
+        for sample in &mut samples {
+            let start = Instant::now();
+            for _ in 0..iterations {
+                check();
+            }
+            *sample = start.elapsed().as_nanos() / iterations;
+        }
+        samples.sort_unstable();
+        println!("{label} ns/op median={} samples={samples:?}", samples[3]);
+    }
+
+    let dir = temp_dir("routing-benchmark");
+    let mut domains = String::new();
+    let mut cidrs = String::new();
+    for i in 0..100_000u32 {
+        writeln!(domains, "+.d{i:05}.example").unwrap();
+        writeln!(cidrs, "{}/32", std::net::Ipv4Addr::from(0x0a00_0000 + 2 * i)).unwrap();
+    }
+    let mut proxies = String::from("proxies:\n");
+    for i in 0..10_000 {
+        writeln!(proxies, "  - {{name: node-{i:04}, type: http, server: 127.0.0.1, port: 9}}").unwrap();
+    }
+    std::fs::write(dir.join("domains.txt"), domains).unwrap();
+    std::fs::write(dir.join("nets.txt"), cidrs).unwrap();
+    std::fs::write(dir.join("proxies.yaml"), proxies).unwrap();
+    let yaml = format!(
+        r#"mixed-port: {}
+log-level: silent
+proxy-providers:
+  nodes: {{type: file, path: proxies.yaml}}
+proxy-groups:
+  - {{name: Manual, type: select, use: [nodes]}}
+rule-providers:
+  domains: {{type: file, behavior: domain, format: text, path: domains.txt}}
+  nets: {{type: file, behavior: ipcidr, format: text, path: nets.txt}}
+rules: ['RULE-SET,domains,REJECT', 'RULE-SET,nets,REJECT,no-resolve', 'MATCH,DIRECT']
+"#,
+        free_port()
+    );
+    let start = Instant::now();
+    let mut kernel = start_with_base(&yaml, None, dir.clone());
+    println!("load {:?}", start.elapsed());
+    for (name, host, expected) in [
+        ("domain first", "d00000.example", Action::Reject),
+        ("domain last", "sub.d99999.example", Action::Reject),
+        ("domain miss", "sub.unlisted.example", Action::Direct),
+        ("ip first", "10.0.0.0", Action::Reject),
+        ("ip last", "10.3.13.62", Action::Reject),
+        ("ip miss", "10.3.13.63", Action::Direct),
+    ] {
+        let target = Target::new(host, None);
+        measure(name, || assert_eq!(eval(&kernel, &target), expected));
+    }
+    let groups = kernel.groups();
+    let action = Action::Group(groups.group_index("Manual").unwrap());
+    let target = Target::new("host.example", None);
+    for name in ["node-0000", "node-9999"] {
+        groups.select("Manual", name).unwrap();
+        measure(name, || {
+            let plan = groups.resolve_dial_plan(action, &target, true, false).unwrap();
+            assert_eq!(plan.primary.leaf, name);
+        });
+    }
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -147,6 +235,36 @@ rules:
     assert_eq!(eval(&kernel, &Target::new("inside.example", None).with_network(NetworkKind::Tcp)), Action::Direct);
     assert_eq!(eval(&kernel, &Target::new("other.example", None).with_network(NetworkKind::Tcp)), Action::Reject);
     assert_eq!(eval(&kernel, &Target::new("inside.example", None).with_network(NetworkKind::Udp)), Action::Direct);
+}
+
+#[test]
+fn shared_sub_rules_preserve_gate_order_and_resume_the_parent_after_misses() {
+    use std::fmt::Write as _;
+    let mut yaml = String::from("mixed-port: 0\nsub-rules:\n");
+    for i in 0..512 {
+        writeln!(yaml, "  branch-{i}: ['SUB-RULE,(NETWORK,TCP),branch-{}', 'SUB-RULE,(NETWORK,TCP),branch-{}']", i + 1, i + 2).unwrap();
+    }
+    yaml.push_str(concat!(
+        "  branch-512: ['DOMAIN,first.test,PASS-RULE', 'DOMAIN,first.test,DIRECT']\n",
+        "  branch-513: ['DOMAIN,first.test,REJECT', 'DOMAIN,second.test,REJECT']\n",
+        "  root: ['SUB-RULE,(NETWORK,TCP),branch-0', 'DOMAIN,third.test,DIRECT']\n",
+        "rules: ['SUB-RULE,(NETWORK,TCP),root', 'MATCH,REJECT']\n",
+    ));
+    let kernel = start(&yaml, None);
+    for (name, network, action) in [
+        ("first.test", NetworkKind::Tcp, Action::Direct),
+        ("second.test", NetworkKind::Tcp, Action::Reject),
+        ("third.test", NetworkKind::Tcp, Action::Direct),
+        ("miss.test", NetworkKind::Tcp, Action::Reject),
+        ("first.test", NetworkKind::Udp, Action::Reject),
+    ] {
+        let target = Target::new(name, None).with_network(network);
+        assert_eq!(eval(&kernel, &target), action, "{name} {network:?}");
+    }
+    let cycle = yaml.replace("DOMAIN,second.test,REJECT", "SUB-RULE,(NETWORK,TCP),branch-511");
+    let error = billow_kernel::load_config(&cycle, "cycle.yaml").unwrap_err().to_string();
+    assert!(error.contains("circular reference"), "{error}");
+    assert!(error.contains("branch-511 -> branch-513 -> branch-511"), "{error}");
 }
 
 #[test]
@@ -309,6 +427,67 @@ fn indexed_top_level_domains_keep_rule_and_resolution_order() {
     assert_eq!(set.evaluate(&late).index, 103);
     assert!(matches!(set.evaluate_step(&late, resolved, 104), MatchStep::Matched(rule) if rule.index == 104));
     assert_eq!(set.evaluate(&Target::new("notlate.test", None)).index, 105);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn large_domain_and_cidr_providers_preserve_counts_boundaries_and_updates() {
+    let dir = temp_dir("indexed-providers");
+    let mut domains = String::from("payload:\n");
+    let mut nets = String::new();
+    for i in (0..128).rev() {
+        domains.push_str(&format!("  - '+.d{i}.example'\n"));
+        nets.push_str(&format!("10.1.{i}.42/25\n2001:db8:{i:x}::1/120\n"));
+    }
+    domains.push_str("  - '.child.test'\n  - 'exact.test'\n  - '*.only.test'\n  - 'exact.test'\n");
+    nets.push_str("10.1.1.0/26\n10.1.2.127/25\n10.1.2.128/25\n255.255.255.255/32\nffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128\n");
+    std::fs::write(dir.join("domains.yaml"), &domains).unwrap();
+    std::fs::write(dir.join("nets.txt"), &nets).unwrap();
+    let yaml = format!(
+        r#"mixed-port: {}
+rule-providers:
+  domains: {{type: file, behavior: domain, path: domains.yaml}}
+  nets: {{type: file, behavior: ipcidr, format: text, path: nets.txt}}
+rules: ['RULE-SET,domains,REJECT', 'RULE-SET,nets,REJECT,no-resolve', 'MATCH,DIRECT']
+"#,
+        free_port()
+    );
+    let mut kernel = start_with_base(&yaml, None, dir.clone());
+    let providers = kernel.providers();
+    let old_domains = providers.rule_provider("domains").unwrap().snapshot();
+    let old_nets = providers.rule_provider("nets").unwrap().snapshot();
+    assert_eq!(old_domains.compiled.count, 132);
+    assert_eq!(old_nets.compiled.count, 261);
+    for (host, expected) in [
+        ("d0.example", Action::Reject), ("a.d127.example", Action::Reject),
+        ("notd127.example", Action::Direct), ("child.test", Action::Direct),
+        ("a.child.test", Action::Reject), ("exact.test", Action::Reject),
+        ("sub.exact.test", Action::Direct), ("a.only.test", Action::Reject),
+        ("a.b.only.test", Action::Direct),
+    ] {
+        assert_eq!(domain_eval(&kernel, host), expected, "{host}");
+    }
+    for addr in [
+        "10.1.0.0", "10.1.1.127", "10.1.1.128", "10.1.2.255", "10.1.128.0",
+        "255.255.255.255", "2001:db8:7f::ff", "2001:db8:7f::100", "2001:db8:80::",
+        "::ffff:10.1.0.0", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+    ] {
+        let ip = addr.parse().unwrap();
+        let expected = old_nets.compiled.cidr.iter().any(|net| net.contains(ip));
+        assert_eq!(ip_eval(&kernel, addr) == Action::Reject, expected, "{addr}");
+    }
+    std::fs::write(dir.join("domains.yaml"), "payload: ['+.new.example']\n").unwrap();
+    std::fs::write(dir.join("nets.txt"), format!("{}::/0\n", "0.0.0.0/0\n".repeat(32))).unwrap();
+    assert_eq!(providers.update_rule_provider("domains").unwrap().entries, 1);
+    assert_eq!(providers.update_rule_provider("nets").unwrap().entries, 33);
+    assert_eq!(domain_eval(&kernel, "a.d127.example"), Action::Direct);
+    assert_eq!(domain_eval(&kernel, "a.new.example"), Action::Reject);
+    assert_eq!(ip_eval(&kernel, "192.0.2.1"), Action::Reject);
+    assert_eq!(ip_eval(&kernel, "2001:db8:80::"), Action::Reject);
+    assert!(old_domains.compiled.domain.matches("a.d127.example"));
+    assert!(!old_domains.compiled.domain.matches("a.new.example"));
+    assert_eq!(old_nets.compiled.cidr.len(), 261);
+    kernel.stop().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1477,6 +1656,7 @@ rules:
     let from_private = Target::new("a.example", None).with_source("172.16.0.1".parse().unwrap(), 1000);
     assert_eq!(eval(&source_kernel, &from_loopback), Action::Reject);
     assert_eq!(eval(&source_kernel, &from_private), Action::Direct);
+    assert_eq!(ip_eval(&source_kernel, "127.0.0.1"), Action::Direct);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1502,7 +1682,7 @@ fn geo_repair_commits_validated_files_only_after_successful_start_or_reload() {
     assert!(Kernel::check_config(&loaded, Some(dir.clone()), dir.clone(), Limits::default()).is_err());
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     assert_eq!(requests(), before);
-    let (mut kernel, _) = start().unwrap();
+    let (kernel, _) = start().unwrap();
     assert_eq!(domain_eval(&kernel, "only.test"), Action::Reject);
     assert_eq!(ip_eval(&kernel, "10.1.2.3"), Action::Reject);
     assert_eq!(std::fs::read(&site).unwrap(), geosite_dat());
@@ -1988,7 +2168,7 @@ fn periodic_refresh_recovers_from_empty_start_and_preserves_unchanged_generation
     wait_for(&|| cache.metadata().unwrap().modified().unwrap() > first_write);
     assert!(Arc::ptr_eq(&slot.snapshot(), &snapshot));
     let requests = server.take_conditional_requests();
-    assert!(requests.iter().any(|(agent, validator, status)| agent == "clash.meta/v1.19.34"
+    assert!(requests.iter().any(|(agent, validator, status)| agent == "clash.meta/v1.19.35"
         && validator.as_deref() == Some("\"rev1\"") && *status == 304), "{requests:?}");
     server.set_etag("payload: invalid", "\"invalid\"");
     wait_for(&|| server.take_conditional_requests().iter().any(|(_, validator, status)| {

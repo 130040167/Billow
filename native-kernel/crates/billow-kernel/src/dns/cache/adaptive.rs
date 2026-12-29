@@ -99,6 +99,10 @@ impl AdaptiveCache {
 
     fn replace(&mut self, frequent_history_hit: bool) {
         let recent = self.recent.len();
+        // A zero-TTL refresh can free a resident slot while history remains.
+        if recent + self.frequent.len() < self.capacity {
+            return;
+        }
         if recent > self.recent_target
             || (recent > 0 && recent == self.recent_target && frequent_history_hit)
         {
@@ -107,6 +111,16 @@ impl AdaptiveCache {
             }
         } else if let Some((key, _)) = self.frequent.pop_lru() {
             self.frequent_history.put(key, ());
+        }
+    }
+
+    pub(super) fn remove_expired(&mut self, key: &Key, now: SystemTime) {
+        if self.recent.peek(key).is_some_and(|entry| entry.expires <= now) {
+            self.recent.pop(key);
+        } else if self.frequent.peek(key).is_some_and(|slot| {
+            slot.as_ref().is_none_or(|entry| entry.expires <= now)
+        }) {
+            self.frequent.pop(key);
         }
     }
 
@@ -131,7 +145,7 @@ impl AdaptiveCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dns::{cache::Resolver, Message, Question, TYPE_A};
+    use crate::dns::{cache::Resolver, Message, TYPE_A};
     use std::collections::HashSet;
     use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
@@ -140,13 +154,9 @@ mod tests {
         (format!("name-{n}.test"), TYPE_A, Resolver::Main)
     }
 
-    fn answer(key: &Key, expires: SystemTime) -> Entry {
-        let question = Question {
-            name: key.0.clone(),
-            qtype: TYPE_A,
-        };
+    fn answer(expires: SystemTime) -> Entry {
         Entry {
-            message: Arc::new(Message::empty_answer(0, &question)),
+            message: Arc::new(Message::empty_answer(0)),
             expires,
         }
     }
@@ -159,12 +169,12 @@ mod tests {
         let hot = key(0);
         let old = key(1);
         let cold = key(2);
-        let old_entry = answer(&old, future);
+        let old_entry = answer(future);
         let evicted = Arc::downgrade(&old_entry.message);
-        cache.put(hot.clone(), answer(&hot, future));
+        cache.put(hot.clone(), answer(future));
         assert!(cache.get(&(hot.0.as_str(), hot.1, hot.2)).is_some());
         cache.put(old.clone(), old_entry);
-        cache.put(cold.clone(), answer(&cold, UNIX_EPOCH));
+        cache.put(cold.clone(), answer(UNIX_EPOCH));
         assert!(evicted.upgrade().is_none());
         assert!(cache.recent_history.contains(&old));
         assert!(cache.get(&old).is_none());
@@ -172,10 +182,32 @@ mod tests {
         cache.reclaim_expired(now);
         assert_eq!(cache.recent.len() + cache.frequent.len(), 0);
         assert_eq!(cache.recent_history.len() + cache.frequent_history.len(), 0);
-        cache.put(old.clone(), answer(&old, future));
+        cache.put(old.clone(), answer(future));
         cache.clear();
         assert!(cache.get(&old).is_none());
         assert_eq!(cache.recent_target, 0);
+    }
+
+    #[test]
+    fn dropping_an_expired_answer_reuses_its_slot_without_evicting_live_answers() {
+        let mut cache = AdaptiveCache::new(NonZeroUsize::new(2).unwrap());
+        let now = SystemTime::now();
+        let future = now + Duration::from_secs(60);
+        let hot = key(0);
+        let live = key(2);
+        let next = key(3);
+        cache.put(hot.clone(), answer(UNIX_EPOCH));
+        assert!(cache.get(&hot).is_some());
+        cache.put(key(1), answer(future));
+        cache.put(live.clone(), answer(future));
+        assert_eq!(cache.recent_history.len(), 1);
+        cache.remove_expired(&hot, now);
+        cache.put(next.clone(), answer(UNIX_EPOCH));
+        assert!(cache.peek(&live).is_some());
+        assert!(cache.peek(&hot).is_none());
+        assert!(cache.peek(&next).is_some());
+        cache.remove_expired(&next, now);
+        assert!(cache.peek(&next).is_none());
     }
 
     #[test]
@@ -188,10 +220,12 @@ mod tests {
                 let k = key((random as usize >> 8) % (capacity * 4));
                 let hit = cache.get(&k).is_some();
                 if step % 5 != 0 && (!hit || step % 7 == 0) {
-                    cache.put(k.clone(), answer(&k, UNIX_EPOCH));
+                    cache.put(k.clone(), answer(UNIX_EPOCH));
                 }
                 if step % 313 == 0 {
                     cache.reclaim_expired(SystemTime::now());
+                } else if step % 11 == 0 {
+                    cache.remove_expired(&k, SystemTime::now());
                 }
                 let resident = cache.recent.len() + cache.frequent.len();
                 let history = cache.recent_history.len() + cache.frequent_history.len();

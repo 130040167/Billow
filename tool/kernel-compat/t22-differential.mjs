@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// T22 differential probe: DNS, hosts and fake-ip against the pinned Mihomo
-// v1.19.34 binary.
+// T22 differential probe: DNS, hosts and fake-ip against the pinned Mihomo binary.
 //
 // Every DNS upstream is a loopback fixture started here with fixed answers:
 // UDP, TCP, DoT, DoH (HTTP/1.1 and HTTP/2 over TLS) and
@@ -29,7 +28,7 @@ import { dirname, join, resolve } from 'node:path'
 import tls from 'node:tls'
 import { fileURLToPath } from 'node:url'
 import { reserveMixedPort } from './ports.mjs'
-import { openTunnel } from './process.mjs'
+import { openTunnel, tunnelFailure } from './process.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 
@@ -625,7 +624,7 @@ function startEchoServer() {
     socket.on('error', () => socket.destroy())
   })
   return new Promise((resolveServer) => {
-    server.listen(0, '0.0.0.0', () => {
+    server.listen(0, '127.0.0.1', () => {
       resolveServer({
         port: server.address().port,
         close: () => new Promise((done) => server.close(done)),
@@ -684,7 +683,7 @@ function queryDns(port, name, qtype = TYPE.A, timeoutMs = 8000, opt = null) {
   })
 }
 
-async function waitPort(port, timeoutMs = 12000) {
+async function waitPort(port, timeoutMs = 12000, checkTraffic = null) {
   const started = performance.now()
   while (performance.now() - started < timeoutMs) {
     const ok = await new Promise((resolveProbe) => {
@@ -692,7 +691,7 @@ async function waitPort(port, timeoutMs = 12000) {
       socket.once('connect', () => { socket.destroy(); resolveProbe(true) })
       socket.once('error', () => resolveProbe(false))
     })
-    if (ok) return true
+    if (ok && (!checkTraffic || await checkTraffic())) return true
     await new Promise((done) => setTimeout(done, 100))
   }
   return false
@@ -722,7 +721,7 @@ async function attempt(mixedPort, host, targetPort, marker) {
       replyLength: reply.length,
     }
   } catch (error) {
-    return { category: 'timeout', connectStatus: status, error: error.message }
+    return { category: tunnelFailure(error), connectStatus: status, error: error.message }
   } finally {
     await exchange.close()
   }
@@ -864,6 +863,7 @@ function formatDns(caseDef, fixtures, trustPem) {
     lines.push(`  proxy-server-nameserver: ${nameserver(caseDef.proxyServerNameservers(fixtures))}`)
   }
   lines.push('rules:')
+  if (caseDef.rules) lines.push(`  - AND,((NETWORK,TCP),(DST-PORT,${fixtures.readiness.port})),DIRECT`)
   for (const rule of caseDef.rules ?? ['MATCH,DIRECT']) lines.push(`  - ${rule}`)
   return lines.join('\n') + '\n'
 }
@@ -2126,10 +2126,14 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
   const handle = item.noSystemUplink
     ? startProcess('/usr/bin/sandbox-exec', ['-p', profile, binary, ...args], dir)
     : startProcess(binary, args, dir)
-  // Readiness is a TCP/port check: a query-based probe would wait for the
-  // 5s resolver timeout in the silent-upstream case.
+  // The mixed listener opens before the pinned engine finishes loading.
+  // A numeric DIRECT echo checks routing without priming the DNS cache,
+  // a TLS connection or a measured proxy. Never retry a measured query.
   const dnsEnabled = item.dnsEnabled ?? true
-  const readyMixed = await waitPort(context.mixedPort)
+  const readyMixed = await waitPort(context.mixedPort, 12000, async () => {
+    const probe = await attempt(context.mixedPort, '127.0.0.1', fixtures.readiness.port, 't22ready')
+    return probe.category === 'echoed'
+  })
   const dnsListening = readyMixed && await waitPort(context.dnsPort, dnsEnabled ? 12000 : 250)
   const ready = readyMixed && dnsListening === dnsEnabled
   const result = { engine, ready, dnsListening, config, logs: handle.logs, dns: [], connect: null }
@@ -2170,6 +2174,10 @@ async function runEngine(engine, binary, item, fixtures, dir, context, trustPem)
             ...(reload && { headers: { 'content-type': 'application/json' }, body: JSON.stringify({ payload: config }) }),
           })
           if (!response.ok) throw new Error(`${engine} ${path} returned ${response.status}`)
+          // The pinned resolver schedules ClearCache in a goroutine and can
+          // acknowledge the POST before eviction. Give both engines the same
+          // settling interval. Keep the exact TTL and upstream count checks.
+          if (!reload) await new Promise(done => setTimeout(done, 50))
         }
         if (item.providerUpdate?.before === spec.name) {
           await writeFile(join(dir, 'policy.txt'), item.providerUpdate.next + '\n')
@@ -2355,6 +2363,7 @@ async function main() {
     stray: await startUdpDns(() => ({ ...A('10.0.0.2'), wrongIdFirst: true })),
     socks: await startSocks5(() => [fixtures.main.port, fixtures.truncated.port, fixtures.stray.port, fixtures.quic?.port]),
     echo: await startEchoServer(),
+    readiness: await startEchoServer(),
   }
   fixtures.httpProxy = await startHttpProxy(fixtures.tcp.port)
   fixtures.truncatedV4 = await startUdpDns(() => ({ truncated: true }), fixtures.tcpV6.port)

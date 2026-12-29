@@ -41,7 +41,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { reserveMixedPort, reservePort } from './ports.mjs'
-import { openTunnel } from './process.mjs'
+import { openTunnel, tunnelFailure } from './process.mjs'
 import { effectiveConfig, emitYaml, T5_SETTINGS } from './t5-effective.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -687,7 +687,7 @@ async function attempt(mixedPort, host, targetPort, marker) {
       replyBytes: reply.length,
     }
   } catch (error) {
-    return { category: 'timeout', connectStatus: status, error: error.message }
+    return { category: tunnelFailure(error), connectStatus: status, error: error.message }
   } finally {
     await exchange.close()
   }

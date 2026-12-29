@@ -26,9 +26,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::broadcast;
 
 use crate::config::{Action, ControllerConfig, Matcher, NetworkKind, ProviderVehicle};
-use crate::engine::{
-    rule_payload_text, rule_type_name, ControlCore, Kernel, OpenConnection, RuntimeSnapshot, VERSION,
-};
+use crate::engine::{ControlCore, Kernel, OpenConnection, RuntimeSnapshot, VERSION};
 use crate::provider::ProxyProviderSnapshot;
 use crate::proxies::Proxy;
 use crate::rules::Target;
@@ -2416,35 +2414,64 @@ fn provider_node(
         .cloned()
 }
 
-fn rules_response(runtime: &RuntimeSnapshot) -> Value {
-    let mut rules = Vec::with_capacity(runtime.config.rules.len());
-    for (index, rule) in runtime.config.rules.iter().enumerate() {
-        let size: i64 = match &rule.matcher {
-            Matcher::RuleSet { name, .. } => runtime
-                .providers
-                .rule_provider(name)
-                .map_or(-1, |slot| i64::try_from(slot.snapshot().compiled.count).unwrap_or(i64::MAX)),
-            _ => -1,
-        };
-        let stat = runtime.rules.hit_stat(index);
-        let last_hit = if stat.hit_count == 0 || stat.last_hit_ms == 0 {
-            String::new()
-        } else {
-            system_time_rfc3339(UNIX_EPOCH + Duration::from_millis(stat.last_hit_ms))
-        };
-        rules.push(json!({
-            "index": index,
-            "type": rule_type_name(&rule.matcher),
-            "payload": rule_payload_text(&rule.matcher),
-            "proxy": runtime.config.action_name(rule.action),
-            "size": size,
-            "extra": {
-                "hitCount": stat.hit_count,
-                "lastHit": last_hit,
-            },
-        }));
+/// Serialize each row straight into the response. A large ruleset otherwise
+/// builds and clones a tree of JSON maps in addition to the encoded body.
+#[derive(Serialize)]
+struct RulesSnapshot<'a> {
+    rules: RuleRows<'a>,
+}
+
+struct RuleRows<'a>(&'a RuntimeSnapshot);
+
+impl Serialize for RuleRows<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Extra {
+            hit_count: u64,
+            last_hit: String,
+        }
+
+        #[derive(Serialize)]
+        struct Row<'a> {
+            index: usize,
+            #[serde(rename = "type")]
+            kind: &'static str,
+            payload: Cow<'a, str>,
+            proxy: &'a str,
+            size: i64,
+            extra: Extra,
+        }
+
+        let runtime = self.0;
+        let config = &runtime.config;
+        serializer.collect_seq(config.rules.iter().enumerate().map(|(index, rule)| {
+            let size = match &rule.matcher {
+                Matcher::RuleSet { name, .. } => runtime.providers.rule_provider(name)
+                    .map_or(-1, |slot| i64::try_from(slot.snapshot().compiled.count).unwrap_or(i64::MAX)),
+                _ => -1,
+            };
+            let proxy = match &rule.matcher {
+                Matcher::SubRule { name, .. } => name.as_str(),
+                _ => config.action_name_ref(rule.action),
+            };
+            let stat = runtime.rules.hit_stat(index);
+            let last_hit = if stat.hit_count == 0 || stat.last_hit_ms == 0 {
+                String::new()
+            } else {
+                system_time_rfc3339(UNIX_EPOCH + Duration::from_millis(stat.last_hit_ms))
+            };
+            let (kind, payload) = config.rule_fields(&rule.matcher, index, None);
+            Row {
+                index, kind, payload, proxy, size,
+                extra: Extra { hit_count: stat.hit_count, last_hit },
+            }
+        }))
     }
-    json!({ "rules": rules })
+}
+
+fn rules_response(runtime: &RuntimeSnapshot) -> RulesSnapshot<'_> {
+    RulesSnapshot { rules: RuleRows(runtime) }
 }
 
 // ---------------------------------------------------------------------------
@@ -3601,6 +3628,61 @@ mod rules_api_tests {
     use super::*;
     use crate::engine::{rule_dial_plan, Limits};
 
+    #[test]
+    fn rules_preserve_source_names_and_report_the_pinned_logical_payloads() {
+        let yaml = r#"
+mixed-port: 0
+rule-providers:
+  Source: {type: inline, behavior: ipcidr, payload: ['192.0.2.0/24']}
+sub-rules:
+  inner: ['MATCH,DIRECT']
+rules:
+  - 'RULE-SET,Source,REJECT,src,no-resolve'
+  - 'NETWORK,UDP,DIRECT'
+  - 'NOT,((NETWORK,TCP)),REJECT'
+  - 'OR,((AND,((DOMAIN,local.example),(DST-PORT,12))),(NETWORK,UDP)),REJECT'
+  - 'SUB-RULE,(DOMAIN,Sample.Example),inner'
+  - 'SUB-RULE,(AND,((NETWORK,TCP),(DST-PORT,22))),inner'
+  - 'DST-PORT,00042/0099-0101,DIRECT'
+  - 'AND,((DST-PORT,00042/0099-0101),(NETWORK,TCP)),REJECT'
+  - 'NOT,((DST-PORT,00042)),REJECT'
+  - 'OR,((AND,((SRC-PORT,00044),(NETWORK,UDP))),(DST-PORT,0077)),REJECT'
+  - 'OR,((SRC-IP-SUFFIX,2001:0DB8:0000::DEAD/16),(IP-SUFFIX,::0001/127)),REJECT'
+  - 'DOMAIN-REGEX,^([a-z]{1,3})ab,REJECT'
+  - 'MATCH,REJECT'
+"#;
+        let (mut kernel, _) = Kernel::start_from_yaml(yaml, None, Limits::default()).unwrap();
+        let runtime = kernel.control().runtime.snapshot();
+        let response = Response::json(200, "OK", rules_response(&runtime));
+        assert_eq!(response.body.last(), Some(&b'\n'));
+        let value: Value = serde_json::from_slice(&response.body).unwrap();
+        let rows = value["rules"].as_array().unwrap();
+        let expected = [
+            ("RuleSet", "Source", "REJECT"),
+            ("Network", "udp", "DIRECT"),
+            ("NOT", "(!(Network,tcp))", "REJECT"),
+            ("OR", "((AND,((Domain,local.example) && (DstPort,12))) || (Network,udp))", "REJECT"),
+            ("SubRules", "(DOMAIN,Sample.Example)", "inner"),
+            ("SubRules", "(AND,((NETWORK,TCP),(DST-PORT,22)))", "inner"),
+            ("DstPort", "00042/0099-0101", "DIRECT"),
+            ("AND", "((DstPort,00042/0099-0101) && (Network,tcp))", "REJECT"),
+            ("NOT", "(!(DstPort,00042))", "REJECT"),
+            ("OR", "((AND,((SrcPort,00044) && (Network,udp))) || (DstPort,0077))", "REJECT"),
+            ("OR", "((SrcIPSuffix,2001:0DB8:0000::DEAD/16) || (IPSuffix,::0001/127))", "REJECT"),
+            ("DomainRegex", "^([a-z]{1,3})ab", "REJECT"),
+            ("Match", "", "REJECT"),
+        ];
+        assert_eq!(rows.len(), expected.len());
+        for (index, (kind, payload, proxy)) in expected.into_iter().enumerate() {
+            let row = &rows[index];
+            assert_eq!(row["index"], index);
+            assert_eq!(row["type"], kind);
+            assert_eq!(row["payload"], payload, "{row}");
+            assert_eq!(row["proxy"], proxy);
+        }
+        kernel.stop().unwrap();
+    }
+
     #[tokio::test]
     async fn rules_endpoint_reports_rule_set_size_hit_counts_and_reload_reset() {
         let yaml = r#"
@@ -3622,7 +3704,7 @@ rules:
         let core = kernel.control();
 
         // Initial snapshot: RuleSet has real entry count 3, others -1; hits 0, lastHit empty.
-        let initial = rules_response(&core.runtime.snapshot());
+        let initial = serde_json::to_value(rules_response(&core.runtime.snapshot())).unwrap();
         let rows = initial["rules"].as_array().unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0]["type"], "RuleSet");
@@ -3644,7 +3726,7 @@ rules:
         let mut t3 = Target::new("direct.example", None);
         let _ = rule_dial_plan(&session, &mut t3, None).await;
 
-        let after_hits = rules_response(&core.runtime.snapshot());
+        let after_hits = serde_json::to_value(rules_response(&core.runtime.snapshot())).unwrap();
         let rows = after_hits["rules"].as_array().unwrap();
         assert_eq!(rows[0]["extra"]["hitCount"], 1);
         let last0 = rows[0]["extra"]["lastHit"].as_str().unwrap();
@@ -3658,7 +3740,7 @@ rules:
         // Reloading resets all hit counters and timestamps on the new RuntimeSnapshot.
         let loaded = crate::config::load_profile_config(yaml, "<reload>").unwrap();
         core.reload_loaded(loaded).unwrap();
-        let after_reload = rules_response(&core.runtime.snapshot());
+        let after_reload = serde_json::to_value(rules_response(&core.runtime.snapshot())).unwrap();
         for row in after_reload["rules"].as_array().unwrap() {
             assert_eq!(row["extra"]["hitCount"], 0);
             assert_eq!(row["extra"]["lastHit"], "");

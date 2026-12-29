@@ -33,7 +33,6 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fancy_regex::Regex;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 
 use crate::config::{
@@ -311,6 +310,9 @@ impl StickySessions {
 struct GroupState {
     /// Explicit selection (API or cache).
     selected: Option<String>,
+    /// Selector outcome in one immutable member snapshot, including the
+    /// fallback while the configured name is missing from the provider.
+    selector_index: Option<(u64, usize)>,
     /// Cached url-test winner (`fastNode`).
     fast_node: Option<String>,
     /// Pinned `fastSingle`: the last computed winner within a member snapshot.
@@ -753,6 +755,7 @@ impl GroupRegistry {
                     None
                 }
             });
+            state.selector_index = None;
             state.fast_cache = None;
         }
     }
@@ -1107,34 +1110,46 @@ impl GroupRegistry {
         }
     }
 
-    fn now(&self, position: usize, members: &[Member], membership: u64) -> Option<Member> {
+    fn now<'a>(&self, position: usize, members: &'a [Member], membership: u64) -> Option<&'a Member> {
         let runtime = &self.groups[position];
         match runtime.def.kind {
-            GroupKind::Select => self.select_member(runtime, members),
+            GroupKind::Select => self.select_member(runtime, members, membership),
             GroupKind::UrlTest => self.fast_member(position, members, membership).map(|(member, _)| member),
             GroupKind::Fallback => self.fallback_member(runtime, members),
             GroupKind::LoadBalance | GroupKind::Smart => None,
         }
     }
 
-    fn select_member(&self, runtime: &GroupRuntime, members: &[Member]) -> Option<Member> {
-        let state = runtime
+    fn select_member<'a>(
+        &self,
+        runtime: &GroupRuntime,
+        members: &'a [Member],
+        membership: u64,
+    ) -> Option<&'a Member> {
+        let mut state = runtime
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((revision, index)) = state.selector_index {
+            if revision == membership {
+                return members.get(index);
+            }
+        }
+        // Manual selectors consider only the name and static protocol
+        // availability. Probe results never change this choice.
         let wanted = state
             .selected
             .as_deref()
             .or(runtime.def.default_selected.as_deref());
-        if let Some(wanted) = wanted {
-            if let Some(member) = members.iter().find(|member| member.name == wanted) {
-                return Some(member.clone());
-            }
-        }
-        members.iter().find(|member| !member.unavailable()).or_else(|| members.first()).cloned()
+        let index = wanted
+            .and_then(|name| members.iter().position(|member| member.name == name))
+            .or_else(|| members.iter().position(|member| !member.unavailable()))
+            .unwrap_or(0);
+        state.selector_index = Some((membership, index));
+        members.get(index)
     }
 
-    fn fast_member(&self, position: usize, members: &[Member], membership: u64) -> Option<(Member, bool)> {
+    fn fast_member<'a>(&self, position: usize, members: &'a [Member], membership: u64) -> Option<(&'a Member, bool)> {
         let runtime = &self.groups[position];
         let def = &runtime.def;
         let mut state = runtime
@@ -1150,7 +1165,7 @@ impl GroupRegistry {
             if cached.membership == membership
                 && now.saturating_duration_since(cached.computed) < self.fast_cache_window()
             {
-                return Some((members[cached.index].clone(), false));
+                return Some((&members[cached.index], false));
             }
         }
         // A fixed selection wins while it is alive.
@@ -1160,7 +1175,7 @@ impl GroupRegistry {
                 .position(|member| member.name == *selected && self.alive_for(member, &def.url))
             {
                 self.cache_fast_member(&mut state, members, membership, index, &def.url, now);
-                return Some((members[index].clone(), false));
+                return Some((&members[index], false));
             }
         }
         let first_index = members.iter().position(|member| !member.unavailable()).unwrap_or(0);
@@ -1211,7 +1226,7 @@ impl GroupRegistry {
             .position(|member| &member.name == node)?;
         self.cache_fast_member(&mut state, members, membership, index, &def.url, now);
         Some((
-            members[index].clone(),
+            &members[index],
             state.awaiting_network_probe && state.selected.is_none(),
         ))
     }
@@ -1235,42 +1250,40 @@ impl GroupRegistry {
         state.fast_cache = Some(FastSelection { membership, index, computed: now });
     }
 
-    fn fallback_member(&self, runtime: &GroupRuntime, members: &[Member]) -> Option<Member> {
+    fn fallback_member<'a>(&self, runtime: &GroupRuntime, members: &'a [Member]) -> Option<&'a Member> {
         let def = &runtime.def;
         let mut state = runtime
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut selected = state.selected.clone();
         for member in members {
-            match &selected {
+            match &state.selected {
                 None => {
                     if self.alive_for(member, &def.url) {
-                        return Some(member.clone());
+                        return Some(member);
                     }
                 }
                 Some(name) if *name == member.name => {
                     if self.alive_for(member, &def.url) {
-                        return Some(member.clone());
+                        return Some(member);
                     }
                     // Pinned clears the fixed choice when it died and keeps
                     // scanning the remaining members.
                     state.selected = None;
-                    selected = None;
                 }
                 Some(_) => {}
             }
         }
-        members.first().cloned()
+        members.first()
     }
 
-    fn load_balance_member(
+    fn load_balance_member<'a>(
         &self,
         position: usize,
-        members: &[Member],
+        members: &'a [Member],
         target: &crate::rules::Target,
         touch: bool,
-    ) -> Option<Member> {
+    ) -> Option<&'a Member> {
         let runtime = &self.groups[position];
         let def = &runtime.def;
         if members.is_empty() {
@@ -1290,11 +1303,11 @@ impl GroupRegistry {
                         if touch {
                             state.round_robin = (index + 1) % length;
                         }
-                        return Some(member.clone());
+                        return Some(member);
                     }
                     index = (index + 1) % length;
                 }
-                members.first().cloned()
+                members.first()
             }
             LoadBalanceStrategy::ConsistentHashing => {
                 let key = balance_hash(target, def);
@@ -1303,15 +1316,15 @@ impl GroupRegistry {
                     let index = jump_hash(key.wrapping_add(retry), buckets) as usize;
                     let member = &members[index];
                     if self.alive_for(member, &def.url) {
-                        return Some(member.clone());
+                        return Some(member);
                     }
                 }
                 for member in members {
                     if self.alive_for(member, &def.url) {
-                        return Some(member.clone());
+                        return Some(member);
                     }
                 }
-                members.first().cloned()
+                members.first()
             }
             LoadBalanceStrategy::StickySessions => {
                 let key = balance_hash(target, def);
@@ -1333,14 +1346,14 @@ impl GroupRegistry {
                         if touch {
                             state.sticky.remember(key, index, now);
                         }
-                        return Some(member.clone());
+                        return Some(member);
                     }
                     index = pick();
                 }
                 if touch {
                     state.sticky.set(key, 0, now);
                 }
-                members.first().cloned()
+                members.first()
             }
         }
     }
@@ -1557,7 +1570,7 @@ impl GroupRegistry {
                     context.data_plane,
                     now,
                 );
-                let generation = self.smart_flow_generation.load(Ordering::Acquire);
+                let generation = self.smart_flow_generation();
                 plan.primary.flow_generation = generation;
                 if let Some(backup) = &mut plan.backup { backup.flow_generation = generation; }
                 if touch && !context.probe {
@@ -1573,7 +1586,7 @@ impl GroupRegistry {
         } else {
             let mut recovering = false;
             let member = match runtime.def.kind {
-                GroupKind::Select => self.select_member(runtime, &members),
+                GroupKind::Select => self.select_member(runtime, &members, membership),
                 GroupKind::UrlTest => self.fast_member(position, &members, membership).map(|(member, provisional)| {
                     recovering = provisional;
                     member
@@ -1590,14 +1603,14 @@ impl GroupRegistry {
             };
             match member {
                 Some(member) => self.member_plan(
-                    position, &member, target, context, touch,
+                    position, member, target, context, touch,
                     udp && runtime.def.kind != GroupKind::LoadBalance,
                 ).map(|mut plan| {
                     if recovering && context.data_plane && target.network.is_some()
                         && (!udp || context.visiting.iter().any(|&index| self.groups[index].def.kind == GroupKind::Smart))
                         && plan.backup.is_none()
                     {
-                        plan.backup = self.url_test_recovery_backup(position, &members, &member, udp);
+                        plan.backup = self.url_test_recovery_backup(position, &members, member, udp);
                     }
                     plan
                 }),
@@ -1794,10 +1807,14 @@ impl GroupRegistry {
         }
     }
 
+    pub(crate) fn smart_flow_generation(&self) -> u64 {
+        self.smart_flow_generation.load(Ordering::Acquire)
+    }
+
     pub(crate) fn current_smart_flow(&self, candidate: &DialCandidate) -> bool {
         !self.smart_retired.load(Ordering::Acquire) && self.smart_network_online()
             && self.current_candidate_source(candidate)
-            && candidate.flow_generation == self.smart_flow_generation.load(Ordering::Acquire)
+            && candidate.flow_generation == self.smart_flow_generation()
     }
 
     /// Do not queue a hedge: if any nested Smart group already has an extra
@@ -2030,13 +2047,14 @@ impl GroupRegistry {
             self.smart.lock().unwrap_or_else(|p| p.into_inner())
                 .most_used(&runtime.def.name, &members, self.clock_now()).unwrap_or_default()
         } else {
-            self.now(position, &members, membership).map(|member| member.name).unwrap_or_default()
+            self.now(position, &members, membership).map(|member| member.name.clone()).unwrap_or_default()
         };
-        let state = runtime
+        let fixed = runtime
             .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let fixed = state.selected.clone();
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .selected
+            .clone();
         GroupStatus {
             name: runtime.def.name.clone(),
             kind: runtime.def.kind.as_str(),
@@ -2083,18 +2101,19 @@ impl GroupRegistry {
                 format!("{} groups have no selection", runtime.def.kind.as_str()),
             ));
         }
-        let members = self.member_snapshot(position);
-        if !members.iter().any(|entry| entry.name == member) {
+        let (members, membership) = self.versioned_member_snapshot(position);
+        let Some(index) = members.iter().position(|entry| entry.name == member) else {
             return Err(GroupError::UnknownMember(
                 group.to_string(),
                 member.to_string(),
             ));
-        }
+        };
         let mut state = runtime
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.selected = Some(member.to_string());
+        state.selector_index = (runtime.def.kind == GroupKind::Select).then_some((membership, index));
         // Reset fastSingle while retaining the URLTest tolerance baseline.
         state.fast_cache = None;
         self.persist(group, Some(member));

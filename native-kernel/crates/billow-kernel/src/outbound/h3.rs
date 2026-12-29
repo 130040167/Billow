@@ -284,7 +284,7 @@ pub async fn read_frame_limited(
             "HTTP/3 frame length",
         ));
     };
-    if length > max {
+    if length > max || length > isize::MAX as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "HTTP/3 frame too large",
@@ -293,6 +293,62 @@ pub async fn read_frame_limited(
     let mut payload = vec![0u8; length as usize];
     recv.read_exact(&mut payload).await.map_err(map_io)?;
     Ok(Some((frame_type, payload)))
+}
+
+/// A MASQUE capsule may span DATA frames, and one frame may contain many
+/// capsules. Advance a cursor within the frame and copy only a split tail
+/// when more bytes arrive. The caller drains each frame before pushing more.
+pub(super) struct CapsuleReader {
+    buffer: Vec<u8>,
+    consumed: usize,
+    max_value: usize,
+}
+
+impl CapsuleReader {
+    pub(super) fn new(max_value: usize) -> Self {
+        Self { buffer: Vec::new(), consumed: 0, max_value }
+    }
+
+    pub(super) fn push(&mut self, frame: Vec<u8>) {
+        if self.pending() == 0 {
+            self.buffer = frame;
+        } else {
+            self.buffer.drain(..self.consumed);
+            self.buffer.extend_from_slice(&frame);
+        }
+        self.consumed = 0;
+    }
+
+    pub(super) fn pending(&self) -> usize {
+        self.buffer.len() - self.consumed
+    }
+
+    pub(super) fn next(&mut self) -> Result<Option<(u64, &[u8])>, String> {
+        if self.pending() == 0 {
+            self.buffer = Vec::new();
+            self.consumed = 0;
+            return Ok(None);
+        }
+        let mut pos = self.consumed;
+        let Some(kind) = decode_varint(&self.buffer, &mut pos) else {
+            return Ok(None);
+        };
+        let Some(length) = decode_varint(&self.buffer, &mut pos) else {
+            return Ok(None);
+        };
+        // QUIC lengths are 62 bits, even on a 32-bit target.
+        if length > self.max_value as u64 {
+            return Err(format!(
+                "capsule of {length} bytes exceeds the {}-byte bound",
+                self.max_value
+            ));
+        }
+        if length as usize > self.buffer.len() - pos {
+            return Ok(None);
+        }
+        self.consumed = pos + length as usize;
+        Ok(Some((kind, &self.buffer[pos..self.consumed])))
+    }
 }
 
 /// Read one HTTP/3 frame (the general 1 MiB bound).
@@ -771,6 +827,36 @@ const HUFFMAN_LENGTHS: [u8; 256] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capsules_survive_every_split_in_the_header_and_payload() {
+        let mut data = vec![0, 0];
+        encode_varint(1 << 30, &mut data);
+        encode_varint(100, &mut data);
+        data.extend(0..100);
+        data.extend_from_slice(&[1, 1, 9]);
+        for cut in 0..=data.len() {
+            let mut reader = CapsuleReader::new(100);
+            let mut records = Vec::new();
+            for frame in [&data[..cut], &data[cut..]] {
+                reader.push(frame.to_vec());
+                while let Some((kind, body)) = reader.next().unwrap() {
+                    records.push((kind, body.to_vec()));
+                }
+            }
+            assert_eq!(reader.pending(), 0);
+            assert_eq!(records, [(0, vec![]), (1 << 30, (0..100).collect()), (1, vec![9])]);
+        }
+    }
+
+    #[test]
+    fn capsule_length_is_checked_before_narrowing_to_the_host_word_size() {
+        let mut frame = vec![0];
+        encode_varint(1u64 << 32, &mut frame);
+        let mut reader = CapsuleReader::new(65_535);
+        reader.push(frame);
+        assert!(reader.next().is_err());
+    }
 
     #[test]
     fn varint_round_trip() {

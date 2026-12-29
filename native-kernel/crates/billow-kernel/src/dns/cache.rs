@@ -337,7 +337,7 @@ impl Cache {
 
     pub fn put(&self, key: Key, epoch: u64, message: Arc<Message>) {
         // RFC 8555 DNS challenges can change between consecutive TXT queries.
-        if key.1 == 16 && key.0.starts_with("_acme-challenge.") {
+        if message.truncated() || (key.1 == 16 && key.0.starts_with("_acme-challenge.")) {
             return;
         }
         let ttl = if message.rcode == 2 {
@@ -352,28 +352,37 @@ impl Cache {
                 .min()
                 .unwrap_or_default()
         };
-        if ttl > 0 && !message.truncated() {
-            let entry = Entry {
-                message,
-                // Both pinned cache implementations store Unix seconds.
-                expires: UNIX_EPOCH
-                    + Duration::from_secs(
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs()
-                            + u64::from(ttl),
-                    ),
-            };
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            if state.epoch == epoch {
+        let now = SystemTime::now();
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.epoch != epoch {
+            return;
+        }
+        if ttl == 0 {
+            // A complete zero-TTL or empty NOERROR/NXDOMAIN refresh supersedes
+            // a stale answer. A failed refresh must still permit stale reads.
+            if matches!(message.rcode, 0 | 3) {
                 match &mut state.entries {
                     Entries::Lru(cache) => {
-                        cache.put(key, entry);
+                        if cache.peek(&key).is_some_and(|entry| entry.expires <= now) {
+                            cache.pop(&key);
+                        }
                     }
-                    Entries::Adaptive(cache) => cache.put(key, entry),
+                    Entries::Adaptive(cache) => cache.remove_expired(&key, now),
                 }
             }
+            return;
+        }
+        // Both pinned cache implementations store Unix seconds.
+        let seconds = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let entry = Entry {
+            message,
+            expires: UNIX_EPOCH + Duration::from_secs(seconds + u64::from(ttl)),
+        };
+        match &mut state.entries {
+            Entries::Lru(cache) => {
+                cache.put(key, entry);
+            }
+            Entries::Adaptive(cache) => cache.put(key, entry),
         }
     }
 
@@ -464,6 +473,47 @@ mod tests {
     }
 
     #[test]
+    fn a_completed_uncacheable_refresh_retires_only_the_expired_answer_it_replaced() {
+        let key = ("changing.test".to_owned(), TYPE_A, Resolver::Main);
+        let question = Question { name: key.0.clone(), qtype: TYPE_A };
+        let old = Arc::new(super::super::fake_answer(0, &question, [192, 0, 2, 1].into(), 60));
+        let zero = super::super::fake_answer(0, &question, [192, 0, 2, 2].into(), 0);
+        let mut truncated = zero.clone();
+        truncated.flags |= super::super::FLAG_TC;
+        for algorithm in ["lru", "arc"] {
+            for refresh in [
+                zero.clone(),
+                Message::empty_answer(0),
+                Message::rcode_answer(0, 3),
+            ] {
+                let cache = Cache::new(2, algorithm);
+                cache.clear();
+                let epoch = cache.lookup(&key, false).1;
+                let refresh = Arc::new(refresh);
+                {
+                    let mut state = cache.state.lock().unwrap();
+                    let expired = Entry { message: old.clone(), expires: UNIX_EPOCH };
+                    match &mut state.entries {
+                        Entries::Lru(entries) => { entries.put(key.clone(), expired); }
+                        Entries::Adaptive(entries) => entries.put(key.clone(), expired),
+                    }
+                }
+                cache.put(key.clone(), epoch - 1, refresh.clone());
+                cache.put(key.clone(), epoch, Arc::new(truncated.clone()));
+                cache.put(key.clone(), epoch, Arc::new(Message::rcode_answer(0, 5)));
+                assert!(matches!(cache.lookup(&key, true).0.unwrap().ttl, AnswerTtl::Stale));
+
+                cache.put(key.clone(), epoch, refresh.clone());
+                assert!(cache.lookup(&key, true).0.is_none(), "{algorithm} retained {refresh:?}");
+
+                cache.put(key.clone(), epoch, old.clone());
+                cache.put(key.clone(), epoch, refresh);
+                assert!(Arc::ptr_eq(&cache.lookup(&key, false).0.unwrap().message, &old));
+            }
+        }
+    }
+
+    #[test]
     fn cached_ttls_age_together_and_pressure_reclaims_expired_answers() {
         let cache = Cache::new(2, "lru");
         let key = ("ttl.test".to_string(), TYPE_A, Resolver::Main);
@@ -471,7 +521,7 @@ mod tests {
             name: key.0.clone(),
             qtype: TYPE_A,
         };
-        let mut message = Message::empty_answer(0, &question);
+        let mut message = Message::empty_answer(0);
         let record = |ttl| Record {
             name: key.0.clone(),
             rtype: TYPE_A,
@@ -489,9 +539,11 @@ mod tests {
         assert!(matches!(fresh.ttl, AnswerTtl::Remaining(_)));
         assert!(Arc::ptr_eq(&fresh.message, &original));
         let wire = |answer: &Answer, id| {
-            super::super::parse_message(&super::super::encode_message_with_ttl(
+            let reply = super::super::encode_message_with_ttl(
                 &answer.message, &question, id, 0, super::super::DNS_MAX_MESSAGE, answer.ttl, None,
-            )).unwrap()
+            );
+            let query = super::super::build_query(id, &question, 0).unwrap();
+            super::super::parse_message(&reply, &query).unwrap()
         };
         let fresh = wire(&fresh, 123);
         assert_eq!(fresh.id, 123);

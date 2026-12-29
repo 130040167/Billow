@@ -11,14 +11,15 @@ use tokio::time::Instant;
 use crate::engine::SessionContext;
 use crate::rules::Target;
 use crate::sniff::quic::{InitialInspection, InitialSniffer};
+use crate::sniff::quic_header::LongHeader;
 
-use super::{UdpFlowKey, UdpIn};
+use super::{UdpFlowKey, UdpIn, UdpReservation};
 
 const WAIT: Duration = Duration::from_secs(3);
 const MAX_PENDING_FLOWS: usize = 8;
 const MAX_PENDING_BYTES: usize = 256 * 1024;
 const MAX_FLOW_BYTES: usize = 96 * 1024;
-pub(super) const MAX_FLOW_DATAGRAMS: usize = 64;
+const MAX_FLOW_DATAGRAMS: usize = 64;
 
 #[derive(Clone)]
 pub(super) struct SniffedName {
@@ -39,9 +40,9 @@ impl OriginalTarget {
 }
 
 /// Queue permits stay with the payload through sniffing, activation and replay.
-pub(crate) struct QueueReservation {
-    _global_bytes: OwnedSemaphorePermit,
-    _global_datagrams: OwnedSemaphorePermit,
+pub(super) struct QueueReservation {
+    global_bytes: OwnedSemaphorePermit,
+    global_datagrams: OwnedSemaphorePermit,
     _flow_bytes: OwnedSemaphorePermit,
     _flow_datagrams: OwnedSemaphorePermit,
 }
@@ -65,20 +66,25 @@ impl QueueBudget {
 
     pub(super) fn buffer(&self, mut datagram: UdpIn) -> Option<UdpIn> {
         let count = datagram.payload.capacity() as u32;
-        let global_bytes = self
-            .global_bytes
-            .clone()
-            .try_acquire_many_owned(count)
-            .ok()?;
-        let global_datagrams = self.global_datagrams.clone().try_acquire_owned().ok()?;
+        // When moving between QUIC queues keep the tunnel-wide permits.
+        let (global_bytes, global_datagrams) = match datagram.reservation.take() {
+            Some(UdpReservation::Sniff(held)) => {
+                debug_assert_eq!(held.global_bytes.num_permits(), count as usize);
+                (held.global_bytes, held.global_datagrams)
+            }
+            _ => (
+                self.global_bytes.clone().try_acquire_many_owned(count).ok()?,
+                self.global_datagrams.clone().try_acquire_owned().ok()?,
+            ),
+        };
         let flow_bytes = self.flow_bytes.clone().try_acquire_many_owned(count).ok()?;
         let flow_datagrams = self.flow_datagrams.clone().try_acquire_owned().ok()?;
-        datagram.reservation = Some(QueueReservation {
-            _global_bytes: global_bytes,
-            _global_datagrams: global_datagrams,
+        datagram.reservation = Some(UdpReservation::Sniff(QueueReservation {
+            global_bytes,
+            global_datagrams,
             _flow_bytes: flow_bytes,
             _flow_datagrams: flow_datagrams,
-        });
+        }));
         Some(datagram)
     }
 }
@@ -134,6 +140,7 @@ impl Default for UdpSniffs {
 }
 
 impl UdpSniffs {
+    #[cfg(test)]
     pub(super) fn queue_budget(&self) -> QueueBudget {
         QueueBudget::new(self.bytes.clone(), self.datagrams.clone())
     }
@@ -155,10 +162,7 @@ impl UdpSniffs {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry)
                 if new_flow && session.runtime.sniffing()
-                    && datagram
-                        .payload
-                        .first()
-                        .is_some_and(|flags| flags & 0xc0 == 0xc0)
+                    && LongHeader::parse(&datagram.payload).is_some()
                     && sniffer.wants_quic("", datagram.src.ip(), Some(datagram.dst.ip()), datagram.dst.port(), &session.runtime.rules) =>
             {
                 let Ok(slot) = self.slots.clone().try_acquire_owned() else {
@@ -268,5 +272,39 @@ impl UdpSniffs {
             self.next = None;
         }
         dropped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tunnel::UdpEpoch;
+
+    #[test]
+    fn replaying_a_packet_can_transfer_its_reservation_at_capacity() {
+        let queues = UdpSniffs::default();
+        let packet = |bytes| UdpIn {
+            src: "198.18.0.2:50000".parse().unwrap(),
+            dst: "127.0.0.1:443".parse().unwrap(),
+            dscp: 0,
+            payload: vec![0; bytes],
+            epoch: UdpEpoch { reset: 0, runtime: std::sync::Weak::new() },
+            reservation: None,
+        };
+        for (size, count) in [
+            (MAX_PENDING_BYTES / MAX_PENDING_FLOWS, MAX_PENDING_FLOWS),
+            (0, MAX_PENDING_FLOWS * MAX_FLOW_DATAGRAMS),
+        ] {
+            let mut queued: Vec<_> = (0..count)
+                .map(|_| queues.queue_budget().buffer(packet(size)).unwrap())
+                .collect();
+            let waiting = queues.queue_budget();
+            assert!(waiting.buffer(packet(size)).is_none());
+            // A second rule lookup during replay may have to wait again.
+            let second = waiting.buffer(queued.pop().unwrap()).expect("already counted globally");
+            assert!(waiting.buffer(packet(size)).is_none());
+            drop(second);
+            assert!(waiting.buffer(packet(size)).is_some());
+        }
     }
 }

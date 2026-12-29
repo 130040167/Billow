@@ -3963,8 +3963,7 @@ impl ProcessRuntime {
         let tun = config.get("tun").and_then(|t| t.get("enable")).and_then(Value::as_bool) == Some(true);
         match self.engine {
             Engine::Mihomo => {
-                command.arg("-d").arg(&self.home_dir);
-                command.arg("-f").arg(&config_path);
+                crate::engine::add_mihomo_args(&mut command, &self.home_dir, &config_path);
             }
             Engine::Rust => {
                 command.env("BILLOW_MANAGED_PROFILE", "1");
@@ -4399,7 +4398,8 @@ impl KernelLaunch for ProcessRuntime {
         let mut command = Command::new(&path);
         match self.engine {
             Engine::Mihomo => {
-                command.arg("-t").arg("-d").arg(&self.home_dir).arg("-f").arg(&config_path);
+                command.arg("-t");
+                crate::engine::add_mihomo_args(&mut command, &self.home_dir, &config_path);
             }
             Engine::Rust => {
                 // Older standalone kernels bind their primary listener during
@@ -17174,11 +17174,14 @@ mod tests {
     fn desktop_packaged_runtime_starts_offline() {
         let resources = PathBuf::from(std::env::var_os("BILLOW_TEST_RESOURCES").expect("BILLOW_TEST_RESOURCES"));
         let dir = temp_dir("offline-package");
-        let home = dir.0.join("home");
+        let home = dir.0.join("用户 目录").join(".config").join("mihomo");
         let mut manager = crate::kernel::KernelManager::open(dir.0.join("kernels"), crate::kernel::PlatformTarget::current());
         assert!(!manager.status().ready);
         manager.seed_desktop(&resources).unwrap();
         crate::bundled_geo::seed_directory(&resources.join("geo"), &home).unwrap();
+        // Match the Windows service's validated home, including its verbatim prefix.
+        #[cfg(windows)]
+        let home = home.canonicalize().unwrap();
         let port_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = port_socket.local_addr().unwrap().port();
         let api_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -17190,12 +17193,27 @@ mod tests {
         runtime.home_dir = home;
         runtime.set_bundled_resources(resources);
         runtime.set_kernel_path(manager.connect().kernel_path);
+        let mmdb_yaml = yaml.replace("geodata-mode: true", "geodata-mode: false");
         runtime.start_or_reload(&yaml).unwrap();
         assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
-        runtime.start_or_reload(&yaml.replace("geodata-mode: true", "geodata-mode: false")).unwrap();
+        runtime.start_or_reload(&mmdb_yaml).unwrap();
         assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
         runtime.stop();
         assert!(!runtime.running());
+
+        #[cfg(windows)]
+        {
+            // A user-updated database must also work with nested GEOIP rules.
+            let metadb = runtime.home_dir.join("geoip.metadb");
+            fs::rename(runtime.home_dir.join("Country.mmdb"), &metadb).unwrap();
+            let original = fs::read(&metadb).unwrap();
+            let nested = mmdb_yaml.replace(
+                "GEOIP,CN,DIRECT",
+                "AND,((DST-PORT,443),(NETWORK,UDP),(NOT,((GEOIP,CN)))),REJECT",
+            );
+            runtime.validate_config(&nested).unwrap();
+            assert!(fs::read(&metadb).unwrap() == original);
+        }
     }
 
     /// Local TCP target that answers each marker line with `pong:<marker>`.

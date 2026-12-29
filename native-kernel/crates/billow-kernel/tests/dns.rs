@@ -124,7 +124,7 @@ fn spawn_udp_dns_with_delays(
     let a_queries = Arc::new(AtomicU64::new(0));
     let a_counter = a_queries.clone();
     let map: AnswerMap = Arc::new(map);
-    std::mem::forget(tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         let socket = Arc::new(UdpSocket::from_std(socket).unwrap());
         let mut buf = vec![0u8; 4096];
         loop {
@@ -166,7 +166,7 @@ fn spawn_silent_udp() -> u16 {
     let socket = common::bind_loopback_udp();
     socket.set_nonblocking(true).expect("nonblocking");
     let port = socket.local_addr().unwrap().port();
-    std::mem::forget(tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         let socket = UdpSocket::from_std(socket).unwrap();
         let mut buf = vec![0u8; 4096];
         loop {
@@ -184,7 +184,7 @@ fn spawn_negative_cache_dns() -> (u16, Arc<AtomicU64>) {
     let port = socket.local_addr().unwrap().port();
     let queries = Arc::new(AtomicU64::new(0));
     let counter = queries.clone();
-    std::mem::forget(tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         let socket = UdpSocket::from_std(socket).unwrap();
         let mut buf = vec![0u8; 4096];
         loop {
@@ -229,7 +229,7 @@ fn spawn_tcp_dns_on(
     let map: AnswerMap = Arc::new(map);
     let accepts = Arc::new(AtomicU64::new(0));
     let count = accepts.clone();
-    std::mem::forget(tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         let listener = TcpListener::from_std(std_listener).unwrap();
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -399,7 +399,7 @@ fn spawn_dot_dns(cert: &CertPair, map: HashMap<(String, u16), (Vec<IpAddr>, u8, 
     std_listener.set_nonblocking(true).unwrap();
     let acceptor = tls_acceptor(cert);
     let map: AnswerMap = Arc::new(map);
-    std::mem::forget(tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         let listener = TcpListener::from_std(std_listener).unwrap();
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -439,7 +439,7 @@ fn spawn_doh_dns(cert: &CertPair, map: HashMap<(String, u16), (Vec<IpAddr>, u8, 
     std_listener.set_nonblocking(true).unwrap();
     let acceptor = tls_acceptor(cert);
     let map: AnswerMap = Arc::new(map);
-    std::mem::forget(tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         let listener = TcpListener::from_std(std_listener).unwrap();
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -496,7 +496,7 @@ fn spawn_plain_doh_dns(map: HashMap<(String, u16), (Vec<IpAddr>, u8, u32)>) -> u
     let port = std_listener.local_addr().unwrap().port();
     std_listener.set_nonblocking(true).unwrap();
     let map: AnswerMap = Arc::new(map);
-    std::mem::forget(tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         let listener = TcpListener::from_std(std_listener).unwrap();
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -835,11 +835,207 @@ async fn notify_dns_network_event(kernel: &Kernel, event: &str) {
 
 async fn upstream_question(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
     let mut packet = [0; 512];
-    let (len, peer) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut packet))
+    let (len, peer) = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match socket.recv_from(&mut packet).await {
+                // Sending a late answer to a retired DNS socket can return
+                // ICMP Port Unreachable on the fixture's next Winsock read.
+                Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                result => break result,
+            }
+        }
+    })
         .await
         .expect("upstream received a DNS question")
         .unwrap();
     (packet[..len].to_vec(), peer)
+}
+
+#[tokio::test]
+async fn dns_question_count_rejects_multiple_queries_before_allocating_a_fake_ip() {
+    let mut kernel = start_kernel(&dns_block(
+        "rcode://name_error",
+        "  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n",
+    ));
+    let dns = kernel.dns().unwrap();
+    let mut packet = dns_query_packet("one.test", TYPE_A);
+    packet[5] = 2;
+    packet.extend_from_slice(&dns_query_packet("two.test", TYPE_AAAA)[12..]);
+    let reply = dns.answer_query(&packet).await;
+    assert_eq!(reply[..2], packet[..2]);
+    assert_eq!(reply[3] & 15, 1, "multiple questions require FORMERR");
+    assert_eq!(&reply[6..8], &[0, 0]);
+    let valid = dns.answer_query(&dns_query_packet("valid.test", TYPE_A)).await;
+    assert!(first_answer_ip(&valid).is_some());
+    kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn dns_question_never_shortens_an_invalid_hostname_to_a_different_service() {
+    let label = "x".repeat(63);
+    let valid = format!("{label}.{label}.{label}.{}", "y".repeat(61));
+    let expected = IpAddr::from([192, 0, 2, 55]);
+    let short = format!("{label}.test");
+    let server = spawn_udp_dns(answer_map(&[(&valid, expected), (&short, expected)]));
+    let mut kernel = start_kernel(&dns_block(&format!("127.0.0.1:{}", server.port), ""));
+    let dns = kernel.dns().unwrap();
+    for invalid in [
+        format!("{label}x.test"),
+        format!("{valid}y"),
+        "one..test".to_owned(),
+        ".test".to_owned(),
+    ] {
+        assert!(dns.resolve_direct(&invalid).await.is_err(), "{invalid}");
+    }
+    assert_eq!(server.queries.load(Ordering::Relaxed), 0);
+    assert_eq!(dns.resolve_direct(&valid).await, Ok(vec![expected]));
+    assert_eq!(dns.resolve_direct(&short).await, Ok(vec![expected]));
+    kernel.stop().unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn dns_upstream_port_stays_exclusive_until_the_negative_answer_arrives() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut kernel = start_kernel(&dns_block(&format!("udp://{}", server.local_addr().unwrap()), ""));
+    let dns = kernel.dns().unwrap();
+    let request = dns_query_packet("nxd142.test", TYPE_A);
+    let (answer, ()) = tokio::join!(dns.answer_query(&request), async {
+        let (query, peer) = upstream_question(&server).await;
+        let error = std::net::UdpSocket::bind(peer).expect_err("DNS source port is exclusive");
+        assert!(matches!(
+            error.kind(),
+            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+        ));
+        server.send_to(&build_answer(&query, &[], 3, 0), peer).await.unwrap();
+    });
+    assert_eq!(answer[3] & 15, 3);
+    kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn dns_question_must_match_before_an_answer_can_enter_the_cache() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut kernel = start_kernel(&dns_block(&format!("udp://{}", server.local_addr().unwrap()), ""));
+    let dns = kernel.dns().unwrap();
+    let expected = IpAddr::from([192, 0, 2, 7]);
+    for case in ["class", "duplicate", "missing", "type", "labels"] {
+        let name = format!("{case}.test");
+        let (first, ()) = tokio::join!(dns.resolve_direct(&name), async {
+            let (query, peer) = upstream_question(&server).await;
+            let (_, _, end) = parse_question(&query).unwrap();
+            let mut answer = build_answer(&query, &[IpAddr::from([192, 0, 2, 1])], 0, 60);
+            match case {
+                "class" => answer[end - 1] = 3,
+                "duplicate" => {
+                    answer[5] = 2;
+                    answer.splice(end..end, query[12..end].iter().copied());
+                }
+                "missing" => {
+                    answer[5] = 0;
+                    answer.drain(12..end);
+                }
+                "type" => answer[end - 3] = TYPE_AAAA as u8,
+                // A literal dot inside a label is not a label boundary.
+                "labels" => {
+                    answer[12] = name.len() as u8;
+                    answer[13 + case.len()] = b'.';
+                }
+                _ => unreachable!(),
+            }
+            server.send_to(&answer, peer).await.unwrap();
+        });
+        assert!(matches!(first, Err(DnsError::Query { .. })), "{case}: {first:?}");
+        let (second, ()) = tokio::join!(dns.resolve_direct(&name), async {
+            let (query, peer) = upstream_question(&server).await;
+            server.send_to(&build_answer(&query, &[expected], 0, 60), peer).await.unwrap();
+        });
+        assert_eq!(second, Ok(vec![expected]), "{case}");
+        assert_eq!(dns.resolve_direct(&name).await, Ok(vec![expected]));
+    }
+    kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn dns_question_is_checked_before_retrying_truncated_udp_over_tcp() {
+    let (tcp, udp, addr) = bind_tcp_udp();
+    tcp.set_nonblocking(true).unwrap();
+    udp.set_nonblocking(true).unwrap();
+    let listener = TcpListener::from_std(tcp).unwrap();
+    let server = UdpSocket::from_std(udp).unwrap();
+    let mut kernel = start_kernel(&dns_block(&format!("udp://{addr}"), ""));
+    let dns = kernel.dns().unwrap();
+    let expected = IpAddr::from([192, 0, 2, 42]);
+    let name = "fresh.test";
+    let spoofed = async {
+        let (mut query, peer) = upstream_question(&server).await;
+        query[13..18].copy_from_slice(b"other");
+        let mut truncated = build_answer(&query, &[], 0, 0);
+        truncated[2] |= 2;
+        server.send_to(&truncated, peer).await.unwrap();
+        let _ = listener.accept().await.unwrap();
+        panic!("an unrelated response triggered a TCP connection");
+    };
+    let answer = tokio::select! {
+        result = dns.resolve_direct(name) => result,
+        _ = spoofed => unreachable!(),
+    };
+    assert!(matches!(answer, Err(DnsError::Query { .. })), "{answer:?}");
+
+    // A single client's failure leaves a background retry. This time the
+    // UDP response echoes the right question and TCP must carry that query.
+    let valid = async {
+        let (query, peer) = upstream_question(&server).await;
+        assert_eq!(parse_question(&query).unwrap().0, name);
+        let mut truncated = build_answer(&query, &[], 0, 0);
+        truncated[2] |= 2;
+        server.send_to(&truncated, peer).await.unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut framed = vec![0; usize::from(stream.read_u16().await.unwrap())];
+        stream.read_exact(&mut framed).await.unwrap();
+        assert_eq!(framed, query);
+        let answer = build_answer(&framed, &[expected], 0, 60);
+        stream.write_u16(answer.len() as u16).await.unwrap();
+        stream.write_all(&answer).await.unwrap();
+    };
+    let (answer, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(dns.resolve_direct(name), valid)
+    })
+    .await
+    .unwrap();
+    assert_eq!(answer, Ok(vec![expected]));
+    kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn an_upstream_answer_for_another_name_is_never_returned_or_cached() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut kernel = start_kernel(&dns_block(&format!("udp://{}", server.local_addr().unwrap()), ""));
+    let dns = kernel.dns().unwrap();
+    let name = "fresh.test";
+    let ip = IpAddr::from([192, 0, 2, 42]);
+    let (first, ()) = tokio::join!(dns.resolve_direct(name), async {
+        let (mut query, peer) = upstream_question(&server).await;
+        query[13..18].copy_from_slice(b"other");
+        let answer = build_answer(&query, &[IpAddr::from([192, 0, 2, 1])], 0, 60);
+        server.send_to(&answer, peer).await.unwrap();
+    });
+    assert!(matches!(first, Err(DnsError::Query { .. })), "{first:?}");
+    // A single failed client leaves a pending retry. Accept an upper-case echo.
+    let (second, ()) = tokio::join!(dns.resolve_direct(name), async {
+        let (mut query, peer) = upstream_question(&server).await;
+        query[13..18].make_ascii_uppercase();
+        server.send_to(&build_answer(&query, &[ip], 0, 60), peer).await.unwrap();
+    });
+    assert_eq!(second, Ok(vec![ip]));
+    assert_eq!(dns.resolve_direct("Fresh.Test.").await, Ok(vec![ip]));
+    let (root, ()) = tokio::join!(dns.resolve_direct("."), async {
+        let (query, peer) = upstream_question(&server).await;
+        assert_eq!(parse_question(&query).unwrap().0, "");
+        server.send_to(&build_answer(&query, &[], 0, 0), peer).await.unwrap();
+    });
+    assert_eq!(root, Ok(Vec::new()));
+    kernel.stop().unwrap();
 }
 
 #[tokio::test]
@@ -1049,25 +1245,17 @@ async fn late_bootstrap_reply_cannot_replace_the_next_networks_answer() {
             "{event}: retained new negative answer"
         );
         assert_eq!(accepts.load(Ordering::Relaxed), u64::from(!retries));
-        assert_eq!(
-            seed.try_recv_from(&mut [0; 512]).unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
+        // Drain any reset from the late reply, still rejecting every extra
+        // bootstrap datagram.
+        loop {
+            match seed.try_recv_from(&mut [0; 512]).unwrap_err().kind() {
+                std::io::ErrorKind::ConnectionReset if cfg!(windows) => continue,
+                std::io::ErrorKind::WouldBlock => break,
+                other => panic!("unexpected bootstrap socket error: {other:?}"),
+            }
+        }
         kernel.stop().unwrap();
     }
-}
-
-fn free_dns_listener_port() -> u16 {
-    for _ in 0..512 {
-        // Windows may allocate TCP-only ports from ranges excluded for UDP.
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("ephemeral DNS UDP port");
-        let addr = udp.local_addr().expect("local DNS address");
-        let Ok(_tcp) = std::net::TcpListener::bind(addr) else { continue };
-        if reserve_port(addr.port()) {
-            return addr.port();
-        }
-    }
-    panic!("no unused TCP and UDP loopback port in 512 attempts");
 }
 
 #[tokio::test]
@@ -1390,7 +1578,7 @@ async fn named_dns_upstream_bootstraps_when_the_first_default_server_is_silent()
     let silent = spawn_udp_dns_with_silent_type(HashMap::new(), Some(TYPE_A));
     let bootstrap = spawn_udp_dns(answer_map(&[(host, IpAddr::V4(Ipv4Addr::LOCALHOST))]));
     let (upstream, accepts) = spawn_tcp_dns(answer_map(&[("service.test", answer_ip)]));
-    let listen = free_dns_listener_port();
+    let listen = free_port();
     let config = format!(
         r#"mixed-port: {}
 dns:
@@ -1408,6 +1596,29 @@ dns:
     assert_eq!(first_answer_ip(&reply), Some(answer_ip));
     assert_eq!(accepts.load(Ordering::Relaxed), 1);
     drop(kernel);
+}
+
+#[tokio::test]
+async fn bootstrap_uses_ipv6_when_the_default_resolver_never_answers_a() {
+    let host = "v6-only.upstream.test";
+    let ip = IpAddr::from([192, 0, 2, 42]);
+    let bootstrap = spawn_udp_dns_with_silent_type(
+        answer_map(&[(host, Ipv6Addr::LOCALHOST.into())]), Some(TYPE_A),
+    );
+    let listener = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+    let (port, accepts) = spawn_tcp_dns_on(listener, answer_map(&[("service.test", ip)]));
+    let mut kernel = start_kernel(&format!(
+        "mixed-port: 0\nipv6: true\ndns:\n  enable: true\n  ipv6-timeout: 50\n  default-nameserver: ['udp://127.0.0.1:{}']\n  nameserver: ['tcp://{host}:{port}']\n",
+        bootstrap.port,
+    ));
+    let dns = kernel.dns().unwrap();
+    let request = dns_query_packet("service.test", TYPE_A);
+    let answer = tokio::time::timeout(Duration::from_secs(2), dns.answer_query(&request))
+        .await.expect("a usable IPv6 bootstrap answer must leave time to connect to the upstream");
+    assert_eq!(first_answer_ip(&answer), Some(ip));
+    assert_eq!(bootstrap.a_queries.load(Ordering::Relaxed), 1);
+    assert_eq!(accepts.load(Ordering::Relaxed), 1);
+    kernel.stop().unwrap();
 }
 
 #[tokio::test]
@@ -1460,7 +1671,7 @@ async fn routed_dns_uses_domain_for_rules_and_bootstrap_address_for_direct() {
         ("DIRECT", "REJECT", 0, Some(answer_ip)),
         ("REJECT", "DIRECT", 2, None),
     ] {
-        let listen = free_dns_listener_port();
+        let listen = free_port();
         let yaml = format!(
             r#"mixed-port: {}
 rules: ['DOMAIN,{host},{action}', 'MATCH,{fallback}']
@@ -1488,7 +1699,7 @@ dns:
 async fn routed_udp_fallback_follows_live_mode_across_listener_rebind() {
     let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53));
     let fallback = spawn_udp_dns(answer_map(&[("allowed.route.test", ip)]));
-    let listen = free_dns_listener_port();
+    let listen = free_port();
     let upstream = fallback.port;
     let yaml = format!(
         r#"mixed-port: {}
@@ -1550,7 +1761,7 @@ async fn routed_dns_races_bootstrap_servers_before_matching_ipv6_cidr() {
             ]),
             Some(TYPE_AAAA),
         );
-        let listen = free_dns_listener_port();
+        let listen = free_port();
         let yaml = format!(
             r#"mixed-port: {}
 ipv6: {ipv6}
@@ -1623,11 +1834,15 @@ async fn routed_dns_uses_the_default_ipv6_timeout_when_configured_zero() {
                 receive_question(&first, &mut aaaa, TYPE_AAAA),
             );
             second.send_to(&build_answer(&a[..a_len], &[], 0, 0), a_peer).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // The exact 100 ms boundary is covered with a paused clock in
+            // address_family_tests. Avoid racing a scheduler stall here.
+            if !accepted {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
             let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
             first.send_to(&build_answer(&aaaa[..aaaa_len], &[ip], 0, 60), aaaa_peer).await.unwrap();
         });
-        let listen = free_dns_listener_port();
+        let listen = free_port();
         let yaml = format!(
             r#"mixed-port: {}
 ipv6: true
@@ -1659,7 +1874,7 @@ dns:
 
 #[tokio::test]
 async fn rcode_listener_preserves_request_and_selects_policy() {
-    let listen = free_dns_listener_port();
+    let listen = free_port();
     let yaml = format!(
         "mixed-port: {}\nhosts:\n  alias.test: servfail.test\ndns:\n  enable: true\n  listen: 127.0.0.1:{listen}\n  nameserver: [rcode://refused]\n  nameserver-policy:\n    success.test: [rcode://success]\n    formerr.test: [rcode://format_error]\n    servfail.test: [rcode://server_failure]\n    nxdomain.test: [rcode://name_error]\n    notimp.test: [rcode://not_implemented]\n",
         free_port(),
@@ -1717,7 +1932,7 @@ async fn rcode_upstream_race_and_fallback_follow_pinned_selection() {
         ("'rcode://refused'".into(), format!("  fallback: ['{udp}']\n  fallback-filter: {{geoip: false}}\n"), TYPE_A, 0, Some(ip)),
         (format!("'{udp}'"), "  fallback: [rcode://name_error]\n  fallback-filter: {geoip: false, domain: ['+.test']}\n".into(), TYPE_A, 3, None),
     ] {
-        let listen = free_dns_listener_port();
+        let listen = free_port();
         let yaml = format!(
             "mixed-port: {}\ndns:\n  enable: true\n  listen: 127.0.0.1:{listen}\n  nameserver: [{servers}]\n{extra}",
             free_port(),
@@ -1735,7 +1950,7 @@ async fn rcode_upstream_race_and_fallback_follow_pinned_selection() {
 
 #[tokio::test]
 async fn rcode_url_parameters_wrap_only_when_the_reference_would() {
-    let listen = free_dns_listener_port();
+    let listen = free_port();
     let yaml = format!(
         "mixed-port: {}\ndns:\n  enable: true\n  listen: 127.0.0.1:{listen}\n  nameserver: ['RCODE://user:p%40ss@refused']\n  nameserver-policy:\n    unknown.test: ['rcode://refused#disable-qtype-65530=true']\n    known.test: ['rcode://refused#disable-qtype-6=true']\n    zonemd.test: ['rcode://refused#disable-qtype-63=true']\n    encoded-type.test: ['rcode://refused#%64isable-ipv4%3Dtrue']\n    invalid-ecs.test: ['rcode://refused#ecs=invalid']\n    encoded-ecs.test: ['rcode://refused#ecs=1.2.3.4%2F24']\n",
         free_port(),
@@ -1764,7 +1979,7 @@ async fn rcode_url_parameters_wrap_only_when_the_reference_would() {
 #[tokio::test]
 async fn udp_resolution_and_cache_ttl() {
     let server = spawn_udp_dns(answer_map(&[("cached.test", IpAddr::V4(Ipv4Addr::new(10, 9, 8, 7)))]));
-    let listen = free_dns_listener_port();
+    let listen = free_port();
     let yaml = format!(
         "mixed-port: {}\n{}",
         free_port(),
@@ -1888,6 +2103,34 @@ async fn concurrent_dns_misses_share_a_query_and_cache_keeps_recent_names() {
     assert_eq!(dns.resolve_one("old.test").await, Some(ip));
     assert_eq!(upstream.queries.load(Ordering::Relaxed), 4);
     kernel.stop().unwrap();
+}
+
+#[tokio::test]
+async fn a_silent_primary_leaves_time_for_a_positive_fallback_before_the_query_deadline() {
+    let ip = IpAddr::from([192, 0, 2, 53]);
+    let name = "silent-primary.test";
+    let primary = spawn_udp_dns_with_silent_type(HashMap::new(), Some(TYPE_A));
+    let backup = spawn_udp_dns(answer_map(&[(name, ip)]));
+    let resolve = |lazy: bool| async move {
+        let mut kernel = start_kernel(&dns_block(
+            &format!("udp://127.0.0.1:{}", primary.port),
+            &format!(
+                "  fallback: ['udp://127.0.0.1:{}']\n  fallback-filter: {{geoip: false}}\n  fallback-lazy-query: {lazy}\n",
+                backup.port,
+            ),
+        ));
+        let dns = kernel.dns().unwrap();
+        let request = dns_query_packet(name, TYPE_A);
+        let answer = tokio::time::timeout(Duration::from_millis(4500), dns.answer_query(&request))
+            .await.expect("fallback must fit within the five second resolution budget");
+        assert_eq!(first_answer_ip(&answer), Some(ip));
+        assert_eq!(parse_answers(&answer)[0].2, 5);
+        assert_eq!(dns.resolve_one(name).await, Some(ip));
+        kernel.stop().unwrap();
+    };
+    tokio::join!(resolve(true), resolve(false));
+    assert_eq!(primary.queries.load(Ordering::Relaxed), 2);
+    assert_eq!(backup.queries.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test]
@@ -2021,7 +2264,7 @@ dns:
 async fn dns_flush_retires_tcp_streams_and_resume_restarts_pending_queries() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream = listener.local_addr().unwrap();
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_dns_listener_port()));
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
     let mut kernel = start_kernel(&format!(
         "mixed-port: 0\nexternal-controller: 127.0.0.1:0\n{}",
         dns_block(&format!("'tcp://{upstream}'"), &format!("  listen: {addr}\n"))
@@ -2477,7 +2720,7 @@ async fn forced_doh_http3_carries_dns_and_verifies_the_certificate() {
         }
     });
     let ca = cert.ca_pem.display();
-    let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, free_dns_listener_port()));
+    let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
     let yaml = format!(
         "mixed-port: {}\nipv6: true\ntls:\n  custom-cert: ['{ca}']\ndns:\n  enable: true\n  ipv6: false\n  listen: {listen}\n  default-nameserver: ['udp://127.0.0.1:{}']\n  nameserver: ['https://upstream.doh.test:{port}/dns-query#h3=true&name-cert-verify=localhost']\n",
         free_port(), bootstrap.port,
@@ -2565,9 +2808,24 @@ async fn query_dns_stream(stream: &mut tokio::net::TcpStream, query: &[u8]) -> V
     body
 }
 
+#[test]
+fn dns_listener_pairs_share_the_chosen_port_and_never_move_a_fixed_port() {
+    use billow_kernel::dns::bind_dns_listeners;
+    let (udp, tcp) = bind_dns_listeners(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+    let addr = udp.local_addr().unwrap();
+    assert_ne!(addr.port(), 0);
+    assert_eq!(tcp.local_addr().unwrap(), addr);
+    drop(udp);
+    // The TCP half is still busy. A failed fixed-port bind must also
+    // release the UDP half it just obtained.
+    assert!(bind_dns_listeners(addr).is_err());
+    let udp = std::net::UdpSocket::bind(addr).unwrap();
+    assert_eq!(udp.local_addr().unwrap(), addr);
+}
+
 #[tokio::test]
 async fn tcp_dns_listener_releases_a_used_connection_after_the_pinned_query_budget() {
-    let listen = free_dns_listener_port();
+    let listen = free_port();
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, listen));
     let yaml = format!(
         "mixed-port: {}\nhosts: {{sample.test: 192.0.2.8}}\ndns:\n  enable: true\n  listen: {addr}\n  nameserver: ['rcode://refused']\n",
@@ -2798,7 +3056,7 @@ async fn fake_ip_pool_ttl_filter_and_dns_server() {
         ("fake.test", IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
         ("real.test", IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
     ]));
-    let listen = free_dns_listener_port();
+    let listen = free_port();
     let yaml = format!(
         "mixed-port: {}\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  listen: 127.0.0.1:{listen}\n  fake-ip-range: 198.18.0.1/16\n  fake-ip-ttl: 3\n  fake-ip-filter: ['real.test']\n  nameserver: ['udp://127.0.0.1:{}']\n",
         free_port(),
@@ -2899,6 +3157,34 @@ async fn engine_resolves_ip_rules_and_honours_no_resolve() {
 }
 
 #[tokio::test]
+async fn rule_time_dns_only_supplies_addresses_to_the_current_and_later_rules() {
+    let echo = spawn_endpoint(EchoMode::Echo).await;
+    let upstream = spawn_udp_dns(answer_map(&[("ordered.test", Ipv4Addr::LOCALHOST.into())]));
+    for rules in [
+        "rules: ['IP-CIDR,127.0.0.1/32,REJECT,no-resolve', 'IP-CIDR,127.0.0.1/32,DIRECT', 'MATCH,REJECT']",
+        "rules: ['IP-CIDR,127.0.0.1/32,PASS', 'IP-CIDR,127.0.0.1/32,DIRECT,no-resolve', 'MATCH,REJECT']",
+        "rules: ['SUB-RULE,(NETWORK,TCP),branch', 'MATCH,REJECT']\nsub-rules:\n  branch: ['IP-CIDR,127.0.0.1/32,REJECT,no-resolve', 'IP-CIDR,127.0.0.1/32,DIRECT']",
+        "rules: ['SUB-RULE,(NETWORK,TCP),root', 'MATCH,REJECT']\nsub-rules:\n  root: ['SUB-RULE,(NETWORK,TCP),shared', 'IP-CIDR,192.0.2.0/24,REJECT', 'SUB-RULE,(NETWORK,TCP),shared']\n  shared: ['IP-CIDR,127.0.0.1/32,DIRECT,no-resolve']",
+        "rules: ['RULE-SET,branch,REJECT', 'IP-CIDR,127.0.0.1/32,DIRECT,no-resolve', 'MATCH,REJECT']\nrule-providers:\n  branch: {type: inline, behavior: classical, payload: ['IP-CIDR,127.0.0.1/32,no-resolve', 'IP-CIDR,192.0.2.0/24']}",
+    ] {
+        let before = upstream.queries.load(Ordering::Relaxed);
+        let mut kernel = start_kernel(&format!(
+            "mixed-port: {}\nipv6: false\ndns: {{enable: true, use-system-hosts: false, nameserver: ['udp://127.0.0.1:{}']}}\n{rules}\n",
+            free_port(), upstream.port
+        ));
+        let (mut stream, status) = http_connect(kernel.listen_addr(), &format!("ordered.test:{}", echo.port))
+            .await.unwrap();
+        assert!(status.contains("200"), "{rules}: {status}");
+        stream.write_all(b"ping").await.unwrap();
+        let mut reply = [0; 4];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping");
+        assert_eq!(upstream.queries.load(Ordering::Relaxed), before + 1, "{rules}");
+        kernel.stop().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn ipv6_rule_uses_the_grace_period_after_a_finishes() {
     let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
     let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -2974,7 +3260,7 @@ async fn fake_ip_destination_is_rebuilt_to_its_host() {
         "fake-host.test",
         IpAddr::V4(Ipv4Addr::LOCALHOST),
     )]));
-    let listen = free_dns_listener_port();
+    let listen = free_port();
     let mixed = free_port();
     let yaml = format!(
         "mixed-port: {mixed}\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  listen: 127.0.0.1:{listen}\n  fake-ip-range: 198.18.0.1/16\n  nameserver: ['udp://127.0.0.1:{}']\nrules:\n  - 'MATCH,DIRECT'\n",
@@ -3016,7 +3302,7 @@ async fn issue_fake_ip(dns: &DnsService, name: &str, qtype: u16) -> IpAddr {
 #[tokio::test]
 async fn fake_ip_reload_shares_live_dual_stack_state() {
     let mixed = free_port();
-    let dns_port = free_dns_listener_port();
+    let dns_port = free_port();
     let upstream = spawn_udp_dns(HashMap::new());
     let config = format!(
         r#"mixed-port: {mixed}
@@ -3551,7 +3837,7 @@ async fn unknown_record_forwarding_keeps_opaque_data_and_expands_glue_names() {
         append(&mut reply, ns_name, TYPE_A, &[192, 0, 2, 48]);
         upstream.send_to(&reply, addr).await.unwrap();
     });
-    let listen = free_dns_listener_port();
+    let listen = free_port();
     let yaml = format!(
         "mixed-port: 0\ndns:\n  enable: true\n  listen: 127.0.0.1:{listen}\n  nameserver: ['udp://127.0.0.1:{port}']\n",
     );
@@ -3581,7 +3867,7 @@ async fn hosts_answers_on_the_listener_in_every_enhanced_mode() {
         IpAddr::V4(Ipv4Addr::new(5, 5, 5, 5)),
     )]));
     for mode in ["normal", "redir-host", "fake-ip"] {
-        let listen = free_dns_listener_port();
+        let listen = free_port();
         let mut yaml = format!(
             "mixed-port: {}\nhosts:\n  host-only.test: 1.2.3.4\ndns:\n  enable: true\n  enhanced-mode: {mode}\n  listen: 127.0.0.1:{listen}\n  nameserver: ['udp://127.0.0.1:{}']\n",
             free_port(),
@@ -3655,7 +3941,7 @@ async fn listener_follows_a_domain_valued_hosts_entry() {
         "alias-target.test",
         IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
     )]));
-    let listen = free_dns_listener_port();
+    let listen = free_port();
     let yaml = format!(
         "mixed-port: {}\nhosts:\n  alias.test: alias-target.test\ndns:\n  enable: true\n  listen: 127.0.0.1:{listen}\n  nameserver: ['udp://127.0.0.1:{}']\n",
         free_port(),
@@ -3705,7 +3991,7 @@ async fn failed_domain_hosts_alias_reports_servfail_without_a_cname() {
     // returned `err == nil`; a transport failure is written as an empty
     // SERVFAIL (`dns/server.go`). Rule-time resolution keeps the failure.
     let port = spawn_silent_udp();
-    let listen = free_dns_listener_port();
+    let listen = free_port();
     let yaml = format!(
         "mixed-port: {}\nhosts:\n  alias.test: dead-target.test\ndns:\n  enable: true\n  listen: 127.0.0.1:{listen}\n  nameserver: ['udp://127.0.0.1:{port}']\n",
         free_port()
@@ -3829,7 +4115,7 @@ async fn fallback_geoip_mmdb_uses_literal_codes_and_keeps_lan_answers() {
         ("lan", backup, 2),
         ("!lan", backup, 2),
     ] {
-        let listen = free_dns_listener_port();
+        let listen = free_port();
         // The regular GEOIP rule also loads MMDB for the !lan case.
         let yaml = format!(
             r#"mixed-port: {}

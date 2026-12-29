@@ -204,6 +204,24 @@ fn failed_authentication_cannot_supply_or_overwrite_stream_bytes() {
 }
 
 #[test]
+fn greasing_requires_an_authenticated_initial_with_a_destination_id() {
+    let mut changed = wire(V1);
+    changed[0] &= !0x40;
+    // A bit flipped in transit is part of the authenticated header. It
+    // must not expose a server name or prevent a later valid Initial.
+    let mut sniffer = InitialSniffer::default();
+    assert_eq!(sniffer.inspect(&changed), InitialInspection::Pending);
+    assert_eq!(sniffer.inspect(&wire(V1)), host());
+
+    changed[5] = 0;
+    changed.drain(6..14);
+    assert!(LongHeader::parse_observed(&changed).is_some());
+    assert!(LongHeader::parse(&changed).is_none());
+    changed[0] &= !0x80;
+    assert!(LongHeader::parse_observed(&changed).is_none());
+}
+
+#[test]
 fn stops_on_non_quic_malformed_headers_and_missing_sni() {
     for data in [&b""[..], b"not quic", &[0xc0, 0, 0, 0, 0]] {
         assert_eq!(

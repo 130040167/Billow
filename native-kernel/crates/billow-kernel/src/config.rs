@@ -6,7 +6,7 @@
 //! [`ConfigError::Invalid`] for malformed input) so a caller never gets a
 //! silently reduced configuration.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
@@ -364,17 +364,7 @@ impl fmt::Display for Matcher {
                 if *no_resolve { ",no-resolve" } else { "" }
             ),
             Matcher::Port { kind, ranges } => {
-                let list = ranges
-                    .iter()
-                    .map(|(start, end)| {
-                        if start == end {
-                            start.to_string()
-                        } else {
-                            format!("{start}-{end}")
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("/");
+                let list = rule_api::ports(ranges);
                 let name = match kind {
                     PortKind::Dst => "DST-PORT",
                     PortKind::Src => "SRC-PORT",
@@ -1244,7 +1234,7 @@ pub(crate) struct ResourceHttp {
 
 impl Default for ResourceHttp {
     fn default() -> Self {
-        Self { user_agent: "clash.meta/v1.19.34".into(), etag: true }
+        Self { user_agent: "clash.meta/v1.19.35".into(), etag: true }
     }
 }
 
@@ -1283,6 +1273,8 @@ pub struct Config {
     pub log_level: Option<String>,
     pub(crate) tcp_keepalive: Option<TcpKeepalive>,
     pub rules: Vec<Rule>,
+    /// Only spellings lost during parsing, such as an original SUB-RULE gate.
+    rule_payloads: rule_api::RulePayloads,
     /// Rule-less configuration goes straight to DIRECT like Mihomo does.
     pub empty_rules: bool,
     pub rules_source: RulesSource,
@@ -1328,6 +1320,7 @@ pub struct Config {
 
 pub(crate) mod extra_inbound;
 pub(crate) mod packet;
+mod rule_api;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InboundAdmission {
@@ -1540,20 +1533,22 @@ impl Config {
 
     /// Display name of a rule action (proxy names come from the list).
     pub fn action_name(&self, action: Action) -> String {
+        self.action_name_ref(action).to_owned()
+    }
+
+    pub(crate) fn action_name_ref(&self, action: Action) -> &str {
         match action {
             Action::Direct | Action::Compatible | Action::Reject | Action::RejectDrop | Action::Pass | Action::PassRule => {
-                action.as_str().to_string()
+                action.as_str()
             }
             Action::Proxy(index) => self
                 .proxies
                 .get(index)
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| "<missing proxy>".to_string()),
+                .map_or("<missing proxy>", |p| p.name.as_str()),
             Action::Group(index) => self
                 .proxy_groups
                 .get(index)
-                .map(|g| g.name.clone())
-                .unwrap_or_else(|| "<missing group>".to_string()),
+                .map_or("<missing group>", |g| g.name.as_str()),
         }
     }
 
@@ -2385,19 +2380,30 @@ fn compile_config(
         }
     };
 
+    // Only profiles referencing named outbounds need the index. Borrow
+    // names during parsing and keep just the original positions in rules.
+    let names = std::cell::OnceCell::new();
     let context = RuleContext {
-        proxies: &proxies,
-        groups: &proxy_groups,
+        named: &|name| names.get_or_init(|| {
+            let mut names = HashMap::with_capacity(proxies.len() + proxy_groups.len());
+            for (index, proxy) in proxies.iter().enumerate() {
+                names.entry(proxy.name.as_str()).or_insert(Action::Proxy(index));
+            }
+            for (index, group) in proxy_groups.iter().enumerate() {
+                names.entry(group.name.as_str()).or_insert(Action::Group(index));
+            }
+            names
+        }).get(name).copied(),
         providers: &provider_names,
         sub_rules: &sub_rule_names,
     };
     if dns.fake_ip_filter_mode == crate::dns::FakeIpFilterMode::Rule {
         for text in &dns.fake_ip_filter {
-            let mut fields = split_rule_fields(text);
+            let mut fields: Vec<_> = text.split(',').map(trim_rule_field).collect();
             let policy = fields.len().checked_sub(1).ok_or_else(|| ConfigError::InvalidValue("empty Fake-IP rule".into()))?;
             fields[policy] = match fields[policy].trim().to_ascii_lowercase().as_str() {
-                "real-ip" => "DIRECT".into(),
-                "fake-ip" => "REJECT".into(),
+                "real-ip" => "DIRECT",
+                "fake-ip" => "REJECT",
                 _ => return Err(ConfigError::InvalidValue(format!("dns.fake-ip-filter '{text}' requires fake-ip or real-ip"))),
             };
             let rule = parse_rule_line(&fields.join(","), true, &context)?;
@@ -2411,15 +2417,16 @@ fn compile_config(
         }
     }
 
+    let mut rule_payloads = rule_api::RulePayloads::default();
     let sub_rules = match sub_rules_value {
         None => BTreeMap::new(),
-        Some(value) => parse_sub_rules(value, path, &context)?,
+        Some(value) => parse_sub_rules(value, path, &context, &mut rule_payloads)?,
     };
     verify_sub_rule_cycles(&sub_rules)?;
 
     let (rules, rules_source) = match rules_value {
         None => (Vec::new(), RulesSource::None),
-        Some(value) => (parse_rules(value, path, &context, "rules")?, RulesSource::Inline),
+        Some(value) => (parse_rules(value, path, &context, "", &mut rule_payloads)?, RulesSource::Inline),
     };
 
     if mapping.contains_key("geo-update-interval") && !geo_auto_update {
@@ -2451,6 +2458,7 @@ fn compile_config(
         tcp_keepalive,
         empty_rules: rules.is_empty() && rules_source == RulesSource::None,
         rules,
+        rule_payloads,
         rules_source,
         proxies,
         rule_providers,
@@ -2479,22 +2487,18 @@ fn compile_config(
 
 /// Names visible to a rule line while it is parsed.
 struct RuleContext<'a> {
-    proxies: &'a [crate::proxies::Proxy],
-    groups: &'a [ProxyGroup],
+    named: &'a dyn Fn(&str) -> Option<Action>,
     providers: &'a BTreeSet<String>,
     sub_rules: &'a BTreeSet<String>,
 }
 
 impl RuleContext<'_> {
     fn empty() -> RuleContext<'static> {
-        static EMPTY: std::sync::OnceLock<(BTreeSet<String>, BTreeSet<String>)> =
-            std::sync::OnceLock::new();
-        let (providers, sub_rules) = EMPTY.get_or_init(|| (BTreeSet::new(), BTreeSet::new()));
+        static EMPTY: BTreeSet<String> = BTreeSet::new();
         RuleContext {
-            proxies: &[],
-            groups: &[],
-            providers,
-            sub_rules,
+            named: &|_| None,
+            providers: &EMPTY,
+            sub_rules: &EMPTY,
         }
     }
 }
@@ -2503,8 +2507,10 @@ fn parse_rules(
     value: &serde_yaml::Value,
     path: &str,
     context: &RuleContext<'_>,
-    label: &str,
+    list: &str,
+    payloads: &mut rule_api::RulePayloads,
 ) -> Result<Vec<Rule>, ConfigError> {
+    let label = if list.is_empty() { "rules".to_owned() } else { format!("sub-rules[{list}]") };
     let seq = value
         .as_sequence()
         .ok_or_else(|| ConfigError::Invalid(format!("{path}: {label} must be a list")))?;
@@ -2516,10 +2522,14 @@ fn parse_rules(
                 kind_of(item)
             ))
         })?;
-        rules.push(parse_rule_line(line, true, context).map_err(|e| {
+        let (rule, original) = parse_rule_detail(line, true, context, true).map_err(|e| {
             let prefix = format!("{label}[{index}] ('{line}')");
             config_error_with_prefix(e, &prefix)
-        })?);
+        })?;
+        if let Some(payload) = original {
+            payloads.remember(list, index, payload);
+        }
+        rules.push(rule);
     }
     Ok(rules)
 }
@@ -2528,6 +2538,7 @@ fn parse_sub_rules(
     value: &serde_yaml::Value,
     path: &str,
     context: &RuleContext<'_>,
+    payloads: &mut rule_api::RulePayloads,
 ) -> Result<BTreeMap<String, Vec<Rule>>, ConfigError> {
     let mapping = value
         .as_mapping()
@@ -2539,57 +2550,27 @@ fn parse_sub_rules(
         })?;
         out.insert(
             name.to_string(),
-            parse_rules(rules, path, context, &format!("sub-rules[{name}]"))?,
+            parse_rules(rules, path, context, name, payloads)?,
         );
     }
     Ok(out)
 }
 
 fn verify_sub_rule_cycles(sub_rules: &BTreeMap<String, Vec<Rule>>) -> Result<(), ConfigError> {
-    fn visit(
-        name: &str,
-        sub_rules: &BTreeMap<String, Vec<Rule>>,
-        stack: &mut Vec<String>,
-    ) -> Result<(), ConfigError> {
-        if stack.iter().any(|entry| entry == name) {
-            return Err(ConfigError::InvalidValue(format!(
-                "sub-rules contain a circular reference: {} -> {name}",
-                stack.join(" -> ")
-            )));
-        }
-        stack.push(name.to_string());
-        if let Some(rules) = sub_rules.get(name) {
-            for rule in rules {
-                visit_matcher_rules(&rule.matcher, &mut |matcher| match matcher {
-                    Matcher::SubRule { name, .. } => visit(name, sub_rules, stack),
-                    _ => Ok(()),
-                })?;
-            }
-        }
-        stack.pop();
-        Ok(())
-    }
-    for name in sub_rules.keys() {
-        visit(name, sub_rules, &mut Vec::new())?;
-    }
-    Ok(())
-}
-
-fn visit_matcher_rules(
-    matcher: &Matcher,
-    visit: &mut dyn FnMut(&Matcher) -> Result<(), ConfigError>,
-) -> Result<(), ConfigError> {
-    visit(matcher)?;
-    match matcher {
-        Matcher::And(rules) | Matcher::Or(rules) => {
-            for rule in rules {
-                visit_matcher_rules(&rule.matcher, visit)?;
-            }
-        }
-        Matcher::Not(rule) | Matcher::SubRule { gate: rule, .. } => {
-            visit_matcher_rules(&rule.matcher, visit)?;
-        }
-        _ => {}
+    let names: Vec<_> = sub_rules.keys().map(String::as_str).collect();
+    // The parser verifies each reference and rejects SUB-RULE inside a
+    // logical expression or another gate. Only list entries create edges.
+    let edges: Vec<Vec<usize>> = sub_rules.values().map(|rules| {
+        rules.iter().filter_map(|rule| match &rule.matcher {
+            Matcher::SubRule { name, .. } => names.binary_search(&name.as_str()).ok(),
+            _ => None,
+        }).collect()
+    }).collect();
+    if let Some((_, path)) = find_reference_cycle(&edges) {
+        let chain = path.iter().map(|&i| names[i]).collect::<Vec<_>>();
+        return Err(ConfigError::InvalidValue(format!(
+            "sub-rules contain a circular reference: {}", chain.join(" -> ")
+        )));
     }
     Ok(())
 }
@@ -2621,7 +2602,7 @@ pub fn parse_rule_with_proxies(
     proxies: &[crate::proxies::Proxy],
 ) -> Result<Rule, ConfigError> {
     let context = RuleContext {
-        proxies,
+        named: &|name| proxies.iter().position(|proxy| proxy.name == name).map(Action::Proxy),
         ..RuleContext::empty()
     };
     parse_rule_line(line, true, &context)
@@ -2646,84 +2627,68 @@ pub(crate) fn trim_rule_field(field: &str) -> &str {
     field.trim().trim_matches(['"', '\''])
 }
 
-fn split_rule_fields(line: &str) -> Vec<String> {
-    line.split(',').map(|field| trim_rule_field(field).to_string()).collect()
-}
-
 fn parse_rule_line(
     line: &str,
     need_target: bool,
     context: &RuleContext<'_>,
 ) -> Result<Rule, ConfigError> {
-    let parts = split_rule_fields(line);
-    let rule_type = parts
-        .first()
-        .map(|part| part.to_ascii_uppercase())
-        .unwrap_or_default();
-    if !SUPPORTED_RULE_TYPES.contains(&rule_type.as_str()) {
-        return Err(ConfigError::Unsupported(format!(
-            "rule type '{rule_type}'"
-        )));
-    }
-    let len = parts.len();
-    let comma_payload = matches!(
-        rule_type.as_str(),
-        "AND"
-            | "OR"
-            | "NOT"
-            | "SUB-RULE"
-            | "DOMAIN-REGEX"
-            | "PROCESS-NAME-REGEX"
-            | "PROCESS-PATH-REGEX"
-    );
-    let (payload, target, params): (String, Option<&str>, &[String]) =
-        if rule_type == "MATCH" {
-            if len != 2 {
-                return Err(ConfigError::InvalidValue(format!(
-                    "MATCH takes <action>, got '{line}'"
-                )));
-            }
-            (String::new(), need_target.then_some(parts[1].as_str()), &[])
-        } else if comma_payload {
-            if len < 2 {
+    parse_rule_detail(line, need_target, context, false).map(|(rule, _)| rule)
+}
+
+/// Only profile rules have a controller row. When parsing one, carry any
+/// noncanonical spellings up through its logical children in the same pass.
+fn parse_rule_detail(
+    line: &str,
+    need_target: bool,
+    context: &RuleContext<'_>,
+    preserve_payload: bool,
+) -> Result<(Rule, Option<String>), ConfigError> {
+    let mut fields = line.split(',').map(trim_rule_field);
+    let kind = fields.next().unwrap_or_default();
+    let rule_type = SUPPORTED_RULE_TYPES.iter().copied()
+        .find(|supported| supported.eq_ignore_ascii_case(kind))
+        .ok_or_else(|| ConfigError::Unsupported(format!("rule type '{}'", kind.to_ascii_uppercase())))?;
+
+    // Keep ordinary fields borrowed from the line. Only logical expressions
+    // and regexes can have a payload split over multiple comma-separated fields.
+    let combined;
+    let (payload, target) = match rule_type {
+        "MATCH" => match (fields.next(), fields.next()) {
+            (Some(action), None) => ("", need_target.then_some(action)),
+            _ => return Err(ConfigError::InvalidValue(format!(
+                "MATCH takes <action>, got '{line}'"
+            ))),
+        },
+        "AND" | "OR" | "NOT" | "SUB-RULE" | "DOMAIN-REGEX"
+        | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX" => {
+            let mut parts: Vec<_> = fields.by_ref().collect();
+            if parts.is_empty() {
                 return Err(ConfigError::InvalidValue(format!(
                     "{rule_type} takes <payload>{}, got '{line}'",
                     if need_target { ",<action>" } else { "" }
                 )));
             }
-            if need_target {
-                (
-                    parts[1..len - 1].join(","),
-                    Some(parts[len - 1].as_str()),
-                    &[],
-                )
-            } else {
-                (parts[1..].join(","), None, &[])
-            }
-        } else {
-            if len < 2 || (need_target && len < 3) {
+            let target = if need_target { parts.pop() } else { None };
+            combined = parts.join(",");
+            (combined.as_str(), target)
+        }
+        _ => {
+            let payload = fields.next();
+            let target = if need_target { fields.next() } else { None };
+            let Some(payload) = payload.filter(|_| !need_target || target.is_some()) else {
                 return Err(ConfigError::InvalidValue(format!(
                     "{rule_type} takes <value>{}, got '{line}'",
                     if need_target { ",<action>" } else { "" }
                 )));
-            }
-            let payload = parts[1].clone();
-            if need_target {
-                (
-                    payload,
-                    Some(parts[2].as_str()),
-                    if len > 3 { &parts[3..] } else { &[] },
-                )
-            } else {
-                (payload, None, if len > 2 { &parts[2..] } else { &[] })
-            }
-        };
-
-    let action_params = match rule_type.as_str() {
-        "GEOIP" | "IP-ASN" | "IP-CIDR" | "IP-CIDR6" | "IP-SUFFIX" | "RULE-SET" => true,
-        _ => false,
+            };
+            (payload, target)
+        }
     };
-    let (is_src, no_resolve) = parse_rule_params(&rule_type, params, action_params)?;
+
+    let action_params = matches!(rule_type,
+        "GEOIP" | "IP-ASN" | "IP-CIDR" | "IP-CIDR6" | "IP-SUFFIX" | "RULE-SET"
+    );
+    let (is_src, no_resolve) = parse_rule_params(rule_type, fields, action_params)?;
     let action = match target {
         None => Action::Direct,
         // SUB-RULE's target is the sub-rule list name; the list selects the
@@ -2732,7 +2697,8 @@ fn parse_rule_line(
         Some(target) => parse_action_with(target, context)?,
     };
 
-    let matcher = match rule_type.as_str() {
+    let mut original = None;
+    let matcher = match rule_type {
         "MATCH" => Matcher::Match,
         "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-WILDCARD" => {
             if payload.is_empty() {
@@ -2741,7 +2707,7 @@ fn parse_rule_line(
                 )));
             }
             let value = payload.to_ascii_lowercase();
-            match rule_type.as_str() {
+            match rule_type {
                 "DOMAIN" => Matcher::Domain(value),
                 "DOMAIN-SUFFIX" => Matcher::DomainSuffix(value),
                 "DOMAIN-KEYWORD" => Matcher::DomainKeyword(value),
@@ -2749,8 +2715,8 @@ fn parse_rule_line(
             }
         }
         "DOMAIN-REGEX" => {
-            RuleRegex::compile(&payload)?;
-            Matcher::DomainRegex(payload)
+            RuleRegex::compile(payload)?;
+            Matcher::DomainRegex(payload.to_owned())
         }
         "GEOSITE" => {
             if payload.is_empty() {
@@ -2758,7 +2724,7 @@ fn parse_rule_line(
                     "GEOSITE needs a list name".to_string(),
                 ));
             }
-            Matcher::GeoSite(payload)
+            Matcher::GeoSite(payload.to_owned())
         }
         "GEOIP" | "SRC-GEOIP" => {
             if payload.is_empty() {
@@ -2779,13 +2745,13 @@ fn parse_rule_line(
                 )));
             }
             Matcher::IpAsn {
-                asn: payload,
+                asn: payload.to_owned(),
                 source: rule_type == "SRC-IP-ASN" || is_src,
                 no_resolve: no_resolve || rule_type == "SRC-IP-ASN",
             }
         }
         "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" => {
-            let net = ipnet_like::IpNet::from_str(&payload).map_err(|e| {
+            let net = ipnet_like::IpNet::from_str(payload).map_err(|e| {
                 ConfigError::InvalidValue(format!("{rule_type} '{payload}': {e}"))
             })?;
             if rule_type == "IP-CIDR6" && net.is_v4() {
@@ -2800,7 +2766,7 @@ fn parse_rule_line(
             }
         }
         "IP-SUFFIX" | "SRC-IP-SUFFIX" => {
-            let net = ipnet_like::IpNet::from_str(&payload).map_err(|e| {
+            let net = ipnet_like::IpNet::from_str(payload).map_err(|e| {
                 ConfigError::InvalidValue(format!("{rule_type} '{payload}': {e}"))
             })?;
             Matcher::IpSuffix {
@@ -2810,31 +2776,31 @@ fn parse_rule_line(
             }
         }
         "SRC-PORT" | "DST-PORT" | "IN-PORT" => {
-            let kind = match rule_type.as_str() {
+            let kind = match rule_type {
                 "SRC-PORT" => PortKind::Src,
                 "DST-PORT" => PortKind::Dst,
                 _ => PortKind::In,
             };
             Matcher::Port {
                 kind,
-                ranges: parse_required_ranges(&payload, &rule_type)?,
+                ranges: parse_required_ranges(payload, rule_type)?,
             }
         }
         "DSCP" => {
-            let ranges = parse_unsigned_ranges::<u8>(&payload, "DSCP")?;
+            let ranges = parse_unsigned_ranges::<u8>(payload, "DSCP")?;
             if payload.is_empty() || ranges.iter().any(|&(_, end)| end > 63) {
                 return Err(ConfigError::InvalidValue(format!(
                     "DSCP '{payload}' needs a value or range within 0..=63"
                 )));
             }
-            Matcher::Dscp { payload, ranges }
+            Matcher::Dscp { payload: payload.to_owned(), ranges }
         }
         "UID" => {
             if !cfg!(any(target_os = "android", target_os = "linux")) {
                 return Err(ConfigError::Unsupported("UID lookup is available on Linux and Android".into()));
             }
-            let ranges = parse_required_ranges(&payload, "UID")?;
-            Matcher::Uid { payload, ranges }
+            let ranges = parse_required_ranges(payload, "UID")?;
+            Matcher::Uid { payload: payload.to_owned(), ranges }
         }
         "NETWORK" => {
             let network = match payload.to_ascii_uppercase().as_str() {
@@ -2848,17 +2814,17 @@ fn parse_rule_line(
             };
             Matcher::Network(network)
         }
-        "IN-TYPE" => Matcher::InType(parse_in_types(&payload)?),
+        "IN-TYPE" => Matcher::InType(parse_in_types(payload)?),
         "IN-NAME" | "IN-USER" | "REMATCH-NAME" => {
             if payload.split('/').any(|value| value.trim().is_empty()) {
                 return Err(ConfigError::InvalidValue(format!(
                     "{rule_type} contains an empty value"
                 )));
             }
-            match rule_type.as_str() {
-                "IN-NAME" => Matcher::InName(payload),
-                "IN-USER" => Matcher::InUser(payload),
-                _ => Matcher::RematchName(payload),
+            match rule_type {
+                "IN-NAME" => Matcher::InName(payload.to_owned()),
+                "IN-USER" => Matcher::InUser(payload.to_owned()),
+                _ => Matcher::RematchName(payload.to_owned()),
             }
         }
         "PROCESS-NAME" | "PROCESS-PATH" => Matcher::Process {
@@ -2867,18 +2833,18 @@ fn parse_rule_line(
             } else {
                 ProcessKind::Path
             },
-            pattern: payload,
+            pattern: payload.to_owned(),
             regex: false,
         },
         "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX" => {
-            RuleRegex::compile(&payload)?;
+            RuleRegex::compile(payload)?;
             Matcher::Process {
                 kind: if rule_type == "PROCESS-NAME-REGEX" {
                     ProcessKind::Name
                 } else {
                     ProcessKind::Path
                 },
-                pattern: payload,
+                pattern: payload.to_owned(),
                 regex: true,
             }
         }
@@ -2894,17 +2860,17 @@ fn parse_rule_line(
                 } else {
                     ProcessKind::Path
                 },
-                pattern: payload,
+                pattern: payload.to_owned(),
             }
         }
         "RULE-SET" => {
-            if !context.providers.contains(&payload) {
+            if !context.providers.contains(payload) {
                 return Err(ConfigError::ConfigFailed(format!(
                     "RULE-SET references undefined rule-provider '{payload}'"
                 )));
             }
             Matcher::RuleSet {
-                name: payload,
+                name: payload.to_owned(),
                 source: is_src,
                 no_resolve,
             }
@@ -2921,12 +2887,15 @@ fn parse_rule_line(
             let gate_source = payload
                 .strip_prefix('(')
                 .and_then(|rest| rest.strip_suffix(')'))
-                .unwrap_or(payload.as_str());
+                .unwrap_or(payload);
             let gate = parse_rule_line(gate_source, false, context)?;
             if matches!(gate.matcher, Matcher::Match | Matcher::SubRule { .. }) {
                 return Err(ConfigError::Unsupported(
                     "SUB-RULE gate must be a non-MATCH, non-SUB-RULE rule".to_string(),
                 ));
+            }
+            if preserve_payload {
+                original = Some(payload.to_owned());
             }
             Matcher::SubRule {
                 gate: Box::new(gate),
@@ -2934,18 +2903,23 @@ fn parse_rule_line(
             }
         }
         "AND" | "OR" | "NOT" => {
-            let groups = parse_logic_groups(&payload)?;
+            let groups = parse_logic_groups(payload)?;
             let mut rules = Vec::with_capacity(groups.len());
-            for group in &groups {
-                let inner = parse_rule_line(group, false, context)?;
+            let mut spellings = Vec::new();
+            for group in groups {
+                let (inner, spelling) = parse_rule_detail(group, false, context, preserve_payload)?;
                 if matches!(inner.matcher, Matcher::Match | Matcher::SubRule { .. }) {
                     return Err(ConfigError::Unsupported(format!(
                         "{rule_type} cannot contain MATCH or SUB-RULE"
                     )));
                 }
+                if let Some(spelling) = spelling {
+                    spellings.resize_with(rules.len(), || None);
+                    spellings.push(Some(spelling));
+                }
                 rules.push(inner);
             }
-            match rule_type.as_str() {
+            let logic = match rule_type {
                 "NOT" => {
                     if rules.len() != 1 {
                         return Err(ConfigError::InvalidValue(format!(
@@ -2957,32 +2931,37 @@ fn parse_rule_line(
                 }
                 "AND" => Matcher::And(rules),
                 _ => Matcher::Or(rules),
+            };
+            if !spellings.is_empty() {
+                original = Some(logic.logical_payload(&spellings));
             }
+            logic
         }
         _ => unreachable!("rule type checked above"),
     };
 
-    Ok(Rule {
-        matcher,
-        action,
-        no_resolve,
-    })
+    if preserve_payload && matches!(matcher, Matcher::Port { .. } | Matcher::IpSuffix { .. })
+        && matcher.api_fields(None).1 != payload
+    {
+        original = Some(payload.to_owned());
+    }
+    Ok((Rule { matcher, action, no_resolve }, original))
 }
 
-fn parse_rule_params(
+fn parse_rule_params<'a>(
     rule_type: &str,
-    params: &[String],
+    params: impl Iterator<Item = &'a str>,
     action_params: bool,
 ) -> Result<(bool, bool), ConfigError> {
     let mut is_src = false;
     let mut no_resolve = false;
     let mut names = Vec::new();
     for param in params {
-        match param.as_str() {
+        match param {
             "" => {}
             "src" if action_params => is_src = true,
             "no-resolve" if action_params => no_resolve = true,
-            other => names.push(other.to_string()),
+            other => names.push(other),
         }
     }
     if !names.is_empty() {
@@ -3118,7 +3097,7 @@ fn parse_in_types(payload: &str) -> Result<Vec<InType>, ConfigError> {
 
 /// Split `((DOMAIN,a.com),(DOMAIN,b.com))` into its top-level parenthesized
 /// groups, rejecting unbalanced input.
-fn parse_logic_groups(payload: &str) -> Result<Vec<String>, ConfigError> {
+fn parse_logic_groups(payload: &str) -> Result<Vec<&str>, ConfigError> {
     let payload = payload.trim();
     if !payload.starts_with('(') || !payload.ends_with(')') {
         return Err(ConfigError::InvalidValue(format!(
@@ -3141,7 +3120,7 @@ fn parse_logic_groups(payload: &str) -> Result<Vec<String>, ConfigError> {
                     ConfigError::InvalidValue(format!("logic rule '{payload}' has an extra ')'"))
                 })?;
                 if depth == 1 {
-                    groups.push(payload[start..index].to_string());
+                    groups.push(&payload[start..index]);
                 }
             }
             _ => {}
@@ -3168,17 +3147,9 @@ fn parse_action_with(raw: &str, context: &RuleContext<'_>) -> Result<Action, Con
         "" => Err(ConfigError::InvalidValue(
             "missing outbound in rule".to_string(),
         )),
-        other => match context.proxies.iter().position(|p| p.name == other) {
-            Some(index) => Ok(Action::Proxy(index)),
-            None => match context.groups.iter().position(|group| group.name == other) {
-                Some(index) => Ok(Action::Group(index)),
-                // A named outbound that is not a configured proxy or group
-                // (providers, built-ins of other tasks) is named explicitly.
-                None => Err(ConfigError::Unsupported(format!(
-                    "outbound '{other}' is not a configured proxy or proxy group (DIRECT, REJECT, REJECT-DROP, COMPATIBLE, PASS, PASS-RULE, inline proxies and proxy groups are available)"
-                ))),
-            },
-        },
+        other => (context.named)(other).ok_or_else(|| ConfigError::Unsupported(format!(
+            "outbound '{other}' is not a configured proxy or proxy group (DIRECT, REJECT, REJECT-DROP, COMPATIBLE, PASS, PASS-RULE, inline proxies and proxy groups are available)"
+        ))),
     }
 }
 
@@ -3442,13 +3413,16 @@ fn parse_proxy_groups(
     };
     let provider_names = providers
         .iter()
-        .map(|provider| provider.name.clone())
+        .map(|provider| provider.name.as_str())
         .collect::<BTreeSet<_>>();
-    let mut all_proxy_names = proxies
-        .iter()
-        .map(|proxy| proxy.name.clone())
-        .collect::<Vec<_>>();
-    all_proxy_names.sort();
+    // The same name order drives include-all expansion and member validation.
+    // Keep the original positions for empty-fallback and avoid copying names.
+    let mut proxy_order = (0..proxies.len()).collect::<Vec<_>>();
+    proxy_order.sort_unstable_by_key(|&i| &proxies[i].name);
+    let proxy_index = |name: &str| {
+        proxy_order.binary_search_by(|&i| proxies[i].name.as_str().cmp(name))
+            .ok().map(|position| proxy_order[position])
+    };
     let group_names = seq
         .iter()
         .enumerate()
@@ -3469,9 +3443,9 @@ fn parse_proxy_groups(
             Ok(name)
         })
         .collect::<Result<Vec<_>, ConfigError>>()?;
-    let mut seen = BTreeSet::new();
-    for name in &group_names {
-        if !seen.insert(name.clone()) {
+    let mut group_index = BTreeMap::new();
+    for (index, name) in group_names.iter().enumerate() {
+        if group_index.insert(name.as_str(), index).is_some() {
             return Err(ConfigError::InvalidValue(format!(
                 "{path}: ProxyGroup {name}: duplicate group name"
             )));
@@ -3479,15 +3453,14 @@ fn parse_proxy_groups(
         if matches!(
             name.as_str(),
             "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE" | "PASS" | "PASS-RULE"
-        ) || proxies.iter().any(|proxy| &proxy.name == name)
+        ) || proxy_index(name).is_some()
         {
             return Err(ConfigError::InvalidValue(format!(
                 "{path}: proxy group {name}: the duplicate name"
             )));
         }
     }
-    let group_set = seen.clone();
-    verify_group_cycles(seq, &group_names, &group_set)?;
+    verify_group_cycles(seq, &group_names, &group_index)?;
 
     let mut groups = Vec::with_capacity(seq.len());
     for (index, item) in seq.iter().enumerate() {
@@ -3576,7 +3549,7 @@ fn parse_proxy_groups(
             include_all_proxies = true;
         }
         if include_all_providers {
-            use_providers = provider_names.iter().cloned().collect();
+            use_providers = provider_names.iter().map(|&name| name.to_owned()).collect();
         }
         let filter = split_backtick(optional_string(mapping, "filter")?);
         let exclude_filter = split_backtick(optional_string(mapping, "exclude-filter")?);
@@ -3592,9 +3565,10 @@ fn parse_proxy_groups(
         }
         if include_all_proxies {
             if filter.is_empty() {
-                proxies_list.extend(all_proxy_names.iter().cloned());
+                proxies_list.extend(proxy_order.iter().map(|&i| proxies[i].name.clone()));
             } else {
-                for candidate in &all_proxy_names {
+                for &i in &proxy_order {
+                    let candidate = &proxies[i].name;
                     for regex in &filter_regexes {
                         if regex.is_match(candidate).unwrap_or(false) {
                             proxies_list.push(candidate.clone());
@@ -3622,19 +3596,19 @@ fn parse_proxy_groups(
             let known = matches!(
                 member.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE" | "PASS" | "PASS-RULE"
             )
-                || proxies.iter().any(|proxy| &proxy.name == member)
-                || group_set.contains(member);
+                || proxy_index(member).is_some()
+                || group_index.contains_key(member.as_str());
             if !known {
                 return Err(ConfigError::InvalidValue(format!(
                     "{location}: '{member}' not found"
                 )));
             }
         }
-        if !proxies_list.is_empty() && provider_names.contains(&name) {
+        if !proxies_list.is_empty() && provider_names.contains(name.as_str()) {
             return Err(ConfigError::InvalidValue(format!("{location}: duplicate proxy-provider name '{name}'")));
         }
         for provider in &use_providers {
-            if !provider_names.contains(provider) {
+            if !provider_names.contains(provider.as_str()) {
                 return Err(ConfigError::InvalidValue(format!(
                     "{location}: '{provider}' not found"
                 )));
@@ -3704,7 +3678,7 @@ fn parse_proxy_groups(
             "REJECT-DROP" => EmptyFallback::RejectDrop,
             "PASS" => EmptyFallback::Pass,
             "PASS-RULE" => EmptyFallback::PassRule,
-            other => match proxies.iter().position(|proxy| proxy.name == other) {
+            other => match proxy_index(other) {
                 Some(index) => EmptyFallback::Proxy(index),
                 None => {
                     return Err(ConfigError::InvalidValue(format!(
@@ -3797,46 +3771,62 @@ fn load_balance_options(
 fn verify_group_cycles(
     seq: &[serde_yaml::Value],
     names: &[String],
-    group_set: &BTreeSet<String>,
+    group_index: &BTreeMap<&str, usize>,
 ) -> Result<(), ConfigError> {
-    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (index, item) in seq.iter().enumerate() {
+    let mut edges = Vec::with_capacity(seq.len());
+    for item in seq {
         let mapping = item.as_mapping().expect("checked by the caller");
         let members = optional_string_list(mapping, "proxies")?;
-        edges.insert(
-            names[index].clone(),
-            members
-                .into_iter()
-                .filter(|member| group_set.contains(member))
-                .collect(),
-        );
+        edges.push(members.iter()
+            .filter_map(|member| group_index.get(member.as_str()).copied())
+            .collect::<Vec<_>>());
     }
-    fn visit(
-        name: &str,
-        edges: &BTreeMap<String, Vec<String>>,
-        stack: &mut Vec<String>,
-    ) -> Result<(), ConfigError> {
-        if let Some(position) = stack.iter().position(|entry| entry == name) {
-            let mut chain = stack[position..].to_vec();
-            chain.push(name.to_string());
-            return Err(ConfigError::InvalidValue(format!(
-                "ProxyGroup {name}: loop detected: {}",
-                chain.join(" -> ")
-            )));
-        }
-        stack.push(name.to_string());
-        if let Some(children) = edges.get(name) {
-            for child in children {
-                visit(child, edges, stack)?;
-            }
-        }
-        stack.pop();
-        Ok(())
-    }
-    for name in names {
-        visit(name, &edges, &mut Vec::new())?;
+    if let Some((start, path)) = find_reference_cycle(&edges) {
+        let chain = path[start..].iter().map(|&i| names[i].as_str()).collect::<Vec<_>>();
+        return Err(ConfigError::InvalidValue(format!(
+            "ProxyGroup {}: loop detected: {}", chain[0], chain.join(" -> ")
+        )));
     }
     Ok(())
+}
+
+/// Return the first cycle's offset and the path up to the repeated node.
+/// Visit each shared subtree once without recursing down long references.
+fn find_reference_cycle(edges: &[Vec<usize>]) -> Option<(usize, Vec<usize>)> {
+    #[derive(Clone, Copy)]
+    enum Visit {
+        New,
+        Active(usize),
+        Done,
+    }
+    let mut visits = vec![Visit::New; edges.len()];
+    let mut stack = Vec::new();
+    for root in 0..edges.len() {
+        if matches!(visits[root], Visit::Done) {
+            continue;
+        }
+        visits[root] = Visit::Active(0);
+        stack.push((root, edges[root].iter()));
+        while let Some((node, children)) = stack.last_mut() {
+            let Some(&child) = children.next() else {
+                visits[*node] = Visit::Done;
+                stack.pop();
+                continue;
+            };
+            match visits[child] {
+                Visit::Done => {}
+                Visit::New => {
+                    visits[child] = Visit::Active(stack.len());
+                    stack.push((child, edges[child].iter()));
+                }
+                Visit::Active(start) => {
+                    let path = stack.iter().map(|(i, _)| *i).chain(std::iter::once(child)).collect();
+                    return Some((start, path));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn validate_provider_filter(

@@ -1109,6 +1109,13 @@ impl L3UdpSocket {
     /// Receive one datagram and the remote it came from. Waits on the stack's
     /// change notification; carrier packets wake the poller.
     pub async fn recv(&self, buffer: &mut [u8]) -> io::Result<(SocketAddr, usize)> {
+        self.recv_into(buffer).await
+    }
+
+    pub(crate) async fn recv_into<B: crate::outbound::udp::DatagramBuffer + ?Sized>(
+        &self,
+        buffer: &mut B,
+    ) -> io::Result<(SocketAddr, usize)> {
         loop {
             let notified = self.stack.change.notified();
             {
@@ -1120,7 +1127,10 @@ impl L3UdpSocket {
                     ));
                 }
                 let socket = core.sockets.get_mut::<udp::Socket>(self.handle);
-                match socket.recv_slice(buffer) {
+                match socket.recv().and_then(|(payload, metadata)| {
+                    buffer.put_payload(payload).map_err(|_| udp::RecvError::Truncated)?;
+                    Ok((payload.len(), metadata))
+                }) {
                     Ok((read, metadata)) => {
                         self.stack.touch();
                         return Ok((from_smoltcp(metadata.endpoint), read));
@@ -1144,8 +1154,6 @@ impl Drop for L3UdpSocket {
         self.stack.release_udp(self.handle, self.local_port);
     }
 }
-
-/// Placeholder removed; the stack change notification wakes every waiter.
 
 // ---------------------------------------------------------------------------
 // Registry
@@ -1466,6 +1474,45 @@ mod tests {
                 }
             }).await.expect("idle stack was not reclaimed after restart");
         });
+    }
+
+    #[tokio::test]
+    async fn udp_receive_waits_without_allocating_and_consumes_only_one_truncated_reply() {
+        let local = Ipv4Addr::new(10, 0, 0, 2);
+        let remote = SocketAddr::from(([10, 0, 0, 1], 5353));
+        let stack = Stack::new(StackConfig::new(Some(local), None, 1408, "udp-reader")).unwrap();
+        let socket = stack.udp_socket().unwrap();
+        let inject = |data: &[u8]| {
+            let packet = crate::outbound::ipstack::build_udp_packet(
+                remote.ip(), local.into(), remote.port(), socket.local_port(), data, 64,
+            ).unwrap();
+            assert!(stack.push_rx_packet(&packet));
+        };
+        let mut out = Vec::new();
+        tokio::select! {
+            biased;
+            _ = socket.recv_into(&mut out) => panic!("no packet has arrived"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(out.capacity(), 0);
+        let limit = Duration::from_secs(1);
+        let (ready, ()) = tokio::join!(
+            tokio::time::timeout(limit, socket.recv_into(&mut out)),
+            async {
+                tokio::task::yield_now().await;
+                inject(&[7; 1200]);
+            }
+        );
+        assert_eq!(ready.unwrap().unwrap(), (remote, 1200));
+        assert_eq!(out, [7; 1200]);
+        assert!(out.capacity() < crate::outbound::udp::MAX_DATAGRAM);
+        inject(b"too big");
+        inject(b"ok");
+        let mut short = [0; 2];
+        let error = tokio::time::timeout(limit, socket.recv(&mut short)).await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(tokio::time::timeout(limit, socket.recv_into(&mut out)).await.unwrap().unwrap(), (remote, 2));
+        assert_eq!(out, b"ok");
     }
 
     #[tokio::test]

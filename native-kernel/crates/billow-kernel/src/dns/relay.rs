@@ -30,7 +30,7 @@ pub(crate) async fn answer(dns: Option<&DnsService>, raw: &[u8], udp: bool) -> O
     }
     let limit = query.reply_limit(udp_limit);
     let question = query.question?;
-    let failure = Message::rcode_answer(query.id, &question, 2);
+    let failure = Message::rcode_answer(query.id, 2);
     Some(encode_message(&failure, &question, query.flags, limit))
 }
 

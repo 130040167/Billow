@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use billow_kernel::outbound::openvpn::OpenVpnTunnel;
+use billow_kernel::outbound::openvpn::{OpenVpnError, OpenVpnTunnel};
 use billow_kernel::proxies::Protocol;
 use billow_kernel::load_config;
 
@@ -34,6 +34,22 @@ struct Server {
     child: Child,
     port: u16,
     dir: PathBuf,
+}
+
+impl Server {
+    fn wait_for_log(&mut self, markers: &[&str]) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = self.child.try_wait().expect("check OpenVPN server");
+            let log = std::fs::read_to_string(self.dir.join("server.log")).expect("read server log");
+            assert!(status.is_none(), "OpenVPN server exited {status:?}:\n{log}");
+            if markers.iter().any(|marker| log.contains(marker)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "expected {markers:?} in OpenVPN log:\n{log}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 impl Drop for Server {
@@ -179,9 +195,8 @@ fn start_server_proto(proto: &str) -> Option<Server> {
 
 fn start_server_with_pushes(proto: &str, pushes: &[String]) -> Option<Server> {
     let bin = openvpn_bin()?;
-    let dir = std::env::temp_dir().join(format!("billow-openvpn-peer-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("cert dir");
+    let dir = std::env::temp_dir().join(format!("billow-openvpn-peer-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).expect("cert dir");
     certificates(&dir);
 
     let port = if proto.starts_with("tcp") {
@@ -225,15 +240,16 @@ fn start_server_with_pushes(proto: &str, pushes: &[String]) -> Option<Server> {
     for option in pushes {
         command.args(["--push", option]);
     }
+    let log = std::fs::File::create(dir.join("server.log")).expect("server log");
     let child = command
-        .stdout(std::fs::File::create(dir.join("server.log")).expect("server log"))
-        .stderr(Stdio::null())
+        .stderr(log.try_clone().expect("clone server log"))
+        .stdout(log)
         .spawn()
         .expect("spawn openvpn server");
-    // The socket is bound after initialization; the client retries the hard
-    // reset, so a short wait is enough.
-    std::thread::sleep(Duration::from_millis(1200));
-    Some(Server { child, port, dir })
+    // An early server exit must not count as a negative authentication test.
+    let mut server = Server { child, port, dir };
+    server.wait_for_log(&["Initialization Sequence Completed"]);
+    Some(server)
 }
 
 #[test]
@@ -380,6 +396,7 @@ fn an_untrusted_server_certificate_is_rejected() {
     let start = Instant::now();
     let error = OpenVpnTunnel::connect(&option, Duration::from_secs(8))
         .expect_err("certificate must not verify");
+    assert!(matches!(&error, OpenVpnError::Tls(msg) if msg.contains("UnknownIssuer")), "{error}");
     assert!(start.elapsed() < Duration::from_secs(9));
     eprintln!("tls rejection: {error}");
 }
@@ -390,12 +407,17 @@ fn a_missing_client_certificate_fails_authentication() {
     if skip("a_missing_client_certificate_fails_authentication") {
         return;
     }
-    let server = start_server().expect("server");
+    let mut server = start_server().expect("server");
     let ca = std::fs::read_to_string(server.dir.join("server-ca.pem")).unwrap();
     let yaml = config_yaml(&server, &ca, None, None);
     let option = openvpn_option(&yaml);
     let error = OpenVpnTunnel::connect(&option, Duration::from_secs(8))
         .expect_err("the server requires a client certificate");
+    // A UDP server may discard the session without delivering the TLS alert.
+    // A client timeout alone is insufficient evidence of rejection.
+    if !matches!(&error, OpenVpnError::Tls(msg) if msg.contains("CertificateRequired")) {
+        server.wait_for_log(&["peer did not return a certificate", "client certificate required"]);
+    }
     eprintln!("client-cert rejection: {error}");
 }
 

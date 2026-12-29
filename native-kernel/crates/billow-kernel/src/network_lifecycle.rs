@@ -39,11 +39,21 @@ impl ControlCore {
     }
 
     pub(crate) fn network_event(&self, event: NetworkEvent) {
-        self.apply_network_event(event, true);
+        self.apply_network_event(event, true, None);
     }
 
-    fn apply_network_event(&self, event: NetworkEvent, reset_client_flows: bool) {
+    fn apply_network_event(
+        &self,
+        event: NetworkEvent,
+        reset_client_flows: bool,
+        observed: Option<&std::sync::Arc<crate::engine::RuntimeSnapshot>>,
+    ) {
         self.update_runtime(|runtime| {
+            // An asynchronous route probe may have finished while a new
+            // configuration was being installed. Check under the reload lock.
+            if observed.is_some_and(|old| !std::sync::Arc::ptr_eq(old, &runtime)) {
+                return;
+            }
             if event == NetworkEvent::Sleep {
                 return runtime.groups.suspend_health_probes();
             }
@@ -123,6 +133,30 @@ mod carrier_tests {
         control.deliver_network_event(NetworkEvent::Changed, 1);
         assert!(begin().is_none());
         control.deliver_network_event(NetworkEvent::Offline, 2);
+        assert!(begin().is_some());
+    }
+
+    #[test]
+    fn late_route_probe_cannot_reset_a_reloaded_profile() {
+        let yaml = "mixed-port: 0\nsniffer: {enable: true, sniff: {HTTP: {ports: [80]}}}\n";
+        let (kernel, _) = Kernel::start_from_yaml(yaml, None, Limits::default()).unwrap();
+        let control = kernel.control();
+        let before = control.runtime.snapshot();
+        control.patch(crate::engine::ConfigPatch {
+            mixed_port: Some(kernel.listen_addr().port()),
+            ..Default::default()
+        }).unwrap();
+        let current = control.runtime.snapshot();
+        assert!(!Arc::ptr_eq(&before, &current));
+        let begin = || current.begin_tcp_sniff(
+            "", "192.0.2.2".parse().unwrap(), Some("192.0.2.10".parse().unwrap()), 80, false,
+        );
+        for _ in 0..6 {
+            begin().unwrap().finish(&crate::sniff::Inspection::NoHost);
+        }
+        control.apply_network_event(NetworkEvent::Changed, true, Some(&before));
+        assert!(begin().is_none());
+        control.apply_network_event(NetworkEvent::Changed, true, Some(&current));
         assert!(begin().is_some());
     }
 
@@ -252,9 +286,22 @@ mod desktop {
     #[derive(Default)]
     struct DesktopPath {
         previous: Option<Path>,
+        #[cfg(feature = "desktop-tun")]
+        policy: std::sync::Weak<crate::config::Config>,
     }
 
     impl DesktopPath {
+        #[cfg(feature = "desktop-tun")]
+        fn use_policy(&mut self, policy: std::sync::Weak<crate::config::Config>) {
+            // Changing strict-route or the TUN address family changes the
+            // source returned by connect() even on the same physical link.
+            // The independent gateway/interface probe still detects roaming.
+            if !self.policy.ptr_eq(&policy) {
+                self.policy = policy;
+                self.previous = None;
+            }
+        }
+
         fn observe(&mut self, next: Path, woke: bool) -> Option<NetworkEvent> {
             if next == Path::Unknown {
                 return None;
@@ -372,7 +419,15 @@ mod desktop {
                 if signals.is_none() {
                     signals = RouteNotifications::open().ok();
                 }
-                let event = state.observe(default_addresses(), elapsed > Duration::from_secs(38));
+                #[cfg(feature = "desktop-tun")]
+                let addresses = {
+                    let (policy, addresses) = core.sample_desktop_route(default_addresses);
+                    state.use_policy(policy);
+                    addresses
+                };
+                #[cfg(not(feature = "desktop-tun"))]
+                let addresses = default_addresses();
+                let event = state.observe(addresses, elapsed > Duration::from_secs(38));
                 #[cfg(feature = "desktop-tun")]
                 let event = if physical
                     .refresh(
@@ -391,19 +446,17 @@ mod desktop {
                 let dns_changed = system_dns && system.observe(crate::dns::system::discover_now().await);
                 let dhcp_changed = dhcp_dns && snapshot.dns.as_ref()
                     .is_some_and(|dns| dns.dhcp_links_changed(snapshot.config.dns.dhcp_interfaces()));
-                if std::sync::Arc::ptr_eq(&snapshot, &core.runtime.snapshot()) {
-                    if let Some(event) = event {
-                        // A regular proxy profile can still have live LAN or
-                        // direct sessions when its default route changes.
-                        let event = if reset_client_flows || ((proxies || tcp_sniffing) && event == NetworkEvent::Changed) {
-                            event
-                        } else {
-                            NetworkEvent::Dns
-                        };
-                        core.apply_network_event(event, reset_client_flows);
-                    } else if dns_changed || dhcp_changed {
-                        core.network_event(NetworkEvent::Dns);
-                    }
+                if let Some(event) = event {
+                    // A regular proxy profile can still have live LAN or
+                    // direct sessions when its default route changes.
+                    let event = if reset_client_flows || ((proxies || tcp_sniffing) && event == NetworkEvent::Changed) {
+                        event
+                    } else {
+                        NetworkEvent::Dns
+                    };
+                    core.apply_network_event(event, reset_client_flows, Some(&snapshot));
+                } else if dns_changed || dhcp_changed {
+                    core.apply_network_event(NetworkEvent::Dns, false, Some(&snapshot));
                 }
                 drop(snapshot);
                 // A sniff-only profile can use native route events directly.
@@ -467,6 +520,29 @@ mod desktop {
             assert_eq!(system.observe(vec![first_stub]), cfg!(target_os = "linux"));
             assert_eq!(system.observe(vec![next_stub]), cfg!(target_os = "linux"));
             assert!(system.observe(vec![a]));
+        }
+
+        #[test]
+        #[cfg(feature = "desktop-tun")]
+        fn a_new_tun_policy_rebaselines_addresses_but_same_policy_detects_roaming() {
+            use std::sync::{Arc, Weak};
+
+            let mut path = DesktopPath::default();
+            let strict = Arc::new(crate::load_config("tun: {enable: true, strict-route: true}", "test").unwrap().config);
+            let relaxed = Arc::new(crate::load_config("tun: {enable: true}", "test").unwrap().config);
+            let ipv4 = || Path::Reachable(vec!["192.0.2.1".parse().unwrap()]);
+            let dual = || Path::Reachable(vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()]);
+            path.use_policy(Arc::downgrade(&strict));
+            assert_eq!(path.observe(ipv4(), false), None);
+            path.use_policy(Arc::downgrade(&relaxed));
+            assert_eq!(path.observe(Path::Unknown, false), None);
+            assert_eq!(path.observe(dual(), false), None);
+            path.use_policy(Arc::downgrade(&relaxed));
+            assert_eq!(path.observe(ipv4(), false), Some(NetworkEvent::Changed));
+            path.use_policy(Weak::new());
+            assert_eq!(path.observe(dual(), false), None);
+            path.use_policy(Weak::new());
+            assert_eq!(path.observe(ipv4(), false), Some(NetworkEvent::Changed));
         }
 
         #[test]

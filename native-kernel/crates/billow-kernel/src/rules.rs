@@ -6,7 +6,9 @@
 //! target is the outbound, `SUB-RULE` lets the named list choose it, and a
 //! configuration without `MATCH` falls through to DIRECT.
 
-use std::collections::{hash_map::Entry, BTreeMap, HashMap};
+mod index;
+
+use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -16,11 +18,12 @@ use crate::config::{
     Action, Config, ConfigError, InType, Matcher, NetworkKind, PortKind, PortRange, ProcessKind,
     Rule, RuleBehavior, RuleRegex,
 };
-use crate::geodata::{DomainPattern, DomainSet, live::{GeoMatch, LiveGeodata, Selector}};
+use crate::geodata::{DomainPattern, DomainSet, GeoIpRanges, live::{GeoMatch, LiveGeodata, Selector}};
 use crate::provider::{IndexedProvider, ProviderPayload, RuleProviders};
 use crate::groups::GroupRegistry;
 use crate::proxies::{Protocol, RematchOutbound};
 use crate::sniff::Filters as SnifferFilters;
+use index::RuleIndex;
 
 /// Destination and connection metadata available before dialling.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,21 +159,93 @@ pub struct RuleMatch {
 }
 
 impl RuleMatch {
-    pub(crate) fn matched_rule(&self) -> bool {
-        self.index != usize::MAX
-    }
-
     /// `DOMAIN-SUFFIX,x -> s1`; proxy names are resolved through the config.
     pub fn label(&self, config: &Config) -> String {
-        format!(
-            "{} -> {}",
-            self.rule.matcher,
-            config.action_name(self.action)
-        )
+        rule_label(&self.rule.matcher, self.action, config)
     }
 }
 
+fn rule_label(matcher: &Matcher, action: Action, config: &Config) -> String {
+    use std::fmt::Write;
+    let name = config.action_name_ref(action);
+    let mut label = String::with_capacity(48 + name.len());
+    write!(&mut label, "{matcher} -> {name}").expect("writing a string");
+    label
+}
+
 impl std::fmt::Display for RuleMatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} -> {}", self.rule.matcher, self.action.as_str())
+    }
+}
+
+/// The runtime owns the compiled rule throughout a routing decision. Keep its
+/// matcher borrowed even for nested logical rules and long provider names.
+/// A sub-rule can select a different action from its parent's placeholder.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RuleRef<'a> {
+    pub rule: &'a Rule,
+    pub index: usize,
+    pub action: Action,
+}
+
+/// A device association may wait for DNS in another task. Its session and
+/// target retain the same rule list, so only the position and action need
+/// to travel with the datagram. Fetch the matcher once when opening a flow.
+#[cfg(feature = "device-vpn")]
+#[derive(Clone, Copy)]
+pub(crate) struct RuleChoice {
+    index: usize,
+    pub action: Action,
+}
+
+#[cfg(feature = "device-vpn")]
+impl RuleChoice {
+    pub(crate) fn resolve<'a>(self, rules: &'a RuleSet, target: &Target) -> RuleRef<'a> {
+        if self.index == usize::MAX {
+            return RuleRef::forced(self.action);
+        }
+        let list = rules.special_rules(target).unwrap_or(&rules.rules);
+        RuleRef { rule: &list[self.index].source, index: self.index, action: self.action }
+    }
+}
+
+impl RuleRef<'_> {
+    pub(crate) fn forced(action: Action) -> RuleRef<'static> {
+        static FALLTHROUGH: Rule = Rule {
+            matcher: Matcher::Match,
+            action: Action::Direct,
+            no_resolve: false,
+        };
+        RuleRef { rule: &FALLTHROUGH, index: usize::MAX, action }
+    }
+
+    pub(crate) fn matched_rule(self) -> bool {
+        self.index != usize::MAX
+    }
+
+    #[cfg(feature = "device-vpn")]
+    pub(crate) fn choice(self) -> RuleChoice {
+        RuleChoice { index: self.index, action: self.action }
+    }
+
+    pub(crate) fn label(self, config: &Config) -> String {
+        rule_label(&self.rule.matcher, self.action, config)
+    }
+
+    pub(crate) fn connection_fields(self, config: &Config, target: &Target) -> (&'static str, String) {
+        let (kind, payload) = config.rule_fields(&self.rule.matcher, self.index, target.special_rules.as_deref());
+        (kind, payload.into_owned())
+    }
+
+    pub(crate) fn into_owned(self) -> RuleMatch {
+        let mut rule = self.rule.clone();
+        rule.action = self.action;
+        RuleMatch { rule, index: self.index, action: self.action }
+    }
+}
+
+impl std::fmt::Display for RuleRef<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} -> {}", self.rule.matcher, self.action.as_str())
     }
@@ -204,6 +279,13 @@ pub enum MatchStep {
     Fallthrough,
 }
 
+pub(crate) enum RuleStep<'a> {
+    Matched(RuleRef<'a>),
+    NeedResolve,
+    NeedProcess,
+    Fallthrough,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Yes,
@@ -213,15 +295,18 @@ enum Outcome {
     Process,
 }
 
-/// Per-pass resolution state: the address learned earlier (or supplied by the
-/// caller) and whether a resolution attempt already failed.
+/// The engine replays a pass after an asynchronous lookup. Make the answer
+/// visible only at the first matcher that would have requested it. This
+/// also preserves evaluation order inside logical rules and providers.
+#[derive(Default)]
 struct ResolveState<'a> {
     groups: Option<&'a GroupRegistry>,
     ip: Option<IpAddr>,
-    resolved: bool,
+    lookup: MatchInput,
     find_process: bool,
-    /// `SUB-RULE`'s selected action from the rule that just matched.
-    selected: Option<Action>,
+    // Non-ASCII process metadata is lowercased at most once per pass.
+    lower_name: Option<String>,
+    lower_path: Option<String>,
 }
 
 /// One compiled rule and the declarative source used for labels.
@@ -279,6 +364,9 @@ pub struct CompiledRuleSet {
     pub behavior: crate::config::RuleBehavior,
     pub domain: DomainSet,
     pub cidr: Vec<crate::config::ipnet_like::IpNet>,
+    /// Keep the original networks for inspection, but search disjoint ranges
+    /// for large text, YAML and inline providers.
+    pub(crate) cidr_ranges: Option<Box<GeoIpRanges>>,
     pub classical: Vec<CompiledRule>,
     pub(crate) indexed: Option<IndexedProvider>,
     pub(crate) mrs: Option<Arc<crate::geodata::mrs::MrsMatcher>>,
@@ -295,9 +383,10 @@ impl CompiledRuleSet {
     }
 
     fn matches_ip(&self, ip: IpAddr) -> bool {
-        match &self.mrs {
-            Some(mrs) => mrs.matches_ip(ip),
-            None => self.cidr.iter().any(|net| net.contains(ip)),
+        match (&self.mrs, &self.cidr_ranges) {
+            (Some(mrs), _) => mrs.matches_ip(ip),
+            (_, Some(ranges)) => ranges.contains(ip),
+            _ => self.cidr.iter().any(|net| net.contains(ip)),
         }
     }
 
@@ -362,65 +451,27 @@ pub struct RuleHitSnapshot {
 pub struct RuleSet {
     rules: Vec<CompiledRule>,
     hit_stats: Vec<RuleHitStat>,
-    domains: Option<DomainRuleIndex>,
+    index: Option<RuleIndex>,
+    pub(crate) may_match_process: bool,
     sub_rules: BTreeMap<String, Vec<CompiledRule>>,
     pub providers: Arc<RuleProviders>,
     pub(crate) sniffer_filters: SnifferFilters,
 }
 
-/// Skip unrelated DOMAIN and DOMAIN-SUFFIX entries without reordering a
-/// complex rule that might match or require DNS before the first domain hit.
-#[derive(Debug, Default)]
-struct DomainRuleIndex {
-    exact: HashMap<Box<str>, usize>,
-    suffix: HashMap<Box<str>, usize>,
-    /// Only duplicate names need a list. Its key is the first rule position.
-    repeats: HashMap<usize, Vec<usize>>,
-    other: Vec<usize>,
-}
-
-impl DomainRuleIndex {
-    fn build(rules: &[CompiledRule]) -> Option<Self> {
-        const MIN_INDEXED_RULES: usize = 64;
-        if rules.iter().filter(|rule| matches!(
-            rule.matcher, CompiledMatcher::Domain(_) | CompiledMatcher::DomainSuffix(_)
-        )).take(MIN_INDEXED_RULES).count() < MIN_INDEXED_RULES {
-            return None;
+fn may_match_process(rule: &CompiledRule, slots: &BTreeMap<String, Arc<RuleProviderSlot>>) -> bool {
+    match &rule.matcher {
+        CompiledMatcher::Process { .. } | CompiledMatcher::ProcessWildcard { .. }
+        | CompiledMatcher::Uid(_) => true,
+        // A hot update can introduce a process rule in a classical provider.
+        CompiledMatcher::RuleSet { name, .. } => slots.get(name)
+            .is_some_and(|slot| slot.config.behavior == RuleBehavior::Classical),
+        CompiledMatcher::And(children) | CompiledMatcher::Or(children) => {
+            children.iter().any(|child| may_match_process(child, slots))
         }
-        let mut index = Self::default();
-        for (position, rule) in rules.iter().enumerate() {
-            let (map, name) = match &rule.matcher {
-                CompiledMatcher::Domain(name) => (&mut index.exact, name),
-                CompiledMatcher::DomainSuffix(name) => (&mut index.suffix, name),
-                _ => {
-                    index.other.push(position);
-                    continue;
-                }
-            };
-            match map.entry(name.as_str().into()) {
-                Entry::Vacant(entry) => {
-                    entry.insert(position);
-                }
-                Entry::Occupied(entry) => index.repeats.entry(*entry.get()).or_default().push(position),
-            }
+        CompiledMatcher::Not(child) | CompiledMatcher::SubRule { gate: child, .. } => {
+            may_match_process(child, slots)
         }
-        Some(index)
-    }
-
-    fn first_match(&self, host: &str, start: usize) -> Option<usize> {
-        let next = |&first: &usize| {
-            if first >= start {
-                return Some(first);
-            }
-            let positions = self.repeats.get(&first)?;
-            positions.get(positions.partition_point(|position| *position < start)).copied()
-        };
-        let exact = self.exact.get(host).and_then(next);
-        let suffixes = std::iter::once(host)
-            .chain(host.match_indices('.').map(|(dot, _)| &host[dot + 1..]));
-        exact.into_iter()
-            .chain(suffixes.filter_map(|suffix| self.suffix.get(suffix).and_then(next)))
-            .min()
+        _ => false,
     }
 }
 
@@ -461,7 +512,9 @@ impl RuleSet {
         }
         let hit_stats = (0..rules.len()).map(|_| RuleHitStat::default()).collect();
         Ok(Arc::new(RuleSet {
-            domains: DomainRuleIndex::build(&rules),
+            may_match_process: rules.iter().chain(sub_rules.values().flatten())
+                .any(|rule| may_match_process(rule, &slots)),
+            index: RuleIndex::build(&rules),
             rules,
             hit_stats,
             sub_rules,
@@ -500,9 +553,9 @@ impl RuleSet {
         let mut state = ResolveState {
             groups: None,
             ip: None,
-            resolved: true,
+            lookup: MatchInput { ip: None, resolved: true },
             find_process: false,
-            selected: None,
+            ..ResolveState::default()
         };
         matches!(compiled.matches_state(&target, &mut state, self, false, false), Outcome::Yes)
     }
@@ -547,34 +600,26 @@ impl RuleSet {
 
     /// The built-in fallthrough used when no rule matches: DIRECT.
     pub fn fallthrough_match() -> RuleMatch {
-        RuleMatch {
-            rule: Rule {
-                matcher: Matcher::Match,
-                action: Action::Direct,
-                no_resolve: false,
-            },
-            index: usize::MAX,
-            action: Action::Direct,
-        }
+        RuleRef::forced(Action::Direct).into_owned()
     }
 
     /// First matching rule wins; without `MATCH`, built-in DIRECT. This entry
     /// never resolves a name (the caller provides `target.ip` when known), so
     /// diagnostics and tests keep the pre-DNS behaviour.
     pub fn evaluate(&self, target: &Target) -> RuleMatch {
-        self.evaluate_preview(target, None)
+        self.evaluate_preview(target, None).into_owned()
     }
 
-    pub(crate) fn evaluate_preview(&self, target: &Target, groups: Option<&GroupRegistry>) -> RuleMatch {
-        let input = MatchInput { ip: target.ip, resolved: true };
+    pub(crate) fn evaluate_preview(&self, target: &Target, groups: Option<&GroupRegistry>) -> RuleRef<'_> {
+        let input = MatchInput { ip: None, resolved: true };
         let mut start = 0;
-        while let MatchStep::Matched(found) = self.evaluate_with_process(target, input, start, false, groups) {
+        while let RuleStep::Matched(found) = self.evaluate_with_process(target, input, start, false, groups) {
             if !groups.is_some_and(|groups| groups.rule_group_selects_pass(found.action, target, &Protocol::Pass)) {
                 return found;
             }
             start = found.index + 1;
         }
-        Self::fallthrough_match()
+        RuleRef::forced(Action::Direct)
     }
 
     /// Evaluate from `start`. An IP-based rule whose `no-resolve` flag is unset
@@ -582,72 +627,83 @@ impl RuleSet {
     /// name and no address is known yet; the caller resolves and calls again
     /// with the same `start` and `resolved: true`.
     pub fn evaluate_step(&self, target: &Target, input: MatchInput, start: usize) -> MatchStep {
-        self.evaluate_with_process(target, input, start, false, None)
+        match self.evaluate_with_process(target, input, start, false, None) {
+            RuleStep::Matched(hit) => MatchStep::Matched(hit.into_owned()),
+            RuleStep::NeedResolve => MatchStep::NeedResolve,
+            RuleStep::NeedProcess => MatchStep::NeedProcess,
+            RuleStep::Fallthrough => MatchStep::Fallthrough,
+        }
     }
 
     pub(crate) fn evaluate_with_process(
         &self, target: &Target, input: MatchInput, mut start: usize,
         find_process: bool, groups: Option<&GroupRegistry>,
-    ) -> MatchStep {
+    ) -> RuleStep<'_> {
+        let mut state = ResolveState {
+            groups,
+            ip: if input.resolved { None } else { input.ip },
+            lookup: input,
+            find_process,
+            ..ResolveState::default()
+        };
         loop {
-            match self.scan_rules(target, input, start, find_process, groups) {
-                MatchStep::Matched(found) if found.action == Action::Pass => start = found.index + 1,
+            // A PASS rule can itself trigger DNS. Later rules keep that IP.
+            match self.scan_rules(target, &mut state, start) {
+                RuleStep::Matched(found) if found.action == Action::Pass => start = found.index + 1,
                 step => return step,
             }
         }
     }
 
-    fn scan_rules(
-        &self, target: &Target, input: MatchInput, start: usize,
-        find_process: bool, groups: Option<&GroupRegistry>,
-    ) -> MatchStep {
-        let mut state = ResolveState {
-            groups,
-            ip: input.ip,
-            resolved: input.resolved,
-            find_process,
-            selected: None,
-        };
-        let special_rules = target
-            .special_rules
-            .as_deref()
-            .and_then(|name| self.sub_rules.get(name));
+    fn special_rules(&self, target: &Target) -> Option<&[CompiledRule]> {
+        self.sub_rules.get(target.special_rules.as_deref()?).map(Vec::as_slice)
+    }
+
+    fn scan_rules(&self, target: &Target, state: &mut ResolveState, start: usize) -> RuleStep<'_> {
+        let special_rules = self.special_rules(target);
         let rules = special_rules.unwrap_or(&self.rules);
-        let (domain_match, mut other) = match self.domains.as_ref().filter(|_| special_rules.is_none()) {
-            Some(index) => (
-                index.first_match(target.rule_host(), start),
-                Some(index.other[index.other.partition_point(|position| *position < start)..].iter().copied()),
-            ),
-            None => (None, None),
-        };
-        let mut sequential = start..rules.len();
-        let candidates = std::iter::from_fn(|| match &mut other {
-            Some(other) => other.next(),
-            None => sequential.next(),
-        })
-        .take_while(|position| domain_match.is_none_or(|domain| *position < domain))
-        .chain(domain_match);
-        for index in candidates {
-            let rule = &rules[index];
-            match rule.matches_state(target, &mut state, self, true) {
-                Outcome::Resolve => return MatchStep::NeedResolve,
-                Outcome::Process => return MatchStep::NeedProcess,
+        let table = self.index.as_ref().filter(|_| special_rules.is_none());
+        let mut candidates = None;
+        let mut index = start;
+        // Check the first rule in place. A hit or a pending lookup here
+        // needs neither a hash key nor any searches through later rules.
+        while let Some(rule) = rules.get(index) {
+            let had_ip = state.ip.is_some();
+            match rule.matches_state(target, state, self, true) {
+                Outcome::Resolve => return RuleStep::NeedResolve,
+                Outcome::Process => return RuleStep::NeedProcess,
                 Outcome::Yes => {
-                    // `SUB-RULE` may choose a different outbound than its own
-                    // action; the matching pass records it in the state.
-                    let action = state.selected.take().unwrap_or(rule.source.action);
-                    let mut source = rule.source.clone();
-                    source.action = action;
-                    return MatchStep::Matched(RuleMatch {
-                        rule: source,
-                        index,
-                        action,
-                    });
+                    let action = match &rule.matcher {
+                        CompiledMatcher::SubRule { name, .. } => {
+                            match self.match_sub_rules(name, target, state) {
+                                Ok(action) => action,
+                                Err(Outcome::Resolve) => return RuleStep::NeedResolve,
+                                Err(Outcome::Process) => return RuleStep::NeedProcess,
+                                Err(_) => unreachable!("only lookups suspend a rule pass"),
+                            }
+                        }
+                        _ => Some(rule.source.action),
+                    };
+                    if let Some(action) = action {
+                        return RuleStep::Matched(RuleRef { rule: &rule.source, index, action });
+                    }
                 }
                 Outcome::No => {}
             }
+            index += 1;
+            if let Some(table) = table {
+                // A miss inside a logical rule, provider or sub-rule can
+                // reveal a DNS answer. Reconsider later IP rules once, at
+                // that exact position, including no-resolve entries.
+                if !had_ip && state.ip.is_some() {
+                    candidates = None;
+                }
+                let remaining = candidates.get_or_insert_with(|| table.candidates(target, index, state));
+                let Some(next) = remaining.next() else { break };
+                index = next;
+            }
         }
-        MatchStep::Fallthrough
+        RuleStep::Fallthrough
     }
 
     fn match_sub_rules(
@@ -655,20 +711,36 @@ impl RuleSet {
         name: &str,
         target: &Target,
         state: &mut ResolveState,
-        depth: usize,
     ) -> Result<Option<Action>, Outcome> {
-        if depth > 32 {
-            // The loader rejects cycles; the bound only protects a bug.
-            return Ok(None);
-        }
         let Some(rules) = self.sub_rules.get(name) else {
             return Ok(None);
         };
-        for rule in rules {
+        // A miss resumes the parent at its next entry. A concrete action
+        // ends the entire descent. Flat sub-rules allocate neither collection.
+        let mut remaining = rules.iter();
+        let mut parents = Vec::new();
+        let mut visited = HashSet::new();
+        loop {
+            let Some(rule) = remaining.next() else {
+                let Some(parent) = parents.pop() else { return Ok(None) };
+                remaining = parent;
+                continue;
+            };
             match rule.matches_state(target, state, self, true) {
                 pending @ (Outcome::Resolve | Outcome::Process) => return Err(pending),
                 Outcome::Yes => {
-                    let action = state.selected.take().unwrap_or(rule.source.action);
+                    if let CompiledMatcher::SubRule { name, .. } = &rule.matcher {
+                        // Shared branches only need re-evaluation if an earlier
+                        // matcher has since made a DNS answer visible.
+                        if visited.insert((name.as_str(), state.ip)) {
+                            if let Some(branch) = self.sub_rules.get(name) {
+                                parents.push(remaining);
+                                remaining = branch.iter();
+                            }
+                        }
+                        continue;
+                    }
+                    let action = rule.source.action;
                     if action != Action::PassRule && !state.groups.is_some_and(|groups| {
                         groups.rule_group_selects_pass(action, target, &Protocol::PassRule)
                     }) {
@@ -678,7 +750,6 @@ impl RuleSet {
                 Outcome::No => {}
             }
         }
-        Ok(None)
     }
 }
 
@@ -690,24 +761,7 @@ impl CompiledRule {
         set: &RuleSet,
         outer_allow: bool,
     ) -> Outcome {
-        let allow = outer_allow && !self.source.no_resolve;
-        match &self.matcher {
-            CompiledMatcher::SubRule { gate, name } => {
-                match gate.matches_state(target, state, set, allow) {
-                    Outcome::No => Outcome::No,
-                    pending @ (Outcome::Resolve | Outcome::Process) => pending,
-                    Outcome::Yes => match set.match_sub_rules(name, target, state, 0) {
-                        Ok(Some(action)) => {
-                            state.selected = Some(action);
-                            Outcome::Yes
-                        }
-                        Ok(None) => Outcome::No,
-                        Err(pending) => pending,
-                    },
-                }
-            }
-            matcher => matcher.matches_state(target, state, set, allow),
-        }
+        self.matcher.matches_state(target, state, set, outer_allow && !self.source.no_resolve)
     }
 }
 
@@ -735,14 +789,13 @@ fn resolve_ip(
     if let Some(ip) = state.ip {
         return Ok(Some(ip));
     }
-    if state.resolved {
-        return Ok(None);
-    }
     if !allow || target.host.is_empty() {
         return Ok(None);
     }
-    // The engine resolves and re-evaluates; `state` is rebuilt from the
-    // returned `MatchInput`, so a failed resolution is remembered there.
+    if state.lookup.resolved {
+        state.ip = state.lookup.ip;
+        return Ok(state.ip);
+    }
     Err(())
 }
 
@@ -762,7 +815,7 @@ impl CompiledMatcher {
             }
             CompiledMatcher::DomainKeyword(value) => target.rule_host().contains(value),
             CompiledMatcher::DomainRegex(regex) => regex.is_match(target.rule_host()),
-            CompiledMatcher::DomainWildcard(pattern) => wildcard_match(pattern, target.rule_host()),
+            CompiledMatcher::DomainWildcard(pattern) => wildcard_match::<false>(pattern, target.rule_host()),
             CompiledMatcher::GeoSite(matcher) => matcher.domain(target.rule_host()),
             CompiledMatcher::GeoIp { matcher, source } => {
                 let ip = match resolve_ip(target, state, *source, allow_resolve) {
@@ -839,42 +892,51 @@ impl CompiledMatcher {
                     ProcessKind::Path => target.process_path.as_deref(),
                 }.unwrap_or_default();
                 match pattern {
-                    ProcessPattern::Exact(pattern) => value.eq_ignore_ascii_case(pattern),
+                    ProcessPattern::Exact(pattern) => process_eq(pattern, value),
                     ProcessPattern::Regex(regex) => regex.is_match(value),
                 }
             }
             CompiledMatcher::ProcessWildcard { kind, pattern } => {
                 if state.find_process { return Outcome::Process; }
-                let value = match kind {
-                    ProcessKind::Name => target.process_name.as_deref(),
-                    ProcessKind::Path => target.process_path.as_deref(),
-                }.unwrap_or_default();
-                // Pinned `rules/common/process.go` lowercases both sides and
-                // uses `component/wildcard`.
-                wildcard_match(
-                    &pattern.to_ascii_lowercase(),
-                    &value.to_ascii_lowercase(),
-                )
+                let (value, cache) = match kind {
+                    ProcessKind::Name => (target.process_name.as_deref(), &mut state.lower_name),
+                    ProcessKind::Path => (target.process_path.as_deref(), &mut state.lower_path),
+                };
+                let value = value.unwrap_or_default();
+                if value.is_ascii() {
+                    wildcard_match::<true>(pattern, value)
+                } else {
+                    wildcard_match::<false>(pattern, cache.get_or_insert_with(|| process_lowercase(value)))
+                }
             }
             CompiledMatcher::RuleSet { name, source } => {
                 let Some(slot) = set.providers.rule_provider(name) else {
                     return Outcome::No;
                 };
                 let snapshot = slot.snapshot();
-                if *source {
+                if *source && snapshot.compiled.behavior == RuleBehavior::Classical {
                     // Mihomo swaps source and destination for `src` rule sets
                     // and disables resolution (helper.ResolveIP = nil); the
                     // rule host is unchanged.
                     let swapped = Target {
                         ip: target.source_ip,
                         port: target.source_port,
-                        source_ip: target.ip,
+                        source_ip: target.ip.or(state.ip),
                         source_port: target.port,
                         ..target.clone()
                     };
+                    // Neither an active nor a pending destination lookup may
+                    // supply a missing source address to a nested matcher.
+                    let mut source_state = ResolveState {
+                        groups: state.groups,
+                        ip: None,
+                        lookup: MatchInput { ip: None, resolved: true },
+                        find_process: state.find_process,
+                        ..ResolveState::default()
+                    };
                     return snapshot.compiled.matches_state(
                         &swapped,
-                        state,
+                        &mut source_state,
                         set,
                         false,
                         false,
@@ -885,7 +947,7 @@ impl CompiledMatcher {
                     state,
                     set,
                     allow_resolve,
-                    false,
+                    *source,
                 );
             }
             CompiledMatcher::And(rules) => {
@@ -916,14 +978,43 @@ impl CompiledMatcher {
                 };
             }
             CompiledMatcher::Match => true,
-            // SUB-RULE is resolved by `CompiledRule::matches_state`.
-            CompiledMatcher::SubRule { .. } => false,
+            // The list walker descends only after this gate succeeds.
+            CompiledMatcher::SubRule { gate, .. } => return gate.matches_state(target, state, set, allow_resolve),
         };
         flag(hit)
     }
 }
 
-fn wildcard_match(pattern: &str, value: &str) -> bool {
+/// Exact matches and index keys use the same one-to-one simple fold.
+fn process_fold(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+    unicode_case_mapping::case_folded(c)
+        .and_then(|v| char::from_u32(v.get()))
+        .unwrap_or(c)
+}
+
+fn process_eq(pattern: &str, value: &str) -> bool {
+    // Compare the ASCII prefix without scanning either string twice. The
+    // remaining UTF-8 byte lengths can differ even for an equal pair (K, K).
+    for (i, (a, b)) in pattern.bytes().zip(value.bytes()).enumerate() {
+        if !a.is_ascii() || !b.is_ascii() {
+            return pattern[i..].chars().map(process_fold).eq(value[i..].chars().map(process_fold));
+        }
+        if !a.eq_ignore_ascii_case(&b) {
+            return false;
+        }
+    }
+    pattern.len() == value.len()
+}
+/// The wildcard implementation compares bytes after Go's per-rune ToLower.
+/// Lowercasing an entire string would change Greek final sigma in context.
+fn process_lowercase(value: &str) -> String {
+    value.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect()
+}
+
+fn wildcard_match<const LOWER_ASCII: bool>(pattern: &str, value: &str) -> bool {
     // Same semantics as the pinned `component/wildcard`: `*` is any run
     // (including empty), `?` exactly one byte, everything else literal.
     let pattern = pattern.as_bytes();
@@ -931,13 +1022,14 @@ fn wildcard_match(pattern: &str, value: &str) -> bool {
     let (mut p, mut v) = (0usize, 0usize);
     let (mut star, mut mark) = (None, 0usize);
     while v < value.len() {
-        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == value[v]) {
-            p += 1;
-            v += 1;
-        } else if p < pattern.len() && pattern[p] == b'*' {
+        let byte = if LOWER_ASCII { value[v].to_ascii_lowercase() } else { value[v] };
+        if p < pattern.len() && pattern[p] == b'*' {
             star = Some(p);
             mark = v;
             p += 1;
+        } else if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == byte) {
+            p += 1;
+            v += 1;
         } else if let Some(star) = star {
             p = star + 1;
             mark += 1;
@@ -1059,7 +1151,7 @@ fn compile_matcher(
         },
         Matcher::ProcessWildcard { kind, pattern } => CompiledMatcher::ProcessWildcard {
             kind: *kind,
-            pattern: pattern.clone(),
+            pattern: process_lowercase(pattern),
         },
         Matcher::RuleSet { name, source, .. } => {
             if !slots.contains_key(name) {
@@ -1109,14 +1201,10 @@ pub(crate) fn compile_provider_payload(
     let mut classical = Vec::new();
     match behavior {
         crate::config::RuleBehavior::Domain => {
-            for entry in &payload.entries {
-                if entry.contains('/') {
-                    // Mihomo skips an invalid domain in a domain provider with
-                    // a warning; a slash is never a valid domain label.
-                    continue;
-                }
-                domain.insert(DomainPattern::parse(entry));
-            }
+            // Mihomo skips invalid domains. A slash is never a domain label.
+            domain = DomainSet::new(payload.entries.iter()
+                .filter(|entry| !entry.contains('/'))
+                .map(|entry| DomainPattern::parse(entry)));
         }
         crate::config::RuleBehavior::IpCidr => {
             for entry in &payload.entries {
@@ -1145,6 +1233,7 @@ pub(crate) fn compile_provider_payload(
         behavior,
         domain,
         count: payload.mrs.as_ref().map_or(count, |mrs| mrs.count),
+        cidr_ranges: (cidr.len() >= 32).then(|| Box::new(GeoIpRanges::from_networks(&cidr))),
         cidr,
         classical,
         indexed: payload.indexed.clone(),
@@ -1281,6 +1370,194 @@ mod hit_stat_tests {
         assert!(matches!(step, MatchStep::Matched(m) if m.index == 0));
         assert_eq!(rules.hit_stat(0), RuleHitSnapshot::default());
         assert_eq!(rules.hit_stat(1), RuleHitSnapshot::default());
+    }
+
+    #[test]
+    fn public_sub_rule_matches_own_the_gate_and_the_selected_action() {
+        let yaml = "sub-rules:\n  child: ['MATCH,REJECT']\nrules: ['SUB-RULE,(NETWORK,TCP),child']\n";
+        let target = Target::new("a.example", None).with_network(NetworkKind::Tcp);
+        let decision = {
+            let rules = compile_sample(yaml);
+            let borrowed = rules.evaluate_preview(&target, None);
+            assert!(std::ptr::eq(borrowed.rule, &rules.rules[0].source));
+            let owned = rules.evaluate(&target);
+            assert_eq!(owned.action, Action::Reject);
+            assert_eq!(owned.rule.action, owned.action);
+            assert_eq!(rules.evaluate_step(&target, MatchInput::default(), 0), MatchStep::Matched(owned.clone()));
+            owned
+        };
+        let config = load_config(yaml, "gate.yaml").unwrap().config;
+        assert_eq!(decision.label(&config), "SUB-RULE,(NETWORK,TCP),child -> REJECT");
+        assert_eq!(RuleSet::fallthrough_match().label(&config), "MATCH -> DIRECT");
+    }
+
+    #[test]
+    fn process_lookup_eligibility_includes_nested_rules_and_updatable_providers() {
+        for (yaml, expected) in [
+            ("rules: ['DOMAIN,example.test,DIRECT','MATCH,REJECT']", false),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            ("rules: ['UID,1001,REJECT']", true),
+            ("rules: ['NOT,((PROCESS-NAME,Example)),REJECT']", true),
+            ("rules: ['AND,((NETWORK,UDP),(PROCESS-PATH-WILDCARD,/apps/*)),REJECT']", true),
+            ("rules: ['SUB-RULE,(PROCESS-NAME,tool),inner']\nsub-rules: {inner: ['MATCH,DIRECT']}", true),
+            ("rules: ['SUB-RULE,(NETWORK,UDP),inner']\nsub-rules: {inner: ['PROCESS-NAME-REGEX,abc,DIRECT']}", true),
+            ("rule-providers: {p: {type: inline, behavior: classical, payload: ['DOMAIN,a.test']}}\nrules: ['RULE-SET,p,DIRECT']", true),
+            ("rule-providers: {p: {type: inline, behavior: domain, payload: ['a.test']}}\nrules: ['RULE-SET,p,DIRECT']", false),
+        ] {
+            assert_eq!(compile_sample(yaml).may_match_process, expected, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn indexed_networks_and_ports_preserve_order_and_lazy_dns_at_every_start() {
+        use std::fmt::Write;
+        let mut yaml = String::from(concat!(
+            "sub-rules:\n  nested: ['IP-CIDR,203.0.113.0/24,REJECT']\nrules:\n",
+            "  - IP-CIDR,192.0.2.0/24,REJECT,no-resolve\n",
+            "  - SUB-RULE,(NETWORK,UDP),nested\n",
+            "  - IP-CIDR,192.0.2.1/24,PASS,no-resolve\n",
+            "  - AND,((IP-CIDR,203.0.113.0/24),(NETWORK,TCP)),DIRECT\n",
+            "  - IP-CIDR,192.0.2.2/24,DIRECT,no-resolve\n",
+            "  - PROCESS-NAME,Agent,REJECT\n",
+            "  - IP-CIDR,198.51.100.1/24,DIRECT\n",
+            "  - IP-CIDR,192.0.2.20/24,REJECT,no-resolve\n",
+            "  - SRC-IP-CIDR,10.0.0.1/8,REJECT\n",
+            "  - IP-CIDR6,2001:db8::9/48,PASS\n",
+            "  - SRC-IP-CIDR,2001:db8:1::/48,DIRECT\n",
+            "  - IP-CIDR6,2001:db8::7/128,DIRECT,no-resolve\n",
+            "  - DST-PORT,1-13/65535/443,REJECT\n",
+            "  - SRC-PORT,40000-49999,PASS\n",
+            "  - IN-PORT,7900/7890,DIRECT\n",
+            "  - DST-PORT,9-16,DIRECT\n",
+        ));
+        for n in 0..80 {
+            writeln!(yaml, "  - IP-CIDR,172.16.{n}.1/24,REJECT,no-resolve").unwrap();
+            writeln!(yaml, "  - DST-PORT,{},DIRECT", 50100 + n).unwrap();
+        }
+        yaml.push_str(concat!(
+            "  - DST-PORT,50179,REJECT\n",
+            "  - IP-CIDR,0.0.0.0/0,REJECT\n",
+            "  - IP-CIDR6,::/0,DIRECT\n",
+            "  - MATCH,REJECT\n",
+        ));
+        let indexed = compile_sample(&yaml);
+        let mut linear = compile_sample(&yaml);
+        assert!(Arc::get_mut(&mut linear).unwrap().index.take().is_some());
+        let local = IpAddr::from([192, 0, 2, 7]);
+        for target in [
+            Target::new("host.test", None).with_network(NetworkKind::Udp),
+            Target::new("host.test", None).with_process(Some("agent"), None),
+            Target::new("host.test", None).with_network(NetworkKind::Tcp).with_port(9),
+            Target::new("", None).with_source(IpAddr::from([10, 1, 2, 3]), 41000),
+            Target::new("172.16.79.5", None).with_port(50179),
+            Target::new("2001:db8::7", None).with_port(65535),
+            Target::new("192.0.2.7", None).with_source("2001:db8:1::f".parse().unwrap(), 40400),
+            Target::new("2001:db8:2::1", None).with_inbound(7890, InType::Socks5),
+            Target::new("255.255.255.255", None).with_port(13),
+        ] {
+            for input in [
+                MatchInput::default(),
+                MatchInput { ip: Some(local), resolved: false },
+                MatchInput { ip: Some(local), resolved: true },
+                MatchInput { ip: Some("2001:db8::7".parse().unwrap()), resolved: true },
+                MatchInput { ip: None, resolved: true },
+            ] {
+                for start in 0..=indexed.rules.len() {
+                    assert_eq!(
+                        indexed.evaluate_step(&target, input, start),
+                        linear.evaluate_step(&target, input, start),
+                        "start={start} {target:?} {input:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_process_and_domain_rules_agree_with_a_linear_scan_at_every_start() {
+        use std::fmt::Write;
+        let mut yaml = String::from("rules:\n  - DOMAIN-SUFFIX,early.test,DIRECT\n");
+        for n in 0..80 {
+            writeln!(yaml, "  - PROCESS-NAME,Helper{n:03}.exe,REJECT").unwrap();
+        }
+        let long = "x".repeat(300);
+        yaml.push_str(concat!(
+            "  - PROCESS-NAME,Kelvin,REJECT\n",
+            "  - DOMAIN,early.test,REJECT\n",
+            "  - IP-CIDR,192.0.2.0/24,REJECT\n",
+            "  - PROCESS-NAME,KELVIN,DIRECT\n",
+            "  - PROCESS-PATH,/Apps/Σ,PASS\n",
+            "  - PROCESS-NAME-WILDCARD,Other*,REJECT\n",
+            "  - PROCESS-PATH,/apps/ς,DIRECT\n",
+            "  - PROCESS-NAME,ẞ,REJECT\n",
+        ));
+        writeln!(yaml, "  - PROCESS-PATH,/{long}/End,REJECT\n  - MATCH,DIRECT").unwrap();
+        let indexed = compile_sample(&yaml);
+        let mut linear = compile_sample(&yaml);
+        assert!(Arc::get_mut(&mut linear).unwrap().index.take().is_some());
+        let evaluate = |rules: &RuleSet, target: &Target, input, start, lookup| {
+            match rules.evaluate_with_process(target, input, start, lookup, None) {
+                RuleStep::NeedResolve => MatchStep::NeedResolve,
+                RuleStep::NeedProcess => MatchStep::NeedProcess,
+                RuleStep::Fallthrough => MatchStep::Fallthrough,
+                RuleStep::Matched(hit) => MatchStep::Matched(hit.into_owned()),
+            }
+        };
+        for target in [
+            Target::new("early.test", None),
+            Target::new("host.early.test", None).with_process(Some("helper079.EXE"), None),
+            Target::new("other.test", None).with_process(Some("KELVIN"), Some("/apps/σ")),
+            Target::new("other.test", None).with_process(Some("kelvin"), None),
+            Target::new("other.test", None).with_process(Some("ß"), Some("/apps/Σ")),
+            Target::new("other.test", None).with_process(Some("OtherApp"), Some("/apps/ς")),
+            Target::new("other.test", None).with_process(None, Some(&format!("/{long}/end"))),
+        ] {
+            for lookup in [false, true] {
+                for resolved in [false, true] {
+                    let input = MatchInput { ip: None, resolved };
+                    for start in 0..=indexed.rules.len() {
+                        assert_eq!(
+                            evaluate(&indexed, &target, input, start, lookup),
+                            evaluate(&linear, &target, input, start, lookup),
+                            "start={start} lookup={lookup} resolved={resolved} {target:?}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn process_rules_distinguish_simple_case_folding_from_lowercase_wildcards() {
+        // Compare PROCESS-NAME and PROCESS-PATH-WILDCARD on the same input.
+        // The latter compares UTF-8 bytes after lowercasing each code point.
+        let mut mismatches = Vec::new();
+        for (pattern, value, exact, wildcard) in [
+            ("ÉDITEUR", "éditeur", true, true),
+            ("*ÉDITEUR.???", "monÉditeur.exe", false, true),
+            ("*/编辑器/Ap?.EXE", "C:/目录/编辑器/App.exe", false, true),
+            ("ΟΣ", "ος", true, false),
+            ("straße", "STRASSE", false, false),
+            ("ß", "ẞ", true, true),
+            ("İ", "i", false, true),
+            ("ı", "I", false, false),
+            ("K", "K", true, true),
+            ("ſoft", "SOFT", true, false),
+            ("*suffix", "*prefix-suffix", false, true),
+            ("?", "中", false, false),
+            ("???", "中", false, true),
+        ] {
+            let rules = compile_sample(&format!(
+                "rules: ['PROCESS-NAME,{pattern},REJECT', 'PROCESS-PATH-WILDCARD,{pattern},REJECT']\n"
+            ));
+            let name = Target::new("", None).with_process(Some(value), None);
+            let path = Target::new("", None).with_process(None, Some(value));
+            let actual = (rules.evaluate(&name).index == 0, rules.evaluate(&path).index == 1);
+            if actual != (exact, wildcard) {
+                mismatches.push((pattern, value, actual));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:?}");
     }
 
     #[test]

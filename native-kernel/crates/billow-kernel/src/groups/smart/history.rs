@@ -424,6 +424,7 @@ impl Backing {
             ((v.wrapping_add(1) & !QUARANTINED).max(1))
                 | if allow_reopen { 0 } else { v & QUARANTINED }
         };
+        #[allow(deprecated)] // AtomicU64::try_update is newer than our Rust 1.89 MSRV.
         let old = self
             .counter()
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(next(v)))

@@ -299,26 +299,30 @@ impl MasqueUdp {
             // marks the flow dead so `flow_sender` can reclaim it.
             let _dead = DeadOnDrop(reader_alive);
             let mut recv = recv;
-            let mut pending: Vec<u8> = Vec::new();
+            let mut capsules = h3::CapsuleReader::new(MAX_CAPSULE);
             while let Ok(Some((frame_type, data))) =
                 h3::read_frame_limited(&mut recv, MAX_DATA_FRAME as u64).await
             {
                 if frame_type != 0x00 {
                     continue;
                 }
-                pending.extend_from_slice(&data);
+                capsules.push(data);
                 loop {
-                    match next_capsule(&mut pending) {
+                    match capsules.next() {
                         Ok(None) => break,
                         Ok(Some((CAPSULE_DATAGRAM, value))) => {
-                            let Some(payload) = datagram_payload(&value) else {
+                            let Some(payload) = datagram_payload(value) else {
                                 debug!("masque DATAGRAM capsule has a non-zero context ID; flow closed");
                                 return;
                             };
+                            if payload.len() > MAX_UDP_PAYLOAD {
+                                debug!(bytes = payload.len(), "oversized masque UDP datagram dropped");
+                                continue;
+                            }
                             if inbound
                                 .send(Inbound {
                                     target: reader_target.clone(),
-                                    payload,
+                                    payload: payload.to_vec(),
                                 })
                                 .await
                                 .is_err()
@@ -334,7 +338,7 @@ impl MasqueUdp {
                         }
                     }
                 }
-                if pending.len() > MAX_CAPSULE + MAX_DATA_FRAME {
+                if capsules.pending() > MAX_CAPSULE + MAX_DATA_FRAME {
                     debug!(
                         "masque capsule buffer exceeded {} bytes; flow closed",
                         MAX_CAPSULE + MAX_DATA_FRAME
@@ -402,19 +406,22 @@ impl MasqueUdp {
     /// datagram larger than the relay buffer is dropped and logged, like a
     /// malformed datagram in the other UDP associations.
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
+        self.recv_into(buffer).await
+    }
+
+    async fn recv_into<B: super::udp::DatagramBuffer + ?Sized>(
+        &mut self,
+        buffer: &mut B,
+    ) -> io::Result<Option<(Target, usize)>> {
         loop {
             let Some(Inbound { target, payload }) = self.inbound.recv().await else {
                 return Ok(None);
             };
-            if payload.len() > buffer.len() {
-                debug!(
-                    bytes = payload.len(),
-                    "masque datagram exceeds the receive buffer; dropped"
-                );
-                continue;
+            let bytes = payload.len();
+            if buffer.put_record(payload).is_ok() {
+                return Ok(Some((target, bytes)));
             }
-            buffer[..payload.len()].copy_from_slice(&payload);
-            return Ok(Some((target, payload.len())));
+            debug!(bytes, "masque datagram exceeds the receive buffer; dropped");
         }
     }
 }
@@ -489,9 +496,16 @@ impl MasqueUdpAssociation {
     }
 
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
+        self.recv_into(buffer).await
+    }
+
+    pub(crate) async fn recv_into<B: super::udp::DatagramBuffer + ?Sized>(
+        &mut self,
+        buffer: &mut B,
+    ) -> io::Result<Option<(Target, usize)>> {
         match self {
-            MasqueUdpAssociation::ConnectUdp(association) => association.recv(buffer).await,
-            MasqueUdpAssociation::ConnectIp(association) => association.recv(buffer).await,
+            MasqueUdpAssociation::ConnectUdp(association) => association.recv_into(buffer).await,
+            MasqueUdpAssociation::ConnectIp(association) => association.recv_into(buffer).await,
         }
     }
 }
@@ -542,38 +556,13 @@ fn datagram_frame(payload: &[u8]) -> Vec<u8> {
 /// Parse the value of a `DATAGRAM` capsule: `context ID (varint) || payload`.
 /// Only context ID 0 is the default flow (RFC 9298 §4.4); another ID is a
 /// protocol error this client refuses instead of guessing.
-fn datagram_payload(value: &[u8]) -> Option<Vec<u8>> {
+fn datagram_payload(value: &[u8]) -> Option<&[u8]> {
     let mut pos = 0;
     let context = h3::decode_varint(value, &mut pos)?;
     if context != 0 {
         return None;
     }
-    Some(value[pos..].to_vec())
-}
-
-/// Take one complete capsule off `buffer`, leaving the remainder in place.
-/// `Ok(None)` means the bytes so far are not a complete capsule yet.
-fn next_capsule(buffer: &mut Vec<u8>) -> Result<Option<(u64, Vec<u8>)>, ()> {
-    let mut pos = 0;
-    let Some(capsule_type) = h3::decode_varint(buffer, &mut pos) else {
-        return Ok(None);
-    };
-    let Some(length) = h3::decode_varint(buffer, &mut pos) else {
-        return Ok(None);
-    };
-    let length = length as usize;
-    if length > MAX_CAPSULE {
-        return Err(());
-    }
-    let Some(end) = pos.checked_add(length) else {
-        return Err(());
-    };
-    if buffer.len() < end {
-        return Ok(None);
-    }
-    let value = buffer[pos..end].to_vec();
-    buffer.drain(..end);
-    Ok(Some((capsule_type, value)))
+    Some(&value[pos..])
 }
 
 /// Percent-encode a `target_host` variable (RFC 3986 `reg-name`: `unreserved`
@@ -669,12 +658,13 @@ mod tests {
         let mut pos = 0;
         assert_eq!(h3::decode_varint(&frame, &mut pos), Some(0x00)); // DATA
         let length = h3::decode_varint(&frame, &mut pos).unwrap();
-        let mut capsules = frame[pos..pos + length as usize].to_vec();
+        let mut capsules = h3::CapsuleReader::new(MAX_CAPSULE);
+        capsules.push(frame[pos..pos + length as usize].to_vec());
         assert_eq!(frame.len(), pos + length as usize);
-        let (kind, value) = next_capsule(&mut capsules).unwrap().unwrap();
+        let (kind, value) = capsules.next().unwrap().unwrap();
         assert_eq!(kind, CAPSULE_DATAGRAM);
-        assert_eq!(datagram_payload(&value).unwrap(), b"ping");
-        assert!(capsules.is_empty());
+        assert_eq!(datagram_payload(value).unwrap(), b"ping");
+        assert_eq!(capsules.pending(), 0);
     }
 
     #[test]
@@ -682,13 +672,15 @@ mod tests {
         let mut buffer = Vec::new();
         h3::encode_varint(CAPSULE_DATAGRAM, &mut buffer);
         h3::encode_varint(3, &mut buffer);
-        assert!(next_capsule(&mut buffer).unwrap().is_none());
-        buffer.extend_from_slice(&[0x00, b'o']);
-        assert!(next_capsule(&mut buffer).unwrap().is_none());
-        buffer.push(b'k');
-        let (_, value) = next_capsule(&mut buffer).unwrap().unwrap();
-        assert_eq!(datagram_payload(&value).unwrap(), b"ok");
-        assert!(buffer.is_empty());
+        let mut reader = h3::CapsuleReader::new(MAX_CAPSULE);
+        reader.push(buffer);
+        assert!(reader.next().unwrap().is_none());
+        reader.push(vec![0x00, b'o']);
+        assert!(reader.next().unwrap().is_none());
+        reader.push(vec![b'k']);
+        let (_, value) = reader.next().unwrap().unwrap();
+        assert_eq!(datagram_payload(value).unwrap(), b"ok");
+        assert_eq!(reader.pending(), 0);
     }
 
     #[test]
@@ -700,11 +692,10 @@ mod tests {
         h3::encode_varint(2, &mut buffer);
         h3::encode_varint(0, &mut buffer);
         buffer.push(b'x');
-        mapped_next(&mut buffer);
-        assert_eq!(
-            next_capsule(&mut buffer).unwrap().unwrap().0,
-            CAPSULE_DATAGRAM
-        );
+        let mut reader = h3::CapsuleReader::new(MAX_CAPSULE);
+        reader.push(buffer);
+        assert_eq!(reader.next().unwrap().unwrap().0, 0x26);
+        assert_eq!(reader.next().unwrap().unwrap().0, CAPSULE_DATAGRAM);
 
         // A non-zero context ID is not the default flow.
         let mut other = Vec::new();
@@ -712,13 +703,9 @@ mod tests {
         h3::encode_varint(2, &mut other);
         h3::encode_varint(7, &mut other);
         h3::encode_varint(7, &mut other);
-        let (_, value) = next_capsule(&mut other).unwrap().unwrap();
-        assert!(datagram_payload(&value).is_none());
-    }
-
-    fn mapped_next(buffer: &mut Vec<u8>) {
-        let (kind, _) = next_capsule(buffer).unwrap().unwrap();
-        assert_eq!(kind, 0x26);
+        reader.push(other);
+        let (_, value) = reader.next().unwrap().unwrap();
+        assert!(datagram_payload(value).is_none());
     }
 
     #[test]
@@ -726,7 +713,9 @@ mod tests {
         let mut buffer = Vec::new();
         h3::encode_varint(CAPSULE_DATAGRAM, &mut buffer);
         h3::encode_varint(MAX_CAPSULE as u64 + 1, &mut buffer);
-        assert!(next_capsule(&mut buffer).is_err());
+        let mut reader = h3::CapsuleReader::new(MAX_CAPSULE);
+        reader.push(buffer);
+        assert!(reader.next().is_err());
     }
 
     #[test]
@@ -736,11 +725,12 @@ mod tests {
         let mut pos = 0;
         assert_eq!(h3::decode_varint(&frame, &mut pos), Some(0x00)); // DATA
         let length = h3::decode_varint(&frame, &mut pos).unwrap();
-        let mut capsules = frame[pos..pos + length as usize].to_vec();
-        let (kind, value) = next_capsule(&mut capsules).unwrap().unwrap();
+        let mut capsules = h3::CapsuleReader::new(MAX_CAPSULE);
+        capsules.push(frame[pos..pos + length as usize].to_vec());
+        let (kind, value) = capsules.next().unwrap().unwrap();
         assert_eq!(kind, CAPSULE_DATAGRAM);
-        assert_eq!(datagram_payload(&value).unwrap().len(), MAX_UDP_PAYLOAD);
-        assert!(capsules.is_empty());
+        assert_eq!(datagram_payload(value).unwrap().len(), MAX_UDP_PAYLOAD);
+        assert_eq!(capsules.pending(), 0);
     }
 
     #[test]

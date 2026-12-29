@@ -9,15 +9,14 @@
 //! The state machine is a direct translation of the pinned `conn.go` subset a
 //! client needs: the send window with retransmission, ACK assembly, receive
 //! reordering, the ping/terminate commands and the RTT estimator. Congestion
-//! control follows the pinned `congestion` flag. The worker owns a blocking
-//! UDP socket or exchanges datagrams with an async relay when a dialer is set.
+//! control follows the pinned `congestion` flag. Direct sockets, UDP relays
+//! and Mekya queues use a single async worker per stream.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::mpsc as blocking_mpsc;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -31,6 +30,7 @@ use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::proxies::{MkcpOptions, Proxy};
 
@@ -39,94 +39,55 @@ use super::udp::{MAX_DATAGRAM, PacketTransport};
 use super::{BoxStream, DialError, handshake};
 
 /// The blocking packet transport for mKCP over UDP. `recv` returns
-/// `WouldBlock` on its short poll timeout so the worker can still flush.
+/// `WouldBlock` or `TimedOut` on a short poll timeout so the worker can flush.
 pub trait PacketIo: Send {
     fn send(&mut self, packet: Vec<u8>) -> io::Result<()>;
     fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize>;
 }
 
-struct UdpIo {
-    socket: UdpSocket,
-}
-
-impl PacketIo for UdpIo {
-    fn send(&mut self, packet: Vec<u8>) -> io::Result<()> {
-        self.socket.send(&packet).map(|_| ())
-    }
-
-    fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.socket.recv(buffer)
-    }
-}
-
-const RELAY_QUEUE: usize = 64;
-const RECEIVE_TIMEOUT: Duration = Duration::from_millis(50);
 const APP_WRITE_BUFFER: usize = 64 * 1024;
 
-/// Keep the async relay on its runtime and give the KCP worker bounded
-/// queues. Packet loss when a queue fills is recovered by KCP.
-struct RelayedIo {
-    outgoing: mpsc::Sender<Vec<u8>>,
-    incoming: blocking_mpsc::Receiver<io::Result<Vec<u8>>>,
-    task: tokio::task::JoinHandle<()>,
+/// Both UDP and Mekya use the same event-driven KCP worker. Keep one
+/// datagram until it has been processed without copying queued payloads.
+enum Carrier {
+    Udp {
+        transport: PacketTransport,
+        buffer: Vec<u8>,
+        timeout: Duration,
+    },
+    Queued {
+        input: mpsc::Receiver<Bytes>,
+        output: mpsc::Sender<Bytes>,
+        current: Bytes,
+    },
 }
 
-impl RelayedIo {
-    fn new(mut transport: PacketTransport, timeout: Duration) -> Self {
-        let (outgoing, mut writes) = mpsc::channel::<Vec<u8>>(RELAY_QUEUE);
-        let (reads, incoming) = blocking_mpsc::sync_channel(RELAY_QUEUE);
-        let task = tokio::spawn(async move {
-            let mut buffer = vec![0; MAX_DATAGRAM];
-            let error = loop {
-                tokio::select! {
-                    packet = writes.recv() => {
-                        let Some(packet) = packet else { return };
-                        match tokio::time::timeout(timeout, transport.send(&packet)).await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(error)) => break error,
-                            Err(error) => break io::Error::new(io::ErrorKind::TimedOut, error),
-                        }
-                    }
-                    result = transport.recv(&mut buffer) => match result {
-                        Ok(read) => {
-                            if let Err(blocking_mpsc::TrySendError::Disconnected(_)) =
-                                reads.try_send(Ok(buffer[..read].to_vec()))
-                            {
-                                return;
-                            }
-                        }
-                        Err(error) => break error,
-                    }
-                }
-            };
-            let _ = reads.try_send(Err(error));
-        });
-        Self { outgoing, incoming, task }
-    }
-}
-
-impl Drop for RelayedIo {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl PacketIo for RelayedIo {
-    fn send(&mut self, packet: Vec<u8>) -> io::Result<()> {
-        self.outgoing.try_send(packet).map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock,
-            mpsc::error::TrySendError::Closed(_) => io::ErrorKind::BrokenPipe,
-        }).map_err(io::Error::from)
+impl Carrier {
+    async fn recv(&mut self) -> Option<&[u8]> {
+        match self {
+            Self::Udp { transport, buffer, .. } => {
+                let n = transport.recv(buffer).await.ok()?;
+                Some(&buffer[..n])
+            }
+            Self::Queued { input, current, .. } => {
+                *current = input.recv().await?;
+                Some(current)
+            }
+        }
     }
 
-    fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let packet = self.incoming.recv_timeout(RECEIVE_TIMEOUT).map_err(|error| match error {
-            blocking_mpsc::RecvTimeoutError::Timeout => io::ErrorKind::WouldBlock,
-            blocking_mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe,
-        })??;
-        let count = packet.len().min(buffer.len());
-        buffer[..count].copy_from_slice(&packet[..count]);
-        Ok(count)
+    async fn send(&mut self, packet: Vec<u8>) -> io::Result<()> {
+        match self {
+            Self::Udp { transport, timeout, .. } => {
+                time::timeout(*timeout, transport.send(&packet)).await?
+            }
+            Self::Queued { output, .. } => match output.try_send(packet.into()) {
+                // A Mekya upload may itself need the receive lane to make
+                // progress. KCP recovers lost packets by retransmission.
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+                Err(mpsc::error::TrySendError::Closed(_)) => Err(io::ErrorKind::BrokenPipe.into()),
+            },
+        }
     }
 }
 
@@ -152,8 +113,8 @@ struct Config {
 impl Config {
     fn new(options: &MkcpOptions) -> Config {
         Config {
-            mtu: if options.mtu == 0 { 1350 } else { options.mtu },
-            tti: if options.tti == 0 { 50 } else { options.tti },
+            mtu: if options.mtu == 0 { 1350 } else { options.mtu.clamp(576, MkcpOptions::MAX_MTU) },
+            tti: if options.tti == 0 { 50 } else { options.tti.min(MkcpOptions::MAX_TTI) },
             uplink_capacity: if options.uplink_capacity == 0 {
                 5
             } else {
@@ -178,12 +139,21 @@ impl Config {
         }
     }
 
+    fn packets_per_tick(&self, capacity: u32) -> u32 {
+        // Capacities are MiB/s, buffers are u32 byte counts. Compute the
+        // rate in u64 and cap it at the largest representable buffer.
+        let packets = u64::from(capacity) * 1024 * 1024
+            / u64::from(self.mtu)
+            / u64::from(1000 / self.tti);
+        packets.clamp(8, u64::from(u32::MAX / self.mtu)) as u32
+    }
+
     fn sending_in_flight(&self) -> u32 {
-        (self.uplink_capacity * 1024 * 1024 / self.mtu / (1000 / self.tti)).max(8)
+        self.packets_per_tick(self.uplink_capacity)
     }
 
     fn receiving_in_flight(&self) -> u32 {
-        (self.downlink_capacity * 1024 * 1024 / self.mtu / (1000 / self.tti)).max(8)
+        self.packets_per_tick(self.downlink_capacity)
     }
 
     fn sending_buffer(&self) -> u32 {
@@ -300,7 +270,7 @@ impl Security {
     fn overhead(&self) -> usize {
         match self {
             Security::Simple => 6,
-            Security::AesGcm(_) => 16,
+            Security::AesGcm(_) => 12 + 16, // nonce and authentication tag
         }
     }
 
@@ -412,7 +382,7 @@ struct DataSegment {
     number: u32,
     sending_next: u32,
     payload: Vec<u8>,
-    timeout: u32,
+    timeout: Option<u32>,
     transmit: u32,
     accelerated: bool,
 }
@@ -470,7 +440,7 @@ fn read_segments(mut data: &[u8]) -> Vec<Segment> {
                         data[8], data[9], data[10], data[11],
                     ]),
                     payload: data[14..14 + length].to_vec(),
-                    timeout: 0,
+                    timeout: None,
                     transmit: 0,
                     accelerated: false,
                 }));
@@ -564,7 +534,13 @@ fn serialize(segment: &Segment) -> Vec<u8> {
 #[derive(Debug)]
 struct AckItem {
     timestamp: u32,
-    next_flush: u32,
+    next_flush: Option<u32>,
+}
+
+// Wire timestamps wrap about every 49.7 days. A missing deadline means
+// the packet has never been sent, even in the second half of the clock.
+fn deadline_pending(now: u32, deadline: Option<u32>) -> bool {
+    deadline.is_some_and(|at| now.wrapping_sub(at) > 0x7fff_ffff)
 }
 
 /// Share the reorder buffer with the reader. Bytes stay charged to the
@@ -646,7 +622,7 @@ struct Worker {
     header: Header,
     security: Security,
 
-    send_window: Vec<DataSegment>,
+    send_window: VecDeque<DataSegment>,
     send_next: u32,
     first_unacked: u32,
     remote_recv_win: u32,
@@ -683,7 +659,7 @@ impl Worker {
             created: Instant::now(),
             header: Header::new(&options.header),
             security: Security::new(&options.seed),
-            send_window: Vec::new(),
+            send_window: VecDeque::new(),
             send_next: 0,
             first_unacked: 0,
             remote_recv_win: 32,
@@ -711,9 +687,7 @@ impl Worker {
     }
 
     fn write_chunk_len(&self) -> usize {
-        (self.cfg.mtu as usize)
-            .saturating_sub(self.security.overhead() + self.header.size() + DATA_OVERHEAD)
-            .clamp(576, APP_WRITE_BUFFER)
+        self.cfg.mtu as usize - self.security.overhead() - self.header.size() - DATA_OVERHEAD
     }
 
     fn can_queue_data(&self) -> bool {
@@ -741,14 +715,14 @@ impl Worker {
                 self.set_state(State::ReadyToClose);
                 break;
             }
-            self.send_window.push(DataSegment {
+            self.send_window.push_back(DataSegment {
                 conv: self.conv,
                 option: 0,
                 timestamp: 0,
                 number: self.send_next,
                 sending_next: self.first_unacked,
                 payload: payload.to_vec(),
-                timeout: 0,
+                timeout: None,
                 transmit: 0,
                 accelerated: false,
             });
@@ -766,18 +740,10 @@ impl Worker {
         self.state_begin = self.elapsed();
         if matches!(
             state,
-            State::ReadyToClose
-                | State::PeerClosed
-                | State::Terminating
-                | State::PeerTerminating
-                | State::Terminated
+            State::PeerClosed | State::Terminating | State::PeerTerminating | State::Terminated
         ) {
-            if matches!(
-                state,
-                State::PeerClosed | State::Terminating | State::PeerTerminating | State::Terminated
-            ) {
-                self.send_window.clear();
-            }
+            self.send_window.clear();
+            self.total_in_flight = 0;
         }
     }
 
@@ -804,23 +770,25 @@ impl Worker {
                 }
                 Segment::Ack(ack) => {
                     self.handle_option(ack.option);
-                    if ack.receiving_window > self.remote_recv_win {
+                    if ack.receiving_window.wrapping_sub(self.remote_recv_win) <= 0x7fff_ffff {
                         self.remote_recv_win = ack.receiving_window;
                     }
                     self.process_receiving_next(ack.receiving_next);
                     if ack.numbers.is_empty() {
                         continue;
                     }
-                    let mut max_ack = 0;
-                    let mut max_removed = false;
+                    let first = self.first_unacked;
+                    let mut latest = None;
                     for number in ack.numbers {
-                        let removed = self.process_ack(number);
-                        if max_ack < number {
-                            max_ack = number;
-                            max_removed = removed;
+                        if self.process_ack(number)
+                            && latest.is_none_or(|prior: u32| {
+                                number.wrapping_sub(first) > prior.wrapping_sub(first)
+                            })
+                        {
+                            latest = Some(number);
                         }
                     }
-                    if max_removed {
+                    if let Some(max_ack) = latest {
                         self.accelerate_retransmission(max_ack, ack.timestamp);
                         let rtt = current.wrapping_sub(ack.timestamp);
                         if rtt < 10_000 {
@@ -879,7 +847,7 @@ impl Worker {
         };
         self.ack_list.entry(data.number).or_insert(AckItem {
             timestamp: data.timestamp,
-            next_flush: 0,
+            next_flush: None,
         });
         if let Some(waker) = wake {
             waker.wake();
@@ -891,29 +859,44 @@ impl Worker {
     }
 
     fn process_receiving_next(&mut self, next: u32) {
-        self.send_window.retain(|segment| segment.number >= next);
+        // Only retire a transmitted prefix. Comparing offsets from the head
+        // keeps the window ordered across the u32 sequence rollover.
+        let distance = next.wrapping_sub(self.first_unacked);
+        if distance == 0 || distance > self.send_next.wrapping_sub(self.first_unacked) {
+            return;
+        }
+        while self.send_window.front().is_some_and(|segment| {
+            segment.transmit > 0 && segment.number.wrapping_sub(self.first_unacked) < distance
+        }) {
+            self.send_window.pop_front();
+            self.total_in_flight = self.total_in_flight.saturating_sub(1);
+        }
         self.update_first_unacked();
     }
 
     fn process_ack(&mut self, number: u32) -> bool {
-        if number.wrapping_sub(self.first_unacked) > 0x7fff_ffff
-            || number.wrapping_sub(self.send_next) < 0x7fff_ffff
-        {
+        let offset = number.wrapping_sub(self.first_unacked);
+        if offset >= self.send_next.wrapping_sub(self.first_unacked) {
             return false;
         }
-        if let Some(index) = self.send_window.iter().position(|segment| segment.number == number) {
-            self.send_window.remove(index);
-            self.total_in_flight = self.total_in_flight.saturating_sub(1);
-            self.update_first_unacked();
-            return true;
+        let Ok(index) = self.send_window.binary_search_by_key(&offset, |segment| {
+            segment.number.wrapping_sub(self.first_unacked)
+        }) else {
+            return false;
+        };
+        if self.send_window[index].transmit == 0 {
+            return false;
         }
-        false
+        self.send_window.remove(index);
+        self.total_in_flight = self.total_in_flight.saturating_sub(1);
+        self.update_first_unacked();
+        true
     }
 
     fn update_first_unacked(&mut self) {
         let first = self
             .send_window
-            .first()
+            .front()
             .map_or(self.send_next, |segment| segment.number);
         self.first_unacked_updated |= self.first_unacked != first;
         self.first_unacked = first;
@@ -934,9 +917,8 @@ impl Worker {
             if segment.transmit > 0
                 && !segment.accelerated
                 && timestamp.wrapping_sub(segment.timestamp) <= 0x7fff_ffff
-                && segment.timeout > reduction
             {
-                segment.timeout -= reduction;
+                segment.timeout = segment.timeout.map(|at| at.wrapping_sub(reduction));
                 segment.accelerated = true;
             }
         }
@@ -976,13 +958,13 @@ impl Worker {
             return;
         }
         self.rto_updated = current;
-        self.rto = rto;
+        self.rto = rto.min(12_500);
     }
 
-    fn flush(&mut self, mut send: impl FnMut(Vec<u8>)) {
+    fn flush(&mut self) -> Vec<Segment> {
         let current = self.elapsed();
         if self.state == State::Terminated {
-            return;
+            return Vec::new();
         }
         if self.state == State::Active && current.wrapping_sub(self.last_incoming) >= 30_000 {
             self.set_state(State::ReadyToClose);
@@ -992,11 +974,10 @@ impl Worker {
         }
         if self.state == State::Terminating {
             let segment = self.ping(COMMAND_TERMINATE, current);
-            send(self.encode(segment));
             if current.wrapping_sub(self.state_begin) > 8_000 {
                 self.set_state(State::Terminated);
             }
-            return;
+            return vec![segment];
         }
         if self.state == State::PeerTerminating && current.wrapping_sub(self.state_begin) > 4_000 {
             self.set_state(State::Terminating);
@@ -1009,9 +990,18 @@ impl Worker {
         if current.wrapping_sub(self.last_ping) >= 3_000 {
             segments.push(self.ping(COMMAND_PING, current));
         }
-        for segment in segments {
-            send(self.encode(segment));
+        segments
+    }
+
+    fn flush_blocking(&mut self, io: &mut dyn PacketIo) -> io::Result<()> {
+        for segment in self.flush() {
+            match io.send(self.encode(segment)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
+            }
         }
+        Ok(())
     }
 
     fn flush_acks(&mut self, current: u32) -> Vec<Segment> {
@@ -1034,14 +1024,14 @@ impl Worker {
         let template = self.new_ack(next_received, limit);
         let mut ack = template.clone();
         for (&number, item) in &mut self.ack_list {
-            if item.next_flush > current {
+            if deadline_pending(current, item.next_flush) {
                 continue;
             }
             ack.numbers.push(number);
             if item.timestamp.wrapping_sub(ack.timestamp) < 0x7fff_ffff {
                 ack.timestamp = item.timestamp;
             }
-            item.next_flush = current + (self.rto / 2).max(20);
+            item.next_flush = Some(current.wrapping_add((self.rto / 2).max(20)));
             if ack.numbers.len() == 128 {
                 segments.push(Segment::Ack(ack));
                 ack = template.clone();
@@ -1079,8 +1069,7 @@ impl Worker {
         let mut in_flight = 0u32;
         let mut segments = Vec::new();
         for segment in &mut self.send_window {
-            // `current - timeout` wraps when the timeout is in the future.
-            if current.wrapping_sub(segment.timeout) >= 0x7fff_ffff {
+            if deadline_pending(current, segment.timeout) {
                 continue;
             }
             if segment.transmit == 0 {
@@ -1097,7 +1086,7 @@ impl Worker {
             };
             segment.transmit += 1;
             segment.accelerated = false;
-            segment.timeout = current + self.rto.max(self.cfg.tti);
+            segment.timeout = Some(current.wrapping_add(self.rto.max(self.cfg.tti)));
             segments.push(Segment::Data(segment.clone()));
             in_flight += 1;
             if in_flight >= cwnd {
@@ -1203,6 +1192,7 @@ impl Drop for Worker {
 struct MkcpStream {
     outgoing: DuplexStream,
     incoming: Arc<Mutex<Received>>,
+    _task: Option<AbortOnDropHandle<()>>,
 }
 
 impl AsyncRead for MkcpStream {
@@ -1253,7 +1243,9 @@ pub async fn connect(
         .await
         .map_err(|error| io::Error::other(error.to_string()))?;
     let ip_version = super::current_dialer().map_or(Default::default(), |options| options.ip_version);
-    connect_resolved(super::socket_dial_address(target, ip_version)?, options)
+    let target = super::socket_dial_address(target, ip_version)?;
+    let transport = PacketTransport::direct(target).await.map_err(io::Error::other)?;
+    Ok(connect_transport(transport, crate::Limits::default().dial_timeout, options))
 }
 
 pub(super) async fn connect_via(
@@ -1271,24 +1263,21 @@ pub(super) async fn connect_via(
     let target = super::with_dialer(dialer.clone(), super::resolve(address, port)).await?;
     let target = super::socket_dial_address(target, dialer.ip_version)
         .map_err(|error| handshake("vmess mkcp", error))?;
-    let stream = if hops.is_empty() {
-        connect_resolved(target, options)
-    } else {
-        let transport = PacketTransport::connect_resolved(vec![target], hops, timeout, tls).await?;
-        connect_packet_io(Box::new(RelayedIo::new(transport, timeout)), options)
-    }.map_err(|error| handshake("vmess mkcp", error))?;
-    Ok((stream, target))
+    let transport = PacketTransport::connect_resolved(vec![target], hops, timeout, tls).await?;
+    Ok((connect_transport(transport, timeout, options), target))
 }
 
-pub(super) fn connect_resolved(
-    target: SocketAddr,
+fn connect_transport(
+    transport: PacketTransport,
+    timeout: Duration,
     options: &MkcpOptions,
-) -> io::Result<super::BoxStream> {
-    let socket = super::peer_udp_socket(target, &super::current_dialer().unwrap_or_default())?;
-    socket.set_nonblocking(false)?;
-    socket.connect(target)?;
-    socket.set_read_timeout(Some(RECEIVE_TIMEOUT))?;
-    connect_packet_io(Box::new(UdpIo { socket }), options)
+) -> BoxStream {
+    let carrier = Carrier::Udp {
+        transport,
+        buffer: vec![0; MAX_DATAGRAM],
+        timeout,
+    };
+    connect_async(carrier, CancellationToken::new(), options)
 }
 
 /// Run KCP over a blocking packet transport with a short receive timeout.
@@ -1317,16 +1306,21 @@ pub fn connect_packet_io(
                     }
                 }
                 if Instant::now() >= next_flush {
-                    worker.flush(|packet| { let _ = io.send(packet); });
+                    if worker.flush_blocking(io.as_mut()).is_err() {
+                        break;
+                    }
                     next_flush = Instant::now() + interval;
                 }
                 match io.recv(&mut buffer) {
                     Ok(read) => {
-                        if worker.receive(&buffer[..read]) {
-                            worker.flush(|packet| { let _ = io.send(packet); });
+                        if worker.receive(&buffer[..read]) && worker.flush_blocking(io.as_mut()).is_err() {
+                            break;
                         }
                     }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                    ) => {}
                     Err(_) => break,
                 }
                 if worker.state == State::Terminated {
@@ -1335,38 +1329,47 @@ pub fn connect_packet_io(
                 if worker.state != State::Active {
                     drop(app_writes.take());
                 }
-                // Avoid a busy spin when the socket read times out: the loop
-                // is paced by the 50 ms socket timeout.
             }
         })
         .map_err(|error| io::Error::other(format!("mkcp worker: {error}")))?;
-    Ok(Box::new(MkcpStream { outgoing, incoming }))
+    Ok(Box::new(MkcpStream { outgoing, incoming, _task: None }))
 }
 
 /// Drive KCP on the async runtime when the carrier already exposes bounded queues.
 pub(super) fn connect_packet_queues(
-    mut packets: mpsc::Receiver<Bytes>,
+    input: mpsc::Receiver<Bytes>,
     output: mpsc::Sender<Bytes>,
     cancel: CancellationToken,
     options: &MkcpOptions,
 ) -> super::BoxStream {
+    let carrier = Carrier::Queued { input, output, current: Bytes::new() };
+    connect_async(carrier, cancel, options)
+}
+
+fn connect_async(
+    mut carrier: Carrier,
+    cancel: CancellationToken,
+    options: &MkcpOptions,
+) -> BoxStream {
     let (outgoing, writes) = tokio::io::duplex(APP_WRITE_BUFFER);
     let mut worker = Worker::new(options, rand::thread_rng().next_u32() as u16);
     let incoming = worker.incoming.clone();
-    tokio::spawn(async move {
-        let _cancel = cancel.drop_guard();
+    let guard = cancel.clone().drop_guard();
+    let task = tokio::spawn(async move {
+        let _cancel = guard;
         let mut ticker = time::interval(Duration::from_millis(u64::from(worker.cfg.tti)));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut write_buffer = vec![0; worker.write_chunk_len()];
         let mut app_writes = Some(writes);
-        while Arc::strong_count(&worker.incoming) > 1 && worker.state != State::Terminated {
+        while worker.state != State::Terminated {
             if worker.state != State::Active {
                 app_writes.take();
             }
             let flush = tokio::select! {
-                packet = packets.recv() => {
+                _ = cancel.cancelled() => break,
+                packet = carrier.recv() => {
                     let Some(packet) = packet else { break };
-                    worker.receive(&packet)
+                    worker.receive(packet)
                 }
                 result = poll_fn(|cx| worker.poll_app_writes(
                     app_writes.as_mut().expect("active KCP writer"), &mut write_buffer, APP_WRITE_BUFFER, cx
@@ -1379,16 +1382,15 @@ pub(super) fn connect_packet_queues(
                 _ = ticker.tick() => true,
             };
             if flush {
-                // KCP retransmits when the bounded carrier queue drops a packet.
-                worker.flush(|packet| {
-                    if let Ok(slot) = output.try_reserve() {
-                        slot.send(Bytes::from(packet));
+                for segment in worker.flush() {
+                    if carrier.send(worker.encode(segment)).await.is_err() {
+                        return;
                     }
-                });
+                }
             }
         }
     });
-    Box::new(MkcpStream { outgoing, incoming })
+    Box::new(MkcpStream { outgoing, incoming, _task: Some(AbortOnDropHandle::new(task)) })
 }
 
 /// Expose the resolved server address type for callers that need it.
@@ -1398,20 +1400,176 @@ pub type MkcpTarget = SocketAddr;
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn direct_udp_stream_survives_an_idle_peer_and_retransmits_unacknowledged_data() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut stream = connect("127.0.0.1", peer.local_addr().unwrap().port(), &MkcpOptions::default())
+            .await.unwrap();
+        let mut byte = [0; 1];
+        assert!(
+            time::timeout(Duration::from_millis(200), stream.read(&mut byte)).await.is_err(),
+            "an idle socket must not close the application stream"
+        );
+        stream.write_all(b"after-idle").await.unwrap();
+        // Withhold the ACK. The worker should still service the send timer
+        // even when it has no new incoming datagrams.
+        let mut packet = [0; 2048];
+        let mut source = None;
+        for _ in 0..2 {
+            let (n, addr) = time::timeout(Duration::from_secs(2), peer.recv_from(&mut packet))
+                .await.expect("data or retransmission").unwrap();
+            assert_eq!(*source.get_or_insert(addr), addr);
+            let plain = Security::new("").open(&packet[..n]).unwrap();
+            let segments = read_segments(&plain);
+            let [Segment::Data(data)] = &segments[..] else { panic!("expected one data segment") };
+            assert_eq!(data.number, 0);
+            assert_eq!(data.payload, b"after-idle");
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_udp_stream_only_accepts_its_peer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut stream = connect("127.0.0.1", peer.local_addr().unwrap().port(), &MkcpOptions::default())
+            .await.unwrap();
+        stream.write_all(b"echo").await.unwrap();
+        let mut packet = [0; 2048];
+        let (n, source) = time::timeout(Duration::from_secs(2), peer.recv_from(&mut packet))
+            .await.unwrap().unwrap();
+        other.send_to(&packet[..n], source).await.unwrap();
+        let mut reply = [0; 4];
+        assert!(time::timeout(Duration::from_millis(100), stream.read(&mut reply)).await.is_err());
+        peer.send_to(&packet[..n], source).await.unwrap();
+        time::timeout(Duration::from_secs(2), stream.read_exact(&mut reply))
+            .await.unwrap().unwrap();
+        assert_eq!(&reply, b"echo");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_carrier_closes_stream_even_if_both_queues_stay_open() {
+        use tokio::io::AsyncReadExt;
+
+        let (peer, input) = mpsc::channel(1);
+        let (output, mut sent) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let mut stream = connect_packet_queues(input, output, cancel.clone(), &MkcpOptions::default());
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        let mut buf = [0; 1];
+        let read = time::timeout(Duration::from_millis(10), stream.read(&mut buf))
+            .await.expect("carrier cancellation should wake the worker").unwrap();
+        assert_eq!(read, 0);
+        assert!(peer.is_closed());
+        assert!(sent.recv().await.is_none());
+    }
+
+    fn queued_data(number: u32, transmit: u32) -> DataSegment {
+        DataSegment {
+            conv: 7,
+            option: 0,
+            timestamp: 0,
+            number,
+            sending_next: 0,
+            payload: vec![number as u8],
+            timeout: None,
+            transmit,
+            accelerated: false,
+        }
+    }
+
+    #[test]
+    fn cumulative_and_selective_acks_account_for_each_sent_packet_once_across_wrap() {
+        let mut worker = Worker::new(&MkcpOptions::default(), 7);
+        worker.first_unacked = u32::MAX - 1;
+        worker.send_next = 2;
+        worker.send_window = [u32::MAX - 1, u32::MAX, 0, 1]
+            .into_iter().map(|n| queued_data(n, 1)).collect();
+        worker.total_in_flight = 4;
+
+        assert!(worker.process_ack(0));
+        assert!(!worker.process_ack(0));
+        worker.process_receiving_next(u32::MAX);
+        assert_eq!((worker.first_unacked, worker.total_in_flight), (u32::MAX, 2));
+        worker.process_receiving_next(1);
+        assert_eq!((worker.first_unacked, worker.total_in_flight), (1, 1));
+        worker.process_receiving_next(u32::MAX); // delayed ACK
+        worker.process_receiving_next(3); // outside the send window
+        assert_eq!(worker.send_window.len(), 1);
+        assert_eq!((worker.first_unacked, worker.total_in_flight), (1, 1));
+        worker.process_receiving_next(2);
+        assert!(worker.send_window.is_empty());
+        assert_eq!((worker.first_unacked, worker.total_in_flight), (2, 0));
+    }
+
+    #[test]
+    fn untransmitted_packets_cannot_be_acknowledged() {
+        let mut worker = Worker::new(&MkcpOptions::default(), 7);
+        worker.send_window = [queued_data(0, 1), queued_data(1, 0)].into_iter().collect();
+        worker.send_next = 2;
+        worker.total_in_flight = 1;
+        assert!(!worker.process_ack(1));
+        worker.process_receiving_next(2);
+        assert_eq!(worker.send_window.len(), 1);
+        assert_eq!((worker.first_unacked, worker.total_in_flight), (1, 0));
+    }
+
+    #[test]
+    fn configured_mtu_includes_all_packet_headers() {
+        for (mtu, header, seed) in [(1350, "srtp", "test"), (576, "dtls", ""), (576, "dtls", "test")] {
+            let options = MkcpOptions {
+                mtu,
+                header: header.into(),
+                seed: seed.into(),
+                ..MkcpOptions::default()
+            };
+            let mut worker = Worker::new(&options, 7);
+            let mut data = queued_data(0, 0);
+            data.payload = vec![0; worker.write_chunk_len()];
+            assert_eq!(worker.encode(Segment::Data(data)).len(), mtu as usize);
+        }
+    }
+
+    #[test]
+    fn large_capacity_and_long_tick_do_not_overflow_window_calculations() {
+        let config = Config::new(&MkcpOptions {
+            uplink_capacity: 4096,
+            downlink_capacity: u32::MAX,
+            tti: 1001,
+            ..MkcpOptions::default()
+        });
+        assert!(config.sending_in_flight() >= config.sending_buffer());
+        assert!(config.receive_slots() > 8);
+    }
+
+    #[test]
+    fn data_and_ack_deadlines_survive_clock_rollover() {
+        let mut worker = Worker::new(&MkcpOptions::default(), 7);
+        worker.send_window = [queued_data(0, 0)].into_iter().collect();
+        worker.send_next = 1;
+        worker.ack_list.insert(0, AckItem { timestamp: 0, next_flush: None });
+        let now = u32::MAX - 20;
+        assert_eq!(worker.flush_send(now).len(), 1);
+        assert_eq!(worker.flush_acks(now).len(), 1);
+        assert!(worker.flush_send(now + 1).is_empty());
+        assert!(worker.flush_acks(now + 1).is_empty());
+        assert_eq!(worker.flush_acks(29).len(), 1);
+        assert!(worker.flush_send(78).is_empty());
+        assert_eq!(worker.flush_send(79).len(), 1);
+    }
+
     #[test]
     fn new_selective_ack_accelerates_only_older_sent_segments() {
         let mut worker = Worker::new(&MkcpOptions::default(), 7);
         worker.send_window = (1..=5)
             .map(|number| DataSegment {
-                conv: worker.conv,
-                option: 0,
-                timestamp: 0,
-                number,
                 sending_next: 1,
-                payload: vec![number as u8],
-                timeout: 120,
-                transmit: u32::from(number != 2),
-                accelerated: false,
+                timeout: Some(120),
+                ..queued_data(number, u32::from(number != 2))
             })
             .collect();
         worker.first_unacked = 1;
@@ -1457,7 +1615,7 @@ mod tests {
             number,
             sending_next: 0,
             payload: payload.to_vec(),
-            timeout: 0,
+            timeout: None,
             transmit: 0,
             accelerated: false,
         });
@@ -1541,7 +1699,7 @@ mod tests {
                 number,
                 sending_next: 0,
                 payload: payload.to_vec(),
-                timeout: 0,
+                timeout: None,
                 transmit: 0,
                 accelerated: false,
             });
@@ -1587,7 +1745,7 @@ mod tests {
             number: 9,
             sending_next: 11,
             payload: b"hello".to_vec(),
-            timeout: 0,
+            timeout: None,
             transmit: 0,
             accelerated: false,
         });

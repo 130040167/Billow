@@ -88,13 +88,11 @@ function probePort(host, port, timeoutMs) {
 // closing. Payload bytes pass through untouched; the caller decides what they mean.
 export function openTunnel({ method = 'CONNECT', host, port, target, connectTimeoutMs = 5000, connectHeadPattern = null, credentials = null }) {
   return new Promise((resolveExchange) => {
-    let socket = net.connect({ host, port })
-    let buffered = ''
+    const socket = net.connect({ host, port })
+    let buffered = Buffer.alloc(0)
+    let terminal = null
     let finished = false
-    const listeners = new Set()
-    const notify = () => {
-      for (const listener of listeners) listener()
-    }
+    const headPattern = connectHeadPattern ?? /\r\n\r\n/
     const settle = (value) => {
       if (finished) return
       finished = true
@@ -107,29 +105,37 @@ export function openTunnel({ method = 'CONNECT', host, port, target, connectTime
       error.name = 'TimeoutError'
       settle({ error })
     }, connectTimeoutMs)
-    socket.setEncoding('utf8')
     socket.setNoDelay(true)
     socket.on('data', (chunk) => {
-      buffered += chunk
-      notify()
+      buffered = Buffer.concat([buffered, chunk])
+      // A proxy may send its rejection and FIN together. Consume a complete
+      // status before close can classify the response as an empty stream.
+      if (!finished) {
+        const match = matchIndex(buffered.toString('latin1'), headPattern)
+        if (match) acceptHead(match)
+      }
     })
-    socket.on('error', (error) => settle({ error }))
-    socket.on('close', () => {
-      if (!finished) settle({ error: Object.assign(new Error('connection closed before the response head'), { name: 'ClosedError' }) })
-    })
+    function closed(error) {
+      terminal ??= Object.assign(new Error('connection closed before the response completed', { cause: error }), { name: 'ClosedError' })
+      if (!finished) settle({ error: error ?? terminal })
+    }
+    socket.on('error', closed)
+    socket.once('end', () => closed())
+    socket.once('close', () => closed())
     const authority = `${target.host}:${target.port}`
     socket.once('connect', () => {
       const authorization = credentials ? `Proxy-Authorization: Basic ${Buffer.from(credentials).toString('base64')}\r\n` : ''
       socket.write(`${method} ${authority} HTTP/1.1\r\nHost: ${authority}\r\n${authorization}\r\n`)
     })
-    const headPattern = connectHeadPattern ?? /\r\n\r\n/
-    waitUntil(() => matchIndex(buffered, headPattern), connectTimeoutMs).then((match) => {
-      const head = match.startsWith('HTTP/') ? match : buffered.slice(0, buffered.indexOf(match))
-      if (finished) return
+    function acceptHead(match) {
+      const earlyStatus = match.startsWith('HTTP/')
+      const text = buffered.toString('latin1')
+      const head = earlyStatus ? text.split('\r\n', 1)[0] : text.slice(0, text.indexOf(match))
+      const status = Number(/^HTTP\/\S+\s+(\d{3})/.exec(head)?.[1] ?? 0)
+      if (earlyStatus && !status) return
       clearTimeout(timer)
       finished = true
-      const status = Number(/^HTTP\/\S+\s+(\d+)/.exec(head)?.[1] ?? 0)
-      let consumed = head.length + 4
+      buffered = buffered.subarray(head.length + 4)
       const live = socket
       resolveExchange({
         error: null,
@@ -137,24 +143,42 @@ export function openTunnel({ method = 'CONNECT', host, port, target, connectTime
         // Writes one request and resolves with the exact response bytes that follow the
         // CONNECT head. Headers and body length are taken from the response itself.
         async write(payload, timeoutMs) {
-          live.write(payload)
-          await waitUntil(() => completeResponseLength(buffered.slice(consumed)) > 0, timeoutMs)
-          const text = buffered.slice(consumed)
-          const length = completeResponseLength(text)
-          const slice = text.slice(0, length)
-          consumed += length
-          return slice
+          if (!terminal) live.write(payload)
+          const length = await waitUntil(() => {
+            const size = completeResponseLength(buffered)
+            if (size) return size
+            if (terminal && buffered.length) throw Object.assign(new Error('incomplete tunnel response'), { name: 'IncompleteResponseError' })
+            if (terminal) throw terminal
+            return 0
+          }, timeoutMs)
+          const reply = buffered.subarray(0, length)
+          buffered = buffered.subarray(length)
+          return reply.toString('utf8')
         },
         close() {
+          // A Connection: close echo can finish before the reader consumes
+          // its buffered response. The close event is only emitted once.
+          if (live.closed) return Promise.resolve()
           return new Promise((resolveClose) => {
+            const done = () => {
+              clearTimeout(deadline)
+              live.off('close', done)
+              resolveClose()
+            }
+            const deadline = setTimeout(done, 500)
+            live.once('close', done)
             live.end()
-            live.once('close', resolveClose)
-            setTimeout(resolveClose, 500)
           })
         },
       })
-    }, (error) => settle({ error }))
+    }
   })
+}
+
+export function tunnelFailure(error) {
+  if (error.name === 'ClosedError') return 'closed'
+  if (error.name === 'TimeoutError') return 'timeout'
+  return 'incomplete-response'
 }
 
 // Negotiate SOCKS5 in binary, then use the same tagged HTTP payload as a

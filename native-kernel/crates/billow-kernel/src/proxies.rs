@@ -542,6 +542,13 @@ pub struct MkcpOptions {
     pub header: String,
 }
 
+impl MkcpOptions {
+    // Maximum UDP payload for IPv4 and the longest tick with at least
+    // one transmission interval per second.
+    pub(crate) const MAX_MTU: u32 = 65_507;
+    pub(crate) const MAX_TTI: u32 = 1_000;
+}
+
 /// VMess `tlsmirror-opts` (pinned `TLSMirrorOptions`). Only `primary-key`
 /// selects the transport; the feature-specific extras are rejected at load.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -4898,6 +4905,12 @@ fn parse_mkcp_block(
             return Err(entry.invalid(format!("option '{option}.{key}' is out of range")));
         }
         *slot = read as u32;
+    }
+    if value.mtu > MkcpOptions::MAX_MTU {
+        return Err(entry.invalid(format!("option '{option}.mtu' exceeds the UDP payload limit")));
+    }
+    if value.tti > MkcpOptions::MAX_TTI {
+        return Err(entry.invalid(format!("option '{option}.tti' exceeds one second")));
     }
     value.congestion = block_bool(entry, option, block, "congestion")?;
     value.seed = block_string(entry, option, block, "seed")?;

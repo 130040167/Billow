@@ -13,15 +13,12 @@
 use std::net::{IpAddr, SocketAddr};
 
 use crate::config::{Action, InType, NetworkKind};
-use crate::engine::{
-    pre_handle_destination, rule_dial_plan, rule_payload_text,
-    rule_type_name, SessionContext,
-};
+use crate::engine::{pre_handle_destination, rule_dial_plan, RuleDialPolicy, SessionContext};
 use crate::groups::{DialPlan, Selected};
 use crate::outbound::BoxStream;
 use crate::proxies::Protocol;
 use crate::smart_tcp::{self, FlowDecision, TcpDialFailure};
-use crate::rules::{RuleMatch, Target};
+use crate::rules::{RuleChoice, Target};
 
 /// One routed TCP flow, ready to relay bytes.
 pub(crate) struct RoutedTcp {
@@ -29,7 +26,7 @@ pub(crate) struct RoutedTcp {
     pub supports_half_close: bool,
     pub rule: String,
     pub rule_payload: String,
-    pub rule_kind: String,
+    pub rule_kind: &'static str,
     /// `DIRECT` or `proxy=<name> type=<type> server=<addr> chain=<a->b>`.
     pub outbound: String,
     /// Pinned `chains` for `/connections`.
@@ -87,11 +84,11 @@ pub(crate) fn device_target(
 
 /// Rule decision plus group resolution for `target`.
 pub(super) async fn decide_udp(
-    session: &SessionContext,
+    policy: RuleDialPolicy<'_>,
     target: &mut Target,
     cached_owner: Option<&crate::process::Owner>,
-) -> Result<(DialPlan, RuleMatch), RouteFailure> {
-    let (rule, plan) = rule_dial_plan(session, target, cached_owner).await;
+) -> Result<(DialPlan, RuleChoice), RouteFailure> {
+    let (rule, plan) = policy.evaluate(target, cached_owner).await;
     if matches!(rule.action, Action::Reject | Action::RejectDrop) {
         return Err(RouteFailure { reason: format!("{rule} (rule)") });
     }
@@ -105,7 +102,7 @@ pub(super) async fn decide_udp(
         _ if candidate.selected.proxy_protocol().is_some_and(Protocol::closes_stream) => {
             Some(format!("group member: {}", candidate.leaf))
         }
-        _ if rule.matched_rule() && session.runtime.groups.path_disables_udp(&candidate.path) => {
+        _ if rule.matched_rule() && policy.groups.path_disables_udp(&candidate.path) => {
             Some(format!("group {} sets disable-udp", candidate.path.join("->")))
         }
         _ => None,
@@ -113,7 +110,7 @@ pub(super) async fn decide_udp(
     if let Some(reason) = refusal {
         return Err(RouteFailure { reason: format!("{rule} ({reason})") });
     }
-    Ok((plan, rule))
+    Ok((plan, rule.choice()))
 }
 
 /// Distinguishes rule/selection refusals from errors on an allowed route.
@@ -155,12 +152,13 @@ pub(crate) async fn dial_tcp(
     let opened = smart_tcp::dial(session, &plan, &target.host, ip, target.port, deadline)
         .await
         .map_err(TcpRouteFailure::Dial)?;
+    let (rule_kind, rule_payload) = decision.connection_fields(&session.runtime.config, target);
     Ok(RoutedTcp {
         stream: opened.stream,
         supports_half_close: opened.supports_half_close,
         rule: decision.to_string(),
-        rule_kind: rule_type_name(&decision.rule.matcher),
-        rule_payload: rule_payload_text(&decision.rule.matcher),
+        rule_kind,
+        rule_payload,
         outbound: opened.outbound,
         chains: opened.chains,
         smart_decision: opened.smart_decision,

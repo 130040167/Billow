@@ -33,9 +33,9 @@ use std::future::{poll_fn, Future};
 use std::io;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -43,7 +43,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{connect, Handshake, Wakers, SUDOKU_MAX_FRAME};
+use super::{connect, Handshake, SUDOKU_MAX_FRAME};
 use crate::outbound::{BoxStream, DialError, Target};
 use crate::proxies::SudokuOutbound;
 
@@ -79,7 +79,6 @@ fn frame(kind: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
 struct WriteQueue {
     state: Mutex<WriteState>,
     notify: Notify,
-    capacity: Wakers,
 }
 
 #[derive(Default)]
@@ -89,6 +88,9 @@ struct WriteState {
     submitted: u64,
     flushed: u64,
     closed: bool,
+    // At most one current AsyncWrite waiter per logical stream. A retry
+    // from a new task replaces the waker left by a cancelled write.
+    waiters: HashMap<u32, Waker>,
 }
 
 impl WriteQueue {
@@ -96,20 +98,34 @@ impl WriteQueue {
         WriteQueue {
             state: Mutex::default(),
             notify: Notify::new(),
-            capacity: Wakers::new(),
         }
     }
 
     fn try_push(&self, frame: &mut Vec<u8>) -> io::Result<Option<u64>> {
+        self.submit(frame.len(), None, || std::mem::take(frame))
+    }
+
+    fn submit(
+        &self,
+        length: usize,
+        waiter: Option<(&StreamState, &Waker)>,
+        build: impl FnOnce() -> Vec<u8>,
+    ) -> io::Result<Option<u64>> {
         let mut state = self.state.lock().expect("sudoku mux queue");
         if state.closed {
             return Err(session_closed());
         }
-        if frame.len() > MAX_QUEUED_WRITE - state.bytes {
+        if let Some((stream, _)) = waiter {
+            stream.ensure_writable()?;
+        }
+        if length > MAX_QUEUED_WRITE - state.bytes {
+            if let Some((stream, waker)) = waiter {
+                state.waiters.insert(stream.id, waker.clone());
+            }
             return Ok(None);
         }
-        state.bytes += frame.len();
-        state.frames.push_back(std::mem::take(frame));
+        state.bytes += length;
+        state.frames.push_back(build());
         state.submitted += 1;
         let sequence = state.submitted;
         drop(state);
@@ -117,9 +133,18 @@ impl WriteQueue {
         Ok(Some(sequence))
     }
 
-    fn poll_push(&self, cx: &mut Context<'_>, frame: &mut Vec<u8>) -> Poll<io::Result<u64>> {
-        self.capacity.register(cx.waker());
-        match self.try_push(frame) {
+    fn poll_frame(
+        &self,
+        cx: &mut Context<'_>,
+        kind: u8,
+        stream: &StreamState,
+        payload: &[u8],
+    ) -> Poll<io::Result<u64>> {
+        // Pending writes have not consumed any input. Build the frame only
+        // when it can be enqueued, even if the caller changes its buffer.
+        match self.submit(HEADER_SIZE + payload.len(), Some((stream, cx.waker())), || {
+            frame(kind, stream.id, payload)
+        }) {
             Ok(Some(sequence)) => Poll::Ready(Ok(sequence)),
             Ok(None) => Poll::Pending,
             Err(error) => Poll::Ready(Err(error)),
@@ -136,25 +161,41 @@ impl WriteQueue {
             state.bytes -= len;
             state.flushed += 1;
         }
+        let waiters = std::mem::take(&mut state.waiters);
         drop(state);
-        self.capacity.wake_all();
+        for waker in waiters.into_values() {
+            waker.wake();
+        }
     }
 
     fn close(&self) {
         let mut state = self.state.lock().expect("sudoku mux queue");
+        let waiters = std::mem::take(&mut state.waiters);
         *state = WriteState { closed: true, flushed: state.flushed, ..WriteState::default() };
         drop(state);
-        self.capacity.wake_all();
+        for waker in waiters.into_values() {
+            waker.wake();
+        }
     }
 
-    fn poll_flushed(&self, cx: &mut Context<'_>, sequence: u64) -> Poll<io::Result<()>> {
-        let state = self.state.lock().expect("sudoku mux queue");
+    fn remove_waiter(&self, id: u32) -> Option<Waker> {
+        self.state.lock().expect("sudoku mux queue").waiters.remove(&id)
+    }
+
+    fn poll_flushed(
+        &self,
+        cx: &mut Context<'_>,
+        stream: &StreamState,
+        sequence: u64,
+    ) -> Poll<io::Result<()>> {
+        let mut state = self.state.lock().expect("sudoku mux queue");
+        stream.ensure_writable()?;
         if state.flushed >= sequence {
             Poll::Ready(Ok(()))
         } else if state.closed {
             Poll::Ready(Err(session_closed()))
         } else {
-            self.capacity.register(cx.waker());
+            state.waiters.insert(stream.id, cx.waker().clone());
             Poll::Pending
         }
     }
@@ -166,55 +207,61 @@ fn session_closed() -> io::Error {
 
 #[derive(Default)]
 struct Inbox {
-    bytes: Vec<u8>,
-    delivered: usize,
+    bytes: VecDeque<u8>,
+    closed: Option<io::Result<()>>,
+    reader: Option<Waker>,
 }
 
+#[derive(Default)]
 struct StreamState {
+    id: u32,
+    reset: AtomicBool,
+    // The data and terminal event share a lock. A reader cannot see a FIN
+    // between checking for bytes and registering its waker.
     inbox: Mutex<Inbox>,
-    closed: Mutex<Option<io::Result<()>>>,
-    wakers: Wakers,
-    remote_write_closed: AtomicBool,
-    queued: AtomicUsize,
 }
 
 impl StreamState {
-    fn new() -> StreamState {
-        StreamState {
-            inbox: Mutex::new(Inbox::default()),
-            closed: Mutex::new(None),
-            wakers: Wakers::new(),
-            remote_write_closed: AtomicBool::new(false),
-            queued: AtomicUsize::new(0),
+    fn ensure_writable(&self) -> io::Result<()> {
+        if self.reset.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "sudoku mux: stream reset"));
         }
+        Ok(())
     }
 
     fn deliver(&self, payload: &[u8]) -> bool {
-        let queued = self.queued.fetch_add(payload.len(), Ordering::SeqCst) + payload.len();
-        if queued > MAX_QUEUED_PER_STREAM {
-            self.queued.fetch_sub(payload.len(), Ordering::SeqCst);
+        let mut inbox = self.inbox.lock().expect("sudoku mux inbox");
+        if inbox.closed.is_some() {
+            return true;
+        }
+        if payload.len() > MAX_QUEUED_PER_STREAM - inbox.bytes.len() {
             return false;
         }
-        let mut inbox = self.inbox.lock().expect("sudoku mux inbox");
-        if inbox.delivered == inbox.bytes.len() {
-            inbox.bytes.clear();
-            inbox.delivered = 0;
-        }
-        inbox.bytes.extend_from_slice(payload);
+        inbox.bytes.extend(payload);
+        let reader = inbox.reader.take();
         drop(inbox);
-        self.wakers.wake_all();
+        if let Some(waker) = reader {
+            waker.wake();
+        }
         true
     }
 
-    fn fail(&self, error: io::Error) {
-        let mut closed = self.closed.lock().expect("sudoku mux closed");
-        if closed.is_none() {
-            *closed = Some(Err(error));
+    fn finish(&self, result: io::Result<()>) {
+        let mut inbox = self.inbox.lock().expect("sudoku mux inbox");
+        if inbox.closed.is_none() {
+            inbox.closed = Some(result);
         }
-        drop(closed);
-        self.wakers.wake_all();
+        let reader = inbox.reader.take();
+        drop(inbox);
+        if let Some(waker) = reader {
+            waker.wake();
+        }
     }
 
+    fn fail(&self, error: io::Error) {
+        self.reset.store(true, Ordering::Release);
+        self.finish(Err(error));
+    }
 }
 
 /// The shared mux session.
@@ -325,17 +372,16 @@ impl MuxClient {
         self.stop.cancel();
     }
 
-    /// Queue one frame and wait until the writer has room for it.
-    async fn send(&self, kind: u8, stream_id: u32, payload: &[u8]) -> io::Result<u64> {
-        let mut frame = frame(kind, stream_id, payload);
-        poll_fn(|cx| self.queue.poll_push(cx, &mut frame)).await
-    }
-
     fn try_send(&self, kind: u8, stream_id: u32, payload: &[u8]) -> bool {
         self.queue.try_push(&mut frame(kind, stream_id, payload)).is_ok_and(|queued| queued.is_some())
     }
 
     fn remove_stream(&self, id: u32) {
+        // RESET must interrupt a blocked write even if the carrier never
+        // drains. Taking the queue lock pairs with the reset check in submit.
+        if let Some(waiter) = self.queue.remove_waiter(id) {
+            waiter.wake();
+        }
         let mut streams = self.streams.lock().expect("sudoku mux streams");
         if streams.active.remove(&id).is_some() && streams.active.is_empty() {
             streams.idle_since = Instant::now();
@@ -344,33 +390,31 @@ impl MuxClient {
     }
 
     async fn open(self: &Arc<Self>, address: &[u8]) -> io::Result<MuxStream> {
-        let state = Arc::new(StreamState::new());
-        let id = {
+        let state = {
             let mut streams = self.streams.lock().expect("sudoku mux streams");
             if self.is_closed() || streams.retired_at.is_some() {
                 return Err(session_closed());
             }
             let id = streams.next_id.wrapping_add(1).max(1);
             streams.next_id = id;
+            let state = Arc::new(StreamState { id, ..StreamState::default() });
             streams.active.insert(id, state.clone());
             if streams.active.len() == 1 {
                 self.changed.notify_one();
             }
-            id
+            state
         };
         // If sending OPEN is cancelled while the queue is full, Drop removes
         // the reservation without sending CLOSE for an unopened stream.
         let mut stream = MuxStream {
             client: Arc::clone(self),
-            id,
             state,
-            pending: Vec::new(),
-            pending_len: 0,
             last_write: 0,
             write_closed: true,
-            eof_returned: false,
         };
-        stream.last_write = self.send(FRAME_OPEN, id, address).await?;
+        stream.last_write = poll_fn(|cx| {
+            self.queue.poll_frame(cx, FRAME_OPEN, &stream.state, address)
+        }).await?;
         stream.write_closed = false;
         Ok(stream)
     }
@@ -469,8 +513,7 @@ impl MuxClient {
                 FRAME_CLOSE => {
                     let state = self.streams.lock().expect("sudoku mux streams").active.get(&id).cloned();
                     if let Some(state) = state {
-                        state.remote_write_closed.store(true, Ordering::SeqCst);
-                        state.wakers.wake_all();
+                        state.finish(Ok(()));
                     }
                 }
                 FRAME_RESET => {
@@ -501,14 +544,9 @@ impl MuxClient {
 /// One logical stream of a mux session.
 pub struct MuxStream {
     client: Arc<MuxClient>,
-    id: u32,
     state: Arc<StreamState>,
-    pending: Vec<u8>,
-    /// Length of the caller buffer represented by a queued `pending` frame.
-    pending_len: usize,
     last_write: u64,
     write_closed: bool,
-    eof_returned: bool,
 }
 
 impl MuxStream {
@@ -517,35 +555,9 @@ impl MuxStream {
     }
 }
 
-impl MuxStream {
-    /// Queue the frame built by the previous `poll_write`. Returns `Ready(Ok(true))`
-    /// once it was accepted, `Ready(Ok(false))` when nothing was pending, and
-    /// `Pending` while the writer queue is full.
-    fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        if self.pending.is_empty() {
-            return Poll::Ready(Ok(false));
-        }
-        self.client.queue.poll_push(cx, &mut self.pending).map_ok(|sequence| {
-            self.last_write = sequence;
-            true
-        })
-    }
-}
-
 impl AsyncWrite for MuxStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        // A previously built frame is retried first; the caller's buffer is
-        // the same one it passed when the write returned Pending.
-        match this.poll_pending(cx) {
-            Poll::Ready(Ok(true)) => {
-                let len = this.pending_len;
-                return Poll::Ready(Ok(len));
-            }
-            Poll::Ready(Ok(false)) => {}
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Pending => return Poll::Pending,
-        }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -556,50 +568,25 @@ impl AsyncWrite for MuxStream {
             )));
         }
         let len = buf.len().min(MAX_DATA);
-        this.pending = frame(FRAME_DATA, this.id, &buf[..len]);
-        this.pending_len = len;
-        match this.client.queue.try_push(&mut this.pending) {
-            Ok(Some(sequence)) => {
-                this.last_write = sequence;
-                Poll::Ready(Ok(len))
-            }
-            Ok(None) => this.poll_pending(cx).map_ok(|_| len),
-            Err(error) => Poll::Ready(Err(error)),
-        }
+        this.last_write = std::task::ready!(this.client.queue.poll_frame(
+            cx, FRAME_DATA, &this.state, &buf[..len],
+        ))?;
+        Poll::Ready(Ok(len))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        match this.poll_pending(cx) {
-            Poll::Ready(Ok(_)) => {}
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Pending => return Poll::Pending,
-        }
-        this.client.queue.poll_flushed(cx, this.last_write)
+        self.client.queue.poll_flushed(cx, &self.state, self.last_write)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.write_closed || this.client.is_closed() {
-            return this.client.queue.poll_flushed(cx, this.last_write);
+        if !this.write_closed && !this.client.is_closed() {
+            this.last_write = std::task::ready!(this.client.queue.poll_frame(
+                cx, FRAME_CLOSE, &this.state, &[],
+            ))?;
+            this.write_closed = true;
         }
-        match this.poll_pending(cx) {
-            Poll::Ready(Ok(_)) => {}
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Pending => return Poll::Pending,
-        }
-        match this.client.queue.poll_push(cx, &mut frame(FRAME_CLOSE, this.id, &[])) {
-            Poll::Ready(Ok(sequence)) => {
-                this.last_write = sequence;
-                this.write_closed = true;
-                this.client.queue.poll_flushed(cx, sequence)
-            }
-            Poll::Ready(Err(_)) => {
-                this.write_closed = true;
-                Poll::Ready(Ok(()))
-            }
-            Poll::Pending => Poll::Pending,
-        }
+        this.client.queue.poll_flushed(cx, &this.state, this.last_write)
     }
 }
 
@@ -609,51 +596,38 @@ impl AsyncRead for MuxStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        loop {
-            this.state.wakers.register(cx.waker());
-            {
-                let mut inbox = this.state.inbox.lock().expect("sudoku mux inbox");
-                if inbox.delivered < inbox.bytes.len() {
-                    let remaining = &inbox.bytes[inbox.delivered..];
-                    let n = buf.remaining().min(remaining.len());
-                    buf.put_slice(&remaining[..n]);
-                    inbox.delivered += n;
-                    if inbox.delivered == inbox.bytes.len() {
-                        inbox.bytes.clear();
-                        inbox.delivered = 0;
-                    }
-                    this.state.queued.fetch_sub(n, Ordering::SeqCst);
-                    return Poll::Ready(Ok(()));
-                }
-                inbox.bytes.clear();
-                inbox.delivered = 0;
-            }
-            if this.eof_returned {
-                return Poll::Ready(Ok(()));
-            }
-            if let Some(result) = this.state.closed.lock().expect("sudoku mux closed").take() {
-                this.eof_returned = true;
-                return Poll::Ready(result.map(|()| ()));
-            }
-            if this.state.remote_write_closed.load(Ordering::SeqCst) {
-                this.eof_returned = true;
-                return Poll::Ready(Ok(()));
-            }
-            return Poll::Pending;
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
         }
+        let mut inbox = self.state.inbox.lock().expect("sudoku mux inbox");
+        if !inbox.bytes.is_empty() {
+            let count = buf.remaining().min(inbox.bytes.len());
+            let (head, tail) = inbox.bytes.as_slices();
+            let first = head.len().min(count);
+            buf.put_slice(&head[..first]);
+            buf.put_slice(&tail[..count - first]);
+            inbox.bytes.drain(..count);
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(result) = &mut inbox.closed {
+            return Poll::Ready(std::mem::replace(result, Ok(())));
+        }
+        if inbox.reader.as_ref().is_none_or(|reader| !reader.will_wake(cx.waker())) {
+            inbox.reader = Some(cx.waker().clone());
+        }
+        Poll::Pending
     }
 }
 
 impl Drop for MuxStream {
     fn drop(&mut self) {
         let client = self.client();
-        if !self.write_closed && !client.is_closed() {
+        if !self.write_closed && !client.is_closed() && !self.state.reset.load(Ordering::Acquire) {
             // Best effort: tell the peer the stream is gone. The queue is
             // drained by the writer task.
-            let _ = client.try_send(FRAME_CLOSE, self.id, &[]);
+            let _ = client.try_send(FRAME_CLOSE, self.state.id, &[]);
         }
-        self.client.remove_stream(self.id);
+        self.client.remove_stream(self.state.id);
     }
 }
 
@@ -908,6 +882,7 @@ mod tests {
     #[test]
     fn the_write_queue_is_bounded_and_whole_frame() {
         let queue = WriteQueue::new();
+        let stream = StreamState::default();
         let first = queue.try_push(&mut vec![1, 2, 3]).unwrap().unwrap();
         assert_eq!(queue.pop(), Some(vec![1, 2, 3]));
         assert_eq!(queue.pop(), None);
@@ -919,8 +894,8 @@ mod tests {
         assert!(big.is_empty());
         assert_eq!(queue.pop().unwrap().len(), MAX_QUEUED_WRITE);
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        assert!(matches!(queue.poll_flushed(&mut cx, first), Poll::Ready(Ok(()))));
-        assert!(queue.poll_flushed(&mut cx, second).is_pending());
+        assert!(matches!(queue.poll_flushed(&mut cx, &stream, first), Poll::Ready(Ok(()))));
+        assert!(queue.poll_flushed(&mut cx, &stream, second).is_pending());
         queue.close();
         queue.sent(MAX_QUEUED_WRITE);
         assert!(queue.try_push(&mut vec![1]).is_err());
@@ -928,12 +903,119 @@ mod tests {
 
     #[test]
     fn a_stream_receive_queue_overflow_is_rejected() {
-        let state = StreamState::new();
+        let state = StreamState::default();
         let chunk = vec![0u8; 1024 * 1024];
         for _ in 0..4 {
             assert!(state.deliver(&chunk));
         }
         assert!(!state.deliver(&chunk));
+    }
+
+    #[tokio::test]
+    async fn cancelled_write_cannot_replace_the_next_buffer_or_be_flushed_later() {
+        let (client_side, _server_side) = tokio::io::duplex(4096);
+        let client = MuxClient::connect_stream(
+            Box::new(client_side), ([127, 0, 0, 1], 0).into(),
+        ).await.unwrap();
+        let mut stream = client.open(b"example:443").await.unwrap();
+        // No task switch between saturating the queue and polling the
+        // stream. Drain it manually to control the writer's progress.
+        let open = client.queue.pop().unwrap();
+        client.queue.sent(open.len());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for retry in [true, false] {
+            let mut filler = vec![0; MAX_QUEUED_WRITE];
+            client.queue.try_push(&mut filler).unwrap().unwrap();
+            assert!(Pin::new(&mut stream).poll_write(&mut cx, b"cancelled").is_pending());
+            let queued = client.queue.pop().unwrap();
+            client.queue.sent(queued.len());
+            if retry {
+                let result = Pin::new(&mut stream).poll_write(&mut cx, b"b");
+                assert!(matches!(result, Poll::Ready(Ok(1))), "{result:?}");
+                let sent = client.queue.pop().unwrap();
+                assert_eq!(sent, frame(FRAME_DATA, stream.state.id, b"b"));
+                client.queue.sent(sent.len());
+            }
+            assert!(matches!(Pin::new(&mut stream).poll_flush(&mut cx), Poll::Ready(Ok(()))));
+            assert!(client.queue.pop().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_interrupts_a_blocked_writer_without_waiting_for_the_carrier() {
+        let (local, mut peer) = tokio::io::duplex(64);
+        let client = MuxClient::connect_stream(
+            Box::new(local), ([127, 0, 0, 1], 0).into(),
+        ).await.unwrap();
+        let mut stream = client.open(b"a").await.unwrap();
+        let mut header = [0; HEADER_SIZE + 1];
+        peer.read_exact(&mut header).await.unwrap();
+        client.queue.try_push(&mut vec![0; MAX_QUEUED_WRITE]).unwrap().unwrap();
+        let id = stream.state.id;
+        let writer = tokio::spawn(async move { stream.write_all(b"blocked").await });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !client.queue.state.lock().unwrap().waiters.contains_key(&id) {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        peer.write_all(&frame(FRAME_RESET, id, b"reset")).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), writer).await.unwrap().unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        assert!(!client.queue.state.lock().unwrap().waiters.contains_key(&id));
+        assert!(!client.is_closed());
+    }
+
+    #[tokio::test]
+    async fn reset_aborts_one_writer_while_fin_keeps_the_other_writable() {
+        let (local, mut peer) = tokio::io::duplex(4096);
+        let client = MuxClient::connect_stream(
+            Box::new(local), ([127, 0, 0, 1], 0).into(),
+        ).await.unwrap();
+        let mut first = client.open(b"a").await.unwrap();
+        let mut other = client.open(b"b").await.unwrap();
+        let mut opens = vec![0; (HEADER_SIZE + 1) * 2];
+        peer.read_exact(&mut opens).await.unwrap();
+        peer.write_all(&frame(FRAME_DATA, first.state.id, b"tail")).await.unwrap();
+        peer.write_all(&frame(FRAME_RESET, first.state.id, b"reset")).await.unwrap();
+        peer.write_all(&frame(FRAME_CLOSE, other.state.id, &[])).await.unwrap();
+        let mut bytes = [0; 4];
+        assert_eq!(other.read(&mut bytes).await.unwrap(), 0);
+        first.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"tail");
+        assert_eq!(first.read(&mut bytes).await.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(first.read(&mut bytes).await.unwrap(), 0);
+        assert!(first.write_all(b"stale").await.is_err());
+        assert!(first.shutdown().await.is_err());
+        drop(first);
+        other.write_all(b"ok").await.unwrap();
+        other.flush().await.unwrap();
+        let mut sent = [0; HEADER_SIZE + 2];
+        peer.read_exact(&mut sent).await.unwrap();
+        assert_eq!(sent.as_slice(), frame(FRAME_DATA, other.state.id, b"ok"));
+    }
+
+    #[tokio::test]
+    async fn a_partially_read_mux_stream_releases_consumed_prefixes() {
+        let (client_side, _server_side) = tokio::io::duplex(4096);
+        let client = MuxClient::connect_stream(
+            Box::new(client_side), ([127, 0, 0, 1], 0).into(),
+        ).await.unwrap();
+        let mut stream = client.open(b"example:443").await.unwrap();
+        assert!(stream.state.deliver(&[0]));
+        let mut data = vec![0; MAX_DATA];
+        for seq in 1..=160 {
+            assert!(stream.state.deliver(&vec![seq; MAX_DATA]));
+            stream.read_exact(&mut data).await.unwrap();
+            assert_eq!(data[0], seq - 1);
+            assert!(data[1..].iter().all(|&value| value == seq));
+        }
+        let retained = stream.state.inbox.lock().unwrap().bytes.len();
+        assert!(retained <= MAX_DATA, "{retained} retained bytes with one byte pending");
+        stream.state.fail(io::ErrorKind::ConnectionReset.into());
+        assert_eq!(stream.read(&mut data).await.unwrap(), 1);
+        assert_eq!(data[0], 160);
+        assert_eq!(stream.read(&mut data).await.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(stream.read(&mut data).await.unwrap(), 0);
     }
 
     #[test]
@@ -1004,7 +1086,7 @@ mod tests {
         let mut stream = carrier.open(b"example:443").await.unwrap();
         let mut open = [0u8; HEADER_SIZE + 11];
         peer.read_exact(&mut open).await.unwrap();
-        assert_eq!(open, frame(FRAME_OPEN, stream.id, b"example:443").as_slice());
+        assert_eq!(open, frame(FRAME_OPEN, stream.state.id, b"example:443").as_slice());
 
         let pending_route = pool.route("connecting").unwrap();
         let (pending_local, mut pending_peer) = tokio::io::duplex(4096);
@@ -1021,7 +1103,7 @@ mod tests {
             assert!(!Arc::ptr_eq(&route, &pool.route("current").unwrap()));
             assert!(carrier.open(b"example:80").await.is_err());
             tokio::time::advance(RETIRED_DRAIN_TIMEOUT * 2).await;
-            peer.write_all(&frame(FRAME_DATA, stream.id, b"x")).await.unwrap();
+            peer.write_all(&frame(FRAME_DATA, stream.state.id, b"x")).await.unwrap();
             assert_eq!(stream.read_u8().await.unwrap(), b'x');
             drop(stream);
             let mut tail = Vec::new();

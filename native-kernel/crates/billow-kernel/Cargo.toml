@@ -40,7 +40,6 @@ tar = "0.4"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
 aes.workspace = true
 aes-gcm.workspace = true
-anyhow.workspace = true
 argon2.workspace = true
 blake2.workspace = true
 bytes.workspace = true
@@ -71,6 +70,7 @@ quinn-proto.workspace = true
 rand.workspace = true
 regex.workspace = true
 fancy-regex = "0.16"
+unicode-case-mapping = "1"
 russh.workspace = true
 ruzstd.workspace = true
 ring.workspace = true

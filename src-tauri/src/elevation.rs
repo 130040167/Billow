@@ -374,8 +374,7 @@ fn spawn_kernel(launch: &Launch, output: &File) -> io::Result<std::process::Chil
             command.arg("--tun");
         }
     } else {
-        command.arg("-d").arg(&launch.home);
-        command.arg("-f").arg(&launch.config);
+        crate::engine::add_mihomo_args(&mut command, &launch.home, &launch.config);
     }
     let mut child = command
         .stdin(Stdio::null())

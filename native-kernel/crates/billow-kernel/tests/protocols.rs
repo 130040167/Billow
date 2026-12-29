@@ -24,7 +24,7 @@ use billow_kernel::keys::trojan_password_key;
 use billow_kernel::outbound::shadowsocks::SsDatagram;
 use billow_kernel::outbound::vless::parse_header as vless_parse;
 use billow_kernel::{load_config, ConfigError, Kernel, Limits};
-use common::{free_port, http_connect, socks5_connect};
+use common::{free_port, http_connect, socks5_connect, udp_associate, udp_exchange};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -365,7 +365,10 @@ fn start_kernel(
             Ok((kernel, _)) => return Ok((kernel, yaml)),
             Err(billow_kernel::StartError::Bind { addr, source })
                 if addr.port() == port
-                    && source.kind() == io::ErrorKind::AddrInUse
+                    // A Windows exclusive socket can claim the temporary
+                    // port between dropping the reservation and startup.
+                    && (source.kind() == io::ErrorKind::AddrInUse
+                        || cfg!(windows) && source.kind() == io::ErrorKind::PermissionDenied)
                     && attempt < 3 => {}
             Err(error) => return Err((error, yaml)),
         }
@@ -1748,7 +1751,7 @@ async fn socks5_outbound_wrong_password_fails_without_reaching_the_target() {
     assert!(err.to_string().contains("socks reply"), "{err}");
     assert_eq!(received.load(Ordering::Relaxed), 0);
     assert_eq!(forwarded_count(&log), 0);
-    assert!(kernel.stats().failed >= 1);
+    wait_for_counters(&kernel, |stats| stats.failed >= 1 && stats.active == 0).await;
     kernel.stop().unwrap();
 }
 
@@ -2551,6 +2554,8 @@ async fn protocol_mismatch_reports_a_failed_session() {
     assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
     assert_eq!(served.load(Ordering::Relaxed), 1);
     assert_eq!(received.load(Ordering::Relaxed), 0);
+    // The peer can read the 502 before the session task records its outcome.
+    wait_for_counters(&kernel, |stats| stats.active == 0 && stats.failed == 1).await;
     assert_eq!(kernel.stats().failed, 1);
     kernel.stop().unwrap();
 }
@@ -3142,29 +3147,6 @@ async fn udp_echo() -> (u16, Arc<AtomicU64>) {
     (port, received)
 }
 
-/// Open a SOCKS5 UDP association through the kernel; the control connection
-/// must stay alive for the association to work.
-fn udp_associate(proxy: SocketAddr) -> (std::net::TcpStream, std::net::SocketAddr) {
-    use std::io::{Read as _, Write as _};
-    let mut control =
-        std::net::TcpStream::connect_timeout(&proxy, Duration::from_secs(5)).expect("control");
-    control
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    control.write_all(&[0x05, 0x01, 0x00]).unwrap();
-    let mut selection = [0u8; 2];
-    control.read_exact(&mut selection).unwrap();
-    control
-        .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        .unwrap();
-    let mut reply = [0u8; 10];
-    control.read_exact(&mut reply).unwrap();
-    assert_eq!(reply[1], 0, "UDP associate refused: {reply:02x?}");
-    let ip = std::net::Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]);
-    let port = u16::from_be_bytes([reply[8], reply[9]]);
-    (control, std::net::SocketAddr::from((ip, port)))
-}
-
 /// Send one SOCKS5 UDP datagram and return the reply payload (without header).
 fn udp_roundtrip(
     relay: std::net::SocketAddr,
@@ -3176,30 +3158,131 @@ fn udp_roundtrip(
     udp_exchange(&socket, relay, target, payload, wait)
 }
 
-/// One datagram exchange on an existing client socket: the association pins the
-/// first source address it sees (RFC 1928), so a client that sends twice must
-/// reuse its socket.
-fn udp_exchange(
-    socket: &std::net::UdpSocket,
-    relay: std::net::SocketAddr,
-    target: std::net::SocketAddr,
-    payload: &[u8],
-    wait: Duration,
-) -> Option<Vec<u8>> {
-    let mut packet = vec![0u8, 0u8, 0u8, 0x01];
-    match target.ip() {
-        std::net::IpAddr::V4(v4) => packet.extend_from_slice(&v4.octets()),
-        _ => return None,
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "local timing benchmark for SOCKS5 UDP relay setup"]
+async fn benchmark_udp_association_burst() {
+    use std::io::Write as _;
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    use std::time::Instant;
+
+    billow_kernel::install_line_logger(tracing::Level::WARN, billow_kernel::LogBus::new(), true);
+    let (echo, _) = udp_echo().await;
+    let target = SocketAddr::from(([127, 0, 0, 1], echo));
+    let yaml = format!("mixed-port: {}\nfind-process-mode: off\nrules: ['MATCH,DIRECT']\n", free_port());
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits()).unwrap();
+    let proxy = kernel.listen_addr();
+    let (_control, active) = udp_associate(proxy);
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let timeout = Duration::from_secs(5);
+    let exchange = |socket: &std::net::UdpSocket, relay, id: u32| {
+        let payload = id.to_be_bytes();
+        let reply = udp_exchange(socket, relay, target, &payload, timeout);
+        assert_eq!(reply.as_deref(), Some(payload.as_slice()));
+    };
+    exchange(&probe, active, 0);
+    for round in 1..=6 {
+        let mut controls: Vec<_> = (0..192).map(|_| common::udp_control(proxy)).collect();
+        let (stop, finished) = channel::<()>();
+        let (ready, started) = channel::<()>();
+        let (elapsed, relays, (samples, worst)) = std::thread::scope(|scope| {
+            let probe = &probe;
+            let monitor = scope.spawn(move || {
+                let mut worst = Duration::ZERO;
+                let mut samples = 0;
+                ready.send(()).unwrap();
+                loop {
+                    samples += 1;
+                    let start = Instant::now();
+                    exchange(probe, active, samples);
+                    worst = worst.max(start.elapsed());
+                    if finished.recv_timeout(Duration::from_millis(1)) != Err(RecvTimeoutError::Timeout) {
+                        return (samples, worst);
+                    }
+                }
+            });
+            started.recv().unwrap();
+            let start = Instant::now();
+            for control in &mut controls {
+                control.write_all(&common::UDP_ASSOCIATE).unwrap();
+            }
+            let relays: Vec<_> = controls.iter_mut().map(common::read_udp_relay).collect();
+            let elapsed = start.elapsed();
+            drop(stop);
+            (elapsed, relays, monitor.join().unwrap())
+        });
+        assert_eq!(relays.iter().collect::<std::collections::HashSet<_>>().len(), controls.len());
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for (id, relay) in relays.into_iter().enumerate() {
+            exchange(&client, relay, id as u32);
+        }
+        println!("round={round} associations={} setup={elapsed:?} probes={samples} worst={worst:?}", controls.len());
+        drop(controls);
+        wait_for_counters(&kernel, |stats| stats.active == 1).await;
     }
-    packet.extend_from_slice(&target.port().to_be_bytes());
-    packet.extend_from_slice(payload);
-    socket.send_to(&packet, relay).ok()?;
-    socket.set_read_timeout(Some(wait)).ok()?;
-    let mut buffer = [0u8; 65535];
-    let (read, _) = socket.recv_from(&mut buffer).ok()?;
-    assert!(read >= 10, "reply too short: {read}");
-    assert_eq!(buffer[3], 0x01, "reply header: {:02x?}", &buffer[..read]);
-    Some(buffer[10..read].to_vec())
+    kernel.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_udp_accepts_a_burst_while_one_client_waits_for_a_proxy() {
+    udp_burst_during_proxy_setup(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smart_udp_accepts_a_burst_without_stalling_another_destination() {
+    udp_burst_during_proxy_setup(true).await;
+}
+
+async fn udp_burst_during_proxy_setup(smart: bool) {
+    let (control, proxy) = spawn_tcp().await;
+    let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (direct, _) = udp_echo().await;
+    let mixed = free_port();
+    let group = if smart { "smart" } else { "select" };
+    let yaml = format!(
+        "mixed-port: {mixed}\nproxies:\n  - {{name: hop, type: socks5, server: 127.0.0.1, port: {}, udp: true}}\n\
+         proxy-groups: [{{name: Pick, type: {group}, proxies: [hop]}}]\n\
+         rules: ['DST-PORT,{direct},DIRECT','MATCH,Pick']\n", proxy.port()
+    );
+    let limits = Limits { dial_timeout: Duration::from_secs(8), ..limits() };
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits).unwrap();
+    let local = |port| SocketAddr::from(([127, 0, 0, 1], port));
+    let client = std::net::UdpSocket::bind(local(0)).unwrap();
+    let mut wire = [0, 0, 0, 1, 127, 0, 0, 1, 0, 42, 0];
+    // The TCP listener is bound but the proxy has not answered its greeting.
+    // A second client must still be served before we release the first one.
+    for seq in 0..64 {
+        wire[10] = seq;
+        client.send_to(&wire, local(mixed)).unwrap();
+    }
+    assert_eq!(
+        udp_roundtrip(local(mixed), local(direct), b"ready", Duration::from_secs(2)),
+        Some(b"ready".to_vec()),
+    );
+    if smart {
+        // The destination-specific worker is waiting for the proxy. A reply
+        // here proves the parent has already consumed all 64 earlier sends.
+        assert_eq!(
+            udp_exchange(&client, local(mixed), local(direct), b"next", Duration::from_secs(2)),
+            Some(b"next".to_vec()),
+        );
+    }
+    let calls = Log::default();
+    serve_udp_peer_control(control, relay.local_addr().unwrap(), calls.clone());
+    let mut seen = [false; 64];
+    let mut buf = [0u8; 64];
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for _ in 0..seen.len() {
+            let (len, _) = relay.recv_from(&mut buf).await.unwrap();
+            assert_eq!(len, wire.len());
+            assert_eq!(&buf[..10], &wire[..10]);
+            let seq = buf[10] as usize;
+            assert!(!seen[seq], "duplicate packet {seq}");
+            seen[seq] = true;
+        }
+    }).await.unwrap_or_else(|_| panic!("received only {} of 64 queued packets", seen.iter().filter(|&&v| v).count()));
+    assert!(wait_detail_prefix(&calls, "udp-associate").await);
+    assert_eq!(forwarded_count(&calls), 1);
+    kernel.stop().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3287,9 +3370,7 @@ async fn wildcard_listeners_forward_both_loopback_families() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn occupied_udp_port_rejects_listener_change_without_losing_the_active_route() {
     let port = free_port();
-    let reserved = common::bind_loopback();
-    let other = reserved.local_addr().unwrap();
-    let _occupied = std::net::UdpSocket::bind(other).unwrap();
+    let (reserved, _occupied, other) = common::bind_tcp_udp();
     let (target_port, _) = udp_echo().await;
     let target = SocketAddr::from(([127, 0, 0, 1], target_port));
     let yaml = format!("socks-port: {port}\nrules: ['MATCH,DIRECT']\n");
@@ -3652,15 +3733,338 @@ async fn udp_connections_json(kernel: &Kernel) -> serde_json::Value {
 }
 
 async fn udp_connections_json_at(controller: SocketAddr) -> serde_json::Value {
+    udp_control(controller, "GET", "/connections").await
+}
+
+async fn udp_control(controller: SocketAddr, method: &str, path: &str) -> serde_json::Value {
     let mut control = TcpStream::connect(controller).await.unwrap();
     control
-        .write_all(b"GET /connections HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(format!("{method} {path} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes())
         .await
         .unwrap();
     let mut response = Vec::new();
     control.read_to_end(&mut response).await.unwrap();
+    if method == "DELETE" {
+        assert!(response.starts_with(b"HTTP/1.1 204"), "{}", String::from_utf8_lossy(&response));
+        return serde_json::Value::Null;
+    }
     let body = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
     serde_json::from_slice(&response[body..]).unwrap()
+}
+
+async fn wait_for_udp_rows(api: SocketAddr, count: usize) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let rows = udp_connections_json_at(api).await;
+            if rows["connections"].as_array().map_or(0, Vec::len) == count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("UDP connection count did not settle");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_udp_interleaved_ipv4_and_ipv6_keep_both_reply_sockets() {
+    use billow_kernel::outbound::udp::{address_header, parse_datagram};
+    use tokio::net::UdpSocket;
+
+    let Ok(v6) = UdpSocket::bind("[::1]:0").await else { return };
+    let v4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let yaml = format!(
+        "mixed-port: {}\nexternal-controller: 127.0.0.1:0\nipv6: true\nfind-process-mode: off\nrules: ['MATCH,DIRECT']\n",
+        free_port(),
+    );
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits()).unwrap();
+    let (_control, relay) = udp_associate(kernel.listen_addr());
+    let mut sent = Vec::new();
+    let mut buffer = [0; 128];
+    for (sink, marker) in [(&v4, 4), (&v6, 6)] {
+        let addr = sink.local_addr().unwrap();
+        let target = billow_kernel::outbound::Target { host: addr.ip().to_string(), port: addr.port() };
+        let mut packet = vec![0; 3];
+        packet.extend(address_header(&target));
+        packet.push(marker);
+        client.send_to(&packet, relay).await.unwrap();
+        let (len, peer) = tokio::time::timeout(Duration::from_secs(2), sink.recv_from(&mut buffer))
+            .await.expect("both families must receive the request").unwrap();
+        assert_eq!(&buffer[..len], &[marker]);
+        sent.push((sink, peer, target, marker));
+    }
+    // Hold the first reply until the second socket has been opened.
+    for (sink, peer, target, marker) in sent.into_iter().rev() {
+        sink.send_to(&[marker], peer).await.unwrap();
+        let (len, from) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buffer))
+            .await.expect("a different address family discarded an in-flight reply").unwrap();
+        assert_eq!(from, relay);
+        let response = parse_datagram(&buffer[..len]).unwrap();
+        assert_eq!(response.target, target);
+        assert_eq!(&buffer[response.offset..len], &[marker]);
+    }
+    wait_for_udp_rows(kernel.controller_addrs().0.unwrap(), 2).await;
+    kernel.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_udp_downloads_keep_a_relay_alive_only_for_known_peers() {
+    use tokio::net::UdpSocket;
+    let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let yaml = format!("mixed-port: {}\nfind-process-mode: off\nrules: ['MATCH,DIRECT']\n", free_port());
+    let idle = Duration::from_millis(800);
+    let limits = Limits { udp_idle_timeout: idle, ..limits() };
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits).unwrap();
+    let (control, relay) = udp_associate(kernel.listen_addr());
+    control.set_nonblocking(true).unwrap();
+    let mut control = TcpStream::from_std(control).unwrap();
+    let mut buf = [0; 32];
+    let mut upstream = None;
+    for sink in [&a, &b] {
+        let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1];
+        packet.extend(sink.local_addr().unwrap().port().to_be_bytes());
+        packet.push(1);
+        client.send_to(&packet, relay).await.unwrap();
+        let (_, addr) = tokio::time::timeout(idle, sink.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(*upstream.get_or_insert(addr), addr);
+    }
+    // The first destination continues streaming after the last client write
+    // went to another destination on this socket.
+    let upstream = upstream.unwrap();
+    for marker in 1..=6 {
+        tokio::time::sleep(idle / 4).await;
+        a.send_to(&[marker], upstream).await.unwrap();
+        let (len, from) = tokio::time::timeout(idle, client.recv_from(&mut buf))
+            .await.expect("active downloads must not hit the idle deadline").unwrap();
+        assert_eq!(from, relay);
+        assert_eq!(&buf[10..len], &[marker]);
+    }
+    // An unrelated source port must not keep the association alive.
+    let stray = async {
+        loop {
+            let _ = other.send_to(b"stray", upstream).await;
+            tokio::time::sleep(idle / 4).await;
+        }
+    };
+    tokio::select! {
+        _ = stray => unreachable!(),
+        result = tokio::time::timeout(idle * 2, control.read(&mut buf)) => {
+            assert_eq!(result.expect("unrelated packets extended the deadline").unwrap(), 0);
+        }
+    }
+    kernel.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_udp_mixed_port_close_releases_the_listener_slot() {
+    verify_mixed_udp_slot("select", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smart_udp_mixed_port_close_releases_the_listener_slot() {
+    verify_mixed_udp_slot("smart", false).await;
+    verify_mixed_udp_slot("smart", true).await;
+}
+
+async fn verify_mixed_udp_slot(kind: &str, use_direct: bool) {
+    let (first, _) = udp_echo().await;
+    let (second, _) = udp_echo().await;
+    let mixed = free_port();
+    let yaml = format!(
+        "mixed-port: {mixed}\nexternal-controller: 127.0.0.1:0\nfind-process-mode: off\n\
+         proxy-groups: [{{name: Local, type: {kind}, proxies: [DIRECT]}}]\n\
+         rules: ['DST-PORT,{first},Local', 'MATCH,DIRECT']\n",
+    );
+    let limits = Limits { max_sessions: 1, ..limits() };
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits).unwrap();
+    let api = kernel.controller_addrs().0.unwrap();
+    let a = common::bind_loopback_udp();
+    let b = common::bind_loopback_udp();
+    let exchange = |client, port, data: &[u8]| {
+        let target = SocketAddr::from(([127, 0, 0, 1], port));
+        udp_exchange(client, kernel.listen_addr(), target, data, Duration::from_secs(1))
+    };
+    assert_eq!(exchange(&a, first, b"abc").as_deref(), Some(&b"abc"[..]));
+    if use_direct {
+        assert_eq!(exchange(&a, second, b"de").as_deref(), Some(&b"de"[..]));
+    }
+    let split = kind == "smart" && use_direct;
+    wait_for_udp_rows(api, if split { 2 } else { 1 }).await;
+    let row = explicit_udp_connection_for(&kernel, a.local_addr().unwrap(), Some(first)).await;
+    assert_eq!(row["chains"], serde_json::json!(["DIRECT", "Local"]));
+    assert_eq!(row["rule"], "DstPort");
+    assert_eq!(row["metadata"]["inboundName"], "DEFAULT-SOCKS");
+    assert_eq!(row["metadata"]["inboundPort"], mixed.to_string());
+    let bytes = if use_direct && !split { 5 } else { 3 };
+    assert_eq!(row["upload"], bytes);
+    assert_eq!(row["download"], bytes);
+    if split {
+        let client = a.local_addr().unwrap();
+        let direct = explicit_udp_connection_for(&kernel, client, Some(second)).await;
+        let path = format!("/connections/{}", row["id"].as_str().unwrap());
+        udp_control(api, "DELETE", &path).await;
+        wait_for_udp_rows(api, 1).await;
+        assert_eq!(exchange(&a, second, b"live").as_deref(), Some(&b"live"[..]));
+        assert_eq!(exchange(&a, first, b"again").as_deref(), Some(&b"again"[..]));
+        wait_for_udp_rows(api, 2).await;
+        assert_eq!(explicit_udp_connection_for(&kernel, client, Some(second)).await["id"], direct["id"]);
+        assert_ne!(explicit_udp_connection_for(&kernel, client, Some(first)).await["id"], row["id"]);
+    }
+    if use_direct {
+        udp_control(api, "DELETE", "/connections").await;
+    } else {
+        let path = format!("/connections/{}", row["id"].as_str().unwrap());
+        udp_control(api, "DELETE", &path).await;
+    }
+    wait_for_udp_rows(api, 0).await;
+    // The first client's UDP socket is still open. A controller close
+    // must free the slot without waiting out its 60-second idle timeout.
+    assert_eq!(exchange(&b, second, b"new").as_deref(), Some(&b"new"[..]));
+    let new = explicit_udp_connection_for(&kernel, b.local_addr().unwrap(), Some(second)).await;
+    assert_ne!(new["id"], row["id"]);
+    assert_eq!(new["chains"], serde_json::json!(["DIRECT"]));
+    kernel.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smart_udp_reuses_the_last_slot_on_the_first_packet_after_a_reset() {
+    let (first, _) = udp_echo().await;
+    let (other, _) = udp_echo().await;
+    let yaml = format!(
+        "mixed-port: {}\nfind-process-mode: off\n\
+         proxy-groups: [{{name: Local, type: smart, proxies: [DIRECT]}}]\n\
+         rules: ['MATCH,Local']\n",
+        free_port(),
+    );
+    let limits = Limits { max_sessions: 1, ..limits() };
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits).unwrap();
+    let client = common::bind_loopback_udp();
+    for (seq, port) in [first, first, other, other, first].into_iter().enumerate() {
+        if seq > 0 {
+            kernel.groups().reset_smart_history();
+        }
+        let target = SocketAddr::from(([127, 0, 0, 1], port));
+        let data = [seq as u8];
+        let answer = udp_exchange(&client, kernel.listen_addr(), target, &data, Duration::from_secs(2));
+        assert_eq!(answer.as_deref(), Some(data.as_slice()), "first packet {seq}");
+    }
+    kernel.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smart_udp_provider_refresh_only_releases_replaced_destinations() {
+    let dir = scratch("smart-udp-replacement");
+    let (a, a_log) = socks5_udp_peer().await;
+    let (b, b_log) = socks5_udp_peer().await;
+    let (first, _) = udp_echo().await;
+    let (second, _) = udp_echo().await;
+    let publish = |port| {
+        let nodes = format!(
+            "proxies: [{{name: edge, type: socks5, server: 127.0.0.1, port: {port}, udp: true}}]\n"
+        );
+        std::fs::write(dir.join("nodes.yaml"), nodes).unwrap();
+    };
+    publish(a);
+    let yaml = format!(
+        "mixed-port: {}\nfind-process-mode: off\nexternal-controller: 127.0.0.1:0\n\
+         proxy-providers: {{nodes: {{type: file, path: nodes.yaml}}}}\n\
+         proxy-groups: [{{name: Local, type: smart, use: [nodes]}}]\n\
+         rules: ['MATCH,Local']\n",
+        free_port(),
+    );
+    let limits = Limits { max_sessions: 1, ..limits() };
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, Some(dir.clone()), limits).unwrap();
+    let client = common::bind_loopback_udp();
+    let source = client.local_addr().unwrap();
+    let send = |port, data: &[u8]| {
+        let target = SocketAddr::from(([127, 0, 0, 1], port));
+        let reply = udp_exchange(&client, kernel.listen_addr(), target, data, Duration::from_secs(2));
+        assert_eq!(reply.as_deref(), Some(data));
+    };
+    send(first, b"start");
+    let old = explicit_udp_connection(&kernel, source).await;
+    kernel.update_proxy_provider("nodes").unwrap();
+    send(first, b"unchanged");
+    assert_eq!(explicit_udp_connection(&kernel, source).await["id"], old["id"]);
+    publish(b);
+    kernel.update_proxy_provider("nodes").unwrap();
+    // The old destination receives no more traffic. Its stale slot must be
+    // available to another target even before the idle timer fires.
+    send(second, b"replacement");
+    let new = explicit_udp_connection_for(&kernel, source, Some(second)).await;
+    assert_ne!(new["id"], old["id"]);
+    let count = |log: &Log| detail(log).iter().filter(|s| s.starts_with("udp-target=")).count();
+    assert_eq!((count(&a_log), count(&b_log)), (2, 1));
+    kernel.stop().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_udp_transports_are_visible_accounted_and_independently_closeable() {
+    let (direct, _) = udp_echo().await;
+    let (proxied, _) = udp_echo().await;
+    let (hop, log) = socks5_udp_peer().await;
+    let yaml = format!(
+        "mixed-port: {}\nexternal-controller: 127.0.0.1:0\nfind-process-mode: off\n\
+         proxies: [{{name: relay, type: socks5, server: 127.0.0.1, port: {hop}, udp: true}}]\n\
+         proxy-groups: [{{name: Pick, type: select, proxies: [relay]}}]\n\
+         rules: ['DST-PORT,{proxied},Pick','MATCH,DIRECT']\n",
+        free_port(),
+    );
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits()).unwrap();
+    let api = kernel.controller_addrs().0.unwrap();
+    let (control, relay) = udp_associate(kernel.listen_addr());
+    let client = common::bind_loopback_udp();
+    let src = client.local_addr().unwrap();
+    let send = |port, payload: &[u8]| {
+        let target = SocketAddr::from(([127, 0, 0, 1], port));
+        let reply = udp_exchange(&client, relay, target, payload, Duration::from_secs(3));
+        assert_eq!(reply.as_deref(), Some(payload));
+    };
+    send(direct, b"abc");
+    send(proxied, b"1234");
+    send(proxied, b"xyz");
+    wait_for_udp_rows(api, 2).await;
+    let first = explicit_udp_connection_for(&kernel, src, Some(direct)).await;
+    let via = explicit_udp_connection_for(&kernel, src, Some(proxied)).await;
+    assert_eq!(first["chains"], serde_json::json!(["DIRECT"]));
+    assert_eq!(first["upload"], 3);
+    assert_eq!(first["download"], 3);
+    assert_eq!(via["chains"], serde_json::json!(["relay", "Pick"]));
+    assert_eq!(via["rule"], "DstPort");
+    assert_eq!(via["metadata"]["network"], "udp");
+    assert_eq!(via["metadata"]["type"], "Socks5");
+    assert_eq!(via["metadata"]["inboundPort"], kernel.listen_addr().port().to_string());
+    assert_eq!(via["upload"], 7);
+    assert_eq!(via["download"], 7);
+    let path = format!("/connections/{}", via["id"].as_str().unwrap());
+    udp_control(api, "DELETE", &path).await;
+    wait_for_udp_rows(api, 1).await;
+    send(direct, b"z");
+    send(proxied, b"again");
+    assert_eq!(explicit_udp_connection_for(&kernel, src, Some(direct)).await["id"], first["id"]);
+    assert_ne!(explicit_udp_connection_for(&kernel, src, Some(proxied)).await["id"], via["id"]);
+    udp_control(api, "DELETE", "/connections").await;
+    wait_for_udp_rows(api, 0).await;
+    send(proxied, b"!");
+    drop(control);
+    wait_for_udp_rows(api, 0).await;
+    let opened = detail(&log).iter().filter(|event| *event == "udp-associate").count();
+    assert_eq!(opened, 3, "controller closes must also drop the upstream socket");
+    let history = udp_control(api, "GET", "/connections?traffic=true&byChain=true&independent=true").await;
+    assert_eq!(history["unattributed"], serde_json::json!({"upload": 0, "download": 0}));
+    let rows = history["connections"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (node, bytes) in [("DIRECT", 4), ("relay", 13)] {
+        let row = rows.iter().find(|row| row["chains"][0] == node).unwrap();
+        assert_eq!(row["upload"], bytes);
+        assert_eq!(row["download"], bytes);
+    }
+    assert_eq!(history["uploadTotal"], 17);
+    assert_eq!(history["downloadTotal"], 17);
+    kernel.stop().unwrap();
 }
 
 /// The two providers deliberately publish the same member name. Observe the
@@ -3757,6 +4161,28 @@ rules: ['MATCH,Daily']
     })
     .await
     .expect("two silence windows change new traffic only");
+    kernel.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn socks5_routes_a_greased_quic_initial_without_a_retransmission() {
+    let (port, received) = udp_echo().await;
+    let yaml = format!(
+        "mixed-port: {}\nhosts: {{quic.example: 127.0.0.1}}\n\
+         sniffer: {{enable: true, sniff: {{QUIC: {{ports: [{port}], override-destination: true}}}}}}\n\
+         rules: ['DOMAIN,quic.example,DIRECT', 'MATCH,REJECT']\n",
+        free_port()
+    );
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits()).unwrap();
+    let (_control, relay) = udp_associate(kernel.listen_addr());
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let target = SocketAddr::from(([127, 0, 0, 2], port));
+    // Synthetic ClientHello for quic.example with the public RFC 9001 A.1
+    // test keys, a token and the QUIC bit cleared before packet protection.
+    let initial = hex::decode(include_str!("common/quic-greased-initial.hex").trim()).unwrap();
+    let reply = udp_exchange(&client, relay, target, &initial, Duration::from_secs(2));
+    assert_eq!(reply.as_deref(), Some(initial.as_slice()));
+    assert_eq!(received.load(Ordering::Relaxed), initial.len() as u64);
     kernel.stop().unwrap();
 }
 
@@ -3913,7 +4339,9 @@ rules: ['MATCH,REJECT']
             tokio::select! { () = session => {}, () = pump => unreachable!() }
         })
         .await
-        .expect("QUIC handshake and application datagram over SOCKS5");
+        .unwrap_or_else(|_| {
+            panic!("QUIC handshake or datagram timed out over SOCKS5 at {listener}, {global:?} via {leaf}")
+        });
         let row = explicit_udp_connection(&kernel, socks.local_addr().unwrap()).await;
         assert_eq!(row["chains"][0], leaf);
         if let Some(group) = group {
@@ -4519,14 +4947,23 @@ async fn smart_udp_completed_reply_survives_idle_transport_close() {
     let (peer, connections) = one_frame_trojan_udp_peer().await;
     let (port, direct_bytes) = udp_echo().await;
     let target = SocketAddr::from(([127, 0, 0, 1], port));
+    // This peer speaks one UDP frame, not the group's startup HTTP probe.
+    // An unprobed provider keeps both candidates eligible in fixture order.
     let yaml = format!(
-        "mixed-port: {}\nexternal-controller: 127.0.0.1:0\nproxies: [{{name: primary, type: trojan, server: 127.0.0.1, port: {}, password: pw, sni: localhost, skip-cert-verify: true, udp: true}}]\nproxy-groups: [{{name: smart, type: smart, proxies: [primary, DIRECT]}}]\nrules: ['MATCH,smart']\n",
+        concat!(
+            "mixed-port: {}\nexternal-controller: 127.0.0.1:0\n",
+            "proxy-providers:\n  peers:\n    type: inline\n    payload:\n",
+            "      - {{name: primary, type: trojan, server: 127.0.0.1, port: {}, password: pw, sni: localhost, skip-cert-verify: true, udp: true}}\n",
+            "      - {{name: backup, type: direct}}\n",
+            "proxy-groups: [{{name: smart, type: smart, use: [peers]}}]\nrules: ['MATCH,smart']\n",
+        ),
         free_port(), peer.port(),
     );
     let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, limits()).unwrap();
     let (_control, relay) = udp_associate(kernel.listen_addr());
     let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     assert_eq!(udp_exchange(&client, relay, target, b"one", Duration::from_secs(3)).unwrap(), b"one");
+    assert_eq!(connections.load(Ordering::Relaxed), 1);
     // The upstream closes its packet stream after echoing the payload. The
     // client-side association remains open and can reconnect on the same leaf.
     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -5782,14 +6219,20 @@ async fn ssh_outbound_basic_options_use_the_shared_dialer() {
     );
     kernel.stop().unwrap();
 
-    // A name that cannot be bound must fail while the local socket is created,
-    // before any SSH bytes: that is only true when the shared dialer owns it.
+    // Linux skips interface binding and routing marks for TCP loopback, so
+    // use an incompatible address family there to exercise the shared dialer.
+    // In either case it must refuse the socket before any SSH bytes.
+    let invalid_option = if cfg!(target_os = "linux") {
+        "ip-version: ipv6"
+    } else {
+        "interface-name: billow-no-such-interface"
+    };
     let (bad_port, bad_log, _bad_key, _) = ssh_peer("tester", "secret", None).await;
-    let dir = scratch("ssh-basic-bad-interface");
+    let dir = scratch("ssh-basic-bad-option");
     let (mut kernel, _) = start_kernel(
         &dir,
         &format!(
-            "  - {{name: sp, type: ssh, server: 127.0.0.1, port: {bad_port}, username: tester, password: secret, interface-name: billow-no-such-interface}}\n"
+            "  - {{name: sp, type: ssh, server: 127.0.0.1, port: {bad_port}, username: tester, password: secret, {invalid_option}}}\n"
         ),
         "sp",
         limits(),
@@ -5798,7 +6241,7 @@ async fn ssh_outbound_basic_options_use_the_shared_dialer() {
     let error = roundtrip(kernel.listen_addr(), "127.0.0.1", target_port, b"ssh-basic").await;
     assert!(
         error.is_err(),
-        "an unbindable interface must fail the dial: {error:?}"
+        "{invalid_option} must fail the dial: {error:?}"
     );
     let details = detail(&bad_log);
     assert!(
@@ -6622,15 +7065,73 @@ async fn socks5_udp_association_reaches_the_peer_relay() {
         .unwrap_or_else(|(e, _)| panic!("kernel start: {e}"));
     let (control, relay) = udp_associate(kernel.listen_addr());
     let target: SocketAddr = format!("127.0.0.1:{echo_port}").parse().unwrap();
-    let reply = udp_roundtrip(relay, target, b"socks5-udp", Duration::from_secs(3))
-        .expect("a datagram must be relayed through the SOCKS5 server");
-    assert_eq!(reply, b"socks5-udp");
+    let socket = common::bind_loopback_udp();
+    let large: Vec<_> = (0..60_000).map(|n| n as u8).collect();
+    // Keep one association. A short or empty reply after a large datagram
+    // must never include stale bytes from the previous read.
+    for payload in [b"socks5-udp".as_slice(), &large, b"", b"last"] {
+        let reply = udp_exchange(&socket, relay, target, payload, Duration::from_secs(3))
+            .expect("a datagram must be relayed through the SOCKS5 server");
+        assert_eq!(reply.len(), payload.len());
+        assert_eq!(reply, payload);
+    }
     let details = detail(&log);
     assert!(
         details.iter().any(|line| line.starts_with(&format!("udp-target=127.0.0.1:{echo_port}"))),
         "{details:?}"
     );
     drop(control);
+    kernel.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trusttunnel_udp_reopens_after_a_clean_end_of_stream() {
+    let (listener, address) = spawn_tcp().await;
+    let acceptor = tls_acceptor(&require_cert("trusttunnel-udp-eof"));
+    let port = address.port();
+    let proxies = format!(
+        "  - {{name: p, type: trusttunnel, server: 127.0.0.1, port: {port}, username: user, password: pass, skip-cert-verify: true, udp: true}}\n"
+    );
+    let (mut kernel, _) = start_kernel(&scratch("trusttunnel-udp-eof"), &proxies, "p", limits())
+        .unwrap_or_else(|(err, _)| panic!("kernel start: {err}"));
+    let (_control, relay) = udp_associate(kernel.listen_addr());
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.connect(relay).await.unwrap();
+
+    // End just the response body after each datagram. The client must
+    // retire the stream before the next send, even while SOCKS stays open.
+    for tag in [1, 2] {
+        let wire = [0, 0, 0, 1, 127, 0, 0, 1, 0, 53, tag];
+        client.send(&wire).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(stream).await.unwrap();
+            let mut h2 = h2::server::handshake(tls).await.unwrap();
+            let (request, mut respond) = h2.accept().await.unwrap().unwrap();
+            assert_eq!(request.method(), http::Method::CONNECT);
+            let driver = tokio::spawn(async move { h2.accept().await });
+            let mut body = request.into_body();
+            let mut send = respond.send_response(http::Response::new(()), false).unwrap();
+            let mut frame = Vec::new();
+            while frame.len() < 4 || frame.len() < 4 + u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize {
+                frame.extend_from_slice(&body.data().await.unwrap().unwrap());
+            }
+            assert_eq!(frame.last(), Some(&tag));
+            let mut reply = 37u32.to_be_bytes().to_vec();
+            reply.extend_from_slice(&frame[22..40]);
+            reply.extend_from_slice(&[0; 18]);
+            reply.push(tag);
+            send.send_data(reply.into(), true).unwrap();
+
+            let mut packet = [0; 32];
+            let n = client.recv(&mut packet).await.unwrap();
+            assert_eq!(&packet[..n], &wire);
+            // A leaked reader repeatedly polling EOF never drops the h2
+            // driver, so the peer would wait here until idle expiry.
+            let closed = driver.await.unwrap();
+            assert!(!matches!(closed, Some(Ok(_))));
+        }).await.expect("clean EOF should close the upstream and allow another datagram");
+    }
     kernel.stop().unwrap();
 }
 
@@ -6752,9 +7253,12 @@ async fn anytls_chain_reuses_one_carrier_for_tcp_and_uot_only_on_the_same_route(
     let destination = anytls::write_destination(&target);
     let magic = anytls::write_destination(&Target { host: anytls::UOT_MAGIC.into(), port: 0 });
     let reply_port = 5353u16;
+    let flushed = Arc::new(tokio::sync::Notify::new());
+    let close_carrier = flushed.clone();
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let acceptor = acceptor.clone();
+            let close_carrier = close_carrier.clone();
             let (count, destination, magic) = (count.clone(), destination.clone(), magic.clone());
             tokio::spawn(async move {
                 let mut carrier = acceptor.accept(tcp).await.unwrap();
@@ -6781,7 +7285,12 @@ async fn anytls_chain_reuses_one_carrier_for_tcp_and_uot_only_on_the_same_route(
                             assert_eq!(bytes[0], 0);
                             assert_eq!(&bytes[1..], destination);
                         }
-                        2 if bytes == b"close-carrier" => return,
+                        2 if bytes == b"close-carrier" => {
+                            // The data and the flush acknowledgement are separate
+                            // writer commands. Simulate loss after both complete.
+                            close_carrier.notified().await;
+                            return;
+                        }
                         2 => {
                             if uot_stream {
                                 assert_eq!(bytes, b"\x02\x0cexample.test\x01\xbb\x00\x03uot");
@@ -6859,6 +7368,7 @@ async fn anytls_chain_reuses_one_carrier_for_tcp_and_uot_only_on_the_same_route(
         assert_eq!(lost.setup, DialSetup::Reused);
         lost.stream.write_all(b"close-carrier").await.unwrap();
         lost.stream.flush().await.unwrap();
+        flushed.notify_one();
         assert!(lost.stream.read_u8().await.is_err());
         drop(lost);
         echo(&[exit, a], &target, &tls, DialSetup::Unknown).await;

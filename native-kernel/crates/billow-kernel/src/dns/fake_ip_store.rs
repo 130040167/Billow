@@ -39,9 +39,8 @@ impl Store {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let lock = private_options()
+        let lock = private_writer_options()
             .read(true)
-            .write(true)
             .create(true)
             .truncate(false)
             .open(path.with_extension("lock"))?;
@@ -142,8 +141,7 @@ impl Store {
                 .ok_or_else(|| io::Error::other("Fake-IP checkpoint required"))?;
             // Only replace the old journal after the new snapshot was
             // published. An older journal cannot match its ID.
-            let mut file = private_options()
-                .write(true)
+            let mut file = private_writer_options()
                 .create(true)
                 .truncate(true)
                 .open(self.path.with_extension("journal"))?;
@@ -193,7 +191,7 @@ fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
 fn write_snapshot(path: &Path, state: &SavedFakeIp) -> io::Result<()> {
     let temp = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
     let result = (|| {
-        let file = private_options().create_new(true).write(true).open(&temp)?;
+        let file = private_writer_options().create_new(true).open(&temp)?;
         let mut output = BufWriter::new(file);
         serde_json::to_writer(&mut output, state)?;
         output.flush()?;
@@ -207,8 +205,9 @@ fn write_snapshot(path: &Path, state: &SavedFakeIp) -> io::Result<()> {
     result
 }
 
-fn private_options() -> OpenOptions {
+fn private_writer_options() -> OpenOptions {
     let mut options = OpenOptions::new();
+    options.write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

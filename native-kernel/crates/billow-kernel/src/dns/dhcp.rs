@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(windows))]
 use std::io;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::net::SocketAddrV4;

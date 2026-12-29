@@ -697,6 +697,12 @@ pub struct VmessPacketReader {
 }
 
 impl VmessPacketReader {
+    /// Hand the decoded record to a multiplexed reader without copying it
+    /// through a second, maximum-size scratch buffer.
+    pub(super) async fn recv_record(&mut self) -> io::Result<Option<Vec<u8>>> {
+        poll_fn(|cx| self.reader.poll_record(cx, &mut self.inner)).await
+    }
+
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
         self.reader.read_packet(&mut self.inner, buffer).await
     }
@@ -1160,6 +1166,30 @@ async fn start_session(
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn plain_udp_only_requires_room_for_the_current_record() {
+        use super::super::udp::UotReader;
+
+        let (mut peer, io) = tokio::io::duplex(64);
+        let mut stream = VmessStream::new(
+            Box::new(io) as BoxStream, VmessCipher::None,
+            [0; 16], [0; 16], [0; 16], [0; 16], 17, OPTION_CHUNK_STREAM,
+        );
+        // Start at the record boundary after the response header.
+        stream.reader.state = ReadState::next_length();
+        let (reader, _) = VmessPacket { stream }.into_halves();
+        let bound = Target { host: "echo.test".into(), port: 53 };
+        let mut udp = UotReader::Vmess { reader, bound: bound.clone() };
+        peer.write_all(b"\0\x04long\0\x03abc").await.unwrap();
+        peer.shutdown().await.unwrap();
+        let mut out = [0; 3];
+        assert_eq!(udp.recv(&mut out).await.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(out, [0; 3]);
+        assert_eq!(udp.recv(&mut out).await.unwrap(), Some((bound, 3)));
+        assert_eq!(&out, b"abc");
+        assert_eq!(udp.recv(&mut out).await.unwrap(), None);
+    }
 
     #[tokio::test]
     async fn tcp_writes_before_the_fragmented_response_header_arrives() {

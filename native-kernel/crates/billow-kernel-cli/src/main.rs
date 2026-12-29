@@ -61,7 +61,7 @@ struct Args {
     /// device IP packets from it and write emitted packets back instead of
     /// only serving the mixed listener. The host passes the fd number after
     /// clearing FD_CLOEXEC (`BillowVpnService.establishTun`).
-    #[cfg(feature = "android-vpn")]
+    #[cfg(all(feature = "android-vpn", unix))]
     #[arg(long, value_name = "FD")]
     tun_fd: Option<i32>,
     /// Create and carry a desktop TUN device (macOS utun / Linux /dev/net/tun /
@@ -140,7 +140,7 @@ fn real_main(mut args: Args) -> Result<ExitCode, String> {
     if !args.check {
         raise_open_file_limit(args.max_sessions);
     }
-    #[cfg(feature = "android-vpn")]
+    #[cfg(all(feature = "android-vpn", unix))]
     if let Some(fd) = args.tun_fd {
         // The Android host hands the VpnService TUN fd to this process instead
         // of writing `tun.file-descriptor` into the YAML. Stage the shared file
@@ -322,7 +322,7 @@ fn raise_open_file_limit(max_sessions: usize) {
 }
 
 /// Runs the Android VpnService data plane on an inherited TUN fd.
-#[cfg(feature = "android-vpn")]
+#[cfg(all(feature = "android-vpn", unix))]
 fn run_android_tunnel(
     args: &Args,
     yaml: &str,
@@ -409,7 +409,7 @@ fn run_android_tunnel(
 /// stop request. The host can only observe process liveness for the Rust
 /// engine, so this returns and the process exits non-zero instead of waiting
 /// for a signal with a dead data plane.
-#[cfg(feature = "android-vpn")]
+#[cfg(all(feature = "android-vpn", unix))]
 const FD_LOST: &str = "tun-fd closed";
 
 /// Runs the desktop TUN data plane (`--tun`).

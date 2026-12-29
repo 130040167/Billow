@@ -371,10 +371,12 @@ fn legacy_http_transports_match_mihomo_and_carry_tcp_and_udp() {
             );
             let (rust, _) = start_kernel(&proxies);
             let reference = free_port();
-            let reference_config =
-                format!("mixed-port: {reference}\nproxies:\n{proxies}rules: ['MATCH,p0']\n");
+            let probe = free_port();
+            let reference_config = format!(
+                "mixed-port: {reference}\nport: {probe}\nproxies:\n{proxies}rules: ['IN-PORT,{probe},DIRECT', 'MATCH,p0']\n"
+            );
             let reference_client =
-                spawn_mihomo(bin.clone(), certs.clone(), reference_config, &[reference])
+                spawn_mihomo(bin.clone(), certs.clone(), reference_config, probe, &[reference])
                     .expect("reference client starts");
             for (label, proxy) in [
                 ("mihomo", SocketAddr::from(([127, 0, 0, 1], reference))),

@@ -526,13 +526,15 @@ async fn dial_candidates<'a>(
     let has_dialer = matches!(&primary.selected, Selected::Proxy { proxy, .. } if proxy.dialer_proxy().is_some());
     let backups_enabled = (backup.is_some() || has_dialer) && backups_enabled();
     let allow_dialer_backup = backups_enabled && backup.is_none();
-    let attempt = |route: &'a DialCandidate| async move {
+    // Allocate only the attempts that actually start. Keeping both dial
+    // states inline reserves their combined size for the entire relay,
+    // including UDP clients that share the same inbound handshake.
+    let attempt = |route: &'a DialCandidate| Box::pin(async move {
         open(session, route, host, ip, port, deadline, allow_dialer_backup)
             .await
             .map_err(|error| (route, error))
-    };
-    let primary_dial = attempt(primary);
-    tokio::pin!(primary_dial);
+    });
+    let mut primary_dial = attempt(primary);
     let backup = backup.as_ref().filter(|_| backups_enabled);
     let (connection, chosen, used_backup) = if let Some(alt) = backup {
         groups.refresh_url_test_after_change(alt);
@@ -557,8 +559,7 @@ async fn dial_candidates<'a>(
                     .then(|| groups.try_smart_backup(alt))
                     .flatten()
                 {
-                    let alternate_dial = attempt(alt);
-                    tokio::pin!(alternate_dial);
+                    let mut alternate_dial = attempt(alt);
                     tokio::select! {
                         biased;
                         result = &mut primary_dial => match result {
@@ -929,14 +930,18 @@ mod tests {
 
     #[tokio::test]
     async fn nested_budget_and_real_downstream_stages_follow_only_the_opened_stream() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let yaml = format!("mixed-port: {port}\nproxies:\n  - {{name: A, type: socks5, server: 127.0.0.1, port: 10001}}\n  - {{name: B, type: socks5, server: 127.0.0.1, port: 10002}}\nproxy-groups:\n  - {{name: Inner, type: smart, proxies: [A, B]}}\n  - {{name: Outer, type: smart, proxies: [Inner]}}\nrules: ['MATCH,Outer']\n");
+        let yaml = r#"
+mixed-port: 0
+proxies:
+  - {name: A, type: socks5, server: 127.0.0.1, port: 10001}
+  - {name: B, type: socks5, server: 127.0.0.1, port: 10002}
+proxy-groups:
+  - {name: Inner, type: smart, proxies: [A, B]}
+  - {name: Outer, type: smart, proxies: [Inner]}
+rules: ['MATCH,Outer']
+"#;
         let (mut kernel, _) =
-            crate::Kernel::start_from_yaml(&yaml, None, Default::default()).unwrap();
+            crate::Kernel::start_from_yaml(yaml, None, Default::default()).unwrap();
         let groups = kernel.groups();
         let plan = |group| {
             groups

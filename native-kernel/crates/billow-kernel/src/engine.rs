@@ -4,7 +4,6 @@
 //! Every accepted connection is tracked until its task has returned, so after
 //! [`Kernel::stop`] returns there are no live sessions, tasks or buffers.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::{poll_fn, Future};
 use std::io;
@@ -22,7 +21,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
-use crate::config::{Action, Config, ConfigError, InType, LoadedConfig, Matcher, NetworkKind, RoutingMode};
+use crate::config::{Action, Config, ConfigError, InType, LoadedConfig, NetworkKind, RoutingMode};
 use crate::config::extra_inbound::{ExtraInbound, InboundKind};
 use crate::config::{InboundAdmission, ipnet_like::IpNet};
 use crate::dns::{DnsDialOptions, DnsPacketRoute, DnsRoute, DnsService, HostValue, HostsTable, RouteStreamBox};
@@ -33,9 +32,10 @@ use crate::outbound::tls::ClientTls;
 use crate::outbound::{self, DialError, DirectStage};
 use crate::proxies::{IpVersion, Protocol, Proxy};
 use crate::process::{FindProcessMode, LiveProcessMode, Owner, OwnerObservation};
-use crate::rules::{MatchInput, MatchStep, RuleMatch, RuleSet, Target};
+use crate::rules::{MatchInput, RuleRef, RuleSet, RuleStep, Target};
 use crate::smart_udp::{TftpRequest, UdpFlow};
 use crate::sniff::{Inspection, Sniffer, TcpInspector, TcpSniffAttempt, TcpSniffFailures};
+use crate::udp_queue::{PacketBudget, FLOW_PACKETS};
 
 use crate::provider::{BootstrapRouter, Preparation, ReloadCaches, Router};
 
@@ -44,6 +44,11 @@ mod inbound_stream;
 use inbound_stream::InboundStream;
 mod listener_marks;
 mod traffic;
+mod udp_connections;
+use udp_connections::{UdpConnections, UdpSlot};
+mod udp_replies;
+mod udp_streams;
+use udp_streams::UdpStreams;
 #[cfg(target_os = "linux")]
 mod transparent;
 mod udp_sniff;
@@ -198,7 +203,7 @@ pub(crate) struct OpenConnection {
     pub destination_port: u16,
     pub source_ip: IpAddr,
     pub source_port: u16,
-    /// Pinned metadata `type`: `HTTP` or `Socks5`.
+    /// Pinned metadata `type`, such as `HTTP`, `Socks5` or `Tun`.
     pub kind: &'static str,
     pub network: &'static str,
     pub process_name: Option<String>,
@@ -213,12 +218,14 @@ pub(crate) struct OpenConnection {
     pub chains: Vec<String>,
     pub(crate) traffic_profile: Option<Arc<TrafficProfile>>,
     pub smart_decision: Option<crate::smart_tcp::FlowDecision>,
-    pub rule: String,
+    pub rule: &'static str,
     pub rule_payload: String,
     pub start: std::time::SystemTime,
     pub upload: Arc<AtomicU64>,
     pub download: Arc<AtomicU64>,
     pub(crate) close: Arc<tokio::sync::Notify>,
+    // Several transports can share one UDP client task and one wake-up.
+    pub(crate) close_requested: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -245,6 +252,7 @@ impl OpenConnection {
     }
 
     pub fn request_close(&self) {
+        self.close_requested.store(true, Ordering::Release);
         self.close.notify_one();
     }
 }
@@ -263,8 +271,6 @@ struct ConnectionState {
 }
 
 pub(crate) use traffic::{ChainTraffic, TrafficBytes, TrafficMeta, TrafficProfile};
-#[cfg(feature = "device-vpn")]
-pub(crate) use traffic::UdpChainTraffic;
 
 impl ConnectionRegistry {
     pub fn len(&self) -> usize {
@@ -272,16 +278,15 @@ impl ConnectionRegistry {
     }
 
     pub fn register(self: &Arc<Self>, entry: OpenConnection) -> ConnectionGuard {
-        let id = entry.id.clone();
         let entry = Arc::new(entry);
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entries
-            .insert(id.clone(), entry);
+            .insert(entry.id.clone(), entry.clone());
         ConnectionGuard {
             registry: self.clone(),
-            id,
+            entry,
         }
     }
 
@@ -350,28 +355,17 @@ impl ConnectionRegistry {
         let ConnectionState { entries, traffic } = &mut *state;
         traffic.snapshot(entries.values().map(Arc::as_ref))
     }
-
-    #[cfg(feature = "device-vpn")]
-    pub(crate) fn udp_chain_traffic(
-        &self,
-        profile: &Option<Arc<TrafficProfile>>,
-        candidate: &DialCandidate,
-    ) -> Arc<UdpChainTraffic> {
-        let group = candidate.path.first().unwrap_or(&candidate.leaf);
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-            .traffic.udp(profile, &candidate.leaf, group)
-    }
 }
 
 /// Removes the entry when the session task ends for any reason.
 pub(crate) struct ConnectionGuard {
     registry: Arc<ConnectionRegistry>,
-    id: String,
+    pub(crate) entry: Arc<OpenConnection>,
 }
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        self.registry.remove(&self.id);
+        self.registry.remove(&self.entry.id);
     }
 }
 
@@ -604,6 +598,18 @@ pub(crate) struct SessionContext {
 }
 
 impl SessionContext {
+    pub(crate) fn rule_policy(&self) -> RuleDialPolicy<'_> {
+        let runtime = &self.runtime;
+        RuleDialPolicy {
+            process_mode: runtime.process_mode.get(),
+            mode: runtime.mode(),
+            groups: &runtime.groups,
+            rules: &runtime.rules,
+            hosts: &runtime.hosts,
+            dns: runtime.dns.as_ref(),
+        }
+    }
+
     pub(crate) fn listen_port(&self) -> u16 {
         self.runtime.listen_port()
     }
@@ -795,6 +801,19 @@ impl ControlCore {
     pub(crate) fn update_runtime<T>(&self, update: impl FnOnce(Arc<RuntimeSnapshot>) -> T) -> T {
         let _guard = self.reload_lock.lock().unwrap_or_else(|error| error.into_inner());
         update(self.runtime.snapshot())
+    }
+
+    /// A local route lookup must see a complete TUN policy, including when
+    /// a failed replacement rolls back. Unrelated reloads keep this identity.
+    #[cfg(feature = "desktop-tun")]
+    pub(crate) fn sample_desktop_route<T>(&self, probe: impl FnOnce() -> T) -> (Weak<Config>, T) {
+        let tun = self.desktop_tun.lock().unwrap_or_else(|p| p.into_inner());
+        let policy = tun
+            .as_ref()
+            .and_then(|control| control.config.as_ref())
+            .map(Arc::downgrade)
+            .unwrap_or_default();
+        (policy, probe())
     }
 
     #[cfg(feature = "desktop-tun")]
@@ -1615,7 +1634,7 @@ impl Kernel {
     /// Returns the action and a human-readable `rule -> ACTION` label.
     pub fn evaluate(&self, host: &str, ip: Option<IpAddr>) -> (Action, String) {
         let runtime = self.control.runtime.snapshot();
-        let m = runtime.rules.evaluate(&Target::new(host, ip));
+        let m = runtime.rules.evaluate_preview(&Target::new(host, ip), None);
         (m.action, m.label(&runtime.config))
     }
 
@@ -2162,8 +2181,8 @@ impl InboundListeners {
                         Ok(socket) => udp.push(forward_udp::Listener { socket, entry: entry.clone() }),
                         // TCP port zero can choose a port already occupied on UDP.
                         // Drop this attempt and let the OS select another pair.
-                        Err(StartError::Bind { source, .. }) if entry.addr.port() == 0 && tcp.is_some()
-                            && source.kind() == io::ErrorKind::AddrInUse && retries < 8 => {
+                        Err(StartError::Bind { source, .. }) if tcp.is_some()
+                            && crate::inbound_tcp::retry_ephemeral_pair(entry.addr, retries, &source) => {
                             retries += 1;
                             continue;
                         }
@@ -2714,29 +2733,32 @@ fn prepare_destination(
 
 /// Retain the original candidate and its eligible backup through the dial.
 /// Evaluating the same group twice would advance exploration/round-robin twice.
-pub(crate) async fn rule_dial_plan(
-    context: &SessionContext,
+pub(crate) async fn rule_dial_plan<'a>(
+    context: &'a SessionContext,
     target: &mut Target,
     cached_owner: Option<&Owner>,
-) -> (RuleMatch, Result<DialPlan, GroupError>) {
-    let runtime = &context.runtime;
-    RuleDialPolicy {
-        process_mode: runtime.process_mode.get(),
-        mode: runtime.mode(), groups: &runtime.groups,
-        rules: &runtime.rules, hosts: &runtime.hosts, dns: runtime.dns.as_ref(),
-    }.evaluate(target, cached_owner).await
+) -> (RuleRef<'a>, Result<DialPlan, GroupError>) {
+    context.rule_policy().evaluate(target, cached_owner).await
 }
 
-struct RuleDialPolicy<'a> {
+pub(crate) struct RuleDialPolicy<'a> {
     process_mode: FindProcessMode,
     mode: RoutingMode,
-    groups: &'a GroupRegistry,
+    pub(crate) groups: &'a GroupRegistry,
     rules: &'a RuleSet,
     hosts: &'a HostsTable,
     dns: Option<&'a Arc<DnsService>>,
 }
 
-impl RuleDialPolicy<'_> {
+impl<'a> RuleDialPolicy<'a> {
+    pub(crate) fn may_lookup_process(&self) -> bool {
+        match self.process_mode {
+            FindProcessMode::Off => false,
+            FindProcessMode::Always => true,
+            FindProcessMode::Strict => self.mode == RoutingMode::Rule && self.rules.may_match_process,
+        }
+    }
+
     /// Resolve `host` for rule matching (pinned `resolver.ResolveIP`): the DNS
     /// runtime when configured, otherwise the OS resolver.
     async fn resolve_for_rules(&self, host: &str) -> Option<IpAddr> {
@@ -2758,9 +2780,9 @@ impl RuleDialPolicy<'_> {
         addrs.iter().find(|addr| addr.is_ipv4()).or_else(|| addrs.first()).map(SocketAddr::ip)
     }
 
-    async fn evaluate(&self, target: &mut Target, cached_owner: Option<&Owner>) -> (RuleMatch, Result<DialPlan, GroupError>) {
+    pub(crate) async fn evaluate(&self, target: &mut Target, cached_owner: Option<&Owner>) -> (RuleRef<'a>, Result<DialPlan, GroupError>) {
         let process_mode = self.process_mode;
-        let process_available = crate::process::available();
+        let process_available = self.may_lookup_process() && crate::process::available();
         let groups = self.groups;
         if process_available && process_mode == FindProcessMode::Always && !target.process_checked {
             lookup_process(target, cached_owner).await;
@@ -2773,7 +2795,7 @@ impl RuleDialPolicy<'_> {
         if let Some(action) = action {
             // Pinned global mode dials the selected adapter directly. Rule-mode
             // UDP group restrictions are applied when a rule picks the group.
-            return (forced_action(action), groups.resolve_dial_plan(action, target, true, false));
+            return (RuleRef::forced(action), groups.resolve_dial_plan(action, target, true, false));
         }
 
         // Pinned `resolveMetadata` applies a hosts entry to `DstIP` before the
@@ -2789,7 +2811,7 @@ impl RuleDialPolicy<'_> {
         let mut rematched: Vec<Arc<Proxy>> = Vec::new();
         let udp = target.network == Some(NetworkKind::Udp);
         let mut skipped_smart = None;
-        let record_top_level_hit = |found: &RuleMatch, target: &Target| {
+        let record_top_level_hit = |found: &RuleRef<'_>, target: &Target| {
             if target.special_rules.is_none() && found.matched_rule() {
                 self.rules.record_hit(found.index);
             }
@@ -2797,7 +2819,11 @@ impl RuleDialPolicy<'_> {
         loop {
             let find_process = process_available && process_mode == FindProcessMode::Strict && !target.process_checked;
             match self.rules.evaluate_with_process(target, input, start, find_process, Some(groups)) {
-                MatchStep::Matched(found) => {
+                RuleStep::Matched(found) => {
+                    // Only publish a lazy answer after the replay has reached
+                    // the resolving rule. Earlier no-resolve rules must see
+                    // the original metadata, including any hosts override.
+                    target.ip = target.ip.or(input.ip);
                     let selected = groups.resolve_rule_plan(found.action, target, udp);
                     if let Some((proxy, outbound)) = selected.as_ref().ok()
                         .and_then(|plan| plan.primary.selected.rematch()) {
@@ -2826,24 +2852,21 @@ impl RuleDialPolicy<'_> {
                         }
                     }
                 }
-                MatchStep::Fallthrough => {
+                RuleStep::Fallthrough => {
+                    target.ip = target.ip.or(input.ip);
                     if let Some((found, result)) = skipped_smart {
                         record_top_level_hit(&found, target);
                         return (found, result);
                     }
                     return (
-                        RuleSet::fallthrough_match(),
+                        RuleRef::forced(Action::Direct),
                         groups.resolve_dial_plan(Action::Direct, target, true, udp),
                     );
                 }
-                MatchStep::NeedProcess => lookup_process(target, cached_owner).await,
-                MatchStep::NeedResolve => {
-                    let host = target.host.clone();
-                    input.ip = self.resolve_for_rules(&host).await;
+                RuleStep::NeedProcess => lookup_process(target, cached_owner).await,
+                RuleStep::NeedResolve => {
+                    input.ip = self.resolve_for_rules(&target.host).await;
                     input.resolved = true;
-                    if let Some(ip) = input.ip {
-                        target.ip = Some(ip);
-                    }
                 }
             }
         }
@@ -2948,8 +2971,7 @@ fn preferred_udp_address(addrs: &[IpAddr], ip_version: IpVersion) -> Option<IpAd
 /// a literal is checked against the proxy's `ip-version`, and a name goes
 /// through the session `hosts` table and DNS runtime before the system
 /// resolver, with `ip-version` filtering/preference (pinned
-/// `resolveIPWithResolver`). Used by TrustTunnel and by Mieru's pinned UDP
-/// outbound, which resolves the destination before opening the association.
+/// `resolveIPWithResolver`).
 pub(crate) async fn proxy_udp_destination(
     context: &SessionContext,
     ip_version: IpVersion,
@@ -3002,71 +3024,6 @@ pub(crate) async fn proxy_udp_destination(
                 format!("'{host}' resolves to no address for ip-version {}", ip_version.as_str()),
             )
         })
-}
-
-/// The `dialer-proxy` chain of `proxy`, starting with the proxy itself. The
-/// loader has already rejected unknown references and cycles.
-/// Pinned `RuleType().String()` for one matcher (`/rules` `type`).
-pub(crate) fn rule_type_name(matcher: &Matcher) -> String {
-    let text = matcher.to_string();
-    let kind = text.split(',').next().unwrap_or_default();
-    match kind {
-        "DOMAIN" => "Domain",
-        "DOMAIN-SUFFIX" => "DomainSuffix",
-        "DOMAIN-KEYWORD" => "DomainKeyword",
-        "DOMAIN-REGEX" => "DomainRegex",
-        "DOMAIN-WILDCARD" => "DomainWildcard",
-        "GEOSITE" => "GeoSite",
-        "GEOIP" => "GeoIP",
-        "SRC-GEOIP" => "SrcGeoIP",
-        "IP-ASN" => "IPASN",
-        "SRC-IP-ASN" => "SrcIPASN",
-        "IP-CIDR" => "IPCIDR",
-        "SRC-IP-CIDR" => "SrcIPCIDR",
-        "IP-SUFFIX" => "IPSuffix",
-        "SRC-IP-SUFFIX" => "SrcIPSuffix",
-        "SRC-PORT" => "SrcPort",
-        "DST-PORT" => "DstPort",
-        "IN-PORT" => "InPort",
-        "IN-TYPE" => "InType",
-        "IN-NAME" => "InName",
-        "IN-USER" => "InUser",
-        "REMATCH-NAME" => "RematchName",
-        "UID" => "Uid",
-        "PROCESS-NAME" => "ProcessName",
-        "PROCESS-PATH" => "ProcessPath",
-        "PROCESS-NAME-REGEX" => "ProcessNameRegex",
-        "PROCESS-PATH-REGEX" => "ProcessPathRegex",
-        "PROCESS-NAME-WILDCARD" => "ProcessNameWildcard",
-        "PROCESS-PATH-WILDCARD" => "ProcessPathWildcard",
-        "NETWORK" => "Network",
-        "MATCH" => "Match",
-        "RULE-SET" => "RuleSet",
-        "SUB-RULE" => "SubRules",
-        "AND" => "AND",
-        "OR" => "OR",
-        "NOT" => "NOT",
-        other => other,
-    }
-    .to_string()
-}
-
-/// Pinned `Rule.Payload()`: the matcher text without its type and trailing
-/// `no-resolve`/`src` options.
-pub(crate) fn rule_payload_text(matcher: &Matcher) -> String {
-    let text = matcher.to_string();
-    let Some((_, rest)) = text.split_once(',') else {
-        return String::new();
-    };
-    let options = ["no-resolve", "src", "no-resolve,src", "src,no-resolve"];
-    let mut payload = rest;
-    for option in options {
-        if let Some(stripped) = payload.strip_suffix(&format!(",{option}")) {
-            payload = stripped;
-            break;
-        }
-    }
-    payload.to_string()
 }
 
 /// Observe an aborted inbound without consuming pipelined application bytes.
@@ -3256,7 +3213,7 @@ async fn serve_request(
     let resolve = async {
         match entry.proxy {
             // A listener with an explicit proxy bypasses rule and process lookup.
-            Some(action) => (forced_action(action), context.runtime.groups.resolve_dial_plan(action, &target, true, false)),
+            Some(action) => (RuleRef::forced(action), context.runtime.groups.resolve_dial_plan(action, &target, true, false)),
             None => rule_dial_plan(context, &mut target, None).await,
         }
     };
@@ -3303,8 +3260,6 @@ async fn serve_request(
         }
         _ => {}
     }
-    let rule_kind = rule_type_name(&decision.rule.matcher);
-    let rule_payload = rule_payload_text(&decision.rule.matcher);
     let cancellable_dial = !plan.primary.smart.is_empty()
         || plan.backup.as_ref().is_some_and(|candidate| candidate.recovers_url_test());
     let dialed = tokio::select! {
@@ -3335,6 +3290,7 @@ async fn serve_request(
 
     let upload = Arc::new(AtomicU64::new(0));
     let download = Arc::new(AtomicU64::new(0));
+    let (rule_kind, rule_payload) = decision.connection_fields(config, &target);
     let _connection = context.connections.register(OpenConnection {
         id: uuid::Uuid::new_v4().to_string(),
         traffic_profile: context.runtime.traffic_profile.clone(),
@@ -3374,6 +3330,7 @@ async fn serve_request(
         upload: upload.clone(),
         download: download.clone(),
         close: closed.clone(),
+        close_requested: AtomicBool::new(false),
     });
 
     let http_body = if let Some(forward) = request.http_forward {
@@ -3435,11 +3392,7 @@ async fn serve_udp_associate(
     mut listeners: watch::Receiver<Option<Arc<InboundListeners>>>,
 ) -> Result<(), SessionOutcome> {
     let local = client.socket().local_addr().map(canonical_addr).map_err(|_| SessionOutcome::Failed)?;
-    let relay = match forward_udp::bind(
-        SocketAddr::new(local.ip(), 0),
-        &entry.kind,
-        entry.routing_mark,
-    ) {
+    let relay = match forward_udp::bind_association(local.ip(), entry.routing_mark).await {
         Ok(socket) => socket,
         Err(error) => {
             warn!(session = id, "UDP associate: cannot bind relay: {error}");
@@ -3543,11 +3496,7 @@ async fn recv_udp_packet(socket: &UdpSocket, packet: &mut Vec<u8>) -> io::Result
 }
 
 fn poll_udp_packet(socket: &UdpSocket, packet: &mut Vec<u8>, cx: &mut Context<'_>) -> Poll<io::Result<SocketAddr>> {
-    thread_local! {
-        static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    }
-    SCRATCH.with_borrow_mut(|scratch| {
-        scratch.resize(outbound::udp::MAX_DATAGRAM, 0);
+    outbound::udp::with_udp_read_buffer(|scratch| {
         let mut buffer = ReadBuf::new(scratch);
         socket.poll_recv_from(cx, &mut buffer).map(|result| {
             result.map(|peer| {
@@ -3663,17 +3612,6 @@ impl UdpSource {
         }
     }
 
-    /// Stream-backed adapters use None for EOF. Datagram adapters can use
-    /// None for a malformed individual packet and handle that separately.
-    fn stream_ended<T>(&self, received: &io::Result<Option<T>>) -> bool {
-        match received {
-            Ok(Some(_)) => return false,
-            Ok(None) => self.transport_closed(),
-            Err(error) => self.transport_error(error, UdpFlow::read_failed),
-        }
-        true
-    }
-
     /// Locally resolved transports keep the exact peer address of this flow;
     /// an unrelated DNS rotation must not disconnect a live conversation.
     async fn resolve_peer(
@@ -3702,11 +3640,12 @@ impl UdpSource {
         payload: &[u8],
         peer: SocketAddr,
         counters: &Counters,
+        shared_download: Option<&AtomicU64>,
     ) {
         let mut reply_from = from;
         let (relay, socks, download) = match self {
-            Self::Socks { relay, .. } => (relay, true, None),
-            Self::Listener { relay, fixed_target, .. } => (relay, fixed_target.is_none(), None),
+            Self::Socks { relay, .. } => (relay, true, shared_download),
+            Self::Listener { relay, fixed_target, .. } => (relay, fixed_target.is_none(), shared_download),
             Self::Pinned { route, .. } => {
                 if !route.flow.is_current() {
                     return;
@@ -3777,8 +3716,7 @@ impl UdpSource {
             return;
         }
         if socks {
-            let mut reply = outbound::udp::reply_header(reply_from);
-            reply.extend_from_slice(payload);
+            let reply = outbound::udp::socks_packet(reply_from, payload);
             let _ = relay.send_to(&reply, peer).await;
         } else {
             let _ = relay.send_to(payload, peer).await;
@@ -3862,7 +3800,7 @@ impl PinnedUdpSelection {
 
 struct PinnedUdpBudget {
     tasks: Arc<tokio::sync::Semaphore>,
-    bytes: Arc<tokio::sync::Semaphore>,
+    packets: PacketBudget,
 }
 
 struct PinnedUdpPacket {
@@ -3872,11 +3810,13 @@ struct PinnedUdpPacket {
 }
 
 impl PinnedUdpPacket {
-    fn reserve(payload: &[u8], transfer: Option<&outbound::Target>, budget: &Arc<tokio::sync::Semaphore>) -> Option<Self> {
-        let permit = budget
-            .clone()
-            .try_acquire_many_owned(payload.len().max(1) as u32)
-            .ok()?;
+    fn reserve(
+        payload: &[u8],
+        transfer: Option<&outbound::Target>,
+        budget: &PacketBudget,
+        backlogged: bool,
+    ) -> Option<Self> {
+        let permit = budget.reserve(payload.len(), backlogged)?;
         Some(Self {
             transfer: transfer.cloned(),
             payload: payload.to_vec(),
@@ -3961,10 +3901,13 @@ impl TftpTransfers {
 }
 
 struct PinnedUdpTask {
+    // A replacement must be admitted as soon as this entry is retired.
+    // An aborted worker can take another runtime turn to drop its future.
+    _slot: tokio::sync::OwnedSemaphorePermit,
     action: Action,
     transfers: Arc<Mutex<TftpTransfers>>,
     queue: tokio::sync::mpsc::Sender<PinnedUdpPacket>,
-    bytes: Arc<tokio::sync::Semaphore>,
+    packets: PacketBudget,
     abort: tokio::task::AbortHandle,
     last_reply: Arc<Mutex<Option<tokio::time::Instant>>>,
     flow: PinnedUdpSelection,
@@ -3976,9 +3919,10 @@ impl PinnedUdpTask {
         if !self.flow.is_current() {
             return false;
         }
+        let backlogged = self.queue.capacity() < self.queue.max_capacity();
         match self.queue.try_reserve() {
             Ok(slot) => {
-                if let Some(packet) = PinnedUdpPacket::reserve(payload, transfer, &self.bytes) {
+                if let Some(packet) = PinnedUdpPacket::reserve(payload, transfer, &self.packets, backlogged) {
                     slot.send(packet);
                 }
                 true
@@ -4019,30 +3963,37 @@ impl Drop for PinnedUdpTask {
     }
 }
 
+struct PinnedUdpPlan<'a> {
+    original: &'a outbound::Target,
+    host: String,
+    ip: Option<IpAddr>,
+    target: Target,
+    decision: RuleRef<'a>,
+    plan: DialPlan,
+    rewrite: bool,
+}
+
+type PinnedUdpExit = (outbound::Target, Option<ConnectionGuard>);
+
 fn start_pinned_udp(
+    workers: &mut JoinSet<PinnedUdpExit>,
     source: &UdpSource,
     context: &SessionContext,
     id: u64,
     peer: SocketAddr,
-    original: outbound::Target,
-    host: String,
-    ip: Option<IpAddr>,
-    target: Target,
-    decision: RuleMatch,
-    plan: DialPlan,
     payload: &[u8],
-    rewrite: bool,
+    selected: PinnedUdpPlan<'_>,
 ) -> Option<PinnedUdpTask> {
+    let PinnedUdpPlan { original, host, ip, target, decision, plan, rewrite } = selected;
     let budget = context
         .counters
         .pinned_udp_budget
         .get_or_init(|| PinnedUdpBudget {
             tasks: Arc::new(tokio::sync::Semaphore::new(context.limits.max_sessions)),
-            // Match the bounded UDP payload queue used by the forwarding listener.
-            bytes: Arc::new(tokio::sync::Semaphore::new(1024 * 1024)),
+            packets: PacketBudget::default(),
         });
     let slot = budget.tasks.clone().try_acquire_owned().ok()?;
-    let packet = PinnedUdpPacket::reserve(payload, None, &budget.bytes)?;
+    let packet = PinnedUdpPacket::reserve(payload, None, &budget.packets, false)?;
     let (relay, socks) = match source {
         UdpSource::Socks { relay, .. } => (relay.clone(), true),
         UdpSource::Listener { relay, fixed_target, .. } => (relay.clone(), fixed_target.is_none()),
@@ -4059,49 +4010,16 @@ fn start_pinned_udp(
     } else {
         (PinnedUdpSelection::new(context, plan.primary, original.port)?, None)
     };
-    let candidate = flow.candidate();
-    let mut chains = vec![candidate.leaf.clone()];
-    chains.extend(candidate.path.iter().rev().cloned());
-    let close = Arc::new(tokio::sync::Notify::new());
-    let upload = Arc::new(AtomicU64::new(0));
-    let download = Arc::new(AtomicU64::new(0));
-    let inbound_port = target.in_port;
-    let connection = OpenConnection {
-        id: uuid::Uuid::new_v4().to_string(),
-        traffic_profile: context.runtime.traffic_profile.clone(),
-        host: host.clone(),
-        sniffed_dns_mode: context.runtime.sniffed_dns_mode(&target),
-        sniffed_host: target.sniffed_host.clone(),
-        destination_ip: ip,
-        destination_port: original.port,
-        source_ip: peer.ip().to_canonical(),
-        source_port: peer.port(),
-        kind: if socks { "Socks5" } else if source.original_destination().is_some() { "TProxy" } else { "Tunnel" },
-        network: "udp",
-        inbound_name: target.inbound_name().to_owned(),
-        special_rules: target.special_rules,
-        inbound_user: target.in_user,
-        rematch_name: target.rematch_name,
-        process_name: target.process_name,
-        process_path: target.process_path,
-        uid: target.uid,
-        dscp: target.dscp,
-        inbound_port,
-        chains,
-        smart_decision: flow.smart().map(UdpFlow::decision),
-        rule: rule_type_name(&decision.rule.matcher),
-        rule_payload: rule_payload_text(&decision.rule.matcher),
-        start: std::time::SystemTime::now(),
-        upload: upload.clone(),
-        download: download.clone(),
-        close: close.clone(),
-    };
+    let mut connection = OpenConnection::udp(context, target, &decision, flow.candidate(), Arc::default());
+    connection.smart_decision = flow.smart().map(UdpFlow::decision);
+    let upload = connection.upload.clone();
+    let download = connection.download.clone();
     let last_reply = Arc::new(Mutex::new(None));
     let transfers = Arc::new(Mutex::new(TftpTransfers::new(context.limits.udp_idle_timeout)));
     let route = PinnedUdpRoute {
         rewrite,
         restore_source: rewrite && original.host.parse::<IpAddr>().is_ok(),
-        original,
+        original: original.clone(),
         original_destination: source.original_destination(),
         transfers: transfers.clone(),
         packet_target: None,
@@ -4116,8 +4034,9 @@ fn start_pinned_udp(
         upload,
         download,
     };
-    let capacity = 8 + target.sniffed_host.as_ref().map_or(0, |_| udp_sniff::MAX_FLOW_DATAGRAMS);
-    let (queue, receiver) = tokio::sync::mpsc::channel(capacity);
+    // A Smart or sniffed route can wait on a handshake while the parent
+    // keeps reading other destinations. Borrow only from the pooled budget.
+    let (queue, receiver) = tokio::sync::mpsc::channel(FLOW_PACKETS);
     queue.try_send(packet).ok()?;
     let pump = run_pinned_udp(
         UdpSource::Pinned {
@@ -4126,16 +4045,13 @@ fn start_pinned_udp(
         },
         context.clone(),
         id,
-        inbound_port,
-        close,
         connection,
-        slot,
         recovery,
         context.connections.subscribe_network_reset(),
     );
     // Tokio task-local dial settings do not cross a spawn boundary.
     let config = &context.runtime.config;
-    let task = tokio::spawn(context.runtime.groups.egress.scope(outbound::with_tcp_keepalive(
+    let abort = workers.spawn(context.runtime.groups.egress.scope(outbound::with_tcp_keepalive(
         config.tcp_keepalive,
         outbound::with_dial_ipv6(
             context.runtime.groups.ipv6.clone(),
@@ -4143,11 +4059,12 @@ fn start_pinned_udp(
         ),
     )));
     Some(PinnedUdpTask {
+        _slot: slot,
         action: decision.action,
         transfers,
         queue,
-        bytes: budget.bytes.clone(),
-        abort: task.abort_handle(),
+        packets: budget.packets.clone(),
+        abort,
         last_reply,
         flow,
     })
@@ -4157,16 +4074,15 @@ fn run_pinned_udp(
     mut source: UdpSource,
     context: SessionContext,
     id: u64,
-    inbound_port: u16,
-    close: Arc<tokio::sync::Notify>,
     mut connection: OpenConnection,
-    slot: tokio::sync::OwnedSemaphorePermit,
     recovery: Option<DialPlan>,
     mut network_reset: watch::Receiver<()>,
-) -> crate::dns::BoxFuture<'static, ()> {
+) -> crate::dns::BoxFuture<'static, PinnedUdpExit> {
     Box::pin(async move {
-        let _slot = slot;
+        let inbound_port = connection.inbound_port;
+        let close = connection.close.clone();
         let mut client_state = UdpClientState::new(context.limits.udp_idle_timeout);
+        let mut registration = None;
         let run = async {
             let mut prepared_association = None;
             if let Some(plan) = recovery {
@@ -4189,7 +4105,7 @@ fn run_pinned_udp(
                 let _ = state.committed.set(winner);
                 prepared_association = Some(association);
             }
-            let _connection = context.connections.register(connection);
+            registration = Some(context.connections.register(connection));
             let _ = route_udp(
                 None, &mut source, id, &context, inbound_port, None, &mut client_state, prepared_association,
             ).await;
@@ -4200,15 +4116,18 @@ fn run_pinned_udp(
             _ = close.notified() => {}
             _ = run => {}
         }
-        if let Some(route) = source.pinned() {
-            route.flow.end();
-        }
+        let UdpSource::Pinned { route, .. } = source else { unreachable!("pinned UDP worker") };
+        route.flow.end();
+        (route.original, registration)
     })
 }
 
 struct UdpClientState {
     endpoint: Option<SocketAddr>,
     idle_deadline: tokio::time::Instant,
+    // A controller close must not hide the last row before the shared
+    // listener can admit another client. Hand it back with the task result.
+    retiring: Option<ConnectionGuard>,
 }
 
 impl UdpClientState {
@@ -4216,6 +4135,7 @@ impl UdpClientState {
         Self {
             endpoint: None,
             idle_deadline: tokio::time::Instant::now() + idle_timeout,
+            retiring: None,
         }
     }
 }
@@ -4246,76 +4166,31 @@ async fn route_udp(
     }
 }
 
-/// One UDP association with a writer and a reader task.
-struct UotEntry {
-    id: u64,
-    proxy_id: u64,
-    writer: outbound::udp::UotWriter,
-    abort: tokio::task::AbortHandle,
-}
-
-impl Drop for UotEntry {
-    fn drop(&mut self) {
-        self.abort.abort();
-    }
-}
-
-fn forced_action(action: Action) -> RuleMatch {
-    let mut decision = RuleSet::fallthrough_match();
-    decision.action = action;
-    decision.rule.action = action;
-    decision
-}
-
-fn install_uot(
-    map: &mut HashMap<outbound::udp::UotKey, UotEntry>,
-    next_id: &mut u64,
-    events: &tokio::sync::mpsc::Sender<outbound::udp::UotEvent>,
-    key: outbound::udp::UotKey,
-    proxy_id: u64,
-    reader: outbound::udp::UotReader,
-    writer: outbound::udp::UotWriter,
-) {
-    let assoc_id = *next_id;
-    *next_id = next_id.wrapping_add(1);
-    let abort = outbound::udp::spawn_uot_reader(reader, key.clone(), assoc_id, events.clone());
-    map.insert(
-        key,
-        UotEntry {
-            id: assoc_id,
-            proxy_id,
-            writer,
-            abort,
-        },
-    );
-}
-
-/// Send on an existing association; a failed write retires it so
-/// the next datagram opens a fresh one instead of losing traffic silently.
-async fn send_on_uot(
-    map: &mut HashMap<outbound::udp::UotKey, UotEntry>,
-    key: &outbound::udp::UotKey,
-    target: &outbound::Target,
-    payload: &[u8],
-) -> io::Result<()> {
-    let result = match map.get_mut(key) {
-        Some(entry) => entry.writer.send(target, payload).await,
-        None => Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "no association for this destination",
-        )),
-    };
-    if result.is_err() {
-        map.remove(key);
-    }
-    result
-}
-
 struct DirectUdpSocket {
     socket: UdpSocket,
-    ipv4: bool,
     proxy: Option<Arc<crate::proxies::Proxy>>,
     peer: Option<SocketAddr>,
+    recent: Option<Box<lru::LruCache<SocketAddr, ()>>>,
+}
+
+impl DirectUdpSocket {
+    async fn send_to(&mut self, payload: &[u8], destination: SocketAddr) -> io::Result<()> {
+        self.socket.send_to(payload, destination).await?;
+        // Most sockets have one destination. Allocate a small history only
+        // when a client actually interleaves multiple targets on this socket.
+        if let Some(old) = self.peer.replace(destination).filter(|old| *old != destination) {
+            let recent = self.recent.get_or_insert_with(|| {
+                Box::new(lru::LruCache::sparse(std::num::NonZeroUsize::new(16).unwrap()))
+            });
+            recent.put(old, ());
+        }
+        Ok(())
+    }
+
+    fn knows(&mut self, source: SocketAddr) -> bool {
+        self.peer == Some(source)
+            || self.recent.as_mut().is_some_and(|peers| peers.promote(&source))
+    }
 }
 
 fn udp_outgoing(host: &str, ip: Option<IpAddr>, port: u16) -> outbound::Target {
@@ -4377,117 +4252,49 @@ async fn serve_udp_associate_inner(
         }};
     }
 
-    let mut association_proxies: std::collections::HashMap<
-        &'static str,
-        Arc<crate::proxies::Proxy>,
-    > = Default::default();
-    macro_rules! reset_on_proxy_change {
-        ($association:ident, $proxy:ident) => {
-            if association_proxies.get($proxy.type_name()) != Some(&$proxy) {
-                $association = None;
-                association_proxies.insert($proxy.type_name(), $proxy.clone());
-            }
-        };
-    }
+    use outbound::udp::{DatagramEvent, DatagramTurns};
+    use udp_replies::{Relay, Relays, Reply};
 
+    let mut connections = UdpConnections::default();
+    let mut relays = Relays::default();
+    let mut turns = DatagramTurns::default();
     let mut client_udp = client_state.endpoint;
-    // Loopback and remote datagrams use separate sockets because only the
-    // remote socket may be bound to an outbound interface.
-    let mut direct: [Option<DirectUdpSocket>; 2] = [None, None];
-    let mut socks5 = None;
-    let mut ss: Option<outbound::udp::SsUdp> = None;
-    let mut vless: Option<outbound::udp::StreamRelay> = None;
-    let mut vmess: Option<outbound::udp::VmessUdp> = None;
-    let mut trojan: Option<outbound::udp::TrojanUdp> = None;
-    let mut ssr: Option<outbound::udp::SsrUdp> = None;
-    let mut gost: Option<outbound::gost_relay::GostRelayUdp> = None;
-    let mut gost_target: Option<outbound::Target> = None;
-    let mut trusttunnel: Option<outbound::trusttunnel::TrustTunnelUdp> = None;
-    let mut sudoku: Option<outbound::udp::SudokuUdp> = None;
-    let mut snell: Option<(String, outbound::snell_v6::SnellUdp)> = None;
-    let mut snell_buf: Option<Vec<u8>> = None;
-    let mut snell_eof = false;
-    let mut masque: Option<outbound::masque::MasqueUdpAssociation> = None;
-    let mut shadowquic: Option<outbound::shadowquic::ShadowQuicUdp> = None;
-    let mut hysteria: Option<outbound::udp::HysteriaUdp> = None;
-    let mut hysteria2: Option<outbound::udp::Hysteria2Udp> = None;
-    let mut tailscale: Option<outbound::tailscale::TailscaleUdp> = None;
-    let mut tuic: Option<outbound::tuic::TuicUdp> = None;
-    // WireGuard/OpenVPN UDP is terminated by the shared userspace L3 stack.
-    // The stack owns one unconnected smoltcp UDP socket per association; the
-    // association carries every destination of this client flow.
-    let mut l3: Option<outbound::l3::L3UdpSocket> = None;
-    // Stream-backed UDP associations share a relay event queue and each has a
-    // reader task. Addressed UoT reuses one stream per proxy.
-    let (uot_tx, mut uot_events) =
-        tokio::sync::mpsc::channel::<outbound::udp::UotEvent>(32);
-    let mut uot_map: HashMap<outbound::udp::UotKey, UotEntry> = HashMap::new();
-    let mut uot_next_id: u64 = 0;
     if let (Some(association), Some(route)) = (prepared_association, udp.pinned()) {
         if let Selected::Proxy { proxy, .. } = &route.flow.candidate().selected {
             use crate::smart_udp::PreparedAssociation;
-            association_proxies.insert(proxy.type_name(), proxy.clone());
+            let relays = relays.proxies_mut();
             match *association {
-                PreparedAssociation::Socks5(association) => socks5 = Some(association),
-                PreparedAssociation::Trojan(association) => trojan = Some(association),
-                PreparedAssociation::Anytls(reader, writer) => install_uot(
-                    &mut uot_map,
-                    &mut uot_next_id,
-                    &uot_tx,
-                    outbound::udp::UotKey { proxy: proxy.name.clone(), target: None },
-                    proxy.instance_id(),
-                    reader,
-                    writer,
-                ),
+                PreparedAssociation::Socks5(association) => {
+                    relays.socks5 = Some(Relay::new(proxy, association));
+                }
+                PreparedAssociation::Trojan(association) => {
+                    relays.trojan = Some(Relay::new(proxy, association));
+                }
+                PreparedAssociation::Anytls(reader, writer) => {
+                    let mut table = UdpStreams::new(limits.max_sessions);
+                    table.install(
+                        outbound::udp::UotKey { proxy: proxy.name.clone(), target: None },
+                        proxy.instance_id(),
+                        reader,
+                        writer,
+                        &mut connections,
+                    );
+                    relays.streams = Some(table);
+                }
             }
         }
     }
-    let mut dns_queries: Option<JoinSet<(outbound::Target, Option<Vec<u8>>)>> = None;
-    // One datagram buffer for the client, plus one reply buffer per transport
-    // that is actually used: a direct-only association never allocates the ss
-    // or trojan buffer.
     let mut client_buf = Vec::new();
-    let mut direct_buf = Vec::new();
-    let mut socks5_buf = socks5.as_ref().map(|_| vec![0; outbound::udp::MAX_DATAGRAM]);
-    let mut ss_buf: Option<Vec<u8>> = None;
-    let mut vless_buf: Option<Vec<u8>> = None;
-    let mut vmess_buf: Option<Vec<u8>> = None;
-    let mut trojan_buf = trojan.as_ref().map(|_| vec![0; outbound::udp::MAX_DATAGRAM]);
-    let mut ssr_buf: Option<Vec<u8>> = None;
-    let mut gost_buf: Option<Vec<u8>> = None;
-    let mut trusttunnel_buf: Option<Vec<u8>> = None;
-    let mut sudoku_buf: Option<Vec<u8>> = None;
-    let mut masque_buf: Option<Vec<u8>> = None;
-    let mut shadowquic_buf: Option<Vec<u8>> = None;
-    let mut hysteria_buf: Option<Vec<u8>> = None;
-    let mut hysteria2_buf: Option<Vec<u8>> = None;
-    let mut tailscale_buf: Option<Vec<u8>> = None;
-    let mut tuic_buf: Option<Vec<u8>> = None;
-    let mut l3_buf: Option<Vec<u8>> = None;
     let mut control_probe = [0u8; 1];
     let mut failed = false;
 
-    // A transport that reported EOF/error is dropped outside the `select`, so
-    // its branch cannot be polled again against a dead stream (which would spin
-    // on an immediate EOF).
-    let mut socks5_eof = false;
-    let mut ss_eof = false;
-    let mut vless_eof = false;
-    let mut vmess_eof = false;
-    let mut trojan_eof = false;
-    let mut ssr_eof = false;
-    let mut gost_eof = false;
-    let mut trusttunnel_eof = false;
-    let mut sudoku_eof = false;
-    let mut masque_eof = false;
-    let mut shadowquic_eof = false;
-    let mut hysteria_eof = false;
-    let mut hysteria2_eof = false;
-    let mut tailscale_eof = false;
-    let mut tuic_eof = false;
-    let mut l3_eof = false;
-
+    // Only one branch wins a select. Retire its transport before polling
+    // again, whether it hit EOF or the controller requested a close.
+    let mut retire = None;
     let mut pinned_tasks: HashMap<outbound::Target, PinnedUdpTask> = HashMap::new();
+    let mut pinned_workers = JoinSet::new();
+    let mut pinned_changes = None;
+    let mut check_idle = false;
     let mut sniffs = udp_sniff::Sniffs::default();
     // client_udp fixes the sender. Keep a bounded set of recently observed
     // destinations for interleaved datagrams; allocate only on actual lookup.
@@ -4498,98 +4305,33 @@ async fn serve_udp_associate_inner(
                 break;
             }
         }
-        if socks5_eof {
-            socks5 = None;
-            socks5_buf = None;
-            socks5_eof = false;
+        if let Some(slot) = retire.take() {
+            let registration = connections.take(slot);
+            if check_idle {
+                client_state.retiring = registration;
+            }
+            relays.retire(slot);
         }
-        if ss_eof {
-            ss = None;
-            ss_buf = None;
-            ss_eof = false;
+        // The last controller close may come from a Smart destination task
+        // or from an ordinary transport. Only a shared listener gives up the
+        // client slot here. Private relays stay with their TCP control socket.
+        if check_idle {
+            check_idle = false;
+            if connections.is_empty() && pinned_tasks.is_empty() && sniffs.is_empty()
+                && relays.dns_queries.as_ref().is_none_or(JoinSet::is_empty)
+                && matches!(udp, UdpSource::Listener { queue, .. } if queue.is_empty())
+            {
+                break 'associate;
+            }
+            client_state.retiring = None;
         }
-        if vless_eof {
-            vless = None;
-            vless_buf = None;
-            vless_eof = false;
-        }
-        if vmess_eof {
-            vmess = None;
-            vmess_buf = None;
-            vmess_eof = false;
-        }
-        if trojan_eof {
-            trojan = None;
-            trojan_buf = None;
-            trojan_eof = false;
-        }
-        if ssr_eof {
-            ssr = None;
-            ssr_buf = None;
-            ssr_eof = false;
-        }
-        if gost_eof {
-            gost = None;
-            gost_buf = None;
-            gost_target = None;
-            gost_eof = false;
-        }
-        if trusttunnel_eof {
-            trusttunnel = None;
-            trusttunnel_buf = None;
-            trusttunnel_eof = false;
-        }
-        if snell_eof {
-            snell = None;
-            snell_buf = None;
-            snell_eof = false;
-        }
-        if sudoku_eof {
-            sudoku = None;
-            sudoku_buf = None;
-            sudoku_eof = false;
-        }
-        if masque_eof {
-            masque = None;
-            masque_buf = None;
-            masque_eof = false;
-        }
-        if shadowquic_eof {
-            shadowquic = None;
-            shadowquic_buf = None;
-            shadowquic_eof = false;
-        }
-        if hysteria_eof {
-            hysteria = None;
-            hysteria_buf = None;
-            hysteria_eof = false;
-        }
-        if hysteria2_eof {
-            hysteria2 = None;
-            hysteria2_buf = None;
-            hysteria2_eof = false;
-        }
-        if tailscale_eof {
-            tailscale = None;
-            tailscale_buf = None;
-            tailscale_eof = false;
-        }
-        if tuic_eof {
-            tuic = None;
-            tuic_buf = None;
-            tuic_eof = false;
-        }
-        if l3_eof {
-            l3 = None;
-            l3_buf = None;
-            l3_eof = false;
-        }
-        tokio::select! {
+        let event = tokio::select! {
             biased;
             _ = tokio::time::sleep_until(client_state.idle_deadline) => {
                 let newest_reply = udp.pinned().map(|route| &route.last_reply).into_iter()
                     .chain(pinned_tasks.values().map(|task| &task.last_reply))
                     .filter_map(|last| *last.lock().unwrap_or_else(|error| error.into_inner()))
+                    .chain(connections.last_reply)
                     .max();
                 if let Some(next) = newest_reply.map(|at| at + limits.udp_idle_timeout) {
                     if next > tokio::time::Instant::now() {
@@ -4610,32 +4352,63 @@ async fn serve_udp_associate_inner(
                     Ok(0) | Err(_) => break 'associate,
                     // Data on the control connection is not part of RFC 1928's
                     // UDP association; it is discarded, the association stays.
-                    Ok(_) => {}
+                    Ok(_) => continue,
                 }
             }
-            event = uot_events.recv() => {
-                match event {
-                    Some(outbound::udp::UotEvent::Datagram { from, payload }) => {
-                        if let Some(client_udp) = client_udp {
-                            udp.send_reply(&from, &payload, client_udp, counters).await;
+            slot = poll_fn(|cx| connections.poll_close(cx)) => {
+                retire = Some(slot);
+                check_idle = true;
+                continue;
+            }
+            Some(done) = pinned_workers.join_next_with_id(), if !pinned_workers.is_empty() => {
+                match done {
+                    Ok((id, (target, registration))) => {
+                        client_state.retiring = registration;
+                        // A new flow may already be using this destination.
+                        if pinned_tasks.get(&target).is_some_and(|task| task.abort.id() == id) {
+                            pinned_tasks.remove(&target);
                         }
                     }
-                    Some(outbound::udp::UotEvent::Closed { key, id: assoc_id }) => {
-                        if uot_map.get(&key).is_some_and(|entry| entry.id == assoc_id) {
-                            uot_map.remove(&key);
-                            udp.transport_closed();
-                        }
+                    // Only dropping an already retired entry aborts a worker.
+                    Err(error) if error.is_cancelled() => {}
+                    Err(error) => pinned_tasks.retain(|_, task| task.abort.id() != error.id()),
+                }
+                check_idle = true;
+                continue;
+            }
+            event = turns.next(sniffs.recv(udp, &mut client_buf), relays.recv()) => event,
+        };
+        match event {
+            DatagramEvent::Reply(reply) => match reply {
+                Reply::Packet { slot, from, payload, verified } => {
+                    if let Some(peer) = client_udp {
+                        let download = slot.and_then(|slot| {
+                            if verified {
+                                connections.download(slot)
+                            } else {
+                                connections.unverified_download(slot)
+                            }
+                        });
+                        udp.send_reply(&from, &payload, peer, counters, download).await;
                     }
-                    None => {}
                 }
-            }
-            reply = async { dns_queries.as_mut().unwrap().join_next().await },
-                if dns_queries.as_ref().is_some_and(|queries| !queries.is_empty()) => {
-                if let (Some(Ok((from, Some(answer)))), Some(peer)) = (reply, client_udp) {
-                    udp.send_reply(&from, &answer, peer, counters).await;
+                Reply::UotClosed(key) => {
+                    relays.proxies_mut().streams.as_mut().expect("active UDP stream").remove(&key, &mut connections);
+                    udp.transport_closed();
                 }
-            }
-            received = sniffs.recv(udp, &mut client_buf) => {
+                Reply::Closed(slot) => {
+                    udp.transport_closed();
+                    retire = Some(slot);
+                    failed = true;
+                }
+                Reply::Error(slot, error) => {
+                    udp.transport_error(&error, UdpFlow::read_failed);
+                    retire = Some(slot);
+                    failed = true;
+                }
+                Reply::Ignored => {}
+            },
+            DatagramEvent::Upload(received) => {
                 let (packet, source, replayed, sniff_name, _reservation) = match received {
                     Ok(udp_sniff::Incoming::Wire(packet, source)) => (packet, source, false, None, None),
                     Ok(udp_sniff::Incoming::Replay(buffered, name)) => {
@@ -4662,7 +4435,7 @@ async fn serve_udp_associate_inner(
                 }
                 client_state.idle_deadline = tokio::time::Instant::now() + limits.udp_idle_timeout;
                 let payload = &packet[datagram.offset..];
-                let (host, ip, proxy) = if let Some(route) = udp.pinned() {
+                let (host, ip, proxy, observation) = if let Some(route) = udp.pinned() {
                     if !route.flow.is_current() {
                         break;
                     }
@@ -4678,7 +4451,7 @@ async fn serve_udp_associate_inner(
                         },
                         None => (route.host.clone(), route.ip),
                     };
-                    (host, ip, proxy)
+                    (host, ip, proxy, None)
                 } else {
                     if let Some(task) = pinned_tasks.get(&datagram.target) {
                         if task.enqueue(payload, None) {
@@ -4744,7 +4517,7 @@ async fn serve_udp_associate_inner(
                         .and_then(OwnerObservation::recent);
                     let (decision, selected) = match forced_proxy {
                         Some(action) => (
-                            forced_action(action),
+                            RuleRef::forced(action),
                             context.runtime.groups.resolve_dial_plan(action, &udp_target, true, true),
                         ),
                         None => rule_dial_plan(context, &mut udp_target, cached).await,
@@ -4797,7 +4570,7 @@ async fn serve_udp_associate_inner(
                         if payload.len() > crate::dns::relay::UDP_LIMIT {
                             continue;
                         }
-                        let queries = dns_queries.get_or_insert_with(JoinSet::new);
+                        let queries = relays.dns_queries.get_or_insert_with(JoinSet::new);
                         if queries.len() >= 8 {
                             continue;
                         }
@@ -4834,73 +4607,123 @@ async fn serve_udp_associate_inner(
                     if sniffed.is_some() || !candidate.smart.is_empty() || in_type == InType::Tproxy
                         || crate::smart_udp::association_backup(&selected).is_some()
                     {
-                        pinned_tasks.retain(|_, task| !task.queue.is_closed() && task.flow.is_current());
-                        let rewrite = sniffed.is_some_and(|name| name.rewrite);
-                        if let Some(task) = start_pinned_udp(udp, context, id, source, datagram.target.clone(), host, ip, udp_target, decision, selected, payload, rewrite) {
+                        // The worker set reaps individual completions. Revisit
+                        // unrelated targets only on a reset or provider swap.
+                        let runtime = &context.runtime;
+                        let generation = runtime.groups.smart_flow_generation();
+                        let (previous, providers) = pinned_changes.get_or_insert_with(|| {
+                            (generation, runtime.providers.proxy_changes())
+                        });
+                        if *previous != generation || providers.has_changed().unwrap_or(true) {
+                            *previous = generation;
+                            providers.mark_unchanged();
+                            pinned_tasks.retain(|_, task| !task.queue.is_closed() && task.flow.is_current());
+                        }
+                        let selected = PinnedUdpPlan {
+                            original: &datagram.target,
+                            host,
+                            ip,
+                            target: udp_target,
+                            decision,
+                            plan: selected,
+                            rewrite: sniffed.is_some_and(|name| name.rewrite),
+                        };
+                        if let Some(task) = start_pinned_udp(&mut pinned_workers, udp, context, id, source, payload, selected) {
                             pinned_tasks.insert(datagram.target, task);
                         }
                         continue;
                     }
-                    (host, ip, proxy)
+                    (host, ip, proxy, Some((udp_target, decision, selected.primary)))
                 };
-                let outgoing = udp_outgoing(&host, ip, datagram.target.port);
-                let framed_target = if udp.pinned().is_some_and(|route| route.rewrite) {
-                    &outgoing
-                } else {
-                    &datagram.target
-                };
+                let port = datagram.target.port;
                 let direct_host = if ip.is_some() { "" } else { &host };
-                let sent = match proxy {
-                    proxy if proxy.as_ref().is_none_or(|proxy| matches!(proxy.protocol, crate::proxies::Protocol::Direct)) => {
-                        let destination = match udp.resolve_peer(direct_udp_destination(
-                            context,
-                            direct_host,
-                            ip,
-                            outgoing.port,
-                            proxy.as_deref(),
-                        ))
-                        .await
-                        {
-                            Ok(addr) => addr,
+                let transport_slot;
+                let sent = if proxy.as_ref().is_none_or(|proxy| matches!(proxy.protocol, Protocol::Direct)) {
+                    let destination = match udp.resolve_peer(direct_udp_destination(
+                        context,
+                        direct_host,
+                        ip,
+                        port,
+                        proxy.as_deref(),
+                    ))
+                    .await
+                    {
+                        Ok(addr) => addr,
+                        Err(e) => {
+                            debug!(session = id, target = %datagram.target.host, "UDP resolve failed: {e}");
+                            failed = true;
+                            continue;
+                        }
+                    };
+                    let index = 2 * usize::from(destination.is_ipv6())
+                        + usize::from(destination.ip().to_canonical().is_loopback());
+                    transport_slot = UdpSlot::Direct(index);
+                    let slot = &mut relays.direct[index];
+                    if slot.as_ref().is_none_or(|current| current.proxy != proxy) {
+                        match outbound::bind_direct_udp(destination, proxy.as_deref()).await {
+                            Ok(socket) => {
+                                connections.retire(transport_slot);
+                                *slot = Some(Box::new(DirectUdpSocket { socket, proxy, peer: None, recent: None }));
+                            }
                             Err(e) => {
-                                debug!(session = id, target = %datagram.target.host, "UDP resolve failed: {e}");
+                                warn!(session = id, "UDP direct socket: {e}");
                                 failed = true;
                                 continue;
                             }
-                        };
-                        let ipv4 = destination.is_ipv4();
-                        let slot = &mut direct[usize::from(destination.ip().to_canonical().is_loopback())];
-                        if slot.as_ref().is_none_or(|current| current.ipv4 != ipv4 || current.proxy != proxy) {
-                            match outbound::bind_direct_udp(destination, proxy.as_deref()).await {
-                                Ok(socket) => {
-                                    *slot = Some(DirectUdpSocket { socket, ipv4, proxy, peer: None });
-                                }
-                                Err(e) => {
-                                    warn!(session = id, "UDP direct socket: {e}");
-                                    failed = true;
-                                    continue;
-                                }
-                            }
-                        }
-                        let route = slot.as_mut().expect("bound above");
-                        if forwarding || udp.pinned().is_some_and(|route| !route.socks) {
-                            if route.peer != Some(destination) {
-                                if let Err(error) = route.socket.connect(destination).await {
-                                    debug!(session = id, "UDP tunnel connect: {error}");
-                                    failed = true;
-                                    continue;
-                                }
-                                route.peer = Some(destination);
-                            }
-                            route.socket.send(payload).await.map(|_| ())
-                        } else {
-                            route.socket.send_to(payload, destination).await.map(|_| ())
                         }
                     }
-                    Some(proxy) => match &proxy.protocol {
+                    let route = slot.as_mut().expect("bound above");
+                    if forwarding || udp.pinned().is_some_and(|route| !route.socks) {
+                        if route.peer != Some(destination) {
+                            if let Err(error) = route.socket.connect(destination).await {
+                                debug!(session = id, "UDP tunnel connect: {error}");
+                                failed = true;
+                                continue;
+                            }
+                            route.peer = Some(destination);
+                        }
+                        route.socket.send(payload).await.map(|_| ())
+                    } else {
+                        route.send_to(payload, destination).await
+                    }
+                } else {
+                    let proxy = proxy.expect("the built-in direct route was handled above");
+                    let outgoing = if outbound::udp::requires_ip_destination(&proxy.protocol) {
+                        let resolve = proxy_udp_destination(context, proxy.dialer.ip_version, &host, ip, port);
+                        match udp.resolve_peer(resolve).await {
+                            Ok(address) => udp_outgoing("", Some(address.ip()), address.port()),
+                            Err(error) => {
+                                debug!(session = id, proxy = %proxy.name, target = %host, "UDP resolve failed: {error}");
+                                failed = true;
+                                continue;
+                            }
+                        }
+                    } else {
+                        udp_outgoing(&host, ip, port)
+                    };
+                    let framed_target = if udp.pinned().is_some_and(|route| route.rewrite) {
+                        &outgoing
+                    } else {
+                        &datagram.target
+                    };
+                    let relays = relays.proxies_mut();
+                    macro_rules! reset_on_proxy_change {
+                        ($association:ident, $proxy:ident, $kind:ident) => {{
+                            // A single protocol slot may be reused across destinations, but
+                            // changing the selected node must also retire its controller row.
+                            let slot = UdpSlot::$kind;
+                            if relays.$association.as_ref().is_some_and(|relay| relay.proxy != $proxy) {
+                                relays.$association = None;
+                                connections.retire(slot);
+                            }
+                            slot
+                        }};
+                    }
+
+                    match &proxy.protocol {
                         crate::proxies::Protocol::Socks5(option) if option.udp => {
-                            reset_on_proxy_change!(socks5, proxy);
-                            if socks5.is_none() {
+                            transport_slot = reset_on_proxy_change!(socks5, proxy, Socks5);
+                            if relays.socks5.is_none() {
                                 match open_chain!(proxy, |hops, timeout|
                                     outbound::socks5::Socks5Udp::connect_via(
                                         option,
@@ -4912,8 +4735,7 @@ async fn serve_udp_associate_inner(
                                 .await
                                 {
                                     Ok(association) => {
-                                        socks5 = Some(association);
-                                        socks5_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
+                                        relays.socks5 = Some(Relay::new(&proxy, association));
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "socks5 UDP association failed: {e}");
@@ -4923,45 +4745,20 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
-                            socks5
+                            relays.socks5
                                 .as_mut()
-                                .expect("connected above")
+                                .expect("connected above").transport
                                 .send(&outgoing, payload)
                                 .await
                         }
                         protocol if outbound::udp::addressed_uot(protocol) => {
-                            let outgoing = if matches!(protocol, Protocol::Mieru(_)) {
-                                match udp
-                                    .resolve_peer(proxy_udp_destination(
-                                        context,
-                                        proxy.dialer.ip_version,
-                                        &outgoing.host,
-                                        ip,
-                                        outgoing.port,
-                                    ))
-                                    .await
-                                {
-                                    Ok(address) => outbound::Target {
-                                        host: address.ip().to_string(),
-                                        port: address.port(),
-                                    },
-                                    Err(error) => {
-                                        debug!(session = id, proxy = %proxy.name, "mieru UDP destination: {error}");
-                                        failed = true;
-                                        continue;
-                                    }
-                                }
-                            } else {
-                                outgoing
-                            };
                             let key = outbound::udp::UotKey {
                                 proxy: proxy.name.clone(),
                                 target: None,
                             };
                             let proxy_id = proxy.instance_id();
-                            if uot_map.get(&key).is_none_or(|entry| entry.proxy_id != proxy_id) {
-                                // A provider may replace the definition under the same name.
-                                uot_map.remove(&key);
+                            let table = relays.streams.get_or_insert_with(|| UdpStreams::new(limits.max_sessions));
+                            if !table.reusable(&key, proxy_id, &mut connections) {
                                 let destination = &outgoing;
                                 let exit = &proxy;
                                 match open_chain!(proxy, |hops, timeout|
@@ -4976,14 +4773,12 @@ async fn serve_udp_associate_inner(
                                 .await
                                 {
                                     Ok((reader, writer)) => {
-                                        install_uot(
-                                            &mut uot_map,
-                                            &mut uot_next_id,
-                                            &uot_tx,
+                                        table.install(
                                             key.clone(),
                                             proxy_id,
                                             reader,
                                             writer,
+                                            &mut connections,
                                         );
                                     }
                                     Err(e) => {
@@ -4994,27 +4789,24 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
-                            send_on_uot(&mut uot_map, &key, &outgoing, payload).await
+                            let (slot, writer) = table.writer(&key);
+                            transport_slot = slot;
+                            writer.send(&outgoing, payload).await
                         }
                         crate::proxies::Protocol::Vless(option) if option.udp => {
-                            reset_on_proxy_change!(vless, proxy);
-                            if vless.is_none() {
-                                match crate::smart_udp::connect_chain(
-                                    &context.runtime.groups, &proxy, limits.dial_timeout,
-                                    |chain, timeout| Box::pin(async move {
-                                        let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
-                                        outbound::udp::VlessUdp::connect(option, &hops, timeout, &context.runtime.tls).await
-                                    }),
+                            transport_slot = reset_on_proxy_change!(vless, proxy, Vless);
+                            if relays.vless.is_none() {
+                                match open_chain!(proxy, |hops, timeout|
+                                    outbound::udp::VlessUdp::connect(option, &hops, timeout, &context.runtime.tls)
                                 )
                                 .await
                                 {
                                     Ok(association) => {
                                         let (reader, writer) = association.into_halves();
-                                        vless = Some(outbound::udp::StreamRelay::from_halves(
+                                        relays.vless = Some(Relay::new(&proxy, outbound::udp::StreamRelay::from_halves(
                                             outbound::udp::StreamReader::Vless(reader),
                                             outbound::udp::StreamWriter::Vless(writer),
-                                        ));
-                                        vless_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
+                                        )));
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "vless UDP association failed: {e}");
@@ -5024,30 +4816,9 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
-                            let outgoing = if option.packet_addr && !option.xudp && outgoing.host.parse::<IpAddr>().is_err() {
-                                match udp.resolve_peer(proxy_udp_destination(
-                                    context,
-                                    proxy.dialer.ip_version,
-                                    &outgoing.host,
-                                    ip,
-                                    outgoing.port,
-                                )).await {
-                                    Ok(address) => outbound::Target {
-                                        host: address.ip().to_string(),
-                                        port: address.port(),
-                                    },
-                                    Err(error) => {
-                                        warn!(session = id, proxy = %proxy.name, "vless UDP destination: {error}");
-                                        failed = true;
-                                        continue;
-                                    }
-                                }
-                            } else {
-                                outgoing
-                            };
-                            vless
+                            relays.vless
                                 .as_mut()
-                                .expect("connected above")
+                                .expect("connected above").transport
                                 .send(&outgoing, payload)
                                 .await
                         }
@@ -5055,7 +4826,8 @@ async fn serve_udp_associate_inner(
                             if option.xudp || option.packet_addr {
                                 // XUDP and packet-addr carry the destination per
                                 // frame, so one association serves every target.
-                                if vmess.is_none() {
+                                transport_slot = reset_on_proxy_change!(vmess, proxy, Vmess);
+                                if relays.vmess.is_none() {
                                     let destination = &outgoing;
                                     match open_chain!(proxy, |hops, timeout|
                                         outbound::udp::VmessUdp::connect(
@@ -5069,9 +4841,7 @@ async fn serve_udp_associate_inner(
                                     .await
                                     {
                                         Ok(association) => {
-                                            vmess = Some(association);
-                                            vmess_buf =
-                                                Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
+                                            relays.vmess = Some(Relay::new(&proxy, association));
                                         }
                                         Err(e) => {
                                             warn!(session = id, proxy = %proxy.name, "vmess UDP association failed: {e}");
@@ -5081,9 +4851,9 @@ async fn serve_udp_associate_inner(
                                         }
                                     }
                                 }
-                                vmess
+                                relays.vmess
                                     .as_mut()
-                                    .expect("connected above")
+                                    .expect("connected above").transport
                                     .send(&outgoing, payload)
                                     .await
                             } else {
@@ -5093,7 +4863,9 @@ async fn serve_udp_associate_inner(
                                     proxy: proxy.name.clone(),
                                     target: Some(outgoing.clone()),
                                 };
-                                if !uot_map.contains_key(&key) {
+                                let proxy_id = proxy.instance_id();
+                                let table = relays.streams.get_or_insert_with(|| UdpStreams::new(limits.max_sessions));
+                                if !table.reusable(&key, proxy_id, &mut connections) {
                                     let destination = &outgoing;
                                     match open_chain!(proxy, |hops, timeout|
                                         outbound::udp::VmessUdp::connect(
@@ -5108,17 +4880,15 @@ async fn serve_udp_associate_inner(
                                     {
                                         Ok(association) => {
                                             let (reader, writer) = association.into_plain_halves();
-                                            install_uot(
-                                                &mut uot_map,
-                                                &mut uot_next_id,
-                                                &uot_tx,
+                                            table.install(
                                                 key.clone(),
-                                                proxy.instance_id(),
+                                                proxy_id,
                                                 outbound::udp::UotReader::Vmess {
                                                     reader,
                                                     bound: outgoing.clone(),
                                                 },
                                                 outbound::udp::UotWriter::Vmess(writer),
+                                                &mut connections,
                                             );
                                         }
                                         Err(e) => {
@@ -5129,20 +4899,21 @@ async fn serve_udp_associate_inner(
                                         }
                                     }
                                 }
-                                send_on_uot(&mut uot_map, &key, &outgoing, payload).await
+                                let (slot, writer) = table.writer(&key);
+                                transport_slot = slot;
+                                writer.send(&outgoing, payload).await
                             }
                         }
                         crate::proxies::Protocol::Shadowsocks(option) if option.udp => {
-                            reset_on_proxy_change!(ss, proxy);
-                            if ss.is_none() {
+                            transport_slot = reset_on_proxy_change!(ss, proxy, Ss);
+                            if relays.ss.is_none() {
                                 match open_chain!(proxy, |hops, timeout|
                                     outbound::udp::SsUdp::connect(option, &hops, timeout, &context.runtime.tls)
                                 )
                                 .await
                                 {
                                     Ok(association) => {
-                                        ss = Some(association);
-                                        ss_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
+                                        relays.ss = Some(Relay::new(&proxy, association));
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "ss UDP association failed: {e}");
@@ -5152,11 +4923,11 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
-                            ss.as_mut().expect("connected above").send(&outgoing, payload).await
+                            relays.ss.as_mut().expect("connected above").transport.send(&outgoing, payload).await
                         }
                         crate::proxies::Protocol::Trojan(option) if option.udp => {
-                            reset_on_proxy_change!(trojan, proxy);
-                            if trojan.is_none() {
+                            transport_slot = reset_on_proxy_change!(trojan, proxy, Trojan);
+                            if relays.trojan.is_none() {
                                 match open_chain!(proxy, |hops, timeout|
                                     outbound::udp::TrojanUdp::connect(
                                         option,
@@ -5168,8 +4939,7 @@ async fn serve_udp_associate_inner(
                                 .await
                                 {
                                     Ok(association) => {
-                                        trojan = Some(association);
-                                        trojan_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
+                                        relays.trojan = Some(Relay::new(&proxy, association));
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "trojan UDP association failed: {e}");
@@ -5179,11 +4949,11 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
-                            trojan.as_mut().expect("connected above").send(&outgoing, payload).await
+                            relays.trojan.as_mut().expect("connected above").transport.send(&outgoing, payload).await
                         }
                         crate::proxies::Protocol::Ssr(option) if option.udp => {
-                            reset_on_proxy_change!(ssr, proxy);
-                            if ssr.is_none() {
+                            transport_slot = reset_on_proxy_change!(ssr, proxy, Ssr);
+                            if relays.ssr.is_none() {
                                 match open_chain!(proxy, |hops, timeout|
                                     outbound::udp::SsrUdp::connect(
                                         option,
@@ -5195,8 +4965,7 @@ async fn serve_udp_associate_inner(
                                 .await
                                 {
                                     Ok(association) => {
-                                        ssr = Some(association);
-                                        ssr_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
+                                        relays.ssr = Some(Relay::new(&proxy, association));
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "ssr UDP association failed: {e}");
@@ -5206,8 +4975,8 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
-                            ssr.as_mut()
-                                .expect("connected above")
+                            relays.ssr.as_mut()
+                                .expect("connected above").transport
                                 .send(framed_target, payload)
                                 .await
                         }
@@ -5215,11 +4984,11 @@ async fn serve_udp_associate_inner(
                             // The pinned relay binds one association to one
                             // target, so a new destination replaces the
                             // association (and its in-flight replies).
-                            reset_on_proxy_change!(gost, proxy);
-                            let reuse = gost.is_some() && gost_target.as_ref() == Some(&outgoing);
+                            transport_slot = reset_on_proxy_change!(gost, proxy, Gost);
+                            let reuse = relays.gost.as_ref().is_some_and(|relay| relay.transport.target() == &outgoing);
                             if !reuse {
-                                gost = None;
-                                gost_target = None;
+                                relays.gost = None;
+                                connections.retire(transport_slot);
                                 let destination = &outgoing;
                                 match open_chain!(proxy, |hops, timeout|
                                     outbound::gost_relay::GostRelayUdp::connect_via(
@@ -5232,11 +5001,7 @@ async fn serve_udp_associate_inner(
                                 )
                                 .await
                                 {
-                                    Ok(association) => {
-                                        gost = Some(association);
-                                        gost_target = Some(outgoing.clone());
-                                        gost_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
-                                    }
+                                    Ok(association) => relays.gost = Some(Relay::new(&proxy, association)),
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "gost-relay UDP association failed: {e}");
                                         udp.transport_error(&e, UdpFlow::failed);
@@ -5245,11 +5010,11 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
-                            gost.as_mut().expect("connected above").send(payload).await
+                            relays.gost.as_mut().expect("connected above").transport.send(payload).await
                         }
                         crate::proxies::Protocol::Masque(option) if option.udp => {
-                            reset_on_proxy_change!(masque, proxy);
-                            if masque.is_none() {
+                            transport_slot = reset_on_proxy_change!(masque, proxy, Masque);
+                            if relays.masque.is_none() {
                                 match outbound::with_dialer(
                                     proxy.dialer.clone(),
                                     outbound::masque::MasqueUdpAssociation::connect(
@@ -5261,8 +5026,7 @@ async fn serve_udp_associate_inner(
                                 .await
                                 {
                                     Ok(association) => {
-                                        masque = Some(association);
-                                        masque_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
+                                        relays.masque = Some(Relay::new(&proxy, association));
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "masque UDP association failed: {e}");
@@ -5272,21 +5036,21 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
-                            masque
+                            relays.masque
                                 .as_mut()
-                                .expect("connected above")
+                                .expect("connected above").transport
                                 .send(framed_target, payload)
                                 .await
                         }
                         crate::proxies::Protocol::Snell(option) if option.udp => {
-                            if snell.as_ref().is_none_or(|(name, _)| name != &proxy.name) {
+                            transport_slot = reset_on_proxy_change!(snell, proxy, Snell);
+                            if relays.snell.is_none() {
                                 let connect = open_chain!(proxy, |hops, timeout|
                                     outbound::snell_v6::SnellUdp::connect_via(option, &hops, timeout, &context.runtime.tls)
                                 );
                                 match tokio::time::timeout(limits.dial_timeout, connect).await {
                                     Ok(Ok(association)) => {
-                                        snell = Some((proxy.name.clone(), association));
-                                        snell_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
+                                        relays.snell = Some(Relay::new(&proxy, association));
                                     }
                                     _ => {
                                         warn!(session = id, proxy = %proxy.name, "Snell v6 UDP association failed");
@@ -5295,11 +5059,11 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
-                            snell.as_mut().expect("connected above").1.send(&outgoing, payload).await
+                            relays.snell.as_mut().expect("connected above").transport.send(&outgoing, payload).await
                         }
                         crate::proxies::Protocol::Sudoku(option) if option.udp => {
-                            reset_on_proxy_change!(sudoku, proxy);
-                            if sudoku.is_none() {
+                            transport_slot = reset_on_proxy_change!(sudoku, proxy, Sudoku);
+                            if relays.sudoku.is_none() {
                                 match open_chain!(proxy, |hops, timeout|
                                     outbound::udp::SudokuUdp::connect(
                                         option,
@@ -5311,8 +5075,7 @@ async fn serve_udp_associate_inner(
                                 .await
                                 {
                                     Ok(association) => {
-                                        sudoku = Some(association);
-                                        sudoku_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
+                                        relays.sudoku = Some(Relay::new(&proxy, association));
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "sudoku UDP association failed: {e}");
@@ -5322,15 +5085,15 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
-                            sudoku
+                            relays.sudoku
                                 .as_mut()
-                                .expect("connected above")
+                                .expect("connected above").transport
                                 .send(&outgoing, payload)
                                 .await
                         }
                         crate::proxies::Protocol::TrustTunnel(option) if option.udp => {
-                            reset_on_proxy_change!(trusttunnel, proxy);
-                            if trusttunnel.is_none() {
+                            transport_slot = reset_on_proxy_change!(trusttunnel, proxy, TrustTunnel);
+                            if relays.trusttunnel.is_none() {
                                 match open_chain!(proxy, |hops, timeout|
                                     outbound::trusttunnel::TrustTunnelUdp::connect(
                                         option,
@@ -5342,8 +5105,7 @@ async fn serve_udp_associate_inner(
                                 .await
                                 {
                                     Ok(association) => {
-                                        trusttunnel = Some(association);
-                                        trusttunnel_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
+                                        relays.trusttunnel = Some(Relay::new(&proxy, association));
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "trusttunnel UDP association failed: {e}");
@@ -5353,41 +5115,15 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
-                            // The `_udp2` record has no address-type field: the
-                            // pinned `ListenPacketContext` resolves the
-                            // destination (`ResolveUDP`) before framing it, so
-                            // a name must go through the session hosts/DNS and
-                            // the proxy's `ip-version` here, not the system
-                            // resolver inside the transport.
-                            let destination = match udp.resolve_peer(proxy_udp_destination(
-                                context,
-                                proxy.dialer.ip_version,
-                                &outgoing.host,
-                                ip,
-                                outgoing.port,
-                            ))
-                            .await
-                            {
-                                Ok(destination) => destination,
-                                Err(e) => {
-                                    debug!(session = id, proxy = %proxy.name, target = %outgoing.host, "trusttunnel UDP resolve failed: {e}");
-                                    failed = true;
-                                    continue;
-                                }
-                            };
-                            let resolved = outbound::Target {
-                                host: destination.ip().to_string(),
-                                port: destination.port(),
-                            };
-                            trusttunnel
+                            relays.trusttunnel
                                 .as_mut()
-                                .expect("connected above")
-                                .send(&resolved, payload)
+                                .expect("connected above").transport
+                                .send(&outgoing, payload)
                                 .await
                         }
                         crate::proxies::Protocol::ShadowQuic(option) => {
-                            reset_on_proxy_change!(shadowquic, proxy);
-                            if shadowquic.is_none() {
+                            transport_slot = reset_on_proxy_change!(shadowquic, proxy, ShadowQuic);
+                            if relays.shadowquic.is_none() {
                                 match open_chain!(proxy, |hops, timeout|
                                     outbound::shadowquic::ShadowQuicUdp::connect_via(
                                         option,
@@ -5399,8 +5135,7 @@ async fn serve_udp_associate_inner(
                                 .await
                                 {
                                     Ok(association) => {
-                                        shadowquic = Some(association);
-                                        shadowquic_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
+                                        relays.shadowquic = Some(Relay::new(&proxy, association));
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "shadowquic UDP association failed: {e}");
@@ -5410,9 +5145,9 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
-                            shadowquic
+                            relays.shadowquic
                                 .as_mut()
-                                .expect("connected above")
+                                .expect("connected above").transport
                                 .send(framed_target, payload)
                                 .await
                         }
@@ -5420,8 +5155,8 @@ async fn serve_udp_associate_inner(
                             // Hysteria v1 always enables UDP in the pinned
                             // outbound (`ProxyInfo.UDP: true`): one `udp=1`
                             // session carries every destination.
-                            reset_on_proxy_change!(hysteria, proxy);
-                            if hysteria.is_none() {
+                            transport_slot = reset_on_proxy_change!(hysteria, proxy, Hysteria);
+                            if relays.hysteria.is_none() {
                                 match open_chain!(proxy, |hops, timeout|
                                     outbound::udp::HysteriaUdp::connect(
                                         option,
@@ -5433,8 +5168,7 @@ async fn serve_udp_associate_inner(
                                 .await
                                 {
                                     Ok(association) => {
-                                        hysteria = Some(association);
-                                        hysteria_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
+                                        relays.hysteria = Some(Relay::new(&proxy, association));
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "hysteria UDP association failed: {e}");
@@ -5444,9 +5178,9 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
-                            hysteria
+                            relays.hysteria
                                 .as_mut()
-                                .expect("connected above")
+                                .expect("connected above").transport
                                 .send(&outgoing, payload)
                                 .await
                         }
@@ -5454,8 +5188,8 @@ async fn serve_udp_associate_inner(
                             // Hysteria2 UDP is always enabled in the pinned
                             // outbound: one QUIC datagram session serves every
                             // destination, so the association is reused.
-                            reset_on_proxy_change!(hysteria2, proxy);
-                            if hysteria2.is_none() {
+                            transport_slot = reset_on_proxy_change!(hysteria2, proxy, Hysteria2);
+                            if relays.hysteria2.is_none() {
                                 match open_chain!(proxy, |hops, timeout|
                                     outbound::udp::Hysteria2Udp::connect(
                                         option,
@@ -5467,8 +5201,7 @@ async fn serve_udp_associate_inner(
                                 .await
                                 {
                                     Ok(association) => {
-                                        hysteria2 = Some(association);
-                                        hysteria2_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
+                                        relays.hysteria2 = Some(Relay::new(&proxy, association));
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "hysteria2 UDP association failed: {e}");
@@ -5478,15 +5211,15 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
-                            hysteria2
+                            relays.hysteria2
                                 .as_mut()
-                                .expect("connected above")
+                                .expect("connected above").transport
                                 .send(&outgoing, payload)
                                 .await
                         }
                         crate::proxies::Protocol::Tailscale(option) if option.udp => {
-                            reset_on_proxy_change!(tailscale, proxy);
-                            if tailscale.is_none() {
+                            transport_slot = reset_on_proxy_change!(tailscale, proxy, Tailscale);
+                            if relays.tailscale.is_none() {
                                 match open_chain!(proxy, |hops, timeout|
                                     outbound::tailscale::TailscaleUdp::connect(
                                         option,
@@ -5498,8 +5231,7 @@ async fn serve_udp_associate_inner(
                                 .await
                                 {
                                     Ok(association) => {
-                                        tailscale = Some(association);
-                                        tailscale_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
+                                        relays.tailscale = Some(Relay::new(&proxy, association));
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "tailscale UDP association failed: {e}");
@@ -5509,15 +5241,15 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
-                            tailscale
+                            relays.tailscale
                                 .as_mut()
-                                .expect("connected above")
+                                .expect("connected above").transport
                                 .send(&outgoing, payload)
                                 .await
                         }
                         crate::proxies::Protocol::Tuic(option) => {
-                            reset_on_proxy_change!(tuic, proxy);
-                            if tuic.is_none() {
+                            transport_slot = reset_on_proxy_change!(tuic, proxy, Tuic);
+                            if relays.tuic.is_none() {
                                 match open_chain!(proxy, |hops, timeout|
                                     outbound::tuic::TuicUdp::connect(
                                         option,
@@ -5529,8 +5261,7 @@ async fn serve_udp_associate_inner(
                                 .await
                                 {
                                     Ok(association) => {
-                                        tuic = Some(association);
-                                        tuic_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
+                                        relays.tuic = Some(Relay::new(&proxy, association));
                                     }
                                     Err(e) => {
                                         warn!(session = id, proxy = %proxy.name, "tuic UDP association failed: {e}");
@@ -5540,37 +5271,22 @@ async fn serve_udp_associate_inner(
                                     }
                                 }
                             }
-                            tuic
+                            relays.tuic
                                 .as_mut()
-                                .expect("connected above")
+                                .expect("connected above").transport
                                 .send(&outgoing, payload)
                                 .await
                         }
-                        crate::proxies::Protocol::Wireguard(option) if option.udp => {
-                            if l3.is_none() {
-                                match outbound::with_dialer(
-                                    proxy.dialer.clone(),
-                                    outbound::wireguard::connect_stack(
-                                        option,
-                                        limits.dial_timeout,
-                                    ),
-                                )
-                                .await
-                                {
-                                    Ok(stack) => match stack.udp_socket() {
-                                        Ok(socket) => {
-                                            l3 = Some(socket);
-                                            l3_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
-                                            l3_eof = false;
-                                        }
-                                        Err(e) => {
-                                            warn!(session = id, proxy = %proxy.name, "wireguard UDP socket: {e}");
-                                            failed = true;
-                                            continue;
-                                        }
-                                    },
+                        Protocol::Wireguard(_) | Protocol::OpenVpn(_) if proxy.udp_enabled() => {
+                            transport_slot = reset_on_proxy_change!(l3, proxy, L3);
+                            if relays.l3.is_none() {
+                                let connect = outbound::udp::connect_l3_udp(&proxy, limits.dial_timeout);
+                                match outbound::with_dialer(proxy.dialer.clone(), connect).await {
+                                    Ok(socket) => {
+                                        relays.l3 = Some(Relay::new(&proxy, socket));
+                                    }
                                     Err(e) => {
-                                        warn!(session = id, proxy = %proxy.name, "wireguard UDP stack failed: {e}");
+                                        warn!(session = id, proxy = %proxy.name, "VPN UDP socket failed: {e}");
                                         udp.transport_error(&e, UdpFlow::failed);
                                         failed = true;
                                         continue;
@@ -5578,77 +5294,16 @@ async fn serve_udp_associate_inner(
                                 }
                             }
                             let destination = match udp.resolve_peer(direct_udp_destination(
-                                context,
-                                direct_host,
-                                ip,
-                                outgoing.port,
-                                None,
-                            ))
-                            .await
-                            {
+                                context, direct_host, ip, outgoing.port, None,
+                            )).await {
                                 Ok(addr) => addr,
                                 Err(e) => {
-                                    debug!(session = id, target = %datagram.target.host, "wireguard UDP resolve failed: {e}");
+                                    debug!(session = id, proxy = %proxy.name, target = %datagram.target.host, "VPN UDP resolve failed: {e}");
                                     failed = true;
                                     continue;
                                 }
                             };
-                            l3.as_ref()
-                                .expect("created above")
-                                .send(destination, payload)
-                                .await
-                        }
-                        crate::proxies::Protocol::OpenVpn(option) => {
-                            if l3.is_none() {
-                                match outbound::with_dialer(
-                                    proxy.dialer.clone(),
-                                    outbound::openvpn::connect_stack(
-                                        option,
-                                        limits.dial_timeout,
-                                    ),
-                                )
-                                .await
-                                {
-                                    Ok(stack) => match stack.udp_socket() {
-                                        Ok(socket) => {
-                                            l3 = Some(socket);
-                                            l3_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
-                                            l3_eof = false;
-                                        }
-                                        Err(e) => {
-                                            warn!(session = id, proxy = %proxy.name, "openvpn UDP socket: {e}");
-                                            failed = true;
-                                            continue;
-                                        }
-                                    },
-                                    Err(e) => {
-                                        warn!(session = id, proxy = %proxy.name, "openvpn UDP stack failed: {e}");
-                                        udp.transport_error(&e, UdpFlow::failed);
-                                        failed = true;
-                                        continue;
-                                    }
-                                }
-                            }
-                            let destination = match udp.resolve_peer(direct_udp_destination(
-                                context,
-                                direct_host,
-                                ip,
-                                outgoing.port,
-                                None,
-                            ))
-                            .await
-                            {
-                                Ok(addr) => addr,
-                                Err(e) => {
-                                    debug!(session = id, target = %datagram.target.host, "openvpn UDP resolve failed: {e}");
-                                    failed = true;
-                                    continue;
-                                }
-                            };
-                            l3.as_ref()
-                                .expect("created above")
-                                .send(destination, payload)
-                                .await
+                            relays.l3.as_ref().expect("created above").transport.send(destination, payload).await
                         }
                         other => {
                             // The pinned outbound has no UDP association this
@@ -5661,8 +5316,7 @@ async fn serve_udp_associate_inner(
                             failed = true;
                             continue;
                         }
-                    },
-                    None => unreachable!("the direct branch handles the built-in route"),
+                    }
                 };
                 match sent {
                     Ok(()) => {
@@ -5681,357 +5335,21 @@ async fn serve_udp_associate_inner(
                                 }
                             }
                         }
-                        counters.record_upload(payload.len() as u64, route.map(|route| route.upload.as_ref()));
+                        let upload = match observation {
+                            Some((target, decision, candidate)) => Some(connections.upload(
+                                transport_slot, context, target, &decision, &candidate,
+                            )),
+                            None => route.map(|route| route.upload.as_ref()),
+                        };
+                        counters.record_upload(payload.len() as u64, upload);
                     }
                     Err(e) => {
+                        if matches!(transport_slot, UdpSlot::Uot(_)) {
+                            retire = Some(transport_slot);
+                        }
                         debug!(session = id, "UDP send failed: {e}");
                         udp.transport_error(&e, UdpFlow::failed);
                         failed = true;
-                    }
-                }
-            }
-            (index, received) = poll_fn(|cx| {
-                for (index, route) in direct.iter().enumerate() {
-                    let Some(route) = route else { continue };
-                    if let Poll::Ready(received) = poll_udp_packet(&route.socket, &mut direct_buf, cx) {
-                        return Poll::Ready((index, received));
-                    }
-                }
-                Poll::Pending
-            }), if direct.iter().any(Option::is_some) => {
-                if let Err(error) = &received {
-                    udp.transport_error(error, UdpFlow::read_failed);
-                    direct[index] = None;
-                    if direct.iter().all(Option::is_none) { direct_buf = Vec::new(); }
-                    failed = true;
-                }
-                if let Ok(from) = received {
-                    if let Some(client_udp) = client_udp {
-                        let target = outbound::Target {
-                            host: from.ip().to_string(),
-                            port: from.port(),
-                        };
-                        udp.send_reply(&target, &direct_buf, client_udp, counters).await;
-                    }
-                }
-            }
-            received = async {
-                match (socks5.as_mut(), socks5_buf.as_mut()) {
-                    (Some(association), Some(buffer)) => {
-                        association.recv(buffer.as_mut_slice()).await
-                    }
-                    _ => std::future::pending().await,
-                }
-            }, if socks5.is_some() && !socks5_eof => {
-                if let Err(error) = &received {
-                    udp.transport_error(error, UdpFlow::read_failed);
-                    socks5_eof = true;
-                    failed = true;
-                }
-                if let (Ok(Some((from, read))), Some(buffer)) = (received, socks5_buf.as_ref()) {
-                    if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
-                    }
-                }
-            }
-            received = async {
-                match (ss.as_mut(), ss_buf.as_mut()) {
-                    (Some(association), Some(buffer)) => {
-                        association.recv(buffer.as_mut_slice()).await
-                    }
-                    _ => std::future::pending().await,
-                }
-            }, if ss.is_some() && !ss_eof => {
-                // `Ok(None)` is one dropped datagram (a foreign or tampered
-                // packet), not the end of the association; only a socket error
-                // retires it.
-                if let Err(error) = &received {
-                    udp.transport_error(error, UdpFlow::read_failed);
-                    ss_eof = true;
-                    failed = true;
-                }
-                if let (Ok(Some((from, read))), Some(buffer)) = (received, ss_buf.as_ref()) {
-                    if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
-                    }
-                }
-            }
-            received = async {
-                match (vless.as_mut(), vless_buf.as_mut()) {
-                    (Some(association), Some(buffer)) => {
-                        association.recv(buffer.as_mut_slice()).await
-                    }
-                    _ => std::future::pending().await,
-                }
-            }, if vless.is_some() && !vless_eof => {
-                if udp.stream_ended(&received) {
-                    vless_eof = true;
-                    failed = true;
-                }
-                if let (Ok(Some((from, read))), Some(buffer)) = (received, vless_buf.as_ref()) {
-                    if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
-                    }
-                }
-            }
-            received = async {
-                match (vmess.as_mut(), vmess_buf.as_mut()) {
-                    (Some(association), Some(buffer)) => {
-                        association.recv(buffer.as_mut_slice()).await
-                    }
-                    _ => std::future::pending().await,
-                }
-            }, if vmess.is_some() && !vmess_eof => {
-                if udp.stream_ended(&received) {
-                    vmess_eof = true;
-                    failed = true;
-                }
-                if let (Ok(Some((from, read))), Some(buffer)) = (received, vmess_buf.as_ref()) {
-                    if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
-                    }
-                }
-            }
-            received = async {
-                match (trojan.as_mut(), trojan_buf.as_mut()) {
-                    (Some(association), Some(buffer)) => {
-                        association.recv(buffer.as_mut_slice()).await
-                    }
-                    _ => std::future::pending().await,
-                }
-            }, if trojan.is_some() && !trojan_eof => {
-                if udp.stream_ended(&received) {
-                    trojan_eof = true;
-                    failed = true;
-                }
-                if let (Ok(Some((from, read))), Some(buffer)) = (received, trojan_buf.as_ref()) {
-                    if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
-                    }
-                }
-            }
-            received = async {
-                match (ssr.as_mut(), ssr_buf.as_mut()) {
-                    (Some(association), Some(buffer)) => {
-                        association.recv(buffer.as_mut_slice()).await
-                    }
-                    _ => std::future::pending().await,
-                }
-            }, if ssr.is_some() && !ssr_eof => {
-                if let Err(error) = &received {
-                    udp.transport_error(error, UdpFlow::read_failed);
-                    ssr_eof = true;
-                    failed = true;
-                }
-                if let (Ok(Some((from, read))), Some(buffer)) = (received, ssr_buf.as_ref()) {
-                    if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
-                    }
-                }
-            }
-            received = async {
-                match (gost.as_mut(), gost_buf.as_mut()) {
-                    (Some(association), Some(buffer)) => {
-                        association.recv(buffer.as_mut_slice()).await
-                    }
-                    _ => std::future::pending().await,
-                }
-            }, if gost.is_some() && !gost_eof => {
-                if udp.stream_ended(&received) {
-                    gost_eof = true;
-                    failed = true;
-                }
-                if let (Ok(Some(read)), Some(buffer), Some(bound)) =
-                    (received, gost_buf.as_ref(), gost_target.as_ref())
-                {
-                    if let Some(client_udp) = client_udp {
-                        udp.send_reply(bound, &buffer[..read], client_udp, counters).await;
-                    }
-                }
-            }
-            received = async {
-                match (masque.as_mut(), masque_buf.as_mut()) {
-                    (Some(association), Some(buffer)) => {
-                        association.recv(buffer.as_mut_slice()).await
-                    }
-                    _ => std::future::pending().await,
-                }
-            }, if masque.is_some() && !masque_eof => {
-                if let Err(error) = &received {
-                    udp.transport_error(error, UdpFlow::read_failed);
-                    masque_eof = true;
-                    failed = true;
-                }
-                if let (Ok(Some((from, read))), Some(buffer)) = (received, masque_buf.as_ref()) {
-                    if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
-                    }
-                }
-            }
-            received = async {
-                match (snell.as_mut(), snell_buf.as_mut()) {
-                    (Some((_, association)), Some(buffer)) => association.recv(buffer.as_mut_slice()).await,
-                    _ => std::future::pending().await,
-                }
-            }, if snell.is_some() && !snell_eof => {
-                if let Err(error) = &received {
-                    udp.transport_error(error, UdpFlow::read_failed);
-                    snell_eof = true;
-                    failed = true;
-                }
-                if let (Ok(Some((from, read))), Some(buffer), Some(client_udp)) = (received, snell_buf.as_ref(), client_udp) {
-                    udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
-                }
-            }
-            received = async {
-                match (sudoku.as_mut(), sudoku_buf.as_mut()) {
-                    (Some(association), Some(buffer)) => {
-                        association.recv(buffer.as_mut_slice()).await
-                    }
-                    _ => std::future::pending().await,
-                }
-            }, if sudoku.is_some() && !sudoku_eof => {
-                if let Err(error) = &received {
-                    udp.transport_error(error, UdpFlow::read_failed);
-                    sudoku_eof = true;
-                    failed = true;
-                }
-                if let (Ok(Some((from, read))), Some(buffer)) = (received, sudoku_buf.as_ref()) {
-                    if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
-                    }
-                }
-            }
-            received = async {
-                match (trusttunnel.as_mut(), trusttunnel_buf.as_mut()) {
-                    (Some(association), Some(buffer)) => {
-                        association.recv(buffer.as_mut_slice()).await
-                    }
-                    _ => std::future::pending().await,
-                }
-            }, if trusttunnel.is_some() && !trusttunnel_eof => {
-                if let Err(error) = &received {
-                    udp.transport_error(error, UdpFlow::read_failed);
-                    trusttunnel_eof = true;
-                    failed = true;
-                }
-                if let (Ok(Some((from, read))), Some(buffer)) = (received, trusttunnel_buf.as_ref()) {
-                    if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
-                    }
-                }
-            }
-            received = async {
-                match (shadowquic.as_mut(), shadowquic_buf.as_mut()) {
-                    (Some(association), Some(buffer)) => {
-                        association.recv(buffer.as_mut_slice()).await
-                    }
-                    _ => std::future::pending().await,
-                }
-            }, if shadowquic.is_some() && !shadowquic_eof => {
-                if udp.stream_ended(&received) {
-                    shadowquic_eof = true;
-                    failed = true;
-                }
-                if let (Ok(Some((from, read))), Some(buffer)) = (received, shadowquic_buf.as_ref()) {
-                    if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
-                    }
-                }
-            }
-            received = async {
-                match (hysteria.as_mut(), hysteria_buf.as_mut()) {
-                    (Some(association), Some(buffer)) => {
-                        association.recv(buffer.as_mut_slice()).await
-                    }
-                    _ => std::future::pending().await,
-                }
-            }, if hysteria.is_some() && !hysteria_eof => {
-                if udp.stream_ended(&received) {
-                    hysteria_eof = true;
-                    failed = true;
-                }
-                if let (Ok(Some((from, read))), Some(buffer)) = (received, hysteria_buf.as_ref()) {
-                    if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
-                    }
-                }
-            }
-            received = async {
-                match (hysteria2.as_mut(), hysteria2_buf.as_mut()) {
-                    (Some(association), Some(buffer)) => {
-                        association.recv(buffer.as_mut_slice()).await
-                    }
-                    _ => std::future::pending().await,
-                }
-            }, if hysteria2.is_some() && !hysteria2_eof => {
-                // The QUIC connection ending is the association ending; the
-                // client keeps its UDP association and simply has no exit.
-                if udp.stream_ended(&received) {
-                    hysteria2_eof = true;
-                    failed = true;
-                }
-                if let (Ok(Some((from, read))), Some(buffer)) = (received, hysteria2_buf.as_ref()) {
-                    if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
-                    }
-                }
-            }
-            received = async {
-                match (l3.as_ref(), l3_buf.as_mut()) {
-                    (Some(association), Some(buffer)) => {
-                        association.recv(buffer.as_mut_slice()).await.map(Some)
-                    }
-                    _ => std::future::pending().await,
-                }
-            }, if l3.is_some() && !l3_eof => {
-                if udp.stream_ended(&received) {
-                    l3_eof = true;
-                    failed = true;
-                }
-                if let (Ok(Some((from, read))), Some(buffer)) = (received, l3_buf.as_ref()) {
-                    if let Some(client_udp) = client_udp {
-                        let target = outbound::Target {
-                            host: from.ip().to_string(),
-                            port: from.port(),
-                        };
-                        udp.send_reply(&target, &buffer[..read], client_udp, counters).await;
-                    }
-                }
-            }
-            received = async {
-                match (tailscale.as_mut(), tailscale_buf.as_mut()) {
-                    (Some(association), Some(buffer)) => {
-                        association.recv(buffer.as_mut_slice()).await
-                    }
-                    _ => std::future::pending().await,
-                }
-            }, if tailscale.is_some() && !tailscale_eof => {
-                if udp.stream_ended(&received) {
-                    tailscale_eof = true;
-                    failed = true;
-                }
-                if let (Ok(Some((from, read))), Some(buffer)) = (received, tailscale_buf.as_ref()) {
-                    if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
-                    }
-                }
-            }
-            received = async {
-                match (tuic.as_mut(), tuic_buf.as_mut()) {
-                    (Some(association), Some(buffer)) => {
-                        association.recv(buffer.as_mut_slice()).await
-                    }
-                    _ => std::future::pending().await,
-                }
-            }, if tuic.is_some() && !tuic_eof => {
-                if udp.stream_ended(&received) {
-                    tuic_eof = true;
-                    failed = true;
-                }
-                if let (Ok(Some((from, read))), Some(buffer)) = (received, tuic_buf.as_ref()) {
-                    if let Some(client_udp) = client_udp {
-                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
                     }
                 }
             }
@@ -7057,11 +6375,11 @@ rules:
             assert_eq!(runtime.rules.hit_stat(index).hit_count, 0);
         }
 
-        async fn eval(
-            runtime: &RuntimeSnapshot,
+        async fn eval<'a>(
+            runtime: &'a RuntimeSnapshot,
             mode: RoutingMode,
             target: &mut Target,
-        ) -> (RuleMatch, Result<DialPlan, GroupError>) {
+        ) -> (RuleRef<'a>, Result<DialPlan, GroupError>) {
             RuleDialPolicy {
                 process_mode: FindProcessMode::Off,
                 mode,

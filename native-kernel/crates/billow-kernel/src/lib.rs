@@ -23,7 +23,7 @@
 //! server and rule-time resolution) are implemented; the control API is T25.
 //!
 //! ```no_run
-//! # fn main() -> anyhow::Result<()> {
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let yaml = "mixed-port: 17890\nproxies:\n  - {name: p, type: socks5, server: 127.0.0.1, port: 1080}\nrules:\n  - MATCH,p\n";
 //! let (mut kernel, warnings) = billow_kernel::Kernel::start_from_yaml(yaml, None, billow_kernel::Limits::default())?;
 //! println!("{}", kernel.identity().to_line());
@@ -57,6 +57,7 @@ pub mod rules;
 mod sniff;
 pub(crate) mod smart_tcp;
 pub(crate) mod smart_udp;
+mod udp_queue;
 
 pub use config::{
     load_config, load_profile_config, Action, Config, ConfigError, ControllerConfig, CorsConfig, ExpectedStatus,
@@ -78,7 +79,7 @@ pub use identity::Identity;
 pub use provider::{ProviderUpdate, RuleProviders};
 pub use rules::{RuleSet, Target};
 
-/// Re-exported so hosts can format a start failure without naming `anyhow`.
+/// Stable error tags for hosts reporting a startup failure.
 impl StartError {
     /// `invalid_yaml`, `invalid_value`, `unsupported`, `bind` or `limits`.
     pub fn tag(&self) -> &'static str {

@@ -8,7 +8,7 @@
 
 #![cfg(feature = "desktop-tun")]
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 #[cfg(unix)]
 use std::os::fd::IntoRawFd;
 use std::path::PathBuf;
@@ -27,12 +27,9 @@ use billow_kernel::outbound::ipstack;
 use billow_kernel::outbound::tcp::{parse_segment, FLAG_ACK, FLAG_PSH, FLAG_SYN};
 use billow_kernel::tunnel::{Tunnel, TunnelOptions};
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
-    port
-}
+#[path = "common/ports.rs"]
+mod ports;
+use ports::free_port;
 
 fn test_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);

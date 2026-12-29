@@ -123,27 +123,6 @@ impl TrafficCounters {
     }
 }
 
-#[cfg(feature = "device-vpn")]
-pub(crate) type UdpChainTraffic = TrafficCounters;
-
-struct ChainSlot {
-    closed: ChainTraffic,
-    #[cfg(feature = "device-vpn")]
-    udp: Option<Arc<UdpChainTraffic>>,
-}
-
-impl ChainSlot {
-    fn snapshot(&self) -> ChainTraffic {
-        #[cfg(feature = "device-vpn")]
-        if let Some(udp) = &self.udp {
-            let mut row = self.closed.clone();
-            row.add(udp.upload.load(Ordering::Relaxed), udp.download.load(Ordering::Relaxed));
-            return row;
-        }
-        self.closed.clone()
-    }
-}
-
 struct ChainRows {
     node: Arc<str>,
     group: Arc<str>,
@@ -164,10 +143,8 @@ pub(super) struct ByChain {
     indices: BTreeMap<Option<Arc<TrafficProfile>>, ChainIndices>,
     chains: usize,
     meta_rows: usize,
-    slots: Vec<ChainSlot>,
+    slots: Vec<ChainTraffic>,
     overflow: TrafficBytes,
-    #[cfg(feature = "device-vpn")]
-    udp_overflow: Option<Arc<UdpChainTraffic>>,
 }
 
 impl ByChain {
@@ -198,21 +175,17 @@ impl ByChain {
         }
         let rows = self.indices.get_mut(profile)?.get_mut(group)?.get_mut(node)?;
         let slots = &mut self.slots;
-        let push = |slots: &mut Vec<ChainSlot>, rows: &ChainRows, meta: Option<Arc<TrafficMeta>>| {
-            slots.push(ChainSlot {
-                closed: ChainTraffic {
-                    profile: profile.clone(), node: rows.node.clone(), group: rows.group.clone(), meta,
-                    upload: 0, download: 0,
-                },
-                #[cfg(feature = "device-vpn")]
-                udp: None,
+        let push = |slots: &mut Vec<ChainTraffic>, rows: &ChainRows, meta: Option<Arc<TrafficMeta>>| {
+            slots.push(ChainTraffic {
+                profile: profile.clone(), node: rows.node.clone(), group: rows.group.clone(), meta,
+                upload: 0, download: 0,
             });
             slots.len() - 1
         };
         if let Some(meta) = meta {
             let digest = meta.digest();
             let found = rows.by_meta.get(&digest).and_then(|bucket| bucket.iter().copied().find(|index| {
-                slots[*index].closed.meta.as_deref().is_some_and(|known| meta.matches(known))
+                slots[*index].meta.as_deref().is_some_and(|known| meta.matches(known))
             }));
             if found.is_some() {
                 return found;
@@ -228,20 +201,6 @@ impl ByChain {
             rows.plain = Some(push(slots, rows, None));
         }
         rows.plain
-    }
-
-    #[cfg(feature = "device-vpn")]
-    pub(super) fn udp(
-        &mut self,
-        profile: &Option<Arc<TrafficProfile>>,
-        node: &str,
-        group: &str,
-    ) -> Arc<UdpChainTraffic> {
-        let slot = match self.index(profile, node, group, None) {
-            Some(index) => &mut self.slots[index].udp,
-            None => &mut self.udp_overflow,
-        };
-        slot.get_or_insert_with(Arc::default).clone()
     }
 
     fn index_for_bytes(
@@ -261,7 +220,7 @@ impl ByChain {
     pub(super) fn retire(&mut self, connection: &OpenConnection) {
         let bytes = connection.traffic_bytes();
         match self.index_for_bytes(connection, bytes) {
-            Some(index) => self.slots[index].closed.add(bytes.upload, bytes.download),
+            Some(index) => self.slots[index].add(bytes.upload, bytes.download),
             None => self.overflow.add(bytes.upload, bytes.download),
         }
     }
@@ -270,20 +229,15 @@ impl ByChain {
         &mut self,
         live: impl IntoIterator<Item = &'a OpenConnection>,
     ) -> (Vec<ChainTraffic>, TrafficBytes) {
-        let mut rows: Vec<_> = self.slots.iter().map(ChainSlot::snapshot).collect();
+        let mut rows = self.slots.clone();
         let mut unattributed = self.overflow;
-        #[cfg(feature = "device-vpn")]
-        if let Some(udp) = &self.udp_overflow {
-            let bytes = udp.snapshot();
-            unattributed.add(bytes.upload, bytes.download);
-        }
         for connection in live {
             let bytes = connection.traffic_bytes();
             match self.index_for_bytes(connection, bytes) {
                 Some(index) => {
                     // A live flow may open a new row; take it from the slots.
                     while rows.len() <= index {
-                        rows.push(self.slots[rows.len()].snapshot());
+                        rows.push(self.slots[rows.len()].clone());
                     }
                     rows[index].add(bytes.upload, bytes.download);
                 }
@@ -324,12 +278,13 @@ mod tests {
             chains: chains.iter().map(|name| (*name).to_owned()).collect(),
             traffic_profile: None,
             smart_decision: None,
-            rule: String::new(),
+            rule: "",
             rule_payload: String::new(),
             start: std::time::SystemTime::now(),
             upload: Arc::new(AtomicU64::new(upload)),
             download: Arc::new(AtomicU64::new(download)),
             close: Arc::default(),
+            close_requested: Default::default(),
         }
     }
 

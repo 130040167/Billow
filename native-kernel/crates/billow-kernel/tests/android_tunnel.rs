@@ -28,12 +28,9 @@ use billow_kernel::tunnel::TunnelOptions;
 const DEVICE_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1));
 const CONTROLLER_SECRET: &str = "android-tun-test";
 
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
-    port
-}
+#[path = "common/ports.rs"]
+mod ports;
+use ports::free_port;
 
 fn direct_config() -> String {
     format!("mixed-port: {}\nrules:\n  - MATCH,DIRECT\n", free_port())
@@ -503,11 +500,23 @@ fn udp_datagrams_cross_the_fd_in_both_directions() {
     let active = sample();
     assert_eq!(active["upTotal"], 4);
     assert_eq!(active["downTotal"], 9);
-    // The direct UDP fast path forwards bytes without a tracked connection.
-    assert_eq!(active["connectionCount"], 0);
+    assert_eq!(active["connectionCount"], 1);
+    let connections = || {
+        serde_json::from_reader::<_, serde_json::Value>(controller_get(controller, "/connections")).unwrap()
+    };
+    let live = connections();
+    let rows = live["connections"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["metadata"]["type"], "Tun");
+    assert_eq!(rows[0]["metadata"]["network"], "udp");
+    assert_eq!(rows[0]["metadata"]["sourcePort"], port.to_string());
+    assert_eq!(rows[0]["chains"], serde_json::json!(["local", "fixed"]));
+    assert_eq!(rows[0]["upload"], 4);
+    assert_eq!(rows[0]["download"], 9);
     assert!(active["up"].as_u64().is_some_and(|up| up > 0), "{active}");
     assert!(active["down"].as_u64().is_some_and(|down| down > 0), "{active}");
     let idle = sample();
+    assert_eq!(idle["connectionCount"], 1);
     assert_eq!(idle["up"], 0);
     assert_eq!(idle["down"], 0);
     assert_eq!(idle["upTotal"], 4);
@@ -525,6 +534,11 @@ fn udp_datagrams_cross_the_fd_in_both_directions() {
     }]));
     device.vpn.reload().unwrap();
     assert_eq!(device.vpn.stats().tunnel.udp_flows, 0);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !connections()["connections"].is_null() {
+        assert!(Instant::now() < deadline, "UDP registration survived reload");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(grouped(), sample);
 }
 

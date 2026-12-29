@@ -1144,7 +1144,7 @@ pub async fn dial_uot(
     };
     let (mut stream, server, _) = dial_pooled_stream(option, &magic, tls, via, timeout).await?;
     stream
-        .write_all(&super::udp::uot_v2_request(target))
+        .write_all(&super::udp::uot_v2_request(target)?)
         .await
         .map_err(|e| handshake("anytls uot", e))?;
     stream

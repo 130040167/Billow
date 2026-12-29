@@ -21,7 +21,6 @@ android-vpn = ["billow-kernel/android-vpn"]
 desktop-tun = ["billow-kernel/desktop-tun"]
 
 [dependencies]
-anyhow.workspace = true
 billow-kernel = { path = "../billow-kernel" }
 clap = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }

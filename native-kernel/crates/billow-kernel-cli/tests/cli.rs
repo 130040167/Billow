@@ -13,6 +13,17 @@ mod desktop;
 #[path = "cli/family.rs"]
 mod family;
 
+#[test]
+fn help_only_offers_inherited_tun_fds_on_supported_builds() {
+    let output = Command::new(env!("CARGO_BIN_EXE_billow-kernel"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(help.contains("--tun-fd"), cfg!(all(feature = "android-vpn", unix)));
+}
+
 fn free_port() -> u16 {
     // Kernel listener ports come from a range the OS does not use for
     // ephemeral binds (macOS and Linux pick `bind(0)` ports above 32,000), so a

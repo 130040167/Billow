@@ -18,6 +18,7 @@ import { probeSource } from './source.mjs'
 const here = fileURLToPath(new URL('.', import.meta.url))
 const fixture = (name) => resolve(here, 'fixtures', `${name}.yaml`)
 const cacheDir = process.env.KC_CACHE_DIR ? resolve(process.env.KC_CACHE_DIR) : defaultCacheDir
+const pinnedIndex = JSON.parse(await readFile(resolve(here, 'source-capabilities.json'), 'utf8'))
 
 let baseline
 let probe
@@ -28,14 +29,16 @@ before(async () => {
   probe = await probeSource({ cacheDir })
   assert.equal(probe.probe.status, 'built', `probe must build: ${probe.probe.reason ?? ''}`)
   assert.match(probe.tagSource.archiveSha256, /^[0-9a-f]{64}$/)
-  assert.equal(probe.tagSource.matchesPinnedCommit, true, 'the v1.19.34 tag content must equal the Android-pinned commit tree')
+  assert.equal(probe.tagSource.matchesPinnedCommit, true, 'the release tag must match the Android-pinned commit tree')
 }, { timeout: 900000 })
 
 test('manifests agree and keep undeclared facts as notes', async () => {
   const { desktop, android, check } = await readManifests()
   assert.equal(check.ok, true, check.errors.join('; '))
   assert.equal(desktop.version, android.version)
-  assert.equal(android.version, 'v1.19.34')
+  assert.equal(android.version, pinnedIndex.upstream.version)
+  assert.equal(android.commit, pinnedIndex.upstream.commit)
+  assert.equal(android.sha256, pinnedIndex.upstream.archiveSha256)
   assert.match(android.commit, /^[0-9a-f]{40}$/)
   assert.deepEqual(android.tags, ['with_gvisor', 'cmfa'])
   assert.equal(check.desktopSourceCommit, null)
@@ -46,7 +49,7 @@ test('manifests agree and keep undeclared facts as notes', async () => {
 
 test('baseline is selected by manifest and refuses unpackaged targets', async () => {
   assert.equal(baseline.engine, 'mihomo')
-  assert.equal(baseline.version, 'v1.19.34')
+  assert.equal(baseline.version, pinnedIndex.upstream.version)
   assert.equal(baseline.manifestSha256, baseline.archiveSha256)
   assert.ok((await stat(baseline.binary)).size > 0)
   const unavailable = await resolveBaseline({ cacheDir, target: 'plan9-mips' })
@@ -81,7 +84,8 @@ test('port and hosts rewriting touches only the runner-owned keys', () => {
 
 test('source capability index covers config, protocols, rules and platforms', async () => {
   const { index } = await generateFromCache({ cacheDir })
-  assert.equal(index.upstream.version, 'v1.19.34')
+  assert.equal(index.upstream.version, pinnedIndex.upstream.version)
+  assert.equal(index.upstream.treeSha256, pinnedIndex.upstream.treeSha256)
   assert.equal(index.upstream.commit, probe.androidCommit)
   const fieldNames = index.configFields.map((field) => field.name)
   for (const expected of ['mixed-port', 'mode', 'rules', 'dns', 'tun', 'listeners', 'proxy-providers']) {

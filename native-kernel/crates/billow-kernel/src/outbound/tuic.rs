@@ -584,7 +584,7 @@ pub(super) async fn dial_uot_via(
     }
     if option.udp_over_stream_version >= 2 {
         stream
-            .write_all(&super::udp::uot_v2_request(target))
+            .write_all(&super::udp::uot_v2_request(target)?)
             .await
             .map_err(|e| DialError::Handshake {
                 protocol: "tuic uot",
@@ -849,12 +849,19 @@ impl TuicUdp {
     }
 
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
+        self.recv_into(buffer).await
+    }
+
+    pub(crate) async fn recv_into<B: super::udp::DatagramBuffer + ?Sized>(
+        &mut self,
+        buffer: &mut B,
+    ) -> io::Result<Option<(Target, usize)>> {
         while let Some(frame) = self.inbound.recv().await {
             let Some(packet) = TuicPacket::decode(self.version, &frame) else { continue };
             let Some((target, payload)) = self.fragments.feed(packet) else { continue };
-            if payload.len() <= buffer.len() {
-                buffer[..payload.len()].copy_from_slice(&payload);
-                return Ok(Some((target, payload.len())));
+            let len = payload.len();
+            if buffer.put_record(payload).is_ok() {
+                return Ok(Some((target, len)));
             }
         }
         Ok(None)

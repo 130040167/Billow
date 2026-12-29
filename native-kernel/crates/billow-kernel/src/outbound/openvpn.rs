@@ -60,9 +60,7 @@ const PEER_ID_UNSET: u32 = 0x00ff_ffff;
 const MAX_CONTROL_PAYLOAD: usize = 1000;
 const RELIABLE_WINDOW: u32 = 64;
 const RETRANSMIT: Duration = Duration::from_millis(500);
-/// One blocking link read. `recv_data` loops over it until its own caller
-/// timeout, so a 10 ms data-path poll actually blocks at most 50 ms on a
-/// silent link; tests and evidence use this value.
+/// Upper bound for one blocking read, limited further by the caller's budget.
 const LINK_READ_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// OpenVPN's data-channel keepalive payload (`PING_STRING`).
@@ -351,10 +349,11 @@ impl OpenVpnTunnel {
     pub fn recv_data(&mut self, timeout: Duration) -> Result<Option<DataPacket>, OpenVpnError> {
         let start = Instant::now();
         loop {
-            if start.elapsed() >= timeout {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
                 return Ok(None);
             }
-            let packet = match self.control.link.recv(LINK_READ_TIMEOUT) {
+            let packet = match self.control.link.recv(remaining.min(LINK_READ_TIMEOUT)) {
                 Ok(packet) => packet,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
@@ -483,7 +482,10 @@ impl OpenVpnTunnel {
 // ---------------------------------------------------------------------------
 
 enum Link {
-    Udp(UdpSocket),
+    Udp {
+        socket: UdpSocket,
+        buffer: Box<[u8]>,
+    },
     Tcp {
         stream: TcpStream,
         /// Complete frames plus any bytes of a frame whose read timed out.
@@ -491,6 +493,33 @@ enum Link {
         /// desynchronising the next length prefix.
         frames: FrameBuffer,
     },
+}
+
+// On Windows, cancelling a short blocking receive at its socket deadline can
+// consume a concurrently arriving packet. Wait for readiness first. The link
+// owns its socket exclusively, so no other reader can drain it between calls.
+#[cfg(windows)]
+fn wait_readable(
+    socket: &impl std::os::windows::io::AsRawSocket,
+    timeout: Duration,
+) -> io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock::{
+        POLLRDNORM, SOCKET_ERROR, WSAGetLastError, WSAPOLLFD, WSAPoll,
+    };
+
+    let mut fd = WSAPOLLFD {
+        fd: socket.as_raw_socket() as _,
+        events: POLLRDNORM,
+        revents: 0,
+    };
+    let millis = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+    // SAFETY: one live descriptor, borrowed for the duration of the synchronous call.
+    match unsafe { WSAPoll(&mut fd, 1, millis) } {
+        0 => Err(io::ErrorKind::TimedOut.into()),
+        // SAFETY: read this thread's error immediately after WSAPoll failed.
+        SOCKET_ERROR => Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() })),
+        _ => Ok(()),
+    }
 }
 
 /// Length-prefixed TCP frame reassembly that survives read timeouts.
@@ -522,6 +551,13 @@ impl FrameBuffer {
 }
 
 impl Link {
+    fn udp(socket: UdpSocket) -> Self {
+        Self::Udp {
+            socket,
+            buffer: vec![0; super::udp::MAX_DATAGRAM].into_boxed_slice(),
+        }
+    }
+
     fn connect_address(
         option: &OpenVpnOutbound,
         address: SocketAddr,
@@ -547,20 +583,20 @@ impl Link {
             // Bound through the process-wide physical interface so a desktop
             // TUN does not capture the control channel again.
             let socket = crate::outbound::udp_socket_std_blocking(bind, dialer)
-            .map_err(|error| OpenVpnError::Connect(address.to_string(), error))?;
+                .map_err(|error| OpenVpnError::Connect(address.to_string(), error))?;
             socket
                 .connect(address)
                 .map_err(|error| OpenVpnError::Connect(address.to_string(), error))?;
             socket
                 .set_read_timeout(Some(timeout))
                 .map_err(|error| OpenVpnError::Connect(address.to_string(), error))?;
-            Ok(Link::Udp(socket))
+            Ok(Link::udp(socket))
         }
     }
 
     fn send(&mut self, packet: &[u8]) -> io::Result<()> {
         match self {
-            Link::Udp(socket) => socket.send(packet).map(|_| ()),
+            Link::Udp { socket, .. } => socket.send(packet).map(|_| ()),
             Link::Tcp { stream, .. } => {
                 let len = u16::try_from(packet.len())
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "packet too large"))?;
@@ -572,20 +608,29 @@ impl Link {
 
     fn recv(&mut self, timeout: Duration) -> io::Result<Vec<u8>> {
         match self {
-            Link::Udp(socket) => {
+            Link::Udp { socket, buffer } => {
+                #[cfg(windows)]
+                wait_readable(socket, timeout)?;
+                #[cfg(not(windows))]
                 socket.set_read_timeout(Some(timeout))?;
-                let mut buffer = vec![0u8; 65535];
-                let length = socket.recv(&mut buffer)?;
-                buffer.truncate(length);
-                Ok(buffer)
+                let length = socket.recv(buffer)?;
+                Ok(buffer[..length].to_vec())
             }
             Link::Tcp { stream, frames } => {
                 let mut chunk = [0u8; 4096];
+                let start = Instant::now();
                 loop {
                     if let Some(frame) = frames.next_frame() {
                         return Ok(frame);
                     }
-                    stream.set_read_timeout(Some(timeout))?;
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    #[cfg(windows)]
+                    wait_readable(stream, remaining)?;
+                    #[cfg(not(windows))]
+                    stream.set_read_timeout(Some(remaining))?;
                     match stream.read(&mut chunk) {
                         Ok(0) => {
                             return Err(io::Error::new(
@@ -594,16 +639,6 @@ impl Link {
                             ))
                         }
                         Ok(read) => frames.push(&chunk[..read]),
-                        // A partial frame stays in the buffer; the next call
-                        // continues from the exact byte offset.
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                            ) =>
-                        {
-                            return Err(error)
-                        }
                         Err(error) => return Err(error),
                     }
                 }
@@ -977,10 +1012,11 @@ impl Control {
                     .map_err(|error| OpenVpnError::Control(error.to_string()))?;
                 last = Instant::now();
             }
-            if Instant::now() >= deadline {
-                return Err(OpenVpnError::Timeout(deadline.saturating_duration_since(Instant::now())));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(OpenVpnError::Timeout(remaining));
             }
-            let packet = match self.link.recv(Duration::from_millis(100)) {
+            let packet = match self.link.recv(remaining.min(Duration::from_millis(100))) {
                 Ok(packet) => packet,
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock
@@ -1025,8 +1061,12 @@ impl Control {
     fn pump(&mut self, tls: &mut ClientConnection, wait: Duration) -> Result<(), OpenVpnError> {
         self.retransmit()?;
         let start = Instant::now();
-        while start.elapsed() < wait {
-            let packet = match self.link.recv(Duration::from_millis(25)) {
+        loop {
+            let remaining = wait.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            let packet = match self.link.recv(remaining.min(Duration::from_millis(25))) {
                 Ok(packet) => packet,
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock
@@ -2042,6 +2082,45 @@ fn random_session() -> [u8; SESSION_ID_SIZE] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_link_uses_packet_sized_storage_and_recovers_after_idle() {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = client.local_addr().unwrap();
+        client.connect(peer.local_addr().unwrap()).unwrap();
+        let mut link = Link::udp(client);
+
+        for length in [16, 4096, 37] {
+            let err = link.recv(Duration::from_millis(10)).unwrap_err();
+            assert!(matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut));
+            let payload = vec![length as u8; length];
+            peer.send_to(&payload, addr).unwrap();
+            let packet = link.recv(Duration::from_secs(2)).unwrap();
+            assert_eq!(packet, payload);
+            assert!(packet.capacity() <= length * 2, "kept {} bytes for {length}", packet.capacity());
+        }
+    }
+
+    #[test]
+    fn tcp_link_limits_partial_reads_to_one_deadline_and_keeps_the_prefix() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut sender, _) = listener.accept().unwrap();
+        sender.set_nodelay(true).unwrap();
+        let mut link = Link::Tcp { stream, frames: FrameBuffer::new() };
+        sender.write_all(&[0, 8, 0]).unwrap();
+        let writer = std::thread::spawn(move || {
+            for byte in 1..8 {
+                std::thread::sleep(Duration::from_millis(30));
+                sender.write_all(&[byte]).unwrap();
+            }
+        });
+        let err = link.recv(Duration::from_millis(100)).unwrap_err();
+        assert!(matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut));
+        assert_eq!(link.recv(Duration::from_secs(3)).unwrap(), (0..8).collect::<Vec<_>>());
+        writer.join().unwrap();
+    }
 
     #[test]
     fn control_packets_round_trip() {

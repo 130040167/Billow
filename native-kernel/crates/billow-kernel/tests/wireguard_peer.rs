@@ -34,6 +34,9 @@ use billow_kernel::outbound::wireguard::{
 };
 use billow_kernel::proxies::{WireguardOutbound, WireguardPeerOutbound};
 
+#[allow(dead_code)]
+mod common;
+
 struct Peer {
     child: Child,
     endpoint: SocketAddr,
@@ -402,6 +405,43 @@ async fn udp_round_trip_through_the_locked_peer_and_l3_stack() {
         .expect("recv");
     assert_eq!(from, remote);
     assert_eq!(&buffer[..read], b"through-wireguard");
+}
+
+#[test]
+#[ignore = "needs KC_WIREGUARD_PEER_BIN"]
+fn mixed_udp_switches_wireguard_nodes_without_reopening_the_socks_association() {
+    let Some(first) = start_peer(&client_public_key()) else {
+        return skip("mixed_udp_switches_wireguard_nodes");
+    };
+    let second = start_peer(&client_public_key()).unwrap();
+    let node = |name: &str, peer: &Peer| {
+        format!(
+            "  - {{name: {name}, type: wireguard, server: 127.0.0.1, port: {}, ip: 10.13.13.2, private-key: '{}', public-key: '{}', udp: true}}",
+            peer.endpoint.port(), encode_key(&CLIENT_PRIVATE), peer.public_key,
+        )
+    };
+    let yaml = format!(
+        "proxies:\n{}\n{}\nproxy-groups:\n  - {{name: choice, type: select, proxies: [one, two]}}\nrules: ['MATCH,choice']\n",
+        node("one", &first), node("two", &second),
+    );
+    let mut loaded = billow_kernel::load_profile_config(&yaml, "wg peer").unwrap();
+    loaded.config.override_mixed_port(0);
+    let (mut kernel, _) =
+        billow_kernel::Kernel::start_with_yaml(&loaded, None, Default::default()).unwrap();
+    let (_control, relay) = common::udp_associate(kernel.listen_addr());
+    let socket = common::bind_loopback_udp();
+    let target = SocketAddr::from(([10, 13, 13, 1], 5353));
+    let check = |payload: &[u8]| {
+        let reply = common::udp_exchange(&socket, relay, target, payload, Duration::from_secs(5));
+        assert_eq!(reply.as_deref(), Some(payload));
+    };
+    check(b"first peer");
+    kernel.select_group("choice", "two").unwrap();
+    // Only the new peer can echo the next two datagrams.
+    drop(first);
+    check(b"second peer");
+    check(b"second peer again");
+    kernel.stop().unwrap();
 }
 
 /// Two peers with disjoint `allowed-ips`: the egress dispatcher must pick the

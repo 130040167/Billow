@@ -542,6 +542,13 @@ impl ShadowQuicUdp {
     }
 
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
+        self.recv_into(buffer).await
+    }
+
+    pub(crate) async fn recv_into<B: super::udp::DatagramBuffer + ?Sized>(
+        &mut self,
+        buffer: &mut B,
+    ) -> io::Result<Option<(Target, usize)>> {
         let Some(control) = self.control.as_mut() else {
             return Ok(None);
         };
@@ -554,8 +561,7 @@ impl ShadowQuicUdp {
             let Some((target, payload)) = packet else {
                 return Ok(None);
             };
-            if payload.len() <= buffer.len() {
-                buffer[..payload.len()].copy_from_slice(&payload);
+            if buffer.put_payload(&payload).is_ok() {
                 return Ok(Some((target, payload.len())));
             }
         }

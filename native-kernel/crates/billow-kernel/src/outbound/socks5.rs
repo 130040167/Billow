@@ -357,9 +357,7 @@ impl Socks5Udp {
 
     /// Send one payload to `target` through the relay.
     pub async fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
-        let mut packet = vec![0u8, 0u8, 0u8];
-        packet.extend_from_slice(&SocksAddr::encode(target));
-        packet.extend_from_slice(payload);
+        let packet = udp::socks_packet(target, payload);
         self.transport.send(&packet).await?;
         if let Some(feedback) = &mut self.dialer_feedback {
             feedback.last_send = Some(tokio::time::Instant::now());

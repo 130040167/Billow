@@ -8,36 +8,70 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-/// Ports already used by this test process. The OS hands a released ephemeral
-/// port out again at once, and tests run in parallel: without this registry a
-/// kernel could dial another test's endpoint and every positive case turns
-/// into a confusing 502 or a missing marker.
-static PORTS: std::sync::Mutex<Option<std::collections::BTreeSet<u16>>> =
-    std::sync::Mutex::new(None);
+mod ports;
+pub use ports::*;
 
-/// Claim `port` for this process; `false` when another test already has it.
-pub fn reserve_port(port: u16) -> bool {
-    let mut ports = PORTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    ports
-        .get_or_insert_with(std::collections::BTreeSet::new)
-        .insert(port)
+/// Open a SOCKS5 UDP association through the kernel; the control connection
+/// must stay alive for the association to work.
+pub fn udp_associate(proxy: SocketAddr) -> (std::net::TcpStream, std::net::SocketAddr) {
+    use std::io::Write as _;
+    let mut control = udp_control(proxy);
+    control.write_all(&UDP_ASSOCIATE).unwrap();
+    let relay = read_udp_relay(&mut control);
+    (control, relay)
 }
 
-/// Ports handed out by [`free_port`]; the kernel and endpoints use distinct ones.
-pub fn free_port() -> u16 {
-    for _ in 0..64 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        let port = listener.local_addr().expect("local addr").port();
-        // Mixed and SOCKS listeners also bind UDP on the assigned port.
-        if let Ok(_udp) = std::net::UdpSocket::bind(("127.0.0.1", port)) {
-            if reserve_port(port) {
-                return port;
-            }
-        }
+pub const UDP_ASSOCIATE: [u8; 10] = [0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+
+/// Finish method negotiation before timing a burst of UDP ASSOCIATE commands.
+pub fn udp_control(proxy: SocketAddr) -> std::net::TcpStream {
+    use std::io::{Read as _, Write as _};
+    let mut control =
+        std::net::TcpStream::connect_timeout(&proxy, Duration::from_secs(5)).expect("control");
+    control
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    control.write_all(&[0x05, 0x01, 0x00]).unwrap();
+    let mut selection = [0u8; 2];
+    control.read_exact(&mut selection).unwrap();
+    assert_eq!(selection, [5, 0]);
+    control
+}
+
+pub fn read_udp_relay(control: &mut std::net::TcpStream) -> SocketAddr {
+    use std::io::Read as _;
+    let mut reply = [0u8; 10];
+    control.read_exact(&mut reply).unwrap();
+    assert_eq!(reply[..4], [5, 0, 0, 1], "invalid UDP associate reply: {reply:02x?}");
+    let ip = std::net::Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]);
+    let port = u16::from_be_bytes([reply[8], reply[9]]);
+    SocketAddr::from((ip, port))
+}
+
+/// One datagram exchange on an existing client socket: the association pins the
+/// first source address it sees (RFC 1928), so a client that sends twice must
+/// reuse its socket.
+pub fn udp_exchange(
+    socket: &std::net::UdpSocket,
+    relay: std::net::SocketAddr,
+    target: std::net::SocketAddr,
+    payload: &[u8],
+    wait: Duration,
+) -> Option<Vec<u8>> {
+    let mut packet = vec![0u8, 0u8, 0u8, 0x01];
+    match target.ip() {
+        std::net::IpAddr::V4(v4) => packet.extend_from_slice(&v4.octets()),
+        _ => return None,
     }
-    panic!("no unused loopback port in 64 attempts");
+    packet.extend_from_slice(&target.port().to_be_bytes());
+    packet.extend_from_slice(payload);
+    socket.send_to(&packet, relay).ok()?;
+    socket.set_read_timeout(Some(wait)).ok()?;
+    let mut buffer = [0u8; 65535];
+    let (read, _) = socket.recv_from(&mut buffer).ok()?;
+    assert!(read >= 10, "reply too short: {read}");
+    assert_eq!(buffer[3], 0x01, "reply header: {:02x?}", &buffer[..read]);
+    Some(buffer[10..read].to_vec())
 }
 
 /// Bind a loopback listener on a port this process has not used yet and claim
@@ -53,10 +87,8 @@ pub fn bind_loopback() -> std::net::TcpListener {
     panic!("no unused loopback port in 64 attempts");
 }
 
-/// Like [`bind_loopback`] for a UDP fixture. TCP and UDP share a port number
-/// space here, so an unreserved UDP bind can be handed back by [`free_port`]
-/// (which probes with a TCP listener) and then collide with another test's
-/// fixed `dns.listen`/mixed port.
+/// Like [`bind_loopback`] for a UDP fixture. Reserve its number so that
+/// another test will not reuse it for a DNS or mixed listener.
 pub fn bind_loopback_udp() -> std::net::UdpSocket {
     for _ in 0..64 {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral udp port");
@@ -181,7 +213,7 @@ pub async fn spawn_endpoint(mode: EchoMode) -> Endpoint {
     };
     // Detached on purpose: endpoints stay up for the rest of the test process,
     // and must not hold the test runtime open at shutdown.
-    std::mem::forget(tokio::spawn(endpoint_loop(listener, mode_config)));
+    drop(tokio::spawn(endpoint_loop(listener, mode_config)));
     Endpoint {
         port,
         connections,
@@ -293,7 +325,7 @@ pub fn spawn_socks5_node_with_handshake_delay(delay_ms: std::sync::Arc<AtomicU64
         tokio::net::TcpListener::from_std(std_listener).expect("adopt socks5 listener");
     let connections = std::sync::Arc::new(AtomicU64::new(0));
     let counter = connections.clone();
-    std::mem::forget(tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
@@ -511,7 +543,7 @@ pub fn spawn_http_proxy_node(mode: ProxyNodeMode) -> ProxyNode {
     let health_requests = std::sync::Arc::new(AtomicU64::new(0));
     let state = (connections.clone(), heads.clone(), health_requests);
     let mode = std::sync::Arc::new(mode);
-    std::mem::forget(tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 return;

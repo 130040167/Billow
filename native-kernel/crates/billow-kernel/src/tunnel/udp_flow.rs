@@ -1,15 +1,15 @@
 //! The index owns a device flow until expiry, reset, remapping or controller close.
 //! Its serial distinguishes late replies when an app reuses the same UDP tuple.
 
-use super::{route, udp, AssocCommand, Inner, UdpCommand, UdpFlowKey, UdpIn, UdpState};
-use crate::engine::SessionContext;
-use crate::engine::{ConnectionGuard, OpenConnection};
-use crate::rules::{RuleMatch, Target};
+use super::{route, udp, AssocCommand, Inner, UdpIn, UdpState};
+use crate::engine::{ConnectionGuard, OpenConnection, SessionContext};
+use crate::groups::DialCandidate;
+use crate::rules::{RuleChoice, Target};
 use crate::smart_udp::{TftpRequest, UdpFlow};
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, Weak};
 
 pub(super) struct DeviceFlow {
     pub id: u64,
@@ -17,6 +17,9 @@ pub(super) struct DeviceFlow {
     pub original_host: String,
     pub original_ip: Option<IpAddr>,
     pub smart: Option<SmartBinding>,
+    // A failed proxy worker must retire its row without waiting for expiry.
+    // The reader owns the registration until it has accounted for its last reply.
+    pub connection: Weak<ConnectionGuard>,
 }
 
 impl DeviceFlow {
@@ -25,17 +28,40 @@ impl DeviceFlow {
             binding.feedback.flow.end();
         }
     }
+
+    pub fn close_requested(&self) -> bool {
+        self.connection.upgrade().is_some_and(|guard| {
+            guard.entry.close_requested.load(Ordering::Acquire)
+        })
+    }
+
+    pub fn register(
+        &mut self,
+        inner: &Inner,
+        session: &SessionContext,
+        target: &Target,
+        rule: RuleChoice,
+        candidate: &DialCandidate,
+        smart: Option<&UdpFlow>,
+    ) -> Arc<ConnectionGuard> {
+        let decision = rule.resolve(&session.runtime.rules, target);
+        let mut entry = OpenConnection::udp(
+            session, target.clone(), &decision, candidate, inner.udp_close.clone(),
+        );
+        entry.smart_decision = smart.map(UdpFlow::decision);
+        let connection = Arc::new(session.connections.register(entry));
+        self.connection = Arc::downgrade(&connection);
+        connection
+    }
 }
 
 pub(super) struct SmartBinding {
     pub feedback: Feedback,
-    close_task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for SmartBinding {
     fn drop(&mut self) {
         self.feedback.flow.cancel();
-        self.close_task.abort();
     }
 }
 
@@ -99,11 +125,7 @@ pub(super) struct Feedback {
     pub flow: UdpFlow,
     pub action: crate::config::Action,
     transfer: Option<Arc<Mutex<TftpTransfer>>>,
-    pub(super) upload: Arc<AtomicU64>,
-    pub(super) download: Arc<AtomicU64>,
-    // A reader can finish accounting for an upstream reply after a binding
-    // was replaced. Retire its row only after all relay tasks release it.
-    _registration: Arc<ConnectionGuard>,
+    pub connection: Arc<ConnectionGuard>,
 }
 
 impl Feedback {
@@ -195,69 +217,19 @@ impl Feedback {
 }
 
 impl SmartBinding {
-    pub fn register(
-        inner: &Inner,
-        session: &SessionContext,
-        key: UdpFlowKey,
-        id: u64,
-        target: &Target,
-        rule: RuleMatch,
+    pub fn new(
+        connection: Arc<ConnectionGuard>,
         flow: UdpFlow,
+        rule: RuleChoice,
         tftp: bool,
     ) -> Self {
-        let upload = Arc::new(AtomicU64::new(0));
-        let download = Arc::new(AtomicU64::new(0));
-        let close = Arc::new(tokio::sync::Notify::new());
-        let candidate = flow.candidate();
-        let mut chains = vec![candidate.leaf.clone()];
-        chains.extend(candidate.path.iter().rev().cloned());
-        let registration = session.connections.register(OpenConnection {
-            id: uuid::Uuid::new_v4().to_string(),
-            traffic_profile: session.runtime.traffic_profile.clone(),
-            host: target.host.clone(),
-            sniffed_host: target.sniffed_host.clone(),
-            sniffed_dns_mode: session.runtime.sniffed_dns_mode(target),
-            destination_ip: target.ip,
-            destination_port: key.1.port(),
-            source_ip: key.0.ip(),
-            source_port: key.0.port(),
-            kind: "Tun",
-            network: "udp",
-            process_name: target.process_name.clone(),
-            process_path: target.process_path.clone(),
-            uid: target.uid,
-            dscp: target.dscp,
-            inbound_name: target.inbound_name().to_owned(),
-            inbound_user: None,
-            special_rules: target.special_rules.clone(),
-            rematch_name: target.rematch_name.clone(),
-            inbound_port: session.listen_port(),
-            chains,
-            smart_decision: Some(flow.decision()),
-            rule: crate::engine::rule_type_name(&rule.rule.matcher),
-            rule_payload: crate::engine::rule_payload_text(&rule.rule.matcher),
-            start: std::time::SystemTime::now(),
-            upload: upload.clone(),
-            download: download.clone(),
-            close: close.clone(),
-        });
-        let sender = inner.udp.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let close_task = tokio::spawn(async move {
-            close.notified().await;
-            if let Some(sender) = sender {
-                let _ = sender.send(UdpCommand::Close(key, id)).await;
-            }
-        });
         Self {
             feedback: Feedback {
                 flow,
                 action: rule.action,
                 transfer: tftp.then(|| Arc::new(Mutex::new(TftpTransfer::default()))),
-                upload,
-                download,
-                _registration: Arc::new(registration),
+                connection,
             },
-            close_task,
         }
     }
 }
@@ -312,7 +284,7 @@ pub(super) async fn forward_tftp_transfer(
         if let Some(numeric) = peer.numeric {
             actual.ip = Some(numeric.ip());
         }
-        let (_, rule) = match route::decide_udp(session, &mut actual, None).await {
+        let (_, rule) = match route::decide_udp(session.rule_policy(), &mut actual, None).await {
             Ok(choice) => choice,
             Err(_) => {
                 inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
@@ -332,7 +304,7 @@ pub(super) async fn forward_tftp_transfer(
         let to = SocketAddr::new(direct.peer.ip(), key.1.port());
         match direct.socket.send_to(&datagram.payload, to).await {
             Ok(_) => {
-                session.counters.record_upload(datagram.payload.len() as u64, Some(&feedback.upload));
+                session.counters.record_upload(datagram.payload.len() as u64, Some(&feedback.connection.entry.upload));
                 if inner.udp_epoch_current(&datagram.epoch) {
                     feedback.sent(&datagram.payload);
                 }
@@ -346,24 +318,19 @@ pub(super) async fn forward_tftp_transfer(
             }
         }
     } else if let Some(proxy) = &relay.proxy {
-        let host = if let Some(numeric) = peer.numeric {
-            numeric.ip().to_string()
-        } else if target.host.is_empty() {
-            key.1.ip().to_string()
+        if let Ok(slot) = AssocCommand::reserve(&proxy.commands, &inner.udp_backlog, datagram) {
+            let host = if let Some(numeric) = peer.numeric {
+                numeric.ip().to_string()
+            } else if target.host.is_empty() {
+                key.1.ip().to_string()
+            } else {
+                target.host.clone()
+            };
+            slot.send(crate::outbound::Target { host, port: key.1.port() });
+            true
         } else {
-            target.host.clone()
-        };
-        proxy
-            .commands
-            .try_send(AssocCommand::Send {
-                target: crate::outbound::Target {
-                    host,
-                    port: key.1.port(),
-                },
-                payload: std::mem::take(&mut datagram.payload),
-                reservation: None,
-            })
-            .is_ok()
+            false
+        }
     } else {
         false
     };

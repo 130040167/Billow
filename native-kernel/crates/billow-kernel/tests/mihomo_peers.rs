@@ -1,4 +1,4 @@
-//! Real-peer interoperability against the pinned Mihomo v1.19.34 binary.
+//! Real-peer interoperability against the Mihomo binary pinned by the app.
 //!
 //! The kernel (Rust) is the client: its mixed inbound gets a tagged request,
 //! a rule selects one configured proxy, and that proxy *is* a Mihomo listener
@@ -35,6 +35,7 @@ use billow_kernel::{Kernel, Limits};
 
 #[allow(dead_code)]
 mod common;
+use common::udp_associate;
 #[path = "mihomo_peers/http_transports.rs"]
 mod http_transports;
 #[path = "mihomo_peers/xhttp.rs"]
@@ -162,21 +163,40 @@ fn start_mihomo(
     rule: &str,
     socks_port: Option<u16>,
 ) -> Option<Mihomo> {
+    start_mihomo_with_ports(
+        bin, certs, sink_port, listeners, rule, socks_port, &listener_ports(listeners),
+    )
+}
+
+fn start_mihomo_with_ports(
+    bin: PathBuf,
+    certs: PathBuf,
+    sink_port: u16,
+    listeners: &str,
+    rule: &str,
+    socks_port: Option<u16>,
+    expected: &[u16],
+) -> Option<Mihomo> {
     let listeners = listeners
         .replace("CERT", "cert.pem")
         .replace("KEY", "key.pem");
     let socks_line = socks_port
         .map(|port| format!("socks-port: {port}\n"))
         .unwrap_or_default();
+    let mixed = free_port();
     let config = format!(
-        "mixed-port: {}\n{socks_line}log-level: debug\nproxies:\n  - {{name: sink-http, type: http, server: 127.0.0.1, port: {sink_port}}}\n  - {{name: sink-direct, type: direct}}\nrules:\n  - {rule}\nlisteners:\n{listeners}",
-        free_port()
+        "mixed-port: {mixed}\n{socks_line}log-level: debug\nproxies:\n  - {{name: sink-http, type: http, server: 127.0.0.1, port: {sink_port}}}\n  - {{name: sink-direct, type: direct}}\nrules:\n  - IN-PORT,{mixed},DIRECT\n  - {rule}\nlisteners:\n{listeners}",
     );
-    let expected = listener_ports(listeners.as_str());
-    spawn_mihomo(bin, certs, config, &expected)
+    spawn_mihomo(bin, certs, config, mixed, expected)
 }
 
-fn spawn_mihomo(bin: PathBuf, certs: PathBuf, config: String, expected: &[u16]) -> Option<Mihomo> {
+fn spawn_mihomo(
+    bin: PathBuf,
+    certs: PathBuf,
+    config: String,
+    probe_port: u16,
+    expected: &[u16],
+) -> Option<Mihomo> {
     let dir = std::env::temp_dir().join(format!(
         "billow-peers-{}-{}",
         std::process::id(),
@@ -204,19 +224,41 @@ fn spawn_mihomo(bin: PathBuf, certs: PathBuf, config: String, expected: &[u16]) 
         dir,
         config,
     };
-    for _ in 0..200 {
-        if expected
-            .iter()
-            .all(|port| TcpStream::connect(("127.0.0.1", *port)).is_ok())
-        {
-            return Some(mihomo);
-        }
+    // A listener can accept sockets while Mihomo is still loading providers
+    // and dropping external traffic. Check forwarding on a separate port
+    // without hitting the test's target.
+    let probe = common::bind_loopback();
+    probe.set_nonblocking(true).ok()?;
+    let endpoint = SocketAddr::from(([127, 0, 0, 1], probe_port));
+    let target = probe.local_addr().ok()?;
+    let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\nready");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
         if mihomo.child.try_wait().ok().flatten().is_some() {
             break;
         }
+        let attempt = Duration::from_millis(100);
+        if let Ok(mut stream) = TcpStream::connect_timeout(&endpoint, attempt) {
+            stream.set_write_timeout(Some(attempt)).ok()?;
+            if stream.write_all(request.as_bytes()).is_ok() {
+                let until = Instant::now() + attempt;
+                while Instant::now() < until {
+                    if probe.accept().is_ok() {
+                        if expected.iter().all(|&port| {
+                            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+                            TcpStream::connect_timeout(&addr, attempt).is_ok()
+                        }) {
+                            return Some(mihomo);
+                        }
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
         std::thread::sleep(Duration::from_millis(25));
     }
-    eprintln!("Mihomo failed to open listeners {expected:?}:\n{}", mihomo.log());
+    eprintln!("Mihomo did not start forwarding for {expected:?}:\n{}", mihomo.log());
     None
 }
 
@@ -351,6 +393,18 @@ struct Running {
 impl Running {
     fn kernel(&self) -> &Kernel {
         self.kernel.as_ref().unwrap()
+    }
+
+    fn connections(&self) -> Vec<serde_json::Value> {
+        let api = self.kernel().controller_addrs().0.unwrap();
+        let mut control = TcpStream::connect_timeout(&api, Duration::from_secs(3)).unwrap();
+        control.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        control.write_all(b"GET /connections HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = Vec::new();
+        control.read_to_end(&mut response).unwrap();
+        let body = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let mut snapshot: serde_json::Value = serde_json::from_slice(&response[body..]).unwrap();
+        serde_json::from_value(snapshot["connections"].take()).unwrap()
     }
 }
 
@@ -624,29 +678,41 @@ fn listener(kind: &str, port: u16, extra: &str) -> String {
 struct UdpEcho {
     port: u16,
     seen: Arc<Mutex<Vec<(SocketAddr, Vec<u8>)>>>,
-    stop: Arc<AtomicBool>,
+    wake: std::net::UdpSocket,
 }
 
 impl UdpEcho {
     fn start() -> UdpEcho {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = socket.local_addr().unwrap().port();
-        socket
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
+        let addr = socket.local_addr().unwrap();
+        // Cancelling a timed Winsock receive can lose a datagram arriving at
+        // the deadline. Wake the blocking reader explicitly only on teardown.
+        let wake = socket.try_clone().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (log, stop_task) = (seen.clone(), stop.clone());
+        let log = seen.clone();
         std::thread::spawn(move || {
+            let trace = std::env::var_os("KC_SINK_LOG").is_some();
             let mut buffer = [0u8; 65535];
-            while !stop_task.load(Ordering::Relaxed) {
-                if let Ok((read, from)) = socket.recv_from(&mut buffer) {
-                    log.lock().unwrap().push((from, buffer[..read].to_vec()));
-                    let _ = socket.send_to(&buffer[..read], from);
+            loop {
+                let (read, from) = match socket.recv_from(&mut buffer) {
+                    Ok((0, from)) if from == addr => break,
+                    Ok(packet) => packet,
+                    Err(error) if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionRefused
+                    ) => continue,
+                    Err(error) => panic!("UDP echo {addr} receive failed: {error}"),
+                };
+                log.lock().unwrap().push((from, buffer[..read].to_vec()));
+                let sent = socket.send_to(&buffer[..read], from);
+                if trace {
+                    eprintln!("UDP echo {addr} received {read} bytes from {from}, sent {sent:?}");
                 }
             }
         });
-        UdpEcho { port, seen, stop }
+        UdpEcho { port: addr.port(), seen, wake }
     }
 
     fn received(&self) -> Vec<Vec<u8>> {
@@ -660,31 +726,8 @@ impl UdpEcho {
 
 impl Drop for UdpEcho {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.wake.send_to(&[], SocketAddr::from(([127, 0, 0, 1], self.port)));
     }
-}
-
-/// Open a SOCKS5 UDP association through the kernel and return the control
-/// connection (kept alive) plus the relay socket address.
-fn udp_associate(proxy: SocketAddr) -> (TcpStream, SocketAddr) {
-    let mut stream = TcpStream::connect_timeout(&proxy, Duration::from_secs(5)).expect("control");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream.write_all(&[0x05, 0x01, 0x00]).unwrap();
-    let mut selection = [0u8; 2];
-    stream.read_exact(&mut selection).unwrap();
-    assert_eq!(selection, [0x05, 0x00]);
-    // UDP ASSOCIATE with 0.0.0.0:0; the relay address comes back in the reply.
-    stream
-        .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        .unwrap();
-    let mut reply = [0u8; 10];
-    stream.read_exact(&mut reply).unwrap();
-    assert_eq!(reply[1], 0x00, "UDP associate refused: {reply:02x?}");
-    let ip = std::net::Ipv4Addr::new(reply[4], reply[5], reply[6], reply[7]);
-    let port = u16::from_be_bytes([reply[8], reply[9]]);
-    (stream, SocketAddr::from((ip, port)))
 }
 
 /// Send several SOCKS5 UDP datagrams from one association socket. The kernel
@@ -732,49 +775,53 @@ fn send_two_targets(
     relay: SocketAddr,
     first: (SocketAddr, &[u8]),
     second: (SocketAddr, &[u8]),
+    retry: Option<Duration>,
 ) {
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut buffer = [0u8; 65535];
-    let mut seen: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
-    // Hysteria2's QUIC handshake and session start happen on the first
-    // datagram; retry on the same socket (the relay pins the first source
-    // port) until both destinations answered.
+    let targets = [first, second];
+    let mut received = [false; 2];
     let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline && seen.len() < 2 {
-        for (target, payload) in [first, second] {
+    while Instant::now() < deadline && !received.iter().all(|&seen| seen) {
+        // Only the datagram transports that allow loss during the first
+        // handshake opt in to retries. A stream test must send exactly once.
+        for (i, (target, payload)) in targets.iter().enumerate() {
+            if received[i] {
+                continue;
+            }
+            let SocketAddr::V4(target) = target else { panic!("expected IPv4") };
             let mut packet = vec![0u8, 0u8, 0u8, 0x01];
-            packet.extend_from_slice(
-                &target
-                    .ip()
-                    .to_string()
-                    .parse::<std::net::Ipv4Addr>()
-                    .unwrap()
-                    .octets(),
-            );
+            packet.extend_from_slice(&target.ip().octets());
             packet.extend_from_slice(&target.port().to_be_bytes());
             packet.extend_from_slice(payload);
             socket.send_to(&packet, relay).unwrap();
         }
-        socket
-            .set_read_timeout(Some(Duration::from_millis(250)))
-            .unwrap();
-        while seen.len() < 2 {
-            match socket.recv_from(&mut buffer) {
-                Ok((read, _)) => {
-                    let (host, offset) = parse_udp_reply(&buffer[..read]);
-                    seen.push((host, buffer[offset..read].to_vec()));
-                }
-                Err(_) => break,
+        let until = retry.map_or(deadline, |interval| (Instant::now() + interval).min(deadline));
+        while !received.iter().all(|&seen| seen) {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
             }
+            socket.set_read_timeout(Some(remaining)).unwrap();
+            let read = match socket.recv_from(&mut buffer) {
+                Ok((read, _)) => read,
+                Err(error) if matches!(
+                    error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => break,
+                Err(error) => panic!("UDP reply from {relay} failed: {error}"),
+            };
+            let (host, offset) = parse_udp_reply(&buffer[..read]);
+            let reply = (host, &buffer[offset..read]);
+            let i = targets.iter().position(|&target| target == reply)
+                .unwrap_or_else(|| panic!("unexpected UDP reply from {host}"));
+            received[i] = true;
+        }
+        if retry.is_none() {
+            break;
         }
     }
-    for (target, payload) in [first, second] {
-        assert!(
-            seen.iter()
-                .any(|(host, packet)| *host == target && packet == payload),
-            "the kernel did not return the reply from {target} (payload {:?}); got {seen:?}",
-            String::from_utf8_lossy(payload)
-        );
+    for (i, (target, _)) in targets.iter().enumerate() {
+        assert!(received[i], "the kernel did not return the reply from {target}");
     }
 }
 
@@ -821,7 +868,8 @@ fn udp_exchange_retry(relay: SocketAddr, target: SocketAddr, payload: &[u8]) -> 
 }
 
 /// Send one SOCKS5 UDP datagram (RSV RSV FRAG ATYP ADDR PORT payload).
-fn send_datagram(relay: SocketAddr, target: SocketAddr, payload: &[u8]) {    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+fn send_datagram(relay: SocketAddr, target: SocketAddr, payload: &[u8]) {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut packet = vec![0u8, 0u8, 0u8, 0x01];
     packet.extend_from_slice(&target.ip().to_string().parse::<std::net::Ipv4Addr>().unwrap().octets());
     packet.extend_from_slice(&target.port().to_be_bytes());
@@ -862,12 +910,20 @@ fn udp_datagram_with_budget(
     packet.extend_from_slice(&target.ip().to_string().parse::<std::net::Ipv4Addr>().unwrap().octets());
     packet.extend_from_slice(&target.port().to_be_bytes());
     packet.extend_from_slice(payload);
+    let started = Instant::now();
     socket.send_to(&packet, relay).ok()?;
     socket
         .set_read_timeout(Some(wait))
         .ok()?;
     let mut buffer = [0u8; 65535];
-    let (read, _) = socket.recv_from(&mut buffer).ok()?;
+    let result = socket.recv_from(&mut buffer);
+    if std::env::var_os("KC_SINK_LOG").is_some() {
+        eprintln!(
+            "UDP client via {relay} to {target} after {:?}: {result:?}",
+            started.elapsed()
+        );
+    }
+    let (read, _) = result.ok()?;
     let (_, offset) = parse_udp_reply(&buffer[..read]);
     Some(buffer[offset..read].to_vec())
 }
@@ -3833,9 +3889,7 @@ fn trusttunnel_domain_target_is_resolved_by_the_mihomo_side() {
 }
 
 // ---------------------------------------------------------------------------
-// QUIC families: Mihomo's TUIC listener is UDP-only, so the readiness check
-// cannot probe it with a TCP connect. The process is given a short start-up
-// window instead, and a failure to reach the sink prints the peer log.
+// UDP-only listeners use the same readiness probe on the mixed port.
 // ---------------------------------------------------------------------------
 
 fn start_mihomo_quic(
@@ -3845,40 +3899,7 @@ fn start_mihomo_quic(
     listeners: &str,
     rule: &str,
 ) -> Option<Mihomo> {
-    let dir = std::env::temp_dir().join(format!(
-        "billow-peers-quic-{}-{}",
-        std::process::id(),
-        free_port()
-    ));
-    std::fs::create_dir_all(&dir).ok()?;
-    std::fs::copy(certs.join("cert.pem"), dir.join("cert.pem")).ok()?;
-    std::fs::copy(certs.join("key.pem"), dir.join("key.pem")).ok()?;
-    let listeners = listeners
-        .replace("CERT", "cert.pem")
-        .replace("KEY", "key.pem");
-    let config = format!(
-        "mixed-port: {}\nlog-level: debug\nproxies:\n  - {{name: sink-http, type: http, server: 127.0.0.1, port: {sink_port}}}\n  - {{name: sink-direct, type: direct}}\nrules:\n  - {rule}\nlisteners:\n{listeners}",
-        free_port()
-    );
-    std::fs::write(dir.join("config.yaml"), &config).ok()?;
-    let stdout = std::fs::File::create(dir.join("mihomo.log")).ok()?;
-    let stderr = stdout.try_clone().ok()?;
-    let mut child = Command::new(bin)
-        .arg("-d")
-        .arg(&dir)
-        .arg("-f")
-        .arg(dir.join("config.yaml"))
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr))
-        .spawn()
-        .ok()?;
-    for _ in 0..60 {
-        if let Ok(Some(status)) = child.try_wait() {
-            panic!("Mihomo exited during QUIC start-up: {status}");
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    Some(Mihomo { child, dir, config })
+    start_mihomo_with_ports(bin, certs, sink_port, listeners, rule, None, &[])
 }
 
 fn with_quic_peer<F>(test: &str, listeners: &str, body: F)
@@ -4073,6 +4094,7 @@ fn tuic_tcp_and_udp_modes_reach_mihomo() {
                         relay,
                         (target, first_payload),
                         (SocketAddr::from(([127, 0, 0, 1], another.port)), second_payload),
+                        Some(Duration::from_millis(250)),
                     );
                     let sender = echo.source_of(first_payload).unwrap();
                     assert_eq!(another.source_of(second_payload), Some(sender), "{auth} {mode}");
@@ -4142,6 +4164,7 @@ fn hysteria2_outbound_reaches_the_receiving_side_through_mihomo() {
                 multi_relay,
                 (target, b"one target"),
                 (another, b"another target"),
+                Some(Duration::from_millis(250)),
             );
             stream.write_all(b"TCP survives closing UDP").unwrap();
             let mut reply = vec![0u8; expected.len()];
@@ -4624,8 +4647,12 @@ fn mieru_tcp_session_reaches_the_receiving_side_through_mihomo() {
         let second = UdpEcho::start();
         let large = vec![0x5c; 2048];
         let marker = b"mieru-udp-first";
-        send_two_targets(relay, (([127, 0, 0, 1], first.port).into(), marker),
-            (([127, 0, 0, 1], second.port).into(), &large));
+        send_two_targets(
+            relay,
+            (([127, 0, 0, 1], first.port).into(), marker),
+            (([127, 0, 0, 1], second.port).into(), &large),
+            None,
+        );
         let first_source = first.source_of(marker).expect("first echo received the marker");
         assert_eq!(second.source_of(&large), Some(first_source));
     });
@@ -4684,22 +4711,36 @@ fn connect_status_with_deadline(proxy: SocketAddr, target: &str, deadline: Durat
 fn mieru_idle_session_survives_the_heartbeat() {
     let port = free_port();
     let listeners = mieru_listener(port);
-    with_peer("mieru-heartbeat", &listeners, |sink, _mihomo, _| {
+    // The HTTP sink closes after four seconds, before the first heartbeat.
+    // Echo on one TCP connection across a complete 5–6 second interval.
+    with_peer_rule("mieru-heartbeat", &listeners, "MATCH,DIRECT", |_, _, _| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let echo = runtime.block_on(common::spawn_endpoint(common::EchoMode::Echo));
         let (running, _) = start_kernel(&format!(
             "  - {{name: p0, type: mieru, server: 127.0.0.1, port: {port}, transport: TCP, username: {MIERU_USER}, password: \"{MIERU_PASSWORD}\"}}\n"
         ));
-        let marker = "marker-mieru-heartbeat";
-        let status = connect_while(
-            running.proxy,
-            &format!("127.0.0.1:{}", sink.port),
-            marker.as_bytes(),
-            || {
-                // Long enough for two heartbeat intervals.
-                std::thread::sleep(Duration::from_secs(6));
-                expect_marker("mieru-heartbeat", sink, marker)
-            },
-        );
+        let target = format!("127.0.0.1:{}", echo.port);
+        let before = b"before-idle";
+        let (status, mut reply, stream) = connect_keep(running.proxy, &target, before);
         assert_eq!(status, "HTTP/1.1 200 Connection Established");
+        let mut stream = stream.unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let received = reply.len();
+        reply.resize(before.len(), 0);
+        stream.read_exact(&mut reply[received..]).unwrap();
+        assert_eq!(reply, before);
+        std::thread::sleep(Duration::from_secs(7));
+        let after = b"after-idle";
+        stream.write_all(after).unwrap();
+        let mut response = [0; 10];
+        stream.read_exact(&mut response).unwrap();
+        assert_eq!(&response, after);
+        assert_eq!(echo.connections.load(Ordering::Relaxed), 1);
+        close_gracefully(stream);
     });
 }
 
@@ -5460,6 +5501,96 @@ fn vmess_udp_modes_reach_the_echo_through_mihomo() {
 
 #[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
 #[test]
+fn udp_provider_update_switches_hops_on_the_same_association() {
+    let port = free_port();
+    let snell_port = free_port();
+    let snell = format!("version: 6, mode: default, psk: '{SUBSCRIPTION_TEST_SNELL_PSK}'");
+    let listeners = vmess_listener(port, UUID, 0)
+        + &listener("snell", snell_port, &format!(", {snell}"));
+    let vmess = format!("type: vmess, port: {port}, uuid: {UUID}, alterId: 0, cipher: auto");
+    with_udp_peer("udp-update", &listeners, |mihomo, _| {
+        let echo = UdpEcho::start();
+        let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
+        for (kind, port, options) in [
+            ("VMess", port, vmess.clone()),
+            ("VMess PacketAddr", port, format!("{vmess}, packet-encoding: packetaddr")),
+            ("VMess XUDP", port, format!("{vmess}, packet-encoding: xudp")),
+            ("Snell", snell_port, format!("type: snell, port: {snell_port}, {snell}")),
+        ] {
+            let first = Socks5Hop::start();
+            let second = Socks5Hop::start();
+            let publish = |hop: &str| {
+                let nodes = format!(
+                    "proxies:\n  - {{name: exit, server: 127.0.0.1, udp: true, dialer-proxy: {hop}, {options}}}\n"
+                );
+                std::fs::write(mihomo.dir.join("nodes.yaml"), nodes).unwrap();
+            };
+            publish("first");
+            let yaml = format!(
+                "external-controller: 127.0.0.1:0
+proxies:
+  - {{name: first, type: socks5, server: 127.0.0.1, port: {}}}
+  - {{name: second, type: socks5, server: 127.0.0.1, port: {}}}
+proxy-providers:
+  nodes: {{type: file, path: nodes.yaml}}
+proxy-groups:
+  - {{name: choice, type: select, use: [nodes]}}
+rules: ['MATCH,choice']\n",
+                first.port, second.port,
+            );
+            let mut loaded = billow_kernel::load_profile_config(&yaml, "update.yaml").unwrap();
+            loaded.config.override_mixed_port(0);
+            let (kernel, _) =
+                Kernel::start_with_dir(&loaded, None, mihomo.dir.clone(), Limits::default()).unwrap();
+            let running = Running { proxy: kernel.listen_addr(), kernel: Some(kernel) };
+            let (_control, relay) = udp_associate(running.proxy);
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let exchange = |payload: &[u8]| udp_exchange_associations(target, &[(&socket, relay, payload)]);
+            exchange(b"before");
+            assert_eq!(first.targets(), [format!("127.0.0.1:{port}")]);
+            assert!(second.targets().is_empty());
+            let before = running.connections();
+            assert_eq!(before.len(), 1, "{kind}");
+            assert_eq!(before[0]["upload"], 6);
+            assert_eq!(before[0]["download"], 6);
+
+            // Changing the definition keeps the same proxy name, destination,
+            // SOCKS control stream and client UDP socket.
+            publish("second");
+            running.kernel().update_proxy_provider("nodes").unwrap();
+            exchange(b"after");
+            exchange(b"reuse");
+            assert_eq!(first.targets().len(), 1);
+            assert_eq!(second.targets(), [format!("127.0.0.1:{port}")], "{kind}");
+            let after = running.connections();
+            assert_eq!(after.len(), 1, "{kind}");
+            assert_ne!(before[0]["id"], after[0]["id"], "{kind}");
+            assert_eq!(after[0]["upload"], 10);
+            assert_eq!(after[0]["download"], 10);
+            assert_eq!(after[0]["chains"], serde_json::json!(["exit", "choice"]));
+        }
+    });
+}
+
+#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
+#[test]
+fn vmess_udp_packet_addr_uses_the_session_hosts_table() {
+    let port = free_port();
+    with_udp_peer("vmess-packetaddr-hosts", &vmess_listener(port, UUID, 0), |_, _| {
+        let echo = UdpEcho::start();
+        let (running, _) = start_kernel(&format!(
+            "  - {{name: p0, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true, packet-encoding: packetaddr, ip-version: ipv4}}\nhosts:\n  packet-addr.test: ['::1', '127.0.0.1']\n"
+        ));
+        let (_control, relay) = udp_associate(running.proxy);
+        let payload = b"vmess-packetaddr-hosts";
+        let source = send_domain_datagram(relay, "packet-addr.test", echo.port, payload);
+        assert_eq!(source, SocketAddr::from(([127, 0, 0, 1], echo.port)));
+        assert_eq!(echo.received(), [payload.to_vec()]);
+    });
+}
+
+#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
+#[test]
 fn anytls_uot_shares_one_stream_between_destinations() {
     let port = free_port();
     let listeners = listener(
@@ -5482,6 +5613,7 @@ fn anytls_uot_shares_one_stream_between_destinations() {
             relay,
             (first_target, b"marker-anytls-target-a"),
             (second_target, b"marker-anytls-target-b"),
+            None,
         );
         assert_eq!(first.received(), vec![b"marker-anytls-target-a".to_vec()]);
         assert_eq!(second.received(), vec![b"marker-anytls-target-b".to_vec()]);
@@ -5515,6 +5647,7 @@ fn shadowsocks_uot_versions_share_one_stream_between_destinations() {
                 relay,
                 (SocketAddr::from(([127, 0, 0, 1], first.port)), b"marker-ss-uot-target-a"),
                 (SocketAddr::from(([127, 0, 0, 1], second.port)), b"marker-ss-uot-target-b"),
+                None,
             );
             assert_eq!(first.received(), vec![b"marker-ss-uot-target-a".to_vec()]);
             assert_eq!(second.received(), vec![b"marker-ss-uot-target-b".to_vec()]);
@@ -5543,9 +5676,58 @@ fn vmess_plain_udp_reaches_two_destinations_from_one_association() {
             relay,
             (first_target, b"marker-vmess-plain-target-a"),
             (second_target, b"marker-vmess-plain-target-b"),
+            None,
         );
         assert_eq!(first.received(), vec![b"marker-vmess-plain-target-a".to_vec()]);
         assert_eq!(second.received(), vec![b"marker-vmess-plain-target-b".to_vec()]);
+    });
+}
+
+#[ignore = "needs the pinned Mihomo peer: set KC_MIHOMO_BIN and run with --ignored"]
+#[test]
+fn vmess_plain_udp_bounds_streams_and_reopens_an_evicted_destination() {
+    let port = free_port();
+    let listeners = vmess_listener(port, UUID, 0);
+    with_udp_peer("vmess-udp-evict", &listeners, |_mihomo, _| {
+        let a = UdpEcho::start();
+        let b = UdpEcho::start();
+        let c = UdpEcho::start();
+        let yaml = format!(
+            "external-controller: 127.0.0.1:0\nfind-process-mode: off\n\
+             proxies: [{{name: p0, type: vmess, server: 127.0.0.1, port: {port}, uuid: {UUID}, alterId: 0, cipher: auto, udp: true}}]\n\
+             rules: ['MATCH,p0']\n"
+        );
+        let mut loaded = billow_kernel::load_profile_config(&yaml, "vmess-udp-evict").unwrap();
+        loaded.config.override_mixed_port(0);
+        let limits = Limits { max_sessions: 2, ..Limits::default() };
+        let (kernel, _) = Kernel::start_with_yaml(&loaded, None, limits).unwrap();
+        let running = Running { proxy: kernel.listen_addr(), kernel: Some(kernel) };
+        let (_control, relay) = udp_associate(running.proxy);
+        let socket = common::bind_loopback_udp();
+        let exchange = |echo: &UdpEcho, payload: &[u8]| {
+            let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
+            udp_exchange_associations(target, &[(&socket, relay, payload)]);
+            let rows = running.connections();
+            assert!(rows.len() <= 2);
+            let port = echo.port.to_string();
+            rows.into_iter().find(|row| row["metadata"]["destinationPort"] == port).unwrap()
+        };
+        let original_a = exchange(&a, b"a");
+        let original_b = exchange(&b, b"b");
+        let again = exchange(&a, b"again");
+        assert_eq!(again["id"], original_a["id"]);
+        assert_eq!(again["download"], 6);
+        let original_c = exchange(&c, b"c");
+        let rows = running.connections();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|row| row["id"] == original_a["id"]));
+        assert!(rows.iter().all(|row| row["id"] != original_b["id"]));
+        let fresh_b = exchange(&b, b"back");
+        assert_ne!(fresh_b["id"], original_b["id"]);
+        assert_eq!(fresh_b["upload"], 4);
+        assert!(running.connections().iter().any(|row| row["id"] == original_c["id"]));
+        assert_eq!(running.kernel().stats().bytes_up, 12);
+        assert_eq!(running.kernel().stats().bytes_down, 12);
     });
 }
 

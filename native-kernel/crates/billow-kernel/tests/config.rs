@@ -356,6 +356,43 @@ rules:
 }
 
 #[test]
+fn named_rule_targets_keep_case_and_original_indices_across_lists() {
+    let yaml = r#"
+proxies:
+  - {name: Zulu, type: direct}
+  - {name: alpha, type: direct}
+  - {name: Alpha, type: reject}
+proxy-groups:
+  - {name: Final, type: select, proxies: [alpha, Alpha]}
+  - {name: First, type: select, proxies: [Zulu]}
+sub-rules:
+  branch: ['MATCH,First']
+rules:
+  - 'sub-rule,(network,UDP),branch'
+  - 'domain,EDge.Example,"Alpha"'
+  - 'DOMAIN-REGEX, ^a[0-9]{1,3}, alpha'
+  - 'ip-cidr, 127.0.0.1/32, Zulu, no-resolve'
+  - 'DOMAIN,group.example,Final'
+  - 'MATCH,GLOBAL'
+"#;
+    let config = load_config(yaml, "ordered.yaml").unwrap().config;
+    assert_eq!(config.sub_rules["branch"][0].action, Action::Group(1));
+    for (rule, action) in config.rules[1..].iter().zip([
+        Action::Proxy(2), Action::Proxy(1), Action::Proxy(0), Action::Group(0), Action::Group(2),
+    ]) {
+        assert_eq!(rule.action, action);
+        assert_eq!(config.outbound_name(&config.action_name(action)), Some(action));
+    }
+    assert_eq!(config.rules[1].matcher, Matcher::Domain("edge.example".into()));
+    assert_eq!(config.rules[2].matcher, Matcher::DomainRegex("^a[0-9]{1,3}".into()));
+    assert!(config.rules[3].no_resolve);
+    let single = billow_kernel::config::parse_rule_with_proxies("MATCH,Alpha", &config.proxies).unwrap();
+    assert_eq!(single.action, Action::Proxy(2));
+    let bad = yaml.replace("MATCH,GLOBAL", "MATCH,ALPHA");
+    assert!(err_tag(&bad).contains("outbound 'ALPHA'"));
+}
+
+#[test]
 fn pass_markers_and_ordered_match_rules_are_parsed() {
     let yaml = r#"
 proxies: [{name: Closed, type: reject}]
@@ -1806,6 +1843,9 @@ fn vmess_mkcp_and_mekya_options_load() {
     for (block, field) in [
         ("mkcp-opts: {bogus: 1}", "bogus"),
         ("mkcp-opts: {header: bogus}", "mkcp-opts.header"),
+        ("mkcp-opts: {tti: 1001}", "mkcp-opts.tti"),
+        ("mkcp-opts: {mtu: 65536}", "mkcp-opts.mtu"),
+        ("mekya-opts: {kcp: {tti: 1001}}", "mekya-opts.kcp.tti"),
         ("mekya-opts: {bogus: 1}", "bogus"),
     ] {
         let network = if block.starts_with("mekya") {

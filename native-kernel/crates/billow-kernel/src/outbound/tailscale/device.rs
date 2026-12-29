@@ -227,7 +227,7 @@ impl Device {
                 return Err(io::Error::other("unsafe Tailscale state-dir"));
             }
             dir.push(component);
-            let mut builder = fs::DirBuilder::new();
+            let builder = &mut fs::DirBuilder::new();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
@@ -1625,13 +1625,20 @@ impl TailscaleUdp {
     }
 
     pub async fn recv(&mut self, buf: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
+        self.recv_into(buf).await
+    }
+
+    pub(crate) async fn recv_into<B: outbound::udp::DatagramBuffer + ?Sized>(
+        &mut self,
+        buf: &mut B,
+    ) -> io::Result<Option<(Target, usize)>> {
         loop {
             let (addr, n, local) = tokio::select! {
-                result = self.socket.recv(buf) => {
+                result = self.socket.recv_into(buf) => {
                     let (addr, n) = result?;
                     (addr, n, false)
                 }
-                result = ready_lan(&self.lan) => match result?.try_recv_from(buf) {
+                result = ready_lan(&self.lan) => match result?.try_recv_from(buf.socket_buffer()) {
                     Ok((n, addr)) => (addr, n, true),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(e) => return Err(e),

@@ -46,7 +46,6 @@
 //! `tool/kernel-compat/evidence/t18-feasibility.json`.
 
 use std::collections::{HashMap, VecDeque};
-use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -58,11 +57,13 @@ use bytes::Bytes;
 use quinn::SendStream;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
+use tokio_util::sync::PollSender;
 use tracing::debug;
 
 use super::h3::{self, Session};
 use super::ipstack::{self, IpPrefix};
 use super::quic::{self, QuicOptions};
+use super::queued_read::QueuedRead;
 use super::tcp::{TcpConfig, TcpConnection};
 use super::tls::ClientTls;
 use super::warp;
@@ -558,7 +559,7 @@ impl ConnectIpSession {
         let assigned_seen = assigned.clone();
         let routes_state = routes_seen.clone();
         tokio::spawn(async move {
-            let mut pending = Vec::new();
+            let mut capsules = h3::CapsuleReader::new(MAX_CAPSULE_VALUE);
             loop {
                 let frame = match h3::read_frame_limited(&mut recv, MAX_DATA_FRAME as u64).await {
                     Ok(Some(frame)) => frame,
@@ -578,9 +579,9 @@ impl ConnectIpSession {
                 if frame.0 != 0x00 {
                     continue;
                 }
-                pending.extend_from_slice(&frame.1);
+                capsules.push(frame.1);
                 loop {
-                    let (kind, value) = match next_capsule(&mut pending) {
+                    let (kind, value) = match capsules.next() {
                         Ok(Some(capsule)) => capsule,
                         Ok(None) => break,
                         Err(error) => {
@@ -591,7 +592,7 @@ impl ConnectIpSession {
                         }
                     };
                     match kind {
-                        CAPSULE_ADDRESS_ASSIGN => match parse_address_assign(&value) {
+                        CAPSULE_ADDRESS_ASSIGN => match parse_address_assign(value) {
                             Ok(assignments) => {
                                 let prefixes: Vec<IpPrefix> =
                                     assignments.iter().map(|entry| entry.prefix).collect();
@@ -610,7 +611,7 @@ impl ConnectIpSession {
                                 .await;
                             return;
                         }
-                        CAPSULE_ROUTE_ADVERTISEMENT => match parse_route_advertisement(&value) {
+                        CAPSULE_ROUTE_ADVERTISEMENT => match parse_route_advertisement(value) {
                             Ok(routes) => *routes_state.lock().unwrap() = routes,
                             Err(error) => {
                                 let _ = capsule_tx
@@ -619,7 +620,7 @@ impl ConnectIpSession {
                                 return;
                             }
                         },
-                        CAPSULE_DATAGRAM => match capsule_datagram_payload(&value) {
+                        CAPSULE_DATAGRAM => match capsule_datagram_payload(value) {
                             Some(packet) => {
                                 if capsule_tx.send(Ok(packet)).await.is_err() {
                                     return;
@@ -633,7 +634,7 @@ impl ConnectIpSession {
                         _ => {}
                     }
                 }
-                if pending.len() > MAX_PENDING_CAPSULES {
+                if capsules.pending() > MAX_PENDING_CAPSULES {
                     let _ = capsule_tx
                         .send(Err(format!(
                             "CONNECT-IP capsule buffer exceeded {MAX_PENDING_CAPSULES} bytes"
@@ -845,17 +846,20 @@ impl MasqueIp {
 
     /// Receive one UDP payload; returns the destination it belongs to.
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
+        self.recv_into(buffer).await
+    }
+
+    pub(super) async fn recv_into<B: super::udp::DatagramBuffer + ?Sized>(
+        &mut self,
+        buffer: &mut B,
+    ) -> io::Result<Option<(Target, usize)>> {
         loop {
             let (target, payload) = self.next_udp(None).await?;
-            if payload.len() > buffer.len() {
-                debug!(
-                    bytes = payload.len(),
-                    "masque CONNECT-IP datagram exceeds the receive buffer; dropped"
-                );
-                continue;
+            let bytes = payload.len();
+            if buffer.put_record(payload).is_ok() {
+                return Ok(Some((target, bytes)));
             }
-            buffer[..payload.len()].copy_from_slice(&payload);
-            return Ok(Some((target, payload.len())));
+            debug!(bytes, "masque CONNECT-IP datagram exceeds the receive buffer; dropped");
         }
     }
 
@@ -1074,21 +1078,6 @@ enum TcpCommand {
     Shutdown,
 }
 
-type ReserveFuture = Pin<
-    Box<
-        dyn Future<Output = Result<mpsc::OwnedPermit<TcpCommand>, mpsc::error::SendError<()>>>
-            + Send
-            + 'static,
-    >,
->;
-
-/// An established TCP stream over a CONNECT-IP tunnel.
-///
-/// Reads yield the peer's bytes in order and end (EOF) when the peer's FIN
-/// arrives; writes are queued and bounded by the TCP send buffer (64 KiB), and
-/// `poll_shutdown` half-closes the connection with a FIN. Dropping the stream
-/// closes the tunnel after the pending data has been acknowledged or the
-/// connection times out.
 /// Largest TCP payload that keeps `IP + TCP + MSS` within the tunnel `mtu`.
 /// TCP segments carry an IP and a TCP header (unlike the UDP datagrams, which
 /// use the 28/48-byte UDP overhead).
@@ -1101,15 +1090,12 @@ fn tcp_mss(mtu: usize, ipv4: bool) -> u16 {
     mtu.saturating_sub(overhead).clamp(64, 65_495) as u16
 }
 
+/// An established TCP stream over a CONNECT-IP tunnel. Reads end at the
+/// peer's FIN. Writes and the local FIN use the same bounded command queue.
 pub struct MasqueTcpStream {
-    to_network: mpsc::Sender<TcpCommand>,
-    from_network: mpsc::Receiver<io::Result<Vec<u8>>>,
-    read_buffer: Vec<u8>,
-    read_offset: usize,
-    write_reserve: Option<ReserveFuture>,
-    shutdown_reserve: Option<ReserveFuture>,
+    to_network: PollSender<TcpCommand>,
+    from_network: QueuedRead,
     shutdown_sent: bool,
-    eof: bool,
 }
 
 impl MasqueTcpStream {
@@ -1198,16 +1184,15 @@ impl MasqueTcpStream {
         let (to_network, commands) = mpsc::channel(4);
         let (out, from_network) = mpsc::channel(4);
         tokio::spawn(run_tcp(session, connection, commands, out));
-        Ok(MasqueTcpStream {
-            to_network,
-            from_network,
-            read_buffer: Vec::new(),
-            read_offset: 0,
-            write_reserve: None,
-            shutdown_reserve: None,
+        Ok(Self::new(to_network, from_network))
+    }
+
+    fn new(to_network: mpsc::Sender<TcpCommand>, from_network: mpsc::Receiver<io::Result<Vec<u8>>>) -> Self {
+        Self {
+            to_network: PollSender::new(to_network),
+            from_network: QueuedRead::new(from_network),
             shutdown_sent: false,
-            eof: false,
-        })
+        }
     }
 }
 
@@ -1217,41 +1202,9 @@ impl AsyncRead for MasqueTcpStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        loop {
-            if this.read_offset < this.read_buffer.len() {
-                let available = &this.read_buffer[this.read_offset..];
-                let count = available.len().min(buf.remaining());
-                buf.put_slice(&available[..count]);
-                this.read_offset += count;
-                if this.read_offset == this.read_buffer.len() {
-                    this.read_buffer.clear();
-                    this.read_offset = 0;
-                }
-                return Poll::Ready(Ok(()));
-            }
-            if this.eof {
-                return Poll::Ready(Ok(()));
-            }
-            match this.from_network.poll_recv(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Ok(data))) => {
-                    this.read_buffer = data;
-                    this.read_offset = 0;
-                }
-                Poll::Ready(Some(Err(error))) => {
-                    this.eof = true;
-                    return Poll::Ready(Err(error));
-                }
-                Poll::Ready(None) => {
-                    this.eof = true;
-                    return Poll::Ready(Ok(()));
-                }
-            }
-        }
+        Pin::new(&mut self.get_mut().from_network).poll_read(cx, buf)
     }
 }
-
 impl AsyncWrite for MasqueTcpStream {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -1271,30 +1224,11 @@ impl AsyncWrite for MasqueTcpStream {
         // Bound one accepted write: the channel and the state machine's
         // buffers then stay inside the recorded per-connection memory.
         let take = buf.len().min(MAX_TCP_WRITE_CHUNK);
-        let buf = &buf[..take];
-        loop {
-            if this.write_reserve.is_none() {
-                this.write_reserve = Some(Box::pin(this.to_network.clone().reserve_owned()));
-            }
-            let future = this.write_reserve.as_mut().expect("set above");
-            match future.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(permit)) => {
-                    this.write_reserve = None;
-                    permit.send(TcpCommand::Data(buf.to_vec()));
-                    return Poll::Ready(Ok(take));
-                }
-                Poll::Ready(Err(_)) => {
-                    this.write_reserve = None;
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "masque TCP connection is closed",
-                    )));
-                }
-            }
-        }
+        let closed = |_| io::Error::new(io::ErrorKind::BrokenPipe, "masque TCP connection is closed");
+        std::task::ready!(this.to_network.poll_reserve(cx)).map_err(closed)?;
+        this.to_network.send_item(TcpCommand::Data(buf[..take].to_vec())).map_err(closed)?;
+        Poll::Ready(Ok(take))
     }
-
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         // Every accepted write is already queued in order; the TCP actor
         // sends it as the window allows.
@@ -1306,27 +1240,15 @@ impl AsyncWrite for MasqueTcpStream {
         if this.shutdown_sent {
             return Poll::Ready(Ok(()));
         }
-        if this.shutdown_reserve.is_none() {
-            this.shutdown_reserve = Some(Box::pin(this.to_network.clone().reserve_owned()));
+        // A cancelled write may already be waiting for (or holding) the
+        // next slot. Reuse it for FIN so shutdown never waits behind itself.
+        if std::task::ready!(this.to_network.poll_reserve(cx)).is_ok() {
+            let _ = this.to_network.send_item(TcpCommand::Shutdown);
         }
-        let future = this.shutdown_reserve.as_mut().expect("set above");
-        match future.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(permit)) => {
-                this.shutdown_reserve = None;
-                this.shutdown_sent = true;
-                permit.send(TcpCommand::Shutdown);
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(_)) => {
-                this.shutdown_reserve = None;
-                this.shutdown_sent = true;
-                Poll::Ready(Ok(()))
-            }
-        }
+        this.shutdown_sent = true;
+        Poll::Ready(Ok(()))
     }
 }
-
 /// Drive one TCP connection over its tunnel until both directions end.
 async fn run_tcp(
     mut session: ConnectIpSession,
@@ -1576,35 +1498,6 @@ fn datagram_payload(datagram: &[u8], quarter_stream_id: u64) -> Option<Vec<u8>> 
     Some(datagram[pos..].to_vec())
 }
 
-/// Take one complete capsule off `buffer`, leaving the remainder in place.
-/// `Ok(None)` means the bytes so far are not a complete capsule yet; a capsule
-/// body larger than [`MAX_CAPSULE_VALUE`] is an error (no control capsule this
-/// client asked for is that large, so nothing is buffered).
-fn next_capsule(buffer: &mut Vec<u8>) -> Result<Option<(u64, Vec<u8>)>, String> {
-    let mut pos = 0;
-    let Some(kind) = h3::decode_varint(buffer, &mut pos) else {
-        return Ok(None);
-    };
-    let Some(length) = h3::decode_varint(buffer, &mut pos) else {
-        return Ok(None);
-    };
-    let length = length as usize;
-    if length > MAX_CAPSULE_VALUE {
-        return Err(format!(
-            "capsule of {length} bytes exceeds the {MAX_CAPSULE_VALUE}-byte bound"
-        ));
-    }
-    let Some(end) = pos.checked_add(length) else {
-        return Err("capsule length overflow".to_string());
-    };
-    if buffer.len() < end {
-        return Ok(None);
-    }
-    let value = buffer[pos..end].to_vec();
-    buffer.drain(..end);
-    Ok(Some((kind, value)))
-}
-
 // ---------------------------------------------------------------------------
 // Minimal DNS client (one question, UDP answers) for `remote-dns-resolve`.
 // ---------------------------------------------------------------------------
@@ -1735,6 +1628,23 @@ fn handshake(kind: io::ErrorKind, message: impl std::fmt::Display) -> DialError 
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn shutdown_can_use_the_slot_waited_on_by_a_cancelled_write() {
+        let (to_network, mut commands) = mpsc::channel(1);
+        let (_out, from_network) = mpsc::channel(1);
+        let mut stream = MasqueTcpStream::new(to_network, from_network);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut stream = Pin::new(&mut stream);
+        assert!(matches!(stream.as_mut().poll_write(&mut cx, b"a"), Poll::Ready(Ok(1))));
+        assert!(stream.as_mut().poll_write(&mut cx, b"cancelled").is_pending());
+        assert!(matches!(commands.try_recv(), Ok(TcpCommand::Data(bytes)) if bytes == b"a"));
+        assert!(matches!(stream.as_mut().poll_shutdown(&mut cx), Poll::Ready(Ok(()))));
+        assert!(matches!(commands.try_recv(), Ok(TcpCommand::Shutdown)));
+        assert!(matches!(stream.as_mut().poll_shutdown(&mut cx), Poll::Ready(Ok(()))));
+        assert!(commands.try_recv().is_err());
+        assert!(matches!(stream.poll_write(&mut cx, b"late"), Poll::Ready(Err(_))));
+    }
+
     #[test]
     fn route_advertisement_matches_the_pinned_capsule() {
         let routes = [
@@ -1829,23 +1739,27 @@ mod tests {
             prefix: IpPrefix::parse("172.16.0.2/32").unwrap(),
         }]);
         let capsule = encode_capsule(CAPSULE_ADDRESS_ASSIGN, &value);
-        let mut buffer = capsule.clone();
-        let (kind, parsed) = next_capsule(&mut buffer).unwrap().unwrap();
+        let mut reader = h3::CapsuleReader::new(MAX_CAPSULE_VALUE);
+        reader.push(capsule.clone());
+        let (kind, parsed) = reader.next().unwrap().unwrap();
         assert_eq!(kind, CAPSULE_ADDRESS_ASSIGN);
         assert_eq!(parsed, value);
-        assert!(buffer.is_empty());
+        assert_eq!(reader.pending(), 0);
 
         // A partial capsule is not consumed.
         let mut partial = capsule;
         partial.truncate(partial.len() - 1);
-        assert!(next_capsule(&mut partial).unwrap().is_none());
-        assert!(!partial.is_empty());
+        reader.push(partial);
+        assert!(reader.next().unwrap().is_none());
+        assert_ne!(reader.pending(), 0);
 
         // An oversized capsule is refused, not buffered.
         let mut oversized = Vec::new();
         h3::encode_varint(CAPSULE_ROUTE_ADVERTISEMENT, &mut oversized);
         h3::encode_varint(MAX_CAPSULE_VALUE as u64 + 1, &mut oversized);
-        assert!(next_capsule(&mut oversized).is_err());
+        let mut reader = h3::CapsuleReader::new(MAX_CAPSULE_VALUE);
+        reader.push(oversized);
+        assert!(reader.next().is_err());
     }
 
     #[test]

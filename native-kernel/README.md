@@ -221,6 +221,10 @@ monitors the uplink when auto-route or auto-detection is active, including
 profiles without Smart or system DNS. When auto-detection is enabled, new
 outbound sockets use the newly selected interface. Path-change events clear
 upstream DNS state and retire reusable carriers for proxy and TUN traffic.
+When the TUN policy changes, the kernel refreshes its baseline for the
+physical path so a change to the tunnel's own source addresses does not
+disconnect a live mixed connection.
+
 Desktop proxy profiles, including subscription-backed groups, detect the
 change without TUN and leave unrelated DIRECT connections alone. Wake on an
 unchanged path leaves active streams intact. The Linux
@@ -381,8 +385,11 @@ up to 128 such entries, allocates the cache on the first failure, and lets
 `force-domain` override the skip. A reported path change, loss of connectivity,
 or a change to the bound outbound interface clears this history and discards
 late results from the previous path. On desktop, route monitoring also covers
-profiles that only configure DNS or TCP sniffing. QUIC
-Initial sniffing also works on TUN, SOCKS5 UDP and UDP forwarding listeners.
+profiles that only configure DNS or TCP sniffing. QUIC Initial sniffing
+works on TUN, SOCKS5 UDP and UDP forwarding listeners. Resumed clients can
+clear the QUIC bit ([RFC 9287](https://datatracker.ietf.org/doc/html/rfc9287)).
+The sniffer verifies the original packet before using its server name, so
+these clients can route on the first Initial without waiting for a retry.
 The SOCKS5 relay assembles fragmented ClientHello data per destination,
 falls back to ordinary routing after three seconds, and preserves the
 client's original reply address when rewriting the target.
@@ -422,7 +429,8 @@ differential and the two generated artifacts.
 Rules (T24): `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`,
 `DOMAIN-WILDCARD`, `GEOSITE`, `GEOIP`, `SRC-GEOIP`, `IP-ASN`, `SRC-IP-ASN`,
 `IP-CIDR`, `IP-CIDR6`, `SRC-IP-CIDR`, `IP-SUFFIX`, `SRC-IP-SUFFIX`,
-`SRC-PORT`, `DST-PORT`, `IN-PORT`, `PROCESS-NAME`, `PROCESS-PATH`,
+`SRC-PORT`, `DST-PORT`, `IN-PORT`, `UID`, `DSCP`, `IN-NAME`, `IN-USER`,
+`PROCESS-NAME`, `PROCESS-PATH`,
 `PROCESS-NAME-REGEX`, `PROCESS-PATH-REGEX`, `PROCESS-NAME-WILDCARD`,
 `PROCESS-PATH-WILDCARD`, `NETWORK`, `IN-TYPE`, `REMATCH-NAME`, `SUB-RULE`,
 `AND`, `OR`, `NOT`, `RULE-SET` and `MATCH`. Outbounds include `DIRECT`,
@@ -430,11 +438,15 @@ Rules (T24): `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN-REGEX`,
 The optional `no-resolve`/`src` parameters are accepted
 on IP/GEOIP/IP-ASN/RULE-SET rules. Evaluation resolves a destination name
 lazily when the first IP-based rule that is allowed to resolve is reached
-(pinned `RuleMatchHelper.ResolveIP`), then continues with that address; a
+(pinned `RuleMatchHelper.ResolveIP`), then continues with that address. A
 `no-resolve` rule never queries DNS, and a failed lookup is remembered so later
-IP rules do not retry. Rules run in order and fall through to `DIRECT` when
+IP rules do not retry. A lookup in a later rule cannot change the result of
+an earlier `no-resolve` check. The same ordering applies inside logical
+expressions, sub-rules and classical providers. A `RULE-SET` with `src` uses
+the source address and never substitutes the destination if the source is
+missing. Rules run in order and fall through to `DIRECT` when
 no rule selects an outbound. `SUB-RULE` uses the same outermost-group syntax
-as the pinned parser (`SUB-RULE,(NETWORK,TCP),branch`); circular references
+as the pinned parser (`SUB-RULE,(NETWORK,TCP),branch`). Circular references
 are rejected. A direct or group-selected `PASS` continues the outer list,
 including after a `MATCH`. `PASS-RULE` continues only the list called via an
 explicit `SUB-RULE`. Elsewhere `PASS-RULE` closes the connection. A named
@@ -553,7 +565,7 @@ downloaded caches from the last successful start in place. New downloads
 are committed after the rules compile and the required listeners bind.
 
 `global-ua` sets the User-Agent for subscription, GEO and external UI downloads.
-The default is `clash.meta/v1.19.34`, and a provider's `header.User-Agent` can
+The default is `clash.meta/v1.19.35`, and a provider's `header.User-Agent` can
 override it. HTTP rule and node providers use `etag-support` by default.
 Manual and scheduled updates send an accepted ETag for the matching URL and
 request headers, including after a restart. A valid `304` keeps the active
@@ -584,6 +596,9 @@ by `tests/protocols.rs::custom_ca_roots_are_installed_for_outbound_tls`; the
 T27 identity cases are `fingerprint_pins_the_leaf_certificate` and
 `name_cert_verify_checks_the_configured_name`.
 Process rules accept metadata supplied by the embedding host (`Target::with_process`).
+Exact process names and paths use Unicode simple case folding. Wildcard
+rules lowercase each character before comparing UTF-8 bytes. A `?`
+consumes one byte and a `*` consumes zero or more bytes.
 Linux, Windows, macOS and the Android VPN host can also look up the owner of a local socket.
 On Linux, Billow matches the TCP or UDP endpoints using INET_DIAG, then resolves
 the socket inode through the process's visible `/proc/<pid>/fd` and `exe` links.
@@ -621,17 +636,11 @@ rules:
   - MATCH,ss1
 ```
 
-A key the pinned version declares but this kernel does not implement (a
-top-level key such as `external-controller-pipe`, or a proxy option such as `obfs`)
-fails when its value asks for something; a key the pinned version does not declare at all
-is ignored with a warning, exactly as Mihomo's decoder ignores it, so a valid
-upstream configuration is not rejected (R2). Errors are categorized by a stable tag: `invalid_yaml`,
-`invalid_value`, `unsupported`, plus `bind` and `limits` at start-up. Example:
-
-```
-error: [unsupported] unsupported configuration: top-level key 'external-controller-pipe' is not implemented by the Rust kernel slice (the control API is T25; a Windows named pipe is not implemented, use external-controller, external-controller-unix or external-controller-tls)
-error: [unsupported] proxies[0] (name=s1, type=vless): option 'flow' value 'xtls-rprx-vision' is not implemented
-```
+The loader reports unsupported options with their key or value. Unknown
+top-level keys outside the pinned schema produce a warning. Stable error
+categories include `invalid_yaml`, `invalid_value` and `unsupported`, plus
+`bind` and `limits` at start-up. For example, a DSCP range must fit in
+`0..=63`, and a Windows controller pipe name must start with `\\.\pipe\`.
 
 ## DNS and hosts (T22)
 
@@ -691,7 +700,13 @@ The built-in `localhost -> 127.0.0.1` exists even without a `hosts` block.
   capacity and eviction policy. Concurrent requests for the same upstream name
   share a lookup. An expired address remains usable while a refresh runs.
   With IPv6 enabled globally, a named upstream can be reached over IPv6 even
-  when `dns.ipv6` disables AAAA responses to clients. Explicit `http://`
+  when `dns.ipv6` disables AAAA responses to clients. If bootstrap returns
+  a usable AAAA answer first, the resolver waits up to `ipv6-timeout` for A
+  before connecting. The resolver checks the transaction ID, label boundaries,
+  name (ignoring ASCII case), type and Internet class before choosing a reply
+  or retrying a truncated UDP response over TCP. A bare error may omit the
+  question. Multiple questions on the DNS listener receive `FORMERR`.
+  Explicit `http://`
   upstreams use plain HTTP/1.1 even with `prefer-h3: true` or `#h3=true`.
   HTTPS negotiates HTTP/2 or HTTP/1.1 over the selected TCP route. On HTTPS
   upstreams, `#h3=true` selects HTTP/3. With `prefer-h3: true`, a direct, named or rule-routed
@@ -754,7 +769,14 @@ The built-in `localhost -> 127.0.0.1` exists even without a `hosts` block.
   and attribute selectors. `rule-set:` consults the current domain or classical
   provider on each policy lookup. Policy groups retain their declaration order. A
   matching `fallback-filter.domain`/`geosite` sends the query only to the
-  fallback, and otherwise main and fallback race. A main answer that is LAN is
+  fallback. Otherwise the main resolver has priority. With
+  `fallback-lazy-query: true`, a usable main answer during that period avoids
+  sending a fallback query. With lazy queries disabled, both start together.
+  A stalled main resolver gets three seconds of the five-second query budget,
+  or one second during the first 30 seconds after network recovery. A positive
+  fallback used while the main resolver is still pending has a TTL of at most
+  five seconds. An empty or negative fallback keeps waiting for the main
+  answer. A main answer that is LAN is
   never replaced; an address inside `fallback-filter.ipcidr`, or failing the
   `fallback-filter.geoip` matcher, falls back. `geoip-code` keeps a leading
   `!` (the pinned `LoadGeoIPMatcher` builds a *not* matcher and
@@ -767,7 +789,9 @@ The built-in `localhost -> 127.0.0.1` exists even without a `hosts` block.
   An unshared failure starts one background retry. An expired entry returns
   immediately with TTL 1 while a shared refresh runs. Failed refreshes leave
   the old answer available until eviction, explicit cache clearing or memory
-  reclamation. Clearing the cache isolates subsequent queries from older writes.
+  reclamation. A complete zero-TTL answer or an empty success or NXDOMAIN
+  response without cacheable records retires the stale answer. Clearing the
+  cache isolates subsequent queries from older writes.
   ACME challenge TXT queries always go upstream. DIRECT and proxy-server
   lookups share the main cache unless dedicated nameservers are configured.
   Each configured resolver has its own `cache-max-size` (default 4096).
@@ -993,10 +1017,9 @@ binds every interface (`[::]:9090`, IPv4 wildcard fallback), like the pinned
 `hub/route.start*`. `external-controller-routing-mark` sets the socket mark on
 new TCP and TLS control listeners on Linux and Android. A reload that keeps the
 same listening socket retains its mark. Other platforms accept the setting
-without applying a socket mark. The TLS listener speaks HTTP/1.1 only and
-advertises only `http/1.1` in ALPN: pinned also serves h2 through Go's http server, but this
-router has no HTTP/2 frame layer, so an h2 offer would negotiate a protocol
-that never sends SETTINGS. `external-controller-cors` defaults to the pinned
+without applying a socket mark. The TLS controller advertises `h2` and
+`http/1.1` in ALPN. Client certificate policy follows the active TLS
+configuration. `external-controller-cors` defaults to the pinned
 `allow-origins: ["*"]`, `allow-private-network: true`.
 
 Implemented endpoints (statuses and JSON shapes follow pinned v1.19.34):
@@ -1017,8 +1040,9 @@ Implemented endpoints (statuses and JSON shapes follow pinned v1.19.34):
 | `external-doh-server` path | GET/POST | DNS wire messages over HTTP, served without bearer authentication as in Mihomo |
 | `/ui/` | GET | external dashboard assets from `external-ui` and `external-ui-name` |
 | `/upgrade/ui` | POST | install a ZIP or tar.gz dashboard from `external-ui-url` |
-| `/rules` | GET | index/type/payload/proxy/size; pinned `extra` hit counters are not tracked and omitted |
-| `/connections` | GET/DELETE | live routed tunnels with pinned metadata keys, byte counters, chains, rule; DELETE closes one/all; `connections: null` when empty |
+| `/configs/geo`, `/upgrade/geo` | POST | request an update of the configured GEO resources |
+| `/rules` | GET | Lists rules in declaration order with `index`, `type`, `payload`, `proxy`, `size`, `extra.hitCount` and `extra.lastHit`. A RuleSet reports its compiled entry count where the pinned peer can return `-1` |
+| `/connections`, `/connections/:id` | GET/DELETE | Lists TCP and UDP transports with metadata, counters, chains, `rule` and `rulePayload`. DELETE closes all or the specified ID. An empty list is `connections: null` |
 | `/connections?traffic=true&byChain=true` | GET | Billow history view with cumulative upload and download counters by subscription, exit and policy group, including closed connections. `byChain: true` identifies grouped rows. Add `independent=true` to receive an `unattributed` counter alongside route rows. Route and unattributed counters can advance before a batched aggregate update. The ordinary connection list reports live connections |
 | `/providers/proxies` | GET | real proxy providers, groups' inline `proxies` providers, and the reserved `default` provider |
 | `/providers/proxies/:name` | GET/PUT | detail and update; a failed update is 503 and keeps the old snapshot |
@@ -1078,8 +1102,8 @@ string and mapping forms. On Windows, `external-controller-pipe` starts
 a local named pipe under the process's Windows access controls. Address
 changes on that pipe and on Unix sockets require a restart. Addresses
 that overlap a live socket on the same port can fail pre-bind. Other
-inbound server protocols and the controller's GEO updater, core updater,
-restart and profiling handlers remain compatibility gaps.
+inbound server protocols and the controller's core updater, restart and
+profiling handlers remain compatibility gaps.
 
 HTTP providers without a YAML `path` use a cache under the profile directory.
 For rule and proxy providers with a positive `interval` (seconds), startup
@@ -1123,15 +1147,15 @@ identities of the servers are logged as the session exit.
 | `anytls` | TLS, protocol version 2, idle-session pool (`client-metadata`, `idle-session-*`, `min-idle-session`, `disable-reuse`). Per outbound, keep up to 16 idle carriers or a larger configured `min-idle-session` | `udp: true`: UoT v2 carries an address in every frame. Ordinary SOCKS5 UDP routing shares a stream for destinations using the same selected outbound. The server connection follows the TCP `dialer-proxy` chain | `listeners: type: anytls` TCP/UoT echo, two destinations on one stream through a SOCKS5 hop, dead-hop chain, wrong password, untrusted certificate |
 | `vmess` | AEAD request header (`alterId: 0`), `cipher: auto`/`aes-128-gcm`/`chacha20-poly1305`/`none`, `tls: true`, `tlsmirror-opts` (carrier TLS + hidden AES-GCM records), `network: tcp`/`ws` (`ws-opts.path`, `headers`)/`mkcp`/`kcp`/`mekya`, `mkcp-opts` (MTU/TTI/capacity/buffers, `seed` AES-128-GCM, all six camouflage headers), `mekya-opts` (HTTP/2 bundle requests + nested KCP), `sni`/`servername`, `udp` with plain `command 2`, packet-addr or XUDP | `udp: true`: one record per datagram in all three pinned modes; plain `command 2` opens one association per destination and the server connection follows the single-SOCKS5 `dialer-proxy` hop like TCP | `listeners: type: vmess` (aes-128-gcm, chacha20-poly1305, domain target, plain/packet-addr/XUDP UDP echo, one association with two destinations, dead-hop chain, `mkcp-config` and `mekya-config`), wrong uuid |
 | `snell` | v1–v3 with optional HTTP obfuscation on v2/v3. v6 supports `default`, `unshaped`, `unsafe-raw` and `reuse` | v6 supports UDP over its TCP record stream | Mihomo Snell listeners, including v6 default TCP and UDP |
-| `trusttunnel` | TLS + HTTP/2 `CONNECT`, Basic `Proxy-Authorization`, ALPN `h2`, `sni`, `skip-cert-verify` | no | `listeners: type: trusttunnel` (`network: [tcp]`), wrong password |
+| `trusttunnel` | TLS + HTTP/2 `CONNECT`, Basic `Proxy-Authorization`, ALPN `h2`, `sni`, `skip-cert-verify` | `udp: true` carries framed IP datagrams over HTTP/2 | Mihomo TCP and UDP listeners, session DNS, wrong password |
 | `gost-relay` | relay v2 over TCP, `tls: true` (`sni`, `skip-cert-verify`), `username`/`password`, `forward` (no address feature), `mux` (smux v1 session, one stream per dial) | `udp: true`: one association bound to the target, `length(u16 BE) || payload` frames | controlled relay-v2 server (header vectors, auth/forward/TLS/status, UDP and smux cases); no Mihomo listener exists |
 | `ssh` | password and inline-PEM public-key auth, `private-key-passphrase`, `host-key` pinning, `host-key-algorithms`, one `direct-tcpip` channel per dial; the server socket is dialled by the shared dialer (BasicOption applies) | no | controlled `russh` server (password/key/host-key/basic-option cases); no Mihomo listener exists |
 | `ssr` | stream ciphers (`rc4-md5`, `aes-128/192/256-cfb`, `aes-128/192/256-ctr`, `chacha20`, `chacha20-ietf`, `xchacha20`, `none`), every protocol plugin (`origin`, `auth_sha1_v4`, `auth_aes128_md5`, `auth_aes128_sha1`, `auth_chain_a`, `auth_chain_b`), every obfs plugin (`plain`, `http_simple`, `http_post`, `random_head`, `tls1.2_ticket_auth`, `tls1.2_ticket_fastauth`) | `udp: true`: the pinned `cipher.PacketConn` + `protocol.PacketConn` association (no obfs, as in the pinned outbound). Pinned limit: `auth_aes128_*` datagrams are sealed with the derived user key but opened with the cipher key, so `protocol-param` breaks the UDP path; the UDP cases use no `protocol-param` | pinned Go cipher vectors; the Go plugin peer, which the *pinned* client packages also accept for all 36 protocol/obfs combinations; wrong-password and UDP cases; no Mihomo listener exists |
 | `tuic` | QUIC (`quinn` 0.11, TLS 1.3, ALPN `h3`), v5 `uuid`/`password` authentication via the TLS exporter, v4 `token` authentication, pooled TCP and UoT streams, `ip`/`sni`/`skip-cert-verify`/`disable-sni`/`heartbeat-interval`/`request-timeout` (bounds the auth/Connect stream operations) | QUIC datagrams, QUIC uni streams, addressed UoT v1/v2 | `listeners: type: tuic` (v4/v5 TCP, UDP and wrong credentials); controlled `quinn` peer for the default suite |
 | `hysteria` | QUIC (ALPN `hysteria`), binary control hello (`auth`/`auth-str`, `up`/`down`), one TCP stream per dial, `ports`/`hop-interval` (destination-port rewrite), `obfs` (XPlus), `protocol: wechat`/`wechat-video`, `fast-open`, `client-fingerprint` (rustls approximation); `protocol: faketcp` loads but is refused by name at dial time | `udp: true`: always enabled (the pinned outbound sets `UDP: true`, so a config's `udp` flag is a tolerated no-op); the pinned `udp=1` session is relayed on the mixed and TUN paths, and the QUIC server connection supports packet-capable `dialer-proxy` routes | controlled `quinn` server implementing the pinned `transport/hysteria/core` framing for TCP and the `udp=1` session, pinned Go XPlus vectors, TUN/mixed execution tests (no Mihomo listener exists) |
 | `hysteria2` | QUIC (ALPN `h3`), HTTP/3 `POST /auth` (status 233) once per QUIC carrier shared by TCP and UDP, `0x401` TCP request frame with deferred response parsing, `down` (sent as `Hysteria-CC-RX`), `handshake-timeout`, `ports`/`hop-interval` (wrapped `AsyncUdpSocket` port rewrite), `obfs: salamander`/`gecko` (Gecko's 2..8-chunk long-header fragmentation and reassembly), `realm-opts` (control HTTP `/connect`, STUN discovery, HYRLMv1 punching, then QUIC over the punched socket), `up` (negotiated Brutal window and pacing), `udp` (QUIC datagram session: session/packet/fragment header, `host:port` destination per message, `udp-mtu` fragmentation with packet-id reassembly, a 10 s age on incomplete reassembly, mixed and TUN relay), `udp-mtu`, `bbr-profile` (BBR initial-window mapping, profile over `cwnd`) | UDP requires the peer's `Hysteria-UDP` response header and QUIC datagrams. The config's `udp` flag is a tolerated no-op. UDP dials can use packet-capable hops for direct server addresses. | `listeners: type: hysteria2` (users map, salamander/gecko obfs, single-port hop pool), `type: hysteria2-realm` control server + a `realm-opts` listener, wrong password (TCP and UDP), unreachable target, UDP echo (two destinations, 3000-byte fragmented datagram) |
-| `mieru` | TCP single session: PBKDF2-SHA256 time-salt key, XChaCha20-Poly1305 implicit nonce with the user hint, 32-byte metadata, session/data segments, a five-second `ackClientToServer` heartbeat, `port`/`port-range`, `handshake-mode` | no | `listeners: type: mieru` (transport TCP, users map), wrong password, closed peer port, port range, idle session across the heartbeat |
-| `sudoku` | table-driven obfuscation: key-derived 4x4 Sudoku table, KIP X25519 + HKDF handshake, record layer (chacha20-poly1305 / aes-128-gcm / none with epoch keys and sequence validation), legacy HTTP mask, pure and packed downlink, `table-type` (entropy/ascii/directional), `custom-table(s)` rotation, `padding-min/max`, `path-root`, `multiplex: on` session mux, `dialer-proxy` through a SOCKS5 hop (**GPL-3.0-derived translation**) | no: `udp: true` (UoT) rejected at load | `listeners: type: sudoku` (default, no mask, ascii + packed downlink, directional, custom table, table rotation, aes-128-gcm, none, private/public key material, two-stream and concurrent session mux, a `dialer-proxy` chain through a recording SOCKS5 hop, `multiplex: on` over that chain, wrong key, mismatched table type); pinned Go codec differential in `tool/kernel-compat/peers/sudoku-vectors` |
+| `mieru` | TCP single session: PBKDF2-SHA256 time-salt key, XChaCha20-Poly1305 implicit nonce with the user hint, 32-byte metadata, session/data segments, a five-second `ackClientToServer` heartbeat, `port`/`port-range`, `handshake-mode` | `udp: true` uses addressed datagrams over the TCP session | `listeners: type: mieru` (transport TCP, users map), wrong password, closed peer port, port range, idle session across the heartbeat |
+| `sudoku` | table-driven obfuscation: key-derived 4x4 Sudoku table, KIP X25519 + HKDF handshake, record layer (chacha20-poly1305 / aes-128-gcm / none with epoch keys and sequence validation), legacy HTTP mask, pure and packed downlink, `table-type` (entropy/ascii/directional), `custom-table(s)` rotation, `padding-min/max`, `path-root`, `multiplex: on` session mux, `dialer-proxy` through a SOCKS5 hop (**GPL-3.0-derived translation**) | `udp: true` uses KIP `StartUoT` | `listeners: type: sudoku` (default, no mask, ascii + packed downlink, directional, custom table, table rotation, aes-128-gcm, none, private/public key material, two-stream and concurrent session mux, a `dialer-proxy` chain through a recording SOCKS5 hop, `multiplex: on` over that chain, wrong key, mismatched table type); pinned Go codec differential in `tool/kernel-compat/peers/sudoku-vectors` |
 | `masque` | two shapes over HTTP/3 (`quinn` 0.11, TLS 1.3, ALPN `h3`): (1) RFC 9484 CONNECT-IP for the pinned Cloudflare WARP configuration — base64 SEC1 P-256 client key → the pinned adapter's self-signed client certificate, `public-key` (DER SPKI) pinning the endpoint, `:protocol cf-connect-ip`, `uri` (default `https://cloudflareaccess.com`), `capsule-protocol: ?1`, a `ROUTE_ADVERTISEMENT` for every IPv4/IPv6 destination, `ADDRESS_ASSIGN`/`ROUTE_ADVERTISEMENT` parsing, whole IP packets in HTTP Datagrams (quarter stream ID + context ID 0), a minimal IPv4/IPv6/UDP stack with header/UDP checksums and a per-destination UDP flow table (32 flows, LRU eviction), `mtu` (default 1280), `ip-stack` mode selection, tunnel DNS (`remote-dns-resolve`/`dns`) and TCP termination with the in-tree minimal client (`src/outbound/tcp.rs`: active open, SYN/SYN-ACK/ACK, data/ACK, FIN/RST, MSS/window limits, RTO backoff and fast retransmit, reordering, half-close; one tunnel and one connection per `dial`); (2) the RFC 9298 CONNECT-UDP subset (`:protocol connect-udp`, one request stream per destination, `DATAGRAM` capsules, UDP only by protocol) | `udp: true` for both shapes; TCP needs the WARP CONNECT-IP shape (CONNECT-UDP cannot carry TCP) | controlled HTTP/3 peers in `tests/quic_peers.rs` (CONNECT-IP: request shape, client certificate and SPKI, endpoint pin, route advertisement, ADDRESS_ASSIGN, IPv4/IPv6 UDP echo with an independent IP codec, tunnel DNS, missing datagram settings, ADDRESS_REQUEST, 403, TCP echo/refusal/timeout/half-close with an independent TCP codec; CONNECT-UDP: request headers, per-destination flows, capsule echo, refusal, missing extended CONNECT/capsule negotiation, untrusted certificate, peer-FIN reopen, 32 closed flows then a new destination) plus the shipped CLI's SOCKS5 UDP ASSOCIATE and HTTP CONNECT (TCP) tunnels in `family_cli.rs`; no Mihomo listener exists and a WARP registration endpoint is not reachable offline |
 
 The mieru module the pinned outbound wraps is GPL-3.0: this repository contains
@@ -1196,45 +1220,69 @@ its TCP control stream and its UDP association for STUN, punching and QUIC.
 
 ### UDP
 
-The mixed inbound serves SOCKS5 `UDP ASSOCIATE`: the reply names the relay
-socket, each datagram carries the RFC 1928 address header, and every datagram
-is evaluated by the same rule set as TCP before it is forwarded. Per family:
+The mixed and SOCKS listeners accept RFC 1928 datagrams on their UDP
+port for clients that pass admission without credentials. A SOCKS5
+`UDP ASSOCIATE` handshake creates a private relay tied to its TCP control
+connection. Both paths use the same routing engine. The client endpoint
+is fixed after its first valid datagram. A rejected packet opens no
+upstream transport.
 
 | family | UDP behaviour |
 | --- | --- |
-| `DIRECT` / `REJECT` | forwarded from one unconnected UDP socket per address family (wildcard-bound, so a loopback listener still reaches remote targets) / dropped before any socket |
-| `ss` with `udp: true` | AEAD-2017 datagrams to the server (directly, or through one SOCKS5 `dialer-proxy` hop), replies decrypted and returned with their source address |
+| `DIRECT` / `REJECT` | DIRECT opens separate IPv4 and IPv6 sockets on demand for loopback and remote traffic. REJECT drops the packet |
+| `ss` with `udp: true` | AEAD datagrams sent directly or via a packet-capable dialer, preserving the reply source |
 | `trojan` with `udp: true` | command `3` over TLS (the server connection is established through the `dialer-proxy` chain like TCP), `addr|length|CRLF|payload` frames both ways |
-| `socks5` with `udp: true` | RFC 1928 `UDP ASSOCIATE`: the control connection stays open and datagrams travel through the server relay (also the TUN data-plane transport); a `dialer-proxy` chain is rejected at load time because the association dials the server directly |
+| `socks5` with `udp: true` | RFC 1928 with a live control stream and a UDP relay, including supported packet-capable `dialer-proxy` routes |
 | `vless` with `udp: true` | XUDP mux frames (default) or packet-addr records over the TLS/WS stream |
-| `anytls` with `udp: true` | UoT v2 over a dedicated AnyTLS stream per destination; the server connection follows the single-SOCKS5 `dialer-proxy` hop like TCP |
-| `vmess` with `udp: true` | plain `command 2` (one association per destination), packet-addr or XUDP, one record per datagram; the server connection follows the single-SOCKS5 `dialer-proxy` hop like TCP |
+| `anytls` with `udp: true` | addressed UoT v2. Ordinary UDP shares a stream across destinations for the selected proxy |
+| `vmess` with `udp: true` | plain `command 2` binds one stream per destination. Packet-addr and XUDP carry the destination in each frame |
 | `hysteria` / `hysteria2` | QUIC datagram session (pinned `udp=1` session id / HTTP/3 session and fragment headers), always enabled like the pinned outbound (a config's `udp` flag is a tolerated no-op); the QUIC server connection supports packet-capable `dialer-proxy` routes |
 | `tuic` | QUIC datagram session (`native` Packet / `quic` uni-stream relay) or `udp-over-stream` v1/v2. UoT packets carry their destination in each frame, and ordinary SOCKS5 UDP routing shares a stream for destinations using the same selected outbound. TUIC's QUIC server connection supports packet-capable `dialer-proxy` routes |
 | `ss` with `udp: true, udp-over-tcp: true` | sing UoT v1 by default or explicit v2, with the packet address carried in each frame. Ordinary SOCKS5 UDP routing shares a stream for destinations using the same selected outbound |
 | `http` | **no association**: `udp: true` is not an http option |
 
-`vless`, `anytls`, `vmess`, `hysteria` and `hysteria2` UDP are implemented as
-above. The Hysteria families support these QUIC associations on both the mixed
-and TUN paths.
-`gost-relay` and the mesh families are still missing a TUN transport even
-though `udp_enabled()` says yes; that path-specific gap is registered for T28.
+The mixed listener and TUN also route UDP over Snell v6, TrustTunnel,
+Sudoku, Mieru, SSR, GOST Relay, MASQUE, ShadowQUIC, WireGuard, OpenVPN and
+Tailscale where enabled. Packet-addr, Mieru and TrustTunnel need an IP
+destination and use the session resolver. Protocols that carry hostnames
+can pass the name to their peer.
+
 Fragmented datagrams (`FRAG != 0`) are dropped. Destination names follow the
 same path as TCP: a fake-ip/redir-host mapping is applied first, the rule set
 may resolve the name lazily, and a DIRECT send uses `direct-nameserver` (or the
-main DNS list) when `dns.enable` is true, the OS resolver otherwise. Proxy
-datagrams keep the domain, as the pinned adapters do. For a chained association the *server* name is resolved
+main DNS list) when `dns.enable` is true, the OS resolver otherwise. For a
+chained association the *server* name is resolved
 once and the whole address set is kept: a multi-A record (or a server answering
 from another of its addresses) is accepted, while a reply from an address the
 name did not resolve to is dropped. A resolver that returns only one family
 (`AI_ADDRCONFIG` on a host without global IPv6, for example) yields a
-single-entry set, which is what this host does for `localhost`. Memory per association is bounded: one 64 KiB client
-datagram buffer and one 64 KiB reply buffer per active transport; the
-destination-bound UoT/plain families (`anytls`, `ss` UoT, `vmess` plain) hold one
-64 KiB reader buffer per open destination rather than one per session, as the
-pinned outbound does. The association ends with its control connection or after
-`Limits.udp_idle_timeout` (default 60 s), and closing it aborts every
-per-destination reader task.
+single-entry set.
+
+Ordinary mixed and SOCKS UDP traffic appears in `/connections` after the
+first successful send. Each independent upstream transport gets its own
+ID, initial destination, rule, chain and counters. Multiple destinations
+sharing one socket retain the first packet's metadata. The rule engine
+still evaluates new datagrams. Deleting an ID closes its transport and
+retains its byte counts in the history. The next packet can open a fresh
+transport on the same SOCKS control connection. Smart routing, sniffed
+flows and transparent UDP use their own per-destination registrations.
+
+A provider update that changes the active proxy replaces its transport
+when it is next selected. Queued replies from an obsolete stream cannot
+reach a replacement. Each relay keeps at most `Limits.max_sessions`
+addressed UoT and plain VMess streams combined, evicting the least
+recently used stream when full. The association ends with its control
+connection or after `Limits.udp_idle_timeout` (default 60 seconds).
+Client datagrams and accepted replies both keep it active, including a
+download with no further client packets. Closing it aborts the readers.
+
+The TUN data plane tracks ordinary DIRECT and proxy UDP transports per
+device source and destination. Two devices talking to the same server
+have distinct connection IDs. Closing an ID releases that flow, and a
+reader from a replaced transport cannot inject replies into its successor.
+Flow resets and profile replacement also discard queued packets and late
+DNS answers. DNS hijack uses separate query slots.
+
 
 ### Protocol families outside this slice
 
@@ -1244,21 +1292,20 @@ The pinned parser lists 28 outbound types, matching the status recorded in
 - **implemented (11)**: `ss`, `socks5`, `http`, `trojan`, `vless`, `anytls`,
   `vmess`, `snell`, `trusttunnel`, `gost-relay`, `ssr`;
 - **partial (10)**: `ssh` (one client per dial, no private-key file paths),
-  `mieru` (TCP slice), `sudoku` (TCP, legacy HTTP mask, pure/packed downlink and
-  the session mux; the HTTP tunnel modes and UoT are rejected, and the module
-  is a GPL-3.0-derived translation) and `masque` (CONNECT-UDP for UDP;
+  `mieru` (TCP underlay, including UDP forwarding), `sudoku` (TCP, UoT,
+  legacy HTTP mask, pure/packed downlink and the session mux, with HTTP
+  tunnel modes excluded, GPL-3.0-derived translation) and `masque`
+  (CONNECT-UDP for UDP,
   CONNECT-IP for UDP and TCP with a minimal in-tree TCP client; `h2`,
   `h3-l4proxy`, gVisor and the pinned TCP-stack behaviour are not reproduced),
   `tuic`, `hysteria` and
   `hysteria2` (their T10 gaps), `shadowquic` (TCP/UDP, JLS and the private
   Brutal/congestion options, but `zero-rtt` and QUIC `v2` are rejected), and
-  `wireguard` (TCP/UDP through the shared smoltcp stack, lazy peers, verified
-  against the locked device; AmneziaWG and mips/gVisor stack modes rejected)
-  and `openvpn` (TCP/UDP through the same stack, UDP and TCP framing verified;
-  the controlled server runs `--dev null`, so payload delivery through a real
-  tunnel is not verified);
+  `wireguard` and `openvpn` (TCP/UDP through the shared smoltcp stack,
+  with the transport-specific limits below). OpenVPN handshake tests
+  use a controlled `--dev null` peer. Payload tests require a TUN device.
 - **partial (2 more)**: `tailscale` (browser or auth-key registration, DNS and TCP/UDP
-  over DERP or verified local UDP paths, without direct NAT traversal) and `zerotier`
+  over DERP or verified direct paths) and `zerotier`
   (identity/planet/VL1/VL2 protocol halves; the controller membership exchange
   is T22/T23, the TCP fallback transport is rejected and the tunnel needs T6/T7);
 - **partial (1 more)**: `easytier` (cleartext host/discovery plus Noise
@@ -1272,7 +1319,7 @@ is silently reduced:
 
 | families | why not here | task / decision |
 | --- | --- | --- |
-| `wireguard`, `openvpn` (residual options) | the protocol halves are implemented (`src/outbound/wireguard.rs`, `src/outbound/openvpn.rs`) and TCP/UDP terminate in the shared smoltcp stack (`src/outbound/l3/`). AmneziaWG, stack DNS and endpoint refresh remain rejected by name; `ip-stack.mode`/congestion-controller names load and map to the in-tree smoltcp stack; the OpenVPN payload path is verified against an opt-in Docker `--dev tun0` peer | **T16** transport; **T35** userspace TCP/UDP stack, multi-peer `allowed-ips` selection and both UDP consumers. WireGuard is verified end to end against the locked device; OpenVPN payload delivery is not claimed |
+| `wireguard`, `openvpn` (residual options) | Both terminate TCP/UDP in the shared smoltcp stack. The stack mode and congestion-controller names are compatibility settings. AmneziaWG, stack DNS and WireGuard endpoint refresh remain unsupported. | T16 transport and T35 userspace stack. Controlled WireGuard and OpenVPN TUN peers exercise TCP and UDP payloads. |
 | `tailscale` | `src/outbound/tailscale/` implements a userspace node with the Rust WireGuard carrier | Tested with a local ts2021 control server, DERP relay and independent WireGuard echo device. See [Tailscale outbound](#tailscale-outbound) for limits. |
 | `zerotier` | The identity, planet, VL1 and VL2 adapters are verified against the locked Go module | The tunnel still requires the device layer. TCP fallback is rejected. |
 | `easytier` | `src/outbound/easytier.rs` is an LGPL-3.0-or-later translation of the locked EasyTier source: cleartext host/discovery, Noise XX and secure-datagram AES-GCM/ChaCha20; the userspace IP stack/TUN and OSPF/route identity belong to T6/T7 | **T20 partial**: cleartext and secure handshakes/encrypted data verified against the pinned core; distribution must honor LGPL |
@@ -1283,8 +1330,7 @@ code is vendored or linked; only the pinned binary runs it as a peer). T17
 delivered `sudoku` as an explicitly GPL-3.0-derived translation of the pinned
 `transport/sudoku` (Owner authorization recorded in the T17 recipe,
 `docs/sakullla-workflow/2026-11-20-native-rust-kernel/02-technical-solution.md`);
-its
-HTTP tunnel modes and UoT are rejected by name, and the licence obligations are
+the HTTP tunnel modes remain unsupported. UoT uses the KIP stream. See the licence obligations
 in [License](#license). Both families' rejected pieces are named in
 [Not implemented](#not-implemented).
 
@@ -1533,46 +1579,22 @@ Hysteria2 Realm uses ECH for the peer QUIC connection.
 ShadowTLS, JLS, VLESS REALITY and TUIC `disable-sni` reject their combination
 with ECH.
 
-### Not implemented
+### Transport and platform limits
 
-Configuration-plane gaps not claimed by T24 (each is rejected with the key or
-value named):
-`external-controller-pipe`, `external-ui*`,
-`listeners`/`tunnels`,
-`geo-auto-update: true`,
-an HTTP provider fetched through a configured `proxy`, compressed provider
-responses, `path-in-bundle`, `override-expr`, unsupported `override.<field>`
-values, and unknown MaxMind DB data types (the reader covers the
-Country/ASN shapes above). Provider `health-check` fields drive the T23 health
-scheduler. Rule names
-`UID`, `DSCP`,
-`IN-USER` and `IN-NAME` are rejected by
-name; `PROCESS-NAME-WILDCARD`/`PROCESS-PATH-WILDCARD` are implemented with the
-pinned `component/wildcard` semantics (case-insensitive).
+Support depends on the selected transport, options and platform. For example,
+`UID` lookup is available on Linux and Android. `IN-NAME`, `IN-USER` and
+`DSCP` depend on the metadata supplied by the inbound. HTTP providers can
+decode gzip responses, and rule providers can read `path-in-bundle` entries.
+Provider health checks use the group scheduler.
 
-Every option a proxy entry contains must be one this kernel honours: the
-loader reads only implemented keys and rejects the rest with the key named.
-With the pinned option tables that includes enabled Trojan/VLESS `smux`,
-Trojan `reality-opts`, a non-AEAD `ss-opts.method`, `plugin`/`plugin-opts`,
-VLESS `flow` outside the TCP combination and `reality-opts` outside
-the TCP and XHTTP combinations above,
-VLESS `shadow-tls-opts`/`restls-opts`/`jls-opts`, anytls `shadow-tls-opts: version 3`/`restls-opts`
-(trojan shares the same JLS/ShadowTLS layer; JLS and ShadowTLS versions 1 and 2 are implemented: the JLS
-ClientHello/ServerHello random is sealed and verified over a TCP rustls
-session, ShadowTLS v1 runs the TLS 1.2 camouflage handshake and hands the raw
-stream back, and ShadowTLS v2 frames the HMAC-SHA1 read digest as the first
-application record with TLS 1.3 session tickets disabled so the digest ends on
-the pinned server's last write), vmess
-`alterId > 0`/`global-padding`/`authenticated-length` (vmess `network:
-mkcp`/`kcp` and `network: mekya` are implemented over KCP, and `tlsmirror-opts`
-implements the carrier/hidden TLS record layer), snell
-`version: 4-6`/`reuse`/`mode`/obfs `tls`, trusttunnel
-`quic`/`health-check`/`max-connections`/`min-streams`/`max-streams`/
-`congestion-controller`/`cwnd`/`bbr-profile`, ssh private-key file paths, and
-`udp: true` on `snell` (no UDP association; vless, anytls, vmess, socks5,
-trojan, ssr, sudoku, trusttunnel, masque and the QUIC families implement
-theirs). T10's families implemented their remaining options in T31/T32 and now reject
-only the named residuals: `tuic` implements the v4 `token` (BLAKE3 TKN and the
+Transport limits include VMess `alterId` values other than zero, Snell
+versions 4 and 5, TrustTunnel QUIC, SSH private-key paths, Mieru's native
+UDP underlay and Sudoku HTTP tunnel modes. VMess supports `global-padding`
+and `authenticated-length`. Snell v6 supports UDP, reuse and its mode
+setting. Mieru can carry UDP over its TCP underlay.
+
+The QUIC adapters have separate limits. For example,
+`tuic` implements the v4 `token` (BLAKE3 TKN and the
 v4 connect response), `udp-relay-mode` (`native` QUIC datagrams with v5
 fragmentation, `quic` one packet per uni stream), `udp-over-stream` (the pinned
 `sp[.v2].udp-over-tcp.arpa` UoT framing), `fast-open` (lazy v4 response),
@@ -1637,13 +1659,13 @@ the reply; the controller is selected before the handshake because quinn cannot
 swap a live transport), `congestion-controller` (cubic/new_reno/bbr, with
 `bbr_meta_v1` and `bbr_meta_v2` mapped onto quinn's BBR sender), `cwnd` and
 `bbr-profile` (initial-window approximation). It rejects `zero-rtt` (JLS 0-RTT
-needs the pinned authenticated session ticket), `quic-versions: v2` (quinn
-0.11 implements v1 only) and
-`dialer-proxy`; its `skip-cert-verify`/`udp`/`tls` keys are not declared by the
+needs the pinned authenticated session ticket) and `quic-versions: v2` (quinn
+0.11 implements QUIC v1). ShadowQUIC supports packet-capable
+`dialer-proxy` routes. Its `skip-cert-verify`/`udp`/`tls` keys are absent from the
 pinned type, so they load and are ignored exactly as Mihomo ignores them. `wireguard` rejects
 `amnezia-wg-option` (AmneziaWG's header obfuscation is a different device,
-implemented by the pinned `amneziawg-go`), an explicit `ip-stack` mode /
-congestion controller, `remote-dns-resolve`/`dns` (the stack resolver),
+implemented by the pinned `amneziawg-go`),
+`remote-dns-resolve`/`dns` (the stack resolver),
 `refresh-server-ip-interval` (the runtime endpoint loop) and `dialer-proxy`;
 its `mtu`/`workers`/`udp`/`persistent-keepalive` and both peer forms are
 accepted and used by the transport. `openvpn` rejects `tls-auth`/`tls-crypt`/
@@ -1660,8 +1682,8 @@ ChaCha20); `enable-encryption: true` requires `secure-mode: true` (the source
 encrypts only through the secure session) — the pair loads, while encryption
 alone is rejected by name. It rejects OSPF/route host identity, KCP/QUIC,
 exit-node/DNS and remaining data-plane options by name; its module is an
-LGPL-3.0-or-later derivative. Every loadable mesh `dial()` names the T6/T7
-gap.
+LGPL-3.0-or-later derivative. ZeroTier and EasyTier lack full userspace
+routing. Tailscale has its own device and routing implementation.
 `udp: false` is accepted for a family that has no UDP association because it
 states the same thing this kernel does; `udp` is not a
 Mihomo HTTP option at all and is rejected there. Unsupported protocol types are
@@ -1885,18 +1907,51 @@ exercise a real tunnel through a configured `socks5` proxy from each side.
   embeddable engine default to 256 mixed sessions. Further mixed connections
   stay in the listening backlog until a slot frees. On Unix the CLI raises
   its own open-file soft limit when the existing hard limit allows it.
-- Large top-level `DOMAIN`/`DOMAIN-SUFFIX` lists use an index to skip unrelated
-  entries. Complex rules and lazy DNS resolution keep their configured order.
-- Both relay directions run inside the session future (a `select` over two
+- Large top-level rule lists index exact and suffix domains, exact
+  process names and paths, IPv4 and IPv6 CIDRs, and port ranges.
+  Overlapping prefixes keep their configured order. A rule with a port
+  list requiring more than 16 aligned blocks stays in the sequential
+  scan. DNS and socket ownership lookups happen at the rule that needs
+  them. Domain providers verify the original patterns and large IP
+  providers use merged ranges.
+- TUN UDP queues packets in arrival order while a flow waits for a socket
+  owner, rule lookup, DIRECT DNS, local port or Smart association. Other
+  flows keep running. QUIC sniffing has separate read-ahead limits of 64
+  packets and 96 KiB per flow and 512 packets and 256 KiB per tunnel.
+- Both TCP relay directions run inside the session future (a `select` over two
   pinned copies); a stop request drops them with the session, so no task, buffer
   or socket outlives `stop()`.
 - A tunnel ends when both directions finish; EOF is forwarded as a write-side
   shutdown (half-close). If the second direction stalls after the first ends, it
   is cut after `half_close_timeout` (default 30 s) so no session waits forever.
-- A SOCKS5 UDP association owns one 64 KiB client buffer, one 64 KiB reply
-  buffer per transport used and its sockets; it ends with the control
-  connection or after `udp_idle_timeout`, and `stop()` joins it like any other
-  session.
+- UDP socket reads share full-size scratch space per worker where the
+  transport permits it. A session retains buffers sized for the packets
+  it has seen. Nested packet dialers can hold a full-size receive buffer.
+  On Windows the outbound UDP socket factory sets
+  [`SO_EXCLUSIVEADDRUSE`](https://learn.microsoft.com/en-us/windows/win32/winsock/using-so-reuseaddr-and-so-exclusiveaddruse)
+  before binding so that a later listener cannot claim a live wildcard
+  port on a specific interface. Async DNS lookups, outbound UDP flows
+  and private SOCKS5 relays hand port assignment to the blocking pool
+  on Windows, with up to four concurrent binds per process. If Winsock
+  returns [`WSAENOBUFS`](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-bind)
+  for an automatic port, they release the slot and retry once after
+  a short delay. Fixed ports and other errors fail immediately.
+  Desktop inbound sockets request at least 1 MiB of receive space where
+  the OS allows it. Shared listener dispatch and the separate dispatch
+  stage for Smart or sniffed routes each have a 1 MiB queue budget.
+  TUN setup and proxy send queues share a payload budget per tunnel,
+  with defaults of 1 MiB on iOS, 2 MiB on Android and 8 MiB on desktop.
+  Replayed packets keep their original reservation through the send.
+  Each stage allows up to 256 queued packets per flow and charges at
+  least 256 bytes per ordinary packet. Backlogged flows leave the last
+  64 KiB for empty queues.
+  Mixed UDP relays and bidirectional TUN proxy associations alternate
+  between uploads and replies when both are ready.
+- Sudoku pauses carrier reads when its eight decoded records are queued.
+  Its multiplexer bounds each stream's unread data and the shared write
+  queue at 4 MiB each. A reset interrupts the affected writer while the
+  other streams remain usable. Sudoku and MASQUE CONNECT-IP deliver queued
+  bytes before reporting a terminal read error.
 - Handshake and dial have their own deadlines. Handshake failures reply to the
   client (SOCKS5 reply code / HTTP status) before the socket closes.
 - Every accepted connection increments `active` and decrements it exactly once;
@@ -1904,10 +1959,40 @@ exercise a real tunnel through a configured `socks5` proxy from each side.
 
 ## Tests
 
-Default suite (no external binaries; real loopback listeners):
+Run the loopback suites from the repository root with `openssl` on
+`PATH` for the TLS fixtures. The full workspace command also exercises
+the shared packet stack and the platform-specific tests available on the
+build host. Tests that need separate peer binaries or privileges are
+marked `#[ignore]`.
 
 ```sh
 cargo test --manifest-path native-kernel/Cargo.toml --locked
+cargo test --manifest-path native-kernel/Cargo.toml --locked --workspace --all-features
+node --test tool/kernel-compat/*.test.mjs
+```
+
+For a repeatable local routing benchmark, use the same machine and
+release profile for both revisions. The test checks the selected action
+for first, last and missing entries in two 100,000-entry providers, and
+selection in a 10,000-node group. The timings exclude internet traffic.
+
+```sh
+cargo test --manifest-path native-kernel/Cargo.toml --locked --release \
+  -p billow-kernel --test resources benchmark_large_routing_tables \
+  -- --ignored --nocapture --test-threads=1
+```
+
+The UDP benchmark pre-negotiates 192 SOCKS5 control streams, times the
+association requests and records the slowest echo on an established flow.
+It checks each new relay with a tagged datagram before the next round.
+For comparable results, run one copy at a time and allow local TCP ports
+to recover between batches. See the [December kernel measurements](../docs/testing/2026-12-29-rust-kernel.md)
+for the test conditions and platform coverage.
+
+```sh
+cargo test --manifest-path native-kernel/Cargo.toml --locked --release \
+  -p billow-kernel --test protocols benchmark_udp_association_burst \
+  -- --ignored --nocapture --test-threads=1
 ```
 
 T22's DNS/hosts differential is separate too:
@@ -1923,7 +2008,7 @@ Mihomo binary and a loopback provider server:
 group differential runs the same pinned binary with loopback CONNECT nodes:
 `node tool/kernel-compat/t23-differential.mjs --mihomo <binary> --rust
 <billow-kernel> --out tool/kernel-compat/.cache/reports/t23-differential.json`
-(27 cases plus persistence; see the local verification output).
+(including selector persistence and provider updates).
 
 - `tests/config.rs` — parsing, strict option tables, error tags.
 - `tests/controller.rs` — the T25 control API over a real TCP (and Unix)
@@ -1996,24 +2081,18 @@ group differential runs the same pinned binary with loopback CONNECT nodes:
   `gost.NewRelayDialer` with `mux` and the UDP association — to drive the same
   gost-relay peer. The framing is therefore checked against the locked
   implementations, not only against the Rust client.
-- `tests/mihomo_peers.rs` — real-peer interop: each case starts the pinned
-  Mihomo v1.19.34 binary with one `listeners:` entry, the Rust kernel dials it
-  as a client and the test asserts what a controlled sink received (and, for
-  the negative cases, that it received nothing). The cases are `#[ignore]`d so
-  the default suite reports them as ignored instead of passing or failing
-  without the peer. The controlled command needs the pinned binary and the
-  `openssl` CLI (or `KC_CERT_DIR`):
+- `tests/mihomo_peers.rs` starts the desktop binary pinned in
+  `src-tauri/desktop-kernel.json` for each test. A separate loopback
+  CONNECT through the peer verifies it can forward traffic before the
+  protocol test begins. The sink checks the payload, including absence
+  of data for a rejected request. Run the cases serially with `openssl`
+  or `KC_CERT_DIR` available. To use an existing peer, set
+  `KC_MIHOMO_BIN` to its absolute path.
 
   ```sh
-  # resolves the repo root and the pinned binary, then runs the cases serially
-  tool/kernel-compat/peer-tests.sh
-
-  # or explicitly (the cargo test process runs from native-kernel/crates/billow-kernel,
-  # so a relative KC_MIHOMO_BIN would not resolve)
-  KC_MIHOMO_BIN="$PWD/tool/kernel-compat/.cache/baseline/mihomo-a55a9073f9b7" \
-    cargo test --manifest-path native-kernel/Cargo.toml --locked \
-    --test mihomo_peers -- --ignored --test-threads=1
+  tool/kernel-compat/peer-tests.sh --nocapture
   ```
+
 
   Without `KC_MIHOMO_BIN` each case prints `SKIP <case> (not verified): ...` and
   returns; a skipped case is **not** a pass. `KC_KERNEL_LOG=1` prints the
@@ -2096,29 +2175,34 @@ See [third-party notices](THIRD_PARTY_NOTICES.md) for upstream sources and licen
 
 ## Controlled verification commands
 
+These shell examples resolve the desktop binary and its checksum from
+the repository manifest. The commands use a single executable for the
+control, group and general comparisons.
+
 ```sh
-# the differential harness (same fixtures against Mihomo and billow-kernel)
-cargo build --release --manifest-path native-kernel/Cargo.toml --locked -p billow-kernel-cli
+KC_MIHOMO_BIN=$(node --input-type=module -e '
+  import { resolveBaseline } from "./tool/kernel-compat/baseline.mjs"
+  const peer = await resolveBaseline()
+  if (peer.status !== "locked") throw new Error(peer.reason)
+  console.log(peer.binary)
+') || exit 1
+export KC_MIHOMO_BIN
+target_dir=${CARGO_TARGET_DIR:-native-kernel/target}
+cargo build --release --manifest-path native-kernel/Cargo.toml --locked \
+  --target-dir "$target_dir" -p billow-kernel-cli
+kernel="$target_dir/release/billow-kernel"
 node tool/kernel-compat/runner.mjs \
-  --mihomo tool/kernel-compat/.cache/baseline/mihomo-a55a9073f9b7 \
-  --rust native-kernel/target/release/billow-kernel \
-  --cache tool/kernel-compat/.cache --report-dir tool/kernel-compat/evidence
+  --mihomo "$KC_MIHOMO_BIN" --rust "$kernel" \
+  --cache tool/kernel-compat/.cache --report-dir tool/kernel-compat/.cache/reports
 
-# the harness's own acceptance command
-node --test tool/kernel-compat/runner.test.mjs
+# T25 covers the control API and T23 covers proxy groups and health checks.
+for suite in t25 t23
+do
+  node "tool/kernel-compat/$suite-differential.mjs" \
+    --mihomo "$KC_MIHOMO_BIN" --rust "$kernel" \
+    --out "tool/kernel-compat/.cache/reports/$suite-differential.json" || exit 1
+done
 
-# T25 control API differential (auth, reload, providers, connections, streams,
-# Unix socket and TLS controller)
-node tool/kernel-compat/t25-differential.mjs \
-  --mihomo tool/kernel-compat/.cache/baseline/mihomo-a55a9073f9b7 \
-  --rust native-kernel/target/release/billow-kernel \
-  --out tool/kernel-compat/.cache/reports/t25-differential.json
-
-# T23 group/selection/health differential (27 cases + persistence)
-node tool/kernel-compat/t23-differential.mjs \
-  --mihomo tool/kernel-compat/.cache/baseline/mihomo-a55a9073f9b7 \
-  --rust native-kernel/target/release/billow-kernel \
-  --out tool/kernel-compat/.cache/reports/t23-differential.json
 
 # controlled peers for the families with no Mihomo listener (gost-relay, ssh,
 # ssr), the independent Go SSR peers (including the pinned-client cross-check)
@@ -2129,28 +2213,19 @@ tool/kernel-compat/family-peers.sh
 
 ## Platform notes
 
-- macOS arm64 is the platform where sessions and every protocol family were run
-  against the pinned Mihomo (T4/T9/T10 evidence in
-  the local verification output). Linux/Android compile
-  from the same Unix code path; Windows compiles, but the platform session
-  path (TUN/system proxy ownership, no `dup(2)` use anymore) is T6.
-- The QUIC families use `quinn` 0.11.12 (quinn-proto 0.11.19, quinn-udp
-  0.5.16) with `rustls` 0.23 and TLS 1.3 only. One endpoint and connection are
-  created per dial; there is no connection pool yet. The dependency profile is
-  recorded in `tool/kernel-compat/rust-mapping.json` (`quicProfile`)
-  and `protocol-peers.json` (`t10`); T7 must measure the whole iOS extension
-  against the 40,000,000-byte budget. There is no JLS crate and no
-  WireGuard/mesh/OpenVPN crate in the offline cargo cache; `shadowquic`
-  implements the JLS seal in-tree and the locked Go package is a vector
-  generator only. T16 implements the WireGuard Noise IK/transport in-tree with
-  the already-locked `blake2` 0.10.6 (new direct dependency), `x25519-dalek`,
-  `chacha20poly1305` and `rand`, and the OpenVPN control/data channel with
-  `rustls`+`ring`, `aes-gcm`, `chacha20poly1305`, `hmac`/`sha1` and the MD5
-  already in `keys.rs`. Their peer runs are macOS arm64 only (the OpenVPN
-  binary is the Homebrew 2.7.9 bottle; the WireGuard peer is built from the
-  cached MIT module). The pinned GPL-3.0 adapters were read for option/wire
-  facts only; no source is vendored or linked, and the audit plus its
-  clean-room limits are in `native-kernel/THIRD_PARTY_NOTICES.md`.
+- The Windows, Linux and macOS CLI builds support a desktop TUN entry
+  behind `desktop-tun`. The Android descriptor tests need a Unix host.
+  The shared packet tests run without installing a route or configuring an
+  adapter. A real desktop TUN test needs platform privileges.
+- QUIC transports use `quinn` and `rustls` with TLS 1.3. TUIC separates
+  TCP/UoT carriers from UDP packet carriers. Hysteria and Hysteria2 also
+  pool authenticated carriers. Network changes and profile replacement
+  retire the affected pools. For versions see `Cargo.lock`.
+- The WireGuard and OpenVPN peers exercise their data paths separately.
+  The platform-specific VPN host still owns the device descriptor.
+  The implementation and verification sources are documented in
+  `native-kernel/THIRD_PARTY_NOTICES.md`.
+
   `quinn-proto` and `typenum` are direct dependencies because
   the JLS session wrapper needs `quinn_proto::crypto::Session` and the
   32-byte GCM nonce; both were already in the lockfile. The JLS ClientHello is

@@ -276,28 +276,25 @@ impl Device {
     }
 }
 
-/// The engine always binds its mixed listener, so every test gets a free
-/// loopback port for it.
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
-    port
-}
+#[path = "common/ports.rs"]
+mod ports;
+use ports::free_port;
 
+// Packet-only configurations do not need a separate mixed listener.
 fn direct_config() -> String {
-    format!("mixed-port: {}\nrules:\n  - MATCH,DIRECT\n", free_port())
+    "mixed-port: 0\nrules:\n  - MATCH,DIRECT\n".into()
 }
 
 fn rematch_config() -> String {
-    format!(r#"mixed-port: {}
+    r#"mixed-port: 0
 proxies:
-  - {{name: local, type: direct}}
-  - {{name: classify, type: rematch, target-rematch-name: tun, target-sub-rule: local-only}}
+  - {name: local, type: direct}
+  - {name: classify, type: rematch, target-rematch-name: tun, target-sub-rule: local-only}
 sub-rules:
   local-only: ['REMATCH-NAME,tun,local', 'MATCH,REJECT']
 rules: ['MATCH,classify']
-"#, free_port())
+"#
+    .into()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1157,21 +1154,37 @@ async fn verify_udp_echo(config: &str, device_ip: IpAddr, bind: &str) {
     assert_eq!(udp.payload, b"pong");
     assert_eq!(udp.dst_port, port);
     assert_eq!(udp.src_port, target.port());
-    // The sink can publish the reply before the sender updates its counters.
-    let stats = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let stats = device.tunnel.stats();
-            if stats.udp_replies != 0 {
-                break stats;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("UDP reply counter");
+    let stats = device.tunnel.stats();
     assert_eq!(stats.udp_flows, 1, "{stats:?}");
     assert_eq!(stats.udp_flow_high, 1, "{stats:?}");
     assert_eq!(stats.udp_replies, 1, "{stats:?}");
+    device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_udp_flows_leave_room_for_the_next_allowed_destination() {
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = peer.local_addr().unwrap();
+    let yaml = format!(
+        "mixed-port: 0\nfind-process-mode: off\nrules: ['DST-PORT,{},DIRECT', 'MATCH,REJECT']\n",
+        target.port(),
+    );
+    let device = Device::start(&yaml, TunnelOptions {
+        max_udp_flows: 1,
+        ..TunnelOptions::default()
+    });
+    let source = SocketAddr::new(DEVICE_IP, device.next_port());
+    for port in 1..=8 {
+        send_tunnel_udp(&device, source, SocketAddr::new(target.ip(), port), b"denied");
+    }
+    wait_dropped_udp(&device, 8).await;
+    let (response, ()) = tokio::join!(
+        tunnel_udp_exchange(&device, source, target, b"first permitted"),
+        echo_tunnel_datagram(&peer, b"first permitted"),
+    );
+    assert_eq!(response, b"first permitted");
+    assert_eq!(device.tunnel.stats().dropped_inbound, 8);
+    assert_eq!(device.tunnel.stats().udp_flows, 1);
     device.tunnel.stop();
 }
 
@@ -1260,6 +1273,10 @@ async fn socks5_udp_peer() -> u16 {
 async fn socks5_udp_relay() -> (u16, UdpSocket) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    (port, serve_socks5_udp_relay(listener).await)
+}
+
+async fn serve_socks5_udp_relay(listener: TcpListener) -> UdpSocket {
     let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let relay_addr = relay.local_addr().unwrap();
     tokio::spawn(async move {
@@ -1310,7 +1327,7 @@ async fn socks5_udp_relay() -> (u16, UdpSocket) {
             });
         }
     });
-    (port, relay)
+    relay
 }
 
 // ---------------------------------------------------------------------------
@@ -1945,6 +1962,17 @@ rules: ['IP-CIDR,127.0.0.1/32,outer', 'IP-CIDR,127.0.0.1/32,fallback', 'MATCH,RE
     let stats = device.tunnel.stats();
     assert_eq!(stats.udp_replies, 2, "{stats:?}");
     assert_eq!(stats.unsupported_protocols, 0, "{stats:?}");
+    let rows = smart_udp_connections(controller).await;
+    assert_eq!(rows.len(), 1, "one tracked SOCKS5 transport per device flow");
+    assert_eq!(rows[0]["chains"], serde_json::json!(["s5", "fallback"]));
+    assert_eq!(rows[0]["rule"], "IPCIDR");
+    assert_eq!(rows[0]["rulePayload"], "127.0.0.1/32");
+    assert_eq!(rows[0]["upload"], total);
+    assert_eq!(rows[0]["download"], total);
+    assert!(rows[0].get("smartDecision").is_none());
+    let close = format!("/connections/{}", rows[0]["id"].as_str().unwrap());
+    assert!(smart_udp_control(controller, "DELETE", &close).await.starts_with("HTTP/1.1 204 "));
+    wait_tun_udp_rows(&device, controller, 0).await;
     let traffic = smart_udp_control(controller, "GET", "/connections?traffic=true&byChain=true").await;
     let (headers, body) = traffic.split_once("\r\n\r\n").unwrap();
     assert!(headers.starts_with("HTTP/1.1 200 "));
@@ -2332,7 +2360,7 @@ async fn wait_dropped_udp(device: &Device, at_least: u64) {
         while device.tunnel.stats().dropped_inbound < at_least {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("tunnel counted the discarded datagrams");
+    }).await.unwrap_or_else(|_| panic!("expected at least {at_least} discarded datagrams: {:?}", device.tunnel.stats()));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2474,7 +2502,7 @@ async fn quic_no_rewrite_selects_the_rule_and_keeps_the_original_direct_peer() {
     let port = target.port();
     let rewritten = UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).await.unwrap();
     let config = format!(
-        r#"mixed-port: {}
+        r#"mixed-port: 0
 ipv6: true
 hosts: {{'quic.example': '::1'}}
 sniffer:
@@ -2483,23 +2511,23 @@ sniffer:
   sniff: {{QUIC: {{ports: [{port}], override-destination: false}}}}
 rules: ['DOMAIN,quic.example,DIRECT', 'MATCH,REJECT']
 "#,
-        free_port(),
     );
     let device = Device::start(&config, TunnelOptions::default());
-    let initial = hex::decode(TUN_QUIC_INITIAL).unwrap();
-    let source = SocketAddr::new(DEVICE_IP, device.next_port());
-    send_tunnel_udp(&device, source, target, &initial);
-
     let mut payload = [0; 512];
-    let (read, peer) = tokio::time::timeout(Duration::from_secs(2), original.recv_from(&mut payload))
-        .await.expect("sniffed rule kept the original address").unwrap();
-    assert_eq!(&payload[..read], initial);
-    original.send_to(&payload[..read], peer).await.unwrap();
-    let packets = device.sink.wait_for(|packets| !packets.is_empty()).await;
-    let ip = ipstack::parse_ip_packet(&packets[0]).unwrap();
-    let reply = ipstack::parse_udp(&ip).unwrap();
-    assert_eq!((reply.src, reply.src_port, reply.dst_port), (target.ip(), port, source.port()));
-    assert_eq!(reply.payload, initial);
+    for fixture in [TUN_QUIC_INITIAL, include_str!("common/quic-greased-initial.hex").trim()] {
+        let initial = hex::decode(fixture).unwrap();
+        let source = SocketAddr::new(DEVICE_IP, device.next_port());
+        send_tunnel_udp(&device, source, target, &initial);
+        let (read, peer) = tokio::time::timeout(Duration::from_secs(2), original.recv_from(&mut payload))
+            .await.expect("sniffed rule kept the original address").unwrap();
+        assert_eq!(&payload[..read], initial);
+        original.send_to(&payload[..read], peer).await.unwrap();
+        let packets = device.sink.wait_for(|packets| !packets.is_empty()).await;
+        let ip = ipstack::parse_ip_packet(&packets[0]).unwrap();
+        let reply = ipstack::parse_udp(&ip).unwrap();
+        assert_eq!((reply.src, reply.src_port, reply.dst_port), (target.ip(), port, source.port()));
+        assert_eq!(reply.payload, initial);
+    }
     assert!(tokio::time::timeout(Duration::from_millis(100), rewritten.recv_from(&mut payload)).await.is_err());
     device.tunnel.stop();
 }
@@ -2533,6 +2561,204 @@ rules: ['DOMAIN,example.com,s5', 'MATCH,REJECT']
             .await;
     }
     device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tunnel_udp_holds_a_burst_during_proxy_setup_without_blocking_another_flow() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let side = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let config = format!(
+        r#"mixed-port: {}
+find-process-mode: off
+proxies: [{{name: hop, type: socks5, server: 127.0.0.1, port: {port}, udp: true}}]
+rules: ['IP-CIDR,127.0.0.1/32,DIRECT,no-resolve', 'MATCH,hop']
+"#,
+        free_port(),
+    );
+    let device = Device::start(&config, TunnelOptions::default());
+    let source = SocketAddr::new(DEVICE_IP, device.next_port());
+    let target = "198.51.100.17:443".parse().unwrap();
+    for seq in 0u16..128 {
+        send_tunnel_udp(&device, source, target, &seq.to_be_bytes());
+    }
+
+    // The independent reply shows that the dispatcher passed the entire burst
+    // while the SOCKS5 handshake was still waiting for the server.
+    let side_source = SocketAddr::new(DEVICE_IP, device.next_port());
+    let side_target = side.local_addr().unwrap();
+    let (reply, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            tunnel_udp_exchange(&device, side_source, side_target, b"ready"),
+            echo_tunnel_datagram(&side, b"ready"),
+        )
+    })
+    .await
+    .expect("the direct flow progressed during proxy setup");
+    assert_eq!(reply, b"ready");
+    assert_eq!(device.tunnel.stats().dropped_inbound, 0);
+
+    let relay = serve_socks5_udp_relay(listener).await;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let mut packet = [0; 64];
+        let mut previous = None;
+        for seq in 0u16..128 {
+            let (n, peer) = relay.recv_from(&mut packet).await.unwrap();
+            assert_eq!(previous.get_or_insert(peer), &peer);
+            let frame = billow_kernel::outbound::udp::parse_datagram(&packet[..n]).unwrap();
+            assert_eq!(frame.target.host, "198.51.100.17");
+            assert_eq!(frame.target.port, 443);
+            assert_eq!(&packet[frame.offset..n], &seq.to_be_bytes());
+        }
+    })
+    .await
+    .expect("the proxy received the queued datagrams in order");
+    device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delayed_direct_dns_keeps_unrelated_udp_flows_running_and_preserves_send_order() {
+    verify_udp_resolution_isolation(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delayed_ip_rule_dns_keeps_unrelated_udp_flows_running_and_preserves_send_order() {
+    verify_udp_resolution_isolation(true).await;
+}
+
+fn loopback_a_answer(query: &[u8]) -> Vec<u8> {
+    let mut answer = query.to_vec();
+    answer[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+    answer[6..8].copy_from_slice(&1u16.to_be_bytes());
+    answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+    answer
+}
+
+async fn verify_udp_resolution_isolation(rule_time: bool) {
+    let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let slow = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let side = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = dns.local_addr().unwrap();
+    let (resolvers, rules) = if rule_time {
+        (format!("nameserver: ['udp://{server}']"), "'IP-CIDR,127.0.0.1/32,DIRECT'")
+    } else {
+        (
+            format!("nameserver: ['rcode://name_error']\n  direct-nameserver: ['udp://{server}']"),
+            "'DOMAIN,example.com,DIRECT', 'IP-CIDR,127.0.0.1/32,DIRECT,no-resolve'",
+        )
+    };
+    let config = format!(
+        r#"mixed-port: 0
+ipv6: false
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.19.0.1/16
+  {resolvers}
+rules: [{rules}, 'MATCH,REJECT']
+"#,
+    );
+    let device = Device::start(&config, TunnelOptions::default());
+    let source = SocketAddr::new(DEVICE_IP, device.next_port());
+    let side_source = SocketAddr::new(DEVICE_IP, device.next_port());
+    let side_target = side.local_addr().unwrap();
+    let reply = tunnel_udp_exchange(
+        &device, source, "198.19.0.1:53".parse().unwrap(), &example_dns_query(7),
+    ).await;
+    assert_eq!(&reply[6..8], &[0, 1]);
+    let fake = Ipv4Addr::from(<[u8; 4]>::try_from(&reply[reply.len() - 4..]).unwrap());
+    let target = SocketAddr::new(fake.into(), slow.local_addr().unwrap().port());
+    send_tunnel_udp(&device, source, target, b"first");
+    let mut query = [0; 512];
+    let (read, peer) = tokio::time::timeout(Duration::from_secs(2), dns.recv_from(&mut query))
+        .await.expect("UDP resolution started").unwrap();
+    assert_eq!(&query[12..read], &example_dns_query(7)[12..]);
+    send_tunnel_udp(&device, source, target, b"second");
+    let (reply, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(
+            tunnel_udp_exchange(&device, side_source, side_target, b"independent"),
+            echo_tunnel_datagram(&side, b"independent"),
+        )
+    }).await.expect("one pending DNS lookup must not block the UDP dispatcher");
+    assert_eq!(reply, b"independent");
+
+    dns.send_to(&loopback_a_answer(&query[..read]), peer).await.unwrap();
+    let mut payload = [0; 32];
+    let mut previous = None;
+    for expected in [b"first".as_slice(), b"second"] {
+        let (n, peer) = tokio::time::timeout(Duration::from_secs(2), slow.recv_from(&mut payload))
+            .await.expect("queued datagram reached the resolved peer").unwrap();
+        assert_eq!(&payload[..n], expected);
+        assert_eq!(previous.get_or_insert(peer), &peer);
+    }
+    assert_eq!(device.tunnel.stats().dropped_inbound, 0);
+    device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_udp_is_bounded_and_never_replays_after_reset_or_fake_ip_reuse() {
+    const PENDING_LIMIT: u64 = 256;
+    for reset in [true, false] {
+        let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let config = format!(
+            r#"mixed-port: 0
+ipv6: false
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.19.0.1/29
+  nameserver: ['udp://{}']
+rules: ['MATCH,DIRECT']
+"#,
+            dns.local_addr().unwrap(),
+        );
+        // Leave room in the device channel so the first drop has to come
+        // from the individual flow waiting for its DNS result.
+        let device = Device::start(&config, TunnelOptions {
+            datagram_queue: 512,
+            ..TunnelOptions::default()
+        });
+        let source = SocketAddr::new(DEVICE_IP, device.next_port());
+        let resolver = "198.19.0.1:53".parse().unwrap();
+        let reply = tunnel_udp_exchange(&device, source, resolver, &example_dns_query(1)).await;
+        let fake = IpAddr::from(<[u8; 4]>::try_from(&reply[reply.len() - 4..]).unwrap());
+        let target = SocketAddr::new(fake, peer.local_addr().unwrap().port());
+        send_tunnel_udp(&device, source, target, b"waiting");
+        let mut query = [0; 512];
+        let (len, client) = tokio::time::timeout(Duration::from_secs(2), dns.recv_from(&mut query))
+            .await.expect("first flow awaits DNS").unwrap();
+        assert_eq!(&query[12..len], &example_dns_query(1)[12..]);
+        // The packet that triggered the lookup also occupies one slot.
+        for _ in 0..PENDING_LIMIT {
+            send_tunnel_udp(&device, source, target, b"queued");
+        }
+        wait_dropped_udp(&device, 1).await;
+        assert_eq!(device.tunnel.stats().dropped_inbound, 1);
+        if reset {
+            device.tunnel.reset_flows();
+        } else {
+            // Cycle a /29 Fake-IP pool while the old lookup is in flight.
+            for id in 2..=4 {
+                let mut next = example_dns_query(id);
+                next[13] = b'x' + (id - 2) as u8;
+                let reply = tunnel_udp_exchange(&device, source, resolver, &next).await;
+                let mapped = IpAddr::from(<[u8; 4]>::try_from(&reply[reply.len() - 4..]).unwrap());
+                assert_eq!(mapped == fake, id == 4);
+            }
+        }
+        dns.send_to(&loopback_a_answer(&query[..len]), client).await.unwrap();
+        wait_dropped_udp(&device, PENDING_LIMIT + 1).await;
+        assert_eq!(device.tunnel.stats().dropped_inbound, PENDING_LIMIT + 1);
+        assert_eq!(device.tunnel.stats().udp_flows, 0);
+        assert!(tokio::time::timeout(Duration::from_millis(100), peer.recv_from(&mut query)).await.is_err());
+        let (reply, ()) = tokio::join!(
+            tunnel_udp_exchange(&device, source, peer.local_addr().unwrap(), b"after"),
+            echo_tunnel_datagram(&peer, b"after"),
+        );
+        assert_eq!(reply, b"after");
+        device.tunnel.stop();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2614,13 +2840,11 @@ rules: ['DOMAIN,example.com,DIRECT', 'IP-CIDR,127.0.0.1/32,DIRECT,no-resolve', '
 async fn quic_controller_reload_discards_old_prefix_and_switches_udp_policy() {
     let (old_peer, old_relay) = socks5_udp_relay().await;
     let (new_peer, new_relay) = socks5_udp_relay().await;
-    let mixed_reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let controller_reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mixed = mixed_reservation.local_addr().unwrap().port();
     let controller = controller_reservation.local_addr().unwrap();
     let config = |sniff: bool, outbound: &str| {
         format!(
-            r#"mixed-port: {mixed}
+            r#"mixed-port: 0
 external-controller: {controller}
 secret: quic-reload-test
 sniffer:
@@ -2635,7 +2859,6 @@ rules: ['MATCH,{outbound}']
         )
     };
     drop(controller_reservation);
-    drop(mixed_reservation);
     let device = Device::start(&config(true, "old"), TunnelOptions::default());
     let head = hex::decode(TUN_QUIC_HEAD).unwrap();
     let tail = hex::decode(TUN_QUIC_TAIL).unwrap();
@@ -2841,6 +3064,89 @@ async fn concurrent_device_sockets_to_one_remote_keep_their_replies() {
     device.tunnel.stop();
 }
 
+fn example_dns_query(id: u16) -> Vec<u8> {
+    let mut query = id.to_be_bytes().to_vec();
+    query.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    query.extend_from_slice(b"\x07example\x03com\0");
+    query.extend_from_slice(&[0, 1, 0, 1]);
+    query
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resetting_flows_discards_a_late_hijacked_dns_reply_on_a_reused_device_port() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let config = format!(
+        "mixed-port: 0\nipv6: false\ndns:\n  enable: true\n  nameserver: ['{}']\nrules: ['MATCH,DIRECT']\n",
+        upstream.local_addr().unwrap(),
+    );
+    let device = Device::start(&config, TunnelOptions::default());
+    let source = SocketAddr::new(DEVICE_IP, device.next_port());
+    let target = "198.18.0.1:53".parse().unwrap();
+    let mut buffer = [0; 512];
+    send_tunnel_udp(&device, source, target, &example_dns_query(1));
+    let (read, peer) = tokio::time::timeout(Duration::from_secs(2), upstream.recv_from(&mut buffer))
+        .await.expect("the first device query reached the upstream").unwrap();
+
+    device.tunnel.reset_flows();
+    buffer[2] |= 0x80;
+    buffer[3] = 3;
+    upstream.send_to(&buffer[..read], peer).await.unwrap();
+    assert!(tokio::time::timeout(
+        Duration::from_millis(250), device.sink.wait_for(|packets| !packets.is_empty()),
+    ).await.is_err(), "an old DNS reply escaped the reset");
+
+    send_tunnel_udp(&device, source, target, &example_dns_query(2));
+    let (read, peer) = tokio::time::timeout(Duration::from_secs(2), upstream.recv_from(&mut buffer))
+        .await.expect("new queries still work after reset").unwrap();
+    buffer[2] |= 0x80;
+    buffer[3] = 3;
+    upstream.send_to(&buffer[..read], peer).await.unwrap();
+    let packets = device.sink.wait_for(|packets| !packets.is_empty()).await;
+    assert_eq!(packets.len(), 1);
+    let parsed = ipstack::parse_ip_packet(&packets[0]).unwrap();
+    let reply = ipstack::parse_udp(&parsed).unwrap();
+    assert_eq!(reply.dst_port, source.port());
+    assert_eq!(&reply.payload[..2], &2u16.to_be_bytes());
+    device.tunnel.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flow_reset_releases_dns_slots_even_when_the_old_upstream_is_silent() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let config = format!(
+        "mixed-port: 0\nipv6: false\ndns:\n  enable: true\n  nameserver: ['{}']\n",
+        upstream.local_addr().unwrap(),
+    );
+    let device = Device::start(&config, TunnelOptions::default());
+    let target = IpAddr::from([198, 18, 0, 1]);
+    let source = device.next_port();
+    let packet = ipstack::build_udp_packet(DEVICE_IP, target, source, 53, &example_dns_query(1), 64).unwrap();
+    for n in 0..128 {
+        match device.tunnel.ingest(&packet) {
+            Ingest::Accepted => assert!(n < 127, "DNS limit was not applied"),
+            Ingest::Dropped("DNS concurrency limit") => break,
+            other => panic!("unexpected admission result: {other:?}"),
+        }
+    }
+    let mut query = [0; 512];
+    tokio::time::timeout(Duration::from_secs(2), upstream.recv_from(&mut query)).await.unwrap().unwrap();
+    device.tunnel.reset_flows();
+    let mut next = example_dns_query(2);
+    next[13] = b'b';
+    let packet = ipstack::build_udp_packet(DEVICE_IP, target, source, 53, &next, 64).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while device.tunnel.ingest(&packet) == Ingest::Dropped("DNS concurrency limit") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (len, peer) = upstream.recv_from(&mut query).await.unwrap();
+        assert_eq!(&query[12..len], &next[12..]);
+        query[2..4].copy_from_slice(&0x8183u16.to_be_bytes());
+        upstream.send_to(&query[..len], peer).await.unwrap();
+        device.sink.wait_for(|packets| !packets.is_empty()).await;
+    }).await.expect("previous DNS slots must be released before the old five-second timeout");
+    device.tunnel.stop();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn dns_queries_are_answered_from_the_configured_resolver() {
     // A fake upstream resolver: answers every query with NXDOMAIN-shaped
@@ -2863,11 +3169,7 @@ async fn dns_queries_are_answered_from_the_configured_resolver() {
     );
     let device = Device::start(&config, TunnelOptions::default());
     let port = device.next_port();
-    // A minimal query for "example.com" A.
-    let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
-    query.extend_from_slice(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e']);
-    query.extend_from_slice(&[3, b'c', b'o', b'm', 0]);
-    query.extend_from_slice(&[0, 1, 0, 1]);
+    let query = example_dns_query(0x1234);
     let dns_addr = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1));
     let packet = ipstack::build_udp_packet(DEVICE_IP, dns_addr, port, 53, &query, 64).unwrap();
     device.send(&packet);
@@ -3021,10 +3323,75 @@ async fn smart_udp_connections(controller: SocketAddr) -> Vec<serde_json::Value>
     let response = smart_udp_control(controller, "GET", "/connections").await;
     let (headers, body) = response.split_once("\r\n\r\n").unwrap();
     assert!(headers.starts_with("HTTP/1.1 200 "));
-    serde_json::from_str::<serde_json::Value>(body).unwrap()["connections"]
-        .as_array()
-        .unwrap()
-        .clone()
+    let snapshot: serde_json::Value = serde_json::from_str(body).unwrap();
+    match snapshot.get("connections") {
+        Some(serde_json::Value::Array(rows)) => rows.clone(),
+        Some(serde_json::Value::Null) => Vec::new(),
+        _ => panic!("invalid connections snapshot: {body}"),
+    }
+}
+
+async fn wait_tun_udp_rows(device: &Device, controller: SocketAddr, count: usize) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while device.tunnel.stats().udp_flows != count as u64
+            || smart_udp_connections(controller).await.len() != count
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("device flow and its connection row retire together");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ordinary_tun_udp_tracks_rematched_rules_and_closes_individual_flows() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = socket.local_addr().unwrap();
+    let echo = tokio::spawn(async move {
+        let mut bytes = [0; 256];
+        while let Ok((n, peer)) = socket.recv_from(&mut bytes).await {
+            socket.send_to(&bytes[..n], peer).await.unwrap();
+        }
+    });
+    let api = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let yaml = format!("{}external-controller: {api}\nsecret: tun-udp\n", rematch_config());
+    let device = Device::start(&yaml, TunnelOptions { max_udp_flows: 2, ..TunnelOptions::default() });
+    let a = SocketAddr::new(DEVICE_IP, device.next_port());
+    let b = SocketAddr::new(DEVICE_IP, device.next_port());
+    for (source, payload) in [(a, b"abc".as_slice()), (a, b"d"), (b, b"xy")] {
+        assert_eq!(tunnel_udp_exchange(&device, source, target, payload).await, payload);
+    }
+    let rows = smart_udp_connections(api).await;
+    assert_eq!(rows.len(), 2, "the same destination has two independent device clients");
+    let row = |source: SocketAddr| {
+        let port = source.port().to_string();
+        rows.iter().find(|r| r["metadata"]["sourcePort"] == port).unwrap()
+    };
+    let first = row(a);
+    assert_eq!(first["metadata"]["type"], "Tun");
+    assert_eq!(first["metadata"]["network"], "udp");
+    assert_eq!(first["metadata"]["destinationIP"], "127.0.0.1");
+    assert_eq!(first["metadata"]["destinationPort"], target.port().to_string());
+    assert_eq!(first["chains"], serde_json::json!(["local"]));
+    assert_eq!(first["rule"], "RematchName");
+    assert_eq!(first["rulePayload"], "tun");
+    assert_eq!(first["upload"], 4);
+    assert_eq!(first["download"], 4);
+    let close = format!("/connections/{}", first["id"].as_str().unwrap());
+    assert!(smart_udp_control(api, "DELETE", &close).await.starts_with("HTTP/1.1 204 "));
+    wait_tun_udp_rows(&device, api, 1).await;
+    assert_eq!(smart_udp_connections(api).await[0]["id"], row(b)["id"]);
+    assert_eq!(tunnel_udp_exchange(&device, a, target, b"new").await, b"new");
+    let current = smart_udp_connections(api).await;
+    assert_eq!(current.len(), 2);
+    assert!(current.iter().all(|r| r["id"] != first["id"]));
+    assert!(smart_udp_control(api, "DELETE", "/connections").await.starts_with("HTTP/1.1 204 "));
+    wait_tun_udp_rows(&device, api, 0).await;
+    let data = smart_udp_control(api, "GET", "/connections?traffic=true&byChain=true&independent=true").await;
+    let totals: serde_json::Value = serde_json::from_str(data.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(totals["unattributed"], serde_json::json!({"upload":0, "download":0}));
+    assert_eq!(totals["connections"][0]["upload"], 9);
+    assert_eq!(totals["connections"][0]["download"], 9);
+    device.tunnel.stop();
+    echo.abort();
 }
 
 async fn selected_udp_exit(

@@ -33,7 +33,7 @@ struct IndexDirectory(PathBuf);
 impl IndexDirectory {
     fn create() -> io::Result<Self> {
         let path = std::env::temp_dir().join(format!("billow-rules-{}", uuid::Uuid::new_v4()));
-        let mut directory = fs::DirBuilder::new();
+        let directory = &mut fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

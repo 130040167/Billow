@@ -939,12 +939,14 @@ fn smart_history_recovery_replays_the_clear_or_intermediate_catalog_before_rollb
             .primary;
         record(&old, &c);
         old.smart.lock().unwrap().flush_history().unwrap();
-        // A regular file at the root makes *all* on-disk generation markers
-        // unreachable, regardless of the test user's permissions.
-        let root = d.0.join(".billow-smart");
+        // A directory in place of the epoch blocks both observation and
+        // recreation of the generation. Keep the old mapping alive without
+        // renaming its parent, which Windows forbids while a lease is open.
+        let epoch = folder(&d.0).join("epoch");
         let hidden = d.0.join("offline");
-        fs::rename(&root, &hidden).unwrap();
-        fs::write(&root, b"unavailable").unwrap();
+        fs::rename(&epoch, &hidden).unwrap();
+        fs::create_dir(&epoch).unwrap();
+        assert!(Generation::observe(&folder(&d.0)).is_none());
         let memory = registry(2002);
         memory.attach_smart_history(&d.0, PROFILE);
         if clear {
@@ -959,8 +961,8 @@ fn smart_history_recovery_replays_the_clear_or_intermediate_catalog_before_rollb
             .lock()
             .unwrap()
             .storage_unavailable());
-        fs::remove_file(&root).unwrap();
-        fs::rename(hidden, &root).unwrap();
+        fs::remove_dir(&epoch).unwrap();
+        fs::rename(hidden, &epoch).unwrap();
 
         let recovered = registry(2002);
         rollback_while_offline.transfer_smart_to(&recovered);

@@ -10,17 +10,87 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
 use crate::outbound::ipstack;
 
-/// A free loopback port for the kernel's mixed listener. Every test gets its
-/// own so the cases can run in parallel.
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
-    port
+const CONFIG: &str = "mixed-port: 0\nrules:\n  - MATCH,DIRECT\n";
+
+#[test]
+fn a_pending_udp_flow_replays_at_capacity_without_borrowing_more_space() {
+    let budget = PacketBudget::for_tunnel(256);
+    let total = budget.available();
+    let packet = || UdpIn {
+        src: "198.18.0.2:50000".parse().unwrap(),
+        dst: "127.0.0.1:443".parse().unwrap(),
+        payload: vec![1; 1200],
+        dscp: 0,
+        epoch: UdpEpoch { reset: 0, runtime: Weak::new() },
+        reservation: None,
+    };
+    let mut pending = packet().buffer_pending(&budget, 0).unwrap();
+    assert_eq!(budget.available(), total - 1200);
+    assert!(packet().buffer_pending(&budget, FLOW_PACKETS).is_none());
+    let shared = budget.reserve(total - 1200 - 64 * 1024, true).unwrap();
+    assert!(packet().buffer_pending(&budget, 1).is_none());
+    let spare = budget.reserve(64 * 1024, false).unwrap();
+    assert!(packet().buffer_pending(&budget, 0).is_none());
+    pending = pending.buffer_pending(&budget, 1).expect("another wait during replay");
+    let (tx, rx) = mpsc::channel(FLOW_PACKETS);
+    AssocCommand::reserve(&tx, &budget, &mut pending).unwrap()
+        .send(crate::outbound::Target { host: "127.0.0.1".into(), port: 443 });
+    assert_eq!(budget.available(), 0);
+    drop(rx);
+    assert_eq!(budget.available(), 1200);
+    drop((shared, spare));
+    assert_eq!(budget.available(), total);
 }
 
-fn config() -> String {
-    format!("mixed-port: {}\nrules:\n  - MATCH,DIRECT\n", free_port())
+#[test]
+fn proxy_udp_queues_bound_bursts_share_spare_room_and_transfer_replay_permits() {
+    let budget = PacketBudget::for_tunnel(TunnelOptions::default().datagram_queue);
+    let initial = budget.available();
+    let (busy, busy_rx) = mpsc::channel(FLOW_PACKETS);
+    let (idle, mut idle_rx) = mpsc::channel(FLOW_PACKETS);
+    let packet = |len| UdpIn {
+        src: "198.18.0.2:50000".parse().unwrap(),
+        dst: "127.0.0.1:443".parse().unwrap(),
+        payload: vec![1; len],
+        dscp: 0,
+        epoch: UdpEpoch { reset: 0, runtime: Weak::new() },
+        reservation: None,
+    };
+    let target = || crate::outbound::Target { host: "127.0.0.1".into(), port: 443 };
+    for _ in 0..15 {
+        AssocCommand::reserve(&busy, &budget, &mut packet(crate::outbound::udp::MAX_DATAGRAM))
+            .unwrap()
+            .send(target());
+    }
+    let mut next = packet(1);
+    assert!(matches!(
+        AssocCommand::reserve(&busy, &budget, &mut next),
+        Err(mpsc::error::TrySendError::Full(()))
+    ));
+    assert_eq!(next.payload, [1]);
+    AssocCommand::reserve(&idle, &budget, &mut next).unwrap().send(target());
+
+    // Replay remains admissible at the ordinary queue limit, but it holds
+    // the original flow's charge until the association drops the payload.
+    let sniffs = udp_sniff::UdpSniffs::default();
+    let pending = sniffs.queue_budget();
+    let mut held = pending.buffer(packet(64 * 1024)).unwrap();
+    let before = budget.available();
+    AssocCommand::reserve(&busy, &budget, &mut held).unwrap().send(target());
+    assert!(pending.buffer(packet(64 * 1024)).is_none());
+    assert_eq!(budget.available(), before);
+    drop(busy_rx);
+    assert!(pending.buffer(packet(64 * 1024)).is_some());
+    let mut retry = packet(3);
+    assert!(matches!(
+        AssocCommand::reserve(&busy, &budget, &mut retry),
+        Err(mpsc::error::TrySendError::Closed(()))
+    ));
+    assert_eq!(retry.payload, [1; 3]);
+    let active = idle_rx.try_recv().unwrap();
+    assert_eq!(budget.available(), initial - 256);
+    drop(active);
+    assert_eq!(budget.available(), initial);
 }
 
 /// A private directory with a `config.yaml`, so `reload` reads the same file
@@ -38,9 +108,8 @@ fn test_dir() -> PathBuf {
 
 fn test_tunnel(options: TunnelOptions) -> Tunnel {
     let dir = test_dir();
-    let yaml = config();
-    std::fs::write(dir.join("config.yaml"), &yaml).expect("config.yaml");
-    Tunnel::start(&yaml, dir, options, None).expect("tunnel starts")
+    std::fs::write(dir.join("config.yaml"), CONFIG).expect("config.yaml");
+    Tunnel::start(CONFIG, dir, options, None).expect("tunnel starts")
 }
 
 fn ipv4(src: [u8; 4], dst: [u8; 4], protocol: u8, payload: &[u8]) -> Vec<u8> {
@@ -91,15 +160,12 @@ fn unsupported_ipv4_protocol_is_answered_with_icmp_protocol_unreachable() {
 
 #[test]
 fn udp_link_broadcast_is_discarded_before_fake_ip_mapping() {
-    let yaml = format!(
-        "mixed-port: {}\ndns: {{enable: true, enhanced-mode: fake-ip, nameserver: ['rcode://name_error']}}\nrules: ['MATCH,REJECT']\n",
-        free_port(),
-    );
+    let yaml = "mixed-port: 0\ndns: {enable: true, enhanced-mode: fake-ip, nameserver: ['rcode://name_error']}\nrules: ['MATCH,REJECT']\n";
     let options = TunnelOptions {
         ipv4_broadcast: Some("198.18.0.3".parse().unwrap()),
         ..TunnelOptions::default()
     };
-    let tunnel = Tunnel::start(&yaml, test_dir(), options, None).unwrap();
+    let tunnel = Tunnel::start(yaml, test_dir(), options, None).unwrap();
     let source = "198.18.0.1".parse().unwrap();
     for dst in ["198.18.0.3", "255.255.255.255"] {
         let packet =
@@ -128,8 +194,8 @@ fn udp_link_broadcast_is_discarded_before_fake_ip_mapping() {
 #[test]
 fn udp_multicast_is_discarded_instead_of_relayed() {
     // GEOIP,LAN sends multicast DIRECT; a relayed copy would loop into the TUN.
-    let yaml = format!("mixed-port: {}\nrules: ['GEOIP,LAN,DIRECT', 'MATCH,DIRECT']\n", free_port());
-    let tunnel = Tunnel::start(&yaml, test_dir(), TunnelOptions::default(), None).unwrap();
+    let yaml = "mixed-port: 0\nrules: ['GEOIP,LAN,DIRECT', 'MATCH,DIRECT']\n";
+    let tunnel = Tunnel::start(yaml, test_dir(), TunnelOptions::default(), None).unwrap();
     let cases = [
         ("fdfe:dcba:9876::1", "ff02::fb", 5353),
         ("fdfe:dcba:9876::1", "ff02::1:3", 5355),
@@ -284,12 +350,11 @@ fn downloaded_udp_bytes_include_replies_dropped_at_the_device_queue() {
     let mut state = UdpState::new(inner, mpsc::channel(1).0);
     let target = crate::rules::Target::new("", Some(key.1.ip()));
     let (_, id) = state.touch(inner, key, &target, tokio::time::Instant::now()).unwrap();
-    let (replies, _receiver) = mpsc::channel(1);
     let sender = udp::ReplySender {
         inner: inner.clone(), flow: key, id, smart: None,
-        fixed_traffic: None,
+        fixed: None,
         counters: session.counters.clone(),
-        epoch: inner.udp_epoch().unwrap(), replies,
+        epoch: inner.udp_epoch().unwrap(),
     };
     let source = udp::ReplySource::verified(key.1);
     // Replies reach the device straight from the reader, without a
@@ -301,6 +366,277 @@ fn downloaded_udp_bytes_include_replies_dropped_at_the_device_queue() {
     assert_eq!(tunnel.stats().dropped_egress, 1);
     assert_eq!(session.counters.bytes_down.load(Ordering::Relaxed), 11);
     assert_eq!(session.counters.unattributed_traffic().download, 11);
+
+    struct CheckReplyCount(std::sync::Weak<Inner>);
+    impl PacketSink for CheckReplyCount {
+        fn emit(&self, _packet: &[u8]) -> bool {
+            let inner = self.0.upgrade().unwrap();
+            assert_eq!(inner.stats.udp_replies.load(Ordering::Relaxed), 3);
+            false
+        }
+    }
+    tunnel.set_sink(Arc::new(CheckReplyCount(Arc::downgrade(inner))));
+    assert!(sender.send(source, b"sink full"));
+    assert_eq!(tunnel.stats().dropped_egress, 2);
+    tunnel.stop();
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_delayed_owner_lookup_does_not_stall_unrelated_literal_udp_flows() {
+    let tunnel = Tunnel::start(
+        "mixed-port: 0\nfind-process-mode: strict\nrules:\n  - DST-PORT,53001,REJECT\n  - PROCESS-NAME,unused,REJECT\n  - MATCH,REJECT\n",
+        test_dir(), TunnelOptions::default(), None,
+    ).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all().max_blocking_threads(1).build().unwrap();
+    runtime.block_on(async {
+        let inner = &tunnel.inner;
+        let session = inner.session().unwrap();
+        let (tx, mut ready) = mpsc::channel(1);
+        let mut state = UdpState::new(inner, tx);
+        // Hold this runtime's only blocking thread so the OS lookup cannot
+        // finish, regardless of the host's socket table or scheduler.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || held.recv());
+        let packet = |port| UdpIn {
+            src: "198.18.0.2:51000".parse().unwrap(),
+            dst: SocketAddr::from(([127, 0, 0, 1], port)),
+            dscp: 0, payload: vec![1], epoch: inner.udp_epoch().unwrap(), reservation: None,
+        };
+        let key = packet(53000).key();
+        for port in [53000, 53000, 53001] {
+            assert!(handle_datagram(inner, &session, packet(port), &mut state).now_or_never().is_some(),
+                "the device queue waited for the socket owner on port {port}");
+        }
+        assert_eq!(state.pending_associations[&key].datagrams.len(), 2);
+        assert_eq!(tunnel.stats().dropped_inbound, 1, "port rule should already have run");
+        release.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), ready.recv()).await.unwrap().unwrap();
+        finish_association(inner, &session, result, &mut state).await;
+        assert!(state.pending_associations.is_empty());
+        assert_eq!(tunnel.stats().dropped_inbound, 3);
+        assert_eq!(tunnel.stats().udp_flows, 0, "no packet in the batch was admitted");
+    });
+    tunnel.stop();
+}
+
+#[cfg(windows)]
+#[test]
+fn pending_windows_udp_bind_does_not_block_the_device_queue() {
+    let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket2::SockRef::from(&sink).set_recv_buffer_size(1024 * 1024).unwrap();
+    let dst = sink.local_addr().unwrap();
+    sink.set_nonblocking(true).unwrap();
+    let yaml = format!(
+        "mixed-port: 0\nfind-process-mode: off\nproxies: [{{name: other, type: direct}}]\n\
+         rules: ['DSCP,46,other', 'DSCP,45,REJECT', 'DST-PORT,{},DIRECT', 'MATCH,REJECT']\n",
+        dst.port(),
+    );
+    let tunnel = Tunnel::start(&yaml, test_dir(), TunnelOptions::default(), None).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let sink = tokio::net::UdpSocket::from_std(sink).unwrap();
+        let inner = &tunnel.inner;
+        let session = inner.session().unwrap();
+        let (tx, mut ready) = mpsc::channel(1);
+        let mut state = UdpState::new(inner, tx);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || held.recv());
+        let packet = |dst, seq| UdpIn {
+            src: "198.18.0.2:51000".parse().unwrap(),
+            dst,
+            dscp: 0,
+            payload: vec![seq; 1200],
+            epoch: inner.udp_epoch().unwrap(),
+            reservation: None,
+        };
+        let other = SocketAddr::new(dst.ip(), dst.port().saturating_sub(1));
+        let available = inner.udp_backlog.available();
+        for datagram in (0..128).map(|seq| packet(dst, seq)).chain([packet(other, 0)]) {
+            assert!(
+                handle_datagram(inner, &session, datagram, &mut state).now_or_never().is_some(),
+                "a pending bind blocked the tunnel"
+            );
+        }
+        assert_eq!(state.pending_associations[&packet(dst, 0).key()].datagrams.len(), 128);
+        assert_eq!(tunnel.stats().dropped_inbound, 1, "unrelated REJECT already ran");
+        release.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            finish_association(inner, &session, ready.recv().await.unwrap(), &mut state).await;
+            let mut data = [0; 1200];
+            let mut first = None;
+            for seq in 0..128 {
+                let (len, from) = sink.recv_from(&mut data).await.unwrap();
+                assert_eq!(from, *first.get_or_insert(from));
+                assert_eq!(&data[..len], &[seq; 1200]);
+            }
+            assert_eq!(inner.udp_backlog.available(), available);
+            // Neither a denied packet nor an out-of-budget attempt to
+            // change routes should tear down the current NAT binding.
+            let full: Vec<_> = (0..16)
+                .map(|_| inner.udp_backlog.reserve(64 * 1024, false).unwrap())
+                .collect();
+            for dscp in [45, 46] {
+                let marked = UdpIn { dscp, ..packet(dst, 129) };
+                handle_datagram(inner, &session, marked, &mut state).await;
+                assert_eq!(tunnel.stats().udp_flows, 1, "DSCP {dscp} retired the NAT binding");
+            }
+            assert_eq!(tunnel.stats().dropped_inbound, 3);
+            assert!(state.pending_associations.is_empty());
+            handle_datagram(inner, &session, packet(dst, 130), &mut state).await;
+            let (len, from) = sink.recv_from(&mut data).await.unwrap();
+            assert_eq!(Some(from), first);
+            assert_eq!(&data[..len], &[130; 1200]);
+            drop(full);
+            assert_eq!(inner.udp_backlog.available(), available);
+        })
+        .await
+        .unwrap();
+    });
+    tunnel.stop();
+}
+
+#[tokio::test]
+async fn a_full_tunnel_queue_never_starts_an_empty_proxy_association() {
+    for route in ["hop", "adaptive"] {
+        verify_full_proxy_queue(route).await;
+    }
+}
+
+#[tokio::test]
+async fn the_last_tunnel_udp_slot_is_reusable_before_a_retired_worker_is_polled() {
+    let peer = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = peer.local_addr().unwrap().port();
+    let yaml = format!(
+        "mixed-port: 0\nfind-process-mode: off\nproxies: [{{name: hop, type: socks5, server: 127.0.0.1, port: {port}, udp: true}}]\nrules: ['MATCH,hop']\n"
+    );
+    let options = TunnelOptions { max_udp_flows: 1, ..TunnelOptions::default() };
+    let tunnel = Tunnel::start(&yaml, test_dir(), options, None).unwrap();
+    let inner = &tunnel.inner;
+    let session = inner.session().unwrap();
+    let mut state = UdpState::new(inner, mpsc::channel(1).0);
+    let packet = |port| UdpIn {
+        src: SocketAddr::from(([198, 18, 0, 2], port)),
+        dst: "198.51.100.17:443".parse().unwrap(),
+        payload: vec![1],
+        dscp: 0,
+        epoch: inner.udp_epoch().unwrap(),
+        reservation: None,
+    };
+    // Keep the single-threaded executor on this task between transitions.
+    // Aborting an association schedules its future for destruction later.
+    for port in 51000..51003 {
+        let key = packet(port).key();
+        let before = tunnel.stats().dropped_inbound;
+        handle_datagram(inner, &session, packet(port), &mut state).await;
+        assert!(state.relays[&key].proxy.is_some(), "first packet on port {port}");
+        assert_eq!(tunnel.stats().dropped_inbound, before);
+        handle_datagram(inner, &session, packet(52000), &mut state).await;
+        assert_eq!(tunnel.stats().dropped_inbound, before + 1);
+        assert_eq!(state.relays.len(), 1);
+        assert_eq!(tunnel.stats().udp_flows, 1);
+        match port {
+            51000 => state.reset(inner),
+            51001 => state.expire(inner, tokio::time::Instant::now() + inner.udp_idle()),
+            _ => {
+                let connection = state.flows.lock().unwrap()[&key].connection.upgrade().unwrap();
+                // Drive the close event here. Waking the tunnel's background
+                // dispatcher would give two dispatchers the same flow table
+                // but only this one owns the relay being tested.
+                connection.entry.close_requested.store(true, Ordering::Release);
+                state.close_requested(inner);
+            }
+        }
+        assert!(state.relays.is_empty(), "relay on port {port} was not retired");
+        assert_eq!(tunnel.stats().udp_flows, 0);
+    }
+    drop(state);
+    tunnel.stop();
+}
+
+async fn verify_full_proxy_queue(route: &str) {
+    let peer = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = peer.local_addr().unwrap().port();
+    let config = format!(
+        "mixed-port: 0\nfind-process-mode: off\nproxies: [{{name: hop, type: socks5, server: 127.0.0.1, port: {port}, udp: true}}]\nproxy-groups: [{{name: adaptive, type: smart, proxies: [hop]}}]\nrules: ['MATCH,{route}']\n"
+    );
+    let tunnel = Tunnel::start(&config, test_dir(), TunnelOptions::default(), None).unwrap();
+    let inner = &tunnel.inner;
+    let session = inner.session().unwrap();
+    let mut state = UdpState::new(inner, mpsc::channel(1).0);
+    let blocked: Vec<_> = (0..16)
+        .map(|_| inner.udp_backlog.reserve(crate::outbound::udp::MAX_DATAGRAM, false).unwrap())
+        .collect();
+    let packet = || UdpIn {
+        src: "198.18.0.2:51000".parse().unwrap(),
+        dst: "198.51.100.17:443".parse().unwrap(),
+        payload: vec![1],
+        dscp: 0,
+        epoch: inner.udp_epoch().unwrap(),
+        reservation: None,
+    };
+    let key = packet().key();
+    handle_datagram(inner, &session, packet(), &mut state).await;
+    assert_eq!(tunnel.stats().dropped_inbound, 1);
+    assert!(!state.relays.contains_key(&key));
+    assert_eq!(tunnel.stats().udp_flows, 0);
+    assert_eq!(session.connections.len(), 0);
+    drop(blocked);
+    handle_datagram(inner, &session, packet(), &mut state).await;
+    assert_eq!(tunnel.stats().dropped_inbound, 1);
+    assert!(state.relays[&key].proxy.is_some());
+    assert_eq!(session.connections.len(), 1);
+    drop(state);
+    tunnel.stop();
+}
+
+#[tokio::test]
+async fn replacing_a_udp_transport_retires_its_reply_path_and_close_signal() {
+    let tunnel = test_tunnel(TunnelOptions::default());
+    let inner = &tunnel.inner;
+    let session = inner.session().unwrap();
+    let key: UdpFlowKey = ("198.18.0.2:51000".parse().unwrap(), "127.0.0.1:53000".parse().unwrap());
+    let mut target = route::device_target(&session, key.1, key.0, NetworkKind::Udp, 0, "", Some(key.1.ip()));
+    let (plan, rule) = route::decide_udp(session.rule_policy(), &mut target, None).await
+        .unwrap_or_else(|err| panic!("{}", err.reason));
+    let mut state = UdpState::new(inner, mpsc::channel(1).0);
+    let (_, id) = state.touch(inner, key, &target, tokio::time::Instant::now()).unwrap();
+    let open = || {
+        let connection = inner.udp_flows.lock().unwrap().get_mut(&key).unwrap()
+            .register(inner, &session, &target, rule, &plan.primary, None);
+        udp::ReplySender {
+            inner: inner.clone(), flow: key, id, smart: None, fixed: Some(connection),
+            counters: session.counters.clone(), epoch: inner.udp_epoch().unwrap(),
+        }
+    };
+    let previous = open();
+    let current = open();
+    let source = udp::ReplySource::verified(key.1);
+    // Both readers refer to the same flow serial. Only the new socket can
+    // publish replies or close the current device flow.
+    assert!(previous.send(source, b"old"));
+    assert_eq!(tunnel.queued(), 0);
+    let old = &previous.fixed.as_ref().unwrap().entry;
+    assert_eq!(old.download.load(Ordering::Relaxed), 3);
+    old.request_close();
+    state.close_requested(inner);
+    assert!(current.send(source, b"live"));
+    assert_eq!(tunnel.queued(), 1);
+    assert_eq!(current.fixed.as_ref().unwrap().entry.download.load(Ordering::Relaxed), 4);
+    drop(previous);
+    drop(current);
+    assert_eq!(session.connections.len(), 0);
+    let (history, extra) = session.connections.traffic_by_chain();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].download, 7);
+    assert_eq!(extra.download, 0);
     tunnel.stop();
 }
 
@@ -400,14 +736,13 @@ fn sniffer_filters_accept_empty_geosite_attribute_matches() {
     ).unwrap();
     let config = |filter| format!(
         r#"
-mixed-port: {}
+mixed-port: 0
 sniffer:
   enable: true
   sniff: {{HTTP: {{ports: [80]}}}}
   force-domain: ['geosite:{filter}']
   skip-domain: ['geosite:{filter}']
 "#,
-        free_port(),
     );
     let source = "198.18.0.2".parse().unwrap();
     let destination = "127.0.0.1".parse().unwrap();
@@ -554,7 +889,7 @@ fn egress_callback_receives_packets() {
     }
     let sink = Arc::new(Collector(Mutex::new(Vec::new())));
     let tunnel = Tunnel::start(
-        &config(),
+        CONFIG,
         PathBuf::from("."),
         TunnelOptions::default(),
         Some(sink.clone()),

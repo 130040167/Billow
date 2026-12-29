@@ -112,7 +112,9 @@ struct Sent {
     payload: Vec<u8>,
     mss: Option<u16>,
     sent_at: Instant,
-    retransmits: u32,
+    // A partial ACK restarts the retry budget but cannot make a retransmitted
+    // segment eligible for an RTT measurement again.
+    retransmitted: bool,
 }
 
 /// A validated segment queued to its TCP flow. The flow key already identifies
@@ -157,6 +159,7 @@ pub struct ServerTcp {
     rcv_nxt: u32,
     send_queue: VecDeque<u8>,
     unacked: VecDeque<Sent>,
+    head_retries: u32,
     received: VecDeque<Vec<u8>>,
     buffered: usize,
     ack_pending: bool,
@@ -223,6 +226,7 @@ impl ServerTcp {
             rcv_nxt: syn.seq.wrapping_add(1),
             send_queue: VecDeque::new(),
             unacked: VecDeque::new(),
+            head_retries: 0,
             received: VecDeque::new(),
             buffered: 0,
             ack_pending: false,
@@ -441,14 +445,20 @@ impl ServerTcp {
 
     fn on_handshake(&mut self, segment: IncomingSegment) {
         if segment.flags & FLAG_SYN != 0 && segment.flags & FLAG_ACK == 0 {
-            // The device retransmitted its SYN before our SYN-ACK arrived:
-            // answer again from the same ISS.
-            self.outbox.clear();
+            // Coalesce duplicate SYNs and leave the original retry deadline
+            // intact so repeated requests cannot keep a half-open flow alive.
+            if segment.seq.wrapping_add(1) == self.rcv_nxt
+                && !self.unacked.is_empty() && self.outbox.is_empty()
+            {
+                self.outbox.push_back(self.packet(
+                    self.cfg.initial_seq, self.rcv_nxt, FLAG_SYN | FLAG_ACK, Some(self.cfg.mss), &[],
+                ));
+            }
             return;
         }
         // The third ACK must acknowledge everything sent so far (the
         // SYN-ACK's sequence number).
-        if segment.flags & FLAG_ACK == 0 || segment.ack != self.snd_nxt {
+        if segment.flags & FLAG_ACK == 0 || self.unacked.is_empty() || segment.ack != self.snd_nxt {
             return;
         }
         self.snd_una = segment.ack;
@@ -456,6 +466,8 @@ impl ServerTcp {
         self.snd_wl1 = segment.seq;
         self.snd_wl2 = segment.ack;
         self.unacked.clear();
+        self.outbox.clear();
+        self.head_retries = 0;
         self.state = ServerState::Established;
         self.rto = INITIAL_RTO;
         // The third ACK may carry data (the device sends immediately).
@@ -473,7 +485,7 @@ impl ServerTcp {
                 let end = front.seq.wrapping_add(front.len as u32);
                 if !seq_after(end, self.snd_una) {
                     let sent = self.unacked.pop_front().expect("front exists");
-                    if sent.retransmits == 0 && sent.flags & FLAG_SYN == 0 && sent.len > 0 {
+                    if !sent.retransmitted && sent.flags & FLAG_SYN == 0 && sent.len > 0 {
                         rtt_sample = Some(now.saturating_duration_since(sent.sent_at));
                     }
                     if sent.flags & FLAG_FIN != 0 {
@@ -497,9 +509,9 @@ impl ServerTcp {
             if !partial_ack {
                 self.fast_recovery_end = None;
             }
-            for sent in self.unacked.iter_mut() {
-                sent.retransmits = 0;
-            }
+            // Only the oldest gap has a retry budget. Advancing SND.UNA
+            // requires no work on the rest of the outstanding window.
+            self.head_retries = 0;
             if partial_ack && !self.unacked.is_empty() {
                 self.retransmit_front(now, 1);
             }
@@ -518,7 +530,7 @@ impl ServerTcp {
             && self.unacked.len() > 1
         {
             self.dup_acks = self.dup_acks.saturating_add(1);
-            if self.dup_acks == 3 && self.unacked.front().is_some_and(|sent| sent.retransmits == 0) {
+            if self.dup_acks == 3 && self.head_retries == 0 {
                 self.fast_recovery_end = Some(self.snd_nxt);
                 self.retransmit_front(now, 1);
             }
@@ -539,6 +551,14 @@ impl ServerTcp {
     }
 
     fn on_payload_and_fin(&mut self, segment: IncomingSegment) {
+        if self.fin_received {
+            // Re-ACK a lost FIN acknowledgement without delivering more
+            // bytes to the upstream after the device has half-closed.
+            if segment.flags & FLAG_FIN != 0 || !segment.payload.is_empty() {
+                self.ack_pending = true;
+            }
+            return;
+        }
         let end = segment.seq.wrapping_add(segment.payload.len() as u32);
         self.on_payload(segment.seq, segment.payload);
         if self.error.is_none() && segment.flags & FLAG_FIN != 0 {
@@ -577,9 +597,6 @@ impl ServerTcp {
     }
 
     fn on_fin(&mut self, end: u32) {
-        if self.fin_received {
-            return;
-        }
         if end != self.rcv_nxt {
             self.ack_pending = true;
             return;
@@ -635,7 +652,7 @@ impl ServerTcp {
         if let Some(front) = self.unacked.front() {
             let due = front.sent_at + self.rto;
             if now >= due {
-                let retransmits = front.retransmits + 1;
+                let retransmits = self.head_retries + 1;
                 if retransmits > MAX_RETRIES {
                     self.fail(
                         io::ErrorKind::TimedOut,
@@ -677,9 +694,15 @@ impl ServerTcp {
             return;
         };
         front.sent_at = now;
-        front.retransmits = retransmits;
+        front.retransmitted = true;
+        self.head_retries = retransmits;
         let front = &self.unacked[0];
-        let packet = self.packet(front.seq, self.rcv_nxt, front.flags, front.mss, &front.payload);
+        // A partial ACK can split a data segment. Keep the original storage
+        // until the entire segment is acknowledged, and retransmit its tail.
+        let acknowledged = self.snd_una.wrapping_sub(front.seq) as usize;
+        let packet = self.packet(
+            self.snd_una, self.rcv_nxt, front.flags, front.mss, &front.payload[acknowledged..],
+        );
         self.outbox.push_back(packet);
     }
 
@@ -723,8 +746,7 @@ impl ServerTcp {
             if !self.unacked.is_empty() {
                 return None;
             }
-            // A duplicate SYN cleared the outbox: rebuild the SYN-ACK from the
-            // original ISS.
+            // Initial SYN-ACK. Retries reuse this outstanding sequence number.
             let seq = self.cfg.initial_seq;
             let packet = self.packet(
                 seq,
@@ -740,7 +762,7 @@ impl ServerTcp {
                 payload: Vec::new(),
                 mss: Some(self.cfg.mss),
                 sent_at: now,
-                retransmits: 0,
+                retransmitted: false,
             });
             self.snd_nxt = seq.wrapping_add(1);
             return Some(packet);
@@ -782,7 +804,7 @@ impl ServerTcp {
                     payload,
                     mss: None,
                     sent_at: now,
-                    retransmits: 0,
+                    retransmitted: false,
                 });
                 self.snd_nxt = seq.wrapping_add(count as u32);
                 return Some(packet);
@@ -800,7 +822,7 @@ impl ServerTcp {
                 payload: Vec::new(),
                 mss: None,
                 sent_at: now,
-                retransmits: 0,
+                retransmitted: false,
             });
             self.snd_nxt = seq.wrapping_add(1);
             self.state = match self.state {
@@ -986,6 +1008,92 @@ mod tests {
             2, ack, FLAG_ACK, window, None, &[], 64,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_duplicate_syn_repeats_the_same_syn_ack_without_consuming_sequence_space() {
+        let original = syn_with_ws(65_535, Some(6));
+        let syn = parse_segment(&original).unwrap();
+        let mut connection = ServerTcp::accept(config(), &syn);
+        let now = Instant::now();
+        let first = connection.poll_transmit(now).unwrap();
+        let deadline = connection.next_timer();
+        let soon = now + Duration::from_millis(10);
+        connection.on_packet(&original, soon);
+        connection.on_packet(&original, soon);
+        assert_eq!(connection.poll_transmit(soon).as_ref(), Some(&first));
+        assert!(connection.poll_transmit(soon).is_none());
+        assert_eq!(connection.next_timer(), deadline);
+        assert_eq!(connection.unacked.len(), 1);
+        connection.on_packet(&device_ack(config().initial_seq + 1, 1024), soon);
+        assert!(connection.established());
+        assert!(connection.poll_transmit(soon).is_none());
+    }
+
+    #[test]
+    fn duplicate_fin_is_acknowledged_and_bytes_after_eof_are_never_delivered() {
+        let original = syn_packet(1, None);
+        let mut connection = ServerTcp::accept(config(), &parse_segment(&original).unwrap());
+        let seq = permissive_peer(&mut connection);
+        let now = Instant::now();
+        let packet = |sequence, flags, payload: &[u8]| {
+            build_tcp_packet(
+                config().remote, config().local, config().remote_port, config().local_port,
+                sequence, config().initial_seq + 1, flags, 65_535, None, payload, 64,
+            ).unwrap()
+        };
+        let fin = packet(seq, FLAG_FIN | FLAG_ACK, &[]);
+        for input in [&fin, &fin, &packet(seq + 1, FLAG_ACK, b"after EOF")] {
+            connection.on_packet(input, now);
+            let reply = connection.poll_transmit(now).expect("repeat the last ACK");
+            let ack = parse_segment(&reply).unwrap();
+            assert_eq!(ack.flags, FLAG_ACK);
+            assert_eq!(ack.ack, seq + 1);
+            assert_eq!(connection.state(), ServerState::CloseWait);
+            assert!(connection.take_received().is_none());
+        }
+    }
+
+    #[test]
+    fn retransmitting_a_partially_acked_segment_starts_at_the_first_missing_byte() {
+        let original = syn_packet(1, None);
+        for initial_seq in [config().initial_seq, u32::MAX - 3] {
+            let cfg = ServerConfig { initial_seq, ..config() };
+            let mut connection = ServerTcp::accept(cfg, &parse_segment(&original).unwrap());
+            permissive_peer(&mut connection);
+            let now = Instant::now();
+            assert_eq!(connection.enqueue(b"abcdefgh"), 8);
+            let first = connection.poll_transmit(now).unwrap();
+            let sent = parse_segment(&first).unwrap();
+            let ack = sent.seq.wrapping_add(4);
+            connection.on_packet(&device_ack(ack, 65_535), now + Duration::from_millis(1));
+            let deadline = connection.next_timer().unwrap();
+            connection.on_timer(deadline);
+            let retry = connection.poll_transmit(deadline).unwrap();
+            let retry = parse_segment(&retry).unwrap();
+            assert_eq!(retry.seq, ack);
+            assert_eq!(retry.payload, b"efgh");
+            connection.on_packet(&device_ack(ack.wrapping_add(4), 65_535), deadline);
+            assert!(connection.unacked.is_empty());
+        }
+    }
+
+    #[test]
+    fn partial_progress_does_not_make_a_retransmitted_segment_an_rtt_sample() {
+        let original = syn_packet(1, None);
+        let mut connection = ServerTcp::accept(config(), &parse_segment(&original).unwrap());
+        permissive_peer(&mut connection);
+        let now = Instant::now();
+        assert_eq!(connection.enqueue(b"retransmitted"), 13);
+        let first = connection.poll_transmit(now).unwrap();
+        let sent = parse_segment(&first).unwrap();
+        let deadline = connection.next_timer().unwrap();
+        connection.on_timer(deadline);
+        assert!(connection.poll_transmit(deadline).is_some());
+        connection.on_packet(&device_ack(sent.seq + 3, 65_535), deadline + Duration::from_millis(2));
+        connection.on_packet(&device_ack(sent.seq + 13, 65_535), deadline + Duration::from_millis(4));
+        assert_eq!(connection.srtt, None);
+        assert_eq!(connection.rto, INITIAL_RTO);
     }
 
     #[test]

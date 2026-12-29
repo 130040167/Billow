@@ -853,6 +853,7 @@ pub fn finish(
             behavior: provider.behavior,
             domain: Default::default(),
             cidr: Vec::new(),
+            cidr_ranges: None,
             classical: Vec::new(),
             indexed: None,
             mrs: None,

@@ -167,55 +167,9 @@ fn now_seconds() -> u64 {
         .unwrap_or(0)
 }
 
-/// Decrypted plaintext bytes the read loop delivered and the caller has not
-/// read yet.
-#[derive(Default)]
-struct Inbox {
-    bytes: Vec<u8>,
-    delivered: usize,
-}
-
-/// Waiters for a shared state machine. Unlike polling a `Notify::notified()`
-/// future once and dropping it (which unregisters the waker), the wakers stay
-/// registered across `Pending`; mutations wake every registered task.
-pub(crate) struct Wakers {
-    inner: Mutex<Vec<std::task::Waker>>,
-}
-
-impl Wakers {
-    pub(crate) fn new() -> Wakers {
-        Wakers {
-            inner: Mutex::new(Vec::new()),
-        }
-    }
-
-    /// Register the current task, replacing an existing registration of the
-    /// same waker (a task polling one stream does not accumulate entries).
-    pub(crate) fn register(&self, waker: &std::task::Waker) {
-        let mut inner = self.inner.lock().expect("sudoku wakers");
-        if inner.iter().any(|existing| existing.will_wake(waker)) {
-            return;
-        }
-        inner.push(waker.clone());
-    }
-
-    pub(crate) fn wake_all(&self) {
-        let wakers: Vec<std::task::Waker> = {
-            let mut inner = self.inner.lock().expect("sudoku wakers");
-            std::mem::take(&mut *inner)
-        };
-        for waker in wakers {
-            waker.wake();
-        }
-    }
-}
-
-/// Writer half shared by the stream.
-struct Shared {
-    inbox: Mutex<Inbox>,
-    closed: Mutex<Option<io::Result<()>>>,
-    wakers: Wakers,
-}
+// Stop reading the carrier while its consumer is stalled. Each entry
+// holds one decoded record (or the handshake's initial read-ahead).
+const READ_QUEUE: usize = 8;
 
 struct SendHalf {
     socket: tokio::io::WriteHalf<BoxStream>,
@@ -223,87 +177,48 @@ struct SendHalf {
     record: RecordSender,
 }
 
-/// Read loop: raw bytes -> obfuscation decode -> record open -> inbox.
+/// Decoded frames stay in order with the final error. A slow reader applies
+/// backpressure to the transport instead of growing an unbounded inbox.
 async fn read_loop(
     mut socket: tokio::io::ReadHalf<BoxStream>,
     mut downlink: Box<dyn Downlink>,
     mut record: RecordReceiver,
-    shared: Arc<Shared>,
-    mut plaintext: Vec<u8>,
-) {
-    if !plaintext.is_empty() {
-        let mut inbox = shared.inbox.lock().expect("sudoku inbox");
-        inbox.bytes.append(&mut plaintext);
-        drop(inbox);
-        shared.wakers.wake_all();
+    output: &tokio::sync::mpsc::Sender<io::Result<Vec<u8>>>,
+    plaintext: Vec<u8>,
+) -> io::Result<()> {
+    if !plaintext.is_empty() && output.send(Ok(plaintext)).await.is_err() {
+        return Ok(());
     }
     let mut buffer = vec![0u8; 16 * 1024];
+    let mut records = Vec::new();
     loop {
-        let n = match socket.read(&mut buffer).await {
-            Ok(0) => {
-                set_closed(&shared, Ok(()));
-                return;
-            }
-            Ok(n) => n,
-            Err(error) => {
-                set_closed(&shared, Err(error));
-                return;
-            }
-        };
-        let mut records = Vec::new();
+        let n = socket.read(&mut buffer).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        records.clear();
         if !downlink.push(&buffer[..n], &mut records) {
-            set_closed(
-                &shared,
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "sudoku: downlink stream is not decodable",
-                )),
-            );
-            return;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sudoku: downlink stream is not decodable",
+            ));
         }
-        let frames = match record.push(&records) {
-            Ok(frames) => frames,
-            Err(error) => {
-                set_closed(&shared, Err(error));
-                return;
+        for frame in record.push(&records)? {
+            if !frame.is_empty() && output.send(Ok(frame)).await.is_err() {
+                return Ok(());
             }
-        };
-        if frames.is_empty() {
-            continue;
         }
-        let mut inbox = shared.inbox.lock().expect("sudoku inbox");
-        if inbox.delivered == inbox.bytes.len() {
-            inbox.bytes.clear();
-            inbox.delivered = 0;
-        }
-        for frame in frames {
-            inbox.bytes.extend_from_slice(&frame);
-        }
-        drop(inbox);
-        shared.wakers.wake_all();
     }
-}
-
-fn set_closed(shared: &Arc<Shared>, result: io::Result<()>) {
-    let mut closed = shared.closed.lock().expect("sudoku closed");
-    if closed.is_none() {
-        *closed = Some(result);
-    }
-    drop(closed);
-    shared.wakers.wake_all();
 }
 
 /// The proxy connection handed to the relay.
 pub struct SudokuStream {
-    shared: Arc<Shared>,
+    input: super::queued_read::QueuedRead,
     writer: SendHalf,
     reader: JoinHandle<()>,
     pending: Vec<u8>,
     pending_at: usize,
     shutdown_sent: bool,
-    /// A close was already reported, so later reads return EOF instead of
-    /// waiting forever.
-    eof_returned: bool,
 }
 
 impl Drop for SudokuStream {
@@ -344,11 +259,16 @@ impl AsyncWrite for SudokuStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        if this.shutdown_sent {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
         match this.poll_pending(cx) {
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
             Poll::Pending => return Poll::Pending,
         }
+        // Only one accepted write is retained while the socket is busy.
+        let buf = &buf[..buf.len().min(32 * 1024)];
         let records = match this.writer.record.seal(buf) {
             Ok(records) => records,
             Err(error) => return Poll::Ready(Err(error)),
@@ -397,37 +317,7 @@ impl AsyncRead for SudokuStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        loop {
-            // Register before looking at the shared state; the waker stays
-            // registered across `Pending`, so a delivery after the check wakes
-            // this task.
-            this.shared.wakers.register(cx.waker());
-            {
-                let mut inbox = this.shared.inbox.lock().expect("sudoku inbox");
-                if inbox.delivered < inbox.bytes.len() {
-                    let remaining = &inbox.bytes[inbox.delivered..];
-                    let n = buf.remaining().min(remaining.len());
-                    buf.put_slice(&remaining[..n]);
-                    inbox.delivered += n;
-                    if inbox.delivered == inbox.bytes.len() {
-                        inbox.bytes.clear();
-                        inbox.delivered = 0;
-                    }
-                    return Poll::Ready(Ok(()));
-                }
-                inbox.bytes.clear();
-                inbox.delivered = 0;
-            }
-            if this.eof_returned {
-                return Poll::Ready(Ok(()));
-            }
-            if let Some(result) = this.shared.closed.lock().expect("sudoku closed").take() {
-                this.eof_returned = true;
-                return Poll::Ready(result.map(|()| ()));
-            }
-            return Poll::Pending;
-        }
+        Pin::new(&mut self.get_mut().input).poll_read(cx, buf)
     }
 }
 
@@ -445,26 +335,22 @@ struct HandshakeIo {
 impl HandshakeIo {
     fn into_stream(self) -> SudokuStream {
         let (read_half, write_half) = tokio::io::split(self.socket);
-        let shared = Arc::new(Shared {
-            inbox: Mutex::new(Inbox::default()),
-            closed: Mutex::new(None),
-            wakers: Wakers::new(),
+        let (output, input) = tokio::sync::mpsc::channel(READ_QUEUE);
+        let reader = tokio::spawn(async move {
+            let result = read_loop(
+                read_half, self.downlink, self.record_rx, &output, self.plaintext,
+            ).await;
+            if let Err(error) = result {
+                let _ = output.send(Err(error)).await;
+            }
         });
-        let reader = tokio::spawn(read_loop(
-            read_half,
-            self.downlink,
-            self.record_rx,
-            shared.clone(),
-            self.plaintext,
-        ));
         SudokuStream {
-            shared,
+            input: super::queued_read::QueuedRead::new(input),
             writer: SendHalf { socket: write_half, obfs: self.obfs, record: self.record_tx },
             reader,
             pending: Vec::new(),
             pending_at: 0,
             shutdown_sent: false,
-            eof_returned: false,
         }
     }
 
@@ -738,6 +624,55 @@ pub async fn dial_chained(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct PlainDownlink;
+
+    impl Downlink for PlainDownlink {
+        fn push(&mut self, input: &[u8], out: &mut Vec<u8>) -> bool {
+            out.extend_from_slice(input);
+            true
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_reader_backpressures_the_peer_then_drains_or_cancels_in_order() {
+        let tables = table::build_tables("test-key-123", "prefer_entropy", None).unwrap();
+        for cancel in [false, true] {
+            // One byte per socket read makes the number of records deterministic.
+            let (local, mut peer) = tokio::io::duplex(1);
+            let mut stream = HandshakeIo {
+                socket: Box::new(local),
+                obfs: codec::uplink_encoder(tables.uplink.clone(), 0, 0),
+                record_tx: RecordSender::new(AeadMethod::None, Vec::new()).unwrap(),
+                record_rx: RecordReceiver::new(AeadMethod::None, Vec::new()).unwrap(),
+                downlink: Box::new(PlainDownlink),
+                plaintext: b"first".to_vec(),
+                buffer: Vec::new(),
+            }.into_stream();
+            stream.shutdown().await.unwrap();
+            assert_eq!(stream.write(b"late").await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            let bytes: Vec<u8> = (0..(READ_QUEUE * 4) as u8).collect();
+            let send = async {
+                peer.write_all(&bytes).await?;
+                peer.shutdown().await
+            };
+            tokio::pin!(send);
+            let limit = Duration::from_secs(1);
+            assert!(tokio::time::timeout(limit, &mut send).await.is_err());
+            if cancel {
+                drop(stream);
+                assert!(tokio::time::timeout(limit, send).await.unwrap().is_err());
+            } else {
+                let mut received = Vec::new();
+                let (sent, read) = tokio::join!(send, stream.read_to_end(&mut received));
+                sent.unwrap();
+                assert_eq!(read.unwrap(), 5 + bytes.len());
+                assert_eq!(&received[..5], b"first");
+                assert_eq!(&received[5..], &bytes);
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn profile_and_stream_release_tables_and_the_underlying_connection() {

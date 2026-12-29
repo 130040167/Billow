@@ -872,7 +872,7 @@ mod tests {
         let source = home.join("GeoSite.dat");
         let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(12_345);
         std::fs::write(&source, b"bundled GEO").unwrap();
-        std::fs::File::open(&source).unwrap().set_modified(modified).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&source).unwrap().set_modified(modified).unwrap();
         std::fs::write(home.join("custom-list"), b"local GEO").unwrap();
         std::fs::write(home.join("config.yaml"), b"rules: []\n").unwrap();
 

@@ -10,6 +10,39 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+/// Mihomo joins GEO filenames to -d with a forward slash. Windows only
+/// translates that separator outside the verbatim namespace (\\?\).
+pub(crate) fn add_mihomo_args(command: &mut std::process::Command, home: &Path, config: &Path) {
+    // Keep the service's canonical paths for policy checks. Only change the
+    // spelling of -d if it resolves back to the exact directory it validated.
+    #[cfg(windows)]
+    let plain = win32_home_path(home).filter(|path| {
+        path.canonicalize()
+            .is_ok_and(|resolved| resolved.as_os_str() == home.as_os_str())
+    });
+    #[cfg(windows)]
+    let home = plain.as_deref().unwrap_or(home);
+    command.arg("-d").arg(home).arg("-f").arg(config);
+}
+
+#[cfg(windows)]
+fn win32_home_path(home: &Path) -> Option<std::path::PathBuf> {
+    use std::path::{Component, PathBuf, Prefix};
+
+    let Component::Prefix(prefix) = home.components().next()? else {
+        return None;
+    };
+    let path = match prefix.kind() {
+        Prefix::VerbatimDisk(_) => PathBuf::from(home.to_str()?.strip_prefix(r"\\?\")?),
+        Prefix::VerbatimUNC(..) => {
+            let unc = home.to_str()?.strip_prefix(r"\\?\UNC\")?;
+            PathBuf::from(format!(r"\\{unc}"))
+        }
+        _ => return None,
+    };
+    path.is_absolute().then_some(path)
+}
+
 /// Which kernel binary serves proxy traffic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -101,6 +134,32 @@ pub fn rust_kernel_version(manifest: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn mihomo_home_preserves_drive_and_share_roots_and_skips_device_paths() {
+        for (verbatim, plain) in [
+            (r"\\?\C:\用户 目录", r"C:\用户 目录"),
+            (r"\\?\UNC\server\share\home", r"\\server\share\home"),
+        ] {
+            let path = win32_home_path(Path::new(verbatim)).unwrap();
+            assert_eq!(path, Path::new(plain));
+            assert!(win32_home_path(Path::new(plain)).is_none());
+        }
+        for path in [r"\\?\Volume{abc}\home", r"\\.\pipe\home", r"C:home", "home"] {
+            assert!(win32_home_path(Path::new(path)).is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mihomo_keeps_verbatim_home_when_the_plain_path_cannot_be_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap().join("missing");
+        let mut command = std::process::Command::new("core.exe");
+        add_mihomo_args(&mut command, &home, Path::new("config.yaml"));
+        assert_eq!(command.get_args().nth(1), Some(home.as_os_str()));
+    }
 
     #[test]
     fn legacy_state_defaults_to_mihomo_and_only_two_engines_exist() {

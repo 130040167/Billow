@@ -657,7 +657,7 @@ pub(super) async fn connect_stream(
 }
 
 /// One TCP-backed Snell datagram association. A datagram occupies one record.
-pub struct SnellUdp(RecordStream);
+pub struct SnellUdp(Box<RecordStream>);
 
 impl SnellUdp {
     pub async fn connect(option: &SnellOutbound) -> Result<Self, DialError> {
@@ -693,7 +693,7 @@ impl SnellUdp {
         }
         .await
         .map_err(|error| handshake("Snell v6 UDP", error))?;
-        Ok(Self(stream))
+        Ok(Self(Box::new(stream)))
     }
 
     pub async fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
@@ -711,13 +711,24 @@ impl SnellUdp {
         if frame.len() > MAX_UDP_REQUEST {
             return Err(invalid("Snell UDP datagram is too large"));
         }
-        let stream = &mut self.0;
+        let stream = self.0.as_mut();
         stream.writer.payload_limit(stream.profile.as_deref());
         stream.enqueue(&frame)?;
         stream.flush().await
     }
 
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
+        self.read_frame(buffer).await
+    }
+
+    pub(crate) async fn recv_vec(&mut self, buffer: &mut Vec<u8>) -> io::Result<Option<(Target, usize)>> {
+        self.read_frame(buffer).await
+    }
+
+    async fn read_frame<B: super::udp::DatagramBuffer + ?Sized>(
+        &mut self,
+        buffer: &mut B,
+    ) -> io::Result<Option<(Target, usize)>> {
         let Record::Payload(frame) = std::future::poll_fn(|cx| self.0.poll_record(cx)).await?
         else {
             return Err(io::Error::new(
@@ -738,8 +749,7 @@ impl SnellUdp {
         };
         let port = u16::from_be_bytes([frame[offset], frame[offset + 1]]);
         let payload = &frame[offset + 2..];
-        let length = buffer.len().min(payload.len());
-        buffer[..length].copy_from_slice(&payload[..length]);
+        let length = buffer.put_truncated(payload);
         Ok(Some((
             Target {
                 host: ip.to_string(),

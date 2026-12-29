@@ -20,7 +20,7 @@ use super::{SessionContext, UdpSource};
 const WAIT: Duration = Duration::from_secs(3);
 const MAX_PENDING_FLOWS: usize = 32;
 const MAX_PENDING_BYTES: usize = 256 * 1024;
-pub(super) const MAX_FLOW_DATAGRAMS: usize = 8;
+const MAX_FLOW_DATAGRAMS: usize = 8;
 
 pub(super) struct Budget {
     flows: Arc<Semaphore>,
@@ -71,6 +71,10 @@ pub(super) enum Outcome {
 }
 
 impl Sniffs {
+    pub(super) fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.ready.is_empty()
+    }
+
     pub async fn recv<'a>(
         &mut self,
         source: &mut UdpSource,

@@ -23,11 +23,12 @@ pub use live::GeoMatch;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
+use std::hash::BuildHasher;
 use std::io::{self, BufReader, Read, Seek};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
 
@@ -393,89 +394,186 @@ pub enum DomainPattern {
 
 impl DomainPattern {
     pub fn parse(pattern: &str) -> DomainPattern {
-        let lower = pattern.trim().to_ascii_lowercase();
-        let segments = || lower.split('.').map(str::to_string).collect::<Vec<_>>();
-        let has_wildcard = |parts: &[String]| parts.iter().any(|part| part == "*");
-        if let Some(rest) = lower.strip_prefix("+.") {
-            let parts: Vec<String> = rest.split('.').map(str::to_string).collect();
-            if has_wildcard(&parts) {
-                DomainPattern::WildcardSegments {
-                    segments: parts,
-                    suffix: true,
-                    include_exact: true,
-                }
-            } else {
-                DomainPattern::SuffixAndExact(rest.to_string())
-            }
-        } else if let Some(rest) = lower.strip_prefix('.') {
-            let parts: Vec<String> = rest.split('.').map(str::to_string).collect();
-            if has_wildcard(&parts) {
-                DomainPattern::WildcardSegments {
-                    segments: parts,
-                    suffix: true,
-                    include_exact: false,
-                }
-            } else {
-                DomainPattern::Suffix(rest.to_string())
-            }
+        let pattern = pattern.trim();
+        let (name, suffix, include_exact) = if let Some(rest) = pattern.strip_prefix("+.") {
+            (rest, true, true)
+        } else if let Some(rest) = pattern.strip_prefix('.') {
+            (rest, true, false)
         } else {
-            let parts = segments();
-            if has_wildcard(&parts) {
-                DomainPattern::WildcardSegments {
-                    segments: parts,
-                    suffix: false,
-                    include_exact: true,
-                }
-            } else {
-                DomainPattern::Exact(lower)
-            }
+            (pattern, false, true)
+        };
+        if name.contains('*') && name.split('.').any(|label| label == "*") {
+            return Self::WildcardSegments {
+                segments: name.split('.').map(str::to_ascii_lowercase).collect(),
+                suffix,
+                include_exact,
+            };
+        }
+        let name = name.to_ascii_lowercase();
+        if !suffix {
+            Self::Exact(name)
+        } else if include_exact {
+            Self::SuffixAndExact(name)
+        } else {
+            Self::Suffix(name)
         }
     }
 
-    pub fn matches(&self, host: &str) -> bool {
+    /// A leading wildcard can use the entire literal suffix to find candidates.
+    /// Keep the original variants so verification retains their label rules.
+    fn fixed_name(&self) -> Option<std::borrow::Cow<'_, str>> {
         match self {
-            DomainPattern::Exact(value) => host == value,
-            DomainPattern::SuffixAndExact(value) => {
-                host == value || host.ends_with(&format!(".{value}"))
+            Self::Exact(name) | Self::Suffix(name) | Self::SuffixAndExact(name)
+            | Self::Wildcard(name) => Some(name.as_str().into()),
+            Self::WildcardSegments { segments, .. } => match segments.as_slice() {
+                [first, rest @ ..] if first == "*" && !rest.is_empty()
+                    && rest.iter().all(|label| label != "*") => Some(rest.join(".").into()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn wildcard_labels(&self) -> impl Iterator<Item = (usize, &str)> {
+        let segments = match self {
+            Self::WildcardSegments { segments, .. } => segments.as_slice(),
+            _ => &[],
+        };
+        segments
+            .iter()
+            .enumerate()
+            .filter(|(_, label)| label.as_str() != "*")
+            .map(move |(i, label)| (segments.len() - i - 1, label.as_str()))
+    }
+
+    pub fn matches(&self, host: &str) -> bool {
+        let prefix = |value: &str| host.strip_suffix(value)?.strip_suffix('.');
+        match self {
+            Self::Exact(value) => host == value,
+            Self::SuffixAndExact(value) => host == value || prefix(value).is_some(),
+            Self::Suffix(value) => prefix(value).is_some(),
+            Self::Wildcard(value) => {
+                prefix(value).is_some_and(|part| !part.is_empty() && !part.contains('.'))
             }
-            DomainPattern::Suffix(value) => host.ends_with(&format!(".{value}")),
-            DomainPattern::Wildcard(value) => {
-                let Some(prefix) = host.strip_suffix(&format!(".{value}")) else {
-                    return false;
-                };
-                !prefix.is_empty() && !prefix.contains('.')
-            }
-            DomainPattern::WildcardSegments {
+            Self::WildcardSegments {
                 segments,
                 suffix,
                 include_exact,
             } => {
-                let labels = host.split('.').collect::<Vec<_>>();
-                let window = if *suffix {
-                    // `+.` also covers the pattern itself; a leading `.` is
-                    // subdomains only and needs at least one extra label.
-                    if *include_exact {
-                        if labels.len() < segments.len() {
-                            return false;
-                        }
-                    } else if labels.len() <= segments.len() {
+                let mut labels = host.rsplit('.');
+                for segment in segments.iter().rev() {
+                    let Some(label) = labels.next() else { return false };
+                    if segment != "*" && segment != label {
                         return false;
                     }
-                    &labels[labels.len() - segments.len()..]
+                }
+                // A leading dot requires at least one additional label.
+                if *suffix {
+                    *include_exact || labels.next().is_some()
                 } else {
-                    if labels.len() != segments.len() {
-                        return false;
-                    }
-                    &labels[..]
-                };
-                window
-                    .iter()
-                    .zip(segments.iter())
-                    .all(|(label, pattern)| pattern == "*" || label == pattern)
+                    labels.next().is_none()
+                }
             }
-            DomainPattern::Substring(value) => host.contains(value),
-            DomainPattern::Regex(regex) => regex.is_match(host),
+            Self::Substring(value) => host.contains(value),
+            Self::Regex(regex) => regex.is_match(host),
         }
+    }
+}
+
+/// Keep the public pattern vector in its original order. Each sorted row is
+/// (fingerprint, ordinal). Bucket offsets limit the number of rows to scan,
+/// and every candidate is verified against the full pattern.
+#[derive(Debug, Clone, Default)]
+struct DomainIndex {
+    state: std::hash::RandomState,
+    rows: Vec<(u32, u32)>,
+    buckets: Vec<u32>,
+    exact_lengths: u64,
+    suffix_lengths: u64,
+    wildcard_offsets: u64,
+    wildcard_lengths: u64,
+    other: Vec<u32>,
+}
+
+impl DomainIndex {
+    // These masks only discard impossible lookups. Longer names or offsets
+    // share one bit so they are never excluded.
+    fn bit(n: usize) -> u64 {
+        1 << n.min(63)
+    }
+
+    fn bucket(&self, hash: u32) -> usize {
+        // Scale the 32-bit fingerprint into [0, bucket_count) in sorted order.
+        ((u64::from(hash) * (self.buckets.len() - 1) as u64) >> 32) as usize
+    }
+
+    fn build(patterns: &[DomainPattern]) -> Self {
+        let mut index = Self::default();
+        // For interior wildcards prefer an uncommon fixed label. Its offset
+        // from the right is unchanged even when the pattern allows subdomains.
+        let stride = patterns.len().div_ceil(2048).max(1);
+        let mut counts = std::collections::HashMap::new();
+        for pattern in patterns.iter().step_by(stride) {
+            for key in pattern.wildcard_labels() {
+                *counts.entry(key).or_insert(0usize) += 1;
+            }
+        }
+        for (i, pattern) in patterns.iter().enumerate() {
+            let hash = if let Some(name) = pattern.fixed_name() {
+                let length = Self::bit(name.len());
+                if matches!(pattern, DomainPattern::Exact(_) | DomainPattern::SuffixAndExact(_)) {
+                    index.exact_lengths |= length;
+                }
+                if !matches!(pattern, DomainPattern::Exact(_)) {
+                    index.suffix_lengths |= length;
+                }
+                index.state.hash_one(name.as_ref())
+            } else if let Some(key) = pattern.wildcard_labels()
+                .min_by_key(|key| counts.get(key).copied().unwrap_or(0))
+            {
+                index.wildcard_offsets |= Self::bit(key.0);
+                index.wildcard_lengths |= Self::bit(key.1.len());
+                index.state.hash_one(key)
+            } else {
+                index.other.push(i as u32);
+                continue;
+            };
+            index.rows.push((hash as u32, i as u32));
+        }
+        index.rows.sort_unstable_by_key(|row| row.0);
+        index.rows.shrink_to_fit();
+        // Eight rows fit in 64 bytes. Keep an end offset for the last bucket.
+        index.buckets.resize(index.rows.len().div_ceil(8) + 1, 0);
+        for &(hash, _) in &index.rows {
+            let bucket = index.bucket(hash);
+            index.buckets[bucket + 1] += 1;
+        }
+        for i in 1..index.buckets.len() {
+            index.buckets[i] += index.buckets[i - 1];
+        }
+        index
+    }
+
+    fn matches(&self, patterns: &[DomainPattern], host: &str) -> bool {
+        let hit = |hash: u64| {
+            let hash = hash as u32;
+            let bucket = self.bucket(hash);
+            let start = self.buckets[bucket] as usize;
+            let end = self.buckets[bucket + 1] as usize;
+            self.rows[start..end].iter()
+                .any(|&(stored, i)| stored == hash && patterns[i as usize].matches(host))
+        };
+        (self.exact_lengths & Self::bit(host.len()) != 0 && hit(self.state.hash_one(host)))
+            || (self.suffix_lengths != 0 && host.match_indices('.').any(|(dot, _)| {
+                let tail = &host[dot + 1..];
+                self.suffix_lengths & Self::bit(tail.len()) != 0 && hit(self.state.hash_one(tail))
+            }))
+            || (self.wildcard_offsets != 0 && host.rsplit('.').enumerate().any(|key| {
+                self.wildcard_offsets & Self::bit(key.0) != 0
+                    && self.wildcard_lengths & Self::bit(key.1.len()) != 0
+                    && hit(self.state.hash_one(key))
+            }))
+            || self.other.iter().any(|&i| patterns[i as usize].matches(host))
     }
 }
 
@@ -483,17 +581,32 @@ impl DomainPattern {
 #[derive(Debug, Clone, Default)]
 pub struct DomainSet {
     patterns: Vec<DomainPattern>,
+    index: OnceLock<Box<DomainIndex>>,
 }
 
 impl DomainSet {
     pub fn new(patterns: impl IntoIterator<Item = DomainPattern>) -> DomainSet {
-        DomainSet {
+        let set = DomainSet {
             patterns: patterns.into_iter().collect(),
-        }
+            index: OnceLock::new(),
+        };
+        // Build the index before publishing a new provider snapshot.
+        set.index();
+        set
     }
 
     pub fn insert(&mut self, pattern: DomainPattern) {
+        self.index.take();
         self.patterns.push(pattern);
+    }
+
+    fn index(&self) -> Option<&DomainIndex> {
+        // Short lists are cheaper to scan. A user-constructed set may also
+        // exceed the range of the compact ordinals.
+        if self.patterns.len() < 32 || self.patterns.len() > u32::MAX as usize {
+            return None;
+        }
+        Some(self.index.get_or_init(|| Box::new(DomainIndex::build(&self.patterns))))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -505,7 +618,13 @@ impl DomainSet {
     }
 
     pub fn matches(&self, host: &str) -> bool {
-        !host.is_empty() && self.patterns.iter().any(|pattern| pattern.matches(host))
+        if host.is_empty() {
+            return false;
+        }
+        match self.index() {
+            Some(index) => index.matches(&self.patterns, host),
+            None => self.patterns.iter().any(|pattern| pattern.matches(host)),
+        }
     }
 
     /// The compiled patterns, used to fold a geosite/rule-set policy into
@@ -556,6 +675,15 @@ pub struct GeoIpRanges {
 }
 
 impl GeoIpRanges {
+    pub(crate) fn from_networks(networks: &[IpNet]) -> Self {
+        let mut ranges = Self::default();
+        for &net in networks {
+            ranges.insert(net);
+        }
+        ranges.compact();
+        ranges
+    }
+
     fn insert(&mut self, net: IpNet) {
         let net = net.masked();
         let prefix = u32::from(net.prefix());
@@ -583,7 +711,7 @@ impl GeoIpRanges {
         compact_ranges(&mut self.ipv6, |end| end.saturating_add(1));
     }
 
-    fn contains(&self, ip: IpAddr) -> bool {
+    pub(crate) fn contains(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(ip) => contains_range(&self.ipv4, u32::from(ip)),
             IpAddr::V6(ip) => contains_range(&self.ipv6, u128::from(ip)),
@@ -609,8 +737,16 @@ fn compact_ranges<T: Copy + Ord>(ranges: &mut Vec<(T, T)>, next: impl Fn(T) -> T
 }
 
 fn contains_range<T: Copy + Ord>(ranges: &[(T, T)], address: T) -> bool {
-    let next = ranges.partition_point(|(start, _)| *start <= address);
-    next != 0 && address <= ranges[next - 1].1
+    let Some((&(first, end), rest)) = ranges.split_first() else { return false };
+    if address <= end {
+        return address >= first;
+    }
+    let Some((&(last, end), middle)) = rest.split_last() else { return false };
+    if address >= last {
+        return address <= end;
+    }
+    let next = middle.partition_point(|(start, _)| *start <= address);
+    next != 0 && address <= middle[next - 1].1
 }
 
 pub fn is_lan(ip: IpAddr) -> bool {
@@ -2584,6 +2720,131 @@ mod tests {
         let dot = DomainPattern::parse(".sub.*.example.com");
         assert!(!dot.matches("sub.a.example.com"));
         assert!(dot.matches("x.sub.a.example.com"));
+    }
+
+    #[test]
+    fn indexed_domains_preserve_order_boundaries_and_late_inserts() {
+        let mut patterns: Vec<_> = (0..150).rev().map(|i| {
+            let prefix = ["", "+.", "."][i % 3];
+            DomainPattern::parse(&format!("{prefix}node-{i}.TEST"))
+        }).collect();
+        patterns.extend([
+            DomainPattern::parse("node-0.test"),
+            DomainPattern::parse("*.one.test"),
+            DomainPattern::parse("+.two.*.test"),
+            DomainPattern::parse(".three.*.test"),
+            DomainPattern::parse("not*a*label.test"),
+            DomainPattern::parse("+.中文.测试"),
+            DomainPattern::Wildcard("fixed.test".to_owned()),
+            DomainPattern::Substring("contains".to_owned()),
+            DomainPattern::Regex(regex::Regex::new("^r[0-9]+\\.test$").unwrap()),
+        ]);
+        let mut set = DomainSet::new(patterns);
+        assert_eq!(set.len(), 159);
+        assert!(matches!(&set.patterns()[0], DomainPattern::Suffix(s) if s == "node-149.test"));
+        for i in 0..150 {
+            let host = format!("node-{i}.test");
+            assert_eq!(set.matches(&host), i % 3 != 2, "{host}");
+            assert_eq!(set.matches(&format!("x.y.{host}")), i % 3 != 0, "{host}");
+            assert!(!set.matches(&format!("x{host}")), "{host}");
+        }
+        for (host, expected) in [
+            ("", false), ("one.test", false), ("a.one.test", true),
+            ("a.b.one.test", false), ("two.x.test", true), ("x.two.a.test", true),
+            ("three.x.test", false), ("x.three.a.test", true),
+            ("not*a*label.test", true), ("notalabel.test", false),
+            ("x.中文.测试", true), ("ab.fixed.test", true), (".fixed.test", false),
+            ("icontainsit.test", true), ("r25.test", true), ("r.test", false),
+        ] {
+            assert_eq!(set.matches(host), expected, "{host}");
+        }
+        let original = set.clone();
+        set.insert(DomainPattern::parse("+.new.test"));
+        assert!(set.matches("child.new.test"));
+        assert!(!original.matches("child.new.test"));
+    }
+
+    #[test]
+    fn common_wildcard_labels_still_require_full_pattern_matches() {
+        let mut set = DomainSet::new((0..5000).map(|i| {
+            let suffix = if i % 2 == 0 { "test" } else { "example" };
+            DomainPattern::parse(&format!("*.cdn.node{i}.{suffix}"))
+        }));
+        for (host, expected) in [
+            ("sub.cdn.node0.test", true),
+            ("sub.cdn.node4999.example", true),
+            ("sub.cdn.node4999.test", false),
+            ("sub.cdn.node5000.test", false),
+            ("sub.api.node1234.test", false),
+            ("sub.sub.cdn.node1234.test", false),
+        ] {
+            assert_eq!(set.matches(host), expected, "{host}");
+        }
+        // Several patterns can share the same chosen literal and offset.
+        set.insert(DomainPattern::parse("+.alt.*.node4999.test"));
+        assert!(set.matches("a.alt.cdn.node4999.test"));
+        assert!(!set.matches("a.else.cdn.node4999.test"));
+    }
+
+    #[test]
+    fn wildcard_index_agrees_with_linear_matching_for_mixed_suffixes_and_label_counts() {
+        let cases = [
+            "*.node", "+.*.node", ".*.node", "node.*", "+.node.*",
+            ".*.*.node", "*.node.*", "shared.*.node", "*.shared.node", "node",
+        ];
+        let mut patterns = Vec::new();
+        for i in 0..160 {
+            let pattern = cases[i % cases.len()].replace("node", &format!("n{i}"));
+            patterns.push(DomainPattern::parse(&format!("{pattern}.test")));
+        }
+        patterns.extend(["*.中文.测试", "+.x.*.中文.测试", ".*.*.*.*.*.*.*"].map(DomainPattern::parse));
+        let set = DomainSet::new(patterns);
+        let check = |host: &str| {
+            let expected = !host.is_empty() && set.patterns().iter().any(|pattern| pattern.matches(host));
+            assert_eq!(set.matches(host), expected, "{host}");
+        };
+        for i in 0..165 {
+            for prefix in ["", ".", "a.", "a.b.", "shared.x.", "a.shared."] {
+                for suffix in [".test", ".x.test", ".x.y.test", ".other"] {
+                    check(&format!("{prefix}n{i}{suffix}"));
+                }
+            }
+        }
+        for host in ["", "a.中文.测试", "x.y.中文.测试", "a.b.c.d.e.f.g", "a.b.c.d.e.f.g.h"] {
+            check(host);
+        }
+    }
+
+    #[test]
+    fn domain_index_checks_long_keys_shared_suffixes_and_non_indexable_sets() {
+        let long = "a.".repeat(70) + "test";
+        let patterns = (0..50).map(|i| DomainPattern::parse(&format!("*.n{i}.{long}")))
+            .chain([
+                DomainPattern::parse(&format!("host.*.{long}")),
+                DomainPattern::parse(&format!("+.{long}.example")),
+                DomainPattern::parse(&format!("fixed.{long}")),
+                DomainPattern::parse("*.same.test"),
+                DomainPattern::parse("same.test"),
+                DomainPattern::parse(".*.same.test"),
+            ]);
+        let set = DomainSet::new(patterns);
+        for (host, expected) in [
+            (format!("x.n1.{long}"), true),
+            (format!("x.y.n1.{long}"), false),
+            (format!("host.y.{long}"), true),
+            (format!("hoax.y.{long}"), false),
+            (format!("child.{long}.example"), true),
+            (format!("fixed.{long}"), true),
+            (format!("child.fixed.{long}"), false),
+            ("same.test".into(), true),
+            ("a.same.test".into(), true),
+            ("a.b.same.test".into(), true),
+        ] {
+            assert_eq!(set.matches(&host), expected, "{host}");
+        }
+        let plain = DomainSet::new((0..64).map(|i| DomainPattern::Substring(format!("-{i}-"))));
+        assert!(plain.matches("prefix-63-suffix"));
+        assert!(!plain.matches("prefix-64-suffix"));
     }
 
     #[test]

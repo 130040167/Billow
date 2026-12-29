@@ -12,7 +12,8 @@
 use std::io;
 use std::net::IpAddr;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use bytes::BytesMut;
+use tokio::io::{AsyncRead, AsyncWriteExt};
 
 pub use super::h2_stream::H2Tunnel;
 use super::tls::ClientTls;
@@ -95,7 +96,7 @@ async fn open(
 /// before it builds the association).
 pub struct TrustTunnelUdp {
     tunnel: H2Tunnel,
-    read_buf: Vec<u8>,
+    read_buf: BytesMut,
 }
 
 /// The pinned `AppName` field's value (`C.Name`); the server only skips it.
@@ -115,7 +116,7 @@ impl TrustTunnelUdp {
         let tunnel = open(stream, option, "_udp2", &user_agent, tls).await?;
         Ok(TrustTunnelUdp {
             tunnel,
-            read_buf: Vec::new(),
+            read_buf: BytesMut::new(),
         })
     }
 
@@ -141,46 +142,39 @@ impl TrustTunnelUdp {
     }
 
     pub async fn recv(&mut self, buffer: &mut [u8]) -> io::Result<Option<(Target, usize)>> {
-        loop {
-            if self.read_buf.len() >= 4 {
-                let length = u32::from_be_bytes([
-                    self.read_buf[0],
-                    self.read_buf[1],
-                    self.read_buf[2],
-                    self.read_buf[3],
-                ]) as usize;
-                if length < 16 + 2 + 16 + 2 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "trusttunnel UDP length is shorter than its header",
-                    ));
-                }
-                if self.read_buf.len() >= 4 + length {
-                    let (target, payload) = decode_packet(&self.read_buf[4..4 + length])?;
-                    if payload.len() > buffer.len() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "trusttunnel UDP payload exceeds the receive buffer",
-                        ));
-                    }
-                    buffer[..payload.len()].copy_from_slice(payload);
-                    let read = payload.len();
-                    self.read_buf.drain(..4 + length);
-                    return Ok(Some((target, read)));
-                }
+        read_frame(&mut self.tunnel, &mut self.read_buf, buffer).await
+    }
+
+    pub(crate) async fn recv_vec(&mut self, buffer: &mut Vec<u8>) -> io::Result<Option<(Target, usize)>> {
+        read_frame(&mut self.tunnel, &mut self.read_buf, buffer).await
+    }
+}
+
+const UDP_HEADER: usize = 16 + 2 + 16 + 2;
+
+async fn read_frame<R: AsyncRead + Unpin, B: super::udp::DatagramBuffer + ?Sized>(
+    stream: &mut R,
+    pending: &mut BytesMut,
+    buffer: &mut B,
+) -> io::Result<Option<(Target, usize)>> {
+    loop {
+        if let Some(&len) = pending.first_chunk::<4>() {
+            let length = u32::from_be_bytes(len) as usize;
+            // Check before adding the prefix on 32-bit systems. A reply
+            // contains two addresses and exactly one UDP datagram.
+            if !(UDP_HEADER..=UDP_HEADER + super::udp::MAX_DATAGRAM).contains(&length) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid trusttunnel UDP length"));
             }
-            let mut chunk = [0u8; 4096];
-            let read = self.tunnel.read(&mut chunk).await?;
-            if read == 0 {
-                return Ok(None);
+            let end = 4 + length;
+            if let Some(body) = pending.get(4..end) {
+                let (target, payload) = decode_packet(body)?;
+                let result = buffer.put_payload(payload).map(|()| Some((target, payload.len())));
+                super::udp::consume_frame(pending, end);
+                return result;
             }
-            self.read_buf.extend_from_slice(&chunk[..read]);
-            if self.read_buf.len() > 4 * super::udp::MAX_DATAGRAM {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "trusttunnel UDP frame buffer exceeded",
-                ));
-            }
+        }
+        if !super::udp::read_frame_bytes(stream, pending).await? {
+            return Ok(None);
         }
     }
 }
@@ -190,7 +184,7 @@ impl TrustTunnelUdp {
 /// and the destination is the padded 16-byte address.
 fn encode_packet(address: IpAddr, port: u16, payload: &[u8]) -> Vec<u8> {
     let app = APP_NAME;
-    let length = 16 + 2 + 16 + 2 + 1 + app.len() + payload.len();
+    let length = UDP_HEADER + 1 + app.len() + payload.len();
     let mut frame = Vec::with_capacity(4 + length);
     frame.extend_from_slice(&(length as u32).to_be_bytes());
     frame.extend_from_slice(&[0u8; 16]);
@@ -206,7 +200,7 @@ fn encode_packet(address: IpAddr, port: u16, payload: &[u8]) -> Vec<u8> {
 /// The server-to-client record body of pinned `readPacketFromServer`:
 /// `source 16+2 | local 16+2 | payload`.
 fn decode_packet(body: &[u8]) -> io::Result<(Target, &[u8])> {
-    if body.len() < 36 {
+    if body.len() < UDP_HEADER {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "trusttunnel UDP record is shorter than its header",
@@ -219,7 +213,7 @@ fn decode_packet(body: &[u8]) -> io::Result<(Target, &[u8])> {
             host: address.to_string(),
             port,
         },
-        &body[36..],
+        &body[UDP_HEADER..],
     ))
 }
 
@@ -253,6 +247,41 @@ fn parse_padding_ip(bytes: &[u8]) -> IpAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn udp_rejects_invalid_lengths_before_waiting_for_the_body() {
+        for size in [35, (UDP_HEADER + super::super::udp::MAX_DATAGRAM + 1) as u32, u32::MAX] {
+            let bytes = size.to_be_bytes();
+            let mut pending = BytesMut::new();
+            let mut out = Vec::new();
+            let error = read_frame(&mut bytes.as_slice(), &mut pending, &mut out).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(pending.len(), 4);
+            assert!(out.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_keeps_boundaries_after_a_short_buffer_and_reports_partial_eof() {
+        let mut frame = ((UDP_HEADER + 3) as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&padding_ip("127.0.0.1".parse().unwrap()));
+        frame.extend_from_slice(&53u16.to_be_bytes());
+        frame.extend_from_slice(&[0; 18]);
+        frame.extend_from_slice(b"abc");
+        let bytes = [frame.as_slice(), &frame, &frame[..frame.len() - 1]].concat();
+        let mut stream = bytes.as_slice();
+        let mut pending = BytesMut::new();
+        let mut tiny = [0xff; 2];
+        let error = read_frame(&mut stream, &mut pending, &mut tiny[..]).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(tiny, [0xff; 2]);
+        let mut out = Vec::new();
+        let from = Target { host: "127.0.0.1".into(), port: 53 };
+        assert_eq!(read_frame(&mut stream, &mut pending, &mut out).await.unwrap(), Some((from, 3)));
+        assert_eq!(out, b"abc");
+        let error = read_frame(&mut stream, &mut pending, &mut out).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
 
     #[test]
     fn basic_authorization_matches_rfc7617() {
