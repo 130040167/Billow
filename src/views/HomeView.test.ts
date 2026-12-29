@@ -669,7 +669,7 @@ describe('HomeView one-screen layout (R3)', () => {
     expect(css).not.toMatch(/(^|[;{\s])order:/m)
     // Editorial two-column layout: left primary cockpit + compact data strip, right dedicated proxy groups list.
     expect(css).toMatch(/\n\.home-grid\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/s)
-    expect(css).toMatch(/@container main \(min-width: 880px\)\s*\{\s*\.shell:not\(\.compact\) \.home-grid\s*\{[^}]*grid-template-columns:/s)
+    expect(css).toMatch(/@container main \(min-width: 680px\)\s*\{\s*\.shell:not\(\.compact\) \.home-grid\s*\{[^}]*grid-template-columns:/s)
     expect(css).toMatch(/\.home-info-grid\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);[^}]*align-items:\s*stretch;/s)
     // Pure silky wave without dashed gridlines.
     expect(css).toMatch(/\.home-chart \.chart-grid\s*\{\s*display:\s*none;/s)
@@ -709,7 +709,7 @@ describe('HomeView exit IP details and today usage (R3, R7, R9)', () => {
 
     await store.setExitIpDetails(true)
     await settle(600)
-    expect(row().find('[data-testid="exit-ip-flag"] svg').attributes('data-region')).toBe('HK')
+    expect(row().find('[data-testid="exit-ip-flag"] .flag-emoji').attributes('aria-label')).toBe('🇭🇰')
 
     // A missing country code leaves only the basic line.
     store.exitIp.value = { ...store.exitIp.value!, country_code: undefined }
@@ -808,11 +808,11 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
     expect(css).not.toContain('.home-connect.setup')
     expect(css).not.toMatch(/\.home-connect[^{]*\.home-control-center[^{]*\{[^}]*display:\s*contents/)
     expect(css).toMatch(/\.compact \.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
-    expect(css).toMatch(/\n\.home-power\s*\{[^}]*min-height:\s*40px/s)
+    expect(css).toMatch(/\n\.home-power\s*\{[^}]*min-height:\s*34px/s)
     expect(css).not.toContain('--card-shadow')
     expect(css).toMatch(/\.home-hero-card,\s*\.home-telemetry-card\s*\{[^}]*border:\s*1px solid var\(--card-border-subtle\);/s)
     // The status line has its room before connecting, so the switches below never move.
-    expect(css).toMatch(/\.home-connect-top\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
+    expect(css).toMatch(/\.home-connect-top\s*\{[^}]*min-height:\s*36px/s)
     expect(controlCenter.find('.home-takeover-cell > .home-takeover-head').exists()).toBe(true)
     expect(controlCenter.find('.home-takeover-cell > .home-takeover-sub').exists()).toBe(false)
   })
@@ -866,8 +866,12 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
     expect(updateSpy).toHaveBeenCalledWith(activeId)
     expect(store.page.value).toBe('home')
 
-    // Clicking the profile-card row body / title navigates to profiles.
+    // Clicking the profile-card row body / title opens the quick profile switcher sheet,
+    // while the trailing manage button navigates to the Profiles page.
     await profileCard.find('.home-row-title').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="home-profile-sheet"]')).not.toBeNull()
+    await profileCard.find('[data-testid="home-profile-manage"]').trigger('click')
     await flushPromises()
     expect(store.page.value).toBe('profiles')
 
@@ -1015,11 +1019,11 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
     expect(rows[0]!.find('.group-row-name').attributes('title')).toBe(longGroup)
     expect(rows[0]!.find('[data-testid="home-group-now"] .chain-exit').text()).toContain('relay-01->exit-02')
     const pill = wrapper.find('[data-testid="hero-node-pill"]')
-    expect(pill.get('.home-node-name .chain-exit').text()).toBe(longNode.replace(/^🇭🇰\s*/u, ''))
+    expect(pill.get('.home-node-name .chain-exit').text()).toBe(longNode)
     expect(pill.get('[data-testid="chain-path"]').attributes('title')).toContain('🇭🇰')
-    // The drawn flag stands in for the emoji.
-    expect(pill.text()).not.toMatch(/🇭🇰/u)
-    expect(pill.get('.region-flag').attributes('data-region')).toBe('HK')
+    // FlagText renders the bundled vector flag inline instead of a hand-drawn RegionFlag.
+    expect(pill.find('.region-flag').exists()).toBe(false)
+    expect(pill.get('.flag-emoji').attributes('aria-label')).toBe('🇭🇰')
 
     const { readFileSync } = await import('node:fs')
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')

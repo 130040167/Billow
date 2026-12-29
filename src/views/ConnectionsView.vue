@@ -124,7 +124,6 @@ import EmptyState from '../components/EmptyState.vue'
 import HighlightText from '../components/HighlightText.vue'
 import HostMark from '../components/HostMark.vue'
 import Icon from '../components/Icon.vue'
-import NodeMark from '../components/NodeMark.vue'
 import { ruleTone } from '../lib/ui/visuals'
 import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import type { MenuInfo, MenuItem } from '../components/Menu.vue'
@@ -3696,8 +3695,7 @@ function onMore(item: MenuItem) {
             </td>
             <td v-if="isColVisible('chain')" class="conn-route-cell">
               <div class="conn-route">
-                <NodeMark v-if="hopsOf(row).length" class="conn-exit-mark" :name="hopsOf(row)[hopsOf(row).length - 1]!" :size="16" />
-                <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold expandable marked />
+                <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold expandable />
               </div>
               <span
                 v-if="isColVisible('rule') && row.rule && (row.rule.toUpperCase() !== 'MATCH' || row.rule_payload || query)"
@@ -3792,8 +3790,7 @@ function onMore(item: MenuItem) {
             </button>
           </div>
           <div class="conn-meta conn-card-route small" data-testid="connection-card-rule">
-            <NodeMark v-if="hopsOf(row).length" class="conn-exit-mark" :name="hopsOf(row)[hopsOf(row).length - 1]!" :size="16" />
-            <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold expandable marked />
+            <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold expandable />
             <span
               v-if="row.rule && (row.rule.toUpperCase() !== 'MATCH' || row.rule_payload || query)"
               class="conn-rule-inline ellipsis muted"

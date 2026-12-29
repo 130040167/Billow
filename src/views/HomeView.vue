@@ -8,9 +8,7 @@ import Icon from '../components/Icon.vue'
 import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import Modal from '../components/Modal.vue'
 import GroupMark from '../components/GroupMark.vue'
-import NodeMark from '../components/NodeMark.vue'
 import NodePickerModal from '../components/NodePickerModal.vue'
-import RegionFlag from '../components/RegionFlag.vue'
 import Segmented from '../components/Segmented.vue'
 import SubscriptionUsage from '../components/SubscriptionUsage.vue'
 import Toggle from '../components/Toggle.vue'
@@ -24,7 +22,6 @@ import {
   formatSpeed,
   usagePercent,
 } from '../lib/format'
-import { NODE_REGIONS } from '../lib/proxyFilters'
 import { orderPickableGroups, pickPrimaryGroup } from '../lib/homeTelemetry'
 import {
   isProfileExpiringSoon,
@@ -261,12 +258,6 @@ const exitIpFlag = computed(() =>
   store.app.value?.exit_ip_details ? countryFlag(store.exitIp.value?.country_code) : '',
 )
 
-/** Drawn flag for the regions we ship; other countries fall back to the emoji. */
-const exitIpRegion = computed(() => {
-  const code = exitIpFlag.value ? store.exitIp.value?.country_code : undefined
-  return NODE_REGIONS.find((region) => region.id === code && region.id !== 'OTHER')?.id ?? null
-})
-
 /**
  * 今日用量 (R7): read from the existing traffic history only while the card is on;
  * refreshed on mount, when turned on and when the connection changes, never on a timer.
@@ -371,7 +362,8 @@ function recover(item: ProfileItem, fromSheet = false) {
 function onProfileCardClick(event: MouseEvent) {
   const target = event.target as HTMLElement | null
   if (target?.closest('button, a')) return
-  store.go('profiles')
+  if (snap.value.profiles.length) openProfileSheet()
+  else store.go('profiles')
 }
 
 const profileSheetOpen = ref(false)
@@ -1064,14 +1056,13 @@ function toggleTunTile() {
                   :title="tr('点击切换「{0}」节点', { 0: primaryNode.group.name })"
                   @click="openNodePicker(primaryNode.group.name)"
                 >
-                  <NodeMark class="home-node-mark" :name="primaryNode.hops[primaryNode.hops.length - 1] ?? ''" :size="compact ? 28 : 30" />
+                  <span class="home-info-icon tone-accent" aria-hidden="true"><Icon name="globe" :size="15" /></span>
                   <span class="home-node-text">
                     <ChainPath
                       class="home-node-name"
                       :hops="primaryNode.hops"
                       :groups="groupNames"
                       fold
-                      marked
                     />
                     <span class="home-node-kicker">
                       <span>{{ tr('当前出口') }}</span>
@@ -1152,7 +1143,7 @@ function toggleTunTile() {
                   <TrafficChart
                     :up="store.traffic.value.up"
                     :down="store.traffic.value.down"
-                    :height="compact ? 68 : 88"
+                    :height="compact ? 64 : 72"
                     scale="sqrt"
                     :samples="store.trafficSamples.value"
                     :live="{ up: snap.upload, down: snap.download }"
@@ -1295,8 +1286,7 @@ function toggleTunTile() {
                 </span>
               </div>
               <span v-if="hops.length" class="group-row-now">
-                <NodeMark :name="hops[hops.length - 1]!" :size="15" />
-                <ChainPath :hops="hops" :groups="groupNames" fold marked data-testid="home-group-now" />
+                <ChainPath :hops="hops" :groups="groupNames" fold data-testid="home-group-now" />
               </span>
               <span v-else-if="group.kind === 'auto'" class="group-row-wait">{{ tr('连接后自动优选') }}</span>
             </div>
@@ -1327,7 +1317,7 @@ function toggleTunTile() {
                 <div class="home-profile-head">
                   <span class="home-info-icon tone-accent" aria-hidden="true"><Icon name="layers" :size="14" /></span>
                   <h2 class="home-row-title" :title="profile.name">
-                    <template v-if="!compact">{{ profile.name }}</template>
+                    <template v-if="!compact">{{ profile.name }}<Icon v-if="snap.profiles.length > 1" name="chevron-down" :size="13" class="home-profile-switch-cue" aria-hidden="true" /></template>
                     <template v-else>
                       {{ hasQuota ? tr('订阅用量') : tr('当前配置') }}<span class="sr-only"> · {{ profile.name }}</span>
                     </template>
@@ -1502,7 +1492,7 @@ function toggleTunTile() {
               <span v-if="!snap.connected" class="home-row-sub" data-testid="exit-ip-offline">{{ t('exitIp.offline') }}</span>
               <span v-else-if="store.exitIpError.value && !store.exitIpBusy.value" class="home-row-sub text-error" role="alert" data-testid="exit-ip-error">{{ tr(store.exitIpError.value) }}</span>
               <span v-else-if="store.exitIp.value" class="home-row-sub">
-                <span v-if="exitIpFlag" class="home-flag" aria-hidden="true" data-testid="exit-ip-flag"><RegionFlag v-if="exitIpRegion" :region="exitIpRegion" :size="16" /><FlagText v-else :text="exitIpFlag" /></span>
+                <span v-if="exitIpFlag" class="home-flag" aria-hidden="true" data-testid="exit-ip-flag"><FlagText :text="exitIpFlag" /></span>
                 <span data-testid="exit-ip-region" :title="t('exitIp.region', { region: store.exitIp.value.region || '—' })">{{ store.exitIp.value.region || '—' }}</span>
                 <span aria-hidden="true"> · </span>
                 <span data-testid="exit-ip-isp" :title="t('exitIp.isp', { isp: store.exitIp.value.isp || '—' })">{{ store.exitIp.value.isp || '—' }}</span>

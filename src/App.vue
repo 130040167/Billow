@@ -4,11 +4,10 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, p
 import AddProfileDialog from './components/AddProfileDialog.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import ConfigViewer from './components/ConfigViewer.vue'
+import FlagText from './components/FlagText.vue'
 import HotkeySection from './components/HotkeySection.vue'
 import BrandMark from './components/BrandMark.vue'
 import DnsImpactNotice from './components/DnsImpactNotice.vue'
-import NodeMark from './components/NodeMark.vue'
-import { withoutFlag } from './lib/ui/visuals'
 import Icon from './components/Icon.vue'
 import Modal from './components/Modal.vue'
 import TitleBar from './components/TitleBar.vue'
@@ -1332,8 +1331,7 @@ defineExpose({ store })
               @click="onSideRouteClick"
             >
               <span class="side-status-exit">
-                <NodeMark v-if="sideRoute.exitLabel" :name="sideRoute.exitLabel" :size="15" />
-                <span class="ellipsis">{{ withoutFlag(sideRoute.exitLabel || activeProfileName || tr('当前出口')) }}</span>
+                <span class="ellipsis"><FlagText :text="sideRoute.exitLabel || activeProfileName || tr('当前出口')" /></span>
               </span>
               <span class="side-status-mode ellipsis" :class="{ warn: sideBareKernel }">{{ sideTakeover.modeAndTakeover }}</span>
             </button>

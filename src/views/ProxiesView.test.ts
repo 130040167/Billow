@@ -1,5 +1,4 @@
 import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
-import { withoutFlag } from '../lib/ui/visuals'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -206,7 +205,7 @@ describe('ProxiesView native layout', () => {
     const head = wrapper.get('[data-group-card="节点选择"] .group-head')
     const toggle = head.get('.group-toggle')
     expect(toggle.get('.group-mark').attributes('aria-hidden')).toBe('true')
-    expect(toggle.get('.group-now .region-flag').attributes('data-region')).toBe('JP')
+    expect(toggle.find('.group-now .region-flag').exists()).toBe(false)
     expect(head.findAll('button').map((button) => button.attributes('data-testid'))).toEqual([
       'group-toggle-节点选择', 'test-group-节点选择', 'group-more-节点选择',
     ])
@@ -239,9 +238,10 @@ describe('ProxiesView native layout', () => {
     expect(mark().find('svg').exists()).toBe(true)
   })
 
-  it('puts a flag before servers, the group sign before nested groups, and shares nodes out by latency', async () => {
+  it('keeps regular nodes free of hand-drawn flags and shares nodes out by latency', async () => {
     const { wrapper } = await mountProxies()
-    expect(wrapper.get('[data-node="日本 01"] .node-flag .region-flag').attributes('data-region')).toBe('JP')
+    expect(wrapper.find('[data-node="日本 01"] .node-flag').exists()).toBe(false)
+    expect(wrapper.find('[data-node="日本 01"] .region-flag').exists()).toBe(false)
     const spread = wrapper.get('[data-group-card="节点选择"] [data-testid="latency-spread"]')
     expect(spread.attributes('aria-hidden')).toBe('true')
     expect(spread.find('.fair').exists()).toBe(true)
@@ -342,7 +342,7 @@ describe('ProxiesView native layout', () => {
     await flushPromises()
     const grid = wrapper.get('[data-group-card="节点选择"] .nodes')
     expect(grid.classes()).toContain('stacked')
-    expect(grid.get(`[data-node="${bare}"] .node-name`).text()).toBe(withoutFlag(bare))
+    expect(grid.get(`[data-node="${bare}"] .node-name`).text()).toBe(bare)
     for (const caption of [grid.get(`[data-node="${tagged}"] .node-name`), grid.get('.node-via-target')]) {
       expect(caption.get('.node-name-head').text()).toContain('【AAA】🇸🇬')
       expect(caption.get('.node-name-tail').text()).toContain('专线 2')
@@ -404,7 +404,7 @@ describe('ProxiesView native layout', () => {
     const row = () => wrapper.get(`[data-node="${first}"]`)
     expect(wrapper.get('.nodes').classes()).toEqual(expect.arrayContaining(['dense', 'stacked']))
     expect(row().get('.node-provider').text()).toBe('AAA')
-    expect(row().get('.node-name').element.textContent).toBe(withoutFlag(first))
+    expect(row().get('.node-name').element.textContent).toBe(first)
     expect(row().get('.node-name-tail').text()).toContain('11')
     expect(row().get('.node-name .sr-only').text()).toBe('| x1.5 | Netflix')
 
@@ -432,7 +432,7 @@ describe('ProxiesView native layout', () => {
     expect(wrapper.get('.nodes').classes()).not.toContain('dense')
     expect(row().get('.node-provider').text()).toBe('AAA')
     expect(row().get('.node-type').text()).toBe('VLESS')
-    expect(row().get('.node-name').element.textContent).toBe(withoutFlag(first))
+    expect(row().get('.node-name').element.textContent).toBe(first)
   })
 
   it('reads the visible state of smart groups and auto entries out with the node name', async () => {
@@ -801,9 +801,9 @@ describe('ProxiesView native layout', () => {
     // and open group headers stick cleanly below the toolbar (R3).
     expect(proxiesVue).toMatch(/\.page\.proxies\s+\.nodes\s*\{[^}]*minmax\(min\(100%, var\(--node-min\)\), 1fr\)/)
     expect(proxiesVue).toMatch(/\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\);/)
-    expect(proxiesVue).toMatch(/@container main \(min-width: 640px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(3, minmax\(0, 1fr\)\);/)
-    expect(proxiesVue).toMatch(/@container main \(min-width: 920px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(4, minmax\(0, 1fr\)\);/)
-    expect(proxiesVue).toMatch(/@container main \(min-width: 1260px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(auto-fill, minmax\(min\(100%, 236px\), 1fr\)\);/)
+    expect(proxiesVue).toMatch(/@container main \(min-width: 780px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(3, minmax\(0, 1fr\)\);/)
+    expect(proxiesVue).toMatch(/@container main \(min-width: 1080px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(4, minmax\(0, 1fr\)\);/)
+    expect(proxiesVue).toMatch(/@container main \(min-width: 1400px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(auto-fill, minmax\(min\(100%, 260px\), 1fr\)\);/)
     // Verify batch-selected rule overrides active .node.selected at equal specificity (R10).
     const selectedIdx = proxiesVue.indexOf('\n.page.proxies .node.selected {')
     const batchSelectedIdx = proxiesVue.indexOf('\n.page.proxies .node.batch-selected {')

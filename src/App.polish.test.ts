@@ -5,7 +5,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from './App.vue'
 import { DEMO_LONG_NAMES, createDemoBackend } from './lib/demo'
 import type { Store } from './lib/store'
-import { withoutFlag } from './lib/ui/visuals'
 
 // Regression coverage for docs/requirements/2026-11-08-ui-ux-polish.md (R1–R8, R10–R24).
 
@@ -676,7 +675,7 @@ describe('UI/UX polish', () => {
       expect(grid.classes()).toContain('list')
       expect(grid.classes()).not.toContain('dense')
       const long = grid.find(`[data-node="${DEMO_LONG_NAMES[0]}"] .node-name`)
-      expect(long.text()).toBe(withoutFlag(DEMO_LONG_NAMES[0]!))
+      expect(long.text()).toBe(DEMO_LONG_NAMES[0]!)
       expect(grid.find(`[data-node="${DEMO_LONG_NAMES[0]}"] [data-testid="node-meta"]`).exists()).toBe(true)
       expect(localStorage.getItem('billow:proxy-view')).toBe('"list"')
     })
@@ -691,11 +690,11 @@ describe('UI/UX polish', () => {
 
       const head = wrapper.find('[data-group-card="节点选择"] .group-now')
       expect(head.find('.chain-via').text()).toBe('自动选择')
-      expect(head.find('.chain-exit').text()).toBe(withoutFlag(autoNow!))
+      expect(head.find('.chain-exit').text()).toBe(autoNow!)
 
       // The entry's caption names how it picks and the server it currently leads to.
       const entry = wrapper.find('[data-group-card="节点选择"] [data-node="自动选择"]')
-      expect(entry.find('[data-testid="node-via"] .node-via-target').text()).toBe(`→ ${withoutFlag(autoNow!)}`)
+      expect(entry.find('[data-testid="node-via"] .node-via-target').text()).toBe(`→ ${autoNow!}`)
       expect(entry.find('[data-testid="node-via"] .node-via-target').attributes('title')).toBe(`url-test → ${autoNow}`)
 
       // Home tiles fold the middle hops but keep the server.
@@ -705,7 +704,7 @@ describe('UI/UX polish', () => {
       const tile = wrapper.find('[data-group="漏网之鱼"] [data-testid="home-group-now"]')
       expect(tile.find('.chain-via').text()).toBe('节点选择')
       expect(tile.find('.chain-more').text()).toBe('+1')
-      expect(tile.find('.chain-exit').text()).toBe(withoutFlag(autoNow!))
+      expect(tile.find('.chain-exit').text()).toBe(autoNow!)
       expect(tile.find('.chain').attributes('title')).toBe(`节点选择 → 自动选择 → ${autoNow}`)
     })
 
@@ -720,7 +719,7 @@ describe('UI/UX polish', () => {
       expect(row).toBeTruthy()
       const chain = row.find('[data-testid="chain-path"]')
       expect(chain.find('.chain-via').text()).toBe('漏网之鱼')
-      expect(chain.find('.chain-exit').text()).toBe(withoutFlag(autoNow!))
+      expect(chain.find('.chain-exit').text()).toBe(autoNow!)
       // The hop count opens the full path.
       await chain.find('[data-testid="chain-expand-trigger"]').trigger('click')
       await flushPromises()
@@ -743,7 +742,7 @@ describe('UI/UX polish', () => {
       const autoNow = store.snapshot.value.node_catalog.find((group) => group.name === '自动选择')!.now
       const pill = wrapper.find('[data-testid="hero-node-pill"]')
       expect(pill.find('.chain-via').exists()).toBe(false)
-      expect(pill.find('.chain-exit').text()).toBe(withoutFlag(autoNow!))
+      expect(pill.find('.chain-exit').text()).toBe(autoNow!)
     })
   })
 

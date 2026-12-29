@@ -7,7 +7,6 @@ import EmptyState from '../components/EmptyState.vue'
 import GroupMark from '../components/GroupMark.vue'
 import HighlightText from '../components/HighlightText.vue'
 import LatencySpread from '../components/LatencySpread.vue'
-import NodeMark from '../components/NodeMark.vue'
 import NodeNameParts from '../components/NodeNameParts.vue'
 import { nodeNameLayout, splitNodeName, type NameParts } from '../lib/ui/nodeName'
 import ProxyNodeGrid from '../components/ProxyNodeGrid.vue'
@@ -29,7 +28,7 @@ import {
   type ProxyNodeSort,
 } from '../lib/proxyFilters'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
-import { withoutFlag, type LatencySpread as LatencySpreadCounts } from '../lib/ui/visuals'
+import type { LatencySpread as LatencySpreadCounts } from '../lib/ui/visuals'
 import { registerLayer } from '../lib/ui/focus'
 import { insecureReasonLabel } from '../lib/i18n/diagnostics'
 import { useStore } from '../lib/store'
@@ -244,12 +243,6 @@ function groupHops(group: NodeGroup): string[] {
 }
 
 /** The server an auto entry currently resolves to, following nested groups (R14). */
-/** The server a group finally uses. */
-function groupExit(group: NodeGroup): string {
-  const hops = groupHops(group)
-  return hops[hops.length - 1] ?? group.now ?? ''
-}
-
 function viaOf(node: NodeItem): string {
   if (isSmartGroup(autoOf(node))) return ''
   const chain = store.nodeIndex.value.resolve(node.name)
@@ -1205,9 +1198,7 @@ const nameParts = computed(() => {
     const key = `${title.length}:${cut}:${node.name}`
     const hit = cache.get(key)
     if (hit) return hit
-    // A search may be for the flag itself, so highlighted names stay whole.
-    const shown = search || autoOf(node) ? title : withoutFlag(title)
-    const parts = splitNodeName(shown, Math.max(0, cut - (title.length - shown.length)), search)
+    const parts = splitNodeName(title, cut, search)
     if (title !== node.name) parts.omitted = node.name.slice(title.length)
     if (cache.size >= 512) cache.clear()
     cache.set(key, parts)
@@ -2646,8 +2637,7 @@ onBeforeUnmount(() => {
             </span>
             <span class="group-now small">
               <span v-if="isSmartGroup(group) && group.now" class="muted">{{ tr('最近常用') }}</span>
-              <NodeMark v-if="group.now" class="group-now-mark" :name="groupExit(group)" :size="16" />
-              <ChainPath v-if="group.now" class="group-now-name" :hops="groupHops(group)" :groups="groupNamesSet" fold marked />
+              <ChainPath v-if="group.now" class="group-now-name" :hops="groupHops(group)" :groups="groupNamesSet" fold />
               <span v-else-if="group.kind === 'auto'" class="group-now-name">{{ isSmartGroup(group) && kernelRunning ? tr('尚无使用记录') : tr('连接后显示') }}</span>
               <span
                 v-if="groupNowDelay(group)"
@@ -2816,8 +2806,7 @@ onBeforeUnmount(() => {
               @keydown.enter.prevent="onNodeSelectClick(group, node)"
               @keydown.space.prevent="onNodeSelectClick(group, node)"
             >
-              <GroupMark v-if="autoOf(node)" class="node-flag" :name="node.name" :type="autoOf(node)!.group_type" :icon="autoOf(node)!.icon" :size="26" />
-              <NodeMark v-else class="node-flag" :name="node.name" :size="26" />
+              <GroupMark v-if="autoOf(node)" class="node-flag" :name="node.name" :type="autoOf(node)!.group_type" :icon="autoOf(node)!.icon" :size="20" />
               <span class="node-name" :title="nameTitle(node)">
                 <Icon v-if="node.selected && !isSmartGroup(group)" name="check" :size="14" :stroke="2.6" class="node-check" />
                 <NodeNameParts :parts="nameParts(group, node)">
@@ -2834,7 +2823,7 @@ onBeforeUnmount(() => {
               <template v-if="!dense || (!nodeDelay(node) && !store.pendingTests.value.has(node.name) && !isNodeSwitching(group.name, node.name))">
                 <span v-if="autoOf(node)" class="node-meta node-via" data-testid="node-via">
                   <span class="node-via-target" :title="`${groupTypeLabel(autoOf(node)!)} ${viaText(node)}`">
-                    <NodeNameParts v-if="viaOf(node)" :parts="splitNodeName(withoutFlag(viaOf(node)))">{{ '→ ' }}</NodeNameParts>
+                    <NodeNameParts v-if="viaOf(node)" :parts="splitNodeName(viaOf(node))">{{ '→ ' }}</NodeNameParts>
                     <template v-else>{{ viaText(node) }}</template>
                   </span>
                 </span>
@@ -4113,25 +4102,25 @@ onBeforeUnmount(() => {
   padding: 0;
   background: transparent;
 }
-/* Desktop adaptive 2 / 3 / 4 / 5+ column grid aligned with .main content breakpoints (R3):
-   <640px: 2 cols; 640-919px: 3 cols (1040px Windows & landscape tablets);
-   920-1259px: 4 cols (1280px desktop & collapsed sidebar); >=1260px: 5+ cols. */
+/* Desktop adaptive 2 / 3 / 4 / 5+ column grid aligned with .main content breakpoints:
+   <780px: 2 cols (comfortable card width in ~1000px desktop windows);
+   780-1079px: 3 cols; 1080-1399px: 4 cols; >=1400px: 5+ cols. */
 .shell:not(.compact) .page.proxies .nodes:not(.list) {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
-@container main (min-width: 640px) {
+@container main (min-width: 780px) {
   .shell:not(.compact) .page.proxies .nodes:not(.list) {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
-@container main (min-width: 920px) {
+@container main (min-width: 1080px) {
   .shell:not(.compact) .page.proxies .nodes:not(.list) {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
-@container main (min-width: 1260px) {
+@container main (min-width: 1400px) {
   .shell:not(.compact) .page.proxies .nodes:not(.list) {
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 236px), 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
   }
 }
 .page.proxies .nodes.list,
@@ -4260,7 +4249,7 @@ onBeforeUnmount(() => {
 .page.proxies .node-flag {
   flex: none;
 }
-.compact .page.proxies .nodes:not(.dense):not(.stacked) .node-select {
+.compact .page.proxies .nodes:not(.dense):not(.stacked) .node-select:has(.node-flag) {
   padding-left: 38px;
 }
 .compact .page.proxies .nodes:not(.dense):not(.stacked) .node-flag,
@@ -4464,18 +4453,23 @@ onBeforeUnmount(() => {
 }
 .page.proxies .nodes.stacked .node-meta {
   position: relative;
-  padding-left: 37px;
   line-height: var(--node-tools);
+}
+.page.proxies .nodes.stacked .node:has(.node-flag) .node-meta {
+  padding-left: 30px;
 }
 .page.proxies .nodes.stacked .node-name {
   position: absolute;
-  inset-inline: 49px 12px;
+  inset-inline: 12px 12px;
   top: 32%;
   transform: translateY(-50%);
   align-items: center;
   font-size: var(--type-body);
   font-weight: 500;
   line-height: 1.25;
+}
+.page.proxies .nodes.stacked .node:has(.node-flag) .node-name {
+  inset-inline: 42px 12px;
 }
 .page.proxies .nodes.stacked .node.selected .node-name {
   font-weight: 610;

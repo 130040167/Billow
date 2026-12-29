@@ -32,7 +32,7 @@ import {
 } from '../lib/proxyFilters'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { nodeNameTails, splitNodeName, type NameParts } from '../lib/ui/nodeName'
-import NodeMark from './NodeMark.vue'
+import FlagText from './FlagText.vue'
 import NodeNameParts from './NodeNameParts.vue'
 import { useStore } from '../lib/store'
 import { listContentTop, useVirtualList } from '../lib/ui/virtual'
@@ -1177,7 +1177,6 @@ function onSearchKeydown(event: KeyboardEvent) {
               @click="pickNode(row.node)"
               @keydown="onRowKeydown($event, row.index)"
             >
-              <NodeMark :name="row.node.name" :size="26" />
               <span class="node-picker-body">
                 <span class="node-picker-title-row">
                   <span class="node-name node-picker-name">
@@ -1192,7 +1191,9 @@ function onSearchKeydown(event: KeyboardEvent) {
                 <span v-if="row.nestedGroup" class="node-meta node-via" data-testid="picker-node-via">
                   <span class="node-type strategy">{{ row.nestedLabel }}</span>
                   <span class="node-via-target" :title="row.via || undefined">
-                    {{ row.nestedSmart ? tr('按站点选择出口') : row.via ? `→ ${row.via}` : kernelRunning ? tr('→ 等待测速') : tr('→ 连接后显示') }}
+                    <template v-if="row.nestedSmart">{{ tr('按站点选择出口') }}</template>
+                    <template v-else-if="row.via">→ <FlagText :text="row.via" /></template>
+                    <template v-else>{{ kernelRunning ? tr('→ 等待测速') : tr('→ 连接后显示') }}</template>
                   </span>
                 </span>
                 <span
