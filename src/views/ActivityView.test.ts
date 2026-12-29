@@ -65,6 +65,46 @@ describe('activity page', () => {
     expect((wrapper.get('.main [data-page-search]').element as HTMLInputElement).value).toBe('started')
   })
 
+  it('finds open connections from a log line even when the list was left on closed ones', async () => {
+    const { wrapper, store } = await mountApp()
+    void store.connect()
+    await settle(1500)
+    await openPlace(wrapper, 'connections')
+    await settle(200)
+    await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+    await wrapper.get('[data-testid="connection-tab"] [data-value="closed"]').trigger('click')
+    await flushPromises()
+    await tab(wrapper, 'logs').trigger('click')
+    await settle(200)
+
+    const host = store.snapshot.value.connections[0]!.host
+    store.openConnectionSearch(host)
+    await settle(200)
+    expect(store.isAt('connections')).toBe(true)
+    expect(inputValue(wrapper, 'connection-search')).toBe(host)
+    expect(wrapper.get('[data-testid="connection-tab"] [aria-checked="true"]').attributes('data-value')).toBe('active')
+    const rows = wrapper.findAll('[data-testid="connection-row"]')
+    expect(rows.length).toBeGreaterThan(0)
+    expect(rows.every((row) => row.text().includes(host))).toBe(true)
+  })
+
+  it('keeps one header: each tab puts its own search and actions beside the tabs', async () => {
+    const { wrapper } = await mountApp()
+    const tools = () => wrapper.get('.page-header .activity-tools')
+    await openPlace(wrapper, 'connections')
+    await settle(200)
+    expect(wrapper.findAll('.main h1')).toHaveLength(1)
+    await tab(wrapper, 'logs').trigger('click')
+    await settle(200)
+    expect(tools().find('[data-testid="page-toolbar-more"]').exists()).toBe(true)
+    expect(wrapper.findAll('.main h1')).toHaveLength(1)
+    await tab(wrapper, 'traffic').trigger('click')
+    await vi.dynamicImportSettled()
+    await settle(200)
+    expect(tools().find('[data-page-search]').exists()).toBe(false)
+    expect(wrapper.findAll('.main h1')).toHaveLength(1)
+  })
+
   it('comes back from another page on the tab it was left on', async () => {
     const { wrapper, store } = await mountApp()
     await openPlace(wrapper, 'logs')

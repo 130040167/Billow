@@ -51,6 +51,12 @@ const sortOptions = computed(() => [
   { id: 'upload' as const, label: t('traffic.upload') },
 ])
 
+/** Header cells: the split first, the total last. */
+const columns = computed(() => {
+  const [total, ...parts] = sortOptions.value
+  return split.value ? [...parts, total!] : [total!]
+})
+
 const tokens = computed(() => splitQueryTokens(query.value))
 const matched = computed(() =>
   sortRows(tokens.value.length ? props.rows.filter((row) => matchesTokens(row.label, tokens.value)) : props.rows, sortKey.value),
@@ -61,7 +67,7 @@ const listed = computed(() => (foldable.value && !expanded.value ? matched.value
 const largest = computed(() => Math.max(1, ...matched.value.map((row) => row[sortKey.value] ?? row.total)))
 const barWidth = (row: TrafficRow) => `${Math.max(1.5, ((row[sortKey.value] ?? row.total) / largest.value) * 100)}%`
 
-// ── Windowing against the page, or the dialog's own scroller ──
+// ── Windowing against the page ──
 const rowHeight = ref(44)
 const windowed = computed(() => listed.value.length > WINDOW_FROM)
 const list = useVirtualList(computed(() => listed.value.length), () => rowHeight.value)
@@ -71,7 +77,7 @@ const visible = computed(() =>
 const first = computed(() => (windowed.value ? list.window.value.start : 0))
 
 function measure() {
-  const scroller = root.value?.closest<HTMLElement>('.modal-body, .main')
+  const scroller = root.value?.closest<HTMLElement>('.main')
   if (!props.active || !windowed.value || !body.value || !scroller) return
   const height = body.value.querySelector('tr[data-key]')?.getBoundingClientRect().height
   if (height && Math.abs(height - rowHeight.value) > 0.5) rowHeight.value = height
@@ -79,7 +85,7 @@ function measure() {
 }
 
 watch([body, windowed], ([element, on], _, onCleanup) => {
-  const scroller = element?.closest<HTMLElement>('.modal-body, .main')
+  const scroller = element?.closest<HTMLElement>('.main')
   if (!scroller || !on) return
   measure()
   scroller.addEventListener('scroll', measure, { passive: true })
@@ -164,6 +170,7 @@ defineExpose({ focusRow })
         <Segmented
           v-if="split"
           v-model="sort"
+          class="ranking-sort"
           :options="sortOptions"
           :label="tr('排序方式')"
           size="sm"
@@ -182,11 +189,12 @@ defineExpose({ focusRow })
       <thead>
         <tr>
           <th scope="col">{{ column ?? label }}</th>
-          <template v-if="split">
-            <th scope="col" class="num" :aria-sort="sortKey === 'download' ? 'descending' : undefined">{{ t('traffic.download') }}</th>
-            <th scope="col" class="num" :aria-sort="sortKey === 'upload' ? 'descending' : undefined">{{ t('traffic.upload') }}</th>
-          </template>
-          <th scope="col" class="num" :aria-sort="sortKey === 'total' ? 'descending' : undefined">{{ t('traffic.total') }}</th>
+          <th v-for="option in columns" :key="option.id" scope="col" class="num" :aria-sort="sortKey === option.id ? 'descending' : undefined">
+            <button v-if="controls && split" type="button" class="th-sort" :class="{ active: sortKey === option.id }" :data-testid="`traffic-col-${option.id}`" @click="sort = option.id">
+              {{ option.label }}<Icon v-if="sortKey === option.id" name="down" :size="11" />
+            </button>
+            <template v-else>{{ option.label }}</template>
+          </th>
         </tr>
       </thead>
       <tbody ref="body">
@@ -239,7 +247,7 @@ defineExpose({ focusRow })
 .ranking {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 12px;
   min-width: 0;
   /* The fold button after the table can otherwise pull a reader to the new
      bottom when a live refresh appends rows while returning from detail. */
@@ -255,6 +263,7 @@ defineExpose({ focusRow })
 
 .ranking-search {
   flex: 1 1 220px;
+  max-width: 320px;
   min-width: 0;
   margin: 0;
 }
@@ -277,10 +286,12 @@ defineExpose({ focusRow })
 
 .traffic-table {
   border: 0;
+  border-radius: var(--radius-card);
+  background: var(--card-bg);
   overflow: hidden;
 }
 
-/* Narrow first: name and total on one line, the split below. A wide dialog turns it into columns. */
+/* Narrow first: name and total on one line, the split below. A wide page turns it into columns. */
 .traffic-table,
 .traffic-table tbody {
   display: block;
@@ -300,7 +311,7 @@ defineExpose({ focusRow })
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   gap: 4px 12px;
-  padding: 9px 10px;
+  padding: 11px 14px;
   border-bottom: 1px solid var(--table-row);
 }
 
@@ -414,10 +425,8 @@ button.traffic-label-text:focus-visible {
 
 .traffic-share {
   display: block;
-  height: 4px;
-  margin-top: 5px;
-  border-radius: var(--radius-pill);
-  background: var(--control-track);
+  height: 3px;
+  margin-top: 6px;
   overflow: hidden;
 }
 
@@ -425,8 +434,7 @@ button.traffic-label-text:focus-visible {
   display: block;
   height: 100%;
   border-radius: var(--radius-pill);
-  background: var(--data-down);
-  opacity: 0.78;
+  background: var(--data-up);
 }
 
 .traffic-table .traffic-spacer-row,
@@ -442,7 +450,13 @@ button.traffic-label-text:focus-visible {
 
   .ranking-options {
     flex: none;
+    margin-left: auto;
     flex-wrap: nowrap;
+  }
+
+  /* The column headers sort here. */
+  .ranking-sort {
+    display: none;
   }
 
   .traffic-table {
@@ -468,16 +482,16 @@ button.traffic-label-text:focus-visible {
   }
 
   .traffic-table th {
-    padding: 8px 10px;
+    padding: 11px 10px;
     border-bottom: 1px solid var(--separator);
     color: var(--text-3);
-    font-size: var(--text-xs);
-    font-weight: 600;
+    font-size: var(--type-footnote);
+    font-weight: 400;
     text-align: left;
   }
 
   .traffic-table th.num {
-    width: 104px;
+    width: 112px;
     text-align: right;
   }
 
@@ -486,12 +500,32 @@ button.traffic-label-text:focus-visible {
   }
 
   .traffic-table tr[data-key] td {
-    padding: 9px 10px;
+    padding: 10px;
     border-bottom: 1px solid var(--table-row);
+  }
+
+  .traffic-table :is(th, tr[data-key] td):first-child {
+    padding-left: 22px;
+  }
+
+  .traffic-table :is(th, tr[data-key] td):last-child {
+    padding-right: 18px;
+  }
+
+  .traffic-table th:last-child {
+    padding-right: 34px;
+  }
+
+  .traffic-share {
+    max-width: 420px;
   }
 
   .traffic-table tr[data-key]:last-child td {
     border-bottom-color: transparent;
+  }
+
+  .traffic-table th.num:last-child {
+    width: 136px;
   }
 
   .traffic-table .num.part,

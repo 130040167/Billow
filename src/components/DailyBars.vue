@@ -238,12 +238,8 @@ function choose(slot: BarSlot) {
   font-style: normal;
 }
 
-.daily-bars-readout-values .down {
-  color: var(--data-down);
-}
-
-.daily-bars-readout-values .up {
-  color: var(--data-up);
+.daily-bars-readout-values i {
+  color: var(--text-3);
 }
 
 .daily-bars-chart {

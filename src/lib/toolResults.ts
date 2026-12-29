@@ -88,7 +88,7 @@ function oneOf<T extends string>(value: unknown, allowed: readonly T[]): T {
 
 /** The first entry of each list is the default. */
 export const TRAFFIC_PERIODS = ['day', 'week', 'month', 'custom'] as const
-export const TRAFFIC_GROUPINGS = ['profile', 'group', 'node', 'app', 'domain'] as const
+export const TRAFFIC_GROUPINGS = ['node', 'app', 'domain', 'group', 'profile'] as const
 
 export type TrafficPeriodKind = (typeof TRAFFIC_PERIODS)[number]
 export type TrafficStatsGrouping = (typeof TRAFFIC_GROUPINGS)[number]

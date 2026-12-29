@@ -78,7 +78,10 @@ const HOST_MIN_COL_WIDTH = 180
 /** With only the default columns, a narrow split pane fits without sideways scrolling. */
 const LEAN_NARROW_HOST_WIDTH = 150
 
-/** No optional text or byte column is shown, so the proxy chain can take more room (`.lean-cols`). */
+/** A table this narrow sits beside an open detail panel, which shows the duration instead (`.col-time` in activity.css). */
+const NO_TIME_WIDTH = 460
+
+/** No optional text or byte column is shown, so the node can take more room (`.lean-cols`). */
 export function isLeanConnTable(cols: ConnTableMinWidthInput['visibleCols']): boolean {
   return !(cols.process || cols.rule || cols.endpoints || cols.network || cols.download || cols.upload)
 }
@@ -100,7 +103,7 @@ export function computeConnTableMinWidth({ containerWidth, batchMode, visibleCol
     else if (cw > 656) fixedPx += 150
   }
   if (visibleCols.chain) {
-    if (lean) pct += cw > 656 ? 0.32 : 0.24
+    if (lean) pct += cw > 656 ? 0.28 : 0.24
     else pct += cw > 656 ? 0.19 : 0.26
   }
   if (visibleCols.endpoints) fixedPx += 148
@@ -108,7 +111,7 @@ export function computeConnTableMinWidth({ containerWidth, batchMode, visibleCol
   if (visibleCols.download) fixedPx += 82
   if (visibleCols.upload) fixedPx += 82
   if (visibleCols.speed) fixedPx += 92
-  if (visibleCols.time) fixedPx += cw <= 840 ? 82 : 76
+  if (visibleCols.time && cw > NO_TIME_WIDTH) fixedPx += cw <= 840 ? 82 : 76
   return Math.ceil(fixedPx / (1 - pct))
 }
 </script>
@@ -116,21 +119,20 @@ export function computeConnTableMinWidth({ containerWidth, batchMode, visibleCol
 <script setup lang="ts">
 import { tr } from '../lib/i18n'
 
-import { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, Teleport, Transition, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch, type Ref } from 'vue'
 import ChainPath from '../components/ChainPath.vue'
 import ConnectionSpeed from '../components/ConnectionSpeed.vue'
 import ContextMenu from '../components/ContextMenu.vue'
+import DetailPanel from '../components/DetailPanel.vue'
 import EmptyState from '../components/EmptyState.vue'
 import HighlightText from '../components/HighlightText.vue'
 import HostMark from '../components/HostMark.vue'
 import Icon from '../components/Icon.vue'
-import { ruleTone } from '../lib/ui/visuals'
 import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import type { MenuInfo, MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import PageToolbar from '../components/PageToolbar.vue'
 import Segmented from '../components/Segmented.vue'
-import SelectField from '../components/SelectField.vue'
 import {
   compareText,
   connectionRules,
@@ -144,6 +146,7 @@ import {
   smartDecisionLabel,
 } from '../lib/format'
 import { ruleKindLabel, ruleKindSearchText, rulePayloadLabel } from '../lib/clashKeywords'
+import { buildRulePrefill } from '../lib/visualRules'
 import { useTabMemory } from '../lib/navigation'
 import { useStore, type ConnectionProtocolFilter, type ConnectionRouteFilter } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
@@ -152,6 +155,7 @@ import { overlayDepth, registerLayer } from '../lib/ui/focus'
 import { densityRows } from '../lib/ui/density'
 import { useVirtualList } from '../lib/ui/virtual'
 import {
+  LANDING_GROUP_NAME,
   VISUAL_RULE_TYPES,
   visualRuleSupportsNoResolve,
   type ClosedConnectionRow,
@@ -175,9 +179,10 @@ type ToggleableConnColId = Exclude<ConnColId, 'host'>
 const UNKNOWN_PROCESS_KEY = '__unknown__'
 const CONN_VISIBLE_COLS_KEY = 'billow:conn-visible-cols'
 const CONN_COL_WIDTHS_KEY = 'billow:cols:connections'
+/** The site column names the app below the host, so the app needs no column of its own. */
 const DEFAULT_VISIBLE_COLS: Record<ToggleableConnColId, boolean> = {
-  process: true,
-  rule: true,
+  process: false,
+  rule: false,
   chain: true,
   endpoints: false,
   network: false,
@@ -210,14 +215,14 @@ const TOGGLEABLE_COL_ORDER: readonly ToggleableConnColId[] = [
   'time',
 ]
 const COL_LABELS = computed<Record<ToggleableConnColId, string>>(() => ({
-  process: tr('进程'),
+  process: tr('应用'),
   rule: tr('规则'),
-  chain: tr('代理链'),
+  chain: tr('节点'),
   endpoints: tr('源/目标 IP'),
   network: tr('协议类型'),
   download: tr('下载'),
   upload: tr('上传'),
-  speed: tr('实时速度'),
+  speed: tr('速度'),
   time: tr('时长'),
 }))
 const SORTS: { id: SortKey; label: string }[] = [
@@ -225,13 +230,13 @@ const SORTS: { id: SortKey; label: string }[] = [
   { id: 'speed', get label() { return tr('速度') } },
   { id: 'download', get label() { return tr('下载') } },
   { id: 'upload', get label() { return tr('上传') } },
-  { id: 'host', get label() { return tr('主机') } },
+  { id: 'host', get label() { return tr('网站') } },
 ]
 const CLOSED_SORTS: { id: SortKey; label: string }[] = [
   { id: 'time', get label() { return tr('关闭时间') } },
   { id: 'download', get label() { return tr('下载') } },
   { id: 'upload', get label() { return tr('上传') } },
-  { id: 'host', get label() { return tr('主机') } },
+  { id: 'host', get label() { return tr('网站') } },
 ]
 const AGG_SORTS: { id: AggregateSortKey; label: string }[] = [
   { id: 'total', get label() { return tr('总流量') } },
@@ -249,126 +254,11 @@ const AGG_CLOSED_SORTS: { id: AggregateSortKey; label: string }[] = [
 
 /** Same number as --conn-row-h, which pins the rendered rows. */
 const tableRow = () => densityRows.value.connection
-const CARD_ROW = 92
+const CARD_ROW = 62
 /** Phone rows sit flush in one grouped list (hairline separators, no gap). */
 const CARD_GAP = 0
-const AGG_CARD_ROW = 84
+const AGG_CARD_ROW = 62
 const CONN_FILTERS_OPEN_KEY = 'billow:conn-filters-open'
-
-const ConnectionDetailShell = defineComponent({
-  name: 'ConnectionDetailShell',
-  props: {
-    open: { type: Boolean, required: true },
-    compact: { type: Boolean, default: false },
-    inline: { type: Boolean, default: false },
-    title: { type: String, required: true },
-    canPrev: { type: Boolean, default: false },
-    canNext: { type: Boolean, default: false },
-    positionLabel: { type: String, default: '' },
-  },
-  emits: ['close', 'prev', 'next', 'keydown'],
-  setup(shellProps, { emit, slots }) {
-    const renderAside = (layout: 'split' | 'drawer') =>
-      h(
-        'aside',
-        {
-          class: layout === 'split' ? 'conn-inspector-panel conn-inspector-split' : 'modal conn-inspector-panel',
-          role: 'complementary',
-          'aria-label': shellProps.title,
-          tabindex: '-1',
-          'data-testid': layout === 'split' ? 'connection-inspector' : undefined,
-          'data-inspector-layout': layout,
-          onKeydown: (event: KeyboardEvent) => emit('keydown', event),
-        },
-        [
-          h('header', { class: 'modal-head conn-inspector-head' }, [
-            h('h2', { class: 'conn-inspector-title' }, shellProps.title),
-            h('div', { class: 'conn-inspector-nav' }, [
-              shellProps.positionLabel
-                ? h(
-                    'span',
-                    { class: 'muted small mono conn-inspector-pos', 'data-testid': 'inspector-position' },
-                    shellProps.positionLabel,
-                  )
-                : null,
-              h(
-                'button',
-                {
-                  type: 'button',
-                  class: 'icon-btn sm',
-                  disabled: !shellProps.canPrev,
-                  'aria-label': tr('上一条连接'),
-                  title: tr('上一条连接 (↑)'),
-                  'data-testid': 'inspector-prev',
-                  onClick: () => emit('prev'),
-                },
-                [h(Icon, { name: 'up', size: 14 })],
-              ),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  class: 'icon-btn sm',
-                  disabled: !shellProps.canNext,
-                  'aria-label': tr('下一条连接'),
-                  title: tr('下一条连接 (↓)'),
-                  'data-testid': 'inspector-next',
-                  onClick: () => emit('next'),
-                },
-                [h(Icon, { name: 'down', size: 14 })],
-              ),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  class: 'icon-btn sm',
-                  'aria-label': tr('关闭'),
-                  title: tr('关闭 (Esc)'),
-                  'data-testid': 'inspector-close',
-                  onClick: () => emit('close'),
-                },
-                [h(Icon, { name: 'x', size: 16 })],
-              ),
-            ]),
-          ]),
-          h('div', { class: 'modal-body' }, slots.default ? slots.default() : []),
-          slots.footer ? h('footer', { class: 'modal-foot' }, slots.footer()) : null,
-        ],
-      )
-
-    return () => {
-      if (shellProps.compact) {
-        return h(
-          Modal,
-          {
-            open: shellProps.open,
-            title: shellProps.title,
-            onClose: () => emit('close'),
-          },
-          slots,
-        )
-      }
-      if (shellProps.inline) {
-        return shellProps.open ? renderAside('split') : null
-      }
-      return h(Teleport, { to: 'body' }, [
-        h(Transition, { name: 'conn-inspector-slide', appear: true }, () =>
-          shellProps.open
-            ? h(
-                'div',
-                {
-                  class: 'conn-inspector-layer',
-                  'data-testid': 'connection-inspector',
-                  'data-inspector-layout': 'drawer',
-                },
-                [renderAside('drawer')],
-              )
-            : null,
-        ),
-      ])
-    }
-  },
-})
 
 function readConnFiltersOpen(): boolean {
   try {
@@ -506,16 +396,17 @@ const tableContainerWidth = ref(0)
 let tableWidthObserver: ResizeObserver | null = null
 
 const windowWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1024)
-const splitInspector = computed(() => !props.compact && windowWidth.value >= 1100)
+const workspace = ref<HTMLElement | null>(null)
+const workspaceWidth = ref(0)
+/** Room for the list and the panel side by side; narrower windows show the detail as a dialog. */
+const SPLIT_MIN_WIDTH = 720
+const PANEL_SPACE = 336
+const contentWidth = computed(() => workspaceWidth.value || Math.max(360, windowWidth.value - 284))
+const splitInspector = computed(() => !props.compact && contentWidth.value >= SPLIT_MIN_WIDTH)
 
 const effectiveTableContainerWidth = computed(() => {
   if (tableContainerWidth.value > 0) return tableContainerWidth.value
-  const base = Math.max(360, windowWidth.value - 260)
-  if (splitInspector.value && selecting.value !== null) {
-    const inspectorW = Math.min(420, Math.max(340, Math.round(base * 0.34)))
-    return Math.max(320, base - inspectorW)
-  }
-  return base
+  return contentWidth.value - (splitInspector.value && selecting.value !== null ? PANEL_SPACE : 0)
 })
 
 const connTableStyle = computed(() => {
@@ -572,20 +463,30 @@ const sortKey = ref<SortKey>('time')
 const sortDir = ref<'asc' | 'desc'>('desc')
 const aggSortKey = ref<AggregateSortKey>('total')
 const aggSortDir = ref<'asc' | 'desc'>('desc')
+/** Set when the detail sent the user to the logs, so that coming back opens it again. */
+const reopenKey = ref<string | null>(null)
 useTabMemory('connections', {
-  tab, viewMode, routeFilter, protocolFilter, activeOnly, quickProcess, quickHost, quickNode, quickRule,
+  reopenKey, tab, viewMode, routeFilter, protocolFilter, activeOnly, quickProcess, quickHost, quickNode, quickRule,
   query, sortKey, sortDir, aggSortKey, aggSortDir,
 })
 
 const viewModeOptions = computed<{ id: ViewMode; label: string }[]>(() => [
-  { id: 'details', label: tr('明细') },
-  { id: 'app', label: tr('按应用') },
-  { id: 'domain', label: tr('按域名') },
-  { id: 'node', label: tr('按节点') },
-  { id: 'rule', label: tr('按规则') },
+  { id: 'details', label: tr('不分组') },
+  { id: 'app', label: tr('应用') },
+  { id: 'domain', label: tr('网站') },
+  { id: 'node', label: tr('节点') },
+  { id: 'rule', label: tr('规则') },
 ])
+const groupedByLabel = computed<Record<Exclude<ViewMode, 'details'>, string>>(() => ({
+  app: tr('按应用'),
+  domain: tr('按网站'),
+  node: tr('按节点'),
+  rule: tr('按规则'),
+}))
 
-const viewModeSelectOptions = computed(() => viewModeOptions.value.map(({ id, label }) => ({ value: id, label })))
+/** The activity page keeps search and filters in its header; `null` when this view stands alone. */
+const toolbarHost = inject<Ref<HTMLElement | null> | null>('activityToolbar', null)
+const backActions = inject<Ref<HTMLElement | null> | null>('mobileBackActions', null)
 const columnsAvailable = computed(() => !props.compact && viewMode.value === 'details')
 let releaseColumnsLayer: (() => void) | null = null
 watch(columnsAvailable, (available) => {
@@ -930,14 +831,9 @@ const isFiltered = computed(
   () => Boolean(query.value.trim()) || hasQuickFilter.value,
 )
 
-const mobileSheetFilterCount = computed(
-  () =>
-    quickFilterCount.value +
-    (viewMode.value !== 'details' ? 1 : 0),
-)
-
-const filterBadgeCount = computed(() =>
-  props.compact ? mobileSheetFilterCount.value : quickFilterCount.value,
+/** What differs from the plain list of active connections, wherever it is chosen. */
+const filterBadgeCount = computed(
+  () => quickFilterCount.value + (viewMode.value !== 'details' ? 1 : 0) + (tab.value === 'closed' ? 1 : 0),
 )
 
 interface ActiveFilterChip {
@@ -948,18 +844,13 @@ interface ActiveFilterChip {
 
 const activeFilterChips = computed<ActiveFilterChip[]>(() => {
   const chips: ActiveFilterChip[] = []
-  if (props.compact && viewMode.value !== 'details') {
-    const label =
-      viewMode.value === 'app'
-        ? tr('按应用')
-        : viewMode.value === 'domain'
-          ? tr('按域名')
-          : viewMode.value === 'node'
-            ? tr('按节点')
-            : tr('按规则')
+  if (tab.value === 'closed') {
+    chips.push({ id: 'scope', label: tr('已关闭 {0}', { 0: '' }).trim(), clear: () => setTab('active') })
+  }
+  if (viewMode.value !== 'details') {
     chips.push({
       id: 'view-mode',
-      label,
+      label: groupedByLabel.value[viewMode.value],
       clear: () => {
         viewMode.value = 'details'
       },
@@ -1095,7 +986,8 @@ const sortedRows = computed(() => {
       if (tab.value === 'closed') {
         list.sort((a, b) => dir * ((b.closed_at_ms ?? 0) - (a.closed_at_ms ?? 0)))
       } else {
-        list.sort((a, b) => dir * (Date.parse(b.start || '0') - Date.parse(a.start || '0')))
+        const started = new Map(list.map((row) => [row, Date.parse(row.start || '0')]))
+        list.sort((a, b) => dir * (started.get(b)! - started.get(a)!))
       }
   }
   return list
@@ -1295,8 +1187,8 @@ function selectAggregate(item: AggregatedConnectionRow) {
 }
 
 const aggColumnHeader = computed(() => {
-  if (viewMode.value === 'app') return tr('进程')
-  if (viewMode.value === 'domain') return tr('域名')
+  if (viewMode.value === 'app') return tr('应用')
+  if (viewMode.value === 'domain') return tr('网站')
   if (viewMode.value === 'node') return tr('节点 / 出站')
   return tr('规则')
 })
@@ -1471,6 +1363,8 @@ function applyDiagnosticTarget() {
   const target = store.diagnosticTarget.value
   if (!target || target.kind !== 'connection-search') return
   store.diagnosticTarget.value = null
+  // The search is about what is going on now, wherever the list was left.
+  setTab('active')
   viewMode.value = 'details'
   query.value = target.query
   routeFilter.value = 'all'
@@ -1485,7 +1379,13 @@ function applyDiagnosticTarget() {
 async function restoreReturnContext() {
   const saved = store.connectionReturn.value
   if (!saved) {
-    applyDiagnosticTarget()
+    const reopen = reopenKey.value
+    reopenKey.value = null
+    if (store.diagnosticTarget.value) applyDiagnosticTarget()
+    else if (reopen && snap.value.connected) {
+      const row = sourceRows.value.find((item) => idOf(item) === reopen) ?? closedRows.value.find((item) => idOf(item) === reopen)
+      if (row) openDetail(row)
+    }
     table.measure(tableScroll.value)
     cards.measure(cardScroll.value)
     return
@@ -1624,28 +1524,20 @@ function onInspectorGlobalKeydown(event: KeyboardEvent) {
   stepSelection(event.key === 'ArrowDown' ? 1 : -1)
 }
 
+/** Escape and the system back gesture leave the panel before the page. The dialog on narrow windows registers itself. */
+const panelOpen = computed(() => splitInspector.value && selecting.value !== null)
 function syncInspectorLayer() {
-  const active = !props.compact && selecting.value !== null
-  if (active && !releaseInspectorLayer) {
+  if (panelOpen.value && !releaseInspectorLayer) {
     releaseInspectorLayer = registerLayer(() => closeDetail())
     document.addEventListener('keydown', onInspectorGlobalKeydown)
-    if (!coarsePointer()) {
-      void nextTick(() => {
-        if (props.compact || selecting.value === null) return
-        const panel = document.querySelector<HTMLElement>('.conn-inspector-panel')
-        if (panel && !panel.contains(document.activeElement)) {
-          panel.focus({ preventScroll: true })
-        }
-      })
-    }
-  } else if (!active && releaseInspectorLayer) {
+  } else if (!panelOpen.value && releaseInspectorLayer) {
     releaseInspectorLayer()
     releaseInspectorLayer = null
     document.removeEventListener('keydown', onInspectorGlobalKeydown)
   }
 }
 
-watch([() => props.compact, selecting], syncInspectorLayer, { flush: 'post' })
+watch(panelOpen, syncInspectorLayer, { flush: 'post' })
 
 onMounted(() => {
   window.addEventListener('resize', onWindowResize)
@@ -1676,6 +1568,8 @@ onBeforeUnmount(() => {
   cardObserver = null
   tableWidthObserver?.disconnect()
   tableWidthObserver = null
+  workspaceObserver?.disconnect()
+  workspaceObserver = null
   cardElByKey.clear()
   if (releaseInspectorLayer) {
     releaseInspectorLayer()
@@ -1712,6 +1606,18 @@ watch(tableScroll, (el) => {
   }
   table.measure(el)
 })
+let workspaceObserver: ResizeObserver | null = null
+watch(workspace, (el) => {
+  workspaceObserver?.disconnect()
+  workspaceObserver = null
+  if (!el) return
+  workspaceWidth.value = Math.round(el.clientWidth)
+  if (typeof ResizeObserver === 'undefined') return
+  workspaceObserver = new ResizeObserver(() => {
+    workspaceWidth.value = Math.round(el.clientWidth)
+  })
+  workspaceObserver.observe(el)
+}, { flush: 'post' })
 watch(cardScroll, (el) => cards.measure(el))
 watch(aggTableScroll, (el) => {
   if (!el) {
@@ -1764,8 +1670,8 @@ const hiddenRows = computed(() =>
 )
 
 const tabOptions = computed<{ id: ConnTab; label: string }[]>(() => [
-  { id: 'active', label: tr('活动 {0}', { 0: '' }).trim() },
-  { id: 'closed', label: tr('已关闭 {0}', { 0: props.compact ? '' : closedRows.value.length || '' }).trim() },
+  { id: 'active', label: tr('进行中') },
+  { id: 'closed', label: tr('已关闭 {0}', { 0: closedRows.value.length || '' }).trim() },
 ])
 
 const scopeTotal = computed(() => tab.value === 'active' ? displayTotal.value : closedRows.value.length)
@@ -1778,6 +1684,10 @@ const menuInfo = computed<MenuInfo[]>(() => {
   }]
   if (tab.value === 'active') {
     info.push(
+      {
+        id: 'speed',
+        text: `${tr('当前速度')} ↓ ${formatSpeed(displayDownSpeed.value)} ↑ ${formatSpeed(displayUpSpeed.value)}`,
+      },
       { id: 'download', text: `${tr('本次累计下载')} ${formatBytes(displayDown.value)}` },
       { id: 'upload', text: `${tr('本次累计上传')} ${formatBytes(displayUp.value)}` },
     )
@@ -1837,6 +1747,8 @@ const ctxMenu = ref<{
   row?: ConnectionRow & { closed_at_ms?: number }
   agg?: AggregatedConnectionRow
   trigger?: HTMLElement | null
+  /** Opened from the detail panel, which the way back has to restore. */
+  fromDetail?: boolean
 } | null>(null)
 
 // A dropped session or a restarted kernel invalidates the frozen rows and the open detail (R31).
@@ -1931,10 +1843,6 @@ const selectedIndex = computed(() => {
 
 const inspectorCanPrev = computed(() => selectedIndex.value > 0)
 const inspectorCanNext = computed(() => selectedIndex.value >= 0 && selectedIndex.value < rows.value.length - 1)
-const inspectorPositionLabel = computed(() =>
-  selectedIndex.value >= 0 && rows.value.length > 0 ? `${selectedIndex.value + 1} / ${rows.value.length}` : '',
-)
-
 function stepSelection(delta: -1 | 1) {
   const list = rows.value
   if (!list.length) return
@@ -1944,7 +1852,10 @@ function stepSelection(delta: -1 | 1) {
   if (nextIndex === current && current >= 0) return
   const target = list[nextIndex]
   if (!target) return
+  const fromRow = document.activeElement?.closest('[data-connection-id]')
   openDetail(target)
+  // The arrows started on a row: the focus moves along with the selection.
+  if (fromRow) void nextTick(() => rowElement(idOf(target))?.focus({ preventScroll: true }))
   const scroller = tableScroll.value
   if (scroller && !props.compact) {
     const rowTop = nextIndex * tableRow()
@@ -1957,15 +1868,6 @@ function stepSelection(delta: -1 | 1) {
       scroller.scrollTop = Math.max(0, rowBottom - vp)
       table.measure(scroller)
     }
-  }
-}
-
-function onInspectorKeydown(event: KeyboardEvent) {
-  if (event.defaultPrevented || event.isComposing || overlayDepth() > 0) return
-  if (event.key === 'Escape') {
-    event.preventDefault()
-    event.stopPropagation()
-    closeDetail()
   }
 }
 
@@ -2037,6 +1939,36 @@ const detailStats = computed<DetailStat[]>(() => {
   ]
 })
 
+/** "2 分，已下载 86 MB" below the host. */
+const detailSubtitle = computed(() => {
+  const [down, , lasted] = detailStats.value
+  return down && lasted ? tr('{0}，已下载 {1}', { 0: lasted.value, 1: down.value }) : ''
+})
+
+/** The matched rule as a sentence; types without a common reading keep the config spelling. */
+function ruleSentence(row: ConnectionRow): string {
+  if (!row.rule) return tr('内核没有提供规则信息')
+  const value = { 0: payloadOf(row) }
+  switch (kindOf(row)) {
+    case 'DOMAIN': return tr('域名是 {0}', value)
+    case 'DOMAIN-SUFFIX': return tr('域名属于 {0}', value)
+    case 'DOMAIN-KEYWORD': return tr('域名包含 {0}', value)
+    case 'DOMAIN-WILDCARD':
+    case 'DOMAIN-REGEX': return tr('域名符合 {0}', value)
+    case 'GEOSITE': return tr('网站分类 {0}', value)
+    case 'GEOIP': return tr('目标地区 {0}', value)
+    case 'IP-CIDR':
+    case 'IP-CIDR6': return tr('目标 IP 属于 {0}', value)
+    case 'SRC-IP-CIDR': return tr('来源 IP 属于 {0}', value)
+    case 'PROCESS-NAME':
+    case 'PROCESS-PATH': return tr('应用是 {0}', value)
+    case 'DST-PORT': return tr('目标端口 {0}', value)
+    case 'RULE-SET': return tr('规则集 {0}', value)
+    case 'MATCH': return tr('其他规则都没命中，使用兜底规则')
+    default: return ruleText(row)
+  }
+}
+
 interface DetailEntry {
   label: string
   value: string
@@ -2045,23 +1977,23 @@ interface DetailEntry {
   badge?: string
 }
 
+/** Everything the three answers above leave out. */
 const detail = computed<DetailEntry[]>(() => {
   const row = detailSource.value
   if (!row) return []
+  const app = processBasename(row.process)
   const entries: DetailEntry[] = [
-    { get label() { return tr('主机') }, value: row.host, copyValue: row.host, copyToast: tr('已复制主机') },
     {
-      get label() { return tr('目标地址') },
+      label: tr('目标地址'),
       value: row.destination,
       copyValue: row.destination,
       copyToast: tr('已复制目标地址'),
       badge: detailIsFakeIp.value ? 'Fake-IP' : undefined,
     },
-    { get label() { return tr('来源') }, value: row.source, copyValue: row.source, copyToast: tr('已复制来源地址') },
-    { get label() { return tr('网络') }, value: `${row.network.toUpperCase() || 'TCP'}${row.conn_type ? ` · ${row.conn_type}` : ''}` },
-    { get label() { return tr('进程') }, value: row.process || tr('此连接未提供进程信息'), copyValue: row.process || undefined, copyToast: tr('已复制进程名') },
-    { get label() { return tr('规则') }, value: row.rule ? ruleText(row) : '' },
-    { get label() { return tr('代理链') }, value: hopsOf(row).join(' → ') },
+    { label: tr('来源'), value: row.source, copyValue: row.source, copyToast: tr('已复制来源地址') },
+    { label: tr('网络'), value: `${row.network.toUpperCase() || 'TCP'}${row.conn_type ? ` · ${row.conn_type}` : ''}` },
+    { label: tr('进程'), value: app === row.process ? '' : row.process, copyValue: row.process, copyToast: tr('已复制进程名') },
+    { label: tr('规则'), value: row.rule ? ruleText(row) : '' },
   ]
   if (row.smartDecision) {
     const { reason, phase, group, member } = row.smartDecision
@@ -2074,6 +2006,33 @@ const detail = computed<DetailEntry[]>(() => {
   return entries.filter((item) => Boolean(item.value))
 })
 
+/** Same starting point as the rule matcher: the site, else the address, else the app. */
+function openNewRule(row: ConnectionRow, fromDetail = false) {
+  const ip = extractEndpointIp(row.destination)?.ip ?? extractEndpointIp(row.host)?.ip ?? null
+  const group = store.nodeCatalog.value.find(
+    (item) => item.kind === 'manual' && !item.hidden && item.name !== 'GLOBAL' && item.name !== LANDING_GROUP_NAME,
+  )
+  const prefill = buildRulePrefill(
+    {
+      host: dnsDomainOf(row),
+      ip: ip && !isFakeIp(ip) ? ip : null,
+      process: processBasename(row.process),
+      policy: exitNodeOf(row),
+    },
+    group?.name ?? null,
+  )
+  saveReturnContext('rules', fromDetail)
+  if (fromDetail) closeDetail(false)
+  store.openRulesAction('custom', { prefill })
+}
+
+const logTermOf = (row: ConnectionRow) => dnsDomainOf(row) ?? extractEndpointIp(row.destination)?.ip ?? row.host.trim()
+
+function openConnectionLogs(row: ConnectionRow, fromDetail = false) {
+  reopenKey.value = fromDetail ? idOf(row) : null
+  store.openLogSearch(logTermOf(row))
+}
+
 function openDetail(row: ConnectionRow & { closed_at_ms?: number }) {
   const isClosed = Boolean(row.closed_at_ms) || tab.value === 'closed'
   detailFromClosed.value = isClosed
@@ -2085,22 +2044,34 @@ function openDetail(row: ConnectionRow & { closed_at_ms?: number }) {
   }
 }
 
+const rowElement = (key: string) => document.querySelector<HTMLElement>(`[data-connection-id="${CSS.escape(key)}"]`)
+/** Outlives the selection, so the panel can hand the focus back after it has closed. */
+let lastDetailKey: string | null = null
+
+/** Where the focus goes when the row the panel was opened from is gone or scrolled away. */
+function detailReturnFocus(): HTMLElement | null {
+  if (coarsePointer()) return null
+  return (
+    (lastDetailKey ? rowElement(lastDetailKey) : null) ??
+    document.querySelector<HTMLElement>('[data-testid="connection-search"]') ??
+    document.querySelector<HTMLElement>('[data-testid="pause-connections"]')
+  )
+}
+
 function closeDetail(restoreFocus = true) {
   const closedKey = selecting.value
+  lastDetailKey = closedKey
+  // The last row stays readable while the sheet slides away.
   selecting.value = null
-  selectedLast.value = null
   detailFromClosed.value = false
-  if (restoreFocus && closedKey && !coarsePointer()) {
-    void nextTick(() => {
-      const active = document.activeElement
-      if (active && active !== document.body && !active.closest('.conn-inspector-panel')) return
-      const target =
-        document.querySelector<HTMLElement>(`[data-connection-id="${CSS.escape(closedKey)}"]`) ??
-        document.querySelector<HTMLElement>('[data-testid="connection-search"]') ??
-        document.querySelector<HTMLElement>('[data-testid="pause-connections"]')
-      target?.focus({ preventScroll: true })
-    })
-  }
+  if (!restoreFocus || !closedKey || coarsePointer()) return
+  // The panel returns to the row it was opened from; after stepping through the list that is another one.
+  void nextTick().then(() => nextTick()).then(() => {
+    const active = document.activeElement
+    const row = active?.closest('[data-connection-id]')
+    if (active && active !== document.body && (!row || row.getAttribute('data-connection-id') === closedKey)) return
+    detailReturnFocus()?.focus({ preventScroll: true })
+  })
 }
 
 async function copySummary() {
@@ -2386,7 +2357,21 @@ function resetFilters() {
   quickHost.value = null
   quickNode.value = null
   quickRule.value = null
-  if (props.compact) viewMode.value = 'details'
+}
+
+/** Back to the plain list of active connections. */
+function resetList() {
+  resetFilters()
+  setTab('active')
+  viewMode.value = 'details'
+}
+
+/** A row can match by a rule that the list does not show; phones then name it. */
+function matchedByRule(row: ConnectionRow): boolean {
+  const clauses = queryClauses.value
+  if (!row.rule || !clauses.length) return false
+  const shown = `${row.host} ${row.destination} ${row.source} ${row.process} ${hopsOf(row).join(' ')} ${row.network} ${row.conn_type}`
+  return !matchesConnectionQuery(shown, clauses)
 }
 
 function filterBy(value: string) {
@@ -2405,30 +2390,16 @@ function openHeadMenu(event: MouseEvent) {
   }
 }
 
-function buildQuickRuleMenuItems(canAdd: boolean): MenuItem[] {
+function quickRuleItems(canAdd: boolean): MenuItem[] {
   if (!canAdd) return []
   const items: MenuItem[] = [
-    {
-      id: 'quick-rule-direct',
-      label: `${tr('一键添加规则')} · DIRECT`,
-      icon: 'route',
-      divider: true,
-      testId: 'quick-rule-direct',
-    },
-    {
-      id: 'quick-rule-reject',
-      label: `${tr('一键添加规则')} · REJECT`,
-      icon: 'shield',
-      testId: 'quick-rule-reject',
-    },
+    { id: 'quick-rule-direct', label: 'DIRECT', icon: 'route', testId: 'quick-rule-direct' },
+    { id: 'quick-rule-reject', label: 'REJECT', icon: 'shield', testId: 'quick-rule-reject' },
   ]
   if (manualGroupNames.value.length > 0) {
     items.push({
       id: 'quick-rule-proxy',
-      label:
-        manualGroupNames.value.length === 1
-          ? `${tr('一键添加规则')} · ${manualGroupNames.value[0]}`
-          : `${tr('一键添加规则')} · ${tr('走代理组')}`,
+      label: manualGroupNames.value.length === 1 ? manualGroupNames.value[0]! : tr('走代理组'),
       icon: 'globe',
       testId: 'quick-rule-proxy',
     })
@@ -2440,58 +2411,73 @@ function buildRowActions(row: ConnectionRow & { closed_at_ms?: number }): MenuIt
   const entry = entryGroupOf(row)
   const rset = ruleSetOf(row)
   const directRule = connectionRules(row, 'DIRECT')[0]
-  const canQuickRule = Boolean(ruleCandidateForRow(row, 'DIRECT'))
   const dnsDomain = dnsDomainOf(row)
-  const items: MenuItem[] = [
-    { id: 'detail', get label() { return tr('查看连接详情') }, icon: 'info' },
-    { id: 'copy-host', get label() { return tr('复制目标主机') }, icon: 'copy' },
-  ]
-  if (row.host) items.push({ id: 'filter-host', get label() { return tr('筛选此主机') }, icon: 'filter' })
+  const hasTarget = Boolean(row.host || row.destination)
+  const items: MenuItem[] = [{ id: 'detail', label: tr('查看连接详情'), icon: 'info' }]
+  if (hasTarget || row.process) items.push({ id: 'new-rule', label: tr('新建规则'), icon: 'plus' })
+  if (hasTarget) items.push({ id: 'match-rule', label: tr('查看规则'), icon: 'route' })
+  if (hasTarget) items.push({ id: 'find-logs', label: tr('查找日志'), icon: 'terminal' })
+  items.push({ id: 'copy-host', label: tr('复制目标主机'), icon: 'copy' })
+  if (row.host) items.push({ id: 'filter-host', label: tr('筛选此主机'), icon: 'filter', divider: true })
   if (row.process) {
     items.push({
       id: 'filter-process',
       label: tr('筛选进程「{0}」', { 0: processBasename(row.process) }),
       icon: 'filter',
+      divider: !row.host,
     })
   }
-  if (row.host || row.destination) {
-    items.push({ id: 'match-rule', get label() { return tr('前往规则页匹配核验') }, icon: 'route' })
-  }
-  if (dnsDomain) {
-    items.push({ id: 'dns-query', label: tr('DNS 查询「{0}」', { 0: dnsDomain }), icon: 'locate' })
-  }
-  items.push({ id: 'traffic-stats', get label() { return tr('查看流量统计') }, icon: 'activity' })
+  if (dnsDomain) items.push({ id: 'dns-query', label: tr('DNS 查询'), icon: 'locate' })
   if (entry) items.push({ id: 'open-group', label: tr('前往「{0}」', { 0: entry }), icon: 'globe' })
   if (rset) items.push({ id: 'open-ruleset', label: tr('查看规则集「{0}」', { 0: rset }), icon: 'database' })
-  items.push(...buildQuickRuleMenuItems(canQuickRule))
+  items.push({ id: 'traffic-stats', label: tr('查看流量统计'), icon: 'activity' })
+  const quick = quickRuleItems(Boolean(ruleCandidateForRow(row, 'DIRECT')))
   if (directRule) {
-    items.push({ id: 'copy-direct', label: tr('复制直连规则 ({0})', { 0: directRule.label }), icon: 'route' })
-    if (snap.value.active_id) {
-      items.push({ id: 'write-direct', get label() { return tr('添加直连覆写') }, icon: 'layers' })
-    }
+    quick.push({ id: 'copy-direct', label: tr('复制直连规则 ({0})', { 0: directRule.label }), icon: 'copy' })
+    if (snap.value.active_id) quick.push({ id: 'write-direct', label: tr('添加直连覆写'), icon: 'layers' })
   }
+  if (quick.length) items.push({ id: 'quick-rules', label: tr('一键添加规则'), icon: 'sparkles', children: quick })
   if (tab.value === 'active' && !row.closed_at_ms) {
-    items.push({ id: 'close', get label() { return tr('断开此连接') }, icon: 'x', danger: true })
+    items.push({ id: 'close', label: tr('断开此连接'), icon: 'x', danger: true, divider: true })
   }
   return items
 }
 
-function buildAggActions(item: AggregatedConnectionRow): MenuItem[] {
-  const canQuickRule = Boolean(ruleCandidateForAgg(item, 'DIRECT'))
-  const items: MenuItem[] = [
-    { id: 'agg-detail', get label() { return tr('查看明细') }, icon: 'list' },
+/** The panel already offers these as buttons and links. */
+const IN_PANEL = new Set(['detail', 'new-rule', 'match-rule', 'find-logs', 'dns-query', 'open-group', 'open-ruleset', 'close'])
+function buildDetailActions(row: ConnectionRow & { closed_at_ms?: number }): MenuItem[] {
+  const items = buildRowActions(row).filter((item) => !IN_PANEL.has(item.id))
+  return [
+    { id: 'copy-summary', label: tr('复制摘要'), icon: 'copy' },
+    ...items,
+    { id: 'previous', label: tr('上一条连接'), icon: 'up', badge: props.compact ? undefined : '↑', divider: true, disabled: !inspectorCanPrev.value, reason: '', testId: 'inspector-prev' },
+    { id: 'next', label: tr('下一条连接'), icon: 'down', badge: props.compact ? undefined : '↓', disabled: !inspectorCanNext.value, reason: '', testId: 'inspector-next' },
   ]
+}
+
+function openDetailMenu(event: MouseEvent) {
+  const row = detailSource.value
+  const trigger = event.currentTarget as HTMLElement | null
+  if (!row || !trigger) return
+  const rect = trigger.getBoundingClientRect()
+  ctxMenu.value = { x: rect.right, y: rect.bottom + 4, items: buildDetailActions(row), row, trigger, fromDetail: true }
+}
+
+function buildAggActions(item: AggregatedConnectionRow): MenuItem[] {
+  const quick = quickRuleItems(Boolean(ruleCandidateForAgg(item, 'DIRECT')))
+  const items: MenuItem[] = [{ id: 'agg-detail', label: tr('查看明细'), icon: 'list' }]
   if (viewMode.value === 'domain' && item.hasHost && isDomainHost(item.label)) {
-    items.push({ id: 'agg-dns', label: tr('DNS 查询「{0}」', { 0: item.label }), icon: 'locate' })
+    items.push({ id: 'agg-dns', label: tr('DNS 查询'), icon: 'locate' })
   }
-  items.push(...buildQuickRuleMenuItems(canQuickRule))
-  items.push({ id: 'traffic-stats', get label() { return tr('查看流量统计') }, icon: 'activity', divider: canQuickRule })
+  items.push({ id: 'traffic-stats', label: tr('查看流量统计'), icon: 'activity' })
+  if (quick.length) items.push({ id: 'quick-rules', label: tr('一键添加规则'), icon: 'sparkles', children: quick })
   if (tab.value === 'active' && item.rowIds.length) {
     items.push({
       id: 'agg-close',
       label: tr('断开该组 {0} 条连接', { 0: item.rowIds.length }),
       icon: 'x',
       danger: true,
+      divider: true,
     })
   }
   return items
@@ -2538,6 +2524,7 @@ function closeContextMenu(restoreFocus = true) {
 function onContextSelect(item: MenuItem) {
   const row = ctxMenu.value?.row
   const agg = ctxMenu.value?.agg
+  const fromDetail = Boolean(ctxMenu.value?.fromDetail)
   ctxMenu.value = null
   if (item.id === 'reset-cols') {
     connCols.resetAll()
@@ -2561,10 +2548,15 @@ function onContextSelect(item: MenuItem) {
   if (!row) return
   const directRule = connectionRules(row, 'DIRECT')[0]
   if (item.id === 'detail') openDetail(row)
+  else if (item.id === 'new-rule') openNewRule(row)
+  else if (item.id === 'find-logs') openConnectionLogs(row)
+  else if (item.id === 'copy-summary') void copySummary()
+  else if (item.id === 'previous') stepSelection(-1)
+  else if (item.id === 'next') stepSelection(1)
   else if (item.id === 'copy-host') void store.copyText(row.host || row.destination, tr('已复制目标主机'))
   else if (item.id === 'filter-host') filterBy(row.host)
   else if (item.id === 'filter-process') filterBy(row.process)
-  else if (item.id === 'match-rule') openConnectionRuleMatch(row, false)
+  else if (item.id === 'match-rule') openConnectionRuleMatch(row, fromDetail)
   else if (item.id === 'dns-query') store.openDnsQuery(dnsDomainOf(row) ?? undefined)
   else if (item.id === 'open-group') {
     const entry = entryGroupOf(row)
@@ -2875,144 +2867,127 @@ function onMore(item: MenuItem) {
 
 <template>
   <div class="page connections">
-    <PageToolbar
-      v-model="query"
-      :hide-search="!showToolbar"
-      class="conn-toolbar"
-      :class="{ 'is-compact': compact }"
-      data-testid="connection-toolbar"
-      :placeholder="tr('搜索（-排除 /正则/）')"
-      :search-label="tr('按主机、进程、规则或节点筛选')"
-      :count="searchCount"
-      menu-in-back-bar
-      :menu-items="snap.connected ? moreItems : []"
-      :menu-info="menuInfo"
-      :menu-label="tr('更多操作')"
-      search-test-id="connection-search"
-      @select="onMore"
-    >
-      <template #heading>
-        <LargeTitleHeader v-if="!embedded" :title="tr('连接')" />
-        <template v-if="showToolbar && !compact">
-          <div class="conn-scope" role="group" :aria-label="tr('连接范围')" aria-describedby="connection-summary" data-testid="connection-scope">
-            <Segmented
-              :model-value="tab"
-              :options="tabOptions"
-              size="sm"
-              :label="tr('连接范围')"
-              data-testid="connection-tab"
-              @update:model-value="setTab"
-            />
-          </div>
-          <SelectField
-            v-model="viewMode"
-            class="conn-view-select"
-            :class="{ filtered: viewMode !== 'details' }"
-            :options="viewModeSelectOptions"
-            size="sm"
-            :label="tr('查看方式')"
-            data-testid="connection-view-mode"
-          />
+    <Teleport :to="toolbarHost ?? 'body'" :disabled="!toolbarHost">
+      <PageToolbar
+        v-model="query"
+        :hide-search="!showToolbar"
+        class="conn-toolbar"
+        :class="{ 'is-compact': compact }"
+        data-testid="connection-toolbar"
+        :placeholder="tr('搜索网站或应用')"
+        :search-label="tr('搜索网站、应用、规则或节点。-词 表示排除，/正则/ 按正则匹配')"
+        :count="searchCount"
+        menu-in-back-bar
+        :menu-items="snap.connected ? moreItems : []"
+        :menu-info="menuInfo"
+        :menu-label="tr('更多操作')"
+        search-test-id="connection-search"
+        @select="onMore"
+      >
+        <template v-if="!embedded" #heading>
+          <LargeTitleHeader :title="tr('连接')" />
         </template>
-      </template>
-      <template #headerActions>
-        <button
-          v-if="snap.connected && tab === 'active' && showToolbar"
-          type="button"
-          class="btn ghost sm mobile-back-pause"
-          :aria-label="paused ? tr('继续') : tr('暂停')"
-          :title="paused ? tr('继续') : tr('暂停')"
-          :class="{ active: paused }"
-          :aria-pressed="paused"
-          data-testid="pause-connections"
-          @click="togglePause"
-        >
-          <Icon :name="paused ? 'play' : 'pause'" :size="compact ? 16 : 14" />
-          <span>{{ paused ? tr('继续') : tr('暂停') }}</span>
-        </button>
-      </template>
-      <template #actions>
-        <SelectField
-          v-if="showToolbar && compact"
-          :model-value="tab"
-          :options="tabOptions.map(({ id, label }) => ({ value: id, label }))"
-          sheet
-          size="sm"
-          class="conn-tab-select"
-          :class="{ filtered: tab === 'closed' }"
-          :label="tr('连接范围')"
-          aria-describedby="connection-summary"
-          data-testid="connection-tab"
-          @update:model-value="setTab($event as ConnTab)"
-        />
-        <button
-          v-if="showToolbar"
-          type="button"
-          class="btn ghost sm tool-btn filter-drawer-toggle conn-filter-toggle"
-          :class="{ active: filtersOpen || filterBadgeCount > 0 }"
-          :aria-expanded="filtersOpen"
-          :aria-pressed="filtersOpen"
-          aria-controls="conn-filter-drawer"
-          :aria-label="filtersOpen ? tr('收起快捷筛选') : tr('展开快捷筛选')"
-          :title="filtersOpen ? tr('收起快捷筛选') : tr('展开快捷筛选')"
-          data-testid="toggle-conn-filters"
-          @click="toggleFiltersDrawer"
-        >
-          <Icon name="filter" :size="14" />
-          <span class="filter-toggle-label">{{ tr('筛选') }}</span>
-          <span v-if="filterBadgeCount" class="proxy-quick-count mono" data-testid="conn-quick-filter-badge">{{ filterBadgeCount }}</span>
-        </button>
-        <div
-          v-if="columnsMenuOpen && columnsAvailable"
-          ref="columnsPopover"
-          class="conn-columns-popover"
-          role="dialog"
-          :aria-label="tr('显示列')"
-          data-testid="conn-columns-popover"
-          @keydown.esc.stop.prevent="closeColumns(true)"
-          @focusout="onColumnsOutside"
-        >
-          <div class="conn-columns-head">
-            <strong class="small">{{ tr('显示列') }}</strong>
+        <template #actions>
+          <button
+            v-if="showToolbar"
+            type="button"
+            class="btn ghost sm conn-filter-toggle"
+            :class="{ active: filterBadgeCount > 0 }"
+            :aria-expanded="filtersOpen"
+            aria-controls="conn-filter-drawer"
+            :aria-label="filtersOpen ? tr('收起快捷筛选') : tr('展开快捷筛选')"
+            data-testid="toggle-conn-filters"
+            @click="toggleFiltersDrawer"
+          >
+            <span>{{ tr('筛选') }}</span>
+            <span v-if="filterBadgeCount" class="activity-badge" data-testid="conn-quick-filter-badge">{{ filterBadgeCount }}</span>
+          </button>
+          <Teleport :to="backActions ?? 'body'" :disabled="!backActions">
             <button
-              v-if="hasCustomVisibleCols"
+              v-if="snap.connected && tab === 'active' && showToolbar"
               type="button"
-              class="link-btn small"
-              data-testid="conn-cols-reset-visible"
-              @click="resetVisibleCols"
-            >{{ tr('恢复默认') }}</button>
+              class="btn ghost sm"
+              :class="{ active: paused, 'mobile-back-pause': compact }"
+              :aria-pressed="paused"
+              data-testid="pause-connections"
+              @click="togglePause"
+            >
+              <Icon v-if="compact" :name="paused ? 'play' : 'pause'" :size="16" />
+              <span>{{ paused ? tr('继续') : tr('暂停') }}</span>
+            </button>
+          </Teleport>
+          <div
+            v-if="columnsMenuOpen && columnsAvailable"
+            ref="columnsPopover"
+            class="conn-columns-popover"
+            role="dialog"
+            :aria-label="tr('显示列')"
+            data-testid="conn-columns-popover"
+            @keydown.esc.stop.prevent="closeColumns(true)"
+            @focusout="onColumnsOutside"
+          >
+            <div class="conn-columns-head">
+              <strong>{{ tr('显示列') }}</strong>
+              <button
+                v-if="hasCustomVisibleCols"
+                type="button"
+                class="link-btn small"
+                data-testid="conn-cols-reset-visible"
+                @click="resetVisibleCols"
+              >{{ tr('恢复默认') }}</button>
+            </div>
+            <label v-for="colId in TOGGLEABLE_COL_ORDER" :key="colId" class="conn-col-option">
+              <input
+                type="checkbox"
+                :checked="visibleCols[colId]"
+                :data-testid="`conn-col-toggle-${colId}`"
+                @change="toggleColVisible(colId)"
+              />
+              <span>{{ COL_LABELS[colId] }}</span>
+            </label>
           </div>
-          <label v-for="colId in TOGGLEABLE_COL_ORDER" :key="colId" class="conn-col-option">
-            <input
-              type="checkbox"
-              :checked="visibleCols[colId]"
-              :data-testid="`conn-col-toggle-${colId}`"
-              @change="toggleColVisible(colId)"
-            />
-            <span>{{ COL_LABELS[colId] }}</span>
-          </label>
-        </div>
-      </template>
-    </PageToolbar>
+        </template>
+      </PageToolbar>
+    </Teleport>
 
+    <!-- Only what differs from the plain live list; the header stays the same either way. -->
     <div
-      v-if="(snap.connected && showToolbar) || snap.smart_events.length"
-      class="conn-session-summary muted"
+      v-if="(showToolbar && activeFilterChips.length) || (snap.connected && tab === 'active' && paused) || snap.smart_events.length"
+      class="conn-state"
       data-testid="conn-session-summary"
     >
-      <template v-if="snap.connected && showToolbar">
-        <span class="conn-stat" data-testid="conn-session-count">
-          <Icon :name="tab === 'active' ? 'activity' : 'clock'" :size="14" />
-          {{ tab === 'active' ? tr('{0} 活跃', { 0: displayTotal }) : tr('{0} 已关闭', { 0: closedRows.length }) }}
-        </span>
-        <span v-if="tab === 'active' && paused" class="conn-paused" role="status" data-testid="connections-paused-bar">
-          {{ tr('列表已暂停于') }} {{ formatClock(pausedAt ?? 0) }}
-          <template v-if="newCount">{{ tr('· 已缓存') }} <span data-testid="new-connections">{{ newCount }} {{ tr('条新连接') }}</span></template>
-        </span>
-        <span v-else-if="tab === 'active'" data-testid="conn-session-speed">
-          <span class="down">↓ {{ formatSpeed(displayDownSpeed) }}</span>&ensp;<span class="up">↑ {{ formatSpeed(displayUpSpeed) }}</span>
-        </span>
-      </template>
+      <span v-if="snap.connected && tab === 'active' && paused" class="conn-paused" role="status" data-testid="connections-paused-bar">
+        {{ tr('列表已暂停于') }} {{ formatClock(pausedAt ?? 0) }}
+        <template v-if="newCount">{{ tr('· 已缓存') }} <span data-testid="new-connections">{{ newCount }} {{ tr('条新连接') }}</span></template>
+      </span>
+      <div
+        v-if="showToolbar && activeFilterChips.length"
+        class="conn-active-chips"
+        role="region"
+        :aria-label="tr('筛选')"
+        data-testid="conn-active-chips"
+      >
+        <button
+          v-for="chip in activeFilterChips"
+          :key="chip.id"
+          type="button"
+          class="chip-btn conn-active-chip"
+          :data-testid="`conn-active-chip-${chip.id}`"
+          @click="chip.clear()"
+        >
+          <span class="conn-quick-label">{{ chip.label }}</span>
+          <Icon name="x" :size="12" />
+        </button>
+        <button
+          v-if="compact || !filtersOpen"
+          type="button"
+          class="link-btn conn-active-reset"
+          data-testid="reset-connection-toolbar"
+          @click="resetList"
+        >
+          {{ tr('重置') }}
+        </button>
+      </div>
       <details v-if="snap.smart_events.length" class="smart-events" data-testid="smart-route-events">
         <summary class="smart-events-summary">
           {{ tr('近期 Smart 诊断') }} {{ snap.smart_events.length }}
@@ -3020,9 +2995,9 @@ function onMore(item: MenuItem) {
         </summary>
         <ul class="smart-events-list">
           <li v-for="(event, index) in snap.smart_events" :key="index" class="smart-event-item">
-            <time class="smart-event-time mono">{{ formatClock(event.time_ms) }}</time>
+            <time class="smart-event-time">{{ formatClock(event.time_ms) }}</time>
             <span class="smart-event-text grow">{{ [event.group, event.member, smartDecisionLabel(event.reason, 'reason'), smartDecisionLabel(event.phase, 'phase')].filter(Boolean).join(' · ') }}</span>
-            <span v-if="event.count > 1" class="mono muted smart-event-count">× {{ event.count }}</span>
+            <span v-if="event.count > 1" class="muted smart-event-count">× {{ event.count }}</span>
           </li>
         </ul>
       </details>
@@ -3076,35 +3051,6 @@ function onMore(item: MenuItem) {
     </span>
 
     <div
-      v-if="showToolbar && activeFilterChips.length"
-      class="conn-active-chips"
-      role="region"
-      :aria-label="tr('筛选')"
-      data-testid="conn-active-chips"
-    >
-      <button
-        v-for="chip in activeFilterChips"
-        :key="chip.id"
-        type="button"
-        class="chip-btn conn-active-chip active"
-        :data-testid="`conn-active-chip-${chip.id}`"
-        @click="chip.clear()"
-      >
-        <span class="conn-quick-label">{{ chip.label }}</span>
-        <Icon name="x" :size="12" />
-      </button>
-      <button
-        v-if="compact || !filtersOpen"
-        type="button"
-        class="btn ghost sm conn-active-reset"
-        data-testid="reset-connection-toolbar"
-        @click="resetFilters"
-      >
-        {{ tr('重置') }}
-      </button>
-    </div>
-
-    <div
       v-if="!compact && showToolbar && filtersOpen"
       id="conn-filter-drawer"
       class="conn-filter-drawer"
@@ -3113,6 +3059,28 @@ function onMore(item: MenuItem) {
       data-testid="conn-filter-drawer"
     >
       <div class="conn-quick-row">
+        <div class="conn-quick-group" data-testid="connection-scope">
+          <span class="drawer-row-label" aria-hidden="true">{{ tr('范围') }}</span>
+          <Segmented
+            :model-value="tab"
+            :options="tabOptions"
+            size="sm"
+            :label="tr('连接范围')"
+            aria-describedby="connection-summary"
+            data-testid="connection-tab"
+            @update:model-value="setTab"
+          />
+        </div>
+        <div class="conn-quick-group">
+          <span class="drawer-row-label" aria-hidden="true">{{ tr('分组') }}</span>
+          <Segmented
+            v-model="viewMode"
+            :options="viewModeOptions"
+            size="sm"
+            :label="tr('查看方式')"
+            data-testid="connection-view-mode"
+          />
+        </div>
         <div class="conn-quick-group">
           <span class="drawer-row-label" aria-hidden="true">{{ tr('出站') }}</span>
           <Segmented
@@ -3174,7 +3142,7 @@ function onMore(item: MenuItem) {
           role="group"
           :aria-label="tr('高频进程')"
         >
-          <span class="drawer-row-label">{{ tr('进程') }}</span>
+          <span class="drawer-row-label">{{ tr('应用') }}</span>
           <button
             v-for="item in topProcesses"
             :key="item.name"
@@ -3197,7 +3165,7 @@ function onMore(item: MenuItem) {
           role="group"
           :aria-label="tr('高频主机')"
         >
-          <span class="drawer-row-label">{{ tr('主机') }}</span>
+          <span class="drawer-row-label">{{ tr('网站') }}</span>
           <button
             v-for="item in topHosts"
             :key="item.name"
@@ -3217,11 +3185,10 @@ function onMore(item: MenuItem) {
         <button
           v-if="hasQuickFilter"
           type="button"
-          class="btn ghost sm conn-quick-reset"
+          class="link-btn conn-quick-reset"
           data-testid="reset-conn-quick-filters"
           @click="resetFilters"
         >
-          <Icon name="x" :size="13" />
           {{ tr('重置筛选') }}
         </button>
       </div>
@@ -3256,7 +3223,7 @@ function onMore(item: MenuItem) {
       {{ tr('内核仅返回前 {0} 条连接，共 {1} 条', { 0: activeSourceRows.length, 1: displayTotal }) }}
     </p>
 
-    <div class="conn-workspace" :class="{ 'is-split': splitInspector && selecting !== null }">
+    <div ref="workspace" class="conn-workspace detail-layout" :class="{ 'is-split': panelOpen }">
       <div class="conn-main-pane">
     <EmptyState v-if="!snap.connected" compact variant="unavailable" icon="activity" :title="tr('未连接')" :description="tr('连接后这里会实时显示经过 Billow 的连接。')">
       <template #action>
@@ -3312,7 +3279,7 @@ function onMore(item: MenuItem) {
       <div
         v-if="viewMode !== 'details' && !compact"
         ref="aggTableScroll"
-        class="card table-card conn-table conn-agg-table"
+        class="table-card conn-table conn-agg-table"
         :class="{ paused: paused && tab === 'active' }"
         data-testid="connection-aggregate-table"
         @scroll="aggTable.onScroll"
@@ -3374,6 +3341,7 @@ function onMore(item: MenuItem) {
           >
             <td>
               <div class="cell-host">
+                <HostMark v-if="viewMode === 'domain'" :host="item.label" :size="26" />
                 <span class="ellipsis" :class="{ muted: item.unknown }" :title="item.label">{{ item.label }}</span>
               </div>
             </td>
@@ -3417,7 +3385,7 @@ function onMore(item: MenuItem) {
         <li
           v-for="(item, index) in visibleAggCardRows"
           :key="item.key"
-          class="card conn conn-agg-card"
+          class="conn conn-agg-card"
           :data-row-index="aggCards.window.value.start + index"
           tabindex="0"
           :title="tr('点击切回明细并按此筛选')"
@@ -3427,27 +3395,26 @@ function onMore(item: MenuItem) {
           @keydown.self.enter.prevent="selectAggregate(item)"
           @keydown.self.space.prevent="selectAggregate(item)"
         >
-          <div class="conn-top">
-            <strong class="ellipsis grow" :class="{ muted: item.unknown }">{{ item.label }}</strong>
-            <span class="small muted conn-agg-count">{{ tr('{0} 条连接', { 0: item.count }) }}</span>
-            <button
-              type="button"
-              class="icon-btn sm conn-card-menu"
-              :aria-label="tr('更多操作')"
-              :title="tr('快捷操作')"
-              data-testid="agg-card-actions"
-              @click.stop="openAggCardMenu(item, $event)"
-            >
-              <Icon name="more" :size="15" />
-            </button>
+          <HostMark v-if="viewMode === 'domain'" :host="item.label" :size="30" />
+          <div class="conn-card-main">
+            <div class="conn-card-line">
+              <strong class="ellipsis conn-host" :class="{ muted: item.unknown }">{{ item.label }}</strong>
+              <span class="tabular">{{ formatBytes(item.total) }}</span>
+            </div>
+            <div class="conn-card-line conn-card-foot">
+              <span class="ellipsis">{{ tr('{0} 条连接', { 0: item.count }) }}</span>
+              <ConnectionSpeed v-if="tab === 'active'" :down="item.speedDown" :up="item.speedUp" />
+            </div>
           </div>
-          <div class="conn-meta conn-card-foot small muted">
-            <span class="mono">↓{{ formatBytes(item.download) }}</span>
-            <span class="mono">↑{{ formatBytes(item.upload) }}</span>
-            <ConnectionSpeed v-if="tab === 'active'" :down="item.speedDown" :up="item.speedUp" inline />
-            <span class="grow" />
-            <strong class="mono conn-agg-total">{{ tr('总流量') }} {{ formatBytes(item.total) }}</strong>
-          </div>
+          <button
+            type="button"
+            class="icon-btn sm conn-card-menu"
+            :aria-label="tr('更多操作')"
+            data-testid="agg-card-actions"
+            @click.stop="openAggCardMenu(item, $event)"
+          >
+            <Icon name="more" :size="16" />
+          </button>
         </li>
         <li v-if="aggCards.tail.value" class="v-spacer" aria-hidden="true" :style="{ height: `${aggCards.tail.value}px` }" />
       </ul>
@@ -3456,12 +3423,12 @@ function onMore(item: MenuItem) {
     <div
       v-else-if="!compact"
       ref="tableScroll"
-      class="card table-card conn-table"
+      class="table-card conn-table"
       :class="{ paused: paused && tab === 'active', 'hover-held': hoverHold && !paused && tab === 'active' }"
       data-testid="connection-scroll"
       @scroll="table.onScroll"
     >
-      <table class="table virtual resizable-table" :class="{ 'custom-cols': connCols.customized.value, 'lean-cols': isLeanConnTable(visibleCols) }" :style="connTableStyle">
+      <table class="table virtual resizable-table" :class="{ 'custom-cols': connCols.customized.value, 'lean-cols': isLeanConnTable(visibleCols), 'app-below': !isColVisible('process') }" :style="connTableStyle">
         <colgroup>
           <col v-if="batchMode" class="col-select" :style="{ width: '34px' }" />
           <col class="col-host" :style="connColStyle('host')" />
@@ -3487,7 +3454,7 @@ function onMore(item: MenuItem) {
               />
             </th>
             <th class="col-host" :aria-sort="ariaSortOf('host')">
-              <button type="button" class="th-sort" :class="{ active: sortKey === 'host' }" @click="toggleColumnSort('host')"> {{ tr('主机') }} <Icon v-if="sortKey === 'host'" :name="sortDir === 'asc' ? 'up' : 'down'" :size="11" />
+              <button type="button" class="th-sort" :class="{ active: sortKey === 'host' }" @click="toggleColumnSort('host')"> {{ isColVisible('process') ? tr('网站') : tr('网站与应用') }} <Icon v-if="sortKey === 'host'" :name="sortDir === 'asc' ? 'up' : 'down'" :size="11" />
               </button>
               <span
                 class="col-resizer"
@@ -3501,7 +3468,7 @@ function onMore(item: MenuItem) {
                 @click.stop
               />
             </th>
-            <th v-if="isColVisible('process')" class="col-process"> {{ tr('进程') }} <span
+            <th v-if="isColVisible('process')" class="col-process"> {{ tr('应用') }} <span
                 class="col-resizer"
                 :class="{ active: connCols.resizingId.value === 'process' }"
                 role="separator"
@@ -3525,7 +3492,7 @@ function onMore(item: MenuItem) {
                 @click.stop
               />
             </th>
-            <th v-if="isColVisible('chain')" class="col-chain"> {{ tr('代理链') }} <span
+            <th v-if="isColVisible('chain')" class="col-chain"> {{ tr('节点') }} <span
                 class="col-resizer"
                 :class="{ active: connCols.resizingId.value === 'chain' }"
                 role="separator"
@@ -3678,12 +3645,12 @@ function onMore(item: MenuItem) {
             </td>
             <td>
               <div class="cell-host">
-                <HostMark :host="row.host || row.destination" />
+                <HostMark :host="row.host || row.destination" :size="26" />
                 <span class="ellipsis" :title="row.host || row.destination">
                   <HighlightText :text="row.host || row.destination" :query="highlightQuery" />
                 </span>
-                <!-- Stands in for the process column where the table is too narrow for it. -->
-                <span v-if="isColVisible('process') && row.process" class="cell-host-process muted ellipsis" :title="row.process">
+                <!-- With a process column of its own, only where the table is too narrow for that. -->
+                <span v-if="row.process" class="cell-host-process muted ellipsis" :title="row.process">
                   <HighlightText :text="processBasename(row.process)" :query="highlightQuery" />
                 </span>
               </div>
@@ -3695,13 +3662,13 @@ function onMore(item: MenuItem) {
               <template v-else>—</template>
             </td>
             <td v-if="isColVisible('rule')" class="conn-rule-cell" :title="ruleText(row)">
-              <span class="conn-rule-type rule-chip" :class="`tone-${ruleTone(kindOf(row))}`">
+              <span class="conn-rule-type">
                 <HighlightText :text="kindOf(row)" :query="highlightQuery" />
               </span><span v-if="row.rule_payload" class="rule-payload-inline"><HighlightText :text="payloadOf(row)" :query="highlightQuery" /></span>
             </td>
             <td v-if="isColVisible('chain')" class="conn-route-cell">
               <div class="conn-route">
-                <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold expandable />
+                <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold exit-only />
               </div>
               <span
                 v-if="isColVisible('rule') && row.rule && (row.rule.toUpperCase() !== 'MATCH' || row.rule_payload || query)"
@@ -3727,8 +3694,8 @@ function onMore(item: MenuItem) {
             <td v-else-if="isColVisible('speed')" class="num">
               <ConnectionSpeed v-bind="rateOf(row)" />
             </td>
-            <td v-if="isColVisible('time')" class="num muted">{{ rowDuration(row) }}</td>
-            <td class="num">
+            <td v-if="isColVisible('time')" class="num muted col-time">{{ rowDuration(row) }}</td>
+            <td class="num col-action">
               <button
                 v-if="tab === 'active'"
                 type="button"
@@ -3759,59 +3726,51 @@ function onMore(item: MenuItem) {
           :ref="(el) => bindCardRow(`${idOf(row)}:${row.closed_at_ms ?? ''}`, cards.window.value.start + index, el)"
           :data-row-index="cards.window.value.start + index"
           :data-connection-id="idOf(row)"
-          class="card conn"
+          class="conn"
           tabindex="0"
           data-testid="connection-row"
           @click="batchMode ? toggleSelectConn(row.id) : openDetail(row)"
           @keydown.self.enter.prevent="batchMode ? toggleSelectConn(row.id) : openDetail(row)"
           @keydown.self.space.prevent="batchMode ? toggleSelectConn(row.id) : openDetail(row)"
         >
-          <div class="conn-top">
-            <input
-              v-if="batchMode && tab === 'active'"
-              type="checkbox"
-              class="conn-card-check"
-              :checked="selectedConnIds.has(row.id)"
-              :disabled="!row.id"
-              :aria-label="tr('选择 {0}', { 0: row.host || row.destination })"
-              :data-testid="`select-conn-${row.id}`"
-              @click.stop
-              @change="toggleSelectConn(row.id)"
-            />
-            <HostMark :host="row.host || row.destination" :size="26" />
-            <strong class="ellipsis grow conn-host">
-              <HighlightText :text="row.host || row.destination" :query="highlightQuery" />
-            </strong>
-            <span v-if="tab === 'closed'" class="mono small muted">{{ closedTimeText(row) }}</span>
-            <button
-              v-if="!batchMode"
-              type="button"
-              class="icon-btn sm conn-card-menu"
-              :aria-label="tr('更多操作')"
-              :title="tr('快捷操作')"
-              data-testid="conn-card-actions"
-              @click.stop="openCardMenu(row, $event)"
-            >
-              <Icon name="more" :size="15" />
-            </button>
+          <input
+            v-if="batchMode && tab === 'active'"
+            type="checkbox"
+            class="conn-card-check"
+            :checked="selectedConnIds.has(row.id)"
+            :disabled="!row.id"
+            :aria-label="tr('选择 {0}', { 0: row.host || row.destination })"
+            :data-testid="`select-conn-${row.id}`"
+            @click.stop
+            @change="toggleSelectConn(row.id)"
+          />
+          <HostMark :host="row.host || row.destination" :size="30" />
+          <div class="conn-card-main">
+            <div class="conn-card-line">
+              <strong class="ellipsis conn-host"><HighlightText :text="row.host || row.destination" :query="highlightQuery" /></strong>
+              <span class="conn-card-node"><ChainPath :hops="hopsOf(row)" :groups="groupNames" fold exit-only /></span>
+            </div>
+            <div class="conn-card-line conn-card-foot" data-testid="connection-traffic">
+              <span class="ellipsis" :title="row.process || undefined">
+                <template v-if="row.process"><HighlightText :text="processBasename(row.process)" :query="highlightQuery" /> · </template>{{ rowDuration(row) }}
+              </span>
+              <span v-if="tab === 'closed'" class="tabular">{{ closedTimeText(row) }}</span>
+              <ConnectionSpeed v-else v-bind="rateOf(row)" />
+            </div>
+            <div v-if="matchedByRule(row)" class="ellipsis conn-card-foot" data-testid="connection-card-rule" :title="ruleText(row)">
+              <HighlightText :text="ruleText(row)" :query="highlightQuery" />
+            </div>
           </div>
-          <div class="conn-meta conn-card-route small" data-testid="connection-card-rule">
-            <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold expandable />
-            <span
-              v-if="row.rule && (row.rule.toUpperCase() !== 'MATCH' || row.rule_payload || query)"
-              class="conn-rule-inline ellipsis muted"
-              :title="ruleText(row)"
-            >
-              <HighlightText :text="kindOf(row)" :query="highlightQuery" /><template v-if="row.rule_payload"><span class="conn-rule-sep">·</span><span class="mono"><HighlightText :text="payloadOf(row)" :query="highlightQuery" /></span></template>
-            </span>
-          </div>
-          <div class="conn-meta conn-card-foot small muted" data-testid="connection-traffic">
-            <span class="conn-foot-meta">
-              <span v-if="row.process" class="ellipsis conn-process" :title="row.process">{{ processBasename(row.process) }}</span>
-              <span class="tabular conn-duration">{{ rowDuration(row) }}</span>
-            </span>
-            <ConnectionSpeed v-if="tab === 'active'" v-bind="rateOf(row)" inline />
-          </div>
+          <button
+            v-if="!batchMode"
+            type="button"
+            class="icon-btn sm conn-card-menu"
+            :aria-label="tr('更多操作')"
+            data-testid="conn-card-actions"
+            @click.stop="openCardMenu(row, $event)"
+          >
+            <Icon name="more" :size="16" />
+          </button>
         </li>
         <li v-if="cards.tail.value" class="v-spacer" aria-hidden="true" :style="{ height: `${cards.tail.value}px` }" />
       </ul>
@@ -3819,187 +3778,167 @@ function onMore(item: MenuItem) {
     </template>
       </div>
 
-    <ConnectionDetailShell
-      :open="selecting !== null"
-      :compact="Boolean(compact)"
-      :inline="splitInspector"
-      :title="tr('连接详情')"
-      :can-prev="inspectorCanPrev"
-      :can-next="inspectorCanNext"
-      :position-label="inspectorPositionLabel"
-      @close="closeDetail()"
-      @prev="stepSelection(-1)"
-      @next="stepSelection(1)"
-      @keydown="onInspectorKeydown"
-    >
-      <p
-        v-if="detailGone"
-        class="detail-status"
-        :class="{ calm: detailFromClosed }"
-        role="status"
-        data-testid="detail-disconnected"
-      >
-        <Icon :name="detailFromClosed ? 'clock' : 'x'" :size="14" />
-        <span>{{ detailDisconnectedText }}</span>
-      </p>
+      <div class="conn-detail-slot">
+        <DetailPanel
+          v-bind="splitInspector ? { 'data-testid': 'connection-inspector', 'data-inspector-layout': 'split' } : {}"
+          :open="selecting !== null"
+          :title="detailSource?.host || detailSource?.destination || tr('连接详情')"
+          :subtitle="detailSubtitle"
+          :compact="!splitInspector"
+          :return-focus="detailReturnFocus"
+          @close="closeDetail()"
+        >
+          <div class="conn-detail" v-bind="splitInspector ? {} : { 'data-testid': 'connection-inspector', 'data-inspector-layout': 'drawer' }">
+          <p
+            v-if="detailGone"
+            class="conn-detail-status"
+            :class="{ calm: detailFromClosed }"
+            role="status"
+            data-testid="detail-disconnected"
+          >{{ detailDisconnectedText }}</p>
 
-      <dl v-if="detailStats.length" class="detail conn-detail-stats" data-testid="detail-stats">
-        <div v-for="stat in detailStats" :key="stat.label" class="conn-stat-item">
-          <dt class="conn-stat-label muted">{{ stat.label }}</dt>
-          <dd class="conn-stat-body">
-            <strong class="conn-stat-val mono">{{ stat.value }}</strong>
-            <span v-if="stat.sub" class="conn-stat-sub mono">{{ stat.sub }}</span>
-          </dd>
-        </div>
-      </dl>
+          <template v-if="detailSource">
+            <div class="detail-step">
+              <div class="detail-step-label">{{ tr('谁在访问') }}</div>
+              <div v-if="detailSource.process" class="detail-step-value" :title="detailSource.process">{{ processBasename(detailSource.process) }}</div>
+              <div v-else class="muted">{{ tr('内核没有提供应用信息') }}</div>
+            </div>
 
-      <dl class="detail conn-detail-grid">
-        <template v-for="entry in detail" :key="entry.label">
-          <dt>{{ entry.label }}</dt>
-          <dd v-if="entry.label === tr('代理链') && detailSource" data-testid="detail-chain">
-            <ChainPath :hops="hopsOf(detailSource)" :groups="groupNames" variant="steps" />
-          </dd>
-          <dd v-else class="mono detail-val-row">
-            <span>{{ entry.value }}</span>
-            <span v-if="entry.badge" class="plain-tag" :title="tr('内核分配的虚拟映射地址')">{{ entry.badge }}</span>
-            <button
-              v-if="entry.copyValue && entry.copyToast"
-              type="button"
-              class="icon-btn xs detail-copy-inline"
-              :aria-label="tr('复制{0}', { 0: entry.label })"
-              :title="tr('复制{0}', { 0: entry.label })"
-              @click="store.copyText(entry.copyValue, entry.copyToast)"
-            >
-              <Icon name="copy" :size="12" />
-            </button>
-          </dd>
-        </template>
-      </dl>
+            <div class="detail-step">
+              <div class="detail-step-label">{{ tr('命中规则') }}</div>
+              <div :class="detailSource.rule ? 'detail-step-value' : 'muted'" :title="detailSource.rule ? ruleText(detailSource) : undefined">{{ ruleSentence(detailSource) }}</div>
+              <div v-if="detailSource.host || detailSource.destination" class="conn-detail-links">
+                <button type="button" class="link-btn" data-testid="match-conn-rule" @click="openConnectionRuleMatch(detailSource, true)">{{ tr('查看规则') }}</button>
+                <button v-if="detailRuleSet" type="button" class="link-btn" data-testid="open-conn-ruleset" @click="openConnectionRuleSet(detailRuleSet)">{{ tr('查看规则集') }}</button>
+              </div>
+            </div>
 
-      <div v-if="detailSource" class="conn-detail-actions">
-        <button
-          v-if="detailEntryGroup"
-          type="button"
-          :title="tr('前往代理组「{0}」', { 0: detailEntryGroup })"
-          data-testid="open-conn-group"
-          @click="openConnectionGroup(detailEntryGroup)"
-        >
-          <Icon name="globe" :size="13" />{{ tr('前往代理组') }}
-        </button>
-        <button
-          v-if="detailRuleSet"
-          type="button"
-          :title="tr('查看规则集「{0}」', { 0: detailRuleSet })"
-          data-testid="open-conn-ruleset"
-          @click="openConnectionRuleSet(detailRuleSet)"
-        >
-          <Icon name="database" :size="13" />{{ tr('查看规则集') }}
-        </button>
-        <button
-          v-if="detailSource.host || detailSource.destination"
-          type="button"
-          data-testid="match-conn-rule"
-          @click="openConnectionRuleMatch(detailSource, true)"
-        >
-          <Icon name="route" :size="13" />{{ tr('匹配规则核验') }}
-        </button>
-        <button
-          v-if="detailDnsDomain"
-          type="button"
-          data-testid="dns-query-conn"
-          @click="store.openDnsQuery(detailDnsDomain)"
-        >
-          <Icon name="locate" :size="13" />{{ tr('DNS 查询') }}
-        </button>
-        <button
-          v-if="detailSource.host"
-          type="button"
-          data-testid="filter-conn-host"
-          @click="filterBy(detailSource.host)"
-        >
-          <Icon name="filter" :size="13" />{{ tr('筛选此主机') }}
-        </button>
-        <button
-          v-if="detailSource.process"
-          type="button"
-          :title="detailSource.process"
-          data-testid="filter-conn-process"
-          @click="filterBy(detailSource.process)"
-        >
-          <Icon name="filter" :size="13" />{{ tr('筛选此进程') }}
-        </button>
-      </div>
+            <div class="detail-step">
+              <div class="detail-step-label">{{ tr('从哪里出去') }}</div>
+              <div class="detail-step-value conn-way" data-testid="detail-chain">
+                <ChainPath :hops="hopsOf(detailSource)" :groups="groupNames" variant="steps" />
+              </div>
+              <div v-if="detailEntryGroup" class="conn-detail-links">
+                <button type="button" class="link-btn" :title="tr('前往代理组「{0}」', { 0: detailEntryGroup })" data-testid="open-conn-group" @click="openConnectionGroup(detailEntryGroup)">{{ tr('查看代理组') }}</button>
+              </div>
+            </div>
 
-      <details v-if="generatedRules.length" class="conn-rule-box" data-testid="conn-rule-box">
-        <summary class="conn-rule-head">
-          <Icon name="chevron-right" :size="14" />
-          {{ tr('生成规则') }}
-        </summary>
-        <div class="conn-rule-policies" role="group" :aria-label="tr('规则出站策略')">
-          <button
-            v-for="policy in rulePolicies"
-            :key="policy"
-            type="button"
-            class="conn-policy"
-            :aria-pressed="rulePolicy === policy"
-            :class="{ active: rulePolicy === policy }"
-            :data-testid="`rule-policy-${policy}`"
-            @click="rulePolicy = policy"
-          >
-            {{ policy }}
-          </button>
-        </div>
-        <div class="conn-rule-list">
-          <div v-for="item in generatedRules" :key="item.id" class="conn-rule-row">
-            <button
-              type="button"
-              class="conn-rule-copy"
-              :data-testid="`copy-rule-${item.id}`"
-              :aria-label="tr('点击复制 {0}', { 0: item.rule })"
-              :title="tr('点击复制 {0}', { 0: item.rule })"
-              @click="copyRule(item.rule)"
-            >
-              <span class="small muted">{{ item.label }}</span>
-              <code class="mono">{{ item.rule }}</code>
-              <Icon name="copy" :size="13" class="muted" />
-            </button>
-            <button
-              type="button"
-              class="btn ghost sm conn-rule-write"
-              :disabled="Boolean(store.busy['visualRules:add'])"
-              :data-testid="`add-visual-rule-${item.id}`"
-              :aria-label="tr('加入规则') + ' · ' + item.label"
-              :title="tr('直接添加到可视化分流规则顶部')"
-              @click="addRuleToVisualRules(item.rule)"
-            >
-              <Icon name="plus" :size="12" />{{ tr('加入规则') }}
-            </button>
-            <button
-              v-if="snap.active_id"
-              type="button"
-              class="btn ghost sm conn-rule-write"
-              :data-testid="`write-rule-${item.id}`"
-              :aria-label="tr('覆写') + ' · ' + item.label"
-              :title="tr('写入当前配置的覆写编辑器')"
-              @click="writeRuleToOverride(item.rule)"
-            > {{ tr('覆写') }} </button>
+            <div class="detail-step conn-detail-links" data-testid="conn-detail-lookups">
+              <button type="button" class="link-btn" data-testid="find-conn-logs" @click="openConnectionLogs(detailSource, true)">{{ tr('查找日志') }}</button>
+              <button v-if="detailDnsDomain" type="button" class="link-btn" data-testid="dns-query-conn" @click="store.openDnsQuery(detailDnsDomain)">{{ tr('DNS 查询') }}</button>
+            </div>
+
+            <details class="detail-step conn-more" data-testid="conn-detail-more">
+              <summary>{{ tr('连接信息') }}<Icon name="chevron-right" :size="14" /></summary>
+              <dl class="conn-detail-stats" data-testid="detail-stats">
+                <div v-for="stat in detailStats" :key="stat.label" class="conn-stat-item">
+                  <dt>{{ stat.label }}</dt>
+                  <dd>{{ stat.value }}<span v-if="stat.sub">{{ stat.sub }}</span></dd>
+                </div>
+              </dl>
+              <dl class="conn-detail-grid">
+                <template v-for="entry in detail" :key="entry.label">
+                  <dt>{{ entry.label }}</dt>
+                  <dd>
+                    <span>{{ entry.value }}</span>
+                    <span v-if="entry.badge" class="plain-tag" :title="tr('内核分配的虚拟映射地址')">{{ entry.badge }}</span>
+                    <button
+                      v-if="entry.copyValue && entry.copyToast"
+                      type="button"
+                      class="icon-btn xs detail-copy-inline"
+                      :aria-label="tr('复制{0}', { 0: entry.label })"
+                      :title="tr('复制{0}', { 0: entry.label })"
+                      @click="store.copyText(entry.copyValue, entry.copyToast)"
+                    >
+                      <Icon name="copy" :size="12" />
+                    </button>
+                  </dd>
+                </template>
+              </dl>
+              <div class="conn-detail-links">
+                <button type="button" class="link-btn" data-testid="copy-connection" @click="copySummary">{{ tr('复制摘要') }}</button>
+                <button v-if="detailSource.host" type="button" class="link-btn" data-testid="filter-conn-host" @click="filterBy(detailSource.host)">{{ tr('筛选此主机') }}</button>
+                <button v-if="detailSource.process" type="button" class="link-btn" :title="detailSource.process" data-testid="filter-conn-process" @click="filterBy(detailSource.process)">{{ tr('筛选此进程') }}</button>
+              </div>
+            </details>
+
+            <details v-if="generatedRules.length" class="detail-step conn-more conn-rule-box" data-testid="conn-rule-box">
+              <summary class="conn-rule-head">{{ tr('规则文本') }}<Icon name="chevron-right" :size="14" /></summary>
+              <div class="conn-rule-policies" role="group" :aria-label="tr('规则出站策略')">
+                <button
+                  v-for="policy in rulePolicies"
+                  :key="policy"
+                  type="button"
+                  class="conn-policy"
+                  :aria-pressed="rulePolicy === policy"
+                  :class="{ active: rulePolicy === policy }"
+                  :data-testid="`rule-policy-${policy}`"
+                  @click="rulePolicy = policy"
+                >
+                  {{ policy }}
+                </button>
+              </div>
+              <div v-for="item in generatedRules" :key="item.id" class="conn-rule-row">
+                <button
+                  type="button"
+                  class="conn-rule-copy"
+                  :data-testid="`copy-rule-${item.id}`"
+                  :aria-label="tr('点击复制 {0}', { 0: item.rule })"
+                  :title="tr('点击复制 {0}', { 0: item.rule })"
+                  @click="copyRule(item.rule)"
+                >
+                  <code class="mono">{{ item.rule }}</code>
+                  <Icon name="copy" :size="13" />
+                </button>
+                <div class="conn-detail-links">
+                  <button
+                    type="button"
+                    class="link-btn"
+                    :disabled="Boolean(store.busy['visualRules:add'])"
+                    :data-testid="`add-visual-rule-${item.id}`"
+                    :aria-label="tr('加入规则') + ' · ' + item.label"
+                    :title="tr('直接添加到可视化分流规则顶部')"
+                    @click="addRuleToVisualRules(item.rule)"
+                  >{{ tr('加入规则') }}</button>
+                  <button
+                    v-if="snap.active_id"
+                    type="button"
+                    class="link-btn"
+                    :data-testid="`write-rule-${item.id}`"
+                    :aria-label="tr('覆写') + ' · ' + item.label"
+                    :title="tr('写入当前配置的覆写编辑器')"
+                    @click="writeRuleToOverride(item.rule)"
+                  >{{ tr('写入覆写') }}</button>
+                </div>
+              </div>
+            </details>
+          </template>
           </div>
-        </div>
-      </details>
 
-      <template #footer>
-        <button type="button" class="btn ghost" data-testid="copy-connection" :disabled="!detailSource" @click="copySummary">
-          <Icon name="copy" :size="15" />{{ tr('复制摘要') }} </button>
-        <button
-          v-if="!detailFromClosed"
-          type="button"
-          class="btn danger"
-          data-testid="disconnect-connection"
-          :disabled="!detailRow"
-          @click="detailRow && closeOne(detailRow)"
-        > {{ tr('断开连接') }} </button>
-      </template>
-    </ConnectionDetailShell>
+          <template #footer>
+            <button type="button" class="btn primary" data-testid="new-conn-rule" :disabled="!detailSource" @click="detailSource && openNewRule(detailSource, true)">{{ tr('新建规则') }}</button>
+            <button
+              v-if="!detailFromClosed"
+              type="button"
+              class="btn"
+              data-testid="disconnect-connection"
+              :disabled="!detailRow"
+              @click="detailRow && closeOne(detailRow)"
+            >{{ tr('断开') }}</button>
+            <button
+              type="button"
+              class="icon-btn conn-detail-menu"
+              aria-haspopup="menu"
+              :aria-expanded="Boolean(ctxMenu?.fromDetail)"
+              :aria-label="tr('更多操作')"
+              data-testid="conn-detail-actions"
+              @click="openDetailMenu"
+            >
+              <Icon name="more" :size="16" />
+            </button>
+          </template>
+        </DetailPanel>
+      </div>
     </div>
 
     <Modal
@@ -4034,13 +3973,26 @@ function onMore(item: MenuItem) {
     <Modal
       v-if="compact"
       :open="showToolbar && filtersOpen"
-      :title="tr('快捷筛选')"
+      :title="tr('筛选')"
       detent="auto"
       @close="closeFiltersDrawer"
     >
       <div id="conn-filter-drawer" class="conn-filter-sheet" data-testid="conn-filter-drawer">
+        <div class="conn-sheet-section" data-testid="connection-scope">
+          <span class="conn-sheet-label">{{ tr('范围') }}</span>
+          <Segmented
+            :model-value="tab"
+            :options="tabOptions"
+            block
+            size="sm"
+            :label="tr('连接范围')"
+            aria-describedby="connection-summary"
+            data-testid="connection-tab"
+            @update:model-value="setTab"
+          />
+        </div>
         <div class="conn-sheet-section">
-          <span class="conn-sheet-label">{{ tr('查看方式') }}</span>
+          <span class="conn-sheet-label">{{ tr('分组') }}</span>
           <Segmented
             v-model="viewMode"
             :options="viewModeOptions"
@@ -4107,7 +4059,7 @@ function onMore(item: MenuItem) {
           </div>
         </div>
         <div v-if="topProcesses.length" class="conn-sheet-section">
-          <span class="conn-sheet-label">{{ tr('高频进程') }}</span>
+          <span class="conn-sheet-label">{{ tr('应用') }}</span>
           <div class="conn-quick-group" role="group" :aria-label="tr('高频进程')">
             <button
               v-for="item in topProcesses"
@@ -4126,7 +4078,7 @@ function onMore(item: MenuItem) {
           </div>
         </div>
         <div v-if="topHosts.length" class="conn-sheet-section">
-          <span class="conn-sheet-label">{{ tr('高频主机') }}</span>
+          <span class="conn-sheet-label">{{ tr('网站') }}</span>
           <div class="conn-quick-group" role="group" :aria-label="tr('高频主机')">
             <button
               v-for="item in topHosts"
@@ -4147,11 +4099,11 @@ function onMore(item: MenuItem) {
       </div>
       <template #footer>
         <button
-          v-if="hasQuickFilter || viewMode !== 'details'"
+          v-if="filterBadgeCount"
           type="button"
           class="btn ghost"
           data-testid="reset-conn-quick-filters"
-          @click="resetFilters"
+          @click="resetList"
         >
           {{ tr('重置筛选') }}
         </button>
@@ -4202,133 +4154,85 @@ function onMore(item: MenuItem) {
 </template>
 
 <style scoped>
-.conn-toolbar > * {
-  min-width: 0;
-  max-width: 100%;
-}
-.conn-toolbar.is-compact :deep(.segmented) {
-  min-width: 0;
-  max-width: 100%;
-}
-.conn-toolbar:not(.is-compact) {
-  position: relative;
-}
-.conn-session-summary {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 14px;
-  padding: 0 2px;
-  font-size: var(--text-xs);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.4;
-}
-.conn-paused {
-  color: var(--fair-ink);
-}
 .conn-columns-popover {
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
   z-index: 50;
-  min-width: 168px;
-  padding: 8px 10px;
-  border-radius: var(--radius-card);
-  border: 1px solid var(--card-border);
-  background: var(--overlay-surface, var(--surface));
-  backdrop-filter: var(--glass-blur);
-  box-shadow: var(--popover-shadow, 0 8px 24px rgba(15, 23, 42, 0.14));
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 2px;
+  min-width: 188px;
+  padding: 10px 8px 8px;
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-card);
+  background: var(--overlay-surface);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--shadow-md);
 }
 .conn-columns-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding-bottom: 4px;
-  border-bottom: 1px solid var(--separator);
+  gap: 12px;
+  padding: 0 8px 6px;
+  font-size: var(--text-sm);
 }
 .conn-col-option {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: var(--text-sm);
-  color: var(--text);
+  gap: 10px;
+  min-height: 30px;
+  padding: 0 8px;
+  border-radius: var(--radius-xs);
+  font-size: var(--text-md);
   cursor: pointer;
-  padding: 2px 0;
 }
-.conn-batch-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 2px;
+.conn-col-option:hover {
+  background: var(--hover);
 }
-.conn-card-check {
-  flex: none;
+.conn-slice-notice {
   margin: 0;
 }
-.conn-workspace {
+.conn-quick-rule-groups {
   display: flex;
-  align-items: stretch;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ── List and panel ── */
+/* The list fills the window and scrolls inside; the panel is laid over its own column, so it can
+   never push the page past the window, however long it is, and its buttons stay in view. */
+.conn-workspace.detail-layout {
   flex: 1 1 auto;
+  align-items: stretch;
   min-height: 0;
-  min-width: 0;
-  gap: 0;
 }
 .conn-main-pane {
-  flex: 1 1 0;
-  min-width: 0;
-  min-height: 0;
   display: flex;
   flex-direction: column;
+  min-height: 0;
 }
 .conn-main-pane > .table-card {
-  border: 0;
-  border-radius: var(--radius-card);
-  background: var(--surface);
-  box-shadow: none;
-  flex: 1 1 auto;
-  min-height: 0;
-}
-.conn-workspace.is-split {
+  flex: 1 1 240px;
   border-radius: var(--radius-card);
   background: var(--surface);
 }
-.conn-workspace.is-split .conn-main-pane > .table-card {
-  border-top-right-radius: 0;
-  border-bottom-right-radius: 0;
+.conn-workspace:not(.is-split) > .conn-detail-slot {
+  display: none;
 }
-.conn-workspace.is-split .conn-inspector-split {
-  flex: 0 0 clamp(340px, 34%, 420px);
-  min-width: 0;
-  position: sticky;
-  top: 0;
-  align-self: flex-start;
-  max-height: calc(100vh - 120px);
-  max-height: calc(100dvh - 120px);
-  display: flex;
-  flex-direction: column;
-  border-left: 1px solid var(--separator);
-  border-radius: 0 var(--radius-card) var(--radius-card) 0;
-  background: var(--surface);
-  overflow: hidden;
+.conn-detail-slot {
+  position: relative;
+  flex: 0 0 316px;
+  min-height: 320px;
 }
-.conn-inspector-split :deep(.modal-head) {
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--separator);
+.conn-detail-slot > :deep(.detail-panel) {
+  position: absolute;
+  inset: 0 0 auto;
+  max-height: 100%;
 }
-.conn-inspector-split :deep(.modal-body) {
-  flex: 1 1 auto;
-  overflow-y: auto;
-  padding: 12px 16px;
-}
-.conn-inspector-split :deep(.modal-foot) {
-  padding: 10px 16px;
-  border-top: 1px solid var(--separator);
-}
+
+/* ── Table ── */
 .conn-table .resizable-table:not(.custom-cols) {
   width: max(100%, var(--conn-min-w, 100%));
   min-width: max(100%, var(--conn-min-w, 100%));
@@ -4336,8 +4240,7 @@ function onMore(item: MenuItem) {
 .table:not(.custom-cols) th.col-select,
 .table:not(.custom-cols) td.col-select {
   width: 34px;
-  padding-inline: 8px;
-  text-align: center;
+  padding-inline: 14px 0;
   text-overflow: clip;
 }
 .table:not(.custom-cols) th.col-endpoints {
@@ -4350,110 +4253,24 @@ function onMore(item: MenuItem) {
 .table:not(.custom-cols) th.col-upload {
   width: 82px;
 }
-.conn-list {
-  gap: 0;
-}
-.conn-list .conn {
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  padding: 10px 12px;
-}
-.conn-list .conn-meta > .mono {
-  flex: none;
-  white-space: nowrap;
-  font-size: max(var(--font-min), 10.5px);
-  letter-spacing: -0.02em;
-}
-.conn-list .conn-card-foot {
-  flex-wrap: wrap;
-  row-gap: 2px;
-  column-gap: 6px;
-}
-.conn-list .conn-foot-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  max-width: 100%;
-  font-size: max(var(--font-min), 11px);
-}
-.conn-list .conn:not(.conn-agg-card) :deep(.conn-speed-inline) {
-  margin-left: auto;
-}
-.conn-list .conn-foot-meta .conn-process {
-  max-width: 92px;
-}
-.conn-list .conn-duration {
-  flex: none;
-  white-space: nowrap;
-}
-.conn-list .conn-process {
-  min-width: 0;
-}
-.conn-list .conn + .conn {
-  box-shadow: inset 0 1px 0 var(--table-row);
-}
-.conn-list .conn:not(.conn-agg-card) {
-  min-height: 84px;
-  height: auto;
-  overflow: visible;
-}
-.conn-agg-row {
-  cursor: pointer;
-}
-.conn-agg-table td.strong {
-  font-weight: 600;
-  color: var(--text);
-}
-.conn-list .conn.conn-agg-card {
-  cursor: pointer;
-  /* Fixed-height virtual rows: strictly matches AGG_CARD_ROW (84px) with no gap. */
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  height: 84px;
-  min-height: 84px;
-  max-height: 84px;
-  box-sizing: border-box;
-  overflow: hidden;
-}
-.conn-list .conn.conn-agg-card .conn-card-foot {
-  flex-wrap: nowrap;
-  overflow: hidden;
-}
-.conn-agg-total {
-  color: var(--text);
-}
-.conn-agg-count {
-  flex: none;
-  white-space: nowrap;
-}
-.conn-slice-notice {
-  margin: 0;
-}
-.conn-quick-rule-groups {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-/* Type over content, like the stacked speeds: config types such as DOMAIN-KEYWORD
-   would otherwise push the content out of the column in the default window. */
+/* Type over content: config types such as DOMAIN-KEYWORD would otherwise push the content
+   out of the column in the default window. */
 .conn-rule-type,
 .rule-payload-inline {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
-  line-height: 1.2;
+  line-height: 1.3;
 }
-.rule-payload-inline {
+.conn-rule-type:not(:last-child),
+.rule-payload-inline + * {
+  color: var(--text-3);
   font-size: var(--text-xs);
 }
 /* The desktop tables are virtualized at the --conn-row-h pitch. Pin every data
-   row to it so live content (stacked ↓/↑ speeds) can never grow
-   a row; otherwise scrollHeight changes each poll and the list jumps while
-   scrolling. Cells center their content inside the fixed height. */
+   row to it so live content can never grow a row; otherwise scrollHeight changes
+   each poll and the list jumps while scrolling. Cells center their content inside
+   the fixed height. */
 .conn-table tbody tr:not(.v-spacer) {
   height: var(--conn-row-h);
 }
@@ -4465,18 +4282,26 @@ function onMore(item: MenuItem) {
   box-sizing: border-box;
   vertical-align: middle;
 }
-.conn-table tbody tr.selected {
-  background: color-mix(in srgb, var(--accent-soft) 58%, transparent);
+.conn-table tbody tr.selected,
+.conn-table tbody tr.selected:hover {
+  background: var(--accent-soft);
 }
-.conn-close.armed {
-  background: var(--poor);
-  color: var(--on-poor, #fff);
-  opacity: 1;
-}
+.conn-close.armed,
 .conn-close.armed:hover {
   background: var(--poor);
-  color: var(--on-poor, #fff);
+  color: var(--on-poor);
 }
+
+/* ── Phone rows ── */
+.conn-list .conn.conn-agg-card {
+  /* Fixed-height virtual rows: strictly matches AGG_CARD_ROW (62px) with no gap. */
+  height: 62px;
+  min-height: 62px;
+  max-height: 62px;
+  overflow: hidden;
+}
+
+/* ── Smart diagnostics ── */
 .smart-events[open] {
   flex: 1 0 100%;
 }
@@ -4502,28 +4327,22 @@ function onMore(item: MenuItem) {
   transform: rotate(90deg);
 }
 .smart-events-list {
-  list-style: none;
+  max-height: 180px;
   margin: 0;
   padding: 4px 0 0;
-  max-height: 180px;
   overflow-y: auto;
+  list-style: none;
 }
 .smart-event-item {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
-  padding: 7px 0;
-  border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+  gap: 12px;
+  padding: 6px 0;
   color: var(--text-2);
-}
-.smart-event-item:last-child {
-  border-bottom: 0;
 }
 .smart-event-time {
   flex: none;
-  font-size: max(var(--font-min), 11px);
   color: var(--text-3);
-  font-variant-numeric: tabular-nums;
 }
 .smart-event-text {
   min-width: 0;
@@ -4531,73 +4350,5 @@ function onMore(item: MenuItem) {
 }
 .smart-event-count {
   flex: none;
-}
-
-:global(.conn-inspector-layer) {
-  position: fixed;
-  top: var(--titlebar-h, 0px);
-  right: 0;
-  bottom: 0;
-  left: 0;
-  z-index: 40;
-  display: flex;
-  justify-content: flex-end;
-  pointer-events: none;
-}
-:global(.modal.conn-inspector-panel) {
-  pointer-events: auto;
-  width: clamp(380px, 44vw, 460px);
-  max-width: 100vw;
-  height: 100%;
-  max-height: 100%;
-  margin: 0;
-  background: var(--overlay-surface);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  border: 0;
-  border-radius: var(--radius-panel) 0 0 var(--radius-panel);
-  box-shadow: -8px 0 32px rgba(16, 24, 48, 0.12);
-}
-:global(.conn-inspector-head) {
-  gap: var(--space-2);
-  padding-bottom: 12px;
-}
-:global(.conn-inspector-title) {
-  min-width: 0;
-  flex: 1 1 auto;
-}
-:global(.conn-inspector-nav) {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-}
-:global(.conn-inspector-pos) {
-  margin-right: 4px;
-  font-variant-numeric: tabular-nums;
-}
-:global(.conn-inspector-slide-enter-active),
-:global(.conn-inspector-slide-leave-active) {
-  transition: opacity var(--dur-base) var(--ease);
-}
-:global(.conn-inspector-slide-enter-active .conn-inspector-panel),
-:global(.conn-inspector-slide-leave-active .conn-inspector-panel) {
-  transition: transform var(--dur-base) var(--ease);
-}
-:global(.conn-inspector-slide-enter-from),
-:global(.conn-inspector-slide-leave-to) {
-  opacity: 0;
-}
-:global(.conn-inspector-slide-enter-from .conn-inspector-panel),
-:global(.conn-inspector-slide-leave-to .conn-inspector-panel) {
-  transform: translateX(28px);
-}
-@media (prefers-reduced-motion: reduce) {
-  :global(.conn-inspector-slide-enter-active),
-  :global(.conn-inspector-slide-leave-active),
-  :global(.conn-inspector-slide-enter-active .conn-inspector-panel),
-  :global(.conn-inspector-slide-leave-active .conn-inspector-panel) {
-    transition: none;
-  }
 }
 </style>

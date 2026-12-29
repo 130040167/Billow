@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Ref } from 'vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
 import FilterToggle from '../components/FilterToggle.vue'
@@ -21,6 +21,8 @@ import { useDynamicVirtualList, type DynamicHeightUpdate } from '../lib/ui/dynam
 const props = defineProps<{ compact?: boolean; embedded?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
+/** The activity page keeps search and actions in its header; `null` when this view stands alone. */
+const toolbarHost = inject<Ref<HTMLElement | null> | null>('activityToolbar', null)
 
 type Filter = 'all' | 'issues' | LogLevel
 interface LogEntry {
@@ -41,7 +43,9 @@ const FILTERS: { id: Filter; label: string; shortLabel: string }[] = [
   { id: 'error', get label() { return tr('错误') }, get shortLabel() { return 'ERR' } },
 ]
 const ALL_LOG_LEVELS: readonly LogLevel[] = ['debug', 'info', 'warning', 'error']
+/** Names in the log itself, which the search also finds. */
 const LABEL: Record<LogLevel, string> = { debug: 'DBG', info: 'INF', warning: 'WRN', error: 'ERR' }
+const levelName = (level: LogLevel) => FILTERS.find(({ id }) => id === level)!.label
 const RUNTIME_LEVEL_LABELS: Record<RuntimeLogLevel, () => string> = {
   debug: () => tr('调试'),
   info: () => tr('信息'),
@@ -639,7 +643,7 @@ function rowMenuItems(line: LogLine): MenuItem[] {
     { id: 'copy', label: tr('复制这行'), icon: 'copy' },
     {
       id: 'level',
-      label: isSingleLevel(line.level) ? tr('恢复全部级别') : tr('仅看 {0} 级别', { 0: LABEL[line.level] }),
+      label: isSingleLevel(line.level) ? tr('恢复全部级别') : tr('只看{0}级别', { 0: levelName(line.level) }),
       icon: 'filter',
     },
   ]
@@ -770,69 +774,70 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
 
 <template>
   <div class="page logs" :class="{ 'is-compact': compact }">
-    <PageToolbar
-      v-model="query"
-      class="log-toolbar"
-      menu-in-back-bar
-      :hide-search="idleEmpty && !isFiltered"
-      :placeholder="compact && isFiltered ? tr('搜索') : compact ? tr('搜索日志') : tr('搜索日志（支持 -排除词）')"
-      :search-label="tr('搜索日志（支持 -排除词）')"
-      :count="isFiltered ? `${lines.length}/${source.length}` : undefined"
-      :menu-items="moreItems"
-      :menu-info="logSummary"
-      :menu-label="tr('更多日志操作')"
-      @select="onMore"
-    >
-      <template #heading>
-        <LargeTitleHeader v-if="!embedded" :title="tr('日志')" />
-        <div
-          v-if="(!idleEmpty || isFiltered) && (!compact || filtersOpen)"
-          id="log-level-filter"
-          class="segmented sm log-level-filter"
-          :class="{ 'has-warnings': counts.warning, 'has-errors': counts.error }"
-          role="group"
-          :aria-label="tr('日志级别')"
-        >
+    <Teleport :to="toolbarHost ?? 'body'" :disabled="!toolbarHost">
+      <PageToolbar
+        v-model="query"
+        class="log-toolbar"
+        menu-in-back-bar
+        :hide-search="idleEmpty && !isFiltered"
+        :placeholder="tr('搜索日志')"
+        :search-label="tr('搜索日志（支持 -排除词）')"
+        :count="isFiltered ? `${lines.length}/${source.length}` : undefined"
+        :menu-items="moreItems"
+        :menu-info="logSummary"
+        :menu-label="tr('更多日志操作')"
+        @select="onMore"
+      >
+        <template v-if="!embedded" #heading>
+          <LargeTitleHeader :title="tr('日志')" />
+        </template>
+        <template #headerActions>
           <button
-            v-for="option in filterOptions"
-            :key="option.id"
+            v-if="canPause"
             type="button"
-            class="segment"
-            :class="{ active: isFilterOptionActive(option.id) }"
-            :data-value="option.id"
-            :aria-pressed="isFilterOptionActive(option.id)"
-            :aria-label="option.accessibleLabel"
-            @click="onFilterOptionClick(option.id)"
+            class="btn ghost sm"
+            :class="{ active: paused, 'mobile-back-pause': compact }"
+            :aria-pressed="paused"
+            data-testid="pause-logs"
+            @click="togglePause"
           >
-            {{ option.label }}
+            <Icon v-if="compact" :name="paused ? 'play' : 'pause'" :size="16" />
+            <span>{{ paused ? tr('继续') : tr('暂停') }}</span>
           </button>
-        </div>
-      </template>
-      <template #headerActions>
-        <button
-          v-if="canPause"
-          type="button"
-          class="btn ghost sm mobile-back-pause"
-          :class="{ active: paused }"
-          :aria-label="paused ? tr('继续') : tr('暂停')"
-          :aria-pressed="paused"
-          data-testid="pause-logs"
-          @click="togglePause"
-        >
-          <Icon :name="paused ? 'play' : 'pause'" :size="compact ? 16 : 14" />
-          <span>{{ paused ? tr('继续') : tr('暂停') }}</span>
-        </button>
-      </template>
-      <template v-if="compact && (!idleEmpty || isFiltered)" #actions>
-        <FilterToggle
-          v-model:open="filtersOpen"
-          controls="log-level-filter"
-          :active="activeLevels.map((option) => option.label)"
-          :issue="counts.warning + counts.error ? tr('警告与错误') : undefined"
-          data-testid="toggle-log-filters"
-        />
-      </template>
-    </PageToolbar>
+        </template>
+        <template v-if="compact && (!idleEmpty || isFiltered)" #actions>
+          <FilterToggle
+            v-model:open="filtersOpen"
+            controls="log-level-filter"
+            :active="activeLevels.map((option) => option.label)"
+            :issue="counts.warning + counts.error ? tr('警告与错误') : undefined"
+            data-testid="toggle-log-filters"
+          />
+        </template>
+      </PageToolbar>
+    </Teleport>
+    <div
+      v-if="(!idleEmpty || isFiltered) && (!compact || filtersOpen)"
+      id="log-level-filter"
+      class="segmented sm log-level-filter"
+      :class="{ 'has-warnings': counts.warning, 'has-errors': counts.error }"
+      role="group"
+      :aria-label="tr('日志级别')"
+    >
+      <button
+        v-for="option in filterOptions"
+        :key="option.id"
+        type="button"
+        class="segment"
+        :class="{ active: isFilterOptionActive(option.id) }"
+        :data-value="option.id"
+        :aria-pressed="isFilterOptionActive(option.id)"
+        :aria-label="option.accessibleLabel"
+        @click="onFilterOptionClick(option.id)"
+      >
+        {{ option.label }}
+      </button>
+    </div>
     <span class="sr-only" data-testid="log-count">{{ tr('{0} 条', { 0: source.length }) }}</span>
     <p v-if="paused" class="small log-status" role="status" data-testid="log-paused">
       {{ tr('暂停于') }} <time>{{ formatClock(pausedAt ?? 0) }}</time>
@@ -866,7 +871,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
       </button>
     </div>
 
-    <div class="card log-card" :class="{ 'is-idle': idleEmpty }" data-testid="log-card">
+    <div class="log-card" :class="{ 'is-idle': idleEmpty }" data-testid="log-card">
       <div
         ref="scroller"
         class="log-scroll"
@@ -969,25 +974,21 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
             <button
               v-if="compact"
               type="button"
-              class="log-time mono"
+              class="log-time"
               :aria-label="`${tr('日志详情')} · ${formatClock(item.entry.line.time_ms)}`"
               aria-haspopup="dialog"
               @click.stop="detailLine = item.entry.line"
             >{{ formatClock(item.entry.line.time_ms) }}</button>
-            <span v-else class="log-time mono">{{ formatClock(item.entry.line.time_ms) }}</span>
-            <button
+            <span v-else class="log-time">{{ formatClock(item.entry.line.time_ms) }}</span>
+            <span class="log-msg mono"><button
               v-if="isIssueLevel(item.entry.line.level)"
               type="button"
-              class="log-level mono"
-              :title="isSingleLevel(item.entry.line.level) ? tr('点击恢复全部级别') : tr('仅看 {0} 级别日志', { 0: LABEL[item.entry.line.level] })"
+              class="log-level"
+              :title="isSingleLevel(item.entry.line.level) ? tr('点击恢复全部级别') : tr('只看{0}级别', { 0: levelName(item.entry.line.level) })"
               data-testid="log-level-badge"
               :aria-pressed="isSingleLevel(item.entry.line.level)"
               @click.stop="toggleSingleLevel(item.entry.line.level)"
-            >{{ LABEL[item.entry.line.level] }}</button>
-            <span v-else class="log-level quiet mono">{{ LABEL[item.entry.line.level] }}</span>
-            <span class="log-msg mono">
-              <HighlightText :text="item.entry.line.message" :query="positiveQuery" />
-            </span>
+            >{{ levelName(item.entry.line.level) }}</button><HighlightText :text="item.entry.line.message" :query="positiveQuery" /></span>
             <div v-if="!compact" class="log-line-actions">
               <button
                 type="button"
@@ -1045,50 +1046,26 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
     >
       <div v-if="detailLine" class="log-detail-body" data-testid="log-detail-body">
         <div class="log-detail-meta" :class="detailLine.level">
-          <span class="log-level mono">{{ LABEL[detailLine.level] }}</span>
-          <span class="mono small muted">{{ formatClock(detailLine.time_ms) }}</span>
-          <span v-if="detailExtracted" class="mono small muted">{{ detailExtracted.target }}{{ detailExtracted.port ? `:${detailExtracted.port}` : '' }}</span>
+          <span class="log-level">{{ levelName(detailLine.level) }}</span>
+          <span class="muted tabular">{{ formatClock(detailLine.time_ms) }}</span>
+          <span v-if="detailExtracted" class="muted">{{ detailExtracted.target }}{{ detailExtracted.port ? `:${detailExtracted.port}` : '' }}</span>
         </div>
         <pre class="log-detail-message mono" data-selectable>{{ detailLine.message }}</pre>
         <div class="log-detail-actions">
-          <button
-            type="button"
-            class="btn ghost sm"
-            @click="toggleSingleLevel(detailLine.level); detailLine = null"
-          >
-            <Icon name="filter" :size="13" />{{ isSingleLevel(detailLine.level) ? tr('恢复全部级别') : tr('仅看 {0} 级别', { 0: LABEL[detailLine.level] }) }}
+          <button type="button" class="link-btn" @click="toggleSingleLevel(detailLine.level); detailLine = null">
+            {{ isSingleLevel(detailLine.level) ? tr('恢复全部级别') : tr('只看{0}级别', { 0: levelName(detailLine.level) }) }}
           </button>
           <template v-if="detailExtracted">
-            <button
-              type="button"
-              class="btn ghost sm"
-              @click="query = detailExtracted.target; detailLine = null"
-            >
-              <Icon name="search" :size="13" />{{ tr('日志内筛选') }}
-            </button>
-            <button
-              type="button"
-              class="btn ghost sm"
-              @click="store.openConnectionSearch(detailExtracted.target); detailLine = null"
-            >
-              <Icon name="activity" :size="13" />{{ tr('在连接页搜索') }}
-            </button>
-            <button
-              type="button"
-              class="btn ghost sm"
-              @click="store.openRuleMatch({ target: detailExtracted.target, dstPort: detailExtracted.port }); detailLine = null"
-            >
-              <Icon name="route" :size="13" />{{ tr('规则匹配测试') }}
-            </button>
+            <button type="button" class="link-btn" @click="query = detailExtracted.target; detailLine = null">{{ tr('日志内筛选') }}</button>
+            <button type="button" class="link-btn" @click="store.openConnectionSearch(detailExtracted.target); detailLine = null">{{ tr('在连接页搜索') }}</button>
+            <button type="button" class="link-btn" @click="store.openRuleMatch({ target: detailExtracted.target, dstPort: detailExtracted.port }); detailLine = null">{{ tr('规则匹配测试') }}</button>
             <button
               v-if="isDomainTarget(detailExtracted.target)"
               type="button"
-              class="btn ghost sm"
+              class="link-btn"
               data-testid="log-detail-dns-query"
               @click="store.openDnsQuery(detailExtracted.target); detailLine = null"
-            >
-              <Icon name="locate" :size="13" />{{ tr('DNS 查询') }}
-            </button>
+            >{{ tr('DNS 查询') }}</button>
           </template>
         </div>
       </div>
@@ -1138,47 +1115,39 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
 .log-detail-body {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: 14px;
 }
 .log-detail-meta {
   display: flex;
-  align-items: center;
   flex-wrap: wrap;
-  gap: var(--space-2);
+  align-items: baseline;
+  gap: 4px 12px;
+  font-size: var(--type-secondary);
+}
+.log-detail-meta > * {
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 .log-detail-message {
+  max-height: 44vh;
   margin: 0;
-  padding: var(--space-3);
+  padding: 14px 16px;
+  overflow-y: auto;
   border-radius: var(--radius-control);
   background: var(--surface-2);
-  border: 0;
-  box-shadow: none;
-  font-size: var(--text-sm);
+  font-size: var(--text-md);
   line-height: var(--leading-relaxed);
+  overflow-wrap: anywhere;
   white-space: pre-wrap;
-  overflow-wrap: anywhere;
   user-select: text;
-  max-height: 44vh;
-  overflow-y: auto;
-}
-.log-detail-meta .mono {
-  overflow-wrap: anywhere;
 }
 .log-detail-actions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 4px 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  font-size: var(--type-secondary);
 }
-.log-detail-actions .btn {
-  justify-content: flex-start;
-  height: auto;
-  min-height: 38px;
-  padding: 6px;
-  text-align: left;
-  line-height: 1.35;
-  white-space: normal;
-}
-.compact .log-detail-actions .btn {
-  min-height: var(--touch-min);
+.compact .log-detail-actions .link-btn {
+  min-height: 32px;
 }
 </style>

@@ -27,6 +27,8 @@ const props = defineProps<{
   fold?: boolean
   /** Allow tapping anywhere on a multi-hop inline chain to toggle full path details. */
   expandable?: boolean
+  /** Only where the traffic leaves: no policy group and no hop count. A transit server is still named. */
+  exitOnly?: boolean
   /** The host draws the exit's flag beside the path, so the name leaves its emoji out. */
   marked?: boolean
 }>()
@@ -55,7 +57,7 @@ const hasRelay = computed(() => Boolean(lastRelay.value))
 
 /** Normal chain: `via` is hops[0]; Chained proxy: `via` is only a leading policy group, if any. */
 const via = computed(() => {
-  if (props.hops.length <= 1) return ''
+  if (props.exitOnly || props.hops.length <= 1) return ''
   if (hasRelay.value) {
     return isGroupHop(props.hops[0]!) ? props.hops[0]! : ''
   }
@@ -63,6 +65,7 @@ const via = computed(() => {
 })
 
 const hidden = computed(() => {
+  if (props.exitOnly) return 0
   if (hasRelay.value) {
     return Math.max(0, props.hops.length - (via.value ? 3 : 2))
   }
@@ -75,6 +78,7 @@ const canExpand = computed(
   () =>
     props.variant !== 'steps' &&
     props.hops.length > 1 &&
+    (!props.exitOnly || hasRelay.value) &&
     (Boolean(props.expandable) || hasRelay.value || hidden.value > 0 || Boolean(props.fold)),
 )
 const interactive = computed(() => props.expandable && canExpand.value)

@@ -13,7 +13,8 @@ import rankingSource from './traffic/TrafficRanking.vue?raw'
 const cleanups: (() => void)[] = []
 beforeEach(() => {
   localStorage.clear()
-  trafficPreferences.clear()
+  // The fixtures are written for this grouping; the first-run default has a test of its own.
+  trafficPreferences.write({ period: 'day', grouping: 'profile' })
   // The day the fixtures call today. Only the date is fixed; timers stay real.
   vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 10, 20, 15, 30) })
 })
@@ -73,7 +74,7 @@ async function setup(
   const Harness = defineComponent({
     setup() {
       provide(STORE, store)
-      return () => h(TrafficStatsDialog, { onClose: () => undefined })
+      return () => h('div', { class: 'main' }, h(TrafficStatsDialog))
     },
   })
   const wrapper = mount(Harness, { attachTo: document.body })
@@ -123,7 +124,7 @@ describe('TrafficStatsDialog (R43)', () => {
     expect(rendered().length).toBeLessThan(80)
     expect(rendered()[0]!.dataset.key).toBe('node:Node 4999')
     expect(find('.traffic-table').getAttribute('aria-rowcount')).toBe('5001')
-    const scroller = find('.modal-body')
+    const scroller = find('.main')
     scroller.scrollTop = 5000 * 44
     scroller.dispatchEvent(new Event('scroll'))
     await flushPromises()
@@ -135,17 +136,34 @@ describe('TrafficStatsDialog (R43)', () => {
     expect(rendered().map(row => row.dataset.key)).toEqual(['profile:配置 A'])
   })
 
+  it('opens on nodes the first time, on whatever was chosen later, and only inside the page', async () => {
+    trafficPreferences.clear()
+    await setup(view())
+    expect(find('[data-testid="traffic-grouping"] [aria-checked="true"]').dataset.value).toBe('node')
+    expect(document.querySelectorAll('[data-testid="traffic-row"]')).toHaveLength(3)
+    expect(document.querySelector('.modal')).toBeNull()
+  })
+
+  it('sorts by a click on a column header', async () => {
+    await setup(view({ entries: [
+      { ...ENTRIES[0]!, profile: 'A', upload: 90, download: 10 },
+      { ...ENTRIES[0]!, profile: 'B', upload: 10, download: 200 },
+    ] }))
+    const keys = () => [...document.querySelectorAll<HTMLElement>('[data-testid="traffic-row"]')].map((row) => row.dataset.key)
+    expect(keys()).toEqual(['profile:B', 'profile:A'])
+    await click('traffic-col-upload')
+    expect(keys()).toEqual(['profile:A', 'profile:B'])
+    expect(find('th[aria-sort="descending"]').textContent).toContain('上传')
+  })
+
   it('says recording is off and turns it on from the empty state', async () => {
     const { store } = await setup(view({ enabled: false, entries: [] }))
     expect(find('[data-testid="traffic-off"]').textContent).toContain('未开启流量记录')
-    expect(find('.modal').dataset.detent).toBe('auto')
-    expect(find('.modal').classList.contains('wide')).toBe(false)
     expect(document.querySelector('[data-testid="traffic-row"]')).toBeNull()
     expect(document.querySelector('[data-testid="traffic-daily-bars"]')).toBeNull()
 
     await click('traffic-enable')
     expect(store.app.value?.traffic_history).toBe(true)
-    expect(find('.modal').dataset.detent).toBe('tall')
     // Once the switch is on the controls appear, with an empty state instead of zero totals.
     expect(document.querySelector('[data-testid="traffic-off"]')).toBeNull()
     expect(find('[data-testid="traffic-range"]')).toBeTruthy()
@@ -159,15 +177,13 @@ describe('TrafficStatsDialog (R43)', () => {
     // The off banner names the switch, but the rows are still there (R43).
     expect(find('[data-testid="traffic-off"]').textContent).toContain('未开启流量记录')
     expect(document.querySelectorAll('[data-testid="traffic-row"]').length).toBe(3)
-    expect(find('.modal').classList.contains('wide')).toBe(true)
     expect(find('[data-testid="traffic-total-download"]').textContent).toContain('350 B')
     expect(find('[data-testid="traffic-daily-bars"]')).toBeTruthy()
 
     await menu('traffic-clear')
     await click('traffic-clear-confirm')
     expect(cleared).toHaveBeenCalledTimes(1)
-    // With no rows left the dialog falls back to the on-switch empty state.
-    expect(find('.modal').dataset.detent).toBe('auto')
+    // With no rows left the tab falls back to the on-switch empty state.
     expect(find('[data-testid="traffic-off"]').textContent).toContain('未开启流量记录')
     expect(document.querySelector('[data-testid="traffic-row"]')).toBeNull()
     expect(document.querySelector('[data-testid="traffic-enable"]')).not.toBeNull()
@@ -359,7 +375,7 @@ describe('TrafficStatsDialog (R43)', () => {
     expect(find('[data-testid="traffic-range"]').classList).toContain('block')
     const grouping = find('[data-testid="traffic-grouping"]')
     expect(grouping.classList).toContain('scrollable')
-    expect([...grouping.querySelectorAll('[data-value]')].map((el) => el.getAttribute('data-value'))).toEqual(['profile', 'group', 'node', 'app', 'domain'])
+    expect([...grouping.querySelectorAll('[data-value]')].map((el) => el.getAttribute('data-value'))).toEqual(['app', 'domain', 'node', 'group', 'profile'])
     // The selected grouping is scrolled into view inside its row.
     Object.defineProperty(grouping, 'clientWidth', { configurable: true, value: 120 })
     const node = grouping.querySelector<HTMLElement>('[data-value="node"]')!
@@ -404,6 +420,22 @@ describe('TrafficStatsDialog (R43)', () => {
     await click('traffic-enable-insights')
     expect(store.app.value?.traffic_insights).toBe(true)
     expect(document.querySelector('[data-testid="traffic-insights-off"]')).toBeNull()
+  })
+
+  it('turns insights on with one click when recording is off as well, even if the history cannot be read just then', async () => {
+    const { store, backend } = await setup(view({ enabled: false }))
+    store.app.value = { ...(await backend.appInfo()), traffic_history: false, traffic_insights: false }
+    await choose('traffic-grouping', 'app')
+    const read = backend.trafficHistory
+    backend.trafficHistory = async () => { throw new Error('busy') }
+    const insights = vi.spyOn(backend, 'trafficInsights')
+    await click('traffic-enable-insights')
+    backend.trafficHistory = read
+    expect(store.app.value?.traffic_history).toBe(true)
+    expect(store.app.value?.traffic_insights).toBe(true)
+    // Read right away, without waiting for the next refresh.
+    expect(insights).toHaveBeenCalled()
+    expect(document.querySelector('[data-testid="traffic-off"]')).toBeNull()
   })
 
   it('exposes data-label metadata on numeric cells for narrow 375px compact stacked layout', async () => {
@@ -504,7 +536,7 @@ describe('TrafficStatsDialog traffic insights (R7, R9)', () => {
   it('reads no insights while they are off, but still offers to clear earlier ones', async () => {
     const { insightCalls } = await setupInsights(false)
     const options = [...document.querySelectorAll('[data-testid="traffic-grouping"] [data-value]')].map((el) => el.getAttribute('data-value'))
-    expect(options).toEqual(['profile', 'group', 'node', 'app', 'domain'])
+    expect(options).toEqual(['app', 'domain', 'node', 'group', 'profile'])
     // The share comes from the history itself, so it needs no insights.
     expect(find('[data-testid="traffic-proxy-share"]').textContent).toContain('代理 86%')
     await click('traffic-more')
@@ -517,7 +549,7 @@ describe('TrafficStatsDialog traffic insights (R7, R9)', () => {
     const { insightCalls, clearedInsights, cleared, store } = await setupInsights(true)
     expect(insightCalls).toHaveBeenCalled()
     const options = [...document.querySelectorAll('[data-testid="traffic-grouping"] [data-value]')].map((el) => el.getAttribute('data-value'))
-    expect(options).toEqual(['profile', 'group', 'node', 'app', 'domain'])
+    expect(options).toEqual(['app', 'domain', 'node', 'group', 'profile'])
     expect(find('[data-testid="traffic-proxy-share"]').textContent).toContain('代理 86%')
     expect(find('[data-testid="traffic-proxy-share"]').textContent).toContain('直连 14%')
 
@@ -597,14 +629,11 @@ describe('TrafficStatsDialog browsing and drill-down (R1-R3)', () => {
     change(backend)
     const store = createStore(backend)
     store.app.value = await backend.appInfo()
-    const close = vi.fn(() => {
-      if (store.trafficStatsOpen.value) store.go('home')
-    })
     store.openTrafficStats()
     const Harness = defineComponent({
       setup() {
         provide(STORE, store)
-        return () => (store.trafficStatsOpen.value ? h(TrafficStatsDialog, { onClose: close }) : null)
+        return () => h('div', { class: 'main' }, store.trafficStatsOpen.value ? h(TrafficStatsDialog) : undefined)
       },
     })
     const wrapper = mount(Harness, { attachTo: document.body })
@@ -613,7 +642,7 @@ describe('TrafficStatsDialog browsing and drill-down (R1-R3)', () => {
       wrapper.unmount()
       store.stop()
     })
-    return { store, backend, close }
+    return { store, backend }
   }
   const text = (testid: string) => find(`[data-testid="${testid}"]`).textContent!.trim()
   const has = (testid: string) => document.querySelector(`[data-testid="${testid}"]`) !== null
@@ -781,11 +810,11 @@ describe('TrafficStatsDialog browsing and drill-down (R1-R3)', () => {
   })
 
   it('drills from app to domain and returns one level at a time with search, scroll and focus', async () => {
-    const { close, backend } = await setupDemo()
+    const { store, backend } = await setupDemo()
     await choose('traffic-range', 'month')
     await choose('traffic-grouping', 'app')
     await search('o')
-    const scroller = find('.modal-body')
+    const scroller = find('.main')
     scroller.scrollTop = 180
     await openRow('app:Google Chrome')
     expect(scroller.scrollTop).toBe(0)
@@ -809,9 +838,9 @@ describe('TrafficStatsDialog browsing and drill-down (R1-R3)', () => {
     expect(scroller.scrollTop).toBe(180)
     expect(find<HTMLInputElement>('[data-testid="traffic-search"]').value).toBe('o')
     expect((document.activeElement?.closest('tr') as HTMLElement).dataset.key).toBe('app:Google Chrome')
-    expect(close).not.toHaveBeenCalled()
+    // Escape has nothing left to leave; the tab stays.
     await press('Escape')
-    expect(close).toHaveBeenCalledTimes(1)
+    expect(store.isAt('traffic')).toBe(true)
   })
 
   it('lists groups and nodes of a profile and explains dates without links', async () => {
@@ -844,13 +873,13 @@ describe('TrafficStatsDialog browsing and drill-down (R1-R3)', () => {
   })
 
   it('leaves for connections and rule matching from a domain', async () => {
-    const { store, close } = await setupDemo()
+    const { store } = await setupDemo()
     await choose('traffic-grouping', 'domain')
     await openRow('domain:youtube.com')
     await click('traffic-detail-rules')
     expect(store.page.value).toBe('rules')
     expect(store.diagnosticTarget.value).toMatchObject({ kind: 'rule-match', target: 'youtube.com' })
-    expect(close).toHaveBeenCalledTimes(1)
+    expect(has('traffic-stats')).toBe(false)
   })
 
   it('keeps the old period on screen when the next one fails, and retries', async () => {
@@ -1023,7 +1052,7 @@ describe('TrafficStatsDialog browsing and drill-down (R1-R3)', () => {
         return read(...args)
       }
     })
-    const scroller = find('.modal-body')
+    const scroller = find('.main')
     scroller.scrollTop = 120
     bar('9').click()
     await flushPromises()

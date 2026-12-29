@@ -17,7 +17,7 @@ import {
 import { PROBE_SERVICES, normalizeBandwidthTestResult, type BandwidthStopReason } from './types'
 
 const KEY = 'billow:tool-results:traffic-preferences'
-const DEFAULTS = { period: 'day', grouping: 'profile' }
+const DEFAULTS = { period: 'day', grouping: 'node' }
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -47,7 +47,12 @@ describe('tool result storage', () => {
       expect(trafficPreferences.read(), text).toEqual(DEFAULTS)
     }
     localStorage.setItem(KEY, '{"version":1,"data":{"period":"week","grouping":"toString","from":"2020-01-01"}}')
-    expect(trafficPreferences.read()).toEqual({ period: 'week', grouping: 'profile' })
+    expect(trafficPreferences.read()).toEqual({ period: 'week', grouping: 'node' })
+  })
+
+  it('keeps a grouping saved while it was still the default', () => {
+    localStorage.setItem(KEY, '{"version":1,"data":{"period":"month","grouping":"profile"}}')
+    expect(trafficPreferences.read()).toEqual({ period: 'month', grouping: 'profile' })
   })
 
   it('keeps working from memory when storage is full or blocked, and recovers', () => {

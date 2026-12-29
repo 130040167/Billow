@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Ref } from 'vue'
 import DailyBars from './DailyBars.vue'
 import EmptyState from './EmptyState.vue'
 import Icon from './Icon.vue'
@@ -48,35 +48,20 @@ import { layerDepth, registerLayer } from '../lib/ui/focus'
 import { useServerMode } from '../lib/webSession'
 
 /**
- * Traffic stats (R1-R3, R43): browse days, weeks and months, pick a column to
- * narrow everything below to that day, and drill into a row. Whatever is on
- * screen stays until the next range has arrived. Drill-downs are layers of the
- * same dialog, so Escape and the system back gesture leave them one at a time.
+ * Traffic stats of the activity page (R7): total and trend first, then the
+ * rankings. Browse days, weeks and months, pick a column to narrow everything
+ * below to that day, and drill into a row. Whatever is on screen stays until the
+ * next range has arrived. Drill-downs are layers over this tab, so Escape and the
+ * system back gesture leave them one at a time.
  */
-const props = withDefaults(defineProps<{ embedded?: boolean }>(), { embedded: false })
-const emit = defineEmits<{ close: [] }>()
 const store = useStore()
 const serverMode = useServerMode()
+/** The ··· menu sits in the page header, or in the phone back bar where there is one. */
+const toolbarHost = inject<Ref<HTMLElement | null> | null>('activityToolbar', null)
+const backActions = inject<Ref<HTMLElement | null> | null>('mobileBackActions', null)
+const menuHost = computed(() => backActions?.value ?? toolbarHost?.value ?? null)
 
-const PanelShell = defineComponent({
-  setup(_, { slots }) {
-    return () =>
-      props.embedded
-        ? h('div', { class: 'diag-embed-shell' }, slots.default?.())
-        : h(
-            Modal,
-            {
-              title: t('traffic.title'),
-              wide: showHistory.value,
-              detent: showHistory.value ? 'tall' : 'auto',
-              onClose: () => emit('close'),
-            },
-            slots,
-          )
-  },
-})
-
-/** How often the running period is read again while the dialog is visible. */
+/** How often the running period is read again while the tab is visible. */
 const REFRESH_MS = 10_000
 const INSIGHT_DAYS = 30
 
@@ -392,11 +377,11 @@ watch(insightsOn, () => {
 })
 
 const groupingOptions = computed(() => [
-  { id: 'profile' as const, label: t('traffic.group.profile') },
-  { id: 'group' as const, label: t('traffic.group.group') },
-  { id: 'node' as const, label: t('traffic.group.node') },
-  { id: 'app' as const, label: tr('按应用') },
-  { id: 'domain' as const, label: tr('按域名') },
+  { id: 'app' as const, label: tr('应用') },
+  { id: 'domain' as const, label: tr('网站') },
+  { id: 'node' as const, label: tr('节点') },
+  { id: 'group' as const, label: tr('代理组') },
+  { id: 'profile' as const, label: tr('配置') },
 ])
 const groupingLabel = computed(() => groupingOptions.value.find((option) => option.id === grouping.value)?.label ?? '')
 const insightKind = computed(() => (grouping.value === 'app' || grouping.value === 'domain' ? grouping.value : null))
@@ -456,7 +441,7 @@ interface Level {
 }
 const levels = ref<Level[]>([])
 let nextLevel = 0
-const scroller = () => root.value?.closest<HTMLElement>('.modal-body, .main') ?? null
+const scroller = () => root.value?.closest<HTMLElement>('.main') ?? null
 const topPage = () => root.value?.querySelector<HTMLElement>(`[data-level="${levels.value.at(-1)?.id ?? 'root'}"]`) ?? null
 
 async function openRow(row: TrafficRow) {
@@ -496,7 +481,7 @@ function leaveAll() {
   for (const level of levels.value.splice(0)) level.release()
 }
 
-/** Ahead of the dialog's own Escape, which would close everything at once. */
+/** Escape leaves one level; layers opened on top of it take theirs first. */
 function onEscape(event: KeyboardEvent) {
   const level = levels.value.at(-1)
   if (event.key !== 'Escape' || event.isComposing || !level || layerDepth() > level.depth) return
@@ -513,7 +498,8 @@ watch(insightsOn, (on) => {
 })
 
 // ── Recording ──
-const enabled = computed(() => latest.value?.enabled ?? false)
+/** The switch itself, so turning it on counts even when the read right after it fails. */
+const enabled = computed(() => store.app.value?.traffic_history ?? latest.value?.enabled ?? false)
 const showHistory = computed(() => Boolean(shown.value && (enabled.value || recordedSince.value)))
 const recordingBusy = ref(false)
 async function enable() {
@@ -671,216 +657,215 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <PanelShell>
-    <div ref="root" class="traffic-stats" data-testid="traffic-stats">
-      <EmptyState v-if="!shown && loadError" variant="error" :title="tr('没有读到流量统计')" :description="tr(loadError)" data-testid="traffic-error">
-        <template #action>
-          <button type="button" class="btn primary sm" :disabled="busy" data-testid="traffic-retry" @click="load">{{ tr('重试') }}</button>
-        </template>
-      </EmptyState>
-      <EmptyState v-else-if="!shown" variant="loading" compact :title="t('traffic.loading')" description="" data-testid="traffic-loading" />
+  <div ref="root" class="traffic-stats" data-testid="traffic-stats">
+    <EmptyState v-if="!shown && loadError" variant="error" :title="tr('没有读到流量统计')" :description="tr(loadError)" data-testid="traffic-error">
+      <template #action>
+        <button type="button" class="btn primary sm" :disabled="busy" data-testid="traffic-retry" @click="load">{{ tr('重试') }}</button>
+      </template>
+    </EmptyState>
+    <EmptyState v-else-if="!shown" variant="loading" compact :title="t('traffic.loading')" description="" data-testid="traffic-loading" />
 
-      <!-- Never recorded, or cleared while recording is off: how to start. -->
-      <EmptyState v-else-if="!showHistory" icon="activity" :title="t('traffic.off')" :description="t('traffic.offDetail')" data-testid="traffic-off">
-        <template #action>
-          <button type="button" class="btn primary sm" :disabled="recordingBusy" data-testid="traffic-enable" @click="enable">{{ t('traffic.enable') }}</button>
-        </template>
-      </EmptyState>
+    <!-- Never recorded, or cleared while recording is off: how to start. -->
+    <EmptyState v-else-if="!showHistory" icon="activity" :title="t('traffic.off')" :description="t('traffic.offDetail')" data-testid="traffic-off">
+      <template #action>
+        <button type="button" class="btn primary sm" :disabled="recordingBusy" data-testid="traffic-enable" @click="enable">{{ t('traffic.enable') }}</button>
+      </template>
+    </EmptyState>
 
-      <template v-else>
-        <div v-show="!levels.length" class="traffic-page" data-level="root">
-          <!-- Recording is off but earlier rows exist: they stay readable and clearable. -->
-          <div v-if="!enabled" class="traffic-banner small" data-testid="traffic-off">
-            <Icon name="pause" :size="15" class="muted" />
-            <span class="grow min0"><strong>{{ t('traffic.off') }}</strong><span class="muted"> · {{ t('traffic.offShort') }}</span></span>
-            <button type="button" class="btn ghost sm" :disabled="recordingBusy" data-testid="traffic-enable" @click="enable">{{ t('traffic.enable') }}</button>
-          </div>
-          <div v-if="loadError" class="traffic-banner error small" role="alert" data-testid="traffic-error">
-            <Icon name="alert" :size="15" />
-            <span class="grow min0">
-              {{ t('traffic.loadError', { reason: tr(loadError) }) }}
-              <template v-if="stale"> · {{ tr('仍显示{0}的内容', { 0: periodTitle(shown.kind, shown.period, shown.today) }) }}</template>
-            </span>
-            <button type="button" class="btn ghost sm" :disabled="busy" data-testid="traffic-retry" @click="load">{{ tr('重试') }}</button>
-          </div>
+    <template v-else>
+      <Teleport :to="menuHost ?? 'body'" :disabled="!menuHost">
+        <div ref="moreAnchor" class="menu-anchor traffic-more">
+          <button type="button" class="icon-btn" aria-haspopup="menu" :aria-expanded="moreOpen" :aria-label="tr('更多操作')" :title="tr('更多操作')" data-testid="traffic-more" @click="moreOpen = !moreOpen">
+            <Icon name="more" :size="16" />
+          </button>
+          <Menu :open="moreOpen" :items="moreItems" :info="moreInfo" :label="tr('更多操作')" :anchor="moreAnchor" @select="onMore" @close="moreOpen = false" />
+        </div>
+      </Teleport>
+      <div v-show="!levels.length" class="traffic-page" data-level="root">
+        <!-- Recording is off but earlier rows exist: they stay readable and clearable. -->
+        <div v-if="!enabled" class="traffic-banner small" data-testid="traffic-off">
+          <Icon name="pause" :size="15" class="muted" />
+          <span class="grow min0"><strong>{{ t('traffic.off') }}</strong><span class="muted"> · {{ t('traffic.offShort') }}</span></span>
+          <button type="button" class="btn ghost sm" :disabled="recordingBusy" data-testid="traffic-enable" @click="enable">{{ t('traffic.enable') }}</button>
+        </div>
+        <div v-if="loadError" class="traffic-banner error small" role="alert" data-testid="traffic-error">
+          <Icon name="alert" :size="15" />
+          <span class="grow min0">
+            {{ t('traffic.loadError', { reason: tr(loadError) }) }}
+            <template v-if="stale"> · {{ tr('仍显示{0}的内容', { 0: periodTitle(shown.kind, shown.period, shown.today) }) }}</template>
+          </span>
+          <button type="button" class="btn ghost sm" :disabled="busy" data-testid="traffic-retry" @click="load">{{ tr('重试') }}</button>
+        </div>
 
-          <div class="traffic-nav">
-            <Segmented
-              class="traffic-kind"
-              :model-value="kind"
-              :options="periodOptions"
-              :label="t('traffic.rangeLabel')"
-              size="sm"
-              block
-              data-testid="traffic-range"
-              @update:model-value="choosePeriod"
-            />
-            <div class="traffic-pager">
-              <template v-if="kind !== 'custom'">
-                <button type="button" class="icon-btn" :disabled="!previousAnchor" :aria-label="pageLabels[0]" :title="pageLabels[0]" data-testid="traffic-prev" @click="page(previousAnchor)">
-                  <Icon name="chevron-left" :size="17" />
-                </button>
-                <div class="traffic-period" aria-live="polite">
-                  <strong data-testid="traffic-period-title">{{ title }}</strong>
-                  <span v-if="subtitle" class="muted">{{ subtitle }}</span>
-                </div>
-                <button type="button" class="icon-btn" :disabled="!nextAnchor" :aria-label="pageLabels[1]" :title="pageLabels[1]" data-testid="traffic-next" @click="page(nextAnchor)">
-                  <Icon name="chevron-right" :size="17" />
-                </button>
-                <button v-if="!running" type="button" class="btn ghost sm" data-testid="traffic-current" @click="page(today)">{{ pageLabels[2] }}</button>
-              </template>
-              <div v-else class="traffic-dates" data-testid="traffic-custom">
-                <input class="input" type="date" :value="custom.from" :min="oldest" :max="today" :aria-label="t('traffic.from')" data-testid="traffic-from" @change="setCustom('from', ($event.target as HTMLInputElement).value)" />
-                <span class="muted" aria-hidden="true">–</span>
-                <input class="input" type="date" :value="custom.to" :min="oldest" :max="today" :aria-label="t('traffic.to')" data-testid="traffic-to" @change="setCustom('to', ($event.target as HTMLInputElement).value)" />
+        <div class="traffic-nav">
+          <Segmented
+            class="traffic-kind"
+            :model-value="kind"
+            :options="periodOptions"
+            :label="t('traffic.rangeLabel')"
+            size="sm"
+            block
+            data-testid="traffic-range"
+            @update:model-value="choosePeriod"
+          />
+          <div class="traffic-pager">
+            <template v-if="kind !== 'custom'">
+              <button type="button" class="icon-btn" :disabled="!previousAnchor" :aria-label="pageLabels[0]" :title="pageLabels[0]" data-testid="traffic-prev" @click="page(previousAnchor)">
+                <Icon name="chevron-left" :size="17" />
+              </button>
+              <div class="traffic-period" aria-live="polite">
+                <strong data-testid="traffic-period-title">{{ title }}</strong>
+                <span v-if="subtitle" class="muted">{{ subtitle }}</span>
               </div>
-              <div ref="moreAnchor" class="menu-anchor traffic-more">
-                <button type="button" class="icon-btn" aria-haspopup="menu" :aria-expanded="moreOpen" :aria-label="tr('更多操作')" :title="tr('更多操作')" data-testid="traffic-more" @click="moreOpen = !moreOpen">
-                  <Icon name="more" :size="16" />
-                </button>
-                <Menu :open="moreOpen" :items="moreItems" :info="moreInfo" :label="tr('更多操作')" :anchor="moreAnchor" @select="onMore" @close="moreOpen = false" />
-              </div>
+              <button type="button" class="icon-btn" :disabled="!nextAnchor" :aria-label="pageLabels[1]" :title="pageLabels[1]" data-testid="traffic-next" @click="page(nextAnchor)">
+                <Icon name="chevron-right" :size="17" />
+              </button>
+              <button v-if="!running" type="button" class="btn ghost sm" data-testid="traffic-current" @click="page(today)">{{ pageLabels[2] }}</button>
+            </template>
+            <div v-else class="traffic-dates" data-testid="traffic-custom">
+              <input class="input" type="date" :value="custom.from" :min="oldest" :max="today" :aria-label="t('traffic.from')" data-testid="traffic-from" @change="setCustom('from', ($event.target as HTMLInputElement).value)" />
+              <span class="muted" aria-hidden="true">–</span>
+              <input class="input" type="date" :value="custom.to" :min="oldest" :max="today" :aria-label="t('traffic.to')" data-testid="traffic-to" @change="setCustom('to', ($event.target as HTMLInputElement).value)" />
             </div>
           </div>
+        </div>
 
-          <div class="traffic-content" :class="{ stale }" :aria-busy="stale">
-            <EmptyState
-              v-if="!shown.view.entries.length"
-              compact
-              icon="activity"
-              :title="t('traffic.empty')"
-              :description="recordedSince && shown.span.to < recordedSince
-                ? tr('从{0}开始记录，更早的流量没有数据', { 0: dayLabel(recordedSince, shown.today) })
-                : enabled ? t('traffic.emptyDetail') : t('traffic.offShort')"
-              data-testid="traffic-empty"
+        <div class="traffic-content" :class="{ stale }" :aria-busy="stale">
+          <EmptyState
+            v-if="!shown.view.entries.length"
+            compact
+            icon="activity"
+            :title="t('traffic.empty')"
+            :description="recordedSince && shown.span.to < recordedSince
+              ? tr('从{0}开始记录，更早的流量没有数据', { 0: dayLabel(recordedSince, shown.today) })
+              : enabled ? t('traffic.emptyDetail') : t('traffic.offShort')"
+            data-testid="traffic-empty"
+          />
+          <div v-else class="traffic-overview">
+            <TrafficSummary
+              :title="focusedHour ? hourTitle(focusHour!) : focusDay ? fullDayLabel(focusDay, shown.today) : t('traffic.total')"
+              :usage="focusedHour ?? scopeUsage"
+              :change="change"
+              :route="focusedHour ? null : routeShare"
+              :reset-label="focusedHour ? tr('看全天') : focusDay ? tr('看整个周期') : null"
+              @reset="resetSelection"
             />
-            <div v-else class="traffic-overview">
-              <TrafficSummary
-                :title="focusedHour ? hourTitle(focusHour!) : focusDay ? fullDayLabel(focusDay, shown.today) : t('traffic.total')"
-                :usage="focusedHour ?? scopeUsage"
-                :change="change"
-                :route="focusedHour ? null : routeShare"
-                :reset-label="focusedHour ? tr('看全天') : focusDay ? tr('看整个周期') : null"
-                @reset="resetSelection"
+            <div class="traffic-chart">
+              <DailyBars v-if="multiDay" :slots="daily" :label="t('traffic.daily')" :selected="focusDay" selectable @select="selectDay" />
+              <DailyBars
+                v-else-if="hours"
+                mode="hourly"
+                :slots="hourly"
+                :label="tr('24 小时流量')"
+                :selected="focusHour === null ? null : String(focusHour)"
+                selectable
+                @select="selectHour"
               />
-              <div class="traffic-chart">
-                <DailyBars v-if="multiDay" :slots="daily" :label="t('traffic.daily')" :selected="focusDay" selectable @select="selectDay" />
-                <DailyBars
-                  v-else-if="hours"
-                  mode="hourly"
-                  :slots="hourly"
-                  :label="tr('24 小时流量')"
-                  :selected="focusHour === null ? null : String(focusHour)"
-                  selectable
-                  @select="selectHour"
-                />
-                <p v-else class="traffic-no-hours muted small" data-testid="traffic-no-hours">
-                  <Icon name="clock" :size="15" /><span>{{ tr('这一天没有小时数据，小时数据只保留最近 7 天') }}</span>
-                </p>
-                <!-- Keeps its line, so choosing a bar does not move the ranking. -->
-                <p v-if="multiDay || hours" class="traffic-chart-hint muted small">
-                  <span v-if="focusedHour" data-testid="traffic-hour-note">{{ tr('排行没有小时数据，以下仍为全天') }}</span>
-                  <button v-else-if="multiDay && focusDay" type="button" class="link-btn" data-testid="traffic-open-day" @click="openDay">{{ tr('查看这一天的 24 小时') }}</button>
-                </p>
-              </div>
-            </div>
-
-            <div class="traffic-ranks">
-              <Segmented
-                class="traffic-grouping"
-                :model-value="grouping"
-                :options="groupingOptions"
-                :label="t('traffic.groupingLabel')"
-                size="sm"
-                scrollable
-                data-testid="traffic-grouping"
-                @update:model-value="chooseGrouping"
-              />
-
-              <div v-if="insightKind && insightsError" class="traffic-banner error small" role="alert" data-testid="traffic-insights-error">
-                <Icon name="alert" :size="15" />
-                <span class="grow min0">
-                  {{ t('traffic.loadError', { reason: tr(insightsError) }) }}
-                  <template v-if="insightItems.length && insightsSpan"> · {{ tr('仍显示{0}的内容', { 0: spanLabel(insightsSpan, shown.today) }) }}</template>
-                </span>
-                <button type="button" class="btn ghost sm" :disabled="store.trafficInsightsBusy.value" data-testid="traffic-insights-retry" @click="loadInsights">{{ tr('重试') }}</button>
-              </div>
-
-              <EmptyState
-                v-if="insightKind && !insightsOn"
-                compact
-                icon="sparkles"
-                :title="tr('流量洞察未开启')"
-                :description="tr('开启后按应用、域名和节点统计用量，并记录三者的关联，例如某个应用访问了哪些域名、经过哪个节点。数据仅存于本机，保留 30 天，不进入备份与同步。')"
-                data-testid="traffic-insights-off"
-              >
-                <template #action>
-                  <button type="button" class="btn primary sm" :disabled="recordingBusy || Boolean(store.busy['pref:insights'])" data-testid="traffic-enable-insights" @click="enableInsights">{{ tr('开启流量洞察') }}</button>
-                </template>
-              </EmptyState>
-              <EmptyState v-else-if="insightKind && !insights && !insightsError" variant="loading" compact :title="t('traffic.loading')" description="" />
-              <template v-else-if="insightKind ? insightItems.length : rows.length">
-                <TrafficRanking
-                  :key="grouping"
-                  v-model:query="query"
-                  v-model:sort="sort"
-                  :class="{ stale: insightKind && insightsStale }"
-                  :rows="rows"
-                  :whole="whole"
-                  :label="groupingLabel"
-                  :column="tr('名称')"
-                  :active="!levels.length"
-                  @open="openRow"
-                >
-                  <template v-if="insightKind" #filters>
-                    <Segmented v-model="route" :options="routeOptions" :label="tr('按线路筛选')" size="sm" data-testid="traffic-route" />
-                  </template>
-                </TrafficRanking>
-                <p v-if="!rows.length" class="muted small" data-testid="traffic-route-empty">
-                  {{ route === 'direct' ? tr('这个范围内没有直连流量') : tr('这个范围内没有代理流量') }}
-                </p>
-                <p v-if="insightKind && uncounted" class="traffic-note muted small" data-testid="traffic-uncounted">
-                  <Icon name="info" :size="13" />
-                  <span>{{ grouping === 'app' ? tr('另有 {0} 没有应用记录，例如开启流量洞察之前的流量', { 0: formatBytes(uncounted) }) : tr('另有 {0} 没有域名记录，例如直接访问 IP 的连接或开启流量洞察之前的流量', { 0: formatBytes(uncounted) }) }}</span>
-                </p>
-                <p v-if="hasUnknownApp" class="traffic-note muted small" data-testid="traffic-unknown-app-note">
-                  <Icon name="info" :size="13" />
-                  <span>{{ tr('无法识别进程的连接计入「未知应用」：Mihomo 取决于 find-process-mode 设置，iOS 与 macOS VPN 扩展无法获取进程信息') }}</span>
-                </p>
-              </template>
-              <p v-else-if="insightKind ? !insightsError : shown.view.entries.length" class="traffic-note muted small" data-testid="traffic-rank-empty">
-                <Icon name="info" :size="13" />
-                <span>{{ insightKind && insightsExpired
-                  ? tr('应用与域名数据只保留最近 30 天，这段时间已超出范围')
-                  : insightKind && scopeBytes ? tr('这段时间没有应用与域名记录，开启流量洞察后产生的连接才会计入') : t('traffic.empty') }}</span>
+              <p v-else class="traffic-no-hours muted small" data-testid="traffic-no-hours">
+                <Icon name="clock" :size="15" /><span>{{ tr('这一天没有小时数据，小时数据只保留最近 7 天') }}</span>
+              </p>
+              <!-- Keeps its line, so choosing a bar does not move the ranking. -->
+              <p v-if="multiDay || hours" class="traffic-chart-hint muted small">
+                <span v-if="focusedHour" data-testid="traffic-hour-note">{{ tr('排行没有小时数据，以下仍为全天') }}</span>
+                <button v-else-if="multiDay && focusDay" type="button" class="link-btn" data-testid="traffic-open-day" @click="openDay">{{ tr('查看这一天的 24 小时') }}</button>
               </p>
             </div>
           </div>
 
+          <div v-if="shown.view.entries.length || insightItems.length" class="traffic-ranks">
+            <Segmented
+              class="traffic-grouping"
+              :model-value="grouping"
+              :options="groupingOptions"
+              :label="t('traffic.groupingLabel')"
+              size="sm"
+              scrollable
+              data-testid="traffic-grouping"
+              @update:model-value="chooseGrouping"
+            />
+
+            <div v-if="insightKind && insightsError" class="traffic-banner error small" role="alert" data-testid="traffic-insights-error">
+              <Icon name="alert" :size="15" />
+              <span class="grow min0">
+                {{ t('traffic.loadError', { reason: tr(insightsError) }) }}
+                <template v-if="insightItems.length && insightsSpan"> · {{ tr('仍显示{0}的内容', { 0: spanLabel(insightsSpan, shown.today) }) }}</template>
+              </span>
+              <button type="button" class="btn ghost sm" :disabled="store.trafficInsightsBusy.value" data-testid="traffic-insights-retry" @click="loadInsights">{{ tr('重试') }}</button>
+            </div>
+
+            <EmptyState
+              v-if="insightKind && !insightsOn"
+              compact
+              icon="sparkles"
+              :title="tr('流量洞察未开启')"
+              :description="tr('开启后按应用、域名和节点统计用量，并记录三者的关联，例如某个应用访问了哪些域名、经过哪个节点。数据仅存于本机，保留 30 天，不进入备份与同步。')"
+              data-testid="traffic-insights-off"
+            >
+              <template #action>
+                <button type="button" class="btn primary sm" :disabled="recordingBusy || Boolean(store.busy['pref:insights'])" data-testid="traffic-enable-insights" @click="enableInsights">{{ tr('开启流量洞察') }}</button>
+              </template>
+            </EmptyState>
+            <EmptyState v-else-if="insightKind && !insights && !insightsError" variant="loading" compact :title="t('traffic.loading')" description="" />
+            <template v-else-if="insightKind ? insightItems.length : rows.length">
+              <TrafficRanking
+                :key="grouping"
+                v-model:query="query"
+                v-model:sort="sort"
+                :class="{ stale: insightKind && insightsStale }"
+                :rows="rows"
+                :whole="whole"
+                :label="groupingLabel"
+                :column="tr('名称')"
+                :active="!levels.length"
+                @open="openRow"
+              >
+                <template v-if="insightKind" #filters>
+                  <Segmented v-model="route" :options="routeOptions" :label="tr('按线路筛选')" size="sm" data-testid="traffic-route" />
+                </template>
+              </TrafficRanking>
+              <p v-if="!rows.length" class="muted small" data-testid="traffic-route-empty">
+                {{ route === 'direct' ? tr('这个范围内没有直连流量') : tr('这个范围内没有代理流量') }}
+              </p>
+              <p v-if="insightKind && uncounted" class="traffic-note muted small" data-testid="traffic-uncounted">
+                <Icon name="info" :size="13" />
+                <span>{{ grouping === 'app' ? tr('另有 {0} 没有应用记录，例如开启流量洞察之前的流量', { 0: formatBytes(uncounted) }) : tr('另有 {0} 没有域名记录，例如直接访问 IP 的连接或开启流量洞察之前的流量', { 0: formatBytes(uncounted) }) }}</span>
+              </p>
+              <p v-if="hasUnknownApp" class="traffic-note muted small" data-testid="traffic-unknown-app-note">
+                <Icon name="info" :size="13" />
+                <span>{{ tr('无法识别进程的连接计入「未知应用」：Mihomo 取决于 find-process-mode 设置，iOS 与 macOS VPN 扩展无法获取进程信息') }}</span>
+              </p>
+            </template>
+            <p v-else-if="insightKind ? !insightsError : shown.view.entries.length" class="traffic-note muted small" data-testid="traffic-rank-empty">
+              <Icon name="info" :size="13" />
+              <span>{{ insightKind && insightsExpired
+                ? tr('应用与域名数据只保留最近 30 天，这段时间已超出范围')
+                : insightKind && scopeBytes ? tr('这段时间没有应用与域名记录，开启流量洞察后产生的连接才会计入') : t('traffic.empty') }}</span>
+            </p>
+          </div>
         </div>
 
-        <TrafficDetail
-          v-for="(level, index) in levels"
-          v-show="index === levels.length - 1"
-          :key="level.id"
-          :data-level="level.id"
-          :target="level.target"
-          :scope="scope"
-          :today="shown.today"
-          :entries="scopeEntries"
-          :insights="insightsStale ? null : insights"
-          :insights-on="insightsOn"
-          :recorded-since="recordedSince"
-          :active="index === levels.length - 1"
-          :revision="revision"
-          @back="back"
-          @open="openRow"
-          @enable="enableInsights"
-          @leave="emit('close')"
-        />
-      </template>
-    </div>
-  </PanelShell>
+      </div>
+
+      <TrafficDetail
+        v-for="(level, index) in levels"
+        v-show="index === levels.length - 1"
+        :key="level.id"
+        :data-level="level.id"
+        :target="level.target"
+        :scope="scope"
+        :today="shown.today"
+        :entries="scopeEntries"
+        :insights="insightsStale ? null : insights"
+        :insights-on="insightsOn"
+        :recorded-since="recordedSince"
+        :active="index === levels.length - 1"
+        :revision="revision"
+        @back="back"
+        @open="openRow"
+        @enable="enableInsights"
+      />
+    </template>
+  </div>
 
   <Modal :open="confirmingClear === 'all'" :title="t('traffic.clear')" detent="auto" @close="confirmingClear = false">
     <p class="small" data-testid="traffic-clear-confirm-box">{{ tr('将清除全部日期的流量历史，以及流量洞察的应用、域名和关联记录，不限于当前查看的范围。清除后无法恢复。') }}</p>
@@ -900,23 +885,32 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-/* The dialog is the measure, not the window: a wide sheet on a phone in landscape gets columns too. */
+/* The tab is the measure, not the window: a phone in landscape gets columns too. */
 .traffic-stats {
+  /* One hue in two strengths; other colours are kept for states. */
+  --data-down: var(--accent);
+  --data-up: color-mix(in srgb, var(--accent) 38%, var(--card-bg));
   container: traffic / inline-size;
   min-width: 0;
 }
 
 .traffic-page,
-.traffic-content,
-.traffic-ranks {
+.traffic-content {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
   min-width: 0;
 }
 
+.traffic-content {
+  gap: 24px;
+}
+
 .traffic-ranks {
-  gap: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
 }
 
 .traffic-page p {
@@ -936,7 +930,7 @@ onBeforeUnmount(() => {
 .traffic-nav {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .traffic-pager {
@@ -952,17 +946,14 @@ onBeforeUnmount(() => {
   align-items: center;
   min-width: 0;
   flex: 1;
-  line-height: 1.3;
+  line-height: 1.35;
   text-align: center;
   white-space: nowrap;
 }
 
 .traffic-period .muted {
-  font-size: var(--text-xs);
-}
-
-.traffic-more {
-  margin-left: auto;
+  font-size: var(--type-footnote);
+  font-variant-numeric: tabular-nums;
 }
 
 .traffic-dates {
@@ -987,7 +978,10 @@ onBeforeUnmount(() => {
 .traffic-overview {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 18px;
+  padding: 16px;
+  border-radius: var(--radius-card);
+  background: var(--card-bg);
 }
 
 .traffic-chart {
@@ -1020,6 +1014,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: flex-start;
   gap: 6px;
+  padding: 0 4px;
 }
 
 .traffic-note > .icon {
@@ -1035,8 +1030,8 @@ onBeforeUnmount(() => {
   }
 
   .traffic-kind {
-    flex: 0 0 250px;
-    width: 250px;
+    flex: 0 0 264px;
+    width: 264px;
   }
 
   .traffic-pager {
@@ -1046,7 +1041,10 @@ onBeforeUnmount(() => {
 
   .traffic-period {
     flex: none;
-    min-width: 150px;
+    flex-direction: row;
+    align-items: baseline;
+    gap: 10px;
+    padding-inline: 4px;
   }
 
   .traffic-dates .input {
@@ -1055,11 +1053,12 @@ onBeforeUnmount(() => {
 
   .traffic-overview {
     flex-direction: row;
-    gap: 22px;
+    gap: 36px;
+    padding: 20px 22px 16px;
   }
 
   .traffic-overview > :first-child {
-    flex: 0 0 216px;
+    flex: 0 0 236px;
   }
 }
 </style>

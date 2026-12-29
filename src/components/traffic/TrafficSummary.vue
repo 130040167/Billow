@@ -53,8 +53,8 @@ const share = computed(() => {
     </div>
     <strong class="summary-total" data-testid="traffic-total-all">{{ formatBytes(usage.upload + usage.download) }}</strong>
     <div class="summary-split small">
-      <span><Icon name="down" :size="12" class="down" /><span class="muted">{{ t('traffic.download') }}</span><b data-testid="traffic-total-download">{{ formatBytes(usage.download) }}</b></span>
-      <span><Icon name="up" :size="12" class="up" /><span class="muted">{{ t('traffic.upload') }}</span><b data-testid="traffic-total-upload">{{ formatBytes(usage.upload) }}</b></span>
+      <span><span class="muted">{{ t('traffic.download') }}</span><b data-testid="traffic-total-download">{{ formatBytes(usage.download) }}</b></span>
+      <span><span class="muted">{{ t('traffic.upload') }}</span><b data-testid="traffic-total-upload">{{ formatBytes(usage.upload) }}</b></span>
     </div>
     <div v-if="change" class="summary-change small" data-testid="traffic-change">
       <span>
@@ -103,7 +103,8 @@ const share = computed(() => {
 }
 
 .summary-total {
-  font-size: var(--text-2xl);
+  margin-bottom: 4px;
+  font-size: 30px;
   font-weight: 700;
   line-height: 1.1;
   letter-spacing: -0.02em;
@@ -120,14 +121,6 @@ const share = computed(() => {
   align-items: center;
   gap: 5px;
   white-space: nowrap;
-}
-
-.summary-split .down {
-  color: var(--data-down);
-}
-
-.summary-split .up {
-  color: var(--data-up);
 }
 
 .summary b {
@@ -147,15 +140,15 @@ const share = computed(() => {
 .summary-share {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin-top: 4px;
+  gap: 8px;
+  margin-top: 10px;
 }
 
 .summary-share-bar {
   display: block;
   height: 6px;
   border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--data-up) 45%, var(--control-track));
+  background: var(--data-up);
   overflow: hidden;
 }
 
@@ -184,6 +177,6 @@ const share = computed(() => {
 }
 
 .summary-share-legend .direct {
-  background: color-mix(in srgb, var(--data-up) 45%, var(--sunken));
+  background: var(--data-up);
 }
 </style>

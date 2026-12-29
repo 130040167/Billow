@@ -49,7 +49,7 @@ const props = defineProps<{
   /** Changes after every refresh of the range. */
   revision: number
 }>()
-const emit = defineEmits<{ back: []; open: [row: TrafficRow]; leave: []; enable: [] }>()
+const emit = defineEmits<{ back: []; open: [row: TrafficRow]; enable: [] }>()
 const store = useStore()
 
 const linkKind = computed<TrafficDetailKind | null>(() =>
@@ -139,7 +139,7 @@ const sections = computed(() => {
   const view = detail.value
   if (view) {
     add('app', tr('应用'), insightRowsOf(view.apps, 'app'), linkedBytes.value)
-    add('domain', tr('域名'), insightRowsOf(view.domains, 'domain'), linkedBytes.value)
+    add('domain', tr('网站'), insightRowsOf(view.domains, 'domain'), linkedBytes.value)
     add('node', tr('节点'), insightRowsOf(view.nodes, 'node'), linkedBytes.value)
   }
   const rows = history.value
@@ -151,7 +151,7 @@ const sections = computed(() => {
 })
 
 const kindLabel = computed(() => ({
-  app: tr('应用'), domain: tr('域名'), node: tr('节点'), group: tr('代理组'), profile: tr('配置'),
+  app: tr('应用'), domain: tr('网站'), node: tr('节点'), group: tr('代理组'), profile: tr('配置'),
 })[props.target.kind])
 
 // ── Elsewhere ──
@@ -161,11 +161,9 @@ const canSearch = computed(() => props.target.kind !== 'profile' && Boolean(prop
 const canTestRules = computed(() => props.target.kind === 'domain' && named.value)
 function openConnections() {
   store.openConnectionSearch(isDirect.value ? 'DIRECT' : props.target.name)
-  emit('leave')
 }
 function testRules() {
   store.openRuleMatch({ target: props.target.name })
-  emit('leave')
 }
 </script>
 
@@ -181,24 +179,22 @@ function testRules() {
       </div>
     </header>
 
-    <div class="detail-usage" aria-live="polite" data-testid="traffic-detail-usage">
-      <strong data-testid="traffic-detail-total">{{ usage && (bytes || !foldedNote) ? formatBytes(bytes) : '—' }}</strong>
-      <span v-if="bytes" class="small detail-parts">
-        <span><i class="down" aria-hidden="true">↓</i><span class="muted">{{ t('traffic.download') }}</span> {{ formatBytes(usage?.download) }}</span>
-        <span><i class="up" aria-hidden="true">↑</i><span class="muted">{{ t('traffic.upload') }}</span> {{ formatBytes(usage?.upload) }}</span>
-        <span class="muted">{{ tr('占这段时间的 {0}', { 0: percentLabel(bytes, whole) }) }}</span>
-      </span>
-    </div>
+    <div class="detail-card">
+      <div class="detail-usage" aria-live="polite" data-testid="traffic-detail-usage">
+        <strong data-testid="traffic-detail-total">{{ usage && (bytes || !foldedNote) ? formatBytes(bytes) : '—' }}</strong>
+        <span v-if="bytes" class="small detail-parts">
+          <span><span class="muted">{{ t('traffic.download') }}</span> {{ formatBytes(usage?.download) }}</span>
+          <span><span class="muted">{{ t('traffic.upload') }}</span> {{ formatBytes(usage?.upload) }}</span>
+          <span class="muted">{{ tr('占这段时间的 {0}', { 0: percentLabel(bytes, whole) }) }}</span>
+        </span>
+      </div>
 
-    <DailyBars v-if="showsTrend" :slots="slots" :label="t('traffic.daily')" />
+      <DailyBars v-if="showsTrend" :slots="slots" :label="t('traffic.daily')" />
 
-    <div v-if="canSearch || canTestRules" class="detail-actions">
-      <button v-if="canSearch" type="button" class="btn ghost sm" data-testid="traffic-detail-connections" @click="openConnections">
-        <Icon name="activity" :size="14" />{{ tr('查看活动连接') }}
-      </button>
-      <button v-if="canTestRules" type="button" class="btn ghost sm" data-testid="traffic-detail-rules" @click="testRules">
-        <Icon name="route" :size="14" />{{ tr('测试规则匹配') }}
-      </button>
+      <div v-if="canSearch || canTestRules" class="detail-actions">
+        <button v-if="canSearch" type="button" class="link-btn" data-testid="traffic-detail-connections" @click="openConnections">{{ tr('查看活动连接') }}</button>
+        <button v-if="canTestRules" type="button" class="link-btn" data-testid="traffic-detail-rules" @click="testRules">{{ tr('测试规则匹配') }}</button>
+      </div>
     </div>
 
     <div v-if="failure" class="detail-note error small" role="alert" data-testid="traffic-detail-error">
@@ -236,7 +232,7 @@ function testRules() {
 .detail {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
   min-width: 0;
 }
 
@@ -275,23 +271,26 @@ function testRules() {
   gap: 2px 14px;
 }
 
-.detail-parts i {
-  margin-right: 4px;
-  font-style: normal;
-}
-
-.detail-parts .down {
-  color: var(--data-down);
-}
-
-.detail-parts .up {
-  color: var(--data-up);
+.detail-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+  border-radius: var(--radius-card);
+  background: var(--card-bg);
 }
 
 .detail-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 8px 20px;
+  font-size: var(--type-secondary);
+}
+
+@container traffic (min-width: 600px) {
+  .detail-card {
+    padding: 20px 22px;
+  }
 }
 
 .detail-note {
@@ -314,8 +313,9 @@ function testRules() {
 }
 
 .detail-section h4 {
-  margin-bottom: 6px;
+  margin: 6px 4px 8px;
+  color: var(--text-3);
   font-size: var(--text-md);
-  font-weight: 620;
+  font-weight: 600;
 }
 </style>
