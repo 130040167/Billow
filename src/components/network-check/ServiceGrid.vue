@@ -41,7 +41,6 @@ const groups = computed(() => serviceGroups(props.run).map((group) => {
 }))
 
 const TONES: Record<string, string> = { available: 'good', restricted: 'fair', unavailable: 'poor' }
-const latencyTone = (ms: number) => (ms < 200 ? 'fast' : ms >= 450 ? 'slow' : '')
 </script>
 
 <template>
@@ -59,6 +58,7 @@ const latencyTone = (ms: number) => (ms < 200 ? 'fast' : ms >= 450 ? 'slow' : ''
         >
           <div class="diag-service-top">
             <span class="diag-service-name">{{ svc.name }}</span>
+            <span v-if="!svc.pending && svc.note" class="diag-service-reason">{{ svc.note }}</span>
             <div class="diag-service-right">
               <span v-if="svc.pending" class="diag-probing-label"><span class="spinner xs" aria-hidden="true" />{{ tr('检测中') }}</span>
               <span v-else-if="svc.cancelled" class="netcheck-badge">{{ probeReasonLabel('cancelled') }}</span>
@@ -67,7 +67,6 @@ const latencyTone = (ms: number) => (ms < 200 ? 'fast' : ms >= 450 ? 'slow' : ''
                 <span
                   v-if="svc.result.elapsed_ms > 0 && svc.result.status !== 'failed'"
                   class="diag-latency"
-                  :class="latencyTone(svc.result.elapsed_ms)"
                   data-testid="service-latency"
                 >{{ probeElapsedLabel(svc.result.elapsed_ms) }}</span>
                 <span class="netcheck-badge" :class="TONES[svc.result.status] ?? 'muted'">{{ probeStatusLabel(svc.result.status) }}</span>
@@ -84,7 +83,6 @@ const latencyTone = (ms: number) => (ms < 200 ? 'fast' : ms >= 450 ? 'slow' : ''
               ><Icon name="refresh" :size="13" /></button>
             </div>
           </div>
-          <span v-if="!svc.pending && svc.note" class="diag-service-reason">{{ svc.note }}</span>
         </li>
       </ul>
     </div>

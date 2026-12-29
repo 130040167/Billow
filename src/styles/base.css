@@ -301,6 +301,102 @@ pre,
   box-shadow: -1px 0 var(--card-border);
 }
 
+/* ───────────── Icon tiles, region flags and group marks ─────────────
+   One tint family per meaning (see lib/ui/visuals.ts). Tiles are decorative: the text beside them says the same. */
+.tone-accent { --tone-bg: var(--accent-soft); --tone-ink: var(--accent-ink); }
+.tone-violet { --tone-bg: var(--tint-violet); --tone-ink: var(--tint-violet-ink); }
+.tone-pink { --tone-bg: var(--tint-pink); --tone-ink: var(--tint-pink-ink); }
+.tone-cyan { --tone-bg: var(--tint-cyan); --tone-ink: var(--tint-cyan-ink); }
+.tone-amber { --tone-bg: var(--tint-amber); --tone-ink: var(--tint-amber-ink); }
+.tone-good { --tone-bg: var(--good-soft); --tone-ink: var(--good-ink); }
+.tone-poor { --tone-bg: var(--poor-soft); --tone-ink: var(--poor-ink); }
+.tone-neutral { --tone-bg: var(--control-track); --tone-ink: var(--text-2); }
+.region-flag {
+  display: block;
+  flex: none;
+  border-radius: 3px;
+  /* White flags need an edge on white cards. */
+  outline: 1px solid var(--flag-edge);
+  outline-offset: -1px;
+}
+.node-mark,
+.group-mark,
+.node-mark-glyph,
+.icon-tile {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+.node-mark-glyph {
+  border-radius: 28%;
+  background: var(--tone-bg);
+  color: var(--tone-ink);
+}
+.group-mark {
+  position: relative;
+  overflow: hidden;
+  border-radius: 28%;
+  background: var(--tone-bg);
+  color: var(--tone-ink);
+}
+.host-mark {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  overflow: hidden;
+  border-radius: 28%;
+  background: var(--tone-bg);
+  color: var(--tone-ink);
+}
+.host-mark text {
+  fill: currentColor;
+  font-family: var(--font);
+  font-size: 12px;
+  font-weight: 680;
+}
+.host-mark.brand-logo,
+.group-mark.brand-logo {
+  background: var(--logo-tile);
+  color: var(--text);
+}
+.group-mark-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  opacity: 0;
+}
+.group-mark-img.ready {
+  opacity: 1;
+}
+.icon-tile {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: var(--tone-bg);
+  color: var(--tone-ink);
+}
+
+/* Share of nodes per latency class; the same colours as the figures. */
+.latency-spread {
+  display: flex;
+  gap: 2px;
+  width: 100%;
+  height: 4px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+}
+.latency-spread > span {
+  min-width: 3px;
+  border-radius: 2px;
+  background: var(--control-track);
+}
+.latency-spread > .good { background: var(--good); }
+.latency-spread > .fair { background: var(--fair); }
+.latency-spread > .poor { background: color-mix(in srgb, var(--poor) 62%, var(--fair)); }
+.latency-spread > .failed { background: var(--poor); }
+
 /* Desktop Sidebar (borderless rail on the window canvas) */
 .sidebar {
   display: flex;
@@ -388,17 +484,22 @@ pre,
   gap: var(--space-2);
   width: 100%;
   height: var(--side-search-h);
-  padding: 0 10px 0 12px;
-  margin-bottom: 12px;
-  border-radius: var(--radius-control);
+  padding: 0 9px 0 10px;
+  margin-bottom: 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
   background: var(--control-track);
   color: var(--text-3);
   font-size: var(--text-md);
   text-align: left;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition:
+    background var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease);
 }
 .side-search:hover {
-  background: var(--surface);
+  background: color-mix(in srgb, var(--surface) 80%, var(--chrome));
+  border-color: var(--card-border-subtle);
   color: var(--text);
 }
 .side-search-label {
@@ -420,7 +521,15 @@ pre,
 .nav-group {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 3px;
+}
+.nav-group-label {
+  padding: 2px 11px 4px;
+  color: var(--text-3);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  opacity: 0.85;
 }
 .nav-group + .nav-group {
   padding-top: var(--nav-gap);
@@ -430,15 +539,18 @@ pre,
   position: relative;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 9px;
   width: 100%;
   height: var(--nav-item-h);
-  padding: 0 11px;
-  border-radius: var(--radius-control);
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
   color: var(--text-2);
-  font-size: var(--type-body);
+  font-size: var(--text-base);
   font-weight: 520;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+  transition:
+    background var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease);
 }
 /* Subdued outlines leave the theme color for the current destination. */
 :is(.nav-item, .settings-tab):not(.active):not(:hover) .nav-icon {
@@ -451,11 +563,15 @@ pre,
   background: var(--hover);
   color: var(--text);
 }
+/* Active nav item uses crisp accent tint with a subtle left indicator bar. */
 .nav-item.active {
-  background: var(--segment-active-bg);
+  background: var(--accent-soft);
   color: var(--accent-ink);
-  font-weight: 620;
-  box-shadow: var(--segment-active-shadow), inset 0 0 0 1px var(--card-border-subtle);
+  font-weight: 640;
+}
+/* The rail scrolls, so a ring outside the item would be cut off. */
+.nav-item:focus-visible {
+  outline-offset: -2px;
 }
 
 .side-foot {
@@ -470,17 +586,26 @@ pre,
 .side-status {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 9px 10px 9px 11px;
+  gap: 7px;
+  padding: 10px 10px 10px 12px;
   border: 1px solid var(--card-border-subtle);
-  border-radius: var(--radius-control);
+  border-radius: 13px;
   background: var(--surface);
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+  transition:
+    background var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease);
+}
+.side-status.on {
+  border-color: var(--card-border-subtle);
+  background: var(--surface);
+}
+.side-status.bare {
+  border-color: color-mix(in srgb, var(--fair) 28%, var(--card-border-subtle));
 }
 .side-status.quiet {
   border-color: transparent;
   background: transparent;
-  padding-inline: 11px 4px;
+  padding-inline: 10px 4px;
 }
 .side-status-top {
   display: flex;
@@ -496,14 +621,17 @@ pre,
   height: 7px;
   border-radius: 50%;
   background: var(--text-4);
-  transition: background var(--dur-base) var(--ease);
+  transition: background var(--dur-base) var(--ease), box-shadow var(--dur-base) var(--ease);
 }
 .side-status.on .side-status-head::before {
-  background: var(--accent);
+  background: var(--good);
+  box-shadow: 0 0 0 3px var(--good-soft);
+  animation: live-pulse 2.6s ease-in-out infinite;
 }
 .side-status.pending .side-status-head::before,
 .side-status.bare .side-status-head::before {
   background: var(--fair);
+  box-shadow: 0 0 0 3px var(--fair-soft);
 }
 .side-status-body {
   display: flex;
@@ -570,7 +698,9 @@ pre,
   gap: 1px;
 }
 .side-status-exit {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   min-width: 0;
   color: var(--text);
   font-weight: 540;
@@ -932,14 +1062,13 @@ pre,
   color: var(--on-accent);
 }
 
-/* Opaque floating dock keeps scrolling text out of the controls */
+/* Frosted floating 4-tab mobile dock with solid fallback via @supports not */
 .tabbar {
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: minmax(0, 1fr);
 }
 .compact .tabbar {
-  --tabbar-bg: var(--surface-solid);
   position: fixed;
   left: calc(12px + var(--safe-left));
   right: calc(12px + var(--safe-right));
@@ -951,7 +1080,9 @@ pre,
   padding: 5px 6px;
   border-radius: 24px;
   background: var(--tabbar-bg);
-  border: 1px solid var(--card-border-subtle);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--card-border);
   box-shadow: var(--dock-shadow);
 }
 .compact .tab {
@@ -972,6 +1103,9 @@ pre,
   letter-spacing: 0.01em;
   -webkit-tap-highlight-color: transparent;
   transition: color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
+}
+.compact .tab:focus-visible {
+  outline-offset: -2px;
 }
 .compact .tab.active {
   color: var(--accent-ink);
@@ -1199,9 +1333,12 @@ html[data-keyboard] .compact .tabbar {
 
 /* ───────────── 6. Shared Primitives: Cards, Bento, Page Tabs & Inset Grouped Lists ───────────── */
 .page-tabs {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: var(--space-1);
+  gap: 2px;
+  padding: 3px;
+  border-radius: calc(var(--radius-sm) + 2px);
+  background: var(--control-track);
   min-width: 0;
 }
 .page-tab {
@@ -1210,25 +1347,23 @@ html[data-keyboard] .compact .tabbar {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: var(--control-h-sm);
-  padding: 0 11px;
-  border-radius: var(--radius-control);
+  height: var(--segment-h-sm);
+  padding: 0 12px;
+  border-radius: calc(var(--radius-sm) - 1px);
   color: var(--text-2);
-  font-size: var(--type-body);
-  font-weight: 520;
+  font-size: var(--text-md);
+  font-weight: 540;
   white-space: nowrap;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
 .page-tab:hover:not(.active) {
-  background: var(--hover);
   color: var(--text);
 }
 .page-tab.active {
-  color: var(--accent-ink);
-  font-weight: 640;
-  text-decoration: underline;
-  text-underline-offset: 6px;
-  text-decoration-thickness: 2px;
+  background: var(--segment-active-bg);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--segment-active-shadow);
 }
 .page-tab-count {
   font-size: var(--text-xs);
@@ -1237,8 +1372,7 @@ html[data-keyboard] .compact .tabbar {
   font-variant-numeric: tabular-nums;
 }
 .page-tab.active .page-tab-count {
-  color: var(--accent-ink);
-  opacity: 0.85;
+  color: var(--text-2);
 }
 .page-tab-dot {
   width: 6px;
@@ -1249,21 +1383,34 @@ html[data-keyboard] .compact .tabbar {
 }
 .compact .page-tabs {
   gap: var(--space-4);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
 }
 .compact .page-tab {
   height: var(--touch-min);
   min-width: 0;
   padding: 0;
+  border-radius: 0;
   font-size: var(--type-title-3);
 }
+.compact .page-tab.active {
+  background: transparent;
+  color: var(--accent-ink);
+  box-shadow: none;
+  text-decoration: underline;
+  text-underline-offset: 6px;
+  text-decoration-thickness: 2px;
+}
 
-/* Content cards pair a surface fill step with a whisper-thin 1px border and zero outer shadow (R1). */
+/* Content cards pair a surface fill step with a whisper-thin 1px border, machined inner top rim, and zero outer shadow (R1). */
 .card,
 .bento-card {
   background: var(--card-bg);
   border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   padding: var(--card-pad);
+  box-shadow: var(--card-highlight);
 }
 /* Nested cards never add a second border or shadow (R1). */
 :is(.card, .bento-card, .sgroup-card, .modal) :is(.card, .bento-card, .sgroup-card) {
@@ -1344,6 +1491,7 @@ html[data-keyboard] .compact .tabbar {
   border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--card-bg);
+  box-shadow: var(--card-highlight);
 }
 .sgroup-card > :is(.srow, .list-row):not(:first-child)::before {
   content: '';
@@ -1549,17 +1697,19 @@ button.list-row:disabled {
   gap: 6px;
   min-height: var(--control-h);
   padding: 0 14px;
-  border-radius: var(--radius-control);
-  font-weight: 580;
+  border-radius: var(--radius-sm);
+  font-weight: 560;
   font-size: var(--text-md);
-  background: var(--control-track);
+  background: var(--surface);
   color: var(--text);
-  border: 1px solid transparent;
+  border: 1px solid var(--card-border);
+  box-shadow: 0 0.5px 1px rgba(15, 23, 42, 0.05);
   white-space: nowrap;
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
 }
 .btn:not(.primary):not(.danger):not(.ghost):not(.tonal):hover:not(:disabled) {
-  background: var(--sunken);
+  background: var(--surface-2);
+  border-color: var(--border-input);
 }
 .btn:active:not(:disabled) {
   opacity: 0.78;
@@ -1570,18 +1720,20 @@ button.list-row:disabled {
 }
 .btn.sm {
   min-height: var(--control-h-sm);
-  padding: 0 11px;
+  padding: 0 12px;
   font-size: var(--text-sm);
 }
 .btn.block {
   width: 100%;
 }
 .btn.primary {
-  background: var(--primary-gradient);
+  border-color: transparent;
+  background: linear-gradient(180deg, color-mix(in srgb, #ffffff 10%, var(--accent)) 0%, var(--accent) 100%);
   color: var(--on-accent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), var(--primary-shadow);
 }
 .btn.primary:hover:not(:disabled) {
-  filter: brightness(1.06);
+  filter: brightness(1.05);
   color: var(--on-accent);
 }
 .btn.primary:active:not(:disabled) {
@@ -1589,6 +1741,8 @@ button.list-row:disabled {
   opacity: 1;
 }
 .btn.tonal {
+  border-color: transparent;
+  box-shadow: none;
   background: var(--accent-soft);
   color: var(--accent-ink);
 }
@@ -1598,6 +1752,7 @@ button.list-row:disabled {
 .btn.ghost {
   background: transparent;
   border-color: transparent;
+  box-shadow: none;
   color: var(--text-2);
 }
 .btn.ghost:hover:not(:disabled) {
@@ -4958,6 +5113,10 @@ html[data-keyboard] .toasts {
 @keyframes reduced-pulse {
   0%, 100% { opacity: 0.92; }
   50% { opacity: 0.42; }
+}
+@keyframes live-pulse {
+  0%, 100% { box-shadow: 0 0 0 3px var(--good-soft); }
+  50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--good) 0%, transparent); }
 }
 
 @media (prefers-reduced-motion: no-preference) {

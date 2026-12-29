@@ -402,12 +402,11 @@ describe('ConnectionsView text-only list (R5)', () => {
 
   const headers = (wrapper: Page) => wrapper.findAll('.conn-table th').map((th) => th.text()).filter(Boolean)
 
-  it('starts with host, chain, speed and duration, and keeps a table someone already arranged (R5)', async () => {
+  it('starts with host, process, rule, chain, speed and duration, and keeps a table someone already arranged (R5)', async () => {
     const fresh = await mountConnections(traffic())
-    expect(headers(fresh.wrapper)).toEqual(['主机', '代理链', '速度', '时长'])
-    // The protocol is a detail; the process and rule stand-ins belong to their columns.
-    expect(fresh.wrapper.get('[data-connection-id="a"]').text()).not.toMatch(/TCP|curl/)
-    expect(fresh.wrapper.find('.cell-host-process, .cell-route-rule').exists()).toBe(false)
+    expect(headers(fresh.wrapper)).toEqual(['主机', '进程', '规则', '代理链', '速度', '时长'])
+    // The protocol is a detail.
+    expect(fresh.wrapper.get('[data-connection-id="a"]').text()).not.toContain('TCP')
     await fresh.wrapper.get('[data-connection-id="a"]').trigger('click')
     await flushPromises()
     expect(document.querySelector('.conn-detail-grid')!.textContent).toContain('TCP')
@@ -456,7 +455,7 @@ describe('ConnectionsView text-only list (R5)', () => {
     // Reset visible columns restores defaults
     await wrapper.get('[data-testid="conn-cols-reset-visible"]').trigger('click')
     await flushPromises()
-    expect(headers(wrapper)).toEqual(['主机', '代理链', '速度', '时长'])
+    expect(headers(wrapper)).toEqual(['主机', '进程', '规则', '代理链', '速度', '时长'])
     await wrapper.get('[data-testid="conn-columns-popover"]').trigger('keydown', { key: 'Escape' })
     expect(wrapper.find('[data-testid="conn-columns-popover"]').exists()).toBe(false)
     expect(document.activeElement).toBe(wrapper.get('[data-testid="page-toolbar-more"]').element)

@@ -347,10 +347,14 @@
     display: none;
   }
   .table:not(.custom-cols) .cell-host {
-    align-items: stretch;
-    flex-direction: column;
-    gap: 2px;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-content: center;
+    gap: 1px var(--space-2);
     line-height: 1.28;
+  }
+  .table:not(.custom-cols) .cell-host > .host-mark:not(:nth-last-child(2)) {
+    grid-row: 1 / span 2;
   }
   .table:not(.custom-cols) .cell-host-process {
     display: block;
@@ -1067,6 +1071,55 @@ button.log-level:hover {
 button.rule-proxy-badge:hover {
   color: var(--text);
 }
+.rule-chip {
+  background: var(--tone-bg);
+  color: var(--tone-ink);
+  font-weight: 560;
+}
+.rule-kind.rule-chip {
+  max-width: 100%;
+  margin-left: 0;
+  padding: 2px 8px;
+}
+.conn-rule-type.rule-chip {
+  width: fit-content;
+  max-width: 100%;
+  margin-right: 7px;
+  padding: 1px 7px;
+  border-radius: var(--radius-xs);
+  font-size: var(--text-xs);
+}
+.conn-route {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.conn-route > .chain-box {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.conn-session-summary .conn-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-weight: 620;
+}
+.conn-session-summary .conn-stat .icon {
+  color: var(--accent-ink);
+}
+.conn-session-summary .down {
+  color: var(--data-down);
+  font-weight: 600;
+}
+.conn-session-summary .up {
+  color: var(--data-up);
+  font-weight: 600;
+}
+.log-level.quiet {
+  color: var(--text-3);
+}
 /* Long types (PROCESS-NAME-WILDCARD) clip inside their label; the title keeps the full name. */
 .rule-kind {
   display: inline-flex;
@@ -1116,8 +1169,8 @@ button.rule-proxy-badge:hover {
 }
 .rule-proxy {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
+  align-items: center;
+  gap: 10px;
   flex: none;
   min-width: 0;
   white-space: nowrap;
@@ -1270,14 +1323,17 @@ button.rule-proxy-badge:hover {
 }
 .compact .rule-proxy {
   grid-area: proxy;
-  align-items: flex-end;
+  gap: 6px;
+  justify-content: flex-end;
 }
 .compact .rule-kind {
   text-align: left;
 }
 .compact .rule-proxy-badge {
   font-size: var(--text-sm);
-  margin: 0 -5px 0 0;
+  max-width: 100%;
+  margin: 0;
+  padding-inline: 0;
   text-align: right;
 }
 .compact .rule-row :is(.rule-payload, .rule-payload-text, .rule-proxy-badge, .rule-kind .ellipsis) {
@@ -1517,9 +1573,16 @@ button.rule-proxy-badge:hover {
   padding: calc(10px - 2 * var(--tighten)) 0;
 }
 .provider-main {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: 12px;
   flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+.provider-main > :is(.compact-usage, .provider-note) {
+  grid-column: 1 / -1;
 }
 .provider-title strong {
   display: block;
@@ -1570,10 +1633,7 @@ button.rule-proxy-badge:hover {
 }
 @container (min-width: 680px) {
   .provider-list:not(.multi) .provider-main {
-    display: grid;
-    grid-template-columns: 1fr minmax(220px, 38%);
-    align-items: center;
-    gap: 0 var(--space-4);
+    grid-template-columns: auto 1fr minmax(220px, 38%);
   }
   .provider-list:not(.multi) .provider-note {
     grid-column: 1 / -1;
@@ -1582,6 +1642,7 @@ button.rule-proxy-badge:hover {
     flex-direction: column;
     align-items: stretch;
     gap: 6px;
+    grid-column: 3;
     max-width: 290px;
     margin: 0;
   }
@@ -1755,7 +1816,7 @@ button.rule-proxy-badge:hover {
 .geo-strip {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-3);
   overflow-wrap: anywhere;
 }
 .geo-strip h2 {

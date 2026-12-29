@@ -969,7 +969,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
               :aria-pressed="isSingleLevel(item.entry.line.level)"
               @click.stop="toggleSingleLevel(item.entry.line.level)"
             >{{ LABEL[item.entry.line.level] }}</button>
-            <span v-else class="sr-only">{{ LABEL[item.entry.line.level] }}</span>
+            <span v-else class="log-level quiet mono">{{ LABEL[item.entry.line.level] }}</span>
             <span class="log-msg mono">
               <HighlightText :text="item.entry.line.message" :query="positiveQuery" />
             </span>

@@ -183,10 +183,10 @@ function smoothLine(values: number[]): string {
   return parts.join(' ')
 }
 
-/** Fill between the curve and its zero line. */
+/** Fill between the curve and its zero line; the soft chart fills down to its edge. */
 function area(values: number[]): string {
   const path = smoothLine(values)
-  const zero = yOf(0).toFixed(1)
+  const zero = (soft.value ? H.value : yOf(0)).toFixed(1)
   return path ? `${path} L${W},${zero} L0,${zero} Z` : ''
 }
 
@@ -198,6 +198,18 @@ const downLine = computed(() => smoothLine(downVals.value))
 const upLine = computed(() => smoothLine(upVals.value))
 const downArea = computed(() => area(downVals.value))
 const upArea = computed(() => area(upVals.value))
+const latestTip = computed(() => {
+  if (!soft.value || highest.value === 0) return null
+  const downShares = sharesOf(downVals.value)
+  const upShares = sharesOf(upVals.value)
+  const lastDown = downShares[downShares.length - 1]
+  const lastUp = upShares[upShares.length - 1]
+  if (lastDown == null || lastUp == null) return null
+  return {
+    downY: yOfShare(lastDown),
+    upY: yOfShare(lastUp),
+  }
+})
 
 const sampleCount = computed(() => Math.min(downVals.value.length, upVals.value.length))
 
@@ -326,14 +338,21 @@ const label = computed(() =>
       @pointercancel="onPointerCancel"
     >
       <svg :viewBox="`0 0 ${W} ${H}`" preserveAspectRatio="none" :height="H" role="img" :aria-label="label">
-        <defs v-if="traceStart">
-          <clipPath :id="`${uid}-samples`">
+        <defs>
+          <template v-if="soft">
+            <linearGradient v-for="series in ['down', 'up']" :id="`${uid}-${series}`" :key="series" class="chart-fade" :class="series" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="currentColor" :stop-opacity="series === 'down' ? 0.34 : 0.20" />
+              <stop offset="0.72" stop-color="currentColor" :stop-opacity="series === 'down' ? 0.08 : 0.04" />
+              <stop offset="1" stop-color="currentColor" stop-opacity="0" />
+            </linearGradient>
+          </template>
+          <clipPath v-if="traceStart" :id="`${uid}-samples`">
             <rect :x="traceStart" y="0" :width="W - traceStart" :height="H" />
           </clipPath>
         </defs>
         <g :clip-path="traceStart ? `url(#${uid}-samples)` : undefined">
-          <path :d="downArea" class="chart-area down" />
-          <path :d="upArea" class="chart-area up" />
+          <path :d="downArea" class="chart-area down" :style="soft ? { fill: `url(#${uid}-down)` } : undefined" />
+          <path :d="upArea" class="chart-area up" :style="soft ? { fill: `url(#${uid}-up)` } : undefined" />
           <path :d="downLine" class="chart-line down" vector-effect="non-scaling-stroke" stroke-linecap="round" />
           <path :d="upLine" class="chart-line up" vector-effect="non-scaling-stroke" stroke-linecap="round" />
         </g>
@@ -347,6 +366,10 @@ const label = computed(() =>
           vector-effect="non-scaling-stroke"
         />
       </svg>
+      <template v-if="latestTip && !inspected">
+        <span class="chart-live-tip down" :style="{ top: `${latestTip.downY}px` }" aria-hidden="true" />
+        <span class="chart-live-tip up" :style="{ top: `${latestTip.upY}px` }" aria-hidden="true" />
+      </template>
       <template v-if="inspected">
         <span class="chart-dot down" :style="{ left: `${inspected.xPct}%`, top: `${inspected.downY}px` }" aria-hidden="true" />
         <span class="chart-dot up" :style="{ left: `${inspected.xPct}%`, top: `${inspected.upY}px` }" aria-hidden="true" />

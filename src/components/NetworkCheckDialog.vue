@@ -74,8 +74,8 @@ const PanelShell = defineComponent({
     return () =>
       props.embedded
         ? h('div', { class: 'diag-embed-shell' }, [
-            slots.default?.(),
             slots.footer ? h('footer', { class: 'diag-embed-footer' }, slots.footer()) : null,
+            slots.default?.(),
           ])
         : h(
             Modal,
@@ -894,6 +894,18 @@ onBeforeUnmount(() => {
             <Icon name="alert" :size="13" />{{ tr(shownError) }}
           </p>
 
+          <ServiceGrid
+            v-if="gridRun && (!gridRun.error || Object.keys(gridRun.items).length)"
+            :run="gridRun"
+            :locked="!connected || running || probeOff"
+            :stale="staleServices(gridRun)"
+            :mixed="origin.mixed"
+            :data-node="gridRun.node ?? undefined"
+            data-testid="network-check-grid"
+            @retest="retest(gridRun, $event)"
+          />
+          <NodeMatrix v-if="nodes.length > 1 && serviceRuns.length" v-show="!level" :runs="serviceRuns" :running="serviceRunning" @open="pages.open({ kind: 'node', node: $event }, $event)" />
+
           <div v-if="!level" class="netcheck-picker" data-testid="network-check-service-picker">
             <button type="button" class="link-btn small" :aria-expanded="pickerOpen || noServicesSelected" data-page-home data-testid="service-picker-toggle" @click="pickerOpen = !pickerOpen">
               {{ tr('检测的服务（{0}/{1}）', { 0: selectedServiceIds.length, 1: ALL_SERVICE_IDS.length }) }}
@@ -924,18 +936,6 @@ onBeforeUnmount(() => {
               </p>
             </template>
           </div>
-
-          <ServiceGrid
-            v-if="gridRun && (!gridRun.error || Object.keys(gridRun.items).length)"
-            :run="gridRun"
-            :locked="!connected || running || probeOff"
-            :stale="staleServices(gridRun)"
-            :mixed="origin.mixed"
-            :data-node="gridRun.node ?? undefined"
-            data-testid="network-check-grid"
-            @retest="retest(gridRun, $event)"
-          />
-          <NodeMatrix v-if="nodes.length > 1 && serviceRuns.length" v-show="!level" :runs="serviceRuns" :running="serviceRunning" @open="pages.open({ kind: 'node', node: $event }, $event)" />
         </section>
 
         <section v-else class="netcheck-pane" data-testid="network-check-leak">

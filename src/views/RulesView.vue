@@ -4,6 +4,9 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, r
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
 import HighlightText from '../components/HighlightText.vue'
+import GroupMark from '../components/GroupMark.vue'
+import NodeMark from '../components/NodeMark.vue'
+import { ruleTone } from '../lib/ui/visuals'
 import Icon from '../components/Icon.vue'
 import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import type { MenuInfo, MenuItem } from '../components/Menu.vue'
@@ -367,6 +370,7 @@ async function copyRuleRow(rule: RuleRow) {
 
 /** Policies that name a proxy group can be opened; DIRECT/REJECT and plain nodes stay labels. */
 const groupNames = computed(() => new Set(store.nodeCatalog.value.map((group) => group.name)))
+const groupInfo = computed(() => new Map(store.nodeCatalog.value.map((group) => [group.name, group])))
 const isGroup = (name: string) => groupNames.value.has(name)
 
 // ── Static rule matcher panel (R2, R4) ──
@@ -1614,8 +1618,8 @@ function onMore(item: MenuItem) {
           <component
             :is="compact ? 'span' : 'button'"
             :type="compact ? undefined : 'button'"
-            class="rule-kind"
-            :class="{ filtered: kind === kindOf(rule) }"
+            class="rule-kind rule-chip"
+            :class="[`tone-${ruleTone(kindOf(rule))}`, { filtered: kind === kindOf(rule) }]"
             :aria-pressed="compact ? undefined : kind === kindOf(rule)"
             :title="compact ? undefined : kind === kindOf(rule) ? `${kindOf(rule)} · ${tr('取消类型筛选')}` : tr('仅看 {0} 规则', { 0: kindOf(rule) })"
             data-testid="rule-kind-tag"
@@ -1645,6 +1649,8 @@ function onMore(item: MenuItem) {
           <template v-else>—</template>
         </span>
         <span class="rule-proxy" :data-policy="rule.proxy.toUpperCase()">
+          <GroupMark v-if="isGroup(rule.proxy)" :name="rule.proxy" :type="groupInfo.get(rule.proxy)?.group_type" :icon="groupInfo.get(rule.proxy)?.icon" :size="22" />
+          <NodeMark v-else :name="rule.proxy" :size="22" />
           <component
             :is="compact ? 'span' : 'button'"
             :type="compact ? undefined : 'button'"

@@ -27,8 +27,8 @@ const PanelShell = defineComponent({
     return () =>
       props.embedded
         ? h('div', { class: 'diag-embed-shell' }, [
-            slots.default?.(),
             slots.footer ? h('footer', { class: 'diag-embed-footer' }, slots.footer()) : null,
+            slots.default?.(),
           ])
         : h(Modal, { open: true, title: t('exitIp.title'), detent: 'auto', onClose: () => emit('close') }, slots)
   },
@@ -104,7 +104,7 @@ function openTool(tool: 'service-check' | 'bandwidth-test', open: () => void) {
 
 <template>
   <PanelShell>
-    <div class="exit-sheet" data-testid="exit-ip-sheet">
+    <div class="exit-sheet" :class="{ embedded }" data-testid="exit-ip-sheet">
       <template v-if="!connected">
         <div class="exit-sheet-offline" data-testid="exit-ip-sheet-offline">
           <p class="exit-sheet-offline-text">{{ t('exitIp.offline') }}</p>
@@ -169,7 +169,8 @@ function openTool(tool: 'service-check' | 'bandwidth-test', open: () => void) {
       </template>
     </div>
     <template v-if="connected" #footer>
-      <div class="exit-sheet-next">
+      <!-- On the page the tool list next to this already leads there. -->
+      <div v-if="!embedded" class="exit-sheet-next">
         <button type="button" class="btn ghost" data-testid="exit-ip-sheet-check" @click="openTool('service-check', () => store.openNetworkCheck('services'))">
           {{ tr('网络检测') }}
         </button>
@@ -333,18 +334,23 @@ function openTool(tool: 'service-check' | 'bandwidth-test', open: () => void) {
   justify-content: center;
   gap: 10px;
 }
-.diag-embed-shell {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-  min-width: 0;
+.exit-sheet.embedded .exit-sheet-result {
+  align-items: flex-start;
+  text-align: left;
 }
-.diag-embed-footer {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
+.exit-sheet.embedded .exit-sheet-ip {
+  margin-left: -12px;
+  font-size: 28px;
+}
+.exit-sheet.embedded .exit-sheet-chips,
+.exit-sheet.embedded .exit-sheet-details-toggle {
+  justify-content: flex-start;
+}
+.exit-sheet.embedded .exit-sheet-details-toggle {
+  justify-content: space-between;
+  margin-top: 8px;
+  padding-top: 18px;
+  border-top: 1px solid var(--separator);
 }
 .exit-sheet-loading {
   display: flex;

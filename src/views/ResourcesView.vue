@@ -6,6 +6,7 @@ import EmptyState from '../components/EmptyState.vue'
 import FilterToggle from '../components/FilterToggle.vue'
 import GeoUpdateReport from '../components/GeoUpdateReport.vue'
 import HighlightText from '../components/HighlightText.vue'
+import GroupMark from '../components/GroupMark.vue'
 import Icon from '../components/Icon.vue'
 import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import Menu, { type MenuItem } from '../components/Menu.vue'
@@ -1746,14 +1747,15 @@ onMounted(() => {
                 :data-testid="`open-provider-${row.name}`"
                 @click="openDetail(row)"
               />
+              <GroupMark class="provider-mark" :name="row.name" :type="row.kind === 'proxy' ? 'relay' : ''" :size="34" />
               <div class="provider-title">
                 <strong :title="row.name">
                   <HighlightText :text="row.name" :query="query" />
                 </strong>
                 <p class="muted small provider-meta">
                   <span>{{ row.kind === 'proxy' ? tr('{0} 个节点', { 0: row.count }) : tr('{0} 条规则', { 0: row.count.toLocaleString() }) }}</span>
-                  <span v-if="needle && row.behavior"><HighlightText :text="row.behavior" :query="query" /></span>
-                  <span v-if="needle && row.format"><HighlightText :text="ruleFormat(row)" :query="query" /></span>
+                  <span v-if="row.behavior && (needle || !compact)"><HighlightText :text="row.behavior" :query="query" /></span>
+                  <span v-if="row.format && (needle || !compact)"><HighlightText :text="ruleFormat(row)" :query="query" /></span>
                   <span
                     v-if="isPending(row)"
                     class="provider-state-inline pending"
@@ -1919,6 +1921,7 @@ onMounted(() => {
 
     <section v-if="showGeoCard" class="card geo-card" data-testid="geo-card">
       <div class="geo-strip">
+        <span class="icon-tile tone-good" aria-hidden="true"><Icon name="globe" :size="17" /></span>
         <div class="grow min0">
           <h2>{{ tr('GEO 数据库') }}</h2>
           <p class="muted small" :class="{ 'geo-missing': missingFiles.length }" data-testid="geo-summary">{{ geoSummary }}</p>

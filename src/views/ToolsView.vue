@@ -56,6 +56,16 @@ function launch(open: () => void) {
   if (store.isIos.value) haptic('light')
   open()
 }
+
+const TOOL_TONES: Record<string, string> = {
+  'dns-query': 'cyan',
+  'exit-ip': 'violet',
+  'service-check': 'good',
+  'network-check': 'good',
+  'leak-test': 'amber',
+  'bandwidth-test': 'pink',
+  'traffic-stats': 'cyan',
+}
 </script>
 
 <template>
@@ -66,7 +76,7 @@ function launch(open: () => void) {
       data-testid="tool-troubleshoot"
       @click="launch(store.openTroubleshooting)"
     >
-      <span class="srow-icon"><Icon name="activity" :size="20" /></span>
+      <span class="icon-tile tone-accent"><Icon name="activity" :size="17" /></span>
       <span class="srow-main">
         <span class="srow-title">{{ tr('连接排障') }}</span>
         <span class="sr-only">{{ tr('检查接管、DNS、出口与服务') }}</span>
@@ -86,7 +96,7 @@ function launch(open: () => void) {
       :data-testid="'tool-' + tool.id"
       @click="launch(tool.open)"
     >
-      <span class="srow-icon"><Icon :name="tool.icon" :size="19" /></span>
+      <span class="icon-tile" :class="`tone-${TOOL_TONES[tool.id] ?? 'accent'}`"><Icon :name="tool.icon" :size="17" /></span>
       <span class="srow-main">
         <span class="srow-title">
           {{ tool.title }}
@@ -120,9 +130,6 @@ function launch(open: () => void) {
 }
 .tools-sections .srow {
   min-height: max(56px, var(--row-min-h));
-}
-.tools-sections .srow:hover .srow-icon {
-  color: var(--accent-ink);
 }
 .tool-note {
   font-size: var(--type-caption);

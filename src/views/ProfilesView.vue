@@ -408,6 +408,12 @@ const overlayActiveCount = computed(() =>
     : 0,
 )
 
+const PROFILE_MARKS: Record<string, { icon: string; tone: string }> = {
+  subscription: { icon: 'link', tone: 'tone-accent' },
+  local: { icon: 'file', tone: 'tone-amber' },
+  composite: { icon: 'layers', tone: 'tone-violet' },
+}
+
 function profileSubtitle(profile: ProfileItem): string {
   if (profile.kind === 'composite') return tr('组合配置')
   if (profile.kind === 'local') return tr('本地文件')
@@ -2535,6 +2541,7 @@ watch(
         @dragend="onProfileDragEnd"
       >
         <header class="profile-head">
+          <span class="profile-mark" :class="PROFILE_MARKS[profile.kind]?.tone" aria-hidden="true"><Icon :name="PROFILE_MARKS[profile.kind]?.icon ?? 'layers'" :size="17" /></span>
           <div class="profile-name">
             <strong :id="'profile-name-' + profile.id" :title="profile.name">{{ profile.name }}</strong>
             <span v-if="profile.current" class="profile-active-tag">{{ tr('使用中') }}</span>
@@ -2656,8 +2663,10 @@ watch(
           </div>
         </div>
         <p class="profile-meta profile-meta-row">
-          <template v-if="!hasHeaderQuota && !hasInfoQuota">
-            <span class="profile-meta-source ellipsis">{{ profileSubtitle(profile) }}</span>
+          <span class="profile-meta-source ellipsis">{{ profileSubtitle(profile) }}</span>
+          <span class="profile-meta-sep" aria-hidden="true">·</span>
+          <template v-if="profile.proxy_count">
+            <span data-testid="profile-node-count">{{ tr('{0} 个节点', { 0: profile.proxy_count }) }}</span>
             <span class="profile-meta-sep" aria-hidden="true">·</span>
           </template>
           <span data-testid="profile-updated">{{ updatedLabel }}</span>

@@ -264,7 +264,7 @@ describe('design system & stylesheet guards', () => {
     expect(base).toMatch(/html\[data-keyboard\] \.compact \.tabbar\s*\{[^}]*display:\s*none/)
 
     // Sidebar selection, desktop workspace, switch geometry and plain row icons.
-    expect(base).toMatch(/\.nav-item\.active\s*\{[^}]*background:\s*var\(--segment-active-bg\)/)
+    expect(base).toMatch(/\.nav-item\.active\s*\{[^}]*background:\s*var\(--accent-soft\)/)
     expect(base).toMatch(/\.shell:not\(\.compact\) \.main\s*\{[^}]*border-radius:\s*var\(--workspace-radius\)/)
     expect(base).toMatch(/\.toggle\s*\{[^}]*width:\s*var\(--toggle-w\);[^}]*height:\s*var\(--toggle-h\);/)
     expect(base).toMatch(/\.icon-pill,\s*\.srow-icon,\s*\.list-row-icon\s*\{/)
@@ -540,8 +540,15 @@ describe('restrained surfaces (R7, R9)', () => {
       .filter(([, head]) => head!.split(',').some((part) => part.trim().endsWith(selector)))
       .map(([, , body]) => body!)
 
-  it('draws page and row icons without a tile', () => {
-    for (const icon of ['.icon-pill', '.srow-icon', '.list-row-icon', '.cat-icon', '.sub-icon', '.group-icon', '.group-row-icon', '.home-node-badge']) {
+  it('fills icon tiles only through the shared tone families', () => {
+    for (const tile of ['.icon-tile', '.node-mark-glyph', '.group-mark', '.host-mark', '.home-info-icon', '.profile-mark', '.rule-chip']) {
+      const bodies = bodiesOf(tile)
+      expect(bodies.length, tile).toBeGreaterThan(0)
+      for (const body of bodies) {
+        for (const [, value] of body.matchAll(/(?:^|[;\s])background:\s*([^;]+)/g)) expect(value, tile).toBe('var(--tone-bg)')
+      }
+    }
+    for (const icon of ['.icon-pill', '.srow-icon', '.list-row-icon', '.sub-icon', '.group-icon']) {
       // Pages may drop a decorative icon altogether, so a missing rule is fine.
       for (const body of bodiesOf(icon)) expect(body, icon).not.toMatch(/(^|[;\s])(background|border|box-shadow):/)
     }
@@ -603,7 +610,6 @@ describe('restrained surfaces (R7, R9)', () => {
   it('enforces R1 frameless tables, zero vertical gridlines, zero nested card frames, unified borders, and clean dividers', () => {
     const base = read(join(__dirname, 'styles', 'base.css'))
     const home = read(join(__dirname, 'styles', 'views', 'home.css'))
-    const proxiesProfiles = read(join(__dirname, 'styles', 'views', 'proxies-profiles.css'))
     const tools = read(join(__dirname, 'styles', 'views', 'tools.css'))
     const diagnostics = read(join(__dirname, 'styles', 'views', 'diagnostics.css'))
     const trafficRanking = read(join(__dirname, 'components', 'traffic', 'TrafficRanking.vue'))
@@ -632,14 +638,13 @@ describe('restrained surfaces (R7, R9)', () => {
     expect(base).toMatch(/:is\(\.card, \.bento-card, \.sgroup-card, \.modal\) :is\(\.card, \.bento-card, \.sgroup-card\)\s*\{[^}]*border:\s*0;[^}]*box-shadow:\s*none;/s)
     expect(base).toMatch(/\.node-picker-list\s*\{[^}]*border:\s*0;/)
     expect(base).not.toContain('var(--table-frame)')
-    expect(proxiesProfiles).toMatch(/\.page\.proxies > \.card\.group\s*\{[^}]*border:\s*0;[^}]*box-shadow:\s*none;/s)
 
     expect(home).not.toContain('var(--table-frame)')
 
-    // Diagnostics service grid uses top dividers (no dangling bottom border on last row).
+    // Diagnostics service list uses top dividers (no dangling bottom border on last row).
     expect(diagnostics).toMatch(/\.diag-service-card\s*\{[^}]*border-top:\s*1px solid var\(--separator\);/)
     expect(diagnostics).not.toMatch(/\.diag-service-card\s*\{[^}]*border-bottom:/)
-    expect(diagnostics).toMatch(/\.diag-service-card:nth-child\(-n \+ 2\)\s*\{[^}]*border-top:\s*0;/)
+    expect(diagnostics).toMatch(/\.diag-service-card:first-child\s*\{[^}]*border-top:\s*0;/)
 
     // Unified single-column and multi-column provider list horizontal dividers.
     expect(tools).toMatch(/\.provider-list > \.provider \+ \.provider,[^{}]*\{[^}]*border-top:\s*1px solid var\(--separator\);/)

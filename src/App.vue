@@ -7,6 +7,8 @@ import ConfigViewer from './components/ConfigViewer.vue'
 import HotkeySection from './components/HotkeySection.vue'
 import BrandMark from './components/BrandMark.vue'
 import DnsImpactNotice from './components/DnsImpactNotice.vue'
+import NodeMark from './components/NodeMark.vue'
+import { withoutFlag } from './lib/ui/visuals'
 import Icon from './components/Icon.vue'
 import Modal from './components/Modal.vue'
 import TitleBar from './components/TitleBar.vue'
@@ -1232,7 +1234,7 @@ defineExpose({ store })
             :data-page="item.id"
             @click="store.go(item.id)"
           >
-            <Icon navigation :name="item.icon" :size="20" :stroke="store.page.value === item.id ? 2.0 : 1.75" />
+            <Icon navigation :name="item.icon" :size="18" :stroke="store.page.value === item.id ? 2.0 : 1.75" />
             <span class="nav-item-label">{{ item.label }}</span>
           </button>
         </div>
@@ -1248,7 +1250,7 @@ defineExpose({ store })
           :data-page="settingsPage.id"
           @click="store.go(settingsPage.id)"
         >
-          <Icon navigation :name="settingsPage.icon" :size="20" :stroke="store.page.value === settingsPage.id ? 2.0 : 1.75" />
+          <Icon navigation :name="settingsPage.icon" :size="18" :stroke="store.page.value === settingsPage.id ? 2.0 : 1.75" />
           <span class="nav-item-label">{{ settingsPage.label }}</span>
           <span v-if="settingsUpdate" class="plain-tag nav-update-tag">{{ settingsUpdate }}</span>
         </button>
@@ -1262,7 +1264,7 @@ defineExpose({ store })
           data-testid="sidebar-web-logout"
           @click="handleWebLogout"
         >
-          <Icon navigation name="log-out" :size="20" />
+          <Icon navigation name="log-out" :size="18" />
           <span class="nav-item-label">{{ tr('退出登录') }}</span>
         </button>
         <div
@@ -1324,7 +1326,10 @@ defineExpose({ store })
               data-testid="side-status-route"
               @click="onSideRouteClick"
             >
-              <span class="side-status-exit ellipsis">{{ sideRoute.exitLabel || activeProfileName || tr('当前出口') }}</span>
+              <span class="side-status-exit">
+                <NodeMark v-if="sideRoute.exitLabel" :name="sideRoute.exitLabel" :size="15" />
+                <span class="ellipsis">{{ withoutFlag(sideRoute.exitLabel || activeProfileName || tr('当前出口')) }}</span>
+              </span>
               <span class="side-status-mode ellipsis" :class="{ warn: sideBareKernel }">{{ sideTakeover.modeAndTakeover }}</span>
             </button>
             <button

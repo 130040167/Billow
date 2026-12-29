@@ -160,9 +160,8 @@ describe('phone layout', () => {
     expect(rule(baseCss, '.compact .page')).toMatch(/padding-bottom:\s*calc\(var\(--dock-clearance\)/)
     expect(tokensCss).toMatch(/--dock-clearance:\s*calc\(var\(--tabbar-h\) \+ var\(--safe-bottom\) \+ var\(--dock-gap\)/)
     const dock = rule(baseCss, '.compact .tabbar')
-    expect(dock).toMatch(/--tabbar-bg:\s*var\(--surface-solid\);/)
     expect(dock).toMatch(/background:\s*var\(--tabbar-bg\);/)
-    expect(dock).not.toContain('backdrop-filter')
+    expect(dock).toMatch(/backdrop-filter:\s*var\(--glass-blur\);/)
     expect(tokensCss).toMatch(/--tabbar-solid:\s*rgba\([^)]*0\.97\)/)
     expect(tokensCss).toMatch(/@supports not \(\(backdrop-filter[\s\S]*--tabbar-bg:\s*var\(--tabbar-solid\)/)
     // The picker list scrolls with the sheet body, never in a nested box that could clip its last row.

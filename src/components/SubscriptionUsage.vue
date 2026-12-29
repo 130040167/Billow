@@ -95,7 +95,24 @@ const danger = computed(() => expiry.value?.state === 'expired' || (percent.valu
   min-width: 0;
 }
 .usage-bar {
+  display: block;
+  height: 5px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
   background: var(--control-track);
+}
+.usage-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--flow-gradient);
+  transition: width var(--dur-base) var(--ease);
+}
+.usage-bar > span.warn {
+  background: var(--flow-gradient-warn);
+}
+.usage-bar > span.danger {
+  background: var(--poor);
 }
 .usage-text {
   align-items: baseline;

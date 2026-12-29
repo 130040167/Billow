@@ -108,15 +108,15 @@ describe('TrafficChart', () => {
     expect(wrapper.get('g').attributes('clip-path')).toBeUndefined()
   })
 
-  it('draws only the two curves: no guides, gradients or placeholder text', () => {
+  it('draws two curves that fade to the bottom edge over quiet guides, without placeholder text', () => {
     const wrapper = mount(TrafficChart, {
       props: { up: zeros(60), down: [...zeros(58), 1000, 2000], height: 64, scale: 'sqrt', samples: 2 },
     })
     expect(wrapper.findAll('.chart path')).toHaveLength(4)
-    expect(wrapper.find('.chart line, linearGradient').exists()).toBe(false)
+    expect(wrapper.findAll('.chart-grid')).toHaveLength(0)
+    expect(wrapper.get('.chart-area.down').attributes('style')).toContain(wrapper.get('linearGradient.down').attributes('id'))
     expect(wrapper.get('.chart').text()).toBe('')
-    // The fill ends on the zero line instead of running down to the edge.
-    expect(wrapper.get('.chart-area.down').attributes('d')).toMatch(/L600,49\.7 L0,49\.7 Z$/)
+    expect(wrapper.get('.chart-area.down').attributes('d')).toMatch(/L600,64\.0 L0,64\.0 Z$/)
   })
 
   it('hovers only the collected span, never invented seconds before connecting', async () => {

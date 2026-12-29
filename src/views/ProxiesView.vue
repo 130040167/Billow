@@ -4,8 +4,10 @@ import { computed, defineAsyncComponent, defineComponent, nextTick, onBeforeUnmo
 import ChainPath from '../components/ChainPath.vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
-import GroupIcon from '../components/GroupIcon.vue'
+import GroupMark from '../components/GroupMark.vue'
 import HighlightText from '../components/HighlightText.vue'
+import LatencySpread from '../components/LatencySpread.vue'
+import NodeMark from '../components/NodeMark.vue'
 import NodeNameParts from '../components/NodeNameParts.vue'
 import { nodeNameLayout, splitNodeName, type NameParts } from '../lib/ui/nodeName'
 import ProxyNodeGrid from '../components/ProxyNodeGrid.vue'
@@ -27,6 +29,7 @@ import {
   type ProxyNodeSort,
 } from '../lib/proxyFilters'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
+import { withoutFlag, type LatencySpread as LatencySpreadCounts } from '../lib/ui/visuals'
 import { registerLayer } from '../lib/ui/focus'
 import { insecureReasonLabel } from '../lib/i18n/diagnostics'
 import { useStore } from '../lib/store'
@@ -241,6 +244,12 @@ function groupHops(group: NodeGroup): string[] {
 }
 
 /** The server an auto entry currently resolves to, following nested groups (R14). */
+/** The server a group finally uses. */
+function groupExit(group: NodeGroup): string {
+  const hops = groupHops(group)
+  return hops[hops.length - 1] ?? group.now ?? ''
+}
+
 function viaOf(node: NodeItem): string {
   if (isSmartGroup(autoOf(node))) return ''
   const chain = store.nodeIndex.value.resolve(node.name)
@@ -1122,6 +1131,7 @@ const groupStats = computed(() => {
     let failed = 0
     let ok = 0
     let best: { node: NodeItem; delay: number } | null = null
+    const spread: LatencySpreadCounts = { good: 0, fair: 0, poor: 0, failed: 0, untested: 0 }
     for (const node of group.nodes) {
       // Phone rows with long names or a provider keep the controls below the title.
       if (node.name.length > 16 || node.provider_name) longNames = true
@@ -1131,11 +1141,18 @@ const groupStats = computed(() => {
       const live = results[node.name]
       if (live ? live.failed : node.failed) {
         failed++
+        spread.failed++
         continue
       }
       const delay = live ? live.delay : node.delay_ms
-      if (delay == null) continue
+      if (delay == null) {
+        spread.untested++
+        continue
+      }
       ok++
+      const tone = delayTone(delay, false)
+      if (tone === 'good' || tone === 'fair') spread[tone]++
+      else spread.poor++
       if (group.kind === 'manual' && delay > 0 && (!best || delay < best.delay)) best = { node, delay }
     }
     // Retry operates on the original group even when filters hide failures.
@@ -1148,7 +1165,7 @@ const groupStats = computed(() => {
       }
     }
     return [group.name, {
-      latest: latest || null, retry, longNames,
+      latest: latest || null, retry, longNames, spread,
       health: ok + failed > 0 ? { ok, tested: ok + failed } : null,
       best: best?.node.selected ? null : best,
     }]
@@ -1188,7 +1205,9 @@ const nameParts = computed(() => {
     const key = `${title.length}:${cut}:${node.name}`
     const hit = cache.get(key)
     if (hit) return hit
-    const parts = splitNodeName(title, cut, search)
+    // A search may be for the flag itself, so highlighted names stay whole.
+    const shown = search || autoOf(node) ? title : withoutFlag(title)
+    const parts = splitNodeName(shown, Math.max(0, cut - (title.length - shown.length)), search)
     if (title !== node.name) parts.omitted = node.name.slice(title.length)
     if (cache.size >= 512) cache.clear()
     cache.set(key, parts)
@@ -2186,6 +2205,58 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="listed.length" ref="toolbarEl" class="toolbar proxies-toolbar" data-testid="proxy-toolbar">
+      <div v-if="groups.length > 2" class="proxy-group-nav-row" :class="{ overflowing: groupOverflow }">
+        <nav
+          ref="groupPillsEl"
+          class="group-pills"
+          :class="{ dragging: draggingRow !== null && draggingRow === groupPillsEl }"
+          :aria-label="tr('代理组快速跳转')"
+          data-testid="group-jump-bar"
+          @mousedown="onPillsMouseDown"
+          @wheel="onHorizontalWheel"
+          @scroll.passive="onHorizontalScroll"
+        >
+          <div class="group-pills-track">
+            <button
+              v-for="(group, index) in groups"
+              :key="group.name"
+              type="button"
+              class="group-pill"
+              :class="{
+                open: isOpen(group.name),
+                focused: store.focusGroup.value === group.name,
+                testing: store.activeTest.value?.group === group.name,
+              }"
+              :aria-busy="store.activeTest.value?.group === group.name || undefined"
+              :aria-expanded="isOpen(group.name)"
+              :aria-current="currentJump === group.name ? 'location' : undefined"
+              :tabindex="!groupOverflow || (currentJump ? currentJump === group.name : index === 0) ? 0 : -1"
+              @keydown="onGroupKeydown($event, index)"
+              :title="group.name + ' · ' + tr('{0} 个节点', { 0: group.nodes.length })"
+              :data-testid="`jump-group-${group.name}`"
+              @click="jumpToGroup(group.name)"
+            >
+              <GroupMark v-if="!compact" class="group-pill-mark" :name="group.name" :type="group.group_type" :icon="group.icon" :size="20" />
+              <span class="group-pill-name"><NodeNameParts :parts="groupLabels.get(group.name)!" /></span>
+              <span class="sr-only">{{ tr('{0} 个节点', { 0: group.nodes.length }) }}</span>
+            </button>
+          </div>
+        </nav>
+        <SelectField
+          v-if="groupOverflow"
+          class="group-jump-all"
+          data-testid="group-jump-all"
+          :model-value="currentJump"
+          :options="jumpOptions"
+          :label="tr('全部分组')"
+          :title="tr('{0} 个代理组', { 0: groups.length })"
+          :trigger-label="tr('全部')"
+          :search-placeholder="tr('搜索分组')"
+          :sheet="compact"
+          node-names
+          @choose="jumpToGroup(String($event), 'instant')"
+        />
+      </div>
       <div class="search grow">
         <Icon name="search" :size="15" />
         <input v-model="query" type="search" :aria-label="tr('搜索节点、来源、协议或标签')" :placeholder="tr('名称、来源或协议')" data-testid="node-search" data-page-search />
@@ -2430,57 +2501,6 @@ onBeforeUnmount(() => {
         </component>
       </div>
 
-      <div v-if="groups.length > 2" class="proxy-group-nav-row" :class="{ overflowing: groupOverflow }">
-        <nav
-          ref="groupPillsEl"
-          class="group-pills"
-          :class="{ dragging: draggingRow !== null && draggingRow === groupPillsEl }"
-          :aria-label="tr('代理组快速跳转')"
-          data-testid="group-jump-bar"
-          @mousedown="onPillsMouseDown"
-          @wheel="onHorizontalWheel"
-          @scroll.passive="onHorizontalScroll"
-        >
-          <div class="group-pills-track">
-            <button
-              v-for="(group, index) in groups"
-              :key="group.name"
-              type="button"
-              class="group-pill"
-              :class="{
-                open: isOpen(group.name),
-                focused: store.focusGroup.value === group.name,
-                testing: store.activeTest.value?.group === group.name,
-              }"
-              :aria-busy="store.activeTest.value?.group === group.name || undefined"
-              :aria-expanded="isOpen(group.name)"
-              :aria-current="currentJump === group.name ? 'location' : undefined"
-              :tabindex="!groupOverflow || (currentJump ? currentJump === group.name : index === 0) ? 0 : -1"
-              @keydown="onGroupKeydown($event, index)"
-              :title="group.name + ' · ' + tr('{0} 个节点', { 0: group.nodes.length })"
-              :data-testid="`jump-group-${group.name}`"
-              @click="jumpToGroup(group.name)"
-            >
-              <span class="group-pill-name"><NodeNameParts :parts="groupLabels.get(group.name)!" /></span>
-              <span class="sr-only">{{ tr('{0} 个节点', { 0: group.nodes.length }) }}</span>
-            </button>
-          </div>
-        </nav>
-        <SelectField
-          v-if="groupOverflow"
-          class="group-jump-all"
-          data-testid="group-jump-all"
-          :model-value="currentJump"
-          :options="jumpOptions"
-          :label="tr('全部分组')"
-          :title="tr('{0} 个代理组', { 0: groups.length })"
-          :trigger-label="tr('全部')"
-          :search-placeholder="tr('搜索分组')"
-          :sheet="compact"
-          node-names
-          @choose="jumpToGroup(String($event), 'instant')"
-        />
-      </div>
       <div v-if="testAllProgressPct != null" class="test-progress-track" aria-hidden="true">
         <span class="test-progress-fill" :style="{ width: `${testAllProgressPct}%` }" />
       </div>
@@ -2607,11 +2627,12 @@ onBeforeUnmount(() => {
           :data-testid="`group-toggle-${group.name}`"
           @click="toggle(group.name)"
         >
-          <GroupIcon v-if="group.icon" :icon="group.icon" :size="22" custom-only />
+          <GroupMark :name="group.name" :type="group.group_type" :icon="group.icon" :size="compact ? 38 : 40" />
           <span class="group-title">
             <span class="group-name">
               <strong :title="group.name"><NodeNameParts :parts="groupLabels.get(group.name)!" /></strong>
-              <span v-if="autoTypeLabel(group)" class="sr-only group-kind" data-testid="group-kind">{{ autoTypeLabel(group) }}</span>
+              <span v-if="autoTypeLabel(group)" class="group-kind" data-testid="group-kind">{{ autoTypeLabel(group) }}</span>
+              <span class="group-count" aria-hidden="true">{{ compact ? group.nodes.length : tr('{0} 个节点', { 0: group.nodes.length }) }}</span>
               <span
                 v-if="group.fixed"
                 class="plain-tag fixed-tag"
@@ -2625,7 +2646,8 @@ onBeforeUnmount(() => {
             </span>
             <span class="group-now small">
               <span v-if="isSmartGroup(group) && group.now" class="muted">{{ tr('最近常用') }}</span>
-              <ChainPath v-if="group.now" class="group-now-name" :hops="groupHops(group)" :groups="groupNamesSet" fold />
+              <NodeMark v-if="group.now" class="group-now-mark" :name="groupExit(group)" :size="16" />
+              <ChainPath v-if="group.now" class="group-now-name" :hops="groupHops(group)" :groups="groupNamesSet" fold marked />
               <span v-else-if="group.kind === 'auto'" class="group-now-name">{{ isSmartGroup(group) && kernelRunning ? tr('尚无使用记录') : tr('连接后显示') }}</span>
               <span
                 v-if="groupNowDelay(group)"
@@ -2641,6 +2663,7 @@ onBeforeUnmount(() => {
             </span>
           </span>
         </button>
+        <LatencySpread v-if="!compact && groupStats.get(group.name)?.health" class="group-spread" :spread="groupStats.get(group.name)!.spread" />
         <div class="group-head-controls">
           <button
             type="button"
@@ -2793,6 +2816,8 @@ onBeforeUnmount(() => {
               @keydown.enter.prevent="onNodeSelectClick(group, node)"
               @keydown.space.prevent="onNodeSelectClick(group, node)"
             >
+              <GroupMark v-if="autoOf(node)" class="node-flag" :name="node.name" :type="autoOf(node)!.group_type" :icon="autoOf(node)!.icon" :size="26" />
+              <NodeMark v-else class="node-flag" :name="node.name" :size="26" />
               <span class="node-name" :title="nameTitle(node)">
                 <Icon v-if="node.selected && !isSmartGroup(group)" name="check" :size="14" :stroke="2.6" class="node-check" />
                 <NodeNameParts :parts="nameParts(group, node)">
@@ -2809,7 +2834,7 @@ onBeforeUnmount(() => {
               <template v-if="!dense || (!nodeDelay(node) && !store.pendingTests.value.has(node.name) && !isNodeSwitching(group.name, node.name))">
                 <span v-if="autoOf(node)" class="node-meta node-via" data-testid="node-via">
                   <span class="node-via-target" :title="`${groupTypeLabel(autoOf(node)!)} ${viaText(node)}`">
-                    <NodeNameParts v-if="viaOf(node)" :parts="splitNodeName(viaOf(node))">{{ '→ ' }}</NodeNameParts>
+                    <NodeNameParts v-if="viaOf(node)" :parts="splitNodeName(withoutFlag(viaOf(node)))">{{ '→ ' }}</NodeNameParts>
                     <template v-else>{{ viaText(node) }}</template>
                   </span>
                 </span>
@@ -3234,10 +3259,10 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 10px 6px;
   min-width: 0;
   margin: 0 calc(var(--page-pad-x) * -1);
-  padding: 6px var(--page-pad-x) 0;
+  padding: 6px var(--page-pad-x) 8px;
   /* Match the scrolling surface so the toolbar can cover rows beneath it. */
   background: var(--bg);
 }
@@ -3515,7 +3540,6 @@ onBeforeUnmount(() => {
   mask-image: linear-gradient(to right, transparent, #000 20px, #000 calc(100% - 28px), transparent);
   -webkit-mask-image: linear-gradient(to right, transparent, #000 20px, #000 calc(100% - 28px), transparent);
 }
-/* Names line up with the title; their hit area reaches into the page margin. */
 .page.proxies .proxy-group-nav-row .group-pills {
   flex: 1 1 0;
   position: relative;
@@ -3523,7 +3547,7 @@ onBeforeUnmount(() => {
   align-items: center;
   width: 0;
   min-width: 0;
-  margin: 0 0 0 -10px;
+  margin: 0;
   padding: 0;
   overflow-x: auto;
   overscroll-behavior-x: contain;
@@ -3540,7 +3564,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   width: max-content;
 }
 .shell:not(.compact) .page.proxies .group-pills:not([data-fade='none']) {
@@ -3640,8 +3664,19 @@ onBeforeUnmount(() => {
   color: var(--accent-ink);
   font-weight: 640;
 }
-.shell:not(.compact) .page.proxies .group-pill[aria-current] .group-pill-name {
-  box-shadow: inset 0 -2px currentColor;
+.shell:not(.compact) .page.proxies .group-pill {
+  gap: 7px;
+  padding: 0 12px 0 7px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+}
+.shell:not(.compact) .page.proxies .group-pill:hover {
+  border-color: var(--border-input);
+}
+.shell:not(.compact) .page.proxies .group-pill:is([aria-current], .focused) {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
 }
 .page.proxies .group-pill.testing {
   color: var(--accent-ink);
@@ -3673,11 +3708,27 @@ onBeforeUnmount(() => {
   transition: width var(--dur-base) var(--ease);
 }
 
-/* Frameless proxy groups on desktop; mobile uses crisp elevated cards (consolidated below). */
+/* Wide panels hold the jump bar and the search in one row, so the servers start higher. */
+@container main (min-width: 860px) {
+  .shell:not(.compact) .page.proxies .proxies-toolbar .proxy-group-nav-row {
+    flex: 1 1 0;
+    width: auto;
+  }
+  .shell:not(.compact) .page.proxies .proxies-toolbar:has(> .proxy-group-nav-row) .search {
+    flex: 0 1 250px;
+  }
+}
+.compact .page.proxies .proxy-group-nav-row {
+  order: 1;
+}
+
+/* The group is a clean machined card; servers sit as quiet tonal tiles inside it. */
 .page.proxies .group {
   padding: 0;
-  border-radius: 0;
-  background: transparent;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--card-highlight);
   overflow: visible;
 }
 .page.proxies .group.located {
@@ -3688,20 +3739,19 @@ onBeforeUnmount(() => {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 4px 0;
-  background: transparent;
-  border-bottom: 1px solid var(--separator);
+  gap: 12px;
+  padding: 8px 12px 8px 10px;
+  border-radius: inherit;
+  background: var(--surface);
 }
 /* Open group headers stick cleanly below the toolbar for long-list context (R3). */
 .page.proxies .group.open .group-head {
   position: sticky;
   top: var(--toolbar-h);
   z-index: 3;
-  margin-inline: -8px;
-  padding-inline: 8px;
-  background: var(--bg);
-  border-bottom-color: var(--separator);
+  background: var(--surface);
+  border-radius: var(--radius-card) var(--radius-card) 0 0;
+  box-shadow: inset 0 -1px var(--separator);
 }
 .page.proxies .group.open .group-head.menu-open {
   z-index: var(--z-menu);
@@ -3737,10 +3787,9 @@ onBeforeUnmount(() => {
   display: flex;
   flex: 1;
   align-items: center;
-  gap: 11px;
+  gap: 12px;
   min-width: 0;
-  min-height: calc(42px - 2 * var(--tighten));
-  margin-left: -8px;
+  min-height: 50px;
   padding: 4px 8px;
   border: 0;
   border-radius: var(--radius-control);
@@ -3772,14 +3821,36 @@ onBeforeUnmount(() => {
   gap: 6px;
   min-width: 0;
 }
+.page.proxies .group-kind {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--control-track);
+  color: var(--text-2);
+  font-size: var(--type-caption);
+  font-weight: 560;
+}
+.page.proxies .group-count {
+  flex: none;
+  color: var(--text-3);
+  font-size: var(--type-caption);
+  font-variant-numeric: tabular-nums;
+}
+.page.proxies .group-spread {
+  flex: 0 1 132px;
+  min-width: 40px;
+}
+.page.proxies .group-now > .group-now-mark {
+  flex: none;
+}
 .page.proxies .group-name strong {
   display: flex;
   align-items: baseline;
   min-width: 0;
   overflow: hidden;
   color: var(--text);
-  font-size: var(--type-body);
-  font-weight: 650;
+  font-size: var(--type-title-3);
+  font-weight: 660;
   letter-spacing: -0.015em;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3815,21 +3886,6 @@ onBeforeUnmount(() => {
 .page.proxies .group-now .chain-exit {
   color: var(--text-2);
   font-weight: 500;
-}
-/* Desktop: generous room for group name while keeping exit-first ChainPath and latency crisp. */
-.shell:not(.compact) .page.proxies .group-title {
-  flex-direction: row;
-  align-items: center;
-  gap: 14px;
-}
-.shell:not(.compact) .page.proxies .group-name {
-  flex: 0 1 auto;
-  max-width: 52%;
-  overflow: hidden;
-}
-.shell:not(.compact) .page.proxies .group-now {
-  flex: 1 1 auto;
-  justify-content: flex-end;
 }
 .page.proxies .group-delay,
 .page.proxies .node .delay {
@@ -3992,17 +4048,12 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: flex-start;
   gap: 0;
-  padding: 6px 12px 8px 16px;
-  border-bottom: 0;
+  padding: 6px 12px 8px 14px;
   background: var(--surface);
 }
 .compact .page.proxies .group.open .group-head {
   top: calc(var(--safe-top) + var(--toolbar-h));
-  margin-inline: 0;
-  padding: 6px 12px 8px 16px;
-  border-radius: var(--radius-card) var(--radius-card) 0 0;
-  background: var(--surface);
-  border-bottom: 1px solid var(--separator);
+  padding: 6px 12px 8px 14px;
 }
 .compact .page.proxies .group.open .nodes {
   border-radius: 0 0 var(--radius-card) var(--radius-card);
@@ -4018,8 +4069,8 @@ onBeforeUnmount(() => {
   padding: 4px 0;
   align-items: flex-start;
 }
-.compact .page.proxies .group-toggle > .group-icon {
-  margin-top: 2px;
+.compact .page.proxies .group-toggle > .group-mark {
+  margin-top: 6px;
 }
 .compact .page.proxies .group-title {
   gap: 4px;
@@ -4055,7 +4106,11 @@ onBeforeUnmount(() => {
 .page.proxies .nodes {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--node-min)), 1fr));
-  padding: 10px 0 4px;
+  padding: 12px;
+  background: transparent;
+}
+.shell:not(.compact) .page.proxies .nodes.list {
+  padding: 0;
   background: transparent;
 }
 /* Desktop adaptive 2 / 3 / 4 / 5+ column grid aligned with .main content breakpoints (R3):
@@ -4124,10 +4179,9 @@ onBeforeUnmount(() => {
   gap: 6px;
   min-width: 0;
   padding: 0 var(--space-4);
-  /* Subtle 1px card border without outer shadows (R1, R3). */
-  border: 1px solid var(--card-border-subtle);
+  border: 1px solid transparent;
   border-radius: var(--radius-control);
-  background: var(--surface);
+  background: var(--surface-2);
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
@@ -4136,9 +4190,8 @@ onBeforeUnmount(() => {
 }
 @media (hover: hover) {
   .page.proxies .node:hover:not(.selected):not(.batch-selected):not(.locked) {
-    --node-tint: var(--hover);
-    border-color: var(--border);
-    background: var(--node-tint);
+    background: color-mix(in srgb, var(--accent) 4%, var(--surface-2));
+    border-color: var(--accent-border);
   }
 }
 .page.proxies .node.selected {
@@ -4167,9 +4220,18 @@ onBeforeUnmount(() => {
 /* List rows (phones, desktop 列表): flush rows with an inset hairline. */
 .page.proxies .nodes.list .node,
 .compact .page.proxies .nodes:not(.dense) .node {
-  padding: 0 12px 0 16px;
+  padding: 0 12px 0 14px;
   border: 0;
   border-radius: 0;
+  background: transparent;
+}
+.page.proxies .nodes.list .node.selected,
+.compact .page.proxies .nodes:not(.dense) .node.selected {
+  background: var(--accent-tint);
+}
+.page.proxies .nodes.list {
+  overflow: clip;
+  border-radius: 0 0 var(--radius-card) var(--radius-card);
 }
 .page.proxies .nodes.list .node + .node,
 .compact .page.proxies .nodes:not(.dense) .node + .node {
@@ -4193,6 +4255,24 @@ onBeforeUnmount(() => {
   background: transparent;
   color: inherit;
   text-align: left;
+}
+/* Flag or group sign: in the row of a list, centred at the left edge of a card. */
+.page.proxies .node-flag {
+  flex: none;
+}
+.compact .page.proxies .nodes:not(.dense):not(.stacked) .node-select {
+  padding-left: 38px;
+}
+.compact .page.proxies .nodes:not(.dense):not(.stacked) .node-flag,
+.page.proxies .nodes.stacked .node-flag {
+  position: absolute;
+  top: 50%;
+  left: 12px;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.page.proxies .node.failed-node:not(.selected) .node-flag {
+  opacity: 0.45;
 }
 .page.proxies .node.locked .node-select {
   cursor: default;
@@ -4369,8 +4449,8 @@ onBeforeUnmount(() => {
 .page.proxies .nodes.stacked .node {
   --node-tools: 19px;
   align-items: flex-end;
-  border-radius: var(--radius-control);
-  padding: 0 12px 5px;
+  border-radius: 12px;
+  padding: 0 11px 6px;
 }
 .page.proxies .nodes.stacked .node-select {
   justify-content: flex-end;
@@ -4384,12 +4464,13 @@ onBeforeUnmount(() => {
 }
 .page.proxies .nodes.stacked .node-meta {
   position: relative;
+  padding-left: 37px;
   line-height: var(--node-tools);
 }
 .page.proxies .nodes.stacked .node-name {
   position: absolute;
-  inset-inline: 12px;
-  top: 29%;
+  inset-inline: 49px 12px;
+  top: 32%;
   transform: translateY(-50%);
   align-items: center;
   font-size: var(--type-body);
@@ -4427,11 +4508,14 @@ onBeforeUnmount(() => {
 }
 .compact .page.proxies .nodes.stacked .node {
   --node-tools: 28px;
-  padding: 0 12px var(--space-2) 16px;
+  padding: 0 12px var(--space-2) 14px;
   border-radius: 0;
 }
+.compact .page.proxies .nodes.stacked .node-flag {
+  left: 14px;
+}
 .compact .page.proxies .nodes.stacked .node-name {
-  inset-inline: 16px;
+  inset-inline: 52px 14px;
   top: 32%;
 }
 .compact .page.proxies .nodes.stacked .node > :is(.node-insecure, .node-more) {
@@ -4457,8 +4541,16 @@ onBeforeUnmount(() => {
 .compact .page.proxies .nodes.dense .node:has(.node-insecure) .node-select {
   padding-right: 88px;
 }
+.compact .page.proxies .nodes.dense .node-flag {
+  top: 25%;
+  left: 9px;
+  zoom: 0.72;
+}
+.compact .page.proxies .nodes.dense .node-meta {
+  padding-left: 0;
+}
 .compact .page.proxies .nodes.dense .node-name {
-  inset-inline: 9px;
+  inset-inline: 34px 9px;
   top: 25%;
   font-size: var(--type-secondary);
 }

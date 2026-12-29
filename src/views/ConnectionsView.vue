@@ -122,7 +122,10 @@ import ConnectionSpeed from '../components/ConnectionSpeed.vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
 import HighlightText from '../components/HighlightText.vue'
+import HostMark from '../components/HostMark.vue'
 import Icon from '../components/Icon.vue'
+import NodeMark from '../components/NodeMark.vue'
+import { ruleTone } from '../lib/ui/visuals'
 import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import type { MenuInfo, MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
@@ -172,8 +175,8 @@ const UNKNOWN_PROCESS_KEY = '__unknown__'
 const CONN_VISIBLE_COLS_KEY = 'billow:conn-visible-cols'
 const CONN_COL_WIDTHS_KEY = 'billow:cols:connections'
 const DEFAULT_VISIBLE_COLS: Record<ToggleableConnColId, boolean> = {
-  process: false,
-  rule: false,
+  process: true,
+  rule: true,
   chain: true,
   endpoints: false,
   network: false,
@@ -2993,7 +2996,8 @@ function onMore(item: MenuItem) {
       data-testid="conn-session-summary"
     >
       <template v-if="snap.connected && showToolbar">
-        <span data-testid="conn-session-count">
+        <span class="conn-stat" data-testid="conn-session-count">
+          <Icon :name="tab === 'active' ? 'activity' : 'clock'" :size="14" />
           {{ tab === 'active' ? tr('{0} 活跃', { 0: displayTotal }) : tr('{0} 已关闭', { 0: closedRows.length }) }}
         </span>
         <span v-if="tab === 'active' && paused" class="conn-paused" role="status" data-testid="connections-paused-bar">
@@ -3001,7 +3005,7 @@ function onMore(item: MenuItem) {
           <template v-if="newCount">{{ tr('· 已缓存') }} <span data-testid="new-connections">{{ newCount }} {{ tr('条新连接') }}</span></template>
         </span>
         <span v-else-if="tab === 'active'" data-testid="conn-session-speed">
-          ↓ {{ formatSpeed(displayDownSpeed) }}&ensp;↑ {{ formatSpeed(displayUpSpeed) }}
+          <span class="down">↓ {{ formatSpeed(displayDownSpeed) }}</span>&ensp;<span class="up">↑ {{ formatSpeed(displayUpSpeed) }}</span>
         </span>
       </template>
       <details v-if="snap.smart_events.length" class="smart-events" data-testid="smart-route-events">
@@ -3669,6 +3673,7 @@ function onMore(item: MenuItem) {
             </td>
             <td>
               <div class="cell-host">
+                <HostMark :host="row.host || row.destination" />
                 <span class="ellipsis" :title="row.host || row.destination">
                   <HighlightText :text="row.host || row.destination" :query="highlightQuery" />
                 </span>
@@ -3685,12 +3690,15 @@ function onMore(item: MenuItem) {
               <template v-else>—</template>
             </td>
             <td v-if="isColVisible('rule')" class="conn-rule-cell" :title="ruleText(row)">
-              <span class="conn-rule-type muted">
+              <span class="conn-rule-type rule-chip" :class="`tone-${ruleTone(kindOf(row))}`">
                 <HighlightText :text="kindOf(row)" :query="highlightQuery" />
               </span><span v-if="row.rule_payload" class="rule-payload-inline"><HighlightText :text="payloadOf(row)" :query="highlightQuery" /></span>
             </td>
             <td v-if="isColVisible('chain')" class="conn-route-cell">
-              <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold expandable />
+              <div class="conn-route">
+                <NodeMark v-if="hopsOf(row).length" class="conn-exit-mark" :name="hopsOf(row)[hopsOf(row).length - 1]!" :size="16" />
+                <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold expandable marked />
+              </div>
               <span
                 v-if="isColVisible('rule') && row.rule && (row.rule.toUpperCase() !== 'MATCH' || row.rule_payload || query)"
                 class="cell-route-rule muted ellipsis"
@@ -3766,6 +3774,7 @@ function onMore(item: MenuItem) {
               @click.stop
               @change="toggleSelectConn(row.id)"
             />
+            <HostMark :host="row.host || row.destination" :size="26" />
             <strong class="ellipsis grow conn-host">
               <HighlightText :text="row.host || row.destination" :query="highlightQuery" />
             </strong>
@@ -3783,7 +3792,8 @@ function onMore(item: MenuItem) {
             </button>
           </div>
           <div class="conn-meta conn-card-route small" data-testid="connection-card-rule">
-            <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold expandable />
+            <NodeMark v-if="hopsOf(row).length" class="conn-exit-mark" :name="hopsOf(row)[hopsOf(row).length - 1]!" :size="16" />
+            <ChainPath :hops="hopsOf(row)" :groups="groupNames" fold expandable marked />
             <span
               v-if="row.rule && (row.rule.toUpperCase() !== 'MATCH' || row.rule_payload || query)"
               class="conn-rule-inline ellipsis muted"

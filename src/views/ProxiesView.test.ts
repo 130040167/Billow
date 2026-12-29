@@ -1,4 +1,5 @@
 import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
+import { withoutFlag } from '../lib/ui/visuals'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -204,8 +205,8 @@ describe('ProxiesView native layout', () => {
     const { wrapper } = await mountProxies()
     const head = wrapper.get('[data-group-card="节点选择"] .group-head')
     const toggle = head.get('.group-toggle')
-    // Built-in type glyphs are decoration; only an icon from the config is shown.
-    expect(toggle.find('.group-icon').exists()).toBe(false)
+    expect(toggle.get('.group-mark').attributes('aria-hidden')).toBe('true')
+    expect(toggle.get('.group-now .region-flag').attributes('data-region')).toBe('JP')
     expect(head.findAll('button').map((button) => button.attributes('data-testid'))).toEqual([
       'group-toggle-节点选择', 'test-group-节点选择', 'group-more-节点选择',
     ])
@@ -222,20 +223,28 @@ describe('ProxiesView native layout', () => {
     expect(wrapper.get('[data-group-card="节点选择"]').classes()).not.toContain('open')
   })
 
-  it('shows an icon from the config and leaves no gap or glyph when it cannot load', async () => {
+  it('shows the image from the config once painted and falls back to the built-in sign', async () => {
     const { wrapper, store } = await mountProxies()
     const [first, ...rest] = store.snapshot.value.node_catalog
     store.snapshot.value = { ...store.snapshot.value, node_catalog: [{ ...first!, icon: 'https://icons.example.com/a.png' }, ...rest] }
     await flushPromises()
-    const icon = () => wrapper.find('[data-group-card="节点选择"] .group-toggle .group-icon')
-    expect(icon().classes()).toContain('pending')
-    expect(icon().get('img').attributes('src')).toBe('https://icons.example.com/a.png')
-    expect(icon().find('svg').exists()).toBe(false)
-    Object.defineProperty(icon().get('img').element, 'naturalWidth', { value: 32 })
-    await icon().get('img').trigger('load')
-    expect(icon().classes()).not.toContain('pending')
-    await icon().get('img').trigger('error')
-    expect(icon().exists()).toBe(false)
+    const mark = () => wrapper.get('[data-group-card="节点选择"] .group-toggle .group-mark')
+    expect(mark().get('img').attributes('src')).toBe('https://icons.example.com/a.png')
+    expect(mark().find('svg').exists()).toBe(true)
+    Object.defineProperty(mark().get('img').element, 'naturalWidth', { value: 32 })
+    await mark().get('img').trigger('load')
+    expect(mark().find('svg').exists()).toBe(false)
+    await mark().get('img').trigger('error')
+    expect(mark().find('img').exists()).toBe(false)
+    expect(mark().find('svg').exists()).toBe(true)
+  })
+
+  it('puts a flag before servers, the group sign before nested groups, and shares nodes out by latency', async () => {
+    const { wrapper } = await mountProxies()
+    expect(wrapper.get('[data-node="日本 01"] .node-flag .region-flag').attributes('data-region')).toBe('JP')
+    const spread = wrapper.get('[data-group-card="节点选择"] [data-testid="latency-spread"]')
+    expect(spread.attributes('aria-hidden')).toBe('true')
+    expect(spread.find('.fair').exists()).toBe(true)
   })
 
   it('refreshes a chained group header when the nested group entry measurement arrives', async () => {
@@ -333,7 +342,7 @@ describe('ProxiesView native layout', () => {
     await flushPromises()
     const grid = wrapper.get('[data-group-card="节点选择"] .nodes')
     expect(grid.classes()).toContain('stacked')
-    expect(grid.get(`[data-node="${bare}"] .node-name`).text()).toBe(bare)
+    expect(grid.get(`[data-node="${bare}"] .node-name`).text()).toBe(withoutFlag(bare))
     for (const caption of [grid.get(`[data-node="${tagged}"] .node-name`), grid.get('.node-via-target')]) {
       expect(caption.get('.node-name-head').text()).toContain('【AAA】🇸🇬')
       expect(caption.get('.node-name-tail').text()).toContain('专线 2')
@@ -395,7 +404,7 @@ describe('ProxiesView native layout', () => {
     const row = () => wrapper.get(`[data-node="${first}"]`)
     expect(wrapper.get('.nodes').classes()).toEqual(expect.arrayContaining(['dense', 'stacked']))
     expect(row().get('.node-provider').text()).toBe('AAA')
-    expect(row().get('.node-name').element.textContent).toBe(first)
+    expect(row().get('.node-name').element.textContent).toBe(withoutFlag(first))
     expect(row().get('.node-name-tail').text()).toContain('11')
     expect(row().get('.node-name .sr-only').text()).toBe('| x1.5 | Netflix')
 
@@ -423,7 +432,7 @@ describe('ProxiesView native layout', () => {
     expect(wrapper.get('.nodes').classes()).not.toContain('dense')
     expect(row().get('.node-provider').text()).toBe('AAA')
     expect(row().get('.node-type').text()).toBe('VLESS')
-    expect(row().get('.node-name').element.textContent).toBe(first)
+    expect(row().get('.node-name').element.textContent).toBe(withoutFlag(first))
   })
 
   it('reads the visible state of smart groups and auto entries out with the node name', async () => {
@@ -771,15 +780,15 @@ describe('ProxiesView native layout', () => {
   it('de-crowds group headers, upgrades selected node cues, and provides compliant mobile touch targets', () => {
     const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
     expect(proxiesVue).not.toContain('var(--hero-glow)')
-    expect(proxiesVue).toMatch(/\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.group-name\s*\{[^}]*max-width:\s*52%;/)
-    // Cards carry subtle 1px borders; selected cards highlight with accent border and tint. Stacked rows share an inset divider.
-    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node \{[^}]*border: 1px solid var\(--card-border-subtle\);/)
+    // The group is the card; servers are tints inside it, and the one in use gets the accent edge. List rows share an inset divider.
+    expect(proxiesVue).toMatch(/\n\.page\.proxies \.group \{[^}]*border: 1px solid var\(--card-border-subtle\);/)
+    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node \{[^}]*border: 1px solid transparent;/)
     expect(proxiesVue).toMatch(/\n\.page\.proxies \.node\.selected \{[^}]*border-color: var\(--accent-border\);/)
     expect(proxiesVue).toMatch(/\.nodes\.list \.node \+ \.node,[^{}]*\{[^}]*inset 0 1px var\(--separator\)/)
     expect(proxiesVue).toMatch(/\n\.page\.proxies \.node\.selected \{[^}]*--node-tint: var\(--accent-tint\);[^}]*background: var\(--node-tint\);/)
     expect(proxiesVue).not.toMatch(/\.node\.selected::before/)
-    expect(proxiesVue).toMatch(/\.page\.proxies \.nodes\.stacked \.node \{[^}]*padding: 0 12px 5px;/)
-    expect(proxiesVue).toMatch(/\.page\.proxies \.nodes\.stacked \.node-name \{[^}]*top: 29%;/)
+    expect(proxiesVue).toMatch(/\.page\.proxies \.nodes\.stacked \.node \{[^}]*padding: 0 11px 6px;/)
+    expect(proxiesVue).toMatch(/\.page\.proxies \.nodes\.stacked \.node-name \{[^}]*top: 32%;/)
     // Compact interactive controls expand effective touch hit areas without breaking ProxyNodeGrid NODE_ROW height.
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node-insecure::after\s*\{[^}]*position:\s*absolute;/)
     expect(proxiesVue).toMatch(/\.compact \.page\.proxies :is\(\.group-test, \.group-more, \.group-chevron\)\s*\{[^}]*height:\s*var\(--touch-min\);/)
@@ -801,17 +810,17 @@ describe('ProxiesView native layout', () => {
     expect(selectedIdx).toBeGreaterThan(-1)
     expect(batchSelectedIdx).toBeGreaterThan(selectedIdx)
     expect(proxiesVue).not.toContain('36cqi')
-    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.group\.open\s+\.group-head\s*\{[^}]*position:\s*sticky;[^}]*top:\s*var\(--toolbar-h\);[^}]*z-index:\s*3;[^}]*background:\s*var\(--bg\);/s)
+    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.group\.open\s+\.group-head\s*\{[^}]*position:\s*sticky;[^}]*top:\s*var\(--toolbar-h\);[^}]*z-index:\s*3;[^}]*background:\s*var\(--surface\);/s)
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group\.open\s+\.group-head\s*\{[^}]*top:\s*calc\(var\(--safe-top\) \+ var\(--toolbar-h\)\);/)
     expect(proxiesVue).toMatch(/\.page\.proxies\s+\.proxies-toolbar\s*\{[^}]*background:\s*var\(--bg\);/)
     expect(proxiesVue).toMatch(/\.compact \.page\.proxies \.proxies-toolbar\s*\{[^}]*background:\s*var\(--bg\);/)
   })
 
-  it('omits redundant total count badge on compact mobile once health stats are shown', async () => {
+  it('shows the node count as a bare number on phones', async () => {
     const { wrapper } = await mountProxies(true)
     const card = wrapper.get('[data-group-card="节点选择"]')
     expect(card.find('.group-health').exists()).toBe(true)
-    expect(card.find('.group-count').exists()).toBe(false)
+    expect(card.get('.group-count').text()).toBe('5')
   })
 
   it('clears the sticky group header height in locateActiveNode, docks open groups in scrollToGroup, and raises z-index while group menu is open', async () => {
@@ -911,7 +920,7 @@ describe('ProxiesView focused rows (R3)', () => {
     const { wrapper } = await mountProxies()
     expect(wrapper.find('.page-head p').exists()).toBe(false)
     expect(wrapper.get('.page-head h1 .sr-only').text()).toBe('3 个代理组')
-    expect(wrapper.find('.group-count, .group-pill-count').exists()).toBe(false)
+    expect(wrapper.find('.group-pill-count').exists()).toBe(false)
     const jumps = wrapper.findAll('.group-pill')
     expect(jumps.map((item) => item.get('.sr-only').text())).toEqual(['5 个节点', '2 个节点', '1 个节点'])
     expect(jumps[0]!.attributes('title')).toBe('节点选择 · 5 个节点')

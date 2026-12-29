@@ -19,14 +19,14 @@ afterEach(() => {
 const PANE_IDS = ['general', 'appearance', 'proxy', 'tun', 'network', 'dns', 'nodes', 'kernel', 'backup', 'about'] as const
 
 describe('settings after the site-wide reduction (2026-12-28, R7)', () => {
-  it('uses text-only category tabs and theme options on desktop and keeps the phone list icons', async () => {
+  it('marks categories with icons on desktop and phones and keeps theme options as text', async () => {
     const store = createStore(createDemoBackend({ os: 'windows' }))
     const wrapper = mount(SettingsView, { props: { compact: false }, global: { provide: { [STORE]: store } } })
     try {
       store.start()
       await flushPromises()
       expect(wrapper.findAll('.settings-tab')).toHaveLength(8)
-      expect(wrapper.find('.settings-tab svg').exists()).toBe(false)
+      expect(wrapper.findAll('.settings-tab').every((tab) => tab.find('svg').exists())).toBe(true)
       store.openSettings('appearance')
       await flushPromises()
       expect(wrapper.findAll('[data-setting="theme"] .segment')).toHaveLength(3)
@@ -1429,11 +1429,10 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.find('[data-testid="tile-apps"]').exists()).toBe(false)
       // Android App Access Control appears strictly once in the connection settings group.
       expect(wrapper.findAll('[data-testid="open-apps"]')).toHaveLength(1)
-      // Category icons stay neutral until the user selects a destination.
       expect(wrapper.findAll('.settings-root .srow-cat .srow-desc')).toHaveLength(0)
       const legacyBareTones = ['blue', 'amber', 'violet', 'green', 'teal', 'indigo', 'orange', 'slate', 'gray']
       for (const icon of wrapper.findAll('.settings-root .cat-icon')) {
-        expect(icon.classes()).not.toContain('tone-accent')
+        expect(icon.classes().some((name) => name.startsWith('tone-'))).toBe(true)
         expect(icon.get('svg').attributes('stroke')).toBe('currentColor')
         expect(icon.find('defs').exists()).toBe(false)
         for (const tone of legacyBareTones) expect(icon.classes()).not.toContain(tone)

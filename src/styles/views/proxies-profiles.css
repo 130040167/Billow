@@ -1,10 +1,4 @@
 /* Shared proxy icons, subscription management and custom nodes. */
-/* Frameless proxy groups on desktop; mobile frames groups as crisp elevated cards (R1, R7). */
-.shell:not(.compact) .page.proxies > .card.group {
-  border: 0;
-  box-shadow: none;
-  background: transparent;
-}
 .toolbar-count {
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
@@ -144,9 +138,12 @@
 }
 .profiles-tabs {
   grid-area: tabs;
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: var(--space-1);
+  gap: 2px;
+  padding: 3px;
+  border-radius: calc(var(--radius-sm) + 2px);
+  background: var(--control-track);
   min-width: 0;
 }
 .profiles-tab {
@@ -156,31 +153,22 @@
   justify-content: center;
   gap: 6px;
   height: var(--control-h-sm);
-  padding: 0 11px;
-  border-radius: var(--radius-control);
+  padding: 0 12px;
+  border-radius: calc(var(--radius-sm) - 1px);
   color: var(--text-2);
-  font-size: var(--type-body);
-  font-weight: 520;
+  font-size: var(--text-md);
+  font-weight: 540;
   white-space: nowrap;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
 .profiles-tab:hover:not(.active) {
-  background: var(--hover);
   color: var(--text);
 }
 .profiles-tab.active {
-  color: var(--accent-ink);
-  font-weight: 640;
-}
-.profiles-tab.active::after {
-  content: '';
-  position: absolute;
-  left: 11px;
-  right: 11px;
-  bottom: 2px;
-  height: 2px;
-  border-radius: var(--radius-pill);
-  background: var(--accent-ink);
+  background: var(--segment-active-bg);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--segment-active-shadow);
 }
 @container main (max-width: 859px) {
   .profiles .page-head.tabbed {
@@ -215,6 +203,9 @@
 }
 .compact .profiles-tabs {
   gap: 16px;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -225,13 +216,24 @@
   min-height: var(--touch-min);
   min-width: var(--touch-min);
   padding: 0 2px;
+  border-radius: 0;
   font-size: 15px;
   white-space: nowrap;
 }
+.compact .profiles-tab.active {
+  background: transparent;
+  color: var(--accent-ink);
+  box-shadow: none;
+}
 .compact .profiles-tab.active::after {
+  content: '';
+  position: absolute;
   left: 2px;
   right: 2px;
   bottom: 6px;
+  height: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-ink);
 }
 .compact .profiles .page-head .head-actions {
   align-items: center;
@@ -279,8 +281,9 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
-  gap: var(--space-3);
-  padding: var(--space-5);
+  gap: 10px;
+  padding: 16px 18px;
+  border-radius: 14px;
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
@@ -290,7 +293,8 @@
 }
 @media (hover: hover) {
   .profile:hover:not(.current) {
-    background: var(--surface-2);
+    border-color: var(--accent-border);
+    background: color-mix(in srgb, var(--accent) 2.5%, var(--surface));
   }
 }
 .profile:focus-visible {
@@ -354,10 +358,19 @@
   color: var(--text-3);
   white-space: nowrap;
 }
+.profile-mark {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--tone-bg);
+  color: var(--tone-ink);
+}
 .profile-head {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: var(--space-2);
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: var(--space-3);
   align-items: center;
   min-width: 0;
 }
@@ -385,14 +398,22 @@
 .profile-active-tag {
   display: inline-flex;
   align-items: center;
+  gap: 5px;
   flex: none;
   padding: 1px 7px;
   border-radius: var(--radius-pill);
   background: var(--accent-soft);
   color: var(--accent-ink);
-  font-size: var(--type-caption);
-  font-weight: 620;
-  line-height: 1.45;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: 1.5;
+}
+.profile-active-tag::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
 }
 .profile-status {
   flex: none;
@@ -432,6 +453,7 @@
 .profile-info-usage .usage-bar {
   background: var(--control-track);
 }
+
 .profile-info-usage .usage-text {
   align-items: baseline;
   gap: 4px 10px;

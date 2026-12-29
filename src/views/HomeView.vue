@@ -6,7 +6,10 @@ import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
 import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import Modal from '../components/Modal.vue'
+import GroupMark from '../components/GroupMark.vue'
+import NodeMark from '../components/NodeMark.vue'
 import NodePickerModal from '../components/NodePickerModal.vue'
+import RegionFlag from '../components/RegionFlag.vue'
 import Segmented from '../components/Segmented.vue'
 import SubscriptionUsage from '../components/SubscriptionUsage.vue'
 import Toggle from '../components/Toggle.vue'
@@ -20,6 +23,7 @@ import {
   formatSpeed,
   usagePercent,
 } from '../lib/format'
+import { NODE_REGIONS } from '../lib/proxyFilters'
 import { orderPickableGroups, pickPrimaryGroup } from '../lib/homeTelemetry'
 import {
   isProfileExpiringSoon,
@@ -79,10 +83,9 @@ const MODES: { id: Mode; label: string }[] = [
   { id: 'global', get label() { return tr('全局') } },
   { id: 'direct', get label() { return tr('直连') } },
 ]
-/** Desktop shows up to 6 secondary groups (2x3 or 3x2 balanced grid); compact keeps 3 + "查看全部" (R5). */
-const HOME_GROUP_LIMIT = 6
-const MOBILE_HOME_GROUP_LIMIT = 3
-const homeGroupLimit = computed(() => (props.compact ? MOBILE_HOME_GROUP_LIMIT : HOME_GROUP_LIMIT))
+/** Desktop shows a tall right-hand rail of 5 groups; phones keep a short 3-row strip. */
+const HOME_GROUP_LIMIT_COMPACT = 3
+const HOME_GROUP_LIMIT_DESKTOP = 5
 /** Read the label getters on every render so a language switch relabels the mode control. */
 const modeOptions = computed(() => MODES.map(({ id, label }) => ({ id, label })))
 
@@ -257,6 +260,12 @@ const exitIpFlag = computed(() =>
   store.app.value?.exit_ip_details ? countryFlag(store.exitIp.value?.country_code) : '',
 )
 
+/** Drawn flag for the regions we ship; other countries fall back to the emoji. */
+const exitIpRegion = computed(() => {
+  const code = exitIpFlag.value ? store.exitIp.value?.country_code : undefined
+  return NODE_REGIONS.find((region) => region.id === code && region.id !== 'OTHER')?.id ?? null
+})
+
 /**
  * 今日用量 (R7): read from the existing traffic history only while the card is on;
  * refreshed on mount, when turned on and when the connection changes, never on a timer.
@@ -327,13 +336,14 @@ const secondaryPickableGroups = computed(() => {
   const primaryName = primaryGroup.value.name
   return allPickableGroups.value.filter((group) => group.name !== primaryName)
 })
+const groupLimit = computed(() => (props.compact ? HOME_GROUP_LIMIT_COMPACT : HOME_GROUP_LIMIT_DESKTOP))
 const manualGroups = computed(() =>
   showAllGroups.value && !props.compact
     ? secondaryPickableGroups.value
-    : secondaryPickableGroups.value.slice(0, homeGroupLimit.value),
+    : secondaryPickableGroups.value.slice(0, groupLimit.value),
 )
 const hiddenGroupCount = computed(() =>
-  props.compact ? 0 : Math.max(0, secondaryPickableGroups.value.length - HOME_GROUP_LIMIT),
+  props.compact ? 0 : Math.max(0, secondaryPickableGroups.value.length - groupLimit.value),
 )
 const showGroupsSection = computed(
   () => allPickableGroups.value.length === 0 || secondaryPickableGroups.value.length > 0,
@@ -565,10 +575,6 @@ const failureSettingsAction = computed<{ label: string; tab: 'network' | 'tun'; 
   return null
 })
 
-const showNodeBlock = computed(
-  () => Boolean(primaryGroup.value) || snap.value.mode === 'direct' || (!profile.value && !snap.value.custom_profile_active),
-)
-const showTelemetryCard = computed(() => showNodeBlock.value || snap.value.connected)
 /** Session length sits on the status line, next to how traffic is taken over. */
 const uptimeLabel = computed(() =>
   snap.value.connected && snap.value.kernel_uptime_secs != null ? uptimeText(snap.value.kernel_uptime_secs) : null,
@@ -808,57 +814,51 @@ function toggleTunTile() {
         </template>
       </LargeTitleHeader>
 
-      <!-- Bento Modular Cockpit (R5): top dual cards -> full-width group tiles -> adaptive data card strip. -->
+      <!-- Left column: Control Center + Unified Exit & Live Wave + Compact Data Strip; Right column: Proxy Groups List. -->
       <div class="home-grid">
-        <div
-          class="home-connect home-bento-top"
-          :class="[status.tone, {
-            bare: snap.kernel_running && !takeoverOn,
-          }]"
-          data-testid="home-status"
-        >
+        <div class="home-connect" :class="[status.tone, { bare: snap.kernel_running && !takeoverOn }]" data-testid="home-status">
           <section
-            class="home-panel home-control-center home-hero-card"
+            class="home-control-center home-hero-card"
             :class="[status.tone, { bare: snap.kernel_running && !takeoverOn }]"
             data-testid="home-hero"
           >
-            <div class="home-hero-band">
-              <div class="home-connect-top">
-                <div class="home-connect-state">
-                  <div class="home-status-head">
-                    <Icon v-if="snap.kernel_running && !takeoverOn && !store.connecting.value && !checkingVpn" name="alert" :size="15" class="home-status-alert" aria-hidden="true" />
-                    <span v-else class="home-status-dot" aria-hidden="true" />
-                    <h2 class="home-status-word" data-testid="status" aria-live="polite">{{ status.word }}</h2>
-                  </div>
-                  <p
-                    class="home-status-line"
-                    :class="{ 'sr-only': !store.connectStage.value && !showRouteSummary && !uptimeLabel }"
-                    :data-testid="snap.kernel_running && !takeoverOn ? 'takeover-hint' : undefined"
-                  >
-                    <span v-if="store.connectStage.value" role="status">{{ store.connectStage.value }}</span>
-                    <span :class="{ 'sr-only': !showRouteSummary }" data-testid="hero-eyebrow">{{ heroEyebrow }}</span>
-                    <span v-if="uptimeLabel && !store.connectStage.value" data-testid="runtime-uptime">{{ showRouteSummary ? ' · ' : '' }}{{ uptimeLabel }}</span>
-                  </p>
+            <div class="home-connect-top">
+              <div class="home-connect-state">
+                <div class="home-status-head">
+                  <Icon v-if="snap.kernel_running && !takeoverOn && !store.connecting.value && !checkingVpn" name="alert" :size="15" class="home-status-alert" aria-hidden="true" />
+                  <span v-else class="home-status-dot" aria-hidden="true" />
+                  <h2 class="home-status-word" data-testid="status" aria-live="polite">{{ status.word }}</h2>
                 </div>
-                <div class="home-action" data-testid="home-action">
-                  <button
-                    type="button"
-                    class="home-power"
-                    :class="status.tone"
-                    :disabled="status.tone === 'pending'"
-                    :aria-busy="status.tone === 'pending' || undefined"
-                    data-testid="power"
-                    @click="onPrimary"
-                  >
-                    <span class="connect-glyph">
-                      <span v-if="status.tone === 'pending'" class="spinner sm" data-testid="connect-spinner" />
-                      <Icon v-else :name="connectIcon" :size="18" :stroke="2.3" />
-                    </span>
-                    <span class="connect-label" :class="{ 'sr-only': status.tone === 'pending' }">{{ connectLabel }}</span>
-                  </button>
-                </div>
+                <p
+                  class="home-status-line"
+                  :class="{ 'sr-only': !store.connectStage.value && !showRouteSummary && !uptimeLabel }"
+                  :data-testid="snap.kernel_running && !takeoverOn ? 'takeover-hint' : undefined"
+                >
+                  <span v-if="store.connectStage.value" role="status">{{ store.connectStage.value }}</span>
+                  <span :class="{ 'sr-only': !showRouteSummary }" data-testid="hero-eyebrow">{{ heroEyebrow }}</span>
+                  <span v-if="uptimeLabel && !store.connectStage.value" data-testid="runtime-uptime">{{ showRouteSummary ? ' · ' : '' }}{{ uptimeLabel }}</span>
+                </p>
               </div>
+              <div class="home-action" data-testid="home-action">
+                <button
+                  type="button"
+                  class="home-power"
+                  :class="status.tone"
+                  :disabled="status.tone === 'pending'"
+                  :aria-busy="status.tone === 'pending' || undefined"
+                  data-testid="power"
+                  @click="onPrimary"
+                >
+                  <span class="connect-glyph">
+                    <span v-if="status.tone === 'pending'" class="spinner sm" data-testid="connect-spinner" />
+                    <Icon v-else :name="connectIcon" :size="16" :stroke="2.2" />
+                  </span>
+                  <span class="connect-label">{{ connectLabel }}</span>
+                </button>
+              </div>
+            </div>
 
+            <div v-if="wifiSceneActive || (showBareTakeoverActions && !showDesktopTakeoverCard)" class="home-stage-extra">
               <button
                 v-if="wifiSceneActive"
                 type="button"
@@ -867,10 +867,10 @@ function toggleTunTile() {
                 data-testid="home-wifi-scene-badge"
                 @click="store.openSettings('network', 'wifi-scene')"
               >
+                <Icon name="wifi" :size="13" aria-hidden="true" />
                 <span>{{ tr('Wi-Fi 场景已生效') }}</span>
                 <span v-if="wifiSceneSsid" class="home-scene-ssid">{{ wifiSceneSsid }}</span>
               </button>
-
               <div v-if="showBareTakeoverActions && !showDesktopTakeoverCard" class="home-bare-actions" data-testid="hero-bare-actions">
                 <template v-if="store.isAndroid.value">
                   <button
@@ -915,7 +915,6 @@ function toggleTunTile() {
               </div>
             </div>
 
-            <!-- Docked Mode & (desktop) side-by-side Takeover Switch Tiles (R5) -->
             <div class="home-controls-dock" data-testid="control-card">
               <div class="home-dock-band home-mode-band" data-testid="mode-card">
                 <div data-testid="mode-segmented">
@@ -942,6 +941,7 @@ function toggleTunTile() {
                     @click="store.openSettings('network', 'allow-lan')"
                   >
                     <div class="home-takeover-head">
+                      <Icon name="globe" :size="15" class="home-takeover-icon" aria-hidden="true" />
                       <span class="home-takeover-title">{{ tr('局域网共享') }}</span>
                       <span class="home-takeover-actions" @click.stop>
                         <Toggle
@@ -981,6 +981,7 @@ function toggleTunTile() {
                     @click="toggleSystemProxyTile"
                   >
                     <div class="home-takeover-head">
+                      <Icon name="monitor" :size="15" class="home-takeover-icon" aria-hidden="true" />
                       <span class="home-takeover-title">{{ tr('系统代理') }}</span>
                       <span class="home-takeover-actions" @click.stop>
                         <Toggle
@@ -1015,6 +1016,7 @@ function toggleTunTile() {
                     @click="toggleTunTile"
                   >
                     <div class="home-takeover-head">
+                      <Icon name="shield" :size="15" class="home-takeover-icon" aria-hidden="true" />
                       <span class="home-takeover-title">{{ tr('TUN 模式') }}</span>
                       <span class="home-takeover-actions" @click.stop>
                         <Toggle
@@ -1050,7 +1052,8 @@ function toggleTunTile() {
             </div>
           </section>
 
-          <section v-if="showTelemetryCard" class="home-panel home-telemetry home-telemetry-card" data-testid="home-telemetry">
+          <!-- Unified Exit Node & Seamless Live Throughput Card -->
+          <section class="home-telemetry home-telemetry-card" :class="{ idle: !snap.connected }" data-testid="home-telemetry">
             <div v-if="primaryNode && snap.mode !== 'direct'" class="home-node-row">
               <div class="home-node-main" :class="{ testable: canTest }">
                 <button
@@ -1060,7 +1063,15 @@ function toggleTunTile() {
                   :title="tr('点击切换「{0}」节点', { 0: primaryNode.group.name })"
                   @click="openNodePicker(primaryNode.group.name)"
                 >
+                  <NodeMark class="home-node-mark" :name="primaryNode.hops[primaryNode.hops.length - 1] ?? ''" :size="compact ? 28 : 30" />
                   <span class="home-node-text">
+                    <ChainPath
+                      class="home-node-name"
+                      :hops="primaryNode.hops"
+                      :groups="groupNames"
+                      fold
+                      marked
+                    />
                     <span class="home-node-kicker">
                       <span>{{ tr('当前出口') }}</span>
                       <template v-if="primaryNode.group.now">
@@ -1068,12 +1079,6 @@ function toggleTunTile() {
                         <span class="home-node-group">{{ primaryNode.group.name }}</span>
                       </template>
                     </span>
-                    <ChainPath
-                      class="home-node-name"
-                      :hops="primaryNode.hops"
-                      :groups="groupNames"
-                      fold
-                    />
                   </span>
                   <span
                     v-if="primaryNode.delay.tone !== 'none'"
@@ -1126,60 +1131,67 @@ function toggleTunTile() {
             </div>
             <p v-else-if="!profile && !snap.custom_profile_active" class="home-node-note">{{ tr('选择一份配置后即可开启代理') }}</p>
 
-            <div v-if="snap.connected" class="home-telemetry-live">
-              <div class="home-rates" data-testid="rates">
-                <div class="home-rate down">
-                  <span class="rate-label"><Icon name="down" :size="13" :stroke="2.4" class="home-rate-icon" /><span class="sr-only">{{ tr('下载') }}</span></span>
-                  <span class="home-rate-value mono">{{ speedParts(snap.download).value }}<small>{{ speedParts(snap.download).unit }}</small></span>
+            <template v-if="snap.connected">
+              <div class="home-telemetry-live">
+                <div class="home-rates" data-testid="rates">
+                  <div class="home-rate down">
+                    <span class="home-rate-badge rate-label down"><Icon name="down" :size="13" :stroke="2.4" class="home-rate-icon" /><span class="sr-only">{{ tr('下载') }}</span></span>
+                    <div class="home-rate-body">
+                      <span class="home-rate-value mono">{{ speedParts(snap.download).value }}<small>{{ speedParts(snap.download).unit }}</small></span>
+                    </div>
+                  </div>
+                  <div class="home-rate up">
+                    <span class="home-rate-badge rate-label up"><Icon name="up" :size="13" :stroke="2.4" class="home-rate-icon" /><span class="sr-only">{{ tr('上传') }}</span></span>
+                    <div class="home-rate-body">
+                      <span class="home-rate-value mono">{{ speedParts(snap.upload).value }}<small>{{ speedParts(snap.upload).unit }}</small></span>
+                    </div>
+                  </div>
                 </div>
-                <div class="home-rate up">
-                  <span class="rate-label"><Icon name="up" :size="13" :stroke="2.4" class="home-rate-icon" /><span class="sr-only">{{ tr('上传') }}</span></span>
-                  <span class="home-rate-value mono">{{ speedParts(snap.upload).value }}<small>{{ speedParts(snap.upload).unit }}</small></span>
+                <div class="home-chart" data-testid="traffic-card">
+                  <TrafficChart
+                    :up="store.traffic.value.up"
+                    :down="store.traffic.value.down"
+                    :height="compact ? 68 : 88"
+                    scale="sqrt"
+                    :samples="store.trafficSamples.value"
+                    :live="{ up: snap.upload, down: snap.download }"
+                    hide-legend
+                  />
                 </div>
-              </div>
-              <div class="home-live-meta" data-testid="home-live-meta">
-                <div class="home-live-meta-left">
+                <div class="home-live-meta" data-testid="home-live-meta">
+                  <div class="home-live-meta-left">
+                    <button
+                      type="button"
+                      class="home-live-link"
+                      data-testid="home-active-connections"
+                      :title="tr('查看实时连接')"
+                      @click="store.go('connections')"
+                    >
+                      <Icon name="activity" :size="13" class="home-live-link-icon" aria-hidden="true" />
+                      <span>{{ tr('{0} 个活跃连接', { 0: activeConnectionCount }) }}</span>
+                    </button>
+                    <span
+                      v-if="hasSessionTraffic"
+                      class="home-live-session"
+                      :title="tr('本次连接累计流量')"
+                      data-testid="home-session-total"
+                    >
+                      <span>↓ {{ formatBytes(snap.download_total ?? 0) }}</span>
+                      <span>↑ {{ formatBytes(snap.upload_total ?? 0) }}</span>
+                    </span>
+                  </div>
                   <button
+                    v-if="trafficHistoryEnabled"
                     type="button"
-                    class="home-live-link"
-                    data-testid="home-active-connections"
-                    :title="tr('查看实时连接')"
-                    @click="store.go('connections')"
+                    class="home-live-stats-link"
+                    data-testid="open-traffic-stats"
+                    @click="store.openTrafficStats()"
                   >
-                    {{ tr('{0} 个活跃连接', { 0: activeConnectionCount }) }}
+                    {{ t('settings.traffic.open') }}<Icon name="chevron-right" :size="12" />
                   </button>
-                  <span
-                    v-if="hasSessionTraffic"
-                    class="home-live-session"
-                    :title="tr('本次连接累计流量')"
-                    data-testid="home-session-total"
-                  >
-                    <span>↓ {{ formatBytes(snap.download_total ?? 0) }}</span>
-                    <span>↑ {{ formatBytes(snap.upload_total ?? 0) }}</span>
-                  </span>
                 </div>
-                <button
-                  v-if="trafficHistoryEnabled"
-                  type="button"
-                  class="home-live-stats-link"
-                  data-testid="open-traffic-stats"
-                  @click="store.openTrafficStats()"
-                >
-                  {{ t('settings.traffic.open') }}<Icon name="chevron-right" :size="12" />
-                </button>
               </div>
-              <div class="home-chart" data-testid="traffic-card">
-                <TrafficChart
-                  :up="store.traffic.value.up"
-                  :down="store.traffic.value.down"
-                  :height="compact ? 48 : 66"
-                  scale="sqrt"
-                  :samples="store.trafficSamples.value"
-                  :live="{ up: snap.upload, down: snap.download }"
-                  hide-legend
-                />
-              </div>
-            </div>
+            </template>
           </section>
         </div>
 
@@ -1212,7 +1224,7 @@ function toggleTunTile() {
               <button type="button" class="link-btn" @click="store.go('proxies')">{{ tr('查看全部') }}</button>
             </div>
           </header>
-          <div class="home-group-grid" :class="{ card: compact, 'home-list': compact }" data-testid="home-group-list">
+          <div class="home-group-grid card home-list" data-testid="home-group-list">
             <p v-if="!manualGroups.length" class="home-empty">{{ snap.nodes_notice ? tr(snap.nodes_notice) : tr('这份配置没有可手动选择的代理组') }}</p>
             <div
               v-for="{ group, hops, delay, pinned } in groupRows"
@@ -1225,6 +1237,7 @@ function toggleTunTile() {
               @click="openNodePicker(group.name)"
               @keydown="onGroupCardKeydown($event, group.name)"
             >
+              <GroupMark class="group-row-mark" :name="group.name" :type="group.group_type" :icon="group.icon" :size="32" />
               <div class="group-tile-top">
                 <span class="group-row-head">
                   <span class="group-row-name" :title="group.name">{{ group.name }}</span>
@@ -1281,25 +1294,27 @@ function toggleTunTile() {
                 </span>
               </div>
               <span v-if="hops.length" class="group-row-now">
-                <ChainPath :hops="hops" :groups="groupNames" fold data-testid="home-group-now" />
+                <NodeMark :name="hops[hops.length - 1]!" :size="15" />
+                <ChainPath :hops="hops" :groups="groupNames" fold marked data-testid="home-group-now" />
               </span>
+              <span v-else-if="group.kind === 'auto'" class="group-row-wait">{{ tr('连接后自动优选') }}</span>
             </div>
+            <button
+              v-if="hiddenGroupCount > 0"
+              type="button"
+              class="home-groups-expand-row"
+              data-testid="home-groups-expand"
+              :aria-expanded="showAllGroups"
+              @click="showAllGroups = !showAllGroups"
+            >
+              <span>{{ showAllGroups ? tr('收起其余代理组') : tr('展开其余 {0} 个代理组', { 0: hiddenGroupCount }) }}</span>
+              <Icon name="chevron-down" :size="14" />
+            </button>
           </div>
-          <button
-            v-if="hiddenGroupCount > 0"
-            type="button"
-            class="home-more"
-            data-testid="home-groups-expand"
-            :aria-expanded="showAllGroups"
-            @click="showAllGroups = !showAllGroups"
-          >
-            {{ showAllGroups ? tr('收起其余代理组') : tr('展开其余 {0} 个代理组', { 0: hiddenGroupCount }) }}
-            <Icon :name="showAllGroups ? 'up' : 'chevron-down'" :size="14" />
-          </button>
         </section>
 
         <section class="home-section home-info">
-          <div class="home-info-grid" :class="{ card: compact, 'home-list': compact }">
+          <div class="home-info-grid" :class="{ card: compact }">
             <!-- Subscription Usage / Active Profile card (switching lives once in the header, R5). -->
             <div
               v-if="profile"
@@ -1309,6 +1324,7 @@ function toggleTunTile() {
             >
               <div class="home-row-main">
                 <div class="home-profile-head">
+                  <span class="home-info-icon tone-accent" aria-hidden="true"><Icon name="layers" :size="14" /></span>
                   <h2 class="home-row-title" :title="profile.name">
                     <template v-if="!compact">{{ profile.name }}</template>
                     <template v-else>
@@ -1329,7 +1345,8 @@ function toggleTunTile() {
                       <span v-if="updateBusy" class="spinner xs" aria-hidden="true" />
                       {{ updateBusy ? tr('更新中') : tr('更新') }}
                     </button>
-                    <button type="button" class="icon-btn sm home-manage home-reveal" :title="tr('管理')" :aria-label="tr('管理')" data-testid="home-profile-manage" @click.stop="store.go('profiles')">
+                    <span v-if="usedPercent != null" class="home-usage-pct mono" :class="{ warn: usedPercent > 85, danger: usedPercent >= 98 }" data-testid="home-usage-percent">{{ Math.round(usedPercent) }}%</span>
+                    <button type="button" class="icon-btn sm home-manage" :title="tr('管理')" :aria-label="tr('管理')" data-testid="home-profile-manage" @click.stop="store.go('profiles')">
                       <Icon name="chevron-right" :size="16" />
                     </button>
                   </span>
@@ -1355,7 +1372,7 @@ function toggleTunTile() {
                   </span>
                   <span class="home-usage-text">
                     <span v-if="infoNodeQuota.usage" class="mono">
-                      {{ infoNodeQuota.usage.used }} / {{ infoNodeQuota.usage.total }}
+                      <strong>{{ infoNodeQuota.usage.used }}</strong> / {{ infoNodeQuota.usage.total }}
                     </span>
                     <span v-else-if="infoNodeQuota.remaining" class="mono">{{ tr('剩余 {0}', { 0: infoNodeQuota.remaining.value }) }}</span>
                     <span v-if="infoNodeQuota.expire && expiresSoon" class="text-warn">{{ tr('到期 {0}', { 0: infoNodeQuota.expire.value }) }}</span>
@@ -1398,7 +1415,10 @@ function toggleTunTile() {
               @click="store.go('profiles')"
             >
               <span class="home-row-main" data-testid="home-custom-profile-summary">
-                <span class="home-row-title">{{ t('customNodes.standaloneActive') }}</span>
+                <span class="home-row-title">
+                  <span class="home-info-icon tone-accent" aria-hidden="true"><Icon name="layers" :size="14" /></span>
+                  <span>{{ t('customNodes.standaloneActive') }}</span>
+                </span>
                 <span class="home-row-sub">{{ tr('独立使用 {0} 个已启用的自建节点', { 0: enabledCustomNodeCount }) }}</span>
               </span>
               <Icon name="chevron-right" :size="16" class="home-chevron" />
@@ -1426,23 +1446,29 @@ function toggleTunTile() {
               data-testid="today-usage-card"
               @click="store.openTrafficStats()"
             >
-              <span class="home-row-main">
-                <span class="home-row-title">{{ tr('今日用量') }}</span>
-                <span v-if="todaySummary.proxyShare != null" class="home-row-sub" data-testid="today-usage-share">
-                  {{ tr('代理 {0}% · 直连 {1}%', { 0: todaySummary.proxyShare, 1: 100 - todaySummary.proxyShare }) }}
-                </span>
-                <span v-else class="home-row-sub" data-testid="today-usage-empty">{{ tr('今天还没有记录到流量') }}</span>
+              <span class="home-row-title">
+                <span class="home-info-icon tone-cyan" aria-hidden="true"><Icon name="bar-chart" :size="14" /></span>
+                <span>{{ tr('今日用量') }}</span>
               </span>
-              <span class="home-row-value home-today mono">
-                <span><Icon name="down" :size="11" class="home-rate-icon down" /><span data-testid="today-usage-download">{{ formatBytes(todaySummary.download) }}</span></span>
-                <span><Icon name="up" :size="11" class="home-rate-icon up" /><span data-testid="today-usage-upload">{{ formatBytes(todaySummary.upload) }}</span></span>
+              <span class="home-figure">{{ formatBytes(todaySummary.total) }}</span>
+              <span v-if="todaySummary.proxyShare != null" class="home-share-bar" aria-hidden="true">
+                <span class="home-share-fill" :style="{ width: `${Math.max(todaySummary.proxyShare, 2)}%` }" />
               </span>
-              <span class="home-chevron" data-testid="today-usage-open" aria-hidden="true">
-                <Icon name="chevron-right" :size="16" />
+              <span class="home-row-sub home-today">
+                <template v-if="todaySummary.total">
+                  <span><Icon name="down" :size="12" class="home-rate-icon down" /><span data-testid="today-usage-download">{{ formatBytes(todaySummary.download) }}</span></span>
+                  <span><Icon name="up" :size="12" class="home-rate-icon up" /><span data-testid="today-usage-upload">{{ formatBytes(todaySummary.upload) }}</span></span>
+                </template>
+                <span v-if="todaySummary.proxyShare != null" class="home-today-share" data-testid="today-usage-share">{{ tr('代理 {0}% · 直连 {1}%', { 0: todaySummary.proxyShare, 1: 100 - todaySummary.proxyShare }) }}</span>
+                <span v-else data-testid="today-usage-empty">{{ tr('今天还没有记录到流量') }}</span>
               </span>
+              <span class="home-chevron" data-testid="today-usage-open" aria-hidden="true"><Icon name="chevron-right" :size="16" /></span>
             </button>
             <div v-else-if="todayUsageOn" class="home-info-card home-row home-data-card home-data-card-note" data-testid="today-usage-card">
-              <span class="home-row-title">{{ tr('今日用量') }}</span>
+              <span class="home-row-title">
+                <span class="home-info-icon tone-cyan" aria-hidden="true"><Icon name="bar-chart" :size="14" /></span>
+                <span>{{ tr('今日用量') }}</span>
+              </span>
               <span v-if="todayUsage" class="home-row-sub home-data-note" data-testid="today-usage-off">{{ tr('今日用量来自流量历史，开启记录后开始统计') }}</span>
               <button
                 v-if="todayUsage"
@@ -1462,25 +1488,25 @@ function toggleTunTile() {
               data-testid="exit-ip-row"
               @click="store.openExitIpSheet()"
             >
-              <span class="home-row-main">
-                <span class="home-row-title">
-                  {{ t('exitIp.title') }}
-                  <span v-if="store.exitIpStale.value" class="tag sm warn" data-testid="exit-ip-stale">{{ t('exitIp.changed') }}</span>
-                </span>
-                <span v-if="!snap.connected" class="home-row-sub" data-testid="exit-ip-offline">{{ t('exitIp.offline') }}</span>
-                <span v-else-if="store.exitIpError.value && !store.exitIpBusy.value" class="home-row-sub text-error" role="alert" data-testid="exit-ip-error">{{ tr(store.exitIpError.value) }}</span>
-                <span v-else-if="store.exitIp.value" class="home-row-sub">
-                  <span v-if="exitIpFlag" class="home-flag" aria-hidden="true" data-testid="exit-ip-flag">{{ exitIpFlag }}</span>
-                  <span data-testid="exit-ip-region" :title="t('exitIp.region', { region: store.exitIp.value.region || '—' })">{{ store.exitIp.value.region || '—' }}</span>
-                  <span aria-hidden="true"> · </span>
-                  <span data-testid="exit-ip-isp" :title="t('exitIp.isp', { isp: store.exitIp.value.isp || '—' })">{{ store.exitIp.value.isp || '—' }}</span>
-                </span>
-                <span v-else class="home-row-sub" data-testid="exit-ip-query">{{ tr('查看 IP、地区与运营商') }}</span>
+              <span class="home-row-title">
+                <span class="home-info-icon tone-violet" aria-hidden="true"><Icon name="globe" :size="14" /></span>
+                <span>{{ t('exitIp.title') }}</span>
+                <span v-if="store.exitIpStale.value" class="tag sm warn" data-testid="exit-ip-stale">{{ t('exitIp.changed') }}</span>
               </span>
-              <span class="home-row-value mono">
-                <span v-if="store.exitIpBusy.value" class="spinner xs" role="status" :aria-label="t('exitIp.querying')" data-testid="exit-ip-busy" />
-                <span v-else-if="store.exitIp.value" data-testid="exit-ip-value">{{ store.exitIp.value.ip }}</span>
+              <span class="home-figure home-exit-figure">
+                <span v-if="store.exitIpBusy.value" class="spinner sm" role="status" :aria-label="t('exitIp.querying')" data-testid="exit-ip-busy" />
+                <span v-else-if="snap.connected && store.exitIp.value" class="ellipsis" :title="store.exitIp.value.ip" data-testid="exit-ip-value">{{ store.exitIp.value.ip }}</span>
+                <span v-else class="muted" aria-hidden="true">—</span>
               </span>
+              <span v-if="!snap.connected" class="home-row-sub" data-testid="exit-ip-offline">{{ t('exitIp.offline') }}</span>
+              <span v-else-if="store.exitIpError.value && !store.exitIpBusy.value" class="home-row-sub text-error" role="alert" data-testid="exit-ip-error">{{ tr(store.exitIpError.value) }}</span>
+              <span v-else-if="store.exitIp.value" class="home-row-sub">
+                <span v-if="exitIpFlag" class="home-flag" aria-hidden="true" data-testid="exit-ip-flag"><RegionFlag v-if="exitIpRegion" :region="exitIpRegion" :size="16" /><template v-else>{{ exitIpFlag }}</template></span>
+                <span data-testid="exit-ip-region" :title="t('exitIp.region', { region: store.exitIp.value.region || '—' })">{{ store.exitIp.value.region || '—' }}</span>
+                <span aria-hidden="true"> · </span>
+                <span data-testid="exit-ip-isp" :title="t('exitIp.isp', { isp: store.exitIp.value.isp || '—' })">{{ store.exitIp.value.isp || '—' }}</span>
+              </span>
+              <span v-else class="home-row-sub" data-testid="exit-ip-query">{{ tr('查看 IP、地区与运营商') }}</span>
               <Icon name="chevron-right" :size="16" class="home-chevron" />
             </button>
 
@@ -1494,7 +1520,8 @@ function toggleTunTile() {
             >
               <span class="home-row-main">
                 <span class="home-row-title">
-                  Tailscale
+                  <span class="home-info-icon tone-good" aria-hidden="true"><Icon name="shield" :size="14" /></span>
+                  <span>Tailscale</span>
                   <span
                     :class="[['warn', 'danger'].includes(tailscaleEntry.tone) ? 'tag sm' : 'plain-tag', tailscaleEntry.tone]"
                     data-testid="home-tailscale-badge"
@@ -1507,14 +1534,17 @@ function toggleTunTile() {
 
             <!-- Traffic stats while disconnected; when connected the telemetry meta carries the entry. -->
             <button
-              v-if="trafficHistoryEnabled && !snap.connected"
+              v-if="trafficHistoryEnabled && !snap.connected && !todayUsageOn"
               type="button"
               class="home-info-card home-row home-row-btn home-data-card"
               data-testid="home-traffic-stats"
               @click="store.openTrafficStats()"
             >
               <span class="home-row-main">
-                <span class="home-row-title">{{ t('traffic.viewStats') }}</span>
+                <span class="home-row-title">
+                  <span class="home-info-icon tone-cyan" aria-hidden="true"><Icon name="bar-chart" :size="14" /></span>
+                  <span>{{ t('traffic.viewStats') }}</span>
+                </span>
               </span>
               <Icon name="chevron-right" :size="16" class="home-chevron" />
             </button>

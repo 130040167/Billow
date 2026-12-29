@@ -28,25 +28,25 @@
   --border: rgba(15, 23, 42, 0.085);
   --border-input: rgba(15, 23, 42, 0.16);
   --border-strong: #64748b;
-  --card-border: rgba(15, 23, 42, 0.085);
-  --card-border-subtle: rgba(15, 23, 42, 0.068);
-  --card-highlight: 0 0 0 0 transparent;
+  --card-border: rgba(15, 23, 42, 0.09);
+  --card-border-subtle: rgba(15, 23, 42, 0.09);
+  --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.85);
   /* Sticky headers share the card fill, so the table keeps one clear edge; rows use horizontal hairlines only (R1). */
   --table-head: var(--surface);
   --table-frame: var(--card-border);
   --table-row: var(--separator);
 
   /* ── Frosted Bars & Floating Dock ── */
-  --glass-translucent: rgba(243, 244, 247, 0.88);
+  --glass-translucent: rgba(243, 244, 247, 0.84);
   --glass-solid: rgba(243, 244, 247, 0.98);
   --glass: var(--glass-translucent);
   --glass-border: rgba(15, 23, 42, 0.08);
-  --glass-blur: saturate(150%) blur(18px);
-  --tabbar-glass: rgba(255, 255, 255, 0.93);
+  --glass-blur: saturate(180%) blur(22px);
+  --tabbar-glass: rgba(255, 255, 255, 0.84);
   --tabbar-solid: rgba(255, 255, 255, 0.97);
   --tabbar-bg: var(--tabbar-glass);
   --dock-gap: 10px;
-  --dock-shadow: 0 2px 12px rgba(15, 23, 42, 0.06);
+  --dock-shadow: 0 8px 28px -6px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.05);
   --page-wash: none;
 
   /* ── Overlays & Controls ── */
@@ -76,7 +76,7 @@
   --accent-ring: color-mix(in srgb, var(--accent) 44%, transparent);
   --on-accent: #ffffff;
   --primary-fill: var(--accent);
-  --primary-gradient: var(--accent);
+  --primary-gradient: linear-gradient(135deg, var(--grad-a) 0%, var(--grad-b) 100%);
   --primary-shadow: 0 1px 2px color-mix(in srgb, var(--accent) 28%, transparent);
   --brand-tile: linear-gradient(145deg, #3b82f6 0%, #2563eb 54%, #1d4ed8 100%);
   --grad-a: #3b82f6;
@@ -84,8 +84,8 @@
   --brand-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 3px 10px -4px rgba(15, 23, 42, 0.20);
   --hero-glow: none;
   --hero-wash: none;
-  --flow-gradient: var(--accent);
-  --flow-gradient-warn: var(--fair);
+  --flow-gradient: linear-gradient(90deg, var(--grad-a), var(--grad-b));
+  --flow-gradient-warn: linear-gradient(90deg, var(--fair), color-mix(in srgb, var(--fair) 82%, var(--poor)));
 
   /* ── Semantic States & Tinted Icon Pill Tones ── */
   --good: #16a34a;
@@ -112,6 +112,8 @@
   --tint-pink: rgba(190, 18, 60, 0.11);
   --tint-pink-ink: #9f1239;
 
+  --flag-edge: rgba(15, 23, 42, 0.14);
+  --logo-tile: #eef0f4;
   --segment-active-bg: #ffffff;
   --segment-active-border: rgba(15, 23, 42, 0.07);
   --segment-active-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
@@ -271,15 +273,15 @@
     --border-input: rgba(226, 232, 240, 0.16);
     --border-strong: #64748b;
     --card-border: rgba(226, 232, 240, 0.095);
-    --card-border-subtle: rgba(226, 232, 240, 0.075);
-    --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.035);
+    --card-border-subtle: rgba(226, 232, 240, 0.082);
+    --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.055);
 
-    --glass-translucent: rgba(13, 14, 18, 0.88);
+    --glass-translucent: rgba(13, 14, 18, 0.84);
     --glass-solid: rgba(13, 14, 18, 0.98);
     --glass-border: rgba(226, 232, 240, 0.095);
-    --tabbar-glass: rgba(24, 26, 32, 0.92);
+    --tabbar-glass: rgba(22, 24, 30, 0.84);
     --tabbar-solid: rgba(24, 26, 32, 0.97);
-    --dock-shadow: 0 2px 12px rgba(0, 0, 0, 0.22);
+    --dock-shadow: 0 10px 32px -6px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.07);
 
     --overlay-rgb: 4, 6, 10;
     --overlay-alpha: 0.62;
@@ -332,6 +334,8 @@
     --tint-pink: rgba(251, 113, 133, 0.16);
     --tint-pink-ink: #fda4af;
 
+    --flag-edge: rgba(255, 255, 255, 0.10);
+    --logo-tile: #2b2f39;
     --segment-active-bg: rgba(255, 255, 255, 0.13);
     --segment-active-border: rgba(255, 255, 255, 0.10);
     --segment-active-shadow: 0 2px 8px -2px rgba(0, 0, 0, 0.46), inset 0 1px 0 rgba(255, 255, 255, 0.08);
@@ -368,15 +372,15 @@
   --border-input: rgba(226, 232, 240, 0.16);
   --border-strong: #64748b;
   --card-border: rgba(226, 232, 240, 0.095);
-  --card-border-subtle: rgba(226, 232, 240, 0.075);
-  --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.035);
+  --card-border-subtle: rgba(226, 232, 240, 0.082);
+  --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.055);
 
-  --glass-translucent: rgba(13, 14, 18, 0.88);
+  --glass-translucent: rgba(13, 14, 18, 0.84);
   --glass-solid: rgba(13, 14, 18, 0.98);
   --glass-border: rgba(226, 232, 240, 0.095);
-  --tabbar-glass: rgba(24, 26, 32, 0.92);
+  --tabbar-glass: rgba(22, 24, 30, 0.84);
   --tabbar-solid: rgba(24, 26, 32, 0.97);
-  --dock-shadow: 0 2px 12px rgba(0, 0, 0, 0.22);
+  --dock-shadow: 0 10px 32px -6px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.07);
 
   --overlay-rgb: 4, 6, 10;
   --overlay-alpha: 0.62;
@@ -429,6 +433,8 @@
   --tint-pink: rgba(251, 113, 133, 0.16);
   --tint-pink-ink: #fda4af;
 
+  --flag-edge: rgba(255, 255, 255, 0.10);
+  --logo-tile: #2b2f39;
   --segment-active-bg: rgba(255, 255, 255, 0.13);
   --segment-active-border: rgba(255, 255, 255, 0.10);
   --segment-active-shadow: 0 2px 8px -2px rgba(0, 0, 0, 0.46), inset 0 1px 0 rgba(255, 255, 255, 0.08);

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { splitNodeName } from '../lib/ui/nodeName'
+import { withoutFlag } from '../lib/ui/visuals'
 import { tr } from '../lib/i18n'
 import Icon from './Icon.vue'
 import NodeNameParts from './NodeNameParts.vue'
@@ -25,6 +26,8 @@ const props = defineProps<{
   fold?: boolean
   /** Allow tapping anywhere on a multi-hop inline chain to toggle full path details. */
   expandable?: boolean
+  /** The host draws the exit's flag beside the path, so the name leaves its emoji out. */
+  marked?: boolean
 }>()
 
 const BUILTIN_POLICIES = new Set(['direct', 'reject', 'reject-drop', 'pass', 'pass-rule', 'compatible'])
@@ -42,7 +45,7 @@ function isRelayServer(hop: string, index: number): boolean {
 }
 
 const exit = computed(() => props.hops[props.hops.length - 1] ?? '')
-const exitParts = computed(() => splitNodeName(exit.value || '—'))
+const exitParts = computed(() => splitNodeName((props.marked ? withoutFlag(exit.value) : exit.value) || '—'))
 const relayServers = computed(() =>
   props.hops.filter((hop, index) => isRelayServer(hop, index)),
 )

@@ -699,8 +699,9 @@ describe('App', () => {
     expect(first).toContain('星河云')
     expect(first).toContain('86.4 GB / 200 GB')
     expect(first).toContain('到期')
-    // A healthy card keeps subscription host & node count in ··· while surfacing concise updated time (R6).
-    expect(first).not.toContain('sub.example.com')
+    // Where it comes from and how many nodes it has are on the card; ··· holds the full facts.
+    expect(first).toContain('sub.example.com')
+    expect(cards[0].get('[data-testid="profile-node-count"]').text()).toMatch(/\d+ 个节点/)
     expect(cards[0].find('[data-testid="profile-updated"]').exists()).toBe(true)
     await cards[0].get('[aria-label="更多操作"]').trigger('click')
     await flushPromises()
@@ -1669,7 +1670,7 @@ describe('App', () => {
     // Two automatic groups are not listed on their own; the summary counts what is shown (R13).
     expect(wrapper.get('.page-head h1 .sr-only').text()).toBe('5 个代理组')
     expect(wrapper.get('[data-testid="jump-group-节点选择"]').attributes('title')).toBe('节点选择 · 22 个节点')
-    expect(wrapper.find('[data-group-card="节点选择"] .group-count').exists()).toBe(false)
+    expect(wrapper.get('[data-group-card="节点选择"] .group-count').text()).toBe('22 个节点')
     expect(wrapper.get('.page-head h1').attributes('title')).toContain('2 个自动组')
   })
 
@@ -1973,34 +1974,26 @@ describe('App', () => {
     expect(tested.text()).toContain('测速')
   })
 
-  it('shows configured group icons on the proxies page only and leaves no gap for one that fails', async () => {
+  it('gives every group a mark: its configured image, a service logo, or a sign for its purpose', async () => {
     const { wrapper } = await mountApp()
-    // Home rows are name, node and latency (R2).
-    expect(wrapper.find('[data-testid="groups-card"] [data-group="流媒体"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="groups-card"] .group-icon').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="groups-card"] [data-group="流媒体"] .group-mark').exists()).toBe(true)
 
     await wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
     await flushPromises()
-    const media = wrapper.find('[data-group-card="流媒体"] .group-toggle img')
-    expect(media.exists()).toBe(true)
+    const mark = (group: string) => wrapper.get(`[data-group-card="${group}"] .group-toggle .group-mark`)
+    const media = mark('流媒体').get('img')
     expect(media.attributes('src')).toBe('https://icons.example.com/media.png')
     expect(media.attributes('alt')).toBe('')
-    expect(media.attributes('aria-hidden')).toBe('true')
-    expect(media.attributes('tabindex')).toBeUndefined()
-    // It takes no room until it has loaded, and a browser never fetches a lazy image it cannot see.
-    expect(wrapper.get('[data-group-card="流媒体"] .group-toggle .group-icon').classes()).toContain('pending')
-    expect(media.attributes('loading')).toBe('eager')
     expect(media.attributes('decoding')).toBe('async')
-    expect(wrapper.find('[data-group-card="流媒体"] .group-toggle .group-icon').attributes('style')).toContain('width: 22px')
-
-    const unreachable = wrapper.find('[data-group-card="国内网站"] .group-toggle img')
-    expect(unreachable.attributes('src')).toBe('https://unreachable.invalid/cn.png')
-    await unreachable.trigger('error')
+    expect(mark('流媒体').attributes('aria-hidden')).toBe('true')
+    // The built-in sign holds the place until the image has painted, and stays when it cannot load.
+    expect(mark('流媒体').find('svg').exists()).toBe(true)
+    await mark('国内网站').get('img').trigger('error')
     await nextTick()
-    expect(wrapper.find('[data-group-card="国内网站"] .group-toggle .group-icon').exists()).toBe(false)
-    expect(wrapper.get('[data-group-card="国内网站"] .group-name strong').text()).toBe('国内网站')
-    // Groups without an icon of their own get no decorative one either.
-    expect(wrapper.find('[data-group-card="节点选择"] .group-toggle .group-icon').exists()).toBe(false)
+    expect(mark('国内网站').find('img').exists()).toBe(false)
+    expect(mark('国内网站').find('svg').exists()).toBe(true)
+    expect(mark('OpenAI').get('svg').attributes('data-brand')).toBe('openai')
+    expect(mark('节点选择').get('svg').attributes('data-icon')).toBe('route')
   })
 
   it('swaps a group icon with the config URL and picks a fallback glyph per group type', async () => {
@@ -3960,7 +3953,8 @@ describe('App', () => {
     const { wrapper } = await mountApp({}, 1280)
     const store = storeOf(wrapper)
 
-    // Enable traffic recording so Home topbar button renders while disconnected.
+    // Enable traffic recording so Home traffic stats entry renders while disconnected (without duplicate today-usage card).
+    await store.setHomeTodayUsage(false)
     await store.setTrafficRecording(true)
     await settle(100)
 

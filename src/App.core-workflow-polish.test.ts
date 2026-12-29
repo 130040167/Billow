@@ -501,17 +501,20 @@ describe('Core workflow polish (R1–R2)', () => {
 
     it('reveals and hides connected hero sections cleanly across connect/disconnect', async () => {
       const { wrapper } = await mountApp()
-      expect(wrapper.find('[data-testid="rates"]').exists()).toBe(false)
-      expect(wrapper.find('[data-testid="traffic-card"]').exists()).toBe(false)
+      // Desktop keeps the telemetry frame visible in calm standby state (zero layout shift on connect).
+      expect(wrapper.find('[data-testid="home-telemetry"]').classes()).toContain('idle')
+      expect(wrapper.find('[data-testid="home-live-meta"]').exists()).toBe(false)
 
       await connect(wrapper)
+      expect(wrapper.find('[data-testid="home-telemetry"]').classes()).not.toContain('idle')
       expect(wrapper.find('[data-testid="rates"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="traffic-card"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="home-live-meta"]').exists()).toBe(true)
 
       await wrapper.find('[data-testid="power"]').trigger('click')
       await settle(1200)
-      expect(wrapper.find('[data-testid="rates"]').exists()).toBe(false)
-      expect(wrapper.find('[data-testid="traffic-card"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="home-telemetry"]').classes()).toContain('idle')
+      expect(wrapper.find('[data-testid="home-live-meta"]').exists()).toBe(false)
     })
   })
 })

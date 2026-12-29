@@ -32,6 +32,7 @@ import {
 } from '../lib/proxyFilters'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { nodeNameTails, splitNodeName, type NameParts } from '../lib/ui/nodeName'
+import NodeMark from './NodeMark.vue'
 import NodeNameParts from './NodeNameParts.vue'
 import { useStore } from '../lib/store'
 import { listContentTop, useVirtualList } from '../lib/ui/virtual'
@@ -1176,6 +1177,7 @@ function onSearchKeydown(event: KeyboardEvent) {
               @click="pickNode(row.node)"
               @keydown="onRowKeydown($event, row.index)"
             >
+              <NodeMark :name="row.node.name" :size="26" />
               <span class="node-picker-body">
                 <span class="node-picker-title-row">
                   <span class="node-name node-picker-name">

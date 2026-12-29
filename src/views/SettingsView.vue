@@ -378,6 +378,23 @@ onBeforeUnmount(() => {
 /** Phone sub-pages go back through the app history when possible (App provides it). */
 const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab.value = 'home'))
 const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
+
+/** Tile colours of the phone overview; ids are settings categories and tool pages. */
+const CATEGORY_TONES: Record<string, string> = {
+  connections: 'accent',
+  logs: 'amber',
+  rules: 'violet',
+  resources: 'cyan',
+  general: 'neutral',
+  appearance: 'amber',
+  proxy: 'accent',
+  network: 'cyan',
+  nodes: 'violet',
+  tailscale: 'good',
+  kernel: 'pink',
+  backup: 'cyan',
+  about: 'neutral',
+}
 </script>
 
 <template>
@@ -474,6 +491,7 @@ const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
           :data-testid="`open-${category.id}`"
           @click="openCategory(category.id)"
         >
+          <Icon navigation :name="category.icon" :size="15" />
           <span class="settings-tab-label">{{ category.label() }}</span>
           <span v-if="category.id === 'about' && (searching || active.id !== 'about') && store.appUpdate.needsAction.value" class="settings-update">
             {{ store.appUpdate.status.value === 'ready' ? tr('重启') : tr('更新') }}
@@ -510,12 +528,12 @@ const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
               :data-tool="item.page"
               @click="openShortcut(item.page)"
             >
-              <span class="cat-icon"><Icon navigation :name="item.icon" :size="21" /></span>
+              <span class="cat-icon icon-tile tool-tile" :class="`tone-${CATEGORY_TONES[item.page]}`"><Icon navigation :name="item.icon" :size="20" /></span>
               <span class="tool-shortcut-label">{{ item.label }}</span>
             </button>
           </div>
           <button type="button" class="srow srow-nav srow-cat" data-testid="open-tools" @click="openTools">
-            <span class="cat-icon"><Icon name="activity" :size="19" /></span>
+            <span class="cat-icon icon-tile tone-accent"><Icon name="activity" :size="17" /></span>
             <div class="srow-main"><span class="srow-title">{{ tr('诊断工具') }}</span></div>
             <Icon name="chevron-right" :size="16" class="srow-chevron" />
           </button>
@@ -526,7 +544,7 @@ const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
             data-testid="tool-traffic-stats"
             @click="openTrafficStats"
           >
-            <span class="cat-icon"><Icon name="bar-chart" :size="19" /></span>
+            <span class="cat-icon icon-tile tone-cyan"><Icon name="bar-chart" :size="17" /></span>
             <div class="srow-main"><span class="srow-title">{{ tr('流量统计') }}</span></div>
             <span class="srow-value">{{ store.app.value?.traffic_history ? tr('记录中') : tr('未记录') }}</span>
             <Icon name="chevron-right" :size="16" class="srow-chevron" />
@@ -542,7 +560,7 @@ const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
               :data-testid="`open-${category.id}`"
               @click="openCategory(category.id)"
             >
-              <span class="cat-icon"><Icon navigation :name="category.icon" :size="19" /></span>
+              <span class="cat-icon icon-tile" :class="`tone-${CATEGORY_TONES[category.id] ?? 'accent'}`"><Icon navigation :name="category.icon" :size="17" /></span>
               <div class="srow-main">
                 <span class="srow-title">{{ category.label() }}</span>
               </div>
@@ -561,7 +579,7 @@ const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
             data-testid="open-apps"
             @click="openApps()"
           >
-            <span class="cat-icon"><Icon name="apps" :size="19" /></span>
+            <span class="cat-icon icon-tile tone-violet"><Icon name="apps" :size="17" /></span>
             <div class="srow-main"><span class="srow-title">{{ tr('应用访问控制') }}</span></div>
             <span class="srow-value">{{ appSummary }}</span>
             <Icon name="chevron-right" :size="16" class="srow-chevron" />

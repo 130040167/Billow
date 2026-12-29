@@ -920,7 +920,9 @@ function readNodeCards(page) {
         const bounds = card.getBoundingClientRect()
         const stacked = grid.classList.contains('stacked')
         const dense = grid.classList.contains('dense')
-        const inset = parseFloat(getComputedStyle(dense ? label : card)[dense ? 'left' : 'paddingLeft'])
+        // Stacked names sit between the flag on the left and the card's own padding on the right.
+        const own = getComputedStyle(stacked ? label : card)
+        const inset = parseFloat(stacked ? own.left : own.paddingLeft) + parseFloat(stacked ? own.right : own.paddingRight)
         const delay = card.querySelector('.delay:not(.untested)')
         const delayRange = document.createRange()
         if (delay) delayRange.selectNodeContents(delay)
@@ -941,7 +943,7 @@ function readNodeCards(page) {
           measured: Boolean(delay),
           wrappedDelay: Boolean(delay && delayRange.getClientRects().length > 1),
           stacked,
-          lost: Math.round(card.clientWidth - 2 * inset - title.width),
+          lost: Math.round(card.clientWidth - inset - title.width),
         }
       }),
     }

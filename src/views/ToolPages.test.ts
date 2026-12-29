@@ -471,7 +471,7 @@ describe('low-frequency actions stay reachable from one menu (R6)', () => {
     expect(hidden).toContain(':focus-within')
   })
 
-  it('labels only warnings and errors, while every row still names its level to screen readers', async () => {
+  it('names the level on every row and keeps routine ones quiet', async () => {
     const { wrapper, store } = await mountPage(LogsView, { connected: true })
     store.stop()
     store.snapshot.value = {
@@ -479,9 +479,8 @@ describe('low-frequency actions stay reachable from one menu (R6)', () => {
       logs: (['debug', 'info', 'warning', 'error'] as const).map((level, i) => ({ level, message: `line ${level}`, time_ms: 1000 + i })),
     }
     await flushPromises()
-    const visible = wrapper.findAll('.log-line').map((line) => line.findAll('.log-level').some((el) => !el.classes('sr-only')))
-    expect(visible).toEqual([false, false, true, true])
-    expect(wrapper.findAll('.log-line')[0]!.find('.sr-only').exists()).toBe(true)
+    const quiet = wrapper.findAll('.log-line').map((line) => line.get('.log-level').classes('quiet'))
+    expect(quiet).toEqual([true, true, false, false])
   })
 })
 
