@@ -94,6 +94,17 @@ describe('CommandPalette', () => {
     }
   })
 
+  it('finds the proxy and rule set pages by the name of the page they came from', async () => {
+    const { wrapper } = mountPalette()
+    await settle()
+    search('资源')
+    await settle()
+    expect(option('page:proxy-providers')).not.toBeNull()
+    expect(option('page:rule-providers')).not.toBeNull()
+    expect(option('page:home')).toBeNull()
+    wrapper.unmount()
+  })
+
   it('never lists irreversible actions, even when a caller supplies one', async () => {
     const { wrapper } = mountPalette({
       actions: [

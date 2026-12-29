@@ -89,7 +89,6 @@ export default {
   '部分受限': 'Limited',
   'DNS 解析': 'DNS',
   '规则与出口': 'Rule and exit',
-  '无法访问的域名（可选）': 'Unreachable domain (optional)',
   '开始检查': 'Start check',
   '重新检查': 'Check again',
   '检查于 {0}': 'Checked at {0}',

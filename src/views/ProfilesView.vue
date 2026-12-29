@@ -3677,7 +3677,7 @@ watch(
 }
 
 /* Flat horizontal hairline dividers inside modals (no nested bordered cards, R1/R4). */
-.pf-card > * + * {
+.pf-card > :is(.pf-field, .pf-row):not(:first-child) {
   border-top: 1px solid var(--separator, var(--border));
 }
 
@@ -3994,7 +3994,7 @@ textarea.pf-input {
 }
 
 /* The solid round button of a phone header. */
-.profiles-icon-action {
+.page-header-actions .btn.profiles-icon-action {
   position: relative;
   width: 36px;
   height: 36px;
@@ -4008,7 +4008,8 @@ textarea.pf-input {
 .profiles-icon-action::after {
   content: '';
   position: absolute;
-  inset: -4px;
+  /* Measured from inside the border. */
+  inset: -5px;
 }
 
 .profiles-qr-error {

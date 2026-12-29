@@ -9,7 +9,7 @@
   padding-inline: 8px;
 }
 .compact .page-header-actions :is(.btn.ghost.sm, .icon-btn) {
-  min-width: 40px;
+  min-width: var(--touch-min);
   min-height: var(--touch-min);
 }
 .rule-filter-toggle {
@@ -248,15 +248,21 @@ button.rule-proxy-badge:hover {
   text-overflow: ellipsis;
   color: var(--text);
 }
-.rule-flag {
-  display: block;
-  margin-top: 2px;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--muted);
-  font-size: max(var(--font-min), 10.5px);
-  line-height: 1.28;
+/* Taller for fingers without moving the row: both clip what hangs over them. */
+@media (hover: none) {
+  .shell:not(.compact) .rule-head {
+    height: var(--touch-min);
+  }
+  .shell:not(.compact) .rule-row:not(.disabled) :is(.rule-kind, .rule-proxy-badge) {
+    margin-block: -12px;
+    padding-block: 13px;
+  }
+  .shell:not(.compact) .rule-row .rule-toggle {
+    min-width: var(--touch-min);
+  }
+  .shell:not(.compact) .rule-row .rule-payload {
+    align-self: stretch;
+  }
 }
 .shell:not(.compact) .rule-hit {
   flex: 0 0 var(--col-rule-hit, 60px);
@@ -464,14 +470,6 @@ button.rule-proxy-badge:hover {
 .geo-file-list > li + li,
 .detail-list > li + li {
   border-top: 1px solid var(--separator);
-}
-.count-pill {
-  display: inline-grid;
-  place-items: center;
-  color: var(--text-3);
-  font-size: var(--text-xs);
-  font-weight: 620;
-  font-variant-numeric: tabular-nums;
 }
 .geo-sheet,
 .provider-detail {

@@ -92,6 +92,13 @@ describe('last place', () => {
     expect(startPlace(null, { last: null, tabs: {} })).toEqual({ page: 'home' })
   })
 
+  it('opens the rule list for the tray, whatever tab was open last', () => {
+    for (const tab of ['custom', 'sets'] as const) {
+      expect(entryOf({ page: 'rules', tab })).not.toBe('rules')
+      expect(startPlace('rules', { last: { page: 'rules', tab }, tabs: { rules: tab } })).toEqual(resolveTarget('rules'))
+    }
+  })
+
   it('ignores damaged or outdated saved places', () => {
     localStorage.setItem('billow.places', '{broken')
     expect(readPlaces()).toEqual({ last: null, tabs: {} })

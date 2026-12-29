@@ -5,7 +5,6 @@ import EmptyState from '../components/EmptyState.vue'
 import FilterToggle from '../components/FilterToggle.vue'
 import HighlightText from '../components/HighlightText.vue'
 import Icon from '../components/Icon.vue'
-import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import Menu, { type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import PageToolbar from '../components/PageToolbar.vue'
@@ -17,8 +16,8 @@ import { useStore } from '../lib/store'
 import { RUNTIME_LOG_LEVELS, type LogLevel, type LogLine, type RuntimeLogLevel } from '../lib/types'
 import { useDynamicVirtualList, type DynamicHeightUpdate } from '../lib/ui/dynamicVirtual'
 
-/** `embedded`: a tab of the activity page, which shows the title. */
-const props = defineProps<{ compact?: boolean; embedded?: boolean }>()
+/** A tab of the activity page, which shows the title. */
+const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 /** The activity page keeps search and actions in its header; `null` when this view stands alone. */
@@ -794,9 +793,6 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
         :menu-label="tr('更多日志操作')"
         @select="onMore"
       >
-        <template v-if="!embedded" #heading>
-          <LargeTitleHeader :title="tr('日志')" />
-        </template>
         <template #headerActions>
           <button
             v-if="canPause"

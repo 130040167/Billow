@@ -133,6 +133,13 @@ const danger = computed(() => expiry.value?.state === 'expired' || (percent.valu
   gap: 14px;
   font-size: inherit;
 }
+/* Beside the actions of a narrow panel the expiry moves below the figures. */
+@container main (max-width: 640px) {
+  .usage.plain .usage-text {
+    flex-wrap: wrap;
+    gap: 0 10px;
+  }
+}
 .compact .usage.plain .usage-text {
   flex-wrap: wrap;
   justify-content: flex-start;

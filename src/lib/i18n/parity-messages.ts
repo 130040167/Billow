@@ -13,7 +13,6 @@ const parityMessages: Record<string, string> = {
   // Catalog & Settings (R6, R7)
   '隧道路由排除、MTU 与 DNS 劫持': 'Tunnel route exclusions, MTU and DNS hijack',
   '分应用 / 分进程分流': 'Per-App / Per-Process Split Routing',
-  '按进程名或路径排除直连，或仅代理指定应用': 'Bypass selected processes directly, or proxy only selected apps',
   '节点域名解析策略': 'Proxy Server Nameserver Policy',
   '为特定节点域名指定解析服务器': 'Specify resolvers for particular proxy server domains',
   '备用 DNS 过滤': 'Fallback DNS Filter',
@@ -44,7 +43,6 @@ const parityMessages: Record<string, string> = {
 
   // R2: Proxies retest failed, node detail/share, mobile sheet, show auto groups
   '重测失败': 'Retest failed',
-  '仅重测该组失败节点': 'Retest only failed nodes in this group',
   '显示自动策略组': 'Show auto groups',
   '节点详情与分享': 'Node details & share',
   '节点详情': 'Node details',
@@ -53,7 +51,6 @@ const parityMessages: Record<string, string> = {
   '完整参数': 'All Parameters',
   '显示敏感字段': 'Reveal secrets',
   '隐藏敏感字段': 'Mask secrets',
-  '凭据与密钥默认已遮罩，分享前请确认接收方可信': 'Credentials and keys are masked by default; confirm the recipient is trusted before sharing',
   '该协议不支持标准 URI 分享': 'This protocol does not support standard URI sharing',
   '可复制下方完整 YAML 配置': 'Copy the full YAML snippet below instead',
   '协议': 'Protocol',
@@ -92,10 +89,8 @@ const parityMessages: Record<string, string> = {
   '还有 {0} 个匹配节点，请输入更精确关键词缩小范围': '{0} more matching nodes; refine your query to narrow results',
 
   // R4: Rule matcher, visual rules, full override pipeline preview
-  '来源 IP（可选）': 'Source IP (optional)',
   '网络协议': 'Network',
   '不限': 'Any',
-  '允许使用 DNS 解析辅助 IP 规则匹配': 'Allow DNS lookup to assist IP/GEOIP rule matching',
   '仅在勾选且遇到未带 no-resolve 的 IP 规则时发起直连 DNS 解析': 'Performs a direct DNS query only when enabled and an IP rule without no-resolve is reached',
   '已通过 DNS 解析辅助判定': 'Evaluated with DNS assist',
   '解析结果': 'Resolved IPs',
@@ -121,19 +116,10 @@ const parityMessages: Record<string, string> = {
   '无效的 ASN 编号：{0}': 'Invalid ASN number: {0}',
 
   // R6: Desktop app split, Apple tunnel tuning, Linux WM guidance
-  '启用分应用 / 分进程分流': 'Enable per-app / per-process split routing',
-  '排除模式（所选应用直连绕过）': 'Exclude mode (selected apps bypass proxy)',
-  '仅代理模式（仅所选应用走代理）': 'Include mode (proxy only selected apps)',
-  '选择运行中进程': 'Pick running processes',
-  '刷新进程列表': 'Refresh process list',
-  '手动输入进程名或完整路径': 'Enter process name or full path',
   '添加进程': 'Add process',
   '已保护': 'Protected',
-  'Billow 与内核进程会自动保护，不会被错误阻断或纳入循环': 'Billow and kernel processes are protected automatically to prevent routing loops',
   '当前模式（macOS Packet Tunnel 沙盒）不支持按进程识别与分流': 'Current mode (macOS Packet Tunnel sandbox) does not support per-process routing',
   '当前平台不支持桌面进程分流': 'Desktop process split routing is not supported on this platform',
-  'Apple 隧道参数': 'Apple Tunnel Parameters',
-  'MTU 取值范围 576–9000（0 表示默认 9000）': 'MTU range 576–9000 (0 uses default 9000)',
   '当前窗口管理器暂不支持自动设置系统代理': 'Automatic system proxy is not supported on this window manager',
   '建议使用 TUN 模式，或在终端中执行以下环境变量命令：': 'Use TUN mode or run this command in your terminal:',
   '复制终端代理命令': 'Copy terminal proxy command',
@@ -142,8 +128,6 @@ const parityMessages: Record<string, string> = {
   '启用 GeoIP 过滤': 'Enable GeoIP filter',
   'GeoIP 国家代码': 'GeoIP country code',
   '备用过滤 IP CIDR': 'Fallback filter IP CIDR',
-  '备用过滤域名': 'Fallback filter domains',
-  '备用过滤 GeoSite': 'Fallback filter GeoSite',
   '单路查询': 'Single query',
   '直连 vs 代理对照': 'Direct vs Proxy',
   '直连解析': 'Direct DNS',
@@ -154,7 +138,6 @@ const parityMessages: Record<string, string> = {
   '命中 FakeIP': 'FakeIP',
   '最近查询历史': 'Recent history',
   '清空历史': 'Clear history',
-  '会话历史仅存于内存，重启后自动清空': 'Session history is kept in memory only and cleared on restart',
   '按项选择恢复': 'Selective restore',
   '全量恢复': 'Full restore',
   '配置列表': 'Profiles',
@@ -170,7 +153,6 @@ const parityMessages: Record<string, string> = {
   '保留本机': 'Keep local',
   '采用云端': 'Use remote',
   '差异摘要': 'Diff summary',
-  '新增 {0} · 变更 {1} · 移除 {2}': '+{0} added · ~{1} modified · -{2} removed',
   '同名冲突：{0}': 'Name conflicts: {0}',
   '请至少选择一个要恢复的分类': 'Select at least one category to restore',
 

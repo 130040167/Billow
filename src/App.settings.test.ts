@@ -44,7 +44,7 @@ describe('settings catalog', () => {
   it('indexes every row under a pane that exists, and shows every pane on some page', () => {
     const ids = new Set(SETTINGS_PANES.map((pane) => pane.id))
     expect(SETTINGS_CATEGORIES.map((category) => category.id)).toEqual([
-      'general', 'appearance', 'proxy', 'network', 'nodes', 'tailscale', 'kernel', 'backup', 'about',
+      'general', 'appearance', 'proxy', 'tun', 'network', 'dns', 'nodes', 'tailscale', 'kernel', 'backup', 'about',
     ])
     expect(new Set(SETTINGS_CATEGORIES.flatMap((category) => category.panes))).toEqual(ids)
     for (const entry of SETTINGS_INDEX) expect(ids.has(entry.tab)).toBe(true)
@@ -72,16 +72,16 @@ describe('settings page', () => {
     // Five main pages, then diagnostics and settings.
     expect(wrapper.findAll('.sidebar .nav-item .nav-icon')).toHaveLength(7)
     expect(wrapper.get('.sidebar [aria-current="page"]').text()).toContain('首页')
-    for (const [page, action] of [['home', 'power'], ['proxies', 'side-power']] as const) {
-      storeOf(wrapper).go(page)
-      await flushPromises()
-      if (action === 'side-power') expect(wrapper.get(`[data-testid="${action}"]`).attributes('aria-label')).toBe('连接')
-      const icon = wrapper.get(`[data-testid="${action}"] .icon`)
-      expect(icon.attributes('aria-hidden')).toBe('true')
-      expect(icon.attributes('stroke')).toBe('currentColor')
-      expect(icon.find('path[stroke]').exists()).toBe(false)
-      expect(icon.findAll('path')).toHaveLength(2)
-    }
+    // Home says it in words; the sidebar of the other pages only has room for the icon.
+    expect(wrapper.get('[data-testid="power"]').text()).toBe('连接')
+    storeOf(wrapper).go('proxies')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="side-power"]').attributes('aria-label')).toBe('连接')
+    const icon = wrapper.get('[data-testid="side-power"] .icon')
+    expect(icon.attributes('aria-hidden')).toBe('true')
+    expect(icon.attributes('stroke')).toBe('currentColor')
+    expect(icon.find('path[stroke]').exists()).toBe(false)
+    expect(icon.findAll('path')).toHaveLength(2)
   })
 
   it('shows no count badge on tool shortcuts and the About license on iOS without Android app controls', async () => {
@@ -108,16 +108,16 @@ describe('settings page', () => {
     expect(wrapper.find('[data-setting="close-to-tray"]').exists()).toBe(true)
   })
 
-  it('opens on 通用 with consolidated categories in one row, and switches multi-pane categories cleanly', async () => {
+  it('opens on 通用 with every category in one list, and switches categories cleanly', async () => {
     const { wrapper } = await mountApp()
     storeOf(wrapper).go('settings')
     await flushPromises()
     expect(wrapper.find('.settings-source-list').exists()).toBe(false)
     expect(wrapper.find('.settings-category-head').exists()).toBe(false)
     const tabs = wrapper.find('[data-testid="settings-tabs"]')
-    expect(tabs.classes()).toContain('settings-nav-bar')
+    expect(tabs.classes()).toContain('settings-nav')
     expect(tabs.findAll('.settings-tab').map((item) => item.text())).toEqual([
-      '通用', '外观与首页', '代理与接管', '网络与 DNS', '节点与订阅', '内核', '备份与同步', '关于',
+      '通用', '外观与首页', '系统代理', 'TUN 模式', '网络', 'DNS 与嗅探', '节点与订阅', '内核', '备份与同步', '关于',
     ])
     expect(tabs.find('[data-testid="open-apps"]').exists()).toBe(false)
     expect(tabs.find('[aria-current="page"]').attributes('data-value')).toBe('general')
@@ -130,19 +130,19 @@ describe('settings page', () => {
     expect(wrapper.find('[data-testid="settings-network"]').exists()).toBe(true)
     await tabs.find('[data-value="proxy"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="subtab-proxy"]').attributes('aria-selected')).toBe('true')
+    expect(tabs.get('[data-value="proxy"]').attributes('aria-current')).toBe('page')
     expect(wrapper.find('[data-testid="proxy-settings"]').exists()).toBe(true)
-    await wrapper.find('[data-testid="subtab-tun"]').trigger('click')
+    await tabs.get('[data-value="tun"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="subtab-tun"]').attributes('aria-selected')).toBe('true')
+    expect(tabs.get('[data-value="tun"]').attributes('aria-current')).toBe('page')
+    expect(wrapper.find('[data-testid="proxy-settings"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="tun-settings"]').exists()).toBe(true)
     await tabs.find('[data-value="network"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="subtab-network"]').attributes('aria-selected')).toBe('true')
     expect(wrapper.find('[data-pane="network"] [data-testid="mixed-port-input"]').exists()).toBe(true)
-    await wrapper.find('[data-testid="subtab-dns"]').trigger('click')
+    await tabs.get('[data-value="dns"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="subtab-dns"]').attributes('aria-selected')).toBe('true')
+    expect(tabs.get('[data-value="dns"]').attributes('aria-current')).toBe('page')
     expect(wrapper.find('[data-pane="dns"] [data-testid="dns-settings"]').exists()).toBe(true)
     await tabs.find('[data-value="nodes"]').trigger('click')
     await flushPromises()
@@ -269,16 +269,16 @@ describe('settings page', () => {
     const search = wrapper.find('[data-testid="settings-search"]')
     await search.setValue('zzzz')
     expect(wrapper.get('[data-testid="settings-results"]').text()).toContain('没有找到“zzzz”相关的设置')
-    expect(wrapper.get('.settings-search .page-toolbar-count').text()).toBe('0')
+    expect(wrapper.get('.page-header-count').text()).toBe('0')
     expect(wrapper.find('.settings-pane-head').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="clear-settings-search"]').exists()).toBe(true)
+    expect(wrapper.find('.page-header .search button[aria-label="清除搜索"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="reset-settings-search"]').exists()).toBe(true)
     await search.trigger('keydown', { key: 'Escape' })
     expect((search.element as HTMLInputElement).value).toBe('')
     expect(wrapper.find('[data-testid="settings-results"]').exists()).toBe(false)
   })
 
-  it('highlights matches and only prints active takeover states on the other tab', async () => {
+  it('highlights matches and prints the takeover state at the top of each page', async () => {
     const { wrapper } = await mountApp()
     const store = storeOf(wrapper)
     store.go('settings')
@@ -288,21 +288,19 @@ describe('settings page', () => {
     await search.setValue('端口')
     await flushPromises()
     expect(wrapper.find('[data-testid="settings-results"] mark').text()).toBe('端口')
-    await wrapper.find('[data-testid="clear-settings-search"]').trigger('click')
+    await wrapper.get('.page-header .search button[aria-label="清除搜索"]').trigger('click')
     await flushPromises()
     expect((search.element as HTMLInputElement).value).toBe('')
 
-    await wrapper.find('[data-value="proxy"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="pane-status-proxy"]').text()).toBe('已关闭')
-    expect(wrapper.find('[data-testid="pane-status-tun"]').text()).toBe('已关闭')
-    expect(wrapper.get('[data-testid="pane-status-tun"]').classes()).toContain('sr-only')
+    const state = () => wrapper.get('.srow-master')
+    for (const id of ['proxy', 'tun']) {
+      await wrapper.get(`[data-testid="settings-tabs"] [data-value="${id}"]`).trigger('click')
+      await flushPromises()
+      expect(state().get('[role="switch"]').attributes('aria-checked'), id).toBe('false')
+    }
     store.snapshot.value = { ...store.snapshot.value, tun: true }
     await flushPromises()
-    expect(wrapper.get('[data-testid="pane-status-tun"]').text()).toBe('已开启')
-    expect(wrapper.get('[data-testid="pane-status-tun"]').classes()).not.toContain('sr-only')
-    await wrapper.get('[data-testid="subtab-tun"]').trigger('click')
-    expect(wrapper.get('[data-testid="pane-status-tun"]').classes()).toContain('sr-only')
+    expect(state().get('[role="switch"]').attributes('aria-checked')).toBe('true')
   })
 
   it('keeps proxy and TUN out of the Android list, with single per-app access and Diagnostics drill-down', async () => {
@@ -320,8 +318,8 @@ describe('settings page', () => {
     expect(wrapper.findAll('.tabbar .nav-icon')).toHaveLength(4)
     expect(wrapper.findAll('[data-group="tools"] [data-tool]').map((item) => item.text())).toEqual(['活动', '规则', '诊断'])
     expect(wrapper.find('.settings-foot').exists()).toBe(false)
-    // Seven mobile categories (Tailscale off, About independent per R7) and per-app access.
-    expect(wrapper.findAll('.srow-cat')).toHaveLength(8)
+    // Eight mobile categories (Tailscale off, network and DNS apart) and per-app access.
+    expect(wrapper.findAll('.srow-cat')).toHaveLength(9)
     expect(wrapper.findAll('.settings-root .srow-cat .srow-desc')).toHaveLength(0)
     await wrapper.find('[data-tool="diagnostics"]').trigger('click')
     await flushPromises()
@@ -335,7 +333,12 @@ describe('settings page', () => {
     await wrapper.find('[data-testid="open-network"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-pane="network"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="subtab-dns"]').exists()).toBe(true)
+    // DNS is a category of its own, one step back.
+    await wrapper.get('[data-testid="settings-back"]').trigger('click')
+    await settle(50)
+    await wrapper.get('[data-testid="open-dns"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-pane="dns"]').exists()).toBe(true)
   })
 
   it('switches color palettes immediately, persists them across restarts, and resets to default sapphire', async () => {
@@ -496,11 +499,10 @@ describe('settings page', () => {
 
     store.openSettings('tun')
     await settle(100)
-    expect(wrapper.get('[data-testid="reset-tun"]').text()).toBe('恢复 TUN 默认设置')
-    // R7 anchors ResetSection at the bottom of the whole settings pane.
+    expect(wrapper.get('[data-testid="reset-tun"]').text()).toBe('恢复默认')
+    // It is the last row of the group whose options it resets.
     expect(before('[data-testid="tun-advanced"]', '[data-testid="reset-tun"]')).toBe(true)
     expect(before('[data-setting="kill-switch"]', '[data-setting="desktop-app-split"]')).toBe(true)
-    expect(before('[data-setting="desktop-app-split"]', '[data-testid="reset-tun"]')).toBe(true)
     let [resets, keeps] = await scope('tun')
     expect(resets).toContain('网卡名称')
     expect(resets).toContain('协议栈')

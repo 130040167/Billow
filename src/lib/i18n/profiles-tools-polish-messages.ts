@@ -5,8 +5,6 @@ export default {
   // Logs toolbar: view filter vs. kernel output level.
   '警告与错误': 'Warnings & errors',
   '内核输出级别': 'Kernel output level',
-  '修改内核输出（非筛选）': 'Kernel output (not a filter)',
-  '状态与出站筛选': 'State and outbound filter',
   '累计下载': 'Total download',
   '累计上传': 'Total upload',
   '当前内核输出级别为「{0}」，新的 DBG 日志不会被记录。':

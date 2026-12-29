@@ -25,8 +25,6 @@ const props = defineProps<{
   variant?: 'inline' | 'steps'
   /** In a narrow slot, fold policy groups and relay text cleanly to preserve exit legibility. */
   fold?: boolean
-  /** Allow tapping anywhere on a multi-hop inline chain to toggle full path details. */
-  expandable?: boolean
   /** Only where the traffic leaves: no policy group and no hop count. A transit server is still named. */
   exitOnly?: boolean
   /** The host draws the exit's flag beside the path, so the name leaves its emoji out. */
@@ -79,9 +77,8 @@ const canExpand = computed(
     props.variant !== 'steps' &&
     props.hops.length > 1 &&
     (!props.exitOnly || hasRelay.value) &&
-    (Boolean(props.expandable) || hasRelay.value || hidden.value > 0 || Boolean(props.fold)),
+    (hasRelay.value || hidden.value > 0 || Boolean(props.fold)),
 )
-const interactive = computed(() => props.expandable && canExpand.value)
 
 const rootEl = ref<HTMLElement | null>(null)
 const detailEl = ref<HTMLElement | null>(null)
@@ -135,10 +132,6 @@ function toggleExpanded(event: Event) {
   event.stopPropagation()
   event.preventDefault()
   expanded.value = !expanded.value
-}
-
-function onChainClick(event: Event) {
-  if (interactive.value) toggleExpanded(event)
 }
 
 function onOutsidePointerDown(event: Event) {
@@ -224,16 +217,10 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
   <span ref="rootEl" v-else :class="[fold ? 'chain-box' : 'chain-wrap', { 'chain-expanded': expanded }]">
     <span
       class="chain"
-      :class="{ 'is-chained': hasRelay, 'chain-expandable': interactive }"
+      :class="{ 'is-chained': hasRelay }"
       :title="full || undefined"
-      :role="interactive ? 'button' : undefined"
-      :tabindex="interactive ? 0 : undefined"
-      :aria-label="interactive ? full : undefined"
       :aria-expanded="canExpand ? expanded : undefined"
       data-testid="chain-path"
-      @click="onChainClick"
-      @keydown.enter="onChainClick"
-      @keydown.space="onChainClick"
     >
       <template v-if="via">
         <span class="chain-via"><FlagText :text="via" /></span>
@@ -246,7 +233,7 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
           @click="toggleExpanded"
         >+{{ hidden }}</span>
         <span
-          v-if="fold && !hasRelay && (!expandable || hops.length > 2)"
+          v-if="fold && !hasRelay"
           class="chain-count mono chain-trigger"
           :title="tr('点击查看完整链路')"
           data-testid="chain-expand-trigger"
@@ -302,7 +289,6 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
 </template>
 
 <style scoped>
-.chain-expandable,
 .chain-trigger {
   cursor: pointer;
 }

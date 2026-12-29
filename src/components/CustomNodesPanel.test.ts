@@ -1977,21 +1977,21 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
       store.stop()
     })
 
-    // Desktop header has mode segmented + test-all + proxies-more-trigger (no flat retest-failed or view buttons)
+    // Desktop header has test-all + proxies-more-trigger (no flat retest-failed or view buttons)
     const headActions = find('.page.proxies .head-actions')
     expect(headActions.querySelector('[data-testid="test-all"]')).not.toBeNull()
     expect(headActions.querySelector('[data-testid="proxies-more-trigger"]')).not.toBeNull()
     expect(headActions.querySelector('[data-testid="retest-failed"]')).toBeNull()
 
-    // The toolbar keeps search, locate and one 显示 button; every option waits inside it (R3).
+    // The header keeps search and one 显示 button; every option waits inside it (R3). Locate belongs to the open group.
     const toolbar = find('[data-testid="proxy-toolbar"]')
     expect(toolbar.querySelector('[data-testid="node-search"]')).not.toBeNull()
-    expect(toolbar.querySelector('[data-testid="locate-active-node"]')).not.toBeNull()
-    for (const id of ['proxy-sort', 'proxy-view-switch', 'toggle-all', 'hide-failed-nodes']) {
+    expect(find('.group-head [data-testid="locate-active-node"]')).toBeTruthy()
+    for (const id of ['proxy-sort', 'proxy-view-switch', 'toggle-show-auto-groups', 'hide-failed-nodes']) {
       expect(toolbar.querySelector(`[data-testid="${id}"]`), id).toBeNull()
     }
 
-    // 显示: view and expand apply at once; hide-failed sits in the filter section and is counted on the button
+    // 显示: view and automatic groups apply at once; hide-failed sits in the filter section and is counted on the button
     await click('[data-testid="toggle-proxy-filters"]')
     expect(toolbar.querySelector('[data-testid="proxy-sort"]')).not.toBeNull()
     const view = (value: string) => find(`[data-testid="proxy-view-switch"] [data-value="${value}"]`)
@@ -1999,9 +1999,9 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     view('list').click()
     await flushPromises()
     expect(view('list').getAttribute('aria-checked')).toBe('true')
-    const expanded = find('[data-testid="toggle-all"]').getAttribute('aria-checked')
-    await click('[data-testid="toggle-all"]')
-    expect(find('[data-testid="toggle-all"]').getAttribute('aria-checked')).not.toBe(expanded)
+    const autoShown = find('[data-testid="toggle-show-auto-groups"]').getAttribute('aria-checked')
+    await click('[data-testid="toggle-show-auto-groups"]')
+    expect(find('[data-testid="toggle-show-auto-groups"]').getAttribute('aria-checked')).not.toBe(autoShown)
     await click('[data-testid="toggle-filter-section"]')
     await click('[data-testid="hide-failed-nodes"]')
     await click('[data-testid="toggle-proxy-filters"]')
@@ -2057,12 +2057,12 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     clearSmartSpy.mockRestore()
     desktopWrap.unmount()
 
-    // Compact mode: the same options open as a sheet from toggle-options, and locate stays beside the search
+    // Compact mode: the same options open as a sheet from toggle-options, and locate stays with the open group
     const compactWrap = await mountProxies(true)
     cleanups.push(() => compactWrap.unmount())
-    expect(find('[data-testid="proxy-toolbar"] [data-testid="locate-active-node"]')).toBeTruthy()
+    expect(find('.group-head [data-testid="locate-active-node"]')).toBeTruthy()
     await click('[data-testid="toggle-options"]')
-    expect(find('[data-testid="toggle-all"]')).toBeTruthy()
+    expect(find('[data-testid="toggle-show-auto-groups"]')).toBeTruthy()
     find('[data-testid="proxy-view-switch"] [data-value="dense"]').click()
     await flushPromises()
     expect(find('[data-testid="proxy-view-switch"] [data-value="dense"]').getAttribute('aria-checked')).toBe('true')

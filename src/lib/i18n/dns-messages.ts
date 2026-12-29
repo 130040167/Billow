@@ -1,7 +1,6 @@
 export default {
   '当前配置 · {0} 个主 DNS 服务器 · {1} 条解析策略': 'Profile · {0} primary DNS servers · {1} DNS policies',
   '全局设置 · {0} 个主 DNS 服务器 · {1} 条解析策略 · {2} 条启用的 Hosts 映射': 'Global settings · {0} primary DNS servers · {1} DNS policies · {2} active Hosts entries',
-  '正在使用全局 DNS 设置，并合并已启用的 Hosts 映射': 'Using global DNS settings and merging enabled Hosts entries',
   '无法解析配置中的 DNS，现有覆写保持不变': 'Cannot read profile DNS. The existing override is unchanged.',
   '当前配置自带 DNS 或 Hosts，正在使用全局覆写': 'This profile defines DNS or Hosts. The global override is active.',
   '查看影响': 'Review changes',

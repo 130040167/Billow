@@ -545,6 +545,38 @@
   --conn-row-h: 50px;
 }
 
+/* ── Touch tablets: the wide layout with controls sized for fingers ──
+   A mouse-driven window always carries data-density, a phone `.compact`; what stays below 44px here
+   gets a transparent tap area in base.css (14c). */
+@media (hover: none) {
+  :root:not(.compact, [data-density]) {
+    --control-h: 40px;
+    --control-h-sm: 36px;
+    --icon-btn: 40px;
+    --icon-btn-sm: 40px;
+    --input-h: 44px;
+    --input-h-sm: 44px;
+    --search-h: 44px;
+    --segment-h: 40px;
+    --segment-h-sm: 42px;
+    --chip-h: 44px;
+    --nav-item-h: 44px;
+    --nav-rail-h: 44px;
+    --side-search-h: 44px;
+    --back-btn-h: 44px;
+    --palette-option-h: 44px;
+    --menu-item-h: 44px;
+    --tab-h: 44px;
+  }
+}
+
+/* ── Narrow wide layout: beside the sidebar every pixel goes to the content ── */
+@media (max-width: 860px) {
+  :root:not(.compact) {
+    --page-pad-x: 22px;
+  }
+}
+
 /* ── Low-DPI desktops (scale below 1.25): 12px minimum and whole-pixel type, so text stays crisp ── */
 :root[data-density][data-low-dpi] {
   --font-min: 12px;

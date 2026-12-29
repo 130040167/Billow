@@ -8,10 +8,12 @@ import { applyLocale } from '../lib/i18n'
 import { createStore, STORE } from '../lib/store'
 import { addBandwidthResult, lastLeakCheck, saveServiceCheck } from '../lib/toolResults'
 import { normalizeBandwidthTestResult } from '../lib/types'
+import type { NavTarget } from '../lib/navigation'
+import ActivityView from './ActivityView.vue'
 import AppsView from './AppsView.vue'
 import ConnectionsView from './ConnectionsView.vue'
 import LogsView from './LogsView.vue'
-import ResourcesView from './ResourcesView.vue'
+import ProfilesView from './ProfilesView.vue'
 import RulesView from './RulesView.vue'
 import ToolsView from './ToolsView.vue'
 
@@ -35,7 +37,7 @@ afterEach(() => {
   applyLocale('zh-CN')
 })
 
-async function mountPage(view: Component, options: { connected?: boolean; os?: string; compact?: boolean; statistics?: boolean } = {}) {
+async function mountPage(view: Component, options: { connected?: boolean; os?: string; compact?: boolean; statistics?: boolean; place?: NavTarget } = {}) {
   const backend = createDemoBackend({ os: options.os, platform: options.os === 'android' ? 'android' : 'desktop', statistics: options.statistics })
   const store = createStore(backend)
   store.start()
@@ -45,42 +47,43 @@ async function mountPage(view: Component, options: { connected?: boolean; os?: s
     await settle(50)
   }
   if (options.compact) document.documentElement.classList.add('compact')
+  if (options.place) store.go(options.place)
   const wrapper = mount(view, {
     props: { compact: Boolean(options.compact) },
     attachTo: document.body,
     global: { provide: { [STORE]: store } },
   })
   mounted.push({ wrapper, store })
+  // Tabs of a page load on demand.
+  if (options.place) await vi.dynamicImportSettled()
   await settle(200)
   return { wrapper, store, backend }
 }
 
-const PAGES: { name: string; view: Component; title: string; os?: string; menu: boolean }[] = [
-  { name: 'connections', view: ConnectionsView, title: '连接', menu: true },
-  { name: 'rules', view: RulesView, title: '规则', menu: true },
-  { name: 'resources', view: ResourcesView, title: '资源', menu: true },
-  { name: 'logs', view: LogsView, title: '日志', menu: true },
-  { name: 'apps', view: AppsView, title: '应用访问控制', os: 'android', menu: true },
+const PAGES: { name: string; view: Component; title: string; tab?: string; place?: NavTarget; os?: string }[] = [
+  { name: 'connections', view: ActivityView, title: '活动', tab: '连接', place: 'connections' },
+  { name: 'logs', view: ActivityView, title: '活动', tab: '日志', place: 'logs' },
+  { name: 'rules', view: RulesView, title: '规则', tab: '生效规则', place: 'rules' },
+  { name: 'rule sets', view: RulesView, title: '规则', tab: '规则集', place: 'rule-providers' },
+  { name: 'proxy sets', view: ProfilesView, title: '配置', tab: '代理集', place: 'proxy-providers' },
+  { name: 'apps', view: AppsView, title: '应用访问控制', os: 'android' },
 ]
 
-describe('tool pages share one large title + PageToolbar structure (R6)', () => {
+describe('tool pages share one PageHeader with tabs, search and one ··· menu (R6)', () => {
   for (const page of PAGES) {
     for (const compact of [false, true]) {
-      it(`${page.name} (${compact ? 'phone' : 'desktop'}) renders the large title, shared toolbar and its ··· menu`, async () => {
-        const { wrapper } = await mountPage(page.view, { connected: true, os: page.os, compact })
-        expect(wrapper.get('.large-title-header h1').text()).toBe(page.title)
-        const toolbar = wrapper.get('.page-toolbar')
-        expect(toolbar.find('input[data-page-search]').exists()).toBe(true)
-        // No page keeps its own copy of the search field or header "···" anchor.
-        expect(wrapper.findAll('.page-toolbar').length).toBe(1)
-        expect(wrapper.find('header .menu-anchor').exists()).toBe(false)
-        expect(wrapper.find('.search-kbd').exists()).toBe(false)
-        expect(toolbar.find('[data-testid="page-toolbar-more"]').exists()).toBe(page.menu)
-        if (page.menu) {
-          await toolbar.get('[data-testid="page-toolbar-more"]').trigger('click')
-          await flushPromises()
-          expect(document.body.querySelector('[role="menu"]')).not.toBeNull()
-        }
+      it(`${page.name} (${compact ? 'phone' : 'desktop'}) renders one title, one tab bar, one search field and its ··· menu`, async () => {
+        const { wrapper } = await mountPage(page.view, { connected: true, os: page.os, compact, place: page.place })
+        expect(wrapper.findAll('h1').map((title) => title.text())).toEqual([page.title])
+        expect(wrapper.get('.page-header h1').text()).toBe(page.title)
+        expect(wrapper.findAll('[role="tablist"]')).toHaveLength(page.tab ? 1 : 0)
+        if (page.tab) expect(wrapper.get('[role="tab"][aria-selected="true"]').text()).toContain(page.tab)
+        expect(wrapper.findAll('input[data-page-search]')).toHaveLength(1)
+        const more = wrapper.findAll('[data-testid="page-toolbar-more"]')
+        expect(more).toHaveLength(1)
+        await more[0]!.trigger('click')
+        await flushPromises()
+        expect(document.body.querySelector('[role="menu"]')).not.toBeNull()
       })
     }
   }
@@ -88,12 +91,12 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
   it('highlights search hits with one shared <mark> renderer and shows the match count', async () => {
     const { wrapper } = await mountPage(RulesView, { connected: true })
     await settle(100)
-    const input = wrapper.get('.page-toolbar input[type="search"]')
+    const input = wrapper.get('.page-header input[type="search"]')
     await input.setValue('openai')
     await flushPromises()
     expect(wrapper.findAll('[data-testid="rule-row"] mark').some((mark) => mark.text().toLowerCase() === 'openai')).toBe(true)
-    expect(wrapper.get('.page-toolbar-count').text()).toMatch(/^\d+ \/ \d+$/)
-    await wrapper.get('.page-toolbar .search button.icon-btn').trigger('click')
+    expect(wrapper.get('.page-header-count').text()).toMatch(/^\d+ \/ \d+$/)
+    await wrapper.get('.page-header .search button.icon-btn').trigger('click')
     expect((input.element as HTMLInputElement).value).toBe('')
     expect(wrapper.find('[data-testid="rule-row"] mark').exists()).toBe(false)
   })
@@ -149,11 +152,13 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
     const mobile = await mountPage(ConnectionsView, { connected: true, compact: true })
     const toolbar = mobile.wrapper.get('.page-toolbar')
     expect(toolbar.find('[role="radiogroup"], .page-toolbar-filters').exists()).toBe(false)
-    expect(toolbar.find('[data-testid="connection-tab"]').exists()).toBe(true)
+    // Active or closed is one more filter.
+    expect(toolbar.find('[data-testid="connection-tab"]').exists()).toBe(false)
     expect(toolbar.find('.conn-sort, [data-testid="connection-sort"]').exists()).toBe(false)
     expect(toolbar.find('[data-testid="toggle-conn-filters"]').exists()).toBe(true)
     await toolbar.get('[data-testid="toggle-conn-filters"]').trigger('click')
     await flushPromises()
+    expect(document.body.querySelector('[data-testid="conn-filter-drawer"] [data-testid="connection-tab"]')).not.toBeNull()
     expect(document.body.querySelector('[data-testid="conn-filter-drawer"] [data-testid="connection-view-mode"]')).not.toBeNull()
     expect(document.body.querySelector('[data-testid="conn-filter-drawer"] [data-testid="connection-route-filter"]')).not.toBeNull()
 
@@ -186,7 +191,7 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
 
   it('exposes on-demand bandwidth test entry in ToolsView and triggers store.openBandwidthTest (R8)', async () => {
     const { wrapper, store } = await mountPage(ToolsView, { connected: true, compact: true })
-    const btn = wrapper.get('[data-testid="tool-bandwidth-test"]')
+    const btn = wrapper.get('[data-testid="tool-bandwidth-test"] button')
     expect(btn.text()).toContain('带宽测速')
     expect(store.bandwidthTestRequest.value).toBeNull()
     await btn.trigger('click')
@@ -261,16 +266,17 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
 })
 
 describe('tool pages while disconnected and the logs toolbar (R5)', () => {
-  const DISCONNECTED: { name: string; view: Component }[] = [
+  const DISCONNECTED: { name: string; view: Component; place?: NavTarget }[] = [
     { name: 'connections', view: ConnectionsView },
     { name: 'rules', view: RulesView },
-    { name: 'resources', view: ResourcesView },
+    { name: 'rule sets', view: RulesView, place: 'rule-providers' },
+    { name: 'proxy sets', view: ProfilesView, place: 'proxy-providers' },
     { name: 'logs', view: LogsView },
   ]
   for (const page of DISCONNECTED) {
     for (const compact of [false, true]) {
       it(`${page.name} (${compact ? 'phone' : 'desktop'}) shows one solid primary (connect) in a compact empty state`, async () => {
-        const { wrapper, store } = await mountPage(page.view, { compact })
+        const { wrapper, store } = await mountPage(page.view, { compact, place: page.place })
         expect(store.snapshot.value.connected).toBe(false)
         const primaries = wrapper.findAll('.btn.primary').filter((button) => !button.element.closest('[hidden]'))
         expect(primaries.map((button) => button.attributes('data-testid'))).toEqual([
@@ -342,20 +348,30 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
     expect(menu).toContain('仅看策略')
   })
 
-  it('folds the resource kinds behind one phone button that names the filter in effect and marks problems', async () => {
-    const { wrapper } = await mountPage(ResourcesView, { connected: true, compact: true })
-    await settle(100)
-    expect(wrapper.find('[data-testid="provider-filter"]').exists()).toBe(false)
-    const toggle = wrapper.get('[data-testid="toggle-resource-filters"]')
-    expect(toggle.attributes('aria-label')).toBe('筛选 · 异常')
-    expect(toggle.find('.menu-warn-dot').exists()).toBe(true)
-    await toggle.trigger('click')
-    await wrapper.get('[data-testid="provider-filter"] [data-value="rule"]').trigger('click')
-    await toggle.trigger('click')
-    expect(wrapper.find('[data-testid="provider-filter"]').exists()).toBe(false)
-    expect(toggle.attributes('aria-label')).toBe('筛选 · 规则')
+  it('keeps sets of one kind on each page and marks problems on the phone menu that filters them', async () => {
+    const { wrapper } = await mountPage(RulesView, { connected: true, compact: true, place: 'rule-providers' })
     expect(wrapper.text()).toContain('cn-domains')
+    expect(wrapper.text()).toContain('telegram')
     expect(wrapper.text()).not.toContain('机场订阅')
+    expect(wrapper.find('[data-testid="provider-filter-failed"]').exists()).toBe(false)
+    const toggle = async () => {
+      await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+      await flushPromises()
+      const item = document.body.querySelector<HTMLElement>('[role="menu"] [data-testid="provider-filter-failed"]')!
+      expect(item.textContent).toContain('仅看异常')
+      expect(item.querySelector('.menu-warn-dot, .menu-badge')).not.toBeNull()
+      item.click()
+      await flushPromises()
+    }
+    await toggle()
+    const failed = wrapper.findAll('[data-provider]').map((row) => row.attributes('data-provider'))
+    expect(failed.length).toBeLessThan(2)
+    await toggle()
+    expect(wrapper.findAll('[data-provider]').length).toBeGreaterThan(failed.length)
+
+    const proxy = await mountPage(ProfilesView, { connected: true, compact: true, place: 'proxy-providers' })
+    expect(proxy.wrapper.text()).toContain('机场订阅')
+    expect(proxy.wrapper.text()).not.toContain('cn-domains')
   })
 
   it('shows rule types, policies and log levels as text and colors only warnings and errors', async () => {
@@ -453,27 +469,34 @@ describe('low-frequency actions stay reachable from one menu (R6)', () => {
     expect(await openMenu(wrapper, 'page-toolbar-more')).toEqual(expect.arrayContaining(['rule-restore-all-disabled', 'refresh-rules']))
   })
 
-  it.each([['desktop', false], ['phone', true]])('resources keep one update, one add menu and one ··· menu on %s', async (_label, compact) => {
-    const { wrapper } = await mountPage(ResourcesView, { connected: true, compact })
-    expect(wrapper.findAll('[data-testid="update-all-resources"]')).toHaveLength(1)
-    expect(wrapper.find('[data-testid="visual-providers-card"]').exists()).toBe(false)
-    expect(await openMenu(wrapper, 'add-resource')).toEqual(['add-visual-rule-provider', 'add-visual-proxy-provider', 'open-curated-packs'])
-    await wrapper.get('[data-testid="add-resource"]').trigger('click')
+  it.each([['desktop', false], ['phone', true]])('sets keep one update, one add action and one ··· menu on %s', async (_label, compact) => {
+    const rules = await mountPage(RulesView, { connected: true, compact, place: 'rule-providers' })
+    expect(rules.wrapper.findAll('[data-testid="update-all-resources"]')).toHaveLength(1)
+    expect(rules.wrapper.find('[data-testid="visual-providers-card"]').exists()).toBe(false)
+    expect(await openMenu(rules.wrapper, 'add-resource')).toEqual(['add-visual-rule-provider', 'open-curated-packs'])
+    await rules.wrapper.get('[data-testid="add-resource"]').trigger('click')
     await settle(50)
-    expect(await openMenu(wrapper, 'page-toolbar-more')).toEqual(
-      expect.arrayContaining(['refresh-providers', 'healthcheck-all-proxy', 'update-all-proxy', 'update-all-rule', 'update-all-geo']),
-    )
+    expect(await openMenu(rules.wrapper, 'page-toolbar-more')).toEqual(expect.arrayContaining(['refresh-providers', 'update-all-rule', 'update-all-geo']))
+
+    document.body.innerHTML = ''
+    const proxies = await mountPage(ProfilesView, { connected: true, compact, place: 'proxy-providers' })
+    expect(proxies.wrapper.findAll('[data-testid="update-all-resources"]')).toHaveLength(1)
+    expect(proxies.wrapper.findAll('[data-testid="add-visual-proxy-provider"]')).toHaveLength(1)
+    expect(await openMenu(proxies.wrapper, 'page-toolbar-more')).toEqual(expect.arrayContaining(['refresh-providers', 'healthcheck-all-proxy']))
   })
 
   it('shows row actions without hover on touch screens', () => {
     const css = readFileSync(resolve(process.cwd(), 'src/styles/views/rules.css'), 'utf8')
     const hidden = css.match(/@media not all and \(hover: none\) \{([\s\S]*?)\n\}/)?.[1] ?? ''
-    for (const action of ['.rule-copy', '.provider-actions', '.vp-hover']) expect(hidden, action).toContain(action)
+    for (const action of ['.rule-copy', '.rule-open-provider']) expect(hidden, action).toContain(action)
     expect(hidden).toContain('.rule-toggle:not(.pinned)')
     expect(hidden).toContain(':focus-within')
+    // Rows of every grouped list share one rule.
+    const shared = readFileSync(resolve(process.cwd(), 'src/styles/components.css'), 'utf8')
+    expect(shared).toMatch(/@media not all and \(hover: none\) \{\s*html:not\(\.compact\) \.list-row:not\(:hover, :focus-within\) \.list-row-reveal/)
   })
 
-  it('names the level on every row and keeps routine ones quiet', async () => {
+  it('names the level on warnings and errors only; the others keep it in their details (R7)', async () => {
     const { wrapper, store } = await mountPage(LogsView, { connected: true })
     store.stop()
     store.snapshot.value = {
@@ -481,8 +504,8 @@ describe('low-frequency actions stay reachable from one menu (R6)', () => {
       logs: (['debug', 'info', 'warning', 'error'] as const).map((level, i) => ({ level, message: `line ${level}`, time_ms: 1000 + i })),
     }
     await flushPromises()
-    const quiet = wrapper.findAll('.log-line').map((line) => line.get('.log-level').classes('quiet'))
-    expect(quiet).toEqual([true, true, false, false])
+    const named = wrapper.findAll('.log-line').map((line) => [line.find('.log-level').exists() && line.get('.log-level').text(), ['warning', 'error'].some((level) => line.classes(level))])
+    expect(named).toEqual([[false, false], [false, false], ['警告', true], ['错误', true]])
   })
 })
 

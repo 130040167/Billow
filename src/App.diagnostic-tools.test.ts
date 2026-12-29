@@ -143,7 +143,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       await wrapper.get('[data-testid="connection-route-filter"] [data-value="reject"]').trigger('click')
       await settle(40)
       expect(wrapper.get('[data-testid="conn-quick-filter-badge"]').text()).toBe('1')
-      expect(wrapper.find('.connections .page-toolbar-count').text()).toBe('2/4')
+      expect(wrapper.find('.conn-toolbar .page-toolbar-count').text()).toBe('2/4')
       const rejected = wrapper.findAll('[data-testid="connection-row"]')
       expect(rejected).toHaveLength(2)
       const rejectedRows = rejected.map((row) => row.text()).join(' ')
@@ -152,7 +152,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
 
       await wrapper.find('[data-testid="connection-route-filter"] [data-value="direct"]').trigger('click')
       await settle(40)
-      expect(wrapper.find('.connections .page-toolbar-count').text()).toBe('1/4')
+      expect(wrapper.find('.conn-toolbar .page-toolbar-count').text()).toBe('1/4')
       expect(wrapper.find('[data-testid="connection-row"]').text()).toContain('mirrors.tuna.tsinghua.edu.cn')
 
       // With the filters folded, the active one stays visible and reset clears it.
@@ -173,7 +173,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       // Protocol UDP chip + Top process chip combine cleanly.
       await wrapper.find('[data-testid="conn-filter-udp"]').trigger('click')
       await settle(30)
-      expect(wrapper.find('.connections .page-toolbar-count').text()).toBe('1/4')
+      expect(wrapper.find('.conn-toolbar .page-toolbar-count').text()).toBe('1/4')
       expect(wrapper.find('[data-testid="conn-quick-filter-badge"]').text()).toBe('1')
 
       // Active transfer chip only visible on active tab, hidden on closed tab.
@@ -216,13 +216,17 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       await storeOf(wrapper).refresh()
       await settle(100)
 
-      expect(wrapper.find('[data-testid="connection-card-rule"]').text()).toContain('DOMAIN-SUFFIX')
-      expect(wrapper.find('[data-testid="connection-card-rule"]').text()).toContain('github.com')
+      // The rule takes a line of its own only while a search matches it; the detail always has it.
+      expect(wrapper.find('[data-testid="connection-card-rule"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="connection-search"]').setValue('domain-suffix')
+      await settle(40)
+      expect(wrapper.get('[data-testid="connection-card-rule"]').text()).toContain('DOMAIN-SUFFIX')
+      expect(wrapper.get('[data-testid="connection-card-rule"]').text()).toContain('github.com')
 
       await wrapper.find('[data-testid="conn-card-actions"]').trigger('click')
       await settle(40)
       const menuButtons = body().findAll('.context-menu button, [role="menuitem"]')
-      const testRuleBtn = menuButtons.find((btn) => btn.text().includes('前往规则页匹配核验'))
+      const testRuleBtn = menuButtons.find((btn) => btn.text().includes('查看规则'))
       expect(testRuleBtn, 'mobile card menu should have rule match check action').toBeTruthy()
       await testRuleBtn!.trigger('click')
       await settle(200)
@@ -234,7 +238,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(wrapper.find('[data-testid="rule-match-summary"]').text()).toContain('api.github.com')
     })
 
-    it('de-stacks mobile ConnectionsView (single title, top-bar pause & more, 1 primary filter group, filter sheet & 3-line cards)', async () => {
+    it('de-stacks mobile ConnectionsView (single title, top-bar pause & more, 1 primary filter group, filter sheet & 2-line cards)', async () => {
       const { wrapper, backend } = await mountApp({}, 390)
       const origState = backend.state.bind(backend)
       const conns: ConnectionRow[] = [
@@ -282,26 +286,27 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(wrapper.findAll('[data-testid="pause-connections"]')).toHaveLength(1)
       expect(wrapper.find('.conn-toolbar [data-testid="page-toolbar-more"]').exists()).toBe(false)
 
-      // Search, active/closed and the filters share one row; outbound and view-mode are in the filter sheet, sort lives in ···.
+      // Search and the filter button share one row; active/closed, outbound and view-mode are in the filter sheet, sort lives in ···.
       const toolbar = wrapper.get('[data-testid="connection-toolbar"]')
       expect(toolbar.find('[role="radiogroup"]').exists()).toBe(false)
-      expect(toolbar.get('[data-testid="connection-tab"]').text()).toBe('活动')
+      expect(toolbar.find('[data-testid="connection-tab"]').exists()).toBe(false)
       expect(toolbar.find('.page-toolbar-filters').exists()).toBe(false)
       expect(toolbar.find('[data-testid="connection-route-filter"]').exists()).toBe(false)
       expect(toolbar.find('.conn-sort, [data-testid="connection-sort"]').exists()).toBe(false)
       expect(toolbar.find('[data-testid="connection-view-mode"]').exists()).toBe(false)
 
-      // Clean 3-line mobile cards without legacy rule tag pill soup.
+      // Two lines per card: target and exit, then app and speed.
       const firstCard = wrapper.get('[data-testid="connection-row"]')
-      expect(firstCard.findAll(':scope > div')).toHaveLength(3)
+      expect(firstCard.findAll('.conn-card-line')).toHaveLength(2)
       expect(firstCard.find('.conn-rule-kind').exists()).toBe(false)
-      expect(firstCard.find('[data-testid="connection-card-rule"]').text()).toContain('DOMAIN-SUFFIX')
+      expect(firstCard.find('[data-testid="connection-card-rule"]').exists()).toBe(false)
       expect(firstCard.find('[data-testid="connection-traffic"]').text()).toContain('curl')
 
       // Opening the filter sheet reveals view-mode, the only route filter and the quick filter chips.
       await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
       await settle(40)
       const sheet = body().get('[data-testid="conn-filter-drawer"]')
+      expect(sheet.get('[data-testid="connection-tab"]').text()).toMatch(/进行中.*已关闭/)
       expect(sheet.find('[data-testid="connection-view-mode"]').exists()).toBe(true)
       expect(body().findAll('[data-testid="connection-route-filter"]')).toHaveLength(1)
       expect(sheet.find('[data-testid="connection-route-filter"]').exists()).toBe(true)
@@ -509,7 +514,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(scrollerEl.scrollTop).toBe(1200)
       expect(wrapper.find('[data-testid="log-jump"]').exists()).toBe(true)
 
-      await wrapper.find('.logs [data-testid="page-toolbar-more"]').trigger('click')
+      await wrapper.find('.log-toolbar [data-testid="page-toolbar-more"]').trigger('click')
       await settle(20)
       await wrapper.find('[data-menu-item="wrap"]').trigger('click')
       await settle(40)
@@ -521,28 +526,28 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(scrollerEl.scrollTop).toBe(1200)
       expect(wrapper.find('[data-testid="log-jump"]').exists()).toBe(true)
 
-      await wrapper.find('.logs .page-toolbar .search button.icon-btn').trigger('click')
+      await wrapper.find('.log-toolbar .search button.icon-btn').trigger('click')
       await settle(40)
 
       // Filter by 'issues' (warning + error = 2 lines).
       await wrapper.find('.log-level-filter [data-value="issues"]').trigger('click')
       await settle(50)
       expect(wrapper.findAll('.log-line')).toHaveLength(2)
-      await wrapper.find('.logs [data-testid="page-toolbar-more"]').trigger('click')
+      await wrapper.find('.log-toolbar [data-testid="page-toolbar-more"]').trigger('click')
       await settle(20)
       expect(wrapper.find('[data-testid="copy-logs"]').text()).toContain('复制筛选 (2)')
       expect(wrapper.find('[data-testid="export-logs"]').text()).toContain('导出筛选 (2)')
-      await wrapper.find('.logs [data-testid="page-toolbar-more"]').trigger('click')
+      await wrapper.find('.log-toolbar [data-testid="page-toolbar-more"]').trigger('click')
       await settle(20)
 
       // Empty filter result disables copy & export with clear reason.
       await wrapper.find('.log-toolbar input[type="search"]').setValue('nonexistent-xyz-token')
       await settle(40)
-      await wrapper.find('.logs [data-testid="page-toolbar-more"]').trigger('click')
+      await wrapper.find('.log-toolbar [data-testid="page-toolbar-more"]').trigger('click')
       await settle(20)
       expect(wrapper.find('[data-testid="copy-logs"]').attributes('aria-disabled')).toBe('true')
       expect(wrapper.find('[data-testid="export-logs"]').attributes('aria-disabled')).toBe('true')
-      await wrapper.find('.logs [data-testid="page-toolbar-more"]').trigger('click')
+      await wrapper.find('.log-toolbar [data-testid="page-toolbar-more"]').trigger('click')
       await settle(20)
       await wrapper.find('[data-testid="clear-log-filter"]').trigger('click')
       await settle(40)
@@ -573,13 +578,10 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       await openPage(wrapper, 'resources')
       await settle(300)
 
-      // Permanent toolbar always rendered even with <= 8 providers.
-      expect(wrapper.find('[data-testid="provider-toolbar"]').exists()).toBe(true)
+      // Search is in the page header even with <= 8 providers.
       expect(wrapper.find('[data-testid="provider-search"]').exists()).toBe(true)
-      expect(wrapper.find('[data-testid="provider-filter"]').exists()).toBe(true)
 
       // The tab is the category: rule sets and GEO data only.
-      expect(wrapper.find('[data-testid="provider-filter"] [data-value="proxy"]').exists()).toBe(false)
       expect(wrapper.find('[data-section="proxy"]').exists()).toBe(false)
       expect(wrapper.find('[data-section="rule"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="geo-card"]').exists()).toBe(true)
@@ -587,12 +589,12 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       await wrapper.find('[data-testid="provider-search"]').setValue('geosite')
       await settle(40)
       expect(wrapper.find('[data-testid="geo-card"]').exists()).toBe(true)
-      expect(wrapper.get('.res-toolbar .page-toolbar-count').text()).toBe('1/4')
+      expect(wrapper.get('.page-header-count').text()).toMatch(/^1 \/ \d+$/)
       expect(wrapper.findAll('[data-testid="geo-files"] li')).toHaveLength(1)
       expect(wrapper.get('[data-testid="geo-files"] li').text()).toContain('GeoSite')
       await wrapper.find('[data-testid="provider-search"]').setValue('zzz-no-such-provider')
       await settle(40)
-      expect(wrapper.find('[data-testid="geo-card"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="geo-card"]').isVisible()).toBe(false)
       await wrapper.find('[data-testid="provider-search"]').setValue('')
       await settle(40)
 
@@ -612,18 +614,18 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       await (await menuItem(wrapper, 'healthcheck-all-proxy')).trigger('click')
       await settle(1500)
       expect(actionSpy).toHaveBeenCalledWith('proxy', expect.any(String), 'healthcheck')
-      const retryBtn = wrapper.find('[data-testid="retry-failed-proxy"]')
+      const retryBtn = wrapper.find('[data-testid="retry-provider"]')
       expect(retryBtn.exists()).toBe(true)
       await retryBtn.trigger('click')
       await settle(1500)
-      expect(wrapper.find('[data-testid="retry-failed-proxy"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="retry-provider"]').exists()).toBe(false)
 
       // Open the large MRS rule provider (cn-domains, > 400 rows) -> virtualized list & single-row copy.
       await openPage(wrapper, 'rule-providers')
       await settle(300)
       const largeRuleBtn = wrapper.find('[data-testid="open-provider-cn-domains"]')
       expect(largeRuleBtn.exists()).toBe(true)
-      await largeRuleBtn.trigger('click')
+      await largeRuleBtn.get('.list-row-hit').trigger('click')
       await settle(300)
 
       const list = body().find('[data-testid="detail-rules-list"]')
@@ -773,7 +775,7 @@ describe('Smart connection diagnostics', () => {
     const { wrapper, backend } = await mountApp({ smart: true, stableConnections: 1, hiddenGroups })
     await connect(wrapper)
     await openPage(wrapper, 'proxies')
-    expect(wrapper.find('[data-testid="group-toggle-Smart"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="jump-group-Smart"]').exists()).toBe(false)
     const smart = () => storeOf(wrapper).snapshot.value.node_catalog.find((group) => group.name === 'Smart')
     expect(smart()?.hidden).toBe(true)
     expect(smart()?.now).toBeTruthy()
@@ -791,14 +793,14 @@ describe('Smart connection diagnostics', () => {
     await connect(wrapper)
     await openPage(wrapper, 'connections')
     await wrapper.find('[data-testid="connection-row"]').trigger('click')
-    expect(body().get('.modal').text()).toContain('首次选择')
-    expect(body().get('.modal').text()).toContain('正在传输')
+    expect(body().get('.detail-panel').text()).toContain('首次选择')
+    expect(body().get('.detail-panel').text()).toContain('正在传输')
     expect(body().get('[data-testid="detail-chain"]').text()).toContain('Smart')
 
     await openPage(wrapper, 'proxies')
     await wrapper.get('[data-testid="open-auto-Smart"]').trigger('click')
     await settle(40)
-    const groupHeader = () => wrapper.get('[data-testid="group-toggle-Smart"]').text()
+    const groupHeader = () => wrapper.get('[data-testid="jump-group-Smart"]').text()
     expect(groupHeader()).toContain('最近常用')
     const store = storeOf(wrapper)
     expect(store.snapshot.value.node_catalog.find((g) => g.name === 'Smart')?.now).toBeTruthy()
@@ -833,7 +835,7 @@ describe('Smart connection diagnostics', () => {
     await openPage(wrapper, 'connections')
     await wrapper.find('[data-testid="connection-row"]').trigger('click')
     expect(body().find('[data-testid="detail-chain"]').exists()).toBe(true)
-    expect(body().get('.modal').text()).not.toContain('Smart 选路')
+    expect(body().get('.detail-panel').text()).not.toContain('Smart 选路')
     await openPage(wrapper, 'proxies')
     expect(wrapper.find('[data-testid="clear-smart-history"]').exists()).toBe(false)
   })
@@ -864,7 +866,7 @@ describe('Smart connection diagnostics', () => {
     const setLogLevelSpy = vi.spyOn(backend, 'setRuntimeLogLevel')
     await openPage(wrapper, 'logs')
     await settle(100)
-    await wrapper.get('.page-toolbar [data-value="debug"]').trigger('click')
+    await wrapper.get('.log-level-filter [data-value="debug"]').trigger('click')
     await flushPromises()
     const enableDebugBtn = wrapper.find('[data-testid="logs-enable-debug"]')
     expect(enableDebugBtn.exists()).toBe(true)

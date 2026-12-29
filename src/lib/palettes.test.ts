@@ -262,7 +262,8 @@ describe('palette metadata single source of truth', () => {
     expect(baseCss).toMatch(/\.toggle\.on \.toggle-knob\s*\{[^}]*background:\s*var\(--on-accent\)/)
     expect(baseCss).toContain('@keyframes reduced-pulse')
     expect(pageCss('profiles')).not.toMatch(/\.profile:focus\s*\{/)
-    expect(pageCss('profiles')).toContain('.profile:focus-visible')
+    // Rows draw their own ring inside the group, which clips them.
+    expect(componentsCss).toMatch(/\.list-row-hit:focus-visible::after\s*\{[^}]*outline:\s*2px solid var\(--accent-ring\)/)
     expect(pageCss('activity')).not.toMatch(/\.conn-list \.conn\s*\{[^}]*(?<!min-)height:\s*92px/)
     const homeCss = pageCss('home')
     // Home card order comes from the template; wide windows render the Bento cockpit grid over groups + data strip.

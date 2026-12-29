@@ -1,4 +1,4 @@
-import { daysLeft, isInfoNode, parseSubscriptionInfo, usagePercent, type SubscriptionInfo } from './format'
+import { isInfoNode, parseSubscriptionInfo, usagePercent, type SubscriptionInfo } from './format'
 import { tr } from './i18n'
 import type { ProfileItem } from './types'
 
@@ -44,15 +44,6 @@ export function resolveProfileExpireSeconds(
   if (profile?.expire) return profile.expire
   const date = /(\d{4})\D(\d{1,2})\D(\d{1,2})/.exec(infoQuota?.expire?.value ?? '')
   return date ? new Date(Number(date[1]), Number(date[2]) - 1, Number(date[3]) + 1).getTime() / 1000 : null
-}
-
-/** Whether a subscription expires within `thresholdDays` (default 7). */
-export function isProfileExpiringSoon(
-  expireSeconds: number | null,
-  now = Date.now(),
-  thresholdDays = 7,
-): boolean {
-  return expireSeconds != null && daysLeft(expireSeconds, now) <= thresholdDays
 }
 
 export function resetDaysText(days: number): string {

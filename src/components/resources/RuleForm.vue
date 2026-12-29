@@ -287,6 +287,8 @@ function onPolicySelect(next: string | number) {
 function detectType() {
   clearError()
   if (typeManual.value) return
+  // Tidying drops the `AS` prefix, so digits alone still mean the number the user is editing.
+  if (type.value === 'IP-ASN' && /^\d*$/.test(value.value.trim())) return
   const found = analyzeVisualRuleInput('DOMAIN-SUFFIX', value.value)
   if (found?.kind === 'standard-line') return
   const next = found?.suggestedType ?? 'DOMAIN-SUFFIX'

@@ -406,7 +406,7 @@ describe('Menu', () => {
     expect(css).toMatch(/\.menu\s*\{[^}]*gap:\s*2px/)
     expect(css).toMatch(/\.menu button\s*\{[^}]*flex:\s*0 0 auto;[^}]*min-height:\s*var\(--menu-item-h\)/)
     const tokens = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8')
-    expect([...tokens.matchAll(/--menu-item-h: (\d+)px/g)].map((match) => Number(match[1]))).toEqual([36, 34, 32])
+    expect([...tokens.matchAll(/--menu-item-h: (\d+)px/g)].map((match) => Number(match[1]))).toEqual([36, 34, 32, 44])
     expect(css).toMatch(/\.menu-item\s*\{[^}]*flex:\s*0 0 auto/)
     expect(css).toMatch(/\.menu\[data-nav-mode='pointer'\]\s+\.menu-item:focus-visible\s*\{[^}]*outline:\s*none/)
     expect(css).toMatch(/\.menu\[data-nav-mode='keyboard'\]\s+\.menu-item:focus-visible\s*\{[^}]*box-shadow:\s*inset/)

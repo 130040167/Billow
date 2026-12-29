@@ -11,8 +11,7 @@
   letter-spacing: 0.04em;
   color: var(--text-3);
 }
-.report-table,
-.diag-mono-table {
+.report-table {
   width: 100%;
   border: 0;
   border-radius: var(--radius-control);
@@ -20,24 +19,11 @@
   border-spacing: 0;
   overflow: hidden;
 }
-.report-table thead th,
-.diag-mono-table thead th {
+.report-table thead th {
   border-bottom: 1px solid var(--separator);
 }
-.report-table tbody tr + tr > :is(th, td),
-.diag-mono-table tbody tr + tr > :is(th, td) {
+.report-table tbody tr + tr > :is(th, td) {
   border-top: 1px solid var(--table-row);
-}
-.diag-mono-table {
-  font-family: var(--mono);
-  font-size: var(--text-xs);
-  font-variant-numeric: tabular-nums;
-}
-.diag-mono-table th,
-.diag-mono-table td {
-  padding: 8px 10px;
-  text-align: left;
-  vertical-align: top;
 }
 
 /* ───────────── Network Diagnostics Center ───────────── */

@@ -6,9 +6,9 @@ import Menu, { type MenuInfo, type MenuItem } from './Menu.vue'
 
 /**
  * Shared tool-page toolbar: search field (focusable with `/` through
- * `data-page-search`), match count, a filter slot (segmented control or
- * select) and one "···" menu for rarer actions. Keep at most two secondary
- * buttons and one primary button in the slots; everything else goes in the menu.
+ * `data-page-search`), match count and one "···" menu for rarer actions. Keep at
+ * most two secondary buttons and one primary button in the slots; everything
+ * else goes in the menu.
  */
 const props = withDefaults(
   defineProps<{
@@ -56,7 +56,6 @@ function onSelect(item: MenuItem) {
 
 <template>
   <div class="page-toolbar">
-    <slot name="heading" />
     <div v-if="!hideSearch" class="search" role="search" :title="searchLabel" @click="input?.focus()">
       <Icon name="search" :size="15" />
       <input
@@ -111,8 +110,5 @@ function onSelect(item: MenuItem) {
         />
       </div>
     </Teleport>
-    <div v-if="$slots.filters" class="page-toolbar-filters">
-      <slot name="filters" />
-    </div>
   </div>
 </template>

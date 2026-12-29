@@ -130,8 +130,10 @@ thead button {
   font-weight: 600;
   line-height: 1.25;
 }
-:global(.compact .matrix thead button) {
-  min-height: var(--touch-min);
+@media (hover: none), (max-width: 759px) {
+  thead button {
+    min-height: var(--touch-min);
+  }
 }
 thead button:hover,
 thead button.active {

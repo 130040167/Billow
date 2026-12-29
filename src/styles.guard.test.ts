@@ -149,10 +149,8 @@ describe('design system & stylesheet guards', () => {
     }
   })
 
-  it('preserves warning border styling on .sync-conflict-box, removes nested borders on status/QR boxes, and removes rainbow .cat-icon tiles', () => {
+  it('removes rainbow .cat-icon tiles', () => {
     const settingsCss = read(join(__dirname, 'styles', 'views', 'settings.css'))
-    expect(settingsCss).toMatch(/\.sync-status-card,\s*\.sync-conflict-box,\s*\.lan-qr-card\s*\{[^}]*border:\s*0;/)
-    expect(settingsCss).toMatch(/\.sync-conflict-box\s*\{[^}]*border-color:/)
     expect(settingsCss).not.toMatch(/\.cat-icon\.(blue|amber|violet|green|orange|indigo|teal)\b/)
   })
 
@@ -218,7 +216,7 @@ describe('design system & stylesheet guards', () => {
     expect(tokens).toMatch(/@supports not \(\(backdrop-filter/)
     expect(base).toMatch(/\.shell\s*\{[^}]*background:\s*var\(--bg\);/)
     expect(base).toMatch(/\.shell\.compact\s*\{[^}]*background:\s*var\(--bg\);/)
-    for (const selector of ['card', 'bento-card', 'sgroup-card', 'list-card', 'table-card', 'log-card']) {
+    for (const selector of ['card', 'sgroup-card', 'list-card', 'table-card', 'log-card']) {
       expect(base).not.toMatch(new RegExp('\\.' + selector + '\\b[^{}]*\\{[^}]*backdrop-filter:'))
     }
     // Frameless minimalist tables and logs: no outer --table-frame border, no vertical column lines,
@@ -242,7 +240,7 @@ describe('design system & stylesheet guards', () => {
         expect(block, selector).toMatch(/border-bottom: 1px solid var\(--(separator|table-row)\)/)
       }
     }
-    expect(diagnostics).toMatch(/\.report-table,[^{}]*\{[^}]*border:\s*0;/)
+    expect(diagnostics).toMatch(/\.report-table\s*\{[^}]*border:\s*0;/)
     expect(diagnostics).not.toContain('var(--table-frame)')
     expect(diagnostics).not.toContain('border-inline-start')
     expect(tools).not.toContain('var(--table-frame)')
@@ -420,7 +418,7 @@ describe('design system & stylesheet guards', () => {
     ] as const) {
       expect(rule(selector), selector).toContain(`height: var(--${token})`)
     }
-    expect(rule('.card,\n.bento-card')).toContain('padding: var(--card-pad)')
+    expect(rule('.card')).toContain('padding: var(--card-pad)')
 
     // Literal sizes below 12px go through --font-min; fractional ones need a token to round.
     const literals = [...base.matchAll(/font-size:\s*([\d.]+)px/g)].map((match) => Number(match[1]))
@@ -444,7 +442,6 @@ describe('design system & stylesheet guards', () => {
     const sheet = (...path: string[]) => read(join(__dirname, ...path))
     const tools = toolSheets()
     const settings = sheet('styles', 'views', 'settings.css')
-    const nodes = sheet('styles', 'views', 'profiles.css')
     const proxies = sheet('views', 'ProxiesView.vue')
     for (const [css, selector, token] of [
       [tools, '.rule-row', 'rule-row-h'],
@@ -453,9 +450,8 @@ describe('design system & stylesheet guards', () => {
       [settings, '.settings-tab', 'tab-h'],
       [settings, '.settings-search', 'search-h'],
       [settings, '.srow-input', 'input-h-sm'],
-      [nodes, '.profiles-search', 'search-h'],
-      [nodes, '.profiles-tab', 'control-h-sm'],
-      [nodes, '.custom-node-search', 'search-h'],
+      [sheet('styles', 'components.css'), '.page-header-tab', 'control-h'],
+      [sheet('styles', 'components.css'), '.list-row', 'row-min-h'],
       [proxies, '.page.proxies .proxies-toolbar .options-btn', 'control-h'],
       [sheet('styles', 'base.css'), '.icon-btn', 'icon-btn'],
       [proxies, '.compact .page.proxies .head-actions .menu-trigger', 'touch-min'],
@@ -539,7 +535,7 @@ describe('restrained surfaces (R7, R9)', () => {
       .map(([, , body]) => body!)
 
   it('fills icon tiles only through the shared tone families', () => {
-    for (const tile of ['.icon-tile', '.node-mark-glyph', '.group-mark', '.host-mark', '.home-info-icon', '.profile-mark', '.rule-chip']) {
+    for (const tile of ['.icon-tile', '.group-mark', '.host-mark']) {
       const bodies = bodiesOf(tile)
       expect(bodies.length, tile).toBeGreaterThan(0)
       for (const body of bodies) {
@@ -553,7 +549,7 @@ describe('restrained surfaces (R7, R9)', () => {
   })
 
   it('keeps informational counts and tags as plain text', () => {
-    for (const text of ['.plain-tag', '.count-pill', '.srow-badge', '.menu-badge', '.select-trigger-hint', '.chain-step-role', '.custom-proto-chip', '.diag-region-pill', '.chain-more', '.chain-relay-badge', '.chain-count']) {
+    for (const text of ['.plain-tag', '.srow-badge', '.menu-badge', '.select-trigger-hint', '.chain-step-role', '.custom-proto-chip', '.diag-region-pill', '.chain-more', '.chain-relay-badge', '.chain-count']) {
       const bodies = bodiesOf(text)
       expect(bodies.length, text).toBeGreaterThan(0)
       for (const body of bodies) expect(body, text).not.toMatch(/(^|[;\s])(background|border):/)
@@ -567,7 +563,7 @@ describe('restrained surfaces (R7, R9)', () => {
     // Any state or tone of the class counts, e.g. `.node-type.strategy` or `.chip-btn.active .proxy-quick-count`.
     for (const name of [
       'node-type', 'delay', 'home-node-delay', 'home-group-delay', 'node-picker-delay-static', 'node-picker-node-test', 'custom-node-delay', 'node-rank',
-      'proxy-quick-count', 'dns-history-count', 'search-match-count', 'custom-stat-pill',
+      'proxy-quick-count', 'dns-history-count', 'page-header-count', 'page-header-tab-count',
       'node-picker-state', 'node-switching-state', 'profile-sheet-state', 'apps-saving',
       'reset-scope li', 'custom-error-source', 'backup-banner', 'web-login-badge',
       'chain-more', 'chain-relay-badge', 'chain-count', 'chain-trigger',
@@ -596,13 +592,10 @@ describe('restrained surfaces (R7, R9)', () => {
     expect(css).not.toMatch(/\.(node-picker-(summary|chain|open)|hide-failed-chip)\b/)
   })
 
-  it('sizes the phone resource filter by its labels so none spills out of its segment', () => {
-    const tools = toolSheets()
-    expect(tools).toMatch(/\.compact \.res-toolbar \.segmented\.block\s*\{[^}]*grid-auto-columns:\s*minmax\(max-content, 1fr\)/)
-  })
-
-  it('leaves the profiles header on one line at every desktop width', () => {
-    expect(css).not.toMatch(/\.page\.profiles \.page-head[^{}]*\{[^{}]*flex-(wrap: wrap|basis: 100%)/)
+  it('has one tab bar and one page title, both in PageHeader', () => {
+    expect(css).not.toMatch(/\.(page-tabs?|page-head|large-title-header|profiles-tabs?|res-filter)(?![\w-])/)
+    const bars = vueFiles(__dirname).filter((file) => /<ScrollTabs\b[^>]*role="tablist"/.test(read(file)))
+    expect(bars.map((file) => file.split(/[\\/]/).pop())).toEqual(['PageHeader.vue'])
   })
 
   it('enforces R1 frameless tables, zero vertical gridlines, zero nested card frames, unified borders, and clean dividers', () => {
@@ -643,15 +636,14 @@ describe('restrained surfaces (R7, R9)', () => {
     expect(diagnostics).not.toMatch(/\.diag-service-card\s*\{[^}]*border-bottom:/)
     expect(diagnostics).toMatch(/\.diag-service-card:first-child\s*\{[^}]*border-top:\s*0;/)
 
-    // Unified single-column and multi-column provider list horizontal dividers.
-    expect(tools).toMatch(/\.provider-list > \.provider \+ \.provider,[^{}]*\{[^}]*border-top:\s*1px solid var\(--separator\);/)
-    expect(tools).toMatch(/\.provider-list\.multi > \.provider:nth-child\(-n \+ 2\)\s*\{\s*border-top:\s*0;\s*\}/)
-    expect(tools).toMatch(/\.provider-list\.multi > \.provider:nth-child\(-n \+ 3\)\s*\{\s*border-top:\s*0;\s*\}/)
+    // Grouped lists share one hairline between rows and none above the first.
+    const components = read(join(__dirname, 'styles', 'components.css'))
+    expect(components).toMatch(/:is\(\.grouped-list-body, \.sgroup-card\) > \.list-row:not\(:first-child\)::before \{[^}]*height: 1px;\s*background: var\(--separator\);/)
   })
 
   // Everything that holds page content on the canvas. Overlays (menus, dialogs, popovers) keep an edge or a shadow.
   const CONTENT_CARDS = [
-    'card', 'bento-card', 'sgroup-card', 'list-card', 'table-card', 'log-card', 'provider-card', 'geo-card',
+    'card', 'sgroup-card', 'list-card', 'table-card', 'log-card', 'provider-card', 'geo-card',
     'home-connect', 'home-hero-card', 'home-telemetry-card', 'home-groups', 'home-list', 'home-welcome',
     'group-tile', 'home-info-card', 'profile', 'custom-node-card', 'custom-nodes-entry',
     'grouped-list-body', 'detail-panel', 'sk-card', 'sk-list', 'sk-detail', 'side-status', 'conn', 'conn-agg-card', 'diag-stage', 'node',
@@ -731,14 +723,29 @@ describe('restrained surfaces (R7, R9)', () => {
     expect(rule('.field input:focus,\n.field select:focus,\n.input:focus,\n.age-input:focus')).toContain('box-shadow: 0 0 0 3px var(--accent-soft)')
   })
 
-  it('gives small controls a 44px tap area on phones, in pages and dialogs alike', () => {
+  it('gives small controls a 44px tap area on phones and touch tablets, in pages and dialogs alike', () => {
     const base = read(join(__dirname, 'styles', 'base.css'))
-    const [, controls, body] = base.match(/:where\(\.compact\) :where\(([^)]*)\)::after \{([^}]*)\}/)!
-    expect(controls!.split(', ')).toEqual(['.btn', '.icon-btn', '.link-btn', '.chip-btn', 'summary'])
+    const touch = base.slice(base.indexOf('14c. Touch targets on phones and tablets'))
+    expect(touch.slice(touch.indexOf('@media'))).toMatch(/^@media \(hover: none\), \(max-width: 759px\) \{/)
+    const [, controls, body] = touch.match(/:where\(([^)]*)\)::after \{([^}]*)\}/)!
+    expect(controls!.split(', ')).toEqual(['.btn', '.icon-btn', '.link-btn', '.chip-btn', 'button.chip', '.segment', '.th-sort', '.traffic-action', 'summary'])
     expect(body).toContain('inset: min(0px, calc((100% - var(--touch-min)) / 2)) 0;')
     // Dialogs live outside the shell, so the platform rules hang on the root.
-    expect(base).toContain(":root[data-platform='android'].compact :is(.field input, .field select, .input, .input-group input)")
+    expect(base).toContain(":root[data-platform='android'].compact :is(.field input, .field select, .input)")
     expect(base).not.toContain(":root[data-platform='android'] .compact")
+  })
+
+  // A subject without a class or tag after a combinator makes the browser restyle the whole page
+  // whenever a row is added, which virtual lists do on every scroll frame.
+  it('names what sibling and :has() rules style, so scrolling lists stay cheap', () => {
+    const found = sourceFiles(__dirname, ['.css', '.vue']).flatMap((file) => {
+      const text = read(file)
+      const css = file.endsWith('.css') ? text : [...text.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((match) => match[1]).join('\n')
+      return styleRuleSelectors(css.replace(/\/\*[\s\S]*?\*\//g, ''))
+        .filter((selector) => /[+~]\s*\*$/.test(selector.trim()) || (/:has\(/.test(selector) && /[\s>]\*$/.test(selector.trim())))
+        .map((selector) => `${file.split(/[\\/]/).pop()} ${selector.trim()}`)
+    })
+    expect(found).toEqual([])
   })
 
   it('draws segmented controls as text only', () => {

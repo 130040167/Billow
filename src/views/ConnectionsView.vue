@@ -130,7 +130,6 @@ import EmptyState from '../components/EmptyState.vue'
 import HighlightText from '../components/HighlightText.vue'
 import HostMark from '../components/HostMark.vue'
 import Icon from '../components/Icon.vue'
-import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import type { MenuInfo, MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import PageToolbar from '../components/PageToolbar.vue'
@@ -166,8 +165,8 @@ import {
   type VisualRuleType,
 } from '../lib/types'
 
-/** `embedded`: a tab of the activity page, which shows the title. */
-const props = defineProps<{ compact?: boolean; embedded?: boolean }>()
+/** A tab of the activity page, which shows the title. */
+const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 
@@ -2880,9 +2879,6 @@ function onMore(item: MenuItem) {
         search-test-id="connection-search"
         @select="onMore"
       >
-        <template v-if="!embedded" #heading>
-          <LargeTitleHeader :title="tr('连接')" />
-        </template>
         <template #actions>
           <button
             v-if="showToolbar"
@@ -3326,6 +3322,7 @@ function onMore(item: MenuItem) {
             v-for="(item, index) in visibleAggTableRows"
             :key="item.key"
             class="conn-agg-row"
+            :class="{ closable: tab === 'active' }"
             :data-row-index="aggTable.window.value.start + index"
             tabindex="0"
             :title="tr('点击切回明细并按此筛选')"
@@ -3619,7 +3616,7 @@ function onMore(item: MenuItem) {
           <tr
             v-for="(row, index) in tableRows"
             :key="`${idOf(row)}:${row.closed_at_ms ?? ''}`"
-            :class="{ selected: selecting === idOf(row) }"
+            :class="{ selected: selecting === idOf(row), closable: tab === 'active' }"
             :aria-selected="selecting === idOf(row) ? 'true' : undefined"
             :data-row-index="table.window.value.start + index"
             :data-connection-id="idOf(row)"
@@ -3688,7 +3685,7 @@ function onMore(item: MenuItem) {
               {{ formatBytes(row.upload) }}
             </td>
             <td v-if="isColVisible('speed') && tab === 'closed'" class="num mono muted">{{ closedTimeText(row) }}</td>
-            <td v-else-if="isColVisible('speed')" class="num">
+            <td v-else-if="isColVisible('speed')" class="num col-speed">
               <ConnectionSpeed v-bind="rateOf(row)" />
             </td>
             <td v-if="isColVisible('time')" class="num muted col-time">{{ rowDuration(row) }}</td>
@@ -4259,8 +4256,7 @@ function onMore(item: MenuItem) {
   text-overflow: ellipsis;
   line-height: 1.3;
 }
-.conn-rule-type:not(:last-child),
-.rule-payload-inline + * {
+.conn-rule-type:not(:last-child) {
   color: var(--text-3);
   font-size: var(--text-xs);
 }

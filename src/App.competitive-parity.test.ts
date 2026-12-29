@@ -208,7 +208,7 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
 
     expect(store.snapshot.value.visual_rules.rules.length).toBeGreaterThanOrEqual(2)
     expect(store.snapshot.value.visual_rule_warnings.length).toBeGreaterThanOrEqual(1)
-    expect(wrapper.find('[data-testid="rules-tab-custom-dot"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="rules-tab-custom"] .page-header-tab-alert').exists()).toBe(true)
     await wrapper.get('[data-testid="rules-tab-running"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="rules-visual-warnings"]').exists()).toBe(true)
@@ -537,7 +537,7 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     await flushPromises()
     await mobile.wrapper.get('[data-tool="diagnostics"]').trigger('click')
     await flushPromises()
-    const exitTile = mobile.wrapper.find('[data-testid="tool-grid"] [data-tool="exit-ip"]')
+    const exitTile = mobile.wrapper.find('[data-testid="tool-grid"] [data-tool="exit-ip"] button')
     expect(exitTile.exists()).toBe(true)
     await exitTile.trigger('click')
     await vi.dynamicImportSettled()
@@ -557,11 +557,12 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     store.go('profiles')
     await flushPromises()
     expect(wrapper.findAll('[data-profile]').map((c) => c.attributes('data-profile'))).toEqual(['p1', 'p2', 'p3'])
-    await wrapper.get('[data-menu-trigger="p1"]').trigger('click')
+    // The profile in use stays on top; the others keep the order the user gives them.
+    await wrapper.get('[data-menu-trigger="p2"]').trigger('click')
     await flushPromises()
-    await wrapper.get('[data-testid="move-profile-down-p1"]').trigger('click')
+    await wrapper.get('[data-testid="move-profile-down-p2"]').trigger('click')
     await settle(300)
-    expect(wrapper.findAll('[data-profile]').map((c) => c.attributes('data-profile'))).toEqual(['p2', 'p1', 'p3'])
+    expect(wrapper.findAll('[data-profile]').map((c) => c.attributes('data-profile'))).toEqual(['p1', 'p3', 'p2'])
 
     const dragStore: Record<string, string> = {}
     const dataTransfer = {
@@ -573,12 +574,12 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
       },
       getData: (type: string) => dragStore[type] ?? '',
     }
-    await wrapper.get('[data-profile="p3"]').trigger('dragstart', { dataTransfer })
-    await wrapper.get('[data-profile="p2"]').trigger('dragover', { dataTransfer })
-    await wrapper.get('[data-profile="p2"]').trigger('drop', { dataTransfer })
-    await wrapper.get('[data-profile="p3"]').trigger('dragend')
+    await wrapper.get('[data-profile="p2"]').trigger('dragstart', { dataTransfer })
+    await wrapper.get('[data-profile="p3"]').trigger('dragover', { dataTransfer })
+    await wrapper.get('[data-profile="p3"]').trigger('drop', { dataTransfer })
+    await wrapper.get('[data-profile="p2"]').trigger('dragend')
     await settle(300)
-    expect(wrapper.findAll('[data-profile]').map((c) => c.attributes('data-profile'))).toEqual(['p3', 'p2', 'p1'])
+    expect(wrapper.findAll('[data-profile]').map((c) => c.attributes('data-profile'))).toEqual(['p1', 'p2', 'p3'])
 
     // 2. Multi-protocol custom node lossless edit + keyboard reorder
     await runWithTimers(
@@ -700,7 +701,7 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     await flushPromises()
     await wrapper.get('[data-tool="diagnostics"]').trigger('click')
     await flushPromises()
-    await wrapper.get('[data-testid="tool-grid"] [data-tool="dns-query"]').trigger('click')
+    await wrapper.get('[data-testid="tool-grid"] [data-tool="dns-query"] button').trigger('click')
     await vi.dynamicImportSettled()
     await settle(80)
 

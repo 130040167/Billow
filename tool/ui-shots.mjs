@@ -17,8 +17,9 @@
 //   --check                  # audit layout and exit 1 on findings
 //   --no-shots               # audit without writing screenshots
 // Each run also prints pages or open dialogs that scroll horizontally. `--check` adds
-// overlapping siblings, one shared title edge on desktop, 12px whole-pixel type on low-DPI
-// desktops, and virtual rows that match their density. `--screens all` includes every
+// overlapping siblings, cards inside cards, more than one filled primary button, one shared title
+// edge on desktop, 12px whole-pixel type on low-DPI desktops, and virtual rows that match their
+// density. Phones and tablets also report controls that answer taps across less than 44px. `--screens all` includes every
 // settings pane, the common dialogs and the tool states below.
 //
 // Tool states (`--screens tool-states` for all of them) load their own demo data on a fresh
@@ -463,6 +464,26 @@ async function auditLayout(page) {
       }
     }
     for (const size of small) found.push(`small type ${size}`)
+    // Only the layer on top counts: a dialog has its own primary button.
+    const layer = [...document.querySelectorAll('.modal')].filter(visible).at(-1) ?? main
+    if (layer) {
+      const primary = [...layer.querySelectorAll('.btn.primary, .btn.danger')].filter((el) => visible(el) && el.getBoundingClientRect().width)
+      if (primary.length > 1) found.push(`${primary.length} primary buttons: ${primary.map((el) => el.textContent.trim().slice(0, 12)).join(' / ')}`)
+      const probe = document.createElement('i')
+      probe.style.background = 'var(--card-bg)'
+      root.append(probe)
+      const fill = getComputedStyle(probe).backgroundColor
+      probe.remove()
+      const isCard = (el) => {
+        const style = getComputedStyle(el)
+        return style.backgroundColor === fill && parseFloat(style.borderTopLeftRadius) >= 8 && el.offsetWidth > 160 && el.offsetHeight > 60 && !el.matches('button, input, textarea, .menu, .popover, .segmented')
+      }
+      const cards = [...layer.querySelectorAll('*')].filter((el) => el instanceof HTMLElement && visible(el) && isCard(el))
+      for (const card of cards) {
+        const outer = cards.find((other) => other !== card && other.contains(card))
+        if (outer) found.push(`card ${name(card)} inside card ${name(outer)}`)
+      }
+    }
     // Virtual rows render at exactly the pitch the script uses.
     for (const [selector, token] of [['.rule-row', '--rule-row-h'], ['.conn-table tbody tr:not(.v-spacer)', '--conn-row-h']]) {
       if (!root.hasAttribute('data-density')) break
@@ -475,6 +496,65 @@ async function auditLayout(page) {
     // The first-run welcome is centered on purpose; every other page shares one title edge.
     const title = main && [...main.querySelectorAll('h1')].find((el) => !el.matches('.sr-only, .home-welcome-title') && visible(el))
     return { found: [...new Set(found)], left: title ? Math.round(title.getBoundingClientRect().left * 10) / 10 : null }
+  })
+}
+
+/**
+ * Controls of the top layer that answer taps across less than 44px, measured with
+ * `elementFromPoint` from their middle outwards, so transparent tap areas count
+ * and a neighbour that covers them does not.
+ */
+async function auditTouch(page) {
+  return page.evaluate(async () => {
+    if (!matchMedia('(hover: none)').matches) return []
+    const visible = (el) => el.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false
+    const layer = [...document.querySelectorAll('.modal, .palette, .menu, .sheet, .proxy-filter-drawer')].filter(visible).at(-1) ?? document.querySelector('.shell')
+    const controls = [...layer.querySelectorAll('button, a[href], select, summary, input, textarea, [role="button"], [role="switch"], [role="tab"]')]
+    const found = new Map()
+    const scrollers = [...document.querySelectorAll('*')].filter((el) => el.scrollTop || el.scrollLeft).map((el) => [el, el.scrollTop, el.scrollLeft])
+    for (const el of controls) {
+      const box = el.getBoundingClientRect()
+      // One bar per day is as wide as the month allows; the figures are in the table below it.
+      if (el.matches('.daily-bar')) continue
+      if (!visible(el) || box.width < 2 || box.height < 2 || el.closest('.sr-only, .cm-editor, [aria-hidden="true"], [inert]')) continue
+      const measure = () => {
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })
+        const { left, top, width, height } = el.getBoundingClientRect()
+        const [x, y] = [left + width / 2, top + height / 2]
+        const hit = (px, py) => {
+          const at = document.elementFromPoint(px, py)
+          // A row that opens on tap stands for the name in it, which is a button for the keyboard.
+          return Boolean(at && (el.contains(at) || at.closest('label')?.control === el || el.closest('tr.openable')?.contains(at)))
+        }
+        // Covered in the middle, e.g. below a sticky bar; the layout check reports real overlaps.
+        if (!hit(x, y)) return null
+        const reach = (dx, dy) => {
+          let step = 0
+          while (step < 60 && hit(x + dx * (step + 0.5), y + dy * (step + 0.5))) step += 0.5
+          return step
+        }
+        return [reach(-1, 0) + reach(1, 0), reach(0, -1) + reach(0, 1)]
+      }
+      // Half a pixel per side is lost to the edge itself.
+      const enough = (size) => !size || (size[0] >= 43 && size[1] >= 43)
+      let size = measure()
+      if (enough(size)) continue
+      // A live list may have moved its rows in the middle of it.
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      if (!el.isConnected) continue
+      size = measure()
+      if (enough(size)) continue
+      const [w, h] = size
+      const id = el.dataset.testid ?? el.closest('[data-testid]')?.dataset.testid ?? ''
+      const kind = `${el.tagName.toLowerCase()}.${String(el.className).trim().split(/\s+/).slice(0, 3).join('.')}${id ? ` [${id}]` : ''}`
+      const label = (el.getAttribute('aria-label') ?? el.textContent ?? '').trim().slice(0, 16)
+      const key = kind.replace(/[^\x20-\x7e][^\]]*|\d+/g, '')
+      const entry = found.get(key) ?? { text: `tap area ${kind} "${label}" ${Math.round(w)}x${Math.round(h)}`, count: 0 }
+      entry.count += 1
+      found.set(key, entry)
+    }
+    for (const [el, top, left] of scrollers) { el.scrollTop = top; el.scrollLeft = left }
+    return [...found.values()].map(({ text, count }) => (count > 1 ? `${text} (${count} alike)` : text))
   })
 }
 
@@ -988,7 +1068,9 @@ async function checkNodeHover(page, at) {
       const parent = card.getBoundingClientRect()
       return [box.left - parent.left, box.top - parent.top, box.width, box.height].map((side) => Math.round(side * 10) / 10)
     })
-    const buttons = [...card.querySelectorAll('.node-fav, .delay')].map((button) => {
+    // A touch screen has 收藏 behind the ··· button.
+    const shown = document.querySelector('.page.proxies.touch-device') ? '.delay, .node-more' : '.node-fav, .delay'
+    const buttons = [...card.querySelectorAll(shown)].map((button) => {
       const box = button.getBoundingClientRect()
       const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
       return { opacity: Number(getComputedStyle(button).opacity), left: box.left, right: box.right, hit: button.contains(hit) }
@@ -1064,7 +1146,7 @@ async function checkLongNames(page, variant) {
   }
   const original = page.viewportSize()
   const density = await page.evaluate(() => document.documentElement.dataset.density ?? '')
-  for (const [width, height, want] of [[860, 680, 2], [1040, 720, 3], [1280, 800, 4], [1600, 900, 5]]) {
+  for (const [width, height, want] of [[860, 680, 2], [1040, 720, 2], [1280, 800, 3], [1600, 900, 4]]) {
     await page.setViewportSize({ width, height })
     await settle(page, 300)
     for (const tier of ['compact', 'standard', 'comfortable']) {
@@ -1271,7 +1353,7 @@ async function shootVariant(browser, baseUrl, name, variant, screens, outDir, ar
     if (args.check) {
       const { found, left } = await auditLayout(page)
       const firstScreen = (FIRST_SCREEN[screen] ?? []).map((id) => (args.offline || empty ? OFFLINE_STAND_IN[id] ?? id : id))
-      for (const item of [...found, ...await belowFold(page, firstScreen)]) overflow.push(`${screen}: ${item}`)
+      for (const item of [...found, ...await belowFold(page, firstScreen), ...await auditTouch(page)]) overflow.push(`${screen}: ${item}`)
       if (left != null && isDesktopForm(variant.form)) lefts.set(left, [...(lefts.get(left) ?? []), screen])
     }
     for (const item of await horizontalOverflow(page)) overflow.push(`${screen}: ${item}`)

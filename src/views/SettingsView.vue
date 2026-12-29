@@ -432,7 +432,7 @@ const CATEGORY_TONES: Record<string, string> = {
           spellcheck="false"
           @keydown="onSearchKey"
         />
-        <span v-if="searching" class="page-toolbar-count" aria-live="polite">{{ results.length }}</span>
+        <span v-if="searching" class="page-header-count" aria-live="polite">{{ results.length }}</span>
         <button
           v-if="query"
           type="button"

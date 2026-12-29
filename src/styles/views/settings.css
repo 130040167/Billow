@@ -147,16 +147,6 @@
   gap: var(--group-gap);
   min-width: 0;
 }
-.settings-note {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  margin-top: -10px;
-  padding: 0 10px;
-  font-size: var(--text-sm);
-  line-height: 1.5;
-  color: var(--text-3);
-}
 .settings-results {
   display: flex;
   flex-direction: column;
@@ -181,7 +171,6 @@
   text-align: left;
   border-top: 1px solid var(--separator);
 }
-.card-head + .setting-row,
 .setting-row:first-child {
   border-top: 0;
   padding-top: 4px;
@@ -539,40 +528,12 @@ button.lan-endpoint:hover,
   opacity: 0.6;
   cursor: wait;
 }
-.port-field-wrap {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 6px;
-  max-width: 100%;
-  min-width: 0;
-}
-.settings-service-status,
 .wifi-ssid-list {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   min-width: 0;
-}
-.sync-status-card,
-.sync-conflict-box,
-.lan-qr-card {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 12px 14px;
-  border-radius: var(--radius-control);
-  border: 0;
-  background: var(--surface-2);
-  min-width: 0;
-}
-/* Warning border strictly preserved on .sync-conflict-box */
-.sync-conflict-box {
-  border: 1px solid transparent;
-  border-color: color-mix(in srgb, var(--fair) 42%, var(--border));
-  background: var(--fair-soft);
-  color: var(--fair-ink);
 }
 
 /* Phone navigation. The shortcuts cover the secondary pages omitted from the dock. */
@@ -730,10 +691,6 @@ button.lan-endpoint:hover,
   height: auto;
   min-height: 36px;
 }
-.settings-phone .save-bar,
-.settings-phone .floating-save-bar {
-  bottom: calc(var(--dock-clearance) + 12px);
-}
 .ios-vpn-actions {
   display: flex;
   flex-wrap: wrap;
@@ -763,17 +720,6 @@ button.lan-endpoint:hover,
   .settings-subhead .back-btn span {
     display: none;
   }
-}
-.compact .port-field-wrap {
-  width: 100%;
-  align-items: stretch;
-}
-.compact .port-field-wrap .inline-field {
-  width: 100%;
-}
-.compact .port-field-wrap .inline-field .input {
-  flex: 1;
-  width: auto;
 }
 
 /* Tailscale Dedicated Workspace (R1, R3, R4) */
@@ -1209,9 +1155,6 @@ button.tail-peer-head:hover .tail-peer-name {
 }
 .tail-logout-body p {
   margin: 0;
-}
-.tail-mt-4 {
-  margin-top: 4px;
 }
 .tail-mt-6 {
   margin-top: 6px;

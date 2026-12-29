@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import EmptyState from '../components/EmptyState.vue'
 import HighlightText from '../components/HighlightText.vue'
 import Icon from '../components/Icon.vue'
-import LargeTitleHeader from '../components/LargeTitleHeader.vue'
+import PageHeader from '../components/PageHeader.vue'
 import type { MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import PageToolbar from '../components/PageToolbar.vue'
@@ -379,7 +379,7 @@ watch(
 <template>
   <!-- ═══════════════════ Android App Access Control (R7) ═══════════════════ -->
   <div class="page apps">
-    <LargeTitleHeader :title="tr('应用访问控制')" />
+    <PageHeader :title="tr('应用访问控制')" />
 
     <div class="apps-controls" :class="{ compact }">
       <section class="apps-mode">

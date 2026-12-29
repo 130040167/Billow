@@ -232,14 +232,17 @@ describe('Exit IP lookup (R40)', () => {
     await vi.dynamicImportSettled()
     await flushPromises()
     expect(exitSpy).not.toHaveBeenCalled()
-    await wrapper.get('[data-testid="tool-exit-ip"]').trigger('click')
+    await wrapper.get('[data-testid="tool-exit-ip"] button').trigger('click')
     await vi.dynamicImportSettled()
     await flushPromises()
-    expect(exitSpy).not.toHaveBeenCalled()
-    await wrapper.get('[data-testid="exit-ip-sheet-refresh"]').trigger('click')
+    // Asking for the tool is the request; the button in it asks again.
     await settle(600)
     expect(exitSpy).toHaveBeenCalledTimes(1)
-    expect(wrapper.get('[data-testid="diagnostics-stage"]').text()).toContain('203.0.113.42')
+    const dialog = () => document.querySelector('.modal')!
+    dialog().querySelector<HTMLElement>('[data-testid="exit-ip-sheet-refresh"]')!.click()
+    await settle(600)
+    expect(exitSpy).toHaveBeenCalledTimes(2)
+    expect(dialog().textContent).toContain('203.0.113.42')
     expect(wrapper.get('[data-testid="tool-exit-ip"]').text()).toContain('203.0.113.42')
 
     // Switching nodes marks it stale without an automatic query, and Home still shows nothing.
@@ -249,7 +252,7 @@ describe('Exit IP lookup (R40)', () => {
     store.go('home')
     await settle(300)
     expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(false)
-    expect(exitSpy).toHaveBeenCalledTimes(1)
+    expect(exitSpy).toHaveBeenCalledTimes(2)
   })
 
   it('puts exit IP and traffic history together under 外观与首页 on desktop', async () => {

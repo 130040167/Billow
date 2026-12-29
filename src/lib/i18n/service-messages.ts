@@ -28,7 +28,6 @@ export default {
   '请确认安装的是当前发行版，再修复后台服务。': 'Check that the correct edition is installed and repair the service.',
   '操作未完成，请刷新状态后重试。': 'Operation incomplete. Refresh the status and retry.',
   '未能读取服务状态，请刷新后重试。': 'Could not read service status. Refresh and retry.',
-  '后台服务已就绪，代理连接状态请查看首页。': 'Service ready. Check Home for proxy connection status.',
   '后台服务未通过校验。': 'Service verification failed.',
   '已复制脱敏诊断': 'Sanitized diagnostics copied',
   '复制脱敏诊断': 'Copy sanitized diagnostics',

@@ -60,7 +60,7 @@
 }
 
 /* ───────────── Filters (also used by the rules and rule set pages) ───────────── */
-.compact :is(.rule-toolbar, .res-toolbar) > .conn-filter-toggle {
+.compact .rule-toolbar > .conn-filter-toggle {
   order: 1;
   flex: none;
   height: var(--search-h);
@@ -369,10 +369,12 @@
 .shell:not(.compact) .conn-table .conn-close:focus-visible {
   opacity: 1;
 }
-.conn-table tr:is(:hover, :focus-within):has(.conn-close) > td:nth-last-child(2) {
+/* No universal or :has() selector in what gives way: a scrolling table adds rows all the time,
+   and each addition would restyle everything such a selector might reach. */
+.conn-table .closable:is(:hover, :focus-within) > td:nth-last-child(2) {
   color: transparent;
 }
-.conn-table tr:is(:hover, :focus-within):has(.conn-close) > td:nth-last-child(2) > * {
+.conn-table .closable:is(:hover, :focus-within) > td:nth-last-child(2) > .conn-speed {
   visibility: hidden;
 }
 
@@ -385,13 +387,17 @@
   .conn-agg-table th.col-action {
     width: 44px;
   }
-  .conn-table tr:has(.conn-close) > td:nth-last-child(2):nth-last-child(2) {
+  /* One more than the tap area: the row below covers the header's hairline. */
+  .conn-table thead th {
+    height: calc(var(--touch-min) + 1px);
+  }
+  .conn-table .closable > td:nth-last-child(2):nth-last-child(2) {
     color: inherit;
   }
-  .conn-table tr:has(.conn-close) > td.muted:nth-last-child(2) {
+  .conn-table .closable > td.muted:nth-last-child(2) {
     color: var(--text-3);
   }
-  .conn-table tr:has(.conn-close) > td:nth-last-child(2):nth-last-child(2) > * {
+  .conn-table .closable > td:nth-last-child(2):nth-last-child(2) > .conn-speed {
     visibility: visible;
   }
 }
@@ -485,10 +491,10 @@
 /* With the duration gone the speed is the last figure, so the close button takes its place instead. */
 @media (hover: hover) {
   @container (max-width: 460px) {
-    .conn-table .table:not(.custom-cols) tr:is(:hover, :focus-within):has(.conn-close) > td:has(+ .col-time) {
+    .conn-table .table:not(.custom-cols) .closable:is(:hover, :focus-within) > .col-speed {
       color: transparent;
     }
-    .conn-table .table:not(.custom-cols) tr:is(:hover, :focus-within):has(.conn-close) > td:has(+ .col-time) > * {
+    .conn-table .table:not(.custom-cols) .closable:is(:hover, :focus-within) > .col-speed > .conn-speed {
       visibility: hidden;
     }
   }
@@ -502,7 +508,7 @@
 /* No figure is left to give way when the user turned the speed off, so the site makes room. */
 @media (hover: hover) {
   @container (max-width: 400px) {
-    .conn-table .table:not(.custom-cols) tr:is(:hover, :focus-within):has(.conn-close):not(:has(> .num:not(.col-time, .col-action))) > td:has(.cell-host) {
+    .conn-table .table:not(.custom-cols) .closable:is(:hover, :focus-within):not(:has(> .num:not(.col-time, .col-action))) > td:has(.cell-host) {
       padding-right: 40px;
     }
   }
@@ -972,8 +978,23 @@
 }
 
 @media (hover: none) {
+  .log-line {
+    min-height: var(--touch-min);
+  }
+  .log-line-actions {
+    gap: 4px;
+    height: 30px;
+  }
   :is(.log-copy, .log-more-btn) {
     opacity: 1;
+  }
+  .shell:not(.compact) button.log-level {
+    position: relative;
+  }
+  .shell:not(.compact) button.log-level::after {
+    content: '';
+    position: absolute;
+    inset: -12px -10px;
   }
 }
 .log-time {
@@ -1014,6 +1035,22 @@ button.log-level:hover {
 .compact .log-time {
   justify-self: start;
   min-height: 24px;
+}
+/* The level filters and the time opens the line: on one line at opposite ends, neither covers the other. */
+.compact .log-line .log-level {
+  position: absolute;
+  top: 8px;
+  right: 14px;
+  min-width: var(--touch-min);
+  min-height: 24px;
+  margin-right: 0;
+  font-size: var(--type-footnote);
+  text-align: right;
+}
+/* Both reach down over the message, not up into the line before. */
+.compact .log-line :is(.log-time, .log-level)::after {
+  inset: -8px 0 auto;
+  transform: none;
 }
 .compact .log-msg {
   font-size: var(--type-footnote);

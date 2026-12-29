@@ -191,6 +191,17 @@ describe('VisualRulesModal redesign (R4)', () => {
       expect([type(), value()]).toEqual([wantedType, wantedValue])
     }
 
+    // Tidying drops the AS prefix; correcting the number that is left keeps the type
+    await setInput('[data-testid="visual-rule-value"]', 'AS13335')
+    await setInput('[data-testid="visual-rule-value"]', '15169')
+    expect([type(), value()]).toEqual(['IP-ASN', '15169'])
+    await setInput('[data-testid="visual-rule-value"]', '')
+    await setInput('[data-testid="visual-rule-value"]', '4134')
+    expect([type(), value()]).toEqual(['IP-ASN', '4134'])
+    // Anything else is judged afresh
+    await setInput('[data-testid="visual-rule-value"]', 'claude.ai')
+    expect([type(), value()]).toEqual(['DOMAIN-SUFFIX', 'claude.ai'])
+
     // The user's own choice stays, whatever is typed next
     await click('[data-testid="visual-rule-type"]')
     await click('[role="option"][data-option-value="DOMAIN-KEYWORD"]')

@@ -551,7 +551,11 @@ describe('NodePickerModal T4 virtualization, keyboard nav, anti-jump & compact h
     expect(source).toMatch(/\.icon-btn\.node-picker-fav\s*\{[^}]*width:\s*28px;[^}]*height:\s*28px;/)
     expect(source).toMatch(/:global\(\.compact \.node-picker \.icon-btn\.node-picker-touch\)\s*\{[^}]*width:\s*var\(--touch-min\);[^}]*height:\s*var\(--touch-min\);/)
     expect(source).toMatch(/@media \(hover: hover\) \{\s*\.node-picker-fav,\s*\.node-picker-node-test\.untested:not\(\.busy\) \{\s*opacity:\s*0;/)
-    expect(source).toMatch(/:global\(\.compact \.node-picker-node-test::after\)\s*\{[^}]*position:\s*absolute;/)
+    // Phones and touch tablets alike.
+    const touch = source.slice(source.indexOf('@media (hover: none), (max-width: 759px) {'))
+    expect(touch).toMatch(/\.icon-btn\.node-picker-fav\s*\{\s*width:\s*var\(--touch-min\);/)
+    expect(touch).toMatch(/\.node-picker-node-test:is\(\*, \.untested\)\s*\{\s*min-width:\s*var\(--touch-min\);/)
+    expect(touch).toMatch(/\.node-picker-node-test::after\s*\{[^}]*position:\s*absolute;/)
   })
 
   it('reaches the fastest node and the Proxies page from the menu, and shows 恢复自动 only for a fixed group', async () => {

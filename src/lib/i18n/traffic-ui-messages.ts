@@ -63,8 +63,6 @@ export default {
   '24 小时流量': 'Traffic by hour',
   '这一天没有小时数据，小时数据只保留最近 7 天': 'No hourly data for this day; hours are kept for the last 7 days only',
   '查看这一天的 24 小时': 'View the 24 hours of this day',
-  '点选某一天，只看当天的汇总与排行': 'Select a day to see only its totals and rankings',
-  '点选某一小时，只看该小时的汇总': 'Select an hour to see only its totals',
   '排行没有小时数据，以下仍为全天': 'Rankings have no hourly data and still cover the whole day',
   '流量洞察未开启': 'Traffic insights are off',
   '开启流量洞察': 'Turn on traffic insights',

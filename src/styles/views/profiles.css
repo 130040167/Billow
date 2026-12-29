@@ -413,6 +413,15 @@
 .custom-quick-chain-btn {
   min-height: var(--control-h-sm);
 }
+@media (hover: none) {
+  .custom-quick-chain-btn {
+    min-height: var(--touch-min);
+  }
+  /* Too small for a finger; the menu of the row edits the node, as on phones. */
+  button.custom-route-trigger {
+    pointer-events: none;
+  }
+}
 button.custom-route-trigger:hover {
   color: var(--accent-ink);
 }

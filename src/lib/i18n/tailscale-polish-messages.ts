@@ -1,5 +1,4 @@
 export default {
-  '代理端口、局域网、DNS 与嗅探': 'Proxy ports, LAN, DNS, and sniffing',
   '设置托管分流': 'Set up managed routing',
   '查看设备': 'View devices',
   '待接入': 'Not in profile',
@@ -19,6 +18,4 @@ export default {
     'This node’s Tailscale status has not been read yet. Refresh to see its sign-in and connection state.',
   '手动配置': 'Manual setup',
   '接入进度': 'Setup progress',
-  '需要先新建一个 Tailscale 节点，托管分流与 MagicDNS 会指向该节点。':
-    'Create a Tailscale node first. Managed routing and MagicDNS route through it.',
 }

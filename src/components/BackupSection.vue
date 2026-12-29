@@ -2902,6 +2902,7 @@ function backupTitle(item: RemoteBackup): string {
   }
   .backup-account-actions .btn,
   .backup-row-actions .btn {
+    min-width: 44px;
     padding-inline: 8px;
   }
   .backup-cloud-head .icon-btn,

@@ -402,10 +402,15 @@ describe('phone layout', () => {
 
     const summary = wrapper.find('[data-testid="connection-summary"]')
     expect(summary.classes()).toContain('sr-only')
-    expect(wrapper.get('[data-testid="connection-tab"]').attributes('aria-describedby')).toBe(summary.attributes('id'))
-    // The count leads the list; beside the search it only appears as matched / total while filtering.
+    // Active or closed is chosen in the filter sheet, which the summary describes.
+    await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+    await flushPromises()
+    expect(body().get('[data-testid="connection-tab"]').attributes('aria-describedby')).toBe(summary.attributes('id'))
+    await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+    await flushPromises()
+    // The count is on the tab; beside the search it only appears as matched / total while filtering.
     const total = storeOf(wrapper).snapshot.value.connection_total
-    expect(wrapper.get('[data-testid="conn-session-count"]').text()).toBe(`${total} 活跃`)
+    expect(wrapper.get('[data-testid="page-tab-connections"] .page-header-tab-count').text()).toBe(String(total))
     expect(wrapper.find('.conn-toolbar .page-toolbar-count').exists()).toBe(false)
     await wrapper.get('[data-testid="connection-search"]').setValue('no-such-host.invalid')
     await flushPromises()
@@ -472,15 +477,15 @@ describe('phone layout', () => {
     expect(retry).toHaveBeenCalledOnce()
   })
 
-  it('shows mobile mode switcher and group jump directly while keeping quick filters inside options', async () => {
+  it('shows mobile mode switcher and group switch directly while keeping quick filters inside options', async () => {
     const { wrapper } = await mountPhone()
     expect(wrapper.find('[data-testid="mobile-open-palette"]').exists()).toBe(false)
     storeOf(wrapper).go('proxies')
     await settle(100)
 
-    // Compact proxies exposes mode switcher and multi-group jump strip directly, while quick filters stay folded in options.
+    // Compact proxies exposes the mode switcher and the group switch directly, while quick filters stay folded in options.
     expect(wrapper.find('[data-testid="proxies-mobile-mode"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="group-switch"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="proxy-quick-filters"]').exists()).toBe(false)
 
     await wrapper.find('[data-testid="toggle-options"]').trigger('click')
@@ -488,7 +493,7 @@ describe('phone layout', () => {
 
     // Options open in the shared bottom sheet teleported to <body>.
     expect(body().find('[role="dialog"] [data-testid="proxy-quick-filters"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="group-switch"]').exists()).toBe(true)
 
     // Selecting a filter and closing the sheet leaves a count and a one-tap clear in the single-row bar.
     await body().get('[data-testid="quick-filter-tag:udp"]').trigger('click')
@@ -540,12 +545,13 @@ describe('phone layout', () => {
 
     // Proxies page rules live in the view's own stylesheet and views/proxies.css.
     const proxiesStyle = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
-    // Touch devices must not keep sticky hover box on .group-toggle
-    expect(proxiesStyle).toMatch(/@media\s*\(hover:\s*hover\)\s*\{\s*\.page\.proxies\s+\.group-toggle:hover/)
+    // Touch devices must not keep a sticky hover tint on the rows of the group list
+    const componentsCss = readFileSync(resolve(process.cwd(), 'src/styles/components.css'), 'utf8')
+    expect(componentsCss).toMatch(/@media\s*\(hover:\s*hover\)\s*\{\s*\.list-row:has\(> button\.list-row-hit:hover/)
     // 选最快 is a menu item with its own label now; no pill styles are left behind
     for (const sheet of [baseCss, proxiesCss, proxiesStyle]) expect(sheet).not.toMatch(/\.group-fastest\b/)
     // Group title line never wraps into uneven 3-line cards, and the tab bar covers the home-indicator safe area
-    expect(proxiesStyle).toMatch(/\.page\.proxies\s+\.group-name\s*\{[^}]*flex-wrap:\s*nowrap;/)
+    expect(proxiesStyle).toMatch(/\n\.group-heading\s*\{[^}]*white-space:\s*nowrap;/)
     expect(baseCss).toMatch(/\.compact\s+\.tabbar\s*\{[^}]*bottom:\s*0;[^}]*padding:[^;]*var\(--safe-bottom\)/)
     // Mobile shell & main container clamp horizontal width so wide filter/group strips never scroll the whole page sideways
     expect(baseCss).toMatch(/\.shell\.compact\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/)
@@ -557,7 +563,6 @@ describe('phone layout', () => {
     expect(proxiesVue).toMatch(/\.proxy-filter-drawer\s*\{[^}]*max-width:\s*100%;/)
     // Filter chips wrap inside the sheet instead of forming one wide strip
     expect(proxiesVue).toMatch(/\.proxy-quick-filters\s*\{[^}]*flex-wrap:\s*wrap;[^}]*min-width:\s*0;/)
-    expect(proxiesVue).toMatch(/\.proxy-group-nav-row\s+\.group-pills\s*\{[^}]*flex:\s*1\s+1\s+0;/)
 
     const { wrapper } = await mountPhone()
     const store = storeOf(wrapper)
@@ -573,16 +578,16 @@ describe('phone layout', () => {
     expect(options.attributes('aria-expanded')).toBe('true')
     expect(body().get('[role="dialog"] [data-testid="proxy-sort"]').findAll('.segment')).toHaveLength(3)
     expect(body().get('[role="dialog"] [data-testid="proxy-view-switch"]').findAll('.segment')).toHaveLength(2)
-    expect(body().get('[role="dialog"] [data-testid="toggle-all"]').attributes('aria-label')).toBeTruthy()
+    expect(body().get('[role="dialog"] [data-testid="toggle-show-auto-groups"]').attributes('aria-label')).toBeTruthy()
     await body().get('[data-testid="close-proxy-filters"]').trigger('click')
     await flushPromises()
     expect(options.attributes('aria-expanded')).toBe('false')
-    // Locating the current node stays one tap away, next to the search.
-    expect(toolbar.get('[data-testid="locate-active-node"]').attributes('aria-label')).toBeTruthy()
+    // Locating the current node stays one tap away, next to the group's name.
+    expect(wrapper.get('.group-head [data-testid="locate-active-node"]').attributes('aria-label')).toBeTruthy()
     const head = wrapper.get('[data-group-card="节点选择"] .group-head')
     const buttons = head.findAll('button')
-    // Toggle, test, and the group menu that also holds pin to Home (R3).
-    expect(buttons).toHaveLength(3)
+    // Switch group, locate, test, and the group menu that also holds pin to Home (R3).
+    expect(buttons).toHaveLength(4)
     for (const button of buttons) expect(button.findAll('button')).toHaveLength(0)
     const groupItem = async (id: string) => {
       await wrapper.get('[data-testid="group-more-节点选择"]').trigger('click')
@@ -596,8 +601,8 @@ describe('phone layout', () => {
     expect((await groupItem('proxies-pin-group-节点选择')).text()).toBe('在首页置顶')
     await closeMenu()
     // Only icons set in the config are shown.
-    expect(head.find('.group-toggle .group-icon').exists()).toBe(false)
-    expect(head.find('.group-toggle .group-name strong').exists()).toBe(true)
+    expect(head.find('.group-switch .group-icon').exists()).toBe(false)
+    expect(head.get('.group-switch .group-heading').text()).toBe('节点选择')
     store.go('home')
     await flushPromises()
     await connect(wrapper)
@@ -620,24 +625,16 @@ describe('phone layout', () => {
     expect(body().find('[data-testid="hide-failed-nodes"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="active-filter-count"]').exists()).toBe(false)
 
-    // 选最快 names the latency it would switch to, on expanded and on collapsed cards alike
+    // 选最快 names the latency it would switch to
     expect(wrapper.find('[data-testid="pick-fastest-节点选择"]').exists()).toBe(false)
     const fastest = await groupItem('pick-fastest-节点选择')
     expect(fastest.get('.menu-label').text()).toBe('选最快')
     expect(fastest.get('.menu-badge').text()).toBe('45 ms')
-    await closeMenu()
-    await wrapper.get('[data-testid="group-toggle-节点选择"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.get('[data-testid="group-toggle-节点选择"]').attributes('aria-expanded')).toBe('false')
-    expect((await groupItem('pick-fastest-节点选择')).attributes('aria-disabled')).toBeUndefined()
-    await closeMenu()
-    await wrapper.get('[data-testid="group-toggle-节点选择"]').trigger('click')
-    await flushPromises()
+    expect(fastest.attributes('aria-disabled')).toBeUndefined()
 
-    // Mobile health counter omits verbose "可用 " prefix ("2/3") and excludes non-group/info entries
-    const health = wrapper.find('[data-group-card="节点选择"] .group-health')
-    expect(health.exists()).toBe(true)
-    expect(health.text()).not.toContain('可用')
+    // The menu of the group also counts what works, without group and info entries
+    expect(body().get('[role="dialog"], [role="menu"]').text()).toMatch(/2\s*\/\s*3/)
+    await closeMenu()
 
     // Opening options reveals hide-failed chip; toggling it on and closing options leaves a count and a clear button
     await wrapper.find('[data-testid="toggle-options"]').trigger('click')
@@ -1053,7 +1050,7 @@ describe('phone layout', () => {
     await flushPromises()
 
     // Mobile tool grid opens DNS query dialog while keeping [data-toast-layer] non-inert.
-    await wrapper.get('[data-testid="tool-grid"] [data-tool="dns-query"]').trigger('click')
+    await wrapper.get('[data-testid="tool-grid"] [data-tool="dns-query"] button').trigger('click')
     await vi.dynamicImportSettled()
     await flushPromises()
     expect(body().find('[data-testid="dns-query-form"]').exists()).toBe(true)

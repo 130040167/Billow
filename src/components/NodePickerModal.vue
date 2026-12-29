@@ -1583,10 +1583,19 @@ function onSearchKeydown(event: KeyboardEvent) {
   min-height: 30px;
 }
 
-:global(.compact .node-picker-node-test::after) {
-  content: '';
-  position: absolute;
-  inset: -7px -2px;
+@media (hover: none), (max-width: 759px) {
+  .icon-btn.node-picker-fav {
+    width: var(--touch-min);
+  }
+  .node-picker-node-test:is(*, .untested) {
+    min-width: var(--touch-min);
+    min-height: 30px;
+  }
+  .node-picker-node-test::after {
+    content: '';
+    position: absolute;
+    inset: -7px 0;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

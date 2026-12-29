@@ -12,13 +12,10 @@
 }
 
 /* Tool page controls */
-.shell:not(.compact) :is(.conn-toolbar, .log-toolbar, .rule-toolbar, .res-toolbar) > .btn {
+.shell:not(.compact) :is(.conn-toolbar, .log-toolbar, .rule-toolbar) > .btn {
   flex: none;
 }
-.shell:not(.compact) :is(.conn-toolbar, .log-toolbar:has(> .log-level-filter), .res-toolbar:has(> .res-filter)) > .large-title-header {
-  margin-right: var(--space-2);
-}
-.shell:not(.compact) :is(.log-level-filter, .res-filter) {
+.shell:not(.compact) .log-level-filter {
   flex: none;
   margin-right: auto;
 }
@@ -35,19 +32,18 @@
     min-width: var(--control-h);
     padding-inline: 8px;
   }
-  .shell:not(.compact) :is(.conn-toolbar, .log-toolbar) .mobile-back-pause span,
-  .shell:not(.compact) .conn-toolbar .filter-toggle-label {
+  .shell:not(.compact) :is(.conn-toolbar, .log-toolbar) .mobile-back-pause span {
     display: none;
   }
 }
 
 @container main (max-width: 710px) {
-  .shell:not(.compact) :is(.conn-toolbar, .log-toolbar, .res-toolbar) .segment {
+  .shell:not(.compact) :is(.conn-toolbar, .log-toolbar) .segment {
     font-size: var(--text-xs);
     padding-inline: 7px;
   }
   /* Outranks the shared 150px minimum in base.css, so the menu stays on the same row. */
-  .shell:not(.compact) .page-toolbar:is(.conn-toolbar, .log-toolbar, .res-toolbar) > .search {
+  .shell:not(.compact) .page-toolbar:is(.conn-toolbar, .log-toolbar) > .search {
     min-width: 120px;
     flex-basis: 120px;
   }
@@ -55,11 +51,11 @@
 
 /* English labels are longer, so they tighten earlier to stay on one row. */
 @container main (max-width: 850px) {
-  :lang(en) .shell:not(.compact) :is(.log-toolbar, .res-toolbar) .segment {
+  :lang(en) .shell:not(.compact) .log-toolbar .segment {
     font-size: var(--text-xs);
     padding-inline: 7px;
   }
-  :lang(en) .shell:not(.compact) .page-toolbar:is(.log-toolbar, .res-toolbar) > .search {
+  :lang(en) .shell:not(.compact) .page-toolbar.log-toolbar > .search {
     min-width: 100px;
     flex-basis: 100px;
   }
@@ -67,61 +63,41 @@
 
 /* Too narrow for one row: the filter moves below, never the menu alone. English labels need more room. */
 @container main (max-width: 670px) {
-  .shell:not(.compact) :is(.log-toolbar:has(> .log-level-filter), .res-toolbar:has(> .res-filter)) {
-    & > .large-title-header {
-      margin-right: auto;
-    }
+  .shell:not(.compact) :is(.log-toolbar:has(> .log-level-filter)) {
     &::after {
       content: '';
       order: 1;
       flex: 0 0 100%;
       margin-top: -8px;
     }
-    & > :is(.log-level-filter, .res-filter) {
+    & > .log-level-filter {
       order: 2;
     }
   }
 }
 
 @container main (max-width: 730px) {
-  :lang(en) .shell:not(.compact) :is(.log-toolbar:has(> .log-level-filter), .res-toolbar:has(> .res-filter)) {
-    & > .large-title-header {
-      margin-right: auto;
-    }
+  :lang(en) .shell:not(.compact) :is(.log-toolbar:has(> .log-level-filter)) {
     &::after {
       content: '';
       order: 1;
       flex: 0 0 100%;
       margin-top: -8px;
     }
-    & > :is(.log-level-filter, .res-filter) {
+    & > .log-level-filter {
       order: 2;
     }
   }
 }
-.compact :is(.conn-toolbar, .rule-toolbar, .log-toolbar, .res-toolbar) > .search {
+.compact :is(.conn-toolbar, .rule-toolbar, .log-toolbar) > .search {
   order: 0;
   flex: 1 1 0;
   min-width: 0;
 }
-.compact :is(.log-level-filter, .res-filter) {
+.compact .log-level-filter {
   order: 3;
   flex: 1 1 100%;
   width: 100%;
-}
-.res-toolbar .has-issues .segment[data-value='failed'] {
-  color: var(--fair-ink);
-}
-.compact .back-bar-actions .res-bar-btn {
-  min-width: var(--touch-min);
-  justify-content: center;
-}
-.compact .res-toolbar .segmented.block {
-  grid-auto-columns: minmax(max-content, 1fr);
-}
-.compact .res-toolbar .segmented.block .segment {
-  padding-inline: 3px;
-  min-height: 36px;
 }
 .page > .table-card,
 .conn-list-scroll,

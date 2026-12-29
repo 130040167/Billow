@@ -134,14 +134,14 @@ describe('Core workflow polish (R1–R2)', () => {
       expect(body().find('[data-testid="home-node-picker"]').exists()).toBe(false)
 
       // Open from a group-row card and navigate to proxies from ···
-      await wrapper.find('[data-testid="groups-card"] [data-group="流媒体"]').trigger('click')
+      await wrapper.find('[data-testid="groups-card"] [data-group="流媒体"] .list-row-hit').trigger('click')
       await flushPromises()
       expect(body().find('[data-testid="home-node-picker"]').attributes('data-group')).toBe('流媒体')
       await (await menuItem('node-picker-more', 'node-picker-open-proxies')).trigger('click')
       await flushPromises()
       expect(body().find('[data-testid="home-node-picker"]').exists()).toBe(false)
       expect(wrapper.find('.main').attributes('data-page')).toBe('proxies')
-      expect(wrapper.find('[data-group-card="流媒体"]').classes()).toContain('open')
+      expect(wrapper.find('[data-group-card="流媒体"]').exists()).toBe(true)
     })
 
     it('clears search on Escape before closing and picks the sole matching node on Enter', async () => {
@@ -226,7 +226,7 @@ describe('Core workflow polish (R1–R2)', () => {
       const unfixSpy = vi.spyOn(backend, 'unfixGroup')
 
       // Pin a node in 自动选择
-      await wrapper.find('[data-testid="groups-card"] [data-group="自动选择"]').trigger('click')
+      await wrapper.find('[data-testid="groups-card"] [data-group="自动选择"] .list-row-hit').trigger('click')
       await flushPromises()
       await body().find('[data-testid="picker-node-日本 01"]').trigger('click')
       await settle(400)
@@ -237,7 +237,7 @@ describe('Core workflow polish (R1–R2)', () => {
       const selectSpy = vi.spyOn(backend, 'selectNode')
       await wrapper.find('[data-testid="power"]').trigger('click')
       await settle(1200)
-      await wrapper.find('[data-testid="groups-card"] [data-group="自动选择"]').trigger('click')
+      await wrapper.find('[data-testid="groups-card"] [data-group="自动选择"] .list-row-hit').trigger('click')
       await flushPromises()
       expect(body().find('[data-testid="node-picker-test"]').attributes('disabled')).toBeUndefined()
       expect(body().find('[data-testid="node-picker-test"]').attributes('title')).toContain('测试该组延迟')
@@ -255,7 +255,7 @@ describe('Core workflow polish (R1–R2)', () => {
       await body().find('.modal-head .icon-btn').trigger('click')
       await flushPromises()
       await connect(wrapper)
-      await wrapper.find('[data-testid="groups-card"] [data-group="自动选择"]').trigger('click')
+      await wrapper.find('[data-testid="groups-card"] [data-group="自动选择"] .list-row-hit').trigger('click')
       await flushPromises()
       expect(body().find('[data-testid="node-picker-unfix"]').attributes('disabled')).toBeUndefined()
       await body().find('[data-testid="node-picker-unfix"]').trigger('click')
@@ -383,7 +383,7 @@ describe('Core workflow polish (R1–R2)', () => {
       await connect(wrapper)
       void storeOf(wrapper).selectNode('自动选择', '德国 02')
       await settle(800)
-      await wrapper.find('[data-testid="groups-card"] [data-group="自动选择"]').trigger('click')
+      await wrapper.find('[data-testid="groups-card"] [data-group="自动选择"] .list-row-hit').trigger('click')
       await flushPromises()
 
       const pinned = body().get('[data-picker-node][aria-current="true"]')
@@ -400,8 +400,11 @@ describe('Core workflow polish (R1–R2)', () => {
       await settle(100)
       // The strategy and what the pin overrides are spelled out on the proxies page.
       const card = wrapper.get('[data-group-card="自动选择"]')
-      expect(card.get('[data-testid="group-kind"]').text()).toContain('url-test')
-      expect(card.get('[data-testid="group-strategy"]').text()).toContain('当前已固定为 德国 02')
+      expect(card.get('[data-testid="group-fixed-自动选择"]').text()).toContain('已固定使用 德国 02')
+      expect(card.get('[data-testid="group-strategy"]').text()).toBeTruthy()
+      await card.get('[data-testid="group-more-自动选择"]').trigger('click')
+      await flushPromises()
+      expect(body().get('[data-menu-info="status"]').text()).toContain('url-test')
     })
 
     it('scrolls the active node into view on open without moving focus on touch screens', async () => {
@@ -474,7 +477,7 @@ describe('Core workflow polish (R1–R2)', () => {
         ),
       }
       await flushPromises()
-      expect(wrapper.find('[data-testid="profile-card"]').text()).toContain('本地配置解析失败')
+      expect(wrapper.get('[data-testid="home-profile-failure"]').text()).toContain('本地配置解析失败')
       expect(wrapper.find('[data-testid="home-profile-retry"]').exists()).toBe(false)
     })
 
@@ -576,7 +579,6 @@ describe('Core workflow polish (R3–R4)', () => {
       await menu().find('[data-menu-item="open-auto"]').trigger('click')
       await settle(200)
       expect(wrapper.find('[data-group-card="自动选择"]').exists()).toBe(true)
-      expect(wrapper.find('[data-group-card="自动选择"]').classes()).toContain('open')
 
       // Disconnect -> auto-group pin disabled with 未连接; latency test stays available offline
       void storeOf(wrapper).disconnect()
@@ -591,6 +593,8 @@ describe('Core workflow polish (R3–R4)', () => {
 
       // English localization in ContextMenu
       locale.value = 'en'
+      await flushPromises()
+      await wrapper.get('[data-testid="jump-group-节点选择"]').trigger('click')
       await flushPromises()
       await wrapper.find('[data-group-card="节点选择"] [data-node="美国 01"]').trigger('contextmenu')
       await flushPromises()
@@ -675,17 +679,16 @@ describe('Core workflow polish (R3–R4)', () => {
       store.snapshot.value = makeSnapshotWithFailures(true)
       await flushPromises()
       expect(hideChip().attributes('aria-pressed')).toBe('true')
-      expect(wrapper.find('[data-group-card="流媒体"]').exists()).toBe(true)
-      await wrapper.find('[data-testid="group-toggle-流媒体"]').trigger('click')
+      await wrapper.get('[data-testid="jump-group-流媒体"]').trigger('click')
       await flushPromises()
-      expect(wrapper.find('[data-group-card="流媒体"] [data-testid="group-hidden-failed"]').exists()).toBe(true)
-      expect(wrapper.find('[data-group-card="流媒体"] [data-testid="show-failed-nodes"]').exists()).toBe(true)
+      expect(wrapper.find('[data-group-card="流媒体"]').exists()).toBe(true)
+      expect(wrapper.get('[data-testid="no-match"]').text()).toContain('个节点均已超时')
 
       // One-click recovery inside the group disables hideFailed and restores nodes
-      await wrapper.find('[data-group-card="流媒体"] [data-testid="show-failed-nodes"]').trigger('click')
+      await wrapper.get('[data-testid="show-failed-nodes-empty"]').trigger('click')
       await flushPromises()
       expect(hideChip().attributes('aria-pressed')).toBe('false')
-      expect(wrapper.find('[data-group-card="流媒体"] [data-testid="group-hidden-failed"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="no-match"]').exists()).toBe(false)
       expect(wrapper.findAll('[data-group-card="流媒体"] .node').length).toBeGreaterThan(0)
 
       // Turn back on, switch away and come back -> restored from localStorage
@@ -707,7 +710,7 @@ describe('Core workflow polish (R3–R4)', () => {
       expect(localStorage.getItem('billow:proxy-hide-failed')).toBe('false')
     })
 
-    it('reflects active single-group latency test state on group-pills', async () => {
+    it('reflects active single-group latency test state in the group list', async () => {
       const { wrapper, backend } = await mountApp()
       await connect(wrapper)
       await openPage(wrapper, 'proxies')
@@ -720,18 +723,16 @@ describe('Core workflow polish (R3–R4)', () => {
 
       const pill = () => wrapper.find('[data-testid="jump-group-节点选择"]')
       expect(pill().exists()).toBe(true)
-      expect(pill().classes()).not.toContain('testing')
+      expect(pill().find('.spinner').exists()).toBe(false)
 
       void storeOf(wrapper).testGroup('节点选择')
       await flushPromises()
-      expect(pill().classes()).toContain('testing')
-      expect(pill().attributes('aria-busy')).toBe('true')
-      expect(pill().find('.group-pill-dot').exists()).toBe(false)
+      expect(pill().find('.spinner').exists()).toBe(true)
+      expect(pill().get('.spinner').attributes('aria-label')).toBeTruthy()
 
       gate.resolve(storeOf(wrapper).snapshot.value)
       await settle(200)
-      expect(pill().classes()).not.toContain('testing')
-      expect(pill().find('.group-pill-dot').exists()).toBe(false)
+      expect(pill().find('.spinner').exists()).toBe(false)
     })
   })
 
@@ -797,29 +798,26 @@ describe('Core workflow polish (R3–R4)', () => {
       const enableSpy = vi.spyOn(backend, 'enable')
       await openPage(wrapper, 'profiles')
 
+      // The row is a real button, so Enter and Space come with it; its actions are siblings, never inside it.
       const p2Card = wrapper.find('[data-profile="p2"]')
-      expect(p2Card.attributes('tabindex')).toBe('0')
-
-      // Pressing Enter on a nested button does NOT trigger card activation
-      const p2Refresh = p2Card.find('button[title="更新订阅"]')
-      expect(p2Refresh.exists()).toBe(true)
+      const row = (id: string) => wrapper.get(`[data-profile="${id}"] .list-row-hit`)
+      expect(row('p2').element.tagName).toBe('BUTTON')
+      expect((row('p2').element as HTMLButtonElement).tabIndex).toBe(0)
+      const p2Refresh = p2Card.get('button[title="更新订阅"]')
+      expect(row('p2').element.contains(p2Refresh.element)).toBe(false)
       await p2Refresh.trigger('keydown', { key: 'Enter' })
       await flushPromises()
       expect(enableSpy).not.toHaveBeenCalled()
 
-      // Pressing Enter on the card itself activates p2
-      await p2Card.trigger('keydown', { key: 'Enter' })
+      await row('p2').trigger('click')
       await settle(700)
       expect(enableSpy).toHaveBeenCalledWith('p2')
-
-      // Pressing Space on p1 activates p1
-      const p1Card = wrapper.find('[data-profile="p1"]')
-      await p1Card.trigger('keydown', { key: ' ' })
+      await row('p1').trigger('click')
       await settle(700)
       expect(enableSpy).toHaveBeenCalledWith('p1')
 
       // Desktop right-click opens unified ContextMenu reusing menuItems
-      await p2Card.trigger('contextmenu')
+      await wrapper.get('[data-profile="p2"] .list-row').trigger('contextmenu')
       await flushPromises()
       const menu = () => body().find('[data-testid="context-menu"]')
       expect(menu().exists()).toBe(true)
@@ -860,7 +858,7 @@ describe('Core workflow polish (R3–R4)', () => {
       const matchedByHost = wrapper.findAll('[data-profile]')
       expect(matchedByHost.length).toBeGreaterThanOrEqual(1)
       expect(matchedByHost.length).toBeLessThan(totalBefore)
-      expect(wrapper.find('[data-testid="profile-match-count"]').exists()).toBe(true)
+      expect(wrapper.get('.page-header-count').text()).toMatch(/\d/)
 
       // No match shows EmptyState with clear button
       await search.setValue('no-such-profile-xyz')
@@ -1342,14 +1340,14 @@ describe('T3: Home takeover, profile sheet search/refresh, group pinning & NodeP
 
     // Traffic stats entry stays hidden on Home while traffic_history is off (disconnected and connected).
     expect(store.app.value?.traffic_history).toBe(false)
-    expect(wrapper.find('[data-testid="open-traffic-stats"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="home-traffic-stats"]').exists()).toBe(false)
     await connect(wrapper)
-    expect(wrapper.find('[data-testid="open-traffic-stats"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="home-traffic-stats"]').exists()).toBe(false)
 
     // Turning traffic_history on reveals exactly one traffic stats entry on Home (no duplicate).
     await store.setTrafficRecording(true)
     await flushPromises()
-    expect(wrapper.findAll('[data-testid="open-traffic-stats"]')).toHaveLength(1)
+    expect(wrapper.findAll('[data-testid="home-traffic-stats"]')).toHaveLength(1)
 
     // Proxies page: in-flight node test exposes cancel button without blocking interaction,
     // and timed-out nodes expose retest-failed calling backend.testFailedNodes().

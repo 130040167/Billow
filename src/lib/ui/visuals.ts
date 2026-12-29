@@ -171,15 +171,4 @@ export function hostVisual(host: string): HostVisual {
   return visual
 }
 
-/** Colour family of a rule type: what it looks at. */
-export function ruleTone(kind: string): Tone {
-  const key = kind.toUpperCase()
-  if (key.startsWith('RULE-SET') || key.startsWith('SUB-RULE')) return 'violet'
-  if (key.startsWith('DOMAIN') || key === 'GEOSITE') return 'accent'
-  if (/IP|ASN/.test(key)) return 'cyan'
-  if (/PROCESS|UID/.test(key)) return 'amber'
-  if (/^(AND|OR|NOT)$/.test(key)) return 'pink'
-  return 'neutral'
-}
-
 export interface LatencySpread { good: number; fair: number; poor: number; failed: number; untested: number }

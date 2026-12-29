@@ -43,8 +43,8 @@ const active = computed(() => store.tabs.activity)
       <template #tools><div ref="toolbarHost" class="activity-tools" /></template>
     </PageHeader>
     <div id="activity-panel" class="tab-panel" role="tabpanel" :aria-labelledby="`activity-panel-tab-${active}`">
-      <ConnectionsView v-if="active === 'connections'" embedded :compact="compact" />
-      <LogsView v-else-if="active === 'logs'" embedded :compact="compact" />
+      <ConnectionsView v-if="active === 'connections'" :compact="compact" />
+      <LogsView v-else-if="active === 'logs'" :compact="compact" />
       <TrafficStatsDialog v-else :key="store.trafficStatsRequest.value" />
     </div>
   </div>

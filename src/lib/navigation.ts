@@ -127,12 +127,13 @@ export function inReturnTarget(target: ReturnTarget, place: Place): boolean {
 
 /**
  * The value written to the backend, which accepts only the page names it has
- * always known. Places it has no name for are written as Home: the exact place is
- * kept locally, and the tray never asks for Home, so its requests stay unambiguous.
+ * always known. Places it has no name for, and the custom rules, which would read
+ * the same as the tray asking for the rules, are written as Home: the exact place
+ * is kept locally, and the tray never asks for Home, so its requests stay unambiguous.
  */
 export function entryOf(place: Place): string {
   if (place.page === 'activity') return place.tab === 'traffic' ? 'home' : (place.tab ?? 'connections')
-  if (place.page === 'rules') return place.tab === 'sets' ? 'resources' : 'rules'
+  if (place.page === 'rules') return place.tab === 'sets' ? 'resources' : place.tab === 'custom' ? 'home' : 'rules'
   if (place.page === 'diagnostics') return 'home'
   return place.page
 }

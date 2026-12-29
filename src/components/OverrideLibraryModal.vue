@@ -1729,6 +1729,14 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   cursor: pointer;
 }
 
+/* It clips what hangs over it, so the taller tap area is padding. */
+@media (hover: none) {
+  .shell:not(.compact) .ov-card-name {
+    margin-block: -19px -5px;
+    padding-block: 19px 5px;
+  }
+}
+
 .ov-card-name:hover {
   color: var(--accent-ink);
 }

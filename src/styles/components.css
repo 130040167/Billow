@@ -113,6 +113,7 @@
 }
 .compact .page-header-actions {
   grid-area: 1 / 2;
+  gap: 2px;
   max-width: 62vw;
 }
 .compact .page-header-tabs,
@@ -123,10 +124,18 @@
   flex: 1 1 0;
   max-width: none;
 }
-.compact .page-header-tab {
-  min-width: var(--touch-min);
-  min-height: var(--touch-min);
-  justify-content: center;
+.compact .page-header-actions .btn {
+  min-height: 36px;
+}
+@media (hover: none), (max-width: 759px) {
+  .page-header-tabs .scroll-tabs-strip {
+    gap: 8px;
+  }
+  .page-header-tab {
+    min-width: var(--touch-min);
+    min-height: var(--touch-min);
+    justify-content: center;
+  }
 }
 
 /* ───────────── GroupedList.vue ───────────── */
@@ -208,8 +217,11 @@ button.list-row-hit::after {
   position: absolute;
   inset: 0;
 }
-.list-row:has(> button.list-row-hit:hover:not(:disabled)) {
-  background: var(--hover);
+/* A tapped row must not stay tinted on touch screens. */
+@media (hover: hover) {
+  .list-row:has(> button.list-row-hit:hover:not(:disabled)) {
+    background: var(--hover);
+  }
 }
 .list-row:has(> button.list-row-hit:active:not(:disabled)) {
   background: color-mix(in srgb, var(--text) 8%, transparent);
@@ -297,6 +309,11 @@ button.list-row-hit::after {
 }
 .list-row-reveal {
   display: contents;
+}
+@media (hover: none) {
+  .shell:not(.compact) .list-row-actions {
+    gap: 6px;
+  }
 }
 /* Hidden until the pointer or the keyboard reaches the row. Touch screens have no hover, so they always show. */
 @media not all and (hover: none) {

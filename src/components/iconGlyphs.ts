@@ -73,8 +73,6 @@ const glyphs: Record<string, Glyph> = {
   'chevron-down': lines('m5.5 9 6.5 6.5L18.5 9'),
   'chevron-right': lines('m9 5.5 6.5 6.5L9 18.5'),
   'chevron-left': lines('m15 5.5-6.5 6.5 6.5 6.5'),
-  'expand-all': lines('m6.5 15 5.5 5.5 5.5-5.5M6.5 9 12 3.5 17.5 9'),
-  'collapse-all': lines('m6.5 20 5.5-5.5 5.5 5.5M6.5 4 12 9.5 17.5 4'),
   more: lines(dot(5) + dot(12) + dot(19)),
   trash: face('M5 6h14l-.9 13a2 2 0 0 1-2 2H7.9a2 2 0 0 1-2-2Z', 'M3 6h18M9 6V3h6v3m-5.5 4v7m5-7v7'),
   edit: face('M15.8 4a3 3 0 0 1 4.2 4.2L8.5 19.7 3 21l1.3-5.5Z', 'm13.5 6.3 4.2 4.2M13 20h8'),
@@ -86,12 +84,10 @@ const glyphs: Record<string, Glyph> = {
   upload: lines(tray, 'M12 15V3M7 8l5-5 5 5'),
   external: lines('M19 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5', 'M14 3h7v7m0-7L10 14'),
   'log-out': lines('M10 21H6a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3h4', 'M16 7l5 5-5 5m5-5H9'),
-  'bar-chart': lines('M5 20v-7m7 7V4m7 16V9'),
   sort: lines('M3 5h13M3 11h9M3 17h5', 'M17 10v10m-4-4 4 4 4-4'),
   filter: face('M3 4.5h18l-7 8.2v7.8l-4-2.3v-5.5Z'),
   list: lines('M9 5.5h12m-12 6.5h12m-12 6.5h12', 'M3 5.5h1M3 12h1m-1 6.5h1'),
   grid: face(tiles + box(14, 14, 6.5, 6.5, 1.5)),
-  'grid-dense': face('M3 3h4v4H3ZM10 3h4v4h-4ZM17 3h4v4h-4ZM3 10h4v4H3Zm7 0h4v4h-4Zm7 0h4v4h-4ZM3 17h4v4H3Zm7 0h4v4h-4Zm7 0h4v4h-4Z'),
 
   // Devices, status and strategy symbols
   monitor: face(box(3, 4, 18, 13, 2.5), 'M8 21h8m-4 0v-4'),

@@ -135,37 +135,6 @@ async function goBack() {
 }
 
 /** Pretend the sticky proxy toolbar is `height` tall so scroll offsets can be asserted. */
-function stubToolbarHeight(height: number) {
-  const proto = HTMLElement.prototype as unknown as { getBoundingClientRect: () => DOMRect }
-  const original = proto.getBoundingClientRect
-  proto.getBoundingClientRect = function (this: HTMLElement) {
-    const rect = original.call(this)
-    if (this.classList?.contains('proxies-toolbar')) {
-      return { ...rect, height, bottom: rect.top + height } as DOMRect
-    }
-    return rect
-  }
-  return () => {
-    proto.getBoundingClientRect = original
-  }
-}
-
-/** Record which group cards ask to be scrolled into view. */
-function recordScrollTargets() {
-  const proto = Element.prototype as unknown as { scrollIntoView?: (options?: ScrollIntoViewOptions) => void }
-  const original = proto.scrollIntoView
-  const targets: string[] = []
-  proto.scrollIntoView = function (this: Element) {
-    targets.push(this.getAttribute('data-group-card') ?? '')
-  }
-  return {
-    targets,
-    restore() {
-      proto.scrollIntoView = original
-    },
-  }
-}
-
 afterEach(() => {
   while (mounted.length) {
     try {
@@ -405,7 +374,7 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="mode-segmented"] [data-value="global"]').attributes('aria-checked')).toBe('true')
   })
 
-  it('lists profiles in user order and switches active profile on click', async () => {
+  it('lists the current profile first, the rest in user order, and switches on click', async () => {
     const { wrapper } = await mountApp()
     await wrapper.find('.sidebar [data-page="profiles"]').trigger('click')
     await flushPromises()
@@ -415,7 +384,7 @@ describe('App', () => {
     await cards[1].trigger('click')
     await settle(800)
     expect(wrapper.find('[data-profile="p2"]').classes()).toContain('current')
-    expect(wrapper.findAll('[data-profile]').map((c) => c.attributes('data-profile'))).toEqual(['p1', 'p2', 'p3'])
+    expect(wrapper.findAll('[data-profile]').map((c) => c.attributes('data-profile'))).toEqual(['p2', 'p1', 'p3'])
   })
 
   async function openProfiles(wrapper: Awaited<ReturnType<typeof mountApp>>['wrapper']) {
@@ -872,15 +841,12 @@ describe('App', () => {
     await wrapper.find('.tabbar [data-page="settings"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="settings-tabs"]').exists()).toBe(false)
-    // Eight categories (About independent per R7, Tailscale off by default).
-    expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(8)
+    // Tailscale is off by default, so its category is not listed.
+    expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(10)
     expect(wrapper.find('[data-testid="open-network"]').text()).toContain('端口 7890')
     await wrapper.find('[data-testid="open-network"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('.settings-subhead h1').text()).toBe('网络与 DNS')
-    await wrapper.find('[data-testid="subtab-dns"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="dns-settings"]').exists()).toBe(true)
+    expect(wrapper.find('.settings-subhead h1').text()).toBe('网络')
     expect(wrapper.find('[data-testid="open-network"]').exists()).toBe(false)
     await wrapper.find('[data-testid="settings-back"]').trigger('click')
     await flushPromises()
@@ -906,9 +872,7 @@ describe('App', () => {
     const { wrapper } = await mountApp()
     await wrapper.find('.sidebar [data-page="settings"]').trigger('click')
     await flushPromises()
-    await wrapper.find('[data-testid="settings-tabs"] [data-value="network"]').trigger('click')
-    await flushPromises()
-    await wrapper.find('[data-testid="subtab-dns"]').trigger('click')
+    await wrapper.find('[data-testid="settings-tabs"] [data-value="dns"]').trigger('click')
     await flushPromises()
     const toggle = wrapper.find('[data-testid="dns-override"]')
     expect(toggle.attributes('aria-checked')).toBe('false')
@@ -1277,9 +1241,8 @@ describe('App', () => {
     const { wrapper } = await mountApp()
     const power = wrapper.find('[data-testid="power"]')
     expect(power.element.tagName).toBe('BUTTON')
-    expect(power.find('.connect-glyph .icon').exists()).toBe(true)
     expect(power.text()).toBe('连接')
-    // The glyph and the label live in the same button; no second connect entry exists.
+    // No second connect entry exists.
     const duplicate = wrapper
       .findAll('.home button')
       .filter((button) => button.element !== power.element && ['连接', '断开'].includes(button.text().trim()))
@@ -1292,7 +1255,7 @@ describe('App', () => {
 
     wrapper.unmount()
     const welcome = await mountApp({ profiles: false }, 390)
-    expect(welcome.wrapper.find('[data-testid="power"]').text()).toBe('添加配置')
+    expect(welcome.wrapper.find('[data-testid="power"]').text()).toBe('粘贴链接')
   })
 
   it('reports Android VPN state in the hero instead of a second, disabled switch', async () => {
@@ -1330,7 +1293,7 @@ describe('App', () => {
     const { wrapper } = await mountApp({ profiles: false }, 390)
     expect(wrapper.find('[data-testid="welcome"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="status"]').text()).toBe('欢迎使用 Billow')
-    expect(wrapper.find('[data-testid="power"]').text()).toBe('添加配置')
+    expect(wrapper.find('[data-testid="power"]').text()).toBe('粘贴链接')
     expect(wrapper.find('[data-testid="import-hint"]').text()).toContain('YAML')
     for (const id of ['mode-card', 'takeover-card', 'traffic-card', 'groups-card', 'profile-card']) {
       expect(wrapper.find(`[data-testid="${id}"]`).exists()).toBe(false)
@@ -1437,8 +1400,8 @@ describe('App', () => {
 
   it('orders the phone first screen before the mode switch', async () => {
     const { wrapper } = await mountApp({}, 390)
-    const layout = wrapper.findAll('.home-grid > *').map((element) => element.attributes('data-testid') ?? element.classes()[0])
-    expect(layout).toEqual(['home-status', 'groups-card', 'home-section'])
+    const layout = wrapper.findAll('.home-grid > *').map((element) => element.attributes('data-testid') ?? element.classes().find((name) => name.startsWith('home-')))
+    expect(layout).toEqual(['home-status', 'home-info', 'groups-card'])
     // The connect control lives inside the hero, next to the state it changes.
     expect(wrapper.find('[data-testid="home-status"] [data-testid="home-action"] [data-testid="power"]').exists()).toBe(true)
     // Mode and takeover share one control card, mode first.
@@ -1452,7 +1415,7 @@ describe('App', () => {
       expect(wrapper.find(`[data-testid="home-status"] [data-testid="${id}"]`).exists()).toBe(true)
     }
     expect(wrapper.find('[data-testid="mobile-profile-trigger"]').text()).toContain('星河云')
-    expect(wrapper.find('[data-testid="groups-card"]').text()).toContain('查看全部')
+    expect(wrapper.get('[data-testid="groups-card"] [data-testid="home-all-groups"]').attributes('aria-label')).toBe('查看全部代理组')
   })
 
   it('offers a retry when disconnecting fails', async () => {
@@ -1495,49 +1458,39 @@ describe('App', () => {
     expect(button().attributes('aria-busy')).toBeUndefined()
   })
 
-  it('opens the current manual group on the first proxy visit and restores the saved set', async () => {
+  it('shows the primary group on the first proxy visit and restores the last group looked at', async () => {
     localStorage.clear()
-    const card = (wrapper: Awaited<ReturnType<typeof mountApp>>['wrapper'], name: string) =>
-      wrapper.find(`[data-group-card="${name}"]`).classes()
+    const visit = async (run: (shown: () => string | undefined, wrapper: Awaited<ReturnType<typeof mountApp>>['wrapper']) => Promise<void> | void) => {
+      const { wrapper } = await mountApp()
+      await wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.findAll('[data-group-card]')).toHaveLength(1)
+      await run(() => wrapper.get('[data-group-card]').attributes('data-group-card'), wrapper)
+      wrapper.unmount()
+    }
 
-    const first = await mountApp()
-    await first.wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
-    await flushPromises()
-    expect(card(first.wrapper, '节点选择')).toContain('open')
-    expect(card(first.wrapper, '流媒体')).not.toContain('open')
+    await visit(async (shown, wrapper) => {
+      expect(shown()).toBe('节点选择')
+      await wrapper.get('[data-testid="jump-group-流媒体"]').trigger('click')
+      await flushPromises()
+      expect(shown()).toBe('流媒体')
+    })
+    await visit((shown) => expect(shown()).toBe('流媒体'))
 
-    await first.wrapper.find('[data-group-card="节点选择"] .group-toggle').trigger('click')
-    await first.wrapper.find('[data-group-card="流媒体"] .group-toggle').trigger('click')
-    await flushPromises()
-    expect(card(first.wrapper, '节点选择')).not.toContain('open')
-    expect(card(first.wrapper, '流媒体')).toContain('open')
-    first.wrapper.unmount()
+    // Unreadable storage and a group that is gone both fall back to the primary group.
+    localStorage.setItem('billow:proxy-group', '{ this is not json')
+    await visit((shown) => expect(shown()).toBe('节点选择'))
+    localStorage.setItem('billow:proxy-group', JSON.stringify('已删除的组'))
+    await visit((shown) => expect(shown()).toBe('节点选择'))
 
-    const second = await mountApp()
-    await second.wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
-    await flushPromises()
-    expect(card(second.wrapper, '流媒体')).toContain('open')
-    expect(card(second.wrapper, '节点选择')).not.toContain('open')
-    second.wrapper.unmount()
-
-    localStorage.setItem('billow:proxy-open', '{ this is not json')
-    const third = await mountApp()
-    await third.wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
-    await flushPromises()
-    expect(card(third.wrapper, '节点选择')).toContain('open')
-    third.wrapper.unmount()
-
-    localStorage.setItem('billow:proxy-open', JSON.stringify(['已删除的组']))
-    const fourth = await mountApp()
-    await fourth.wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
-    await flushPromises()
-    expect(card(fourth.wrapper, '节点选择')).toContain('open')
+    // Earlier versions stored the set of expanded groups.
+    localStorage.removeItem('billow:proxy-group')
+    localStorage.setItem('billow:proxy-open', JSON.stringify(['流媒体']))
+    await visit((shown) => expect(shown()).toBe('流媒体'))
   })
 
   it('locates a requested automatic group even though auto groups are not listed by default', async () => {
     const { wrapper } = await mountApp()
-    const scroll = recordScrollTargets()
-    try {
       await wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
       await flushPromises()
       expect(wrapper.find('[data-group-card="自动选择"]').exists()).toBe(false)
@@ -1548,49 +1501,25 @@ describe('App', () => {
       store.go('proxies', '自动选择')
       await flushPromises()
 
-      expect(wrapper.find('[data-group-card="自动选择"]').classes()).toContain('open')
+      expect(wrapper.find('[data-group-card="自动选择"]').exists()).toBe(true)
+      expect(wrapper.get('[data-testid="jump-group-自动选择"]').attributes('aria-current')).toBe('true')
       expect(wrapper.find('[data-testid="toggle-hide-auto"]').exists()).toBe(false)
-      expect(scroll.targets).toContain('自动选择')
-    } finally {
-      scroll.restore()
-    }
   })
 
-  it('keeps a located group header below the sticky toolbar', async () => {
+  it('shows a linked group from its top, whatever the scroll position was', async () => {
     localStorage.clear()
-    const restoreRect = stubToolbarHeight(83)
-    const scroll = recordScrollTargets()
-    try {
-      const first = await mountApp()
-      await first.wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
-      await flushPromises()
-      // The default group already leads the list: no scroll, so the page head stays visible.
-      expect(first.wrapper.find('[data-group-card]').attributes('data-group-card')).toBe('节点选择')
-      expect(scroll.targets).not.toContain('节点选择')
-      first.wrapper.unmount()
-
-      localStorage.setItem('billow:proxy-open', JSON.stringify(['流媒体']))
-      const second = await mountApp()
-      await second.wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
-      await flushPromises()
-      await second.wrapper.find('.sidebar [data-page="home"]').trigger('click')
-      await flushPromises()
-      await second.wrapper.find('[data-testid="groups-card"] [data-group="流媒体"]').trigger('click')
-      await flushPromises()
-      expect(document.body.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
-      await (await menuItem('node-picker-more', 'node-picker-open-proxies')).trigger('click')
-      await flushPromises()
-      const target = second.wrapper.find('[data-group-card="流媒体"]').element as HTMLElement
-      // Open groups dock their sticky header flush under the 83px toolbar (R3).
-      expect(target.style.scrollMarginTop).toBe('83px')
-      expect(scroll.targets).toContain('流媒体')
-    } finally {
-      scroll.restore()
-      restoreRect()
-    }
+    const { wrapper } = await mountApp()
+    await wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
+    await flushPromises()
+    const main = wrapper.get('.main').element as HTMLElement
+    main.scrollTop = 640
+    storeOf(wrapper).go('proxies', '流媒体')
+    await flushPromises()
+    expect(wrapper.get('[data-group-card]').attributes('data-group-card')).toBe('流媒体')
+    expect(main.scrollTop).toBe(0)
   })
 
-  it('lands on a group from home instantly and lets the located cue fade', async () => {
+  it('lands on a group from home instantly and lets the request expire', async () => {
     localStorage.clear()
     const proto = Element.prototype as unknown as { scrollIntoView?: (options?: ScrollIntoViewOptions) => void }
     const original = proto.scrollIntoView
@@ -1608,12 +1537,11 @@ describe('App', () => {
       expect(document.body.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
       await (await menuItem('node-picker-more', 'node-picker-open-proxies')).trigger('click')
       await flushPromises()
-      const card = () => wrapper.find('[data-group-card="OpenAI"]')
-      expect(card().classes()).toEqual(expect.arrayContaining(['open', 'located']))
-      // A page switch must not animate through every card above the target.
-      expect(calls.at(-1)?.behavior).toBe('instant')
+      // The group is the whole page, so nothing scrolls past other groups to reach it.
+      expect(wrapper.findAll('[data-group-card]').map((card) => card.attributes('data-group-card'))).toEqual(['OpenAI'])
+      expect(calls.filter((options) => options?.behavior === 'smooth')).toHaveLength(0)
+      expect(storeOf(wrapper).focusGroup.value).toBe('OpenAI')
       await settle(1700)
-      expect(card().classes()).not.toContain('located')
       expect(storeOf(wrapper).focusGroup.value).toBeNull()
     } finally {
       proto.scrollIntoView = original
@@ -1643,43 +1571,37 @@ describe('App', () => {
     expect(rows.every((row) => row.text().includes('GEOIP'))).toBe(true)
   })
 
-  it('keeps an intentionally collapsed set when returning to the proxies page', async () => {
+  it('comes back to the group last looked at after visiting another page', async () => {
     localStorage.clear()
     const { wrapper } = await mountApp()
-    const opened = () => wrapper.findAll('[data-group-card].open').map((card) => card.attributes('data-group-card'))
+    const shown = () => wrapper.findAll('[data-group-card]').map((card) => card.attributes('data-group-card'))
     await wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
     await flushPromises()
-    expect(opened()).toEqual(['节点选择'])
-
-    await wrapper.find('[data-group-card="节点选择"] .group-toggle').trigger('click')
+    expect(shown()).toEqual(['节点选择'])
+    await wrapper.get('[data-testid="jump-group-流媒体"]').trigger('click')
     await flushPromises()
-    expect(opened()).toEqual([])
-    expect(JSON.parse(localStorage.getItem('billow:proxy-open') ?? 'null')).toEqual([])
 
     await wrapper.find('.sidebar [data-page="home"]').trigger('click')
     await flushPromises()
     await wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
     await flushPromises()
-    expect(opened()).toEqual([])
-    expect(JSON.parse(localStorage.getItem('billow:proxy-open') ?? 'null')).toEqual([])
+    expect(shown()).toEqual(['流媒体'])
   })
 
-  it('announces the visible group count and puts node totals on the jump controls', async () => {
+  it('announces the visible group count and puts the node total beside the group name', async () => {
     const { wrapper } = await mountApp()
     await wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
     await flushPromises()
-    // Two automatic groups are not listed on their own; the summary counts what is shown (R13).
-    expect(wrapper.get('.page-head h1 .sr-only').text()).toBe('5 个代理组')
-    expect(wrapper.get('[data-testid="jump-group-节点选择"]').attributes('title')).toBe('节点选择 · 22 个节点')
+    // Two automatic groups are not listed on their own; the count is of what is shown (R13).
+    expect(wrapper.get('[data-testid="proxy-group-list"]').attributes('aria-label')).toBe('5 个代理组')
     expect(wrapper.get('[data-group-card="节点选择"] .group-count').text()).toBe('22 个节点')
-    expect(wrapper.get('.page-head h1').attributes('title')).toContain('2 个自动组')
+    expect(wrapper.get('[data-testid="reveal-auto-groups"]').text()).toContain('2 个自动组')
   })
 
   it('selects an untested node and filters the list with highlighted matches', async () => {
     const { wrapper } = await mountApp()
     await openPage(wrapper, 'proxies')
     const manual = wrapper.get('[data-group-card="节点选择"]')
-    expect(manual.classes()).toContain('open')
     const node = manual.get('[data-node="日本 02"]')
     const pill = node.get('.delay')
     expect(pill.classes()).toContain('untested')
@@ -1696,14 +1618,14 @@ describe('App', () => {
     expect(visible.every((name) => name?.includes('新加坡'))).toBe(true)
 
     // Automatic groups stay out of the list, so only manual groups contribute matches (R13).
-    expect(wrapper.find('[data-testid="match-count"]').text()).toBe('匹配 7 个节点')
+    expect(wrapper.get('.page-header-count').text()).toBe('7')
     const marks = wrapper.findAll('[data-group-card] mark')
     expect(marks).toHaveLength(7)
     expect(marks.every((mark) => mark.text() === '新加坡')).toBe(true)
 
-    await wrapper.find('[data-testid="clear-search"]').trigger('click')
+    await wrapper.get('.proxies-toolbar .search .icon-btn').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="match-count"]').exists()).toBe(false)
+    expect(wrapper.find('.page-header-count').exists()).toBe(false)
     expect(wrapper.findAll('[data-group-card] mark')).toHaveLength(0)
     expect(wrapper.findAll('[data-group-card="节点选择"] [data-node]')).toHaveLength(22)
   })
@@ -1727,10 +1649,6 @@ describe('App', () => {
     // load-balance spreads connections and never takes a fixed node (R28).
     store.go('proxies', '负载均衡')
     await settle(100)
-    if (!wrapper.find('[data-group-card="负载均衡"] [data-node="香港 01"]').exists()) {
-      await wrapper.find('[data-group-card="负载均衡"] .group-toggle').trigger('click')
-      await flushPromises()
-    }
     const balanced = wrapper.find('[data-group-card="负载均衡"] [data-node="香港 02"] .node-select')
     expect(balanced.attributes('aria-disabled')).toBe('true')
     expect(balanced.attributes('tabindex')).toBe('-1')
@@ -1748,12 +1666,10 @@ describe('App', () => {
     const openAutoGroup = async () => {
       await wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
       await flushPromises()
+      await wrapper.get('[data-testid="jump-group-节点选择"]').trigger('click')
+      await flushPromises()
       await wrapper.find('[data-group-card="节点选择"] [data-testid="open-auto-自动选择"]').trigger('click')
       await flushPromises()
-      if (!autoCard().find('[data-node="日本 01"]').exists()) {
-        await autoCard().find('.group-toggle').trigger('click')
-        await flushPromises()
-      }
     }
 
     // Kernel down: the pin is refused with the reason and nothing changes.
@@ -1776,8 +1692,8 @@ describe('App', () => {
     await settle(200)
     expect(autoCard().find('[data-node="日本 01"]').classes()).toContain('selected')
     expect(autoCard().find('[data-node="香港 02"]').classes()).not.toContain('selected')
-    expect(autoCard().find('[data-testid="group-fixed-自动选择"]').text()).toBe('已固定')
-    expect(autoCard().find('.group-now').text()).toContain('日本 01')
+    expect(autoCard().find('[data-testid="group-fixed-自动选择"]').text()).toContain('已固定使用 日本 01')
+    expect(wrapper.get('[data-testid="jump-group-自动选择"] .group-row-now').text()).toContain('日本 01')
 
     // Home lists url-test / fallback beside select groups and marks the pin (R28).
     await wrapper.find('.sidebar [data-page="home"]').trigger('click')
@@ -1789,7 +1705,7 @@ describe('App', () => {
     expect(homeTile('故障转移').find('[data-testid="home-group-fixed"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="hero-node-pill"]').text()).toContain('节点选择')
     expect(wrapper.find('[data-testid="hero-node-pill"]').find('[data-testid="home-group-fixed"]').exists()).toBe(false)
-    await homeTile('自动选择').trigger('click')
+    await homeTile('自动选择').get('.list-row-hit').trigger('click')
     await flushPromises()
     expect(document.body.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
     await (await menuItem('node-picker-more', 'node-picker-open-proxies')).trigger('click')
@@ -1844,9 +1760,10 @@ describe('App', () => {
     await flushPromises()
     expect(wrapper.find('[data-group-card="节点选择"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="jump-group-节点选择"]').exists()).toBe(false)
-    expect(wrapper.find('[data-group-card="漏网之鱼"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="jump-group-漏网之鱼"]').trigger('click')
+    await flushPromises()
     // 漏网之鱼 → 节点选择 → 香港 01: the hidden group still shows as a transit hop.
-    const chain = wrapper.find('[data-group-card="漏网之鱼"] .group-now').text()
+    const chain = wrapper.get('[data-group-card="漏网之鱼"] [data-testid="group-path"]').text()
     expect(chain).toContain('节点选择')
     expect(chain).toContain('香港 01')
     expect(wrapper.find('[data-testid="node-search"]').exists()).toBe(true)
@@ -1879,7 +1796,16 @@ describe('App', () => {
     await wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="test-hint"]').exists()).toBe(false)
-    expect(wrapper.find('[data-group-card="节点选择"] .group-tested').exists()).toBe(false)
+    // When the group was last tested is among the facts in its menu.
+    const groupFacts = async () => {
+      await wrapper.get('[data-testid="group-more-节点选择"]').trigger('click')
+      await flushPromises()
+      const text = wrapper.findAll('[data-group-card="节点选择"] [data-menu-info]').map((item) => item.text()).join()
+      await wrapper.get('[data-testid="group-more-节点选择"]').trigger('click')
+      await flushPromises()
+      return text
+    }
+    expect(await groupFacts()).not.toContain('测速')
 
     await wrapper.find('[data-testid="test-all"]').trigger('click')
     await settle(400)
@@ -1896,7 +1822,7 @@ describe('App', () => {
     expect(wrapper.find('.toasts').text()).toMatch(/测速完成：\d+ 个可用/)
     expect(wrapper.find('[data-group-card="节点选择"] [data-node="新加坡 01"] .delay').text()).toBe('超时')
     expect(wrapper.find('[data-group-card="节点选择"] [data-node="香港 01"] .delay').text()).toMatch(/^\d+ ms$/)
-    expect(wrapper.find('[data-group-card="节点选择"] .group-tested').text()).toContain('测速')
+    expect(await groupFacts()).toContain('测速')
     // The overlay is dropped so later polled delays are not shadowed by old ones.
     expect(store.testResults.value).toEqual({})
     expect(store.testTimes.value['香港 01']).toBeGreaterThan(0)
@@ -1914,7 +1840,9 @@ describe('App', () => {
     await flushPromises()
     expect(store.testTimes.value).toEqual({})
     expect(store.testResults.value).toEqual({})
-    expect(wrapper.find('[data-group-card] .group-tested').exists()).toBe(false)
+    await wrapper.get('[data-testid="group-more-节点选择"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-menu-info]').map((item) => item.text()).join()).not.toContain('测速')
     expect(wrapper.find('[data-testid="test-progress"]').exists()).toBe(false)
   })
 
@@ -1928,7 +1856,7 @@ describe('App', () => {
     await trigger.trigger('click')
     await nextTick()
     expect(trigger.attributes('aria-busy')).toBe('true')
-    expect(wrapper.find('[data-testid="group-test-progress"]').text()).toContain('已测')
+    expect(wrapper.find('[data-group-card="节点选择"] .test-progress-track').exists()).toBe(true)
     expect(wrapper.findAll('.delay[aria-busy="true"]').length).toBeGreaterThan(0)
     const store = storeOf(wrapper)
     void store.testGroup('节点选择')
@@ -1941,7 +1869,7 @@ describe('App', () => {
     await settle(900)
     expect(store.testing.value).toBe(false)
     expect(store.pendingTests.value.size).toBe(0)
-    expect(wrapper.find('[data-testid="group-test-progress"]').exists()).toBe(false)
+    expect(wrapper.find('.test-progress-track').exists()).toBe(false)
     expect(wrapper.findAll('.delay[aria-busy="true"]')).toHaveLength(0)
   })
 
@@ -1958,7 +1886,7 @@ describe('App', () => {
     expect(storeOf(wrapper).snapshot.value.settings.close_connections_on_switch).toBe(false)
   })
 
-  it('tests one group without toggling it and stamps the header result time', async () => {
+  it('tests one group in place and stamps the result time in its menu', async () => {
     const { wrapper, backend } = await mountApp()
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
@@ -1969,10 +1897,10 @@ describe('App', () => {
     await wrapper.find('[data-testid="test-group-节点选择"]').trigger('click')
     await settle(900)
     expect(groupTest).toHaveBeenCalledWith('节点选择')
-    expect(wrapper.find('[data-group-card="节点选择"]').classes()).toContain('open')
-    const tested = wrapper.find('[data-group-card="节点选择"] .group-tested')
-    expect(tested.exists()).toBe(true)
-    expect(tested.text()).toContain('测速')
+    expect(wrapper.find('[data-group-card="节点选择"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="group-more-节点选择"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-group-card="节点选择"] [data-menu-info="status"]').text()).toContain('测速')
   })
 
   it('gives every group a mark: its configured image, a service logo, or a sign for its purpose', async () => {
@@ -1981,7 +1909,7 @@ describe('App', () => {
 
     await wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
     await flushPromises()
-    const mark = (group: string) => wrapper.get(`[data-group-card="${group}"] .group-toggle .group-mark`)
+    const mark = (group: string) => wrapper.get(`[data-testid="jump-group-${group}"] .group-mark`)
     const media = mark('流媒体').get('img')
     expect(media.attributes('src')).toBe('https://icons.example.com/media.png')
     expect(media.attributes('alt')).toBe('')
@@ -2038,8 +1966,7 @@ describe('App', () => {
     for (const name of names) expect(['日本 02', '美国 02', '德国 02']).toContain(name)
   })
 
-  it('filters a long provider list and folds sections across visits', async () => {
-    localStorage.removeItem('billow.resources.collapsed')
+  it('filters a long provider list and says when nothing matches', async () => {
     const { wrapper } = await mountApp({ manyProviders: true })
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
@@ -2047,20 +1974,15 @@ describe('App', () => {
     await settle(400)
     expect(wrapper.findAll('[data-section="rule"] [data-provider]')).toHaveLength(16)
 
-    // Search: hits survive a folded section and the counter reads hits/total.
-    await wrapper.find('[data-testid="fold-rule"]').trigger('click')
-    expect(wrapper.find('[data-section="rule"] [data-provider]').exists()).toBe(false)
-    expect(JSON.parse(localStorage.getItem('billow.resources.collapsed')!)).toEqual({ proxy: false, rule: true })
+    // The counter reads hits / total; the total includes the GEO row.
     await wrapper.find('[data-testid="provider-search"]').setValue('goo')
     expect(wrapper.findAll('[data-section="rule"] [data-provider]').map((row) => row.attributes('data-provider'))).toEqual(['Google'])
     expect(wrapper.find('[data-section="proxy"]').exists()).toBe(false)
-    expect(wrapper.find('[data-section="rule"] .count-pill').text()).toBe('1/16')
+    expect(wrapper.get('.page-header-count').text()).toBe('1 / 17')
     await wrapper.find('[data-testid="provider-search"]').setValue('zzz')
     expect(wrapper.find('[data-testid="provider-no-match"]').exists()).toBe(true)
     await wrapper.find('[data-testid="provider-search"]').setValue('')
-    expect(wrapper.find('[data-section="rule"] [data-provider]').exists()).toBe(false)
-    expect(wrapper.find('[data-section="rule"] .provider-fold-summary').text()).toContain('最近更新')
-    localStorage.removeItem('billow.resources.collapsed')
+    expect(wrapper.findAll('[data-section="rule"] [data-provider]')).toHaveLength(16)
   })
 
   it('opens provider details: nodes with tags, rules, and decoded binary sets', async () => {
@@ -2070,7 +1992,7 @@ describe('App', () => {
     await openPage(wrapper, 'proxy-providers')
     await settle(400)
 
-    await wrapper.find('[data-testid="open-provider-机场订阅"]').trigger('click')
+    await wrapper.find('[data-testid="open-provider-机场订阅"] .list-row-hit').trigger('click')
     await settle(300)
     const sheet = () => document.body.querySelector('[data-testid="provider-detail"]')
     expect(sheet()?.querySelectorAll('.detail-proxy')).toHaveLength(19)
@@ -2094,7 +2016,7 @@ describe('App', () => {
 
     await openPage(wrapper, 'rule-providers')
     await settle(400)
-    await wrapper.find('[data-testid="open-provider-private"]').trigger('click')
+    await wrapper.find('[data-testid="open-provider-private"] .list-row-hit').trigger('click')
     await settle(300)
     expect(sheet()?.querySelectorAll('.detail-rules li')).toHaveLength(6)
     expect(sheet()?.querySelector('.detail-rules .rule-type')?.textContent).toBe('DOMAIN-SUFFIX')
@@ -2106,7 +2028,7 @@ describe('App', () => {
     // MRS sets are decoded; large ones preview the first rows and search the whole set.
     const backend = storeOf(wrapper).backend
     const detailCall = vi.spyOn(backend, 'providerDetail')
-    await wrapper.find('[data-testid="open-provider-cn-domains"]').trigger('click')
+    await wrapper.find('[data-testid="open-provider-cn-domains"] .list-row-hit').trigger('click')
     await settle(300)
     expect(document.body.querySelector('.modal-head')?.textContent).toContain('MRS')
     expect(sheet()?.querySelector('.detail-rules li')?.textContent).toBe('site000000.cn')
@@ -2133,7 +2055,7 @@ describe('App', () => {
     let finish!: (value: Awaited<ReturnType<typeof backend.providers>>) => void
     vi.spyOn(backend, 'providers').mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
     await wrapper.get('[data-testid="provider-search"]').setValue('telegram')
-    expect(wrapper.find('[data-testid="geo-card"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="geo-card"]').isVisible()).toBe(false)
     await (await menuItem('page-toolbar-more', 'refresh-providers')).trigger('click')
     const store = storeOf(wrapper)
     store.stop()
@@ -2142,7 +2064,7 @@ describe('App', () => {
     finish({ providers: [{ name: 'obsolete', kind: 'proxy' } as never], error: null })
     await flushPromises()
     expect(wrapper.find('[data-provider="obsolete"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="geo-card"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="geo-card"]').isVisible()).toBe(true)
     expect(wrapper.find('[data-testid="provider-search"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('内核未运行')
   })
@@ -2159,7 +2081,7 @@ describe('App', () => {
     // Options stay out of the page until asked for.
     expect(document.body.querySelector('[data-testid="geo-settings"]')).toBeNull()
 
-    await wrapper.find('[data-testid="open-geo-settings"]').trigger('click')
+    await wrapper.find('[data-testid="open-geo-settings"] .list-row-hit').trigger('click')
     await flushPromises()
     const q = <T extends HTMLElement = HTMLElement>(selector: string) => document.body.querySelector<T>(selector)!
     expect(q('[data-testid="geo-settings"]')).not.toBeNull()
@@ -2244,13 +2166,14 @@ describe('App', () => {
     expect(row.exists()).toBe(true)
     await row.trigger('click')
     await flushPromises()
-    const modalText = () => document.body.querySelector('.modal')?.textContent ?? ''
-    expect(modalText()).toContain('连接详情')
+    const panel = () => document.body.querySelector('.detail-panel')
+    const panelText = () => panel()?.textContent ?? ''
+    expect(row.text()).toContain(panel()!.querySelector('.detail-panel-head h2')!.textContent)
 
-    const first = modalText()
+    const first = panelText()
     await storeOf(wrapper).refresh()
     await flushPromises()
-    expect(modalText()).not.toBe(first)
+    expect(panelText()).not.toBe(first)
 
     const clipboard = stubClipboard()
     bodyClick('[data-testid="copy-connection"]')
@@ -2312,8 +2235,8 @@ describe('App', () => {
       ...new DOMWrapper(document.body).findAll('[data-menu-info]').map((item) => item.text()),
     ]
     const frozen = factsOf()
-    expect(frozen).toHaveLength(4)
-    expect(frozen[2]).toContain('本次累计下载')
+    expect(frozen).toHaveLength(5)
+    expect(frozen[3]).toContain('本次累计下载')
     expect(wrapper.find('[data-testid="pause-connections"]').attributes('aria-pressed')).toBe('true')
 
     await settle(3000)
@@ -2341,7 +2264,7 @@ describe('App', () => {
     expect(card.exists()).toBe(true)
     await vi.waitFor(async () => {
       await settle(1000)
-      expect(wrapper.findAll('[data-testid="connection-traffic"]').some((item) => /[↓↑]\s*[\d.]+ [KMG]?B\/s/.test(item.text()))).toBe(true)
+      expect(wrapper.findAll('[data-testid="connection-traffic"]').some((item) => /[\d.]+ [KMG]?B\/s/.test(item.text()))).toBe(true)
     })
     const traffic = wrapper.find('.conn [data-testid="connection-traffic"]').text()
     expect(traffic).toMatch(/\d+ (秒|分|时|天)/)
@@ -2369,7 +2292,7 @@ describe('App', () => {
     await settle(1100)
 
     const close = vi.spyOn(backend, 'closeConnections')
-    await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
+    await wrapper.get('.conn-toolbar [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="disconnect-all"]').text()).toContain('全部关闭')
     await wrapper.get('[data-testid="disconnect-all"]').trigger('click')
@@ -2380,7 +2303,7 @@ describe('App', () => {
     expect(close).not.toHaveBeenCalled()
     expect(wrapper.findAll('[data-testid="connection-row"]').length).toBeGreaterThan(0)
 
-    await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
+    await wrapper.get('.conn-toolbar [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="disconnect-all"]').trigger('click')
     await flushPromises()
@@ -2404,7 +2327,7 @@ describe('App', () => {
     await flushPromises()
     const shown = wrapper.findAll('[data-testid="connection-row"]')
     expect(shown).toHaveLength(3)
-    await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
+    await wrapper.get('.conn-toolbar [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     const button = wrapper.get('[data-testid="disconnect-all"]')
     expect(button.text()).toContain('关闭筛选结果')
@@ -2424,14 +2347,14 @@ describe('App', () => {
 
     // The emptied filter leaves nothing to close; clearing it offers 全部关闭 again.
     expect(wrapper.findAll('[data-testid="connection-row"]')).toHaveLength(0)
-    await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
+    await wrapper.get('.conn-toolbar [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="disconnect-all"]').attributes('aria-disabled')).toBe('true')
-    await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
+    await wrapper.get('.conn-toolbar [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     await wrapper.find('[data-testid="connection-search"]').setValue('')
     await flushPromises()
-    await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
+    await wrapper.get('.conn-toolbar [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="disconnect-all"]').text()).toContain('全部关闭')
     await wrapper.get('[data-testid="disconnect-all"]').trigger('click')
@@ -2441,16 +2364,18 @@ describe('App', () => {
     await settle(200)
     expect(close).toHaveBeenLastCalledWith(null)
     expect(liveIds()).toHaveLength(0)
-    await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
+    await wrapper.get('.conn-toolbar [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="disconnect-all"]').attributes('aria-disabled')).toBe('true')
-    await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
+    await wrapper.get('.conn-toolbar [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
 
     // The closed list never offers the bulk close.
+    await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+    await flushPromises()
     await wrapper.find('[data-testid="connection-tab"]').findAll('button')[1]!.trigger('click')
     await flushPromises()
-    await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
+    await wrapper.get('.conn-toolbar [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="disconnect-all"]').exists()).toBe(false)
   })
@@ -2472,7 +2397,7 @@ describe('App', () => {
     const closeFiltered = async (query: string) => {
       await wrapper.find('[data-testid="connection-search"]').setValue(query)
       await flushPromises()
-      await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
+      await wrapper.get('.conn-toolbar [data-testid="page-toolbar-more"]').trigger('click')
       await flushPromises()
       await wrapper.get('[data-testid="disconnect-all"]').trigger('click')
       await flushPromises()
@@ -2717,11 +2642,11 @@ describe('App', () => {
     await flushPromises()
     expect(String(clipboard.mock.calls[0]?.[0])).toContain('line-0')
 
-    await wrapper.find('.page-toolbar [data-value="error"]').trigger('click')
+    await wrapper.find('.log-level-filter [data-value="error"]').trigger('click')
     await flushPromises()
     const visibleErrors = wrapper.findAll('[data-testid="copy-log-line"]').length
     expect(visibleErrors).toBe(4)
-    await wrapper.get('.logs [data-testid="page-toolbar-more"]').trigger('click')
+    await wrapper.get('.log-toolbar [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="copy-logs"]').trigger('click')
     await flushPromises()
@@ -2730,7 +2655,7 @@ describe('App', () => {
     expect(copied.split('\n').every((line) => line.includes('[error]'))).toBe(true)
     expect(copied).not.toContain('new-line')
 
-    await wrapper.find('.page-toolbar [data-value="all"]').trigger('click')
+    await wrapper.find('.log-level-filter [data-value="all"]').trigger('click')
     await wrapper.find('[data-testid="pause-logs"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="log-count"]').text()).toBe('21 条')
@@ -2814,17 +2739,17 @@ describe('App', () => {
     expect(gap()).toBe(0)
     expect(wrapper.find('[data-testid="log-jump"]').exists()).toBe(false)
 
-    await wrapper.find('.page-toolbar [data-value="warning"]').trigger('click')
+    await wrapper.find('.log-level-filter [data-value="warning"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('.logs .page-toolbar-count').text()).toBe('100/1000')
+    expect(wrapper.find('.log-toolbar .page-toolbar-count').text()).toBe('100/1000')
     const warningRows = wrapper.findAll('.log-line')
     expect(warningRows.length).toBeGreaterThan(0)
     expect(warningRows.length).toBeLessThan(100)
     expect(warningRows.every((row) => row.classes().includes('warning'))).toBe(true)
 
-    await wrapper.find('.page-toolbar [data-value="all"]').trigger('click')
+    await wrapper.find('.log-level-filter [data-value="all"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('.logs .page-toolbar-count').exists()).toBe(false)
+    expect(wrapper.find('.log-toolbar .page-toolbar-count').exists()).toBe(false)
     expect(wrapper.find('[data-testid="log-count"]').text()).toBe('1000 条')
   })
 
@@ -2848,7 +2773,7 @@ describe('App', () => {
     expect(wrapper.findAll('.log-line')).toHaveLength(20)
 
     const openLogMore = async () => {
-      await wrapper.get('.logs [data-testid="page-toolbar-more"]').trigger('click')
+      await wrapper.get('.log-toolbar [data-testid="page-toolbar-more"]').trigger('click')
       await flushPromises()
     }
 
@@ -2961,8 +2886,8 @@ describe('App', () => {
 
     const inline = wrapper.find('[data-provider="private"]')
     expect(inline.text()).toContain('无需更新')
-    expect(inline.find('.provider-actions').exists()).toBe(false)
-    expect(inline.find('[data-testid="open-provider-private"]').exists()).toBe(true)
+    expect(inline.find('[data-testid="update-provider"]').exists()).toBe(false)
+    expect(inline.find('.list-row-hit').exists()).toBe(true)
 
     await openPage(wrapper, 'proxy-providers')
     await settle(500)
@@ -2983,18 +2908,17 @@ describe('App', () => {
     )
     expect(wrapper.find('[data-provider="自建节点"] [data-provider-state]').exists()).toBe(false)
 
-    const issues = wrapper.get('[data-testid="provider-filter"] [data-value="failed"]')
+    const issues = wrapper.get('[data-testid="provider-filter-failed"]')
     await issues.trigger('click')
     // Only this tab's problems count; the missing GEO file belongs to the rule sets.
-    expect(issues.text()).toContain('(1)')
+    expect(issues.text()).toBe('异常 1')
     await wrapper.get('[data-provider="机场订阅"] [data-testid="retry-provider"]').trigger('click')
     await settle(50)
     expect(wrapper.get('[data-provider="机场订阅"] [data-provider-state="pending"]').text()).toContain('更新中')
-    expect(issues.text()).toContain('(1)')
+    expect(issues.text()).toBe('异常 1')
     await settle(1300)
-    expect(issues.text()).not.toContain('(')
-    expect(wrapper.find('[data-provider="机场订阅"]').exists()).toBe(false)
-    await wrapper.get('[data-testid="provider-filter"] [data-value="all"]').trigger('click')
+    // Nothing left to show: the button goes and the whole list is back.
+    expect(wrapper.find('[data-testid="provider-filter-failed"]').exists()).toBe(false)
     expect(wrapper.get('[data-provider="机场订阅"] [data-provider-state="success"]').text()).toContain('已更新')
     expect(wrapper.find('[data-provider="机场订阅"] [data-testid="retry-provider"]').exists()).toBe(false)
   })
@@ -3006,23 +2930,20 @@ describe('App', () => {
     await openPage(wrapper, 'proxy-providers')
     await settle(500)
 
-    await (await menuItem('page-toolbar-more', 'update-all-proxy')).trigger('click')
+    const button = () => wrapper.get('[data-testid="update-all-resources"]')
+    await button().trigger('click')
     await settle(100)
-    // The section being updated counts along; the entry in ··· says why it cannot start again.
-    expect(wrapper.get('[data-section="proxy"]').text()).toContain('更新中 0/2')
-    const button = await menuItem('page-toolbar-more', 'update-all-proxy')
-    expect(button.attributes('aria-disabled')).toBe('true')
-    expect(button.text()).toContain('更新中')
-    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+    // The button counts along and cannot start again.
+    expect(button().text()).toContain('更新中 0/2')
+    expect(button().attributes('disabled')).toBeDefined()
     expect(wrapper.find('[data-provider="机场订阅"] [data-provider-state="pending"]').exists()).toBe(true)
     expect(wrapper.find('[data-provider="自建节点"] [data-provider-state="pending"]').exists()).toBe(true)
 
     await settle(1200)
     expect(wrapper.get('[data-section="proxy"]').text()).not.toContain('更新中')
-    const ready = await menuItem('page-toolbar-more', 'update-all-proxy')
-    expect(ready.text()).toBe('仅更新代理集')
-    expect(ready.attributes('aria-disabled')).toBeUndefined()
-    expect(wrapper.findAll('.toast').at(-1)?.text()).toContain('2/2')
+    expect(button().text()).toBe('全部更新')
+    expect(button().attributes('disabled')).toBeUndefined()
+    expect(wrapper.findAll('.toast').at(-1)?.text()).toContain('已更新全部代理集')
   })
 
   it('keeps an inline proxy health check visible and omits its unavailable update', async () => {
@@ -3039,10 +2960,10 @@ describe('App', () => {
     await settle(400)
     const row = wrapper.get('[data-provider="机场订阅"]')
     expect(row.text()).toContain('无需更新')
-    expect(row.get('[role="progressbar"]').attributes('aria-valuenow')).toBe('43')
-    expect(wrapper.find('[data-testid="update-all-proxy"]').exists()).toBe(false)
-    expect(row.findAll('.provider-actions button')).toHaveLength(1)
-    await row.get('.provider-actions button').trigger('click')
+    expect(row.get('[data-testid="provider-quota"]').text()).toMatch(/\d.* \/ .*\d/)
+    expect(wrapper.find('[data-testid="update-all-resources"]').exists()).toBe(false)
+    expect(row.find('[data-testid="update-provider"]').exists()).toBe(false)
+    await row.get('[data-testid="check-provider"]').trigger('click')
     expect(row.get('[data-provider-state="pending"]').text()).toContain('检查中')
     await settle(1200)
     expect(row.get('[data-provider-state="success"]').text()).toContain('检查通过')
@@ -3056,7 +2977,7 @@ describe('App', () => {
     await settle(500)
 
     const row = wrapper.find('[data-provider="机场订阅"]')
-    await row.findAll('.provider-actions button').at(0)!.trigger('click')
+    await row.get('[data-testid="check-provider"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-provider="机场订阅"] [data-provider-state="pending"]').text()).toContain('检查中')
     expect(wrapper.find('[data-provider="自建节点"] [data-provider-state]').exists()).toBe(false)
@@ -3218,7 +3139,7 @@ describe('App', () => {
     expect((ruleScroller().element as HTMLElement).scrollTop).toBe(0)
     expect(wrapper.find('[data-testid="rule-row"]').attributes('data-row-index')).toBe('0')
 
-    await wrapper.find('.page-toolbar input[type="search"]').setValue('nothing-matches')
+    await wrapper.get('[data-page-search]').setValue('nothing-matches')
     await flushPromises()
     expect(wrapper.text()).toContain('没有匹配的规则')
     await wrapper.find('[data-testid="clear-rule-filter"]').trigger('click')
@@ -3312,16 +3233,15 @@ describe('App', () => {
     await openPage(wrapper, 'proxies')
     await flushPromises()
 
-    // Collapse the first group, then locate from ··· to re-expand and highlight it.
-    await wrapper.find('[data-testid="group-toggle-节点选择"]').trigger('click')
+    // Filter the current node out of sight, then locate it from the group's head.
+    await openPage(wrapper, 'proxies')
+    await wrapper.get('[data-testid="toggle-proxy-filters"]').trigger('click')
+    await wrapper.get('[data-testid="toggle-filter-section"]').trigger('click')
+    await wrapper.get('[data-testid="region-filter-JP"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-group-card="节点选择"]').classes()).not.toContain('open')
-
-    await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
-    await flushPromises()
+    expect(wrapper.find('[data-group-card="节点选择"] .node.selected').exists()).toBe(false)
     await wrapper.get('[data-testid="locate-active-node"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-group-card="节点选择"]').classes()).toContain('open')
     expect(wrapper.find('[data-group-card="节点选择"] .node.located').exists()).toBe(true)
 
     // Add-profile modal clipboard paste on Profiles (persistent quick-import bar removed in R2).
@@ -3367,19 +3287,19 @@ describe('App', () => {
     filterHostBtn?.click()
     await flushPromises()
     expect((wrapper.find('[data-testid="connection-search"]').element as HTMLInputElement).value).not.toBe('')
-    await wrapper.find('.connections .page-toolbar .search button.icon-btn').trigger('click')
+    await wrapper.find('.conn-toolbar .search button.icon-btn').trigger('click')
     await flushPromises()
     expect((wrapper.find('[data-testid="connection-search"]').element as HTMLInputElement).value).toBe('')
 
     // Rules search highlight & inline clear.
     await openPage(wrapper, 'rules')
     await settle(400)
-    await wrapper.find('.page-toolbar input[type="search"]').setValue('openai')
+    await wrapper.get('[data-page-search]').setValue('openai')
     await flushPromises()
     expect(wrapper.findAll('[data-testid="rule-row"] mark').length).toBeGreaterThan(0)
-    await wrapper.find('.rules .page-toolbar .search button.icon-btn').trigger('click')
+    await wrapper.get('.page-header .search button.icon-btn').trigger('click')
     await flushPromises()
-    expect((wrapper.find('.page-toolbar input[type="search"]').element as HTMLInputElement).value).toBe('')
+    expect((wrapper.get('[data-page-search]').element as HTMLInputElement).value).toBe('')
 
     // Logs search highlight & inline clear.
     await openPage(wrapper, 'logs')
@@ -3389,7 +3309,7 @@ describe('App', () => {
       await wrapper.find('.page-toolbar input[type="search"]').setValue(firstMsg)
       await flushPromises()
       expect(wrapper.findAll('.log-msg mark').length).toBeGreaterThan(0)
-      await wrapper.find('.logs .page-toolbar .search button.icon-btn').trigger('click')
+      await wrapper.find('.log-toolbar .search button.icon-btn').trigger('click')
       await flushPromises()
       expect((wrapper.find('.page-toolbar input[type="search"]').element as HTMLInputElement).value).toBe('')
     }
@@ -3423,9 +3343,7 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="save-port"]').exists()).toBe(false)
 
     // A focused TUN field survives polling ticks too, and commits when it loses focus.
-    await wrapper.find('[data-testid="settings-tabs"] [data-value="proxy"]').trigger('click')
-    await flushPromises()
-    await wrapper.find('[data-testid="subtab-tun"]').trigger('click')
+    await wrapper.find('[data-testid="settings-tabs"] [data-value="tun"]').trigger('click')
     await flushPromises()
     await wrapper.find('[data-testid="tun-settings"] [data-value="gvisor"]').trigger('click')
     const mtuInput = wrapper.find('input[aria-label="MTU"]')
@@ -3441,9 +3359,7 @@ describe('App', () => {
     )
 
     // The DNS server editor keeps its draft while the snapshot keeps refreshing.
-    await wrapper.find('[data-testid="settings-tabs"] [data-value="network"]').trigger('click')
-    await flushPromises()
-    await wrapper.find('[data-testid="subtab-dns"]').trigger('click')
+    await wrapper.find('[data-testid="settings-tabs"] [data-value="dns"]').trigger('click')
     await flushPromises()
     await wrapper.find('[data-testid="dns-enhanced-mode"] [data-value="redir-host"]').trigger('click')
     await settle(600)
@@ -3500,27 +3416,22 @@ describe('App', () => {
     expect(row.find('[data-testid="mixed-port-input"]').exists()).toBe(true)
   })
 
-  it('jumps directly to a collapsed proxy group from the quick group strip on phones', async () => {
+  it('switches to another proxy group from the group sheet on phones', async () => {
     const { wrapper } = await mountApp({}, 360)
     await wrapper.find('.tabbar [data-page="proxies"]').trigger('click')
     await flushPromises()
 
-    // Multi-group jump strip is directly visible on phones without opening the options drawer.
-    const strip = wrapper.find('[data-testid="group-jump-bar"]')
-    expect(strip.exists()).toBe(true)
-    // Pick a group that starts collapsed
-    const pills = strip.findAll('button')
-    expect(pills.length).toBeGreaterThan(2)
-    const collapsed = pills.find((pill) => !pill.classes('open'))
-    expect(collapsed).toBeDefined()
-    const testId = collapsed!.attributes('data-testid')!
-    const targetName = testId.replace('jump-group-', '')
-    expect(wrapper.find(`[data-group-card="${targetName}"]`).classes('open')).toBe(false)
-
-    await collapsed!.trigger('click')
+    // The group's own name opens the sheet; one tap there switches and closes it.
+    const sheet = new DOMWrapper(document.body)
+    expect(sheet.find('[data-testid="proxy-group-list"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="group-switch"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find(`[data-group-card="${targetName}"]`).classes('open')).toBe(true)
-    expect(wrapper.find(`[data-testid="${testId}"]`).classes('open')).toBe(true)
+    const current = sheet.get('[data-testid="proxy-group-list"] [aria-current="true"]').attributes('data-testid')
+    expect(current).toBe('jump-group-节点选择')
+    await sheet.get('[data-testid="jump-group-流媒体"]').trigger('click')
+    await flushPromises()
+    expect(sheet.find('[data-testid="proxy-group-list"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-group-card]').map((card) => card.attributes('data-group-card'))).toEqual(['流媒体'])
   })
 
   it('retries a GEO upgrade with jsDelivr once without changing preferences', async () => {
@@ -3582,7 +3493,7 @@ describe('App', () => {
     expect(wrapper.find('.tabbar [data-page="home"] .tab-live-dot').exists()).toBe(false)
   })
 
-  it('connects inline from mobile proxies when disconnected and focuses one group per pill tap', async () => {
+  it('connects inline from mobile proxies when disconnected and shows one group at a time', async () => {
     localStorage.clear()
     const { wrapper, backend } = await mountApp({ platform: 'android' }, 360)
     const connectSpy = vi.spyOn(backend, 'connect')
@@ -3590,26 +3501,27 @@ describe('App', () => {
     await wrapper.find('.tabbar [data-page="proxies"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="proxies-connect-bar"]').exists()).toBe(true)
-    // Disconnected, 「立即连接」 stays the page's only primary action; test-all is available as a secondary action.
-    expect(wrapper.find('[data-testid="test-all"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="test-all"]').attributes('disabled')).toBeUndefined()
+    // Disconnected, 「立即连接」 stays the page's only primary action; testing is available from the group and from ···.
+    expect(wrapper.get('[data-testid="test-group-节点选择"]').attributes('disabled')).toBeUndefined()
+    expect((await menuItem('proxies-more-trigger', 'test-all')).attributes('aria-disabled')).toBeUndefined()
+    new DOMWrapper(document.body).find('[data-testid="menu-sheet-cancel"]').element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
     expect(wrapper.findAll('.page.proxies .btn.primary')).toHaveLength(1)
 
-    // Tapping a second group pill on mobile (after expanding options) collapses the previously open group for zero clutter
-    expect(wrapper.find('[data-group-card="节点选择"]').classes('open')).toBe(true)
-    await wrapper.find('[data-testid="toggle-options"]').trigger('click')
+    // Choosing another group replaces the one shown.
+    expect(wrapper.find('[data-group-card="节点选择"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="group-switch"]').trigger('click')
     await flushPromises()
-    await wrapper.find('[data-testid="jump-group-OpenAI"]').trigger('click')
+    await new DOMWrapper(document.body).get('[data-testid="jump-group-OpenAI"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-group-card="OpenAI"]').classes('open')).toBe(true)
-    expect(wrapper.find('[data-group-card="节点选择"]').classes('open')).toBe(false)
+    expect(wrapper.findAll('[data-group-card]').map((card) => card.attributes('data-group-card'))).toEqual(['OpenAI'])
 
     // 1-tap connect directly from ProxiesView enables testing without going back to Home
     await wrapper.find('[data-testid="proxies-connect"]').trigger('click')
     await settle(1500)
     expect(connectSpy).toHaveBeenCalled()
     expect(wrapper.find('[data-testid="proxies-connect-bar"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="test-all"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="test-group-OpenAI"]').attributes('disabled')).toBeUndefined()
   })
 
   it('opens system proxy settings from Home and saves host, PAC mode and bypass list', async () => {
@@ -3667,9 +3579,7 @@ describe('App', () => {
 
     await wrapper.find('.sidebar [data-page="settings"]').trigger('click')
     await flushPromises()
-    await wrapper.find('[data-testid="settings-tabs"] [data-value="network"]').trigger('click')
-    await flushPromises()
-    await wrapper.find('[data-testid="subtab-dns"]').trigger('click')
+    await wrapper.find('[data-testid="settings-tabs"] [data-value="dns"]').trigger('click')
     await flushPromises()
 
     // Advanced rows apply one at a time; each save builds on the previous one.
@@ -3737,7 +3647,7 @@ describe('App', () => {
 
     await openPage(wrapper, 'rule-providers')
     await settle(500)
-    await wrapper.find('[data-testid="open-geo-settings"]').trigger('click')
+    await wrapper.find('[data-testid="open-geo-settings"] .list-row-hit').trigger('click')
     await flushPromises()
     document.body.querySelector<HTMLElement>('[data-testid="geo-source"] [data-value="jsdelivr"]')!.click()
     await settle(400)
@@ -3938,21 +3848,21 @@ describe('App', () => {
     expect(selectSpy).toHaveBeenCalledWith('GLOBAL', '日本 01')
     expect(wrapper.find('[data-testid="hero-node-pill"]').text()).toContain('日本 01')
 
-    // Navigate to Proxies: GLOBAL leads the list and is automatically expanded
+    // Navigate to Proxies: GLOBAL leads the list and is the group shown
     storeOf(wrapper).go('proxies')
     await flushPromises()
     const cards = wrapper.findAll('[data-group-card]')
     expect(cards[0]?.attributes('data-group-card')).toBe('GLOBAL')
-    expect(cards[0]?.classes('open')).toBe(true)
+    expect(cards).toHaveLength(1)
 
     // Pick another GLOBAL node in Proxies
     await cards[0]!.find('[data-testid="node-select-香港 02"]').trigger('click')
     await settle(200)
     expect(selectSpy).toHaveBeenCalledWith('GLOBAL', '香港 02')
-    expect(cards[0]!.find('.group-now-name').text()).toContain('香港 02')
+    expect(wrapper.get('[data-testid="jump-group-GLOBAL"] .group-row-now').text()).toContain('香港 02')
 
     // Switch back to rule mode in Proxies: GLOBAL disappears
-    await wrapper.find('.proxies .head-actions [data-value="rule"]').trigger('click')
+    await wrapper.get('.proxies .proxy-side [data-value="rule"]').trigger('click')
     await settle(200)
     expect(wrapper.find('[data-group-card="GLOBAL"]').exists()).toBe(false)
   })
@@ -4056,7 +3966,7 @@ describe('App', () => {
     }
     await openProfiles(wrapper)
     expect(wrapper.find('.quick-import').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="profiles-tab-overrides-dot"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="profiles-tab-overrides"] .page-header-tab-alert').exists()).toBe(true)
     const profilesMore = wrapper.get('[data-testid="profiles-more-trigger"]')
     await profilesMore.trigger('click')
     await flushPromises()
@@ -4066,7 +3976,7 @@ describe('App', () => {
     await profilesMore.trigger('click')
     await flushPromises()
     await openPage(wrapper, 'rules')
-    expect(wrapper.find('[data-testid="rules-tab-custom-dot"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="rules-tab-custom"] .page-header-tab-alert').exists()).toBe(true)
     await openProfiles(wrapper)
 
     // R8: SnapshotsModal single-delete requires secondary confirmation dialog
@@ -4122,13 +4032,13 @@ describe('App', () => {
     await settle(1500)
     await openPage(wrapper, 'connections')
     await settle(200)
-    expect(wrapper.find('.connections [data-testid="page-toolbar-more"]').exists()).toBe(true)
+    expect(wrapper.find('.conn-toolbar [data-testid="page-toolbar-more"]').exists()).toBe(true)
     await openPage(wrapper, 'rules')
     await settle(150)
     expect(wrapper.find('.rules [data-testid="page-toolbar-more"]').exists()).toBe(true)
     await openPage(wrapper, 'logs')
     await settle(100)
-    expect(wrapper.find('.logs [data-testid="page-toolbar-more"]').exists()).toBe(true)
+    expect(wrapper.find('.log-toolbar [data-testid="page-toolbar-more"]').exists()).toBe(true)
   })
 
   it('T10: lazily mounts BandwidthTestDialog on demand and opens TroubleshootingPanel from store.troubleshootingRequest / tray navigation', async () => {

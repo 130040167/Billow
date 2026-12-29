@@ -333,7 +333,7 @@
   padding: 0 16px;
 }
 .compact:lang(en) .home-power {
-  min-width: 118px;
+  min-width: 122px;
 }
 .compact .home-status-word {
   font-size: 25px;
@@ -937,6 +937,11 @@
   }
   .home-notices-more {
     min-height: max(var(--row-min-h), var(--touch-min));
+  }
+
+  /* Touch type is larger, and so is "Disconnect". */
+  :lang(en) .home-power {
+    min-width: 122px;
   }
 
   /* Upwards for the button and down to the node for the line, so the two never meet. */

@@ -450,13 +450,13 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       expect(targetRow.exists()).toBe(true)
       await targetRow.trigger('click')
       await flushPromises()
-      expect(body().find('.modal').text()).toContain('127.0.0.1:54005')
+      expect(body().find('.detail-panel').text()).toContain('127.0.0.1:54005')
 
       // Jump to entry proxy group.
       await body().find('[data-testid="open-conn-group"]').trigger('click')
       await flushPromises()
       expect(storeOf(wrapper).page.value).toBe('proxies')
-      expect(body().find('.modal').exists()).toBe(false)
+      expect(body().find('.detail-panel').exists()).toBe(false)
 
       // New connections arrive while away, including another connection with the exact same host as conn-5!
       liveConnections = [
@@ -476,13 +476,13 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       expect(storeOf(wrapper).isAt('connections')).toBe(true)
 
       // Still shows original conn-5 detail (source 54005), NOT conn-same-host-new (source 59999).
-      expect(body().find('.modal').exists()).toBe(true)
-      expect(body().find('.modal').text()).toContain('sub05.github.com')
-      expect(body().find('.modal').text()).toContain('127.0.0.1:54005')
-      expect(body().find('.modal').text()).not.toContain('127.0.0.1:59999')
+      expect(body().find('.detail-panel').exists()).toBe(true)
+      expect(body().find('.detail-panel').text()).toContain('sub05.github.com')
+      expect(body().find('.detail-panel').text()).toContain('127.0.0.1:54005')
+      expect(body().find('.detail-panel').text()).not.toContain('127.0.0.1:59999')
 
       // Close detail: filter, sort, paused state, frozen list, and scroll offset are preserved.
-      await body().get('.modal-head button[aria-label="关闭"]').trigger('click')
+      await body().get('[data-testid="detail-panel-close"]').trigger('click')
       await flushPromises()
 
       expect((wrapper.find('[data-testid="connection-search"]').element as HTMLInputElement).value).toBe('github.com')
@@ -530,6 +530,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
 
       // Jump to rule-set while connection stays active, and download grows.
       await body().find('[data-testid="open-conn-ruleset"]').trigger('click')
+      await vi.dynamicImportSettled()
       await settle(500)
       expect(storeOf(wrapper).isAt('resources')).toBe(true)
       expect(body().find('[data-testid="provider-detail"]').exists()).toBe(true)
@@ -546,6 +547,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
 
       // Jump to rule-set again; this time the connection ends while viewing the rule-set.
       await body().find('[data-testid="open-conn-ruleset"]').trigger('click')
+      await vi.dynamicImportSettled()
       await settle(500)
       active = false
       await settle(1100)
@@ -554,7 +556,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       await flushPromises()
 
       expect(storeOf(wrapper).isAt('connections')).toBe(true)
-      expect(body().find('.modal').text()).toContain('web.telegram.org')
+      expect(body().find('.detail-panel').text()).toContain('web.telegram.org')
       expect(body().find('[data-testid="detail-stats"]').text()).toContain('64.0 KB')
       expect(body().find('[data-testid="detail-disconnected"]').text()).toContain('已关闭')
       expect((body().find('[data-testid="disconnect-connection"]').element as HTMLButtonElement).disabled).toBe(true)
@@ -712,7 +714,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       ;(row.element as HTMLElement).focus()
       await row.trigger('keydown', { key: 'Enter' })
       await flushPromises()
-      expect(body().find('.modal').exists()).toBe(true)
+      expect(body().find('.detail-panel').exists()).toBe(true)
 
       await body().find('[data-testid="open-conn-group"]').trigger('click')
       await settle(100)
@@ -724,12 +726,12 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       await returnBtn.trigger('click')
       await flushPromises()
       expect(store.isAt('connections')).toBe(true)
-      expect(body().find('.modal').exists()).toBe(true)
+      expect(body().find('.detail-panel').exists()).toBe(true)
       expect(document.activeElement).not.toBe(document.body)
 
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
       await settle(50)
-      expect(body().find('.modal').exists()).toBe(false)
+      expect(body().find('.detail-panel').exists()).toBe(false)
       expect(document.activeElement).toBe(wrapper.get('[data-connection-id="stable-1"]').element)
     })
 
@@ -839,6 +841,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       await wrapper.find('[data-connection-id="android-rs-1"]').trigger('click')
       await flushPromises()
       await body().find('[data-testid="open-conn-ruleset"]').trigger('click')
+      await vi.dynamicImportSettled()
       await settle(500)
 
       expect(store.isAt('resources')).toBe(true)

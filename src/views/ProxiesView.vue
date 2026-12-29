@@ -3131,6 +3131,11 @@ function hasNotes(group: ViewGroup): boolean {
   color: inherit;
   text-align: left;
 }
+@media (hover: none) {
+  .proxy-filter-drawer:not(.sheet) :is(.display-row, .display-disclosure) {
+    min-height: var(--touch-min);
+  }
+}
 .proxy-filter-drawer .display-disclosure[aria-expanded='true'] .chevron {
   transform: rotate(180deg);
 }
@@ -3223,6 +3228,9 @@ html[data-keyboard] .compact .page.proxies .batch-bandwidth-bar {
 /* Messages appear above the bar, not on its buttons. */
 .compact:has(.batch-bandwidth-bar) .toasts {
   bottom: calc(var(--dock-clearance) + 128px);
+}
+html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
+  bottom: calc(var(--ime-lift, 0px) + 138px);
 }
 .page.proxies .batch-empty-reason {
   display: block;
@@ -3793,12 +3801,23 @@ html[data-keyboard] .compact .page.proxies .batch-bandwidth-bar {
 .page.proxies.touch-device :is(.head-actions, .group-head-controls) .icon-btn::after {
   content: '';
   position: absolute;
-  inset: -5px -1px;
+  inset: -5px -2px;
+}
+.page.proxies.touch-device .group-head-controls {
+  gap: 4px;
 }
 .page.proxies.touch-device .node > button:not(.node-select)::after {
   content: '';
   position: absolute;
   inset: -9px -4px;
+}
+/* The sheet of a group entry opens the group, which leaves its name the room. */
+.shell:not(.compact) .page.proxies.touch-device .node > .node-open-auto {
+  display: none;
+}
+.shell:not(.compact) .page.proxies.touch-device .node .node-more {
+  width: 36px;
+  height: var(--touch-min);
 }
 .compact .page.proxies .node {
   padding: 0 8px 0 16px;
@@ -3811,6 +3830,9 @@ html[data-keyboard] .compact .page.proxies .batch-bandwidth-bar {
   content: '';
   position: absolute;
   inset: calc((100% - var(--touch-min)) / 2) 0;
+}
+.compact .page.proxies .node > .node-more:not(.node-select)::after {
+  inset-inline: -4px;
 }
 .compact .page.proxies .node .node-insecure {
   width: 32px;
@@ -3872,6 +3894,27 @@ html[data-keyboard] .compact .page.proxies .batch-bandwidth-bar {
 }
 .page.proxies .nodes.stacked .node > button:not(.node-select) {
   height: 20px;
+}
+/* A tablet's ··· button stands beside both lines. */
+.shell:not(.compact) .page.proxies.touch-device .nodes.stacked .node {
+  padding-right: 8px;
+}
+.shell:not(.compact) .page.proxies.touch-device .nodes.stacked .node .node-more {
+  align-self: center;
+  height: var(--touch-min);
+  margin-bottom: -6px;
+}
+.shell:not(.compact) .page.proxies.touch-device .nodes.stacked .node .delay::after {
+  inset-block: calc((100% - var(--touch-min)) / 2);
+}
+.shell:not(.compact) .page.proxies.touch-device .nodes.stacked .node-name {
+  right: 48px;
+}
+.shell:not(.compact) .page.proxies.touch-device .nodes.stacked .node:has(> .node-check) .node-name {
+  right: 70px;
+}
+.shell:not(.compact) .page.proxies.touch-device .nodes.stacked .node > .node-check {
+  right: 48px;
 }
 .compact .page.proxies .nodes.stacked .node {
   padding-bottom: 9px;

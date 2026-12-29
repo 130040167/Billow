@@ -2,6 +2,7 @@
 import { computed, watch } from 'vue'
 import GroupedList from '../components/GroupedList.vue'
 import ListRow from '../components/ListRow.vue'
+import ToolResult from '../components/network-check/ToolResult.vue'
 import { useRecentResults, type RecentResult } from '../components/network-check/recent'
 import { tr } from '../lib/i18n'
 import type { DiagnosticsTab } from '../lib/navigation'
@@ -82,7 +83,7 @@ watch(
     >
       <!-- Phones have no room beside the name, so the result goes below it. -->
       <template v-if="props.compact && tool.recent" #subtitle>
-        <span class="tool-result" :data-testid="`tool-${tool.resultId}-recent`">{{ tool.recent.text }}</span>
+        <ToolResult :recent="tool.recent" :data-testid="`tool-${tool.resultId}-recent`" />
       </template>
       <template #value>
         <span
@@ -93,7 +94,7 @@ watch(
           :data-testid="`tool-${tool.resultId}-tag`"
         >{{ tool.recent.tag.text }}</span>
         <span v-if="!tool.recent" class="sr-only" :data-testid="tool.resultId && `tool-${tool.resultId}-recent`">{{ tool.hint }}</span>
-        <span v-else-if="!props.compact" class="tool-result" :data-testid="`tool-${tool.resultId}-recent`">{{ tool.recent.text }}</span>
+        <ToolResult v-else-if="!props.compact" :recent="tool.recent" :data-testid="`tool-${tool.resultId}-recent`" />
       </template>
     </ListRow>
     <template v-if="!connected" #footnote>
@@ -105,6 +106,12 @@ watch(
 <style scoped>
 .tools :deep(.list-row-title) {
   font-weight: 540;
+}
+.tools :deep(.list-row-value) {
+  display: flex;
+}
+.tool-tag {
+  flex: none;
 }
 .tool-tag:not(:last-child) {
   margin-right: 12px;

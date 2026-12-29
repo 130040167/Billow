@@ -13,6 +13,8 @@ import Icon from './Icon.vue'
 export interface PalettePage {
   id: string
   label: string
+  /** Searchable, but not shown. */
+  keywords?: string
 }
 
 export interface PaletteSetting {
@@ -80,8 +82,9 @@ const props = withDefaults(
         ...PAGES.map((page) => ({ id: page.id as string, get label() { return page.label } })),
         { id: 'connections', get label() { return tr('连接') } },
         { id: 'logs', get label() { return tr('日志') } },
-        { id: 'proxy-providers', get label() { return tr('代理集') } },
-        { id: 'rule-providers', get label() { return tr('规则集') } },
+        // Both were on the Resources page before it was split.
+        { id: 'proxy-providers', get label() { return tr('代理集') }, get keywords() { return tr('资源') } },
+        { id: 'rule-providers', get label() { return tr('规则集') }, get keywords() { return `${tr('资源')} GEO` } },
       ],
     settings: () => [
       { id: 'general', get label() { return tr('通用设置') }, get description() { return tr('启动、窗口、快捷键与功能开关') } },
@@ -719,6 +722,7 @@ const paletteResult = computed(() => {
           (item) => (props.currentPage && item.id === props.currentPage ? tr('当前') : pageKeyHint(item.id)),
           () => false,
           () => undefined,
+          (item) => item.keywords,
         )
       : { id: 'page', label: tr('页面'), entries: [] }
 

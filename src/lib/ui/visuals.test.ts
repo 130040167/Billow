@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { groupVisual, hostVisual, nodeVisual, ruleTone, withoutFlag } from './visuals'
+import { groupVisual, hostVisual, nodeVisual, withoutFlag } from './visuals'
 
 describe('group, node and host marks', () => {
   it('reads a group by service, purpose, region and type, in that order', () => {
@@ -40,10 +40,5 @@ describe('group, node and host marks', () => {
     expect(hostVisual('1.1.1.1')).toMatchObject({ brand: null, letter: '#' })
     expect(hostVisual('2606:4700::1111').letter).toBe('#')
     expect(hostVisual('').letter).toBe('#')
-  })
-
-  it('colours rule types by what they look at', () => {
-    expect(['DOMAIN-SUFFIX', 'RULE-SET', 'GEOIP', 'IP-CIDR6', 'PROCESS-NAME', 'AND', 'MATCH'].map(ruleTone))
-      .toEqual(['accent', 'violet', 'cyan', 'cyan', 'amber', 'pink', 'neutral'])
   })
 })

@@ -29,6 +29,8 @@ export const outdated = (store: Store, measuredOn: string | undefined, now: stri
 export interface RecentResult {
   /** `7/9 可用 · 5 分钟前`; a line may only break before the time. */
   text: string
+  /** An address at the start of `text`; where room is short its middle goes, so the time stays readable. */
+  address?: string
   tag: { text: string; tone: string; title: string } | null
 }
 
@@ -100,6 +102,7 @@ export function useRecentResults(store: Store) {
     if (!info?.ip) return null
     return {
       text: line(info.ip, info.time_ms),
+      address: info.ip,
       tag: store.exitIpStale.value
         ? { text: t('exitIp.changed'), tone: 'warn', title: tr('出口已变化，结果可能已过期') }
         : null,
