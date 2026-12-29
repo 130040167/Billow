@@ -136,7 +136,7 @@ describe('App.vue data-platform & platform-aware system bar sync', () => {
     expect(document.documentElement.hasAttribute('data-platform')).toBe(false)
   })
 
-  it('reactively updates data-platform and syncSystemBars when backend reports iOS OLED light/dark', async () => {
+  it('reactively updates data-platform and syncSystemBars when backend reports iOS light/dark', async () => {
     const postMessage = vi.fn()
     ;(window as unknown as { webkit?: { messageHandlers?: { billowNative?: { postMessage: typeof postMessage } } } }).webkit = {
       messageHandlers: { billowNative: { postMessage } },
@@ -145,29 +145,29 @@ describe('App.vue data-platform & platform-aware system bar sync', () => {
     await flushPromises()
 
     expect(document.documentElement.getAttribute('data-platform')).toBe('ios')
-    expect(themeMeta.getAttribute('content')).toBe('#f2f2f7')
-    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'theme', dark: false, background: '#f2f2f7' }))
+    expect(themeMeta.getAttribute('content')).toBe('#f5f5f7')
+    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'theme', dark: false, background: '#f5f5f7' }))
 
     await (wrapper.vm as unknown as { store: { setTheme: (t: 'dark') => Promise<void> } }).store.setTheme('dark')
     await flushPromises()
 
-    expect(themeMeta.getAttribute('content')).toBe('#000000')
-    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'theme', dark: true, background: '#000000' }))
+    expect(themeMeta.getAttribute('content')).toBe('#161618')
+    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'theme', dark: true, background: '#161618' }))
 
     wrapper.unmount()
   })
 
-  it('reactively updates data-platform and theme-color for Android iOS-aligned modern light/dark', async () => {
+  it('reactively updates data-platform and theme-color for Android light/dark', async () => {
     const wrapper = mount(App, { props: { backend: createDemoBackend({ platform: 'android' }), width: 390 } })
     await flushPromises()
 
     expect(document.documentElement.getAttribute('data-platform')).toBe('android')
-    expect(themeMeta.getAttribute('content')).toBe('#f2f2f7')
+    expect(themeMeta.getAttribute('content')).toBe('#f5f5f7')
 
     await (wrapper.vm as unknown as { store: { setTheme: (t: 'dark') => Promise<void> } }).store.setTheme('dark')
     await flushPromises()
 
-    expect(themeMeta.getAttribute('content')).toBe('#000000')
+    expect(themeMeta.getAttribute('content')).toBe('#161618')
     wrapper.unmount()
   })
 })

@@ -8,7 +8,6 @@ import {
   NEUTRAL_LIGHT,
   PALETTE_LIST,
   PALETTE_META,
-  PLATFORM_SURFACES,
   paletteFaviconDataUrl,
   type PaletteToneMeta,
 } from './palettes'
@@ -195,11 +194,10 @@ describe('palette metadata single source of truth', () => {
     const palettesCss = readFileSync(resolve(process.cwd(), 'src/styles/palettes.css'), 'utf8')
     const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
     const viewsCss = readFileSync(resolve(process.cwd(), 'src/styles/views.css'), 'utf8')
-    const homeCss = readFileSync(resolve(process.cwd(), 'src/styles/views/home.css'), 'utf8')
-    const proxiesProfilesCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
-    const toolsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/tools.css'), 'utf8')
-    const settingsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/settings.css'), 'utf8')
-    const diagnosticsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/diagnostics.css'), 'utf8')
+    const componentsCss = readFileSync(resolve(process.cwd(), 'src/styles/components.css'), 'utf8')
+    const pageSheets = ['shared', 'home', 'proxies', 'profiles', 'rules', 'activity', 'settings', 'diagnostics']
+      .map((name) => [`views/${name}.css`, readFileSync(resolve(process.cwd(), `src/styles/views/${name}.css`), 'utf8')] as const)
+    const pageCss = (name: string) => pageSheets.find(([label]) => label === `views/${name}.css`)![1]
 
     // No other stylesheet redefines the base tokens.
     const baseTokens = /^\s*--(bg|chrome|surface|surface-2|sunken|text|text-2|text-3|border|font|mono|radius-[a-z]+|space-\d|text-(xs|sm|md|base|lg|xl|2xl|3xl)|control-h(-sm)?|input-h(-sm)?|toggle-[whk][a-z]*|rule-row-h|conn-row-h|menu-item-h|tab-h|group-gap|tighten|node-min|profile-min|content-max|font-min|dur-[a-z]+|ease|shadow-(sm|md|lg)|good|fair|poor)\s*:/m
@@ -207,11 +205,8 @@ describe('palette metadata single source of truth', () => {
       ['palettes.css', palettesCss],
       ['base.css', baseCss],
       ['views.css', viewsCss],
-      ['views/home.css', homeCss],
-      ['views/proxies-profiles.css', proxiesProfilesCss],
-      ['views/tools.css', toolsCss],
-      ['views/settings.css', settingsCss],
-      ['views/diagnostics.css', diagnosticsCss],
+      ['components.css', componentsCss],
+      ...pageSheets,
     ] as const) {
       expect(css, `${label} must not define base tokens`).not.toMatch(baseTokens)
     }
@@ -231,17 +226,14 @@ describe('palette metadata single source of truth', () => {
       expect(contrastRatio(tokens['--danger-hover']!, '#ffffff'), `${label} danger-hover contrast`).toBeGreaterThanOrEqual(4.5)
     }
 
-    // Dead 2.0 and removed mobile-soft tokens are absent from every stylesheet.
+    // Tokens of earlier looks are absent from every stylesheet.
     const allViewSheets = [
       ['tokens.css', tokensCss],
       ['palettes.css', palettesCss],
       ['base.css', baseCss],
       ['views.css', viewsCss],
-      ['views/home.css', homeCss],
-      ['views/proxies-profiles.css', proxiesProfilesCss],
-      ['views/tools.css', toolsCss],
-      ['views/settings.css', settingsCss],
-      ['views/diagnostics.css', diagnosticsCss],
+      ['components.css', componentsCss],
+      ...pageSheets,
     ] as const
     for (const token of [
       '--brand-gradient',
@@ -254,6 +246,12 @@ describe('palette metadata single source of truth', () => {
       '--soft-blur',
       '--bad-soft',
       '--bad-ink',
+      '--card-elevation',
+      '--hero-ambient',
+      '--hero-glow',
+      '--hero-wash',
+      '--primary-gradient',
+      '--primary-shadow',
     ]) {
       for (const [label, css] of allViewSheets) {
         expect(css, `${label} ${token}`).not.toContain(token)
@@ -263,9 +261,10 @@ describe('palette metadata single source of truth', () => {
     // Contrast, focus, reduced-motion, and layout invariants.
     expect(baseCss).toMatch(/\.toggle\.on \.toggle-knob\s*\{[^}]*background:\s*var\(--on-accent\)/)
     expect(baseCss).toContain('@keyframes reduced-pulse')
-    expect(proxiesProfilesCss).not.toMatch(/\.profile:focus\s*\{/)
-    expect(proxiesProfilesCss).toContain('.profile:focus-visible')
-    expect(toolsCss).not.toMatch(/\.conn-list \.conn\s*\{[^}]*(?<!min-)height:\s*92px/)
+    expect(pageCss('profiles')).not.toMatch(/\.profile:focus\s*\{/)
+    expect(pageCss('profiles')).toContain('.profile:focus-visible')
+    expect(pageCss('activity')).not.toMatch(/\.conn-list \.conn\s*\{[^}]*(?<!min-)height:\s*92px/)
+    const homeCss = pageCss('home')
     // Home card order comes from the template; wide windows render the Bento cockpit grid over groups + data strip.
     expect(homeCss.replace(/@container main[^{]*\{(?:[^{}]|\{[^{}]*\})*\}/g, '')).not.toMatch(/display:\s*contents/)
     expect(homeCss).not.toMatch(/(^|[;{\s])order:/m)
@@ -282,11 +281,11 @@ describe('palette metadata single source of truth', () => {
     const dark = extractBlockTokens(tokensCss, ":root[data-theme='dark']")
     const darkMedia = extractBlockTokens(tokensCss, ":root:not([data-theme='light'])")
     expect(darkMedia['--text-3']).toBe(dark['--text-3'])
-    // Neutral ladders behind precision cards.
-    expect(light['--surface-2']).toBe('#f3f4f8')
-    expect(light['--sunken']).toBe('#e8eaf1')
-    expect(dark['--surface-2']).toBe('#202532')
-    expect(dark['--sunken']).toBe('#292f3e')
+    // Fills inside groups.
+    expect(light['--surface-2']).toBe('#f5f5f7')
+    expect(light['--sunken']).toBe('#ebebef')
+    expect(dark['--surface-2']).toBe('#2c2c30')
+    expect(dark['--sunken']).toBe('#36363b')
 
     // Tinted fills under secondary text.
     for (const bg of ['#ffffff', '#edf3fa', '#eceef8']) {
@@ -350,19 +349,13 @@ describe('palette metadata single source of truth', () => {
       }
     }
 
-    for (const bg of ['#161b24', '#1e2430', '#202738']) {
+    for (const bg of ['#161618', '#232326', '#2c2c30']) {
       expect(contrastRatio(dark['--text-3']!, bg), `dark text-3 on ${bg}`).toBeGreaterThanOrEqual(4.5)
       expect(contrastRatio(dark['--text-2']!, bg), `dark text-2 on ${bg}`).toBeGreaterThanOrEqual(7)
     }
 
     // System dark (@media prefers-color-scheme: dark) and explicit dark ([data-theme='dark']) stay in exact token parity.
     expect(darkMedia, 'tokens.css root dark media vs explicit').toEqual(dark)
-    for (const platform of UI_PLATFORMS) {
-      expect(
-        extractBlockTokens(tokensCss, `:root:not([data-theme='light'])[data-platform='${platform}']`),
-        `tokens.css ${platform} dark media vs explicit`,
-      ).toEqual(extractBlockTokens(tokensCss, `:root[data-theme='dark'][data-platform='${platform}']`))
-    }
     for (const id of ['teal', 'indigo', 'terracotta', 'berry', 'graphite'] as const) {
       expect(
         extractBlockTokens(palettesCss, `:root:not([data-theme='light'])[data-palette='${id}']`),
@@ -415,84 +408,76 @@ describe('palette metadata single source of truth', () => {
     expect(paletteFaviconDataUrl('unknown', false)).toBe(paletteFaviconDataUrl('sapphire', false))
   })
 
-  it('defines synchronized per-OS native surfaces in tokens.css and abolishes --hero-glow washes', () => {
+  it('shares one canvas on every platform, down to the web theme color and the iOS default fill', () => {
     const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8')
+    // The values of the approved mock-ups.
+    expect(NEUTRAL_LIGHT).toEqual({ bg: '#f5f5f7', chrome: '#ebebef', surface: '#ffffff', text: '#1d1d1f' })
+    expect(NEUTRAL_DARK).toEqual({ bg: '#161618', chrome: '#1d1d20', surface: '#232326', text: '#f5f5f7' })
 
-    // Wispy ambient glows are abolished across base light/dark blocks.
-    for (const selector of [':root', ":root:not([data-theme='light'])", ":root[data-theme='dark']"]) {
-      const tokens = extractBlockTokens(tokensCss, selector)
-      expect(tokens['--hero-glow'], `${selector} --hero-glow`).toBe('none')
-      expect(tokens['--hero-wash'], `${selector} --hero-wash`).toBe('none')
+    for (const platform of [...UI_PLATFORMS, 'unknown', null]) {
+      expect(getPlatformSurfaceBg(platform, false), `${platform} light`).toBe(NEUTRAL_LIGHT.bg)
+      expect(getPlatformSurfaceBg(platform, true), `${platform} dark`).toBe(NEUTRAL_DARK.bg)
+    }
+    // A platform block may set the native font only, so it cannot bring another canvas back.
+    const platformBlocks = [...tokensCss.matchAll(/([^{}]*\[data-(?:platform|ios)[^{}]*)\{([^{}]*)\}/g)]
+    expect(platformBlocks.length).toBeGreaterThanOrEqual(UI_PLATFORMS.length)
+    for (const [, head, body] of platformBlocks) {
+      expect(body, head!.trim()).not.toMatch(/--(bg|chrome|surface|surface-2|sunken|text|text-2|text-3|card-bg|radius-[a-z]+)\s*:/)
     }
 
-    // Platform surface helper resolves exact OS light/dark backgrounds and falls back safely.
-    expect(getPlatformSurfaceBg('ios', false)).toBe('#f2f2f7')
-    expect(getPlatformSurfaceBg('ios', true)).toBe('#000000')
-    expect(getPlatformSurfaceBg('android', false)).toBe('#f2f2f7')
-    expect(getPlatformSurfaceBg('android', true)).toBe('#000000')
-    expect(getPlatformSurfaceBg('macos', false)).toBe('#f3f4f8')
-    expect(getPlatformSurfaceBg('macos', true)).toBe('#0c0e13')
-    expect(getPlatformSurfaceBg('windows', false)).toBe('#f3f4f8')
-    expect(getPlatformSurfaceBg('windows', true)).toBe('#0c0e13')
-    expect(getPlatformSurfaceBg('linux', false)).toBe('#f3f4f8')
-    expect(getPlatformSurfaceBg('linux', true)).toBe('#0c0e13')
-    expect(getPlatformSurfaceBg('unknown', false)).toBe(NEUTRAL_LIGHT.bg)
-    expect(getPlatformSurfaceBg(null, true)).toBe(NEUTRAL_DARK.bg)
-
-    // Every platform's light & dark blocks in tokens.css match PLATFORM_SURFACES and satisfy contrast/luminance rules.
-    for (const platform of UI_PLATFORMS) {
-      const meta = PLATFORM_SURFACES[platform]
-      const lightTokens = extractBlockTokens(tokensCss, `:root[data-platform='${platform}']`)
-      const darkMediaTokens = extractBlockTokens(tokensCss, `:root:not([data-theme='light'])[data-platform='${platform}']`)
-      const darkExplicitTokens = extractBlockTokens(tokensCss, `:root[data-theme='dark'][data-platform='${platform}']`)
-
-      for (const [label, tokens, expected] of [
-        [`${platform}.light`, lightTokens, meta.light],
-        [`${platform}.dark(media)`, darkMediaTokens, meta.dark],
-        [`${platform}.dark(explicit)`, darkExplicitTokens, meta.dark],
-      ] as const) {
-        expect(tokens['--bg'], `${label} --bg`).toBe(expected.bg)
-        expect(tokens['--chrome'], `${label} --chrome`).toBe(expected.chrome)
-        expect(tokens['--surface'], `${label} --surface`).toBe(expected.surface)
-        expect(tokens['--text'], `${label} --text`).toBe(expected.text)
-        expect(contrastRatio(expected.text, expected.bg), `${label} text/bg`).toBeGreaterThanOrEqual(10.0)
-        expect(contrastRatio(expected.text, expected.surface), `${label} text/surface`).toBeGreaterThanOrEqual(10.0)
-        const text3 = tokens['--text-3']!
-        expect(text3, `${label} --text-3`).toMatch(HEX_COLOR)
-        expect(contrastRatio(text3, expected.bg), `${label} text-3/bg`).toBeGreaterThanOrEqual(4.5)
-        expect(contrastRatio(text3, expected.surface), `${label} text-3/surface`).toBeGreaterThanOrEqual(4.5)
-        expect(contrastRatio(text3, tokens['--surface-2']!), `${label} text-3/surface-2`).toBeGreaterThanOrEqual(4.5)
-      }
-
-      // Light luminance hierarchy: chrome < bg < surface
-      expect(relativeLuminance(meta.light.chrome), `${platform}.light chrome < bg`).toBeLessThan(relativeLuminance(meta.light.bg))
-      expect(relativeLuminance(meta.light.bg), `${platform}.light bg < surface`).toBeLessThan(relativeLuminance(meta.light.surface))
-      // Dark luminance hierarchy: bg <= chrome < surface
-      expect(relativeLuminance(meta.dark.bg), `${platform}.dark bg <= chrome`).toBeLessThanOrEqual(relativeLuminance(meta.dark.chrome))
-      expect(relativeLuminance(meta.dark.chrome), `${platform}.dark chrome < surface`).toBeLessThan(relativeLuminance(meta.dark.surface))
+    const html = readFileSync(resolve(process.cwd(), 'index.html'), 'utf8')
+    expect(html).toContain(`content="${NEUTRAL_LIGHT.bg}" media="(prefers-color-scheme: light)"`)
+    expect(html).toContain(`content="${NEUTRAL_DARK.bg}" media="(prefers-color-scheme: dark)"`)
+    const swift = readFileSync(resolve(process.cwd(), 'src-tauri/gen/apple/network-extension/Host/BillowMobileBridge.swift'), 'utf8')
+    for (const hex of [NEUTRAL_LIGHT.bg, NEUTRAL_DARK.bg]) {
+      const [red, green, blue] = hex.slice(1).match(/.{2}/g)!.map((pair) => parseInt(pair, 16))
+      expect(swift, hex).toContain(`UIColor(red: ${red}.0 / 255.0, green: ${green}.0 / 255.0, blue: ${blue}.0 / 255.0, alpha: 1)`)
     }
   })
 
-  it('separates borderless cards from the canvas on every platform without losing text contrast', () => {
-    const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8')
-    const root = extractBlockTokens(tokensCss, ':root')
-    expect(root['--card-bg']).toBe('var(--surface)')
-    for (const platform of UI_PLATFORMS) {
-      const { light, dark } = PLATFORM_SURFACES[platform]
-      // The desktop canvas used to sit at 1.05, too close to white to work without a border.
-      expect(contrastRatio(light.bg, light.surface), `${platform}.light card/canvas`).toBeGreaterThanOrEqual(1.09)
-      expect(contrastRatio(dark.bg, dark.surface), `${platform}.dark card/canvas`).toBeGreaterThanOrEqual(1.12)
-      expect(contrastRatio(light.chrome, light.bg), `${platform}.light canvas/chrome`).toBeGreaterThanOrEqual(1.07)
+  it('separates borderless groups from the canvas and the canvas from the sidebar', () => {
+    expect(contrastRatio(NEUTRAL_LIGHT.bg, NEUTRAL_LIGHT.surface)).toBeGreaterThanOrEqual(1.08)
+    expect(contrastRatio(NEUTRAL_DARK.bg, NEUTRAL_DARK.surface)).toBeGreaterThanOrEqual(1.12)
+    expect(contrastRatio(NEUTRAL_LIGHT.chrome, NEUTRAL_LIGHT.bg)).toBeGreaterThanOrEqual(1.07)
+  })
 
-      // Ratios of the previous text colors on the previous canvas, #f8f9fb for desktop and #f2f2f7 for phones.
-      const phone = platform === 'ios' || platform === 'android'
-      const tokens = { ...root, ...extractBlockTokens(tokensCss, `:root[data-platform='${platform}']`) }
-      for (const [token, floor] of [
-        ['--text', phone ? 16.05 : 17],
-        ['--text-2', phone ? 9.17 : 9.71],
-        ['--text-3', phone ? 5.49 : 5.81],
-      ] as const) {
-        expect(contrastRatio(tokens[token]!, light.bg), `${platform}.light ${token}/bg`).toBeGreaterThanOrEqual(floor)
+  it('keeps text at 4.5:1 and focus rings at 3:1 for every palette in light and dark (R1)', () => {
+    const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8')
+    const palettesCss = readFileSync(resolve(process.cwd(), 'src/styles/palettes.css'), 'utf8')
+    const root = extractBlockTokens(tokensCss, ':root')
+    // The ring is the solid accent; a translucent one would fall below 3:1.
+    expect(root['--accent-ring']).toBe('var(--accent)')
+
+    const over = (rgba: string, base: string) => {
+      const [red, green, blue, alpha] = rgba.match(/[\d.]+/g)!.map(Number)
+      const under = base.slice(1).match(/.{2}/g)!.map((pair) => parseInt(pair, 16))
+      return `#${[red!, green!, blue!].map((channel, i) => Math.round(channel * alpha! + under[i]! * (1 - alpha!)).toString(16).padStart(2, '0')).join('')}`
+    }
+    for (const id of PALETTES) {
+      for (const mode of ['light', 'dark'] as const) {
+        const prefix = mode === 'light' ? ':root' : ":root[data-theme='dark']"
+        const tokens = {
+          ...root,
+          ...(mode === 'dark' ? extractBlockTokens(tokensCss, prefix) : {}),
+          ...(id === 'sapphire' ? {} : extractBlockTokens(palettesCss, `${prefix}[data-palette='${id}']`)),
+        }
+        expect(tokens['--accent-ring'], `${id}.${mode} ring`).toBe('var(--accent)')
+        const solid = ['--bg', '--chrome', '--surface', '--surface-2'].map((name) => [name, tokens[name]!] as const)
+        const filled = solid.slice(0, 3).flatMap(([name, value]) =>
+          ['--accent-soft', '--control-track', '--hover'].map((fill) => [`${fill} on ${name}`, over(tokens[fill]!, value)] as const))
+        for (const [name, background] of [...solid, ...filled]) {
+          for (const ink of ['--text', '--text-2', '--text-3', '--accent-ink']) {
+            // Fills inside the sidebar use --text and --text-2; secondary gray stays on the plain sidebar.
+            if (ink === '--text-3' && name.endsWith(' on --chrome')) continue
+            expect(contrastRatio(tokens[ink]!, background), `${id}.${mode} ${ink} on ${name}`).toBeGreaterThanOrEqual(4.5)
+          }
+          expect(contrastRatio(tokens['--accent']!, background), `${id}.${mode} focus ring on ${name}`).toBeGreaterThanOrEqual(3)
+        }
+        for (const ink of ['--good-ink', '--fair-ink', '--poor-ink']) {
+          for (const [name, background] of solid) {
+            expect(contrastRatio(tokens[ink]!, background), `${id}.${mode} ${ink} on ${name}`).toBeGreaterThanOrEqual(4.5)
+          }
+        }
       }
     }
   })

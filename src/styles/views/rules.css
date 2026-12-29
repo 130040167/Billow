@@ -1,0 +1,936 @@
+/* Rules: effective rules, provider lists (also used for proxy providers) and GEO data. */
+
+.rule-row:last-child {
+  border-bottom-color: transparent;
+}
+.rule-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.rule-filters .rule-filter {
+  flex: none;
+  width: auto;
+  min-width: 126px;
+  max-width: 198px;
+  border: 0;
+  background: var(--control-track);
+  box-shadow: none;
+}
+.rule-filters .rule-filter.filtered {
+  background: var(--accent-tint);
+  color: var(--accent-ink);
+}
+.rule-filters .chip-btn:not(.active) {
+  background: var(--control-track);
+}
+.rule-filter-reset {
+  margin-left: auto;
+}
+.compact .rule-filters {
+  padding: 8px;
+}
+.compact .rule-filters .rule-filter {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: none;
+  height: var(--touch-min);
+  padding: 0 8px;
+  gap: 2px;
+}
+.compact .rule-filter .select-trigger-hint {
+  display: none;
+}
+.rule-scroll {
+  overflow: auto;
+  padding: 0;
+}
+.compact .rule-scroll {
+  padding: 0;
+}
+.shell:not(.compact) .rule-scroll {
+  --rule-gutter: 16px;
+  --rule-inset: 16px;
+  --rule-actions-w: 92px;
+}
+.rule-scroll.has-hits {
+  --rule-stats-w: calc(var(--col-rule-hit) + var(--rule-gutter));
+}
+
+/* A manually widened table can scroll. Keep the header background and
+   horizontal rules as wide as the cells, including the actions at the end. */
+.rule-scroll.custom-cols :is(.rule-head, .rule-row) {
+  min-width: calc(2 * var(--rule-inset) + 3 * var(--rule-gutter) + var(--col-rule-kind)
+    + var(--col-rule-payload) + var(--col-rule-proxy) + var(--rule-stats-w, 0px) + var(--rule-actions-w));
+}
+.rule-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: var(--rule-gutter);
+  height: var(--control-h);
+  padding: 0 var(--rule-inset);
+  background: var(--table-head);
+  border-bottom: 1px solid var(--separator);
+  color: var(--text-2);
+  font-size: var(--text-sm);
+  font-weight: 630;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.rule-head-cell {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  min-width: 0;
+}
+.rule-head-cell.rule-hit {
+  justify-content: flex-end;
+}
+.rule-row {
+  display: flex;
+  align-items: center;
+  gap: var(--rule-gutter);
+  border-bottom: 1px solid var(--table-row);
+  height: var(--rule-row-h);
+  box-sizing: border-box;
+  padding: 0 var(--rule-inset);
+  font-size: var(--text-md);
+  transition: background var(--dur-fast) var(--ease);
+}
+.rule-head .col-resizer {
+  right: calc(var(--rule-gutter) / -2 - 5px);
+}
+.rule-row:hover {
+  background: var(--hover);
+}
+.rule-row.disabled > :is(.rule-payload, .rule-proxy),
+.rule-row.disabled > .rule-kind-cell > :not(.rule-off-tag) {
+  opacity: 0.55;
+}
+.rule-row.disabled .rule-payload-text {
+  text-decoration: line-through;
+}
+.shell:not(.compact) .rule-kind-cell {
+  flex: 0 0 var(--col-rule-kind, 148px);
+  width: var(--col-rule-kind, 148px);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: visible;
+}
+.shell:not(.compact) .rule-stats {
+  display: contents;
+}
+
+/* Rule types, policies and log levels are text that filters or navigates on click. */
+.rule-kind,
+.rule-proxy-badge {
+  max-width: calc(100% + 5px);
+  margin-left: -5px;
+  padding: 2px 5px;
+  border-radius: var(--radius-xs);
+  font-size: var(--text-xs);
+  color: var(--text-2);
+}
+.rule-kind.filtered,
+.rule-proxy-badge.filtered {
+  font-weight: 660;
+  color: var(--text);
+}
+.rule-kind:hover,
+button.rule-proxy-badge:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.rule-kind:hover,
+button.rule-proxy-badge:hover {
+  color: var(--text);
+}
+.rule-chip {
+  background: var(--tone-bg);
+  color: var(--tone-ink);
+  font-weight: 560;
+}
+.rule-kind.rule-chip {
+  max-width: 100%;
+  margin-left: 0;
+  padding: 2px 8px;
+}
+
+/* Long types (PROCESS-NAME-WILDCARD) clip inside their label; the title keeps the full name. */
+.rule-kind {
+  display: inline-flex;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.rule-off-tag {
+  flex: none;
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+.shell:not(.compact) .rule-row.disabled .rule-kind-cell {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+.shell:not(.compact) .rule-row.disabled :is(.rule-proxy-badge, .rule-kind) {
+  padding-block: 0;
+}
+.shell:not(.compact) .rule-row.disabled .rule-proxy {
+  opacity: 1;
+}
+.shell:not(.compact) .rule-row.disabled :is(.rule-proxy, .rule-kind-cell) {
+  line-height: 1.32;
+}
+.rule-head-main,
+.shell:not(.compact) .rule-payload {
+  flex: 1 1 0;
+  /* Room for a common full domain; the policy column gives way first. */
+  min-width: 136px;
+}
+.rule-payload {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.rule-payload-text {
+  min-width: 0;
+}
+.rule-head-proxy,
+.shell:not(.compact) .rule-proxy {
+  flex: 0 1 var(--col-rule-proxy, 136px);
+  width: var(--col-rule-proxy, 136px);
+  max-width: var(--col-rule-proxy, 136px);
+}
+.rule-proxy {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  min-width: 0;
+  white-space: nowrap;
+}
+.rule-proxy-badge {
+  display: inline-block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 560;
+  color: var(--text);
+}
+.rule-flag {
+  display: block;
+  margin-top: 2px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-size: max(var(--font-min), 10.5px);
+  line-height: 1.28;
+}
+.shell:not(.compact) .rule-hit {
+  flex: 0 0 var(--col-rule-hit, 60px);
+  width: var(--col-rule-hit, 60px);
+}
+.rule-hit {
+  flex: none;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.rule-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  flex: none;
+}
+.shell:not(.compact) .rule-actions {
+  width: var(--rule-actions-w);
+}
+.rule-head .rule-actions {
+  padding-inline-end: 6px;
+}
+.shell:not(.compact) .rule-actions .btn {
+  padding-inline: 6px;
+}
+.shell:not(.compact) .rule-scroll.custom-cols :is(.rule-payload, .rule-head-main) {
+  min-width: var(--col-rule-payload);
+}
+.shell:not(.compact) .rule-scroll.custom-cols :is(.rule-head-proxy, .rule-proxy) {
+  flex-shrink: 0;
+}
+
+@container main (max-width: 770px) {
+  .shell:not(.compact) .rule-scroll {
+    --rule-gutter: 8px;
+    --rule-inset: 12px;
+  }
+  .shell:not(.compact) .rule-scroll:not(.custom-cols) .rule-kind-cell {
+    flex-basis: 132px;
+  }
+  .shell:not(.compact) .rule-scroll:not(.custom-cols) :is(.rule-head-proxy, .rule-proxy) {
+    flex-basis: 100px;
+  }
+  .shell:not(.compact) .rule-scroll:not(.custom-cols) :is(.rule-payload, .rule-head-main) {
+    min-width: 100px;
+  }
+}
+
+@container main (max-width: 610px) {
+  .shell:not(.compact) .rule-scroll {
+    --rule-inset: 10px;
+  }
+  .shell:not(.compact) .rule-scroll:not(.custom-cols) .rule-kind-cell {
+    flex-basis: 116px;
+  }
+  .shell:not(.compact) .rule-scroll:not(.custom-cols) .rule-hit {
+    flex-basis: 48px;
+  }
+  .shell:not(.compact) .rule-scroll:not(.custom-cols) :is(.rule-payload, .rule-head-main) {
+    min-width: 96px;
+  }
+}
+.rule-toggle {
+  flex: none;
+  min-height: var(--segment-h-sm);
+}
+
+/* Row actions wait for the pointer or the keyboard. Re-enabling a disabled rule never hides,
+   and screens without hover always show them. */
+.rule-row :is(.rule-copy, .rule-open-provider, .rule-toggle),
+.provider-actions,
+.vp-hover {
+  transition: opacity var(--dur-fast) var(--ease);
+}
+
+@media not all and (hover: none) {
+  .shell:not(.compact) .rule-row:not(:hover, :focus-within) :is(.rule-copy, .rule-open-provider, .rule-toggle:not(.pinned)),
+  .shell:not(.compact) .provider:not(:hover, :focus-within, [data-busy]) .provider-actions,
+  .shell:not(.compact) .vp-row:not(:hover, :focus-within) .vp-hover {
+    opacity: 0;
+  }
+}
+.btn.rule-toggle.pinned {
+  color: var(--accent-ink);
+}
+
+@keyframes rule-highlight-pulse {
+  0% { background: color-mix(in srgb, var(--accent) 26%, transparent); }
+  55% { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+  100% { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .rule-row.highlighted {
+    animation: rule-highlight-pulse 0.9s var(--ease);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rule-row.highlighted {
+    animation: none;
+  }
+}
+.compact .rule-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 42%) 44px;
+  grid-template-areas:
+    'payload proxy actions'
+    'kind    stats actions';
+  gap: 2px 6px;
+  height: auto;
+  min-height: 76px;
+  padding: 9px 4px 9px var(--space-3);
+}
+.compact .rule-row:has(.rule-kind-cell.no-payload) {
+  grid-template-areas:
+    'payload proxy actions'
+    'payload stats actions';
+}
+.compact .rule-kind-cell {
+  grid-area: kind;
+  min-width: 0;
+}
+.compact .rule-kind-cell.no-payload {
+  grid-area: payload;
+}
+.compact .rule-kind-cell.no-payload .rule-kind {
+  color: var(--text);
+  font-size: var(--text-sm);
+}
+.compact .rule-payload {
+  grid-area: payload;
+  font-size: var(--text-sm);
+  line-height: var(--leading-relaxed);
+}
+.compact .rule-proxy {
+  grid-area: proxy;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.compact .rule-kind {
+  text-align: left;
+}
+.compact .rule-proxy-badge {
+  font-size: var(--text-sm);
+  max-width: 100%;
+  margin: 0;
+  padding-inline: 0;
+  text-align: right;
+}
+.compact .rule-row :is(.rule-payload, .rule-payload-text, .rule-proxy-badge, .rule-kind .ellipsis) {
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.compact .rule-stats {
+  grid-area: stats;
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  color: var(--text-3);
+  font-size: var(--text-xs);
+}
+.compact .rule-stats .rule-hit {
+  color: inherit;
+  font-family: var(--font);
+}
+.compact .rule-actions {
+  grid-area: actions;
+}
+.compact .rule-actions .rule-row-more {
+  width: 44px;
+  height: 44px;
+}
+.compact .rule-status {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+}
+.compact .rule-status .rule-off-tag {
+  font-weight: 640;
+  color: var(--text);
+}
+.compact .rule-status .rule-toggle {
+  margin-left: auto;
+  min-height: 40px;
+}
+
+/* ───────────── Resources & GEO ───────────── */
+.provider-card {
+  container-type: inline-size;
+  padding-block: 8px 4px;
+}
+.provider-head:has(+ .provider-list) {
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--table-row);
+}
+.provider-list > .provider + .provider,
+.geo-file-list > li + li,
+.detail-list > li + li {
+  border-top: 1px solid var(--separator);
+}
+.provider {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: calc(10px - 2 * var(--tighten)) 0;
+}
+.provider-main {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: 12px;
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.provider-main > :is(.compact-usage, .provider-note) {
+  grid-column: 1 / -1;
+}
+.provider-title strong {
+  display: block;
+  font-size: var(--text-base);
+  font-weight: 600;
+}
+.provider-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  position: relative;
+}
+.provider .compact-usage {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+.compact .provider .compact-usage {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  margin-top: 8px;
+}
+.compact-usage .usage-bar {
+  flex: 0 1 120px;
+  min-width: 20px;
+}
+.compact .provider .compact-usage .usage-bar {
+  flex: none;
+  width: 100%;
+}
+.compact .provider-title strong {
+  font-size: var(--type-body);
+  font-weight: 600;
+  line-height: 1.35;
+}
+.compact .provider {
+  padding-block: 10px;
+}
+.compact-usage .usage-text {
+  min-width: min-content;
+  overflow-wrap: normal;
+  row-gap: 2px;
+}
+.compact-usage .usage-text .mono {
+  white-space: nowrap;
+}
+
+@container (min-width: 680px) {
+  .provider-list:not(.multi) .provider-main {
+    grid-template-columns: auto 1fr minmax(220px, 38%);
+  }
+  .provider-list:not(.multi) .provider-note {
+    grid-column: 1 / -1;
+  }
+  .provider-list:not(.multi) .provider .compact-usage {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    grid-column: 3;
+    max-width: 290px;
+    margin: 0;
+  }
+  .provider-list:not(.multi) .compact-usage .usage-bar {
+    flex: none;
+  }
+}
+
+@container (max-width: 320px) {
+  .provider {
+    padding-block: 6px;
+  }
+}
+
+@media (max-width: 380px) {
+  .compact .provider-card {
+    padding-block: 0;
+  }
+  .compact .geo-card {
+    padding-block: 8px;
+  }
+}
+.provider-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0;
+  margin-top: 2px;
+}
+.provider-meta > span + span::before {
+  content: '·';
+  margin-inline: 6px;
+  color: var(--text-4);
+}
+.provider-state-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.provider-state-inline.success {
+  color: var(--good-ink);
+}
+.provider-note {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 6px;
+}
+.provider-open {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border-radius: var(--radius-control);
+}
+
+@media (hover: hover) {
+  .provider-open:hover {
+    background: var(--hover);
+  }
+}
+.provider-open:active {
+  background: var(--hover);
+}
+.provider-main > :not(.provider-open) {
+  position: relative;
+  z-index: 1;
+  pointer-events: none;
+}
+.provider-main button:not(.provider-open) {
+  pointer-events: auto;
+}
+.provider-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  column-gap: 36px;
+}
+
+@container (min-width: 860px) {
+  .provider-list.multi { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .provider-list.multi > .provider:nth-child(-n + 2) { border-top: 0; }
+}
+
+@container (min-width: 1380px) {
+  .provider-list.multi { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .provider-list.multi > .provider:nth-child(-n + 3) { border-top: 0; }
+}
+.provider-head {
+  flex-wrap: wrap;
+  gap: 0 6px;
+  margin-bottom: 0;
+}
+.provider-head .card-head-actions {
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: end;
+  margin-left: auto;
+}
+.provider-fold {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 6px;
+  min-height: var(--control-h-sm);
+  padding: 4px 0;
+  border-radius: var(--radius-control);
+  color: var(--text);
+}
+.provider-fold[disabled] {
+  opacity: 1;
+  cursor: default;
+}
+.provider-fold-summary {
+  text-align: start;
+}
+.compact .provider-fold,
+.compact .provider-head .btn {
+  min-height: var(--touch-min);
+}
+
+@container (max-width: 410px) {
+  .provider-head .card-head-actions {
+    gap: 0;
+  }
+  .provider-head .btn {
+    padding-inline: 6px;
+  }
+}
+.fold-chevron {
+  flex: none;
+  color: var(--text-3);
+  transform: rotate(90deg);
+  transition: transform var(--dur-base) var(--ease);
+}
+.provider-card.folded .fold-chevron {
+  transform: rotate(0deg);
+}
+.count-pill {
+  display: inline-grid;
+  place-items: center;
+  color: var(--text-3);
+  font-size: var(--text-xs);
+  font-weight: 620;
+  font-variant-numeric: tabular-nums;
+}
+.geo-card {
+  container-type: inline-size;
+}
+
+@container (max-width: 310px) {
+  .geo-strip .res-geo-action {
+    width: var(--touch-min);
+    height: var(--touch-min);
+    padding: 0;
+  }
+  .geo-strip .res-geo-action span:not(.spinner) {
+    display: none;
+  }
+}
+
+@container (max-width: 320px) {
+  .provider-fold {
+    gap: 3px;
+  }
+  .provider-fold h2 {
+    font-size: var(--text-base);
+  }
+  .provider-head .btn {
+    padding-inline: 4px;
+    font-size: var(--text-xs);
+  }
+}
+.geo-card,
+.geo-sheet,
+.provider-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+.geo-strip {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  overflow-wrap: anywhere;
+}
+.geo-strip h2 {
+  font-size: var(--type-title-3);
+  font-weight: 660;
+}
+.geo-dirty,
+.geo-strip .geo-missing {
+  color: var(--fair-ink);
+}
+.geo-strip .btn {
+  flex: none;
+}
+.geo-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.geo-chips li {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: var(--text-xs);
+  color: var(--text-2);
+}
+.geo-chips li strong {
+  font-weight: 600;
+  color: var(--text-2);
+}
+.geo-chips li.missing .muted {
+  color: var(--fair-ink);
+}
+.geo-sheet {
+  container-type: inline-size;
+}
+.geo-file-name,
+.geo-alert-actions,
+.geo-disclosure,
+.geo-url-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.geo-results,
+.geo-url-list,
+.geo-url-row {
+  display: grid;
+  gap: var(--space-3);
+}
+.geo-results {
+  gap: var(--space-2);
+  padding: var(--space-3);
+  background: var(--surface-2);
+  border-radius: var(--radius-control);
+}
+.geo-sheet .is-failed,
+.geo-card .is-failed {
+  color: var(--poor-ink);
+}
+.geo-options .setting-row:has(.segmented),
+.geo-options .segmented {
+  flex-wrap: wrap;
+}
+.geo-options .segmented {
+  max-width: 100%;
+}
+.geo-disclosure {
+  width: 100%;
+  min-height: var(--touch-min);
+  padding: 10px 0;
+  text-align: start;
+}
+.geo-disclosure[aria-expanded='true'] svg {
+  transform: rotate(90deg);
+}
+.geo-url-list {
+  padding: var(--space-1) 0;
+}
+.geo-url-list > button {
+  justify-self: start;
+}
+.geo-url-row {
+  grid-template-columns: 8rem minmax(0, 1fr);
+  align-items: center;
+  scroll-margin-block: 16px;
+}
+.geo-url-row label {
+  display: grid;
+  gap: 2px;
+}
+.geo-url-row textarea.input {
+  display: block;
+  width: 100%;
+  resize: none;
+  white-space: pre;
+  overflow-x: auto;
+  scroll-margin-block: 32px;
+}
+.geo-url-row .is-failed {
+  margin-top: 6px;
+}
+.geo-url-actions {
+  width: 100%;
+  justify-content: end;
+}
+.geo-url-actions span {
+  flex: 1 1 7rem;
+}
+.geo-url-actions .btn {
+  min-height: var(--touch-min);
+}
+html.compact[data-keyboard] .modal-foot .geo-url-actions .btn {
+  flex: 0 1 auto;
+}
+html[data-keyboard] .geo-url-row {
+  scroll-margin-block: 4px;
+}
+
+@container (max-width: 500px) {
+  .geo-url-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .geo-url-row label {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+  .geo-url-row textarea.input {
+    min-height: var(--touch-min);
+    font-size: 16px;
+  }
+  .geo-options .setting-row:has(.segmented) {
+    flex-direction: column;
+    align-items: start;
+    gap: 6px;
+  }
+  .geo-options .segmented.sm .segment {
+    padding-inline: 7px;
+  }
+}
+.geo-file-list,
+.detail-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.provider-detail .search,
+.detail-source-row {
+  flex: none;
+}
+.detail-notice {
+  overflow-wrap: anywhere;
+}
+.modal-body:has(.detail-rules-virtual) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.modal-body:has(.detail-rules-virtual) > .provider-detail {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.geo-file-list li,
+.detail-list > li,
+.detail-source-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.geo-file-list li,
+.detail-list > li {
+  min-height: 44px;
+  padding-block: 6px;
+}
+.geo-file-name {
+  row-gap: 0;
+  overflow-wrap: anywhere;
+}
+.detail-proxy .node-name {
+  display: flex;
+  min-width: 0;
+  font-size: var(--type-body);
+}
+.compact .geo-file-list .icon-btn,
+.compact .detail-source-row .icon-btn,
+.compact .detail-proxy .detail-copy-btn {
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
+}
+.compact .detail-rule-row .detail-copy-btn {
+  width: var(--touch-min);
+  height: 36px;
+}
+.detail-rule-row .rule-type {
+  flex: none;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: var(--text-xs);
+  color: var(--text-2);
+}
+.detail-list.windowed .detail-proxy {
+  height: 60px;
+}
+.detail-copy-btn {
+  flex: none;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease);
+}
+.detail-list > li:hover .detail-copy-btn,
+.detail-list > li:focus-within .detail-copy-btn,
+.compact .detail-copy-btn {
+  opacity: 1;
+}
+.rule-matcher-toggle:focus-visible,
+.rule-kind:focus-visible,
+.rule-proxy-badge:focus-visible,
+.detail-copy-btn:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+}

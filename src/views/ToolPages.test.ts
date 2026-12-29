@@ -363,7 +363,7 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
     expect(row.find('.tag').exists()).toBe(false)
     for (const id of ['rule-kind-tag', 'rule-proxy-link']) expect(row.get(`[data-testid="${id}"]`).element.tagName).toBe('BUTTON')
 
-    const css = readFileSync(resolve(process.cwd(), 'src/styles/views/tools.css'), 'utf8')
+    const css = ['rules', 'activity'].map((name) => readFileSync(resolve(process.cwd(), `src/styles/views/${name}.css`), 'utf8')).join('\n')
     for (const selector of ['.rule-kind', '.rule-proxy-badge', '.log-level']) {
       const own = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].filter(([, head]) => new RegExp(`\\${selector}(?![-\\w])`).test(head!))
       expect(own.map(([, , body]) => body).join(), selector).not.toMatch(/background|border:/)
@@ -380,7 +380,7 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
   it('shows only actionable warning/error counts and keeps connection detail sections within one frame', async () => {
     const { readFileSync } = await import('node:fs')
     const { resolve } = await import('node:path')
-    const toolsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/tools.css'), 'utf8')
+    const toolsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/activity.css'), 'utf8')
     expect(toolsCss).toMatch(/\.conn-filter-drawer\s*\{[^}]*box-shadow:\s*none;/)
     for (const block of ['conn-stat-item', 'conn-rule-box']) {
       const rule = toolsCss.match(new RegExp(`\\.${block}\\s*\\{[^}]*\\}`))![0]
@@ -464,7 +464,7 @@ describe('low-frequency actions stay reachable from one menu (R6)', () => {
   })
 
   it('shows row actions without hover on touch screens', () => {
-    const css = readFileSync(resolve(process.cwd(), 'src/styles/views/tools.css'), 'utf8')
+    const css = readFileSync(resolve(process.cwd(), 'src/styles/views/rules.css'), 'utf8')
     const hidden = css.match(/@media not all and \(hover: none\) \{([\s\S]*?)\n\}/)?.[1] ?? ''
     for (const action of ['.rule-copy', '.provider-actions', '.vp-hover']) expect(hidden, action).toContain(action)
     expect(hidden).toContain('.rule-toggle:not(.pinned)')
@@ -614,7 +614,7 @@ describe('Clash keywords keep their config spelling (R3)', () => {
     expect(match.find('.rule-payload-inline').exists()).toBe(false)
 
     // The type column stays wide enough for DOMAIN-KEYWORD in the default 960×680 window.
-    const css = readFileSync(resolve(process.cwd(), 'src/styles/views/tools.css'), 'utf8')
+    const css = readFileSync(resolve(process.cwd(), 'src/styles/views/activity.css'), 'utf8')
     expect(css).toMatch(/@container \(max-width: 1150px\) \{\s*\.table:not\(\.custom-cols\) th\.col-rule \{ width: 150px; \}/)
     const view = readFileSync(resolve(process.cwd(), 'src/views/ConnectionsView.vue'), 'utf8')
     expect(view).toMatch(/\.conn-rule-type,\n\.rule-payload-inline \{\n  display: block;/)

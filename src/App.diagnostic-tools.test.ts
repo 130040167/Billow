@@ -713,7 +713,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
     })
 
     it('guards CSS invariants for virtualized logs, desktop full-width connections table, reduced-motion highlight, and focus rings', () => {
-      const toolsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/tools.css'), 'utf8')
+      const toolsCss = ['rules', 'activity'].map((name) => readFileSync(resolve(process.cwd(), `src/styles/views/${name}.css`), 'utf8')).join('\n')
 
       // .log-line must not have content-visibility: auto (conflicts with dynamicVirtual).
       const logLineStart = toolsCss.indexOf('.log-line {')

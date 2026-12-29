@@ -1,5 +1,4 @@
 import { PALETTES, normalizePalette, type PalettePreference } from './types'
-import { normalizePlatform, type UiPlatform } from './ui/platform'
 
 export interface PaletteToneMeta {
   /** Page canvas background (`--bg`), fallback for `<meta name="theme-color">`. */
@@ -31,72 +30,31 @@ export interface PaletteMeta {
   dark: PaletteToneMeta
 }
 
-export interface PlatformSurfaceTone {
-  bg: string
-  chrome: string
-  surface: string
-  text: string
-}
-
 /**
- * Unified modern flagship neutral surfaces shared across desktop and mobile.
- * Values mirror `--bg`, `--chrome`, `--surface` and `--text` in
- * `src/styles/tokens.css` (the sole token source); palettes only change accent
- * and gradient hues.
+ * Surfaces shared by every platform and palette: canvas, sidebar, group and
+ * title ink. Mirrors `--bg`, `--chrome`, `--surface` and `--text` in
+ * `src/styles/tokens.css`; palettes only change the accent.
  */
 export const NEUTRAL_LIGHT = {
-  bg: '#f3f4f8',
-  chrome: '#e8eaf1',
+  bg: '#f5f5f7',
+  chrome: '#ebebef',
   surface: '#ffffff',
-  text: '#0c101a',
+  text: '#1d1d1f',
 } as const
 
 export const NEUTRAL_DARK = {
-  bg: '#0c0e13',
-  chrome: '#101218',
-  surface: '#181c26',
-  text: '#f1f3f9',
+  bg: '#161618',
+  chrome: '#1d1d20',
+  surface: '#232326',
+  text: '#f5f5f7',
 } as const
 
 /**
- * Per-OS surface tones mirroring `:root[data-platform='...']` in
- * `src/styles/tokens.css`. Consumed by `App.vue` to keep `<meta name="theme-color">`
- * and native system bars (`syncSystemBars`) seamlessly matched to each OS while
- * all 5 platforms share the unified modern flagship visual language.
+ * Canvas color for `<meta name="theme-color">` and the native system bars. The
+ * platform no longer changes it; the default fill in BillowMobileBridge.swift
+ * and index.html use the same two values.
  */
-export const PLATFORM_SURFACES: Record<UiPlatform, { light: PlatformSurfaceTone; dark: PlatformSurfaceTone }> = {
-  ios: {
-    light: { ...NEUTRAL_LIGHT, bg: '#f2f2f7', chrome: '#e8eaf1' },
-    dark: { ...NEUTRAL_DARK, bg: '#000000' },
-  },
-  macos: {
-    light: { ...NEUTRAL_LIGHT },
-    dark: { ...NEUTRAL_DARK },
-  },
-  android: {
-    light: { ...NEUTRAL_LIGHT, bg: '#f2f2f7', chrome: '#e8eaf1' },
-    dark: { ...NEUTRAL_DARK, bg: '#000000' },
-  },
-  windows: {
-    light: { ...NEUTRAL_LIGHT },
-    dark: { ...NEUTRAL_DARK },
-  },
-  linux: {
-    light: { ...NEUTRAL_LIGHT },
-    dark: { ...NEUTRAL_DARK },
-  },
-}
-
-/**
- * Resolve the platform-native page canvas background color (`--bg`) for
- * `<meta name="theme-color">` and native OS status/navigation bar sync.
- */
-export function getPlatformSurfaceBg(platform: unknown, dark: boolean): string {
-  const normalized = normalizePlatform(platform)
-  if (normalized) {
-    const entry = PLATFORM_SURFACES[normalized]
-    return dark ? entry.dark.bg : entry.light.bg
-  }
+export function getPlatformSurfaceBg(_platform: unknown, dark: boolean): string {
   return dark ? NEUTRAL_DARK.bg : NEUTRAL_LIGHT.bg
 }
 
@@ -112,7 +70,7 @@ export const PALETTE_META: Record<PalettePreference, PaletteMeta> = {
     id: 'sapphire',
     name: '晴空蓝',
     light: { ...NEUTRAL_LIGHT, accent: '#2563eb', onAccent: '#ffffff', brandTile: ['#3b82f6', '#2563eb', '#1d4ed8'], grad: ['#3b82f6', '#2563eb'] },
-    dark: { ...NEUTRAL_DARK, accent: '#60a5fa', onAccent: '#061830', brandTile: ['#60a5fa', '#3b82f6', '#1d4ed8'], grad: ['#60a5fa', '#3b82f6'] },
+    dark: { ...NEUTRAL_DARK, accent: '#6ea8fe', onAccent: '#0b1a33', brandTile: ['#60a5fa', '#3b82f6', '#1d4ed8'], grad: ['#60a5fa', '#3b82f6'] },
   },
   teal: {
     id: 'teal',

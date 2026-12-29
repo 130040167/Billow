@@ -1,0 +1,106 @@
+/* Proxies: group icons, node names, protocols and latency. */
+.toolbar-count {
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.test-hint {
+  white-space: nowrap;
+}
+.group-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  overflow: hidden;
+  border-radius: 6px;
+  color: var(--text-2);
+}
+.group-icon > * {
+  grid-area: 1 / 1;
+}
+/* Takes no room until the image is there. */
+.group-icon.pending {
+  position: absolute;
+  visibility: hidden;
+}
+.group-icon-img:not(.ready) {
+  visibility: hidden;
+}
+.group-icon-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.group-delay {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  font-weight: 620;
+}
+.group-delay.good { color: var(--good-ink); }
+.group-delay.fair { color: var(--fair-ink); }
+.group-delay.poor,
+.group-delay.fail { color: var(--poor-ink); }
+.chevron {
+  color: var(--text-3);
+  transition: transform var(--dur-base) var(--ease);
+  flex: none;
+}
+.node-name {
+  max-width: 100%;
+  font-weight: 560;
+  font-size: var(--text-md);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.node-meta {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+.node-type {
+  font-weight: 600;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.node-provider {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.node-provider + .node-type::before {
+  content: '·';
+  margin-inline: 7px;
+  font-weight: 400;
+  color: var(--text-3);
+}
+.node-via-target {
+  margin-left: 5px;
+  color: var(--text-2);
+}
+.node-tag::before {
+  content: '·';
+  margin: 0 4px;
+  color: var(--text-4);
+  font-weight: 400;
+}
+.node-tag.udp {
+  color: var(--text-2);
+  font-weight: 600;
+}
+.node-tag.chained {
+  background: transparent;
+  color: var(--fair-ink);
+  font-weight: 560;
+}
+.proxy-quick-count {
+  font-size: max(var(--font-min), 11px);
+  font-weight: 600;
+  opacity: 0.72;
+}

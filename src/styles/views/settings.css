@@ -1419,3 +1419,147 @@ button.tail-peer-head:hover .tail-peer-name {
     animation: fade var(--dur-base) var(--ease);
   }
 }
+
+/* ───────────── App Access Control (Android) ───────────── */
+.apps-controls {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  margin: 0 calc(var(--page-pad-x) * -1) calc(-1 * var(--space-2));
+  padding: var(--space-2) var(--page-pad-x);
+  background: var(--bg);
+}
+.compact .back-bar + .page .apps-controls {
+  top: calc(var(--safe-top) + 46px);
+}
+.apps-mode {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+.apps-mode .segmented .segment {
+  padding-inline: 4px;
+  min-height: 38px;
+  height: auto;
+  white-space: normal;
+}
+.apps-mode p {
+  text-align: center;
+  text-wrap: balance;
+}
+.compact .apps-toolbar {
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+.apps-toolbar .chip-btn {
+  background: transparent;
+  min-width: var(--touch-min);
+  justify-content: center;
+  padding: 0 8px;
+  min-height: var(--touch-min);
+}
+.apps-toolbar .chip-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.compact .apps-toolbar .search {
+  margin-right: 4px;
+}
+.apps-saving {
+  order: -1;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  min-width: 16px;
+}
+
+@media (max-height: 440px) {
+  .apps-controls {
+    position: static;
+  }
+}
+.app-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow: hidden;
+  max-width: 100%;
+}
+.app-list > li {
+  min-width: 0;
+  max-width: 100%;
+}
+.app-list > li + li .app-row {
+  box-shadow: inset 0 1px var(--separator);
+}
+.app-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  height: 72px;
+  min-height: 72px;
+  box-sizing: border-box;
+  padding: var(--space-2) var(--space-4);
+  text-align: left;
+  overflow: hidden;
+  transition: background var(--dur-fast) var(--ease);
+  scroll-margin-block: calc(var(--safe-top) + 220px) calc(var(--safe-bottom) + 84px);
+}
+.app-row:focus-visible {
+  outline-offset: -3px;
+}
+.app-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+.app-text > .ellipsis {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+}
+.app-icon {
+  flex: none;
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  font-weight: 700;
+  font-size: var(--text-lg);
+  color: var(--text-2);
+}
+.app-icon img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.app-name-row > .small {
+  flex: none;
+}
+.check-box {
+  display: grid;
+  place-items: center;
+  flex: none;
+  margin-left: auto;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  border: 1.5px solid var(--border-input);
+  background: var(--surface);
+  color: var(--on-accent);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+.app-row[aria-checked='true'] .check-box {
+  background: var(--accent);
+  border-color: var(--accent);
+}

@@ -223,7 +223,7 @@ describe('GEO download URLs', () => {
     const { readFileSync } = await import('node:fs')
     const { resolve } = await import('node:path')
     const resourcesVue = readFileSync(resolve(process.cwd(), 'src/views/ResourcesView.vue'), 'utf8')
-    const toolsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/tools.css'), 'utf8')
+    const toolsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/rules.css'), 'utf8')
     // Section heads carry no actions of their own; updates live in the page toolbar and its menu.
     expect(resourcesVue).not.toContain('res-head-action')
     expect(toolsCss).not.toMatch(/\.geo-chips\s*\{[^}]*border/)

@@ -20,6 +20,12 @@ function sourceFiles(dir: string, exts: readonly string[]): string[] {
   return tree.filter((path) => path.startsWith(dir) && exts.some((ext) => path.endsWith(ext)))
 }
 
+const PAGE_SHEETS = ['shared', 'home', 'proxies', 'profiles', 'rules', 'activity', 'settings', 'diagnostics'] as const
+/** Tables, rules, connections, logs and provider lists. */
+function toolSheets(): string {
+  return ['shared', 'rules', 'activity'].map((name) => read(join(__dirname, 'styles', 'views', `${name}.css`))).join('\n')
+}
+
 function vueFiles(dir: string): string[] {
   return sourceFiles(dir, ['.vue'])
 }
@@ -100,7 +106,7 @@ describe('design system & stylesheet guards', () => {
     expect(offenders).toEqual([])
   })
 
-  it('imports the 4 unified design system stylesheets in src/main.ts and removes mobile-soft.css, home-mobile-soft.css, plus all 6 legacy sheets', () => {
+  it('loads the shared sheets, then one sheet per page, and leaves no earlier sheet behind', () => {
     const main = read(join(__dirname, 'main.ts'))
     const imports = [...main.matchAll(/import '\.\/(styles[^']*)'/g)].map((match) => match[1])
     expect(imports).toEqual([
@@ -113,12 +119,19 @@ describe('design system & stylesheet guards', () => {
     const viewsCss = read(join(__dirname, 'styles', 'views.css'))
     const viewImports = [...viewsCss.matchAll(/@import\s+['"]([^'"]+)['"]\s*;/g)].map((match) => match[1])
     expect(viewImports).toEqual([
+      './components.css',
+      './views/shared.css',
       './views/home.css',
-      './views/proxies-profiles.css',
-      './views/tools.css',
+      './views/proxies.css',
+      './views/profiles.css',
+      './views/rules.css',
+      './views/activity.css',
       './views/settings.css',
       './views/diagnostics.css',
     ])
+    // A sheet that is not imported would silently do nothing.
+    const onDisk = readdirSync(join(__dirname, 'styles', 'views')).map((name) => `./views/${name}`).sort()
+    expect(viewImports.filter((path) => path!.startsWith('./views/')).sort()).toEqual(onDisk)
 
     for (const legacy of [
       'styles.css',
@@ -129,6 +142,8 @@ describe('design system & stylesheet guards', () => {
       'styles/settings.css',
       'styles/mobile-soft.css',
       'styles/views/home-mobile-soft.css',
+      'styles/views/tools.css',
+      'styles/views/proxies-profiles.css',
     ]) {
       expect(existsSync(join(__dirname, legacy)), `${legacy} should be removed`).toBe(false)
     }
@@ -185,17 +200,15 @@ describe('design system & stylesheet guards', () => {
     expect(base).toMatch(/@media \(prefers-reduced-motion: reduce\)/)
   })
 
-  it('enforces the unified modern flagship visual system across all 5 platforms, floating frosted dock, and scroll-list perf guards', () => {
+  it('keeps one plain look on all 5 platforms, an edge-to-edge tab bar and scroll-list perf guards', () => {
     const tokens = read(join(__dirname, 'styles', 'tokens.css'))
     const base = read(join(__dirname, 'styles', 'base.css'))
-    const proxiesProfiles = read(join(__dirname, 'styles', 'views', 'proxies-profiles.css'))
-    const tools = read(join(__dirname, 'styles', 'views', 'tools.css'))
+    const tools = toolSheets()
     const diagnostics = read(join(__dirname, 'styles', 'views', 'diagnostics.css'))
 
-    // Every target platform has dedicated typography/ergonomic adaptation rules while sharing one visual language.
+    // Every platform has its native font on top of the shared look.
     for (const platform of ['ios', 'macos', 'android', 'windows', 'linux']) {
       expect(tokens, `tokens.css ${platform}`).toContain(`[data-platform='${platform}']`)
-      expect(base, `base.css ${platform}`).toContain(`[data-platform='${platform}']`)
     }
 
     // Overlays support a solid fallback. The canvas and ordinary cards are plain fills.
@@ -216,9 +229,7 @@ describe('design system & stylesheet guards', () => {
     for (const selector of ['.table-card', '.rule-scroll', '.log-card', '.conn-list-scroll']) {
       expect(tableFrameBlock, selector).toContain(selector)
     }
-    expect(tableFrameBlock).toContain('border: 1px solid var(--card-border-subtle);')
-    expect(tableFrameBlock).toContain('box-shadow: var(--card-highlight), var(--card-elevation);')
-    expect(tableFrameBlock).not.toContain('--table-frame')
+    expect(tableFrameBlock).not.toMatch(/border:|box-shadow:/)
     for (const selector of ['.table th', '.rule-head', '.table td', '.rule-row', '.log-line']) {
       const start = tools.indexOf('\n' + selector + ' {')
       expect(start, selector).toBeGreaterThan(-1)
@@ -245,36 +256,24 @@ describe('design system & stylesheet guards', () => {
     expect(tools).toMatch(/\.table-card\s*\{[^}]*overflow:\s*auto;/)
     expect(base).toMatch(/\.sgroup-card > [^{}]*::before\s*\{[^}]*background: var\(--separator\)/)
 
-    // Unified desktop & mobile radii ergonomics in tokens.css.
-    expect(tokens).toContain('--radius-control: 10px;')
-    expect(tokens).toContain('--radius-card: 16px;')
-    expect(tokens).toContain('--radius-panel: 18px;')
-    expect(tokens).toContain('--radius-control: 12px;')
-    expect(tokens).toContain('--radius-card: 20px;')
-    expect(tokens).toContain('--radius-panel: 22px;')
-    expect(tokens).toContain('--radius-sheet: 26px;')
+    // Groups share one radius on desktop and phones; phone sheets are rounder.
+    expect(tokens.match(/--radius-card: \d+px;/g)).toEqual(['--radius-card: 14px;', '--radius-card: 14px;'])
+    expect(tokens).toContain('--radius-sheet: 22px;')
 
-    // Unified floating frosted 4-tab mobile dock with exact clearance and keyboard hide rule.
-    expect(tokens).toMatch(/--dock-gap:\s*10px/)
+    // The tab bar spans the bottom edge and covers the home indicator; pages end above it.
     expect(tokens).toMatch(/--dock-clearance:\s*calc\(var\(--tabbar-h\) \+ var\(--safe-bottom\) \+ var\(--dock-gap\)/)
-    expect(base).toMatch(/\.compact \.tabbar\s*\{[^}]*left:\s*calc\(12px \+ var\(--safe-left\)\);[^}]*right:\s*calc\(12px \+ var\(--safe-right\)\)/)
-    expect(base).toMatch(/\.compact \.tabbar\s*\{[^}]*bottom:\s*calc\(var\(--dock-gap\) \+ var\(--safe-bottom\)\)/)
-    expect(base).toMatch(/\.compact \.tabbar\s*\{[^}]*border-radius:\s*24px;[^}]*background:\s*var\(--tabbar-bg\)/)
+    expect(base).toMatch(/\.compact \.tabbar\s*\{[^}]*left:\s*0;[^}]*right:\s*0;[^}]*bottom:\s*0;[^}]*padding:[^;]*var\(--safe-bottom\)[^}]*background:\s*var\(--tabbar-bg\)/)
     expect(base).toMatch(/\.compact \.page\s*\{[^}]*padding-bottom:\s*calc\(var\(--dock-clearance\)/)
     expect(base).toMatch(/html\[data-keyboard\] \.compact \.tabbar\s*\{[^}]*display:\s*none/)
 
     // Sidebar selection, desktop workspace, switch geometry and plain row icons.
     expect(base).toMatch(/\.nav-item\.active\s*\{[^}]*background:\s*var\(--accent-soft\)/)
-    expect(base).toMatch(/\.shell:not\(\.compact\) \.main\s*\{[^}]*border-radius:\s*var\(--workspace-radius\)/)
+    expect(base).toMatch(/\.shell:not\(\.compact\)\s*\{[^}]*background:\s*var\(--chrome\)/)
+    expect(base).toMatch(/\.shell:not\(\.compact\) \.main\s*\{[^}]*background:\s*var\(--bg\)/)
     expect(base).toMatch(/\.toggle\s*\{[^}]*width:\s*var\(--toggle-w\);[^}]*height:\s*var\(--toggle-h\);/)
-    expect(base).toMatch(/\.icon-pill,\s*\.srow-icon,\s*\.list-row-icon\s*\{/)
     expect(base).toMatch(/\.modal\s*\{[^}]*background:\s*var\(--overlay-surface\)/)
     expect(base).toMatch(/\.palette\s*\{[^}]*background:\s*var\(--overlay-surface\)/)
 
-    // Wispy --hero-glow washes are removed from base and harmonized secondary sheets.
-    expect(base).not.toContain('var(--hero-glow)')
-    expect(proxiesProfiles).not.toContain('var(--hero-glow)')
-    expect(diagnostics).not.toContain('var(--hero-glow)')
     // Scrolling tool lists avoid compositor backdrop-filter overhead.
     expect(tools).not.toContain('backdrop-filter')
 
@@ -285,7 +284,7 @@ describe('design system & stylesheet guards', () => {
 
   it('prevents dark-mode blocks in tokens.css from shadowing the @supports not backdrop-filter solid fallback', () => {
     const tokens = read(join(__dirname, 'styles', 'tokens.css'))
-    const fallbackAliases = ['--overlay-surface', '--tabbar-bg', '--glass', '--sidebar-bg']
+    const fallbackAliases = ['--overlay-surface', '--tabbar-bg', '--glass']
 
     const supportsBlock = tokens.match(
       /@supports not \(\(backdrop-filter: blur\(1px\)\) or \(-webkit-backdrop-filter: blur\(1px\)\)\)\s*\{\s*:root\s*\{([^}]+)\}\s*\}/,
@@ -311,7 +310,7 @@ describe('design system & stylesheet guards', () => {
 
   it('keeps AppsView rows right-aligned with truncating .app-text and locks mobile horizontal scrolling', () => {
     const base = read(join(__dirname, 'styles', 'base.css'))
-    const tools = read(join(__dirname, 'styles', 'views', 'tools.css'))
+    const settings = read(join(__dirname, 'styles', 'views', 'settings.css'))
 
     // Mobile shell locks horizontal scrolling while preserving sticky positioning via overflow-x: clip.
     expect(base).toMatch(/\.compact \.main\s*\{[^}]*overflow-x:\s*hidden;[^}]*overscroll-behavior-x:\s*none;[^}]*touch-action:\s*pan-y;/)
@@ -319,9 +318,9 @@ describe('design system & stylesheet guards', () => {
     expect(base).toMatch(/\.segmented\.scrollable\s*\{[^}]*touch-action:\s*pan-x pan-y;/)
 
     // AppsView .app-text grows and truncates cleanly while .check-box stays pinned to the right.
-    expect(tools).toMatch(/\.app-text\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/)
-    expect(tools).toMatch(/\.app-text\s*>\s*\.ellipsis\s*\{[^}]*display:\s*block;/)
-    expect(tools).toMatch(/\.check-box\s*\{[^}]*flex:\s*none;[^}]*margin-left:\s*auto;/)
+    expect(settings).toMatch(/\.app-text\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/)
+    expect(settings).toMatch(/\.app-text\s*>\s*\.ellipsis\s*\{[^}]*display:\s*block;/)
+    expect(settings).toMatch(/\.check-box\s*\{[^}]*flex:\s*none;[^}]*margin-left:\s*auto;/)
   })
 
   it('enforces end-to-end cross-view convergence, balanced stylesheets, and zero undefined CSS token drift', () => {
@@ -330,11 +329,8 @@ describe('design system & stylesheet guards', () => {
       'styles/palettes.css',
       'styles/base.css',
       'styles/views.css',
-      'styles/views/home.css',
-      'styles/views/proxies-profiles.css',
-      'styles/views/tools.css',
-      'styles/views/settings.css',
-      'styles/views/diagnostics.css',
+      'styles/components.css',
+      ...PAGE_SHEETS.map((name) => `styles/views/${name}.css`),
     ]
     for (const rel of allStylesheets) {
       const css = read(join(__dirname, rel)).replace(/\/\*[\s\S]*?\*\//g, '')
@@ -350,9 +346,8 @@ describe('design system & stylesheet guards', () => {
     expect(homeVue).toContain('home-telemetry')
     expect(homeVue).not.toContain('home-mobile-soft.css')
 
-    const toolsCss = read(join(__dirname, 'styles', 'views', 'tools.css'))
-    expect(toolsCss).toMatch(/\.rule-row\s*\{[^}]*height:\s*var\(--rule-row-h\);/)
-    expect(toolsCss).toMatch(/\.app-row\s*\{[^}]*height:\s*72px;/)
+    expect(read(join(__dirname, 'styles', 'views', 'rules.css'))).toMatch(/\.rule-row\s*\{[^}]*height:\s*var\(--rule-row-h\);/)
+    expect(read(join(__dirname, 'styles', 'views', 'settings.css'))).toMatch(/\.app-row\s*\{[^}]*height:\s*72px;/)
 
     const backupVue = read(join(__dirname, 'components', 'BackupSection.vue'))
     const base = read(join(__dirname, 'styles', 'base.css'))
@@ -373,6 +368,8 @@ describe('design system & stylesheet guards', () => {
       { label: 'var(--hero-glow)', pattern: /var\(--hero-glow\)/ },
       { label: 'var(--hero-wash)', pattern: /var\(--hero-wash\)/ },
       { label: '--ambient-canvas token (decorative canvas gradient removed in R1)', pattern: /--ambient-canvas\b/ },
+      { label: 'group shadow token', pattern: /--card-elevation\b/ },
+      { label: 'gradient fill token', pattern: /--(hero-ambient|primary-gradient)\b/ },
     ]
     const allSources = sourceFiles(__dirname, ['.css', '.vue', '.ts'])
     const bannedHits: string[] = []
@@ -404,7 +401,7 @@ describe('design system & stylesheet guards', () => {
   })
 
   it('sizes shared controls from density tokens and floors literal small type', () => {
-    const base = read(join(__dirname, 'styles', 'base.css'))
+    const base = `${read(join(__dirname, 'styles', 'base.css'))}\n${read(join(__dirname, 'styles', 'components.css'))}`
     const rule = (selector: string) => {
       const start = base.indexOf(`\n${selector} {`)
       expect(start, selector).toBeGreaterThan(-1)
@@ -445,9 +442,9 @@ describe('design system & stylesheet guards', () => {
     expect(literals).toEqual([])
 
     const sheet = (...path: string[]) => read(join(__dirname, ...path))
-    const tools = sheet('styles', 'views', 'tools.css')
+    const tools = toolSheets()
     const settings = sheet('styles', 'views', 'settings.css')
-    const nodes = sheet('styles', 'views', 'proxies-profiles.css')
+    const nodes = sheet('styles', 'views', 'profiles.css')
     const proxies = sheet('views', 'ProxiesView.vue')
     for (const [css, selector, token] of [
       [tools, '.rule-row', 'rule-row-h'],
@@ -599,7 +596,7 @@ describe('restrained surfaces (R7, R9)', () => {
   })
 
   it('sizes the phone resource filter by its labels so none spills out of its segment', () => {
-    const tools = read(join(__dirname, 'styles', 'views', 'tools.css'))
+    const tools = toolSheets()
     expect(tools).toMatch(/\.compact \.res-toolbar \.segmented\.block\s*\{[^}]*grid-auto-columns:\s*minmax\(max-content, 1fr\)/)
   })
 
@@ -610,7 +607,7 @@ describe('restrained surfaces (R7, R9)', () => {
   it('enforces R1 frameless tables, zero vertical gridlines, zero nested card frames, unified borders, and clean dividers', () => {
     const base = read(join(__dirname, 'styles', 'base.css'))
     const home = read(join(__dirname, 'styles', 'views', 'home.css'))
-    const tools = read(join(__dirname, 'styles', 'views', 'tools.css'))
+    const tools = toolSheets()
     const diagnostics = read(join(__dirname, 'styles', 'views', 'diagnostics.css'))
     const trafficRanking = read(join(__dirname, 'components', 'traffic', 'TrafficRanking.vue'))
     const nodeMatrix = read(join(__dirname, 'components', 'network-check', 'NodeMatrix.vue'))
@@ -618,7 +615,7 @@ describe('restrained surfaces (R7, R9)', () => {
 
     // Zero vertical column borders across all tables and logs.
     for (const [label, sheet] of [
-      ['tools.css', tools],
+      ['shared.css, rules.css, activity.css', tools],
       ['diagnostics.css', diagnostics],
       ['TrafficRanking.vue', trafficRanking],
       ['NodeMatrix.vue', nodeMatrix],
@@ -635,7 +632,6 @@ describe('restrained surfaces (R7, R9)', () => {
     expect(overrideLibrary).not.toContain('--table-frame')
 
     // Zero box-in-box nesting across cards, grouped sections, modals, and proxy groups.
-    expect(base).toMatch(/:is\(\.card, \.bento-card, \.sgroup-card, \.modal\) :is\(\.card, \.bento-card, \.sgroup-card\)\s*\{[^}]*border:\s*0;[^}]*box-shadow:\s*none;/s)
     expect(base).toMatch(/\.node-picker-list\s*\{[^}]*border:\s*0;/)
     expect(base).not.toContain('var(--table-frame)')
 
@@ -657,7 +653,7 @@ describe('restrained surfaces (R7, R9)', () => {
     'card', 'bento-card', 'sgroup-card', 'list-card', 'table-card', 'log-card', 'provider-card', 'geo-card',
     'home-connect', 'home-hero-card', 'home-telemetry-card', 'home-groups', 'home-list', 'home-welcome',
     'group-tile', 'home-info-card', 'profile', 'custom-node-card', 'custom-nodes-entry',
-    'sk-card', 'sk-list', 'sk-detail', 'side-status', 'conn', 'conn-agg-card', 'diag-stage', 'node',
+    'grouped-list-body', 'detail-panel', 'sk-card', 'sk-list', 'sk-detail', 'side-status', 'conn', 'conn-agg-card', 'diag-stage', 'node',
   ]
   const isContentCard = (head: string) =>
     splitTopLevel(head).some((selector) => {
@@ -665,10 +661,9 @@ describe('restrained surfaces (R7, R9)', () => {
       return !/::(before|after)$/.test(selector) && CONTENT_CARDS.some((name) => subject.split('.').includes(name))
     })
 
-  it('uses subtle 1px borders paired only with --card-highlight / --card-elevation on content cards and bans heavy overlay shadows', () => {
+  it('keeps groups flat: no outer shadow, no edge and no gradient, while overlays keep their shadow (R1)', () => {
     const tokens = read(join(__dirname, 'styles', 'tokens.css'))
-    const base = read(join(__dirname, 'styles', 'base.css')).replace(/\/\*[\s\S]*?\*\//g, '')
-    const home = read(join(__dirname, 'styles', 'views', 'home.css')).replace(/\/\*[\s\S]*?\*\//g, '')
+    const shared = ['base.css', 'components.css'].map((name) => read(join(__dirname, 'styles', name)).replace(/\/\*[\s\S]*?\*\//g, ''))
     const sheets = [
       ...sourceFiles(join(__dirname, 'styles'), ['.css']).map((file) => [file, read(file)] as const),
       ...vueFiles(__dirname).flatMap((file) =>
@@ -685,21 +680,35 @@ describe('restrained surfaces (R7, R9)', () => {
     expect(hasBorder('border: 1px solid var(--card-border);')).toBe(true)
     expect(hasBorder('border: 0;')).toBe(false)
 
-    // Content cards never carry heavy overlay shadows (--shadow-sm / --shadow-md / --shadow-lg) or legacy --card-shadow.
-    const heavyShadowed = sheets.flatMap(([file, sheet]) => {
-      const hits: string[] = []
-      for (const [, head, body] of sheet.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{};]+)\{([^{}]*)\}/g)) {
-        if (!isContentCard(head!.trim())) continue
-        if (/box-shadow:[^;]*var\(--shadow-(sm|md|lg)\)/.test(body!)) hits.push(`${file}: ${head!.trim()}`)
+    const cards = sheets.flatMap(([file, sheet]) =>
+      [...sheet.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{};]+)\{([^{}]*)\}/g)]
+        .filter(([, head]) => isContentCard(head!.trim()))
+        .map(([, head, body]) => [`${file}: ${head!.trim()}`, body!] as const))
+    expect(cards.length).toBeGreaterThan(20)
+    expect(cards.filter(([, body]) => hasOuterShadow(body, tokens)).map(([label]) => label)).toEqual([])
+    expect(cards.filter(([, body]) => /gradient\(/.test(body)).map(([label]) => label)).toEqual([])
+    // Pages that still name an edge get a transparent one.
+    expect(tokens.match(/--card-border-subtle:[^;]+;/g)).toEqual(['--card-border-subtle: transparent;'])
+    expect(tokens.match(/--card-highlight:[^;]+;/g)).toEqual(['--card-highlight: none;'])
+    for (const sheet of shared) {
+      for (const [, head, body] of sheet.matchAll(/([^{};]+)\{([^{}]*)\}/g)) {
+        if (isContentCard(head!.trim()) && !head!.includes('side-status')) expect(hasBorder(body!), head!.trim()).toBe(false)
       }
-      return hits
-    })
-    expect(heavyShadowed).toEqual([])
+    }
+  })
 
-    expect(base).toMatch(/\.card,\s*\.bento-card\s*\{[^}]*border:\s*1px solid var\(--card-border-subtle\);/s)
-    expect(base).toMatch(/\.sgroup-card\s*\{[^}]*border:\s*1px solid var\(--card-border-subtle\);/s)
-    expect(home).toMatch(/\.home-connect\s*\{[^}]*box-shadow:\s*var\(--card-highlight\),\s*var\(--card-elevation\);/s)
-    expect(sheets.filter(([, sheet]) => sheet.includes('--card-shadow')).map(([file]) => file)).toEqual([])
+  it('paints gradients only for the brand mark and the palette swatches', () => {
+    // Masks fade a scrolling strip; they paint nothing.
+    const paints = (text: string) =>
+      [...text.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([\w-]+):\s*[^;{}]*gradient\([^;]*;/g)]
+        .filter(([, property]) => !property!.endsWith('mask-image'))
+        .map(([, property]) => property)
+    const found = sourceFiles(join(__dirname, 'styles'), ['.css']).flatMap((file) =>
+      paints(read(file)).map((property) => `${file.split(/[\\/]/).pop()} ${property}`))
+    expect([...new Set(found)].sort()).toEqual(['palettes.css --brand-tile', 'palettes.css background', 'tokens.css --brand-tile'])
+    for (const [, head] of read(join(__dirname, 'styles', 'palettes.css')).matchAll(/([^{}]+)\{[^{}]*background:[^;]*gradient\(/g)) {
+      expect(head).toContain('.palette-preview')
+    }
   })
 
   it('keeps the sidebar status shadow-free and edges on overlays, fields and focus', () => {
@@ -714,9 +723,9 @@ describe('restrained surfaces (R7, R9)', () => {
     for (const overlay of ['.menu', '.modal', '.select-popover']) {
       expect(rule(overlay), overlay).toContain('box-shadow: var(--shadow-lg)')
     }
-    // Search fields read by fill: white on the canvas, tinted on a white panel, and ringed when focused.
-    expect(rule('.search')).toContain('background: var(--surface);')
-    expect(rule(':is(.modal, .card, .sgroup-card, .menu, .select-popover) .search')).toContain('background: var(--control-track);')
+    // Search fields read by fill on the canvas and in groups alike, and are ringed when focused.
+    expect(rule('.search')).toContain('background: var(--control-track);')
+    expect(base).toMatch(/:focus-visible \{\s*outline: 2px solid var\(--accent-ring\);/)
     expect(rule('.search:focus-within')).toMatch(/border-color: var\(--accent\);\s*box-shadow: 0 0 0 3px var\(--accent-soft\);/)
     expect(rule('.field input:focus,\n.field select:focus,\n.input:focus,\n.age-input:focus')).toContain('box-shadow: 0 0 0 3px var(--accent-soft)')
   })

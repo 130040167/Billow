@@ -771,7 +771,7 @@ describe('ProxiesView native layout', () => {
 
   it('keeps desktop auto/smart group cues flush beside ChainPath and strips box fill from chained node metadata', () => {
     const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
-    const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
+    const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies.css'), 'utf8')
     expect(proxiesVue).toMatch(/\n\.page\.proxies\s+\.group-now\s*\{[^}]*container-type:\s*inline-size;/)
     expect(proxiesVue).toMatch(/\n\.page\.proxies\s+\.group-now\s+\.chain-box\s*\{[^}]*flex:\s*0 1 auto;[^}]*container-type:\s*normal;/)
     expect(sharedCss).toMatch(/\.node-tag\.chained\s*\{[^}]*background:\s*transparent;/)

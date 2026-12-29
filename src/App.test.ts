@@ -3158,7 +3158,7 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="connection-summary"]').text()).toContain('500 个活动连接')
 
     const scroller = () => wrapper.find('[data-testid="connection-scroll"]')
-    ;(scroller().element as HTMLElement).scrollTop = 3000
+    ;(scroller().element as HTMLElement).scrollTop = 3600
     await scroller().trigger('scroll')
     expect(
       Number(wrapper.find('[data-testid="connection-row"]').attributes('data-row-index')),

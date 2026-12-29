@@ -225,7 +225,7 @@ describe('density tokens', () => {
     comfortable: base,
   }
 
-  it('matches the ADR-4 sizes and the row heights used by scripts', () => {
+  it('keeps the control sizes and the row heights used by scripts', () => {
     for (const [token, ...sizes] of [
       ['control-h', 32, 34, 36],
       ['control-h-sm', 28, 30, 32],
@@ -233,9 +233,9 @@ describe('density tokens', () => {
       ['nav-item-h', 32, 34, 35],
       ['toggle-w', 36, 40, 44],
       ['toggle-h', 20, 22, 24],
-      ['row-min-h', 42, 45, 48],
+      ['row-min-h', 44, 46, 48],
       ['rule-row-h', 44, 47, 50],
-      ['conn-row-h', 42, 44, 46],
+      ['conn-row-h', 50, 52, 54],
       ['text-base', 13, 13.5, 14],
     ] as [string, number, number, number][]) {
       expect(DENSITIES.map((tier) => tiers[tier][token]), token).toEqual(sizes)

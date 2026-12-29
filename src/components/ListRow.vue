@@ -1,22 +1,28 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 import Icon from './Icon.vue'
 
 /**
- * One row of an inset grouped list: optional icon, title, one-line
- * subtitle, a trailing value and a chevron when it navigates. Renders a button
- * when it is actionable (`nav` or `clickable`), otherwise a plain row; extra
- * controls go in the `trailing` slot.
+ * One row of a `GroupedList`: icon, title, one-line subtitle, value and trailing
+ * actions. An actionable row (`nav` or `clickable`) holds one button that covers
+ * the row; the actions are its siblings, so they keep their own click and focus.
+ *
+ * Slots: `leading` replaces the icon, `subtitle` and `value` take rich content,
+ * `actions` always shows, `reveal` waits for hover or keyboard focus and always
+ * shows on touch screens.
  */
-const props = withDefaults(
+withDefaults(
   defineProps<{
     title: string
     subtitle?: string
     value?: string
     icon?: string
-    /** Shows a chevron and renders as a button. */
+    /** Opens something: a button with a chevron. */
     nav?: boolean
-    /** Renders as a button without a chevron. */
+    /** Acts in place: a button without a chevron. */
     clickable?: boolean
+    /** The current choice of the list: tinted, with a check mark. */
+    selected?: boolean
     disabled?: boolean
     tone?: 'default' | 'danger'
   }>(),
@@ -24,32 +30,36 @@ const props = withDefaults(
 )
 const emit = defineEmits<{ click: [event: MouseEvent] }>()
 
-function onClick(event: MouseEvent) {
-  if (props.disabled) return
-  emit('click', event)
-}
+const hit = ref<HTMLElement | null>(null)
+defineExpose({ focus: () => hit.value?.focus() })
 </script>
 
 <template>
-  <component
-    :is="nav || clickable ? 'button' : 'div'"
-    :type="nav || clickable ? 'button' : undefined"
-    class="list-row"
-    :class="{ danger: tone === 'danger', 'has-icon': Boolean(icon || $slots.leading) }"
-    :disabled="nav || clickable ? disabled : undefined"
-    @click="onClick"
-  >
-    <slot name="leading">
-      <span v-if="icon" class="list-row-icon" aria-hidden="true">
-        <Icon :name="icon" :size="16" :stroke="2" />
+  <div class="list-row" :class="{ selected, disabled, danger: tone === 'danger' }">
+    <component
+      :is="nav || clickable ? 'button' : 'div'"
+      ref="hit"
+      class="list-row-hit"
+      :type="nav || clickable ? 'button' : undefined"
+      :disabled="nav || clickable ? disabled : undefined"
+      :aria-disabled="!(nav || clickable) && disabled ? 'true' : undefined"
+      :aria-current="selected ? 'true' : undefined"
+      v-on="nav || clickable ? { click: (event: MouseEvent) => emit('click', event) } : {}"
+    >
+      <slot name="leading">
+        <span v-if="icon" class="list-row-icon" aria-hidden="true"><Icon :name="icon" :size="17" /></span>
+      </slot>
+      <span class="list-row-main">
+        <span class="list-row-title" :title="title">{{ title }}</span>
+        <span v-if="subtitle || $slots.subtitle" class="list-row-subtitle"><slot name="subtitle">{{ subtitle }}</slot></span>
       </span>
-    </slot>
-    <span class="list-row-main">
-      <span class="list-row-title">{{ title }}</span>
-      <span v-if="subtitle || $slots.subtitle" class="list-row-subtitle"><slot name="subtitle">{{ subtitle }}</slot></span>
-    </span>
-    <span v-if="value || $slots.value" class="list-row-value"><slot name="value">{{ value }}</slot></span>
-    <slot name="trailing" />
-    <Icon v-if="nav" name="chevron-right" :size="16" class="list-row-chevron" />
-  </component>
+      <span v-if="value || $slots.value" class="list-row-value"><slot name="value">{{ value }}</slot></span>
+      <Icon v-if="selected" name="check" :size="16" class="list-row-check" />
+      <Icon v-if="nav" name="chevron-right" :size="16" class="list-row-chevron" />
+    </component>
+    <div v-if="$slots.actions || $slots.reveal" class="list-row-actions">
+      <span v-if="$slots.reveal" class="list-row-reveal"><slot name="reveal" /></span>
+      <slot name="actions" />
+    </div>
+  </div>
 </template>

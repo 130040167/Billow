@@ -81,22 +81,23 @@ describe('ConnectionsView desktop row pitch', () => {
 })
 
 describe('tool view virtualization pitch & layout alignment', () => {
-  const toolsCss = readFileSync(join(__dirname, '../styles/views/tools.css'), 'utf8')
+  const rulesCss = readFileSync(join(__dirname, '../styles/views/rules.css'), 'utf8')
+  const settingsCss = readFileSync(join(__dirname, '../styles/views/settings.css'), 'utf8')
   const rulesSource = readFileSync(join(__dirname, 'RulesView.vue'), 'utf8')
   const appsSource = readFileSync(join(__dirname, 'AppsView.vue'), 'utf8')
   const resourcesSource = readFileSync(join(__dirname, 'ResourcesView.vue'), 'utf8')
   const overrideSource = readFileSync(join(__dirname, '../components/OverrideLibraryModal.vue'), 'utf8')
 
-  it('aligns RulesView desktop ROW_HEIGHT (density) and AppsView APP_ROW (72px) with tools.css', () => {
+  it('aligns RulesView desktop ROW_HEIGHT (density) and AppsView APP_ROW (72px) with their stylesheets', () => {
     expect(rulesSource).toContain('const ROW_HEIGHT = computed(() => (props.compact ? 76 : densityRows.value.rule))')
-    expect(toolsCss).toMatch(/\.compact \.rule-row\s*\{[^}]*min-height:\s*76px;/)
-    expect(toolsCss).toMatch(/\.rule-row\s*\{[^}]*height:\s*var\(--rule-row-h\);/)
+    expect(rulesCss).toMatch(/\.compact \.rule-row\s*\{[^}]*min-height:\s*76px;/)
+    expect(rulesCss).toMatch(/\.rule-row\s*\{[^}]*height:\s*var\(--rule-row-h\);/)
     expect(appsSource).toMatch(/const APP_ROW = 72\b/)
-    expect(toolsCss).toMatch(/\.app-row\s*\{[^}]*height:\s*72px;/)
+    expect(settingsCss).toMatch(/\.app-row\s*\{[^}]*height:\s*72px;/)
   })
 
-  it('removes the artificial 52vh nested scroll box from ResourcesView & tools.css and unifies .diff-line grid layout', () => {
-    expect(toolsCss).not.toContain('52vh')
+  it('removes the artificial 52vh nested scroll box from ResourcesView & rules.css and unifies .diff-line grid layout', () => {
+    expect(rulesCss).not.toContain('52vh')
     expect(resourcesSource).not.toContain('52vh')
     expect(overrideSource).toMatch(/\.diff-line\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*18px minmax\(0, 1fr\);/)
   })
@@ -518,7 +519,7 @@ describe('ConnectionsView text-only list (R5)', () => {
   })
 
   it('reveals the row close button on hover or focus and always without a hover pointer', () => {
-    const css = readFileSync(`${process.cwd()}/src/styles/views/tools.css`, 'utf8')
+    const css = readFileSync(`${process.cwd()}/src/styles/views/activity.css`, 'utf8')
     expect(css).toMatch(/\.conn-table \.conn-close \{\s*opacity: 0;/)
     for (const state of ['.conn-close.armed', 'tr:hover .conn-close', 'tr:focus-within .conn-close', '.conn-close:focus-visible']) {
       expect(css, state).toContain(`.shell:not(.compact) .conn-table ${state}`)

@@ -147,7 +147,7 @@ describe('phone layout', () => {
     expect(vpnConnect).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps list ends reachable above the opaque floating dock and inside the picker sheet (R8)', () => {
+  it('keeps list ends reachable above the opaque tab bar and inside the picker sheet (R8)', () => {
     // Layout is absent in happy-dom, so guard the rules that create the clearance and prevent bleed-through.
     const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
     const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8')
@@ -536,17 +536,17 @@ describe('phone layout', () => {
 
   it('keeps mobile proxy controls reachable before and after a speed test', async () => {
     const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
-    const proxiesProfilesCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
+    const proxiesCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies.css'), 'utf8')
 
-    // Proxies page rules live in the view's own stylesheet and views/proxies-profiles.css.
+    // Proxies page rules live in the view's own stylesheet and views/proxies.css.
     const proxiesStyle = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
     // Touch devices must not keep sticky hover box on .group-toggle
     expect(proxiesStyle).toMatch(/@media\s*\(hover:\s*hover\)\s*\{\s*\.page\.proxies\s+\.group-toggle:hover/)
     // 选最快 is a menu item with its own label now; no pill styles are left behind
-    for (const sheet of [baseCss, proxiesProfilesCss, proxiesStyle]) expect(sheet).not.toMatch(/\.group-fastest\b/)
-    // Group title line never wraps into uneven 3-line cards, and the floating dock clears the home-indicator safe area
+    for (const sheet of [baseCss, proxiesCss, proxiesStyle]) expect(sheet).not.toMatch(/\.group-fastest\b/)
+    // Group title line never wraps into uneven 3-line cards, and the tab bar covers the home-indicator safe area
     expect(proxiesStyle).toMatch(/\.page\.proxies\s+\.group-name\s*\{[^}]*flex-wrap:\s*nowrap;/)
-    expect(baseCss).toMatch(/\.compact\s+\.tabbar\s*\{[^}]*bottom:\s*calc\(var\(--dock-gap\) \+ var\(--safe-bottom\)\)/)
+    expect(baseCss).toMatch(/\.compact\s+\.tabbar\s*\{[^}]*bottom:\s*0;[^}]*padding:[^;]*var\(--safe-bottom\)/)
     // Mobile shell & main container clamp horizontal width so wide filter/group strips never scroll the whole page sideways
     expect(baseCss).toMatch(/\.shell\.compact\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/)
     expect(baseCss).toMatch(/\.main\s*\{[^}]*overflow-x:\s*hidden;/)

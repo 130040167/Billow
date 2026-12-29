@@ -1,0 +1,173 @@
+/* Used by more than one page: tool toolbars, scrolling tables and column resizing. */
+
+/* Tables fill the panel at any width; card pages stop at --content-max. */
+.shell:not(.compact) .page:is(.connections, .logs, .rules) {
+  max-width: none;
+}
+
+/* Mobile back-bar inline action polish */
+.back-bar-actions .mobile-back-pause.active {
+  background: var(--fair-soft);
+  color: var(--fair-ink);
+}
+
+/* Tool page controls */
+.shell:not(.compact) :is(.conn-toolbar, .log-toolbar, .rule-toolbar, .res-toolbar) > .btn {
+  flex: none;
+}
+.shell:not(.compact) :is(.conn-toolbar, .log-toolbar:has(> .log-level-filter), .res-toolbar:has(> .res-filter)) > .large-title-header {
+  margin-right: var(--space-2);
+}
+.shell:not(.compact) :is(.log-level-filter, .res-filter) {
+  flex: none;
+  margin-right: auto;
+}
+.shell:not(.compact) .main > .page:is(.connections, .logs, .rules) {
+  padding-bottom: var(--page-pad);
+}
+
+@container main (max-width: 860px) {
+  .shell:not(.compact) .conn-toolbar :is(.mobile-back-pause, .conn-filter-toggle) {
+    min-width: var(--control-h);
+    padding-inline: 8px;
+  }
+  .shell:not(.compact) .log-toolbar .mobile-back-pause {
+    min-width: var(--control-h);
+    padding-inline: 8px;
+  }
+  .shell:not(.compact) :is(.conn-toolbar, .log-toolbar) .mobile-back-pause span,
+  .shell:not(.compact) .conn-toolbar .filter-toggle-label {
+    display: none;
+  }
+}
+
+@container main (max-width: 710px) {
+  .shell:not(.compact) :is(.conn-toolbar, .log-toolbar, .res-toolbar) .segment {
+    font-size: var(--text-xs);
+    padding-inline: 7px;
+  }
+  /* Outranks the shared 150px minimum in base.css, so the menu stays on the same row. */
+  .shell:not(.compact) .page-toolbar:is(.conn-toolbar, .log-toolbar, .res-toolbar):has(> .large-title-header) > .search {
+    min-width: 120px;
+    flex-basis: 120px;
+  }
+}
+
+/* English labels are longer, so they tighten earlier to stay on one row. */
+@container main (max-width: 850px) {
+  :lang(en) .shell:not(.compact) :is(.log-toolbar, .res-toolbar) .segment {
+    font-size: var(--text-xs);
+    padding-inline: 7px;
+  }
+  :lang(en) .shell:not(.compact) .page-toolbar:is(.log-toolbar, .res-toolbar):has(> .large-title-header) > .search {
+    min-width: 100px;
+    flex-basis: 100px;
+  }
+}
+
+/* Too narrow for one row: the filter moves below, never the menu alone. English labels need more room. */
+@container main (max-width: 670px) {
+  .shell:not(.compact) :is(.log-toolbar:has(> .log-level-filter), .res-toolbar:has(> .res-filter)) {
+    & > .large-title-header {
+      margin-right: auto;
+    }
+    &::after {
+      content: '';
+      order: 1;
+      flex: 0 0 100%;
+      margin-top: -8px;
+    }
+    & > :is(.log-level-filter, .res-filter) {
+      order: 2;
+    }
+  }
+}
+
+@container main (max-width: 730px) {
+  :lang(en) .shell:not(.compact) :is(.log-toolbar:has(> .log-level-filter), .res-toolbar:has(> .res-filter)) {
+    & > .large-title-header {
+      margin-right: auto;
+    }
+    &::after {
+      content: '';
+      order: 1;
+      flex: 0 0 100%;
+      margin-top: -8px;
+    }
+    & > :is(.log-level-filter, .res-filter) {
+      order: 2;
+    }
+  }
+}
+.compact :is(.conn-toolbar, .rule-toolbar, .log-toolbar, .res-toolbar) > .search {
+  order: 0;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.compact :is(.log-level-filter, .res-filter) {
+  order: 3;
+  flex: 1 1 100%;
+  width: 100%;
+}
+.res-toolbar .has-issues .segment[data-value='failed'] {
+  color: var(--fair-ink);
+}
+.compact .back-bar-actions .res-bar-btn {
+  min-width: var(--touch-min);
+  justify-content: center;
+}
+.compact .res-toolbar .segmented.block {
+  grid-auto-columns: minmax(max-content, 1fr);
+}
+.compact .res-toolbar .segmented.block .segment {
+  padding-inline: 3px;
+  min-height: 36px;
+}
+.page > .table-card,
+.conn-list-scroll,
+.page > .rule-scroll,
+.page > .log-card {
+  border-radius: var(--radius-card);
+  background: var(--surface);
+}
+.col-resizer {
+  position: absolute;
+  top: 0;
+  right: -4px;
+  bottom: 0;
+  width: 9px;
+  z-index: 4;
+  cursor: col-resize;
+  touch-action: none;
+}
+.col-resizer::after {
+  content: '';
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  left: 4px;
+  width: 1.5px;
+  border-radius: 2px;
+  background: transparent;
+  transition: background var(--dur-fast) var(--ease);
+}
+thead:hover .col-resizer::after,
+.rule-head:hover .col-resizer::after {
+  background: color-mix(in srgb, var(--border-strong) 34%, transparent);
+}
+.col-resizer:hover::after,
+.col-resizer.active::after {
+  top: 4px;
+  bottom: 4px;
+  width: 2px;
+  background: var(--accent);
+}
+html[data-col-resizing],
+html[data-col-resizing] * {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+.list-card {
+  padding: 4px 0;
+}

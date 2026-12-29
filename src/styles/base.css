@@ -1,12 +1,6 @@
-/* ═══════════════════════════════════════════════════════════════════════════
-   Billow Base Layer — Unified Modern Flagship Workbench Design System.
-   Contains resets, ambient canvas shell (desktop frosted rail, mobile floating
-   frosted 4-tab dock, collapsing large title, single-title back bar), shared
-   flagship primitives, semantic icon pills, overlays (Modal detents, menus,
-   command palette, select popover), ChainPath exit-first rules, and unified
-   styles for shared secondary modals/editors.
-   All design tokens live exclusively in src/styles/tokens.css.
-   ═══════════════════════════════════════════════════════════════════════════ */
+/* Billow base layer: reset, app shell, shared controls, menus, dialogs and shared editors.
+   Page headers, grouped lists and detail panels live in components.css.
+   Tokens live in tokens.css only. */
 
 /* ───────────── 1. Base Reset & Typography ───────────── */
 *,
@@ -296,9 +290,11 @@ pre,
    media queries since a container would re-anchor their fixed bars in older WebKit. */
 .shell:not(.compact) .main {
   container: main / inline-size;
-  border-radius: var(--workspace-radius);
   background: var(--bg);
-  box-shadow: -1px 0 var(--card-border);
+}
+/* The caption strip continues the canvas; only the sidebar has its own fill. */
+.shell.chrome:not(.compact) .titlebar {
+  background: var(--bg);
 }
 
 /* ───────────── Icon tiles, region flags and group marks ─────────────
@@ -427,8 +423,7 @@ pre,
   height: 30px;
   border-radius: 9px;
   background: var(--brand-tile);
-  box-shadow: var(--brand-tile-shadow);
-  transition: background var(--dur-base) var(--ease), box-shadow var(--dur-base) var(--ease);
+  transition: background var(--dur-base) var(--ease);
   flex: none;
   user-select: none;
 }
@@ -489,13 +484,17 @@ pre,
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: var(--control-track);
-  color: var(--text-3);
+  color: var(--text-2);
   font-size: var(--text-md);
   text-align: left;
   transition:
     background var(--dur-fast) var(--ease),
     border-color var(--dur-fast) var(--ease),
     color var(--dur-fast) var(--ease);
+}
+/* Secondary gray is too faint on a fill over the sidebar. */
+.side-search .palette-kbd {
+  color: inherit;
 }
 .side-search:hover {
   background: color-mix(in srgb, var(--surface) 80%, var(--chrome));
@@ -563,21 +562,10 @@ pre,
   background: var(--hover);
   color: var(--text);
 }
-/* Active nav item uses crisp accent tint with a precision left indicator bar. */
 .nav-item.active {
   background: var(--accent-soft);
   color: var(--accent-ink);
   font-weight: 640;
-}
-.sidebar:not(.collapsed) .nav-item.active::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 7px;
-  bottom: 7px;
-  width: 3px;
-  border-radius: 0 3px 3px 0;
-  background: var(--accent);
 }
 /* The rail scrolls, so a ring outside the item would be cut off. */
 .nav-item:focus-visible {
@@ -614,7 +602,7 @@ pre,
 }
 .side-status.quiet {
   border-color: transparent;
-  background: var(--control-track);
+  background: transparent;
   border-radius: 11px;
   padding: 7px 8px 7px 11px;
 }
@@ -636,17 +624,14 @@ pre,
   height: 7px;
   border-radius: 50%;
   background: var(--text-4);
-  transition: background var(--dur-base) var(--ease), box-shadow var(--dur-base) var(--ease);
+  transition: background var(--dur-base) var(--ease);
 }
 .side-status.on .side-status-head::before {
   background: var(--good);
-  box-shadow: 0 0 0 3px var(--good-soft);
-  animation: live-pulse 2.6s ease-in-out infinite;
 }
 .side-status.pending .side-status-head::before,
 .side-status.bare .side-status-head::before {
   background: var(--fair);
-  box-shadow: 0 0 0 3px var(--fair-soft);
 }
 .side-status-body {
   display: flex;
@@ -955,7 +940,7 @@ pre,
   pointer-events: auto;
 }
 
-/* ───────────── 4. Mobile Shell, Floating Frosted 4-Tab Dock & Single-Title Back Bar ───────────── */
+/* ───────────── 4. Mobile Shell, Tab Bar & Back Bar ───────────── */
 .compact .main {
   background-color: transparent;
   background-image: none;
@@ -984,12 +969,7 @@ pre,
   touch-action: pan-x pan-y;
 }
 .mobile-bottom-veil {
-  position: absolute;
-  inset: auto 0 0;
-  height: var(--dock-clearance);
-  z-index: calc(var(--z-tabbar) - 1);
-  background: linear-gradient(transparent, var(--bg) 14px);
-  pointer-events: none;
+  display: none;
 }
 .mobile-status-veil {
   position: fixed;
@@ -1077,7 +1057,7 @@ pre,
   color: var(--on-accent);
 }
 
-/* Frosted floating 4-tab mobile dock with solid fallback via @supports not */
+/* Bottom tab bar, edge to edge */
 .tabbar {
   display: grid;
   grid-auto-flow: column;
@@ -1085,20 +1065,18 @@ pre,
 }
 .compact .tabbar {
   position: fixed;
-  left: calc(12px + var(--safe-left));
-  right: calc(12px + var(--safe-right));
-  bottom: calc(var(--dock-gap) + var(--safe-bottom));
+  left: 0;
+  right: 0;
+  bottom: 0;
   z-index: var(--z-tabbar);
   gap: 2px;
   min-height: var(--tabbar-h);
   margin: 0;
-  padding: 5px 6px;
-  border-radius: 24px;
+  padding: 5px calc(6px + var(--safe-right)) calc(5px + var(--safe-bottom)) calc(6px + var(--safe-left));
   background: var(--tabbar-bg);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
-  border: 1px solid var(--card-border);
-  box-shadow: var(--dock-shadow);
+  border-top: 1px solid var(--separator);
 }
 .compact .tab {
   position: relative;
@@ -1126,10 +1104,6 @@ pre,
   color: var(--accent-ink);
   font-weight: 660;
 }
-.compact .tab.active .tab-icon-wrap {
-  background: var(--accent-soft);
-  border-radius: var(--radius-pill);
-}
 .compact .tab:active {
   opacity: 0.72;
 }
@@ -1144,7 +1118,6 @@ pre,
 .compact .tab:active .tab-icon-wrap {
   transform: scale(0.92);
 }
-html[data-keyboard] .mobile-bottom-veil,
 html[data-keyboard] .compact .tabbar {
   display: none;
 }
@@ -1418,19 +1391,13 @@ html[data-keyboard] .compact .tabbar {
   text-decoration-thickness: 2px;
 }
 
-/* Precision elevated surfaces: subtle 1px border, machined inner top highlight, and crisp soft elevation. */
+/* Groups are plain rounded fills on the canvas: no border, no shadow. */
 .card,
 .bento-card {
   background: var(--card-bg);
-  border: 1px solid var(--card-border-subtle);
+  border: 0;
   border-radius: var(--radius-card);
   padding: var(--card-pad);
-  box-shadow: var(--card-highlight), var(--card-elevation);
-}
-/* Nested cards never add a second border or shadow (R1). */
-:is(.card, .bento-card, .sgroup-card, .modal) :is(.card, .bento-card, .sgroup-card) {
-  border: 0;
-  box-shadow: none;
 }
 .modal :is(.card, .bento-card, .sgroup-card) {
   background: var(--surface-2);
@@ -1503,10 +1470,8 @@ html[data-keyboard] .compact .tabbar {
 .sgroup-card {
   min-width: 0;
   overflow: hidden;
-  border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--card-bg);
-  box-shadow: var(--card-highlight), var(--card-elevation);
 }
 .sgroup-card > :is(.srow, .list-row):not(:first-child)::before {
   content: '';
@@ -1638,72 +1603,6 @@ html[data-keyboard] .compact .tabbar {
   color: var(--text-2);
 }
 
-/* Generic list row (ListRow.vue) */
-.list-row {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  width: 100%;
-  min-height: var(--row-min-h);
-  padding: var(--list-row-pad-y) var(--row-pad-x);
-  border: 0;
-  background: transparent;
-  color: var(--text);
-  text-align: left;
-  font: inherit;
-}
-button.list-row {
-  cursor: pointer;
-}
-button.list-row:hover:not(:disabled) {
-  background: var(--hover);
-}
-button.list-row:active:not(:disabled) {
-  background: color-mix(in srgb, var(--text) 8%, transparent);
-}
-button.list-row:disabled {
-  opacity: 0.5;
-}
-.list-row-main {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-.list-row-title {
-  overflow: hidden;
-  font-size: var(--type-body);
-  line-height: 1.3;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.list-row-subtitle {
-  overflow: hidden;
-  color: var(--text-3);
-  font-size: var(--type-caption);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.list-row-value {
-  flex: none;
-  max-width: 45%;
-  overflow: hidden;
-  color: var(--text-3);
-  font-size: var(--type-secondary);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-.list-row-chevron {
-  flex: none;
-  color: var(--text-4);
-}
-.list-row.danger .list-row-title {
-  color: var(--poor-ink);
-}
-
 /* ───────────── 7. Buttons, Inputs, Search, Segmented & Switches ───────────── */
 .btn {
   display: inline-flex;
@@ -1712,23 +1611,20 @@ button.list-row:disabled {
   gap: 6px;
   min-height: var(--control-h);
   padding: 0 14px;
-  border-radius: var(--radius-sm);
-  font-weight: 560;
+  border-radius: var(--radius-control);
+  font-weight: 600;
   font-size: var(--text-md);
-  background: var(--surface);
+  background: var(--control-track);
   color: var(--text);
-  border: 1px solid var(--card-border);
-  box-shadow: 0 0.5px 1px rgba(15, 23, 42, 0.05);
+  border: 1px solid transparent;
   white-space: nowrap;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
 }
 .btn:not(.primary):not(.danger):not(.ghost):not(.tonal):hover:not(:disabled) {
-  background: var(--surface-2);
-  border-color: var(--border-input);
+  background: color-mix(in srgb, var(--text) 10%, transparent);
 }
 .btn:active:not(:disabled) {
   opacity: 0.78;
-  transform: scale(0.98);
 }
 .btn:disabled {
   opacity: 0.48;
@@ -1742,22 +1638,16 @@ button.list-row:disabled {
   width: 100%;
 }
 .btn.primary {
-  border-color: transparent;
-  background: linear-gradient(180deg, color-mix(in srgb, #ffffff 10%, var(--accent)) 0%, var(--accent) 100%);
+  background: var(--accent);
   color: var(--on-accent);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), var(--primary-shadow);
 }
 .btn.primary:hover:not(:disabled) {
-  filter: brightness(1.05);
-  color: var(--on-accent);
+  background: var(--accent-hover);
 }
 .btn.primary:active:not(:disabled) {
-  filter: brightness(0.96);
-  opacity: 1;
+  opacity: 0.86;
 }
 .btn.tonal {
-  border-color: transparent;
-  box-shadow: none;
   background: var(--accent-soft);
   color: var(--accent-ink);
 }
@@ -1766,8 +1656,6 @@ button.list-row:disabled {
 }
 .btn.ghost {
   background: transparent;
-  border-color: transparent;
-  box-shadow: none;
   color: var(--text-2);
 }
 .btn.ghost:hover:not(:disabled) {
@@ -1780,7 +1668,6 @@ button.list-row:disabled {
 }
 .btn.danger {
   background: var(--danger-bg);
-  border-color: transparent;
   color: var(--on-poor);
 }
 .btn.danger:hover:not(:disabled) {
@@ -1797,12 +1684,11 @@ button.list-row:disabled {
   padding: 0;
   color: var(--accent-ink);
   font-size: inherit;
-  text-decoration: underline;
-  text-decoration-color: color-mix(in srgb, var(--accent-ink) 35%, transparent);
-  text-underline-offset: 3px;
+  font-weight: 500;
 }
 .link-btn:hover {
-  text-decoration-color: currentColor;
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .icon-btn {
@@ -1962,7 +1848,7 @@ textarea.input,
   height: var(--search-h);
   padding: 0 8px 0 12px;
   border-radius: var(--radius-control);
-  background: var(--surface);
+  background: var(--control-track);
   border: 1px solid transparent;
   color: var(--text-3);
   min-width: 160px;
@@ -1971,11 +1857,6 @@ textarea.input,
 .compact .search {
   height: var(--touch-min);
   min-width: 0;
-  background: var(--card-bg);
-}
-/* On a surface of its own color the field needs a tinted fill to show its edge. */
-:is(.modal, .card, .sgroup-card, .menu, .select-popover) .search {
-  background: var(--control-track);
 }
 .search:hover {
   border-color: var(--border-input);
@@ -2021,10 +1902,10 @@ textarea.input,
 /* Segmented Control */
 .segmented {
   display: inline-flex;
-  padding: 3px;
+  padding: 2px;
   gap: 2px;
   border: 0;
-  border-radius: calc(var(--radius-control) + 1px);
+  border-radius: var(--radius-control);
   background: var(--control-track);
 }
 .segment {
@@ -2033,7 +1914,6 @@ textarea.input,
   gap: 5px;
   height: var(--segment-h);
   padding: 0 12px;
-  border: 1px solid transparent;
   border-radius: calc(var(--radius-control) - 2px);
   font-size: var(--type-footnote);
   font-weight: 540;
@@ -2120,8 +2000,7 @@ textarea.input,
   height: var(--toggle-h);
   border-radius: var(--radius-pill);
   background: var(--toggle-off);
-  box-shadow: inset 0 1px 2px rgba(16, 20, 29, 0.12);
-  transition: background var(--dur-base) var(--ease), box-shadow var(--dur-base) var(--ease);
+  transition: background var(--dur-base) var(--ease);
   flex: none;
 }
 .toggle::before {
@@ -2131,7 +2010,6 @@ textarea.input,
 }
 .toggle.on {
   background: var(--accent);
-  box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.08);
 }
 .toggle-knob {
   position: absolute;
@@ -2141,7 +2019,6 @@ textarea.input,
   height: var(--toggle-knob);
   border-radius: var(--radius-pill);
   background: var(--toggle-knob-off);
-  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.18), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
   transition: transform var(--dur-base) cubic-bezier(0.2, 0.9, 0.3, 1), background var(--dur-base) var(--ease);
 }
 .toggle.on .toggle-knob {
@@ -2394,6 +2271,10 @@ button.delay:hover:not(:disabled) {
 .empty > .icon {
   color: var(--text-4);
 }
+/* Placeholders only show once loading takes longer than 300 ms. */
+.empty-state.loading {
+  animation: appear-late 1ms linear 300ms both;
+}
 .empty-state.loading > .spinner {
   color: var(--accent);
 }
@@ -2425,6 +2306,7 @@ button.delay:hover:not(:disabled) {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
+  animation: appear-late 1ms linear 300ms both;
 }
 .sk-bar {
   display: block;
@@ -2548,11 +2430,11 @@ button.delay:hover:not(:disabled) {
   display: block;
   height: 100%;
   border-radius: var(--radius-pill);
-  background: var(--flow-gradient);
+  background: var(--accent);
   transition: width var(--dur-slow) var(--ease);
 }
 .usage-bar span.warn {
-  background: var(--flow-gradient-warn);
+  background: var(--fair);
 }
 .usage-bar span.danger {
   background: var(--poor);
@@ -2877,7 +2759,7 @@ button.delay:hover:not(:disabled) {
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
   border: 1px solid var(--border-input);
-  box-shadow: var(--shadow-lg), var(--card-highlight);
+  box-shadow: var(--shadow-lg);
   font-size: 12px;
   line-height: 1.4;
   color: var(--text-2);
@@ -3345,7 +3227,7 @@ html.compact[data-keyboard] .modal-foot {
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
   border: 1px solid var(--border-input);
-  box-shadow: var(--shadow-lg), var(--card-highlight);
+  box-shadow: var(--shadow-lg);
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -3615,7 +3497,7 @@ html.compact[data-keyboard] .modal-foot {
   background: var(--overlay-surface);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
-  box-shadow: var(--shadow-lg), var(--card-highlight);
+  box-shadow: var(--shadow-lg);
   transform-origin: bottom center;
   animation: sheet var(--dur-slow) var(--ease);
 }
@@ -3704,7 +3586,7 @@ html.compact[data-keyboard] .modal-foot {
   font: inherit;
   font-size: var(--type-title-3);
   font-weight: 640;
-  box-shadow: var(--shadow-lg), var(--card-highlight);
+  box-shadow: var(--shadow-lg);
   animation: sheet var(--dur-slow) var(--ease);
 }
 
@@ -3788,21 +3670,9 @@ html.compact[data-keyboard] .modal-foot {
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .palette-option.active {
-  background: color-mix(in srgb, var(--accent-soft) 92%, var(--surface));
+  background: var(--accent-soft);
   color: var(--accent-ink);
   font-weight: 620;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 18%, transparent);
-}
-.palette-option.active::before {
-  content: '';
-  position: absolute;
-  left: 3px;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 3px;
-  height: 16px;
-  border-radius: var(--radius-pill);
-  background: var(--accent);
 }
 .palette-option.disabled {
   opacity: 0.55;
@@ -3925,7 +3795,7 @@ html.compact[data-keyboard] .modal-foot {
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
   border: 1px solid var(--border-input);
-  box-shadow: var(--shadow-lg), var(--card-highlight);
+  box-shadow: var(--shadow-lg);
   transform-origin: top center;
 }
 .select-popover.above {
@@ -5106,6 +4976,9 @@ html[data-keyboard] .toasts {
 }
 
 /* ───────────── 15. Keyframes & Reduced Motion ───────────── */
+@keyframes appear-late {
+  from { opacity: 0; }
+}
 @keyframes fade {
   from { opacity: 0; }
 }
@@ -5122,22 +4995,9 @@ html[data-keyboard] .toasts {
   0%, 100% { opacity: 0.55; }
   50% { opacity: 1; }
 }
-@keyframes page-in {
-  from { opacity: 0; transform: translateY(3px); }
-}
 @keyframes reduced-pulse {
   0%, 100% { opacity: 0.92; }
   50% { opacity: 0.42; }
-}
-@keyframes live-pulse {
-  0%, 100% { box-shadow: 0 0 0 3px var(--good-soft); }
-  50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--good) 0%, transparent); }
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .main > .page {
-    animation: page-in var(--dur-base) var(--ease);
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {

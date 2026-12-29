@@ -466,7 +466,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(store.customNodesVisible.value).toBe(true)
     expect(wrapper.find('[data-testid="custom-nodes-entry"]').exists()).toBe(false)
 
-    const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
+    const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/profiles.css'), 'utf8')
     expect(sharedCss).toMatch(/\.profile-grid\s*\{[^}]*repeat\(auto-fill, minmax\(min\(100%, var\(--profile-min\)\), 1fr\)\)/)
     expect(sharedCss).toMatch(/\.profile-grid\.single\s*\{[^}]*minmax\(0,\s*1fr\)/s)
   })
@@ -638,14 +638,14 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
 
   it('keeps the compact mobile header on one row: title truncates, actions stay icon-sized without horizontal overflow', () => {
     const source = readFileSync(resolve(process.cwd(), 'src/views/ProfilesView.vue'), 'utf8')
-    const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
+    const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/profiles.css'), 'utf8')
     expect(sharedCss).toMatch(/\.compact \.profiles \.page-head\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) auto;/)
     expect(sharedCss).toContain("grid-template-areas: 'title actions' 'toolbar toolbar'")
-    // Active profile uses subtle accent border + faint accent tint, without gradient or shadow (R1, R6).
+    // The active profile is a plain accent tint, without gradient, edge or shadow (R1).
     expect(source).not.toContain('var(--hero-glow)')
     expect(sharedCss).not.toContain('var(--hero-glow)')
     expect(source).not.toMatch(/\.card\.profile\.current\s*\{/)
-    expect(sharedCss).toMatch(/\n\.profile\.current\s*\{[^}]*border-color:\s*var\(--accent-border\);[^}]*background:\s*linear-gradient\(/s)
+    expect(sharedCss).toMatch(/\n\.profile\.current\s*\{[^}]*background:\s*color-mix\(in srgb, var\(--accent\) 7%, var\(--surface\)\);\s*\}/)
     expect(sharedCss.match(/\.profile\.current\b/g)).toHaveLength(1)
     expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head \.head-actions \.btn\)\s*\{[^}]*min-width:\s*var\(--touch-min,\s*44px\);[^}]*min-height:\s*var\(--touch-min,\s*44px\);/)
     // Row actions wait for hover or keyboard focus, and stay visible where nothing can hover.

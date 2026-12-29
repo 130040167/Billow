@@ -2200,7 +2200,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
   })
 
   it('T3: resolves compact .custom-hero-actions layout conflict and separates custom node title from secondary meta row', async () => {
-    const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
+    const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/profiles.css'), 'utf8')
     const panelSource = readFileSync(resolve(process.cwd(), 'src/components/CustomNodesPanel.vue'), 'utf8')
 
     // Stale 4-column grid conflict is removed in favor of unified flex-wrap layout across stylesheet and SFC.

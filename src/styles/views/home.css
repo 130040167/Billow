@@ -1,13 +1,4 @@
-/* ═══════════════════════════════════════════════════════════════════════════
-   HomeView — Precision Modern Instrument Cockpit (Scheme A: Linear × Surge).
-   Row 1: Unified Hero Cockpit (ambient connected state glow, status + capsule
-          power, inline mode & takeover strip, current exit, horizontal rates
-          + seamless embedded spline wave).
-   Row 2: Balanced auto-fit Bento Metric Strip (Subscription, Today, Exit IP,
-          Tailscale — zero orphan stretched bars).
-   Row 3: Multi-column Proxy Groups Bento Grid (3-col wide / 2-col mid / 1-col
-          mobile).
-   ═══════════════════════════════════════════════════════════════════════════ */
+/* Home: connection, usage and proxy groups. */
 
 .page.home {
   gap: 16px;
@@ -53,7 +44,6 @@
 .shell:not(.compact) .home-profile-pill {
   background: var(--surface);
   border: 1px solid var(--card-border-subtle);
-  box-shadow: var(--card-highlight), var(--card-elevation);
   padding: 0 12px 0 13px;
   font-size: var(--type-secondary);
   font-weight: 580;
@@ -80,12 +70,11 @@
   border-radius: var(--radius-pill);
   background: var(--surface);
   border: 1px solid var(--card-border-subtle);
-  box-shadow: var(--card-highlight), var(--card-elevation);
   font-size: var(--type-secondary);
   font-weight: 580;
 }
 
-/* ───────────── Full-Width Precision Bento Cockpit Grid ───────────── */
+/* ───────────── Page grid ───────────── */
 .home-grid {
   display: flex;
   flex-direction: column;
@@ -113,7 +102,7 @@
   }
 }
 
-/* ───────────── Row 1: Unified Precision Hero Cockpit ───────────── */
+/* ───────────── Connection ───────────── */
 .home-connect {
   position: relative;
   display: flex;
@@ -123,16 +112,9 @@
   border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--surface);
-  box-shadow: var(--card-highlight), var(--card-elevation);
   overflow: hidden;
   transition:
-    border-color var(--dur-base) var(--ease),
-    background var(--dur-base) var(--ease),
-    box-shadow var(--dur-base) var(--ease);
-}
-.home-connect.on:not(.bare) {
-  border-color: var(--hero-connected-border);
-  background: var(--hero-ambient), var(--surface);
+    border-color var(--dur-base) var(--ease);
 }
 .home-connect.bare {
   border-color: color-mix(in srgb, var(--fair) 34%, var(--card-border-subtle));
@@ -233,12 +215,9 @@
 }
 .home-control-center.on:not(.bare) .home-status-dot {
   background: var(--good);
-  box-shadow: 0 0 0 4px var(--good-soft);
-  animation: live-pulse 2.8s ease-in-out infinite;
 }
 .home-control-center.pending .home-status-dot {
   background: var(--fair);
-  box-shadow: 0 0 0 4px var(--fair-soft);
 }
 .home-status-alert {
   flex: none;
@@ -252,7 +231,7 @@
   min-width: 0;
 }
 
-/* Tactile Horizontal Capsule Power Button */
+/* Connect button */
 .home-action {
   flex: none;
 }
@@ -288,17 +267,14 @@
   flex: none;
 }
 .home-power.off {
-  background: var(--primary-gradient);
+  background: var(--accent);
   color: var(--on-accent);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 6px 18px -5px color-mix(in srgb, var(--accent) 52%, transparent);
 }
 .home-power.off:hover:not(:disabled) {
-  filter: brightness(1.06);
+  background: var(--accent-hover);
 }
 .home-power.on {
-  background: var(--surface-2);
-  border-color: var(--border-input);
-  box-shadow: var(--card-highlight);
+  background: var(--control-track);
   color: var(--text);
 }
 .home-power.on .connect-glyph {
@@ -978,7 +954,7 @@
   opacity: 0.78;
 }
 
-/* ───────────── Row 3: Multi-Column Proxy Groups Bento Grid ───────────── */
+/* ───────────── Proxy groups ───────────── */
 .home-section {
   display: flex;
   flex-direction: column;
@@ -1089,7 +1065,6 @@
   border: 1px solid var(--card-border-subtle);
   border-radius: 14px;
   background: var(--surface);
-  box-shadow: var(--card-highlight), var(--card-elevation);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
   transition:
@@ -1281,7 +1256,7 @@
   opacity: 1;
 }
 
-/* ───────────── Row 2: Balanced Auto-Fit Bento Metric Strip ───────────── */
+/* ───────────── Usage ───────────── */
 .home-info-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -1329,7 +1304,6 @@
   border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--surface);
-  box-shadow: var(--card-highlight), var(--card-elevation);
   color: var(--text);
   font: inherit;
   text-align: left;
@@ -1462,7 +1436,7 @@
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: var(--flow-gradient);
+  background: var(--accent);
 }
 
 .home-today {
@@ -1559,7 +1533,7 @@
 .compact .home-row-trailing {
   margin-block: -10px;
 }
-/* Hero numbers cleanly above the sleek gradient bar (outranks scoped .usage). */
+/* Figures sit above the bar (outranks scoped .usage). */
 .home-profile .home-usage,
 .home-profile .home-usage.usage {
   display: flex;
@@ -1600,11 +1574,11 @@
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: var(--flow-gradient);
+  background: var(--accent);
   transition: width var(--dur-base) var(--ease);
 }
 .home-usage .usage-bar > span.warn {
-  background: var(--flow-gradient-warn);
+  background: var(--fair);
 }
 .home-usage .usage-bar > span.danger {
   background: var(--poor);

@@ -1,11 +1,12 @@
-/* ═══════════════════════════════════════════════════════════════════════════
-   Billow Views Layer — per-domain layout stylesheets.
-   Loaded last in src/main.ts after tokens.css, palettes.css, and base.css.
-   Zero token redefinitions; zero cross-view selector collisions.
-   ═══════════════════════════════════════════════════════════════════════════ */
+/* Page styles, loaded after tokens.css, palettes.css and base.css.
+   Each page owns one sheet; anything two pages share belongs in shared.css or components.css. */
 
+@import './components.css';
+@import './views/shared.css';
 @import './views/home.css';
-@import './views/proxies-profiles.css';
-@import './views/tools.css';
+@import './views/proxies.css';
+@import './views/profiles.css';
+@import './views/rules.css';
+@import './views/activity.css';
 @import './views/settings.css';
 @import './views/diagnostics.css';
