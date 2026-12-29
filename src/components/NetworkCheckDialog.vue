@@ -8,6 +8,7 @@ import { useDialogPages } from './bandwidth/pages'
 import LeakReport from './network-check/LeakReport.vue'
 import NodeMatrix from './network-check/NodeMatrix.vue'
 import ConnectButton from './network-check/ConnectButton.vue'
+import FlagText from './FlagText.vue'
 import PickNode from './network-check/PickNode.vue'
 import ServiceGrid from './network-check/ServiceGrid.vue'
 import { LEAK_ORDER, leakFixes, leakVerdictOf, type LeakFix, type LeakVerdict } from './network-check/leak'
@@ -834,7 +835,7 @@ onBeforeUnmount(() => {
             <span class="diag-exit-name">{{ activeExitLabel }}</span>
             <template v-if="displayExitIp">
               <span class="diag-exit-ip">{{ displayExitIp.ip }}</span>
-              <span v-if="displayExitMeta" class="diag-exit-meta">{{ displayExitMeta }}</span>
+              <span v-if="displayExitMeta" class="diag-exit-meta"><FlagText :text="displayExitMeta" /></span>
             </template>
             <span v-else-if="leakExitPending && leakRunning" class="muted small">{{ tr('正在获取代理出口位置…') }}</span>
           </div>

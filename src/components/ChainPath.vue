@@ -4,6 +4,7 @@ import { splitNodeName } from '../lib/ui/nodeName'
 import { withoutFlag } from '../lib/ui/visuals'
 import { tr } from '../lib/i18n'
 import Icon from './Icon.vue'
+import FlagText from './FlagText.vue'
 import NodeNameParts from './NodeNameParts.vue'
 
 /**
@@ -209,7 +210,7 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
       :key="`${index}:${hop}`"
       :class="stepRole(hop, index).kind"
     >
-      <span class="chain-step-name">{{ hop }}</span>
+      <span class="chain-step-name"><FlagText :text="hop" /></span>
       <span
         v-if="stepRole(hop, index).label"
         class="chain-step-role"
@@ -231,7 +232,7 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
       @keydown.space="onChainClick"
     >
       <template v-if="via">
-        <span class="chain-via">{{ via }}</span>
+        <span class="chain-via"><FlagText :text="via" /></span>
         <span
           v-if="hidden"
           class="chain-more mono chain-trigger"
@@ -265,7 +266,7 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
           data-testid="chain-relay-badge"
           @click="toggleExpanded"
         ><Icon name="link" :size="10" :stroke="2" class="chain-relay-glyph" />{{ tr('链式') }}</span>
-        <span class="chain-relay" data-testid="chain-relay">{{ lastRelay }}</span>
+        <span class="chain-relay" data-testid="chain-relay"><FlagText :text="lastRelay" /></span>
         <span class="chain-relay-arrow" aria-hidden="true">→</span>
       </template>
       <span class="chain-exit"><NodeNameParts :parts="exitParts" /></span>
@@ -288,7 +289,7 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
           :class="stepRole(hop, index).kind"
         >
           <span class="chain-detail-dot" aria-hidden="true" />
-          <span class="chain-detail-name">{{ hop }}</span>
+          <span class="chain-detail-name"><FlagText :text="hop" /></span>
           <span v-if="stepRole(hop, index).label" class="chain-detail-role chain-step-role">{{ stepRole(hop, index).label }}</span>
         </div>
       </div>

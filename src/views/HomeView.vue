@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import ChainPath from '../components/ChainPath.vue'
 import BrandMark from '../components/BrandMark.vue'
 import EmptyState from '../components/EmptyState.vue'
+import FlagText from '../components/FlagText.vue'
 import Icon from '../components/Icon.vue'
 import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import Modal from '../components/Modal.vue'
@@ -1501,7 +1502,7 @@ function toggleTunTile() {
               <span v-if="!snap.connected" class="home-row-sub" data-testid="exit-ip-offline">{{ t('exitIp.offline') }}</span>
               <span v-else-if="store.exitIpError.value && !store.exitIpBusy.value" class="home-row-sub text-error" role="alert" data-testid="exit-ip-error">{{ tr(store.exitIpError.value) }}</span>
               <span v-else-if="store.exitIp.value" class="home-row-sub">
-                <span v-if="exitIpFlag" class="home-flag" aria-hidden="true" data-testid="exit-ip-flag"><RegionFlag v-if="exitIpRegion" :region="exitIpRegion" :size="16" /><template v-else>{{ exitIpFlag }}</template></span>
+                <span v-if="exitIpFlag" class="home-flag" aria-hidden="true" data-testid="exit-ip-flag"><RegionFlag v-if="exitIpRegion" :region="exitIpRegion" :size="16" /><FlagText v-else :text="exitIpFlag" /></span>
                 <span data-testid="exit-ip-region" :title="t('exitIp.region', { region: store.exitIp.value.region || '—' })">{{ store.exitIp.value.region || '—' }}</span>
                 <span aria-hidden="true"> · </span>
                 <span data-testid="exit-ip-isp" :title="t('exitIp.isp', { isp: store.exitIp.value.isp || '—' })">{{ store.exitIp.value.isp || '—' }}</span>

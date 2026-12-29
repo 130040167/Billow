@@ -8,6 +8,7 @@ import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import Toggle from './Toggle.vue'
 import ConnectButton from './network-check/ConnectButton.vue'
+import FlagText from './FlagText.vue'
 
 /**
  * In-place exit IP sheet (R7, R8). Opens over the current page from Tools, the
@@ -126,7 +127,7 @@ function openTool(tool: 'service-check' | 'bandwidth-test', open: () => void) {
             <Icon :name="copied ? 'check' : 'copy'" :size="15" class="exit-sheet-copy-icon" />
           </button>
           <p class="exit-sheet-region" data-testid="exit-ip-sheet-region">
-            <span v-if="flag" class="exit-sheet-flag" aria-hidden="true">{{ flag }}</span>
+            <span v-if="flag" class="exit-sheet-flag" aria-hidden="true"><FlagText :text="flag" /></span>
             <span>{{ info.region || '—' }}</span>
           </p>
           <p v-if="carrier" class="exit-sheet-carrier" data-testid="exit-ip-sheet-isp">{{ carrier }}</p>
