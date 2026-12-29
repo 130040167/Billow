@@ -19,16 +19,21 @@ import { parseTailscaleNodeMeta, type TailscaleNodeMeta } from '../lib/customNod
 import { useWindowedRows } from '../lib/ui/windowedRows'
 import { delayTone } from '../lib/format'
 import { t, tr } from '../lib/i18n'
+import { useTabMemory } from '../lib/navigation'
 import { useStore } from '../lib/store'
 import type { CustomNode, CustomNodeDelayResult, DialerTarget, LandingRule, TailscaleStatus } from '../lib/types'
+import GroupedList from './GroupedList.vue'
 import Icon from './Icon.vue'
+import ListRow from './ListRow.vue'
 import Menu, { type MenuItem } from './Menu.vue'
 import Modal from './Modal.vue'
 import { nodeNameTails, splitNodeName } from '../lib/ui/nodeName'
 import NodeNameParts from './NodeNameParts.vue'
+import { useTabSearch } from './resources/tabHeader'
+import TabActions from './resources/TabActions.vue'
 import Toggle from './Toggle.vue'
 
-const props = defineProps<{ compact?: boolean; actionsHost?: HTMLElement | null }>()
+const props = defineProps<{ compact?: boolean }>()
 
 const emit = defineEmits<{
   openImport: [initialText?: string]
@@ -64,6 +69,7 @@ const query = ref('')
 type RouteFilter = 'all' | 'chain' | 'direct' | 'disabled'
 const routeFilter = ref<RouteFilter>('all')
 const sortBy = ref<'default' | 'delay'>('default')
+useTabMemory('custom-nodes', { query, routeFilter, sortBy })
 const REORDER_MIME = 'application/x-billow-reorder'
 
 const batchMode = ref(false)
@@ -177,6 +183,13 @@ const viewItems = computed<MenuItem[]>(() => [
 ])
 const showOverlayRow = computed(() => !props.compact || store.customProfileActive.value || overlayPaused.value)
 const showFilterBar = computed(() => nodes.value.length >= 2 || Boolean(query.value) || routeFilter.value !== 'all')
+useTabSearch({
+  query,
+  placeholder: () => (props.compact ? tr('搜索节点或协议') : tr('名称、协议或地址')),
+  label: () => tr('筛选自建节点名称、协议或地址'),
+  testId: 'custom-node-search',
+  hidden: () => !showFilterBar.value,
+})
 const viewState = computed(() => [
   routeFilter.value === 'all' ? '' : routeOptions.value.find((option) => option.id === routeFilter.value)?.label ?? '',
   sortBy.value === 'delay' ? tr('按延迟') : '',
@@ -671,7 +684,7 @@ const filteredNodes = computed(() => {
 
 const nodeGrid = ref<HTMLElement | null>(null)
 const { rows: nodeRows, before, after, enabled: windowed, onTab } = useWindowedRows(filteredNodes, nodeGrid, {
-  height: 96, gap: 12, grid: true, parent: '.main, .modal-body',
+  height: props.compact ? 64 : 60, parent: '.main, .modal-body',
 })
 
 function extractEndpoint(rawYaml: string): string | null {
@@ -816,70 +829,91 @@ async function confirmDelete() {
     :class="{ 'is-compact': compact, 'standalone-active': store.customProfileActive.value }"
     data-testid="custom-nodes-panel"
   >
-    <Teleport :to="actionsHost ?? 'body'" :disabled="!actionsHost">
-      <div class="custom-hero-actions">
-        <button
-          v-if="!compact"
-          type="button"
-          class="btn ghost sm"
-          :disabled="Boolean(store.busy['customNodes:testAll'])"
-          :aria-busy="Boolean(store.busy['customNodes:testAll']) || undefined"
-          :title="kernelConnected ? t('customNodes.testAll') : t('customNodes.connectFirst')"
-          data-testid="test-all-custom-nodes"
-          @click="testAllNodes"
-        >
-          <span v-if="store.busy['customNodes:testAll']" class="spinner xs" aria-hidden="true" />
-          <Icon v-else name="zap" :size="15" />
-          {{ store.busy['customNodes:testAll'] ? t('customNodes.testing') : t('customNodes.testAll') }}
-        </button>
-        <div class="menu-anchor" @keydown.esc.stop.prevent="moreOpen = false">
-          <button
-            type="button"
-            class="icon-btn sm menu-trigger"
-            :title="tr('更多操作')"
-            :aria-label="tr('更多操作')"
-            aria-haspopup="menu"
-            :aria-expanded="moreOpen"
-            data-testid="custom-nodes-more"
-            @click="moreOpen = !moreOpen"
-          >
-            <Icon name="more" :size="compact ? 18 : 15" />
-          </button>
-          <Menu
-            :open="moreOpen"
-            :items="moreItems"
-            :label="t('customNodes.title')"
-            @select="onMoreSelect"
-            @close="moreOpen = false"
-          />
-        </div>
+    <TabActions>
+      <div v-if="showFilterBar" ref="viewAnchor" class="menu-anchor" @keydown.esc.stop.prevent="viewOpen = false">
         <button
           type="button"
-          class="btn primary sm"
-          :class="{ 'profiles-icon-action': compact }"
-          :title="compact ? tr('导入链接') : undefined"
-          :aria-label="compact ? tr('导入链接') : undefined"
-          data-testid="open-custom-import"
-          @click="emit('openImport')"
+          class="btn ghost sm profiles-filter-btn"
+          :class="{ active: viewState }"
+          :title="tr('筛选与排序')"
+          :aria-label="viewState ? `${tr('筛选与排序')} · ${viewState}` : tr('筛选与排序')"
+          aria-haspopup="menu"
+          :aria-expanded="viewOpen"
+          data-testid="custom-view-trigger"
+          @click="viewOpen = !viewOpen"
         >
-          <Icon name="plus" :size="compact ? 18 : 15" /><template v-if="!compact"> {{ tr('导入链接') }} </template>
+          <Icon v-if="compact" name="sliders" :size="18" />
+          <template v-else>{{ viewState || tr('显示') }}</template>
         </button>
+        <Menu
+          :open="viewOpen"
+          :items="viewItems"
+          :label="tr('筛选与排序')"
+          :anchor="viewAnchor"
+          @select="onViewSelect"
+          @close="viewOpen = false"
+        />
       </div>
-    </Teleport>
+      <button
+        v-if="!compact"
+        type="button"
+        class="btn ghost sm"
+        :disabled="Boolean(store.busy['customNodes:testAll'])"
+        :aria-busy="Boolean(store.busy['customNodes:testAll']) || undefined"
+        :title="kernelConnected ? t('customNodes.testAll') : t('customNodes.connectFirst')"
+        data-testid="test-all-custom-nodes"
+        @click="testAllNodes"
+      >
+        <span v-if="store.busy['customNodes:testAll']" class="spinner xs" aria-hidden="true" />
+        {{ store.busy['customNodes:testAll'] ? t('customNodes.testing') : t('customNodes.testAll') }}
+      </button>
+      <div class="menu-anchor" @keydown.esc.stop.prevent="moreOpen = false">
+        <button
+          type="button"
+          class="icon-btn sm menu-trigger"
+          :title="tr('更多操作')"
+          :aria-label="tr('更多操作')"
+          aria-haspopup="menu"
+          :aria-expanded="moreOpen"
+          data-testid="custom-nodes-more"
+          @click="moreOpen = !moreOpen"
+        >
+          <Icon name="more" :size="compact ? 18 : 15" />
+        </button>
+        <Menu
+          :open="moreOpen"
+          :items="moreItems"
+          :label="t('customNodes.title')"
+          @select="onMoreSelect"
+          @close="moreOpen = false"
+        />
+      </div>
+      <button
+        type="button"
+        class="btn ghost sm"
+        :title="compact ? tr('导入链接') : undefined"
+        :aria-label="compact ? tr('导入链接') : undefined"
+        data-testid="open-custom-import"
+        @click="emit('openImport')"
+      >
+        <Icon v-if="compact" name="plus" :size="18" />
+        <template v-else>{{ tr('导入链接') }}</template>
+      </button>
+    </TabActions>
 
-    <div v-if="showOverlayRow || showFilterBar" class="custom-workspace-bar">
-      <!-- Phones keep the switch in ··· and bring it back only while the overlay is paused. -->
-      <div v-if="showOverlayRow" class="custom-workspace-status grow min0">
-        <template v-if="store.customProfileActive.value">
-          <span class="plain-tag" data-testid="custom-profile-active-badge">
-            {{ t('customNodes.standaloneActive') }}
-          </span>
-          <span v-if="store.snapshot.value.profiles.length" class="muted small">
-            {{ tr('切回「订阅配置」点击任意订阅即可恢复') }}
-          </span>
-        </template>
-        <template v-else-if="store.snapshot.value.profiles.length > 0">
-          <div class="custom-overlay-inline" :title="t('customNodes.overlayHint')">
+    <!-- Phones keep the switch in ··· and bring it back only while the overlay is paused. -->
+    <template v-if="showOverlayRow">
+      <p v-if="store.customProfileActive.value" class="muted small custom-standalone-note">
+        <span data-testid="custom-profile-active-badge">{{ t('customNodes.standaloneActive') }}</span>
+        <span v-if="store.snapshot.value.profiles.length">{{ tr('在「订阅」中启用任意一份即可切回。') }}</span>
+      </p>
+      <GroupedList v-else-if="store.snapshot.value.profiles.length">
+        <ListRow :title="t('customNodes.overlay')">
+          <template #subtitle>
+            <span v-if="overlayPaused" class="text-warn" data-testid="custom-overlay-paused-badge">{{ tr('已暂停叠加') }}</span>
+            <template v-else>{{ tr('{0}/{1} 启用', { 0: enabledCount, 1: nodes.length }) }}</template>
+          </template>
+          <template #actions>
             <Toggle
               :model-value="customNodes.overlay_enabled"
               :busy="Boolean(store.busy['customNodes:overlay'])"
@@ -887,64 +921,10 @@ async function confirmDelete() {
               data-testid="custom-overlay-toggle"
               @update:model-value="toggleOverlay"
             />
-            <span class="custom-overlay-label">{{ t('customNodes.overlay') }}</span>
-          </div>
-          <span v-if="overlayPaused" class="custom-stat-pill warn" data-testid="custom-overlay-paused-badge">
-            {{ tr('已暂停叠加') }}
-          </span>
-          <span v-else :class="disabledCount ? 'custom-stat-pill' : 'sr-only'">
-            {{ tr('{0}/{1} 启用', { 0: enabledCount, 1: nodes.length }) }}
-          </span>
-        </template>
-      </div>
-
-      <div v-if="showFilterBar" class="custom-filter-bar" data-testid="custom-filter-bar">
-        <div class="search custom-node-search grow">
-          <Icon name="search" :size="15" />
-          <input
-            v-model="query"
-            type="search"
-            :aria-label="tr('筛选自建节点名称、协议或地址')"
-            :placeholder="compact ? tr('搜索节点或协议') : tr('名称、协议或地址')"
-            data-testid="custom-node-search"
-            data-page-search
-          />
-          <button
-            v-if="query"
-            type="button"
-            class="icon-btn sm"
-            :aria-label="tr('清空筛选')"
-            @click="query = ''"
-          >
-            <Icon name="x" :size="14" />
-          </button>
-        </div>
-        <div ref="viewAnchor" class="menu-anchor" @keydown.esc.stop.prevent="viewOpen = false">
-          <button
-            type="button"
-            class="btn ghost sm profiles-filter-btn"
-            :class="{ active: viewState }"
-            :title="tr('筛选与排序')"
-            :aria-label="viewState ? `${tr('筛选与排序')} · ${viewState}` : tr('筛选与排序')"
-            aria-haspopup="menu"
-            :aria-expanded="viewOpen"
-            data-testid="custom-view-trigger"
-            @click="viewOpen = !viewOpen"
-          >
-            <Icon name="sliders" :size="compact ? 18 : 15" />
-            <template v-if="!compact || viewState">{{ viewState || tr('显示') }}</template>
-          </button>
-          <Menu
-            :open="viewOpen"
-            :items="viewItems"
-            :label="tr('筛选与排序')"
-            :anchor="viewAnchor"
-            @select="onViewSelect"
-            @close="viewOpen = false"
-          />
-        </div>
-      </div>
-    </div>
+          </template>
+        </ListRow>
+      </GroupedList>
+    </template>
 
     <div v-if="warnings.length > 0" class="banner warn small custom-nodes-warnings" role="status" data-testid="custom-nodes-warnings">
       <Icon name="alert" :size="15" />
@@ -1061,18 +1041,11 @@ async function confirmDelete() {
             >{{ nodeDelayLabel(delay) }}</span>
           </div>
           <div class="custom-node-actions">
-            <Toggle
-              :model-value="node.enabled"
-              :busy="Boolean(store.busy[`customNodes:toggle:${node.id}`])"
-              :label="node.name"
-              :data-testid="`toggle-custom-node-${node.id}`"
-              @update:model-value="(value) => toggleNode(node, value)"
-            />
             <!-- Phones test and re-route from the card menu. -->
             <button
               v-if="!compact"
               type="button"
-              class="icon-btn sm custom-node-tool profile-reveal"
+              class="icon-btn sm custom-node-tool custom-node-reveal"
               :disabled="testing"
               :aria-busy="testing || undefined"
               :title="kernelConnected ? t('customNodes.test') : t('customNodes.connectFirst')"
@@ -1084,6 +1057,13 @@ async function confirmDelete() {
               <span v-if="testing" class="spinner xs" aria-hidden="true" />
               <Icon v-else name="zap" :size="15" />
             </button>
+            <Toggle
+              :model-value="node.enabled"
+              :busy="Boolean(store.busy[`customNodes:toggle:${node.id}`])"
+              :label="node.name"
+              :data-testid="`toggle-custom-node-${node.id}`"
+              @update:model-value="(value) => toggleNode(node, value)"
+            />
             <div class="menu-anchor" @click.stop @keydown.esc.stop.prevent="closeNodeMenu(true)">
               <button
                 type="button"
@@ -1150,7 +1130,7 @@ async function confirmDelete() {
               v-if="isTailscaleNode(node)"
               type="button"
               class="custom-quick-chain-btn custom-ts-workspace-btn"
-              :class="{ 'profile-reveal': !needsTailscale(state) }"
+              :class="{ 'custom-node-reveal': !needsTailscale(state) }"
               :title="tr('前往 Tailscale 工作区查看状态、授权或管理 Peer')"
               :data-testid="`open-tailscale-workspace-${node.id}`"
               @click="openTailscaleWorkspace"
@@ -1161,7 +1141,7 @@ async function confirmDelete() {
             <button
               v-if="!compact && canToggleChain(node)"
               type="button"
-              class="custom-quick-chain-btn profile-reveal"
+              class="custom-quick-chain-btn custom-node-reveal"
               :disabled="Boolean(store.busy['customNodes:save'])"
               :title="node.dialer.kind === 'direct' ? tr('一键切换为通过当前订阅链式落地') : tr('切换为直连出口')"
               :aria-describedby="`custom-name-${node.id}`"
@@ -1386,68 +1366,11 @@ async function confirmDelete() {
   min-height: var(--touch-min);
 }
 
-.custom-node-grid.windowed .custom-node-card {
-  height: 96px;
-}
-
-.custom-node-card {
-  gap: 6px;
-  padding: 12px var(--space-3);
-}
-
-.custom-node-card-top {
+.custom-standalone-note {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.custom-node-title-wrap {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: nowrap;
-  gap: 6px;
-  min-width: 0;
-  margin-right: 0;
-}
-
-.custom-node-meta-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
-}
-
-.custom-node-meta-main {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  overflow: hidden;
-  font-size: var(--text-xs);
-  color: var(--text-3);
-}
-
-.custom-node-meta-main .custom-route-trigger {
-  min-height: 24px;
-  font-size: var(--text-xs);
-  color: var(--text-2);
-  flex: 0 1 auto;
-}
-
-.custom-node-meta-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-}
-
-.custom-rule-hit-inline {
-  flex: 0 1 auto;
-  font-size: var(--text-xs);
-  color: var(--text-3);
-  white-space: nowrap;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin: 0;
 }
 
 .custom-batch-bar {
@@ -1480,17 +1403,10 @@ async function confirmDelete() {
 
 .custom-node-card:has(.menu),
 .custom-node-card.menu-open {
-  position: relative;
-  overflow: visible;
   z-index: 40;
 }
 
-.custom-node-card.disabled:has(.menu),
-.custom-node-card.disabled.menu-open {
-  opacity: 1;
-}
-
-.custom-node-card[draggable="true"] {
+.custom-node-card[draggable='true'] {
   cursor: grab;
 }
 </style>

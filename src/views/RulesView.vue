@@ -1,30 +1,31 @@
-<script setup lang="ts">import { tr } from '../lib/i18n'
-
+<script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
 import HighlightText from '../components/HighlightText.vue'
 import GroupMark from '../components/GroupMark.vue'
-import NodeMark from '../components/NodeMark.vue'
-import { ruleTone } from '../lib/ui/visuals'
 import Icon from '../components/Icon.vue'
-import LargeTitleHeader from '../components/LargeTitleHeader.vue'
-import type { MenuInfo, MenuItem } from '../components/Menu.vue'
-import PageToolbar from '../components/PageToolbar.vue'
+import Menu, { type MenuInfo, type MenuItem } from '../components/Menu.vue'
+import PageHeader, { type PageTab } from '../components/PageHeader.vue'
 import Segmented from '../components/Segmented.vue'
 import SelectField from '../components/SelectField.vue'
 import Skeleton from '../components/Skeleton.vue'
+import RuleForm, { type VisualRulePrefill } from '../components/resources/RuleForm.vue'
+import { provideTabHeader } from '../components/resources/tabHeader'
+import { useUnsavedGuard } from '../components/resources/unsaved'
+import UnsavedDialog from '../components/resources/UnsavedDialog.vue'
 import { compareText, formatRelative } from '../lib/format'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { ruleKindLabel, ruleKindSearchText, rulePayloadLabel } from '../lib/clashKeywords'
-import type { RulesTab } from '../lib/navigation'
+import { tr } from '../lib/i18n'
+import { provideTabMemory, type RulesTab } from '../lib/navigation'
 import { useStore } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
 import { densityRows } from '../lib/ui/density'
 import { useDynamicVirtualList } from '../lib/ui/dynamicVirtual'
-import type { VisualRulePrefill } from '../components/VisualRulesModal.vue'
-import type { RuleMatchResult, RuleRow, VisualRuleType } from '../lib/types'
+import type { RuleMatchResult, RuleRow, VisualRule } from '../lib/types'
 import { LANDING_GROUP_NAME } from '../lib/types'
+import { buildRulePrefill } from '../lib/visualRules'
 
 const ResourcesView = defineAsyncComponent(() => import('./ResourcesView.vue'))
 const VisualRulesModal = defineAsyncComponent(() => import('../components/VisualRulesModal.vue'))
@@ -33,11 +34,22 @@ const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 const activeTab = computed(() => store.tabs.rules)
-const visualRulesRef = ref<{ isDirty: boolean; requestLeave: (onProceed: () => void) => boolean } | null>(null)
 const visualRulesProfileId = ref<string | null>(null)
 const visualRulePrefill = ref<VisualRulePrefill | null>(null)
 const warningCount = computed(() => store.visualRuleWarnings.value.length)
 const customRulesCount = computed(() => store.visualRules.value.rules.filter((rule) => rule.enabled).length)
+const tabs = computed<PageTab[]>(() => [
+  { id: 'running', label: tr('生效规则'), testId: 'rules-tab-running' },
+  {
+    id: 'custom',
+    label: tr('自定义规则'),
+    count: customRulesCount.value || undefined,
+    alert: warningCount.value ? tr('{0} 条规则的策略已失效', { 0: warningCount.value }) : undefined,
+    testId: 'rules-tab-custom',
+  },
+  { id: 'sets', label: tr('规则集'), testId: 'rules-tab-sets' },
+])
+provideTabMemory()
 
 function switchTab(next: RulesTab, onSwitched?: () => void) {
   store.setTab('rules', next, onSwitched)
@@ -58,57 +70,72 @@ function openVisualRules(prefill: VisualRulePrefill | null = null, profileId?: s
   switchTab('custom')
 }
 
+/** The tested target, with or without scheme, port, path and mask, as a host or an address. */
+function matchedTarget(): { host?: string; ip?: string } {
+  const raw = matchTarget.value.trim().replace(/^https?:\/\//i, '').split(/[/?#]/)[0]?.replace(/^\[|\]$/g, '') ?? ''
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(raw)) return { ip: raw }
+  if (raw.includes(':') && !/^[^:]+:\d+$/.test(raw)) return { ip: raw }
+  return { host: raw.replace(/:\d+$/, '') }
+}
+
 function buildPrefillFromMatch(): VisualRulePrefill {
   const res = matchResult.value
-  const rawTarget = matchTarget.value.trim()
-  let rule_type: VisualRuleType = 'DOMAIN-SUFFIX'
-  let value = ''
-  let no_resolve = false
-
-  if (res?.normalized_ip) {
-    const isV6 = res.normalized_ip.includes(':')
-    rule_type = isV6 ? 'IP-CIDR6' : 'IP-CIDR'
-    value = res.normalized_ip.includes('/') ? res.normalized_ip : `${res.normalized_ip}/${isV6 ? 128 : 32}`
-    no_resolve = true
-  } else if (res?.normalized_host) {
-    rule_type = 'DOMAIN-SUFFIX'
-    value = res.normalized_host
-  } else if (res?.effective_process) {
-    rule_type = 'PROCESS-NAME'
-    value = res.effective_process
-  } else if (rawTarget) {
-    const cleaned = rawTarget.replace(/^https?:\/\//i, '').split(/[/?#]/)[0]?.replace(/^\[|\]$/g, '') ?? rawTarget
-    if (/^\d{1,3}(?:\.\d{1,3}){3}(?:\/\d{1,2})?$/.test(cleaned)) {
-      rule_type = 'IP-CIDR'
-      value = cleaned.includes('/') ? cleaned : `${cleaned}/32`
-      no_resolve = true
-    } else if (cleaned.includes(':') && !/:\d+$/.test(cleaned)) {
-      rule_type = 'IP-CIDR6'
-      value = cleaned.includes('/') ? cleaned : `${cleaned}/128`
-      no_resolve = true
-    } else {
-      rule_type = 'DOMAIN-SUFFIX'
-      value = cleaned.replace(/:\d+$/, '')
-    }
-  }
-
   const primaryGroup =
     store.nodeCatalog.value.find(
       (g) => g.kind === 'manual' && !g.hidden && g.name !== 'GLOBAL' && g.name !== LANDING_GROUP_NAME,
     )?.name ?? null
-  const matchedPolicy = res?.matched?.proxy?.trim().toUpperCase() ?? ''
-  const policy = matchedPolicy === 'DIRECT'
-    ? (primaryGroup ?? 'DIRECT')
-    : matchedPolicy && matchedPolicy !== 'REJECT'
-      ? 'DIRECT'
-      : (primaryGroup ?? 'DIRECT')
-
-  return { rule_type, value, policy, no_resolve }
+  const found = res?.normalized_ip
+    ? { ip: res.normalized_ip }
+    : res?.normalized_host
+      ? { host: res.normalized_host }
+      : res?.effective_process
+        ? { process: res.effective_process }
+        : matchedTarget()
+  return buildRulePrefill({ ...found, policy: res?.matched?.proxy }, primaryGroup)
 }
 
-function openVisualRuleFromMatch() {
-  openVisualRules(buildPrefillFromMatch())
+// ── New rule under the match result ──
+const newRule = ref<{ changed: boolean } | null>(null)
+const newRulePrefill = shallowRef<VisualRulePrefill | null>(null)
+const newRuleSaving = ref(false)
+const newRuleError = ref<string | null>(null)
+const newRuleButton = ref<HTMLButtonElement | null>(null)
+
+function openNewRule() {
+  newRuleError.value = null
+  newRulePrefill.value = buildPrefillFromMatch()
 }
+
+function closeNewRule() {
+  newRulePrefill.value = null
+  newRuleError.value = null
+  void nextTick(() => newRuleButton.value?.focus({ preventScroll: true }))
+}
+
+/** Saves the one rule on top of whatever is saved now, then shows where the target goes. */
+async function saveNewRule(rule: Omit<VisualRule, 'id'>) {
+  if (newRuleSaving.value) return
+  newRuleSaving.value = true
+  newRuleError.value = null
+  const saved = await store.addVisualRule({ id: '', ...rule }, true)
+  newRuleSaving.value = false
+  if (!saved) {
+    newRuleError.value = store.lastRunError.value ?? tr('保存分流规则失败')
+    return
+  }
+  newRulePrefill.value = null
+  await load(true)
+  await runMatch()
+}
+
+/** Leaving the page or testing something else would drop the form. */
+const newRuleGuard = useUnsavedGuard(store, {
+  dirty: () => Boolean(newRulePrefill.value && newRule.value?.changed),
+  busy: () => newRuleSaving.value,
+  discard: () => {
+    newRulePrefill.value = null
+  },
+})
 
 function onVisualRulesSaved() {
   if (snap.value.kernel_running) {
@@ -223,6 +250,17 @@ const proxyOptions = computed(() => [
   ...proxies.value.map(([name, count]) => ({ value: name, label: name, hint: String(count) })),
 ])
 
+const header = provideTabHeader(() =>
+  activeTab.value === 'running'
+    ? {
+        query,
+        placeholder: () => tr('搜索规则'),
+        label: () => tr('搜索规则内容或策略'),
+        count: () => (isFiltered.value ? `${filtered.value.length} / ${rules.value.length}` : undefined),
+        hidden: () => !rules.value.length,
+      }
+    : null,
+)
 const needle = computed(() => query.value.trim().toLowerCase())
 const queryTokens = computed(() => splitQueryTokens(query.value))
 const onlyDisabled = ref(false)
@@ -401,6 +439,8 @@ function clearHighlight() {
 
 function toggleMatcher() {
   if (!snap.value.kernel_running) return
+  if (matcherOpen.value && !newRuleGuard.request(toggleMatcher)) return
+  newRulePrefill.value = null
   matcherOpen.value = !matcherOpen.value
   if (matcherOpen.value) {
     void nextTick(() => matchInputRef.value?.focus({ preventScroll: true }))
@@ -408,6 +448,8 @@ function toggleMatcher() {
 }
 
 function clearMatch() {
+  if (!newRuleGuard.request(clearMatch)) return
+  newRulePrefill.value = null
   ++matchGen
   matchTarget.value = ''
   matchPort.value = ''
@@ -434,6 +476,7 @@ function parseOptionalPort(raw: string): { value: number | null; error: string |
 }
 
 async function runMatch() {
+  if (!newRuleGuard.request(() => void runMatch())) return
   if (!snap.value.kernel_running) {
     matchError.value = tr('内核未运行，连接后可测试规则匹配')
     return
@@ -453,6 +496,7 @@ async function runMatch() {
   const network = matchNetwork.value || null
   matchError.value = null
   matchPending.value = true
+  newRulePrefill.value = null
   const ticket = ++matchGen
   try {
     const result = await store.matchRule({
@@ -900,15 +944,7 @@ watch(
   },
 )
 
-let unregisterLeaveGuard: (() => void) | null = null
-
 onMounted(() => {
-  unregisterLeaveGuard = store.registerLeaveGuard((proceed) => {
-    if (activeTab.value === 'custom' && visualRulesRef.value?.isDirty) {
-      return visualRulesRef.value.requestLeave(proceed)
-    }
-    return true
-  })
   const consumedAction = consumeRulesActionRequest()
   const consumedMatcher = consumeRulesMatcherRequest()
   const consumedTarget = consumedAction || consumedMatcher || consumeDiagnosticTarget()
@@ -925,8 +961,6 @@ onMounted(() => {
   })
 })
 onBeforeUnmount(() => {
-  unregisterLeaveGuard?.()
-  unregisterLeaveGuard = null
   ++loadId
   ++matchGen
   clearHighlight()
@@ -976,7 +1010,10 @@ const moreItems = computed<MenuItem[]>(() => {
   return items
 })
 
+const moreOpen = ref(false)
+const moreAnchor = ref<HTMLElement | null>(null)
 function onMore(item: MenuItem) {
+  moreOpen.value = false
   if (item.id === 'sort-hits') sort.value = sort.value === 'hits' ? 'order' : 'hits'
   else if (item.id === 'restore-all') void restoreAllDisabled()
   else if (item.id === 'refresh') void load()
@@ -986,107 +1023,70 @@ function onMore(item: MenuItem) {
 
 <template>
   <div class="page rules">
-    <PageToolbar
-      v-model="query"
-      class="rule-toolbar"
-      :class="{ 'is-custom-tab': activeTab !== 'running' }"
+    <PageHeader
+      :title="tr('规则')"
+      :tabs="tabs"
+      :tab="activeTab"
+      panel-id="rules-panel"
+      v-bind="header.searchProps.value"
       data-testid="rule-toolbar"
-      :hide-search="activeTab !== 'running' || !rules.length"
-      :placeholder="tr('搜索规则')"
-      :search-label="tr('搜索规则内容或策略')"
-      :count="activeTab === 'running' && isFiltered ? `${filtered.length} / ${rules.length}` : undefined"
-      menu-in-back-bar
-      :menu-items="activeTab === 'running' ? moreItems : []"
-      :menu-info="activeTab === 'running' ? menuInfo : []"
-      @select="onMore"
+      @update:tab="switchTab($event as RulesTab)"
     >
-      <template #heading>
-        <LargeTitleHeader :title="tr('规则')" />
-        <div
-          class="page-tabs rules-tabs"
-          role="tablist"
-          :aria-label="tr('规则视图切换')"
-          data-testid="rules-tabs"
-        >
-          <button
-            type="button"
-            role="tab"
-            class="page-tab"
-            :class="{ active: activeTab === 'running' }"
-            :aria-selected="activeTab === 'running'"
-            data-testid="rules-tab-running"
-            @click="switchTab('running')"
-          >
-            <span>{{ tr('运行规则') }}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="page-tab"
-            :class="{ active: activeTab === 'custom' }"
-            :aria-selected="activeTab === 'custom'"
-            data-testid="rules-tab-custom"
-            @click="switchTab('custom')"
-          >
-            <span>{{ tr('自定义规则') }}</span>
-            <span
-              v-if="warningCount > 0"
-              class="page-tab-dot"
-              data-testid="rules-tab-custom-dot"
-              aria-hidden="true"
-            />
-            <span
-              v-else-if="customRulesCount > 0"
-              class="page-tab-count mono"
-              aria-hidden="true"
-            >{{ customRulesCount }}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="page-tab"
-            :class="{ active: activeTab === 'sets' }"
-            :aria-selected="activeTab === 'sets'"
-            data-testid="rules-tab-sets"
-            @click="switchTab('sets')"
-          >
-            <span>{{ tr('规则集') }}</span>
-          </button>
-        </div>
-      </template>
-      <template v-if="activeTab === 'running' && snap.kernel_running" #headerActions>
+      <!-- The back bar of a phone has no room for it. -->
+      <template v-if="compact && activeTab === 'running' && snap.kernel_running && rules.length" #tools>
         <button
           type="button"
-          class="btn ghost sm rule-matcher-toggle"
-          :class="{ active: matcherOpen }"
-          :aria-expanded="matcherOpen"
-          aria-controls="rule-matcher-panel"
-          data-testid="rule-match-toggle"
-          @click="toggleMatcher"
-        >
-          <Icon name="locate" :size="14" />
-          {{ tr('匹配测试') }}
-        </button>
-      </template>
-      <template v-if="activeTab === 'running' && rules.length" #actions>
-        <button
-          type="button"
-          class="btn ghost sm conn-filter-toggle"
+          class="icon-btn rule-filter-toggle"
           :class="{ active: filtersOpen || activeFilters.length }"
+          :aria-label="activeFilters.length ? tr('筛选（{0}）', { 0: activeFilters.length }) : tr('筛选')"
           :aria-expanded="filtersOpen"
           aria-controls="rule-filter-panel"
           data-testid="toggle-rule-filters"
           @click="filtersOpen = !filtersOpen"
-        >
-          <Icon name="filter" :size="14" />
-          {{ tr('筛选') }}
-          <span v-if="activeFilters.length" class="proxy-quick-count mono">{{ activeFilters.length }}</span>
-        </button>
+        ><Icon name="sliders" :size="18" /></button>
       </template>
-    </PageToolbar>
+      <template #actions>
+        <div :ref="(el) => { header.actions.value = el as HTMLElement | null }" class="tab-actions" />
+        <template v-if="activeTab === 'running' && snap.kernel_running">
+          <button
+            v-if="rules.length && !compact"
+            type="button"
+            class="btn ghost sm"
+            :class="{ active: filtersOpen || activeFilters.length }"
+            :aria-expanded="filtersOpen"
+            aria-controls="rule-filter-panel"
+            data-testid="toggle-rule-filters"
+            @click="filtersOpen = !filtersOpen"
+          >{{ activeFilters.length ? tr('筛选（{0}）', { 0: activeFilters.length }) : tr('筛选') }}</button>
+          <button
+            type="button"
+            class="btn ghost sm rule-matcher-toggle"
+            :class="{ active: matcherOpen }"
+            :aria-expanded="matcherOpen"
+            aria-controls="rule-matcher-panel"
+            data-testid="rule-match-toggle"
+            @click="toggleMatcher"
+          >{{ tr('匹配测试') }}</button>
+          <div ref="moreAnchor" class="menu-anchor">
+            <button
+              type="button"
+              class="icon-btn menu-trigger"
+              aria-haspopup="menu"
+              :aria-expanded="moreOpen"
+              :aria-label="tr('更多操作')"
+              :title="tr('更多操作')"
+              data-testid="page-toolbar-more"
+              @click="moreOpen = !moreOpen"
+            >
+              <Icon name="more" :size="16" />
+            </button>
+            <Menu :open="moreOpen" :items="moreItems" :info="menuInfo" :label="tr('更多操作')" :anchor="moreAnchor" @select="onMore" @close="moreOpen = false" />
+          </div>
+        </template>
+      </template>
+    </PageHeader>
 
-    <template v-if="activeTab === 'running'">
-
+    <div v-if="activeTab === 'running'" id="rules-panel" class="tab-panel rules-running" role="tabpanel" aria-labelledby="rules-panel-tab-running">
     <div
       v-if="rules.length && filtersOpen"
       id="rule-filter-panel"
@@ -1187,7 +1187,7 @@ function onMore(item: MenuItem) {
           class="icon-btn sm"
           :aria-label="tr('收起匹配测试')"
           data-testid="rule-match-close"
-          @click="matcherOpen = false"
+          @click="toggleMatcher"
         >
           <Icon name="x" :size="14" />
         </button>
@@ -1213,13 +1213,13 @@ function onMore(item: MenuItem) {
           />
           <button
             type="submit"
-            class="btn primary sm"
+            class="btn sm"
+            :class="{ primary: !newRulePrefill }"
             :disabled="!snap.kernel_running || matchPending"
             :aria-busy="matchPending || undefined"
             data-testid="rule-match-submit"
           >
             <span v-if="matchPending" class="spinner xs" aria-hidden="true" />
-            <Icon v-else name="locate" :size="14" />
             {{ matchPending ? tr('匹配中') : tr('测试') }}
           </button>
         </div>
@@ -1233,7 +1233,7 @@ function onMore(item: MenuItem) {
             data-testid="rule-match-extra-toggle"
             @click="matchExtraOpen = !matchExtraOpen"
           >
-            <Icon name="sliders" :size="13" />
+            <Icon :name="matchExtraOpen ? 'chevron-down' : 'chevron-right'" :size="13" />
             {{ tr('高级选项') }}
           </button>
         </div>
@@ -1339,28 +1339,29 @@ function onMore(item: MenuItem) {
         </div>
 
         <div v-if="matchResult.matched" class="rule-matcher-hit" data-testid="rule-match-hit">
-          <div class="rule-matcher-hit-main">
-            <strong class="small">{{ tr('命中规则') }}</strong>
-            <span class="mono small muted">#{{ matchResult.matched.row_index + 1 }}</span>
-            <span class="mono small">{{ kindOf(matchResult.matched) }}</span>
-            <span v-if="matchResult.matched.payload" class="mono small">{{ payloadOf(matchResult.matched) }}</span>
-            <span class="rule-match-policy">
-              <span class="muted" aria-hidden="true">→</span>
+          <dl class="rule-matcher-facts">
+            <dt>{{ tr('命中规则') }}</dt>
+            <dd>
+              <strong>{{ payloadOf(matchResult.matched) || kindOf(matchResult.matched) }}</strong>
+              <span class="muted">{{ matchResult.matched.payload ? `${kindOf(matchResult.matched)} · ` : '' }}{{ tr('第 {0} 条', { 0: matchResult.matched.row_index + 1 }) }}</span>
+            </dd>
+            <template v-if="matchResult.matched.sub_rule">
+              <dt>{{ tr('规则集条目') }}</dt>
+              <dd data-testid="rule-match-sub-rule">{{ matchResult.matched.sub_rule }}</dd>
+            </template>
+            <dt>{{ tr('策略') }}</dt>
+            <dd>
               <button
                 v-if="isGroup(matchResult.matched.proxy)"
                 type="button"
-                class="link-btn"
+                class="link-btn rule-match-group"
                 :aria-label="tr('前往代理组「{0}」', { 0: matchResult.matched.proxy })"
                 data-testid="rule-match-open-group"
                 @click="openProxyGroup(matchResult.matched.proxy)"
               >{{ matchResult.matched.proxy }}</button>
               <strong v-else>{{ matchResult.matched.proxy }}</strong>
-            </span>
-          </div>
-          <p v-if="matchResult.matched.sub_rule" class="rule-matcher-sub small" data-testid="rule-match-sub-rule">
-            <span class="muted">{{ tr('命中规则集条目') }}：</span>
-            <code class="mono">{{ matchResult.matched.sub_rule }}</code>
-          </p>
+            </dd>
+          </dl>
           <div class="rule-matcher-actions">
             <button
               type="button"
@@ -1368,7 +1369,6 @@ function onMore(item: MenuItem) {
               data-testid="rule-match-locate"
               @click="locateRuleRow(matchResult.matched.row_index, matchResult.matched.rule_key)"
             >
-              <Icon name="locate" :size="13" />
               {{ tr('定位规则') }}
             </button>
             <button
@@ -1378,18 +1378,16 @@ function onMore(item: MenuItem) {
               data-testid="rule-match-open-ruleset"
               @click="openRuleSet(matchResult.matched.payload)"
             >
-              <Icon name="database" :size="13" />
               {{ tr('查看规则集') }}
             </button>
             <button
+              v-if="!newRulePrefill"
+              ref="newRuleButton"
               type="button"
-              class="btn ghost sm"
+              class="btn sm"
               data-testid="rule-match-create-visual-rule"
-              @click="openVisualRuleFromMatch"
-            >
-              <Icon name="plus" :size="13" />
-              {{ tr('为此目标新建分流规则') }}
-            </button>
+              @click="openNewRule"
+            >{{ tr('新建规则') }}</button>
           </div>
         </div>
         <div v-else class="rule-matcher-miss-block">
@@ -1398,15 +1396,30 @@ function onMore(item: MenuItem) {
           </p>
           <div class="rule-matcher-actions">
             <button
+              v-if="!newRulePrefill"
+              ref="newRuleButton"
               type="button"
-              class="btn ghost sm"
+              class="btn sm"
               data-testid="rule-match-create-visual-rule"
-              @click="openVisualRuleFromMatch"
-            >
-              <Icon name="plus" :size="13" />
-              {{ tr('为此目标新建分流规则') }}
-            </button>
+              @click="openNewRule"
+            >{{ tr('新建规则') }}</button>
           </div>
+        </div>
+
+        <div v-if="newRulePrefill" class="rule-matcher-new" data-testid="rule-match-new-rule">
+          <RuleForm
+            ref="newRule"
+            :prefill="newRulePrefill"
+            :rules="store.visualRules.value.rules"
+            :profile-id="snap.active_id"
+            :submit-label="tr('保存')"
+            :busy="newRuleSaving"
+            :compact="compact"
+            primary
+            @submit="saveNewRule"
+            @cancel="closeNewRule"
+          />
+          <p v-if="newRuleError" class="field-error small" role="alert">{{ newRuleError }}</p>
         </div>
 
         <div v-if="matchResult.skipped_disabled.length" class="rule-matcher-section" data-testid="rule-match-skipped">
@@ -1472,7 +1485,6 @@ function onMore(item: MenuItem) {
                   data-testid="rule-match-uncertain-provider"
                   @click="openRuleSet(item.provider_name)"
                 >
-                  <Icon name="database" :size="13" />
                   {{ tr('查看规则集') }}
                 </button>
                 <button
@@ -1482,7 +1494,6 @@ function onMore(item: MenuItem) {
                   data-testid="rule-match-uncertain-dns"
                   @click="openDnsFromMatcher()"
                 >
-                  <Icon name="search" :size="13" />
                   {{ tr('DNS 查询') }}
                 </button>
               </div>
@@ -1624,8 +1635,8 @@ function onMore(item: MenuItem) {
           <component
             :is="compact ? 'span' : 'button'"
             :type="compact ? undefined : 'button'"
-            class="rule-kind rule-chip"
-            :class="[`tone-${ruleTone(kindOf(rule))}`, { filtered: kind === kindOf(rule) }]"
+            class="rule-kind"
+            :class="{ filtered: kind === kindOf(rule) }"
             :aria-pressed="compact ? undefined : kind === kindOf(rule)"
             :title="compact ? undefined : kind === kindOf(rule) ? `${kindOf(rule)} · ${tr('取消类型筛选')}` : tr('仅看 {0} 规则', { 0: kindOf(rule) })"
             data-testid="rule-kind-tag"
@@ -1635,7 +1646,7 @@ function onMore(item: MenuItem) {
           </component>
           <span v-if="rule.disabled && !compact" class="rule-off-tag" :title="tr('临时禁用，重启后恢复')" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
         </span>
-        <span v-if="!compact || rule.payload" class="rule-payload mono ellipsis" :title="payloadOf(rule)">
+        <span v-if="!compact || rule.payload" class="rule-payload ellipsis" :title="payloadOf(rule)">
           <template v-if="rule.payload">
             <span class="rule-payload-text ellipsis">
               <HighlightText :text="payloadOf(rule)" :query="query" />
@@ -1656,7 +1667,6 @@ function onMore(item: MenuItem) {
         </span>
         <span class="rule-proxy" :data-policy="rule.proxy.toUpperCase()">
           <GroupMark v-if="isGroup(rule.proxy)" :name="rule.proxy" :type="groupInfo.get(rule.proxy)?.group_type" :icon="groupInfo.get(rule.proxy)?.icon" :size="22" />
-          <NodeMark v-else :name="rule.proxy" :size="22" />
           <component
             :is="compact ? 'span' : 'button'"
             :type="compact ? undefined : 'button'"
@@ -1739,15 +1749,21 @@ function onMore(item: MenuItem) {
       @select="onContextSelect"
       @close="closeCtxMenu"
     />
-    </template>
+    <UnsavedDialog
+      :open="newRuleGuard.asking.value"
+      :message="tr('这条规则还没有保存，放弃后无法恢复。')"
+      discard-test-id="discard-new-rule"
+      @keep="newRuleGuard.keep"
+      @discard="newRuleGuard.discard"
+    />
+    </div>
 
-    <div v-else-if="activeTab === 'sets'" class="tab-panel">
+    <div v-else-if="activeTab === 'sets'" id="rules-panel" class="tab-panel" role="tabpanel" aria-labelledby="rules-panel-tab-sets">
       <ResourcesView scope="rule" :compact="compact" />
     </div>
 
+    <div v-else id="rules-panel" class="tab-panel" role="tabpanel" aria-labelledby="rules-panel-tab-custom">
     <VisualRulesModal
-      v-else
-      ref="visualRulesRef"
       embedded
       :open="activeTab === 'custom'"
       :profile-id="visualRulesProfileId ?? snap.active_id"
@@ -1755,24 +1771,11 @@ function onMore(item: MenuItem) {
       :prefill="visualRulePrefill"
       @saved="onVisualRulesSaved"
     />
+    </div>
   </div>
 </template>
 
 <style scoped>
-.rule-toolbar :deep(.large-title-header) {
-  margin-right: var(--space-2);
-}
-
-.rules-tabs {
-  flex: none;
-  margin-right: auto;
-}
-
-.compact .rules-tabs {
-  flex: 1 0 100%;
-  margin-right: 0;
-}
-
 .rule-matcher {
   display: flex;
   flex-direction: column;
@@ -1935,28 +1938,32 @@ function onMore(item: MenuItem) {
   gap: 8px;
 }
 
-.rule-matcher-hit-main {
+.rule-matcher-facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 16px;
+  margin: 0;
+}
+
+.rule-matcher-facts dt {
+  color: var(--text-3);
+}
+
+.rule-matcher-facts dd {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.rule-match-policy {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-}
-
-.rule-match-policy .link-btn {
-  overflow-wrap: anywhere;
-  white-space: normal;
-}
-
-.rule-matcher-sub {
+  align-items: baseline;
+  gap: 2px 8px;
   margin: 0;
-  overflow-wrap: anywhere;
+}
+
+.rule-matcher-new {
+  padding-top: 12px;
+  border-top: 1px solid var(--separator);
+}
+
+.rule-matcher-new :deep(.vr-panel) {
+  padding: 0;
 }
 
 .rule-matcher-actions {

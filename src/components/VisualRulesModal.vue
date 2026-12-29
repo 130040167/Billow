@@ -1,35 +1,26 @@
 <script setup lang="ts">
-import { computed, defineComponent, h, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { locale, tr } from '../lib/i18n'
+import { computed, defineComponent, h, nextTick, ref, watch } from 'vue'
+import { tr } from '../lib/i18n'
 import { ruleKindSearchText } from '../lib/clashKeywords'
 import { useStore } from '../lib/store'
-import { registerLayer } from '../lib/ui/focus'
 import {
   formatVisualRuleLine,
   LANDING_GROUP_NAME,
   visualRuleSupportsNoResolve,
   type VisualRule,
   type VisualRulePosition,
-  type VisualRuleProvider,
   type VisualRuleScope,
   type VisualRulesPreview,
-  type VisualRuleType,
 } from '../lib/types'
 import {
-  analyzeVisualRuleInput,
   buildLocalVisualRulesPreview,
   BUILTIN_VISUAL_RULE_POLICIES,
-  getVisualRuleGroups,
   getVisualRulePolicyTone,
-  getVisualRuleTypeMeta,
   parseBatchVisualRules,
   prepareVisualRuleCandidate,
   splitVisualRulesPreview,
-  VISUAL_RULE_MAX_NOTE_LENGTH,
   visualRuleDedupKey,
-  visualRuleNoteCharCount,
   visualRuleScopeKey,
-  type VisualRuleInputSuggestion,
 } from '../lib/visualRules'
 import Icon from './Icon.vue'
 import Menu, { type MenuItem } from './Menu.vue'
@@ -37,22 +28,19 @@ import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
 import SelectField, { type SelectOption } from './SelectField.vue'
 import Toggle from './Toggle.vue'
+import { useUnsavedGuard } from './resources/unsaved'
+import UnsavedDialog from './resources/UnsavedDialog.vue'
+import RuleForm, { type VisualRulePrefill } from './resources/RuleForm.vue'
+import TabActions from './resources/TabActions.vue'
+import { useTabSearch } from './resources/tabHeader'
+import { MANUAL_POLICY, rulePolicyOptions } from './resources/text'
 
 const REORDER_MIME = 'application/x-billow-reorder'
-const MANUAL_POLICY = '__manual__'
 const QUICKFIX_PLACEHOLDER = '__quickfix__'
 
 type ScopeFilter = 'all' | 'global' | 'profile'
 type StatusFilter = 'all' | 'enabled' | 'disabled' | 'warning'
 type ActivePanel = 'none' | 'form' | 'batch' | 'presets' | 'preview'
-
-export interface VisualRulePrefill {
-  rule_type?: VisualRuleType
-  value?: string
-  policy?: string
-  no_resolve?: boolean
-  note?: string
-}
 
 const props = withDefaults(
   defineProps<{
@@ -73,43 +61,6 @@ const emit = defineEmits<{
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 const profiles = computed(() => snap.value.profiles)
-const visualRuleProviders = computed(() => snap.value.visual_providers.rule_providers)
-const visualProvidersSaving = computed(() => Boolean(store.busy['visualProviders:save']))
-
-const bi = (zh: string, en: string) => {
-  if (locale.value !== 'en') return tr(zh)
-  const translated = tr(zh)
-  return translated === zh ? en : translated
-}
-
-async function toggleLinkedRuleProvider(item: VisualRuleProvider, enabled: boolean) {
-  const current = snap.value.visual_providers
-  const saved = await store.saveVisualProviders({
-    ...current,
-    rule_providers: current.rule_providers.map((row) =>
-      row.id === item.id ? { ...row, enabled } : row,
-    ),
-  })
-  if (saved) emit('saved')
-}
-
-async function removeLinkedRuleProvider(item: VisualRuleProvider) {
-  const current = snap.value.visual_providers
-  const saved = await store.saveVisualProviders({
-    ...current,
-    rule_providers: current.rule_providers.filter((row) => row.id !== item.id),
-  })
-  if (saved) emit('saved')
-}
-
-function openResourcesForProviders() {
-  const goResources = () => {
-    if (!props.embedded) emit('close')
-    store.go('resources')
-  }
-  if (!requestLeave(goResources)) return
-  goResources()
-}
 
 const targetProfileId = computed<string | null>(() => {
   if (props.profileId && profiles.value.some((p) => p.id === props.profileId)) return props.profileId
@@ -122,13 +73,17 @@ const targetProfile = computed(() =>
 // Core state
 const draftRules = ref<VisualRule[]>([])
 const initialSnapshot = ref('')
-const discardOpen = ref(false)
-let pendingLeave: (() => void) | null = null
 const activePanel = ref<ActivePanel>('none')
 const formError = ref<string | null>(null)
-const formErrorField = ref<'value' | 'policy' | 'note' | 'general' | null>(null)
 const editingRuleId = ref<string | null>(null)
 const openRuleMenuId = ref<string | null>(null)
+
+/** The open form and what it starts from; a new key starts it afresh. */
+const ruleForm = ref<{ submit: () => boolean; filled: boolean; scope: () => VisualRuleScope } | null>(null)
+const formFilled = computed(() => Boolean(ruleForm.value?.filled))
+const formKey = ref(0)
+const formPrefill = ref<VisualRulePrefill | null>(null)
+const editingRule = computed(() => draftRules.value.find((rule) => rule.id === editingRuleId.value) ?? null)
 
 const formOpen = computed(() => activePanel.value === 'form')
 const batchOpen = computed(() => activePanel.value === 'batch')
@@ -142,6 +97,15 @@ const scopeFilter = ref<ScopeFilter>('all')
 const statusFilter = ref<StatusFilter>('all')
 const policyFilter = ref('')
 
+/** On the page the search field is in the header; the dialog has its own. */
+const inHeader = useTabSearch({
+  query: searchQuery,
+  placeholder: () => tr('搜索规则'),
+  testId: 'visual-rules-search',
+  count: () => (hasActiveFilters.value ? `${visibleRules.value.length} / ${draftRules.value.length}` : undefined),
+  hidden: () => !draftRules.value.length || activePanel.value !== 'none',
+})
+
 const filterOpen = ref(false)
 const filterCount = computed(
   () => [scopeFilter.value !== 'all', statusFilter.value !== 'all', Boolean(policyFilter.value)].filter(Boolean).length,
@@ -151,28 +115,6 @@ const filterCount = computed(
 const selectionMode = ref(false)
 const selectedIds = ref<Set<string>>(new Set())
 const bulkPolicy = ref('DIRECT')
-
-// Form state
-const formScope = ref<'global' | 'profile'>('global')
-const formScopeProfileId = ref<string | null>(null)
-const formType = ref<VisualRuleType>('DOMAIN-SUFFIX')
-const formValue = ref('')
-const formPolicy = ref('DIRECT')
-const formPolicyManual = ref(false)
-const formNoResolve = ref(false)
-const formPosition = ref<VisualRulePosition>('prepend')
-const formNote = ref('')
-const advancedOpen = ref(false)
-
-// Grouped rule type picker state
-const typePickerOpen = ref(false)
-const typePickerQuery = ref('')
-const typeTriggerRef = ref<HTMLButtonElement | null>(null)
-const typePopoverRef = ref<HTMLDivElement | null>(null)
-const typeSearchRef = ref<HTMLInputElement | null>(null)
-const typePopoverStyle = ref<Record<string, string>>({})
-const typeFlipAbove = ref(false)
-let releaseTypeLayer: (() => void) | null = null
 
 // Batch import state
 const batchText = ref('')
@@ -195,37 +137,7 @@ const dragOverRuleId = ref<string | null>(null)
 
 let tempRuleSeq = 1
 
-const ruleTypeGroups = computed(() => getVisualRuleGroups())
-const selectedTypeMeta = computed(() => getVisualRuleTypeMeta(formType.value))
-const filteredTypeGroups = computed(() => {
-  const needle = typePickerQuery.value.trim().toLowerCase()
-  if (!needle) return ruleTypeGroups.value
-  return ruleTypeGroups.value
-    .map((group) => ({
-      ...group,
-      types: group.types.filter(
-        (meta) =>
-          ruleKindSearchText(meta.type).toLowerCase().includes(needle) ||
-          meta.description.toLowerCase().includes(needle) ||
-          meta.example.toLowerCase().includes(needle),
-      ),
-    }))
-    .filter((group) => group.types.length > 0)
-})
-
-const smartSuggestion = computed<VisualRuleInputSuggestion | null>(() => {
-  if (!formOpen.value) return null
-  return analyzeVisualRuleInput(formType.value, formValue.value)
-})
-
-const noteCharCount = computed(() => visualRuleNoteCharCount(formNote.value))
-
 const POSITION_OPTIONS = computed((): readonly { id: VisualRulePosition; label: string }[] => [
-  { id: 'prepend', label: tr('前置（订阅规则之前）') },
-  { id: 'before_match', label: tr('兜底前（MATCH / FINAL 之前）') },
-])
-
-const COMPACT_POSITION_OPTIONS = computed((): readonly { id: VisualRulePosition; label: string }[] => [
   { id: 'prepend', label: tr('前置') },
   { id: 'before_match', label: tr('兜底前') },
 ])
@@ -237,19 +149,6 @@ const SCOPE_FILTER_OPTIONS = computed((): readonly { id: ScopeFilter; label: str
   ]
   if (targetProfile.value) {
     opts.push({ id: 'profile', label: tr('当前配置') })
-  }
-  return opts
-})
-
-const FORM_SCOPE_OPTIONS = computed((): readonly { id: 'global' | 'profile'; label: string }[] => {
-  const opts: { id: 'global' | 'profile'; label: string }[] = [
-    { id: 'global', label: tr('全局生效') },
-  ]
-  const boundProfileId = formScopeProfileId.value ?? targetProfileId.value
-  if (boundProfileId) {
-    const found = profiles.value.find((p) => p.id === boundProfileId)
-    const label = found ? found.name : tr('配置 {0}', { 0: boundProfileId })
-    opts.push({ id: 'profile', label: tr('仅「{0}」', { 0: label }) })
   }
   return opts
 })
@@ -290,53 +189,15 @@ const validPolicyTargets = computed<Set<string>>(() => {
 
 const hasActiveCatalog = computed(() => store.nodeCatalog.value.length > 0)
 
-function buildBasePolicyOptions(): SelectOption[] {
-  const seen = new Set<string>()
-  const options: SelectOption[] = [
-    { value: 'DIRECT', label: 'DIRECT', hint: tr('直连'), icon: 'zap' },
-    { value: 'REJECT', label: 'REJECT', hint: tr('拦截'), icon: 'shield' },
-    { value: 'REJECT-DROP', label: 'REJECT-DROP', hint: tr('静默丢弃'), icon: 'shield' },
-    { value: 'PASS', label: 'PASS', hint: tr('跳过匹配'), icon: 'arrow-right' },
-  ]
-  for (const opt of options) seen.add(String(opt.value))
-  for (const group of store.nodeCatalog.value) {
-    if (group.hidden || seen.has(group.name)) continue
-    seen.add(group.name)
-    options.push({
-      value: group.name,
-      label: group.name,
-      hint: tr('代理组'),
-      groupIcon: group.icon,
-      groupType: group.group_type || 'select',
-    })
-  }
-  if (store.enabledCustomNodes.value.length > 0 && !seen.has(LANDING_GROUP_NAME)) {
-    seen.add(LANDING_GROUP_NAME)
-    options.push({ value: LANDING_GROUP_NAME, label: LANDING_GROUP_NAME, hint: tr('自建'), icon: 'layers' })
-  }
-  return options
-}
-
 const quickFixPolicyOptions = computed<SelectOption[]>(() => [
   { value: QUICKFIX_PLACEHOLDER, label: tr('改选有效策略…'), icon: 'edit' },
-  ...buildBasePolicyOptions(),
+  ...rulePolicyOptions(store),
 ])
 
-const bulkPolicyOptions = computed<SelectOption[]>(() => buildBasePolicyOptions())
-
-const policyOptions = computed<SelectOption[]>(() => {
-  const options = buildBasePolicyOptions()
-  const seen = new Set(options.map((opt) => String(opt.value)))
-  const current = formPolicy.value.trim()
-  if (current && !seen.has(current)) {
-    options.push({ value: current, label: current, hint: tr('自定义'), icon: 'edit' })
-  }
-  options.push({ value: MANUAL_POLICY, label: tr('手动输入策略名…'), icon: 'edit' })
-  return options
-})
+const bulkPolicyOptions = computed<SelectOption[]>(() => rulePolicyOptions(store))
 
 const batchPolicyOptions = computed<SelectOption[]>(() => {
-  const options = buildBasePolicyOptions()
+  const options = rulePolicyOptions(store)
   const seen = new Set(options.map((opt) => String(opt.value)))
   const current = batchPolicy.value.trim()
   if (current && !seen.has(current)) {
@@ -374,23 +235,6 @@ const policyFilterOptions = computed<SelectOption[]>(() => {
   return opts
 })
 
-const advancedSummary = computed(() => {
-  const parts: string[] = []
-  if (formScope.value === 'profile') {
-    const pid = formScopeProfileId.value ?? targetProfileId.value
-    const found = pid ? profiles.value.find((p) => p.id === pid) : null
-    parts.push(found ? tr('仅「{0}」', { 0: found.name }) : tr('仅当前配置'))
-  }
-  if (formPosition.value === 'before_match') {
-    parts.push(tr('兜底前'))
-  }
-  if (visualRuleSupportsNoResolve(formType.value) && formNoResolve.value) {
-    parts.push('no-resolve')
-  }
-  if (formNote.value.trim()) parts.push(tr('有备注'))
-  return parts.join(' · ')
-})
-
 function serializeRules(list: readonly VisualRule[]): string {
   return JSON.stringify(
     list.map((r) => [r.enabled, r.scope, r.rule_type, r.value, r.policy, r.no_resolve, r.note, r.position ?? 'prepend']),
@@ -401,14 +245,14 @@ const currentDraftSignature = computed(() => serializeRules(draftRules.value))
 
 const canSave = computed(() =>
   !(batchOpen.value && batchText.value.trim()) &&
-  (currentDraftSignature.value !== initialSnapshot.value || (formOpen.value && Boolean(formValue.value.trim()))),
+  (currentDraftSignature.value !== initialSnapshot.value || (formOpen.value && formFilled.value)),
 )
 
 const isDirty = computed(
   () =>
     props.open &&
     (currentDraftSignature.value !== initialSnapshot.value ||
-      (formOpen.value && (Boolean(formValue.value.trim()) || editingRuleId.value !== null)) ||
+      (formOpen.value && (formFilled.value || editingRuleId.value !== null)) ||
       (batchOpen.value && Boolean(batchText.value.trim()))),
 )
 
@@ -561,24 +405,13 @@ function resetFilters() {
 
 function resetForm() {
   editingRuleId.value = null
-  formScopeProfileId.value = targetProfileId.value
-  formScope.value = scopeFilter.value === 'profile' && targetProfile.value ? 'profile' : 'global'
-  formType.value = 'DOMAIN-SUFFIX'
-  formValue.value = ''
-  formPolicy.value = 'DIRECT'
-  formPolicyManual.value = false
-  formNoResolve.value = false
-  formPosition.value = 'prepend'
-  formNote.value = ''
-  advancedOpen.value = false
+  formPrefill.value = null
   formError.value = null
-  formErrorField.value = null
-  closeTypePicker(false)
+  formKey.value += 1
 }
 
 function setPanel(next: ActivePanel) {
   openRuleMenuId.value = null
-  closeTypePicker(false)
   if (activePanel.value === next) {
     if (next === 'form') resetForm()
     activePanel.value = 'none'
@@ -631,9 +464,6 @@ const moreItems = computed<MenuItem[]>(() => [
   { id: 'presets', label: tr('常用模板'), testId: 'visual-rules-presets-toggle' },
   { id: 'preview', label: tr('预览规则'), testId: 'visual-rules-preview-toggle' },
   { id: 'select', label: tr('批量管理'), testId: 'visual-rules-select-mode' },
-  ...(visualRuleProviders.value.length
-    ? []
-    : [{ id: 'providers', label: tr('规则集与精选规则包'), divider: true, testId: 'visual-rules-manage-providers' }]),
 ])
 function onMore(item: MenuItem) {
   moreOpen.value = false
@@ -641,7 +471,6 @@ function onMore(item: MenuItem) {
   else if (item.id === 'presets') togglePresets()
   else if (item.id === 'preview') void togglePreview()
   else if (item.id === 'select') toggleSelectionMode()
-  else if (item.id === 'providers') openResourcesForProviders()
 }
 
 function showWarnings() {
@@ -655,148 +484,36 @@ let panelOrigin: HTMLElement | null = null
 watch(activePanel, async (next, previous) => {
   if (previous === 'none') panelOrigin = document.activeElement as HTMLElement | null
   await nextTick()
-  if (!props.open) return
-  const find = (selector: string) => root.value?.querySelector<HTMLElement>(selector)
+  if (!props.open || !root.value) return
+  const find = (selector: string) => document.querySelector<HTMLElement>(selector)
   const touch = window.matchMedia?.('(pointer: coarse)').matches === true
-  const origin = panelOrigin?.isConnected && root.value?.contains(panelOrigin) ? panelOrigin : null
+  const origin = panelOrigin?.isConnected && root.value.contains(panelOrigin) ? panelOrigin : null
   const target = next === 'none'
     ? origin ?? find('[data-testid="visual-rules-add-toggle"]')
     : (next === 'form' && !touch ? find('[data-testid="visual-rule-value"]') : null) ?? find('[data-panel-back]')
   target?.focus({ preventScroll: next === 'none' })
 })
 
-// ── Grouped rule type picker logic ──────────────────────────────────────────
-
-function updateTypePopoverPosition() {
-  const trigger = typeTriggerRef.value
-  if (!trigger) return
-  const rect = trigger.getBoundingClientRect()
-  const vw = window.innerWidth || 1024
-  const vh = window.innerHeight || 768
-  const gap = 6
-  const margin = 10
-  const spaceBelow = Math.max(0, vh - rect.bottom - margin)
-  const spaceAbove = Math.max(0, rect.top - margin)
-  const placeAbove = spaceBelow < 320 && spaceAbove > spaceBelow
-  typeFlipAbove.value = placeAbove
-
-  const minWidth = Math.max(Math.round(rect.width), 300)
-  const maxWidth = Math.min(Math.max(minWidth, 380), vw - margin * 2)
-  const left = Math.max(margin, Math.min(Math.round(rect.left), vw - minWidth - margin))
-  const availableSpace = Math.min(380, Math.max(140, (placeAbove ? spaceAbove : spaceBelow) - gap))
-
-  typePopoverStyle.value = {
-    minWidth: `${minWidth}px`,
-    maxWidth: `${maxWidth}px`,
-    maxHeight: `${Math.round(availableSpace)}px`,
-    left: `${left}px`,
-    ...(placeAbove
-      ? { bottom: `${Math.round(vh - rect.top + gap)}px` }
-      : { top: `${Math.round(rect.bottom + gap)}px` }),
-  }
-}
-
-function onTypeOutsideMousedown(event: Event) {
-  const target = event.target
-  if (!(target instanceof Node)) return
-  if (typePopoverRef.value?.contains(target)) return
-  if (typeTriggerRef.value?.contains(target)) return
-  closeTypePicker(false)
-}
-
-function attachTypeListeners() {
-  document.addEventListener('mousedown', onTypeOutsideMousedown)
-  window.addEventListener('resize', updateTypePopoverPosition)
-  releaseTypeLayer = registerLayer(() => closeTypePicker(true))
-}
-
-function detachTypeListeners() {
-  document.removeEventListener('mousedown', onTypeOutsideMousedown)
-  window.removeEventListener('resize', updateTypePopoverPosition)
-  releaseTypeLayer?.()
-  releaseTypeLayer = null
-}
-
-function openTypePicker() {
-  if (typePickerOpen.value) return
-  typePickerQuery.value = ''
-  if (!props.compact) updateTypePopoverPosition()
-  typePickerOpen.value = true
-}
-
-function closeTypePicker(restoreFocus = false) {
-  if (!typePickerOpen.value) return
-  typePickerOpen.value = false
-  typePickerQuery.value = ''
-  if (restoreFocus) {
-    void nextTick(() => typeTriggerRef.value?.focus({ preventScroll: true }))
-  }
-}
-
-function toggleTypePicker() {
-  if (typePickerOpen.value) closeTypePicker(true)
-  else openTypePicker()
-}
-
-function selectRuleType(nextType: VisualRuleType) {
-  const changed = formType.value !== nextType
-  formType.value = nextType
-  if (!visualRuleSupportsNoResolve(nextType)) {
-    formNoResolve.value = false
-  } else if (changed && editingRuleId.value === null && (nextType === 'IP-CIDR' || nextType === 'IP-CIDR6')) {
-    formNoResolve.value = true
-  }
-  formError.value = null
-  formErrorField.value = null
-  closeTypePicker(true)
-}
-
-watch([typePickerOpen, () => props.compact], ([isOpen, compact]) => {
-  if (compact) {
-    detachTypeListeners()
-    return
-  }
-  if (isOpen) {
-    attachTypeListeners()
-    void nextTick(() => {
-      updateTypePopoverPosition()
-      typeSearchRef.value?.focus({ preventScroll: true })
-    })
-  } else {
-    detachTypeListeners()
-  }
-})
-
-onBeforeUnmount(() => {
-  detachTypeListeners()
-})
-
 // ── Lifecycle & reactive guards ─────────────────────────────────────────────
 
-function applyPrefill(prefill: VisualRulePrefill | null | undefined) {
-  if (!prefill) return
+function applyPrefill(prefill: VisualRulePrefill) {
   resetForm()
+  formPrefill.value = prefill
   activePanel.value = 'form'
-  if (prefill.rule_type) {
-    formType.value = prefill.rule_type
-  }
-  if (prefill.value !== undefined) {
-    formValue.value = prefill.value
-  }
-  if (prefill.policy) {
-    formPolicy.value = prefill.policy
-    formPolicyManual.value = false
-  }
-  if (prefill.no_resolve !== undefined) {
-    formNoResolve.value = visualRuleSupportsNoResolve(formType.value) ? prefill.no_resolve : false
-  } else if (formType.value === 'IP-CIDR' || formType.value === 'IP-CIDR6') {
-    formNoResolve.value = true
-  }
-  if (prefill.note !== undefined) {
-    formNote.value = prefill.note
-    advancedOpen.value = Boolean(prefill.note)
-  }
 }
+
+const guard = useUnsavedGuard(store, {
+  dirty: () => props.open && isDirty.value,
+  busy: () => props.open && Boolean(store.busy['visualRules:save']),
+  discard: () => {
+    syncFromStore()
+    resetForm()
+    batchText.value = ''
+    activePanel.value = 'none'
+    if (!props.embedded) emit('close')
+  },
+})
+const beforeClose = () => guard.request()
 
 function syncFromStore(source: readonly VisualRule[] = store.visualRules.value.rules) {
   draftRules.value = source.map((r) => ({
@@ -813,13 +530,11 @@ watch(
   (open) => {
     if (!open) {
       ++previewSeq
-      discardOpen.value = false
-      pendingLeave = null
+      guard.keep()
       openRuleMenuId.value = null
       draggingRuleId.value = null
       dragOverRuleId.value = null
-      closeTypePicker(false)
-      return
+          return
     }
     syncFromStore()
     resetFilters()
@@ -865,35 +580,11 @@ watch(
   },
 )
 
-watch(formType, (next) => {
-  if (!visualRuleSupportsNoResolve(next)) {
-    formNoResolve.value = false
-  }
-})
-
-watch(scopeFilter, (next) => {
-  if (formOpen.value) return
-  formScopeProfileId.value = targetProfileId.value
-  formScope.value = next === 'profile' && targetProfile.value ? 'profile' : 'global'
-})
-
 watch(missingTargetCount, (count) => {
   if (count === 0 && statusFilter.value === 'warning') {
     statusFilter.value = 'all'
   }
 })
-
-function onPolicySelect(value: string | number) {
-  const next = String(value)
-  formError.value = null
-  formErrorField.value = null
-  if (next === MANUAL_POLICY) {
-    formPolicyManual.value = true
-    return
-  }
-  formPolicyManual.value = false
-  formPolicy.value = next
-}
 
 function onBatchPolicySelect(value: string | number) {
   const next = String(value)
@@ -905,105 +596,26 @@ function onBatchPolicySelect(value: string | number) {
   batchPolicy.value = next
 }
 
-function applySmartSuggestion() {
-  const suggestion = smartSuggestion.value
-  if (!suggestion) return
-  formType.value = suggestion.suggestedType
-  formValue.value = suggestion.suggestedValue
-  if (suggestion.suggestedPolicy) {
-    formPolicyManual.value = false
-    formPolicy.value = suggestion.suggestedPolicy
-  }
-  if (!visualRuleSupportsNoResolve(suggestion.suggestedType)) {
-    formNoResolve.value = false
-  } else if (suggestion.suggestedNoResolve !== undefined) {
-    formNoResolve.value = suggestion.suggestedNoResolve
-  }
-  formError.value = null
-  formErrorField.value = null
-}
-
-function buildScope(): VisualRuleScope {
-  if (formScope.value === 'profile') {
-    const pid = formScopeProfileId.value ?? targetProfileId.value
-    if (pid) return { kind: 'profile', profile_id: pid }
-  }
-  return { kind: 'global' }
-}
-
 function templateScope(): VisualRuleScope {
-  if (formOpen.value) return buildScope()
   if (scopeFilter.value === 'profile' && targetProfileId.value) {
     return { kind: 'profile', profile_id: targetProfileId.value }
   }
   return { kind: 'global' }
 }
 
-function submitRuleForm() {
-  formError.value = null
-  formErrorField.value = null
-  const scope = buildScope()
-  const existing = editingRuleId.value !== null
-    ? draftRules.value.find((r) => r.id === editingRuleId.value) ?? null
-    : null
-
-  const prepared = prepareVisualRuleCandidate(
-    {
-      enabled: existing?.enabled ?? true,
-      scope,
-      rule_type: formType.value,
-      value: formValue.value,
-      policy: formPolicy.value,
-      no_resolve: visualRuleSupportsNoResolve(formType.value) ? formNoResolve.value : false,
-      note: formNote.value,
-      position: formPosition.value,
-    },
-    draftRules.value,
-    existing?.id ?? null,
-  )
-  if (prepared.error || !prepared.rule) {
-    formError.value = prepared.error?.message ?? tr('规则格式无效')
-    formErrorField.value = prepared.error?.field ?? 'general'
-    if (formErrorField.value === 'note') advancedOpen.value = true
-    return
-  }
-
-  const nextRule: VisualRule = {
-    id: existing?.id ?? `draft-${tempRuleSeq++}`,
-    ...prepared.rule,
-  }
-  if (existing) {
-    draftRules.value = draftRules.value.map((r) => (r.id === existing.id ? nextRule : r))
-  } else {
-    draftRules.value = [nextRule, ...draftRules.value]
-  }
+function putRule(rule: Omit<VisualRule, 'id'>) {
+  const id = editingRuleId.value
+  draftRules.value = id
+    ? draftRules.value.map((item) => (item.id === id ? { id, ...rule } : item))
+    : [{ id: `draft-${tempRuleSeq++}`, ...rule }, ...draftRules.value]
   resetForm()
   activePanel.value = 'none'
 }
 
 function startEditRule(ruleId: string) {
-  const target = draftRules.value.find((r) => r.id === ruleId)
-  if (!target) return
   openRuleMenuId.value = null
-  closeTypePicker(false)
-  formError.value = null
-  formErrorField.value = null
-  editingRuleId.value = target.id
-  if (target.scope.kind === 'profile') {
-    formScopeProfileId.value = target.scope.profile_id
-    formScope.value = 'profile'
-  } else {
-    formScopeProfileId.value = targetProfileId.value
-    formScope.value = 'global'
-  }
-  formType.value = target.rule_type
-  formValue.value = target.value
-  formPolicy.value = target.policy
-  formPolicyManual.value = false
-  formNoResolve.value = target.no_resolve
-  formPosition.value = target.position === 'before_match' ? 'before_match' : 'prepend'
-  formNote.value = target.note
-  advancedOpen.value = target.scope.kind === 'profile' || target.position === 'before_match' || Boolean(target.note)
+  resetForm()
+  editingRuleId.value = ruleId
   activePanel.value = 'form'
 }
 
@@ -1023,7 +635,6 @@ function toggleRuleEnabled(ruleId: string, enabled: boolean) {
     const prepared = prepareVisualRuleCandidate({ ...target, enabled: true }, draftRules.value, target.id)
     if (prepared.error) {
       formError.value = prepared.error.message
-      formErrorField.value = prepared.error.field
       return
     }
   }
@@ -1122,7 +733,6 @@ function bulkSetEnabled(enabled: boolean) {
   })
   if (skippedDup > 0) {
     formError.value = tr('已跳过 {0} 条同作用域重复规则，其余已启用', { 0: skippedDup })
-    formErrorField.value = 'general'
   }
   if (previewOpen.value) void runPreview()
 }
@@ -1364,68 +974,15 @@ async function copyPreviewLines() {
   await store.copyText(allPreviewLines.value.join('\n'), tr('已复制规则列表'))
 }
 
-function cancelDiscard() {
-  discardOpen.value = false
-  pendingLeave = null
-}
-
-function requestLeave(onProceed: () => void): boolean {
-  if (store.busy['visualRules:save']) return false
-  if (isDirty.value) {
-    pendingLeave = onProceed
-    discardOpen.value = true
-    return false
-  }
-  return true
-}
-
-function beforeClose(): boolean {
-  if (store.busy['visualRules:save']) return false
-  if (isDirty.value) {
-    pendingLeave = null
-    discardOpen.value = true
-    return false
-  }
-  return true
-}
-
 function requestClose() {
-  if (store.busy['visualRules:save']) return
-  if (isDirty.value) {
-    pendingLeave = null
-    discardOpen.value = true
-    return
-  }
-  if (!props.embedded) {
-    emit('close')
-  }
-}
-
-async function confirmDiscard() {
-  const next = pendingLeave
-  pendingLeave = null
-  discardOpen.value = false
-  syncFromStore()
-  resetForm()
-  batchText.value = ''
-  activePanel.value = 'none'
-  await nextTick()
-  if (next) {
-    next()
-  } else if (!props.embedded) {
-    emit('close')
-  }
+  if (guard.request() && !props.embedded) emit('close')
 }
 
 async function saveAll() {
   if (store.busy['visualRules:save']) return
   formError.value = null
-  formErrorField.value = null
 
-  if (formOpen.value && formValue.value.trim()) {
-    submitRuleForm()
-    if (formError.value) return
-  }
+  if (formOpen.value && formFilled.value && !ruleForm.value!.submit()) return
 
   const payload: VisualRule[] = draftRules.value.map((r) => ({
     ...r,
@@ -1434,7 +991,6 @@ async function saveAll() {
   const res = await store.saveVisualRules(payload)
   if (!res) {
     formError.value = store.lastRunError.value ?? tr('保存分流规则失败')
-    formErrorField.value = 'general'
     return
   }
   syncFromStore(res.visual_rules.rules)
@@ -1446,7 +1002,7 @@ async function saveAll() {
 
 defineExpose({
   isDirty,
-  requestLeave,
+  requestLeave: guard.request,
 })
 
 const PanelShell = defineComponent({
@@ -1454,7 +1010,7 @@ const PanelShell = defineComponent({
     return () => {
       if (props.embedded) {
         if (!props.open) return null
-        return h('section', { class: 'card vr-workspace', 'data-testid': 'visual-rules-workspace' }, [
+        return h('section', { class: 'vr-workspace', 'data-testid': 'visual-rules-workspace' }, [
           slots.default?.(),
           slots.footer ? h('footer', { class: 'vr-embed-footer' }, slots.footer()) : null,
         ])
@@ -1488,7 +1044,7 @@ const PanelShell = defineComponent({
       >
         <Icon name="alert" :size="15" />
         <span class="grow">
-          {{ tr('有 {0} 条启用规则指向当前配置中不存在的策略组，应用时将被安全跳过，建议修改目标或停用。', { 0: missingTargetCount }) }}
+          {{ tr('{0} 条规则的策略已失效', { 0: missingTargetCount }) }}
         </span>
         <button
           v-if="statusFilter !== 'warning'"
@@ -1503,8 +1059,8 @@ const PanelShell = defineComponent({
 
       <!-- Search, filter, add and everything else; a panel takes its place. -->
       <div v-if="activePanel === 'none'" class="vr-toolbar" :class="{ 'vr-start': emptyState }" data-testid="visual-rules-toolbar">
-        <strong v-if="emptyState" data-testid="visual-rules-empty">{{ tr('还没有可视化分流规则') }}</strong>
-        <div v-if="draftRules.length" class="search vr-search">
+        <strong v-if="emptyState" data-testid="visual-rules-empty">{{ tr('还没有自定义规则') }}</strong>
+        <div v-if="draftRules.length && !inHeader" class="search vr-search">
           <Icon name="search" :size="14" />
           <input
             v-model="searchQuery"
@@ -1524,48 +1080,54 @@ const PanelShell = defineComponent({
           </button>
         </div>
 
-        <div class="vr-toolbar-actions">
-          <button
-            v-if="draftRules.length"
-            type="button"
-            class="btn ghost sm"
-            :class="{ active: filterOpen || filterCount }"
-            :aria-expanded="filterOpen"
-            data-testid="visual-rules-filter-toggle"
-            @click="filterOpen = !filterOpen"
-          >
-            {{ filterCount ? tr('筛选（{0}）', { 0: filterCount }) : tr('筛选') }}
-          </button>
-          <button
-            type="button"
-            class="btn sm"
-            :class="{ primary: emptyState && !canSave }"
-            data-testid="visual-rules-add-toggle"
-            @click="openNewRuleForm"
-          >
-            {{ tr('添加规则') }}
-          </button>
-          <template v-if="emptyState">
-            <button type="button" class="btn ghost sm" data-testid="visual-rules-batch-toggle" @click="toggleBatch">{{ tr('批量导入') }}</button>
-            <button type="button" class="btn ghost sm" data-testid="visual-rules-presets-toggle" @click="togglePresets">{{ tr('常用模板') }}</button>
-          </template>
-          <div v-else class="menu-anchor">
+        <TabActions :inline="emptyState">
+          <div class="vr-toolbar-actions">
             <button
-              ref="moreTrigger"
+              v-if="draftRules.length"
               type="button"
-              class="icon-btn sm menu-trigger"
-              :aria-label="tr('更多操作')"
-              :title="tr('更多操作')"
-              aria-haspopup="menu"
-              :aria-expanded="moreOpen"
-              data-testid="visual-rules-more"
-              @click="moreOpen = !moreOpen"
+              class="btn ghost sm"
+              :class="{ active: filterOpen || filterCount }"
+              :aria-expanded="filterOpen"
+              :aria-label="filterCount ? tr('筛选（{0}）', { 0: filterCount }) : tr('筛选')"
+              data-testid="visual-rules-filter-toggle"
+              @click="filterOpen = !filterOpen"
             >
-              <Icon name="more" :size="15" />
+              <Icon v-if="compact" name="sliders" :size="18" />
+              <template v-else>{{ filterCount ? tr('筛选（{0}）', { 0: filterCount }) : tr('筛选') }}</template>
             </button>
-            <Menu :open="moreOpen" :items="moreItems" :label="tr('更多操作')" @select="onMore" @close="moreOpen = false" />
+            <button
+              type="button"
+              class="btn sm"
+              :class="emptyState ? { primary: !canSave } : 'ghost'"
+              :aria-label="tr('添加规则')"
+              data-testid="visual-rules-add-toggle"
+              @click="openNewRuleForm"
+            >
+              <Icon v-if="compact && !emptyState" name="plus" :size="18" />
+              <template v-else>{{ tr('添加规则') }}</template>
+            </button>
+            <template v-if="emptyState">
+              <button type="button" class="btn ghost sm" data-testid="visual-rules-batch-toggle" @click="toggleBatch">{{ tr('批量导入') }}</button>
+              <button type="button" class="btn ghost sm" data-testid="visual-rules-presets-toggle" @click="togglePresets">{{ tr('常用模板') }}</button>
+            </template>
+            <div v-else class="menu-anchor">
+              <button
+                ref="moreTrigger"
+                type="button"
+                class="icon-btn sm menu-trigger"
+                :aria-label="tr('更多操作')"
+                :title="tr('更多操作')"
+                aria-haspopup="menu"
+                :aria-expanded="moreOpen"
+                data-testid="visual-rules-more"
+                @click="moreOpen = !moreOpen"
+              >
+                <Icon name="more" :size="15" />
+              </button>
+              <Menu :open="moreOpen" :items="moreItems" :label="tr('更多操作')" @select="onMore" @close="moreOpen = false" />
+            </div>
           </div>
-        </div>
+        </TabActions>
       </div>
 
       <div v-if="activePanel === 'none' && filterOpen && draftRules.length > 0" class="vr-filter-bar" data-testid="visual-rules-filter-bar">
@@ -1624,221 +1186,21 @@ const PanelShell = defineComponent({
         <span>{{ formError }}</span>
       </p>
 
-      <!-- Mutually Exclusive Panel 1: Add / Edit Rule Form with Progressive Disclosure -->
-      <form
+      <RuleForm
         v-if="formOpen"
-        class="vr-panel vr-form-card stack-sm"
-        novalidate
-        data-testid="visual-rule-form"
-        @submit.prevent="submitRuleForm"
-      >
-        <div class="vr-panel-head">
-          <button type="button" class="icon-btn sm" :aria-label="tr('返回')" :title="tr('返回')" data-panel-back data-testid="visual-rule-cancel-edit" @click="closeRuleForm">
-            <Icon name="chevron-left" :size="16" />
-          </button>
-          <h3>{{ editingRuleId !== null ? tr('编辑分流规则') : tr('添加分流规则') }}</h3>
-        </div>
+        ref="ruleForm"
+        :key="formKey"
+        :rule="editingRule"
+        :prefill="formPrefill"
+        :rules="draftRules"
+        :profile-id="targetProfileId"
+        :for-profile="scopeFilter === 'profile'"
+        :compact="compact"
+        @submit="putRule"
+        @cancel="closeRuleForm"
+      />
 
-        <div class="vr-form-primary-grid">
-          <!-- Grouped Rule Type Picker -->
-          <div class="field">
-            <span>{{ tr('规则类型') }}</span>
-            <button
-              ref="typeTriggerRef"
-              type="button"
-              role="combobox"
-              class="input select-trigger vr-type-trigger"
-              :class="{ open: typePickerOpen }"
-              :aria-haspopup="compact ? 'dialog' : 'listbox'"
-              :aria-expanded="typePickerOpen"
-              :aria-label="`${tr('规则类型')}：${selectedTypeMeta.type}（${selectedTypeMeta.description}）`"
-              data-testid="visual-rule-type"
-              @click="toggleTypePicker"
-            >
-              <span class="vr-type-trigger-code mono">{{ selectedTypeMeta.type }}</span>
-              <span class="vr-type-trigger-desc" :title="selectedTypeMeta.description">{{ selectedTypeMeta.description }}</span>
-              <Icon name="chevron-down" :size="14" class="select-chevron" />
-            </button>
-          </div>
-
-          <!-- Match Value -->
-          <label class="field">
-            <span>{{ tr('匹配值') }}</span>
-            <input
-              v-model="formValue"
-              type="text"
-              class="mono"
-              spellcheck="false"
-              :placeholder="selectedTypeMeta.example"
-              :aria-invalid="formErrorField === 'value' ? 'true' : undefined"
-              data-testid="visual-rule-value"
-              @input="formError = null; formErrorField = null"
-            />
-          </label>
-        </div>
-
-        <!-- Smart Input Suggestion Bar -->
-        <div
-          v-if="smartSuggestion"
-          class="vr-smart-hint"
-          role="status"
-          data-testid="visual-rule-smart-hint"
-        >
-          <span class="small grow">{{ smartSuggestion.reason }}</span>
-          <button
-            type="button"
-            class="btn ghost xs vr-smart-apply"
-            data-testid="visual-rule-smart-apply"
-            @click="applySmartSuggestion"
-          >
-            {{ smartSuggestion.actionLabel }}
-          </button>
-        </div>
-
-        <!-- Target Policy -->
-        <div class="field">
-          <div class="field-label-row">
-            <span>{{ tr('目标策略') }}</span>
-            <button
-              v-if="formPolicyManual"
-              type="button"
-              class="link-btn small"
-              @click="formPolicyManual = false"
-            >
-              {{ tr('从列表选择') }}
-            </button>
-          </div>
-          <SelectField
-            v-if="!formPolicyManual"
-            :model-value="formPolicy"
-            :options="policyOptions"
-            :sheet="compact"
-            :label="tr('目标策略')"
-            class="field-select"
-            data-testid="visual-rule-policy"
-            @update:model-value="onPolicySelect"
-          />
-          <input
-            v-else
-            v-model="formPolicy"
-            type="text"
-            spellcheck="false"
-            :placeholder="tr('例如：节点选择 或 DIRECT')"
-            :aria-invalid="formErrorField === 'policy' ? 'true' : undefined"
-            data-testid="visual-rule-policy-manual"
-            @input="formError = null; formErrorField = null"
-          />
-        </div>
-
-        <!-- Progressive Disclosure: Advanced Options -->
-        <div class="vr-advanced-block">
-          <button
-            type="button"
-            class="vr-advanced-toggle"
-            :aria-expanded="advancedOpen"
-            data-testid="visual-rule-advanced-toggle"
-            @click="advancedOpen = !advancedOpen"
-          >
-            <Icon :name="advancedOpen ? 'chevron-down' : 'chevron-right'" :size="14" />
-            <span>{{ tr('高级选项') }}</span>
-            <span v-if="!advancedOpen && advancedSummary" class="vr-advanced-summary muted small">{{ advancedSummary }}</span>
-          </button>
-
-          <div
-            v-if="advancedOpen"
-            class="vr-advanced-panel stack-sm"
-            data-testid="visual-rule-advanced-panel"
-          >
-            <!-- Note (aligned to backend 120-char limit) -->
-            <label class="field">
-              <div class="field-label-row">
-                <span>{{ tr('备注') }}</span>
-                <span
-                  v-if="noteCharCount >= 90"
-                  class="muted small mono"
-                  :class="{ 'vr-note-over': noteCharCount > VISUAL_RULE_MAX_NOTE_LENGTH }"
-                >
-                  {{ noteCharCount }}/{{ VISUAL_RULE_MAX_NOTE_LENGTH }}
-                </span>
-              </div>
-              <input
-                v-model="formNote"
-                type="text"
-                :maxlength="VISUAL_RULE_MAX_NOTE_LENGTH"
-                :placeholder="tr('便于记录规则用途')"
-                :aria-invalid="formErrorField === 'note' ? 'true' : undefined"
-                data-testid="visual-rule-note"
-                @input="formError = null; formErrorField = null"
-              />
-            </label>
-            <div v-if="FORM_SCOPE_OPTIONS.length > 1" class="vr-adv-row">
-              <span class="small muted vr-adv-label">{{ tr('生效范围') }}</span>
-              <Segmented
-                v-model="formScope"
-                :options="FORM_SCOPE_OPTIONS"
-                size="sm"
-                scrollable
-                :label="tr('规则作用域')"
-                data-testid="visual-rule-scope"
-              />
-            </div>
-
-            <div class="vr-adv-row">
-              <span class="small muted vr-adv-label">{{ tr('插入位置') }}</span>
-              <Segmented
-                v-model="formPosition"
-                :options="compact ? COMPACT_POSITION_OPTIONS : POSITION_OPTIONS"
-                size="sm"
-                scrollable
-                :label="tr('插入位置')"
-                data-testid="visual-rule-position"
-              />
-            </div>
-            <p class="muted small vr-inline-note">
-              <Icon name="info" :size="13" />
-              <span>{{ tr('前置规则优先级高于订阅原规则；兜底前规则仅在订阅规则均未命中时生效') }}</span>
-            </p>
-
-            <div v-if="visualRuleSupportsNoResolve(formType)" class="vr-adv-row">
-              <span class="small muted vr-adv-label mono">no-resolve</span>
-              <div class="vr-no-resolve">
-                <Toggle
-                  v-model="formNoResolve"
-                  label="no-resolve"
-                  data-testid="visual-rule-no-resolve"
-                />
-                <span class="small muted">{{ tr('跳过 DNS 解析，直接按目标 IP 匹配') }}</span>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <p
-          v-if="formType === 'PROCESS-NAME' || formType === 'PROCESS-PATH'"
-          class="muted small vr-inline-note"
-          data-testid="visual-rule-process-hint"
-        >
-          <Icon name="info" :size="13" />
-          <span>{{ tr('提示：iOS 等不支持进程名识别的系统会忽略 PROCESS-NAME 规则，但不影响保存与桌面端生效。') }}</span>
-        </p>
-
-        <p v-if="formError" class="field-error small" role="alert" data-testid="visual-rule-error">
-          <Icon name="alert" :size="13" />
-          <span>{{ formError }}</span>
-        </p>
-
-        <div class="vr-form-foot">
-          <button
-            type="submit"
-            class="btn sm"
-            data-testid="visual-rule-add"
-          >
-            {{ editingRuleId !== null ? tr('更新规则') : tr('添加到列表') }}
-          </button>
-        </div>
-      </form>
-
-      <!-- Mutually Exclusive Panel 2: Batch Paste Import -->
+      <!-- Batch Paste Import -->
       <section v-if="batchOpen" class="vr-panel stack-sm" data-testid="visual-rules-batch-panel">
         <div class="vr-panel-head">
           <button type="button" class="icon-btn sm" :aria-label="tr('返回')" :title="tr('返回')" data-panel-back @click="activePanel = 'none'">
@@ -1899,7 +1261,7 @@ const PanelShell = defineComponent({
             <span>{{ tr('插入位置') }}</span>
             <Segmented
               v-model="batchPosition"
-              :options="COMPACT_POSITION_OPTIONS"
+              :options="POSITION_OPTIONS"
               size="sm"
               scrollable
               :label="tr('批量导入位置')"
@@ -2160,54 +1522,15 @@ const PanelShell = defineComponent({
           </label>
 
           <div class="vr-row-main grow min0">
-            <!-- Natural semantic line: config rule type + monospace value → semantic policy -->
-            <div class="vr-row-primary">
-              <span class="vr-type-pill" :title="rule.rule_type">
-                {{ rule.rule_type }}
-              </span>
-              <code class="mono vr-row-value">{{ rule.value }}</code>
-              <span class="vr-row-arrow muted" aria-hidden="true">→</span>
-              <span
-                class="vr-policy-badge"
-                :class="`tone-${getVisualRulePolicyTone(rule.policy, Boolean(rulePolicyMissing(rule)))}`"
-              >
-                {{ rule.policy }}
-              </span>
-            </div>
-
-            <!-- Quiet secondary metadata -->
-            <div
-              v-if="
-                rule.scope.kind === 'profile' ||
-                hasMixedScopes ||
-                rule.position === 'before_match' ||
-                (rule.no_resolve && visualRuleSupportsNoResolve(rule.rule_type)) ||
-                rule.note
-              "
-              class="vr-row-meta small muted"
-            >
-              <span v-if="rule.scope.kind === 'profile'" class="vr-meta-item">
-                {{ tr('仅「{0}」', { 0: scopeLabel(rule.scope) }) }}
-              </span>
-              <span v-else-if="hasMixedScopes" class="vr-meta-item">
-                {{ tr('全局') }}
-              </span>
-              <span
-                v-if="rule.position === 'before_match'"
-                class="vr-meta-item"
-                data-testid="visual-rule-position-tag"
-              >
-                {{ tr('兜底前') }}
-              </span>
-              <span
-                v-if="rule.no_resolve && visualRuleSupportsNoResolve(rule.rule_type)"
-                class="vr-meta-item mono"
-              >
-                no-resolve
-              </span>
-              <span v-if="rule.note" class="vr-meta-note ellipsis" :title="rule.note">
-                {{ rule.note }}
-              </span>
+            <strong class="vr-row-value" :title="rule.value">{{ rule.value }}</strong>
+            <div class="vr-row-meta">
+              <span v-if="compact" :class="{ 'vr-policy-lost': rulePolicyMissing(rule) }">{{ rule.policy }}</span>
+              <span class="vr-type-pill">{{ rule.rule_type }}</span>
+              <span v-if="rule.scope.kind === 'profile'">{{ tr('仅「{0}」', { 0: scopeLabel(rule.scope) }) }}</span>
+              <span v-else-if="hasMixedScopes">{{ tr('全局') }}</span>
+              <span v-if="rule.position === 'before_match'" data-testid="visual-rule-position-tag">{{ tr('兜底前') }}</span>
+              <span v-if="rule.no_resolve && visualRuleSupportsNoResolve(rule.rule_type)">no-resolve</span>
+              <span v-if="rule.note" class="vr-meta-note" :title="rule.note">{{ rule.note }}</span>
             </div>
 
             <!-- Inline missing-policy warning + 1-click quick-fix -->
@@ -2218,8 +1541,7 @@ const PanelShell = defineComponent({
               :data-testid="`visual-rule-warning-${index}`"
             >
               <div class="vr-row-warn-text small">
-                <Icon name="alert" :size="13" />
-                <span>{{ rulePolicyMissing(rule) }}</span>
+                <span :title="rulePolicyMissing(rule)!">{{ tr('策略「{0}」不存在，应用时会跳过', { 0: rule.policy }) }}</span>
               </div>
               <SelectField
                 :model-value="QUICKFIX_PLACEHOLDER"
@@ -2234,13 +1556,13 @@ const PanelShell = defineComponent({
             </div>
           </div>
 
+          <span
+            v-if="!compact"
+            class="vr-policy-badge"
+            :class="`tone-${getVisualRulePolicyTone(rule.policy, Boolean(rulePolicyMissing(rule)))}`"
+            :title="rule.policy"
+          >{{ rule.policy }}</span>
           <div class="vr-row-actions">
-            <Toggle
-              :model-value="rule.enabled"
-              :label="formatVisualRuleLine(rule)"
-              :data-testid="`visual-rule-toggle-${index}`"
-              @update:model-value="(val) => toggleRuleEnabled(rule.id, val)"
-            />
             <button
               v-if="!compact"
               type="button"
@@ -2252,6 +1574,12 @@ const PanelShell = defineComponent({
             >
               <Icon name="edit" :size="14" />
             </button>
+            <Toggle
+              :model-value="rule.enabled"
+              :label="formatVisualRuleLine(rule)"
+              :data-testid="`visual-rule-toggle-${index}`"
+              @update:model-value="(val) => toggleRuleEnabled(rule.id, val)"
+            />
             <div class="menu-anchor">
               <button
                 type="button"
@@ -2276,76 +1604,6 @@ const PanelShell = defineComponent({
           </div>
         </li>
       </ul>
-
-      <!-- Linked Visual Rule Providers & Curated Rule Packs (R9) -->
-      <button v-if="emptyState && !visualRuleProviders.length" type="button" class="link-btn small vr-packs-link" data-testid="visual-rules-manage-providers" @click="openResourcesForProviders">
-        {{ tr('规则集与精选规则包') }}
-      </button>
-      <section v-if="visualRuleProviders.length && activePanel === 'none'" class="vr-providers-section" data-testid="visual-rules-providers-section">
-        <div class="vr-providers-head">
-          <div class="vr-providers-title">
-            <strong class="small">{{ bi('规则集与精选规则包', 'Rule-Sets & Curated Packs') }}</strong>
-            <span class="muted small">
-              {{ visualRuleProviders.filter((p) => p.enabled).length }}/{{ visualRuleProviders.length }}
-            </span>
-          </div>
-          <button
-            type="button"
-            class="btn ghost sm"
-            data-testid="visual-rules-manage-providers"
-            @click="openResourcesForProviders"
-          >
-            <span>{{ bi('前往资源页管理', 'Manage in Resources') }}</span>
-          </button>
-        </div>
-        <ul
-          class="vr-provider-list"
-          data-testid="visual-rules-provider-list"
-        >
-          <li
-            v-for="(item, idx) in visualRuleProviders"
-            :key="item.id"
-            class="vr-provider-row"
-            :class="{ disabled: !item.enabled }"
-            :data-testid="`visual-rules-provider-row-${idx}`"
-          >
-            <div class="vr-row-main grow min0">
-              <div class="vr-row-primary">
-                <span class="vr-type-pill">
-                  {{ item.pack_id ? bi('精选规则包', 'Curated Pack') : tr('规则集') }}
-                </span>
-                <code class="mono vr-row-value">{{ item.name }}</code>
-                <span class="vr-row-arrow muted" aria-hidden="true">→</span>
-                <span class="vr-provider-policy">{{ item.policy }}</span>
-              </div>
-              <div class="vr-row-meta small muted">
-                <span>{{ item.behavior }} · {{ item.format.toUpperCase() }}</span>
-                <span v-if="item.no_resolve" class="mono">no-resolve</span>
-              </div>
-            </div>
-            <div class="vr-row-actions">
-              <Toggle
-                :disabled="visualProvidersSaving"
-                :model-value="item.enabled"
-                :label="item.name"
-                :data-testid="`visual-rules-provider-toggle-${idx}`"
-                @update:model-value="(val) => toggleLinkedRuleProvider(item, val)"
-              />
-              <button
-                type="button"
-                class="icon-btn sm danger-text"
-                :disabled="visualProvidersSaving"
-                :title="tr('删除')"
-                :aria-label="`${tr('删除')} ${item.name}`"
-                :data-testid="`visual-rules-provider-remove-${idx}`"
-                @click="removeLinkedRuleProvider(item)"
-              >
-                <Icon name="trash" :size="14" />
-              </button>
-            </div>
-          </li>
-        </ul>
-      </section>
     </div>
 
     <template v-if="canSave" #footer>
@@ -2363,119 +1621,13 @@ const PanelShell = defineComponent({
     </template>
   </PanelShell>
 
-  <!-- Grouped Rule Type Picker: Desktop Popover -->
-  <Teleport to="body">
-    <div
-      v-if="typePickerOpen && !compact"
-      ref="typePopoverRef"
-      class="vr-type-popover"
-      :class="{ above: typeFlipAbove }"
-      :style="typePopoverStyle"
-      data-focus-portal
-      data-testid="visual-rule-type-popover"
-    >
-      <div class="select-search">
-        <Icon name="search" :size="13" />
-        <input
-          ref="typeSearchRef"
-          v-model="typePickerQuery"
-          type="search"
-          :placeholder="tr('搜索规则类型或示例…')"
-          :aria-label="tr('筛选规则类型')"
-          data-testid="visual-rule-type-search"
-        />
-        <button
-          v-if="typePickerQuery"
-          type="button"
-          class="icon-btn xs"
-          :aria-label="tr('清空')"
-          @click="typePickerQuery = ''"
-        >
-          <Icon name="x" :size="12" />
-        </button>
-      </div>
-      <div class="vr-type-list" role="listbox" :aria-label="tr('规则类型')">
-        <div v-for="group in filteredTypeGroups" :key="group.id" class="vr-type-group" role="group" :aria-label="group.label">
-          <div class="vr-type-group-head">{{ group.label }}</div>
-          <button
-            v-for="meta in group.types"
-            :key="meta.type"
-            type="button"
-            role="option"
-            class="vr-type-opt"
-            :class="{ selected: meta.type === formType }"
-            :aria-selected="meta.type === formType"
-            :aria-label="`${meta.type}（${meta.description}）`"
-            :data-option-value="meta.type"
-            @click="selectRuleType(meta.type)"
-          >
-            <span class="vr-type-opt-code mono">{{ meta.type }}</span>
-            <span class="vr-type-opt-desc muted small">{{ meta.description }} · {{ meta.example }}</span>
-          </button>
-        </div>
-        <p v-if="!filteredTypeGroups.length" class="select-empty muted small">{{ tr('无匹配项') }}</p>
-      </div>
-    </div>
-  </Teleport>
-
-  <!-- Grouped Rule Type Picker: Mobile Sheet -->
-  <Modal
-    v-if="compact"
-    :open="typePickerOpen"
-    :title="tr('选择规则类型')"
-    @close="closeTypePicker(false)"
-  >
-    <div class="stack-sm">
-      <div class="search">
-        <Icon name="search" :size="14" />
-        <input
-          v-model="typePickerQuery"
-          type="search"
-          :placeholder="tr('搜索规则类型或示例…')"
-          :aria-label="tr('筛选规则类型')"
-          data-testid="visual-rule-type-search"
-        />
-        <button
-          v-if="typePickerQuery"
-          type="button"
-          class="icon-btn xs"
-          :aria-label="tr('清空')"
-          @click="typePickerQuery = ''"
-        >
-          <Icon name="x" :size="12" />
-        </button>
-      </div>
-      <div class="vr-type-list vr-type-list-sheet" role="listbox" :aria-label="tr('规则类型')">
-        <div v-for="group in filteredTypeGroups" :key="group.id" class="vr-type-group" role="group" :aria-label="group.label">
-          <div class="vr-type-group-head">{{ group.label }}</div>
-          <button
-            v-for="meta in group.types"
-            :key="meta.type"
-            type="button"
-            role="option"
-            class="vr-type-opt"
-            :class="{ selected: meta.type === formType }"
-            :aria-selected="meta.type === formType"
-            :aria-label="`${meta.type}（${meta.description}）`"
-            :data-option-value="meta.type"
-            @click="selectRuleType(meta.type)"
-          >
-            <span class="vr-type-opt-code mono">{{ meta.type }}</span>
-            <span class="vr-type-opt-desc muted small">{{ meta.description }} · {{ meta.example }}</span>
-          </button>
-        </div>
-        <p v-if="!filteredTypeGroups.length" class="select-empty muted small">{{ tr('无匹配项') }}</p>
-      </div>
-    </div>
-  </Modal>
-
-  <Modal :open="discardOpen" :title="tr('放弃未保存的修改？')" @close="cancelDiscard">
-    <p>{{ tr('关闭后，这次对可视化分流规则的修改不会保存。') }}</p>
-    <template #footer>
-      <button type="button" class="btn ghost" @click="cancelDiscard">{{ tr('继续编辑') }}</button>
-      <button type="button" class="btn danger" data-testid="discard-visual-rules" @click="confirmDiscard">{{ tr('放弃修改') }}</button>
-    </template>
-  </Modal>
+  <UnsavedDialog
+    :open="guard.asking.value"
+    :message="tr('关闭后，这次对可视化分流规则的修改不会保存。')"
+    discard-test-id="discard-visual-rules"
+    @keep="guard.keep"
+    @discard="guard.discard"
+  />
 </template>
 
 <style scoped>
@@ -2496,7 +1648,7 @@ const PanelShell = defineComponent({
   gap: 8px;
   padding: 12px 0 4px;
   border-top: 1px solid var(--separator);
-  background: var(--card-bg);
+  background: var(--bg);
 }
 
 :global(.compact .vr-workspace .vr-embed-footer) {
@@ -2524,6 +1676,11 @@ const PanelShell = defineComponent({
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+/* On the page its controls are up in the header. */
+.vr-toolbar:empty {
+  display: none;
 }
 
 .vr-search {
@@ -2563,7 +1720,9 @@ const PanelShell = defineComponent({
 
 .vr-panel {
   min-width: 0;
-  padding-bottom: 12px;
+  padding: 14px var(--row-pad-x);
+  border-radius: var(--radius-card);
+  background: var(--card-bg);
 }
 
 .vr-panel-head {
@@ -2579,10 +1738,6 @@ const PanelShell = defineComponent({
   font-weight: 650;
 }
 
-.vr-packs-link {
-  align-self: center;
-}
-
 /* Editing shows up on the row; touch screens always see it. */
 @media (hover: hover) {
   .vr-row-edit {
@@ -2596,100 +1751,6 @@ const PanelShell = defineComponent({
 
 .vr-panel-hint {
   margin: 0;
-}
-
-.vr-form-primary-grid {
-  display: grid;
-  grid-template-columns: minmax(190px, 1fr) minmax(220px, 1.45fr);
-  gap: 10px;
-}
-
-.vr-form-primary-grid > .field {
-  min-width: 0;
-}
-
-.vr-type-trigger {
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.vr-type-trigger-code {
-  flex: none;
-  font-weight: 500;
-}
-
-.vr-type-trigger-desc {
-  flex: 1 1 0;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  text-align: right;
-  font-size: max(var(--font-min), 11px);
-  color: var(--muted);
-}
-
-.vr-smart-hint {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  color: var(--text-2);
-}
-
-.vr-smart-apply {
-  flex: none;
-}
-
-.vr-note-over {
-  color: var(--poor-ink);
-}
-
-.vr-advanced-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border: 0;
-  background: transparent;
-  padding: 2px 0;
-  color: var(--text-2);
-  font-size: var(--type-footnote);
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.vr-advanced-toggle:hover {
-  color: var(--text);
-}
-
-.vr-advanced-summary {
-  font-weight: 400;
-}
-
-.vr-advanced-panel {
-  margin-top: 10px;
-  min-width: 0;
-}
-
-.vr-adv-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.vr-adv-label {
-  min-width: 68px;
-}
-
-.vr-no-resolve {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  max-width: 100%;
 }
 
 .vr-inline-note {
@@ -2737,7 +1798,6 @@ const PanelShell = defineComponent({
   color: var(--text);
   line-height: 1.5;
 }
-
 
 .vr-batch-counts {
   display: flex;
@@ -2828,10 +1888,7 @@ const PanelShell = defineComponent({
 
 .vr-preview-code {
   margin: 0;
-  padding: 10px 12px;
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
-  max-height: 180px;
+  max-height: 50vh;
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-all;
@@ -2918,19 +1975,29 @@ const PanelShell = defineComponent({
   list-style: none;
   margin: 0;
   padding: 0;
-  background: transparent;
+  overflow: hidden;
+  border-radius: var(--radius-card);
+  background: var(--card-bg);
 }
 
 .vr-row {
   position: relative;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px 4px;
+  gap: 14px;
+  min-height: var(--row-min-h);
+  padding: var(--list-row-pad-y) calc(var(--row-pad-x) - 6px) var(--list-row-pad-y) var(--row-pad-x);
 }
-.vr-row + .vr-row {
-  border-top: 1px solid var(--separator);
+.vr-row + .vr-row::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto var(--row-pad-x);
+  height: 1px;
+  background: var(--separator);
+}
+
+.vr-list:has(.menu) {
+  overflow: visible;
 }
 
 .vr-row:has(.menu) {
@@ -2948,7 +2015,6 @@ const PanelShell = defineComponent({
 .vr-row.selected {
   background: var(--accent-tint);
 }
-
 
 .vr-row.drag-over {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent);
@@ -2968,62 +2034,49 @@ const PanelShell = defineComponent({
   gap: 4px;
 }
 
-.vr-row-primary {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
 .vr-type-pill {
-  display: inline-flex;
-  align-items: center;
-  color: var(--text-2);
-  font-size: max(var(--font-min), 11.5px);
-  font-weight: 500;
-  white-space: nowrap;
+  font-size: inherit;
 }
 
 .vr-row-value {
-  overflow-wrap: anywhere;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text);
-}
-
-.vr-row-arrow {
-  font-size: 12px;
+  overflow: hidden;
+  font-size: var(--type-body);
+  font-weight: 600;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .vr-policy-badge {
-  display: inline-flex;
-  align-items: center;
-  font-size: 12px;
-  font-weight: 600;
+  flex: 0 1 auto;
+  max-width: 34%;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: var(--type-secondary);
+  text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--text);
 }
 
-.vr-policy-badge.tone-warn {
+.vr-policy-badge.tone-warn,
+.vr-policy-lost {
   color: var(--fair-ink);
 }
 
-
 .vr-row-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.vr-meta-item {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: var(--type-footnote);
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+/* The parts of the line are inline, so one ellipsis closes it. */
+.vr-row-meta > span + span::before {
+  content: ' · ';
+}
+
 .vr-meta-note {
-  max-width: 340px;
+  overflow-wrap: anywhere;
 }
 
 .vr-row-warn {
@@ -3059,152 +2112,15 @@ const PanelShell = defineComponent({
   flex: none;
 }
 
-/* Linked Visual Rule Providers & Curated Packs (R9) */
-.vr-providers-section {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-top: 12px;
-  border-top: 1px solid var(--separator);
-}
-
-.vr-providers-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px 10px;
-}
-
-.vr-providers-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.vr-provider-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-.vr-provider-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 8px 4px;
-}
-
-.vr-provider-row + .vr-provider-row {
-  border-top: 1px solid var(--separator);
-}
-
-.vr-provider-row.disabled .vr-row-main {
-  opacity: 0.56;
-}
-
-.vr-provider-policy {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text);
-  white-space: nowrap;
-}
-
-/* Grouped Rule Type Picker Popover & List */
-.vr-type-popover {
-  position: fixed;
-  z-index: var(--z-select);
-  display: flex;
-  flex-direction: column;
-  border-radius: var(--radius-panel);
-  border: 1px solid var(--card-border);
-  background: var(--overlay-surface);
-  box-shadow: var(--shadow-lg);
-  overflow: hidden;
-}
-
-.vr-type-list {
-  overflow-y: auto;
-  padding: 6px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  max-height: 320px;
-}
-
-.vr-type-list-sheet {
-  max-height: 60dvh;
-  padding: 0;
-}
-
-.vr-type-group {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.vr-type-group-head {
-  padding: 4px 8px 2px;
-  font-size: max(var(--font-min), 11px);
-  font-weight: 600;
-  color: var(--muted);
-  letter-spacing: 0.02em;
-}
-
-.vr-type-opt {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  width: 100%;
-  padding: 7px 9px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text);
-  text-align: left;
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease);
-}
-
-.vr-type-opt:hover {
-  background: var(--hover);
-}
-
-.vr-type-opt.selected {
-  background: var(--accent-soft);
-}
-
-.vr-type-opt-code {
-  font-size: 13px;
-  font-weight: 500;
-}
-
-.vr-type-opt-desc {
-  font-size: max(var(--font-min), 11.5px);
-  line-height: 1.35;
-}
-
 @media (max-width: 720px) {
-  .vr-form-primary-grid {
-    grid-template-columns: 1fr;
-  }
 
   .vr-bulk-actions {
     order: 1;
     width: 100%;
   }
 
-  .vr-meta-note {
-    max-width: 100%;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .vr-row,
-  .vr-preset-btn,
-  .vr-type-opt {
-    transition: none;
-  }
 }
 </style>

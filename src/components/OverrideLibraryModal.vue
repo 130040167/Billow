@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineComponent, h, nextTick, ref, watch } from 'vue'
+import { computed, defineComponent, h, ref, watch } from 'vue'
 import { parseHttpUrl } from '../lib/httpUrl'
 import { formatRelative, hostOf } from '../lib/format'
 import { tr } from '../lib/i18n'
@@ -14,9 +14,14 @@ import type {
   SaveOverrideItemInput,
 } from '../lib/types'
 import { overrideLanguage, scriptTemplate, yamlTemplate, type OverrideLanguage } from '../lib/yaml/script'
+import GroupedList from './GroupedList.vue'
 import Icon from './Icon.vue'
+import ListRow from './ListRow.vue'
 import Menu, { type MenuItem } from './Menu.vue'
 import Modal from './Modal.vue'
+import TabActions from './resources/TabActions.vue'
+import { useUnsavedGuard } from './resources/unsaved'
+import UnsavedDialog from './resources/UnsavedDialog.vue'
 import Segmented from './Segmented.vue'
 import SelectField, { type SelectOption } from './SelectField.vue'
 import Toggle from './Toggle.vue'
@@ -116,8 +121,6 @@ const initialDraftSnapshot = ref('')
 const editorError = ref<string | null>(null)
 /** Unfolded from the start only when it already holds a value of its own. */
 const advancedOpen = ref(false)
-const discardOpen = ref(false)
-let pendingLeave: (() => void) | null = null
 const deleting = ref<OverrideItemView | null>(null)
 const openMenuId = ref<string | null>(null)
 
@@ -205,6 +208,12 @@ const isEditorDirty = computed(
   () => Boolean(editing.value) && draftSnapshot(editing.value) !== initialDraftSnapshot.value,
 )
 
+const { asking: askingDiscard, request: requestClose, keep: keepEditing, discard: discardDraft } = useUnsavedGuard(store, {
+  dirty: () => isEditorDirty.value,
+  busy: () => Boolean(store.busy['overrideLibrary:save']),
+  discard: closeEditor,
+})
+
 function shortHash(hex: string): string {
   const clean = hex.trim()
   if (clean.length <= 16) return clean
@@ -224,8 +233,7 @@ watch(
     if (!open) {
       ++previewSeq
       ++fullPreviewSeq
-      discardOpen.value = false
-      pendingLeave = null
+      keepEditing()
       deleting.value = null
       openMenuId.value = null
       draggingId.value = null
@@ -336,62 +344,21 @@ function chooseSource(next: OverrideSourceKind) {
   editorError.value = null
 }
 
+function closeEditor() {
+  editing.value = null
+  editorError.value = null
+}
+
 function cancelEdit() {
-  if (isEditorDirty.value) {
-    pendingLeave = null
-    discardOpen.value = true
-    return
-  }
-  editing.value = null
-  editorError.value = null
+  if (requestClose()) closeEditor()
 }
-
-function cancelDiscard() {
-  discardOpen.value = false
-  pendingLeave = null
-}
-
-function requestLeave(onProceed: () => void): boolean {
-  if (store.busy['overrideLibrary:save']) return false
-  if (isEditorDirty.value) {
-    pendingLeave = onProceed
-    discardOpen.value = true
-    return false
-  }
-  return true
-}
-
-function beforeClose(): boolean {
-  if (store.busy['overrideLibrary:save']) return false
-  if (isEditorDirty.value) {
-    pendingLeave = null
-    discardOpen.value = true
-    return false
-  }
-  return true
-}
-
-async function confirmDiscard() {
-  const next = pendingLeave
-  pendingLeave = null
-  discardOpen.value = false
-  editing.value = null
-  editorError.value = null
-  await nextTick()
-  next?.()
-}
-
-defineExpose({
-  isDirty: isEditorDirty,
-  requestLeave,
-})
 
 const PanelShell = defineComponent({
   setup(_, { slots }) {
     return () => {
       if (props.embedded) {
         if (!props.open) return null
-        return h('section', { class: 'card ov-workspace', 'data-testid': 'override-library-workspace' }, [
+        return h('section', { class: ['ov-workspace', { card: editing.value }], 'data-testid': 'override-library-workspace' }, [
           editing.value
             ? h('div', { class: 'ov-embed-head' }, [
                 h('h2', { class: 'ov-embed-title' }, editing.value.id ? tr('编辑覆写条目') : tr('新建覆写条目')),
@@ -407,7 +374,7 @@ const PanelShell = defineComponent({
           open: props.open,
           wide: true,
           title: editing.value ? (editing.value.id ? tr('编辑覆写条目') : tr('新建覆写条目')) : tr('覆写库'),
-          beforeClose,
+          beforeClose: () => requestClose(),
           onClose: () => emit('close'),
         },
         slots,
@@ -972,42 +939,46 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
 
       <!-- Main Library View -->
       <div v-else class="stack">
-        <div class="ov-toolbar">
-          <div v-if="profiles.length > 0" class="ov-profile-picker grow min0">
-            <SelectField
-              :model-value="selectedProfileId"
-              :options="profileOptions"
-              :sheet="compact"
-              size="sm"
-              :label="tr('目标配置')"
-              :title="targetProfile?.name"
-              class="ov-profile-select"
-              data-testid="override-target-profile"
-              @update:model-value="(val) => { selectedProfileId = String(val) }"
-            />
-          </div>
-          <div v-else class="muted small grow">
-            {{ tr('纯自建节点模式暂不应用订阅覆写库条目（仅应用全局可视化分流规则）') }}
-          </div>
-          <div class="ov-toolbar-actions">
-            <button
-              v-if="targetProfile"
-              type="button"
-              class="btn ghost sm"
-              :class="{ active: fullPreviewOpen }"
-              :aria-label="tr('全链路预览')"
-              :title="tr('全链路预览')"
-              :aria-expanded="fullPreviewOpen"
-              data-testid="open-full-pipeline-preview"
-              @click="fullPreviewOpen ? closeFullPipelinePreview() : openFullPipelinePreview()"
-            >
-              {{ tr('预览') }}
-            </button>
-            <button type="button" class="btn sm" data-testid="add-local-override" @click="startCreate">
-              {{ tr('添加覆写') }}
-            </button>
-          </div>
-        </div>
+        <TabActions :inline="!embedded">
+          <button
+            v-if="targetProfile"
+            type="button"
+            class="btn ghost sm"
+            :class="{ active: fullPreviewOpen }"
+            :aria-label="tr('全链路预览')"
+            :title="tr('全链路预览')"
+            :aria-expanded="fullPreviewOpen"
+            data-testid="open-full-pipeline-preview"
+            @click="fullPreviewOpen ? closeFullPipelinePreview() : openFullPipelinePreview()"
+          >
+            <Icon v-if="compact" name="eye" :size="18" />
+            <template v-else>{{ tr('预览') }}</template>
+          </button>
+          <button type="button" class="btn ghost sm" :aria-label="tr('添加覆写')" data-testid="add-local-override" @click="startCreate">
+            <Icon v-if="compact" name="plus" :size="18" />
+            <template v-else>{{ tr('添加') }}</template>
+          </button>
+        </TabActions>
+        <GroupedList v-if="profiles.length > 0">
+          <ListRow :title="tr('目标配置')">
+            <template #actions>
+              <SelectField
+                :model-value="selectedProfileId"
+                :options="profileOptions"
+                :sheet="compact"
+                size="sm"
+                :label="tr('目标配置')"
+                :title="targetProfile?.name"
+                class="ov-profile-select"
+                data-testid="override-target-profile"
+                @update:model-value="(val) => { selectedProfileId = String(val) }"
+              />
+            </template>
+          </ListRow>
+        </GroupedList>
+        <p v-else class="muted small">
+          {{ tr('纯自建节点模式暂不应用订阅覆写库条目（仅应用全局可视化分流规则）') }}
+        </p>
 
         <div
           v-if="customProfileActive"
@@ -1511,13 +1482,13 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
     </template>
   </PanelShell>
 
-  <Modal :open="discardOpen" :title="tr('放弃未保存的修改？')" @close="cancelDiscard">
-    <p>{{ tr('关闭后，这次对覆写条目的编辑不会保存。') }}</p>
-    <template #footer>
-      <button type="button" class="btn ghost" @click="cancelDiscard">{{ tr('继续编辑') }}</button>
-      <button type="button" class="btn danger" data-testid="discard-override-item" @click="confirmDiscard">{{ tr('放弃修改') }}</button>
-    </template>
-  </Modal>
+  <UnsavedDialog
+    :open="askingDiscard"
+    :message="tr('关闭后，这次对覆写条目的编辑不会保存。')"
+    discard-test-id="discard-override-item"
+    @keep="keepEditing"
+    @discard="discardDraft"
+  />
 
   <Modal :open="Boolean(deleting)" :title="tr('删除覆写条目')" @close="deleting = null">
     <p v-if="deleting">
@@ -1591,6 +1562,20 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   max-height: min(46vh, 420px);
 }
 
+/* On the page the lists are white groups; in the dialog they lie flat on it. */
+.ov-workspace :is(.ov-list, .ov-bound-list, .ov-empty, .ov-preview-panel) {
+  border-radius: var(--radius-card);
+  background: var(--card-bg);
+}
+
+.ov-workspace :is(.ov-card, .ov-bound-row) {
+  padding-inline: var(--row-pad-x);
+}
+
+.ov-workspace .ov-preview-panel {
+  padding: 12px var(--row-pad-x) 14px;
+}
+
 .ov-lib {
   display: flex;
   flex-direction: column;
@@ -1598,54 +1583,25 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   min-width: 0;
 }
 
-.ov-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
+.ov-lib :deep(.ov-profile-select) {
+  width: min(280px, 56vw);
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  text-align: right;
 }
 
-.ov-profile-picker {
-  display: flex;
-  flex: 1 1 320px;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
+:global(.compact .ov-lib .ov-profile-select) {
+  width: auto;
+  max-width: 56vw;
 }
 
-.ov-profile-picker :deep(.ov-profile-select) {
-  flex: 1 1 216px;
-  min-width: 0;
-  width: 100%;
-  max-width: 100%;
-}
-
-.ov-profile-picker :deep(.select-trigger-hint) {
-  max-width: 36%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ov-toolbar-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
+.ov-lib :deep(.ov-profile-select .select-trigger-hint) {
+  display: none;
 }
 
 .ov-link[aria-pressed="true"] {
   color: var(--accent-ink);
-}
-
-@media (max-width: 399px) {
-  .ov-toolbar-actions {
-    width: 100%;
-  }
-
-  .ov-toolbar-actions .btn.sm {
-    flex: 1;
-    padding-inline: 6px;
-  }
 }
 
 .ov-back {
@@ -1840,6 +1796,10 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+:global(.compact .ov-switch-item) {
+  min-height: var(--touch-min);
 }
 
 .ov-switch-item p {

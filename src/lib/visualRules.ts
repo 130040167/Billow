@@ -447,6 +447,32 @@ function parseStandardRuleLineTokens(raw: string): {
 }
 
 /**
+ * A new rule for something that was just matched or connected, shared by the rule matcher
+ * and the connection details. The host wins over the address, the address over the process.
+ * `policy` is the one in effect now; the rule proposes the other way: direct traffic goes
+ * to the main group, proxied traffic goes direct.
+ */
+export function buildRulePrefill(
+  input: { host?: string | null; ip?: string | null; process?: string | null; policy?: string | null },
+  primaryGroup: string | null,
+): { rule_type: VisualRuleType; value: string; policy: string; no_resolve: boolean } {
+  const current = input.policy?.trim().toUpperCase() ?? ''
+  const blocked = current.startsWith('REJECT')
+  const policy = current && current !== 'DIRECT' && !blocked ? 'DIRECT' : (primaryGroup ?? 'DIRECT')
+  const host = input.host?.trim()
+  if (host) return { rule_type: 'DOMAIN-SUFFIX', value: host, policy, no_resolve: false }
+  const ip = input.ip?.trim()
+  if (ip) {
+    const v6 = ip.includes(':')
+    const value = ip.includes('/') ? ip : `${ip}/${v6 ? 128 : 32}`
+    return { rule_type: v6 ? 'IP-CIDR6' : 'IP-CIDR', value, policy, no_resolve: true }
+  }
+  const process = input.process?.trim()
+  if (process) return { rule_type: 'PROCESS-NAME', value: process, policy, no_resolve: false }
+  return { rule_type: 'DOMAIN-SUFFIX', value: '', policy, no_resolve: false }
+}
+
+/**
  * Inspects a user's single-rule value input and proposes clean normalization or
  * a better-fitting rule type when URLs, bare IPs, CIDRs, ASNs, wildcards, or
  * standard rule lines are entered.

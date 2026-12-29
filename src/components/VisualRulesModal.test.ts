@@ -524,11 +524,10 @@ describe('VisualRulesModal redesign (R4)', () => {
     expect(document.querySelectorAll('.modal .btn.primary')).toHaveLength(1)
   })
 
-  it('supports embedded full-page workspace mode with leave guard and dirty check before jumping to Resources (R4)', async () => {
+  it('supports embedded full-page workspace mode with a leave guard (R4)', async () => {
     const backend = createDemoBackend()
     const store = createStore(backend)
     await store.start()
-    const goSpy = vi.spyOn(store, 'go')
     const wrapper = mount(VisualRulesModal, {
       attachTo: document.body,
       props: {
@@ -573,18 +572,71 @@ describe('VisualRulesModal redesign (R4)', () => {
     expect(document.querySelector('[data-testid="visual-rules-workspace"]')).not.toBeNull()
     expect(vm.isDirty).toBe(false)
 
-    // Dirty jump to Resources via linked rule-sets button asks confirmation first
+    // Discarding drops the draft and goes on to where the user was heading
     await click('[data-testid="visual-rules-add-toggle"]')
     await setInput('[data-testid="visual-rule-value"]', 'unsaved.example')
-    await click('[data-testid="visual-rule-add"]')
     expect(vm.isDirty).toBe(true)
-
-    await more('visual-rules-manage-providers')
-    expect(goSpy).not.toHaveBeenCalled()
-    expect(document.querySelector('[data-testid="discard-visual-rules"]')).not.toBeNull()
+    expect(vm.requestLeave(proceed)).toBe(false)
+    await flushPromises()
     await click('[data-testid="discard-visual-rules"]')
-    expect(goSpy).toHaveBeenCalledWith('resources')
+    expect(proceed).toHaveBeenCalledTimes(1)
     expect(vm.isDirty).toBe(false)
+  })
+
+  it('asks before a page change or a tray jump drops unsaved rules, and lets a jump made while saving wait for the result', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    await store.start()
+    store.go('rules')
+    const wrapper = mount(VisualRulesModal, {
+      attachTo: document.body,
+      props: { open: true, embedded: true, profileId: 'p1' },
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+    const draft = async (value: string) => {
+      await click('[data-testid="visual-rules-add-toggle"]')
+      await setInput('[data-testid="visual-rule-value"]', value)
+      await click('[data-testid="visual-rule-add"]')
+    }
+
+    await draft('kept.example')
+    store.go('proxies')
+    await flushPromises()
+    expect(store.page.value).toBe('rules')
+    await click('[data-testid="keep-editing"]')
+    expect(store.page.value).toBe('rules')
+
+    const save = backend.saveVisualRules.bind(backend)
+    let release!: () => void
+    vi.spyOn(backend, 'saveVisualRules').mockImplementationOnce(async (rules) => {
+      await new Promise<void>((resolve) => { release = resolve })
+      return save(rules)
+    })
+    await click('[data-testid="visual-rules-save"]')
+    store.go('proxies')
+    await flushPromises()
+    expect(store.page.value).toBe('rules')
+    release()
+    await vi.waitFor(() => expect(store.page.value).toBe('proxies'))
+    expect(store.visualRules.value.rules.some((rule) => rule.value === 'kept.example')).toBe(true)
+    expect(document.querySelector('[data-testid="discard-visual-rules"]')).toBeNull()
+
+    // A failed save still has something to lose, so the same jump asks.
+    store.go('rules')
+    await flushPromises()
+    await draft('failed.example')
+    vi.spyOn(backend, 'saveVisualRules').mockRejectedValueOnce(new Error('磁盘已满'))
+    await click('[data-testid="visual-rules-save"]')
+    store.go('proxies')
+    await vi.waitFor(() => expect(document.querySelector('[data-testid="discard-visual-rules"]')).not.toBeNull())
+    expect(store.page.value).toBe('rules')
+    await click('[data-testid="discard-visual-rules"]')
+    await vi.waitFor(() => expect(store.page.value).toBe('proxies'))
   })
 
   it('scopes embedded PanelShell footer styles with :deep() and clears mobile dock and soft keyboard (R4)', async () => {

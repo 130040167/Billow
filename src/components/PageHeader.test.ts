@@ -52,6 +52,13 @@ describe('PageHeader', () => {
     expect(tabs()[2]!.find('.page-header-tab-alert').exists()).toBe(false)
   })
 
+  it('names the tab buttons by id unless a tab brings its own test id', () => {
+    const wrapper = mount(PageHeader, {
+      props: { title: '规则', tab: 'running', tabs: [{ id: 'running', label: '生效规则', testId: 'rules-tab-running' }, { id: 'sets', label: '规则集' }] },
+    })
+    expect(wrapper.findAll('[role="tab"]').map((item) => item.attributes('data-testid'))).toEqual(['rules-tab-running', 'page-tab-sets'])
+  })
+
   it('switches with a click, the arrow keys, Home and End', async () => {
     const { tab, tabs, focused } = mountPage('connections')
     await tabs()[1]!.trigger('click')

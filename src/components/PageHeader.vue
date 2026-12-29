@@ -6,6 +6,8 @@ export interface PageTab {
   count?: string | number
   /** Something in this tab needs attention: shows a dot, the text is read out and shown on hover. */
   alert?: string
+  /** Test id of the tab button; `page-tab-<id>` when absent. */
+  testId?: string
 }
 </script>
 
@@ -96,7 +98,7 @@ function clearSearch() {
           :tabindex="item.id === focusableId ? 0 : -1"
           :title="item.alert"
           :data-tab="item.id"
-          :data-testid="`page-tab-${item.id}`"
+          :data-testid="item.testId ?? `page-tab-${item.id}`"
           @click="select(item.id)"
           @keydown="onTabKeydown($event, index)"
         >

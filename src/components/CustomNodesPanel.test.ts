@@ -12,10 +12,8 @@ import AppsView from '../views/AppsView.vue'
 import ConnectionsView from '../views/ConnectionsView.vue'
 import ProfilesView from '../views/ProfilesView.vue'
 import ProxiesView from '../views/ProxiesView.vue'
-import ResourcesView from '../views/ResourcesView.vue'
 import RulesView from '../views/RulesView.vue'
 import AddProfileDialog from './AddProfileDialog.vue'
-import CustomNodesPanel from './CustomNodesPanel.vue'
 import ConfigViewer from './ConfigViewer.vue'
 import YamlEditor from './YamlEditor.vue'
 
@@ -115,18 +113,20 @@ it('windows custom cards and keeps the original node identity after scrolling an
   const main = document.createElement('main')
   main.className = 'main'
   document.body.appendChild(main)
-  const view = mount(CustomNodesPanel, { attachTo: main, global: { provide: { [STORE]: store } } })
+  store.tabs.profiles = 'nodes'
+  const view = mount(ProfilesView, { attachTo: main, global: { provide: { [STORE]: store } } })
   cleanups.push(() => { view.unmount(); store.stop() })
   await flushPromises()
   expect(view.findAll('[data-custom-node]').length).toBeLessThan(40)
-  main.scrollTop = 139500
+  main.scrollTop = 59500
   main.dispatchEvent(new Event('scroll'))
   await flushPromises()
   expect(view.find('[data-custom-node="999"]').exists()).toBe(true)
   await view.get('[data-testid="custom-node-search"]').setValue('Node 121')
   expect(view.findAll('[data-custom-node]')).toHaveLength(1)
   await view.get('.custom-route-trigger').trigger('click')
-  expect(view.emitted('openEdit')?.[0]?.[0]).toEqual(nodes[121])
+  expect(find('[role="dialog"]').textContent).toContain('编辑')
+  expect(find('[role="dialog"]').querySelector<HTMLInputElement>('input[type="text"]')?.value).toBe('Node 121')
 })
 
 describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
@@ -539,8 +539,8 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(find('[data-testid="custom-nodes-sort"]').getAttribute('aria-checked')).toBe('false')
     await click('[data-testid="custom-view-trigger"]')
     expect(find('[data-page-search]').getAttribute('aria-label')).toContain('地址')
-    expect(find('.page-head [data-testid="test-all-custom-nodes"]')).toBeTruthy()
-    expect(find('.page-head [data-testid="open-custom-import"]')).toBeTruthy()
+    expect(find('.page-header [data-testid="test-all-custom-nodes"]')).toBeTruthy()
+    expect(find('.page-header [data-testid="open-custom-import"]')).toBeTruthy()
     const node = store.customNodes.value.nodes[0]!
     await click(`[data-testid="quick-chain-toggle-${node.id}"]`)
     await waitDemo()
@@ -578,7 +578,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await finishDemo(store.importCustomNodes('socks5://3.4.5.6:1080#SG-Direct', { kind: 'direct' }))
 
     // Filter chips work for many nodes
-    expect(find('[data-testid="custom-filter-bar"]')).toBeTruthy()
+    expect(find('[data-testid="custom-node-search"]')).toBeTruthy()
     await chooseNodeView('custom-filter-direct')
     expect(document.querySelectorAll('[data-custom-node]')).toHaveLength(1)
     await chooseNodeView('custom-filter-chain')
@@ -957,7 +957,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(sortedIds).toEqual([nodeB!.id, nodeA!.id])
 
     // Filter bar no longer repeats the batch toggle; batch mode is entered via header overflow menu
-    expect(document.querySelector('[data-testid="custom-filter-bar"] [data-testid="custom-batch-toggle"]')).toBeNull()
+    expect(document.querySelector('.page-header [data-testid="custom-batch-toggle"]')).toBeNull()
     await openCustomNodesMoreItem('custom-batch-toggle')
     await click('[data-testid="custom-batch-select-all"]')
     await click('[data-testid="custom-batch-disable"]')
@@ -1028,10 +1028,11 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await finishDemo(store.start())
     await Promise.all([store.connect(), waitDemo(700)])
 
+    store.tabs.rules = 'sets'
     const Harness = defineComponent({
       setup() {
         provide(STORE, store)
-        return () => h(ResourcesView)
+        return () => h(RulesView)
       },
     })
     const wrapper = mount(Harness, { attachTo: document.body })
@@ -1039,6 +1040,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
       wrapper.unmount()
       store.stop()
     })
+    await vi.dynamicImportSettled()
     await waitDemo(200)
 
     // Searching "geo" must NOT show false provider-no-match banner
@@ -1049,7 +1051,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
 
     // GEO modal surfaces download error in-place with retry button
     vi.spyOn(backend, 'upgradeGeo').mockRejectedValueOnce(new Error('geo download timeout'))
-    await click('[data-testid="open-geo-settings"]')
+    await click('[data-testid="open-geo-settings"] .list-row-hit')
     await click('[data-testid="upgrade-geo-geoip"]')
     await waitDemo(100)
     expect(find('[data-testid="geo-modal-error"]').textContent).toContain('失败')
@@ -1067,23 +1069,14 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
       if (kind === 'rule' && name === 'Google') await slowPromise
       return origAction(kind, name, action)
     })
-    const googleUpdateBtn = find<HTMLButtonElement>('[data-provider="Google"] .provider-actions button')
-    const siblingUpdateBtn = find<HTMLButtonElement>('[data-provider="Apple"] .provider-actions button')
+    const googleUpdateBtn = find<HTMLButtonElement>('[data-provider="Google"] [data-testid="update-provider"]')
+    const siblingUpdateBtn = find<HTMLButtonElement>('[data-provider="Apple"] [data-testid="update-provider"]')
     googleUpdateBtn.click()
     await flushPromises()
     expect(googleUpdateBtn.disabled).toBe(true)
     expect(siblingUpdateBtn.disabled).toBe(false)
     releaseSlow()
     await waitDemo(200)
-
-    // Proxy provider detail includes Update button
-    const firstProxy = store.snapshot.value.profiles.length ? document.querySelector<HTMLButtonElement>('[data-section="proxy"] .provider-open') : null
-    if (firstProxy) {
-      firstProxy.click()
-      await waitDemo(150)
-      expect(document.querySelector('[data-testid="detail-update-proxy"]')).not.toBeNull()
-      await click('.modal-head .icon-btn[aria-label="关闭"]')
-    }
 
     // 0-rule rule-set renders EmptyState instead of blank space
     vi.spyOn(backend, 'providerDetail').mockResolvedValueOnce({
@@ -1095,7 +1088,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
       proxies: [],
       rules: [],
     })
-    await click('[data-testid="open-provider-Google"]')
+    await click('[data-testid="open-provider-Google"] .list-row-hit')
     await waitDemo(100)
     expect(document.querySelector('[data-testid="detail-rules-empty"]')).not.toBeNull()
     await click('.modal-head .icon-btn[aria-label="关闭"]')
@@ -1111,7 +1104,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
       proxies: [],
       rules: bigRules,
     })
-    await click('[data-testid="open-provider-Google"]')
+    await click('[data-testid="open-provider-Google"] .list-row-hit')
     await waitDemo(100)
     expect(document.querySelector('[data-testid="detail-show-more"]')).toBeNull()
     const renderedDetailRows = document.querySelectorAll('[data-testid="detail-rules-list"] .detail-rule-row')
@@ -1187,7 +1180,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await click('[data-testid="page-toolbar-more"]')
 
     // Filter survives background profile updated_ms refresh
-    await setInput('.rule-toolbar input[type="search"]', 'google')
+    await setInput('[data-testid="rule-toolbar"] [data-page-search]', 'google')
     await flushPromises()
     const active = store.snapshot.value.profiles.find((p) => p.current)!
     store.snapshot.value = {
@@ -1197,7 +1190,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
       ),
     }
     await waitDemo(120)
-    expect(find<HTMLInputElement>('.rule-toolbar input[type="search"]').value).toBe('google')
+    expect(find<HTMLInputElement>('[data-testid="rule-toolbar"] [data-page-search]').value).toBe('google')
 
     // Matcher DNS query button prefills domain via store.openDnsQuery
     const dnsSpy = vi.spyOn(store, 'openDnsQuery')
@@ -1477,18 +1470,21 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     const { store } = await setupProfiles()
     expect(store.snapshot.value.profiles.map((p) => p.id)).toEqual(['p1', 'p2', 'p3'])
 
-    // Reorder buttons are tucked inside the card overflow menu instead of cluttering the header
+    // The active profile stays on top; the others move with buttons tucked inside their menu.
+    expect(document.querySelector('[data-testid="move-profile-down-p2"]')).toBeNull()
+    await click('[data-menu-trigger="p1"]')
     expect(document.querySelector('[data-testid="move-profile-down-p1"]')).toBeNull()
     await click('[data-menu-trigger="p1"]')
-    await click('[data-testid="move-profile-down-p1"]')
+    await click('[data-menu-trigger="p2"]')
+    await click('[data-testid="move-profile-down-p2"]')
     await waitDemo()
-    expect(store.snapshot.value.profiles.map((p) => p.id)).toEqual(['p2', 'p1', 'p3'])
+    expect(store.snapshot.value.profiles.map((p) => p.id)).toEqual(['p1', 'p3', 'p2'])
     const cardsAfterMove = [...document.querySelectorAll<HTMLElement>('[data-profile]')].map((el) => el.dataset.profile)
-    expect(cardsAfterMove).toEqual(['p2', 'p1', 'p3'])
+    expect(cardsAfterMove).toEqual(['p1', 'p3', 'p2'])
 
     // Internal reorder drag on ProfilesView must NOT trigger file-drop banner
     const pageEl = find('.page.profiles')
-    const p1Card = find('[data-profile="p1"]')
+    const p2Card = find('[data-profile="p2"]')
     const dataStore: Record<string, string> = {}
     const dt = {
       types: ['application/x-billow-reorder'],
@@ -1499,18 +1495,17 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     }
     const dragStart = new Event('dragstart', { bubbles: true })
     Object.defineProperty(dragStart, 'dataTransfer', { value: dt })
-    p1Card.dispatchEvent(dragStart)
+    p2Card.dispatchEvent(dragStart)
     const dragOver = new Event('dragover', { bubbles: true, cancelable: true })
     Object.defineProperty(dragOver, 'dataTransfer', { value: dt })
     pageEl.dispatchEvent(dragOver)
     await flushPromises()
     expect(document.querySelector('.drop-banner')).toBeNull()
 
-    // Drop p1 onto p2 restores [p1, p2, p3]
-    const p2Card = find('[data-profile="p2"]')
+    // Drop p2 onto p3 restores [p1, p2, p3]
     const dropEvt = new Event('drop', { bubbles: true, cancelable: true })
     Object.defineProperty(dropEvt, 'dataTransfer', { value: dt })
-    p2Card.dispatchEvent(dropEvt)
+    find('[data-profile="p3"]').dispatchEvent(dropEvt)
     await waitDemo()
     expect(store.snapshot.value.profiles.map((p) => p.id)).toEqual(['p1', 'p2', 'p3'])
 
@@ -1876,7 +1871,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     const { store } = await setupProfiles()
 
     // The header promotes update-all alongside ··· and 添加; overrides live in 覆写 tab, snapshots in ··· (R4).
-    const headActions = find('.page-head .head-actions')
+    const headActions = find('.page-header-actions')
     expect(Array.from(headActions.querySelectorAll('button')).map((el) => el.dataset.testid)).toEqual(['update-all-profiles', 'profiles-more-trigger', 'add-profile'])
     expect(document.querySelector('form.quick-import')).toBeNull()
     expect(document.querySelector('[data-testid="profiles-tab-overrides"]')).not.toBeNull()
@@ -1924,7 +1919,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
       { id: '', enabled: true, rule: { kind: 'domain', pattern: 'ai.example' }, target: { kind: 'custom_node', id: node.id } },
     ]))
 
-    const customHero = find('.custom-hero-actions')
+    const customHero = find('.page-header-actions')
     expect(customHero.querySelector('[data-testid="test-all-custom-nodes"]')).not.toBeNull()
     expect(customHero.querySelector('[data-testid="open-custom-import"]')).not.toBeNull()
     expect(customHero.querySelector('[data-testid="custom-nodes-more"]')).not.toBeNull()
@@ -2078,8 +2073,10 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
   it('T3-A2: supports image-only clipboard QR paste on ProfilesView without blocking text paste or modals, and prevents card menu clipping in CustomNodesPanel', async () => {
     // 1. Verify CustomNodesPanel card menu CSS avoids overflow: hidden clipping and disabled opacity dimming
     const panelSource = readFileSync(resolve(process.cwd(), 'src/components/CustomNodesPanel.vue'), 'utf8')
-    expect(panelSource).toMatch(/\.custom-node-card:has\(\.menu\)[\s\S]*overflow:\s*visible/)
-    expect(panelSource).toMatch(/\.custom-node-card\.disabled:has\(\.menu\)[\s\S]*opacity:\s*1/)
+    expect(panelSource).toMatch(/\.custom-node-card:has\(\.menu\)[^}]*z-index:/)
+    const rowCss = readFileSync(resolve(process.cwd(), 'src/styles/views/profiles.css'), 'utf8')
+    expect(rowCss).not.toMatch(/\.custom-node-(grid|card)[^{}]*\{[^}]*overflow:\s*hidden/)
+    expect(rowCss).not.toMatch(/\.custom-node-card\.disabled\s*\{[^}]*opacity/)
 
     const { store } = await setupProfiles()
 
@@ -2180,8 +2177,8 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect([...find(`[data-custom-node="${node.id}"]`).querySelectorAll('button')].map((el) => el.dataset.testid)).toEqual([
       `toggle-custom-node-${node.id}`, `custom-node-more-${node.id}`,
     ])
-    expect([...document.querySelectorAll<HTMLElement>('.page-head .head-actions button')].map((el) => el.dataset.testid)).toEqual([
-      'custom-nodes-more', 'open-custom-import',
+    expect([...document.querySelectorAll<HTMLElement>('.page-header-actions button')].map((el) => el.dataset.testid)).toEqual([
+      'custom-view-trigger', 'custom-nodes-more', 'open-custom-import',
     ])
 
     const test = vi.spyOn(store, 'testCustomNode').mockResolvedValue(undefined as never)
@@ -2203,15 +2200,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(store.customNodes.value.overlay_enabled).toBe(true)
   })
 
-  it('T3: resolves compact .custom-hero-actions layout conflict and separates custom node title from secondary meta row', async () => {
-    const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/profiles.css'), 'utf8')
-    const panelSource = readFileSync(resolve(process.cwd(), 'src/components/CustomNodesPanel.vue'), 'utf8')
-
-    // Stale 4-column grid conflict is removed in favor of unified flex-wrap layout across stylesheet and SFC.
-    expect(sharedCss).not.toMatch(/grid-template-columns:\s*1fr 1fr 1fr auto/)
-    expect(sharedCss).toMatch(/\.compact\s+\.custom-hero-actions\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;/)
-    expect(panelSource).toMatch(/\.custom-node-title-wrap\s*\{[^}]*flex-wrap:\s*nowrap;/)
-
+  it('T3: separates custom node title from secondary meta row', async () => {
     const { store } = await setupProfiles()
     await finishDemo(store.importCustomNodes('vless://11111111-1111-1111-1111-111111111111@node.example.com:443?security=tls#Very-Long-Custom-Landing-Node', { kind: 'direct' }))
     const node = store.customNodes.value.nodes[0]!

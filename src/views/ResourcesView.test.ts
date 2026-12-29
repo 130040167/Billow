@@ -2,12 +2,11 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDemoBackend } from '../lib/demo'
 import { geoKeys, geoUrlError, type GeoUpdate } from '../lib/geo'
-import { createStore, STORE } from '../lib/store'
+import { createStore, STORE, type Store } from '../lib/store'
 import { defaultGeoUrls } from '../lib/types'
 import LogsView from './LogsView.vue'
-import ResourcesView from './ResourcesView.vue'
+import ProfilesView from './ProfilesView.vue'
 import RulesView from './RulesView.vue'
-import VisualRulesModal from '../components/VisualRulesModal.vue'
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
@@ -23,15 +22,29 @@ async function settle(ms = 0) {
   await flushPromises()
 }
 
-async function setup() {
-  vi.useFakeTimers()
-  const backend = createDemoBackend()
-  const store = createStore(backend)
-  const wrapper = mount(ResourcesView, { attachTo: document.body, global: { provide: { [STORE]: store } } })
+/** Rule sets with GEO are a tab of 规则, proxy sets a tab of 配置. */
+async function mountSets(store: Store, scope: 'rule' | 'proxy', compact = false) {
+  if (scope === 'rule') store.setTab('rules', 'sets')
+  else store.setTab('profiles', 'providers')
+  const wrapper = mount(scope === 'rule' ? RulesView : ProfilesView, {
+    props: { compact },
+    attachTo: document.body,
+    global: { provide: { [STORE]: store } },
+  })
   cleanups.push(() => {
     wrapper.unmount()
     store.stop()
   })
+  await vi.dynamicImportSettled()
+  await flushPromises()
+  return wrapper
+}
+
+async function setup() {
+  vi.useFakeTimers()
+  const backend = createDemoBackend()
+  const store = createStore(backend)
+  await mountSets(store, 'rule')
   store.start()
   await settle(300)
   return { backend, store }
@@ -51,7 +64,7 @@ async function edit(key: string, url: string) {
 }
 
 async function openEditor() {
-  button('open-geo-settings').click()
+  button('open-geo-settings').querySelector('button')!.click()
   await settle()
   const toggle = document.querySelector<HTMLButtonElement>('.geo-disclosure')!
   if (toggle.getAttribute('aria-expanded') === 'false') toggle.click()
@@ -239,52 +252,44 @@ async function chooseMenu(wrapper: VueWrapper, trigger: string, item: string) {
 }
 
 describe('ResourcesView R6 & R9 workflows', () => {
-  async function setupConnected(compact = false) {
+  async function setupConnected(scope: 'rule' | 'proxy') {
     const backend = createDemoBackend()
     const store = createStore(backend)
     store.start()
     await flushPromises()
     await store.connect()
     await flushPromises()
-    const wrapper = mount(ResourcesView, {
-      props: { compact },
-      attachTo: document.body,
-      global: { provide: { [STORE]: store } },
-    })
-    cleanups.push(() => {
-      wrapper.unmount()
-      store.stop()
-    })
+    const wrapper = await mountSets(store, scope)
     await vi.waitFor(() => {
-      expect(wrapper.find('[data-section="proxy"] [data-testid^="open-provider-"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid^="open-provider-"]').exists()).toBe(true)
     })
     return { backend, store, wrapper }
   }
 
   it('uses standard SettingsSection and SettingsRow inside the GEO settings modal (R1, R6)', async () => {
-    const { wrapper } = await setupConnected()
-    await wrapper.get('[data-testid="open-geo-settings"]').trigger('click')
+    const { wrapper } = await setupConnected('rule')
+    await wrapper.get('[data-testid="open-geo-settings"] .list-row-hit').trigger('click')
     await flushPromises()
     const modal = document.querySelector('[data-testid="geo-settings"]')!
     expect(modal.querySelectorAll('.sgroup').length).toBeGreaterThanOrEqual(3)
     expect(modal.querySelectorAll('.srow').length).toBeGreaterThanOrEqual(4)
   })
 
-  it('updates proxy providers, rule providers, and GEO from top-bar Update All without reloading GEO mid-provider, and retries failures (R6)', async () => {
-    const { backend, wrapper } = await setupConnected()
+  it('starts GEO after the sets of both pages when 全部更新 runs on both at once, and retries failures (R5, R6)', async () => {
+    const { backend, store, wrapper } = await setupConnected('rule')
     const providerAction = vi.spyOn(backend, 'providerAction')
     const upgradeGeo = vi.spyOn(backend, 'upgradeGeo')
 
     let activeProviders = 0
     let geoStartedDuringProvider = false
-    // Inject one failure on first proxy provider update to verify aggregated retry banner
-    let firstProxyFailed = false
+    // Inject one failure on the first rule set to verify the retry banner
+    let firstFailed = false
     providerAction.mockImplementation(async (kind, _name, action) => {
       activeProviders += 1
       try {
-        await Promise.resolve()
-        if (kind === 'proxy' && action === 'update' && !firstProxyFailed) {
-          firstProxyFailed = true
+        await new Promise((resolve) => setTimeout(resolve, kind === 'proxy' ? 60 : 5))
+        if (kind === 'rule' && action === 'update' && !firstFailed) {
+          firstFailed = true
           throw new Error('upstream timeout')
         }
       } finally {
@@ -305,6 +310,8 @@ describe('ResourcesView R6 & R9 workflows', () => {
       }
     })
 
+    const proxies = await mountSets(store, 'proxy')
+    await proxies.get('[data-testid="update-all-resources"]').trigger('click')
     await wrapper.get('[data-testid="update-all-resources"]').trigger('click')
     await vi.waitFor(() => {
       expect(wrapper.find('[data-testid="update-all-report"]').exists()).toBe(true)
@@ -320,10 +327,44 @@ describe('ResourcesView R6 & R9 workflows', () => {
     })
   })
 
+  it('opens a set asked for before the page has loaded, again when its list is already known, and only once', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    store.start()
+    await flushPromises()
+    await store.connect()
+    await flushPromises()
+    const detail = () => document.querySelector('[data-testid="provider-detail"]')
+    // The jump from a connection sets the request first; page, tab and list arrive later.
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    const providers = backend.providers.bind(backend)
+    vi.spyOn(backend, 'providers').mockImplementation(async () => {
+      await held
+      return providers()
+    })
+    store.openProvider('rule', 'telegram')
+    const first = await mountSets(store, 'rule')
+    expect(detail()).toBeNull()
+    release()
+    await vi.waitFor(() => expect(detail()).not.toBeNull())
+    expect(store.focusProvider.value).toBeNull()
+    first.unmount()
+    expect(detail()).toBeNull()
+
+    // Coming back without a request leaves it closed; a new one opens from the known list.
+    const second = await mountSets(store, 'rule')
+    expect(detail()).toBeNull()
+    second.unmount()
+    store.openProvider('rule', 'telegram')
+    await mountSets(store, 'rule')
+    await vi.waitFor(() => expect(detail()).not.toBeNull())
+  })
+
   it('supports single-node delay testing and node inspection inside proxy provider detail modal (R6)', async () => {
-    const { store, wrapper } = await setupConnected()
+    const { store, wrapper } = await setupConnected('proxy')
     const testNode = vi.spyOn(store, 'testNode')
-    const proxyOpenBtn = wrapper.find('[data-section="proxy"] [data-testid^="open-provider-"]')
+    const proxyOpenBtn = wrapper.find('[data-testid^="open-provider-"] .list-row-hit')
     expect(proxyOpenBtn.exists()).toBe(true)
     await proxyOpenBtn.trigger('click')
     await vi.waitFor(() => {
@@ -341,7 +382,7 @@ describe('ResourcesView R6 & R9 workflows', () => {
   })
 
   it('manages custom visual rule/proxy providers with validation and one-click curated rule packs (R9)', async () => {
-    const { store, wrapper } = await setupConnected()
+    const { store, wrapper } = await setupConnected('rule')
 
     // 1. Add custom rule provider: reject invalid URL inline without crashing, then save valid provider
     await chooseMenu(wrapper, 'add-resource', 'add-visual-rule-provider')
@@ -370,27 +411,14 @@ describe('ResourcesView R6 & R9 workflows', () => {
       expect(store.snapshot.value.visual_providers.rule_providers[0]?.enabled).toBe(false)
     })
     await wrapper.get('[data-testid="delete-visual-rule-provider"]').trigger('click')
+    await flushPromises()
+    expect(store.snapshot.value.visual_providers.rule_providers).toHaveLength(1)
+    document.querySelector<HTMLButtonElement>('[data-testid="confirm-remove-provider"]')!.click()
     await vi.waitFor(() => {
       expect(store.snapshot.value.visual_providers.rule_providers).toHaveLength(0)
     })
 
-    // 2. Add & remove custom proxy provider (reject reserved name default)
-    await chooseMenu(wrapper, 'add-resource', 'add-visual-proxy-provider')
-    await flushPromises()
-    setField('vpp-name', 'default')
-    setField('vpp-url', 'https://example.com/sub.yaml')
-    document.querySelector<HTMLButtonElement>('[data-testid="vpp-save"]')!.click()
-    await flushPromises()
-    expect(document.querySelector('[data-testid="visual-provider-form-error"]')?.textContent).toContain('default')
-
-    setField('vpp-name', 'backup-pool')
-    document.querySelector<HTMLButtonElement>('[data-testid="vpp-save"]')!.click()
-    await vi.waitFor(() => {
-      expect(store.snapshot.value.visual_providers.proxy_providers.some((p) => p.name === 'backup-pool')).toBe(true)
-    })
-    expect(wrapper.findAll('[data-testid="visual-proxy-provider-row"]')).toHaveLength(1)
-
-    // 3. One-click curated rule packs: open, inspect upstream metadata, apply AI pack, then remove
+    // 2. One-click curated rule packs: open, inspect upstream metadata, apply AI pack, then remove
     await chooseMenu(wrapper, 'add-resource', 'open-curated-packs')
     await vi.waitFor(() => {
       expect(document.querySelector('[data-testid="curated-pack-row-ai"]')).not.toBeNull()
@@ -409,12 +437,35 @@ describe('ResourcesView R6 & R9 workflows', () => {
     })
   })
 
+  it('refuses a reserved proxy set name and saves the corrected one', async () => {
+    const { store, wrapper } = await setupConnected('proxy')
+    const setField = (testId: string, val: string) => {
+      const el = document.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`)!
+      el.value = val
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    await wrapper.get('[data-testid="add-visual-proxy-provider"]').trigger('click')
+    await flushPromises()
+    setField('vpp-name', 'default')
+    setField('vpp-url', 'https://example.com/sub.yaml')
+    document.querySelector<HTMLButtonElement>('[data-testid="vpp-save"]')!.click()
+    await flushPromises()
+    expect(document.querySelector('[data-testid="visual-provider-form-error"]')?.textContent).toContain('default')
+
+    setField('vpp-name', 'backup-pool')
+    document.querySelector<HTMLButtonElement>('[data-testid="vpp-save"]')!.click()
+    await vi.waitFor(() => {
+      expect(store.snapshot.value.visual_providers.proxy_providers.some((p) => p.name === 'backup-pool')).toBe(true)
+    })
+    expect(wrapper.findAll('[data-testid="visual-proxy-provider-row"]')).toHaveLength(1)
+  })
+
   it('includes custom visual providers in search count and failed filter without false empty state, and clears hidden health-check URL when disabled (R6, R9)', async () => {
-    const { backend, store, wrapper } = await setupConnected()
+    const { backend, store, wrapper } = await setupConnected('proxy')
     const saveSpy = vi.spyOn(backend, 'saveVisualProviders')
 
     // Add a proxy provider with an invalid hidden health_check_url while health_check_enable is turned off
-    await chooseMenu(wrapper, 'add-resource', 'add-visual-proxy-provider')
+    await wrapper.get('[data-testid="add-visual-proxy-provider"]').trigger('click')
     await flushPromises()
     const setField = (testId: string, val: string) => {
       const el = document.querySelector<HTMLInputElement>(`[data-testid="${testId}"]`)!
@@ -442,14 +493,13 @@ describe('ResourcesView R6 & R9 workflows', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="provider-no-match"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="visual-proxy-provider-row"]')).toHaveLength(1)
-    expect(wrapper.get('.page-toolbar-count').text()).toMatch(/^1\/\d+$/)
+    expect(wrapper.get('.page-header-count').text()).toMatch(/^1 ?\/ ?\d+$/)
 
     // Inject a visual_provider_warnings entry and switch to "异常" (failed) filter
     await wrapper.get('[data-testid="provider-search"]').setValue('')
     await flushPromises()
-    const failedBtn = wrapper.get('[data-testid="provider-filter"] [data-value="failed"]')
-    const parseCount = (text: string) => Number(text.match(/\((\d+)\)/)?.[1] ?? 0)
-    const beforeFailed = parseCount(failedBtn.text())
+    const issues = () => Number(wrapper.find('[data-testid="provider-filter-failed"]').text().match(/\d+/)?.[0] ?? 0)
+    const before = wrapper.find('[data-testid="provider-filter-failed"]').exists() ? issues() : 0
     store.stop()
     store.snapshot.value = {
       ...store.snapshot.value,
@@ -458,60 +508,11 @@ describe('ResourcesView R6 & R9 workflows', () => {
       ],
     }
     await flushPromises()
-    expect(parseCount(failedBtn.text())).toBe(beforeFailed + 1)
-    await failedBtn.trigger('click')
+    expect(issues()).toBe(before + 1)
+    await wrapper.get('[data-testid="provider-filter-failed"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="provider-no-match"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="visual-proxy-provider-row"]')).toHaveLength(1)
-  })
-
-  it('VisualRulesModal links custom rule-providers and curated packs with toggle, remove, and Resources navigation (R9)', async () => {
-    const backend = createDemoBackend()
-    const store = createStore(backend)
-    store.start()
-    await flushPromises()
-    await store.applyCuratedRulePack('ai', 'DIRECT', true)
-    await flushPromises()
-    const goSpy = vi.spyOn(store, 'go')
-    const closeSpy = vi.fn()
-    const wrapper = mount(VisualRulesModal, {
-      attachTo: document.body,
-      props: { open: true, profileId: 'p1', onClose: closeSpy },
-      global: { provide: { [STORE]: store } },
-    })
-    cleanups.push(() => {
-      wrapper.unmount()
-      store.stop()
-    })
-    await flushPromises()
-
-    expect(document.querySelector('[data-testid="visual-rules-providers-section"]')).not.toBeNull()
-    expect(document.querySelectorAll('[data-testid^="visual-rules-provider-row-"]')).toHaveLength(1)
-
-    // Toggle linked rule provider off
-    document.querySelector<HTMLButtonElement>('[data-testid="visual-rules-provider-toggle-0"]')!.click()
-    await vi.waitFor(() => {
-      expect(store.snapshot.value.visual_providers.rule_providers[0]?.enabled).toBe(false)
-    })
-
-    // Remove linked rule provider
-    document.querySelector<HTMLButtonElement>('[data-testid="visual-rules-provider-remove-0"]')!.click()
-    await vi.waitFor(() => {
-      expect(store.snapshot.value.visual_providers.rule_providers).toHaveLength(0)
-    })
-
-    // Jump to Resources page
-    document.querySelector<HTMLButtonElement>('[data-testid="visual-rules-manage-providers"]')!.click()
-    await flushPromises()
-    expect(closeSpy).toHaveBeenCalledTimes(1)
-    expect(goSpy).toHaveBeenCalledWith('resources')
-  })
-
-  it('uses :deep() selectors for multi-root SelectField styling in ResourcesView (R1, R6)', async () => {
-    const { readFileSync } = await import('node:fs')
-    const { resolve } = await import('node:path')
-    const resourcesVue = readFileSync(resolve(process.cwd(), 'src/views/ResourcesView.vue'), 'utf8')
-    expect(resourcesVue).toContain('.vp-pack-controls :deep(.vp-pack-policy)')
   })
 })
 
@@ -546,29 +547,39 @@ describe('RulesView & LogsView R6 closures and VisualRulesModal frameless list',
     await flushPromises()
     expect(wrapper.find('[data-testid="rule-matcher-panel"]').exists()).toBe(true)
 
-    // Run rule match and click one-click "Create Visual Rule" -> switches directly to Custom Rules tab with prefill
+    // Run a match, then open the prefilled rule form right under the result
     await wrapper.get('[data-testid="rule-match-target"]').setValue('api.openai.com')
     await wrapper.get('[data-testid="rule-match-form"]').trigger('submit')
     await vi.waitFor(() => {
       expect(wrapper.find('[data-testid="rule-match-create-visual-rule"]').exists()).toBe(true)
     })
-    await wrapper.get('[data-testid="rule-match-create-visual-rule"]').trigger('click')
-    await vi.waitFor(() => {
-      expect(wrapper.get('[data-testid="rules-tab-custom"]').attributes('aria-selected')).toBe('true')
-      expect(document.querySelector('[data-testid="visual-rules-workspace"]')).not.toBeNull()
-      expect(document.querySelector('[data-testid="visual-rule-form"]')).not.toBeNull()
-    })
+    const openForm = async () => {
+      await wrapper.get('[data-testid="rule-match-create-visual-rule"]').trigger('click')
+      await vi.waitFor(() => expect(wrapper.find('[data-testid="visual-rule-form"]').exists()).toBe(true))
+    }
+    await openForm()
+    expect(wrapper.get('[data-testid="rules-tab-running"]').attributes('aria-selected')).toBe('true')
     expect(document.querySelector('[role="dialog"]')).toBeNull()
-    expect(document.querySelector<HTMLInputElement>('[data-testid="visual-rule-value"]')?.value).toBe('api.openai.com')
-    expect(document.querySelector('[data-testid="visual-rule-type"]')?.textContent).toContain('DOMAIN-SUFFIX')
+    expect(wrapper.get<HTMLInputElement>('[data-testid="visual-rule-value"]').element.value).toBe('api.openai.com')
+    expect(wrapper.get('[data-testid="visual-rule-type"]').text()).toContain('DOMAIN-SUFFIX')
 
-    // Attempting to switch back to Running Rules tab while form has prefilled value triggers dirty leave guard
-    await wrapper.get('[data-testid="rules-tab-running"]').trigger('click')
-    await flushPromises()
-    expect(document.querySelector('[data-testid="discard-visual-rules"]')).not.toBeNull()
-    document.querySelector<HTMLButtonElement>('[data-testid="discard-visual-rules"]')!.click()
+    // Once changed, the form is not dropped by a tab change without asking
+    await wrapper.get('[data-testid="visual-rule-value"]').setValue('openai.com')
+    await wrapper.get('[data-testid="rules-tab-custom"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="rules-tab-running"]').attributes('aria-selected')).toBe('true')
+    document.querySelector<HTMLButtonElement>('[data-testid="keep-editing"]')!.click()
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('[data-testid="visual-rule-value"]').element.value).toBe('openai.com')
+
+    // Saving stores the rule and matches the same address again
+    const match = vi.spyOn(store, 'matchRule')
+    await wrapper.get('[data-testid="visual-rule-add"]').trigger('click')
+    await vi.waitFor(() => {
+      expect(store.visualRules.value.rules.some((rule) => rule.value === 'openai.com')).toBe(true)
+      expect(match).toHaveBeenCalled()
+    })
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="visual-rule-form"]').exists()).toBe(false))
 
     // Verify VisualRulesModal drops --table-frame border from .vr-list (R1)
     const { readFileSync } = await import('node:fs')

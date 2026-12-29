@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useWindowedRows } from '../lib/ui/windowedRows'
 import { t, tr } from '../lib/i18n'
 import {
@@ -15,6 +15,8 @@ import { useStore } from '../lib/store'
 import { LANDING_GROUP_NAME, type DialerTarget, type ParseNodesResult } from '../lib/types'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
+import { useUnsavedGuard } from './resources/unsaved'
+import UnsavedDialog from './resources/UnsavedDialog.vue'
 import SelectField, { type SelectOption } from './SelectField.vue'
 
 const props = defineProps<{
@@ -42,7 +44,6 @@ const { rows: previewRows, before, after, enabled: windowed } = useWindowedRows(
 const previewing = ref(false)
 const qrBusy = ref(false)
 const submitError = ref<string | null>(null)
-const discardOpen = ref(false)
 const initialRaw = ref('')
 const initialDialer = ref('direct')
 let previewSeq = 0
@@ -65,28 +66,14 @@ function appendRawText(incoming: string) {
   raw.value = existing ? `${existing}\n${next}` : next
 }
 
-function beforeClose(): boolean {
-  if (store.busy['customNodes:import'] || qrBusy.value) return false
-  if (isDirty.value) {
-    discardOpen.value = true
-    return false
-  }
-  return true
-}
+const guard = useUnsavedGuard(store, {
+  dirty: () => isDirty.value,
+  busy: () => props.open && (Boolean(store.busy['customNodes:import']) || qrBusy.value),
+  discard: () => emit('close'),
+})
 
 function requestClose() {
-  if (store.busy['customNodes:import'] || qrBusy.value) return
-  if (isDirty.value) {
-    discardOpen.value = true
-    return
-  }
-  emit('close')
-}
-
-async function confirmDiscard() {
-  discardOpen.value = false
-  await nextTick()
-  emit('close')
+  if (guard.request()) emit('close')
 }
 
 const hasSubscription = computed(() => store.snapshot.value.profiles.length > 0 && !store.customProfileActive.value)
@@ -345,12 +332,12 @@ watch(
       previewTimer = null
     }
     if (!open) {
-      discardOpen.value = false
+      guard.keep()
       return
     }
     nativeQrAvailable.value = canScanNativeQr()
     submitError.value = null
-    discardOpen.value = false
+    guard.keep()
     fixedProxyName.value = ''
     fixedProxyManual.value = false
     dialerChoice.value = hasSubscription.value ? 'profile_group:' : 'direct'
@@ -415,7 +402,7 @@ onBeforeUnmount(() => {
   <Modal
     :open="open"
     :title="t('customNodes.import.title')"
-    :before-close="beforeClose"
+    :before-close="() => guard.request()"
     @close="emit('close')"
   >
     <div class="stack custom-import-body" @paste="onPaste">
@@ -614,13 +601,15 @@ onBeforeUnmount(() => {
     </template>
   </Modal>
 
-  <Modal :open="discardOpen" :title="tr('放弃待导入的节点？')" @close="discardOpen = false">
-    <p>{{ tr('关闭后，当前已输入但尚未导入的节点链接会丢失。') }}</p>
-    <template #footer>
-      <button type="button" class="btn ghost" @click="discardOpen = false">{{ tr('继续编辑') }}</button>
-      <button type="button" class="btn danger" data-testid="discard-custom-import" @click="confirmDiscard">{{ tr('放弃内容') }}</button>
-    </template>
-  </Modal>
+  <UnsavedDialog
+    :open="guard.asking.value"
+    :message="tr('关闭后，当前已输入但尚未导入的节点链接会丢失。')"
+    :title="tr('放弃待导入的节点？')"
+    :discard-label="tr('放弃内容')"
+    discard-test-id="discard-custom-import"
+    @keep="guard.keep"
+    @discard="guard.discard"
+  />
 </template>
 
 <style scoped>

@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import type { LandingRule, LandingRuleTarget } from '../lib/types'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
+import { useUnsavedGuard } from './resources/unsaved'
+import UnsavedDialog from './resources/UnsavedDialog.vue'
 import SelectField from './SelectField.vue'
 import Toggle from './Toggle.vue'
 
@@ -35,7 +37,6 @@ const editingIndex = ref<number | null>(null)
 const editPattern = ref('')
 const editTarget = ref('custom_group')
 const error = ref<string | null>(null)
-const discardOpen = ref(false)
 const initialSnapshot = ref('')
 
 function serializeDraft(): string {
@@ -57,28 +58,14 @@ const isDirty = computed(
       editingIndex.value !== null),
 )
 
-function beforeClose(): boolean {
-  if (store.busy['customNodes:rules']) return false
-  if (isDirty.value) {
-    discardOpen.value = true
-    return false
-  }
-  return true
-}
+const guard = useUnsavedGuard(store, {
+  dirty: () => isDirty.value,
+  busy: () => props.open && Boolean(store.busy['customNodes:rules']),
+  discard: () => emit('close'),
+})
 
 function requestClose() {
-  if (store.busy['customNodes:rules']) return
-  if (isDirty.value) {
-    discardOpen.value = true
-    return
-  }
-  emit('close')
-}
-
-async function confirmDiscard() {
-  discardOpen.value = false
-  await nextTick()
-  emit('close')
+  if (guard.request()) emit('close')
 }
 
 const enabledSummaryCount = computed(() => {
@@ -150,11 +137,11 @@ watch(
   () => props.open,
   (open) => {
     if (!open) {
-      discardOpen.value = false
+      guard.keep()
       return
     }
     error.value = null
-    discardOpen.value = false
+    guard.keep()
     newDomain.value = ''
     newDomainTarget.value = 'custom_group'
     editingIndex.value = null
@@ -303,7 +290,7 @@ async function submit() {
     :open="open"
     wide
     :title="t('customNodes.rules.title')"
-    :before-close="beforeClose"
+    :before-close="() => guard.request()"
     @close="emit('close')"
   >
     <div class="stack">
@@ -529,11 +516,11 @@ async function submit() {
     </template>
   </Modal>
 
-  <Modal :open="discardOpen" :title="tr('放弃未保存的修改？')" @close="discardOpen = false">
-    <p>{{ tr('关闭后，这次对落地分流规则的修改不会保存。') }}</p>
-    <template #footer>
-      <button type="button" class="btn ghost" @click="discardOpen = false">{{ tr('继续编辑') }}</button>
-      <button type="button" class="btn danger" data-testid="discard-landing-rules" @click="confirmDiscard">{{ tr('放弃修改') }}</button>
-    </template>
-  </Modal>
+  <UnsavedDialog
+    :open="guard.asking.value"
+    :message="tr('关闭后，这次对落地分流规则的修改不会保存。')"
+    discard-test-id="discard-landing-rules"
+    @keep="guard.keep"
+    @discard="guard.discard"
+  />
 </template>

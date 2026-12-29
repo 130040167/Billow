@@ -8,6 +8,8 @@ const props = defineProps<{
   profile: Pick<ProfileItem, 'used' | 'total' | 'expire'>
   /** Spell out a quota of 85% and above in place of a distant expiry; pages with their own notice leave it off. */
   quotaNotice?: boolean
+  /** Text only, for a row of a list. */
+  plain?: boolean
 }>()
 const percent = computed(() => usagePercent(props.profile.used, props.profile.total))
 const remaining = computed(() => {
@@ -48,9 +50,9 @@ const danger = computed(() => expiry.value?.state === 'expired' || (percent.valu
 </script>
 
 <template>
-  <div v-if="percent != null || expiry" class="usage">
+  <component :is="plain ? 'span' : 'div'" v-if="percent != null || expiry" class="usage" :class="{ plain }">
     <div
-      v-if="percent != null"
+      v-if="percent != null && !plain"
       class="usage-bar"
       role="progressbar"
       :aria-label="tr('订阅流量用量')"
@@ -64,7 +66,7 @@ const danger = computed(() => expiry.value?.state === 'expired' || (percent.valu
         :class="{ danger, warn: percent >= 85 && !danger }"
       />
     </div>
-    <div class="usage-text">
+    <component :is="plain ? 'span' : 'div'" class="usage-text">
       <span v-if="percent != null" class="mono" :title="remaining">
         <strong>{{ formatBytes(profile.used) }}</strong> / {{ formatBytes(profile.total) }}
       </span>
@@ -83,8 +85,8 @@ const danger = computed(() => expiry.value?.state === 'expired' || (percent.valu
       >{{ expiry.text }}</span>
       <!-- Shown in place of an unknown expiry. -->
       <slot v-else-if="!notice" />
-    </div>
-  </div>
+    </component>
+  </component>
 </template>
 
 <style scoped>
@@ -124,6 +126,21 @@ const danger = computed(() => expiry.value?.state === 'expired' || (percent.valu
 .usage-text strong {
   color: var(--text);
   font-weight: 620;
+}
+.usage.plain .usage-text {
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+  gap: 14px;
+  font-size: inherit;
+}
+.compact .usage.plain .usage-text {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 0 10px;
+}
+.usage.plain strong {
+  color: inherit;
+  font-weight: inherit;
 }
 .text-warn,
 .text-error {

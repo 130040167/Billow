@@ -4,6 +4,7 @@ import { applyLocale } from './i18n'
 import { VISUAL_RULE_TYPES, type VisualRule } from './types'
 import {
   analyzeVisualRuleInput,
+  buildRulePrefill,
   buildLocalVisualRulesPreview,
   getVisualRuleGroups,
   getVisualRulePolicyTone,
@@ -444,5 +445,24 @@ describe('preview splitting & profile-before-global ordering', () => {
 
     const local = buildLocalVisualRulesPreview(rules, 'p1')
     expect(local).toEqual(split)
+  })
+})
+
+describe('buildRulePrefill', () => {
+  it('prefers the host, then the address with its mask, then the process', () => {
+    const all = { host: 'api.example.com', ip: '1.2.3.4', process: 'curl' }
+    expect(buildRulePrefill(all, 'PROXY')).toMatchObject({ rule_type: 'DOMAIN-SUFFIX', value: 'api.example.com', no_resolve: false })
+    expect(buildRulePrefill({ ...all, host: '' }, 'PROXY')).toMatchObject({ rule_type: 'IP-CIDR', value: '1.2.3.4/32', no_resolve: true })
+    expect(buildRulePrefill({ ip: 'fd00::1' }, null)).toMatchObject({ rule_type: 'IP-CIDR6', value: 'fd00::1/128' })
+    expect(buildRulePrefill({ ip: '10.0.0.0/8' }, null).value).toBe('10.0.0.0/8')
+    expect(buildRulePrefill({ process: 'curl' }, null)).toMatchObject({ rule_type: 'PROCESS-NAME', value: 'curl', no_resolve: false })
+  })
+
+  it('proposes the opposite of the policy in effect', () => {
+    const policy = (current: string | null, group: string | null = '节点选择') => buildRulePrefill({ host: 'a.com', policy: current }, group).policy
+    expect(policy('DIRECT')).toBe('节点选择')
+    expect(policy('流媒体')).toBe('DIRECT')
+    for (const blocked of ['REJECT', 'REJECT-DROP', null]) expect(policy(blocked), String(blocked)).toBe('节点选择')
+    expect(policy('DIRECT', null)).toBe('DIRECT')
   })
 })

@@ -238,8 +238,8 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
 
   it('promotes update-all to the header alongside ··· and 添加, promotes 覆写 to a top-level tab, and keeps snapshots in ··· (R4)', async () => {
     const { wrapper, store } = await mountProfiles()
-    expect(wrapper.findAll('.page-head .head-actions button').map((item) => item.attributes('data-testid'))).toEqual(['update-all-profiles', 'profiles-more-trigger', 'add-profile'])
-    expect(wrapper.findAll('.page-head .btn.primary').map((item) => item.attributes('data-testid'))).toEqual(['add-profile'])
+    expect(wrapper.findAll('.page-header-actions button').map((item) => item.attributes('data-testid'))).toEqual(['update-all-profiles', 'profiles-more-trigger', 'add-profile'])
+    expect(wrapper.findAll('.page-header .btn.primary').map((item) => item.attributes('data-testid'))).toEqual(['add-profile'])
     expect(wrapper.find('[data-testid="profiles-tab-subscriptions"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="profiles-tab-overrides"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="profiles-tab-custom"]').exists()).toBe(false)
@@ -263,7 +263,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
       override_library: [{ id: 'ov-warn', name: 'Remote JS', enabled: false, global: true, needs_script_confirmation: true }] as never,
     }
     await flushPromises()
-    expect(wrapper.find('[data-testid="profiles-tab-overrides-dot"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="profiles-tab-overrides"]').attributes('title')).toBe('1 条覆写需要处理')
 
     // Visual rule warnings still surface the top warning banner and jump straight to Rules -> Custom Rules.
     store.snapshot.value = { ...store.snapshot.value, visual_rule_warnings: [{ rule_id: 'vr-1', policy: 'Gone', reason: '目标策略不存在' }] }
@@ -386,8 +386,13 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     const { wrapper, store } = await mountProfiles()
     const dataTransfer = { types: ['application/x-billow-reorder'], setData: () => {}, getData: () => '', effectAllowed: 'move' }
     const card = (id: string) => wrapper.get(`[data-profile="${id}"]`)
-    await card('p1').trigger('dragstart', { dataTransfer })
-    expect(card('p1').classes()).toContain('dragging')
+    // The active profile stays on top and takes no part in the order.
+    expect(card('p1').attributes('draggable')).toBe('false')
+    expect(card('p2').attributes('draggable')).toBe('true')
+    await card('p2').trigger('dragstart', { dataTransfer })
+    expect(card('p2').classes()).toContain('dragging')
+    await card('p2').trigger('dragover', { dataTransfer })
+    expect(card('p2').classes().some((name) => name.startsWith('drop-'))).toBe(false)
     await card('p1').trigger('dragover', { dataTransfer })
     expect(card('p1').classes().some((name) => name.startsWith('drop-'))).toBe(false)
     await card('p3').trigger('dragover', { dataTransfer })
@@ -397,11 +402,11 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     await card('p3').trigger('drop', { dataTransfer })
     await settle(200)
     // Moving forward lands past the target, moving back lands before it.
-    expect(store.snapshot.value.profiles.map((item) => item.id)).toEqual(['p2', 'p3', 'p1'])
-    await card('p1').trigger('dragstart', { dataTransfer })
-    await card('p2').trigger('dragover', { dataTransfer })
-    expect(card('p2').classes()).toContain('drop-before')
-    await card('p1').trigger('dragend')
+    expect(store.snapshot.value.profiles.map((item) => item.id)).toEqual(['p1', 'p3', 'p2'])
+    await card('p2').trigger('dragstart', { dataTransfer })
+    await card('p3').trigger('dragover', { dataTransfer })
+    expect(card('p3').classes()).toContain('drop-before')
+    await card('p2').trigger('dragend')
     expect(wrapper.find('.dragging, .drop-before').exists()).toBe(false)
   })
 
@@ -421,7 +426,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     store.snapshot.value = { ...before, profiles: before.profiles.filter((item) => item.id !== gone!.id) }
     await flushPromises()
     expect(document.querySelector('[data-testid="context-menu"]')).toBeNull()
-    expect(wrapper.find('.page-head').exists()).toBe(true)
+    expect(wrapper.find('.page-header').exists()).toBe(true)
     expect(wrapper.find(`[data-profile="${kept!.id}"]`).exists()).toBe(true)
     expect(wrapper.find(`[data-profile="${gone!.id}"]`).exists()).toBe(false)
 
@@ -450,25 +455,29 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     }
   })
 
-  it('uses an adaptive single-card layout for 1 visible profile, and no custom-nodes block without nodes (R3, R4)', async () => {
+  it('puts the active profile first in a group of its own and enables another one with a click (R5)', async () => {
     const { wrapper, store } = await mountProfiles()
-    expect(wrapper.get('.profile-grid').classes()).not.toContain('single')
-
-    // Keep only 1 profile visible -> .profile-grid switches to .single adaptive layout.
-    store.snapshot.value = {
-      ...store.snapshot.value,
-      profiles: [{ ...store.snapshot.value.profiles[0]!, name: 'sub.124536.xyz' }],
-    }
+    const base = store.snapshot.value
+    store.snapshot.value = { ...base, profiles: [base.profiles[1]!, base.profiles[2]!, base.profiles[0]!] }
     await flushPromises()
-    expect(wrapper.get('.profile-grid').classes()).toContain('single')
-    expect(wrapper.get('.profile-name strong').text()).toBe('sub.124536.xyz')
+    const groups = () => wrapper.findAll('.grouped-list').map((group) => group.findAll('[data-profile]').map((el) => el.attributes('data-profile')))
+    expect(groups()).toEqual([['p1'], ['p2', 'p3']])
+    expect(wrapper.get('[data-testid="profiles-current"] .profile-active-tag').text()).toBe('使用中')
+    expect(wrapper.get('[data-testid="profiles-others"] h2').text()).toBe('其他配置')
+    expect(wrapper.find('[data-profile="p1"] .list-row-hit').exists()).toBe(false)
+
+    const enable = vi.spyOn(store, 'enable').mockResolvedValue(undefined as never)
+    await wrapper.get('[data-profile="p2"] button.list-row-hit').trigger('click')
+    expect(enable).toHaveBeenCalledExactlyOnceWith('p2')
+    // Its other controls do not enable it.
+    await openMenu('p2')
+    expect(enable).toHaveBeenCalledTimes(1)
+    await openMenu('p2')
+    await wrapper.get('[data-profile="p1"]').trigger('click')
+    expect(enable).toHaveBeenCalledTimes(1)
 
     expect(store.customNodesVisible.value).toBe(true)
-    expect(wrapper.find('[data-testid="custom-nodes-entry"]').exists()).toBe(false)
-
-    const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/profiles.css'), 'utf8')
-    expect(sharedCss).toMatch(/\.profile-grid\s*\{[^}]*repeat\(auto-fill, minmax\(min\(100%, var\(--profile-min\)\), 1fr\)\)/)
-    expect(sharedCss).toMatch(/\.profile-grid\.single\s*\{[^}]*minmax\(0,\s*1fr\)/s)
+    expect(wrapper.find('[data-testid="profiles-tab-custom"]').exists()).toBe(false)
   })
 
   it('names the card menu entries so own override and linked library are distinguishable, matching page-level names', async () => {
@@ -503,7 +512,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(add.classes()).toContain('primary')
     expect(add.text()).toBe('')
     expect(add.attributes('aria-label')).toBe('添加')
-    expect(wrapper.findAll('.page-head .head-actions button').map((item) => item.attributes('data-testid'))).toEqual(['profiles-more-trigger', 'add-profile'])
+    expect(wrapper.findAll('.page-header-actions button').map((item) => item.attributes('data-testid'))).toEqual(['profiles-more-trigger', 'add-profile'])
     expect(wrapper.find('[data-testid="profiles-tab-subscriptions"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="profiles-tab-overrides"]').exists()).toBe(true)
     // One button per card (excluding optional override count link when bound): everything else is in its menu.
@@ -535,11 +544,10 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     await settle(200)
     const local = store.snapshot.value.profiles.find((item) => item.kind === 'local' && !item.current)!
     expect(local).toBeTruthy()
-    const name = wrapper.get(`[data-profile="${local.id}"] .profile-name`)
-    // Only real status tags render as badges.
-    expect(name.findAll('.tag')).toHaveLength(0)
-    expect(name.find('.profile-touch-cue').exists()).toBe(false)
-    const hint = name.find('[data-testid="profile-switch-hint"]')
+    const row = wrapper.get(`[data-profile="${local.id}"]`)
+    expect(row.get('.list-row-title').text()).toBe(local.name)
+    expect(row.findAll('.tag')).toHaveLength(0)
+    const hint = row.find('[data-testid="profile-switch-hint"]')
     expect(hint.exists()).toBe(!compact)
     if (!compact) expect(hint.text()).toBe('启用')
     await openMenu(local.id)
@@ -620,7 +628,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
   it('uses medium detent for the edit form, tall detent for YAML/override editors, and a quota section on subscription cards', async () => {
     const { wrapper, profile } = await mountProfiles()
     const card = wrapper.get(`[data-profile="${profile.id}"]`)
-    expect(card.find('.profile-head + .usage .usage-bar').exists()).toBe(true)
+    expect(card.find('.usage .usage-bar').exists()).toBe(true)
     expect(card.find('.usage .usage-text').exists()).toBe(true)
 
     await openMenu(profile.id)
@@ -636,21 +644,12 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(document.querySelector('[role="dialog"]')?.getAttribute('data-detent')).toBe('tall')
   })
 
-  it('keeps the compact mobile header on one row: title truncates, actions stay icon-sized without horizontal overflow', () => {
+  it('gives phones full-size row actions and marks the active profile without gradient or shadow (R1)', () => {
     const source = readFileSync(resolve(process.cwd(), 'src/views/ProfilesView.vue'), 'utf8')
     const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/profiles.css'), 'utf8')
-    expect(sharedCss).toMatch(/\.compact \.profiles \.page-head\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) auto;/)
-    expect(sharedCss).toContain("grid-template-areas: 'title actions' 'toolbar toolbar'")
-    // The active profile is a plain accent tint, without gradient, edge or shadow (R1).
-    expect(source).not.toContain('var(--hero-glow)')
-    expect(sharedCss).not.toContain('var(--hero-glow)')
-    expect(source).not.toMatch(/\.card\.profile\.current\s*\{/)
-    expect(sharedCss).toMatch(/\n\.profile\.current\s*\{[^}]*background:\s*color-mix\(in srgb, var\(--accent\) 7%, var\(--surface\)\);\s*\}/)
-    expect(sharedCss.match(/\.profile\.current\b/g)).toHaveLength(1)
-    expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head \.head-actions \.btn\)\s*\{[^}]*min-width:\s*var\(--touch-min,\s*44px\);[^}]*min-height:\s*var\(--touch-min,\s*44px\);/)
-    // Row actions wait for hover or keyboard focus, and stay visible where nothing can hover.
-    expect(sharedCss).toMatch(/@media not all and \(hover: none\) \{\s*:is\(\.profile, \.custom-node-card\):not\(:hover, :focus-visible, :has\(:focus-visible\)\) \.profile-reveal:not\(\[aria-busy\]\) \{\s*opacity: 0;/)
-    expect(sharedCss).toMatch(/\.compact \.profile-actions \.icon-btn\s*\{[^}]*width:\s*var\(--touch-min\);[^}]*height:\s*var\(--touch-min\);/)
+    for (const text of [source, sharedCss]) expect(text).not.toContain('var(--hero-glow)')
+    expect(sharedCss).not.toMatch(/\n\.profile[^{}]*\{[^}]*box-shadow/)
+    expect(sharedCss).toMatch(/\.compact \.profile :is\(\.profile-actions, \.list-row-actions\) \.icon-btn\s*\{[^}]*width:\s*var\(--touch-min\);[^}]*height:\s*var\(--touch-min\);/)
   })
 })
 
@@ -1035,9 +1034,7 @@ describe('ProfilesView R9: grouped card menu, ContextMenu parity, pointer modali
     expect(menuItem('effective')).not.toBeNull()
     expect(menuItem('copy')).not.toBeNull()
     expect(menuItem('export-share')).not.toBeNull()
-    expect(menu.querySelector('[data-menu-group="reorder"]')).not.toBeNull()
-    expect(menuItem('move-up')).not.toBeNull()
-    expect(menuItem('move-down')).not.toBeNull()
+    expect(menu.querySelector('[data-menu-group="reorder"]')).toBeNull()
     expect(menuItem('remove')).not.toBeNull()
     expect(menuItem('export-yaml')).toBeNull()
     expect(menuItem('duplicate')).toBeNull()
@@ -1063,12 +1060,17 @@ describe('ProfilesView R9: grouped card menu, ContextMenu parity, pointer modali
       '规则与快照',
       '管理与分享',
     ])
-    expect(ctx.querySelector('[data-menu-group="reorder"]')).not.toBeNull()
     ctx.querySelector<HTMLButtonElement>('[data-menu-item="export-share"]')!.click()
     await flushPromises()
     expect(ctx.querySelector('[data-menu-item="export-yaml"]')).not.toBeNull()
     expect(ctx.querySelector('[data-menu-item="duplicate"]')).not.toBeNull()
     expect(ctx.querySelector('[data-menu-item="share-qr"]')).not.toBeNull()
+
+    // The active profile is always first; the others can be moved.
+    await openMenu('p2')
+    expect(document.querySelector('[role="menu"] [data-menu-group="reorder"]')).not.toBeNull()
+    expect(menuItem('move-up')!.getAttribute('aria-disabled') ?? String((menuItem('move-up') as HTMLButtonElement).disabled)).toBe('true')
+    expect(menuItem('move-down')).not.toBeNull()
   })
 
   it('adapts grouped profile actions and expandable export/share submenu to mobile bottom sheet', async () => {
@@ -1083,7 +1085,6 @@ describe('ProfilesView R9: grouped card menu, ContextMenu parity, pointer modali
       '规则与快照',
       '管理与分享',
     ])
-    expect(sheet.querySelector('[data-menu-group="reorder"]')).not.toBeNull()
     expect(sheet.querySelector('[data-menu-item="export-yaml"]')).toBeNull()
 
     sheet.querySelector<HTMLButtonElement>('[data-menu-item="export-share"]')!.click()
@@ -1107,7 +1108,7 @@ describe('empty profiles page (R1)', () => {
     await settle(200)
     expect(store.snapshot.value.profiles).toHaveLength(0)
 
-    expect(wrapper.find('.page-head [data-testid="add-profile"]').exists()).toBe(false)
+    expect(wrapper.find('.page-header [data-testid="add-profile"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="add-profile"]')).toHaveLength(1)
     const primaries = wrapper.findAll('.btn.primary')
     expect(primaries).toHaveLength(1)
@@ -1148,7 +1149,7 @@ describe('ProfilesView R4 & R8 upgrades: type filter, single-banner priority, WK
 
     await choose('local')
     expect(ids()).toHaveLength(1)
-    expect(wrapper.get('[data-testid="profile-match-count"]').text()).toContain('1 / 7')
+    expect(wrapper.get('.page-header-count').text()).toBe('1 / 7')
     // The button names the active filter and takes the focus back.
     expect(trigger().text()).toBe('本地')
     expect(document.activeElement).toBe(trigger().element)
@@ -1262,7 +1263,7 @@ describe('ProfilesView R4 & R8 upgrades: type filter, single-banner priority, WK
     expect(document.activeElement).toBe(input.element)
 
     // Blurring an empty search bar collapses it again
-    await input.trigger('blur')
+    input.element.blur()
     await flushPromises()
     expect(wrapper.find('[data-testid="profile-search"]').exists()).toBe(false)
 
@@ -1324,12 +1325,12 @@ describe('ProfilesView R4 & R8 upgrades: type filter, single-banner priority, WK
     store.snapshot.value = {
       ...store.snapshot.value,
       override_library: [{ id: 'lib-1', name: 'DNS Override', enabled: true, global: false, source_kind: 'local', kind: 'yaml', content: '', url: '', user_agent: '', interval_hours: 0, updated_ms: 0, content_sha256: '', needs_script_confirmation: false, failure: null }] as never,
-      profiles: store.snapshot.value.profiles.map((p) => (p.id === 'p2' ? { ...p, override_ids: ['lib-1'] } : p)),
+      profiles: store.snapshot.value.profiles.map((p) => (p.id === 'p1' ? { ...p, override_ids: ['lib-1'] } : p)),
     }
     await flushPromises()
 
-    // Clicking the card override count jumps directly to 覆写 tab targeting p2
-    await wrapper.get('[data-profile="p2"] [data-testid="profile-override-count"]').trigger('click')
+    // Clicking the card override count jumps directly to 覆写 tab targeting p1
+    await wrapper.get('[data-profile="p1"] [data-testid="profile-override-count"]').trigger('click')
     await vi.dynamicImportSettled()
     await settle(100)
     expect(wrapper.get('[data-testid="profiles-tab-overrides"]').attributes('aria-selected')).toBe('true')
@@ -1366,6 +1367,37 @@ describe('ProfilesView R4 & R8 upgrades: type filter, single-banner priority, WK
     document.querySelector<HTMLButtonElement>('[data-testid="discard-override-item"]')!.click()
     await flushPromises()
     expect(store.page.value).toBe('home')
+  })
+
+  it.each(['override', 'edit'] as const)('asks before a jump from elsewhere drops unsaved work in the %s dialog (R5)', async (kind) => {
+    const { wrapper, store } = await mountProfiles()
+    store.page.value = 'profiles'
+    await openMenu('p1')
+    menuItem(kind)!.click()
+    await settle(100)
+    // Nothing typed yet: leaving is free, so the guard must only react to changes.
+    if (kind === 'override') wrapper.findComponent({ name: 'YamlEditor' }).vm.$emit('update:modelValue', '+rules: []')
+    else {
+      const name = document.querySelector<HTMLInputElement>('[data-testid="profile-edit-name"]')!
+      name.value = '新名字'
+      name.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    await flushPromises()
+    const [keep, discard] = kind === 'override' ? ['keep-editing', 'discard-edits'] : ['keep-profile-edit', 'discard-profile-edit']
+
+    store.go('home')
+    await flushPromises()
+    expect(store.page.value).toBe('profiles')
+    document.querySelector<HTMLElement>(`[data-testid="${keep}"]`)!.click()
+    await flushPromises()
+    expect(store.page.value).toBe('profiles')
+
+    store.setTab('profiles', 'overrides')
+    await flushPromises()
+    expect(store.tabs.profiles).toBe('subscriptions')
+    document.querySelector<HTMLElement>(`[data-testid="${discard}"]`)!.click()
+    await flushPromises()
+    expect(store.tabs.profiles).toBe('overrides')
   })
 
   it('intercepts `/` in capture phase ahead of document useHotkeys and respects global overlays (R6)', async () => {
