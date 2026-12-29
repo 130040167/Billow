@@ -42,79 +42,72 @@ describe('TrafficChart', () => {
     expect(wrapper.find('.chart-head [data-testid="chart-peak"]').text()).toContain('1.00 KB/s')
   })
 
-  it('keeps the fixed per-second axis and draws post-connect samples only at the right edge, on a lifted sqrt scale', () => {
+  it('spreads a young session over the full width, on a lifted sqrt scale', () => {
     // A sample from before the session sits in the window but is not drawn.
-    const down = [9000, ...zeros(56), 0, 5120, 20480]
+    const down = [9000, ...zeros(46), 9000, ...zeros(10), 5120, 20480]
     const wrapper = mount(TrafficChart, {
-      props: { up: zeros(60), down, height: 100, scale: 'sqrt', samples: 3 },
+      props: { up: zeros(60), down, height: 100, scale: 'sqrt', samples: 12 },
     })
 
     expect(wrapper.find('.chart-wrap').attributes('data-scale')).toBe('sqrt')
     expect(wrapper.find('.chart-wrap').classes()).toContain('soft')
     const points = curvePoints(wrapper.find('.chart-line.down').attributes('d')!)
-    // Fixed 60-slot axis: three seconds take the last three slots, not the whole width.
-    expect(points).toHaveLength(60)
+    expect(points).toHaveLength(12)
     expect(points[0]!.x).toBe(0)
-    expect(points[59]!.x).toBe(600)
-    expect(points[57]!.x).toBeCloseTo((57 * 600) / 59, 1)
-    // Zero sits on the lifted 16% baseline, not the bottom edge; the slots before the session stay on it.
+    expect(points[11]!.x).toBe(600)
+    // Zero sits on the lifted 16% baseline, not the bottom edge.
     const baseline = 94 - 0.16 * 88
-    expect(points[0]!.y).toBeCloseTo(baseline, 1)
-    expect(points.slice(0, 56).every((point) => Math.abs(point.y - baseline) < 0.1)).toBe(true)
-    // The newest point is exact (the highest, at the 6px top padding); the curve rises only at the right.
-    expect(points[59]!.y).toBeCloseTo(6, 1)
-    expect(points[58]!.y).toBeLessThan(baseline - 10)
+    expect(points.slice(0, 9).every((point) => Math.abs(point.y - baseline) < 0.1)).toBe(true)
+    // The newest point is exact: the highest, at the 6px top padding.
+    expect(points[11]!.y).toBeCloseTo(6, 1)
 
     // The peak is spoken, not drawn over the curve.
     expect(wrapper.find('[data-testid="chart-peak"]').exists()).toBe(false)
     expect(peakOf(wrapper)).toContain('20.0 KB/s')
   })
 
-  it('starts a fresh session as a short ramp at the right edge, not a full-width band', () => {
+  it('starts a fresh session as a level line at the live rate, never as a stub in the corner', () => {
     const wrapper = mount(TrafficChart, {
       props: { up: zeros(60), down: zeros(60), height: 64, scale: 'sqrt', samples: 0, live: { up: 40_000, down: 432_000 } },
     })
-    const baseline = 58 - 0.16 * 52
     const down = curvePoints(wrapper.find('.chart-line.down').attributes('d')!)
-    expect(down).toHaveLength(60)
-    // Only the newest slot carries the live rate; the left of the chart stays on the baseline.
-    expect(down[59]!.y).toBeLessThan(30)
-    expect(down.slice(0, 57).every((point) => Math.abs(point.y - baseline) < 0.1)).toBe(true)
-    const lifted = down.filter((point) => point.y < baseline - 0.5)
-    expect(Math.min(...lifted.map((point) => point.x))).toBeGreaterThan(560)
+    expect(down[0]!.x).toBe(0)
+    expect(down.at(-1)!.x).toBe(600)
+    expect(new Set(down.map((point) => point.y)).size).toBe(1)
+    expect(down[0]!.y).toBeLessThan(30)
     expect(wrapper.find('.chart-wrap').classes()).not.toContain('idle')
     expect(peakOf(wrapper)).toContain(`峰值 ${formatSpeed(432_000)}`)
 
-    // One sample: the collected point is the newest slot, everything before it stays on the baseline.
-    const one = mount(TrafficChart, {
-      props: { up: zeros(60), down: [7777, ...zeros(58), 100_000], height: 64, scale: 'sqrt', samples: 1, live: { up: 0, down: 200_000 } },
+    // Two samples: the line leads in level from the older one and ends at the newest.
+    const two = mount(TrafficChart, {
+      props: { up: zeros(60), down: [7777, ...zeros(57), 100_000, 200_000], height: 64, scale: 'sqrt', samples: 2, live: { up: 0, down: 900_000 } },
     })
-    const points = curvePoints(one.find('.chart-line.down').attributes('d')!)
-    expect(points).toHaveLength(60)
-    expect(points[59]!.y).toBeLessThan(baseline - 10)
-    expect(points.slice(0, 57).every((point) => Math.abs(point.y - baseline) < 0.1)).toBe(true)
-    expect(peakOf(one)).toContain(`峰值 ${formatSpeed(100_000)}`)
+    const points = curvePoints(two.find('.chart-line.down').attributes('d')!)
+    expect(points).toHaveLength(8)
+    expect(new Set(points.slice(0, 6).map((point) => point.y)).size).toBe(1)
+    expect(points[7]!.y).toBeLessThan(points[0]!.y)
+    expect(peakOf(two)).toContain(`峰值 ${formatSpeed(200_000)}`)
   })
 
-  it('only paints the collected span and removes the clip once the minute is full', async () => {
+  it('settles into the one-minute window once it is full', async () => {
     const wrapper = mount(TrafficChart, {
-      props: { up: zeros(60), down: [...zeros(58), 1000, 2000], scale: 'sqrt', samples: 2 },
+      props: { up: zeros(60), down: [...zeros(58), 1000, 2000], scale: 'sqrt', samples: 30 },
     })
-    const rect = wrapper.get('clipPath rect')
-    expect(Number(rect.attributes('width'))).toBeCloseTo(600 * 2 / 59)
-    expect(wrapper.get('g').attributes('clip-path')).toContain(wrapper.get('clipPath').attributes('id'))
+    const count = () => curvePoints(wrapper.find('.chart-line.down').attributes('d')!).length
+    expect(count()).toBe(30)
     await wrapper.setProps({ samples: 60 })
-    expect(wrapper.find('clipPath').exists()).toBe(false)
-    expect(wrapper.get('g').attributes('clip-path')).toBeUndefined()
+    expect(count()).toBe(60)
+    await wrapper.setProps({ samples: 500 })
+    expect(count()).toBe(60)
   })
 
-  it('draws two curves that fade to the bottom edge over quiet guides, without placeholder text', () => {
+  it('draws two plain curves with one flat fill, without guides or placeholder text', () => {
     const wrapper = mount(TrafficChart, {
       props: { up: zeros(60), down: [...zeros(58), 1000, 2000], height: 64, scale: 'sqrt', samples: 2 },
     })
-    expect(wrapper.findAll('.chart path')).toHaveLength(4)
-    expect(wrapper.findAll('.chart-grid')).toHaveLength(0)
-    expect(wrapper.get('.chart-area.down').attributes('style')).toContain(wrapper.get('linearGradient.down').attributes('id'))
+    expect(wrapper.findAll('.chart-line')).toHaveLength(2)
+    expect(wrapper.findAll('.chart-area')).toHaveLength(1)
+    expect(wrapper.find('linearGradient').exists()).toBe(false)
     expect(wrapper.get('.chart').text()).toBe('')
     expect(wrapper.get('.chart-area.down').attributes('d')).toMatch(/L600,64\.0 L0,64\.0 Z$/)
   })
@@ -138,7 +131,6 @@ describe('TrafficChart', () => {
       props: { up: zeros(60), down: zeros(60), height: 64, scale: 'sqrt', samples: 0, live: { up: 0, down: 0 } },
     })
     const points = curvePoints(wrapper.find('.chart-line.down').attributes('d')!)
-    expect(points).toHaveLength(60)
     const baseline = 58 - 0.16 * 52
     expect(points.every((point) => Math.abs(point.y - baseline) < 0.1)).toBe(true)
     expect(wrapper.find('.chart-wrap').classes()).toContain('idle')

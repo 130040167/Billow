@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, useId } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { formatSpeed } from '../lib/format'
 import { tr } from '../lib/i18n'
 import Icon from './Icon.vue'
 
 /**
- * The window is pre-filled with zeros, so a fresh session draws the samples it
- * has over a flat baseline instead of a "collecting" placeholder (R3).
+ * With `samples`, a fresh session spreads what it has collected over the full
+ * width and settles into the one-minute window as it fills (R3).
  * `hideLegend` is for hosts that already label both series (Home's rate column), so the key is not shown twice. */
 const props = withDefaults(
   defineProps<{
@@ -21,15 +21,13 @@ const props = withDefaults(
      */
     scale?: 'linear' | 'sqrt'
     /**
-     * Samples collected since connecting. When set, the chart keeps its fixed
-     * per-second x axis and only the rightmost `samples` slots carry data; the
-     * slots before the session stay on the (lifted) zero line.
+     * Samples collected since connecting. When set, the x axis covers only the
+     * session so far, up to the whole window.
      */
     samples?: number
     /**
      * Current rates from the live snapshot. While no sample has been collected,
-     * the newest slot takes these so a fresh session shows a short ramp at the
-     * right edge up to the rate shown beside the chart.
+     * the line runs level at these, matching the rate shown beside the chart.
      */
     live?: { up?: number | null; down?: number | null }
   }>(),
@@ -38,7 +36,6 @@ const props = withDefaults(
 
 const W = 600
 const H = computed(() => props.height ?? 140)
-const uid = useId()
 const chartEl = ref<HTMLElement | null>(null)
 const hoverIndex = ref<number | null>(null)
 
@@ -61,21 +58,18 @@ function collectedOf(values: number[]): number | null {
   return Math.min(values.length, Math.max(0, Math.floor(props.samples)))
 }
 
+/** Shortest axis, so the first seconds draw a calm line instead of one steep ramp across the chart. */
+const MIN_SLOTS = 8
+
 /**
- * With `samples` set, the x axis keeps its fixed slots (one per second of the
- * window) and only the rightmost collected span carries data; earlier slots sit
- * on the zero line, so two seconds never stretch across the whole minute. With
- * nothing collected yet, the newest slot takes the live rate, which draws a short
- * ramp at the right edge up to the rate shown beside the chart.
+ * The drawn slots, one per second. Until `MIN_SLOTS` seconds are collected, the
+ * line leads in level from the oldest reading; that part is never inspected.
  */
 function windowOf(values: number[], live: number | null | undefined): number[] {
   const collected = collectedOf(values)
   if (collected == null) return values
-  const slots = Math.max(2, values.length)
-  const padded = values.length >= slots ? values : [...Array<number>(slots - values.length).fill(0), ...values]
-  const out = padded.map((value, index) => (index >= slots - collected ? value : 0))
-  if (collected === 0) out[slots - 1] = Math.max(0, live ?? 0)
-  return out
+  const recent = collected ? values.slice(values.length - collected) : [Math.max(0, live ?? 0)]
+  return [...Array<number>(Math.max(0, MIN_SLOTS - recent.length)).fill(recent[0]!), ...recent]
 }
 const upVals = computed(() => windowOf(props.up, props.live?.up))
 const downVals = computed(() => windowOf(props.down, props.live?.down))
@@ -197,33 +191,13 @@ function last(values: number[]): number {
 const downLine = computed(() => smoothLine(downVals.value))
 const upLine = computed(() => smoothLine(upVals.value))
 const downArea = computed(() => area(downVals.value))
-const upArea = computed(() => area(upVals.value))
-const latestTip = computed(() => {
-  if (!soft.value || highest.value === 0) return null
-  const downShares = sharesOf(downVals.value)
-  const upShares = sharesOf(upVals.value)
-  const lastDown = downShares[downShares.length - 1]
-  const lastUp = upShares[upShares.length - 1]
-  if (lastDown == null || lastUp == null) return null
-  return {
-    downY: yOfShare(lastDown),
-    upY: yOfShare(lastUp),
-  }
-})
-
 const sampleCount = computed(() => Math.min(downVals.value.length, upVals.value.length))
 
-/** First slot holding real (or live-seeded) data; hovering never reads the empty slots before it. */
+/** First slot holding real (or live-seeded) data; hovering never reads the lead-in before it. */
 const firstDataIndex = computed(() => {
   const collected = collectedOf(props.down)
   if (collected == null) return 0
   return Math.max(0, sampleCount.value - Math.max(1, collected))
-})
-
-// Leave unsampled time blank: a zero line there would claim a quiet past. One extra slot keeps the first rising edge.
-const traceStart = computed(() => {
-  if (!soft.value || !highest.value || sampleCount.value < 2) return 0
-  return (Math.max(0, firstDataIndex.value - 1) * W) / (sampleCount.value - 1)
 })
 
 const inspected = computed(() => {
@@ -338,42 +312,9 @@ const label = computed(() =>
       @pointercancel="onPointerCancel"
     >
       <svg :viewBox="`0 0 ${W} ${H}`" preserveAspectRatio="none" :height="H" role="img" :aria-label="label">
-        <defs>
-          <template v-if="soft">
-            <linearGradient v-for="series in ['down', 'up']" :id="`${uid}-${series}`" :key="series" class="chart-fade" :class="series" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0" stop-color="currentColor" :stop-opacity="series === 'down' ? 0.34 : 0.20" />
-              <stop offset="0.72" stop-color="currentColor" :stop-opacity="series === 'down' ? 0.08 : 0.04" />
-              <stop offset="1" stop-color="currentColor" stop-opacity="0" />
-            </linearGradient>
-          </template>
-          <clipPath v-if="traceStart" :id="`${uid}-samples`">
-            <rect :x="traceStart" y="0" :width="W - traceStart" :height="H" />
-          </clipPath>
-        </defs>
-        <line
-          v-if="soft"
-          x1="0"
-          :y1="H - 1"
-          :x2="W"
-          :y2="H - 1"
-          class="chart-baseline"
-          vector-effect="non-scaling-stroke"
-        />
-        <line
-          v-if="soft && traceStart > 0"
-          x1="0"
-          :y1="yOfShare(SOFT_BASELINE)"
-          :x2="traceStart"
-          :y2="yOfShare(SOFT_BASELINE)"
-          class="chart-lead-line"
-          vector-effect="non-scaling-stroke"
-        />
-        <g :clip-path="traceStart ? `url(#${uid}-samples)` : undefined">
-          <path :d="downArea" class="chart-area down" :style="soft ? { fill: `url(#${uid}-down)` } : undefined" />
-          <path :d="upArea" class="chart-area up" :style="soft ? { fill: `url(#${uid}-up)` } : undefined" />
-          <path :d="downLine" class="chart-line down" vector-effect="non-scaling-stroke" stroke-linecap="round" />
-          <path :d="upLine" class="chart-line up" vector-effect="non-scaling-stroke" stroke-linecap="round" />
-        </g>
+        <path :d="downArea" class="chart-area down" />
+        <path :d="downLine" class="chart-line down" vector-effect="non-scaling-stroke" stroke-linecap="round" />
+        <path :d="upLine" class="chart-line up" vector-effect="non-scaling-stroke" stroke-linecap="round" />
         <line
           v-if="inspected"
           :x1="inspected.svgX"
@@ -384,10 +325,6 @@ const label = computed(() =>
           vector-effect="non-scaling-stroke"
         />
       </svg>
-      <template v-if="latestTip && !inspected">
-        <span class="chart-live-tip down" :style="{ top: `${latestTip.downY}px` }" aria-hidden="true" />
-        <span class="chart-live-tip up" :style="{ top: `${latestTip.upY}px` }" aria-hidden="true" />
-      </template>
       <template v-if="inspected">
         <span class="chart-dot down" :style="{ left: `${inspected.xPct}%`, top: `${inspected.downY}px` }" aria-hidden="true" />
         <span class="chart-dot up" :style="{ left: `${inspected.xPct}%`, top: `${inspected.upY}px` }" aria-hidden="true" />
@@ -435,10 +372,6 @@ const label = computed(() =>
 
 .chart {
   touch-action: pan-y;
-}
-
-.chart-wrap.soft .chart-line {
-  stroke-width: 2.2;
 }
 
 :global(.compact .chart-readout) {
