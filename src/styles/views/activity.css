@@ -471,6 +471,17 @@
     display: none;
   }
 }
+/* Groups beside an open panel: the name always keeps its room, the figures go by importance. */
+@container (max-width: 640px) {
+  .conn-agg-table-inner .col-agg-part {
+    display: none;
+  }
+}
+@container (max-width: 460px) {
+  .conn-agg-table-inner .col-agg-speed {
+    display: none;
+  }
+}
 /* With the duration gone the speed is the last figure, so the close button takes its place instead. */
 @media (hover: hover) {
   @container (max-width: 460px) {
@@ -486,6 +497,14 @@
 @container (max-width: 400px) {
   .table:not(.custom-cols) :is(.col-chain, .conn-route-cell) {
     display: none;
+  }
+}
+/* No figure is left to give way when the user turned the speed off, so the site makes room. */
+@media (hover: hover) {
+  @container (max-width: 400px) {
+    .conn-table .table:not(.custom-cols) tr:is(:hover, :focus-within):has(.conn-close):not(:has(> .num:not(.col-time, .col-action))) > td:has(.cell-host) {
+      padding-right: 40px;
+    }
   }
 }
 

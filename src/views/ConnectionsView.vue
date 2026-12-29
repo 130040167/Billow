@@ -385,15 +385,6 @@ watch(connCols.customized, (customized) => {
 const batchMode = ref(false)
 const selectedConnIds = ref<Set<string>>(new Set())
 
-const tableColSpan = computed(() => {
-  let count = 2 // host + action
-  if (batchMode.value) count += 1
-  for (const id of TOGGLEABLE_COL_ORDER) {
-    if (visibleCols[id]) count += 1
-  }
-  return count
-})
-
 const tableContainerWidth = ref(0)
 let tableWidthObserver: ResizeObserver | null = null
 
@@ -3305,13 +3296,13 @@ function onMore(item: MenuItem) {
                 <Icon v-if="aggSortKey === 'speed'" :name="aggSortDir === 'asc' ? 'up' : 'down'" :size="11" />
               </button>
             </th>
-            <th class="num col-agg-bytes" :aria-sort="ariaAggSortOf('download')">
+            <th class="num col-agg-bytes col-agg-part" :aria-sort="ariaAggSortOf('download')">
               <button type="button" class="th-sort num" :class="{ active: aggSortKey === 'download' }" data-testid="agg-sort-download" @click="toggleAggSort('download')">
                 {{ tr('下载') }}
                 <Icon v-if="aggSortKey === 'download'" :name="aggSortDir === 'asc' ? 'up' : 'down'" :size="11" />
               </button>
             </th>
-            <th class="num col-agg-bytes" :aria-sort="ariaAggSortOf('upload')">
+            <th class="num col-agg-bytes col-agg-part" :aria-sort="ariaAggSortOf('upload')">
               <button type="button" class="th-sort num" :class="{ active: aggSortKey === 'upload' }" data-testid="agg-sort-upload" @click="toggleAggSort('upload')">
                 {{ tr('上传') }}
                 <Icon v-if="aggSortKey === 'upload'" :name="aggSortDir === 'asc' ? 'up' : 'down'" :size="11" />
@@ -3327,8 +3318,9 @@ function onMore(item: MenuItem) {
           </tr>
         </thead>
         <tbody @pointerenter="onAggPointerEnter" @pointerleave="onAggPointerLeave">
+          <!-- One cell without a colspan: narrow tables hide columns, and a span over them would bring them back empty. -->
           <tr v-if="aggTable.offset.value" class="v-spacer" aria-hidden="true" :style="{ height: `${aggTable.offset.value}px` }">
-            <td :colspan="tab === 'active' ? 7 : 5" />
+            <td />
           </tr>
           <tr
             v-for="(item, index) in visibleAggTableRows"
@@ -3351,13 +3343,13 @@ function onMore(item: MenuItem) {
               </div>
             </td>
             <td class="num mono">{{ item.count }}</td>
-            <td v-if="tab === 'active'" class="num">
+            <td v-if="tab === 'active'" class="num col-agg-speed">
               <ConnectionSpeed :down="item.speedDown" :up="item.speedUp" />
             </td>
-            <td class="num mono">{{ formatBytes(item.download) }}</td>
-            <td class="num mono muted">{{ formatBytes(item.upload) }}</td>
+            <td class="num mono col-agg-part">{{ formatBytes(item.download) }}</td>
+            <td class="num mono muted col-agg-part">{{ formatBytes(item.upload) }}</td>
             <td class="num mono strong">{{ formatBytes(item.total) }}</td>
-            <td v-if="tab === 'active'" class="num">
+            <td v-if="tab === 'active'" class="num col-action">
               <button
                 type="button"
                 class="icon-btn sm conn-close"
@@ -3372,7 +3364,7 @@ function onMore(item: MenuItem) {
             </td>
           </tr>
           <tr v-if="aggTable.tail.value" class="v-spacer" aria-hidden="true" :style="{ height: `${aggTable.tail.value}px` }">
-            <td :colspan="tab === 'active' ? 7 : 5" />
+            <td />
           </tr>
         </tbody>
       </table>
@@ -3622,7 +3614,7 @@ function onMore(item: MenuItem) {
         </thead>
         <tbody @pointerenter="onTablePointerEnter" @pointerleave="onTablePointerLeave">
           <tr v-if="table.offset.value" class="v-spacer" aria-hidden="true" :style="{ height: `${table.offset.value}px` }">
-            <td :colspan="tableColSpan" />
+            <td />
           </tr>
           <tr
             v-for="(row, index) in tableRows"
@@ -3716,7 +3708,7 @@ function onMore(item: MenuItem) {
             </td>
           </tr>
           <tr v-if="table.tail.value" class="v-spacer" aria-hidden="true" :style="{ height: `${table.tail.value}px` }">
-            <td :colspan="tableColSpan" />
+            <td />
           </tr>
         </tbody>
       </table>

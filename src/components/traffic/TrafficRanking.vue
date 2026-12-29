@@ -199,7 +199,7 @@ defineExpose({ focusRow })
       </thead>
       <tbody ref="body">
         <tr v-if="windowed && list.offset.value" class="traffic-spacer-row" aria-hidden="true">
-          <td class="traffic-spacer" colspan="4" :style="{ height: `${list.offset.value}px` }" />
+          <td class="traffic-spacer" :style="{ height: `${list.offset.value}px` }" />
         </tr>
         <tr
           v-for="(row, index) in visible"
@@ -232,7 +232,7 @@ defineExpose({ focusRow })
           </td>
         </tr>
         <tr v-if="windowed && list.tail.value" class="traffic-spacer-row" aria-hidden="true">
-          <td class="traffic-spacer" colspan="4" :style="{ height: `${list.tail.value}px` }" />
+          <td class="traffic-spacer" :style="{ height: `${list.tail.value}px` }" />
         </tr>
       </tbody>
     </table>

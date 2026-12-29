@@ -251,6 +251,8 @@ describe('Connection summaries and folded paths', () => {
     expect(shown().length).toBeGreaterThan(5)
     expect(shown().length).toBeLessThan(80)
     expect(shown()[0]!.findAll('td')).toHaveLength(wrapper.findAll('.conn-table th').length)
+    // Narrow tables hide columns in CSS; a spacer spanning all of them takes that width from the name again.
+    expect(wrapper.findAll('.conn-table .v-spacer td').map((cell) => cell.attributes('colspan'))).toEqual([undefined])
     await wrapper.get('[data-testid="connection-search"]').setValue('host-9876.')
     await flushPromises()
     expect(shown().map((row) => row.attributes('data-connection-id'))).toEqual(['n9876'])
