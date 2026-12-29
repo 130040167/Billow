@@ -218,7 +218,7 @@
   border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--surface);
-  box-shadow: none;
+  box-shadow: var(--card-highlight), var(--card-elevation);
 }
 .table-card {
   width: 100%;

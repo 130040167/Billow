@@ -1381,8 +1381,8 @@ describe('UI/UX polish', () => {
       expect(wrapper.find('[data-profile="p1"]').text()).toContain('到期')
       await openPage(wrapper, 'home')
 
-      // Expandable groups on Home beyond the default desktop right-rail limit of five.
-      expect(wrapper.findAll('[data-testid="groups-card"] .group-row')).toHaveLength(5)
+      // Expandable groups on Home beyond the default desktop 2-row 3-column limit of six.
+      expect(wrapper.findAll('[data-testid="groups-card"] .group-row')).toHaveLength(6)
       const expandBtn = wrapper.find('[data-testid="home-groups-expand"]')
       expect(expandBtn.exists()).toBe(true)
       await expandBtn.trigger('click')

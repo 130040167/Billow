@@ -782,7 +782,7 @@ describe('ProxiesView native layout', () => {
     expect(proxiesVue).not.toContain('var(--hero-glow)')
     // The group is the card; servers are tints inside it, and the one in use gets the accent edge. List rows share an inset divider.
     expect(proxiesVue).toMatch(/\n\.page\.proxies \.group \{[^}]*border: 1px solid var\(--card-border-subtle\);/)
-    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node \{[^}]*border: 1px solid transparent;/)
+    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node \{[^}]*border: 1px solid var\(--card-border-subtle\);/)
     expect(proxiesVue).toMatch(/\n\.page\.proxies \.node\.selected \{[^}]*border-color: var\(--accent-border\);/)
     expect(proxiesVue).toMatch(/\.nodes\.list \.node \+ \.node,[^{}]*\{[^}]*inset 0 1px var\(--separator\)/)
     expect(proxiesVue).toMatch(/\n\.page\.proxies \.node\.selected \{[^}]*--node-tint: var\(--accent-tint\);[^}]*background: var\(--node-tint\);/)

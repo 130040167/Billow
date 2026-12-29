@@ -563,11 +563,21 @@ pre,
   background: var(--hover);
   color: var(--text);
 }
-/* Active nav item uses crisp accent tint with a subtle left indicator bar. */
+/* Active nav item uses crisp accent tint with a precision left indicator bar. */
 .nav-item.active {
   background: var(--accent-soft);
   color: var(--accent-ink);
   font-weight: 640;
+}
+.sidebar:not(.collapsed) .nav-item.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
 }
 /* The rail scrolls, so a ring outside the item would be cut off. */
 .nav-item:focus-visible {
@@ -604,8 +614,13 @@ pre,
 }
 .side-status.quiet {
   border-color: transparent;
-  background: transparent;
-  padding-inline: 10px 4px;
+  background: var(--control-track);
+  border-radius: 11px;
+  padding: 7px 8px 7px 11px;
+}
+/* Home already displays live exit, mode, and throughput; keep the rail status ultra-quiet there. */
+.sidebar:not(.collapsed) .side-status.quiet .side-status-meta {
+  display: none;
 }
 .side-status-top {
   display: flex;
@@ -1267,8 +1282,8 @@ html[data-keyboard] .compact .tabbar {
 .page-head h1,
 .large-title-header h1 {
   font-size: var(--type-large-title);
-  font-weight: 660;
-  letter-spacing: -0.022em;
+  font-weight: 700;
+  letter-spacing: -0.026em;
   line-height: 1.2;
 }
 .compact .page-head h1,
@@ -1403,14 +1418,14 @@ html[data-keyboard] .compact .tabbar {
   text-decoration-thickness: 2px;
 }
 
-/* Content cards pair a surface fill step with a whisper-thin 1px border, machined inner top rim, and zero outer shadow (R1). */
+/* Precision elevated surfaces: subtle 1px border, machined inner top highlight, and crisp soft elevation. */
 .card,
 .bento-card {
   background: var(--card-bg);
   border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   padding: var(--card-pad);
-  box-shadow: var(--card-highlight);
+  box-shadow: var(--card-highlight), var(--card-elevation);
 }
 /* Nested cards never add a second border or shadow (R1). */
 :is(.card, .bento-card, .sgroup-card, .modal) :is(.card, .bento-card, .sgroup-card) {
@@ -1491,7 +1506,7 @@ html[data-keyboard] .compact .tabbar {
   border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--card-bg);
-  box-shadow: var(--card-highlight);
+  box-shadow: var(--card-highlight), var(--card-elevation);
 }
 .sgroup-card > :is(.srow, .list-row):not(:first-child)::before {
   content: '';

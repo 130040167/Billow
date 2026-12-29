@@ -217,7 +217,7 @@ describe('design system & stylesheet guards', () => {
       expect(tableFrameBlock, selector).toContain(selector)
     }
     expect(tableFrameBlock).toContain('border: 1px solid var(--card-border-subtle);')
-    expect(tableFrameBlock).toContain('box-shadow: none;')
+    expect(tableFrameBlock).toContain('box-shadow: var(--card-highlight), var(--card-elevation);')
     expect(tableFrameBlock).not.toContain('--table-frame')
     for (const selector of ['.table th', '.rule-head', '.table td', '.rule-row', '.log-line']) {
       const start = tools.indexOf('\n' + selector + ' {')
@@ -665,7 +665,7 @@ describe('restrained surfaces (R7, R9)', () => {
       return !/::(before|after)$/.test(selector) && CONTENT_CARDS.some((name) => subject.split('.').includes(name))
     })
 
-  it('uses subtle 1px borders without outer shadows on content cards and never combines border with shadow', () => {
+  it('uses subtle 1px borders paired only with --card-highlight / --card-elevation on content cards and bans heavy overlay shadows', () => {
     const tokens = read(join(__dirname, 'styles', 'tokens.css'))
     const base = read(join(__dirname, 'styles', 'base.css')).replace(/\/\*[\s\S]*?\*\//g, '')
     const home = read(join(__dirname, 'styles', 'views', 'home.css')).replace(/\/\*[\s\S]*?\*\//g, '')
@@ -685,32 +685,20 @@ describe('restrained surfaces (R7, R9)', () => {
     expect(hasBorder('border: 1px solid var(--card-border);')).toBe(true)
     expect(hasBorder('border: 0;')).toBe(false)
 
-    const framed = sheets.flatMap(([file, sheet]) => {
-      const drawn = new Map<string, { border: boolean; shadow: boolean }>()
+    // Content cards never carry heavy overlay shadows (--shadow-sm / --shadow-md / --shadow-lg) or legacy --card-shadow.
+    const heavyShadowed = sheets.flatMap(([file, sheet]) => {
+      const hits: string[] = []
       for (const [, head, body] of sheet.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{};]+)\{([^{}]*)\}/g)) {
         if (!isContentCard(head!.trim())) continue
-        // Split rules for one selector count together.
-        for (const selector of splitTopLevel(head!)) {
-          const seen = drawn.get(selector) ?? { border: false, shadow: false }
-          seen.border ||= hasBorder(body!)
-          seen.shadow ||= hasOuterShadow(body!, tokens)
-          drawn.set(selector, seen)
-        }
+        if (/box-shadow:[^;]*var\(--shadow-(sm|md|lg)\)/.test(body!)) hits.push(`${file}: ${head!.trim()}`)
       }
-      return [...drawn].filter(([, seen]) => seen.border && seen.shadow).map(([selector]) => `${file}: ${selector}`)
+      return hits
     })
-    expect(framed).toEqual([])
+    expect(heavyShadowed).toEqual([])
 
-    // Content cards in base.css and home.css never carry outer shadows (subtle 1px border only, R1).
-    let checked = 0
-    for (const [, head, body] of `${base}\n${home}`.matchAll(/([^{};]+)\{([^{}]*)\}/g)) {
-      if (!isContentCard(head!.trim())) continue
-      checked += 1
-      expect(hasOuterShadow(body!, tokens), `${head!.trim()} shadow`).toBe(false)
-    }
-    expect(checked).toBeGreaterThan(10)
     expect(base).toMatch(/\.card,\s*\.bento-card\s*\{[^}]*border:\s*1px solid var\(--card-border-subtle\);/s)
     expect(base).toMatch(/\.sgroup-card\s*\{[^}]*border:\s*1px solid var\(--card-border-subtle\);/s)
+    expect(home).toMatch(/\.home-connect\s*\{[^}]*box-shadow:\s*var\(--card-highlight\),\s*var\(--card-elevation\);/s)
     expect(sheets.filter(([, sheet]) => sheet.includes('--card-shadow')).map(([file]) => file)).toEqual([])
   })
 

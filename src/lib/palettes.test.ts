@@ -282,11 +282,11 @@ describe('palette metadata single source of truth', () => {
     const dark = extractBlockTokens(tokensCss, ":root[data-theme='dark']")
     const darkMedia = extractBlockTokens(tokensCss, ":root:not([data-theme='light'])")
     expect(darkMedia['--text-3']).toBe(dark['--text-3'])
-    // Neutral ladders behind plain cards.
-    expect(light['--surface-2']).toBe('#f4f5f8')
-    expect(light['--sunken']).toBe('#e9ebf0')
-    expect(dark['--surface-2']).toBe('#22252d')
-    expect(dark['--sunken']).toBe('#2b2f39')
+    // Neutral ladders behind precision cards.
+    expect(light['--surface-2']).toBe('#f3f4f8')
+    expect(light['--sunken']).toBe('#e8eaf1')
+    expect(dark['--surface-2']).toBe('#202532')
+    expect(dark['--sunken']).toBe('#292f3e')
 
     // Tinted fills under secondary text.
     for (const bg of ['#ffffff', '#edf3fa', '#eceef8']) {
@@ -430,12 +430,12 @@ describe('palette metadata single source of truth', () => {
     expect(getPlatformSurfaceBg('ios', true)).toBe('#000000')
     expect(getPlatformSurfaceBg('android', false)).toBe('#f2f2f7')
     expect(getPlatformSurfaceBg('android', true)).toBe('#000000')
-    expect(getPlatformSurfaceBg('macos', false)).toBe('#f3f4f7')
-    expect(getPlatformSurfaceBg('macos', true)).toBe('#0d0e12')
-    expect(getPlatformSurfaceBg('windows', false)).toBe('#f3f4f7')
-    expect(getPlatformSurfaceBg('windows', true)).toBe('#0d0e12')
-    expect(getPlatformSurfaceBg('linux', false)).toBe('#f3f4f7')
-    expect(getPlatformSurfaceBg('linux', true)).toBe('#0d0e12')
+    expect(getPlatformSurfaceBg('macos', false)).toBe('#f3f4f8')
+    expect(getPlatformSurfaceBg('macos', true)).toBe('#0c0e13')
+    expect(getPlatformSurfaceBg('windows', false)).toBe('#f3f4f8')
+    expect(getPlatformSurfaceBg('windows', true)).toBe('#0c0e13')
+    expect(getPlatformSurfaceBg('linux', false)).toBe('#f3f4f8')
+    expect(getPlatformSurfaceBg('linux', true)).toBe('#0c0e13')
     expect(getPlatformSurfaceBg('unknown', false)).toBe(NEUTRAL_LIGHT.bg)
     expect(getPlatformSurfaceBg(null, true)).toBe(NEUTRAL_DARK.bg)
 

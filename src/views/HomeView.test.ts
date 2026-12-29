@@ -667,10 +667,10 @@ describe('HomeView one-screen layout (R3)', () => {
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
     expect(css).not.toMatch(/display:\s*contents/)
     expect(css).not.toMatch(/(^|[;{\s])order:/m)
-    // Editorial two-column layout: left primary cockpit + compact data strip, right dedicated proxy groups list.
+    // Precision full-width Bento cockpit: Hero Cockpit -> Balanced auto-fit metric strip -> Multi-column proxy groups.
     expect(css).toMatch(/\n\.home-grid\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/s)
     expect(css).toMatch(/@container main \(min-width: 680px\)\s*\{\s*\.shell:not\(\.compact\) \.home-grid\s*\{[^}]*grid-template-columns:/s)
-    expect(css).toMatch(/\.home-info-grid\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);[^}]*align-items:\s*stretch;/s)
+    expect(css).toMatch(/\.home-info-grid\s*\{[^}]*grid-template-columns:\s*repeat\(auto-fit,\s*minmax\(220px,\s*1fr\)\);[^}]*align-items:\s*stretch;/s)
     // Pure silky wave without dashed gridlines.
     expect(css).toMatch(/\.home-chart \.chart-grid\s*\{\s*display:\s*none;/s)
   })
@@ -683,13 +683,13 @@ describe('HomeView one-screen layout (R3)', () => {
       node_catalog: Array.from({ length: 8 }, (_, index) => ({ ...base, name: `组 ${index + 1}` })),
     }
     await flushPromises()
-    // 组 1 is shown in hero-node-pill; desktop right rail lists 5 secondary groups and expands the rest in place.
+    // 组 1 is shown in hero-node-pill; desktop Bento grid lists 6 secondary groups (2 balanced 3-col rows) and expands the rest in place.
     expect(wrapper.get('[data-testid="hero-node-pill"]').text()).toContain('组 1')
     const rows = () => wrapper.findAll('[data-testid="groups-card"] .group-row')
-    expect(rows()).toHaveLength(5)
+    expect(rows()).toHaveLength(6)
     expect(rows().map((r) => r.attributes('data-group'))).not.toContain('组 1')
     const expand = wrapper.find('[data-testid="home-groups-expand"]')
-    expect(expand.text()).toContain('2')
+    expect(expand.text()).toContain('1')
     await expand.trigger('click')
     expect(rows()).toHaveLength(7)
   })
@@ -808,11 +808,11 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
     expect(css).not.toContain('.home-connect.setup')
     expect(css).not.toMatch(/\.home-connect[^{]*\.home-control-center[^{]*\{[^}]*display:\s*contents/)
     expect(css).toMatch(/\.compact \.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
-    expect(css).toMatch(/\n\.home-power\s*\{[^}]*min-height:\s*34px/s)
+    expect(css).toMatch(/\n\.home-power\s*\{[^}]*min-height:\s*36px/s)
     expect(css).not.toContain('--card-shadow')
-    expect(css).toMatch(/\.home-hero-card,\s*\.home-telemetry-card\s*\{[^}]*border:\s*1px solid var\(--card-border-subtle\);/s)
+    expect(css).toMatch(/\.home-connect\s*\{[^}]*border:\s*1px solid var\(--card-border-subtle\);/s)
     // The status line has its room before connecting, so the switches below never move.
-    expect(css).toMatch(/\.home-connect-top\s*\{[^}]*min-height:\s*36px/s)
+    expect(css).toMatch(/\.home-connect-top\s*\{[^}]*min-height:\s*38px/s)
     expect(controlCenter.find('.home-takeover-cell > .home-takeover-head').exists()).toBe(true)
     expect(controlCenter.find('.home-takeover-cell > .home-takeover-sub').exists()).toBe(false)
   })
@@ -1089,7 +1089,7 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
     }
     await flushPromises()
     expect(wrapper.get('[data-testid="hero-node-pill"]').text()).toContain('组 1')
-    expect(wrapper.findAll('[data-testid="groups-card"] .group-row')).toHaveLength(5)
+    expect(wrapper.findAll('[data-testid="groups-card"] .group-row')).toHaveLength(6)
     expect(wrapper.find('[data-testid="home-group-list"]').classes()).toContain('home-group-grid')
     expect(wrapper.find('[data-testid="home-group-list"]').classes()).not.toContain('home-group-rail')
     expect(wrapper.find('[data-testid="pin-group-组 2"]').exists()).toBe(true)

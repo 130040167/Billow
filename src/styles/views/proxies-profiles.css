@@ -283,9 +283,12 @@
   min-width: 0;
   gap: 10px;
   padding: 16px 18px;
-  border-radius: 14px;
+  border-radius: var(--radius-card);
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+  transition:
+    background var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease);
 }
 .compact .profile {
   gap: 8px;
@@ -293,8 +296,9 @@
 }
 @media (hover: hover) {
   .profile:hover:not(.current) {
-    border-color: var(--accent-border);
-    background: color-mix(in srgb, var(--accent) 2.5%, var(--surface));
+    border-color: var(--border-input);
+    background: color-mix(in srgb, var(--surface-2) 55%, var(--surface));
+    transform: translateY(-1px);
   }
 }
 .profile:focus-visible {
@@ -304,7 +308,8 @@
 .profile.current {
   cursor: default;
   border-color: var(--accent-border);
-  background: var(--accent-tint);
+  background: linear-gradient(135deg, var(--accent-tint) 0%, var(--surface) 72%);
+  box-shadow: var(--card-highlight), var(--card-elevation);
 }
 .profile.busy {
   opacity: 0.72;

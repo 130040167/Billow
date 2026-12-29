@@ -2338,7 +2338,7 @@ describe('App', () => {
     expect(card.exists()).toBe(true)
     await vi.waitFor(async () => {
       await settle(1000)
-      expect(wrapper.findAll('[data-testid="connection-traffic"]').some((item) => /[↓↑][\d.]+ [KMG]?B\/s/.test(item.text()))).toBe(true)
+      expect(wrapper.findAll('[data-testid="connection-traffic"]').some((item) => /[↓↑]\s*[\d.]+ [KMG]?B\/s/.test(item.text()))).toBe(true)
     })
     const traffic = wrapper.find('.conn [data-testid="connection-traffic"]').text()
     expect(traffic).toMatch(/\d+ (秒|分|时|天)/)

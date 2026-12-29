@@ -645,7 +645,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(source).not.toContain('var(--hero-glow)')
     expect(sharedCss).not.toContain('var(--hero-glow)')
     expect(source).not.toMatch(/\.card\.profile\.current\s*\{/)
-    expect(sharedCss).toMatch(/\n\.profile\.current\s*\{[^}]*border-color:\s*var\(--accent-border\);[^}]*background:\s*var\(--accent-tint\);/)
+    expect(sharedCss).toMatch(/\n\.profile\.current\s*\{[^}]*border-color:\s*var\(--accent-border\);[^}]*background:\s*linear-gradient\(/s)
     expect(sharedCss.match(/\.profile\.current\b/g)).toHaveLength(1)
     expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head \.head-actions \.btn\)\s*\{[^}]*min-width:\s*var\(--touch-min,\s*44px\);[^}]*min-height:\s*var\(--touch-min,\s*44px\);/)
     // Row actions wait for hover or keyboard focus, and stay visible where nothing can hover.

@@ -4168,25 +4168,26 @@ onBeforeUnmount(() => {
   gap: 6px;
   min-width: 0;
   padding: 0 var(--space-4);
-  border: 1px solid transparent;
+  border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-control);
-  background: var(--surface-2);
+  background: color-mix(in srgb, var(--surface-2) 68%, var(--surface));
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
 .page.proxies .node.locked {
   cursor: default;
 }
 @media (hover: hover) {
   .page.proxies .node:hover:not(.selected):not(.batch-selected):not(.locked) {
-    background: color-mix(in srgb, var(--accent) 4%, var(--surface-2));
-    border-color: var(--accent-border);
+    background: var(--surface-2);
+    border-color: var(--border-input);
   }
 }
 .page.proxies .node.selected {
   --node-tint: var(--accent-tint);
   border-color: var(--accent-border);
   background: var(--node-tint);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .page.proxies .node.batch-selected {
   --node-tint: var(--accent-soft);

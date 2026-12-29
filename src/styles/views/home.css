@@ -1,16 +1,19 @@
 /* ═══════════════════════════════════════════════════════════════════════════
-   HomeView — Editorial Two-Column Cockpit.
-   Left column: Unified Control Center, Unified Exit + Seamless Traffic Wave,
-   and compact Plan / Today's Usage / Exit IP cards.
-   Right column: Clean hairline-divided Proxy Groups list.
-   Zero nested boxes, zero dashed chart gridlines, crisp pill power control.
+   HomeView — Precision Modern Instrument Cockpit (Scheme A: Linear × Surge).
+   Row 1: Unified Hero Cockpit (ambient connected state glow, status + capsule
+          power, inline mode & takeover strip, current exit, horizontal rates
+          + seamless embedded spline wave).
+   Row 2: Balanced auto-fit Bento Metric Strip (Subscription, Today, Exit IP,
+          Tailscale — zero orphan stretched bars).
+   Row 3: Multi-column Proxy Groups Bento Grid (3-col wide / 2-col mid / 1-col
+          mobile).
    ═══════════════════════════════════════════════════════════════════════════ */
 
 .page.home {
-  gap: 12px;
+  gap: 16px;
 }
 .compact .page.home {
-  gap: var(--space-3);
+  gap: 14px;
 }
 .home-title .large-title-actions {
   min-width: 0;
@@ -50,10 +53,10 @@
 .shell:not(.compact) .home-profile-pill {
   background: var(--surface);
   border: 1px solid var(--card-border-subtle);
-  box-shadow: var(--card-highlight);
-  padding: 0 11px 0 12px;
+  box-shadow: var(--card-highlight), var(--card-elevation);
+  padding: 0 12px 0 13px;
   font-size: var(--type-secondary);
-  font-weight: 560;
+  font-weight: 580;
 }
 .shell:not(.compact) .home-profile-pill:hover {
   background: var(--surface-2);
@@ -73,20 +76,20 @@
   max-width: 54vw;
   min-width: var(--touch-min);
   min-height: var(--touch-min);
-  padding: 0 12px;
+  padding: 0 13px;
   border-radius: var(--radius-pill);
   background: var(--surface);
   border: 1px solid var(--card-border-subtle);
-  box-shadow: var(--card-highlight);
+  box-shadow: var(--card-highlight), var(--card-elevation);
   font-size: var(--type-secondary);
   font-weight: 580;
 }
 
-/* ───────────── Editorial Asymmetric Two-Column Grid ───────────── */
+/* ───────────── Full-Width Precision Bento Cockpit Grid ───────────── */
 .home-grid {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 16px;
   min-width: 0;
 }
 .compact .home-grid {
@@ -95,109 +98,130 @@
 @container main (min-width: 680px) {
   .shell:not(.compact) .home-grid {
     display: grid;
-    grid-template-columns: minmax(0, 1.32fr) minmax(240px, 0.92fr);
+    grid-template-columns: minmax(0, 1fr);
     align-items: start;
-    gap: 12px 16px;
+    gap: 16px;
   }
   .shell:not(.compact) .home-grid > .home-connect {
-    grid-column: 1;
     grid-row: 1;
   }
   .shell:not(.compact) .home-grid > .home-info {
-    grid-column: 1;
     grid-row: 2;
   }
   .shell:not(.compact) .home-grid > .home-groups {
-    grid-column: 2;
-    grid-row: 1 / span 2;
+    grid-row: 3;
   }
 }
 
-/* ───────────── Primary Stack: Control Center + Unified Exit & Wave ───────────── */
+/* ───────────── Row 1: Unified Precision Hero Cockpit ───────────── */
 .home-connect {
+  position: relative;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 0;
   min-width: 0;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--card-highlight), var(--card-elevation);
+  overflow: hidden;
+  transition:
+    border-color var(--dur-base) var(--ease),
+    background var(--dur-base) var(--ease),
+    box-shadow var(--dur-base) var(--ease);
 }
+.home-connect.on:not(.bare) {
+  border-color: var(--hero-connected-border);
+  background: var(--hero-ambient), var(--surface);
+}
+.home-connect.bare {
+  border-color: color-mix(in srgb, var(--fair) 34%, var(--card-border-subtle));
+}
+
 .home-hero-card,
 .home-telemetry-card {
   position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
-  border: 1px solid var(--card-border-subtle);
-  border-radius: var(--radius-card);
-  background: var(--surface);
-  box-shadow: var(--card-highlight);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   overflow: hidden;
-  transition: border-color var(--dur-base) var(--ease), background var(--dur-base) var(--ease);
 }
 .home-hero-card {
-  padding: 14px 16px 0;
-  gap: 10px;
+  padding: 18px 20px 0;
+  gap: 14px;
 }
 .compact .home-hero-card {
-  padding: 18px 18px 16px;
+  padding: 18px 16px 14px;
   gap: 14px;
 }
 .home-hero-card:not(:has(.home-takeover-band)) {
   padding-bottom: 14px;
 }
-
-/* Subtle calm state tint — refined, never garish */
-.home-control-center.on:not(.bare) {
-  border-color: color-mix(in srgb, var(--accent) 20%, var(--card-border-subtle));
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--accent) 4.5%, var(--surface)) 0%,
-    var(--surface) 48%
-  );
-}
-.home-control-center.bare {
-  border-color: color-mix(in srgb, var(--fair) 28%, var(--card-border-subtle));
+.home-telemetry-card {
+  padding: 0;
+  border-top: 1px solid var(--separator);
 }
 
 .home-connect-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 14px;
   min-width: 0;
-  min-height: 36px;
+  min-height: 38px;
 }
 .home-connect-state {
   flex: 1 1 auto;
   min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+.compact .home-connect-state {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
 }
 .home-status-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   min-width: 0;
 }
 .home-status-word {
   margin: 0;
   color: var(--text);
-  font-size: 20px;
-  font-weight: 680;
-  letter-spacing: -0.022em;
+  font-size: 22px;
+  font-weight: 720;
+  letter-spacing: -0.028em;
   line-height: 1.2;
   overflow-wrap: anywhere;
 }
 .compact .home-status-word {
-  font-size: 22px;
+  font-size: 23px;
 }
 .home-status-line {
-  margin: 2px 0 0 16px;
-  color: var(--text-3);
+  display: inline-flex;
+  align-items: center;
+  margin: 0;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--control-track);
+  color: var(--text-2);
   font-size: var(--text-xs);
+  font-weight: 540;
   font-variant-numeric: tabular-nums;
-  line-height: 1.35;
+  line-height: 1.45;
 }
 .home-control-center.bare .home-status-line {
+  background: var(--fair-soft);
   color: var(--fair-ink);
-  font-weight: 560;
+  font-weight: 580;
 }
 .home-status-dot {
   flex: none;
@@ -209,12 +233,12 @@
 }
 .home-control-center.on:not(.bare) .home-status-dot {
   background: var(--good);
-  box-shadow: 0 0 0 3.5px var(--good-soft);
+  box-shadow: 0 0 0 4px var(--good-soft);
   animation: live-pulse 2.8s ease-in-out infinite;
 }
 .home-control-center.pending .home-status-dot {
   background: var(--fair);
-  box-shadow: 0 0 0 3.5px var(--fair-soft);
+  box-shadow: 0 0 0 4px var(--fair-soft);
 }
 .home-status-alert {
   flex: none;
@@ -228,7 +252,7 @@
   min-width: 0;
 }
 
-/* Sculptural Horizontal Capsule Power Button */
+/* Tactile Horizontal Capsule Power Button */
 .home-action {
   flex: none;
 }
@@ -237,23 +261,24 @@
   align-items: center;
   justify-content: center;
   gap: 7px;
-  min-width: 92px;
-  min-height: 34px;
-  padding: 0 16px;
+  min-width: 98px;
+  min-height: 36px;
+  padding: 0 18px;
   border-radius: var(--radius-pill);
   border: 1px solid transparent;
   font-size: var(--text-md);
-  font-weight: 620;
+  font-weight: 630;
   white-space: nowrap;
   transition:
     background var(--dur-fast) var(--ease),
     border-color var(--dur-fast) var(--ease),
     color var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease),
     filter var(--dur-fast) var(--ease),
     transform var(--dur-fast) var(--ease);
 }
 .compact .home-power {
-  min-width: 96px;
+  min-width: 98px;
   min-height: var(--touch-min);
   padding: 0 18px;
 }
@@ -265,14 +290,15 @@
 .home-power.off {
   background: var(--primary-gradient);
   color: var(--on-accent);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 6px 18px -5px color-mix(in srgb, var(--accent) 52%, transparent);
 }
 .home-power.off:hover:not(:disabled) {
-  filter: brightness(1.07);
+  filter: brightness(1.06);
 }
 .home-power.on {
   background: var(--surface-2);
   border-color: var(--border-input);
+  box-shadow: var(--card-highlight);
   color: var(--text);
 }
 .home-power.on .connect-glyph {
@@ -280,7 +306,7 @@
 }
 .home-power.on:hover:not(:disabled) {
   background: var(--poor-soft);
-  border-color: color-mix(in srgb, var(--poor) 40%, transparent);
+  border-color: color-mix(in srgb, var(--poor) 42%, transparent);
   color: var(--poor-ink);
 }
 .home-power.on:hover:not(:disabled) .connect-glyph {
@@ -337,7 +363,7 @@
   padding: 0 0 14px;
 }
 
-/* ───────────── Pill Mode Switch & Hairline-Split Takeover Bar (Zero Nested Boxes) ───────────── */
+/* ───────────── Inline Control Strip: Mode Pill + Takeover Switches ───────────── */
 .home-controls-dock {
   display: flex;
   flex-direction: column;
@@ -345,7 +371,7 @@
   min-width: 0;
 }
 .home-mode-band .segmented {
-  padding: 2px;
+  padding: 3px;
   border-radius: var(--radius-pill);
 }
 .home-mode-band .segment {
@@ -358,8 +384,9 @@
 }
 
 .home-takeover-band {
-  margin-inline: -16px;
+  margin-inline: -20px;
   border-top: 1px solid var(--separator);
+  background: color-mix(in srgb, var(--surface-2) 45%, transparent);
 }
 .home-takeover-grid {
   display: grid;
@@ -373,8 +400,8 @@
   justify-content: center;
   gap: 1px;
   min-width: 0;
-  min-height: 50px;
-  padding: 9px calc(var(--toggle-w) + 20px) 9px 16px;
+  min-height: 48px;
+  padding: 8px calc(var(--toggle-w) + 22px) 8px 20px;
   background: transparent;
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease);
@@ -420,7 +447,7 @@
   overflow: hidden;
   color: var(--text);
   font-size: var(--type-body);
-  font-weight: 600;
+  font-weight: 590;
   line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -455,6 +482,66 @@
   height: 26px;
   transform: translateY(-50%);
 }
+
+/* Desktop wide Hero Control Bar: Mode segmented on the left, System Proxy & TUN sleekly aligned on the right */
+@container main (min-width: 720px) {
+  .shell:not(.compact) .home-hero-card:has(.home-takeover-band) .home-controls-dock {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 20px;
+    margin-inline: -20px;
+    padding: 10px 20px;
+    border-top: 1px solid var(--separator);
+    background: color-mix(in srgb, var(--surface-2) 45%, transparent);
+  }
+  .shell:not(.compact) .home-hero-card:has(.home-takeover-band) .home-mode-band {
+    flex: 0 0 auto;
+    min-width: 210px;
+  }
+  .shell:not(.compact) .home-hero-card:has(.home-takeover-band) .home-mode-band .segmented.block {
+    min-width: 216px;
+  }
+  .shell:not(.compact) .home-hero-card:has(.home-takeover-band) .home-takeover-band {
+    flex: 0 1 auto;
+    margin-inline: 0;
+    border-top: 0;
+    background: transparent;
+  }
+  .shell:not(.compact) .home-hero-card:has(.home-takeover-band) .home-takeover-grid {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .shell:not(.compact) .home-hero-card:has(.home-takeover-band) .home-takeover-cell {
+    min-height: 36px;
+    padding: 5px calc(var(--toggle-w) + 18px) 5px 12px;
+    border-radius: var(--radius-control);
+    border: 1px solid transparent;
+  }
+  .shell:not(.compact) .home-hero-card:has(.home-takeover-band) .home-takeover-cell + .home-takeover-cell {
+    border-left: 1px solid transparent;
+  }
+  .shell:not(.compact) .home-hero-card:has(.home-takeover-band) .home-takeover-cell:hover {
+    background: var(--hover);
+    border-color: var(--separator);
+  }
+  .shell:not(.compact) .home-hero-card:has(.home-takeover-band) .home-takeover-actions {
+    right: 8px;
+  }
+  .shell:not(.compact) .home-hero-card:has(.home-takeover-band) .home-takeover-foot > .icon-btn.xs {
+    right: calc(var(--toggle-w) + 12px);
+  }
+  .shell:not(.compact) .home-hero-card:has(.home-takeover-band) .home-takeover-state {
+    display: none;
+  }
+  .shell:not(.compact) .home-hero-card:has(.home-takeover-band) .home-bare-actions {
+    flex-basis: 100%;
+    padding: 4px 0 0;
+  }
+}
+
 .web-lan-copy {
   text-align: left;
   color: var(--accent-ink);
@@ -493,10 +580,7 @@
   }
 }
 
-/* ───────────── Unified Exit Node & Seamless Live Wave Card ───────────── */
-.home-telemetry-card {
-  padding: 0;
-}
+/* ───────────── Telemetry Lower Half of Hero Cockpit: Exit + Horizontal Rates & Wave ───────────── */
 .home-node-row {
   display: flex;
   align-items: center;
@@ -513,17 +597,17 @@
   display: flex;
   flex: 1 1 0;
   align-items: center;
-  gap: 10px;
+  gap: 11px;
   min-width: 0;
-  min-height: 52px;
-  padding: 10px 14px 10px 16px;
+  min-height: 50px;
+  padding: 10px 18px 10px 20px;
   background: transparent;
   color: var(--text);
   text-align: left;
   transition: background var(--dur-fast) var(--ease);
 }
 .compact .home-node {
-  padding: 12px 12px 12px 16px;
+  padding: 11px 12px 11px 16px;
 }
 .home-node-main:hover .home-node {
   background: var(--hover);
@@ -535,7 +619,7 @@
 .home-node-retest {
   position: absolute;
   top: 50%;
-  right: 12px;
+  right: 16px;
   transform: translateY(-50%);
 }
 .home-node .home-chevron {
@@ -561,7 +645,7 @@
 }
 .home-node-pin {
   flex: none;
-  margin-right: 10px;
+  margin-right: 12px;
   color: var(--accent-ink);
 }
 .home-node-text {
@@ -572,13 +656,20 @@
   min-width: 0;
   overflow: hidden;
 }
+@container main (min-width: 680px) {
+  .shell:not(.compact) .home-node-text {
+    flex-direction: row;
+    align-items: baseline;
+    gap: 10px;
+  }
+}
 .home-node-name {
   display: block;
   min-width: 0;
   max-width: 100%;
   font-size: var(--type-title-3);
-  font-weight: 660;
-  letter-spacing: -0.012em;
+  font-weight: 650;
+  letter-spacing: -0.015em;
   line-height: 1.3;
 }
 .home-node-name .chain-exit {
@@ -615,8 +706,8 @@
   align-items: center;
   gap: 8px 10px;
   margin: 0;
-  min-height: 54px;
-  padding: 10px 22px;
+  min-height: 50px;
+  padding: 10px 20px;
   color: var(--text-2);
   font-size: var(--type-footnote);
 }
@@ -639,30 +730,52 @@
   color: var(--text-4);
 }
 
-/* Live throughput section inside the unified card */
+/* Live throughput band: horizontal rates + embedded full-width silk wave */
 .home-telemetry-live {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 12px 16px 10px;
+  gap: 8px;
+  padding: 12px 20px 11px;
   border-top: 1px solid var(--separator);
 }
+@container main (min-width: 640px) {
+  .shell:not(.compact) .home-telemetry-live {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 10px 24px;
+    padding: 12px 20px 11px;
+  }
+  .shell:not(.compact) .home-telemetry-live > .home-rates {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .shell:not(.compact) .home-telemetry-live > .home-chart {
+    grid-column: 2;
+    grid-row: 1;
+    margin-inline: 0;
+  }
+  .shell:not(.compact) .home-telemetry-live > .home-live-meta {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+}
 .compact .home-telemetry-live {
-  padding: 14px 16px 12px;
+  padding: 12px 16px 11px;
   gap: 8px;
 }
 .home-rates {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 8px 24px;
+  gap: 18px;
   min-width: 0;
 }
 .home-rate {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  min-width: 112px;
+  min-width: 110px;
 }
 .home-rate-badge {
   display: inline-grid;
@@ -700,8 +813,8 @@
   color: var(--text);
   font-family: var(--font);
   font-size: 20px;
-  font-weight: 660;
-  letter-spacing: -0.025em;
+  font-weight: 700;
+  letter-spacing: -0.028em;
   line-height: 1.2;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -709,12 +822,12 @@
 .home-rate-value small {
   margin-left: 4px;
   color: var(--text-3);
-  font-size: var(--type-footnote);
+  font-size: var(--type-caption);
   font-weight: 540;
   letter-spacing: 0;
 }
 .compact .home-rates {
-  gap: 10px 16px;
+  gap: 10px 14px;
 }
 .compact .home-rate {
   flex: 1 1 0;
@@ -722,20 +835,19 @@
   gap: 8px;
 }
 .compact .home-rate-value {
-  font-size: 21px;
+  font-size: 19px;
 }
 
-/* Pure edge-to-edge silky spline wave: zero inner box, zero dashed gridlines */
+/* Pure edge-to-edge silky spline wave with continuous calm baseline */
 .home-chart {
   position: relative;
   min-width: 0;
   border: 0;
-  margin-inline: -16px;
   padding-top: 2px;
   overflow: hidden;
 }
 .compact .home-chart {
-  margin-inline: -16px;
+  margin-inline: -4px;
 }
 .home-chart .chart-wrap {
   position: relative;
@@ -750,22 +862,22 @@
 .home-chart .chart-head {
   position: absolute;
   top: 0;
-  right: 20px;
+  right: 8px;
   z-index: 2;
   pointer-events: none;
 }
 .home-chart .chart-wrap .chart-area.down {
-  fill-opacity: 0.78;
+  fill-opacity: 0.82;
 }
 .home-chart .chart-wrap .chart-area.up {
-  fill-opacity: 0.45;
+  fill-opacity: 0.48;
 }
 .home-chart .chart-wrap .chart-line.down {
   stroke-width: 2.2;
 }
 .home-chart .chart-wrap .chart-line.up {
-  stroke-width: 1.7;
-  opacity: 0.82;
+  stroke-width: 1.6;
+  opacity: 0.85;
 }
 
 .home-live-meta {
@@ -804,13 +916,13 @@
   background: transparent;
   color: var(--text-2);
   font: inherit;
-  font-weight: 540;
+  font-weight: 560;
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .home-live-link-icon {
   color: var(--accent-ink);
-  opacity: 0.85;
+  opacity: 0.88;
 }
 .home-live-link:hover {
   background: var(--hover);
@@ -866,7 +978,7 @@
   opacity: 0.78;
 }
 
-/* ───────────── Right Column (Desktop) / Grouped Card (Mobile): Proxy Groups ───────────── */
+/* ───────────── Row 3: Multi-Column Proxy Groups Bento Grid ───────────── */
 .home-section {
   display: flex;
   flex-direction: column;
@@ -874,7 +986,7 @@
   min-width: 0;
 }
 .compact .home-section {
-  gap: 6px;
+  gap: 8px;
 }
 .home-section-head,
 .home-profile-head {
@@ -882,17 +994,17 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  min-height: 26px;
+  min-height: 24px;
 }
 .compact .home-section-head {
-  padding-inline: 4px 0;
+  padding-inline: 2px 0;
 }
 .home-section-head h2 {
   display: block;
   margin: 0;
   color: var(--text-2);
   font-size: var(--type-secondary);
-  font-weight: 620;
+  font-weight: 630;
   letter-spacing: 0.01em;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -917,7 +1029,7 @@
   gap: 4px;
   min-height: var(--segment-h-sm);
   font-size: var(--type-footnote);
-  font-weight: 560;
+  font-weight: 580;
 }
 .compact .home-section-actions .link-btn {
   justify-content: center;
@@ -930,18 +1042,37 @@
   display: flex;
   flex-direction: column;
   padding: 0;
-  overflow: hidden;
-  border-radius: var(--radius-panel);
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 .home-group-grid {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
   min-width: 0;
 }
+@container main (min-width: 560px) {
+  .shell:not(.compact) .home-group-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+}
+@container main (min-width: 860px) {
+  .shell:not(.compact) .home-group-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 11px;
+  }
+}
 .home-empty {
+  grid-column: 1 / -1;
   margin: 0;
   padding: 18px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-card);
+  background: var(--surface);
   color: var(--text-3);
   font-size: var(--type-secondary);
 }
@@ -951,28 +1082,37 @@
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  gap: 1px 10px;
+  gap: 2px 11px;
   min-width: 0;
-  min-height: 50px;
-  padding: 8px 14px;
+  min-height: 58px;
+  padding: 11px 14px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: var(--card-highlight), var(--card-elevation);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
-  transition: background var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
+  transition:
+    background var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease),
+    opacity var(--dur-fast) var(--ease);
 }
 .home-groups .group-row:hover {
-  background: var(--hover);
+  border-color: var(--border-input);
+  background: color-mix(in srgb, var(--surface-2) 50%, var(--surface));
+  transform: translateY(-1px);
+}
+.compact .home-groups .group-row {
+  min-height: 56px;
+  border-radius: 16px;
+}
+.compact .home-groups .group-row:hover {
+  transform: none;
 }
 .home-groups .group-row:focus-visible {
   outline: 2px solid var(--accent-ring);
   outline-offset: -2px;
-}
-.home-groups .group-row + .group-row::before {
-  content: '';
-  position: absolute;
-  inset: 0 0 auto 61px;
-  height: 1px;
-  background: var(--separator);
-  pointer-events: none;
 }
 .group-row-mark,
 .group-tile-top:last-child {
@@ -1003,7 +1143,7 @@
   overflow: hidden;
   color: var(--text);
   font-size: var(--type-body);
-  font-weight: 600;
+  font-weight: 620;
   line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1042,7 +1182,7 @@
 .home-group-delay {
   min-width: 44px;
   height: 22px;
-  font-weight: 640;
+  font-weight: 650;
   font-variant-numeric: tabular-nums;
   transition: opacity var(--dur-fast) var(--ease);
 }
@@ -1104,21 +1244,25 @@
 }
 
 .home-groups-expand-row {
+  grid-column: 1 / -1;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 5px;
   width: 100%;
-  min-height: 38px;
-  padding: 6px 12px;
-  border-top: 1px solid var(--separator);
-  color: var(--accent-ink);
+  min-height: 36px;
+  padding: 6px 14px;
+  border: 1px dashed var(--card-border);
+  border-radius: 12px;
+  color: var(--text-2);
   font-size: var(--type-footnote);
   font-weight: 580;
-  transition: background var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
 .home-groups-expand-row:hover {
-  background: var(--hover);
+  background: var(--surface);
+  border-color: var(--border-input);
+  color: var(--accent-ink);
 }
 .home-groups-expand-row .icon {
   transition: transform var(--dur-base) var(--ease);
@@ -1137,24 +1281,28 @@
   opacity: 1;
 }
 
-/* ───────────── Compact Plan, Today's Usage, Exit IP & Tailscale Cards ───────────── */
+/* ───────────── Row 2: Balanced Auto-Fit Bento Metric Strip ───────────── */
 .home-info-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 12px;
   align-items: stretch;
   min-width: 0;
 }
-.shell:not(.compact) .home-info-grid > .home-info-card:last-child:nth-child(odd) {
-  grid-column: 1 / -1;
-}
 .compact .home-info-grid {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
   padding: 0;
-  overflow: hidden;
-  border-radius: var(--radius-panel);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+.compact .home-info-grid > .home-profile,
+.compact .home-info-grid > .home-info-card:last-child:nth-child(even) {
+  grid-column: 1 / -1;
 }
 
 .home-info-icon {
@@ -1172,21 +1320,23 @@
   position: relative;
   display: flex;
   flex-direction: column;
+  justify-content: space-between;
   align-items: stretch;
   gap: 0;
   width: 100%;
   min-width: 0;
-  padding: 12px 14px 13px;
+  padding: 14px 16px 15px;
   border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--surface);
-  box-shadow: var(--card-highlight);
+  box-shadow: var(--card-highlight), var(--card-elevation);
   color: var(--text);
   font: inherit;
   text-align: left;
   transition:
     border-color var(--dur-fast) var(--ease),
-    background var(--dur-fast) var(--ease);
+    background var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease);
 }
 .home-profile-switch-cue {
   flex: none;
@@ -1194,19 +1344,8 @@
   color: var(--text-3);
 }
 .compact .home-info-card {
-  padding: 14px 16px;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-}
-.compact .home-info-card + .home-info-card::before {
-  content: '';
-  position: absolute;
-  inset: 0 0 auto 16px;
-  height: 1px;
-  background: var(--separator);
-  pointer-events: none;
+  padding: 13px 14px;
+  border-radius: 16px;
 }
 .home-info-card.home-row-btn {
   cursor: pointer;
@@ -1214,7 +1353,8 @@
 }
 .shell:not(.compact) .home-info-card.home-row-btn:hover {
   border-color: var(--border-input);
-  background: color-mix(in srgb, var(--surface-2) 55%, var(--surface));
+  background: color-mix(in srgb, var(--surface-2) 50%, var(--surface));
+  transform: translateY(-1px);
 }
 .compact .home-info-card.home-row-btn:hover {
   background: var(--hover);
@@ -1225,11 +1365,11 @@
 }
 .home-info-card > .home-chevron {
   position: absolute;
-  top: 17px;
+  top: 16px;
   right: 14px;
 }
 .compact .home-info-card > .home-chevron {
-  top: 16px;
+  top: 15px;
   right: 12px;
 }
 .home-row-title {
@@ -1242,7 +1382,7 @@
   overflow: hidden;
   color: var(--text-2);
   font-size: var(--type-secondary);
-  font-weight: 560;
+  font-weight: 570;
   line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1256,10 +1396,11 @@
 .home-info-card > .home-figure {
   display: block;
   margin-top: 10px;
-  font-size: 22px;
+  font-size: 21px;
 }
 .home-info-card > .home-exit-figure {
-  font-size: 20px;
+  font-size: 18px;
+  font-family: var(--mono);
   letter-spacing: -0.02em;
 }
 .home-exit-figure > .ellipsis {
@@ -1383,7 +1524,7 @@
   color: var(--text-2);
   font-family: var(--font);
   font-size: var(--type-secondary);
-  font-weight: 600;
+  font-weight: 620;
   font-variant-numeric: tabular-nums;
 }
 .home-usage-pct.warn {
@@ -1444,7 +1585,7 @@
   margin-right: 3px;
   color: var(--text);
   font-size: 20px;
-  font-weight: 660;
+  font-weight: 700;
   letter-spacing: -0.025em;
   line-height: 1.2;
 }
@@ -1494,7 +1635,7 @@
 /* Short mobile viewport guard */
 @media (max-height: 800px) {
   .compact .home-hero-card {
-    padding: 15px 16px;
+    padding: 15px 16px 12px;
   }
 }
 
@@ -1511,7 +1652,10 @@
     padding: 0 4px;
   }
   .compact .home-rate-value {
-    font-size: 19px;
+    font-size: 18px;
+  }
+  .compact .home-info-card > .home-exit-figure {
+    font-size: 15px;
   }
   .compact .home-profile-head {
     gap: 6px;
@@ -1534,6 +1678,7 @@
   border: 1px dashed transparent;
   border-radius: var(--radius-panel);
   background: transparent;
+  box-shadow: none;
   transition: background var(--dur-base) var(--ease), border-color var(--dur-base) var(--ease);
 }
 .compact .home-welcome {
@@ -1643,6 +1788,15 @@
   display: block;
   width: 100%;
   overflow: visible;
+}
+.chart-baseline {
+  stroke: var(--separator);
+  stroke-width: 1;
+}
+.chart-lead-line {
+  stroke: color-mix(in srgb, var(--data-down) 24%, var(--separator));
+  stroke-width: 1.4;
+  stroke-dasharray: 3 4;
 }
 .chart-area {
   fill-opacity: 0.14;
@@ -1793,7 +1947,9 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .home-power:active:not(:disabled) {
+  .home-power:active:not(:disabled),
+  .home-groups .group-row:hover,
+  .shell:not(.compact) .home-info-card.home-row-btn:hover {
     transform: none;
   }
   .home-usage .usage-bar > span {

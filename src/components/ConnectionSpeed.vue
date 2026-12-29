@@ -24,8 +24,8 @@ const label = computed(() => {
     :aria-label="label"
     :data-testid="dual ? 'conn-speed-dual' : undefined"
   >
-    <span v-if="downText" class="conn-rate-down">↓{{ downText }}</span>
-    <span v-if="upText" class="conn-rate-up">↑{{ upText }}</span>
+    <span v-if="downText" class="conn-rate-down">↓ {{ downText }}</span>
+    <span v-if="upText" class="conn-rate-up">↑ {{ upText }}</span>
   </span>
   <span v-else-if="!inline" class="muted" :title="label">—</span>
 </template>
@@ -35,7 +35,8 @@ const label = computed(() => {
   display: inline-flex;
   flex-direction: column;
   align-items: flex-end;
-  line-height: 1.15;
+  gap: 1px;
+  line-height: 1.3;
   font-size: max(var(--font-min), 11px);
 }
 .conn-speed-inline {

@@ -350,6 +350,24 @@ const label = computed(() =>
             <rect :x="traceStart" y="0" :width="W - traceStart" :height="H" />
           </clipPath>
         </defs>
+        <line
+          v-if="soft"
+          x1="0"
+          :y1="H - 1"
+          :x2="W"
+          :y2="H - 1"
+          class="chart-baseline"
+          vector-effect="non-scaling-stroke"
+        />
+        <line
+          v-if="soft && traceStart > 0"
+          x1="0"
+          :y1="yOfShare(SOFT_BASELINE)"
+          :x2="traceStart"
+          :y2="yOfShare(SOFT_BASELINE)"
+          class="chart-lead-line"
+          vector-effect="non-scaling-stroke"
+        />
         <g :clip-path="traceStart ? `url(#${uid}-samples)` : undefined">
           <path :d="downArea" class="chart-area down" :style="soft ? { fill: `url(#${uid}-down)` } : undefined" />
           <path :d="upArea" class="chart-area up" :style="soft ? { fill: `url(#${uid}-up)` } : undefined" />

@@ -81,9 +81,9 @@ const MODES: { id: Mode; label: string }[] = [
   { id: 'global', get label() { return tr('全局') } },
   { id: 'direct', get label() { return tr('直连') } },
 ]
-/** Desktop shows a tall right-hand rail of 5 groups; phones keep a short 3-row strip. */
+/** Desktop shows two balanced 3-column rows of 6 groups; phones keep a short 3-row strip. */
 const HOME_GROUP_LIMIT_COMPACT = 3
-const HOME_GROUP_LIMIT_DESKTOP = 5
+const HOME_GROUP_LIMIT_DESKTOP = 6
 /** Read the label getters on every render so a language switch relabels the mode control. */
 const modeOptions = computed(() => MODES.map(({ id, label }) => ({ id, label })))
 
@@ -1143,7 +1143,7 @@ function toggleTunTile() {
                   <TrafficChart
                     :up="store.traffic.value.up"
                     :down="store.traffic.value.down"
-                    :height="compact ? 64 : 72"
+                    :height="compact ? 48 : 50"
                     scale="sqrt"
                     :samples="store.trafficSamples.value"
                     :live="{ up: snap.upload, down: snap.download }"

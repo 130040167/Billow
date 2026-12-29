@@ -45,17 +45,17 @@ export interface PlatformSurfaceTone {
  * and gradient hues.
  */
 export const NEUTRAL_LIGHT = {
-  bg: '#f3f4f7',
-  chrome: '#e9ebf0',
+  bg: '#f3f4f8',
+  chrome: '#e8eaf1',
   surface: '#ffffff',
-  text: '#0f1219',
+  text: '#0c101a',
 } as const
 
 export const NEUTRAL_DARK = {
-  bg: '#0d0e12',
-  chrome: '#131519',
-  surface: '#1a1c22',
-  text: '#f0f1f4',
+  bg: '#0c0e13',
+  chrome: '#101218',
+  surface: '#181c26',
+  text: '#f1f3f9',
 } as const
 
 /**
@@ -66,7 +66,7 @@ export const NEUTRAL_DARK = {
  */
 export const PLATFORM_SURFACES: Record<UiPlatform, { light: PlatformSurfaceTone; dark: PlatformSurfaceTone }> = {
   ios: {
-    light: { ...NEUTRAL_LIGHT, bg: '#f2f2f7', chrome: '#e9eaf0' },
+    light: { ...NEUTRAL_LIGHT, bg: '#f2f2f7', chrome: '#e8eaf1' },
     dark: { ...NEUTRAL_DARK, bg: '#000000' },
   },
   macos: {
@@ -74,7 +74,7 @@ export const PLATFORM_SURFACES: Record<UiPlatform, { light: PlatformSurfaceTone;
     dark: { ...NEUTRAL_DARK },
   },
   android: {
-    light: { ...NEUTRAL_LIGHT, bg: '#f2f2f7', chrome: '#e9eaf0' },
+    light: { ...NEUTRAL_LIGHT, bg: '#f2f2f7', chrome: '#e8eaf1' },
     dark: { ...NEUTRAL_DARK, bg: '#000000' },
   },
   windows: {
