@@ -5558,6 +5558,8 @@ mod tests {
 
     // --- transport --------------------------------------------------------
 
+    /// Reads the body too: closing a socket with unread data resets the connection on
+    /// Windows, and the client may lose the response.
     fn read_request_line(stream: &mut TcpStream) -> String {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let mut buf = Vec::new();
@@ -5567,7 +5569,16 @@ mod tests {
                 break;
             }
             buf.extend_from_slice(&tmp[..n]);
-            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let Some(head) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let body = String::from_utf8_lossy(&buf[..head])
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buf.len() >= head + 4 + body {
                 break;
             }
         }
