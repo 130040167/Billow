@@ -459,7 +459,7 @@ describe('design system & stylesheet guards', () => {
       [sheet('styles', 'components.css'), '.list-row', 'row-min-h'],
       [proxies, '.page.proxies .proxies-toolbar .options-btn', 'control-h'],
       [sheet('styles', 'base.css'), '.icon-btn', 'icon-btn'],
-      [proxies, '.compact .page.proxies .head-actions .menu-trigger', 'touch-min'],
+      [proxies, '.compact .page.proxies .page-header-actions .menu-trigger', 'touch-min'],
     ] as const) {
       const start = css.indexOf(`\n${selector} {`)
       expect(start, selector).toBeGreaterThan(-1)

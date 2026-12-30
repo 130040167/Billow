@@ -224,7 +224,7 @@ describe('phone row height', () => {
     await wrapper.setProps({ compact: true })
     await nextTick()
     expect((wrapper.element as HTMLElement).style.getPropertyValue('--node-height')).toBe(`${NODE_ROW.phoneList.height}px`)
-    expect(NODE_ROW.phoneList.height).toBe(56)
+    expect(NODE_ROW.phoneList.height).toBe(48)
     await wrapper.setProps({ dense: true })
     await nextTick()
     expect((wrapper.element as HTMLElement).style.getPropertyValue('--node-height')).toBe(`${NODE_ROW.phoneGrid.height}px`)
@@ -332,8 +332,9 @@ describe('row geometry matches the painted rows', () => {
     for (const tier of ['compact', 'standard', 'comfortable'] as const) {
       setDensityPreference(tier)
       await nextTick()
-      expect(style.getPropertyValue('--node-height')).toBe(`${DENSITY_ROWS[tier].nodeCard.height}px`)
-      expect(style.getPropertyValue('--node-gap')).toBe('0px')
+      const card = DENSITY_ROWS[tier].nodeCard
+      expect(style.getPropertyValue('--node-height')).toBe(`${card.height}px`)
+      expect(style.getPropertyValue('--node-gap')).toBe(`${card.gap}px`)
       await wrapper.vm.reveal('node 399')
       expect(wrapper.findAll('.node').at(-1)!.attributes('data-node')).toBe('node 399')
 
@@ -344,6 +345,7 @@ describe('row geometry matches the painted rows', () => {
       expect(style.getPropertyValue('--node-gap')).toBe('0px')
       await wrapper.setProps({ list: false })
       await nextTick()
+      expect(wrapper.classes()).toContain('stacked')
     }
 
     // Parked off-screen grid updates its placeholder height as density changes.
@@ -357,10 +359,10 @@ describe('row geometry matches the painted rows', () => {
     const spacerHeight = () => (parkedGrid.wrapper.get('[data-testid="node-grid-parked"]').element as HTMLElement).style.height
     setDensityPreference('compact')
     await nextTick()
-    expect(spacerHeight()).toBe(`${20 * DENSITY_ROWS.compact.nodeCard.height}px`)
+    expect(spacerHeight()).toBe(`${20 * (DENSITY_ROWS.compact.nodeCard.height + DENSITY_ROWS.compact.nodeCard.gap) - DENSITY_ROWS.compact.nodeCard.gap}px`)
     setDensityPreference('comfortable')
     await nextTick()
-    expect(spacerHeight()).toBe(`${20 * DENSITY_ROWS.comfortable.nodeCard.height}px`)
+    expect(spacerHeight()).toBe(`${20 * (DENSITY_ROWS.comfortable.nodeCard.height + DENSITY_ROWS.comfortable.nodeCard.gap) - DENSITY_ROWS.comfortable.nodeCard.gap}px`)
 
     // Compact phone layouts stay pinned to NODE_ROW phone heights regardless of desktop density.
     setDensityPreference('compact')
@@ -727,7 +729,7 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
     expect(wrapper.find('[data-testid="node-switching"]').exists()).toBe(false)
   })
 
-  it('lists automatic groups when there are no others, with the mode switcher, dialer fallback, quota, ChainPath detail and hide-failed guidance on phones', async () => {
+  it('shows standalone group jump bar on 3+ groups even while filtering, supports mobile/custom mode switcher, dialer fallback, all-auto default open, hide-failed empty guidance, quota dedupe, and ChainPath touch detail', async () => {
     const backend = createDemoBackend()
     const store = createStore(backend)
     store.snapshot.value = {
@@ -797,10 +799,14 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
     await flushPromises()
 
     // All-auto config opens the first group by default.
-    expect(wrapper.find('[data-group-card="自动选择"]').exists()).toBe(true)
+    expect(wrapper.find('[data-group-card="自动选择"]').classes()).toContain('open')
 
     // Mobile & custom-profile mode switcher is rendered.
     expect(wrapper.find('[data-testid="proxies-mobile-mode"]').exists()).toBe(true)
+
+    // Standalone group jump bar is visible even without opening filter drawer.
+    expect(wrapper.find('[data-testid="proxy-filter-drawer"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
 
     // An empty node_type renders no protocol line; the relay stays in the label and title.
     const nodeCard = wrapper.find('[data-group-card="自动选择"] [data-node="🇭🇰 落地 01"]')
@@ -809,15 +815,18 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
     expect(nodeCard.get('.node-name').attributes('title')).toContain('链式（前置：🇸🇬 中转 01）')
     expect(nodeCard.find('.node-type').exists()).toBe(false)
 
-    // Tapping the relay reveals the full chain.
+    // Touch ChainPath expansion reveals full chain detail without toggling group collapse.
     const relayBadge = wrapper.find('[data-group-card="自动选择"] [data-testid="chain-relay-badge"]')
     expect(relayBadge.exists()).toBe(true)
     await relayBadge.trigger('click')
     await flushPromises()
     expect(document.body.querySelector('[data-testid="chain-detail"]')?.textContent).toContain('🇸🇬 中转 01')
-    // Quota lines sit under the name instead of among the nodes.
-    expect(wrapper.get('[data-testid="group-info"]').text()).toContain('50 GB')
-    expect(wrapper.findAll('.node')).toHaveLength(2)
+    expect(wrapper.find('[data-group-card="自动选择"]').classes()).toContain('open')
+
+    // Expand second group -> identical info-node quota banner is deduplicated (shown only once).
+    await wrapper.find('[data-testid="group-toggle-故障转移"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="group-info"]')).toHaveLength(1)
 
     // Filtering to a failed-only node while hideFailed is active shows explicit hide-failed empty guidance.
     await wrapper.find('[data-testid="toggle-options"]').trigger('click')
@@ -835,7 +844,7 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
     expect(wrapper.find('[data-node="🇸🇬 中转 01"]').exists()).toBe(true)
   })
 
-  it('keeps the filters when another group is picked and captures frozen state when mounted or switched to delay mid-test', async () => {
+  it('preserves active search/region filters when jumping via group-jump-bar on desktop and captures frozen state when mounted or switched to delay mid-test', async () => {
     const backend = createDemoBackend()
     const store = createStore(backend)
     localStorage.setItem('billow:proxy-sort', JSON.stringify('delay'))
@@ -926,13 +935,16 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
     await flushPromises()
     expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇯🇵 日本 01', '🇭🇰 香港 01'])
 
-    // Apply a region filter and pick AI 服务 from the list -> the filter stays active.
+    // Apply a region filter and jump to AI 服务 via standalone group-jump-bar -> filter MUST stay active!
     expect(wrapper.find('[data-testid="proxy-filter-drawer"]').exists()).toBe(true)
     await wrapper.find('[data-testid="region-filter-HK"]').trigger('click')
     await flushPromises()
+    expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
+
     await wrapper.find('[data-testid="jump-group-AI 服务"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="region-filter-HK"]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.find('[data-group-card="AI 服务"]').classes()).toContain('open')
     expect(groupNodeOrder(wrapper, 'AI 服务')).toEqual(['🇭🇰 香港 01'])
   })
 })

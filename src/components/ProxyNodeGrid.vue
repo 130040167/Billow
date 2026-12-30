@@ -4,15 +4,15 @@ import { DENSITY_ROWS, densityRows } from '../lib/ui/density'
 /**
  * Row geometry is the single source for both the windowing math and the CSS: every row
  * renders at exactly `--node-height`, so a virtualised group scrolls with the same stride
- * it paints. Cells touch and share hairlines, so there are no gaps between them.
+ * it paints. Card titles stay on one line regardless of the subscription's naming scheme.
  * Desktop rows track the active density tier in src/lib/ui/density.ts.
  */
 export const NODE_ROW = {
-  phoneList: { height: 56, gap: 0 },
-  phoneLong: { height: 66, gap: 0 },
-  phoneGrid: { height: 66, gap: 0 },
+  phoneList: { height: 48, gap: 0 },
+  phoneLong: { height: 74, gap: 0 },
+  phoneGrid: { height: 72, gap: 8 },
   desktopList: { height: DENSITY_ROWS.comfortable.nodeList, gap: 0 },
-  desktopCard: { height: DENSITY_ROWS.comfortable.nodeCard.height, gap: 0 },
+  desktopCard: DENSITY_ROWS.comfortable.nodeCard,
 } as const
 </script>
 
@@ -31,9 +31,11 @@ const geometry = computed(() => {
     if (props.dense) return NODE_ROW.phoneGrid
     return props.longNames ? NODE_ROW.phoneLong : NODE_ROW.phoneList
   }
-  return { height: props.list ? densityRows.value.nodeList : densityRows.value.nodeCard.height, gap: 0 }
+  return props.list
+    ? { height: densityRows.value.nodeList, gap: 0 }
+    : densityRows.value.nodeCard
 })
-const stacked = computed(() => (props.compact ? props.dense || Boolean(props.longNames) : !props.list && Boolean(props.longNames)))
+const stacked = computed(() => (props.compact ? props.dense || Boolean(props.longNames) : !props.list))
 const gap = computed(() => geometry.value.gap)
 const height = computed(() => geometry.value.height)
 const stride = computed(() => height.value + gap.value)
@@ -48,12 +50,10 @@ const PARK_MIN = 24
 const PARK_MOUNT_MARGIN = 120
 const PARK_MARGIN = 600
 const parked = ref(props.nodes.length > PARK_MIN && typeof IntersectionObserver !== 'undefined')
+const parkedHeight = ref(0)
 let parkObserver: IntersectionObserver | null = null
 let parkSize: ResizeObserver | null = null
 const rows = computed(() => Math.ceil(props.nodes.length / columns.value))
-/** A guess until the tracks can be read, so grids mounted together do not all look on screen at first. */
-const parkedHeight = ref(parked.value
-  ? Math.ceil(props.nodes.length / (props.list || (props.compact && !props.dense) ? 1 : props.compact ? 2 : 4)) * stride.value : 0)
 const range = computed<{ start: number; end: number }>((previous) => {
   if (!virtual.value) return { start: 0, end: rows.value }
   const start = Math.min(Math.max(0, Math.floor(top.value / stride.value) - 3), Math.max(0, rows.value - 1))

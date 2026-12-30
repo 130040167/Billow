@@ -1,4 +1,4 @@
-<script setup lang="ts">import { locale, tr } from '../lib/i18n'
+<script setup lang="ts">import { tr } from '../lib/i18n'
 
 import { computed, defineAsyncComponent, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ChainPath from '../components/ChainPath.vue'
@@ -6,14 +6,16 @@ import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
 import GroupMark from '../components/GroupMark.vue'
 import HighlightText from '../components/HighlightText.vue'
+import LatencySpread from '../components/LatencySpread.vue'
 import NodeNameParts from '../components/NodeNameParts.vue'
 import { nodeNameLayout, splitNodeName, type NameParts } from '../lib/ui/nodeName'
+import PageHeader from '../components/PageHeader.vue'
 import ProxyNodeGrid from '../components/ProxyNodeGrid.vue'
 import Icon from '../components/Icon.vue'
 import Menu, { type MenuInfo, type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
-import PageHeader from '../components/PageHeader.vue'
 import Segmented from '../components/Segmented.vue'
+import SelectField from '../components/SelectField.vue'
 import Toggle from '../components/Toggle.vue'
 import { autoTypeLabel, canPickNode, compareText, delayText, delayTone, effectiveGroupDelay, formatRelative, groupStrategy, groupTypeLabel, isInfoNode, isSmartGroup, listedGroups, parseSubscriptionInfo, protocolLabel, protocolSearchTerms, rowProtocol, type SubscriptionInfo } from '../lib/format'
 import {
@@ -83,10 +85,7 @@ const TEST_URL_PRESETS = [
   { label: 'GitHub', url: 'https://api.github.com' },
 ] as const
 
-/** Last group looked at. Earlier versions stored every expanded group under `proxy-open`. */
-const GROUP_KEY = 'proxy-group'
-const LEGACY_OPEN_KEY = 'proxy-open'
-const GLOBAL_GROUP = 'GLOBAL'
+const OPEN_KEY = 'proxy-open'
 
 function readPref<T>(key: string, fallback: T): T {
   try {
@@ -105,7 +104,7 @@ function writePref(key: string, value: unknown) {
 }
 
 const query = ref('')
-const pageEl = ref<HTMLElement | null>(null)
+const toolbarEl = ref<HTMLElement | null>(null)
 /**
  * Sorting, layout, test method and filters live in one 显示 menu: a popover next to its
  * button on desktop, the shared bottom sheet on phones. It is a transient layer, so it
@@ -115,7 +114,7 @@ const displayOpen = ref(false)
 const displayAnchorEl = ref<HTMLElement | null>(null)
 const displayTriggerEl = ref<HTMLButtonElement | null>(null)
 const displayPanelEl = ref<HTMLElement | null>(null)
-/** Stands in for a Modal where the content sits in the page itself. */
+/** The popover brings its own frame; this adds no markup around it. */
 const InlineFrame = defineComponent({
   name: 'InlineFrame',
   inheritAttrs: false,
@@ -179,6 +178,9 @@ watch(displayPanelEl, (panel, _, cleanup) => {
   panel.focus({ preventScroll: true })
 }, { flush: 'post' })
 
+/** Open group headers stick under the toolbar; its height can change when options open. */
+const toolbarHeight = ref(0)
+let toolbarObserver: ResizeObserver | null = null
 const sort = ref<Sort>(readPref('proxy-sort', 'default'))
 type NodeView = 'card' | 'dense' | 'list'
 function readView(): NodeView {
@@ -223,11 +225,16 @@ function revealAuto(group: NodeGroup) {
   if (group.kind !== 'auto' || revealedAuto.value.has(group.name)) return
   revealedAuto.value = new Set([...revealedAuto.value, group.name])
 }
+/** Rows of manual groups show where their auto entries point; the memo key must follow those picks. */
+const autoNowKey = computed(() =>
+  catalog.value.filter((group) => group.kind === 'auto').map((group) => `${group.name}=${group.now}`).join('\0'),
+)
 const catalogByName = computed(() => store.nodeIndex.value.byName)
 
-/** An entry that is itself a group: 自动选择, 故障转移, or another list to choose from. */
-function entryGroup(node: NodeItem): NodeGroup | null {
-  return catalogByName.value.get(node.name) ?? null
+/** A manual group's entry that is itself an automatic group (自动选择, 故障转移, 智能…). */
+function autoOf(node: NodeItem): NodeGroup | null {
+  const group = catalogByName.value.get(node.name)
+  return group && group.kind === 'auto' ? group : null
 }
 
 /** Where a group currently leads, ending at the server that carries the traffic. */
@@ -236,9 +243,9 @@ function groupHops(group: NodeGroup): string[] {
   return chain.length ? chain : group.now ? [group.now] : []
 }
 
-/** The server such an entry currently resolves to, following nested groups (R14). */
+/** The server an auto entry currently resolves to, following nested groups (R14). */
 function viaOf(node: NodeItem): string {
-  if (isSmartGroup(entryGroup(node))) return ''
+  if (isSmartGroup(autoOf(node))) return ''
   const chain = store.nodeIndex.value.resolve(node.name)
   return chain[chain.length - 1] ?? ''
 }
@@ -256,47 +263,21 @@ function rankOf(group: NodeGroup, node: NodeItem): number {
   return order.get(node.name) ?? 0
 }
 
-/** Open the group behind an entry, also while automatic groups are left out of the list. */
+/** Reveal a hidden automatic group and jump to it from the entry that uses it. */
 function openAuto(name: string) {
   const group = catalogByName.value.get(name)
   if (!group) return
-  dropGroupLink()
-  showGroup(name)
+  revealAuto(group)
+  void locate(name, 'smooth')
 }
 
 const hiddenAutoCount = computed(() => modeListed.value.filter((group) => autoHidden(group)).length)
-/** The groups to choose from, in config order. */
-const groupList = computed(() => modeListed.value.filter((group) => !autoHidden(group)))
-
-/** Names to try in order: the last group looked at, then what older versions left expanded, newest first. */
-const remembered = ref<string[]>([
-  ...[readPref<unknown>(GROUP_KEY, null)],
-  ...[readPref<unknown>(LEGACY_OPEN_KEY, [])].flat().reverse(),
-].filter((name): name is string => typeof name === 'string'))
-/** Global mode starts from its own group on every visit and leaves the remembered one alone. */
-const globalChoice = ref(GLOBAL_GROUP)
-
-/** The group whose nodes are shown. */
-const currentGroup = computed<NodeGroup | null>(() => {
-  const list = groupList.value
-  const names = mode.value === 'global' ? [globalChoice.value] : remembered.value
-  for (const name of names) {
-    const group = list.find((item) => item.name === name)
-    if (group) return group
-  }
-  const manual = list.filter((group) => group.kind === 'manual')
-  return manual.find((group) => Boolean(group.now)) ?? manual[0] ?? list[0] ?? null
-})
-
-function setCurrentGroup(group: NodeGroup) {
-  if (mode.value === 'global') {
-    globalChoice.value = group.name
-    return
-  }
-  remembered.value = [group.name, ...remembered.value.filter((name) => name !== group.name)]
-  // An automatic group opened through a link is a detour, not where the next visit starts.
-  if (group.kind !== 'auto' || showAutoGroups.value || !hasManualGroups.value) writePref(GROUP_KEY, group.name)
-}
+/** Read once at setup so the first paint already has the right groups expanded (R26). */
+const storedOpen = readOpen()
+const open = ref<Set<string>>(storedOpen ?? defaultOpen())
+// Only seed storage when there is a real default group; an empty catalog must not
+// be remembered as the user's "everything collapsed" choice (R26).
+if (!storedOpen && open.value.size > 0) persistOpen()
 
 watch(sort, (value) => writePref('proxy-sort', value))
 watch(view, (value) => writePref('proxy-view', value))
@@ -478,8 +459,9 @@ function matchesQuickTag(node: NodeItem): boolean {
   return true
 }
 
-/** Text in the search field looks through every group; filters only thin out what is shown. */
-const searching = computed(() => Boolean(needle.value))
+const hasSearchOrTag = computed(() =>
+  Boolean(needle.value || activeTag.value || activeRegion.value || (favoritesOnly.value && favoriteCount.value > 0)),
+)
 const hidingInsecure = computed(() => insecureMarks.value && hideInsecure.value && insecureNodeCount.value > 0)
 const activeQuickFilter = computed(() =>
   activeTag.value ? (quickFilters.value.find((chip) => chip.id === activeTag.value) ?? null) : null,
@@ -562,6 +544,76 @@ function percentText(value: number): string {
   return `${value < 10 ? value.toFixed(1) : Math.round(value)}%`
 }
 
+function manifest(): NodeGroup[] {
+  return listedGroups(store.nodeCatalog.value)
+}
+
+/** The group a first visit opens: the selected manual group, else the first manual one (R26). */
+function currentManualGroup(): NodeGroup | null {
+  const manual = manifest().filter(
+    (group) => group.kind === 'manual' && (mode.value === 'global' || group.name !== 'GLOBAL'),
+  )
+  if (mode.value === 'global') {
+    const globalGroup = manual.find((group) => group.name === 'GLOBAL')
+    if (globalGroup) return globalGroup
+  }
+  return manual.find((group) => Boolean(group.now)) ?? manual[0] ?? null
+}
+
+function defaultOpen(): Set<string> {
+  const group =
+    currentManualGroup() ??
+    modeListed.value.find((item) => !autoHidden(item)) ??
+    modeListed.value[0] ??
+    null
+  return new Set(group ? [group.name] : [])
+}
+
+function persistOpen() {
+  writePref(OPEN_KEY, [...open.value])
+}
+
+/**
+ * Saved names only survive while their groups still exist. Missing or corrupt
+ * storage returns null (fall back to the default expansion); a saved empty array
+ * is a real "everything collapsed" state and stays empty (R26).
+ */
+function readOpen(): Set<string> | null {
+  try {
+    const raw = localStorage.getItem(`billow:${OPEN_KEY}`)
+    if (raw == null) return null
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return null
+    if (parsed.length === 0) return new Set()
+    const names = parsed.filter((item): item is string => typeof item === 'string')
+    // Non-string entries only: treat as corrupt rather than "all collapsed".
+    if (names.length === 0) return null
+    const known = new Set(manifest().map((group) => group.name))
+    const valid = names.filter((name) => known.has(name))
+    return valid.length ? new Set(valid) : null
+  } catch {
+    return null
+  }
+}
+
+function toggle(name: string) {
+  const wasOpen = open.value.has(name)
+  const card = wasOpen ? document.querySelector(`[data-group-card="${CSS.escape(name)}"]`) : null
+  const beforeTop = card instanceof HTMLElement ? card.getBoundingClientRect().top : null
+  const barBottom = toolbarEl.value?.getBoundingClientRect().bottom ?? 0
+  const next = new Set(open.value)
+  if (wasOpen) next.delete(name)
+  else {
+    next.add(name)
+    lastJump.value = name
+  }
+  open.value = next
+  persistOpen()
+  if (wasOpen && beforeTop != null && beforeTop < barBottom - 4) {
+    void scrollToGroup(name, 'instant')
+  }
+}
+
 /** Search matches multi-word tokens across node name, provider, dialer-proxy, and protocol/tags ("ss" exact, 3+ chars prefix like "real" → "reality"). */
 function matches(node: NodeItem): boolean {
   if (!queryTokens.value.length) return true
@@ -599,7 +651,7 @@ function metaTitle(node: NodeItem): string {
 
 /** Rows without a protocol line carry the full list on the name instead. */
 function nameTitle(node: NodeItem): string {
-  if (entryGroup(node)) return dense.value && viaOf(node) ? `${node.name} → ${viaOf(node)}` : node.name
+  if (autoOf(node)) return dense.value && viaOf(node) ? `${node.name} → ${viaOf(node)}` : node.name
   const meta = dense.value || !rowProtocol(node) ? metaTitle(node) : ''
   return meta ? `${node.name} · ${meta}` : node.name
 }
@@ -699,71 +751,104 @@ function sorted(groupName: string, nodes: NodeItem[]): NodeItem[] {
   })
 }
 
-/** A group reduced to what the search and the filters leave. */
-function viewOf(group: NodeGroup): ViewGroup {
-  let nodes = group.nodes
-  if (needle.value) nodes = nodes.filter(matches)
-  if (activeTag.value) nodes = nodes.filter(matchesQuickTag)
-  if (activeRegion.value) nodes = nodes.filter((node) => isFilterableProxyNode(node) && matchesNodeRegion(node.name, activeRegion.value))
-  if (favoritesOnly.value && favoriteCount.value > 0) {
-    const favs = store.groupFavorites(group.name)
-    nodes = nodes.filter((node) => favs.has(node.name))
-  }
-  // View-only hiding (R4, R6): the selected node always stays in view.
-  // Only replace the list when something was dropped, so memoised groups keep their identity.
-  if (hidingInsecure.value) {
-    const kept = nodes.filter((node) => node.selected || insecureOf(node).length === 0)
-    if (kept.length !== nodes.length) nodes = kept
-  }
-  if (!showAutoHidden.value && autoHiddenCount.value > 0) {
-    const kept = nodes.filter((node) => node.selected || !node.auto_hidden)
-    if (kept.length !== nodes.length) nodes = kept
-  }
-  const beforeHideFailed = nodes.length
-  if (hideFailed.value && (failedNodeCount.value > 0 || (frozenFailedNames.value?.size ?? 0) > 0)) {
-    nodes = nodes.filter((node) => !isHiddenByFailed(node))
-  }
-  const hiddenFailedCount = beforeHideFailed - nodes.length
-  nodes = sorted(group.name, nodes)
-  // Quota/expiry pseudo-nodes leave the grid unless selected or searched for (R11).
-  const info = needle.value ? [] : nodes.filter((node) => !node.selected && isInfoNode(node.name))
-  if (info.length) {
-    const infoNodes = new Set(info)
-    nodes = nodes.filter((node) => !infoNodes.has(node))
-  }
-  if (nodes === group.nodes && hiddenFailedCount === 0) return group
-  return {
-    ...group,
-    nodes,
-    ...(info.length ? { info } : {}),
-    ...(hiddenFailedCount > 0 ? { hiddenFailedCount } : {}),
-  }
-}
+const filteredGroupData = computed(() => {
+  const source = modeListed.value
+  let hiddenFailedMatched = 0
+  const mapped = source
+    .filter((group) => !autoHidden(group))
+    .map((group): ViewGroup => {
+      let nodes = group.nodes
+      if (needle.value) nodes = nodes.filter(matches)
+      if (activeTag.value) nodes = nodes.filter(matchesQuickTag)
+      if (activeRegion.value) nodes = nodes.filter((node) => isFilterableProxyNode(node) && matchesNodeRegion(node.name, activeRegion.value))
+      if (favoritesOnly.value && favoriteCount.value > 0) {
+        const favs = store.groupFavorites(group.name)
+        nodes = nodes.filter((node) => favs.has(node.name))
+      }
+      // View-only hiding (R4, R6): the selected node always stays in view.
+      // Only replace the list when something was dropped, so memoised groups keep their identity.
+      if (hidingInsecure.value) {
+        const kept = nodes.filter((node) => node.selected || insecureOf(node).length === 0)
+        if (kept.length !== nodes.length) nodes = kept
+      }
+      if (!showAutoHidden.value && autoHiddenCount.value > 0) {
+        const kept = nodes.filter((node) => node.selected || !node.auto_hidden)
+        if (kept.length !== nodes.length) nodes = kept
+      }
+      const beforeHideFailed = nodes.length
+      if (hideFailed.value && (failedNodeCount.value > 0 || (frozenFailedNames.value?.size ?? 0) > 0)) {
+        nodes = nodes.filter((node) => !isHiddenByFailed(node))
+      }
+      const hiddenFailedCount = beforeHideFailed - nodes.length
+      if (hiddenFailedCount > 0) hiddenFailedMatched += hiddenFailedCount
+      nodes = sorted(group.name, nodes)
+      // Quota/expiry pseudo-nodes leave the grid unless selected or searched for (R11).
+      const info = needle.value ? [] : nodes.filter((node) => !node.selected && isInfoNode(node.name))
+      if (info.length) {
+        const infoNodes = new Set(info)
+        nodes = nodes.filter((node) => !infoNodes.has(node))
+      }
+      if (nodes === group.nodes && hiddenFailedCount === 0) return group
+      return {
+        ...group,
+        nodes,
+        ...(info.length ? { info } : {}),
+        ...(hiddenFailedCount > 0 ? { hiddenFailedCount } : {}),
+      }
+    })
+  const visible = mapped.filter(
+    (group) =>
+      !hasSearchOrTag.value ||
+      group.nodes.length > 0 ||
+      (!activeTag.value && !activeRegion.value && !favoritesOnly.value && matchesTokens(group.name, queryTokens.value)),
+  )
+  return { visible, hiddenFailedMatched }
+})
 
-const views = computed<ViewGroup[]>(() =>
-  searching.value ? groupList.value.map(viewOf) : currentGroup.value ? [viewOf(currentGroup.value)] : [],
+const groups = computed(() => filteredGroupData.value.visible)
+// Several sections can be expanded at once, but the strip marks just one destination.
+const lastJump = ref('')
+const currentJump = computed(() =>
+  groups.value.find((group) => group.name === lastJump.value && isOpen(group.name))?.name ??
+  groups.value.find((group) => isOpen(group.name))?.name ?? '',
 )
-/** What the node area shows: the current group, or every group with a match. */
-const sections = computed(() =>
-  searching.value
-    ? views.value.filter((group) => group.nodes.length > 0 || (!activeFilters.value.length && matchesTokens(group.name, queryTokens.value)))
-    : views.value,
-)
+const jumpOptions = computed(() => groups.value.map(({ name }) => ({ value: name, label: name })))
 const groupLabels = computed(() => {
-  const names = groupList.value.map((group) => group.name)
+  const names = groups.value.map((group) => group.name)
   const { tail } = nodeNameLayout(names)
   return new Map(names.map((name) => [name, splitNodeName(name, tail(name, 6, 'card'))]))
 })
-const hiddenFailedByFilterCount = computed(() => views.value.reduce((total, group) => total + (group.hiddenFailedCount ?? 0), 0))
-/** Why the node area is empty; a group without any nodes explains itself. */
-const emptyReason = computed<'failed' | 'filtered' | null>(() => {
-  if (searching.value ? sections.value.length > 0 : !currentGroup.value?.nodes.length || views.value[0]!.nodes.length > 0) return null
-  if (hiddenFailedByFilterCount.value > 0) return 'failed'
-  // A group of nothing but quota lines has no nodes to filter.
-  return searching.value || activeFilters.value.length || autoHiddenCount.value > 0 ? 'filtered' : null
+const hiddenFailedByFilterCount = computed(() => filteredGroupData.value.hiddenFailedMatched)
+
+/** Deduplicate identical subscription quota banners across groups sharing the same info pseudo-nodes (R4). */
+const quotaShownGroups = computed(() => {
+  const shown = new Set<string>()
+  const seenKeys = new Set<string>()
+  for (const group of groups.value) {
+    if (!group.info?.length || !isOpen(group.name)) continue
+    const key = group.info.map((item) => infoText(item.name)).join('\n')
+    if (seenKeys.has(key)) continue
+    seenKeys.add(key)
+    shown.add(group.name)
+  }
+  return shown
 })
 
-const matchCount = computed(() => (searching.value ? sections.value.reduce((total, group) => total + group.nodes.length, 0) : 0))
+const matchCount = computed(() =>
+  hasSearchOrTag.value ? groups.value.reduce((total, group) => total + group.nodes.length, 0) : 0,
+)
+
+const allExpanded = computed(
+  () => groups.value.length > 0 && groups.value.every((group) => open.value.has(group.name)),
+)
+
+function toggleAll() {
+  const next = new Set(open.value)
+  if (allExpanded.value) groups.value.forEach((group) => next.delete(group.name))
+  else groups.value.forEach((group) => next.add(group.name))
+  open.value = next
+  persistOpen()
+}
 
 /** A running test streams results before the next snapshot; afterwards rows use the snapshot (R26, R10). */
 function nodeState(node: NodeItem): { delay: number | null; failed: boolean; delayKind: DelayKind | null } {
@@ -911,25 +996,17 @@ function enterBatchBandwidthMode() {
   batchSelected.value = new Set()
 }
 
-/** A bandwidth test costs real traffic, so 选当前组 / 选搜索结果 only ever adds nodes the page is showing. */
-const batchCandidates = computed(() => new Set(batchSelectMode.value ? sections.value.flatMap(probeTargets) : []))
-const batchEmptyReason = computed(() => {
-  if (batchCandidates.value.size) return ''
-  if (searching.value) return tr('搜索结果中没有可测速的节点')
-  return currentGroup.value && probeTargets(currentGroup.value).length
-    ? tr('当前筛选下没有可测速的节点')
-    : tr('这个组没有可测速的节点')
-})
-/** Picks survive a change of group, search or filter; the bar says how many are out of sight. */
-const batchStatus = computed(() => {
-  const away = [...batchSelected.value].filter((name) => !batchCandidates.value.has(name)).length
-  return away
-    ? tr('点选节点加入批量带宽测速队列 · 已选 {0} 个，其中 {1} 个不在当前列表', { 0: batchSelected.value.size, 1: away })
-    : tr('点选节点加入批量带宽测速队列 · 已选 {0} 个', { 0: batchSelected.value.size })
-})
-
-function selectShownForBatch() {
-  batchSelected.value = new Set([...batchSelected.value, ...batchCandidates.value])
+function selectCurrentGroupForBatch() {
+  // A bandwidth test costs real traffic: only ever add nodes that search and filters leave on the page.
+  const current = currentManualGroup()?.name
+  const preferred =
+    groups.value.find((item) => isOpen(item.name) && probeTargets(item).length > 0) ??
+    groups.value.find((item) => item.name === current) ??
+    groups.value[0]
+  if (!preferred) return
+  const next = new Set(batchSelected.value)
+  for (const name of probeTargets(preferred)) next.add(name)
+  batchSelected.value = next
 }
 
 function clearBatchSelection() {
@@ -990,7 +1067,7 @@ function openTestConfigModal(groupName?: string) {
   testConfigUrl.value = settings?.test_url || 'https://www.gstatic.com/generate_204'
   testConfigMode.value = settings?.test_mode ?? 'http'
   testConfigGroupUrls.value = { ...(settings?.group_test_urls ?? {}) }
-  const targetGroup = groupName ?? currentGroup.value?.name ?? ''
+  const targetGroup = groupName ?? currentManualGroup()?.name ?? groups.value[0]?.name ?? ''
   testConfigGroup.value = targetGroup
   testConfigGroupUrl.value = targetGroup ? (testConfigGroupUrls.value[targetGroup] ?? '') : ''
   testConfigGroupOpen.value = Boolean(groupName) || Object.keys(testConfigGroupUrls.value).length > 0
@@ -1038,71 +1115,75 @@ async function saveTestConfig() {
   }
 }
 
-/** Room a name takes on one line, in half-width characters. */
-function nameUnits(name: string): number {
-  let units = 0
-  for (const char of name) {
-    const code = char.codePointAt(0)!
-    units += code < 0x300 ? 1 : code >= 0x1f1e6 && code <= 0x1f1ff ? 1.5 : 2
-  }
-  return units
-}
-/** Names up to this wide fit beside the latency; one longer name gives every node in the group its own title line. */
-const NAME_UNITS = { desktop: 16, phone: 26 }
-
-/** Latency summary of a group as shown. Scans its nodes, so it stays out of the render path of long lists. */
-function readStats(group: NodeGroup) {
+// Group headers are rendered even when their grid is folded. Keep node scans
+// out of the render path (including the v-memo dependency list).
+const groupStats = computed(() => {
   const results = store.testResults.value
   const times = store.testTimes.value
   const proxies = distinctProxies.value
-  const room = props.compact ? NAME_UNITS.phone : NAME_UNITS.desktop
-  let latest = 0
-  let longNames = false
-  let failed = 0
-  let ok = 0
-  let best: { node: NodeItem; delay: number } | null = null
-  const spread: LatencySpreadCounts = { good: 0, fair: 0, poor: 0, failed: 0, untested: 0 }
-  for (const node of group.nodes) {
-    if (!longNames && nameUnits(node.name) > room) longNames = true
-    const at = times[node.name]
-    if (at && at > latest) latest = at
-    if (!proxies.has(node.name)) continue
-    const live = results[node.name]
-    if (live ? live.failed : node.failed) {
-      failed++
-      spread.failed++
-      continue
+  return new Map(groups.value.map((group) => {
+    let latest = 0
+    let longNames = false
+    let failed = 0
+    let ok = 0
+    let best: { node: NodeItem; delay: number } | null = null
+    const spread: LatencySpreadCounts = { good: 0, fair: 0, poor: 0, failed: 0, untested: 0 }
+    for (const node of group.nodes) {
+      // Phone rows with long names or a provider keep the controls below the title.
+      if (node.name.length > 16 || node.provider_name) longNames = true
+      const at = times[node.name]
+      if (at && at > latest) latest = at
+      if (!proxies.has(node.name)) continue
+      const live = results[node.name]
+      if (live ? live.failed : node.failed) {
+        failed++
+        spread.failed++
+        continue
+      }
+      const delay = live ? live.delay : node.delay_ms
+      if (delay == null) {
+        spread.untested++
+        continue
+      }
+      ok++
+      const tone = delayTone(delay, false)
+      if (tone === 'good' || tone === 'fair') spread[tone]++
+      else spread.poor++
+      if (group.kind === 'manual' && delay > 0 && (!best || delay < best.delay)) best = { node, delay }
     }
-    const delay = live ? live.delay : node.delay_ms
-    if (delay == null) {
-      spread.untested++
-      continue
+    // Retry operates on the original group even when filters hide failures.
+    const original = catalogByName.value.get(group.name)
+    let retry = failed
+    if (original && original.nodes !== group.nodes) {
+      retry = 0
+      for (const node of original.nodes) {
+        if (proxies.has(node.name) && (results[node.name]?.failed ?? node.failed)) retry++
+      }
     }
-    ok++
-    const tone = delayTone(delay, false)
-    if (tone === 'good' || tone === 'fair') spread[tone]++
-    else spread.poor++
-    if (group.kind === 'manual' && delay > 0 && (!best || delay < best.delay)) best = { node, delay }
-  }
-  // Retry operates on the original group even when filters hide failures.
-  const original = catalogByName.value.get(group.name)
-  let retry = failed
-  if (original && original.nodes !== group.nodes) {
-    retry = 0
-    for (const node of original.nodes) {
-      if (proxies.has(node.name) && (results[node.name]?.failed ?? node.failed)) retry++
-    }
-  }
-  return {
-    latest: latest || null, retry, longNames, spread,
-    health: ok + failed > 0 ? { ok, tested: ok + failed } : null,
-    best: best?.node.selected ? null : best,
-  }
+    return [group.name, {
+      latest: latest || null, retry, longNames, spread,
+      health: ok + failed > 0 ? { ok, tested: ok + failed } : null,
+      best: best?.node.selected ? null : best,
+    }]
+  }))
+})
+
+function groupTestedAt(group: NodeGroup) {
+  return groupStats.value.get(group.name)?.latest
 }
-const groupStats = computed(() => new Map(sections.value.map((group) => [group.name, readStats(group)])))
-/** Menus also open on groups that are only in the list. */
-function statsOf(group: NodeGroup) {
-  return groupStats.value.get(group.name) ?? readStats(group)
+
+function groupFailedCount(group: NodeGroup) {
+  return groupStats.value.get(group.name)?.retry ?? 0
+}
+
+function groupHealthStats(group: NodeGroup) {
+  return groupStats.value.get(group.name)?.health
+}
+
+function groupHealthText(group: NodeGroup): string {
+  const stats = groupHealthStats(group)
+  if (!stats) return ''
+  return props.compact ? `${stats.ok}/${stats.tested}` : tr('可用 {0}/{1}', { 0: stats.ok, 1: stats.tested })
 }
 
 const nameLayouts = new WeakMap<NodeItem[], ReturnType<typeof nodeNameLayout>>()
@@ -1128,24 +1209,23 @@ const nameParts = computed(() => {
   }
 })
 
-/** Where an entry that is a group leads, or why that is not known yet. */
+/** Where an auto entry leads, or why that is not known yet. */
 function viaText(node: NodeItem): string {
-  if (isSmartGroup(entryGroup(node))) return tr('按站点选择出口')
+  if (isSmartGroup(autoOf(node))) return tr('按站点选择出口')
   const via = viaOf(node)
   if (via) return `→ ${via}`
-  if (entryGroup(node)?.kind === 'manual') return tr('未选择')
   return kernelRunning.value ? tr('→ 等待测速') : tr('→ 连接后显示')
 }
 
 /** The name is laid out in two pieces; this keeps it whole for assistive technology. */
 function nodeLabel(group: NodeGroup, node: NodeItem): string {
-  const entry = entryGroup(node)
+  const auto = autoOf(node)
   return [
     isSmartGroup(group) && node.selected ? tr('最近常用') : '',
     store.isFavoriteNode(group.name, node.name) ? tr('已收藏') : '',
     groupStrategy(group.group_type)?.ordered ? tr('优先级 {0}', { 0: rankOf(group, node) }) : '',
     node.name,
-    entry ? [autoTypeLabel(entry), viaText(node)].filter(Boolean).join(' ') : metaTitle(node),
+    auto ? `${groupTypeLabel(auto)} ${viaText(node)}` : metaTitle(node),
   ].filter(Boolean).join(', ')
 }
 
@@ -1257,45 +1337,32 @@ function runMobileSheetAction(action: 'pick' | 'unfix' | 'test' | 'probe' | 'ban
 const probeOffNote = computed(() => (kernelRunning.value && !nodeProbe.value ? tr('需开启节点探针') : undefined))
 
 /** 检测服务可用性 (R1): needs a running kernel. */
-function probeMenuItem(reason = kernelRunning.value ? undefined : tr('未连接')): MenuItem {
+function probeMenuItem(): MenuItem {
   return {
     id: 'probe',
     label: tr('检测服务可用性'),
     icon: 'globe',
-    disabled: Boolean(reason),
-    reason,
+    disabled: !kernelRunning.value,
+    reason: !kernelRunning.value ? tr('未连接') : undefined,
     testId: 'probe-service',
   }
 }
 
 /** Group type, health and last test: facts that do not need a place in the header. */
 function groupMenuInfo(group: NodeGroup): MenuInfo[] {
-  const { health, latest, spread } = statsOf(group)
+  const health = groupHealthStats(group)
+  const testedAt = groupTestedAt(group)
   const text = [
     autoTypeLabel(group),
     health ? tr('可用 {0}/{1}', { 0: health.ok, 1: health.tested }) : '',
-    latest ? `${tr('测速')} ${formatRelative(latest)}` : '',
+    testedAt ? `${tr('测速')} ${formatRelative(testedAt)}` : '',
   ].filter(Boolean).join(' · ')
-  const counts = ([['快', spread.good], ['中等', spread.fair], ['慢', spread.poor], ['超时', spread.failed], ['未测', spread.untested]] as const)
-    .filter(([, count]) => count > 0)
-    .map(([label, count]) => `${tr(label)} ${count}`)
-    .join(' · ')
-  return [
-    ...(text ? [{ id: 'status', text }] : []),
-    ...(health ? [{ id: 'spread', text: counts }] : []),
-  ]
+  return text ? [{ id: 'status', text }] : []
 }
 
-/**
- * `group` is the group as shown: bandwidth, service checks and 选最快 leave out what search and
- * filters hide. Latency tests go by the group's name and cover all of it.
- */
 function groupMenuItems(group: NodeGroup): MenuItem[] {
-  const original = catalogByName.value.get(group.name) ?? group
   const targets = probeTargets(group)
-  const allTargets = probeTargets(original)
-  const stats = statsOf(group)
-  const failed = stats.retry
+  const failed = groupFailedCount(group)
   const selecting = Boolean(store.busy[`select:${group.name}`])
   const offline = kernelRunning.value ? undefined : tr('未连接')
   const items: MenuItem[] = [{
@@ -1325,8 +1392,7 @@ function groupMenuItems(group: NodeGroup): MenuItem[] {
       icon: 'check',
       badge: best ? delayText(best.delay, false) : undefined,
       disabled: !best || selecting,
-      reason: offline ?? (selecting ? tr('切换中') : best ? undefined : stats.health?.ok ? tr('已是最快')
-        : !targets.length && allTargets.length ? tr('没有显示的节点') : tr('尚未测速')),
+      reason: offline ?? (selecting ? tr('切换中') : best ? undefined : groupHealthStats(group)?.ok ? tr('已是最快') : tr('尚未测速')),
       testId: `pick-fastest-${group.name}`,
     })
   }
@@ -1349,21 +1415,18 @@ function groupMenuItems(group: NodeGroup): MenuItem[] {
       testId: `proxies-pin-group-${group.name}`,
     })
   }
-  if (allTargets.length > 0) {
-    const blocked = offline ?? (targets.length ? undefined : tr('没有显示的节点'))
+  if (targets.length > 0) {
     items.push({
       id: 'batch-bandwidth',
       label: tr('该组批量带宽测速'),
       icon: 'url-test',
-      // How many of the group are left to test while the rest is hidden.
-      badge: targets.length && targets.length < allTargets.length ? targets.length : undefined,
-      disabled: Boolean(blocked),
-      reason: blocked,
+      disabled: !kernelRunning.value,
+      reason: offline,
       groupLabel: probeOffNote.value,
       divider: true,
       testId: `group-batch-bandwidth-${group.name}`,
     })
-    items.push(probeMenuItem(blocked))
+    items.push(probeMenuItem())
   }
   items.push({
     id: 'group-test-url',
@@ -1377,11 +1440,7 @@ function groupMenuItems(group: NodeGroup): MenuItem[] {
 function openGroupContextMenu(event: MouseEvent, group: NodeGroup) {
   if (touchInteractions.value) return
   event.preventDefault()
-  openGroupMenuAt(event.clientX, event.clientY, group)
-}
-
-function openGroupMenuAt(x: number, y: number, group: NodeGroup) {
-  ctxMenu.value = { x, y, items: groupMenuItems(group), info: groupMenuInfo(group), group, node: null }
+  ctxMenu.value = { x: event.clientX, y: event.clientY, items: groupMenuItems(group), info: groupMenuInfo(group), group, node: null }
 }
 
 const openGroupMenuName = ref<string | null>(null)
@@ -1478,11 +1537,11 @@ function openNodeMenu(x: number, y: number, group: NodeGroup, node: NodeItem) {
     label: tr('复制节点名称'),
     icon: 'copy',
   })
-  const nested = entryGroup(node)
-  if (nested && !nested.hidden) {
+  const nestedAuto = autoOf(node)
+  if (nestedAuto && !nestedAuto.hidden) {
     items.push({
       id: 'open-auto',
-      label: nested.kind === 'auto' ? tr('查看组策略与成员') : tr('打开这个代理组'),
+      label: tr('查看组策略与成员'),
       icon: 'chevron-right',
     })
   }
@@ -1558,7 +1617,7 @@ async function pick(group: NodeGroup, node: NodeItem) {
 
 /** Lowest-latency tested proxy in a manual group, hidden if it is already selected. */
 function fastestCandidate(group: NodeGroup) {
-  return kernelRunning.value ? statsOf(group).best : null
+  return kernelRunning.value ? groupStats.value.get(group.name)?.best : null
 }
 
 async function pickFastest(group: NodeGroup) {
@@ -1570,11 +1629,14 @@ async function pickFastest(group: NodeGroup) {
   }
 }
 
-/** Progress of a running test, on the group being tested or, for a test of everything, on the one shown. */
-function testProgressPct(name: string): number | null {
-  const { tested, total } = store.testProgress.value
-  const active = store.busy.testAll || store.busy.testFailed || store.activeTest.value?.group === name
-  return active && total > 0 ? Math.min(100, Math.round((tested / total) * 100)) : null
+const testAllProgressPct = computed<number | null>(() => {
+  if ((!store.busy.testAll && !store.busy.testFailed) || store.testProgress.value.total <= 0) return null
+  return Math.min(100, Math.round((store.testProgress.value.tested / store.testProgress.value.total) * 100))
+})
+
+function groupTestProgressPct(name: string): number | null {
+  if (store.activeTest.value?.group !== name || store.testProgress.value.total <= 0) return null
+  return Math.min(100, Math.round((store.testProgress.value.tested / store.testProgress.value.total) * 100))
 }
 
 function nodeTitle(group: NodeGroup): string | undefined {
@@ -1583,14 +1645,48 @@ function nodeTitle(group: NodeGroup): string | undefined {
   return tr('{0} 组由内核自动择优，不可手动切换', { 0: groupTypeLabel(group) })
 }
 
-/** Changing what is shown starts from its top. */
-function resetScroll() {
-  const main = pageEl.value?.closest('.main')
-  if (main && main.scrollTop > 0) main.scrollTop = 0
+function isOpen(name: string) {
+  return hasSearchOrTag.value || open.value.has(name)
 }
-watch(needle, resetScroll)
 
-/** The located tint is a short cue, not a lasting state: it fades and the request is cleared. */
+/** Gap between the sticky toolbar and a located group header or node. */
+const TOOLBAR_GAP = 12
+const DEFAULT_GROUP_HEAD_H = 50
+const DEFAULT_COMPACT_GROUP_HEAD_H = 56
+
+function stickyToolbarOffset(): number {
+  const toolbar = toolbarEl.value
+  const scroller = toolbar?.closest('.main')
+  const padding = scroller ? parseFloat(getComputedStyle(scroller).scrollPaddingTop) || 0 : 0
+  const inset = toolbar ? parseFloat(getComputedStyle(toolbar).top) || 0 : 0
+  const height = toolbar?.getBoundingClientRect().height || toolbarHeight.value
+  return Math.max(0, Math.ceil(height + inset - padding))
+}
+
+function groupHeadHeight(card: Element | null): number {
+  const measured = Math.ceil(card?.querySelector<HTMLElement>('.group-head')?.getBoundingClientRect().height ?? 0)
+  return measured > 0 ? measured : (props.compact ? DEFAULT_COMPACT_GROUP_HEAD_H : DEFAULT_GROUP_HEAD_H)
+}
+
+/**
+ * Landing on the page jumps straight to the group before the first paint; a long
+ * smooth scroll through every card above it reads as lag, especially on phones.
+ * Smooth scrolling is kept for moves within an already visible list.
+ */
+async function scrollToGroup(name: string | null, behavior: ScrollBehavior = 'instant') {
+  if (!name) return
+  if (isOpen(name)) lastJump.value = name
+  await nextTick()
+  const el = document.querySelector(`[data-group-card="${CSS.escape(name)}"]`)
+  if (!(el instanceof HTMLElement)) return
+  // Open groups dock their sticky header flush under the toolbar; collapsed groups keep breathing room.
+  const clearance = isOpen(name) ? 0 : TOOLBAR_GAP
+  el.style.scrollMarginTop = `${stickyToolbarOffset() + clearance}px`
+  el.scrollIntoView?.({ block: 'start', behavior })
+  revealGroupPill(name)
+}
+
+/** The located ring is a short cue, not a lasting state: it fades and the request is cleared. */
 const LOCATE_CUE_MS = 1600
 let locateTimer: ReturnType<typeof setTimeout> | null = null
 const locatedNodeKey = ref<string | null>(null)
@@ -1604,30 +1700,44 @@ function scheduleLocateClear(name: string) {
   }, LOCATE_CUE_MS)
 }
 
-/** Once the user moves on from a linked group, a new link to the same group has to count as a change. */
-function dropGroupLink() {
-  if (store.focusGroup.value) store.focusGroup.value = null
-}
-
-const canLocateActive = computed(() => Boolean(currentGroup.value?.now))
-
-/** Filters that could hide what the user asks to see; 隐藏超时 never hides the selected node. */
-function showEverything() {
-  query.value = ''
-  activeTag.value = null
-  activeRegion.value = null
-  favoritesOnly.value = false
-}
+const canLocateActive = computed(() => {
+  if (mode.value === 'global') {
+    const globalGroup = catalog.value.find((item) => item.name === 'GLOBAL')
+    if (globalGroup?.now) return true
+  }
+  const preferred = currentManualGroup() ?? modeListed.value.find((item) => !autoHidden(item) && Boolean(item.now))
+  return Boolean(preferred?.now)
+})
 
 async function locateActiveNode() {
-  const group = currentGroup.value
-  if (!group?.now) return
-  showEverything()
+  const preferred =
+    mode.value === 'global'
+      ? (catalog.value.find((item) => item.name === 'GLOBAL' && item.now) ??
+        currentManualGroup() ??
+        modeListed.value.find((item) => !autoHidden(item) && Boolean(item.now)))
+      : (currentManualGroup() ?? modeListed.value.find((item) => !autoHidden(item) && Boolean(item.now)))
+  if (!preferred || !preferred.now) return
+  lastJump.value = preferred.name
+  revealAuto(preferred)
+  if (query.value) query.value = ''
+  if (activeTag.value) activeTag.value = null
+  if (activeRegion.value) activeRegion.value = null
+  if (favoritesOnly.value) favoritesOnly.value = false
+  if (!open.value.has(preferred.name)) {
+    open.value = new Set([...open.value, preferred.name])
+    persistOpen()
+  }
   await nextTick()
-  await grids.get(group.name)?.reveal(group.now)
-  const node = document.querySelector(`[data-group-card="${CSS.escape(group.name)}"] [data-node="${CSS.escape(group.now)}"]`)
-  node?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
-  locatedNodeKey.value = `${group.name}::${group.now}`
+  await grids.get(preferred.name)?.reveal(preferred.now)
+  const groupCard = document.querySelector(`[data-group-card="${CSS.escape(preferred.name)}"]`)
+  const nodeEl = groupCard?.querySelector(`[data-node="${CSS.escape(preferred.now)}"]`)
+  const target = nodeEl instanceof HTMLElement ? nodeEl : groupCard instanceof HTMLElement ? groupCard : null
+  if (target) {
+    const stickyOffset = stickyToolbarOffset() + (nodeEl instanceof HTMLElement ? groupHeadHeight(groupCard) : 0)
+    target.style.scrollMarginTop = `${stickyOffset + TOOLBAR_GAP}px`
+    target.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+  }
+  locatedNodeKey.value = `${preferred.name}::${preferred.now}`
   if (locateNodeTimer) clearTimeout(locateNodeTimer)
   locateNodeTimer = setTimeout(() => {
     locateNodeTimer = null
@@ -1635,116 +1745,121 @@ async function locateActiveNode() {
   }, LOCATE_CUE_MS)
 }
 
-/** Links from other pages and from entries that are groups themselves: show the group with all its nodes. */
-function showGroup(name: string): boolean {
-  const group = listed.value.find((item) => item.name === name)
-  if (!group) return false
+/** Home deep links win: open the group, drop a filter that hides it, then scroll to it (R26). */
+async function locate(name: string | null, behavior: ScrollBehavior = 'instant') {
+  if (!name) return
+  const group = manifest().find((item) => item.name === name)
+  if (!group) return
   revealAuto(group)
-  showEverything()
-  setCurrentGroup(group)
-  resetScroll()
-  return true
+  // A search or quick tag could hide the group or its nodes; the deep link wins.
+  if (query.value) query.value = ''
+  if (activeTag.value) activeTag.value = null
+  if (activeRegion.value) activeRegion.value = null
+  if (favoritesOnly.value) favoritesOnly.value = false
+  if (!open.value.has(name)) {
+    open.value = new Set([...open.value, name])
+    persistOpen()
+  }
+  await scrollToGroup(name, behavior)
+  scheduleLocateClear(name)
 }
 
-/** Picking a group ends the search; the filters stay as they are. */
-function chooseGroup(group: NodeGroup) {
-  dropGroupLink()
-  query.value = ''
-  setCurrentGroup(group)
-  groupPickerOpen.value = false
-  resetScroll()
+/**
+ * Tapping the quick-jump pill bar opens and scrolls directly to that group while
+ * keeping any active search/region/protocol/favorite filter intact (R4).
+ * On phones, it focuses cleanly on that single group (unless "展开全部" is active).
+ */
+async function jumpToGroup(name: string, behavior: ScrollBehavior = 'smooth') {
+  const group = manifest().find((item) => item.name === name)
+  if (!group) return
+  revealAuto(group)
+  if (props.compact && !allExpanded.value) {
+    open.value = new Set([name])
+    persistOpen()
+  } else if (!open.value.has(name)) {
+    open.value = new Set([...open.value, name])
+    persistOpen()
+  }
+  await scrollToGroup(name, behavior)
+  scheduleLocateClear(name)
 }
-
-// Before the first paint, so a link never flashes the remembered group.
-if (store.focusGroup.value) showGroup(store.focusGroup.value)
 
 onMounted(() => {
-  const target = store.focusGroup.value
-  if (!target) return
-  // The previous page's scroll position is still in place.
-  resetScroll()
-  scheduleLocateClear(target)
-  if (window.matchMedia?.('(pointer: coarse)').matches === true || document.activeElement !== document.body) return
-  const entry = pageEl.value?.querySelector<HTMLElement>('.group-item.selected > .list-row-hit, [data-testid="group-switch"]')
-  ;(entry ?? document.querySelector<HTMLElement>('[data-testid="connection-return"]'))?.focus({ preventScroll: true })
+  void (async () => {
+    const target = store.focusGroup.value
+    if (target) {
+      await locate(target)
+      if (
+        typeof window !== 'undefined' &&
+        window.matchMedia?.('(pointer: coarse)').matches !== true &&
+        document.activeElement === document.body
+      ) {
+        const groupBtn = document.querySelector<HTMLElement>(
+          `[data-group-card="${CSS.escape(target)}"] [data-testid^="group-toggle-"]`,
+        )
+        const returnBtn = document.querySelector<HTMLElement>('[data-testid="connection-return"]')
+        ;(groupBtn ?? returnBtn)?.focus({ preventScroll: true })
+      }
+      return
+    }
+    if (mode.value === 'global' && modeListed.value.some((group) => group.name === 'GLOBAL') && !open.value.has('GLOBAL')) {
+      open.value = new Set([...open.value, 'GLOBAL'])
+      persistOpen()
+    }
+    // Only a first visit scrolls to the default group; a saved state stays where the user left it.
+    // When that group already leads the list, scrolling would only hide the page head and its
+    // 全部测速 action, so the page stays at the top.
+    const fallback = currentManualGroup()?.name ?? null
+    if (!storedOpen && fallback && groups.value[0]?.name !== fallback) await scrollToGroup(fallback)
+  })()
 })
 
-watch(() => store.focusGroup.value, (name) => {
-  if (name && showGroup(name)) scheduleLocateClear(name)
-})
+watch(() => store.focusGroup.value, (name) => void locate(name, 'smooth'))
 
-// Searching or filtering also leaves the linked view, which shows the whole group.
-watch(() => Boolean(needle.value || activeTag.value || activeRegion.value || favoritesOnly.value), (narrowed) => {
-  if (narrowed) dropGroupLink()
-})
-
-watch(mode, () => {
-  dropGroupLink()
-  globalChoice.value = GLOBAL_GROUP
-  resetScroll()
-})
-
-/** Panel width from which the group list has its own column. Below it, the group's name opens the list. */
-const SPLIT_MIN = 760
-const narrow = ref(false)
-const split = computed(() => !props.compact && !narrow.value)
-function measurePage() {
-  const width = pageEl.value?.clientWidth ?? 0
-  narrow.value = width > 0 && width < SPLIT_MIN
-}
-let pageObserver: ResizeObserver | null = null
-onMounted(() => {
-  measurePage()
-  if (typeof ResizeObserver === 'undefined' || !pageEl.value) return
-  pageObserver = new ResizeObserver(measurePage)
-  pageObserver.observe(pageEl.value)
-})
-onBeforeUnmount(() => pageObserver?.disconnect())
-
-const groupPickerOpen = ref(false)
-/** The list in the dialog can be long and has no page search beside it. */
-const GROUP_FILTER_MIN = 9
-const groupFilter = ref('')
-const pickerGroups = computed(() => {
-  const tokens = split.value ? [] : splitQueryTokens(groupFilter.value)
-  return tokens.length ? groupList.value.filter((group) => matchesTokens(group.name, tokens)) : groupList.value
-})
-watch(split, () => { groupPickerOpen.value = false })
-watch(groupPickerOpen, () => { groupFilter.value = '' })
-
-/** One tab stop for the whole list; the arrow keys move inside it. */
-const groupTabStop = computed(() =>
-  (!searching.value && pickerGroups.value.find((group) => group.name === currentGroup.value?.name)?.name) || pickerGroups.value[0]?.name,
+watch(
+  modeListed,
+  (list, prev) => {
+    if (list.length > 0 && (!prev || prev.length === 0) && !storedOpen && open.value.size === 0) {
+      const seeded = defaultOpen()
+      if (seeded.size > 0) {
+        open.value = seeded
+        persistOpen()
+      }
+    }
+  },
 )
-function onGroupKeydown(event: KeyboardEvent, group: NodeGroup, index: number) {
-  const row = event.currentTarget as HTMLElement
-  if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
-    event.preventDefault()
-    if (touchInteractions.value) return
-    const box = row.getBoundingClientRect()
-    openGroupMenuAt(box.left + 16, box.bottom - 6, viewOf(group))
+
+watch(
+  [mode, () => modeListed.value.some((group) => group.name === 'GLOBAL')],
+  ([nextMode, hasGlobal], [prevMode]) => {
+    if (nextMode === 'global' && hasGlobal && prevMode !== 'global' && !open.value.has('GLOBAL')) {
+      open.value = new Set([...open.value, 'GLOBAL'])
+      persistOpen()
+    }
+  },
+)
+
+function measureToolbar() {
+  toolbarHeight.value = Math.max(0, Math.floor(toolbarEl.value?.getBoundingClientRect().height ?? 0))
+}
+
+watch(toolbarEl, (element, previous) => {
+  if (previous) toolbarObserver?.unobserve(previous)
+  if (!element) {
+    toolbarHeight.value = 0
     return
   }
-  if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return
-  const last = pickerGroups.value.length - 1
-  const next = event.key === 'Home' ? 0 : event.key === 'End' ? last
-    : event.key === 'ArrowDown' ? Math.min(last, index + 1)
-    : event.key === 'ArrowUp' ? Math.max(0, index - 1) : -1
-  if (next < 0) return
-  event.preventDefault()
-  row.closest('.group-items')?.querySelectorAll<HTMLElement>('.list-row-hit')[next]?.focus()
-}
-
-/** Second line of a group in the list: the server in use, or why there is none. */
-function groupNowText(group: NodeGroup): string {
-  const hops = groupHops(group)
-  if (hops.length) return hops[hops.length - 1]!
-  if (group.kind !== 'auto') return tr('未选择')
-  return isSmartGroup(group) && kernelRunning.value ? tr('尚无使用记录') : tr('连接后显示')
-}
+  if (typeof ResizeObserver !== 'undefined') {
+    toolbarObserver ??= new ResizeObserver(measureToolbar)
+    toolbarObserver.observe(element)
+  }
+  measureToolbar()
+})
 
 onBeforeUnmount(() => {
   clearLongPress(true)
+  toolbarObserver?.disconnect()
+  toolbarObserver = null
   if (locateTimer) clearTimeout(locateTimer)
   locateTimer = null
   if (locateNodeTimer) clearTimeout(locateNodeTimer)
@@ -1756,10 +1871,6 @@ onBeforeUnmount(() => {
 const moreMenuOpen = ref(false)
 const proxiesMoreItems = computed<MenuItem[]>(() => {
   const items: MenuItem[] = []
-  // Phones test the group they show from its own header.
-  if (props.compact && canTest.value && listed.value.length > 0) {
-    items.push({ id: 'test-all', label: tr('全部测速'), icon: 'zap', disabled: store.testing.value, testId: 'test-all' })
-  }
   if (listed.value.length > 0) {
     items.push({
       id: 'batch-bandwidth',
@@ -1795,329 +1906,257 @@ const proxiesMoreItems = computed<MenuItem[]>(() => {
 
 function onProxiesMoreSelect(item: MenuItem) {
   moreMenuOpen.value = false
-  if (item.id === 'test-all') void store.testAll()
-  else if (item.id === 'batch-bandwidth') enterBatchBandwidthMode()
+  if (item.id === 'batch-bandwidth') enterBatchBandwidthMode()
   else if (item.id === 'retest-failed') void store.retestFailedNodes()
   else if (item.id === 'clear-smart-history') void store.clearSmartHistory()
 }
 
-const modeShown = computed(() => Boolean(snap.value.active_id || snap.value.custom_profile_active) && snap.value.node_catalog.length > 0)
+const groupPillsEl = ref<HTMLElement | null>(null)
+const groupOverflow = ref(false)
 
-/** Node count of the current group; while filters hide some, how many of them are left. */
-function groupCountText(group: ViewGroup): string {
-  const total = (currentGroup.value?.nodes.length ?? 0) - (group.info?.length ?? 0)
-  return group.nodes.length === total ? tr('{0} 个节点', { 0: total }) : tr('{0} / {1} 个节点', { 0: group.nodes.length, 1: total })
+// Scroll only this strip. scrollIntoView on a tab can undo the vertical group jump.
+function revealGroupPill(name: string) {
+  const bar = groupPillsEl.value
+  if (!bar || !name || bar.scrollWidth <= bar.clientWidth) return
+  const pill = bar.querySelector<HTMLElement>(`[data-testid="jump-group-${CSS.escape(name)}"]`)
+  if (!pill) return
+  const bounds = bar.getBoundingClientRect()
+  const rect = pill.getBoundingClientRect()
+  const inset = 32
+  if (rect.left < bounds.left + inset || rect.right > bounds.right - inset) {
+    bar.scrollLeft += (rect.left + rect.right - bounds.left - bounds.right) / 2
+    updateScrollFade(bar)
+  }
 }
 
-/** Facts under the group's name, for the groups that have any. */
-function hasNotes(group: ViewGroup): boolean {
-  return Boolean(group.fixed || group.info?.length || groupStrategy(group.group_type) || groupHops(group).length > 1)
+// Compare the entire strip against the space available without the button.
+// Measuring only the reduced viewport would keep the button after a resize.
+watch(groupPillsEl, (bar, _, cleanup) => {
+  const row = bar?.parentElement
+  const track = bar?.firstElementChild
+  if (!bar || !row || !track) {
+    groupOverflow.value = false
+    return
+  }
+  const measure = () => {
+    groupOverflow.value = track.scrollWidth > row.clientWidth + 2
+    void nextTick(() => {
+      updateScrollFade(bar)
+      revealGroupPill(currentJump.value)
+    })
+  }
+  measure()
+  if (typeof ResizeObserver === 'undefined') return
+  const observer = new ResizeObserver(measure)
+  observer.observe(row)
+  observer.observe(track)
+  cleanup(() => observer.disconnect())
+}, { flush: 'post' })
+
+watch(currentJump, revealGroupPill, { flush: 'post' })
+
+function onGroupKeydown(event: KeyboardEvent, index: number) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return
+  const last = groups.value.length - 1
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? last
+    : event.key === 'ArrowRight' ? Math.min(last, index + 1)
+    : event.key === 'ArrowLeft' ? Math.max(0, index - 1) : -1
+  const target = groups.value[next]
+  if (!target) return
+  event.preventDefault()
+  const button = groupPillsEl.value?.querySelector<HTMLElement>(`[data-testid="jump-group-${CSS.escape(target.name)}"]`)
+  button?.focus({ preventScroll: true })
+  revealGroupPill(target.name)
 }
+/** The group jump bar while it is being mouse-dragged. */
+const draggingRow = ref<HTMLElement | null>(null)
+let pillsDragCleanup: (() => void) | null = null
+let clickSuppressCleanup: (() => void) | null = null
+
+function stopPillsDrag() {
+  pillsDragCleanup?.()
+  pillsDragCleanup = null
+  draggingRow.value = null
+}
+
+/** Swallows the click the browser fires right after a drag ends on a chip. */
+function suppressClickAfterDrag(row: HTMLElement) {
+  clickSuppressCleanup?.()
+  const onClick = (event: MouseEvent) => {
+    if (!(event.target instanceof Node) || !row.contains(event.target)) return
+    event.preventDefault()
+    event.stopPropagation()
+    clickSuppressCleanup?.()
+  }
+  const timer = setTimeout(() => clickSuppressCleanup?.(), 0)
+  window.addEventListener('click', onClick, true)
+  clickSuppressCleanup = () => {
+    clearTimeout(timer)
+    window.removeEventListener('click', onClick, true)
+    clickSuppressCleanup = null
+  }
+}
+
+/** Left-button drag scrolls the overflowing group jump bar. */
+function onPillsMouseDown(event: MouseEvent) {
+  if (event.button !== 0) return
+  const el = event.currentTarget as HTMLElement | null
+  if (!el || el.scrollWidth <= el.clientWidth) return
+  stopPillsDrag()
+  const startX = event.clientX
+  const startScrollLeft = el.scrollLeft
+  let moved = false
+
+  const onMove = (moveEvent: MouseEvent) => {
+    const dx = moveEvent.clientX - startX
+    if (!moved && Math.abs(dx) >= 4) {
+      moved = true
+      draggingRow.value = el
+    }
+    if (moved) {
+      el.scrollLeft = startScrollLeft - dx
+      moveEvent.preventDefault()
+      updateScrollFade(el)
+    }
+  }
+
+  const onUp = () => {
+    stopPillsDrag()
+    if (moved) suppressClickAfterDrag(el)
+  }
+
+  window.addEventListener('mousemove', onMove)
+  window.addEventListener('mouseup', onUp, { once: true })
+  pillsDragCleanup = () => {
+    window.removeEventListener('mousemove', onMove)
+    window.removeEventListener('mouseup', onUp)
+  }
+}
+
+function onHorizontalWheel(event: WheelEvent) {
+  const el = event.currentTarget as HTMLElement | null
+  if (event.ctrlKey || !el || el.scrollWidth <= el.clientWidth) return
+  if (Math.abs(event.deltaY) > Math.abs(event.deltaX) && event.deltaY !== 0) {
+    const before = el.scrollLeft
+    el.scrollLeft += event.deltaY
+    if (el.scrollLeft !== before) event.preventDefault()
+    updateScrollFade(el)
+  }
+}
+
+function updateScrollFade(el: HTMLElement | null) {
+  if (!el) return
+  const overflow = el.scrollWidth - el.clientWidth > 2
+  if (!overflow) {
+    el.dataset.fade = 'none'
+    return
+  }
+  const atStart = el.scrollLeft <= 2
+  const atEnd = el.scrollLeft + el.clientWidth >= el.scrollWidth - 2
+  if (atStart && atEnd) el.dataset.fade = 'none'
+  else if (atStart) el.dataset.fade = 'right'
+  else if (atEnd) el.dataset.fade = 'left'
+  else el.dataset.fade = 'both'
+}
+
+function onHorizontalScroll(event: Event) {
+  updateScrollFade(event.currentTarget as HTMLElement | null)
+}
+
+watch(
+  [groupPillsEl, () => groups.value.length],
+  () => {
+    void nextTick(() => updateScrollFade(groupPillsEl.value))
+  },
+  { flush: 'post' },
+)
+
+onBeforeUnmount(() => {
+  stopPillsDrag()
+  clickSuppressCleanup?.()
+})
 </script>
 
 <template>
-  <div ref="pageEl" class="page proxies" :class="{ 'touch-device': isTouchDevice }">
+  <div class="page proxies" :class="{ 'touch-device': isTouchDevice }" :style="{ '--toolbar-h': `${toolbarHeight}px` }">
     <PageHeader
-      class="proxies-toolbar"
-      data-testid="proxy-toolbar"
       :title="tr('代理')"
-      :search="listed.length ? query : undefined"
-      :search-placeholder="tr('搜索节点')"
-      :search-label="tr('搜索节点、来源、协议或标签')"
-      search-test-id="node-search"
-      :search-count="matchCount ? String(matchCount) : undefined"
-      @update:search="query = $event"
+      :title-hint="hiddenAutoCount ? tr('另有 {0} 个自动组由内核择优，未单独列出', { 0: hiddenAutoCount }) : undefined"
     >
-      <template v-if="listed.length" #tools>
+      <template #actions>
+        <span v-if="modeListed.length" class="sr-only">{{ tr('{0} 个代理组', { 0: modeListed.length - hiddenAutoCount }) }}</span>
+        <Segmented
+          v-if="(snap.active_id || snap.custom_profile_active) && (!compact || snap.node_catalog.length)"
+          :model-value="snap.mode"
+          :options="MODES"
+          size="sm"
+          :label="tr('出站模式')"
+          :disabled="store.busy.mode"
+          :data-testid="compact ? 'proxies-mobile-mode' : undefined"
+          @update:model-value="store.setMode"
+        />
+        <span
+          v-if="store.testing.value && store.testProgress.value.total > 0"
+          class="test-progress small mono"
+          :class="{ 'sr-only': compact }"
+          data-testid="test-progress"
+          aria-live="polite"
+        >{{ tr('已测') }} {{ store.testProgress.value.tested }}/{{ store.testProgress.value.total }}</span>
+        <span
+          v-if="!kernelRunning && offlineProbe && snap.node_catalog.length"
+          id="proxy-test-hint"
+          class="test-hint sr-only"
+          data-testid="test-hint"
+        > {{ tr('未连接时测速会临时启动探测内核，完成后自动停止，不会建立连接。') }} </span>
+        <button
+          v-if="store.testing.value"
+          type="button"
+          :class="compact ? 'icon-btn' : 'btn ghost sm'"
+          :title="tr('取消当前测速')"
+          data-testid="cancel-node-test"
+          @click="store.cancelNodeTest()"
+        >
+          <Icon name="x" :size="compact ? 18 : 14" />
+          <span :class="{ 'sr-only': compact }">{{ tr('取消测速') }}</span>
+        </button>
+        <!-- Without groups there is nothing to test; the empty state below owns the next step.
+             Disconnected, the connect bar's 「立即连接」 is the only primary action. -->
+        <button
+          v-else-if="canTest && snap.node_catalog.length"
+          type="button"
+          :class="compact ? 'icon-btn test-all-icon' : ['btn sm', kernelRunning && !batchSelectMode ? 'primary' : 'ghost']"
+          :aria-describedby="!kernelRunning && offlineProbe ? 'proxy-test-hint' : undefined"
+          :title="tr('测试全部节点延迟')"
+          data-testid="test-all"
+          @click="store.testAll()"
+        >
+          <Icon name="zap" :size="compact ? 18 : 15" />
+          <span :class="{ 'sr-only': compact }">{{ tr('全部测速') }}</span>
+        </button>
         <div
-          ref="displayAnchorEl"
-          class="menu-anchor proxy-display"
-          :class="{ filtered: activeFilters.length > 0, open: displayOpen }"
-          @keydown.esc="onDisplayEscape"
-          @focusout="onDisplayFocusOut"
+          v-if="proxiesMoreItems.length > 0"
+          class="menu-anchor"
+          @keydown.esc.stop.prevent="moreMenuOpen = false"
         >
           <button
-            ref="displayTriggerEl"
             type="button"
-            class="btn ghost options-btn menu-trigger"
-            aria-haspopup="dialog"
-            :aria-expanded="displayOpen"
-            :aria-label="displayTitle"
-            :title="displayTitle"
-            :data-testid="compact ? 'toggle-options' : 'toggle-proxy-filters'"
-            @click="toggleDisplay"
+            class="icon-btn menu-trigger"
+            :title="tr('更多操作')"
+            :aria-label="tr('更多操作')"
+            aria-haspopup="menu"
+            :aria-expanded="moreMenuOpen"
+            data-testid="proxies-more-trigger"
+            @click="moreMenuOpen = !moreMenuOpen"
           >
-            <Icon v-if="compact" name="sliders" :size="18" />
-            <span v-else>{{ tr('显示') }}</span>
-            <span v-if="activeFilters.length" class="proxy-filter-count mono" data-testid="active-filter-count">{{ activeFilters.length }}</span>
-            <span v-else-if="autoHiddenCount > 0 && !showAutoHidden" class="menu-trigger-dot accent" data-testid="auto-hidden-cue" aria-hidden="true" />
-            <Icon v-if="!compact && !activeFilters.length" name="chevron-down" class="chevron" :size="14" />
+            <Icon name="more" :size="15" />
           </button>
-          <button
-            v-if="activeFilters.length"
-            type="button"
-            class="icon-btn proxy-clear-filters"
-            :aria-label="tr('清除筛选：{0}', { 0: activeFilters.join('、') })"
-            :title="tr('清除筛选：{0}', { 0: activeFilters.join('、') })"
-            data-testid="clear-active-filters"
-            @click="clearFiltersFrom('trigger')"
-          >
-            <Icon name="x" :size="14" />
-          </button>
-
-          <!-- Phones reuse the shared bottom sheet (swipe-down, focus trap, system back). -->
-          <component
-            :is="compact ? Modal : InlineFrame"
-            v-if="displayOpen"
-            :title="tr('显示')"
-            detent="medium"
-            @close="closeDisplay()"
-          >
-            <div
-              id="proxy-filter-drawer"
-              ref="displayPanelEl"
-              class="proxy-filter-drawer"
-              :class="compact ? 'sheet' : 'popover'"
-              :role="compact ? undefined : 'dialog'"
-              :aria-label="compact ? undefined : tr('显示选项')"
-              tabindex="-1"
-              data-testid="proxy-filter-drawer"
-            >
-              <div class="display-row">
-                <span>{{ tr('排序') }}</span>
-                <Segmented v-model="sort" :options="SORTS" size="sm" :label="tr('排序')" data-testid="proxy-sort" />
-              </div>
-              <div class="display-row">
-                <span>{{ tr('视图') }}</span>
-                <Segmented
-                  :model-value="viewChoice"
-                  :options="viewOptions"
-                  size="sm"
-                  :label="tr('视图')"
-                  data-testid="proxy-view-switch"
-                  @update:model-value="view = $event"
-                />
-              </div>
-              <div v-if="hasAutoGroups" class="display-row">
-                <span>{{ tr('显示自动策略组') }} <span class="proxy-quick-count">{{ totalAutoGroupCount }}</span></span>
-                <Toggle v-model="showAutoGroups" :label="tr('显示自动策略组')" data-testid="toggle-show-auto-groups" />
-              </div>
-              <button
-                type="button"
-                class="display-row display-link"
-                :title="testConfigTitle"
-                data-testid="proxy-test-url-btn"
-                @click="openTestConfigFromDisplay"
-              >
-                <span>{{ tr('测速方式') }}</span>
-                <span class="display-value">{{ testConfigSummary }}</span>
-                <Icon name="chevron-right" :size="14" />
-              </button>
-
-              <template v-if="hasFilterOptions">
-                <div class="display-row display-filter-head">
-                  <span v-if="compact">{{ tr('筛选') }}</span>
-                  <button
-                    v-else
-                    type="button"
-                    class="display-disclosure"
-                    :aria-expanded="filtersShown"
-                    aria-controls="proxy-display-filters"
-                    data-testid="toggle-filter-section"
-                    @click="toggleFilters"
-                  >
-                    <span>{{ tr('筛选') }}</span>
-                    <Icon name="chevron-down" class="chevron" :size="14" />
-                  </button>
-                  <button
-                    v-if="activeFilters.length"
-                    type="button"
-                    class="btn ghost sm proxy-quick-reset"
-                    data-testid="clear-proxy-quick-filters"
-                    @click="clearFiltersFrom('panel')"
-                  >{{ tr('清除筛选') }}</button>
-                </div>
-                <div v-if="compact || filtersShown" id="proxy-display-filters" class="display-filters">
-                  <div
-                    v-if="quickFilters.length || favoriteCount > 0 || failedNodeCount > 0 || insecureNodeCount > 0 || autoHiddenCount > 0"
-                    class="proxy-quick-filters"
-                    role="group"
-                    :aria-label="tr('筛选')"
-                    data-testid="proxy-quick-filters"
-                  >
-                    <button
-                      v-if="favoriteCount > 0"
-                      type="button"
-                      class="chip-btn proxy-quick-chip"
-                      :class="{ active: favoritesOnly }"
-                      :aria-pressed="favoritesOnly"
-                      data-testid="quick-filter-favorites"
-                      @click="favoritesOnly = !favoritesOnly"
-                    >
-                      <span>{{ tr('仅看收藏') }}</span>
-                      <span class="proxy-quick-count">{{ favoriteCount }}</span>
-                    </button>
-                    <button
-                      v-if="failedNodeCount > 0"
-                      type="button"
-                      class="chip-btn proxy-quick-chip"
-                      :class="{ active: hideFailed }"
-                      :aria-pressed="hideFailed"
-                      data-testid="hide-failed-nodes"
-                      @click="hideFailed = !hideFailed"
-                    >
-                      <span>{{ tr('隐藏超时') }}</span>
-                      <span class="proxy-quick-count">{{ failedNodeCount }}</span>
-                    </button>
-                    <button
-                      v-if="insecureNodeCount > 0"
-                      type="button"
-                      class="chip-btn proxy-quick-chip"
-                      :class="{ active: hideInsecure }"
-                      :aria-pressed="hideInsecure"
-                      data-testid="hide-insecure-nodes"
-                      @click="hideInsecure = !hideInsecure"
-                    >
-                      <span>{{ tr('隐藏不安全节点') }}</span>
-                      <span class="proxy-quick-count">{{ insecureNodeCount }}</span>
-                    </button>
-                    <template v-if="autoHiddenCount > 0">
-                      <button
-                        type="button"
-                        class="chip-btn proxy-quick-chip"
-                        :class="{ active: !showAutoHidden }"
-                        :aria-pressed="!showAutoHidden"
-                        :title="showAutoHidden ? tr('再次隐藏连续超时的节点') : tr('暂时显示自动隐藏的节点')"
-                        data-testid="auto-hidden-nodes"
-                        @click="showAutoHidden = !showAutoHidden"
-                      >
-                        <span>{{ tr('已自动隐藏 {0} 个', { 0: autoHiddenCount }) }}</span>
-                      </button>
-                      <button
-                        v-if="snap.active_id"
-                        type="button"
-                        class="btn ghost sm proxy-quick-reset"
-                        :disabled="Boolean(store.busy[`restoreHidden:${snap.active_id}`])"
-                        data-testid="restore-auto-hidden"
-                        @click="restoreAutoHiddenNodes"
-                      >{{ tr('恢复') }}</button>
-                    </template>
-                    <button
-                      v-for="chip in quickFilters"
-                      :key="chip.id"
-                      type="button"
-                      class="chip-btn proxy-quick-chip"
-                      :class="{ active: activeTag === chip.id }"
-                      :aria-pressed="activeTag === chip.id"
-                      :data-testid="`quick-filter-${chip.id}`"
-                      @click="toggleQuickTag(chip.id)"
-                    >
-                      <span>{{ chip.label }}</span>
-                      <span class="proxy-quick-count">{{ chip.count }}</span>
-                    </button>
-                  </div>
-                  <div
-                    v-if="regionFilters.length"
-                    class="proxy-quick-filters"
-                    role="group"
-                    :aria-label="tr('按地区筛选')"
-                    data-testid="proxy-region-filters"
-                  >
-                    <button
-                      v-for="region in regionFilters"
-                      :key="region.id"
-                      type="button"
-                      class="chip-btn proxy-quick-chip"
-                      :class="{ active: activeRegion === region.id }"
-                      :aria-pressed="activeRegion === region.id"
-                      :data-testid="`region-filter-${region.id}`"
-                      @click="toggleRegionFilter(region.id)"
-                    >
-                      <span>{{ nodeRegionLabel(region.id) }}</span>
-                      <span class="proxy-quick-count">{{ region.count }}</span>
-                    </button>
-                  </div>
-                </div>
-              </template>
-            </div>
-            <template v-if="compact" #footer>
-              <button type="button" class="btn primary" data-testid="close-proxy-filters" @click="closeDisplay()">{{ tr('完成') }}</button>
-            </template>
-          </component>
-        </div>
-      </template>
-      <template #actions>
-        <div class="head-actions">
-          <Segmented
-            v-if="compact && modeShown"
-            :model-value="snap.mode"
-            :options="MODES"
-            size="sm"
-            :label="tr('出站模式')"
-            :disabled="store.busy.mode"
-            data-testid="proxies-mobile-mode"
-            @update:model-value="store.setMode"
+          <Menu
+            :open="moreMenuOpen"
+            :items="proxiesMoreItems"
+            :label="tr('更多操作')"
+            @select="onProxiesMoreSelect"
+            @close="moreMenuOpen = false"
           />
-          <span
-            v-if="store.testing.value && store.testProgress.value.total > 0"
-            class="test-progress"
-            :class="{ 'sr-only': compact }"
-            data-testid="test-progress"
-            aria-live="polite"
-          >{{ tr('已测') }} {{ store.testProgress.value.tested }}/{{ store.testProgress.value.total }}</span>
-          <span
-            v-if="!kernelRunning && offlineProbe && snap.node_catalog.length"
-            id="proxy-test-hint"
-            class="sr-only"
-            data-testid="test-hint"
-          > {{ tr('未连接时测速会临时启动探测内核，完成后自动停止，不会建立连接。') }} </span>
-          <!-- Phones cancel from the group's header, or from the floating button while searching. -->
-          <button
-            v-if="store.testing.value && (!compact || !currentGroup)"
-            type="button"
-            class="btn"
-            :title="tr('取消当前测速')"
-            data-testid="cancel-node-test"
-            @click="store.cancelNodeTest()"
-          >{{ tr('取消测速') }}</button>
-          <!-- Without groups there is nothing to test; the empty state below owns the next step.
-               Disconnected, the 「立即连接」 beside the notice is the only primary action. -->
-          <button
-            v-else-if="!compact && canTest && snap.node_catalog.length"
-            type="button"
-            class="btn"
-            :class="{ primary: kernelRunning && !batchSelectMode }"
-            :aria-describedby="!kernelRunning && offlineProbe ? 'proxy-test-hint' : undefined"
-            :aria-label="tr('全部测速')"
-            :title="tr('测试全部节点延迟')"
-            data-testid="test-all"
-            @click="store.testAll()"
-          >{{ tr('测速') }}</button>
-          <div
-            v-if="proxiesMoreItems.length > 0"
-            class="menu-anchor"
-            @keydown.esc.stop.prevent="moreMenuOpen = false"
-          >
-            <button
-              type="button"
-              class="icon-btn menu-trigger"
-              :title="tr('更多操作')"
-              :aria-label="tr('更多操作')"
-              aria-haspopup="menu"
-              :aria-expanded="moreMenuOpen"
-              data-testid="proxies-more-trigger"
-              @click="moreMenuOpen = !moreMenuOpen"
-            >
-              <Icon name="more" :size="16" />
-            </button>
-            <Menu
-              :open="moreMenuOpen"
-              :items="proxiesMoreItems"
-              :label="tr('更多操作')"
-              @select="onProxiesMoreSelect"
-              @close="moreMenuOpen = false"
-            />
-          </div>
         </div>
       </template>
     </PageHeader>
@@ -2152,11 +2191,350 @@ function hasNotes(group: ViewGroup): boolean {
         {{ tr('当前为直连模式，选择的代理节点不会生效') }} </span>
       <button
         type="button"
-        class="btn sm"
+        class="btn ghost sm"
         :disabled="Boolean(store.busy.mode)"
         data-testid="proxies-switch-rule"
         @click="store.setMode('rule')"
       > {{ tr('切回规则模式') }} </button>
+    </div>
+
+    <div v-if="listed.length" ref="toolbarEl" class="toolbar proxies-toolbar" data-testid="proxy-toolbar">
+      <div v-if="groups.length > 2" class="proxy-group-nav-row" :class="{ overflowing: groupOverflow }">
+        <nav
+          ref="groupPillsEl"
+          class="group-pills"
+          :class="{ dragging: draggingRow !== null && draggingRow === groupPillsEl }"
+          :aria-label="tr('代理组快速跳转')"
+          data-testid="group-jump-bar"
+          @mousedown="onPillsMouseDown"
+          @wheel="onHorizontalWheel"
+          @scroll.passive="onHorizontalScroll"
+        >
+          <div class="group-pills-track">
+            <button
+              v-for="(group, index) in groups"
+              :key="group.name"
+              type="button"
+              class="group-pill"
+              :class="{
+                open: isOpen(group.name),
+                focused: store.focusGroup.value === group.name,
+                testing: store.activeTest.value?.group === group.name,
+              }"
+              :aria-busy="store.activeTest.value?.group === group.name || undefined"
+              :aria-expanded="isOpen(group.name)"
+              :aria-current="currentJump === group.name ? 'location' : undefined"
+              :tabindex="!groupOverflow || (currentJump ? currentJump === group.name : index === 0) ? 0 : -1"
+              @keydown="onGroupKeydown($event, index)"
+              :title="group.name + ' · ' + tr('{0} 个节点', { 0: group.nodes.length })"
+              :data-testid="`jump-group-${group.name}`"
+              @click="jumpToGroup(group.name)"
+            >
+              <GroupMark v-if="!compact" class="group-pill-mark" :name="group.name" :type="group.group_type" :icon="group.icon" :size="20" />
+              <span class="group-pill-name"><NodeNameParts :parts="groupLabels.get(group.name)!" /></span>
+              <span class="sr-only">{{ tr('{0} 个节点', { 0: group.nodes.length }) }}</span>
+            </button>
+          </div>
+        </nav>
+        <SelectField
+          v-if="groupOverflow"
+          class="group-jump-all"
+          data-testid="group-jump-all"
+          :model-value="currentJump"
+          :options="jumpOptions"
+          :label="tr('全部分组')"
+          :title="tr('{0} 个代理组', { 0: groups.length })"
+          :trigger-label="tr('全部')"
+          :search-placeholder="tr('搜索分组')"
+          :sheet="compact"
+          node-names
+          @choose="jumpToGroup(String($event), 'instant')"
+        />
+      </div>
+      <div class="search grow">
+        <Icon name="search" :size="15" />
+        <input v-model="query" type="search" :aria-label="tr('搜索节点、来源、协议或标签')" :placeholder="tr('名称、来源或协议')" data-testid="node-search" data-page-search />
+        <span
+          v-if="hasSearchOrTag && matchCount > 0"
+          class="search-match-count small mono"
+          data-testid="match-count"
+          aria-live="polite"
+        ><span class="sr-only">{{ `${tr('匹配')} ` }}</span>{{ matchCount }}<span class="sr-only">{{ ` ${tr('个节点')}` }}</span></span>
+        <button v-if="query" type="button" class="icon-btn sm" :aria-label="tr('清空搜索')" data-testid="clear-search" @click="query = ''">
+          <Icon name="x" :size="14" />
+        </button>
+      </div>
+      <button
+        type="button"
+        class="icon-btn proxy-locate"
+        :disabled="!canLocateActive"
+        :title="canLocateActive ? tr('定位当前选中节点') : tr('未选择')"
+        :aria-label="tr('定位当前选中节点')"
+        data-testid="locate-active-node"
+        @click="locateActiveNode"
+      >
+        <Icon name="locate" :size="compact ? 18 : 16" />
+      </button>
+      <div
+        ref="displayAnchorEl"
+        class="menu-anchor proxy-display"
+        :class="{ filtered: activeFilters.length > 0, open: displayOpen }"
+        @keydown.esc="onDisplayEscape"
+        @focusout="onDisplayFocusOut"
+      >
+        <button
+          ref="displayTriggerEl"
+          type="button"
+          class="btn ghost options-btn menu-trigger"
+          aria-haspopup="dialog"
+          :aria-expanded="displayOpen"
+          :aria-label="displayTitle"
+          :title="displayTitle"
+          :data-testid="compact ? 'toggle-options' : 'toggle-proxy-filters'"
+          @click="toggleDisplay"
+        >
+          <Icon name="sliders" :size="compact ? 18 : 15" />
+          <span v-if="!compact">{{ tr('显示') }}</span>
+          <span v-if="activeFilters.length" class="proxy-filter-count mono" data-testid="active-filter-count">{{ activeFilters.length }}</span>
+          <span v-else-if="autoHiddenCount > 0 && !showAutoHidden" class="menu-trigger-dot accent" data-testid="auto-hidden-cue" aria-hidden="true" />
+        </button>
+        <button
+          v-if="activeFilters.length"
+          type="button"
+          class="icon-btn proxy-clear-filters"
+          :aria-label="tr('清除筛选：{0}', { 0: activeFilters.join('、') })"
+          :title="tr('清除筛选：{0}', { 0: activeFilters.join('、') })"
+          data-testid="clear-active-filters"
+          @click="clearFiltersFrom('trigger')"
+        >
+          <Icon name="x" :size="14" />
+        </button>
+
+        <!-- Phones reuse the shared bottom sheet (swipe-down, focus trap, system back). -->
+        <component
+          :is="compact ? Modal : InlineFrame"
+          v-if="displayOpen"
+          :title="tr('显示')"
+          detent="medium"
+          @close="closeDisplay()"
+        >
+          <div
+            id="proxy-filter-drawer"
+            ref="displayPanelEl"
+            class="proxy-filter-drawer"
+            :class="compact ? 'sheet' : 'popover'"
+            :role="compact ? undefined : 'dialog'"
+            :aria-label="compact ? undefined : tr('显示选项')"
+            tabindex="-1"
+            data-testid="proxy-filter-drawer"
+          >
+            <div class="display-row">
+              <span>{{ tr('排序') }}</span>
+              <Segmented v-model="sort" :options="SORTS" size="sm" :label="tr('排序')" data-testid="proxy-sort" />
+            </div>
+            <div class="display-row">
+              <span>{{ tr('视图') }}</span>
+              <Segmented
+                :model-value="viewChoice"
+                :options="viewOptions"
+                size="sm"
+                :label="tr('视图')"
+                data-testid="proxy-view-switch"
+                @update:model-value="view = $event"
+              />
+            </div>
+            <div class="display-row">
+              <span>{{ tr('展开全部分组') }}</span>
+              <Toggle :model-value="allExpanded" :label="tr('展开全部分组')" data-testid="toggle-all" @update:model-value="toggleAll" />
+            </div>
+            <div v-if="hasAutoGroups" class="display-row">
+              <span>{{ tr('显示自动策略组') }} <span class="proxy-quick-count">{{ totalAutoGroupCount }}</span></span>
+              <Toggle v-model="showAutoGroups" :label="tr('显示自动策略组')" data-testid="toggle-show-auto-groups" />
+            </div>
+            <button
+              type="button"
+              class="display-row display-link"
+              :title="testConfigTitle"
+              data-testid="proxy-test-url-btn"
+              @click="openTestConfigFromDisplay"
+            >
+              <span>{{ tr('测速方式') }}</span>
+              <span class="display-value">{{ testConfigSummary }}</span>
+              <Icon name="chevron-right" :size="14" />
+            </button>
+
+            <template v-if="hasFilterOptions">
+              <div class="display-row display-filter-head">
+                <span v-if="compact">{{ tr('筛选') }}</span>
+                <button
+                  v-else
+                  type="button"
+                  class="display-disclosure"
+                  :aria-expanded="filtersShown"
+                  aria-controls="proxy-display-filters"
+                  data-testid="toggle-filter-section"
+                  @click="toggleFilters"
+                >
+                  <span>{{ tr('筛选') }}</span>
+                  <Icon name="chevron-down" class="chevron" :size="14" />
+                </button>
+                <button
+                  v-if="activeFilters.length"
+                  type="button"
+                  class="btn ghost sm proxy-quick-reset"
+                  data-testid="clear-proxy-quick-filters"
+                  @click="clearFiltersFrom('panel')"
+                >{{ tr('清除筛选') }}</button>
+              </div>
+              <div v-if="compact || filtersShown" id="proxy-display-filters" class="display-filters">
+                <div
+                  v-if="quickFilters.length || favoriteCount > 0 || failedNodeCount > 0 || insecureNodeCount > 0 || autoHiddenCount > 0"
+                  class="proxy-quick-filters"
+                  role="group"
+                  :aria-label="tr('筛选')"
+                  data-testid="proxy-quick-filters"
+                >
+                  <button
+                    v-if="favoriteCount > 0"
+                    type="button"
+                    class="chip-btn proxy-quick-chip"
+                    :class="{ active: favoritesOnly }"
+                    :aria-pressed="favoritesOnly"
+                    data-testid="quick-filter-favorites"
+                    @click="favoritesOnly = !favoritesOnly"
+                  >
+                    <span>{{ tr('仅看收藏') }}</span>
+                    <span class="proxy-quick-count">{{ favoriteCount }}</span>
+                  </button>
+                  <button
+                    v-if="failedNodeCount > 0"
+                    type="button"
+                    class="chip-btn proxy-quick-chip"
+                    :class="{ active: hideFailed }"
+                    :aria-pressed="hideFailed"
+                    data-testid="hide-failed-nodes"
+                    @click="hideFailed = !hideFailed"
+                  >
+                    <span>{{ tr('隐藏超时') }}</span>
+                    <span class="proxy-quick-count">{{ failedNodeCount }}</span>
+                  </button>
+                  <button
+                    v-if="insecureNodeCount > 0"
+                    type="button"
+                    class="chip-btn proxy-quick-chip"
+                    :class="{ active: hideInsecure }"
+                    :aria-pressed="hideInsecure"
+                    data-testid="hide-insecure-nodes"
+                    @click="hideInsecure = !hideInsecure"
+                  >
+                    <span>{{ tr('隐藏不安全节点') }}</span>
+                    <span class="proxy-quick-count">{{ insecureNodeCount }}</span>
+                  </button>
+                  <template v-if="autoHiddenCount > 0">
+                    <button
+                      type="button"
+                      class="chip-btn proxy-quick-chip"
+                      :class="{ active: !showAutoHidden }"
+                      :aria-pressed="!showAutoHidden"
+                      :title="showAutoHidden ? tr('再次隐藏连续超时的节点') : tr('暂时显示自动隐藏的节点')"
+                      data-testid="auto-hidden-nodes"
+                      @click="showAutoHidden = !showAutoHidden"
+                    >
+                      <span>{{ tr('已自动隐藏 {0} 个', { 0: autoHiddenCount }) }}</span>
+                    </button>
+                    <button
+                      v-if="snap.active_id"
+                      type="button"
+                      class="btn ghost sm proxy-quick-reset"
+                      :disabled="Boolean(store.busy[`restoreHidden:${snap.active_id}`])"
+                      data-testid="restore-auto-hidden"
+                      @click="restoreAutoHiddenNodes"
+                    >{{ tr('恢复') }}</button>
+                  </template>
+                  <button
+                    v-for="chip in quickFilters"
+                    :key="chip.id"
+                    type="button"
+                    class="chip-btn proxy-quick-chip"
+                    :class="{ active: activeTag === chip.id }"
+                    :aria-pressed="activeTag === chip.id"
+                    :data-testid="`quick-filter-${chip.id}`"
+                    @click="toggleQuickTag(chip.id)"
+                  >
+                    <span>{{ chip.label }}</span>
+                    <span class="proxy-quick-count">{{ chip.count }}</span>
+                  </button>
+                </div>
+                <div
+                  v-if="regionFilters.length"
+                  class="proxy-quick-filters"
+                  role="group"
+                  :aria-label="tr('按地区筛选')"
+                  data-testid="proxy-region-filters"
+                >
+                  <button
+                    v-for="region in regionFilters"
+                    :key="region.id"
+                    type="button"
+                    class="chip-btn proxy-quick-chip"
+                    :class="{ active: activeRegion === region.id }"
+                    :aria-pressed="activeRegion === region.id"
+                    :data-testid="`region-filter-${region.id}`"
+                    @click="toggleRegionFilter(region.id)"
+                  >
+                    <span>{{ nodeRegionLabel(region.id) }}</span>
+                    <span class="proxy-quick-count">{{ region.count }}</span>
+                  </button>
+                </div>
+              </div>
+            </template>
+          </div>
+          <template v-if="compact" #footer>
+            <button type="button" class="btn primary" data-testid="close-proxy-filters" @click="closeDisplay()">{{ tr('完成') }}</button>
+          </template>
+        </component>
+      </div>
+
+      <div v-if="testAllProgressPct != null" class="test-progress-track" aria-hidden="true">
+        <span class="test-progress-fill" :style="{ width: `${testAllProgressPct}%` }" />
+      </div>
+    </div>
+
+    <div
+      v-if="batchSelectMode"
+      class="proxies-connect-bar batch-bandwidth-bar"
+      data-testid="batch-bandwidth-bar"
+    >
+      <span class="proxies-connect-text small">
+        {{ tr('点选节点加入批量带宽测速队列 · 已选 {0} 个', { 0: batchSelected.size }) }}
+      </span>
+      <div class="batch-bandwidth-actions">
+        <button
+          type="button"
+          class="btn ghost sm"
+          data-testid="batch-select-current-group"
+          @click="selectCurrentGroupForBatch"
+        >{{ tr('选当前组') }}</button>
+        <button
+          v-if="batchSelected.size > 0"
+          type="button"
+          class="btn ghost sm"
+          @click="clearBatchSelection"
+        >{{ tr('清空') }}</button>
+        <button
+          type="button"
+          class="btn primary sm"
+          :disabled="batchSelected.size === 0 || !kernelRunning"
+          data-testid="start-batch-bandwidth"
+          @click="startBatchBandwidth"
+        >{{ tr('开始测速') }}</button>
+        <button
+          type="button"
+          class="btn ghost sm"
+          data-testid="cancel-batch-bandwidth"
+          @click="cancelBatchBandwidth"
+        >{{ tr('取消') }}</button>
+      </div>
     </div>
 
     <EmptyState
@@ -2178,540 +2556,369 @@ function hasNotes(group: ViewGroup): boolean {
       :description="tr('这份配置把全部代理组标记为 hidden，如需在这里选择节点，请在配置中取消隐藏。')"
       data-testid="all-groups-hidden"
     />
+    <EmptyState
+      v-else-if="!groups.length && hideFailed && hiddenFailedByFilterCount > 0"
+      compact
+      variant="no-match"
+      :title="tr('匹配的 {0} 个节点均已超时', { 0: hiddenFailedByFilterCount })"
+      :description="tr('当前开启了「隐藏超时」，因此隐藏了全部匹配节点。你可以先显示超时节点，或仅重测超时节点。')"
+      data-testid="no-match"
+    >
+      <template #action>
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="show-failed-nodes-empty"
+          @click="hideFailed = false"
+        >{{ tr('显示超时节点') }}</button>
+        <button
+          v-if="canTest && !store.testing.value"
+          type="button"
+          class="btn ghost sm"
+          data-testid="retest-failed-empty"
+          @click="store.retestFailedNodes()"
+        >{{ tr('重测超时') }}</button>
+        <button
+          type="button"
+          class="btn ghost sm"
+          data-testid="reset-proxy-filters"
+          @click="resetFilters"
+        >{{ tr('重置筛选') }}</button>
+      </template>
+    </EmptyState>
+    <EmptyState
+      v-else-if="!groups.length"
+      compact
+      variant="no-match"
+      :title="tr('没有匹配的节点')"
+      :description="tr('换一个关键词或筛选条件，或清空当前筛选。')"
+      data-testid="no-match"
+    >
+      <template #action>
+        <button
+          type="button"
+          class="btn ghost sm"
+          data-testid="reset-proxy-filters"
+          @click="resetFilters"
+        >{{ (hideFailed || activeTag || activeRegion || favoritesOnly) && !needle ? tr('重置筛选') : tr('清空筛选') }}</button>
+      </template>
+    </EmptyState>
 
-    <div v-else class="proxy-body" :class="{ split }">
-      <component
-        :is="split ? InlineFrame : Modal"
-        v-if="split || groupPickerOpen"
-        :title="tr('切换代理组')"
-        :detent="groupList.length >= GROUP_FILTER_MIN ? 'tall' : 'auto'"
-        @close="groupPickerOpen = false"
-      >
-        <div class="proxy-side" :class="{ picker: !split }">
-          <Segmented
-            v-if="split && modeShown"
-            block
-            :model-value="snap.mode"
-            :options="MODES"
-            :label="tr('出站模式')"
-            :disabled="store.busy.mode"
-            @update:model-value="store.setMode"
-          />
-          <div v-if="!split && groupList.length >= GROUP_FILTER_MIN" class="search">
-            <Icon name="search" :size="15" />
-            <input
-              v-model="groupFilter"
-              type="search"
-              :placeholder="tr('搜索分组')"
-              :aria-label="tr('搜索分组')"
-              autocomplete="off"
-              spellcheck="false"
-              data-testid="group-filter"
-            />
-          </div>
-          <nav class="group-items" :aria-label="tr('{0} 个代理组', { 0: groupList.length })" data-testid="proxy-group-list">
-            <div
-              v-for="(group, index) in pickerGroups"
-              :key="group.name"
-              class="list-row group-item"
-              :class="{ selected: !searching && group.name === currentGroup?.name }"
-              @contextmenu="openGroupContextMenu($event, viewOf(group))"
-            >
-              <button
-                type="button"
-                class="list-row-hit"
-                :aria-current="!searching && group.name === currentGroup?.name ? 'true' : undefined"
-                :tabindex="group.name === groupTabStop ? 0 : -1"
-                :title="[group.name, ...groupHops(group)].join(' → ')"
-                :data-testid="`jump-group-${group.name}`"
-                @click="chooseGroup(group)"
-                @keydown="onGroupKeydown($event, group, index)"
+    <section
+      v-for="(group, index) in groups"
+      :key="group.name"
+      v-memo="[group, autoNowKey, isOpen(group.name), view, compact, touchInteractions, hideFailed, showAutoGroups, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, kernelRunning, offlineProbe, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupStats.get(group.name), busyKeys, store.isHomeGroupPinned(group.name), batchSelectMode, batchSelected.size, openGroupMenuName === group.name, snap.settings?.group_test_urls?.[group.name]]"
+      class="card group"
+      :class="{ open: isOpen(group.name), located: store.focusGroup.value === group.name }"
+      :data-group-card="group.name"
+    >
+      <header class="group-head" :class="{ 'menu-open': openGroupMenuName === group.name }" @contextmenu="openGroupContextMenu($event, group)">
+        <button
+          type="button"
+          class="group-toggle"
+          :aria-expanded="isOpen(group.name)"
+          :aria-controls="`group-nodes-${index}`"
+          :data-testid="`group-toggle-${group.name}`"
+          @click="toggle(group.name)"
+        >
+          <GroupMark :name="group.name" :type="group.group_type" :icon="group.icon" :size="compact ? 38 : 40" />
+          <span class="group-title">
+            <span class="group-name">
+              <strong :title="group.name"><NodeNameParts :parts="groupLabels.get(group.name)!" /></strong>
+              <span v-if="autoTypeLabel(group)" class="group-kind" data-testid="group-kind">{{ autoTypeLabel(group) }}</span>
+              <span class="group-count" aria-hidden="true">{{ compact ? group.nodes.length : tr('{0} 个节点', { 0: group.nodes.length }) }}</span>
+              <span
+                v-if="group.fixed"
+                class="plain-tag fixed-tag"
+                :title="tr('已固定使用 {0}，恢复自动后由组策略选择', { 0: group.fixed })"
+                :data-testid="`group-fixed-${group.name}`"
+              >{{ tr('已固定') }}</span>
+              <span
+                v-if="isOpen(group.name) && groupHealthText(group)"
+                class="group-health sr-only"
+              >{{ groupHealthText(group) }}</span>
+            </span>
+            <span class="group-now small">
+              <span v-if="isSmartGroup(group) && group.now" class="muted">{{ tr('最近常用') }}</span>
+              <ChainPath v-if="group.now" class="group-now-name" :hops="groupHops(group)" :groups="groupNamesSet" fold />
+              <span v-else-if="group.kind === 'auto'" class="group-now-name">{{ isSmartGroup(group) && kernelRunning ? tr('尚无使用记录') : tr('连接后显示') }}</span>
+              <span
+                v-if="groupNowDelay(group)"
+                class="group-delay mono"
+                :class="groupNowTone(group)"
+                :title="groupNowDelayKind(group) === 'tcping' ? tr('TCPing 握手延迟：{0}', { 0: groupNowDelay(group) }) : undefined"
               >
-                <GroupMark :name="group.name" :type="group.group_type" :icon="group.icon" :size="compact ? 32 : 28" />
-                <span class="list-row-main">
-                  <span class="list-row-title group-row-name"><NodeNameParts :parts="groupLabels.get(group.name)!" /></span>
-                  <span class="list-row-subtitle group-row-now">
-                    <span v-if="isSmartGroup(group) && group.now">{{ tr('最近常用') }}</span>
-                    <NodeNameParts :parts="splitNodeName(groupNowText(group))" />
-                  </span>
-                </span>
-                <span
-                  v-if="store.busy[`test:${group.name}`]"
-                  class="spinner xs"
-                  role="status"
-                  :aria-label="tr('测速中')"
-                />
-                <span
-                  v-else-if="groupNowDelay(group)"
-                  class="group-delay"
-                  :class="groupNowTone(group)"
-                  :title="groupNowDelayKind(group) === 'tcping' ? tr('TCPing 握手延迟：{0}', { 0: groupNowDelay(group) }) : undefined"
-                ><span v-if="groupNowDelayKind(group) === 'tcping'" class="delay-kind">TCP</span>{{ groupNowDelay(group) }}</span>
-              </button>
-            </div>
-            <p v-if="!pickerGroups.length" class="group-items-empty">{{ tr('没有匹配的代理组') }}</p>
-            <button
-              v-if="hiddenAutoCount && !groupFilter"
-              type="button"
-              class="group-items-more"
-              :title="tr('另有 {0} 个自动组由内核择优，未单独列出', { 0: hiddenAutoCount })"
-              data-testid="reveal-auto-groups"
-              @click="showAutoGroups = true"
-            >{{ tr('显示 {0} 个自动组', { 0: hiddenAutoCount }) }}</button>
-          </nav>
-        </div>
-      </component>
-
-      <div class="proxy-pane">
-        <div v-if="compact && searching && store.testing.value && currentGroup" class="search-test-cancel">
+                <span v-if="groupNowDelayKind(group) === 'tcping'" class="delay-kind">TCP</span>
+                {{ groupNowDelay(group) }}
+              </span>
+              <span v-if="store.activeTest.value?.group === group.name" class="small mono" data-testid="group-test-progress" aria-live="polite">{{ tr('已测') }} {{ store.testProgress.value.tested }}/{{ store.testProgress.value.total }}</span>
+              <span v-else-if="groupTestedAt(group)" class="group-tested sr-only">{{ tr('测速') }} {{ formatRelative(groupTestedAt(group)!) }}</span>
+            </span>
+          </span>
+        </button>
+        <LatencySpread v-if="!compact && groupStats.get(group.name)?.health" class="group-spread" :spread="groupStats.get(group.name)!.spread" />
+        <div class="group-head-controls">
           <button
             type="button"
-            class="btn"
-            :title="tr('取消当前测速')"
-            :aria-label="tr('取消测速')"
-            data-testid="cancel-node-test"
-            @click="store.cancelNodeTest()"
+            class="icon-btn group-test"
+            :aria-label="tr('测速 {0}', { 0: group.name })"
+            :aria-describedby="!kernelRunning && offlineProbe ? 'proxy-test-hint' : undefined"
+            :title="canTest ? tr('测试该组延迟') : tr('连接后才能测速')"
+            :disabled="!canTest || store.testing.value"
+            :aria-busy="store.activeTest.value?.group === group.name || undefined"
+            :data-testid="`test-group-${group.name}`"
+            @click="store.testGroup(group.name)"
           >
-            <Icon name="x" :size="16" />
-            {{ tr('取消测速') }}
-            <span v-if="store.testProgress.value.total > 0" class="proxy-quick-count">{{ store.testProgress.value.tested }}/{{ store.testProgress.value.total }}</span>
+            <span v-if="store.busy[`test:${group.name}`]" class="spinner sm" />
+            <Icon v-else name="zap" :size="16" />
           </button>
-        </div>
-
-        <div
-          v-if="batchSelectMode"
-          class="proxies-connect-bar batch-bandwidth-bar"
-          data-testid="batch-bandwidth-bar"
-        >
-          <span class="proxies-connect-text small">
-            {{ batchStatus }}
-            <span v-if="batchEmptyReason" id="batch-empty-reason" class="batch-empty-reason" data-testid="batch-empty-reason">{{ batchEmptyReason }}</span>
-          </span>
-          <div class="batch-bandwidth-actions">
+          <div
+            class="menu-anchor group-more-anchor"
+            @keydown.esc.stop.prevent="openGroupMenuName = null"
+          >
             <button
               type="button"
-              class="btn ghost sm"
-              :disabled="!batchCandidates.size"
-              :title="batchEmptyReason || tr('选中正在显示的 {0} 个节点', { 0: batchCandidates.size })"
-              :aria-describedby="batchEmptyReason ? 'batch-empty-reason' : undefined"
-              data-testid="batch-select-current-group"
-              @click="selectShownForBatch"
-            >{{ searching ? tr('选搜索结果') : tr('选当前组') }}<span v-if="batchCandidates.size" class="proxy-quick-count">{{ batchCandidates.size }}</span></button>
-            <button
-              v-if="batchSelected.size > 0"
-              type="button"
-              class="btn ghost sm"
-              @click="clearBatchSelection"
-            >{{ tr('清空') }}</button>
-            <button
-              type="button"
-              class="btn primary sm"
-              :disabled="batchSelected.size === 0 || !kernelRunning"
-              data-testid="start-batch-bandwidth"
-              @click="startBatchBandwidth"
-            >{{ tr('开始测速') }}</button>
-            <button
-              type="button"
-              class="btn ghost sm"
-              data-testid="cancel-batch-bandwidth"
-              @click="cancelBatchBandwidth"
-            >{{ tr('取消') }}</button>
-          </div>
-        </div>
-
-        <section
-          v-for="group in sections"
-          :key="group.name"
-          v-memo="[group, searching, split, compact, view, locale, store.nodeIndex.value, touchInteractions, activeFilters.length, showAutoHidden, emptyReason, insecureMarks, modeShown, snap.mode, store.busy.mode, pendingSelectByGroup[group.name], needle, store.favoriteNodes.value, locatedNodeKey, kernelRunning, offlineProbe, store.testing.value, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupStats.get(group.name), busyKeys, store.isHomeGroupPinned(group.name), batchSelectMode, batchSelected, groupPickerOpen, openGroupMenuName === group.name, snap.settings?.group_test_urls?.[group.name]]"
-          class="group"
-          :data-group-card="group.name"
-        >
-          <header class="group-head" :class="{ 'menu-open': openGroupMenuName === group.name }" @contextmenu="openGroupContextMenu($event, group)">
-            <h2>
-              <button
-                v-if="searching"
-                type="button"
-                class="group-open"
-                :title="tr('打开代理组「{0}」', { 0: group.name })"
-                :data-testid="`open-group-${group.name}`"
-                @click="chooseGroup(group)"
-              >
-                <span class="group-heading"><NodeNameParts :parts="groupLabels.get(group.name)!" /></span>
-                <span class="group-count">{{ group.nodes.length || '' }}</span>
-                <Icon name="chevron-right" :size="14" />
-              </button>
-              <template v-else-if="split">
-                <span class="group-heading" :title="group.name"><NodeNameParts :parts="groupLabels.get(group.name)!" /></span>
-                <span class="group-count" data-testid="group-count">{{ groupCountText(group) }}</span>
-              </template>
-              <button
-                v-else
-                type="button"
-                class="group-switch"
-                aria-haspopup="dialog"
-                :aria-expanded="groupPickerOpen"
-                :title="tr('切换代理组')"
-                data-testid="group-switch"
-                @click="groupPickerOpen = true"
-              >
-                <GroupMark :name="group.name" :type="group.group_type" :icon="group.icon" :size="36" />
-                <span class="group-switch-text">
-                  <span class="group-heading"><NodeNameParts :parts="groupLabels.get(group.name)!" /><Icon name="chevron-down" :size="16" /></span>
-                  <span class="group-switch-now">
-                    <span class="group-row-now">
-                      <span v-if="isSmartGroup(group) && group.now">{{ tr('最近常用') }}</span>
-                      <NodeNameParts :parts="splitNodeName(groupNowText(group))" />
-                    </span>
-                    <span v-if="groupNowDelay(group)" class="group-delay" :class="groupNowTone(group)">{{ groupNowDelay(group) }}</span>
-                  </span>
-                </span>
-              </button>
-            </h2>
-            <div v-if="!searching" class="group-head-controls">
-              <Segmented
-                v-if="!split && !compact && modeShown"
-                class="group-mode"
-                :model-value="snap.mode"
-                :options="MODES"
-                size="sm"
-                :label="tr('出站模式')"
-                :disabled="store.busy.mode"
-                @update:model-value="store.setMode"
-              />
-              <button
-                type="button"
-                class="icon-btn"
-                :disabled="!canLocateActive"
-                :title="canLocateActive ? tr('定位当前选中节点') : tr('未选择')"
-                :aria-label="tr('定位当前选中节点')"
-                data-testid="locate-active-node"
-                @click="locateActiveNode"
-              >
-                <Icon name="locate" :size="compact ? 19 : 16" />
-              </button>
-              <button
-                v-if="compact && store.testing.value"
-                type="button"
-                class="icon-btn"
-                :title="tr('取消当前测速')"
-                :aria-label="tr('取消测速')"
-                data-testid="cancel-node-test"
-                @click="store.cancelNodeTest()"
-              >
-                <Icon name="x" :size="19" />
-              </button>
-              <button
-                v-else
-                type="button"
-                class="icon-btn group-test"
-                :aria-label="tr('测速 {0}', { 0: group.name })"
-                :aria-describedby="!kernelRunning && offlineProbe ? 'proxy-test-hint' : undefined"
-                :title="canTest ? tr('测试该组延迟') : tr('连接后才能测速')"
-                :disabled="!canTest || store.testing.value"
-                :aria-busy="store.activeTest.value?.group === group.name || undefined"
-                :data-testid="`test-group-${group.name}`"
-                @click="store.testGroup(group.name)"
-              >
-                <span v-if="store.busy[`test:${group.name}`]" class="spinner sm" />
-                <Icon v-else name="zap" :size="compact ? 19 : 16" />
-              </button>
-              <div class="menu-anchor" @keydown.esc.stop.prevent="openGroupMenuName = null">
-                <button
-                  type="button"
-                  class="icon-btn"
-                  :aria-label="tr('{0} 更多操作', { 0: group.name })"
-                  :title="tr('更多操作')"
-                  aria-haspopup="menu"
-                  :aria-expanded="openGroupMenuName === group.name"
-                  :data-testid="`group-more-${group.name}`"
-                  @click="toggleGroupMoreMenu(group.name)"
-                >
-                  <Icon name="more" :size="compact ? 19 : 16" />
-                </button>
-                <Menu
-                  :open="openGroupMenuName === group.name"
-                  :items="openGroupMenuName === group.name ? groupMenuItems(group) : []"
-                  :info="openGroupMenuName === group.name ? groupMenuInfo(group) : []"
-                  :label="tr('{0} 更多操作', { 0: group.name })"
-                  @select="(item) => onGroupMoreSelect(group, item)"
-                  @close="openGroupMenuName = null"
-                />
-              </div>
-            </div>
-          </header>
-
-          <div v-if="!searching && hasNotes(group)" class="group-notes">
-            <p v-if="groupHops(group).length > 1" class="group-path" data-testid="group-path">
-              <span>{{ tr('当前线路') }}</span>
-              <ChainPath :hops="groupHops(group)" :groups="groupNamesSet" fold />
-            </p>
-            <p v-if="group.fixed" :data-testid="`group-fixed-${group.name}`">
-              {{ tr('已固定使用 {0}，恢复自动后由组策略选择', { 0: group.fixed }) }}
-              <button
-                type="button"
-                class="link-btn"
-                :disabled="!kernelRunning || isGroupSwitching(group.name)"
-                @click="store.unfixGroup(group.name)"
-              >{{ tr('恢复自动') }}</button>
-            </p>
-            <p v-if="groupStrategy(group.group_type)" data-testid="group-strategy">{{ groupStrategy(group.group_type)!.hint }}<template v-if="group.pinnable && !group.fixed">{{ tr('点选节点可固定使用。') }}</template></p>
-              <div v-if="group.info?.length" class="group-quota" data-testid="group-info">
-                <div
-                  v-if="quotaOf(group.info).usage"
-                  class="group-quota-usage"
-                  :title="quotaOf(group.info).usage!.source"
-                  data-testid="group-quota-usage"
-                >
-                  <div
-                    class="usage-bar"
-                    role="progressbar"
-                    aria-valuemin="0"
-                    aria-valuemax="100"
-                    :aria-valuenow="Math.round(quotaOf(group.info).usage!.percent)"
-                    :aria-label="tr('订阅流量用量')"
-                  >
-                    <span
-                      :style="{ width: `${quotaOf(group.info).usage!.percent > 0 ? Math.max(quotaOf(group.info).usage!.percent, 1.5) : 0}%` }"
-                      :class="{
-                        danger: quotaOf(group.info).usage!.percent >= 98,
-                        warn: quotaOf(group.info).usage!.percent > 85 && quotaOf(group.info).usage!.percent < 98,
-                      }"
-                    />
-                  </div>
-                  <span class="group-quota-figure">{{ quotaOf(group.info).usage!.used }} / {{ quotaOf(group.info).usage!.total }}</span>
-                  <span class="group-quota-pct">{{ percentText(quotaOf(group.info).usage!.percent) }}</span>
-                </div>
-                <div v-if="quotaTagCount(quotaOf(group.info))" class="group-quota-tags">
-                  <span v-if="quotaOf(group.info).remaining" class="group-info-item" :title="quotaOf(group.info).remaining!.source">{{ tr('剩余 {0}', { 0: quotaOf(group.info).remaining!.value }) }}</span>
-                  <span v-if="quotaOf(group.info).expire" class="group-info-item" :title="quotaOf(group.info).expire!.source">{{ tr('到期 {0}', { 0: quotaOf(group.info).expire!.value }) }}</span>
-                  <span v-if="quotaOf(group.info).resetDays" class="group-info-item" :title="quotaOf(group.info).resetDays!.source">{{ resetText(quotaOf(group.info).resetDays!.value) }}</span>
-                  <span v-for="(text, textIndex) in quotaOf(group.info).others" :key="`${textIndex}:${text}`" class="group-info-item" :title="text">{{ text }}</span>
-                </div>
-              </div>
-          </div>
-
-          <div v-if="testProgressPct(group.name) != null" class="test-progress-track" aria-hidden="true">
-            <span class="test-progress-fill" :style="{ width: `${testProgressPct(group.name)}%` }" />
-          </div>
-
-          <p v-if="!searching && !group.nodes.length && !emptyReason" class="group-empty">
-            {{ kernelRunning ? tr('这个组没有可用节点。如果它来自代理集，请到「配置 · 代理集」检查更新状态。') : tr('连接后加载订阅源节点。') }}
-          </p>
-          <div v-else-if="group.nodes.length" class="node-card">
-            <ProxyNodeGrid
-              :ref="(el) => { if (el) grids.set(group.name, el as InstanceType<typeof ProxyNodeGrid>); else grids.delete(group.name) }"
-              :nodes="group.nodes"
-              :long-names="groupStats.get(group.name)?.longNames"
-              :dense="dense"
-              :list="listView"
-              :compact="compact"
+              class="icon-btn group-more"
+              :aria-label="tr('{0} 更多操作', { 0: group.name })"
+              :title="tr('更多操作')"
+              aria-haspopup="menu"
+              :aria-expanded="openGroupMenuName === group.name"
+              :data-testid="`group-more-${group.name}`"
+              @click="toggleGroupMoreMenu(group.name)"
             >
-              <template #default="{ nodes: visibleNodes }">
-              <div
-                v-for="node in visibleNodes"
-                :key="node.name"
-                class="node"
-                :class="{
-                  selected: node.selected && !batchSelectMode,
-                  'batch-selected': batchSelectMode && batchSelected.has(node.name),
-                  switching: isNodeSwitching(group.name, node.name),
-                  favorited: store.isFavoriteNode(group.name, node.name),
-                  locked: !canPickNode(group),
-                  located: locatedNodeKey === `${group.name}::${node.name}`,
-                  'failed-node': nodeState(node).failed,
-                  'auto-hidden-node': Boolean(node.auto_hidden) && showAutoHidden,
-                }"
-                :data-node="node.name"
-                @contextmenu.prevent="openNodeContextMenu($event, group, node)"
-                @keydown="onNodeKeydown($event, group, node)"
-                @pointerdown="onNodePointerDown($event, group, node)"
-                @pointermove="onNodePointerMove"
-                @pointerup="onNodePointerEnd"
-                @pointercancel="onNodePointerEnd"
-                @pointerleave="onNodePointerEnd"
-              >
-                <button
-                  type="button"
-                  class="node-select"
-                  :tabindex="canPickNode(group) ? undefined : -1"
-                  :aria-busy="isNodeSwitching(group.name, node.name) || undefined"
-                  :aria-disabled="(!canPickNode(group) || isGroupSwitching(group.name)) ? 'true' : undefined"
-                  :aria-pressed="batchSelectMode ? batchSelected.has(node.name) : canPickNode(group) ? node.selected : undefined"
-                  :aria-label="nodeLabel(group, node)"
-                  :title="nodeTitle(group)"
-                  aria-keyshortcuts="Shift+F10"
-                  :data-testid="`node-select-${node.name}`"
-                  @click="onNodeSelectClick(group, node)"
-                  @keydown.enter.prevent="onNodeSelectClick(group, node)"
-                  @keydown.space.prevent="onNodeSelectClick(group, node)"
-                >
-                  <GroupMark v-if="entryGroup(node)" class="node-flag" :name="node.name" :type="entryGroup(node)!.group_type" :icon="entryGroup(node)!.icon" :size="20" />
-                  <span class="node-name" :title="nameTitle(node)">
-                    <NodeNameParts :parts="nameParts(group, node)">
-                      <span v-if="isSmartGroup(group) && node.selected" class="node-recent">{{ tr('最近常用') }}</span>
-                      <span
-                        v-if="groupStrategy(group.group_type)?.ordered"
-                        class="node-rank mono"
-                        :title="tr('优先级 {0}', { 0: rankOf(group, node) })"
-                        data-testid="node-rank"
-                      >{{ rankOf(group, node) }}</span>
-                    </NodeNameParts>
-                  </span>
-                  <!-- A phone tile gives its caption row to the delay or switching state. -->
-                  <template v-if="!dense || (!nodeDelay(node) && !store.pendingTests.value.has(node.name) && !isNodeSwitching(group.name, node.name))">
-                    <span v-if="entryGroup(node)" class="node-meta node-via" data-testid="node-via">
-                      <span class="node-via-target" :title="[autoTypeLabel(entryGroup(node)!), viaText(node)].filter(Boolean).join(' ')">
-                        <NodeNameParts v-if="viaOf(node)" :parts="splitNodeName(viaOf(node))">{{ '→ ' }}</NodeNameParts>
-                        <template v-else>{{ viaText(node) }}</template>
-                      </span>
-                    </span>
-                    <span v-else-if="node.provider_name || rowProtocol(node)" class="node-meta" :title="metaTitle(node)" data-testid="node-meta">
-                      <span v-if="node.provider_name" class="node-provider">
-                        <HighlightText :text="node.provider_name" :query="query" />
-                      </span>
-                      <span v-if="(!dense || !node.provider_name) && rowProtocol(node)" class="node-type">{{ rowProtocol(node) }}</span>
-                    </span>
-                  </template>
-                </button>
-                <button
-                  v-if="insecureOf(node).length"
-                  type="button"
-                  class="icon-btn xs node-insecure"
-                  :aria-label="insecureTitle(node)"
-                  :title="insecureTitle(node)"
-                  :data-testid="`node-insecure-${node.name}`"
-                  @click.stop="showInsecureReasons(node)"
-                >
-                  <Icon name="alert" :size="12" />
-                </button>
-                <span
-                  v-if="isNodeSwitching(group.name, node.name)"
-                  class="node-switching-state"
-                  role="status"
-                  data-testid="node-switching"
-                >
-                  <span class="spinner xs" aria-hidden="true" />
-                  <span>{{ tr('切换中') }}</span>
-                </span>
-                <!-- Secondary actions appear on hover or focus; phones keep them in the node sheet. -->
-                <!-- An entry that is a group gives this place to the way into it, a touch screen to its ··· button;
-                     both menus have 收藏. -->
-                <button
-                  v-else-if="!compact && (store.isFavoriteNode(group.name, node.name) || !(touchInteractions || entryGroup(node)))"
-                  type="button"
-                  class="icon-btn xs node-fav"
-                  :class="{ active: store.isFavoriteNode(group.name, node.name) }"
-                  :aria-pressed="store.isFavoriteNode(group.name, node.name)"
-                  :aria-label="store.isFavoriteNode(group.name, node.name) ? tr('取消收藏') : tr('收藏节点')"
-                  :title="store.isFavoriteNode(group.name, node.name) ? tr('取消收藏') : tr('收藏节点')"
-                  :data-testid="`fav-node-${node.name}`"
-                  @click.stop="toggleNodeFavorite(group.name, node.name)"
-                >
-                  <Icon name="star" class="star-icon" :size="13" :stroke="2" :filled="store.isFavoriteNode(group.name, node.name)" />
-                </button>
-                <button
-                  v-if="!compact && !isNodeSwitching(group.name, node.name) && entryGroup(node) && !entryGroup(node)!.hidden"
-                  type="button"
-                  class="icon-btn sm node-open-auto"
-                  :aria-label="tr('打开代理组「{0}」', { 0: node.name })"
-                  :title="tr('打开代理组「{0}」', { 0: node.name })"
-                  :data-testid="`open-auto-${node.name}`"
-                  @click="openAuto(node.name)"
-                >
-                  <Icon name="chevron-right" :size="14" />
-                </button>
-                <!-- Phone rows keep one resident action (node-more): an untested node offers 测速 via long-press or the sheet. -->
-                <button
-                  v-if="!isNodeSwitching(group.name, node.name) && (!compact || nodeDelay(node) || store.pendingTests.value.has(node.name))"
-                  type="button"
-                  class="delay"
-                  :class="[nodeTone(node), { busy: store.pendingTests.value.has(node.name), untested: !nodeDelay(node) }]"
-                  :aria-label="tr('测速 {0}', { 0: node.name })"
-                  :aria-describedby="!kernelRunning && offlineProbe ? 'proxy-test-hint' : undefined"
-                  :disabled="!canTest || store.testing.value"
-                  :aria-busy="store.pendingTests.value.has(node.name) || undefined"
-                  :title="canTest ? (nodeDelayKind(node) === 'tcping' && nodeDelay(node) ? tr('TCPing 握手延迟：{0}', { 0: nodeDelay(node) }) : tr('测试延迟')) : tr('连接后才能测速')"
-                  :data-testid="`test-node-${node.name}`"
-                  @click="store.testNode(node.name)"
-                >
-                  <template v-if="store.pendingTests.value.has(node.name)"><span class="spinner xs" /><span class="sr-only">{{ tr('测速中') }}</span></template>
-                  <template v-else-if="nodeDelay(node)">
-                    <span v-if="nodeDelayKind(node) === 'tcping'" class="delay-kind" data-testid="delay-kind-tcping">TCP</span>
-                    {{ nodeDelay(node) }}
-                  </template>
-                  <Icon v-else name="zap" :size="13" class="delay-zap" />
-                </button>
-                <Icon
-                  v-if="batchSelectMode ? batchSelected.has(node.name) : node.selected && !isSmartGroup(group)"
-                  name="check"
-                  class="node-check"
-                  :size="16"
-                  :stroke="2.2"
-                />
-                <button
-                  v-if="touchInteractions && !isNodeSwitching(group.name, node.name)"
-                  type="button"
-                  class="icon-btn xs node-more"
-                  :aria-label="node.name + ' · ' + tr('更多操作')"
-                  :title="tr('更多操作')"
-                  :data-testid="`node-actions-${node.name}`"
-                  @click.stop="openMobileNodeSheet(group, node)"
-                >
-                  <Icon name="more" :size="14" />
-                </button>
-              </div>
-              </template>
-            </ProxyNodeGrid>
+              <Icon name="more" :size="14" />
+            </button>
+            <Menu
+              :open="openGroupMenuName === group.name"
+              :items="openGroupMenuName === group.name ? groupMenuItems(group) : []"
+              :info="openGroupMenuName === group.name ? groupMenuInfo(group) : []"
+              :label="tr('{0} 更多操作', { 0: group.name })"
+              @select="(item) => onGroupMoreSelect(group, item)"
+              @close="openGroupMenuName = null"
+            />
           </div>
-        </section>
+          <span class="group-chevron" aria-hidden="true" @click="toggle(group.name)">
+            <Icon name="chevron-down" class="chevron" :size="16" />
+          </span>
+        </div>
+        <div v-if="groupTestProgressPct(group.name) != null" class="test-progress-track" aria-hidden="true">
+          <span class="test-progress-fill" :style="{ width: `${groupTestProgressPct(group.name)}%` }" />
+        </div>
+      </header>
 
-        <EmptyState
-          v-if="emptyReason === 'failed'"
-          compact
-          variant="no-match"
-          :title="tr('匹配的 {0} 个节点均已超时', { 0: hiddenFailedByFilterCount })"
-          :description="tr('「隐藏超时」已开启。可以显示这些节点，或重新测速。')"
-          data-testid="no-match"
-        >
-          <template #action>
-            <button type="button" class="btn" data-testid="show-failed-nodes-empty" @click="hideFailed = false">{{ tr('显示超时节点') }}</button>
+      <ProxyNodeGrid
+        v-if="isOpen(group.name)"
+        :id="`group-nodes-${index}`"
+        :ref="(el) => { if (el) grids.set(group.name, el as InstanceType<typeof ProxyNodeGrid>); else grids.delete(group.name) }"
+        :nodes="group.nodes"
+        :long-names="groupStats.get(group.name)?.longNames"
+        :dense="dense"
+        :list="listView"
+        :compact="compact"
+      >
+        <template v-if="groupStrategy(group.group_type) || (group.info?.length && quotaShownGroups.has(group.name))" #header>
+          <p v-if="groupStrategy(group.group_type)" class="group-strategy small" data-testid="group-strategy">
+            <span>{{ groupStrategy(group.group_type)!.hint }}<template v-if="group.pinnable">{{ group.fixed ? tr('当前已固定为 {0}。', { 0: group.fixed }) : tr('点选节点可固定使用。') }}</template></span>
+          </p>
+          <div v-if="group.info?.length && quotaShownGroups.has(group.name)" class="group-quota small" data-testid="group-info">
+            <div
+              v-if="quotaOf(group.info).usage"
+              class="group-quota-usage"
+              :title="quotaOf(group.info).usage!.source"
+              data-testid="group-quota-usage"
+            >
+              <div
+                class="usage-bar"
+                role="progressbar"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                :aria-valuenow="Math.round(quotaOf(group.info).usage!.percent)"
+                :aria-label="tr('订阅流量用量')"
+              >
+                <span
+                  :style="{ width: `${quotaOf(group.info).usage!.percent > 0 ? Math.max(quotaOf(group.info).usage!.percent, 1.5) : 0}%` }"
+                  :class="{
+                    danger: quotaOf(group.info).usage!.percent >= 98,
+                    warn: quotaOf(group.info).usage!.percent > 85 && quotaOf(group.info).usage!.percent < 98,
+                  }"
+                />
+              </div>
+              <span class="group-quota-figure mono">{{ quotaOf(group.info).usage!.used }} / {{ quotaOf(group.info).usage!.total }}</span>
+              <span class="group-quota-pct mono">{{ percentText(quotaOf(group.info).usage!.percent) }}</span>
+            </div>
+            <div v-if="quotaTagCount(quotaOf(group.info))" class="group-quota-tags">
+              <span v-if="quotaOf(group.info).remaining" class="group-info-item" :title="quotaOf(group.info).remaining!.source">{{ tr('剩余 {0}', { 0: quotaOf(group.info).remaining!.value }) }}</span>
+              <span v-if="quotaOf(group.info).expire" class="group-info-item" :title="quotaOf(group.info).expire!.source">{{ tr('到期 {0}', { 0: quotaOf(group.info).expire!.value }) }}</span>
+              <span v-if="quotaOf(group.info).resetDays" class="group-info-item" :title="quotaOf(group.info).resetDays!.source">{{ resetText(quotaOf(group.info).resetDays!.value) }}</span>
+              <span v-for="(text, textIndex) in quotaOf(group.info).others" :key="`${textIndex}:${text}`" class="group-info-item" :title="text">{{ text }}</span>
+            </div>
+          </div>
+        </template>
+        <template #default="{ nodes: visibleNodes }">
+          <div
+            v-if="!group.nodes.length && group.hiddenFailedCount"
+            class="group-empty-filter small muted"
+            data-testid="group-hidden-failed"
+          >
+            <span>{{ tr('当前已开启「隐藏超时」，已隐藏该组全部 {0} 个超时节点。', { 0: group.hiddenFailedCount }) }}</span>
             <button
-              v-if="canTest && !store.testing.value"
               type="button"
-              class="btn ghost"
-              data-testid="retest-failed-empty"
-              @click="store.retestFailedNodes(searching ? undefined : currentGroup?.name)"
-            >{{ tr('重测超时') }}</button>
+              class="btn ghost sm"
+              data-testid="show-failed-nodes"
+              @click="hideFailed = false"
+            >{{ tr('显示超时节点') }}</button>
+          </div>
+          <p v-else-if="!group.nodes.length" class="muted small">
+            {{ hasSearchOrTag ? tr('没有匹配的节点') : kernelRunning ? tr('这个组没有可用节点。如果它来自代理集，请到「配置 · 代理集」检查更新状态。') : tr('连接后加载订阅源节点。') }}
+          </p>
+          <div
+            v-for="node in visibleNodes"
+            :key="node.name"
+            class="node"
+            :class="{
+              selected: node.selected,
+              'batch-selected': batchSelectMode && batchSelected.has(node.name),
+              switching: isNodeSwitching(group.name, node.name),
+              favorited: store.isFavoriteNode(group.name, node.name),
+              locked: !canPickNode(group),
+              located: locatedNodeKey === `${group.name}::${node.name}`,
+              'failed-node': nodeState(node).failed,
+              'auto-hidden-node': Boolean(node.auto_hidden) && showAutoHidden,
+            }"
+            :data-node="node.name"
+            @contextmenu.prevent="openNodeContextMenu($event, group, node)"
+            @keydown="onNodeKeydown($event, group, node)"
+            @pointerdown="onNodePointerDown($event, group, node)"
+            @pointermove="onNodePointerMove"
+            @pointerup="onNodePointerEnd"
+            @pointercancel="onNodePointerEnd"
+            @pointerleave="onNodePointerEnd"
+          >
             <button
-              v-if="searching || activeFilters.length > 1"
               type="button"
-              class="btn ghost"
-              data-testid="reset-proxy-filters"
-              @click="resetFilters"
-            >{{ tr('重置筛选') }}</button>
-          </template>
-        </EmptyState>
-        <EmptyState
-          v-else-if="emptyReason === 'filtered'"
-          compact
-          variant="no-match"
-          :title="searching ? tr('没有匹配的节点') : tr('这个组没有符合筛选条件的节点')"
-          :description="searching ? tr('换一个关键词或筛选条件，或清空当前筛选。') : tr('当前筛选：{0}', { 0: activeFilters.join('、') || tr('自动隐藏连续超时的节点') })"
-          data-testid="no-match"
-        >
-          <template #action>
+              class="node-select"
+              :tabindex="canPickNode(group) ? undefined : -1"
+              :aria-busy="isNodeSwitching(group.name, node.name) || undefined"
+              :aria-disabled="(!canPickNode(group) || isGroupSwitching(group.name)) ? 'true' : undefined"
+              :aria-pressed="canPickNode(group) ? node.selected : undefined"
+              :aria-label="nodeLabel(group, node)"
+              :title="nodeTitle(group)"
+              aria-keyshortcuts="Shift+F10"
+              :data-testid="`node-select-${node.name}`"
+              @click="onNodeSelectClick(group, node)"
+              @keydown.enter.prevent="onNodeSelectClick(group, node)"
+              @keydown.space.prevent="onNodeSelectClick(group, node)"
+            >
+              <GroupMark v-if="autoOf(node)" class="node-flag" :name="node.name" :type="autoOf(node)!.group_type" :icon="autoOf(node)!.icon" :size="20" />
+              <span class="node-name" :title="nameTitle(node)">
+                <Icon v-if="node.selected && !isSmartGroup(group)" name="check" :size="14" :stroke="2.6" class="node-check" />
+                <NodeNameParts :parts="nameParts(group, node)">
+                  <span v-if="isSmartGroup(group) && node.selected" class="node-recent">{{ tr('最近常用') }}</span>
+                  <span
+                    v-if="groupStrategy(group.group_type)?.ordered"
+                    class="node-rank mono"
+                    :title="tr('优先级 {0}', { 0: rankOf(group, node) })"
+                    data-testid="node-rank"
+                  >{{ rankOf(group, node) }}</span>
+                </NodeNameParts>
+              </span>
+              <!-- A phone tile gives its caption row to the delay or switching state. -->
+              <template v-if="!dense || (!nodeDelay(node) && !store.pendingTests.value.has(node.name) && !isNodeSwitching(group.name, node.name))">
+                <span v-if="autoOf(node)" class="node-meta node-via" data-testid="node-via">
+                  <span class="node-via-target" :title="`${groupTypeLabel(autoOf(node)!)} ${viaText(node)}`">
+                    <NodeNameParts v-if="viaOf(node)" :parts="splitNodeName(viaOf(node))">{{ '→ ' }}</NodeNameParts>
+                    <template v-else>{{ viaText(node) }}</template>
+                  </span>
+                </span>
+                <span v-else-if="node.provider_name || rowProtocol(node)" class="node-meta" :title="metaTitle(node)" data-testid="node-meta">
+                  <span v-if="node.provider_name" class="node-provider">
+                    <HighlightText :text="node.provider_name" :query="query" />
+                  </span>
+                  <span v-if="(!dense || !node.provider_name) && rowProtocol(node)" class="node-type">{{ rowProtocol(node) }}</span>
+                </span>
+              </template>
+            </button>
             <button
-              v-if="searching || activeFilters.length"
+              v-if="insecureOf(node).length"
               type="button"
-              class="btn"
-              data-testid="reset-proxy-filters"
-              @click="resetFilters"
-            >{{ searching && !activeFilters.length ? tr('清空搜索') : tr('重置筛选') }}</button>
-            <button v-else type="button" class="btn" @click="showAutoHidden = true">{{ tr('暂时显示自动隐藏的节点') }}</button>
-          </template>
-        </EmptyState>
-      </div>
-    </div>
+              class="icon-btn xs node-insecure"
+              :aria-label="insecureTitle(node)"
+              :title="insecureTitle(node)"
+              :data-testid="`node-insecure-${node.name}`"
+              @click.stop="showInsecureReasons(node)"
+            >
+              <Icon name="alert" :size="12" />
+            </button>
+            <span
+              v-if="isNodeSwitching(group.name, node.name)"
+              class="node-switching-state"
+              role="status"
+              data-testid="node-switching"
+            >
+              <span class="spinner xs" aria-hidden="true" />
+              <span>{{ tr('切换中') }}</span>
+            </span>
+            <!-- Secondary actions appear on hover or focus; phones keep them in the node sheet. -->
+            <button
+              v-else-if="!compact"
+              type="button"
+              class="icon-btn xs node-fav"
+              :class="{ active: store.isFavoriteNode(group.name, node.name) }"
+              :aria-pressed="store.isFavoriteNode(group.name, node.name)"
+              :aria-label="store.isFavoriteNode(group.name, node.name) ? tr('取消收藏') : tr('收藏节点')"
+              :title="store.isFavoriteNode(group.name, node.name) ? tr('取消收藏') : tr('收藏节点')"
+              :data-testid="`fav-node-${node.name}`"
+              @click.stop="toggleNodeFavorite(group.name, node.name)"
+            >
+              <Icon name="star" class="star-icon" :size="13" :stroke="2" :filled="store.isFavoriteNode(group.name, node.name)" />
+            </button>
+            <button
+              v-if="!compact && !isNodeSwitching(group.name, node.name) && autoOf(node) && !autoOf(node)!.hidden"
+              type="button"
+              class="icon-btn sm node-open-auto"
+              :aria-label="tr('查看{0}组 {1}', { 0: groupTypeLabel(autoOf(node)!), 1: node.name })"
+              :title="tr('查看「{0}」的{1}策略与成员', { 0: node.name, 1: groupTypeLabel(autoOf(node)!) })"
+              :data-testid="`open-auto-${node.name}`"
+              @click="openAuto(node.name)"
+            >
+              <Icon name="chevron-right" :size="14" />
+            </button>
+            <!-- Phone rows keep one resident action (node-more): an untested node offers 测速 via long-press or the sheet. -->
+            <button
+              v-if="!isNodeSwitching(group.name, node.name) && (!compact || nodeDelay(node) || store.pendingTests.value.has(node.name))"
+              type="button"
+              class="delay"
+              :class="[nodeTone(node), { busy: store.pendingTests.value.has(node.name), untested: !nodeDelay(node) }]"
+              :aria-label="tr('测速 {0}', { 0: node.name })"
+              :aria-describedby="!kernelRunning && offlineProbe ? 'proxy-test-hint' : undefined"
+              :disabled="!canTest || store.testing.value"
+              :aria-busy="store.pendingTests.value.has(node.name) || undefined"
+              :title="canTest ? (nodeDelayKind(node) === 'tcping' && nodeDelay(node) ? tr('TCPing 握手延迟：{0}', { 0: nodeDelay(node) }) : tr('测试延迟')) : tr('连接后才能测速')"
+              :data-testid="`test-node-${node.name}`"
+              @click="store.testNode(node.name)"
+            >
+              <template v-if="store.pendingTests.value.has(node.name)"><span class="spinner xs" /><span class="sr-only">{{ tr('测速中') }}</span></template>
+              <template v-else-if="nodeDelay(node)">
+                <span v-if="nodeDelayKind(node) === 'tcping'" class="delay-kind" data-testid="delay-kind-tcping">TCP</span>
+                {{ nodeDelay(node) }}
+              </template>
+              <Icon v-else name="zap" :size="13" class="delay-zap" />
+            </button>
+            <button
+              v-if="touchInteractions && !isNodeSwitching(group.name, node.name)"
+              type="button"
+              class="icon-btn xs node-more"
+              :aria-label="node.name + ' · ' + tr('更多操作')"
+              :title="tr('更多操作')"
+              :data-testid="`node-actions-${node.name}`"
+              @click.stop="openMobileNodeSheet(group, node)"
+            >
+              <Icon name="more" :size="14" />
+            </button>
+          </div>
+        </template>
+      </ProxyNodeGrid>
+    </section>
 
     <ContextMenu
       :open="Boolean(ctxMenu)"
@@ -2804,14 +3011,14 @@ function hasNotes(group: ViewGroup): boolean {
           <span class="grow">{{ tr('查看详情与分享') }}</span>
         </button>
         <button
-          v-if="entryGroup(mobileSheetTarget.node) && !entryGroup(mobileSheetTarget.node)!.hidden"
+          v-if="autoOf(mobileSheetTarget.node) && !autoOf(mobileSheetTarget.node)!.hidden"
           type="button"
           class="mobile-node-action"
           data-testid="mobile-sheet-open-auto"
           @click="runMobileSheetAction('open-auto')"
         >
           <Icon name="chevron-right" :size="16" />
-          <span class="grow">{{ entryGroup(mobileSheetTarget.node)!.kind === 'auto' ? tr('查看组策略与成员') : tr('打开这个代理组') }}</span>
+          <span class="grow">{{ tr('查看组策略与成员') }}</span>
         </button>
         <button
           type="button"
@@ -2902,7 +3109,7 @@ function hasNotes(group: ViewGroup): boolean {
           </div>
         </div>
         <details
-          v-if="groupList.length > 0"
+          v-if="groups.length > 0"
           class="proxy-group-url"
           :open="testConfigGroupOpen"
           @toggle="testConfigGroupOpen = ($event.target as HTMLDetailsElement).open"
@@ -2956,71 +3163,132 @@ function hasNotes(group: ViewGroup): boolean {
 </template>
 
 <style>
-/* ProxyNodeGrid owns row heights for the grid, the list and phones. */
+/* ProxyNodeGrid owns row heights for both the list and the virtual grid. */
+.page.proxies .test-progress {
+  color: var(--text-3);
+  font-size: var(--type-caption);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* Phones keep the title, mode and actions on one line. */
+.compact .page.proxies .page-header {
+  gap: var(--space-2);
+}
+.compact .page.proxies .page-header-actions {
+  gap: 0;
+  max-width: none;
+  margin-right: -8px;
+}
+.compact .page.proxies .page-header-actions .segmented {
+  margin-right: var(--space-1);
+}
+.compact .page.proxies .page-header-actions .segment {
+  min-width: var(--touch-min);
+  padding-inline: 5px;
+}
+@media (max-width: 379px) {
+  .compact .page.proxies .page-header h1 {
+    font-size: 22px;
+  }
+}
+.compact .page.proxies .page-header-actions .menu-trigger {
+  min-height: var(--touch-min);
+  min-width: var(--touch-min);
+}
+.compact .page.proxies .page-header-actions > .icon-btn {
+  width: var(--touch-min);
+  height: var(--touch-min);
+}
+.page.proxies .test-all-icon {
+  color: var(--accent-ink);
+}
 
-/* ───────────── Header: search, 显示 and the test stay in reach on long groups ───────────── */
-.shell:not(.compact) .page.page.page.proxies {
-  --head-pad: var(--page-pad);
-  --caption-h: 0px;
-  /* Keep in step with .proxies-toolbar: the group list sticks right below it. */
-  --proxy-head-h: calc(var(--head-pad) + var(--control-h) + 12px);
+/* Connection and routing exceptions stay next to their actions. */
+.page.proxies .proxies-connect-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 12px;
-  padding-top: 0;
+  min-height: 46px;
+  padding: 4px 0;
 }
-.shell.chrome-windows:not(.compact) .page.page.page.proxies {
-  --head-pad: min(18px, var(--page-pad));
-  --caption-h: 34px;
+.page.proxies .proxies-connect-bar.direct-bar .proxies-connect-text {
+  color: var(--fair-ink);
 }
-.shell.chrome-macos:not(.compact) .page.page.page.proxies {
-  --head-pad: min(20px, var(--page-pad));
+.page.proxies .proxies-connect-text {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--text-2);
+  font-size: var(--type-footnote);
+  /* Narrow screens: balanced lines instead of a one-word orphan (R11). */
+  text-wrap: balance;
 }
-.shell:not(.compact) .page.proxies .proxies-toolbar {
+.page.proxies .proxies-connect-bar .btn {
+  flex: none;
+}
+
+/* ───────────── Sticky toolbar: search, locate and 显示, then the group jump bar ───────────── */
+.page.proxies .proxies-toolbar {
   position: sticky;
   top: 0;
-  z-index: 5;
-  flex-wrap: nowrap;
-  height: var(--proxy-head-h);
-  margin-inline: calc(var(--page-pad-x) * -1);
-  padding: var(--head-pad) var(--page-pad-x) 12px;
-  /* Rows scroll beneath it. */
+  z-index: 4;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 6px;
+  min-width: 0;
+  margin: 0 calc(var(--page-pad-x) * -1);
+  padding: 6px var(--page-pad-x) 8px;
+  /* Match the scrolling surface so the toolbar can cover rows beneath it. */
   background: var(--bg);
 }
-.page.proxies .proxies-toolbar:has(.menu, .proxy-display.open) {
-  z-index: var(--z-menu);
+.shell.chrome-macos:not(.compact) .page.proxies .proxies-toolbar {
+  padding-top: 12px;
+}
+.compact .page.proxies .proxies-toolbar {
+  top: var(--safe-top);
+  gap: 4px 0;
+  padding-block: 0;
+  background: var(--bg);
+}
+.page.proxies .proxies-toolbar .search {
+  display: flex;
+  flex: 1 1 180px;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.page.proxies .proxies-toolbar .search input {
+  flex: 1;
+  min-width: 0;
+}
+.page.proxies .search-match-count {
+  flex: none;
+  color: var(--text-2);
+  font-size: max(var(--font-min), 11px);
+  font-variant-numeric: tabular-nums;
+}
+.page.proxies .proxy-locate {
+  color: var(--text-2);
 }
 .page.proxies .proxies-toolbar .options-btn {
   flex: none;
-  gap: 5px;
+  gap: 6px;
   min-width: var(--control-h);
   min-height: var(--control-h);
-  padding-inline: 10px;
-  font-weight: 500;
-}
-.page.proxies .options-btn .chevron {
-  margin-right: -2px;
 }
 .compact .page.proxies .proxies-toolbar .options-btn {
   min-width: var(--touch-min);
   min-height: var(--touch-min);
+  padding: 0 10px;
+  background: transparent;
+  color: var(--text-2);
 }
-.compact .page.proxies .head-actions .menu-trigger {
+.compact .page.proxies .proxy-locate {
   width: var(--touch-min);
   height: var(--touch-min);
-  margin-right: -10px;
-}
-.page.proxies .head-actions {
-  flex-wrap: nowrap;
-}
-.compact .page.proxies .head-actions .segment {
-  min-width: var(--touch-min);
-  justify-content: center;
-  padding-inline: 8px;
-}
-.page.proxies .test-progress {
-  color: var(--text-3);
-  font-size: var(--type-footnote);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 
 /* One 显示 button; an active filter colours it and adds a clear button at its edge. */
@@ -3033,10 +3301,10 @@ function hasNotes(group: ViewGroup): boolean {
 .page.proxies .proxy-display.open {
   z-index: var(--z-menu);
 }
-.page.proxies .proxy-display.filtered {
+.page.proxies .proxies-toolbar .proxy-display.filtered {
   background: var(--accent-soft);
 }
-.page.proxies .proxy-display.filtered > button {
+.page.proxies .proxies-toolbar .proxy-display.filtered > button {
   background: transparent;
   color: var(--accent-ink);
 }
@@ -3059,9 +3327,6 @@ function hasNotes(group: ViewGroup): boolean {
   gap: 2px;
   min-width: 0;
   max-width: 100%;
-}
-/* Opening the menu focuses the panel itself; only the controls inside show a focus ring. */
-.proxy-filter-drawer:focus-visible {
   outline: none;
 }
 .page.proxies .proxy-filter-drawer.popover {
@@ -3131,11 +3396,6 @@ function hasNotes(group: ViewGroup): boolean {
   color: inherit;
   text-align: left;
 }
-@media (hover: none) {
-  .proxy-filter-drawer:not(.sheet) :is(.display-row, .display-disclosure) {
-    min-height: var(--touch-min);
-  }
-}
 .proxy-filter-drawer .display-disclosure[aria-expanded='true'] .chevron {
   transform: rotate(180deg);
 }
@@ -3180,39 +3440,26 @@ function hasNotes(group: ViewGroup): boolean {
   opacity: 0.72;
 }
 
-/* ───────────── Notices: not connected, direct mode, picking nodes for a test ───────────── */
-.page.proxies .proxies-connect-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-  min-height: 48px;
-  padding: 8px 10px 8px 16px;
-  border-radius: var(--radius-card);
-  background: var(--card-bg);
-}
-.page.proxies .proxies-connect-text {
-  min-width: 0;
-  color: var(--text-2);
-  font-size: var(--type-secondary);
-  text-wrap: pretty;
-}
-.page.proxies .proxies-connect-bar .btn {
-  flex: none;
-}
-/* The start button stays in reach while picking nodes further down: above the nodes on desktop, clear of
-   the group list beside them; above the tab bar on phones, where the group's name keeps the top edge. */
 .page.proxies .batch-bandwidth-bar {
-  position: sticky;
-  top: var(--proxy-head-h);
-  z-index: 4;
-  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  background: var(--accent-tint);
 }
+.page.proxies .batch-bandwidth-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+/* The start button stays in reach while picking nodes further down: above the tab bar on phones. */
 .compact .page.proxies .batch-bandwidth-bar {
-  top: auto;
+  position: sticky;
   bottom: calc(var(--dock-clearance) - 2px);
+  z-index: 4;
   order: 1;
+  flex-wrap: wrap;
   padding: 8px 8px 8px 12px;
+  background: linear-gradient(var(--accent-tint), var(--accent-tint)), var(--surface);
   box-shadow: var(--shadow-lg);
 }
 html[data-keyboard] .compact .page.proxies .batch-bandwidth-bar {
@@ -3232,741 +3479,6 @@ html[data-keyboard] .compact .page.proxies .batch-bandwidth-bar {
 html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   bottom: calc(var(--ime-lift, 0px) + 138px);
 }
-.page.proxies .batch-empty-reason {
-  display: block;
-  color: var(--text-3);
-}
-.page.proxies .batch-bandwidth-actions .proxy-quick-count {
-  margin-left: 5px;
-}
-/* Phone search results have no group controls. Floats over them without taking room, so starting and
-   ending a test moves nothing. */
-.page.proxies .search-test-cancel {
-  position: sticky;
-  top: calc(var(--safe-top) + 6px);
-  z-index: 5;
-  display: flex;
-  justify-content: flex-end;
-  height: 0;
-  margin-bottom: -24px;
-}
-.page.proxies .search-test-cancel > .btn {
-  flex: none;
-  height: var(--touch-min);
-  background: var(--overlay-surface);
-  box-shadow: var(--shadow-lg);
-}
-.page.proxies .batch-bandwidth-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-left: auto;
-}
-
-/* ───────────── Groups on the left, the nodes of one group on the right ───────────── */
-.page.proxies .proxy-body {
-  min-width: 0;
-}
-.page.proxies .proxy-body.split {
-  display: grid;
-  grid-template-columns: clamp(196px, 23.5%, 264px) minmax(0, 1fr);
-  align-items: start;
-  gap: 28px;
-}
-@container main (max-width: 920px) {
-  .page.proxies .proxy-body.split {
-    gap: 20px;
-  }
-}
-.proxy-side {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  min-width: 0;
-}
-.page.proxies .proxy-side {
-  position: sticky;
-  top: var(--proxy-head-h);
-  /* Ends where the page's bottom padding begins, so the end of a long group does not push it up. */
-  max-height: calc(100dvh - var(--caption-h) - var(--proxy-head-h) - var(--page-pad) - var(--space-4));
-}
-.group-items {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-height: 0;
-}
-.page.proxies .group-items {
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
-}
-.group-items .group-item {
-  --row-pad-x: 12px;
-  flex: none;
-  min-height: calc(var(--row-min-h) + 6px);
-  border-radius: var(--radius-control);
-}
-.proxy-side.picker .group-item {
-  min-height: 56px;
-}
-.group-item .list-row-hit:focus-visible::after {
-  border-radius: var(--radius-control);
-  outline-offset: -2px;
-}
-.group-row-name,
-.group-row-now,
-.group-heading {
-  display: flex;
-  align-items: baseline;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-}
-.group-row-now {
-  gap: 0;
-}
-.group-row-now > span:not([class]) {
-  flex: none;
-  margin-right: 5px;
-}
-.group-items-empty {
-  padding: 16px 12px;
-  color: var(--text-3);
-  font-size: var(--type-secondary);
-}
-.group-items-more {
-  flex: none;
-  align-self: flex-start;
-  min-height: 32px;
-  margin-top: 4px;
-  padding: 0 12px;
-  border-radius: var(--radius-control);
-  color: var(--text-3);
-  font-size: var(--type-footnote);
-  text-align: left;
-}
-.group-items-more:hover {
-  color: var(--text);
-}
-.proxy-side.picker .group-items-more {
-  min-height: var(--touch-min);
-}
-
-.page.proxies .delay-kind,
-.group-item .delay-kind {
-  margin-right: 4px;
-  color: var(--text-3);
-  font-size: max(var(--font-min), 10px);
-  font-weight: 500;
-}
-
-/* ───────────── The group on show ───────────── */
-.page.proxies .proxy-pane {
-  display: flex;
-  flex-direction: column;
-  gap: 24px;
-  min-width: 0;
-}
-.page.proxies .group {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  min-width: 0;
-}
-.page.proxies .group-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-width: 0;
-  /* As tall as the mode switch beside it, so both columns start on one line. */
-  min-height: calc(var(--segment-h) + 4px);
-}
-.page.proxies .group-head.menu-open {
-  position: relative;
-  z-index: var(--z-menu);
-}
-.page.proxies .group-head h2 {
-  display: flex;
-  flex: 1 1 0;
-  align-items: baseline;
-  gap: 10px;
-  min-width: 0;
-  font-size: var(--type-title-3);
-  font-weight: 650;
-  line-height: 1.35;
-}
-.page.proxies .group-count {
-  flex: none;
-  color: var(--text-3);
-  font-size: var(--type-footnote);
-  font-weight: 400;
-  font-variant-numeric: tabular-nums;
-}
-.page.proxies .group-head-controls {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 2px;
-}
-.page.proxies .group-mode {
-  margin-right: 8px;
-}
-.page.proxies .group-open {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  min-height: 28px;
-  font-size: var(--type-secondary);
-  font-weight: 600;
-  text-align: left;
-}
-.page.proxies .group-open > .icon {
-  flex: none;
-  margin-left: -4px;
-  color: var(--text-3);
-}
-.page.proxies .group-open:hover .group-heading {
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-.compact .page.proxies .group-open {
-  min-height: var(--touch-min);
-}
-.page.proxies .group-switch {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-  min-height: 48px;
-  text-align: left;
-}
-.page.proxies .group-switch-text {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-.page.proxies .group-switch .group-heading > .icon {
-  flex: none;
-  align-self: center;
-  margin-left: 4px;
-  color: var(--text-3);
-}
-.page.proxies .group-switch-now {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-  color: var(--text-3);
-  font-size: var(--type-footnote);
-  font-weight: 400;
-}
-/* Phones: the group's name and its actions stay on screen, everything above scrolls away. */
-.compact .page.proxies .group-head:has(> .group-head-controls) {
-  position: sticky;
-  top: var(--safe-top);
-  z-index: 4;
-  margin-inline: calc(var(--page-pad-x) * -1);
-  padding: 4px 6px 4px var(--page-pad-x);
-  background: var(--bg);
-}
-.compact .page.proxies .group {
-  gap: 6px;
-}
-.compact .page.proxies .group-head-controls {
-  gap: 0;
-}
-.compact .page.proxies .group-head-controls .icon-btn {
-  width: 42px;
-  height: var(--touch-min);
-}
-.page.proxies .group-notes {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: -4px;
-  color: var(--text-3);
-  font-size: var(--type-footnote);
-  line-height: 1.5;
-}
-.page.proxies .group-notes p {
-  margin: 0;
-}
-.page.proxies .group-path {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-.page.proxies .group-path > span:first-child {
-  flex: none;
-}
-.page.proxies .group-path .chain-exit {
-  flex: 0 1 auto;
-  color: var(--text-2);
-}
-.page.proxies .group-quota {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 16px;
-  min-width: 0;
-}
-.page.proxies .group-quota-usage {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  font-variant-numeric: tabular-nums;
-}
-.page.proxies .group-quota-usage .usage-bar {
-  flex: none;
-  width: 96px;
-  height: 4px;
-}
-.page.proxies .group-quota-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px 16px;
-  min-width: 0;
-}
-.page.proxies .group-info-item {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.page.proxies .group-empty {
-  padding: 28px 16px;
-  color: var(--text-3);
-  font-size: var(--type-secondary);
-  text-align: center;
-  text-wrap: balance;
-}
-.page.proxies .test-progress-track {
-  height: 2px;
-  margin-block: -7px;
-  overflow: hidden;
-  border-radius: 1px;
-  background: var(--accent-soft);
-}
-.compact .page.proxies .test-progress-track {
-  margin-block: -4px;
-}
-.page.proxies .test-progress-fill {
-  display: block;
-  height: 100%;
-  border-radius: 1px;
-  background: var(--accent);
-  transition: width var(--dur-base) var(--ease);
-}
-
-/* ───────────── Nodes ───────────── */
-.page.proxies .node-card {
-  min-width: 0;
-  overflow: clip;
-  border-radius: var(--radius-card);
-  background: var(--card-bg);
-}
-/* Every cell draws its right and bottom hairline; the outermost ones fall outside the card. */
-.page.proxies .nodes {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr));
-  margin: 0 -1px -1px 0;
-}
-.page.proxies .nodes.list,
-.compact .page.proxies .nodes {
-  grid-template-columns: minmax(0, 1fr);
-}
-.compact .page.proxies .nodes.dense {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-.page.proxies .node {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  padding: 0 16px;
-  box-shadow: inset -1px -1px 0 var(--separator);
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease);
-}
-.page.proxies .node.locked {
-  cursor: default;
-}
-@media (hover: hover) {
-  .page.proxies .node:hover:not(.locked) {
-    background: var(--hover);
-  }
-}
-.page.proxies .node:active:not(.locked) {
-  background: var(--hover);
-}
-.page.proxies .node:is(.selected, .switching, .batch-selected),
-.page.proxies .node:is(.selected, .switching, .batch-selected):hover {
-  background: var(--accent-soft);
-}
-.page.proxies .node.located {
-  animation: proxy-locate 1.6s var(--ease) both;
-}
-.page.proxies .node.auto-hidden-node {
-  opacity: 0.6;
-}
-.page.proxies .node-select {
-  display: flex;
-  flex: 1 1 0;
-  flex-direction: column;
-  align-self: stretch;
-  justify-content: center;
-  gap: 2px;
-  min-width: 0;
-  color: inherit;
-  text-align: left;
-  cursor: inherit;
-  scroll-margin-block: calc(var(--proxy-head-h, 120px) + 8px) 24px;
-}
-/* A node reached with the keyboard also clears the selection bar. */
-.page.proxies .batch-bandwidth-bar ~ .group .node-select {
-  scroll-margin-block: calc(var(--proxy-head-h, 120px) + 80px) 128px;
-}
-/* The whole cell answers; the buttons on it sit above. */
-.page.proxies .node-select::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-}
-.page.proxies .node > :not(.node-select) {
-  position: relative;
-  z-index: 1;
-}
-.page.proxies .node > .node-check {
-  flex: none;
-  margin-left: 4px;
-  color: var(--accent-ink);
-  pointer-events: none;
-}
-.page.proxies .node-select:focus-visible {
-  outline: none;
-}
-.page.proxies .node-select:focus-visible::before {
-  border-radius: var(--radius-sm);
-  outline: 2px solid var(--accent-ring);
-  outline-offset: -3px;
-}
-/* The head gives way first, so a name that does not fit loses its middle and keeps its number. */
-.page.proxies .node-name {
-  display: flex;
-  align-items: baseline;
-  max-width: 100%;
-  overflow: hidden;
-  color: var(--text);
-  font-size: var(--type-body);
-  font-weight: 600;
-  line-height: 1.35;
-  white-space: nowrap;
-}
-.page.proxies .node-name::before,
-.page.proxies .node-name::after {
-  content: none;
-}
-.page.proxies .node-name-tail {
-  flex: none;
-  max-width: 75%;
-}
-.page.proxies .node:is(.selected, .batch-selected) .node-name {
-  color: var(--accent-ink);
-}
-.page.proxies .node.failed-node:not(.selected) .node-name {
-  color: var(--text-3);
-}
-.page.proxies .node.failed-node:not(.selected) .node-flag {
-  opacity: 0.45;
-}
-.page.proxies .node-recent,
-.page.proxies .node-rank {
-  margin-right: 6px;
-  color: var(--text-3);
-  font-size: var(--type-caption);
-  font-weight: 500;
-}
-.page.proxies .node-meta {
-  display: flex;
-  align-items: center;
-  max-width: 100%;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--text-3);
-  font-size: var(--type-footnote);
-  line-height: 1.3;
-  white-space: nowrap;
-}
-.page.proxies .node-meta .node-type {
-  color: inherit;
-  font-size: inherit;
-  font-weight: inherit;
-}
-.page.proxies .node-via-target {
-  display: flex;
-  max-width: 100%;
-  margin-left: 0;
-  color: inherit;
-}
-/* Entries that are groups themselves carry the group's sign. */
-.page.proxies .node-select:has(> .node-flag) {
-  padding-left: 32px;
-}
-.page.proxies .node-flag {
-  position: absolute;
-  top: 50%;
-  left: 16px;
-  transform: translateY(-50%);
-}
-
-/* ───────────── What sits beside the name ───────────── */
-.page.proxies .node .delay {
-  position: relative;
-  justify-content: flex-end;
-  min-width: 46px;
-  height: 26px;
-  border-radius: var(--radius-xs);
-  color: var(--text-3);
-  font-family: var(--font);
-  font-size: var(--type-footnote);
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.page.proxies .node .delay.good {
-  color: var(--good-ink);
-}
-.page.proxies .node .delay.fair {
-  color: var(--fair-ink);
-}
-.page.proxies .node .delay:is(.poor, .fail) {
-  color: var(--poor-ink);
-}
-.page.proxies .node .delay:hover:not(:disabled) {
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-.page.proxies .node .delay.untested:hover:not(:disabled) {
-  color: var(--accent-ink);
-}
-.page.proxies .node .delay:disabled {
-  cursor: default;
-}
-.page.proxies .node :is(.node-fav, .node-insecure, .node-open-auto, .node-more) {
-  flex: none;
-  width: 24px;
-  height: 26px;
-  color: var(--text-3);
-}
-.page.proxies .node .node-fav.active {
-  color: var(--accent-ink);
-}
-.page.proxies .node .node-insecure {
-  color: var(--fair-ink);
-}
-.page.proxies .node-switching-state {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-2);
-  font-size: var(--type-footnote);
-}
-/* Secondary actions wait for hover or focus and keep their place, so nothing shifts. */
-@media (hover: hover) {
-  .page.proxies .node :is(.node-fav:not(.active), .node-open-auto, .delay.untested:not(.busy)) {
-    opacity: 0;
-  }
-  .page.proxies .node:is(:hover, :focus-within) :is(.node-fav, .node-open-auto, .delay.untested:not(.busy)) {
-    opacity: 1;
-  }
-  .page.proxies .node:is(:hover, :focus-within) .delay.untested:not(.busy):disabled {
-    opacity: 0.4;
-  }
-  /* Until then the button of a group entry takes no room, which leaves it to the entry's target. */
-  .page.proxies:not(.touch-device) .nodes:not(.list) .node:not(:hover, :focus-within) > .node-open-auto {
-    margin-left: -28px;
-  }
-}
-/* Tablets and other wide touch screens never need hover to reach them. */
-.page.proxies.touch-device .node :is(.node-open-auto, .delay.untested:not(.busy):not(:disabled)) {
-  opacity: 1;
-}
-.page.proxies.touch-device :is(.head-actions, .group-head-controls) .icon-btn::after {
-  content: '';
-  position: absolute;
-  inset: -5px -2px;
-}
-.page.proxies.touch-device .group-head-controls {
-  gap: 4px;
-}
-.page.proxies.touch-device .node > button:not(.node-select)::after {
-  content: '';
-  position: absolute;
-  inset: -9px -4px;
-}
-/* The sheet of a group entry opens the group, which leaves its name the room. */
-.shell:not(.compact) .page.proxies.touch-device .node > .node-open-auto {
-  display: none;
-}
-.shell:not(.compact) .page.proxies.touch-device .node .node-more {
-  width: 36px;
-  height: var(--touch-min);
-}
-.compact .page.proxies .node {
-  padding: 0 8px 0 16px;
-}
-.compact .page.proxies .node .node-more {
-  width: 36px;
-  height: var(--touch-min);
-}
-.compact .page.proxies .node > button:not(.node-select)::after {
-  content: '';
-  position: absolute;
-  inset: calc((100% - var(--touch-min)) / 2) 0;
-}
-.compact .page.proxies .node > .node-more:not(.node-select)::after {
-  inset-inline: -4px;
-}
-.compact .page.proxies .node .node-insecure {
-  width: 32px;
-}
-
-/* List view: name, source and latency on one line. */
-.page.proxies .nodes.list .node-select {
-  flex-direction: row;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 16px;
-}
-.page.proxies .nodes.list .node-name {
-  flex: 1 1 0;
-}
-.page.proxies .nodes.list .node-meta {
-  flex: 0 1 auto;
-  max-width: 34%;
-  margin-right: 8px;
-}
-.page.proxies .nodes.list .node .delay {
-  min-width: 64px;
-}
-/* Latency keeps its column whether or not the row carries the check mark. */
-.page.proxies .nodes.list .node:not(:has(> .node-check)) {
-  padding-right: 40px;
-}
-
-/* Long names get the full width of the cell; source, latency and actions share the line below. */
-.page.proxies .nodes.stacked .node {
-  align-items: flex-end;
-  padding-bottom: 6px;
-}
-.page.proxies .nodes.stacked .node-select {
-  justify-content: flex-end;
-}
-.page.proxies .nodes.stacked .node-name {
-  position: absolute;
-  top: 9px;
-  left: 16px;
-  right: 16px;
-}
-.page.proxies .nodes.stacked .node-select:has(> .node-flag) .node-name {
-  left: 48px;
-}
-.page.proxies .nodes.stacked .node:has(> .node-check) .node-name {
-  right: 38px;
-}
-.page.proxies .nodes.stacked .node > .node-check {
-  position: absolute;
-  top: 11px;
-  right: 14px;
-}
-.page.proxies .nodes.stacked .node-name-tail {
-  max-width: 64%;
-}
-.page.proxies .nodes.stacked .node-meta {
-  line-height: 20px;
-}
-.page.proxies .nodes.stacked .node > button:not(.node-select) {
-  height: 20px;
-}
-/* A tablet's ··· button stands beside both lines. */
-.shell:not(.compact) .page.proxies.touch-device .nodes.stacked .node {
-  padding-right: 8px;
-}
-.shell:not(.compact) .page.proxies.touch-device .nodes.stacked .node .node-more {
-  align-self: center;
-  height: var(--touch-min);
-  margin-bottom: -6px;
-}
-.shell:not(.compact) .page.proxies.touch-device .nodes.stacked .node .delay::after {
-  inset-block: calc((100% - var(--touch-min)) / 2);
-}
-.shell:not(.compact) .page.proxies.touch-device .nodes.stacked .node-name {
-  right: 48px;
-}
-.shell:not(.compact) .page.proxies.touch-device .nodes.stacked .node:has(> .node-check) .node-name {
-  right: 70px;
-}
-.shell:not(.compact) .page.proxies.touch-device .nodes.stacked .node > .node-check {
-  right: 48px;
-}
-.compact .page.proxies .nodes.stacked .node {
-  padding-bottom: 9px;
-}
-.compact .page.proxies .nodes.stacked .node-name {
-  top: 12px;
-}
-.compact .page.proxies .nodes.stacked .node > .node-check {
-  top: 14px;
-}
-.compact .page.proxies .nodes.stacked .node .node-more {
-  height: 20px;
-}
-
-/* Two columns on a phone: the measured latency takes the place of the caption. */
-.compact .page.proxies .nodes.dense .node {
-  gap: 0;
-  padding: 0 4px 9px 12px;
-}
-.compact .page.proxies .nodes.dense .node-name {
-  left: 12px;
-  right: 12px;
-  font-size: var(--type-secondary);
-}
-.compact .page.proxies .nodes.dense .node:has(> .node-check) .node-name {
-  right: 32px;
-}
-.compact .page.proxies .nodes.dense .node > .node-check {
-  right: 12px;
-}
-.compact .page.proxies .nodes.dense .node-select:has(> .node-flag) {
-  padding-left: 0;
-}
-.compact .page.proxies .nodes.dense .node-select:has(> .node-flag) .node-name {
-  left: 36px;
-}
-.compact .page.proxies .nodes.dense .node-flag {
-  top: 15px;
-  left: 14px;
-  transform: none;
-  zoom: 0.85;
-}
-.compact .page.proxies .nodes.dense .node-name-tail {
-  max-width: 48%;
-}
-.compact .page.proxies .nodes.dense .node .delay {
-  order: -1;
-  justify-content: flex-start;
-  min-width: var(--touch-min);
-  margin-right: auto;
-}
-
 .probe-enable-modal p {
   margin: 0;
   color: var(--text-2);
@@ -4000,6 +3512,506 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* ───────────── Group jump bar (compact height to keep node cards prominent) ───────────── */
+.page.proxies .proxy-group-nav-row {
+  display: flex;
+  flex: 1 1 100%;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+.page.proxies .proxy-group-nav-row.overflowing {
+  gap: 10px;
+}
+.page.proxies .group-pills::-webkit-scrollbar {
+  display: none;
+}
+.page.proxies .group-pills.dragging,
+.page.proxies .group-pills.dragging * {
+  cursor: grabbing;
+  user-select: none;
+}
+.page.proxies .group-pills[data-fade='right'] {
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+}
+.page.proxies .group-pills[data-fade='left'] {
+  mask-image: linear-gradient(to left, #000 calc(100% - 24px), transparent);
+  -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 24px), transparent);
+}
+.page.proxies .group-pills[data-fade='both'] {
+  mask-image: linear-gradient(to right, transparent, #000 20px, #000 calc(100% - 28px), transparent);
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 20px, #000 calc(100% - 28px), transparent);
+}
+.page.proxies .proxy-group-nav-row .group-pills {
+  flex: 1 1 0;
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 0;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x;
+  scrollbar-width: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.page.proxies .proxy-group-nav-row.overflowing .group-pills::after {
+  content: '';
+  flex: 0 0 24px;
+}
+.page.proxies .group-pills-track {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  width: max-content;
+}
+.shell:not(.compact) .page.proxies .group-pills:not([data-fade='none']) {
+  cursor: grab;
+}
+.page.proxies .group-jump-all {
+  position: relative;
+  flex: none;
+  gap: 2px;
+  height: var(--control-h);
+  padding: 0 8px 0 12px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-2);
+  font-size: var(--type-secondary);
+}
+.page.proxies .group-jump-all::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  height: 16px;
+  width: 1px;
+  background: var(--separator);
+}
+.compact .page.proxies .group-jump-all {
+  height: var(--touch-min);
+}
+.page.proxies .group-jump-all:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.page.proxies .group-jump-all.open {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.page.proxies .group-pill {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  min-height: var(--control-h);
+  padding: 0 10px;
+  border-radius: var(--radius-control);
+  color: var(--text-2);
+  font-size: var(--type-secondary);
+  font-weight: 500;
+  white-space: nowrap;
+  -webkit-tap-highlight-color: transparent;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.compact .page.proxies .proxy-group-nav-row .group-pills {
+  margin-left: -8px;
+}
+.compact .page.proxies .group-pills-track {
+  gap: 6px;
+}
+/* Mobile group jump chips keep a true 44px tap height inside the horizontal scroller (R7). */
+.compact .page.proxies .group-pill {
+  min-height: var(--touch-min);
+  min-width: var(--touch-min);
+  padding: 6px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: var(--type-secondary);
+}
+.compact .page.proxies .group-pill:hover {
+  background: transparent;
+}
+.compact .page.proxies .group-pill:first-child {
+  margin-left: 8px;
+}
+.compact .page.proxies .group-pill .group-pill-name {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  border: 1px solid var(--card-border-subtle);
+  box-shadow: none;
+}
+.compact .page.proxies .group-pill[aria-current] .group-pill-name,
+.compact .page.proxies .group-pill.focused .group-pill-name {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-ink);
+  box-shadow: none;
+}
+.page.proxies .group-pill:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.page.proxies .group-pill[aria-current],
+.page.proxies .group-pill.focused {
+  color: var(--accent-ink);
+  font-weight: 640;
+}
+.shell:not(.compact) .page.proxies .group-pill {
+  gap: 7px;
+  padding: 0 12px 0 7px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+}
+.shell:not(.compact) .page.proxies .group-pill:hover {
+  border-color: var(--border-input);
+}
+.shell:not(.compact) .page.proxies .group-pill:is([aria-current], .focused) {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+.page.proxies .group-pill.testing {
+  color: var(--accent-ink);
+}
+.page.proxies .group-pill-name {
+  display: flex;
+  align-items: baseline;
+  max-width: 160px;
+  overflow: hidden;
+  padding-block: 6px;
+  text-overflow: ellipsis;
+}
+
+.page.proxies .test-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  overflow: hidden;
+  background: var(--accent-soft);
+  pointer-events: none;
+}
+.page.proxies .test-progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: 0 var(--radius-pill) var(--radius-pill) 0;
+  background: var(--accent);
+  transition: width var(--dur-base) var(--ease);
+}
+
+/* Wide panels hold the jump bar and the search in one row, so the servers start higher. */
+@container main (min-width: 860px) {
+  .shell:not(.compact) .page.proxies .proxies-toolbar .proxy-group-nav-row {
+    flex: 1 1 0;
+    width: auto;
+  }
+  .shell:not(.compact) .page.proxies .proxies-toolbar:has(> .proxy-group-nav-row) .search {
+    flex: 0 1 250px;
+  }
+}
+.compact .page.proxies .proxy-group-nav-row {
+  order: 1;
+}
+
+/* The group is a clean machined card; servers sit as quiet tonal tiles inside it. */
+.page.proxies .group {
+  padding: 0;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--card-highlight);
+  overflow: visible;
+}
+.page.proxies .group.located {
+  animation: proxy-locate 1.6s var(--ease) both;
+}
+
+.page.proxies .group-head {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px 8px 10px;
+  border-radius: inherit;
+  background: var(--surface);
+}
+/* Open group headers stick cleanly below the toolbar for long-list context (R3). */
+.page.proxies .group.open .group-head {
+  position: sticky;
+  top: var(--toolbar-h);
+  z-index: 3;
+  background: var(--surface);
+  border-radius: var(--radius-card) var(--radius-card) 0 0;
+  box-shadow: inset 0 -1px var(--separator);
+}
+.page.proxies .group.open .group-head.menu-open {
+  z-index: var(--z-menu);
+}
+.compact .page.proxies .group.open .group-head {
+  top: calc(var(--safe-top) + var(--toolbar-h));
+}
+.page.proxies .group.open .node,
+.page.proxies .group.open .node-select {
+  scroll-margin-top: calc(var(--toolbar-h) + 56px);
+}
+.compact .page.proxies .group.open .node,
+.compact .page.proxies .group.open .node-select {
+  scroll-margin-top: calc(var(--safe-top) + var(--toolbar-h) + 64px);
+}
+.page.proxies .group-head-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.page.proxies .group-more {
+  color: var(--text-3);
+}
+.page.proxies .delay-kind {
+  margin-right: 3px;
+  font-size: max(var(--font-min), 10px);
+  font-weight: 640;
+  letter-spacing: 0.02em;
+  opacity: 0.78;
+}
+.page.proxies .group-toggle {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  min-height: 50px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  transition: background var(--dur-fast) var(--ease);
+}
+/* Touch screens must not keep a sticky hover tint on the header. */
+@media (hover: hover) {
+  .page.proxies .group-toggle:hover {
+    background: var(--hover);
+  }
+}
+.page.proxies .group-toggle:active {
+  background: var(--hover);
+}
+.page.proxies .group-title {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.page.proxies .group-name {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.page.proxies .group-kind {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--control-track);
+  color: var(--text-2);
+  font-size: var(--type-caption);
+  font-weight: 560;
+}
+.page.proxies .group-count {
+  flex: none;
+  color: var(--text-3);
+  font-size: var(--type-caption);
+  font-variant-numeric: tabular-nums;
+}
+.page.proxies .group-spread {
+  flex: 0 1 132px;
+  min-width: 40px;
+}
+.page.proxies .group-now > .group-now-mark {
+  flex: none;
+}
+.page.proxies .group-name strong {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--type-title-3);
+  font-weight: 660;
+  letter-spacing: -0.015em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The row is the inline-size container: the path folds by its width and the latency sits right beside it. */
+.page.proxies .group-now {
+  display: flex;
+  container-type: inline-size;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: var(--type-footnote);
+  white-space: nowrap;
+}
+.page.proxies .group-now > .muted {
+  flex: none;
+  color: var(--text-3);
+}
+.page.proxies .group-now-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.page.proxies .group-now .chain-box {
+  display: inline-flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  container-type: normal;
+}
+.page.proxies .group-now .chain-exit {
+  color: var(--text-2);
+  font-weight: 500;
+}
+.page.proxies .group-delay,
+.page.proxies .node .delay {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 50px;
+  height: 23px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-3);
+  font-family: var(--font);
+  font-size: max(var(--font-min), 11.5px);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.page.proxies .group-delay {
+  min-width: 0;
+  height: 22px;
+  padding: 0;
+  font-size: max(var(--font-min), 11px);
+}
+.page.proxies :is(.group-delay, .node .delay).good {
+  color: var(--good-ink);
+}
+.page.proxies :is(.group-delay, .node .delay).fair {
+  color: var(--fair-ink);
+}
+.page.proxies :is(.group-delay, .node .delay):is(.poor, .fail) {
+  color: var(--poor-ink);
+}
+.page.proxies .node .delay.untested {
+  min-width: 30px;
+  width: 30px;
+  padding: 0;
+}
+.page.proxies .node button.delay:hover:not(:disabled) {
+  background: var(--hover);
+}
+.page.proxies .node .delay.untested:hover:not(:disabled),
+.page.proxies .node .delay.untested:focus-visible {
+  background: var(--hover);
+  color: var(--accent-ink);
+}
+.page.proxies .node .delay:disabled {
+  cursor: default;
+}
+.page.proxies .node .delay.untested:disabled {
+  opacity: 0.4;
+}
+/* Secondary actions wait for hover or focus and keep their place, so nothing shifts. */
+@media (hover: hover) {
+  .page.proxies .node :is(.node-fav, .node-open-auto, .delay.untested:not(.busy)) {
+    opacity: 0;
+    transition: opacity var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  }
+  .page.proxies .node:is(:hover, :focus-within) :is(.node-fav, .node-open-auto, .delay.untested:not(.busy)) {
+    opacity: 1;
+  }
+  .page.proxies .node:is(:hover, :focus-within) .delay.untested:not(.busy):disabled {
+    opacity: 0.4;
+  }
+}
+
+.page.proxies .group-test,
+.page.proxies .group-chevron {
+  position: relative;
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: var(--icon-btn);
+  height: var(--icon-btn);
+  border-radius: var(--radius-control);
+  color: var(--text-3);
+}
+.page.proxies .group-test:not(:disabled) {
+  color: var(--accent-ink);
+}
+.page.proxies .group-chevron {
+  width: 26px;
+  cursor: pointer;
+}
+.page.proxies .group-head .chevron {
+  color: var(--text-3);
+  transition: transform var(--dur-base) var(--ease);
+}
+.page.proxies .group.open .group-head .chevron {
+  transform: rotate(180deg);
+}
+.page.proxies .node-more {
+  position: relative;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  color: var(--text-3);
+}
+.page.proxies .node-more::after {
+  content: '';
+  position: absolute;
+  inset: -10px -8px;
+}
+.compact .page.proxies .node-more {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  color: var(--text-3);
+}
+.compact .page.proxies .node-more::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
+}
 .mobile-node-sheet {
   display: flex;
   flex-direction: column;
@@ -4027,22 +4039,716 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   opacity: 0.5;
   cursor: default;
 }
+/* Mobile elevated group cards + 2-row header: full 44px tap targets dock top-right so row-2 node name spans full card width (R1, R3, R7). */
+.compact .page.proxies .group {
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: none;
+}
+.compact .page.proxies .group:not(.open) {
+  overflow: clip;
+}
+.compact .page.proxies .group-head {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 0;
+  padding: 6px 12px 8px 14px;
+  background: var(--surface);
+}
+.compact .page.proxies .group.open .group-head {
+  top: calc(var(--safe-top) + var(--toolbar-h));
+  padding: 6px 12px 8px 14px;
+}
+.compact .page.proxies .group.open .nodes {
+  border-radius: 0 0 var(--radius-card) var(--radius-card);
+  overflow: clip;
+}
+.compact .page.proxies .group-toggle {
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+  gap: 10px;
+  min-height: 52px;
+  margin-left: 0;
+  padding: 4px 0;
+  align-items: flex-start;
+}
+.compact .page.proxies .group-toggle > .group-mark {
+  margin-top: 6px;
+}
+.compact .page.proxies .group-title {
+  gap: 4px;
+}
+.compact .page.proxies .group-name {
+  min-height: 28px;
+  padding-right: 124px;
+}
+.compact .page.proxies .group-now {
+  min-height: 22px;
+  gap: 6px;
+  padding-right: 4px;
+}
+.compact .page.proxies .group-head-controls {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  flex: none;
+}
+.compact .page.proxies :is(.group-test, .group-more, .group-chevron) {
+  width: var(--touch-min);
+  height: var(--touch-min);
+}
+.compact .page.proxies .group-chevron {
+  width: 34px;
+}
+
+/* ───────────── Nodes (strictly synced with ProxyNodeGrid NODE_ROW height) ───────────── */
+.page.proxies .nodes {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--node-min)), 1fr));
+  padding: 12px;
+  background: transparent;
+}
+.shell:not(.compact) .page.proxies .nodes.list {
+  padding: 0;
+  background: transparent;
+}
+/* Desktop adaptive 2 / 3 / 4 / 5+ column grid aligned with .main content breakpoints:
+   <780px: 2 cols (comfortable card width in ~1000px desktop windows);
+   780-1079px: 3 cols; 1080-1399px: 4 cols; >=1400px: 5+ cols. */
+.shell:not(.compact) .page.proxies .nodes:not(.list) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+@container main (min-width: 780px) {
+  .shell:not(.compact) .page.proxies .nodes:not(.list) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@container main (min-width: 1080px) {
+  .shell:not(.compact) .page.proxies .nodes:not(.list) {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@container main (min-width: 1400px) {
+  .shell:not(.compact) .page.proxies .nodes:not(.list) {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
+  }
+}
+.page.proxies .nodes.list,
+.compact .page.proxies .nodes:not(.dense) {
+  grid-template-columns: minmax(0, 1fr);
+  padding: 0 0 4px;
+}
+.compact .page.proxies .nodes.dense {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: 8px 10px 10px;
+}
+/* Inside mobile elevated group cards, 2-col tiles use surface-2 fill without double-nested borders (R1, R7). */
+.compact .page.proxies .nodes.dense .node {
+  border: 0;
+  background: var(--surface-2);
+}
+.compact .page.proxies .nodes.dense .node.selected {
+  --node-tint: var(--accent-tint);
+  border: 0;
+  background: var(--node-tint);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+.compact .page.proxies .nodes.dense .node.batch-selected {
+  --node-tint: var(--accent-soft);
+  border: 0;
+  background: var(--node-tint);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.compact .page.proxies .nodes.dense .node.switching {
+  border: 0;
+  background: var(--accent-soft);
+}
+.page.proxies .node-grid-header {
+  padding-top: 2px;
+}
+.page.proxies .nodes.list > .node-grid-header,
+.compact .page.proxies .nodes:not(.dense) > .node-grid-header {
+  padding: 10px 4px 6px;
+}
+
+.page.proxies .node {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 var(--space-4);
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--surface-2) 68%, var(--surface));
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+.page.proxies .node.locked {
+  cursor: default;
+}
+@media (hover: hover) {
+  .page.proxies .node:hover:not(.selected):not(.batch-selected):not(.locked) {
+    background: var(--surface-2);
+    border-color: var(--border-input);
+  }
+}
+.page.proxies .node.selected {
+  --node-tint: var(--accent-tint);
+  border-color: var(--accent-border);
+  background: var(--node-tint);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.page.proxies .node.batch-selected {
+  --node-tint: var(--accent-soft);
+  border-color: var(--accent);
+  background: var(--node-tint);
+}
+.page.proxies .node.located {
+  animation: proxy-locate 1.6s var(--ease) both;
+}
+.page.proxies .node.failed-node:not(.selected) .node-name {
+  color: var(--text-3);
+}
+.page.proxies .node.switching {
+  background: var(--accent-soft);
+}
+.page.proxies .node.auto-hidden-node {
+  opacity: 0.6;
+}
+
+/* List rows (phones, desktop 列表): flush rows with an inset hairline. */
+.page.proxies .nodes.list .node,
+.compact .page.proxies .nodes:not(.dense) .node {
+  padding: 0 12px 0 14px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.page.proxies .nodes.list .node.selected,
+.compact .page.proxies .nodes:not(.dense) .node.selected {
+  background: var(--accent-tint);
+}
+.page.proxies .nodes.list .node.batch-selected,
+.compact .page.proxies .nodes:not(.dense) .node.batch-selected {
+  background: var(--accent-soft);
+}
+.page.proxies .nodes.list {
+  overflow: clip;
+  border-radius: 0 0 var(--radius-card) var(--radius-card);
+}
+.page.proxies .nodes.list .node + .node,
+.compact .page.proxies .nodes:not(.dense) .node + .node {
+  box-shadow: inset 0 1px var(--separator);
+}
+.compact .page.proxies .nodes:not(.dense) .node:active:not(.locked) {
+  background: var(--hover);
+}
+
+.page.proxies .node-select {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 2px;
+  align-self: stretch;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+/* Flag or group sign: in the row of a list, centred at the left edge of a card. */
+.page.proxies .node-flag {
+  flex: none;
+}
+.compact .page.proxies .nodes:not(.dense):not(.stacked) .node-select:has(.node-flag) {
+  padding-left: 38px;
+}
+.compact .page.proxies .nodes:not(.dense):not(.stacked) .node-flag,
+.page.proxies .nodes.stacked .node-flag {
+  position: absolute;
+  top: 50%;
+  left: 12px;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.page.proxies .node.failed-node:not(.selected) .node-flag {
+  opacity: 0.45;
+}
+.page.proxies .node.locked .node-select {
+  cursor: default;
+}
+.page.proxies .nodes.list .node-select {
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 16px;
+}
+/* The head gives way first, so a name that does not fit loses its middle and keeps its number. */
+.page.proxies .node-name {
+  display: flex;
+  align-items: baseline;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--type-body);
+  font-weight: 540;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.page.proxies .node-name::before,
+.page.proxies .node-name::after {
+  content: none;
+}
+.page.proxies .node-name-tail {
+  flex: none;
+  max-width: 75%;
+}
+.compact .page.proxies .nodes:not(.dense) .node-name {
+  font-size: var(--type-body);
+  font-weight: 460;
+}
+.page.proxies .nodes.list .node-name {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.page.proxies .node.selected .node-name {
+  color: var(--accent-ink);
+  font-weight: 640;
+}
+.page.proxies .node-check {
+  display: inline-block;
+  flex: none;
+  margin-right: 5px;
+  color: var(--accent);
+  vertical-align: -2px;
+}
+.page.proxies .node-recent {
+  margin-right: 6px;
+  font-size: var(--type-caption);
+}
+.page.proxies .node-rank {
+  margin-right: 6px;
+  color: var(--text-3);
+  font-size: max(var(--font-min), 10.5px);
+  font-weight: 600;
+}
+.page.proxies .node.selected .node-rank {
+  color: var(--accent-ink);
+}
+.page.proxies .node.failed-node .node-rank {
+  color: var(--poor-ink);
+}
+.page.proxies .node-meta {
+  display: flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: var(--type-caption);
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* One column of figures, tested or not, keeps the protocols aligned. */
+.page.proxies .nodes.list .node .delay.untested {
+  width: 50px;
+}
+.page.proxies .nodes.list .node-meta {
+  flex: 0 1 auto;
+  max-width: 30%;
+  text-align: right;
+}
+.page.proxies .node-meta .node-type {
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+}
+.page.proxies .node-via-target {
+  display: flex;
+  max-width: 100%;
+  margin-left: 0;
+  color: var(--text-2);
+}
+
+/* Row accessories: favourite star, insecure mark, nested-group link, switching state. */
+.page.proxies .node-fav,
+.page.proxies .node-insecure,
+.page.proxies .node-open-auto {
+  position: relative;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  color: var(--text-3);
+}
+.page.proxies .node-fav {
+  transition: color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
+}
+.page.proxies .node-fav:hover,
+.page.proxies .node-fav.active {
+  color: var(--accent-ink);
+}
+.page.proxies .node-insecure {
+  width: 24px;
+  height: 24px;
+  color: var(--fair-ink);
+}
+@media (hover: none) {
+  .page.proxies .node-fav {
+    opacity: 0.42;
+  }
+  .page.proxies .node-fav.active {
+    opacity: 1;
+  }
+}
+/* Landscape tablets and other wide touch screens never require hover to reach card controls (R3). */
+.page.proxies.touch-device .node :is(.node-fav, .node-open-auto, .delay.untested:not(.busy):not(:disabled), .node-more) {
+  opacity: 1;
+}
+.page.proxies.touch-device .node .node-fav:not(.active) {
+  opacity: 0.55;
+}
+.page.proxies.touch-device .node :is(.node-fav, .node-open-auto, .node-insecure, .delay)::after {
+  content: '';
+  position: absolute;
+  inset: -10px -6px;
+}
+/* Compact mobile touch targets: comfortable >=44px effective tap hit areas without breaking row height. */
+.compact .page.proxies .node-insecure {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+}
+.compact .page.proxies .node-insecure::after {
+  content: '';
+  position: absolute;
+  inset: -8px -4px;
+}
+.compact .page.proxies .node .delay {
+  min-height: 28px;
+}
+.compact .page.proxies .node .delay::after {
+  content: '';
+  position: absolute;
+  inset: -8px -2px;
+}
+.page.proxies .node-switching-state {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-2);
+  font-size: max(var(--font-min), 11px);
+  font-weight: 600;
+}
+
+/* Give the single-line title the full card width. The provider, protocol and
+   controls share a second line so latency changes cannot shift the name. */
+.page.proxies .nodes.stacked .node {
+  --node-tools: 19px;
+  align-items: flex-end;
+  border-radius: 12px;
+  padding: 0 11px 6px;
+}
+.page.proxies .nodes.stacked .node-select {
+  justify-content: flex-end;
+  border-radius: inherit;
+}
+.page.proxies .nodes.stacked .node-select::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+.page.proxies .nodes.stacked .node-meta {
+  position: relative;
+  line-height: var(--node-tools);
+}
+.page.proxies .nodes.stacked .node:has(.node-flag) .node-meta {
+  padding-left: 30px;
+}
+.page.proxies .nodes.stacked .node-name {
+  position: absolute;
+  inset-inline: 12px 12px;
+  top: 32%;
+  transform: translateY(-50%);
+  align-items: center;
+  font-size: var(--type-body);
+  font-weight: 500;
+  line-height: 1.25;
+}
+.page.proxies .nodes.stacked .node:has(.node-flag) .node-name {
+  inset-inline: 42px 12px;
+}
+.page.proxies .nodes.stacked .node.selected .node-name {
+  font-weight: 610;
+}
+.page.proxies .nodes.stacked .node-check {
+  order: 1;
+  margin: 0 0 0 auto;
+  box-sizing: content-box;
+  padding-left: 6px;
+}
+.page.proxies .nodes.stacked .node-name-tail {
+  max-width: 64%;
+}
+.page.proxies .nodes.stacked .node > :is(.node-fav, .delay, .node-insecure, .node-open-auto, .node-switching-state, .node-more) {
+  height: var(--node-tools);
+}
+.page.proxies .nodes.stacked .node > :is(.node-fav, .node-open-auto, .node-insecure, .node-more) {
+  width: 22px;
+  min-width: 22px;
+}
+.page.proxies .nodes.stacked .node .delay.untested {
+  min-width: 26px;
+  width: 26px;
+}
+.page.proxies .nodes.stacked .delay:not(.untested) {
+  padding-inline: 4px 0;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 570;
+}
+.compact .page.proxies .nodes.stacked .node {
+  --node-tools: 28px;
+  padding: 0 12px var(--space-2) 14px;
+  border-radius: 0;
+}
+.compact .page.proxies .nodes.stacked .node-flag {
+  left: 14px;
+}
+.compact .page.proxies .nodes.stacked .node-name {
+  inset-inline: 52px 14px;
+  top: 32%;
+}
+.compact .page.proxies .nodes.stacked .node > :is(.node-insecure, .node-more) {
+  width: 28px;
+  min-width: 28px;
+}
+.compact .page.proxies .nodes.stacked .delay:not(.untested) {
+  justify-content: flex-end;
+  min-width: 41px;
+}
+.compact .page.proxies .nodes.stacked .node-more::after {
+  inset-inline: -4px -12px;
+}
+/* A measured delay replaces the caption in a two-column phone tile.
+   Keep the primary target full-size even when all controls are present. */
+.compact .page.proxies .nodes.dense .node {
+  justify-content: flex-end;
+  gap: 0;
+  padding: 0 0 7px;
+  border-radius: var(--radius-control);
+}
+.compact .page.proxies .nodes.dense .node-select {
+  position: absolute;
+  inset: 0;
+  padding: 0 44px 7px 9px;
+}
+.compact .page.proxies .nodes.dense .node:has(.node-insecure) .node-select {
+  padding-right: 88px;
+}
+.compact .page.proxies .nodes.dense .node-flag {
+  top: 25%;
+  left: 9px;
+  zoom: 0.72;
+}
+.compact .page.proxies .nodes.dense .node-meta {
+  padding-left: 0;
+}
+.compact .page.proxies .nodes.dense .node-name {
+  inset-inline: 34px 9px;
+  top: 25%;
+  font-size: var(--type-secondary);
+}
+.compact .page.proxies .nodes.dense .node-name-tail {
+  max-width: 48%;
+}
+.compact .page.proxies .nodes.dense .node-check {
+  padding-left: 3px;
+}
+.compact .page.proxies .nodes.dense .node .delay {
+  order: -1;
+  z-index: 1;
+  margin-right: auto;
+  padding: 0 8px;
+  font-size: var(--type-caption);
+  white-space: nowrap;
+}
+.compact .page.proxies .nodes.dense .node:has(.node-insecure) .delay {
+  padding-inline: 3px;
+}
+.compact .page.proxies .nodes.dense .node > :is(.delay, .node-more) {
+  min-width: 44px;
+}
+.compact .page.proxies .nodes.dense .node > .node-insecure {
+  flex: 0 1 44px;
+  min-width: 26px;
+  min-height: 28px;
+  background: transparent;
+}
+.compact .page.proxies .nodes.dense .node > :is(.delay, .node-more, .node-insecure)::after {
+  inset: -9px 0 -7px;
+}
+.compact .page.proxies .nodes.dense .node-switching-state {
+  margin-inline: 9px;
+}
+.page.proxies .nodes.stacked .node-select:focus-visible::before {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: -2px;
+}
+.page.proxies .nodes.stacked .node-select:focus-visible {
+  outline: none;
+}
+
+/* ───────────── Group extras: strategy hint, quota, hidden-failed note ───────────── */
+.page.proxies .group-strategy {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--type-caption);
+}
+.page.proxies .group-quota {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 4px 0;
+  color: var(--text-3);
+  font-size: var(--type-caption);
+}
+.page.proxies .group-quota-usage {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.page.proxies .group-quota-usage .usage-bar {
+  flex: 1 1 auto;
+  min-width: 48px;
+  height: 6px;
+}
+.page.proxies .group-quota-figure {
+  flex: none;
+  color: var(--text-2);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.page.proxies .group-quota-pct {
+  flex: none;
+  min-width: 3.2em;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.page.proxies .group-quota-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.page.proxies .group-quota .group-info-item {
+  max-width: 100%;
+  padding: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.page.proxies .group-empty-filter {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 16px;
+}
 
 @keyframes proxy-locate {
   0%,
   45% {
-    background: color-mix(in srgb, var(--accent) 24%, var(--surface));
+    box-shadow: inset 0 0 0 2px var(--accent);
+    background: color-mix(in srgb, var(--accent) 14%, var(--surface));
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .page.proxies .group.located,
   .page.proxies .node.located {
     animation: none;
-    background: color-mix(in srgb, var(--accent) 24%, var(--surface));
+    box-shadow: inset 0 0 0 2px var(--accent);
   }
+  .proxy-filter-drawer .proxy-quick-chip,
+  .proxy-filter-drawer .proxy-quick-reset,
   .page.proxies .node,
-  .page.proxies .test-progress-fill {
+  .page.proxies .node .node-fav,
+  .page.proxies .node .delay,
+  .page.proxies .group-pill,
+  .page.proxies .test-progress-fill,
+  .page.proxies .group-head .chevron {
     transition: none;
+  }
+}
+
+/* ───────────── Tablets: 44px targets. Like on phones, 收藏 and the link to a nested group are in the ··· sheet. ───────────── */
+.shell:not(.compact) .page.proxies.touch-device .node > :is(.node-fav, .node-open-auto) {
+  display: none;
+}
+.shell:not(.compact) .page.proxies.touch-device .node .node-more {
+  align-self: center;
+  width: var(--touch-min);
+  min-width: var(--touch-min);
+  height: var(--touch-min);
+}
+.shell:not(.compact) .page.proxies.touch-device .node .delay {
+  justify-content: flex-end;
+  min-width: var(--touch-min);
+}
+.shell:not(.compact) .page.proxies.touch-device .node .delay::after {
+  inset: calc((100% - var(--touch-min)) / 2) 0 calc((100% - var(--touch-min)) / 2) -4px;
+}
+.shell:not(.compact) .page.proxies.touch-device .nodes.stacked .node {
+  padding-right: 4px;
+}
+.shell:not(.compact) .page.proxies.touch-device .nodes.stacked .node .node-more {
+  margin-bottom: -8px;
+}
+.shell:not(.compact) .page.proxies.touch-device .nodes.stacked .node-name {
+  right: 48px;
+}
+.shell:not(.compact) .page.proxies.touch-device .group-head-controls {
+  gap: 4px;
+}
+.shell:not(.compact) .page.proxies.touch-device .group-head-controls .icon-btn {
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
+}
+.shell:not(.compact) .page.proxies.touch-device :is(.group-pill, .group-jump-all) {
+  min-height: var(--touch-min);
+}
+@media (hover: none) {
+  .proxy-filter-drawer:not(.sheet) :is(.display-row, .display-disclosure, .toggle) {
+    min-height: var(--touch-min);
+  }
+  .proxy-filter-drawer:not(.sheet) .segmented .segment {
+    height: var(--touch-min);
   }
 }
 </style>

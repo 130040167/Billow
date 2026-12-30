@@ -400,11 +400,8 @@ describe('Core workflow polish (R1–R2)', () => {
       await settle(100)
       // The strategy and what the pin overrides are spelled out on the proxies page.
       const card = wrapper.get('[data-group-card="自动选择"]')
-      expect(card.get('[data-testid="group-fixed-自动选择"]').text()).toContain('已固定使用 德国 02')
-      expect(card.get('[data-testid="group-strategy"]').text()).toBeTruthy()
-      await card.get('[data-testid="group-more-自动选择"]').trigger('click')
-      await flushPromises()
-      expect(body().get('[data-menu-info="status"]').text()).toContain('url-test')
+      expect(card.get('[data-testid="group-kind"]').text()).toContain('url-test')
+      expect(card.get('[data-testid="group-strategy"]').text()).toContain('当前已固定为 德国 02')
     })
 
     it('scrolls the active node into view on open without moving focus on touch screens', async () => {
@@ -679,16 +676,17 @@ describe('Core workflow polish (R3–R4)', () => {
       store.snapshot.value = makeSnapshotWithFailures(true)
       await flushPromises()
       expect(hideChip().attributes('aria-pressed')).toBe('true')
-      await wrapper.get('[data-testid="jump-group-流媒体"]').trigger('click')
-      await flushPromises()
       expect(wrapper.find('[data-group-card="流媒体"]').exists()).toBe(true)
-      expect(wrapper.get('[data-testid="no-match"]').text()).toContain('个节点均已超时')
+      await wrapper.find('[data-testid="group-toggle-流媒体"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-group-card="流媒体"] [data-testid="group-hidden-failed"]').exists()).toBe(true)
+      expect(wrapper.find('[data-group-card="流媒体"] [data-testid="show-failed-nodes"]').exists()).toBe(true)
 
       // One-click recovery inside the group disables hideFailed and restores nodes
-      await wrapper.get('[data-testid="show-failed-nodes-empty"]').trigger('click')
+      await wrapper.find('[data-group-card="流媒体"] [data-testid="show-failed-nodes"]').trigger('click')
       await flushPromises()
       expect(hideChip().attributes('aria-pressed')).toBe('false')
-      expect(wrapper.find('[data-testid="no-match"]').exists()).toBe(false)
+      expect(wrapper.find('[data-group-card="流媒体"] [data-testid="group-hidden-failed"]').exists()).toBe(false)
       expect(wrapper.findAll('[data-group-card="流媒体"] .node').length).toBeGreaterThan(0)
 
       // Turn back on, switch away and come back -> restored from localStorage
@@ -710,7 +708,7 @@ describe('Core workflow polish (R3–R4)', () => {
       expect(localStorage.getItem('billow:proxy-hide-failed')).toBe('false')
     })
 
-    it('reflects active single-group latency test state in the group list', async () => {
+    it('reflects active single-group latency test state on group-pills', async () => {
       const { wrapper, backend } = await mountApp()
       await connect(wrapper)
       await openPage(wrapper, 'proxies')
@@ -723,16 +721,18 @@ describe('Core workflow polish (R3–R4)', () => {
 
       const pill = () => wrapper.find('[data-testid="jump-group-节点选择"]')
       expect(pill().exists()).toBe(true)
-      expect(pill().find('.spinner').exists()).toBe(false)
+      expect(pill().classes()).not.toContain('testing')
 
       void storeOf(wrapper).testGroup('节点选择')
       await flushPromises()
-      expect(pill().find('.spinner').exists()).toBe(true)
-      expect(pill().get('.spinner').attributes('aria-label')).toBeTruthy()
+      expect(pill().classes()).toContain('testing')
+      expect(pill().attributes('aria-busy')).toBe('true')
+      expect(pill().find('.group-pill-dot').exists()).toBe(false)
 
       gate.resolve(storeOf(wrapper).snapshot.value)
       await settle(200)
-      expect(pill().find('.spinner').exists()).toBe(false)
+      expect(pill().classes()).not.toContain('testing')
+      expect(pill().find('.group-pill-dot').exists()).toBe(false)
     })
   })
 

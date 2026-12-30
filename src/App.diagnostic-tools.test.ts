@@ -800,7 +800,7 @@ describe('Smart connection diagnostics', () => {
     await openPage(wrapper, 'proxies')
     await wrapper.get('[data-testid="open-auto-Smart"]').trigger('click')
     await settle(40)
-    const groupHeader = () => wrapper.get('[data-testid="jump-group-Smart"]').text()
+    const groupHeader = () => wrapper.get('[data-testid="group-toggle-Smart"]').text()
     expect(groupHeader()).toContain('最近常用')
     const store = storeOf(wrapper)
     expect(store.snapshot.value.node_catalog.find((g) => g.name === 'Smart')?.now).toBeTruthy()

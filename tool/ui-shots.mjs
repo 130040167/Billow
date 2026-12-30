@@ -458,7 +458,7 @@ async function auditLayout(page) {
     // Content that sticks out of the panel is clipped by .main and never shows up as a scrollbar.
     if (main) {
       const edge = main.getBoundingClientRect().right
-      for (const el of main.querySelectorAll('.page > *, .card, .sgroup-card, .page-toolbar > *, .head-actions > *')) {
+      for (const el of main.querySelectorAll('.page > *, .card, .sgroup-card, .page-toolbar > *, .page-header-actions > *')) {
         const box = el.getBoundingClientRect()
         if (box.width && visible(el) && box.right > edge + 1) found.push(`past panel ${name(el)} by ${Math.round(box.right - edge)}px`)
       }
@@ -476,7 +476,7 @@ async function auditLayout(page) {
       probe.remove()
       const isCard = (el) => {
         const style = getComputedStyle(el)
-        return style.backgroundColor === fill && parseFloat(style.borderTopLeftRadius) >= 8 && el.offsetWidth > 160 && el.offsetHeight > 60 && !el.matches('button, input, textarea, .menu, .popover, .segmented')
+        return style.backgroundColor === fill && parseFloat(style.borderTopLeftRadius) >= 8 && el.offsetWidth > 160 && el.offsetHeight > 60 && !el.matches('button, input, textarea, .menu, .popover, .segmented, .group-head')
       }
       const cards = [...layer.querySelectorAll('*')].filter((el) => el instanceof HTMLElement && visible(el) && isCard(el))
       for (const card of cards) {
@@ -1146,7 +1146,7 @@ async function checkLongNames(page, variant) {
   }
   const original = page.viewportSize()
   const density = await page.evaluate(() => document.documentElement.dataset.density ?? '')
-  for (const [width, height, want] of [[860, 680, 2], [1040, 720, 2], [1280, 800, 3], [1600, 900, 4]]) {
+  for (const [width, height, want] of [[860, 680, 2], [1040, 720, 3], [1280, 800, 3], [1600, 900, 4]]) {
     await page.setViewportSize({ width, height })
     await settle(page, 300)
     for (const tier of ['compact', 'standard', 'comfortable']) {

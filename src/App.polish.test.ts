@@ -138,9 +138,10 @@ describe('UI/UX polish', () => {
   it('R3: desktop proxy view controls share the 显示 menu, show the current value and apply at once', async () => {
     const { wrapper } = await mountApp()
     await openPage(wrapper, 'proxies')
-    // Search and 显示 are in the page header, locate in the head of the group it acts on.
-    expect(wrapper.find('.group-head [data-testid="locate-active-node"]').exists()).toBe(true)
+    // Search, locate and 显示 are the whole toolbar row.
+    expect(wrapper.find('.proxies-toolbar [data-testid="locate-active-node"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="proxy-view-switch"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="toggle-all"]').exists()).toBe(false)
     await openDisplay(wrapper)
     const view = (value: string) => wrapper.get(`[data-testid="proxy-view-switch"] [data-value="${value}"]`)
     expect(view('card').attributes('aria-checked')).toBe('true')
@@ -154,29 +155,33 @@ describe('UI/UX polish', () => {
     await flushPromises()
     expect(wrapper.find('.nodes').classes()).not.toContain('list')
 
-    // One group shows at a time; the switch adds the automatic ones to the list beside it.
-    expect(wrapper.findAll('[data-group-card]')).toHaveLength(1)
-    expect(wrapper.find('[data-testid="jump-group-自动选择"]').exists()).toBe(false)
-    const showAuto = wrapper.get('[data-testid="toggle-show-auto-groups"]')
-    expect(showAuto.attributes('aria-checked')).toBe('false')
-    await showAuto.trigger('click')
+    const toggleAll = () => wrapper.get('[data-testid="toggle-all"]')
+    const open = () => wrapper.findAll('[data-group-card].open').length
+    expect(toggleAll().attributes('aria-label')).toBe('展开全部分组')
+    if (toggleAll().attributes('aria-checked') === 'false') {
+      await toggleAll().trigger('click')
+      await flushPromises()
+    }
+    expect(toggleAll().attributes('aria-checked')).toBe('true')
+    expect(open()).toBe(wrapper.findAll('[data-group-card]').length)
+    await toggleAll().trigger('click')
     await flushPromises()
-    expect(showAuto.attributes('aria-checked')).toBe('true')
-    expect(wrapper.find('[data-testid="jump-group-自动选择"]').exists()).toBe(true)
+    expect(toggleAll().attributes('aria-checked')).toBe('false')
+    expect(open()).toBe(0)
   })
 
-  it('R12: phones offer locate in the group head and view controls in the 显示 sheet', async () => {
+  it('R12: phones offer locate in the search row and view/expand controls in the 显示 sheet', async () => {
     const { wrapper } = await mountApp({}, 390)
     await wrapper.find('.tabbar [data-page="proxies"]').trigger('click')
     await flushPromises()
-    expect(wrapper.get('.group-head [data-testid="locate-active-node"]').attributes('aria-label')).toBe('定位当前选中节点')
+    expect(wrapper.get('.proxies-toolbar [data-testid="locate-active-node"]').attributes('aria-label')).toBe('定位当前选中节点')
     await wrapper.get('[data-testid="toggle-options"]').trigger('click')
     await flushPromises()
     // The phone panel is a bottom sheet teleported to <body>.
     const sheet = new DOMWrapper(document.body).get('[role="dialog"]')
     const views = sheet.findAll('[data-testid="proxy-view-switch"] .segment')
     expect(views.map((item) => item.text())).toEqual(['单列', '双列'])
-    expect(sheet.get('[data-testid="toggle-show-auto-groups"]').attributes('aria-label')).toBe('显示自动策略组')
+    expect(sheet.get('[data-testid="toggle-all"]').attributes('aria-label')).toBe('展开全部分组')
     await views[1]!.trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-group-card="节点选择"] .nodes').classes()).toContain('dense')
@@ -691,7 +696,7 @@ describe('UI/UX polish', () => {
       const autoNow = store.snapshot.value.node_catalog.find((group) => group.name === '自动选择')!.now
       expect(autoNow).toBeTruthy()
 
-      const head = wrapper.get('[data-group-card="节点选择"] [data-testid="group-path"]')
+      const head = wrapper.find('[data-group-card="节点选择"] .group-now')
       expect(head.find('.chain-via').text()).toBe('自动选择')
       expect(head.find('.chain-exit').text()).toBe(autoNow!)
 
@@ -1660,12 +1665,12 @@ describe('UI/UX polish', () => {
       expect(body().find('[data-uwp-family="Microsoft.WindowsTerminal_8wekyb3d8bbwe"]').attributes('aria-pressed')).toBe('true')
     })
 
-    it('keeps the group list directly visible and remembers whether 显示 unfolds its filters', async () => {
+    it('keeps group jump bar directly visible and remembers whether 显示 unfolds its filters, with drag/wheel scroll on the bar', async () => {
       const { wrapper } = await mountApp()
       await openPage(wrapper, 'proxies')
 
-      // The group list is directly visible outside the 显示 menu; the menu starts closed.
-      expect(wrapper.find('[data-testid="proxy-group-list"]').exists()).toBe(true)
+      // Multi-group jump bar is directly visible outside the 显示 menu; the menu starts closed.
+      expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="proxy-quick-filters"]').exists()).toBe(false)
 
       const toggleBtn = wrapper.find('[data-testid="toggle-proxy-filters"]')
@@ -1687,13 +1692,36 @@ describe('UI/UX polish', () => {
       expect(proxiesView).toMatch(/\.proxy-filter-drawer \.proxy-quick-filters\s*\{[^}]*flex-wrap:\s*wrap;/)
       expect(wrapper.find('[data-testid="proxy-region-filters"]').exists()).toBe(true)
 
-      // Pressing outside closes the menu. Reopening finds the filters as they were left; folding them is remembered too.
-      wrapper.get('[data-testid="proxy-group-list"]').element.dispatchEvent(new MouseEvent('mousedown', { button: 0, bubbles: true }))
-      wrapper.get('[data-testid="proxy-group-list"]').element.dispatchEvent(new MouseEvent('pointerdown', { button: 0, bubbles: true }))
+      const bar = wrapper.find('[data-testid="group-jump-bar"]')
+      expect(bar.exists()).toBe(true)
+      const el = bar.element as HTMLElement
+      Object.defineProperty(el, 'scrollWidth', { value: 900, configurable: true })
+      Object.defineProperty(el, 'clientWidth', { value: 300, configurable: true })
+      el.scrollLeft = 40
+
+      // Left-mouse drag left scrolls right
+      el.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: 200, bubbles: true }))
+      window.dispatchEvent(new MouseEvent('mousemove', { clientX: 120, bubbles: true }))
+      expect(el.scrollLeft).toBe(120)
+      window.dispatchEvent(new MouseEvent('mouseup', { clientX: 120, bubbles: true }))
+
+      // Synthetic click right after drag is suppressed
+      const pill = bar.findAll('button.group-pill')[2]!
+      const clickEv = new MouseEvent('click', { bubbles: true, cancelable: true })
+      pill.element.dispatchEvent(clickEv)
+      expect(clickEv.defaultPrevented).toBe(true)
+
+      // Vertical wheel translates to horizontal scroll
+      const wheelEv = new WheelEvent('wheel', { deltaY: 60, bubbles: true, cancelable: true })
+      el.dispatchEvent(wheelEv)
+      expect(wheelEv.defaultPrevented).toBe(true)
+      expect(el.scrollLeft).toBe(180)
+
+      // Pressing the bar counts as leaving the menu. Reopening finds the filters as they were left; folding them is remembered too.
       await flushPromises()
       expect(toggleBtn.attributes('aria-expanded')).toBe('false')
       expect(wrapper.find('[data-testid="proxy-quick-filters"]').exists()).toBe(false)
-      expect(wrapper.find('[data-testid="proxy-group-list"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
       await toggleBtn.trigger('click')
       await flushPromises()
       expect(wrapper.find('[data-testid="proxy-quick-filters"]').exists()).toBe(true)
@@ -1833,7 +1861,7 @@ describe('UI/UX polish', () => {
       expect(wrapper.find('[data-testid="profiles-refresh-banner"]').exists()).toBe(false)
     })
 
-    it('keeps desktop proxy toolbar compact on default 960px window, orders the group controls, and avoids duplicate group counts', async () => {
+    it('keeps desktop proxy toolbar compact on default 960px window, aligns right-edge group chevron, and avoids duplicate group counts', async () => {
       const { wrapper } = await mountApp({}, 960)
       const store = storeOf(wrapper)
       await connect(wrapper)
@@ -1842,21 +1870,33 @@ describe('UI/UX polish', () => {
       // Search match count renders inline inside .search on desktop so typing never wraps toolbar controls.
       await wrapper.find('[data-testid="node-search"]').setValue('新加坡')
       await flushPromises()
-      expect(wrapper.get('.proxies-toolbar .search .page-header-count').text()).toBe('7')
-      await wrapper.get('.proxies-toolbar .search .icon-btn').trigger('click')
+      expect(wrapper.find('.proxies-toolbar .search [data-testid="match-count"]').text()).toBe('匹配 7 个节点')
+      await wrapper.find('[data-testid="clear-search"]').trigger('click')
       await flushPromises()
 
-      // 显示 is the only button beside the search; what acts on one group is in that group's head.
+      // Locate and 显示 are the only buttons beside the search; expand/collapse all is inside 显示.
       expect(wrapper.find('.proxies-toolbar [data-testid="toggle-proxy-filters"]').exists()).toBe(true)
-      expect(wrapper.find('.proxies-toolbar [data-testid="locate-active-node"]').exists()).toBe(false)
+      expect(wrapper.find('.proxies-toolbar [data-testid="locate-active-node"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="toggle-all"]').exists()).toBe(false)
+      await openDisplay(wrapper)
+      expect(wrapper.find('.proxy-filter-drawer [data-testid="toggle-all"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="toggle-proxy-filters"]').trigger('click')
 
-      // The group's own controls, in order: locate, test, more.
-      await wrapper.get('[data-testid="jump-group-流媒体"]').trigger('click')
+      // Group header places .group-chevron at the far right inside .group-head-controls after group-test, and clicking it toggles expansion.
+      const mediaHead = wrapper.find('[data-group-card="流媒体"] .group-head')
+      const controls = mediaHead.find('.group-head-controls')
+      const children = [...controls.element.children]
+      const testIdx = children.findIndex((el) => el.getAttribute('data-testid') === 'test-group-流媒体')
+      const chevronIdx = children.findIndex((el) => el.classList.contains('group-chevron'))
+      expect(testIdx).toBeGreaterThan(-1)
+      expect(chevronIdx).toBeGreaterThan(testIdx)
+
+      const wasOpen = wrapper.find('[data-group-card="流媒体"]').classes().includes('open')
+      await mediaHead.find('.group-chevron').trigger('click')
       await flushPromises()
-      const controls = wrapper.findAll('[data-group-card="流媒体"] .group-head-controls button').map((el) => el.attributes('data-testid')).filter(Boolean)
-      expect(controls).toEqual(['locate-active-node', 'test-group-流媒体', 'group-more-流媒体'])
+      expect(wrapper.find('[data-group-card="流媒体"]').classes().includes('open')).toBe(!wasOpen)
 
-      // When every entry in a pure server group has been tested, the group's menu reads 可用 X/Y; the header keeps the total.
+      // When every entry in a pure server group has been tested, the header reads 可用 X/Y; totals only show in the jump bar.
       const pureGroupName = '纯节点组'
       store.snapshot.value = {
         ...store.snapshot.value,
@@ -1881,13 +1921,14 @@ describe('UI/UX polish', () => {
       }
       await flushPromises()
 
-      await wrapper.get(`[data-testid="jump-group-${pureGroupName}"]`).trigger('click')
-      await flushPromises()
-      const pureCard = wrapper.get(`[data-group-card="${pureGroupName}"]`)
+      const pureCard = wrapper.find(`[data-group-card="${pureGroupName}"]`)
       expect(pureCard.get('.group-count').text()).toBe('2 个节点')
-      await pureCard.get(`[data-testid="group-more-${pureGroupName}"]`).trigger('click')
-      await flushPromises()
-      expect(pureCard.get('[role="menu"]').text()).toContain('可用 1/2')
+      // R3 keeps health stats shown on demand when the group is expanded.
+      if (!pureCard.classes().includes('open')) {
+        await pureCard.find(`[data-testid="group-toggle-${pureGroupName}"]`).trigger('click')
+        await flushPromises()
+      }
+      expect(pureCard.find('.group-health').text()).toBe('可用 1/2')
     })
   })
 

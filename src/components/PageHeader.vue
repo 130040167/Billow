@@ -28,6 +28,8 @@ import ScrollTabs from './ScrollTabs.vue'
  */
 const props = defineProps<{
   title: string
+  /** Shown when hovering the title. */
+  titleHint?: string
   /** Fewer than two tabs show no tab bar. */
   tabs?: readonly PageTab[]
   tab?: string
@@ -81,7 +83,7 @@ function clearSearch() {
 
 <template>
   <header class="page-header" :data-compact-bar="inBackBar ? 'true' : undefined">
-    <h1 :class="{ 'sr-only': inBackBar }">{{ title }}</h1>
+    <h1 :class="{ 'sr-only': inBackBar }" :title="titleHint">{{ title }}</h1>
     <div v-if="tabs && tabs.length > 1" class="page-header-tabs">
       <ScrollTabs :active="tab ?? null" role="tablist" :aria-label="tabsLabel ?? title">
         <button
