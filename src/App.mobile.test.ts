@@ -545,8 +545,8 @@ describe('phone layout', () => {
 
     // Proxies page rules live in the view's own stylesheet and views/proxies.css.
     const proxiesStyle = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
-    // Touch devices must not keep sticky hover box on .group-toggle
-    expect(proxiesStyle).toMatch(/@media\s*\(hover:\s*hover\)\s*\{\s*\.page\.proxies\s+\.group-toggle:hover/)
+    // Touch devices must not keep sticky hover box on .group-head
+    expect(proxiesStyle).toMatch(/@media\s*\(hover:\s*hover\)\s*\{\s*\.page\.proxies\s+\.group:not\(\.open\)\s+\.group-head:hover/)
     // 选最快 is a menu item with its own label now; no pill styles are left behind
     for (const sheet of [baseCss, proxiesCss, proxiesStyle]) expect(sheet).not.toMatch(/\.group-fastest\b/)
     // Group title line never wraps into uneven 3-line cards, and the tab bar covers the home-indicator safe area
