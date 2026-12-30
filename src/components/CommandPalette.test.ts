@@ -102,6 +102,10 @@ describe('CommandPalette', () => {
     expect(option('page:proxy-providers')).not.toBeNull()
     expect(option('page:rule-providers')).not.toBeNull()
     expect(option('page:home')).toBeNull()
+    // The custom rules under the name of their tab, too.
+    search('自定义规则')
+    await settle()
+    expect(option('action:visual-rules')).not.toBeNull()
     wrapper.unmount()
   })
 

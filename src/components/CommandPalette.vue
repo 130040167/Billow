@@ -220,7 +220,7 @@ const defaultActions = computed<PaletteAction[]>(() => [
     reason: !props.hasProfiles ? tr('先添加配置') : undefined,
   },
   { id: 'add-profile', get label() { return tr('添加配置') } },
-  { id: 'visual-rules', get label() { return tr('分流规则') }, get keywords() { return tr('可视化分流规则') } },
+  { id: 'visual-rules', get label() { return tr('分流规则') }, get keywords() { return `${tr('自定义规则')} ${tr('可视化分流规则')}` } },
   { id: 'override-library', get label() { return tr('覆写库') }, keywords: 'YAML / JS' },
   { id: 'snapshots', get label() { return tr('快照') }, get keywords() { return tr('配置快照与回滚') } },
   ...(props.customNodesEnabled === false
