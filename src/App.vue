@@ -4,7 +4,6 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, p
 import AddProfileDialog from './components/AddProfileDialog.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import ConfigViewer from './components/ConfigViewer.vue'
-import FlagText from './components/FlagText.vue'
 import HotkeySection from './components/HotkeySection.vue'
 import BrandMark from './components/BrandMark.vue'
 import DnsImpactNotice from './components/DnsImpactNotice.vue'
@@ -210,7 +209,6 @@ const sideStatusTitle = computed(() => {
   if (!sidebarCollapsed.value) return undefined
   const parts = [sideStatusWord.value, activeProfileName.value]
   if (snap.value.connected || snap.value.kernel_running) {
-    if (sideRoute.value.exitLabel) parts.push(sideRoute.value.exitLabel)
     parts.push(sideTakeover.value.modeAndTakeover)
   }
   if (snap.value.connected) {
@@ -1303,14 +1301,11 @@ defineExpose({ store })
             <button
               type="button"
               class="side-status-link side-status-route"
-              :title="sideRoute.exitLabel ? `${sideRoute.exitLabel} · ${sideTakeover.modeAndTakeover}` : sideTakeover.modeAndTakeover"
+              :title="sideTakeover.modeAndTakeover"
               :aria-label="tr('点击查看代理与节点')"
               data-testid="side-status-route"
               @click="onSideRouteClick"
             >
-              <span class="side-status-exit">
-                <span class="ellipsis"><FlagText :text="sideRoute.exitLabel || activeProfileName || tr('当前出口')" /></span>
-              </span>
               <span class="side-status-mode ellipsis" :class="{ warn: sideBareKernel }">{{ sideTakeover.modeAndTakeover }}</span>
             </button>
             <button

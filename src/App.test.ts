@@ -3776,10 +3776,11 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="side-status"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="side-status-meta"]').exists()).toBe(false)
 
-    // Connected: the card shows exit + takeover + live speeds
+    // Connected: the card shows mode/takeover + live speeds (without repeating the node name)
     await wrapper.get('[data-testid="side-power"]').trigger('click')
     await settle(1500)
     const routeBtn = wrapper.get('[data-testid="side-status-route"]')
+    expect(routeBtn.find('.side-status-exit').exists()).toBe(false)
     expect(routeBtn.text()).toContain('规则')
     const ratesBtn = wrapper.get('[data-testid="side-status-rates"]')
     expect(ratesBtn.text()).toMatch(/\/s/)

@@ -650,19 +650,12 @@ pre,
   align-items: stretch;
   gap: 1px;
 }
-.side-status-exit {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  color: var(--text);
-  font-weight: 540;
-}
 .side-status-mode {
   display: block;
   min-width: 0;
-  color: var(--text-3);
-  font-size: var(--text-xs);
+  color: var(--text-2);
+  font-size: var(--type-caption);
+  font-weight: 520;
 }
 .side-status-mode.warn {
   color: var(--fair-ink);
