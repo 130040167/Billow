@@ -258,8 +258,8 @@
     --card-highlight: inset 0 0.5px 0 rgba(255, 255, 255, 0.05);
     --card-shadow: 0 4px 16px -6px rgba(0, 0, 0, 0.42), inset 0 0.5px 0 rgba(255, 255, 255, 0.055);
 
-    --glass-translucent: rgba(20, 20, 22, 0.78);
-    --glass-solid: rgba(20, 20, 22, 0.98);
+    --glass-translucent: rgba(11, 11, 13, 0.80);
+    --glass-solid: rgba(11, 11, 13, 0.98);
     --glass-border: rgba(255, 255, 255, 0.10);
     --tabbar-glass: rgba(28, 28, 30, 0.82);
     --tabbar-solid: rgba(28, 28, 30, 0.98);
@@ -350,8 +350,8 @@
   --card-highlight: inset 0 0.5px 0 rgba(255, 255, 255, 0.05);
   --card-shadow: 0 4px 16px -6px rgba(0, 0, 0, 0.42), inset 0 0.5px 0 rgba(255, 255, 255, 0.055);
 
-  --glass-translucent: rgba(20, 20, 22, 0.78);
-  --glass-solid: rgba(20, 20, 22, 0.98);
+  --glass-translucent: rgba(11, 11, 13, 0.80);
+  --glass-solid: rgba(11, 11, 13, 0.98);
   --glass-border: rgba(255, 255, 255, 0.10);
   --tabbar-glass: rgba(28, 28, 30, 0.82);
   --tabbar-solid: rgba(28, 28, 30, 0.98);

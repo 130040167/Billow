@@ -3237,23 +3237,21 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px 8px;
+  gap: 8px;
   min-width: 0;
   margin: 0 calc(var(--page-pad-x) * -1);
-  padding: 8px var(--page-pad-x) 10px;
+  padding: 6px var(--page-pad-x) 8px;
   background: var(--glass);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
-  border-bottom: 1px solid var(--separator);
-  box-shadow: inset 0 -0.5px 0 rgba(255, 255, 255, 0.08);
 }
 .shell.chrome-macos:not(.compact) .page.proxies .proxies-toolbar {
-  padding-top: 12px;
+  padding-top: 10px;
 }
 .compact .page.proxies .proxies-toolbar {
   top: var(--safe-top);
-  gap: 6px 4px;
-  padding-block: 6px 8px;
+  gap: 4px;
+  padding-block: 4px 6px;
   background: var(--glass);
 }
 .page.proxies .proxies-toolbar .search {
@@ -3650,13 +3648,14 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 30px;
+  height: 28px;
   padding: 0 11px;
   border-radius: var(--radius-pill);
-  background: transparent;
+  background: var(--control-track);
   border: 0;
   box-shadow: none;
-  color: var(--text-3);
+  color: var(--text-2);
+  font-size: var(--text-sm);
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .compact .page.proxies .group-pill[aria-current] .group-pill-name,
@@ -3678,15 +3677,17 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 }
 .shell:not(.compact) .page.proxies .group-pill {
   gap: 6px;
-  padding: 0 11px 0 7px;
+  min-height: 30px;
+  padding: 0 11px 0 6px;
   border: 0;
   border-radius: var(--radius-pill);
-  background: transparent;
+  background: var(--control-track);
   box-shadow: none;
-  color: var(--text-3);
+  color: var(--text-2);
+  font-size: var(--text-sm);
 }
 .shell:not(.compact) .page.proxies .group-pill:hover {
-  background: var(--hover);
+  background: color-mix(in srgb, var(--text) 10%, transparent);
   color: var(--text);
 }
 .shell:not(.compact) .page.proxies .group-pill:is([aria-current], .focused) {
@@ -3751,14 +3752,60 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   animation: proxy-locate 1.6s var(--ease) both;
 }
 
+.shell:not(.compact) .page.proxies {
+  gap: 10px;
+}
+
+/* Consecutive collapsed groups fuse into one cohesive Apple inset-grouped list;
+   expanding any group cleanly separates it as a focused card. */
+.page.proxies .group:not(.open):has(+ .group:not(.open)) {
+  border-bottom: 0;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  box-shadow: none;
+}
+.page.proxies .group:not(.open) + .group:not(.open) {
+  margin-top: calc(var(--row-gap) * -1);
+  border-top: 0;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+.shell:not(.compact) .page.proxies .group:not(.open) + .group:not(.open) {
+  margin-top: -10px;
+}
+.page.proxies .group:not(.open) + .group:not(.open) .group-head::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 54px;
+  height: 1px;
+  background: var(--separator);
+  pointer-events: none;
+}
+.compact .page.proxies .group:not(.open) .group-head {
+  padding: 6px 10px 6px 14px;
+}
+.compact .page.proxies .group:not(.open) .group-toggle {
+  min-height: 46px;
+}
+.compact .page.proxies .group:not(.open) .group-head-controls {
+  top: 50%;
+  transform: translateY(-50%);
+}
+
 .page.proxies .group-head {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 10px 14px 10px 12px;
+  gap: 10px;
+  padding: 9px 14px 9px 12px;
   border-radius: inherit;
   background: var(--surface);
+  transition: background var(--dur-fast) var(--ease);
+}
+@media (hover: hover) {
+  .page.proxies .group:not(.open) .group-head:hover {
+    background: color-mix(in srgb, var(--text) 3%, var(--surface));
+  }
 }
 /* Open group headers stick cleanly below the toolbar for long-list context (R3). */
 .page.proxies .group.open .group-head {
@@ -3803,25 +3850,23 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   display: flex;
   flex: 1;
   align-items: center;
-  gap: 12px;
+  gap: 11px;
   min-width: 0;
-  min-height: 50px;
-  padding: 4px 8px;
+  min-height: 44px;
+  padding: 2px 4px;
   border: 0;
   border-radius: var(--radius-control);
   background: transparent;
   color: inherit;
   text-align: left;
-  transition: background var(--dur-fast) var(--ease);
-}
-/* Touch screens must not keep a sticky hover tint on the header. */
-@media (hover: hover) {
-  .page.proxies .group-toggle:hover {
-    background: var(--hover);
-  }
+  transition: opacity var(--dur-fast) var(--ease);
 }
 .page.proxies .group-toggle:active {
-  background: var(--hover);
+  opacity: 0.78;
+}
+.page.proxies .group-toggle:focus-visible {
+  outline: 1.5px solid color-mix(in srgb, var(--accent-ring) 70%, transparent);
+  outline-offset: -1px;
 }
 .page.proxies .group-title {
   display: flex;
@@ -3857,8 +3902,35 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   font-variant-numeric: tabular-nums;
 }
 .page.proxies .group-spread {
-  flex: 0 1 132px;
+  flex: 0 0 68px;
   min-width: 40px;
+  height: 3px;
+  opacity: 0.72;
+}
+@container main (min-width: 680px) {
+  .shell:not(.compact) .page.proxies .group-head {
+    padding: 6px 14px 6px 12px;
+  }
+  .shell:not(.compact) .page.proxies .group-toggle {
+    min-height: 40px;
+  }
+  .shell:not(.compact) .page.proxies .group-title {
+    flex-direction: row;
+    align-items: center;
+    gap: 14px;
+  }
+  .shell:not(.compact) .page.proxies .group-name {
+    flex: 0 0 auto;
+    min-width: 156px;
+    max-width: 240px;
+  }
+  .shell:not(.compact) .page.proxies .group-now {
+    flex: 1 1 0;
+    gap: 8px;
+  }
+  .shell:not(.compact) .page.proxies .group-now .group-delay {
+    margin-left: auto;
+  }
 }
 .page.proxies .group-now > .group-now-mark {
   flex: none;
