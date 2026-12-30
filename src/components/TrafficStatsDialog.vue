@@ -1007,7 +1007,12 @@ onBeforeUnmount(() => {
 }
 
 .traffic-grouping {
-  align-self: flex-start;
+  align-self: stretch;
+  width: 100%;
+}
+.traffic-grouping :deep(.segment) {
+  flex: 1 0 auto;
+  justify-content: center;
 }
 
 .traffic-note {
@@ -1023,6 +1028,14 @@ onBeforeUnmount(() => {
 }
 
 @container traffic (min-width: 600px) {
+  .traffic-grouping {
+    align-self: flex-start;
+    width: auto;
+  }
+  .traffic-grouping :deep(.segment) {
+    flex: none;
+  }
+
   .traffic-nav {
     flex-direction: row;
     align-items: center;

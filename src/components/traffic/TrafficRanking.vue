@@ -262,8 +262,8 @@ defineExpose({ focusRow })
 }
 
 .ranking-search {
-  flex: 1 1 220px;
-  max-width: 320px;
+  flex: 1 1 100%;
+  max-width: none;
   min-width: 0;
   margin: 0;
 }
@@ -276,7 +276,9 @@ defineExpose({ focusRow })
 .ranking-options {
   display: flex;
   flex-wrap: wrap;
+  justify-content: space-between;
   gap: 8px;
+  width: 100%;
   max-width: 100%;
 }
 
@@ -448,8 +450,15 @@ button.traffic-label-text:focus-visible {
     flex-wrap: nowrap;
   }
 
+  .ranking-search {
+    flex: 1 1 220px;
+    max-width: 320px;
+  }
+
   .ranking-options {
     flex: none;
+    width: auto;
+    justify-content: flex-start;
     margin-left: auto;
     flex-wrap: nowrap;
   }
