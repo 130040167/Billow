@@ -99,6 +99,12 @@ describe('last place', () => {
     }
   })
 
+  it('opens the page the tray names, whatever place was open last', () => {
+    for (const entry of ['profiles', 'proxies', 'rules', 'connections', 'logs', 'settings']) {
+      for (const last of PLACES) expect(startPlace(entry, { last, tabs: {} })).toEqual(resolveTarget(entry))
+    }
+  })
+
   it('ignores damaged or outdated saved places', () => {
     localStorage.setItem('billow.places', '{broken')
     expect(readPlaces()).toEqual({ last: null, tabs: {} })

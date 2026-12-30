@@ -377,6 +377,13 @@
 .conn-table .closable:is(:hover, :focus-within) > td:nth-last-child(2) > .conn-speed {
   visibility: hidden;
 }
+/* With the figures turned off a text column comes last: it stays readable and makes room instead. */
+@media (hover: hover) {
+  .conn-table .closable:is(:hover, :focus-within) > :is(.conn-host-cell, .conn-rule-cell, .conn-route-cell):nth-last-child(2) {
+    padding-right: 40px;
+    color: inherit;
+  }
+}
 
 @media (hover: none) {
   .shell:not(.compact) .conn-table .conn-close {
@@ -497,6 +504,9 @@
     .conn-table .table:not(.custom-cols) .closable:is(:hover, :focus-within) > .col-speed > .conn-speed {
       visibility: hidden;
     }
+    .conn-table .table:not(.custom-cols) .closable:is(:hover, :focus-within) > .conn-route-cell:nth-last-child(3) {
+      padding-right: 40px;
+    }
   }
 }
 /* The default window: the panel also tells the route, the list keeps the site and its speed. */
@@ -505,10 +515,21 @@
     display: none;
   }
 }
-/* No figure is left to give way when the user turned the speed off, so the site makes room. */
+/* Without figures, and with the text columns above hidden, the site is what comes last and makes room.
+   The table says which columns are on; a :has() here would slow down scrolling. */
 @media (hover: hover) {
+  @container (max-width: 656px) {
+    .conn-table .text-cols:not(.custom-cols, .with-chain, .with-time) .closable:is(:hover, :focus-within) > .conn-host-cell {
+      padding-right: 40px;
+    }
+  }
+  @container (max-width: 460px) {
+    .conn-table .text-cols:not(.custom-cols, .with-chain) .closable:is(:hover, :focus-within) > .conn-host-cell {
+      padding-right: 40px;
+    }
+  }
   @container (max-width: 400px) {
-    .conn-table .table:not(.custom-cols) .closable:is(:hover, :focus-within):not(:has(> .num:not(.col-time, .col-action))) > td:has(.cell-host) {
+    .conn-table .text-cols:not(.custom-cols) .closable:is(:hover, :focus-within) > .conn-host-cell {
       padding-right: 40px;
     }
   }

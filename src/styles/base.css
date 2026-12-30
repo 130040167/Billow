@@ -4594,7 +4594,7 @@ details.cfg-section[open] .cfg-fold-icon {
 [data-ios-compact] :is(.field input, .field select, .input) {
   min-height: 44px;
 }
-[data-ios-compact] .btn.sm:where(),
+[data-ios-compact] .btn.sm,
 [data-ios-compact] .segment {
   min-height: 34px;
 }

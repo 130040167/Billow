@@ -384,6 +384,10 @@ watch(connCols.customized, (customized) => {
 const batchMode = ref(false)
 const selectedConnIds = ref<Set<string>>(new Set())
 
+/** Nothing but the site, app, rule, node and duration: which of them comes last depends on the width (`.text-cols`). */
+const textColsOnly = computed(() =>
+  !(['endpoints', 'network', 'download', 'upload', 'speed'] as const).some((id) => visibleCols[id]))
+
 const tableContainerWidth = ref(0)
 let tableWidthObserver: ResizeObserver | null = null
 
@@ -3422,7 +3426,7 @@ function onMore(item: MenuItem) {
       data-testid="connection-scroll"
       @scroll="table.onScroll"
     >
-      <table class="table virtual resizable-table" :class="{ 'custom-cols': connCols.customized.value, 'lean-cols': isLeanConnTable(visibleCols), 'app-below': !isColVisible('process') }" :style="connTableStyle">
+      <table class="table virtual resizable-table" :class="{ 'custom-cols': connCols.customized.value, 'lean-cols': isLeanConnTable(visibleCols), 'app-below': !isColVisible('process'), 'text-cols': textColsOnly, 'with-chain': isColVisible('chain'), 'with-time': isColVisible('time') }" :style="connTableStyle">
         <colgroup>
           <col v-if="batchMode" class="col-select" :style="{ width: '34px' }" />
           <col class="col-host" :style="connColStyle('host')" />
@@ -3637,7 +3641,7 @@ function onMore(item: MenuItem) {
                 @change="toggleSelectConn(row.id)"
               />
             </td>
-            <td>
+            <td class="conn-host-cell">
               <div class="cell-host">
                 <HostMark :host="row.host || row.destination" :size="26" />
                 <span class="ellipsis" :title="row.host || row.destination">
