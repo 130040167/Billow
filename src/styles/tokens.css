@@ -33,7 +33,7 @@
   --glass: var(--glass-translucent);
   --glass-border: rgba(60, 60, 67, 0.10);
   --glass-blur: saturate(200%) blur(28px);
-  --tabbar-glass: rgba(255, 255, 255, 0.82);
+  --tabbar-glass: rgba(255, 255, 255, 0.90);
   --tabbar-solid: rgba(255, 255, 255, 0.97);
   --tabbar-bg: var(--tabbar-glass);
   --dock-gap: 0px;
@@ -261,7 +261,7 @@
     --glass-translucent: rgba(11, 11, 13, 0.80);
     --glass-solid: rgba(11, 11, 13, 0.98);
     --glass-border: rgba(255, 255, 255, 0.10);
-    --tabbar-glass: rgba(28, 28, 30, 0.82);
+    --tabbar-glass: rgba(20, 20, 22, 0.92);
     --tabbar-solid: rgba(28, 28, 30, 0.98);
 
     --overlay-rgb: 0, 0, 0;
@@ -353,7 +353,7 @@
   --glass-translucent: rgba(11, 11, 13, 0.80);
   --glass-solid: rgba(11, 11, 13, 0.98);
   --glass-border: rgba(255, 255, 255, 0.10);
-  --tabbar-glass: rgba(28, 28, 30, 0.82);
+  --tabbar-glass: rgba(20, 20, 22, 0.92);
   --tabbar-solid: rgba(28, 28, 30, 0.98);
 
   --overlay-rgb: 0, 0, 0;

@@ -3760,44 +3760,8 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   animation: proxy-locate 1.6s var(--ease) both;
 }
 
-.shell:not(.compact) .page.proxies {
-  gap: 10px;
-}
-
-/* Consecutive collapsed groups fuse into one cohesive Apple inset-grouped list;
-   expanding any group cleanly separates it as a focused card. */
-.page.proxies .group:not(.open):has(+ .group:not(.open)) {
-  border-bottom: 0;
-  border-bottom-left-radius: 0;
-  border-bottom-right-radius: 0;
-  box-shadow: none;
-}
-.page.proxies .group:not(.open) + .group:not(.open) {
-  margin-top: calc(var(--row-gap) * -1);
-  border-top: 0;
-  border-top-left-radius: 0;
-  border-top-right-radius: 0;
-}
-.shell:not(.compact) .page.proxies .group:not(.open) + .group:not(.open) {
-  margin-top: -10px;
-}
-.page.proxies .group:not(.open) + .group:not(.open) .group-head::before {
-  content: '';
-  position: absolute;
-  inset: 0 0 auto 54px;
-  height: 1px;
-  background: var(--separator);
-  pointer-events: none;
-}
-.compact .page.proxies .group:not(.open) .group-head {
-  padding: 6px 10px 6px 14px;
-}
-.compact .page.proxies .group:not(.open) .group-toggle {
-  min-height: 46px;
-}
-.compact .page.proxies .group:not(.open) .group-head-controls {
-  top: 50%;
-  transform: translateY(-50%);
+.page.proxies {
+  gap: 8px;
 }
 
 .page.proxies .group-head {
