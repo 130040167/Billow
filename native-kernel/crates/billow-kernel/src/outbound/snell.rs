@@ -116,17 +116,25 @@ pub(super) fn increment(nonce: &mut [u8; 12]) {
 
 /// The request header Snell sends as the first payload.
 pub fn request_header(version: u8, target: &Target) -> Vec<u8> {
+    request_header_with_client_id(version, target, &[])
+}
+
+/// The request header with an optional Snell v6 per-user ClientID (`userkey`).
+pub fn request_header_with_client_id(version: u8, target: &Target, client_id: &[u8]) -> Vec<u8> {
     let command = if version == 2 {
         COMMAND_CONNECT_V2
     } else {
         COMMAND_CONNECT
     };
-    let mut out = Vec::with_capacity(6 + target.host.len());
+    let id_len = client_id.len().min(255);
+    let host_len = target.host.len().min(255);
+    let mut out = Vec::with_capacity(6 + id_len + host_len);
     out.push(VERSION);
     out.push(command);
-    out.push(0); // client id length
-    out.push(target.host.len().min(255) as u8);
-    out.extend_from_slice(&target.host.as_bytes()[..target.host.len().min(255)]);
+    out.push(id_len as u8);
+    out.extend_from_slice(&client_id[..id_len]);
+    out.push(host_len as u8);
+    out.extend_from_slice(&target.host.as_bytes()[..host_len]);
     out.extend_from_slice(&target.port.to_be_bytes());
     out
 }

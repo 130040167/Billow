@@ -2621,7 +2621,7 @@ onBeforeUnmount(() => {
           :data-testid="`group-toggle-${group.name}`"
           @click="toggle(group.name)"
         >
-          <GroupMark :name="group.name" :type="group.group_type" :icon="group.icon" :size="compact ? 38 : 40" />
+          <GroupMark :name="group.name" :type="group.group_type" :icon="group.icon" :size="compact ? 30 : 32" />
           <span class="group-title">
             <span class="group-name">
               <strong :title="group.name"><NodeNameParts :parts="groupLabels.get(group.name)!" /></strong>
@@ -3208,9 +3208,9 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  min-height: 46px;
-  padding: 4px 0;
+  gap: 10px;
+  min-height: 36px;
+  padding: 2px 0;
 }
 .page.proxies .proxies-connect-bar.direct-bar .proxies-connect-text {
   color: var(--fair-ink);
@@ -3245,6 +3245,7 @@ onBeforeUnmount(() => {
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
   border-bottom: 1px solid var(--separator);
+  box-shadow: inset 0 -0.5px 0 rgba(255, 255, 255, 0.08);
 }
 .shell.chrome-macos:not(.compact) .page.proxies .proxies-toolbar {
   padding-top: 12px;
@@ -3649,20 +3650,22 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 32px;
-  padding: 0 13px;
+  height: 30px;
+  padding: 0 11px;
   border-radius: var(--radius-pill);
-  background: var(--surface);
-  border: 1px solid var(--card-border-subtle);
-  box-shadow: var(--card-highlight);
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  color: var(--text-3);
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .compact .page.proxies .group-pill[aria-current] .group-pill-name,
 .compact .page.proxies .group-pill.focused .group-pill-name {
-  background: var(--accent);
-  border-color: transparent;
-  color: var(--on-accent);
-  box-shadow: 0 2px 10px -3px color-mix(in srgb, var(--accent) 55%, transparent);
+  background: var(--accent-soft);
+  border: 0;
+  color: var(--accent-ink);
+  font-weight: 600;
+  box-shadow: none;
 }
 .page.proxies .group-pill:hover {
   background: var(--hover);
@@ -3671,25 +3674,25 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 .page.proxies .group-pill[aria-current],
 .page.proxies .group-pill.focused {
   color: var(--accent-ink);
-  font-weight: 640;
+  font-weight: 600;
 }
 .shell:not(.compact) .page.proxies .group-pill {
-  gap: 7px;
-  padding: 0 13px 0 8px;
-  border: 1px solid var(--card-border-subtle);
+  gap: 6px;
+  padding: 0 11px 0 7px;
+  border: 0;
   border-radius: var(--radius-pill);
-  background: var(--surface);
-  box-shadow: var(--card-highlight);
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-3);
 }
 .shell:not(.compact) .page.proxies .group-pill:hover {
-  border-color: var(--border-input);
-  background: var(--surface-2);
+  background: var(--hover);
+  color: var(--text);
 }
 .shell:not(.compact) .page.proxies .group-pill:is([aria-current], .focused) {
-  border-color: var(--accent-border);
   background: var(--accent-soft);
   color: var(--accent-ink);
-  box-shadow: 0 1px 6px -2px color-mix(in srgb, var(--accent) 28%, transparent);
+  box-shadow: none;
 }
 .page.proxies .group-pill.testing {
   color: var(--accent-ink);
@@ -3836,21 +3839,21 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 }
 .page.proxies .group-kind {
   flex: none;
-  padding: 1px 7px;
-  border-radius: var(--radius-pill);
-  background: var(--control-track);
-  color: var(--text-2);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-3);
   font-size: var(--type-caption);
-  font-weight: 560;
+  font-weight: 480;
 }
 .page.proxies .group-count {
   flex: none;
-  padding: 1px 7px;
-  border-radius: var(--radius-pill);
-  background: var(--control-track);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--text-3);
-  font-size: max(var(--font-min), 11px);
-  font-weight: 560;
+  font-size: max(var(--font-min), 11.5px);
+  font-weight: 480;
   font-variant-numeric: tabular-nums;
 }
 .page.proxies .group-spread {
@@ -3867,8 +3870,8 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   overflow: hidden;
   color: var(--text);
   font-size: var(--type-title-3);
-  font-weight: 660;
-  letter-spacing: -0.015em;
+  font-weight: 620;
+  letter-spacing: -0.012em;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -4168,16 +4171,16 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   padding: 10px 10px 12px;
 }
-/* Mobile 2-col tiles: crisp bordered bento tiles with luminous active state. */
+/* Mobile 2-col tiles: calm Apple inset tiles with crisp active accent ring. */
 .compact .page.proxies .nodes.dense .node {
-  border: 1px solid var(--card-border-subtle);
-  background: color-mix(in srgb, var(--surface-2) 76%, var(--surface));
+  border: 1px solid transparent;
+  background: var(--surface-2);
 }
 .compact .page.proxies .nodes.dense .node.selected {
-  --node-tint: var(--accent-tint);
+  --node-tint: var(--accent-soft);
   border-color: var(--accent);
-  background: linear-gradient(145deg, var(--accent-tint) 0%, color-mix(in srgb, var(--accent) 5%, var(--surface)) 100%);
-  box-shadow: 0 2px 12px -4px color-mix(in srgb, var(--accent) 34%, transparent);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--accent) 22%, transparent);
 }
 .compact .page.proxies .nodes.dense .node.batch-selected {
   --node-tint: var(--accent-soft);
@@ -4208,7 +4211,7 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   padding: 0 var(--space-4);
   border: 1px solid var(--card-border-subtle);
   border-radius: 12px;
-  background: color-mix(in srgb, var(--surface-2) 72%, var(--surface));
+  background: var(--surface-2);
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
 }
@@ -4217,15 +4220,15 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 }
 @media (hover: hover) {
   .page.proxies .node:hover:not(.selected):not(.batch-selected):not(.locked) {
-    background: var(--surface-2);
+    background: color-mix(in srgb, var(--text) 5%, var(--surface-2));
     border-color: var(--border-input);
   }
 }
 .page.proxies .node.selected {
   --node-tint: var(--accent-tint);
   border-color: var(--accent-border);
-  background: linear-gradient(135deg, var(--accent-tint) 0%, color-mix(in srgb, var(--accent) 5%, var(--surface)) 100%);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent), 0 4px 14px -6px color-mix(in srgb, var(--accent) 34%, transparent);
+  background: var(--accent-soft);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 .page.proxies .node.batch-selected {
   --node-tint: var(--accent-soft);
@@ -4266,8 +4269,8 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 }
 .compact .page.proxies .nodes:not(.dense) .node.selected {
   border-color: var(--accent);
-  background: linear-gradient(135deg, var(--accent-tint) 0%, color-mix(in srgb, var(--accent) 5%, var(--surface)) 100%);
-  box-shadow: 0 2px 12px -4px color-mix(in srgb, var(--accent) 32%, transparent);
+  background: var(--accent-soft);
+  box-shadow: none;
 }
 .page.proxies .nodes.list .node.batch-selected,
 .compact .page.proxies .nodes:not(.dense) .node.batch-selected {

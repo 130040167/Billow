@@ -11,9 +11,9 @@
 .page-header h1 {
   flex: none;
   font-size: var(--type-large-title);
-  font-weight: 680;
-  letter-spacing: -0.01em;
-  line-height: 1.2;
+  font-weight: 660;
+  letter-spacing: -0.022em;
+  line-height: 1.22;
   white-space: nowrap;
 }
 .page-header-tabs {
@@ -101,11 +101,17 @@
 .compact .page-header {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
   gap: 8px 12px;
+  min-height: 40px;
+  padding-inline: 2px;
 }
 .compact .page-header h1 {
   overflow: hidden;
-  font-size: 28px;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
   text-overflow: ellipsis;
 }
 .compact .page-header-end {
@@ -151,13 +157,14 @@
   justify-content: space-between;
   gap: 12px;
   min-width: 0;
-  padding: 0 4px;
+  padding: 0 12px;
 }
 .grouped-list-head h2 {
   min-width: 0;
   color: var(--text-3);
-  font-size: var(--text-md);
-  font-weight: 600;
+  font-size: var(--text-sm);
+  font-weight: 560;
+  letter-spacing: 0.005em;
 }
 .grouped-list-action {
   display: flex;
@@ -175,7 +182,7 @@
   box-shadow: var(--card-highlight);
 }
 .grouped-list-foot {
-  padding: 0 4px;
+  padding: 0 12px;
   color: var(--text-3);
   font-size: var(--type-caption);
   line-height: 1.5;

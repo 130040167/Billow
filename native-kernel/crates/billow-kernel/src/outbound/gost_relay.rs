@@ -20,11 +20,13 @@
 
 use std::io;
 use std::net::IpAddr;
+use std::pin::Pin;
+use std::task::{ready, Context, Poll};
 
 use bytes::BytesMut;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::{connect_tcp, handshake, smux, tls, BoxStream, DialError, DialSetup, Dialed, Target};
+use super::{connect_tcp, handshake, smux, tls, ws, BoxStream, DialError, DialSetup, Dialed, Target};
 use super::tls::ClientTls;
 use crate::proxies::GostRelayOutbound;
 
@@ -59,10 +61,127 @@ pub async fn dial(
         .await
         .map_err(|e| handshake("gost-relay", e))?;
     stream.flush().await.map_err(|e| handshake("gost-relay", e))?;
-    read_connect_response(&mut stream)
-        .await
-        .map_err(|e| handshake("gost-relay", e))?;
-    Ok(Dialed { stream, server, setup: DialSetup::Fresh })
+    Ok(Dialed {
+        stream: Box::new(RelayStream::new(stream)),
+        server,
+        setup: DialSetup::Fresh,
+    })
+}
+
+/// Strips GOST's 4-byte CONNECT response (plus any trailing feature bytes) on
+/// the first read, matching Mihomo v1.19.35 (`transport/gost/relay.go`
+/// `relayConn`): with GOST's default `nodelay=false`, the server sends the
+/// response together with the first target bytes, so waiting inside `dial`
+/// would stall client-first protocols.
+struct RelayStream {
+    inner: BoxStream,
+    phase: ResponsePhase,
+}
+
+enum ResponsePhase {
+    Header { buf: [u8; 4], filled: usize },
+    Features { remaining: usize },
+    Ready,
+    Failed(io::ErrorKind, String),
+}
+
+impl RelayStream {
+    fn new(inner: BoxStream) -> Self {
+        Self {
+            inner,
+            phase: ResponsePhase::Header {
+                buf: [0; 4],
+                filled: 0,
+            },
+        }
+    }
+}
+
+impl AsyncRead for RelayStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let this = self.get_mut();
+        loop {
+            match &mut this.phase {
+                ResponsePhase::Ready => return Pin::new(&mut this.inner).poll_read(cx, buf),
+                ResponsePhase::Failed(kind, msg) => {
+                    return Poll::Ready(Err(io::Error::new(*kind, msg.clone())));
+                }
+                ResponsePhase::Header { buf: hdr, filled } => {
+                    while *filled < 4 {
+                        let mut rb = ReadBuf::new(&mut hdr[*filled..]);
+                        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+                        let n = rb.filled().len();
+                        if n == 0 {
+                            let err = io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "gost relay closed before connect response",
+                            );
+                            this.phase = ResponsePhase::Failed(err.kind(), err.to_string());
+                            return Poll::Ready(Err(err));
+                        }
+                        *filled += n;
+                    }
+                    let header = *hdr;
+                    match parse_connect_response_header(header) {
+                        Ok(0) => this.phase = ResponsePhase::Ready,
+                        Ok(feature_len) => {
+                            this.phase = ResponsePhase::Features {
+                                remaining: feature_len,
+                            }
+                        }
+                        Err(err) => {
+                            this.phase = ResponsePhase::Failed(err.kind(), err.to_string());
+                            return Poll::Ready(Err(err));
+                        }
+                    }
+                }
+                ResponsePhase::Features { remaining } => {
+                    let mut scratch = [0u8; 256];
+                    while *remaining > 0 {
+                        let to_read = (*remaining).min(scratch.len());
+                        let mut rb = ReadBuf::new(&mut scratch[..to_read]);
+                        ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+                        let n = rb.filled().len();
+                        if n == 0 {
+                            let err = io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "gost relay closed during response features",
+                            );
+                            this.phase = ResponsePhase::Failed(err.kind(), err.to_string());
+                            return Poll::Ready(Err(err));
+                        }
+                        *remaining -= n;
+                    }
+                    this.phase = ResponsePhase::Ready;
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for RelayStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 /// One UDP association, bound to `target` exactly like the pinned
@@ -71,6 +190,7 @@ pub struct GostRelayUdp {
     stream: BoxStream,
     read_buf: BytesMut,
     target: Target,
+    response_read: bool,
 }
 
 impl GostRelayUdp {
@@ -111,13 +231,11 @@ impl GostRelayUdp {
             .await
             .map_err(|e| handshake("gost-relay", e))?;
         stream.flush().await.map_err(|e| handshake("gost-relay", e))?;
-        read_connect_response(&mut stream)
-            .await
-            .map_err(|e| handshake("gost-relay", e))?;
         Ok(GostRelayUdp {
             stream,
             read_buf: BytesMut::new(),
             target: target.clone(),
+            response_read: false,
         })
     }
 
@@ -150,6 +268,10 @@ impl GostRelayUdp {
     }
 
     async fn read_frame<B: super::udp::DatagramBuffer + ?Sized>(&mut self, buffer: &mut B) -> io::Result<Option<usize>> {
+        if !self.response_read {
+            read_connect_response(&mut self.stream).await?;
+            self.response_read = true;
+        }
         loop {
             if let Some(&len) = self.read_buf.first_chunk::<2>() {
                 let end = 2 + usize::from(u16::from_be_bytes(len));
@@ -181,15 +303,41 @@ async fn wrap_stream(
     option: &GostRelayOutbound,
     tls: &ClientTls,
 ) -> Result<BoxStream, DialError> {
+    let ws_host = option
+        .ws_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.is_empty());
     let mut stream: BoxStream = if option.tls {
+        let sni_host = option
+            .tls_settings
+            .sni
+            .as_deref()
+            .or(if option.ws { ws_host } else { None })
+            .unwrap_or(&option.server);
         Box::new(
-            tls::wrap_stream(stream, &option.server, &option.tls_settings, tls)
+            tls::wrap_stream(stream, sni_host, &option.tls_settings, tls)
                 .await
                 .map_err(|e| handshake("gost-relay tls", e))?,
         )
     } else {
         stream
     };
+    if option.ws {
+        let path = if option.ws_path.is_empty() {
+            "/ws"
+        } else {
+            &option.ws_path
+        };
+        let host_header = ws_host
+            .or(option.tls_settings.sni.as_deref())
+            .unwrap_or(&option.server);
+        let ws_stream = ws::connect(stream, host_header, path, &option.ws_headers, false)
+            .await
+            .map_err(|e| handshake("gost-relay ws", e))?;
+        stream = Box::new(ws_stream);
+    }
     if option.mux {
         let session = smux::open(stream)
             .await
@@ -292,12 +440,7 @@ fn encode_address(host: &str, port: u16) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-async fn read_connect_response<S>(stream: &mut S) -> io::Result<()>
-where
-    S: tokio::io::AsyncRead + Unpin,
-{
-    let mut header = [0u8; 4];
-    stream.read_exact(&mut header).await?;
+fn parse_connect_response_header(header: [u8; 4]) -> io::Result<usize> {
     if header[0] != RELAY_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -320,7 +463,16 @@ where
             ),
         ));
     }
-    let feature_len = u16::from_be_bytes([header[2], header[3]]) as usize;
+    Ok(u16::from_be_bytes([header[2], header[3]]) as usize)
+}
+
+async fn read_connect_response<S>(stream: &mut S) -> io::Result<()>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header).await?;
+    let feature_len = parse_connect_response_header(header)?;
     if feature_len > 0 {
         let mut discard = vec![0u8; feature_len];
         stream.read_exact(&mut discard).await?;
@@ -357,6 +509,7 @@ mod tests {
             stream: Box::new(stream),
             read_buf: BytesMut::new(),
             target: Target { host: "127.0.0.1".into(), port: 53 },
+            response_read: true,
         };
         let mut tiny = [0; 2];
         peer.write_all(&[0]).await.unwrap();
@@ -380,6 +533,9 @@ mod tests {
             server: "127.0.0.1".into(),
             port: 9000,
             forward,
+            ws: false,
+            ws_path: String::new(),
+            ws_headers: Vec::new(),
             tls: false,
             tls_settings: Default::default(),
             mux: false,

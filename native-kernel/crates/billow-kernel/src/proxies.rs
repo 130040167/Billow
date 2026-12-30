@@ -676,12 +676,65 @@ pub struct SnellOutbound {
     pub server: String,
     pub port: u16,
     pub psk: Secret,
+    pub userkey: Option<Secret>,
     pub version: u8,
     pub udp: bool,
     pub v6: Option<crate::outbound::snell_v6::Config>,
     pub obfs: Option<SnellObfs>,
     pub dialer_proxy: Option<String>,
 }
+
+/// NaiveProxy transport protocol (`https` default, `quic`, or `http`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NaiveProtocol {
+    Https,
+    Quic,
+    Http,
+}
+
+/// NaiveProxy outbound (`adapter/outbound/naive.go`, Mihomo v1.19.36):
+/// HTTP/2 (`https`), HTTP/3 (`quic`), or cleartext HTTP/1.1 (`http`) CONNECT
+/// with NaiveProxy padding and optional sing UoT v1/v2.
+#[derive(Debug, Clone)]
+pub struct NaiveOutbound {
+    pub server: String,
+    pub port: u16,
+    pub username: Option<Secret>,
+    pub password: Option<Secret>,
+    pub protocol: NaiveProtocol,
+    pub tls_settings: Arc<TlsSettings>,
+    pub custom_tls: Option<Arc<crate::outbound::tls::ClientTls>>,
+    pub insecure_concurrency: u32,
+    pub extra_headers: Vec<(String, String)>,
+    pub idle_timeout: u32,
+    pub tunnel_timeout: u32,
+    pub udp: bool,
+    pub udp_over_tcp: bool,
+    pub udp_over_tcp_version: u8,
+    pub dialer_proxy: Option<String>,
+}
+
+impl PartialEq for NaiveOutbound {
+    fn eq(&self, other: &Self) -> bool {
+        self.server == other.server
+            && self.port == other.port
+            && self.username == other.username
+            && self.password == other.password
+            && self.protocol == other.protocol
+            && self.tls_settings == other.tls_settings
+            && self.custom_tls.is_some() == other.custom_tls.is_some()
+            && self.insecure_concurrency == other.insecure_concurrency
+            && self.extra_headers == other.extra_headers
+            && self.idle_timeout == other.idle_timeout
+            && self.tunnel_timeout == other.tunnel_timeout
+            && self.udp == other.udp
+            && self.udp_over_tcp == other.udp_over_tcp
+            && self.udp_over_tcp_version == other.udp_over_tcp_version
+            && self.dialer_proxy == other.dialer_proxy
+    }
+}
+
+impl Eq for NaiveOutbound {}
 
 /// Snell v2+ HTTP obfuscation (`obfs-opts: {mode: http, host: ...}`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -848,6 +901,8 @@ pub struct TailscaleOutbound {
     pub hostname: Option<String>,
     /// `auth-key`: the node registration key.
     pub auth_key: Option<Secret>,
+    /// `advertise-tags`: ACL tags requested during registration (required for OAuth client secrets).
+    pub advertise_tags: Vec<String>,
     /// `control-url`; `https://controlplane.tailscale.com` when unset.
     pub control_url: Option<String>,
     /// `state-dir`; the pinned default is `tailscale`.
@@ -1211,6 +1266,9 @@ pub struct GostRelayOutbound {
     /// `forward: true` omits the target-address feature, so the relay server
     /// uses its own configured forward target.
     pub forward: bool,
+    pub ws: bool,
+    pub ws_path: String,
+    pub ws_headers: Vec<(String, String)>,
     pub tls: bool,
     pub tls_settings: Arc<TlsSettings>,
     /// `mux: true` wraps the server connection in an smux session (one stream
@@ -1493,6 +1551,7 @@ pub enum Protocol {
     Trojan(TrojanOutbound),
     Vless(VlessOutbound),
     Anytls(AnytlsOutbound),
+    Naive(NaiveOutbound),
     Vmess(VmessOutbound),
     Snell(SnellOutbound),
     TrustTunnel(TrustTunnelOutbound),
@@ -1548,6 +1607,7 @@ impl Protocol {
             Protocol::Trojan(p) => p.dialer_proxy = value,
             Protocol::Vless(p) => p.dialer_proxy = value,
             Protocol::Anytls(p) => p.dialer_proxy = value,
+            Protocol::Naive(p) => p.dialer_proxy = value,
             Protocol::Vmess(p) => p.dialer_proxy = value,
             Protocol::Snell(p) => p.dialer_proxy = value,
             Protocol::TrustTunnel(p) => p.dialer_proxy = value,
@@ -1580,6 +1640,7 @@ impl Protocol {
             Protocol::Trojan(p) => p.dialer_proxy.as_deref(),
             Protocol::Vless(p) => p.dialer_proxy.as_deref(),
             Protocol::Anytls(p) => p.dialer_proxy.as_deref(),
+            Protocol::Naive(p) => p.dialer_proxy.as_deref(),
             Protocol::Vmess(p) => p.dialer_proxy.as_deref(),
             Protocol::Snell(p) => p.dialer_proxy.as_deref(),
             Protocol::TrustTunnel(p) => p.dialer_proxy.as_deref(),
@@ -1659,6 +1720,7 @@ impl Proxy {
             Protocol::Trojan(_) => "trojan",
             Protocol::Vless(_) => "vless",
             Protocol::Anytls(_) => "anytls",
+            Protocol::Naive(_) => "naive",
             Protocol::Vmess(_) => "vmess",
             Protocol::Snell(_) => "snell",
             Protocol::TrustTunnel(_) => "trusttunnel",
@@ -1697,6 +1759,7 @@ impl Proxy {
             Protocol::Trojan(_) => "Trojan",
             Protocol::Vless(_) => "Vless",
             Protocol::Anytls(_) => "AnyTLS",
+            Protocol::Naive(_) => "Naive",
             Protocol::Vmess(_) => "Vmess",
             Protocol::Snell(_) => "Snell",
             Protocol::TrustTunnel(_) => "TrustTunnel",
@@ -1728,6 +1791,7 @@ impl Proxy {
             Protocol::Trojan(p) => (&p.server, p.port),
             Protocol::Vless(p) => (&p.server, p.port),
             Protocol::Anytls(p) => (&p.server, p.port),
+            Protocol::Naive(p) => (&p.server, p.port),
             Protocol::Vmess(p) => (&p.server, p.port),
             Protocol::Snell(p) => (&p.server, p.port),
             Protocol::TrustTunnel(p) => (&p.server, p.port),
@@ -1769,6 +1833,7 @@ impl Proxy {
             Protocol::Vless(p) => p.udp,
             Protocol::Vmess(p) => p.udp,
             Protocol::Anytls(p) => p.udp,
+            Protocol::Naive(p) => p.udp && p.udp_over_tcp,
             Protocol::Ssr(p) => p.udp,
             Protocol::GostRelay(p) => p.udp,
             Protocol::TrustTunnel(p) => p.udp,
@@ -2961,6 +3026,7 @@ fn parse_proxy(
         "trojan" => Protocol::Trojan(parse_trojan(&mut entry, &mut warning)?),
         "vless" => Protocol::Vless(parse_vless(&mut entry, &mut warning)?),
         "anytls" => Protocol::Anytls(parse_anytls(&mut entry)?),
+        "naive" => Protocol::Naive(parse_naive(&mut entry)?),
         "vmess" => Protocol::Vmess(parse_vmess(&mut entry, &mut warning)?),
         "snell" => Protocol::Snell(parse_snell(&mut entry)?),
         "trusttunnel" => Protocol::TrustTunnel(parse_trusttunnel(&mut entry)?),
@@ -3074,6 +3140,19 @@ fn parse_tailscale(entry: &mut Entry<'_>) -> Result<TailscaleOutbound, ConfigErr
         .string("auth-key")?
         .filter(|v| !v.is_empty())
         .map(Secret::new);
+    let advertise_tags = entry.string_list("advertise-tags")?;
+    for tag in &advertise_tags {
+        let valid = tag.strip_prefix("tag:").is_some_and(|suffix| {
+            let mut bytes = suffix.bytes();
+            bytes.next().is_some_and(|first| first.is_ascii_alphabetic())
+                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+        if !valid {
+            return Err(entry.invalid(format!(
+                "invalid advertise-tags {tag:?}: must be 'tag:<name>' starting with a letter and using ASCII letters, digits or '-'"
+            )));
+        }
+    }
     let control_url = entry
         .string("control-url")?
         .filter(|v| !v.is_empty())
@@ -3104,6 +3183,7 @@ fn parse_tailscale(entry: &mut Entry<'_>) -> Result<TailscaleOutbound, ConfigErr
         &[
             "hostname",
             "auth-key",
+            "advertise-tags",
             "control-url",
             "state-dir",
             "ephemeral",
@@ -3119,6 +3199,7 @@ fn parse_tailscale(entry: &mut Entry<'_>) -> Result<TailscaleOutbound, ConfigErr
         device: Arc::new(crate::outbound::tailscale::Device::new(&entry.name)),
         hostname,
         auth_key,
+        advertise_tags,
         control_url,
         state_dir,
         ephemeral,
@@ -5095,6 +5176,10 @@ fn parse_snell(entry: &mut Entry<'_>) -> Result<SnellOutbound, ConfigError> {
     let server = entry.server()?;
     let port = entry.port()?;
     let psk = Secret::new(entry.required_string("psk")?);
+    let userkey = entry
+        .string("userkey")?
+        .filter(|value| !value.is_empty())
+        .map(Secret::new);
     let version = match entry.int("version")?.unwrap_or(1) {
         0 => 1,
         version @ (1..=3 | 6) => version,
@@ -5102,6 +5187,14 @@ fn parse_snell(entry: &mut Entry<'_>) -> Result<SnellOutbound, ConfigError> {
             "option 'version' value {version} is not implemented (snell v1, v2, v3, v6)"
         ))),
     };
+    if let Some(key) = &userkey {
+        if key.expose().len() > 255 {
+            return Err(entry.invalid("option 'userkey' must be at most 255 bytes"));
+        }
+        if version != 6 {
+            return Err(entry.invalid("option 'userkey' is only supported on Snell version 6"));
+        }
+    }
     let reuse = entry.bool("reuse")?.unwrap_or(false);
     let mode = entry.string("mode")?.filter(|value| !value.is_empty());
     let udp = entry.bool("udp")?.unwrap_or(false);
@@ -5143,6 +5236,7 @@ fn parse_snell(entry: &mut Entry<'_>) -> Result<SnellOutbound, ConfigError> {
         "server",
         "port",
         "psk",
+        "userkey",
         "udp",
         "version",
         "reuse",
@@ -5156,6 +5250,7 @@ fn parse_snell(entry: &mut Entry<'_>) -> Result<SnellOutbound, ConfigError> {
         server,
         port,
         psk,
+        userkey,
         version: version as u8,
         udp,
         v6,
@@ -5307,6 +5402,14 @@ fn finish_mieru(
 fn parse_sudoku(entry: &mut Entry<'_>) -> Result<SudokuOutbound, ConfigError> {
     let server = entry.server()?;
     let port = entry.port()?;
+    if entry
+        .string("server-key")?
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return Err(entry.unsupported(
+            "option 'server-key' (Sudoku v2 / tsudoku) is not implemented in Billow Rust yet; switch to Mihomo kernel for Sudoku v2",
+        ));
+    }
     let key = Secret::new(entry.required_string("key")?);
     if key.expose().trim().is_empty() {
         return Err(entry.invalid("option 'key' must not be empty"));
@@ -5428,7 +5531,9 @@ fn parse_sudoku(entry: &mut Entry<'_>) -> Result<SudokuOutbound, ConfigError> {
         "server",
         "port",
         "key",
+        "server-key",
         "aead-method",
+        "padding-rate",
         "padding-min",
         "padding-max",
         "table-type",
@@ -5467,9 +5572,22 @@ fn parse_sudoku(entry: &mut Entry<'_>) -> Result<SudokuOutbound, ConfigError> {
     })
 }
 
-/// `ResolvePadding`: each bound defaults independently, and a single bound
-/// that would make the range invalid pulls the other one along.
+/// `ResolvePadding`: supports `padding-rate` in `[0, 1]` (Mihomo v1.19.36)
+/// or legacy `padding-min` / `padding-max` percentages.
 fn sudoku_padding(entry: &mut Entry<'_>) -> Result<(u8, u8), ConfigError> {
+    if let Some(raw_rate) = entry.get("padding-rate") {
+        let rate = match raw_rate {
+            serde_yaml::Value::Number(num) => num.as_f64(),
+            serde_yaml::Value::String(text) => text.trim().parse::<f64>().ok(),
+            _ => None,
+        }
+        .ok_or_else(|| entry.invalid("option 'padding-rate' must be a number in [0, 1]"))?;
+        if !rate.is_finite() || !(0.0..=1.0).contains(&rate) {
+            return Err(entry.invalid("option 'padding-rate' must be between 0 and 1"));
+        }
+        let max_pct = (rate * 100.0).round().clamp(0.0, 100.0) as u8;
+        return Ok((0, max_pct));
+    }
     let min = entry.int("padding-min")?;
     let max = entry.int("padding-max")?;
     let range = |value: Option<i64>, name: &str| -> Result<Option<u8>, ConfigError> {
@@ -5728,13 +5846,153 @@ fn parse_ssh(entry: &mut Entry<'_>) -> Result<SshOutbound, ConfigError> {
     })
 }
 
+/// NaiveProxy (`adapter/outbound/naive.go`, Mihomo v1.19.36):
+/// `https` (HTTP/2 or HTTP/1.1 CONNECT over TLS), `quic` (HTTP/3 CONNECT), or
+/// `http` (cleartext HTTP/1.1 CONNECT), with NaiveProxy padding and UoT v1/v2.
+fn parse_naive(entry: &mut Entry<'_>) -> Result<NaiveOutbound, ConfigError> {
+    let server = entry.server()?;
+    let port = entry.port()?;
+    let username = entry
+        .string("username")?
+        .filter(|value| !value.is_empty())
+        .map(Secret::new);
+    let password = entry
+        .string("password")?
+        .filter(|value| !value.is_empty())
+        .map(Secret::new);
+    let protocol = match entry
+        .string("protocol")?
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "https" => NaiveProtocol::Https,
+        "quic" => NaiveProtocol::Quic,
+        "http" => NaiveProtocol::Http,
+        other => {
+            return Err(entry.invalid(format!(
+                "option 'protocol' value '{other}' must be https, quic, or http"
+            )))
+        }
+    };
+    let insecure_concurrency = entry.int("insecure-concurrency")?.unwrap_or(0);
+    if !(0..=i64::from(i32::MAX)).contains(&insecure_concurrency) {
+        return Err(entry.invalid("naive: invalid insecure-concurrency"));
+    }
+    let idle_timeout = entry.int("idle-timeout")?.unwrap_or(0);
+    if !(0..=i64::from(i32::MAX)).contains(&idle_timeout) {
+        return Err(entry.invalid("naive: invalid idle-timeout"));
+    }
+    let tunnel_timeout = entry.int("tunnel-timeout")?.unwrap_or(0);
+    if !(0..=i64::from(i32::MAX)).contains(&tunnel_timeout) {
+        return Err(entry.invalid("naive: invalid tunnel-timeout"));
+    }
+    let extra_headers = match entry.string("extra-headers")?.filter(|s| !s.is_empty()) {
+        Some(raw) => crate::outbound::naive::parse_extra_headers(&raw)
+            .map_err(|err| entry.invalid(err))?,
+        None => Vec::new(),
+    };
+    let ca_pem = entry.string("ca")?.filter(|s| !s.trim().is_empty());
+    let custom_tls = match ca_pem.as_deref() {
+        Some(pem) => {
+            let certs = crate::outbound::tls::parse_pem_certs(pem)?;
+            Some(Arc::new(crate::outbound::tls::ClientTls::with_replaced_roots(&certs)))
+        }
+        None => None,
+    };
+    let sni = entry.string("sni")?.filter(|s| !s.is_empty());
+    let ech = entry.ech_options()?;
+    if ech.is_some() && protocol == NaiveProtocol::Http {
+        return Err(entry.invalid("option 'ech-opts' is only valid for https and quic"));
+    }
+    let tls_settings = TlsSettings {
+        sni,
+        ech,
+        ..TlsSettings::default()
+    };
+    let udp = entry.bool("udp")?.unwrap_or(false);
+    let udp_over_tcp = entry.bool("udp-over-tcp")?.unwrap_or(false);
+    let udp_over_tcp_version = match entry.int("udp-over-tcp-version")?.unwrap_or(0) {
+        0 | 1 => 1u8,
+        2 => 2u8,
+        other => {
+            return Err(entry.invalid(format!(
+                "naive: invalid udp-over-tcp-version: {other}"
+            )))
+        }
+    };
+    let dialer_proxy = entry.string("dialer-proxy")?.filter(|s| !s.is_empty());
+    let allowed = [
+        "dialer-proxy",
+        "name",
+        "type",
+        "server",
+        "port",
+        "username",
+        "password",
+        "protocol",
+        "sni",
+        "ech-opts",
+        "insecure-concurrency",
+        "extra-headers",
+        "idle-timeout",
+        "tunnel-timeout",
+        "ca",
+        "udp",
+        "udp-over-tcp",
+        "udp-over-tcp-version",
+        "ip-version",
+    ];
+    entry.reject_unknown(&allowed, protocol != NaiveProtocol::Http, None)?;
+    Ok(NaiveOutbound {
+        server,
+        port,
+        username,
+        password,
+        protocol,
+        tls_settings: tls_settings.shared(),
+        custom_tls,
+        insecure_concurrency: insecure_concurrency as u32,
+        extra_headers,
+        idle_timeout: idle_timeout as u32,
+        tunnel_timeout: tunnel_timeout as u32,
+        udp,
+        udp_over_tcp,
+        udp_over_tcp_version,
+        dialer_proxy,
+    })
+}
+
 /// Gost relay (`adapter/outbound/gost_relay.go`, `transport/gost/relay.go`):
-/// TCP relay with optional TLS, user authentication and target-address
-/// feature, plus the `udp` association and the `mux` smux session.
+/// TCP relay with optional TLS, WebSocket (`ws` / `ws-opts`), user
+/// authentication and target-address feature, plus the `udp` association and
+/// the `mux` smux session.
 fn parse_gost_relay(entry: &mut Entry<'_>) -> Result<GostRelayOutbound, ConfigError> {
     let server = entry.server()?;
     let port = entry.port()?;
     let forward = entry.bool("forward")?.unwrap_or(false);
+    let ws = entry.bool("ws")?.unwrap_or(false);
+    let mut ws_path = String::new();
+    let mut ws_headers = Vec::new();
+    if let Some(block) = entry.block("ws-opts")? {
+        reject_block_keys(entry, "ws-opts", block, &["path", "headers"])?;
+        ws_path = block_string(entry, "ws-opts", block, "path")?;
+        if let Some(hdrs) = block.get("headers").filter(|v| !v.is_null()) {
+            let map = hdrs
+                .as_mapping()
+                .ok_or_else(|| entry.invalid("option 'ws-opts.headers' must be a mapping"))?;
+            for (k, v) in map {
+                let name = k
+                    .as_str()
+                    .ok_or_else(|| entry.invalid("option 'ws-opts.headers' keys must be strings"))?;
+                let val = v.as_str().ok_or_else(|| {
+                    entry.invalid("option 'ws-opts.headers' values must be strings")
+                })?;
+                ws_headers.push((name.to_string(), val.to_string()));
+            }
+        }
+    }
     let tls = entry.bool("tls")?.unwrap_or(false);
     let mux = entry.bool("mux")?.unwrap_or(false);
     let udp = entry.bool("udp")?.unwrap_or(false);
@@ -5756,6 +6014,8 @@ fn parse_gost_relay(entry: &mut Entry<'_>) -> Result<GostRelayOutbound, ConfigEr
         "server",
         "port",
         "forward",
+        "ws",
+        "ws-opts",
         "udp",
         "tls",
         "mux",
@@ -5775,6 +6035,9 @@ fn parse_gost_relay(entry: &mut Entry<'_>) -> Result<GostRelayOutbound, ConfigEr
         server,
         port,
         forward,
+        ws,
+        ws_path,
+        ws_headers,
         tls,
         tls_settings: tls_settings.shared(),
         mux,

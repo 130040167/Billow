@@ -527,6 +527,14 @@ pub(crate) fn dialer_network(protocol: &Protocol, requested: NetworkKind) -> Net
         | Protocol::Snell(_)
         | Protocol::GostRelay(_)
         | Protocol::Vmess(_) => NetworkKind::Tcp,
+        Protocol::Naive(option)
+            if matches!(
+                option.protocol,
+                crate::proxies::NaiveProtocol::Https | crate::proxies::NaiveProtocol::Http
+            ) =>
+        {
+            NetworkKind::Tcp
+        }
         Protocol::Shadowsocks(option) if option.udp_over_tcp => NetworkKind::Tcp,
         _ => NetworkKind::Udp,
     }
@@ -1736,6 +1744,7 @@ pub(crate) fn addressed_uot(protocol: &Protocol) -> bool {
         Protocol::Shadowsocks(option) => option.udp && option.udp_over_tcp,
         Protocol::Tuic(option) => option.udp_over_stream,
         Protocol::Mieru(option) => option.udp,
+        Protocol::Naive(option) => option.udp && option.udp_over_tcp,
         _ => false,
     }
 }
@@ -1765,6 +1774,18 @@ pub(crate) async fn connect_addressed_uot(
                 .await?
                 .into_halves();
             Ok((UotReader::Tuic(reader), UotWriter::Tuic(writer)))
+        }
+        Protocol::Naive(option) => {
+            let stream = super::naive::dial_uot(
+                option,
+                target,
+                hops.get(1..).unwrap_or_default(),
+                timeout,
+                tls,
+            )
+            .await?;
+            let (reader, writer) = split_addressed_uot(stream);
+            Ok((UotReader::SsUot(reader), UotWriter::SsUot(writer)))
         }
         Protocol::Mieru(option) => {
             super::refuse_chain(hops.get(1..).unwrap_or_default(), "mieru")?;

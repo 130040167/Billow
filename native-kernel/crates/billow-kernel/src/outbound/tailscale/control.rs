@@ -194,12 +194,15 @@ pub(super) async fn register(
     // Stable per machine. This identifies the backend to control without
     // enabling remote log uploads or sharing the private identity.
     let backend = blake3::hash(&public(machine)).to_hex().to_string();
-    let host = json!({
+    let mut host = json!({
         "Hostname": option.hostname.as_deref().unwrap_or("billow"),
         "OS": std::env::consts::OS,
         "IPNVersion": concat!("Billow-", env!("CARGO_PKG_VERSION")),
         "App": "billow", "BackendLogID": backend, "NoLogsNoSupport": true,
     });
+    if !option.advertise_tags.is_empty() {
+        host["RequestTags"] = json!(option.advertise_tags);
+    }
     let node_key = format!("nodekey:{}", hex::encode(public(node)));
     let mut register = json!({
         "Version": VERSION, "NodeKey": node_key,

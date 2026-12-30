@@ -16,7 +16,7 @@ import {
 } from './customNodeForm'
 
 describe('customNodeForm', () => {
-  it('supports all 10 protocols including tailscale and normalizes common aliases', () => {
+  it('supports all 11 protocols including naive and tailscale and normalizes common aliases', () => {
     expect(CUSTOM_NODE_PROTOCOLS).toEqual([
       'socks5',
       'http',
@@ -27,16 +27,55 @@ describe('customNodeForm', () => {
       'hysteria2',
       'tuic',
       'anytls',
+      'naive',
       'tailscale',
     ])
     expect(normalizeFormProtocol('hy2')).toBe('hysteria2')
     expect(normalizeFormProtocol('https')).toBe('http')
     expect(normalizeFormProtocol('socks5h')).toBe('socks5')
     expect(normalizeFormProtocol('shadowsocks')).toBe('ss')
+    expect(normalizeFormProtocol('naiveproxy')).toBe('naive')
     expect(normalizeFormProtocol('Tailscale')).toBe('tailscale')
     expect(normalizeFormProtocol('wireguard')).toBeNull()
     expect(isServerlessProtocol('tailscale')).toBe(true)
     expect(isServerlessProtocol('socks5')).toBe(false)
+  })
+
+  it('round-trips naive YAML including protocol, UoT, concurrency, extra-headers, and preserved ECH/CA extras', () => {
+    const yaml = [
+      'name: Naive-QUIC',
+      'type: naive',
+      'server: proxy.example.com',
+      'port: 443',
+      'username: alice',
+      'password: secret',
+      'protocol: quic',
+      'sni: edge.example.com',
+      'udp: true',
+      'udp-over-tcp: true',
+      'udp-over-tcp-version: 2',
+      'insecure-concurrency: 2',
+      'extra-headers: "X-Test: 1"',
+      'idle-timeout: 300',
+    ].join('\n')
+    const parsed = parseCustomNodeYaml(yaml)
+    expect(parsed.form).not.toBeNull()
+    expect(parsed.form?.protocol).toBe('naive')
+    expect(parsed.form?.naive_protocol).toBe('quic')
+    expect(parsed.form?.udp).toBe(true)
+    expect(parsed.form?.udp_over_tcp).toBe(true)
+    expect(parsed.form?.udp_over_tcp_version).toBe(2)
+    expect(parsed.form?.insecure_concurrency).toBe(2)
+    expect(parsed.form?.extra_headers).toBe('X-Test: 1')
+    expect(parsed.extraLines).toEqual(['idle-timeout: 300'])
+    const out = serializeCustomNodeForm(parsed.form!, parsed.extraLines, parsed.extraNested)
+    expect(out).toContain('type: naive')
+    expect(out).toContain('protocol: quic')
+    expect(out).toContain('udp: true')
+    expect(out).toContain('udp-over-tcp: true')
+    expect(out).toContain('udp-over-tcp-version: 2')
+    expect(out).toContain('insecure-concurrency: 2')
+    expect(out).toContain('idle-timeout: 300')
   })
 
   it('round-trips VLESS Reality + WS/extra nested and top-level YAML keys without data loss', () => {

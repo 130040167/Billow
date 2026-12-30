@@ -145,14 +145,14 @@ describe('App.vue data-platform & platform-aware system bar sync', () => {
     await flushPromises()
 
     expect(document.documentElement.getAttribute('data-platform')).toBe('ios')
-    expect(themeMeta.getAttribute('content')).toBe('#f3f5f9')
-    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'theme', dark: false, background: '#f3f5f9' }))
+    expect(themeMeta.getAttribute('content')).toBe('#f5f5f7')
+    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'theme', dark: false, background: '#f5f5f7' }))
 
     await (wrapper.vm as unknown as { store: { setTheme: (t: 'dark') => Promise<void> } }).store.setTheme('dark')
     await flushPromises()
 
-    expect(themeMeta.getAttribute('content')).toBe('#0e1015')
-    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'theme', dark: true, background: '#0e1015' }))
+    expect(themeMeta.getAttribute('content')).toBe('#0b0b0d')
+    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'theme', dark: true, background: '#0b0b0d' }))
 
     wrapper.unmount()
   })
@@ -162,12 +162,12 @@ describe('App.vue data-platform & platform-aware system bar sync', () => {
     await flushPromises()
 
     expect(document.documentElement.getAttribute('data-platform')).toBe('android')
-    expect(themeMeta.getAttribute('content')).toBe('#f3f5f9')
+    expect(themeMeta.getAttribute('content')).toBe('#f5f5f7')
 
     await (wrapper.vm as unknown as { store: { setTheme: (t: 'dark') => Promise<void> } }).store.setTheme('dark')
     await flushPromises()
 
-    expect(themeMeta.getAttribute('content')).toBe('#0e1015')
+    expect(themeMeta.getAttribute('content')).toBe('#0b0b0d')
     wrapper.unmount()
   })
 })

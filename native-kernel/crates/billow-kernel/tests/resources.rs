@@ -2168,7 +2168,7 @@ fn periodic_refresh_recovers_from_empty_start_and_preserves_unchanged_generation
     wait_for(&|| cache.metadata().unwrap().modified().unwrap() > first_write);
     assert!(Arc::ptr_eq(&slot.snapshot(), &snapshot));
     let requests = server.take_conditional_requests();
-    assert!(requests.iter().any(|(agent, validator, status)| agent == "clash.meta/v1.19.35"
+    assert!(requests.iter().any(|(agent, validator, status)| agent == "clash.meta/v1.19.36"
         && validator.as_deref() == Some("\"rev1\"") && *status == 304), "{requests:?}");
     server.set_etag("payload: invalid", "\"invalid\"");
     wait_for(&|| server.take_conditional_requests().iter().any(|(_, validator, status)| {

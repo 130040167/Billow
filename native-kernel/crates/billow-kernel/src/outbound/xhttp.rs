@@ -177,11 +177,18 @@ impl Connection {
             HttpVersion::H2 => {
                 // The default 64 KiB window starves bulk downloads over a
                 // delayed carrier. Keep a connection-level cap even when
-                // several XHTTP streams receive concurrently.
+                // several XHTTP streams receive concurrently, or honour an
+                // explicit `max-receive-buffer-per-stream` value.
+                let stream_window = if settings.max_receive_buffer_per_stream > 0 {
+                    settings.max_receive_buffer_per_stream
+                } else {
+                    512 * 1024
+                };
+                let conn_window = stream_window.max(1024 * 1024);
                 let mut builder = h2::client::Builder::new();
                 builder
-                    .initial_window_size(512 * 1024)
-                    .initial_connection_window_size(1024 * 1024);
+                    .initial_window_size(stream_window)
+                    .initial_connection_window_size(conn_window);
                 let (sender, driver) =
                     h2_stream::open_with_keep_alive(stream, &builder, settings.keep_alive())
                         .await

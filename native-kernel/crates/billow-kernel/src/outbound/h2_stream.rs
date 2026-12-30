@@ -297,10 +297,23 @@ impl H2Tunnel {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let (tunnel, status, _) = Self::connect_with_headers(stream, head, protocol).await?;
+        Ok((tunnel, status))
+    }
+
+    pub(super) async fn connect_with_headers<S>(
+        stream: S,
+        head: http::Request<()>,
+        protocol: &'static str,
+    ) -> io::Result<(Self, http::StatusCode, http::HeaderMap)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let (sender, driver) = open(stream).await?;
         let (response, send) = request(&sender, head, false).await?;
         let response = response.await.map_err(io::Error::other)?;
         let status = response.status();
+        let headers = response.headers().clone();
         Ok((
             Self {
                 read: BodyReader::new(response.into_body(), protocol),
@@ -308,6 +321,7 @@ impl H2Tunnel {
                 _driver: driver,
             },
             status,
+            headers,
         ))
     }
 }

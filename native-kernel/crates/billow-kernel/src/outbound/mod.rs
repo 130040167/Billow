@@ -33,6 +33,7 @@ pub mod masque_ip;
 pub mod mekya;
 pub mod mieru;
 pub mod mkcp;
+pub mod naive;
 pub mod openvpn;
 pub mod shadowsocks;
 pub mod tailscale;
@@ -527,6 +528,10 @@ fn supports_stream_transport(proxy: &Proxy) -> bool {
             | Protocol::Shadowsocks(_)
             | Protocol::Snell(_)
             | Protocol::Anytls(_)
+            | Protocol::Naive(crate::proxies::NaiveOutbound {
+                protocol: crate::proxies::NaiveProtocol::Https | crate::proxies::NaiveProtocol::Http,
+                ..
+            })
             | Protocol::Vless(_)
             | Protocol::Vmess(crate::proxies::VmessOutbound {
                 network: crate::proxies::VmessNetwork::Http(_) | crate::proxies::VmessNetwork::H2(_),
@@ -550,6 +555,9 @@ async fn dial_over(
             .map_err(|error| handshake("ss", error))?,
         Protocol::Anytls(option) => {
             anytls::connect_stream(stream, option, target, peer_of(proxy), tls).await?
+        }
+        Protocol::Naive(option) => {
+            naive::connect_stream(stream, option, target, tls).await?
         }
         Protocol::Snell(option) => {
             snell::connect_stream(stream, peer_of(proxy), option, target).await?
@@ -617,6 +625,7 @@ fn dial_inner<'a>(
             refuse_chain(via, "anytls")?;
             anytls::dial(p, target, tls, timeout).await
         }),
+        Protocol::Naive(p) => Box::pin(naive::dial(p, target, via, timeout, tls)),
         Protocol::Vmess(p) => Box::pin(async move {
             if protocol.grpc().is_none() && !needs_transport_dial(protocol) {
                 refuse_chain(via, "vmess")?;

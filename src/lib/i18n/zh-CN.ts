@@ -212,7 +212,7 @@ export const ZH_CN = {
   'customNodes.dialer.fixedProxy': '经「{name}」中转',
   'customNodes.dialer.customNode': '经自建节点「{name}」中转',
   'customNodes.import.title': '导入自建节点',
-  'customNodes.import.placeholder': '粘贴节点分享链接（支持 vless / vmess / trojan / ss / hysteria2 / tuic / anytls / socks5 / http）、Base64 列表或单节点 YAML',
+  'customNodes.import.placeholder': '粘贴节点分享链接（支持 vless / vmess / trojan / ss / hysteria2 / tuic / anytls / naive / socks5 / http）、Base64 列表或单节点 YAML',
   'customNodes.import.previewReady': '已识别 {count} 个节点',
   'customNodes.import.previewErrors': '{count} 条未能识别',
   'customNodes.import.confirm': '导入节点',

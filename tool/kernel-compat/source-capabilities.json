@@ -5,9 +5,9 @@
   "engine": "mihomo",
   "upstream": {
     "repository": "MetaCubeX/mihomo",
-    "version": "v1.19.35",
-    "commit": "af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0",
-    "archiveSha256": "d30a404516000f336457e2e06af3b810b9296795e8ec5ff108da38fbb18b5715",
+    "version": "v1.19.36",
+    "commit": "d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0",
+    "archiveSha256": "b7a7576aae4317ede2e4fb1f211fe785aa79295a3fc4ea81f764a48b62201889",
     "treeSha256": "c288c680c71dfa21de1fd91f5889a381853cd2dccabfed678e2fe346f36dc6a3",
     "goDirective": "1.20",
     "androidBuildTags": [
@@ -18,8 +18,8 @@
       "the desktop manifest pins only release binaries; the source identity here comes from the Android manifest and the observed archive checksum",
       "static extraction reads declarations; it cannot prove runtime behaviour of a field, which is what the differential fixtures are for"
     ],
-    "desktopVersion": "v1.19.35",
-    "androidCommit": "af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0"
+    "desktopVersion": "v1.19.36",
+    "androidCommit": "d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0"
   },
   "configFields": [
     {

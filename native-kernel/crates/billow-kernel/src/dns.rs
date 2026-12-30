@@ -351,6 +351,7 @@ pub struct DnsConfig {
     pub fake_ip_range6: Option<IpNet>,
     pub fake_ip_filter: Vec<String>,
     pub fake_ip_filter_mode: FakeIpFilterMode,
+    pub fake_ip_disable_mapping: bool,
     pub(crate) fake_ip_rules: Vec<crate::config::Rule>,
     pub fake_ip_ttl: u32,
     pub default_nameserver: Vec<NameServer>,
@@ -385,11 +386,12 @@ impl Default for DnsConfig {
             fake_ip_range: Some("198.18.0.1/16".parse().expect("valid default fake-ip range")),
             fake_ip_range6: None,
             fake_ip_filter: vec![
-                "dns.msftnsci.com".to_string(),
-                "www.msftnsci.com".to_string(),
+                "dns.msftncsi.com".to_string(),
+                "www.msftncsi.com".to_string(),
                 "www.msftconnecttest.com".to_string(),
             ],
             fake_ip_filter_mode: FakeIpFilterMode::Blacklist,
+            fake_ip_disable_mapping: false,
             fake_ip_rules: Vec::new(),
             fake_ip_ttl: 1,
             default_nameserver: Vec::new(),
@@ -519,6 +521,9 @@ impl DnsConfig {
                             )))
                         }
                     };
+                }
+                "fake-ip-disable-mapping" => {
+                    cfg.fake_ip_disable_mapping = yaml_bool(item, &at)?;
                 }
                 "fake-ip-ttl" => {
                     let ttl = yaml_u64(item, &at)?;
@@ -2610,6 +2615,7 @@ struct Enhancer {
     filter_mode: FakeIpFilterMode,
     filter_rules: Arc<RuleSet>,
     ttl: u32,
+    fake_ip_disable_mapping: bool,
     mapping: LruCache<IpAddr, (String, Instant)>,
     mapping_expiry: Option<Instant>,
     mapping_generation: u64,
@@ -2739,6 +2745,7 @@ impl Enhancer {
 
     fn mapping_enabled(&self) -> bool {
         self.mode != EnhancedMode::Normal
+            && !(self.mode == EnhancedMode::FakeIp && self.fake_ip_disable_mapping)
     }
 
     fn pool_for(&self, ip: IpAddr) -> Option<&FakeIpPool> {
@@ -3123,6 +3130,7 @@ impl DnsService {
             filter_mode: config.fake_ip_filter_mode,
             filter_rules: domain_rules.clone(),
             ttl: config.fake_ip_ttl.max(FAKE_IP_MIN_TTL),
+            fake_ip_disable_mapping: config.fake_ip_disable_mapping,
             mapping: LruCache::sparse(NonZeroUsize::new(MAPPING_SIZE).unwrap()),
             mapping_expiry: None,
             mapping_generation: 0,

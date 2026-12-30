@@ -151,6 +151,23 @@ impl ClientTls {
         }
     }
 
+    /// Build a trust store containing ONLY the given certificates (replacing
+    /// the platform trust store, as Naive's `ca` option requires).
+    pub fn with_replaced_roots(certs: &[rustls_pki_types::CertificateDer<'static>]) -> ClientTls {
+        let mut store = RootCertStore::empty();
+        let _ = store.add_parsable_certificates(certs.to_vec());
+        let arc = Arc::new(store);
+        let cell = OnceLock::new();
+        let _ = cell.set(Arc::clone(&arc));
+        ClientTls {
+            roots: Arc::new(cell),
+            extra: arc.len(),
+            own: arc,
+            #[cfg(target_os = "ios")]
+            extra_der: certs.to_vec(),
+        }
+    }
+
     fn server_verifier(&self, provider: Arc<CryptoProvider>) -> io::Result<Arc<dyn ServerCertVerifier>> {
         #[cfg(target_os = "ios")]
         {

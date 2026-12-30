@@ -22,6 +22,9 @@ pub(crate) fn parse_uri(uri: &str) -> Result<Mapping, String> {
         "hysteria2" | "hy2" => parse_hysteria2(rest),
         "tuic" => parse_tuic(rest),
         "anytls" => parse_anytls(rest),
+        "naive" | "naive+https" => parse_naive(rest, "https"),
+        "naive+quic" => parse_naive(rest, "quic"),
+        "naive+http" => parse_naive(rest, "http"),
         "socks5" | "socks5h" | "socks" => parse_socks5(rest),
         "http" => parse_http(rest, false),
         "https" => parse_http(rest, true),
@@ -581,8 +584,68 @@ fn parse_hysteria(rest: &str) -> Result<Mapping, String> {
     Ok(map)
 }
 
+fn split_hysteria2_ports(rest: &str) -> (String, Option<String>) {
+    let (before_frag, frag) = match rest.split_once('#') {
+        Some((l, f)) => (l, Some(f)),
+        None => (rest, None),
+    };
+    let (authority_and_path, query) = match before_frag.split_once('?') {
+        Some((l, q)) => (l, Some(q)),
+        None => (before_frag, None),
+    };
+    let (authority, path) = match authority_and_path.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (authority_and_path, None),
+    };
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((u, hp)) => (Some(u), hp),
+        None => (None, authority),
+    };
+    // Only treat the last ':' as a port separator if it is outside IPv6 brackets.
+    let Some(colon) = hostport.rfind(':') else {
+        return (rest.to_string(), None);
+    };
+    if hostport.rfind(']').is_some_and(|bracket| colon < bracket) {
+        return (rest.to_string(), None);
+    }
+    let port_spec = &hostport[colon + 1..];
+    if !port_spec.contains(',') && !port_spec.contains('-') {
+        return (rest.to_string(), None);
+    }
+    let first_port = port_spec
+        .split([',', '-'])
+        .next()
+        .map(str::trim)
+        .filter(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
+    let Some(first_port) = first_port else {
+        return (rest.to_string(), None);
+    };
+    let mut rebuilt = String::new();
+    if let Some(u) = userinfo {
+        rebuilt.push_str(u);
+        rebuilt.push('@');
+    }
+    rebuilt.push_str(&hostport[..colon]);
+    rebuilt.push(':');
+    rebuilt.push_str(first_port);
+    if let Some(p) = path {
+        rebuilt.push('/');
+        rebuilt.push_str(p);
+    }
+    if let Some(q) = query {
+        rebuilt.push('?');
+        rebuilt.push_str(q);
+    }
+    if let Some(f) = frag {
+        rebuilt.push('#');
+        rebuilt.push_str(f);
+    }
+    (rebuilt, Some(port_spec.to_string()))
+}
+
 fn parse_hysteria2(rest: &str) -> Result<Mapping, String> {
-    let parts = split_standard_uri(rest, Some(443))?;
+    let (normalized_rest, inline_ports) = split_hysteria2_ports(rest);
+    let parts = split_standard_uri(&normalized_rest, Some(443))?;
     let password = parts
         .userinfo
         .map(|u| percent_decode(&u))
@@ -621,7 +684,7 @@ fn parse_hysteria2(rest: &str) -> Result<Mapping, String> {
             map.insert(Value::String("alpn".to_string()), Value::Sequence(list));
         }
     }
-    if let Some(mport) = query_get(&parts.query, &["mport", "ports"]) {
+    if let Some(mport) = query_get(&parts.query, &["mport", "ports"]).or(inline_ports.as_deref()) {
         set_str(&mut map, "ports", mport);
     }
     if let Some(hop) = query_get(&parts.query, &["hop-interval", "hop_interval"]) {
@@ -774,6 +837,60 @@ fn parse_anytls(rest: &str) -> Result<Mapping, String> {
     }
     if let Some(metadata) = query_get(&parts.query, &["client-metadata"]) {
         set_str(&mut map, "client-metadata", metadata);
+    }
+
+    Ok(map)
+}
+
+fn parse_naive(rest: &str, default_protocol: &str) -> Result<Mapping, String> {
+    let default_port = if default_protocol == "http" { Some(80) } else { Some(443) };
+    let parts = split_standard_uri(rest, default_port)?;
+    let name = default_node_name(parts.fragment, &parts.host, parts.port);
+
+    let protocol = query_get(&parts.query, &["protocol"])
+        .map(|p| p.to_ascii_lowercase())
+        .filter(|p| matches!(p.as_str(), "https" | "quic" | "http"))
+        .unwrap_or_else(|| default_protocol.to_string());
+
+    let mut map = Mapping::new();
+    set_str(&mut map, "name", &name);
+    set_str(&mut map, "type", "naive");
+    set_str(&mut map, "server", &parts.host);
+    set_u64(&mut map, "port", u64::from(parts.port));
+    set_str(&mut map, "protocol", &protocol);
+
+    if let Some(userinfo) = parts.userinfo {
+        let (user, pass) = split_user_pass(&userinfo);
+        if !user.is_empty() {
+            set_str(&mut map, "username", &user);
+        }
+        if !pass.is_empty() {
+            set_str(&mut map, "password", &pass);
+        }
+    }
+    if let Some(sni) = query_get(&parts.query, &["sni", "servername"]) {
+        set_str(&mut map, "sni", sni);
+    }
+    if query_bool(&parts.query, &["udp"]) == Some(true) {
+        set_bool(&mut map, "udp", true);
+    }
+    if query_bool(&parts.query, &["udp-over-tcp", "uot"]) == Some(true) {
+        set_bool(&mut map, "udp-over-tcp", true);
+        if let Some(ver) = query_get(&parts.query, &["udp-over-tcp-version", "uot-version"])
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v == 1 || v == 2)
+        {
+            set_u64(&mut map, "udp-over-tcp-version", ver);
+        }
+    }
+    if let Some(concurrency) = query_get(&parts.query, &["insecure-concurrency", "concurrency"])
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+    {
+        set_u64(&mut map, "insecure-concurrency", concurrency);
+    }
+    if let Some(extra) = query_get(&parts.query, &["extra-headers"]) {
+        set_str(&mut map, "extra-headers", extra);
     }
 
     Ok(map)
@@ -1105,6 +1222,7 @@ pub(crate) fn serialize_node_to_uri(map: &Mapping) -> Result<String, String> {
         "hysteria2" | "hy2" => serialize_hysteria2(map),
         "tuic" => serialize_tuic(map),
         "anytls" => serialize_anytls(map),
+        "naive" => serialize_naive(map),
         "socks5" | "socks5h" | "socks" => serialize_socks5(map),
         "http" => serialize_http(map, false),
         "https" => serialize_http(map, true),
@@ -2569,6 +2687,74 @@ fn serialize_anytls(map: &Mapping) -> Result<String, String> {
     ))
 }
 
+fn serialize_naive(map: &Mapping) -> Result<String, String> {
+    reject_unknown_keys(
+        map,
+        &[
+            "name",
+            "type",
+            "server",
+            "port",
+            "username",
+            "password",
+            "protocol",
+            "sni",
+            "udp",
+            "udp-over-tcp",
+            "udp-over-tcp-version",
+            "insecure-concurrency",
+            "extra-headers",
+        ],
+        None,
+    )?;
+    let server = req_server(map)?;
+    let port = req_port(map)?;
+    let name = opt_trimmed_str(map, "name")?;
+    let username = opt_raw_str(map, "username")?;
+    let password = opt_raw_str(map, "password")?;
+    let userinfo = encode_user_pass(username, password);
+    let protocol = opt_trimmed_str(map, "protocol")?
+        .unwrap_or("https")
+        .to_ascii_lowercase();
+    let scheme = match protocol.as_str() {
+        "https" => "naive+https",
+        "quic" => "naive+quic",
+        "http" => "naive+http",
+        other => return Err(format!("Naive 不支持的 protocol：{other}")),
+    };
+
+    let mut query = QueryBuilder::new();
+    if let Some(sni) = opt_trimmed_str(map, "sni")? {
+        query.push("sni", sni);
+    }
+    if opt_bool(map, "udp")? == Some(true) {
+        query.push("udp", "1");
+    }
+    if opt_bool(map, "udp-over-tcp")? == Some(true) {
+        query.push("udp-over-tcp", "1");
+        if let Some(ver) = opt_u64(map, "udp-over-tcp-version")? {
+            query.push("udp-over-tcp-version", ver.to_string());
+        }
+    }
+    if let Some(concurrency) = opt_u64(map, "insecure-concurrency")? {
+        if concurrency > 0 {
+            query.push("insecure-concurrency", concurrency.to_string());
+        }
+    }
+    if let Some(extra) = opt_raw_str(map, "extra-headers")? {
+        query.push("extra-headers", extra);
+    }
+
+    Ok(format_standard_uri(
+        scheme,
+        userinfo.as_deref(),
+        server,
+        port,
+        &query,
+        name,
+    ))
+}
+
 fn serialize_socks5(map: &Mapping) -> Result<String, String> {
     reject_unknown_keys(
         map,
@@ -2805,5 +2991,57 @@ mod serialize_tests {
         let uri = serialize_node_to_uri(&node).expect("socks5 serializes");
         let reparsed = parse_uri(&uri).expect("socks5 reparses");
         assert_eq!(reparsed, node);
+    }
+
+    #[test]
+    fn parses_and_roundtrips_naive_uris() {
+        let uri = "naive+quic://alice:s%3Aecret@proxy.example.com:443?sni=edge.example.com&udp=1&udp-over-tcp=1&udp-over-tcp-version=2&insecure-concurrency=2#Naive%20HK";
+        let parsed = parse_uri(uri).expect("naive+quic parses");
+        assert_eq!(parsed.get("type").and_then(Value::as_str), Some("naive"));
+        assert_eq!(parsed.get("protocol").and_then(Value::as_str), Some("quic"));
+        assert_eq!(parsed.get("username").and_then(Value::as_str), Some("alice"));
+        assert_eq!(parsed.get("password").and_then(Value::as_str), Some("s:ecret"));
+        assert_eq!(parsed.get("sni").and_then(Value::as_str), Some("edge.example.com"));
+        assert_eq!(parsed.get("udp").and_then(Value::as_bool), Some(true));
+        assert_eq!(parsed.get("udp-over-tcp").and_then(Value::as_bool), Some(true));
+        assert_eq!(parsed.get("udp-over-tcp-version").and_then(Value::as_u64), Some(2));
+        assert_eq!(parsed.get("insecure-concurrency").and_then(Value::as_u64), Some(2));
+
+        let exported = serialize_node_to_uri(&parsed).expect("naive serializes");
+        assert!(exported.starts_with("naive+quic://"));
+        assert_eq!(parse_uri(&exported).expect("naive reparses"), parsed);
+    }
+
+    #[test]
+    fn handles_mihomo_v1_19_35_36_converter_fixes() {
+        // #3610: IPv6 Hysteria2 link with inline port hopping list
+        let hy2_v6 = parse_uri("hy2://pw%3A1@[2001:db8::1]:443,5000-6000?sni=hy2.example#Hy2%20v6")
+            .expect("ipv6 hy2 with port hopping parses");
+        assert_eq!(hy2_v6.get("server").and_then(Value::as_str), Some("2001:db8::1"));
+        assert_eq!(hy2_v6.get("port").and_then(Value::as_u64), Some(443));
+        assert_eq!(hy2_v6.get("ports").and_then(Value::as_str), Some("443,5000-6000"));
+        assert_eq!(hy2_v6.get("password").and_then(Value::as_str), Some("pw:1"));
+
+        // #3649: Legacy SS link with padded/unpadded standard/url base64
+        let plain = "aes-256-gcm:~~~~@192.0.2.1:8888";
+        for encoded in [
+            base64::engine::general_purpose::STANDARD.encode(plain),
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(plain),
+            base64::engine::general_purpose::URL_SAFE.encode(plain),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(plain),
+        ] {
+            let ss = parse_uri(&format!("ss://{encoded}#ss-legacy")).expect("legacy ss parses");
+            assert_eq!(ss.get("server").and_then(Value::as_str), Some("192.0.2.1"));
+            assert_eq!(ss.get("port").and_then(Value::as_u64), Some(8888));
+            assert_eq!(ss.get("cipher").and_then(Value::as_str), Some("aes-256-gcm"));
+            assert_eq!(ss.get("password").and_then(Value::as_str), Some("~~~~"));
+        }
+
+        // #3674: Trojan WS share link keeps host parameter in ws-opts.headers.Host
+        let trojan = parse_uri("trojan://secret@192.0.2.1:443?security=tls&sni=front.example.com&type=ws&host=cdn.example.com&path=%2Fws#trojan-ws")
+            .expect("trojan ws parses");
+        let ws_opts = trojan.get("ws-opts").and_then(Value::as_mapping).expect("ws-opts present");
+        let headers = ws_opts.get("headers").and_then(Value::as_mapping).expect("headers present");
+        assert_eq!(headers.get("Host").and_then(Value::as_str), Some("cdn.example.com"));
     }
 }

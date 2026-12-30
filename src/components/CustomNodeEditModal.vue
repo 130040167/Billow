@@ -10,6 +10,7 @@ import {
   hasTailscaleAdvancedValues,
   isServerlessProtocol,
   isSupportedFormProtocol,
+  NAIVE_PROTOCOLS,
   normalizeFormProtocol,
   parseCustomNodeYaml,
   PROTOCOL_OPTIONS,
@@ -19,6 +20,7 @@ import {
   TRANSPORT_NETWORKS,
   TUIC_CONGESTION_CONTROLLERS,
   TUIC_UDP_RELAY_MODES,
+  UOT_VERSIONS,
   uniqueCustomNodeName,
   validateCustomNodeForm,
   validateTailscaleFormFields,
@@ -111,6 +113,7 @@ const tsFieldErrors = computed(() =>
 const tsAdvancedWrap = computed(() => isTailscale.value && mode.value === 'simple')
 const tsAdvancedSet = computed(() => {
   const items: string[] = []
+  if (form.value.advertise_tags.trim()) items.push('advertise-tags')
   if (form.value.control_url.trim()) items.push('control-url')
   if (form.value.state_dir.trim()) items.push('state-dir')
   if (form.value.ephemeral) items.push('ephemeral')
@@ -158,20 +161,23 @@ const availableExitPeers = computed<readonly TailscaleExitNodeOption[]>(() => {
       online: peer.online,
     }))
 })
-const supportsAuthUserPass = computed(() => proto.value === 'socks5' || proto.value === 'http')
+const supportsAuthUserPass = computed(() => proto.value === 'socks5' || proto.value === 'http' || proto.value === 'naive')
 const supportsPassword = computed(() =>
-  ['socks5', 'http', 'ss', 'trojan', 'hysteria2', 'tuic', 'anytls'].includes(proto.value),
+  ['socks5', 'http', 'ss', 'trojan', 'hysteria2', 'tuic', 'anytls', 'naive'].includes(proto.value),
 )
 const supportsUuid = computed(() => ['vmess', 'vless', 'tuic'].includes(proto.value))
 const supportsCipher = computed(() => proto.value === 'ss' || proto.value === 'vmess')
 const supportsTlsToggle = computed(() => ['socks5', 'http', 'vmess', 'vless'].includes(proto.value))
 const tlsAlwaysOn = computed(() => ['trojan', 'hysteria2', 'tuic', 'anytls'].includes(proto.value))
-const supportsSni = computed(() => ['trojan', 'vmess', 'vless', 'hysteria2', 'tuic', 'anytls'].includes(proto.value))
+const supportsSni = computed(() => ['trojan', 'vmess', 'vless', 'hysteria2', 'tuic', 'anytls', 'naive'].includes(proto.value))
 const supportsFingerprint = computed(() => ['trojan', 'vmess', 'vless', 'anytls'].includes(proto.value))
 const supportsAlpn = computed(() => ['trojan', 'vless', 'hysteria2', 'tuic', 'anytls'].includes(proto.value))
 const supportsTransport = computed(() => ['trojan', 'vmess', 'vless'].includes(proto.value))
-const supportsUdp = computed(() => ['socks5', 'ss', 'trojan', 'vmess', 'vless', 'anytls', 'tailscale'].includes(proto.value))
-const showTlsFields = computed(() => tlsAlwaysOn.value || form.value.tls)
+const supportsUdp = computed(() => ['socks5', 'ss', 'trojan', 'vmess', 'vless', 'anytls', 'naive', 'tailscale'].includes(proto.value))
+const showTlsFields = computed(() => tlsAlwaysOn.value || (proto.value === 'naive' ? form.value.naive_protocol !== 'http' : form.value.tls))
+const supportsSkipCertVerify = computed(() => showTlsFields.value && proto.value !== 'naive')
+const naiveProtocolOptions: SelectOption[] = NAIVE_PROTOCOLS.map((p) => ({ value: p, label: p.toUpperCase() }))
+const uotVersionOptions: SelectOption[] = UOT_VERSIONS.map((v) => ({ value: v, label: `v${v}` }))
 
 const cipherOptions = computed<SelectOption[]>(() => {
   const list = proto.value === 'vmess' ? VMESS_CIPHERS : SS_CIPHERS
@@ -1140,12 +1146,51 @@ async function submit() {
               </div>
             </div>
 
+            <!-- Naive options -->
+            <div v-if="proto === 'naive'" class="custom-form-grid">
+              <div class="field">
+                <span>{{ tr('传输方式') }} (protocol)</span>
+                <SelectField
+                  :model-value="form.naive_protocol"
+                  :options="naiveProtocolOptions"
+                  :sheet="compact"
+                  :label="tr('传输方式')"
+                  class="field-select"
+                  data-testid="custom-node-naive-protocol"
+                  @update:model-value="(val) => { form.naive_protocol = String(val) }"
+                />
+              </div>
+              <label class="field">
+                <span>{{ tr('并发隧道数') }} (insecure-concurrency)</span>
+                <input
+                  v-model.number="form.insecure_concurrency"
+                  type="number"
+                  min="0"
+                  max="16"
+                  placeholder="0"
+                  data-testid="custom-node-naive-concurrency"
+                />
+              </label>
+              <div v-if="form.udp_over_tcp" class="field">
+                <span>UoT 版本</span>
+                <SelectField
+                  :model-value="form.udp_over_tcp_version"
+                  :options="uotVersionOptions"
+                  :sheet="compact"
+                  label="UoT"
+                  class="field-select"
+                  data-testid="custom-node-naive-uot-version"
+                  @update:model-value="(val) => { form.udp_over_tcp_version = Number(val) === 2 ? 2 : 1 }"
+                />
+              </div>
+            </div>
+
             <div v-if="!isTailscale" class="custom-inline-toggles">
               <div v-if="supportsTlsToggle" class="custom-inline-toggle" :title="tr('服务端启用 TLS/HTTPS 时开启')">
                 <span class="custom-inline-toggle-label">{{ t('customNodes.edit.tls') }}</span>
                 <Toggle v-model="form.tls" :label="t('customNodes.edit.tls')" data-testid="custom-node-tls" />
               </div>
-              <div v-if="showTlsFields" class="custom-inline-toggle" :title="tr('仅自签证书时开启')">
+              <div v-if="supportsSkipCertVerify" class="custom-inline-toggle" :title="tr('仅自签证书时开启')">
                 <span class="custom-inline-toggle-label">{{ t('customNodes.edit.skipCert') }}</span>
                 <Toggle
                   v-model="form.skip_cert_verify"
@@ -1156,6 +1201,14 @@ async function submit() {
               <div v-if="supportsUdp" class="custom-inline-toggle" :title="tr('允许 DNS 与 QUIC/UDP 流量经此节点转发')">
                 <span class="custom-inline-toggle-label">{{ t('customNodes.edit.udp') }}</span>
                 <Toggle v-model="form.udp" :label="t('customNodes.edit.udp')" data-testid="custom-node-udp" />
+              </div>
+              <div v-if="proto === 'naive'" class="custom-inline-toggle" :title="tr('通过 CONNECT 流转发 UDP，服务端需支持 UoT')">
+                <span class="custom-inline-toggle-label">UDP over TCP (UoT)</span>
+                <Toggle
+                  v-model="form.udp_over_tcp"
+                  label="UDP over TCP (UoT)"
+                  data-testid="custom-node-naive-uot"
+                />
               </div>
             </div>
 
@@ -1213,6 +1266,17 @@ async function submit() {
         </summary>
 
         <div v-if="tsAdvancedWrap" class="custom-form-card stack-sm custom-ts-advanced-body">
+          <label class="field">
+            <span>{{ tr('申请的 ACL 标签 (advertise-tags)') }}</span>
+            <input
+              v-model="form.advertise_tags"
+              type="text"
+              class="mono"
+              spellcheck="false"
+              placeholder="tag:mihomo"
+              data-testid="custom-node-ts-advertise-tags"
+            />
+          </label>
           <div class="custom-form-grid">
             <label class="field">
               <span>{{ tr('自定义控制服务器 (control-url)') }}</span>

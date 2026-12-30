@@ -214,7 +214,7 @@ export const EN: Partial<Record<MessageKey, string>> = {
   'customNodes.dialer.fixedProxy': 'Relay via “{name}”',
   'customNodes.dialer.customNode': 'Relay via custom node “{name}”',
   'customNodes.import.title': 'Import custom nodes',
-  'customNodes.import.placeholder': 'Paste share links (vless / vmess / trojan / ss / hysteria2 / tuic / anytls / socks5 / http), Base64 lists, or a node YAML snippet',
+  'customNodes.import.placeholder': 'Paste share links (vless / vmess / trojan / ss / hysteria2 / tuic / anytls / naive / socks5 / http), Base64 lists, or a node YAML snippet',
   'customNodes.import.previewReady': 'Recognized {count} nodes',
   'customNodes.import.previewErrors': 'Could not parse {count}',
   'customNodes.import.confirm': 'Import nodes',

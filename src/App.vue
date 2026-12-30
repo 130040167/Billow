@@ -1420,20 +1420,6 @@ defineExpose({ store })
         </span>
         <span class="tab-label">{{ item.label }}</span>
       </button>
-      <button
-        v-if="!isAndroid && !isIosUi"
-        type="button"
-        class="tab tab-palette"
-        :aria-label="tr('搜索与命令')"
-        :title="tr('搜索与命令 ({0})', { 0: paletteKey })"
-        data-testid="open-palette"
-        @click="paletteOpen = true"
-      >
-        <span class="tab-icon-wrap">
-          <Icon name="search" :size="20" :stroke="1.9" />
-        </span>
-        <span class="tab-label">{{ tr('命令') }}</span>
-      </button>
     </nav>
 
     <CommandPalette

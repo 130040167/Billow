@@ -239,8 +239,8 @@ private final class BillowIOSWebShell: NSObject, WKScriptMessageHandler, UIGestu
         view.overrideUserInterfaceStyle = style
         view.window?.overrideUserInterfaceStyle = style
         // Defaults mirror --bg in src/styles/tokens.css for every platform.
-        let fill = backgroundColor ?? (dark ? UIColor(red: 14.0 / 255.0, green: 16.0 / 255.0, blue: 21.0 / 255.0, alpha: 1)
-                                            : UIColor(red: 243.0 / 255.0, green: 245.0 / 255.0, blue: 249.0 / 255.0, alpha: 1))
+        let fill = backgroundColor ?? (dark ? UIColor(red: 11.0 / 255.0, green: 11.0 / 255.0, blue: 13.0 / 255.0, alpha: 1)
+                                            : UIColor(red: 245.0 / 255.0, green: 245.0 / 255.0, blue: 247.0 / 255.0, alpha: 1))
         view.scrollView.backgroundColor = fill
         view.superview?.backgroundColor = fill
         view.window?.backgroundColor = fill

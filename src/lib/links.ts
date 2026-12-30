@@ -14,7 +14,7 @@ export async function openExternal(url: string): Promise<void> {
   window.open(url, '_blank', 'noopener,noreferrer')
 }
 
-export const NODE_SCHEME_RE = /^(vless|vmess|trojan|ss|hysteria|hysteria2|hy2|tuic|anytls|socks5|socks5h|socks):\/\//i
+export const NODE_SCHEME_RE = /^(vless|vmess|trojan|ss|hysteria|hysteria2|hy2|tuic|anytls|naive(?:\+(?:https|quic|http))?|socks5|socks5h|socks):\/\//i
 export const HTTP_PROXY_CRED_RE = /^https?:\/\/[^/\s@]+@[^/\s]+$/i
 
 /**

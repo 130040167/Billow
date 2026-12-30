@@ -565,7 +565,7 @@ downloaded caches from the last successful start in place. New downloads
 are committed after the rules compile and the required listeners bind.
 
 `global-ua` sets the User-Agent for subscription, GEO and external UI downloads.
-The default is `clash.meta/v1.19.35`, and a provider's `header.User-Agent` can
+The default is `clash.meta/v1.19.36`, and a provider's `header.User-Agent` can
 override it. HTTP rule and node providers use `etag-support` by default.
 Manual and scheduled updates send an accepted ETag for the matching URL and
 request headers, including after a restart. A valid `304` keeps the active

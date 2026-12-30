@@ -23,6 +23,7 @@ export const CUSTOM_NODE_PROTOCOLS = [
   'hysteria2',
   'tuic',
   'anytls',
+  'naive',
   'tailscale',
 ] as const
 
@@ -40,8 +41,13 @@ export const PROTOCOL_OPTIONS: readonly { value: CustomNodeProtocol; label: stri
   { value: 'hysteria2', label: 'Hysteria2' },
   { value: 'tuic', label: 'TUIC' },
   { value: 'anytls', label: 'AnyTLS' },
+  { value: 'naive', label: 'Naive' },
   { value: 'tailscale', label: 'Tailscale' },
 ]
+
+export const NAIVE_PROTOCOLS = ['https', 'quic', 'http'] as const
+export type NaiveSubProtocol = (typeof NAIVE_PROTOCOLS)[number]
+export const UOT_VERSIONS = [1, 2] as const
 
 export const SS_CIPHERS = [
   'aes-256-gcm',
@@ -113,10 +119,17 @@ export interface CustomNodeForm {
   // TUIC
   congestion_controller: string
   udp_relay_mode: string
+  // Naive
+  naive_protocol: string
+  udp_over_tcp: boolean
+  udp_over_tcp_version: number
+  insecure_concurrency: number
+  extra_headers: string
   // Tailscale
   hostname: string
   auth_mode: TailscaleAuthMode
   auth_key: string
+  advertise_tags: string
   control_url: string
   accept_routes: boolean
   exit_node: string
@@ -204,6 +217,9 @@ export function normalizeFormProtocol(raw: string): CustomNodeProtocol | null {
       return 'tuic'
     case 'anytls':
       return 'anytls'
+    case 'naive':
+    case 'naiveproxy':
+      return 'naive'
     case 'tailscale':
       return 'tailscale'
     default:
@@ -283,16 +299,22 @@ export function defaultCustomNodeForm(
     down: '',
     congestion_controller: 'bbr',
     udp_relay_mode: 'native',
+    naive_protocol: 'https',
+    udp_over_tcp: false,
+    udp_over_tcp_version: 1,
+    insecure_concurrency: 0,
+    extra_headers: '',
     hostname: '',
     auth_mode: defaultTailscaleAuthMode(options.engine),
     auth_key: '',
+    advertise_tags: '',
     control_url: '',
     accept_routes: false,
     exit_node: '',
     exit_node_allow_lan_access: false,
     ephemeral: false,
     state_dir: '',
-    udp: true,
+    udp: protocol !== 'naive',
   }
 }
 
@@ -332,8 +354,13 @@ const MAPPED_KEYS_BY_PROTOCOL: Record<CustomNodeProtocol, ReadonlySet<string>> =
     'name', 'type', 'server', 'port', 'password', 'sni', 'servername',
     'skip-cert-verify', 'client-fingerprint', 'alpn', 'udp', 'dialer-proxy',
   ]),
+  naive: new Set([
+    'name', 'type', 'server', 'port', 'username', 'password', 'protocol', 'sni',
+    'udp', 'udp-over-tcp', 'udp-over-tcp-version', 'insecure-concurrency',
+    'extra-headers', 'dialer-proxy',
+  ]),
   tailscale: new Set([
-    'name', 'type', 'hostname', 'auth-key', 'auth_key', 'control-url',
+    'name', 'type', 'hostname', 'auth-key', 'auth_key', 'advertise-tags', 'control-url',
     'state-dir', 'ephemeral', 'udp', 'accept-routes', 'exit-node',
     'exit-node-allow-lan-access', 'dialer-proxy',
   ]),
@@ -675,6 +702,10 @@ export function parseCustomNodeYaml(
     form.hostname = scalar('hostname')
     form.auth_key = scalar('auth-key') || scalar('auth_key')
     form.auth_mode = form.auth_key.trim() ? 'key' : 'browser'
+    const advertiseTagsEntry = byKey.get('advertise-tags')
+    if (advertiseTagsEntry) {
+      form.advertise_tags = parseListValue(advertiseTagsEntry).join(', ')
+    }
     form.control_url = scalar('control-url')
     form.state_dir = scalar('state-dir')
     form.ephemeral = parseBoolScalar(byKey.get('ephemeral')?.rawValue, false)
@@ -742,7 +773,20 @@ export function parseCustomNodeYaml(
   form.down = scalar('down')
   form.congestion_controller = scalar('congestion-controller') || form.congestion_controller
   form.udp_relay_mode = scalar('udp-relay-mode') || form.udp_relay_mode
-  form.udp = parseBoolScalar(byKey.get('udp')?.rawValue, true)
+  if (protocol === 'naive') {
+    const rawNaiveProto = scalar('protocol').toLowerCase()
+    form.naive_protocol = rawNaiveProto === 'quic' || rawNaiveProto === 'http' ? rawNaiveProto : 'https'
+    form.udp = parseBoolScalar(byKey.get('udp')?.rawValue, false)
+    form.udp_over_tcp = parseBoolScalar(byKey.get('udp-over-tcp')?.rawValue, false)
+    const uotVer = Number.parseInt(scalar('udp-over-tcp-version'), 10)
+    form.udp_over_tcp_version = uotVer === 2 ? 2 : 1
+    const concurrency = Number.parseInt(scalar('insecure-concurrency'), 10)
+    form.insecure_concurrency = Number.isInteger(concurrency) && concurrency > 0 ? concurrency : 0
+    form.extra_headers = scalar('extra-headers')
+    form.tls = form.naive_protocol !== 'http'
+  } else {
+    form.udp = parseBoolScalar(byKey.get('udp')?.rawValue, true)
+  }
 
   // Parse nested `ws-opts` while preserving unmapped sub-keys & headers.
   const wsEntry = byKey.get('ws-opts')
@@ -975,11 +1019,42 @@ export function serializeCustomNodeForm(
       out.push(`udp: ${form.udp ? 'true' : 'false'}`)
       break
     }
+    case 'naive': {
+      const username = form.username.trim()
+      if (username) out.push(`username: ${quoteYamlScalar(username)}`)
+      if (form.password) out.push(`password: ${quoteYamlScalar(form.password)}`)
+      const subProto = form.naive_protocol.trim().toLowerCase()
+      if (subProto && subProto !== 'https') {
+        out.push(`protocol: ${quoteYamlScalar(subProto)}`)
+      } else {
+        out.push('protocol: https')
+      }
+      if (form.sni.trim()) out.push(`sni: ${quoteYamlScalar(form.sni.trim())}`)
+      if (form.udp) out.push('udp: true')
+      if (form.udp_over_tcp) {
+        out.push('udp-over-tcp: true')
+        if (form.udp_over_tcp_version === 2) {
+          out.push('udp-over-tcp-version: 2')
+        }
+      }
+      const concurrency = Number(form.insecure_concurrency)
+      if (Number.isInteger(concurrency) && concurrency > 0) {
+        out.push(`insecure-concurrency: ${concurrency}`)
+      }
+      if (form.extra_headers.trim()) {
+        out.push(`extra-headers: ${quoteYamlScalar(form.extra_headers.trim())}`)
+      }
+      break
+    }
     case 'tailscale': {
       const hostname = form.hostname.trim()
       if (hostname) out.push(`hostname: ${quoteYamlScalar(hostname)}`)
       const authKey = form.auth_mode === 'key' ? form.auth_key.trim() : ''
       if (authKey) out.push(`auth-key: ${quoteYamlScalar(authKey)}`)
+      const tags = splitAlpn(form.advertise_tags)
+      if (tags.length > 0) {
+        out.push(`advertise-tags: [${tags.map(quoteYamlScalar).join(', ')}]`)
+      }
       const controlUrl = form.control_url.trim()
       if (controlUrl) out.push(`control-url: ${quoteYamlScalar(controlUrl)}`)
       const stateDir = form.state_dir.trim()
@@ -1116,7 +1191,7 @@ export function parseTailscaleNodeMeta(rawYaml: string, fallbackName = ''): Tail
 
 /** True when any progressively-disclosed Tailscale option differs from its default. */
 export function hasTailscaleAdvancedValues(form: CustomNodeForm): boolean {
-  return Boolean(form.control_url.trim() || form.state_dir.trim() || form.ephemeral)
+  return Boolean(form.control_url.trim() || form.state_dir.trim() || form.ephemeral || form.advertise_tags.trim())
 }
 
 /**

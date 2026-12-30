@@ -98,8 +98,8 @@ describe('palette metadata single source of truth', () => {
       }
     }
 
-    // Default sapphire gradient stays within a crisp cobalt-sky blue family.
-    expect(PALETTE_META.sapphire.light.grad).toEqual(['#3b82f6', '#2563eb'])
+    // Default sapphire gradient stays within Apple's crisp system blue family.
+    expect(PALETTE_META.sapphire.light.grad).toEqual(['#2997ff', '#0071e3'])
     expect(getPaletteMeta('indigo')).toBe(PALETTE_META.indigo)
     expect(getPaletteMeta('unknown')).toBe(PALETTE_META.sapphire)
     expect(getPaletteMeta(null)).toBe(PALETTE_META.sapphire)
@@ -282,11 +282,11 @@ describe('palette metadata single source of truth', () => {
     const dark = extractBlockTokens(tokensCss, ":root[data-theme='dark']")
     const darkMedia = extractBlockTokens(tokensCss, ":root:not([data-theme='light'])")
     expect(darkMedia['--text-3']).toBe(dark['--text-3'])
-    // Fills inside groups.
-    expect(light['--surface-2']).toBe('#f1f4f9')
-    expect(light['--sunken']).toBe('#e4e9f2')
-    expect(dark['--surface-2']).toBe('#222734')
-    expect(dark['--sunken']).toBe('#2b3140')
+    // Fills inside groups (Apple systemGray6 / systemGray5 light & dark).
+    expect(light['--surface-2']).toBe('#f2f2f7')
+    expect(light['--sunken']).toBe('#e5e5ea')
+    expect(dark['--surface-2']).toBe('#2c2c2e')
+    expect(dark['--sunken']).toBe('#3a3a3c')
 
     // Tinted fills under secondary text.
     for (const bg of ['#ffffff', '#edf3fa', '#eceef8']) {
@@ -350,7 +350,7 @@ describe('palette metadata single source of truth', () => {
       }
     }
 
-    for (const bg of ['#0e1015', '#191d26', '#222734']) {
+    for (const bg of ['#0b0b0d', '#1c1c1e', '#2c2c2e']) {
       expect(contrastRatio(dark['--text-3']!, bg), `dark text-3 on ${bg}`).toBeGreaterThanOrEqual(4.5)
       expect(contrastRatio(dark['--text-2']!, bg), `dark text-2 on ${bg}`).toBeGreaterThanOrEqual(7)
     }
@@ -411,9 +411,9 @@ describe('palette metadata single source of truth', () => {
 
   it('shares one canvas on every platform, down to the web theme color and the iOS default fill', () => {
     const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8')
-    // Unified crisp alabaster light and obsidian slate dark neutral palette.
-    expect(NEUTRAL_LIGHT).toEqual({ bg: '#f3f5f9', chrome: '#e7ecf3', surface: '#ffffff', text: '#141821' })
-    expect(NEUTRAL_DARK).toEqual({ bg: '#0e1015', chrome: '#13161d', surface: '#191d26', text: '#f3f5fa' })
+    // Unified Apple Porcelain light and Apple Graphite dark neutral palette.
+    expect(NEUTRAL_LIGHT).toEqual({ bg: '#f5f5f7', chrome: '#e9e9ee', surface: '#ffffff', text: '#1d1d1f' })
+    expect(NEUTRAL_DARK).toEqual({ bg: '#0b0b0d', chrome: '#141416', surface: '#1c1c1e', text: '#f5f5f7' })
 
     for (const platform of [...UI_PLATFORMS, 'unknown', null]) {
       expect(getPlatformSurfaceBg(platform, false), `${platform} light`).toBe(NEUTRAL_LIGHT.bg)

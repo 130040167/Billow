@@ -19,7 +19,9 @@ use aes_gcm::{
 use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::snell::{increment, read_reply, request_header, snell_key, PendingReply};
+use super::snell::{
+    increment, read_reply, request_header, request_header_with_client_id, snell_key, PendingReply,
+};
 use super::snell_v6_profile::Profile;
 use super::{connect_tcp, handshake, BoxStream, DialError, DialSetup, Dialed, SocksAddr, Target};
 use crate::{keys::Secret, proxies::SnellOutbound};
@@ -597,7 +599,12 @@ pub(super) async fn dial(
     let pool = config.pool.as_ref().map(|pool| {
         (pool.clone(), pool.generation.load(std::sync::atomic::Ordering::Acquire))
     });
-    let mut header = request_header(6, target);
+    let client_id = option
+        .userkey
+        .as_ref()
+        .map(|key| key.expose().as_bytes())
+        .unwrap_or(&[]);
+    let mut header = request_header_with_client_id(6, target, client_id);
     if config.pool.is_some() {
         header[1] = 5;
     }
@@ -644,7 +651,12 @@ pub(super) async fn connect_stream(
     target: &Target,
 ) -> Result<BoxStream, DialError> {
     let mut stream = RecordStream::new(tcp, server, option.psk.clone(), config);
-    send_header(&mut stream, &request_header(6, target))
+    let client_id = option
+        .userkey
+        .as_ref()
+        .map(|key| key.expose().as_bytes())
+        .unwrap_or(&[]);
+    send_header(&mut stream, &request_header_with_client_id(6, target, client_id))
         .await
         .map_err(|error| handshake("Snell v6", error))?;
     // A chained connection belongs to the currently selected hops. Keep only
@@ -662,7 +674,12 @@ pub struct SnellUdp(Box<RecordStream>);
 impl SnellUdp {
     pub async fn connect(option: &SnellOutbound) -> Result<Self, DialError> {
         let config = option.v6.as_ref().expect("Snell UDP is enabled for v6");
-        Self::associate(open(option, config).await?).await
+        let client_id = option
+            .userkey
+            .as_ref()
+            .map(|key| key.expose().as_bytes())
+            .unwrap_or(&[]);
+        Self::associate(open(option, config).await?, client_id).await
     }
 
     pub(crate) async fn connect_via(
@@ -677,18 +694,30 @@ impl SnellUdp {
         let config = option.v6.as_ref().expect("Snell UDP is enabled for v6");
         let target = super::server_target(via[0]);
         let stream = super::connect_via_hops(&via[1..], &target, timeout, tls).await?;
-        Self::associate(RecordStream::new(
-            stream,
-            super::peer_of(via[0]),
-            option.psk.clone(),
-            config,
-        ))
+        let client_id = option
+            .userkey
+            .as_ref()
+            .map(|key| key.expose().as_bytes())
+            .unwrap_or(&[]);
+        Self::associate(
+            RecordStream::new(
+                stream,
+                super::peer_of(via[0]),
+                option.psk.clone(),
+                config,
+            ),
+            client_id,
+        )
         .await
     }
 
-    async fn associate(mut stream: RecordStream) -> Result<Self, DialError> {
+    async fn associate(mut stream: RecordStream, client_id: &[u8]) -> Result<Self, DialError> {
+        let id_len = client_id.len().min(255);
+        let mut header = Vec::with_capacity(3 + id_len);
+        header.extend_from_slice(&[1, 6, id_len as u8]);
+        header.extend_from_slice(&client_id[..id_len]);
         async {
-            send_header(&mut stream, &[1, 6, 0]).await?;
+            send_header(&mut stream, &header).await?;
             read_reply(&mut stream).await
         }
         .await
@@ -775,6 +804,7 @@ mod tests {
             server: address.ip().to_string(),
             port: address.port(),
             psk: psk.clone(),
+            userkey: None,
             version: 6,
             udp: true,
             v6: Some(config.clone()),

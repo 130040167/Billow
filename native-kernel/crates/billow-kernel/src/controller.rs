@@ -1231,9 +1231,12 @@ impl Route {
                 }
             }
             Route::GroupDelay(name) => {
+                let keep_fixed = request.query("keep-fixed") == Some("true");
                 let group = core.update_runtime(|runtime| {
                     let position = runtime.groups.group_index(name)?;
-                    runtime.groups.clear_fixed_selection(position);
+                    if !keep_fixed {
+                        runtime.groups.clear_fixed_selection(position);
+                    }
                     Some((runtime, position))
                 });
                 let Some((runtime, position)) = group else {

@@ -134,6 +134,7 @@ pub(crate) struct RequestSettings {
     pub(crate) pool: Option<Arc<Pool>>,
     pub(crate) security: Security,
     keep_alive: i64,
+    pub(crate) max_receive_buffer_per_stream: u32,
 }
 
 impl RequestSettings {
@@ -252,6 +253,7 @@ impl Entry<'_> {
                 "uplink-chunk-size",
                 "sc-max-each-post-bytes",
                 "sc-min-posts-interval-ms",
+                "max-receive-buffer-per-stream",
                 "download-settings",
                 "reuse-settings",
             ],
@@ -305,6 +307,7 @@ impl Entry<'_> {
         let path_meta = matches!(session, Placement::Path) || matches!(seq, Placement::Path);
         let host = get("host")?;
         let (pool, keep_alive) = reuse_settings(self, OPT, block, 0)?;
+        let max_receive_buffer_per_stream = parse_h2_receive_window(self, OPT, block, 0)?;
         let request = RequestSettings {
             version,
             authority: authority(self, OPT, &host, server, tls.sni.as_deref())?,
@@ -313,6 +316,7 @@ impl Entry<'_> {
             pool,
             security,
             keep_alive,
+            max_receive_buffer_per_stream,
         };
         let download = match download_block {
             None => None,
@@ -481,6 +485,7 @@ impl Entry<'_> {
                 "private-key",
                 "client-fingerprint",
                 "ech-opts",
+                "max-receive-buffer-per-stream",
                 "reuse-settings",
                 "reality-opts",
                 "shadow-tls-opts",
@@ -543,6 +548,8 @@ impl Entry<'_> {
         validate_security(self, prefix, &security, &server, use_tls, &tls, version)?;
         let host = entry.string("host")?.unwrap_or_else(|| upload_host.into());
         let (pool, keep_alive) = reuse_settings(self, OPT, block, upload.keep_alive)?;
+        let max_receive_buffer_per_stream =
+            parse_h2_receive_window(self, OPT, block, upload.max_receive_buffer_per_stream)?;
         let request = RequestSettings {
             version,
             authority: authority(self, OPT, &host, &server, tls.sni.as_deref())?,
@@ -554,6 +561,7 @@ impl Entry<'_> {
             pool,
             security,
             keep_alive,
+            max_receive_buffer_per_stream,
         };
         Ok(DownloadSettings {
             request,
@@ -705,6 +713,27 @@ fn reuse_settings(
         )));
     }
     Ok((Some(Arc::new(Pool::new(limits))), keep_alive))
+}
+
+fn parse_h2_receive_window(
+    entry: &Entry<'_>,
+    option: &str,
+    block: &Mapping,
+    inherited: u32,
+) -> Result<u32, ConfigError> {
+    if block
+        .get("max-receive-buffer-per-stream")
+        .is_none_or(Value::is_null)
+    {
+        return Ok(inherited);
+    }
+    let raw = block_int(entry, option, block, "max-receive-buffer-per-stream")?;
+    if raw < 0 || raw > i64::from(i32::MAX) {
+        return Err(entry.invalid(format!(
+            "option '{option}.max-receive-buffer-per-stream' must be between 0 and 2147483647 bytes"
+        )));
+    }
+    Ok(raw as u32)
 }
 
 fn default(value: String, fallback: &str) -> String {

@@ -146,6 +146,10 @@ const PROTOCOL_LABELS: Record<string, string> = {
   socks5: 'SOCKS5',
   snell: 'Snell',
   anytls: 'AnyTLS',
+  naive: 'Naive',
+  sudoku: 'Sudoku',
+  'gost-relay': 'GOST',
+  trusttunnel: 'TrustTunnel',
   ssh: 'SSH',
   mieru: 'Mieru',
 }

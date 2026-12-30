@@ -1065,7 +1065,7 @@ function onPrimary() {
               :title="tr('点击切换「{0}」节点', { 0: primaryNode.group.name })"
               @click="openNodePicker(primaryNode.group.name)"
             >
-              <GroupMark :name="primaryNode.group.name" :type="primaryNode.group.group_type" :icon="primaryNode.group.icon" :size="34" class="home-node-mark" />
+              <GroupMark :name="primaryNode.group.name" :type="primaryNode.group.group_type" :icon="primaryNode.group.icon" :size="28" class="home-node-mark" />
               <span class="home-node-text">
                 <span class="home-node-kicker">
                   <span>{{ tr('当前节点') }}</span>
@@ -1424,7 +1424,7 @@ function onPrimary() {
           @click="openNodePicker(group.name)"
         >
           <template #leading>
-            <GroupMark :name="group.name" :type="group.group_type" :icon="group.icon" :size="32" />
+            <GroupMark :name="group.name" :type="group.group_type" :icon="group.icon" :size="28" />
           </template>
           <template #subtitle>
             <span class="group-row-sub">

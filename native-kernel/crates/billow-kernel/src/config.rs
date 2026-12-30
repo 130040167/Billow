@@ -1234,7 +1234,7 @@ pub(crate) struct ResourceHttp {
 
 impl Default for ResourceHttp {
     fn default() -> Self {
-        Self { user_agent: "clash.meta/v1.19.35".into(), etag: true }
+        Self { user_agent: "clash.meta/v1.19.36".into(), etag: true }
     }
 }
 

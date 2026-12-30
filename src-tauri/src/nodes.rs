@@ -889,8 +889,20 @@ pub fn proxy_tags(item: &Value) -> Vec<String> {
     let kind = read_string(item, "type").unwrap_or_default().to_ascii_lowercase();
     let mut tags = Vec::new();
     let udp_native = matches!(kind.as_str(), "hysteria" | "hysteria2" | "tuic" | "wireguard");
-    if udp_native || read_bool(item, "udp") == Some(true) {
+    let udp_enabled = if kind == "naive" {
+        read_bool(item, "udp") == Some(true) && read_bool(item, "udp-over-tcp") == Some(true)
+    } else {
+        udp_native || read_bool(item, "udp") == Some(true)
+    };
+    if udp_enabled {
         tags.push("UDP".to_string());
+    }
+    if kind == "naive" {
+        if let Some(proto) = mapping_get(item, "protocol").and_then(Value::as_str) {
+            if proto.eq_ignore_ascii_case("quic") {
+                tags.push("QUIC".to_string());
+            }
+        }
     }
     if read_bool(item, "xudp") == Some(true) || mapping_get(item, "packet-encoding").and_then(Value::as_str) == Some("xudp") {
         tags.push("XUDP".to_string());
@@ -2964,7 +2976,9 @@ pub fn node_detail_from_mapping(
     let tls_native = matches!(
         proto_lower.as_str(),
         "trojan" | "hysteria" | "hysteria2" | "hy2" | "tuic" | "anytls"
-    );
+    ) || (proto_lower == "naive"
+        && !read_string(&val, "protocol")
+            .is_some_and(|p| p.eq_ignore_ascii_case("http")));
     let tls = read_bool(&val, "tls").or_else(|| (reality || tls_native).then_some(true));
     let sni = read_string(&val, "servername")
         .or_else(|| read_string(&val, "sni"))
@@ -2973,7 +2987,11 @@ pub fn node_detail_from_mapping(
         proto_lower.as_str(),
         "hysteria" | "hysteria2" | "hy2" | "tuic" | "wireguard"
     );
-    let udp = read_bool(&val, "udp").or_else(|| udp_native.then_some(true));
+    let udp = if proto_lower == "naive" {
+        Some(read_bool(&val, "udp") == Some(true) && read_bool(&val, "udp-over-tcp") == Some(true))
+    } else {
+        read_bool(&val, "udp").or_else(|| udp_native.then_some(true))
+    };
     let dialer_proxy = read_string(&val, "dialer-proxy");
     let tags = proxy_tags(&val);
     let insecure = insecure_reasons(&val);

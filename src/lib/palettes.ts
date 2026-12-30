@@ -36,17 +36,17 @@ export interface PaletteMeta {
  * `src/styles/tokens.css`; palettes only change the accent.
  */
 export const NEUTRAL_LIGHT = {
-  bg: '#f3f5f9',
-  chrome: '#e7ecf3',
+  bg: '#f5f5f7',
+  chrome: '#e9e9ee',
   surface: '#ffffff',
-  text: '#141821',
+  text: '#1d1d1f',
 } as const
 
 export const NEUTRAL_DARK = {
-  bg: '#0e1015',
-  chrome: '#13161d',
-  surface: '#191d26',
-  text: '#f3f5fa',
+  bg: '#0b0b0d',
+  chrome: '#141416',
+  surface: '#1c1c1e',
+  text: '#f5f5f7',
 } as const
 
 /**
@@ -69,8 +69,8 @@ export const PALETTE_META: Record<PalettePreference, PaletteMeta> = {
   sapphire: {
     id: 'sapphire',
     name: '晴空蓝',
-    light: { ...NEUTRAL_LIGHT, accent: '#2563eb', onAccent: '#ffffff', brandTile: ['#3b82f6', '#2563eb', '#1d4ed8'], grad: ['#3b82f6', '#2563eb'] },
-    dark: { ...NEUTRAL_DARK, accent: '#6ea8fe', onAccent: '#0b1a33', brandTile: ['#60a5fa', '#3b82f6', '#1d4ed8'], grad: ['#60a5fa', '#3b82f6'] },
+    light: { ...NEUTRAL_LIGHT, accent: '#0071e3', onAccent: '#ffffff', brandTile: ['#2997ff', '#0071e3', '#005bb5'], grad: ['#2997ff', '#0071e3'] },
+    dark: { ...NEUTRAL_DARK, accent: '#58a6ff', onAccent: '#06182c', brandTile: ['#5ac8fa', '#0a84ff', '#0066cc'], grad: ['#5ac8fa', '#0a84ff'] },
   },
   teal: {
     id: 'teal',
