@@ -224,10 +224,15 @@ describe('design system & stylesheet guards', () => {
     const tableFrameBlockStart = tools.indexOf('.page > .table-card')
     expect(tableFrameBlockStart).toBeGreaterThan(-1)
     const tableFrameBlock = tools.slice(tableFrameBlockStart, tools.indexOf('}', tableFrameBlockStart))
-    for (const selector of ['.table-card', '.rule-scroll', '.log-card', '.conn-list-scroll']) {
+    for (const selector of ['.table-card', '.rule-scroll', '.conn-list-scroll']) {
       expect(tableFrameBlock, selector).toContain(selector)
     }
     expect(tableFrameBlock).not.toMatch(/border:|box-shadow:/)
+    // WebKit leaves a nested flex box with `max-height: max-content` at its flex basis, so on macOS and iOS
+    // the log took 240px of the page. The outer box fills the room and the scroller inside ends with its rows.
+    expect(base.match(/[^{}]*\{[^}]*max-height:\s*max-content[^}]*\}/g)?.join('') ?? '').not.toContain('.log-card')
+    expect(tools).toMatch(/\n\.log-card \{[^}]*flex: 1 0 240px;/)
+    expect(tools).toMatch(/\n\.log-scroll \{[^}]*flex: 0 1 auto;[^}]*background: var\(--card-bg\);/)
     for (const selector of ['.table th', '.rule-head', '.table td', '.rule-row', '.log-line']) {
       const start = tools.indexOf('\n' + selector + ' {')
       expect(start, selector).toBeGreaterThan(-1)

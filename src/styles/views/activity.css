@@ -916,34 +916,35 @@
     font-size: var(--text-xs);
   }
 }
+/* Takes the room that is left; the scroller inside is the visible card and ends with its rows.
+   WebKit keeps a nested flex box with `max-height: max-content` at its 240px basis. */
 .log-card {
   position: relative;
   display: flex;
+  flex: 1 0 240px;
   flex-direction: column;
-  padding: 0;
-  overflow: hidden;
-  border-radius: var(--radius-card);
-  background: var(--card-bg);
-}
-.log-card.is-idle {
-  flex: 0 0 auto;
   min-height: 0;
-  background: none;
-}
-.log-card.is-idle .log-scroll {
-  flex: 0 0 auto;
-  overflow: visible;
+  padding: 0;
 }
 .log-scroll {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-height: 0;
   overflow-y: auto;
   padding: 0;
+  border-radius: var(--radius-card);
+  background: var(--card-bg);
 }
 .log-scroll:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
-  border-radius: inherit;
+}
+.log-card.is-idle {
+  flex: 0 0 auto;
+}
+.log-card.is-idle .log-scroll {
+  flex: 0 0 auto;
+  overflow: visible;
+  background: none;
 }
 .log-scroll.no-wrap {
   overflow-x: auto;

@@ -1201,7 +1201,6 @@ html[data-keyboard] .compact .tabbar {
   padding: 0;
 }
 .rule-scroll,
-.log-card,
 .conn-table,
 .conn-list-scroll {
   flex: 1 0 240px;

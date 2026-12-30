@@ -101,8 +101,7 @@
 }
 .page > .table-card,
 .conn-list-scroll,
-.page > .rule-scroll,
-.page > .log-card {
+.page > .rule-scroll {
   border-radius: var(--radius-card);
   background: var(--surface);
 }
