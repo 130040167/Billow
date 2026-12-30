@@ -984,7 +984,7 @@ function onPrimary() {
 
     <!-- Same order on every width: connection, usage, groups (R3). -->
     <div v-else class="home-grid">
-      <section class="grouped-list-body home-connect" :class="[status.tone, { bare }]" data-testid="home-status">
+      <section class="home-connect" :class="[status.tone, { bare }]" data-testid="home-status">
         <div class="home-control-center home-hero-card" :class="[status.tone, { bare }]" data-testid="home-hero">
           <div class="home-state">
             <div class="home-status-head">
@@ -1143,7 +1143,7 @@ function onPrimary() {
             </div>
 
             <div v-if="showDesktopTakeoverCard" class="home-takeover" :class="{ web: serverMode }" data-testid="takeover-card">
-              <div v-if="serverMode" class="home-takeover-cell" data-testid="web-lan">
+              <div v-if="serverMode" class="home-takeover-cell" :class="{ on: lanOn }" data-testid="web-lan">
                 <span class="home-takeover-label">{{ tr('局域网共享') }}</span>
                 <button
                   type="button"
@@ -1162,7 +1162,7 @@ function onPrimary() {
                   @update:model-value="(on) => store.saveSettings({ allow_lan: on })"
                 />
               </div>
-              <div v-else class="home-takeover-cell" data-testid="takeover-tile-proxy">
+              <div v-else class="home-takeover-cell" :class="{ on: snap.system_proxy }" data-testid="takeover-tile-proxy">
                 <span class="home-takeover-label">
                   <span>{{ tr('系统代理') }}</span>
                   <span v-if="proxyDetail" class="home-takeover-sub" :title="proxyDetail">{{ proxyDetail }}</span>
@@ -1186,7 +1186,7 @@ function onPrimary() {
                   @update:model-value="store.setSystemProxy"
                 />
               </div>
-              <div class="home-takeover-cell" data-testid="takeover-tile-tun">
+              <div class="home-takeover-cell" :class="{ on: snap.tun }" data-testid="takeover-tile-tun">
                 <span class="home-takeover-label">TUN</span>
                 <button
                   type="button"
@@ -1226,28 +1226,34 @@ function onPrimary() {
         <!-- Folded away while disconnected. Side by side, the room stays so that the controls keep their place. -->
         <div class="home-telemetry home-telemetry-card" :class="{ idle: !snap.connected }" data-testid="home-telemetry">
           <template v-if="snap.connected">
-            <div class="home-live">
-              <div class="home-rates" data-testid="rates">
-                <div class="home-rate">
-                  <span class="rate-label down"><Icon name="down" :size="12" :stroke="2.2" />{{ tr('下载') }}</span>
-                  <span class="home-rate-value">{{ speedParts(snap.download).value }}<small>{{ speedParts(snap.download).unit }}</small></span>
-                </div>
-                <div class="home-rate">
-                  <span class="rate-label up"><Icon name="up" :size="12" :stroke="2.2" />{{ tr('上传') }}</span>
-                  <span class="home-rate-value">{{ speedParts(snap.upload).value }}<small>{{ speedParts(snap.upload).unit }}</small></span>
-                </div>
-              </div>
+            <div class="home-telemetry-head">
+              <span class="home-telemetry-kicker">
+                <Icon name="activity" :size="13" aria-hidden="true" />
+                <span>{{ tr('实时速率') }}</span>
+              </span>
               <div class="home-live-meta" data-testid="home-live-meta">
                 <button type="button" class="home-live-link" data-testid="home-active-connections" :title="tr('查看实时连接')" @click="store.go('connections')">
                   {{ tr('{0} 个连接', { 0: activeConnectionCount }) }}<Icon name="chevron-right" :size="12" />
                 </button>
               </div>
             </div>
+            <div class="home-live">
+              <div class="home-rates" data-testid="rates">
+                <div class="home-rate">
+                  <span class="rate-label down"><span class="rate-dot down" aria-hidden="true"><Icon name="down" :size="11" :stroke="2.4" /></span>{{ tr('下载') }}</span>
+                  <span class="home-rate-value">{{ speedParts(snap.download).value }}<small>{{ speedParts(snap.download).unit }}</small></span>
+                </div>
+                <div class="home-rate">
+                  <span class="rate-label up"><span class="rate-dot up" aria-hidden="true"><Icon name="up" :size="11" :stroke="2.4" /></span>{{ tr('上传') }}</span>
+                  <span class="home-rate-value">{{ speedParts(snap.upload).value }}<small>{{ speedParts(snap.upload).unit }}</small></span>
+                </div>
+              </div>
+            </div>
             <div class="home-chart" data-testid="traffic-card">
               <TrafficChart
                 :up="store.traffic.value.up"
                 :down="store.traffic.value.down"
-                :height="compact ? 60 : 84"
+                :height="compact ? 68 : 114"
                 scale="sqrt"
                 :samples="store.trafficSamples.value"
                 :live="{ up: snap.upload, down: snap.download }"
@@ -1255,14 +1261,21 @@ function onPrimary() {
               />
             </div>
           </template>
-          <p v-else class="home-idle">{{ tr('连接后显示实时速度') }}</p>
+          <div v-else class="home-idle">
+            <span class="home-idle-icon" aria-hidden="true"><Icon name="activity" :size="20" /></span>
+            <p>{{ tr('连接后显示实时速度') }}</p>
+          </div>
         </div>
       </section>
 
       <section v-if="hasUsage" class="home-info home-info-grid" :aria-label="tr('用量')">
         <div v-if="plan" class="home-info-card" data-testid="profile-card">
           <button type="button" class="home-info-hit" :title="plan.title || undefined" data-testid="home-profile-manage" @click="store.go('profiles')">
-            <span class="home-info-label">{{ plan.label }}<span class="sr-only"> · {{ profile?.name }}</span></span>
+            <span class="home-info-head">
+              <span class="home-info-icon tone-accent" aria-hidden="true"><Icon name="layers" :size="13" /></span>
+              <span class="home-info-label">{{ plan.label }}<span class="sr-only"> · {{ profile?.name }}</span></span>
+              <span v-if="plan.percent != null" class="home-info-pct mono" :class="plan.tone" aria-hidden="true">{{ Math.round(plan.percent) }}%</span>
+            </span>
             <span class="home-info-value" data-testid="home-plan-value">{{ plan.value }}</span>
             <span v-if="plan.percent != null" class="home-plan-bar" aria-hidden="true">
               <span
@@ -1287,7 +1300,10 @@ function onPrimary() {
         </div>
         <div v-else-if="snap.custom_profile_active" class="home-info-card" data-testid="profile-card">
           <button type="button" class="home-info-hit" @click="store.openProfilesAction('custom-nodes')">
-            <span class="home-info-label">{{ tr('纯自建节点') }}</span>
+            <span class="home-info-head">
+              <span class="home-info-icon tone-accent" aria-hidden="true"><Icon name="layers" :size="13" /></span>
+              <span class="home-info-label">{{ tr('纯自建节点') }}</span>
+            </span>
             <span class="home-info-value" data-testid="home-custom-profile-summary">{{ enabledCustomNodeCount }}</span>
             <span class="home-info-note">{{ tr('个节点已启用') }}</span>
             <Icon name="chevron-right" :size="15" class="home-chevron" />
@@ -1304,14 +1320,26 @@ function onPrimary() {
             data-testid="today-usage-card"
             @click="store.openTrafficStats('day')"
           >
-            <span class="home-info-label">{{ tr('今日用量') }}</span>
+            <span class="home-info-head">
+              <span class="home-info-icon tone-cyan" aria-hidden="true"><Icon name="activity" :size="13" /></span>
+              <span class="home-info-label">{{ tr('今日用量') }}</span>
+            </span>
             <span class="home-info-value" data-testid="today-usage-total">{{ formatBytes(todaySummary.total) }}</span>
+            <span v-if="todaySummary.proxyShare != null" class="home-plan-bar" aria-hidden="true">
+              <span
+                class="home-plan-bar-fill share"
+                :style="{ width: `${todaySummary.proxyShare > 0 ? Math.max(todaySummary.proxyShare, 2) : 0}%` }"
+              />
+            </span>
             <span v-if="todaySummary.proxyShare != null" class="home-info-note" data-testid="today-usage-share">{{ tr('代理占 {0}%', { 0: todaySummary.proxyShare }) }}</span>
             <span v-else class="home-info-note" data-testid="today-usage-empty">{{ tr('今天还没有记录到流量') }}</span>
             <Icon name="chevron-right" :size="15" class="home-chevron" />
           </button>
           <button v-else type="button" class="home-info-hit" data-testid="today-usage-enable" @click="store.setTrafficRecording(true)">
-            <span class="home-info-label">{{ tr('今日用量') }}</span>
+            <span class="home-info-head">
+              <span class="home-info-icon tone-cyan" aria-hidden="true"><Icon name="activity" :size="13" /></span>
+              <span class="home-info-label">{{ tr('今日用量') }}</span>
+            </span>
             <span class="home-info-value action">{{ t('traffic.enable') }}</span>
             <span class="home-info-note" data-testid="today-usage-off">{{ tr('开启后开始统计') }}</span>
           </button>
@@ -1320,7 +1348,10 @@ function onPrimary() {
         <!-- Exit IP: the sheet holds copy, details and re-query. -->
         <div v-if="showExitIpRow" class="home-info-card home-info-card--wide">
           <button type="button" class="home-info-hit" :class="{ stale: store.exitIpStale.value }" data-testid="exit-ip-row" @click="store.openExitIpSheet()">
-            <span class="home-info-label">{{ t('exitIp.title') }}</span>
+            <span class="home-info-head">
+              <span class="home-info-icon tone-violet" aria-hidden="true"><Icon name="globe" :size="13" /></span>
+              <span class="home-info-label">{{ t('exitIp.title') }}</span>
+            </span>
             <span class="home-info-value mono">
               <span v-if="store.exitIpBusy.value" class="spinner sm" role="status" :aria-label="t('exitIp.querying')" data-testid="exit-ip-busy" />
               <span v-else-if="snap.connected && store.exitIp.value" :title="store.exitIp.value.ip" data-testid="exit-ip-value">{{ store.exitIp.value.ip }}</span>
@@ -1343,7 +1374,10 @@ function onPrimary() {
         <!-- Tailscale: only once configured. -->
         <div v-if="tailscaleEntry" class="home-info-card home-info-card--wide">
           <button type="button" class="home-info-hit" data-testid="home-tailscale-row" @click="store.openSettings('tailscale')">
-            <span class="home-info-label">Tailscale</span>
+            <span class="home-info-head">
+              <span class="home-info-icon tone-good" aria-hidden="true"><Icon name="shield" :size="13" /></span>
+              <span class="home-info-label">Tailscale</span>
+            </span>
             <span class="home-info-value" :class="tailscaleEntry.tone" data-testid="home-tailscale-badge">{{ tailscaleEntry.badge }}</span>
             <span class="home-info-note" :class="tailscaleEntry.tone" :title="tailscaleEntry.summary" data-testid="home-tailscale-summary">{{ tailscaleEntry.summary }}</span>
             <Icon name="chevron-right" :size="15" class="home-chevron" />
@@ -1353,7 +1387,10 @@ function onPrimary() {
         <!-- Way to the statistics while today's usage is off. -->
         <div v-if="showStatsEntry" class="home-info-card">
           <button type="button" class="home-info-hit" data-testid="home-traffic-stats" @click="store.openTrafficStats()">
-            <span class="home-info-label">{{ t('traffic.viewStats') }}</span>
+            <span class="home-info-head">
+              <span class="home-info-icon tone-cyan" aria-hidden="true"><Icon name="activity" :size="13" /></span>
+              <span class="home-info-label">{{ t('traffic.viewStats') }}</span>
+            </span>
             <span class="home-info-value action">{{ tr('查看') }}</span>
             <span class="home-info-note">{{ tr('按日、周、月查看用量') }}</span>
             <Icon name="chevron-right" :size="15" class="home-chevron" />
@@ -1387,13 +1424,17 @@ function onPrimary() {
           @click="openNodePicker(group.name)"
         >
           <template #leading>
-            <GroupMark :name="group.name" :type="group.group_type" :icon="group.icon" :size="28" />
+            <GroupMark :name="group.name" :type="group.group_type" :icon="group.icon" :size="32" />
           </template>
-          <template #value>
-            <span class="group-row-side">
+          <template #subtitle>
+            <span class="group-row-sub">
               <ChainPath v-if="hops.length" :hops="hops" :groups="groupNames" fold data-testid="home-group-now" />
               <span v-else-if="group.kind === 'auto'" class="group-row-wait">{{ tr('连接后自动优选') }}</span>
               <span v-if="group.fixed" class="plain-tag" :title="tr('已固定使用 {0}', { 0: group.fixed })" data-testid="home-group-fixed">{{ tr('已固定') }}</span>
+            </span>
+          </template>
+          <template #value>
+            <span class="group-row-side">
               <span class="group-row-delay">
                 <span
                   v-if="delay.tone !== 'none'"
