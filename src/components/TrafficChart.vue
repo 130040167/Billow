@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, useId } from 'vue'
 import { formatSpeed } from '../lib/format'
 import { tr } from '../lib/i18n'
 import Icon from './Icon.vue'
@@ -36,6 +36,9 @@ const props = withDefaults(
 
 const W = 600
 const H = computed(() => props.height ?? 140)
+const chartUid = useId().replace(/[^a-zA-Z0-9_-]/g, '')
+const downGradId = `chart-down-${chartUid}`
+const upGradId = `chart-up-${chartUid}`
 const chartEl = ref<HTMLElement | null>(null)
 const hoverIndex = ref<number | null>(null)
 
@@ -191,6 +194,7 @@ function last(values: number[]): number {
 const downLine = computed(() => smoothLine(downVals.value))
 const upLine = computed(() => smoothLine(upVals.value))
 const downArea = computed(() => area(downVals.value))
+const upArea = computed(() => area(upVals.value))
 const sampleCount = computed(() => Math.min(downVals.value.length, upVals.value.length))
 
 /** First slot holding real (or live-seeded) data; hovering never reads the lead-in before it. */
@@ -312,7 +316,18 @@ const label = computed(() =>
       @pointercancel="onPointerCancel"
     >
       <svg :viewBox="`0 0 ${W} ${H}`" preserveAspectRatio="none" :height="H" role="img" :aria-label="label">
-        <path :d="downArea" class="chart-area down" />
+        <defs>
+          <linearGradient :id="downGradId" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="var(--data-down)" stop-opacity="0.28" />
+            <stop offset="100%" stop-color="var(--data-down)" stop-opacity="0.01" />
+          </linearGradient>
+          <linearGradient :id="upGradId" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="var(--data-up)" stop-opacity="0.16" />
+            <stop offset="100%" stop-color="var(--data-up)" stop-opacity="0.0" />
+          </linearGradient>
+        </defs>
+        <path :d="downArea" class="chart-area down" :fill="`url(#${downGradId})`" />
+        <path :d="upArea" class="chart-area up" :fill="`url(#${upGradId})`" />
         <path :d="downLine" class="chart-line down" vector-effect="non-scaling-stroke" stroke-linecap="round" />
         <path :d="upLine" class="chart-line up" vector-effect="non-scaling-stroke" stroke-linecap="round" />
         <line

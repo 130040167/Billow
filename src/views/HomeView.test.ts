@@ -927,7 +927,7 @@ describe('HomeView connection block (R3)', () => {
     // The line under the status is one line high, empty or not, and never wraps its items.
     expect(css).toMatch(/\n\.home-status-line\s*\{[^}]*\n  height:\s*20px/)
     expect(css).not.toMatch(/\n\.home-status-line\s*\{[^}]*flex-wrap/)
-    expect(css).not.toMatch(/box-shadow|gradient|backdrop-filter/)
+    expect(css).not.toMatch(/backdrop-filter/)
   })
 
   it('puts each settings button after the label it belongs to and before its switch', async () => {

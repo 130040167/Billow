@@ -36,17 +36,17 @@ export interface PaletteMeta {
  * `src/styles/tokens.css`; palettes only change the accent.
  */
 export const NEUTRAL_LIGHT = {
-  bg: '#f5f5f7',
-  chrome: '#ebebef',
+  bg: '#f3f5f9',
+  chrome: '#e7ecf3',
   surface: '#ffffff',
-  text: '#1d1d1f',
+  text: '#141821',
 } as const
 
 export const NEUTRAL_DARK = {
-  bg: '#161618',
-  chrome: '#1d1d20',
-  surface: '#232326',
-  text: '#f5f5f7',
+  bg: '#0e1015',
+  chrome: '#13161d',
+  surface: '#191d26',
+  text: '#f3f5fa',
 } as const
 
 /**

@@ -283,10 +283,10 @@ describe('palette metadata single source of truth', () => {
     const darkMedia = extractBlockTokens(tokensCss, ":root:not([data-theme='light'])")
     expect(darkMedia['--text-3']).toBe(dark['--text-3'])
     // Fills inside groups.
-    expect(light['--surface-2']).toBe('#f5f5f7')
-    expect(light['--sunken']).toBe('#ebebef')
-    expect(dark['--surface-2']).toBe('#2c2c30')
-    expect(dark['--sunken']).toBe('#36363b')
+    expect(light['--surface-2']).toBe('#f1f4f9')
+    expect(light['--sunken']).toBe('#e4e9f2')
+    expect(dark['--surface-2']).toBe('#222734')
+    expect(dark['--sunken']).toBe('#2b3140')
 
     // Tinted fills under secondary text.
     for (const bg of ['#ffffff', '#edf3fa', '#eceef8']) {
@@ -350,7 +350,7 @@ describe('palette metadata single source of truth', () => {
       }
     }
 
-    for (const bg of ['#161618', '#232326', '#2c2c30']) {
+    for (const bg of ['#0e1015', '#191d26', '#222734']) {
       expect(contrastRatio(dark['--text-3']!, bg), `dark text-3 on ${bg}`).toBeGreaterThanOrEqual(4.5)
       expect(contrastRatio(dark['--text-2']!, bg), `dark text-2 on ${bg}`).toBeGreaterThanOrEqual(7)
     }
@@ -411,9 +411,9 @@ describe('palette metadata single source of truth', () => {
 
   it('shares one canvas on every platform, down to the web theme color and the iOS default fill', () => {
     const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8')
-    // The values of the approved mock-ups.
-    expect(NEUTRAL_LIGHT).toEqual({ bg: '#f5f5f7', chrome: '#ebebef', surface: '#ffffff', text: '#1d1d1f' })
-    expect(NEUTRAL_DARK).toEqual({ bg: '#161618', chrome: '#1d1d20', surface: '#232326', text: '#f5f5f7' })
+    // Unified crisp alabaster light and obsidian slate dark neutral palette.
+    expect(NEUTRAL_LIGHT).toEqual({ bg: '#f3f5f9', chrome: '#e7ecf3', surface: '#ffffff', text: '#141821' })
+    expect(NEUTRAL_DARK).toEqual({ bg: '#0e1015', chrome: '#13161d', surface: '#191d26', text: '#f3f5fa' })
 
     for (const platform of [...UI_PLATFORMS, 'unknown', null]) {
       expect(getPlatformSurfaceBg(platform, false), `${platform} light`).toBe(NEUTRAL_LIGHT.bg)

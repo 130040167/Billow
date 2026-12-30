@@ -591,7 +591,7 @@ function planDate(seconds: number): string {
 }
 
 /** The plan in one figure and one line; null while the subscription reports nothing (R3). */
-const plan = computed<{ label: string; value: string; note: string; tone: '' | 'warn' | 'danger'; title: string } | null>(() => {
+const plan = computed<{ label: string; value: string; note: string; tone: '' | 'warn' | 'danger'; title: string; percent: number | null } | null>(() => {
   const item = profile.value
   if (!item) return null
   const info = infoNodeQuota.value
@@ -632,6 +632,7 @@ const plan = computed<{ label: string; value: string; note: string; tone: '' | '
     note: [low ?? (total ? tr('共 {0}', { 0: total }) : ''), ending, reset].filter(Boolean).join(tr('，')),
     tone: (percent ?? 0) >= 98 || (days ?? 0) < 0 ? 'danger' : low || (days != null && days <= 7) ? 'warn' : '',
     title,
+    percent: percent == null ? null : Math.max(0, Math.min(100, percent)),
   }
 })
 
@@ -1001,6 +1002,7 @@ function onPrimary() {
                 @click="onPrimary"
               >
                 <span v-if="status.tone === 'pending'" class="spinner sm" aria-hidden="true" data-testid="connect-spinner" />
+                <Icon v-else name="power" :size="15" :stroke="2.3" class="home-power-icon" aria-hidden="true" />
                 <span class="connect-label" :class="{ 'sr-only': status.tone === 'pending' }">{{ connectLabel }}</span>
               </button>
             </div>
@@ -1063,6 +1065,7 @@ function onPrimary() {
               :title="tr('点击切换「{0}」节点', { 0: primaryNode.group.name })"
               @click="openNodePicker(primaryNode.group.name)"
             >
+              <GroupMark :name="primaryNode.group.name" :type="primaryNode.group.group_type" :icon="primaryNode.group.icon" :size="34" class="home-node-mark" />
               <span class="home-node-text">
                 <span class="home-node-kicker">
                   <span>{{ tr('当前节点') }}</span>
@@ -1256,13 +1259,20 @@ function onPrimary() {
         </div>
       </section>
 
-      <section v-if="hasUsage" class="grouped-list-body home-info home-info-grid" :aria-label="tr('用量')">
+      <section v-if="hasUsage" class="home-info home-info-grid" :aria-label="tr('用量')">
         <div v-if="plan" class="home-info-card" data-testid="profile-card">
           <button type="button" class="home-info-hit" :title="plan.title || undefined" data-testid="home-profile-manage" @click="store.go('profiles')">
             <span class="home-info-label">{{ plan.label }}<span class="sr-only"> · {{ profile?.name }}</span></span>
             <span class="home-info-value" data-testid="home-plan-value">{{ plan.value }}</span>
+            <span v-if="plan.percent != null" class="home-plan-bar" aria-hidden="true">
+              <span
+                class="home-plan-bar-fill"
+                :class="plan.tone"
+                :style="{ width: `${plan.percent > 0 ? Math.max(plan.percent, 2) : 0}%` }"
+              />
+            </span>
             <span class="home-info-note" :class="plan.tone" data-testid="home-plan-note">{{ plan.note }}</span>
-            <Icon name="chevron-right" :size="16" class="home-chevron" />
+            <Icon name="chevron-right" :size="15" class="home-chevron" />
           </button>
           <button
             v-if="profile?.kind === 'subscription'"
@@ -1280,7 +1290,7 @@ function onPrimary() {
             <span class="home-info-label">{{ tr('纯自建节点') }}</span>
             <span class="home-info-value" data-testid="home-custom-profile-summary">{{ enabledCustomNodeCount }}</span>
             <span class="home-info-note">{{ tr('个节点已启用') }}</span>
-            <Icon name="chevron-right" :size="16" class="home-chevron" />
+            <Icon name="chevron-right" :size="15" class="home-chevron" />
           </button>
         </div>
 
@@ -1298,7 +1308,7 @@ function onPrimary() {
             <span class="home-info-value" data-testid="today-usage-total">{{ formatBytes(todaySummary.total) }}</span>
             <span v-if="todaySummary.proxyShare != null" class="home-info-note" data-testid="today-usage-share">{{ tr('代理占 {0}%', { 0: todaySummary.proxyShare }) }}</span>
             <span v-else class="home-info-note" data-testid="today-usage-empty">{{ tr('今天还没有记录到流量') }}</span>
-            <Icon name="chevron-right" :size="16" class="home-chevron" />
+            <Icon name="chevron-right" :size="15" class="home-chevron" />
           </button>
           <button v-else type="button" class="home-info-hit" data-testid="today-usage-enable" @click="store.setTrafficRecording(true)">
             <span class="home-info-label">{{ tr('今日用量') }}</span>
@@ -1308,10 +1318,10 @@ function onPrimary() {
         </div>
 
         <!-- Exit IP: the sheet holds copy, details and re-query. -->
-        <div v-if="showExitIpRow" class="home-info-card">
+        <div v-if="showExitIpRow" class="home-info-card home-info-card--wide">
           <button type="button" class="home-info-hit" :class="{ stale: store.exitIpStale.value }" data-testid="exit-ip-row" @click="store.openExitIpSheet()">
             <span class="home-info-label">{{ t('exitIp.title') }}</span>
-            <span class="home-info-value">
+            <span class="home-info-value mono">
               <span v-if="store.exitIpBusy.value" class="spinner sm" role="status" :aria-label="t('exitIp.querying')" data-testid="exit-ip-busy" />
               <span v-else-if="snap.connected && store.exitIp.value" :title="store.exitIp.value.ip" data-testid="exit-ip-value">{{ store.exitIp.value.ip }}</span>
               <span v-else class="muted" aria-hidden="true">—</span>
@@ -1326,17 +1336,17 @@ function onPrimary() {
               <span data-testid="exit-ip-region" :title="t('exitIp.region', { region: store.exitIp.value.region || '—' })">{{ store.exitIp.value.region || '—' }}</span>{{ tr('，') }}<span data-testid="exit-ip-isp" :title="t('exitIp.isp', { isp: store.exitIp.value.isp || '—' })"><span v-if="exitIsp.as" class="sr-only">{{ `${exitIsp.as} ` }}</span>{{ exitIsp.name }}</span>
             </span>
             <span v-else class="home-info-note" data-testid="exit-ip-query">{{ store.exitIpBusy.value ? t('exitIp.querying') : tr('查看 IP、地区与运营商') }}</span>
-            <Icon name="chevron-right" :size="16" class="home-chevron" />
+            <Icon name="chevron-right" :size="15" class="home-chevron" />
           </button>
         </div>
 
         <!-- Tailscale: only once configured. -->
-        <div v-if="tailscaleEntry" class="home-info-card">
+        <div v-if="tailscaleEntry" class="home-info-card home-info-card--wide">
           <button type="button" class="home-info-hit" data-testid="home-tailscale-row" @click="store.openSettings('tailscale')">
             <span class="home-info-label">Tailscale</span>
             <span class="home-info-value" :class="tailscaleEntry.tone" data-testid="home-tailscale-badge">{{ tailscaleEntry.badge }}</span>
             <span class="home-info-note" :class="tailscaleEntry.tone" :title="tailscaleEntry.summary" data-testid="home-tailscale-summary">{{ tailscaleEntry.summary }}</span>
-            <Icon name="chevron-right" :size="16" class="home-chevron" />
+            <Icon name="chevron-right" :size="15" class="home-chevron" />
           </button>
         </div>
 
@@ -1346,7 +1356,7 @@ function onPrimary() {
             <span class="home-info-label">{{ t('traffic.viewStats') }}</span>
             <span class="home-info-value action">{{ tr('查看') }}</span>
             <span class="home-info-note">{{ tr('按日、周、月查看用量') }}</span>
-            <Icon name="chevron-right" :size="16" class="home-chevron" />
+            <Icon name="chevron-right" :size="15" class="home-chevron" />
           </button>
         </div>
       </section>

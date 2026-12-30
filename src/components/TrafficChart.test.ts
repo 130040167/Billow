@@ -101,13 +101,13 @@ describe('TrafficChart', () => {
     expect(count()).toBe(60)
   })
 
-  it('draws two plain curves with one flat fill, without guides or placeholder text', () => {
+  it('draws two curves with smooth gradient fills, without guides or placeholder text', () => {
     const wrapper = mount(TrafficChart, {
       props: { up: zeros(60), down: [...zeros(58), 1000, 2000], height: 64, scale: 'sqrt', samples: 2 },
     })
     expect(wrapper.findAll('.chart-line')).toHaveLength(2)
-    expect(wrapper.findAll('.chart-area')).toHaveLength(1)
-    expect(wrapper.find('linearGradient').exists()).toBe(false)
+    expect(wrapper.findAll('.chart-area')).toHaveLength(2)
+    expect(wrapper.findAll('linearGradient')).toHaveLength(2)
     expect(wrapper.get('.chart').text()).toBe('')
     expect(wrapper.get('.chart-area.down').attributes('d')).toMatch(/L600,64\.0 L0,64\.0 Z$/)
   })

@@ -780,12 +780,12 @@ describe('ProxiesView native layout', () => {
   it('de-crowds group headers, upgrades selected node cues, and provides compliant mobile touch targets', () => {
     const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
     expect(proxiesVue).not.toContain('var(--hero-glow)')
-    // The group is the card; servers are tints inside it, and the one in use gets the accent edge. List rows share an inset divider.
-    expect(proxiesVue).toMatch(/\n\.page\.proxies \.group \{[^}]*border: 1px solid var\(--card-border-subtle\);/)
+    // The group is the elevated card; servers are crisp tonal tiles inside it, and the one in use gets the accent edge. List rows share an inset divider.
+    expect(proxiesVue).toMatch(/\n\.page\.proxies \.group \{[^}]*border: 1px solid var\(--card-border\);/)
     expect(proxiesVue).toMatch(/\n\.page\.proxies \.node \{[^}]*border: 1px solid var\(--card-border-subtle\);/)
     expect(proxiesVue).toMatch(/\n\.page\.proxies \.node\.selected \{[^}]*border-color: var\(--accent-border\);/)
-    expect(proxiesVue).toMatch(/\.nodes\.list \.node \+ \.node,[^{}]*\{[^}]*inset 0 1px var\(--separator\)/)
-    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node\.selected \{[^}]*--node-tint: var\(--accent-tint\);[^}]*background: var\(--node-tint\);/)
+    expect(proxiesVue).toMatch(/\.nodes\.list \.node \+ \.node\s*\{[^}]*inset 0 1px var\(--separator\)/)
+    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node\.selected \{[^}]*--node-tint: var\(--accent-tint\);/)
     expect(proxiesVue).not.toMatch(/\.node\.selected::before/)
     expect(proxiesVue).toMatch(/\.page\.proxies \.nodes\.stacked \.node \{[^}]*padding: 0 11px 6px;/)
     expect(proxiesVue).toMatch(/\.page\.proxies \.nodes\.stacked \.node-name \{[^}]*top: 32%;/)
@@ -812,8 +812,8 @@ describe('ProxiesView native layout', () => {
     expect(proxiesVue).not.toContain('36cqi')
     expect(proxiesVue).toMatch(/\.page\.proxies\s+\.group\.open\s+\.group-head\s*\{[^}]*position:\s*sticky;[^}]*top:\s*var\(--toolbar-h\);[^}]*z-index:\s*3;[^}]*background:\s*var\(--surface\);/s)
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group\.open\s+\.group-head\s*\{[^}]*top:\s*calc\(var\(--safe-top\) \+ var\(--toolbar-h\)\);/)
-    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.proxies-toolbar\s*\{[^}]*background:\s*var\(--bg\);/)
-    expect(proxiesVue).toMatch(/\.compact \.page\.proxies \.proxies-toolbar\s*\{[^}]*background:\s*var\(--bg\);/)
+    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.proxies-toolbar\s*\{[^}]*background:\s*var\(--glass\);/)
+    expect(proxiesVue).toMatch(/\.compact \.page\.proxies \.proxies-toolbar\s*\{[^}]*background:\s*var\(--glass\);/)
   })
 
   it('shows the node count as a bare number on phones', async () => {

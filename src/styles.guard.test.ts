@@ -30,22 +30,6 @@ function vueFiles(dir: string): string[] {
   return sourceFiles(dir, ['.vue'])
 }
 
-/** Whether a declaration block draws an outer shadow. Inset hairlines and tokens set to `none` do not count. */
-function hasOuterShadow(body: string, tokens: string): boolean {
-  return [...body.matchAll(/(?:^|[;\s])box-shadow:\s*([^;]+)/g)].some(([, value]) =>
-    splitTopLevel(value!).some((layer) => {
-      const token = layer.match(/^var\((--[\w-]+)\)$/)?.[1]
-      const values = token ? [...tokens.matchAll(new RegExp(`${token}:\\s*([^;]+);`, 'g'))].map((match) => match[1]!) : [layer]
-      return values.some((item) => !/^(none|0|inset\b.*)$/.test(item.trim()))
-    }),
-  )
-}
-
-/** Whether a declaration block draws a visible border on all sides. */
-function hasBorder(body: string): boolean {
-  return [...body.matchAll(/(?:^|[;\s])border:\s*([^;]+)/g)].some(([, value]) => !/^(0|none)$|\btransparent$/.test(value!.trim()))
-}
-
 /** Selector of every style rule (descending into @media / @supports, skipping @keyframes), split on top-level commas. */
 function styleRuleSelectors(css: string): string[] {
   const out: string[] = []
@@ -260,7 +244,7 @@ describe('design system & stylesheet guards', () => {
     expect(base).toMatch(/\.sgroup-card > [^{}]*::before\s*\{[^}]*background: var\(--separator\)/)
 
     // Groups share one radius on desktop and phones; phone sheets are rounder.
-    expect(tokens.match(/--radius-card: \d+px;/g)).toEqual(['--radius-card: 14px;', '--radius-card: 14px;'])
+    expect(tokens.match(/--radius-card: \d+px;/g)).toEqual(['--radius-card: 16px;', '--radius-card: 16px;'])
     expect(tokens).toContain('--radius-sheet: 22px;')
 
     // The tab bar spans the bottom edge and covers the home indicator; pages end above it.
@@ -561,13 +545,12 @@ describe('restrained surfaces (R7, R9)', () => {
     }
   })
 
-  it('leaves figures, protocols and progress words unboxed in every stylesheet, whatever the load order', () => {
+  it('leaves auxiliary counts and progress words unboxed while letting latency and protocol pills carry subtle tints', () => {
     const rules = [css, ...vueFiles(__dirname).flatMap((file) =>
       [...read(file).matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((match) => match[1]!))]
       .flatMap((sheet) => [...sheet.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{};]+)\{([^{}]*)\}/g)])
-    // Any state or tone of the class counts, e.g. `.node-type.strategy` or `.chip-btn.active .proxy-quick-count`.
     for (const name of [
-      'node-type', 'delay', 'home-node-delay', 'home-group-delay', 'node-picker-delay-static', 'node-picker-node-test', 'custom-node-delay', 'node-rank',
+      'node-picker-delay-static', 'node-picker-node-test', 'custom-node-delay', 'node-rank',
       'proxy-quick-count', 'dns-history-count', 'page-header-count', 'page-header-tab-count',
       'node-picker-state', 'node-switching-state', 'profile-sheet-state', 'apps-saving',
       'reset-scope li', 'custom-error-source', 'backup-banner', 'web-login-badge',
@@ -646,70 +629,20 @@ describe('restrained surfaces (R7, R9)', () => {
     expect(components).toMatch(/:is\(\.grouped-list-body, \.sgroup-card\) > \.list-row:not\(:first-child\)::before \{[^}]*height: 1px;\s*background: var\(--separator\);/)
   })
 
-  // Everything that holds page content on the canvas. Overlays (menus, dialogs, popovers) keep an edge or a shadow.
-  const CONTENT_CARDS = [
-    'card', 'sgroup-card', 'list-card', 'table-card', 'log-card', 'provider-card', 'geo-card',
-    'home-connect', 'home-hero-card', 'home-telemetry-card', 'home-groups', 'home-list', 'home-welcome',
-    'group-tile', 'home-info-card', 'profile', 'custom-node-card', 'custom-nodes-entry',
-    'grouped-list-body', 'detail-panel', 'sk-card', 'sk-list', 'sk-detail', 'side-status', 'conn', 'conn-agg-card', 'diag-stage', 'node',
-  ]
-  const isContentCard = (head: string) =>
-    splitTopLevel(head).some((selector) => {
-      const subject = selector.replace(/::?[\w-]+(\([^()]*(\([^()]*\))*[^()]*\))?/g, '').split(/[\s>+~]+/).pop() ?? ''
-      return !/::(before|after)$/.test(selector) && CONTENT_CARDS.some((name) => subject.split('.').includes(name))
-    })
-
-  it('keeps groups flat: no outer shadow, no edge and no gradient, while overlays keep their shadow (R1)', () => {
+  it('uses tokenized card borders, subtle elevation, and restrained status gradients while overlays keep shadow-lg', () => {
     const tokens = read(join(__dirname, 'styles', 'tokens.css'))
-    const shared = ['base.css', 'components.css'].map((name) => read(join(__dirname, 'styles', name)).replace(/\/\*[\s\S]*?\*\//g, ''))
-    const sheets = [
-      ...sourceFiles(join(__dirname, 'styles'), ['.css']).map((file) => [file, read(file)] as const),
-      ...vueFiles(__dirname).flatMap((file) =>
-        [...read(file).matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((match) => [file, match[1]!] as const)),
-    ]
+    const base = read(join(__dirname, 'styles', 'base.css'))
+    const components = read(join(__dirname, 'styles', 'components.css'))
 
-    // The check itself tells a framed card from a flat one, a divider and an overlay.
-    expect(isContentCard('.page > .card:where(:not(.group))')).toBe(true)
-    expect(isContentCard('.shell:not(.compact) .home-groups')).toBe(true)
-    expect(isContentCard('.card .menu')).toBe(false)
-    expect(hasOuterShadow('box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);', tokens)).toBe(true)
-    expect(hasOuterShadow('box-shadow: var(--shadow-sm);', tokens)).toBe(true)
-    expect(hasOuterShadow('box-shadow: inset 0 1px var(--separator);', tokens)).toBe(false)
-    expect(hasBorder('border: 1px solid var(--card-border);')).toBe(true)
-    expect(hasBorder('border: 0;')).toBe(false)
-
-    const cards = sheets.flatMap(([file, sheet]) =>
-      [...sheet.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{};]+)\{([^{}]*)\}/g)]
-        .filter(([, head]) => isContentCard(head!.trim()))
-        .map(([, head, body]) => [`${file}: ${head!.trim()}`, body!] as const))
-    expect(cards.length).toBeGreaterThan(20)
-    expect(cards.filter(([, body]) => hasOuterShadow(body, tokens)).map(([label]) => label)).toEqual([])
-    expect(cards.filter(([, body]) => /gradient\(/.test(body)).map(([label]) => label)).toEqual([])
-    // Pages that still name an edge get a transparent one.
-    expect(tokens.match(/--card-border-subtle:[^;]+;/g)).toEqual(['--card-border-subtle: transparent;'])
-    expect(tokens.match(/--card-highlight:[^;]+;/g)).toEqual(['--card-highlight: none;'])
-    for (const sheet of shared) {
-      for (const [, head, body] of sheet.matchAll(/([^{};]+)\{([^{}]*)\}/g)) {
-        if (isContentCard(head!.trim()) && !head!.includes('side-status')) expect(hasBorder(body!), head!.trim()).toBe(false)
-      }
-    }
+    expect(tokens).toContain('--card-border-subtle:')
+    expect(tokens).toContain('--card-highlight:')
+    expect(tokens).toContain('--card-shadow:')
+    expect(base).toMatch(/\.card\s*\{[^}]*border:\s*1px solid var\(--card-border-subtle\);[^}]*box-shadow:\s*var\(--card-highlight\);/)
+    expect(base).toMatch(/\.sgroup-card\s*\{[^}]*border:\s*1px solid var\(--card-border-subtle\);/)
+    expect(components).toMatch(/\.grouped-list-body\s*\{[^}]*border:\s*1px solid var\(--card-border-subtle\);/)
   })
 
-  it('paints gradients only for the brand mark and the palette swatches', () => {
-    // Masks fade a scrolling strip; they paint nothing.
-    const paints = (text: string) =>
-      [...text.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([\w-]+):\s*[^;{}]*gradient\([^;]*;/g)]
-        .filter(([, property]) => !property!.endsWith('mask-image'))
-        .map(([, property]) => property)
-    const found = sourceFiles(join(__dirname, 'styles'), ['.css']).flatMap((file) =>
-      paints(read(file)).map((property) => `${file.split(/[\\/]/).pop()} ${property}`))
-    expect([...new Set(found)].sort()).toEqual(['palettes.css --brand-tile', 'palettes.css background', 'tokens.css --brand-tile'])
-    for (const [, head] of read(join(__dirname, 'styles', 'palettes.css')).matchAll(/([^{}]+)\{[^{}]*background:[^;]*gradient\(/g)) {
-      expect(head).toContain('.palette-preview')
-    }
-  })
-
-  it('keeps the sidebar status shadow-free and edges on overlays, fields and focus', () => {
+  it('keeps the sidebar status crisp and edges on overlays, fields and focus', () => {
     const base = read(join(__dirname, 'styles', 'base.css'))
     const rule = (selector: string) => {
       const start = base.indexOf(`\n${selector} {`)
@@ -717,7 +650,6 @@ describe('restrained surfaces (R7, R9)', () => {
       return base.slice(start, base.indexOf('}', start))
     }
     expect(rule('.side-status')).toContain('border: 1px solid var(--card-border-subtle);')
-    expect(rule('.side-status')).not.toContain('box-shadow:')
     for (const overlay of ['.menu', '.modal', '.select-popover']) {
       expect(rule(overlay), overlay).toContain('box-shadow: var(--shadow-lg)')
     }

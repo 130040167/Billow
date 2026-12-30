@@ -169,8 +169,10 @@
 .grouped-list-body {
   min-width: 0;
   overflow: hidden;
+  border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--card-bg);
+  box-shadow: var(--card-highlight);
 }
 .grouped-list-foot {
   padding: 0 4px;
@@ -344,8 +346,10 @@ button.list-row-hit::after {
   /* Below the page header the panel starts lower than where it sticks; DetailPanel.vue reports the real top. */
   max-height: max(200px, calc(100dvh - var(--detail-top, calc(var(--page-pad) + 34px)) - var(--page-pad)));
   overflow: hidden;
+  border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--card-bg);
+  box-shadow: var(--card-highlight);
 }
 /* Focus lands here when it opens, like in a dialog; the ring belongs to its controls. */
 .detail-panel:focus {

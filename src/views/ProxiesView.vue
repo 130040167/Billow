@@ -3237,21 +3237,23 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px 6px;
+  gap: 10px 8px;
   min-width: 0;
   margin: 0 calc(var(--page-pad-x) * -1);
-  padding: 6px var(--page-pad-x) 8px;
-  /* Match the scrolling surface so the toolbar can cover rows beneath it. */
-  background: var(--bg);
+  padding: 8px var(--page-pad-x) 10px;
+  background: var(--glass);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border-bottom: 1px solid var(--separator);
 }
 .shell.chrome-macos:not(.compact) .page.proxies .proxies-toolbar {
   padding-top: 12px;
 }
 .compact .page.proxies .proxies-toolbar {
   top: var(--safe-top);
-  gap: 4px 0;
-  padding-block: 0;
-  background: var(--bg);
+  gap: 6px 4px;
+  padding-block: 6px 8px;
+  background: var(--glass);
 }
 .page.proxies .proxies-toolbar .search {
   display: flex;
@@ -3648,18 +3650,19 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   align-items: center;
   justify-content: center;
   height: 32px;
-  padding: 0 11px;
+  padding: 0 13px;
   border-radius: var(--radius-pill);
   background: var(--surface);
   border: 1px solid var(--card-border-subtle);
-  box-shadow: none;
+  box-shadow: var(--card-highlight);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .compact .page.proxies .group-pill[aria-current] .group-pill-name,
 .compact .page.proxies .group-pill.focused .group-pill-name {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent-ink);
-  box-shadow: none;
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--on-accent);
+  box-shadow: 0 2px 10px -3px color-mix(in srgb, var(--accent) 55%, transparent);
 }
 .page.proxies .group-pill:hover {
   background: var(--hover);
@@ -3672,17 +3675,21 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 }
 .shell:not(.compact) .page.proxies .group-pill {
   gap: 7px;
-  padding: 0 12px 0 7px;
+  padding: 0 13px 0 8px;
   border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-pill);
   background: var(--surface);
+  box-shadow: var(--card-highlight);
 }
 .shell:not(.compact) .page.proxies .group-pill:hover {
   border-color: var(--border-input);
+  background: var(--surface-2);
 }
 .shell:not(.compact) .page.proxies .group-pill:is([aria-current], .focused) {
   border-color: var(--accent-border);
   background: var(--accent-soft);
+  color: var(--accent-ink);
+  box-shadow: 0 1px 6px -2px color-mix(in srgb, var(--accent) 28%, transparent);
 }
 .page.proxies .group-pill.testing {
   color: var(--accent-ink);
@@ -3728,13 +3735,13 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   order: 1;
 }
 
-/* The group is a clean machined card; servers sit as quiet tonal tiles inside it. */
+/* The group is a clean elevated card; servers sit as crisp tonal tiles inside it. */
 .page.proxies .group {
   padding: 0;
-  border: 1px solid var(--card-border-subtle);
+  border: 1px solid var(--card-border);
   border-radius: var(--radius-card);
   background: var(--surface);
-  box-shadow: var(--card-highlight);
+  box-shadow: var(--card-shadow);
   overflow: visible;
 }
 .page.proxies .group.located {
@@ -3746,7 +3753,7 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 8px 12px 8px 10px;
+  padding: 10px 14px 10px 12px;
   border-radius: inherit;
   background: var(--surface);
 }
@@ -3838,8 +3845,12 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 }
 .page.proxies .group-count {
   flex: none;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--control-track);
   color: var(--text-3);
-  font-size: var(--type-caption);
+  font-size: max(var(--font-min), 11px);
+  font-weight: 560;
   font-variant-numeric: tabular-nums;
 }
 .page.proxies .group-spread {
@@ -3901,45 +3912,50 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   align-items: center;
   justify-content: center;
   min-width: 50px;
-  height: 23px;
-  padding: 0 6px;
+  height: 22px;
+  padding: 0 8px;
   border: 0;
-  border-radius: var(--radius-control);
+  border-radius: var(--radius-pill);
   background: transparent;
   color: var(--text-3);
-  font-family: var(--font);
-  font-size: max(var(--font-min), 11.5px);
+  font-family: var(--mono);
+  font-size: max(var(--font-min), 11px);
   font-weight: 650;
   font-variant-numeric: tabular-nums;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
 .page.proxies .group-delay {
   min-width: 0;
-  height: 22px;
-  padding: 0;
+  height: 20px;
+  padding: 0 7px;
   font-size: max(var(--font-min), 11px);
 }
 .page.proxies :is(.group-delay, .node .delay).good {
+  background: var(--good-soft);
   color: var(--good-ink);
 }
 .page.proxies :is(.group-delay, .node .delay).fair {
+  background: var(--fair-soft);
   color: var(--fair-ink);
 }
 .page.proxies :is(.group-delay, .node .delay):is(.poor, .fail) {
+  background: var(--poor-soft);
   color: var(--poor-ink);
 }
 .page.proxies .node .delay.untested {
-  min-width: 30px;
-  width: 30px;
+  min-width: 28px;
+  width: 28px;
   padding: 0;
+  background: transparent;
 }
 .page.proxies .node button.delay:hover:not(:disabled) {
-  background: var(--hover);
+  box-shadow: 0 0 0 1.5px var(--accent);
 }
 .page.proxies .node .delay.untested:hover:not(:disabled),
 .page.proxies .node .delay.untested:focus-visible {
-  background: var(--hover);
+  background: var(--accent-soft);
   color: var(--accent-ink);
+  box-shadow: none;
 }
 .page.proxies .node .delay:disabled {
   cursor: default;
@@ -4041,10 +4057,10 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 }
 /* Mobile elevated group cards + 2-row header: full 44px tap targets dock top-right so row-2 node name spans full card width (R1, R3, R7). */
 .compact .page.proxies .group {
-  border: 1px solid var(--card-border-subtle);
+  border: 1px solid var(--card-border);
   border-radius: var(--radius-card);
   background: var(--surface);
-  box-shadow: none;
+  box-shadow: var(--card-shadow);
 }
 .compact .page.proxies .group:not(.open) {
   overflow: clip;
@@ -4054,12 +4070,12 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   display: flex;
   align-items: flex-start;
   gap: 0;
-  padding: 6px 12px 8px 14px;
+  padding: 8px 12px 9px 14px;
   background: var(--surface);
 }
 .compact .page.proxies .group.open .group-head {
   top: calc(var(--safe-top) + var(--toolbar-h));
-  padding: 6px 12px 8px 14px;
+  padding: 8px 12px 9px 14px;
 }
 .compact .page.proxies .group.open .nodes {
   border-radius: 0 0 var(--radius-card) var(--radius-card);
@@ -4143,39 +4159,44 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 .page.proxies .nodes.list,
 .compact .page.proxies .nodes:not(.dense) {
   grid-template-columns: minmax(0, 1fr);
-  padding: 0 0 4px;
+  padding: 0 0 6px;
+}
+.compact .page.proxies .nodes:not(.dense) {
+  padding: 6px 8px 8px;
 }
 .compact .page.proxies .nodes.dense {
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  padding: 8px 10px 10px;
+  padding: 10px 10px 12px;
 }
-/* Inside mobile elevated group cards, 2-col tiles use surface-2 fill without double-nested borders (R1, R7). */
+/* Mobile 2-col tiles: crisp bordered bento tiles with luminous active state. */
 .compact .page.proxies .nodes.dense .node {
-  border: 0;
-  background: var(--surface-2);
+  border: 1px solid var(--card-border-subtle);
+  background: color-mix(in srgb, var(--surface-2) 76%, var(--surface));
 }
 .compact .page.proxies .nodes.dense .node.selected {
   --node-tint: var(--accent-tint);
-  border: 0;
-  background: var(--node-tint);
-  box-shadow: inset 0 0 0 1px var(--accent-border);
+  border-color: var(--accent);
+  background: linear-gradient(145deg, var(--accent-tint) 0%, color-mix(in srgb, var(--accent) 5%, var(--surface)) 100%);
+  box-shadow: 0 2px 12px -4px color-mix(in srgb, var(--accent) 34%, transparent);
 }
 .compact .page.proxies .nodes.dense .node.batch-selected {
   --node-tint: var(--accent-soft);
-  border: 0;
+  border-color: var(--accent);
   background: var(--node-tint);
   box-shadow: inset 0 0 0 1px var(--accent);
 }
 .compact .page.proxies .nodes.dense .node.switching {
-  border: 0;
+  border-color: var(--accent-border);
   background: var(--accent-soft);
 }
 .page.proxies .node-grid-header {
   padding-top: 2px;
 }
-.page.proxies .nodes.list > .node-grid-header,
+.page.proxies .nodes.list > .node-grid-header {
+  padding: 10px 12px 6px;
+}
 .compact .page.proxies .nodes:not(.dense) > .node-grid-header {
-  padding: 10px 4px 6px;
+  padding: 4px 2px 8px;
 }
 
 .page.proxies .node {
@@ -4186,10 +4207,10 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   min-width: 0;
   padding: 0 var(--space-4);
   border: 1px solid var(--card-border-subtle);
-  border-radius: var(--radius-control);
-  background: color-mix(in srgb, var(--surface-2) 68%, var(--surface));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface-2) 72%, var(--surface));
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
 }
 .page.proxies .node.locked {
   cursor: default;
@@ -4203,8 +4224,8 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 .page.proxies .node.selected {
   --node-tint: var(--accent-tint);
   border-color: var(--accent-border);
-  background: var(--node-tint);
-  box-shadow: inset 3px 0 0 var(--accent);
+  background: linear-gradient(135deg, var(--accent-tint) 0%, color-mix(in srgb, var(--accent) 5%, var(--surface)) 100%);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent), 0 4px 14px -6px color-mix(in srgb, var(--accent) 34%, transparent);
 }
 .page.proxies .node.batch-selected {
   --node-tint: var(--accent-soft);
@@ -4224,29 +4245,56 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   opacity: 0.6;
 }
 
-/* List rows (phones, desktop 列表): flush rows with an inset hairline. */
-.page.proxies .nodes.list .node,
-.compact .page.proxies .nodes:not(.dense) .node {
-  padding: 0 12px 0 14px;
+/* List rows (desktop 列表 & mobile single-column): clean inset rows with crisp rounded selection pill. */
+.page.proxies .nodes.list .node {
+  padding: 0 14px 0 16px;
   border: 0;
   border-radius: 0;
   background: transparent;
+  box-shadow: none;
 }
-.page.proxies .nodes.list .node.selected,
-.compact .page.proxies .nodes:not(.dense) .node.selected {
+.compact .page.proxies .nodes:not(.dense) .node {
+  padding: 0 10px 0 12px;
+  border: 1px solid transparent;
+  border-radius: 11px;
+  background: transparent;
+  box-shadow: none;
+}
+.page.proxies .nodes.list .node.selected {
   background: var(--accent-tint);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.compact .page.proxies .nodes:not(.dense) .node.selected {
+  border-color: var(--accent);
+  background: linear-gradient(135deg, var(--accent-tint) 0%, color-mix(in srgb, var(--accent) 5%, var(--surface)) 100%);
+  box-shadow: 0 2px 12px -4px color-mix(in srgb, var(--accent) 32%, transparent);
 }
 .page.proxies .nodes.list .node.batch-selected,
 .compact .page.proxies .nodes:not(.dense) .node.batch-selected {
+  border-color: var(--accent);
   background: var(--accent-soft);
 }
 .page.proxies .nodes.list {
   overflow: clip;
   border-radius: 0 0 var(--radius-card) var(--radius-card);
 }
-.page.proxies .nodes.list .node + .node,
-.compact .page.proxies .nodes:not(.dense) .node + .node {
+.page.proxies .nodes.list .node + .node {
   box-shadow: inset 0 1px var(--separator);
+}
+.page.proxies .nodes.list .node.selected + .node,
+.page.proxies .nodes.list .node + .node.selected {
+  box-shadow: inset 0 1px transparent;
+}
+.compact .page.proxies .nodes:not(.dense) .node + .node:not(.selected)::before {
+  content: '';
+  position: absolute;
+  inset: 0 12px auto 12px;
+  height: 1px;
+  background: var(--separator);
+  pointer-events: none;
+}
+.compact .page.proxies .nodes:not(.dense) .node.selected + .node::before {
+  display: none;
 }
 .compact .page.proxies .nodes:not(.dense) .node:active:not(.locked) {
   background: var(--hover);
@@ -4517,62 +4565,68 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   width: 26px;
 }
 .page.proxies .nodes.stacked .delay:not(.untested) {
-  padding-inline: 4px 0;
+  padding-inline: 7px;
   min-width: 0;
-  font-size: 12px;
-  font-weight: 570;
+  font-size: max(var(--font-min), 11px);
+  font-weight: 640;
 }
 .compact .page.proxies .nodes.stacked .node {
-  --node-tools: 28px;
-  padding: 0 12px var(--space-2) 14px;
-  border-radius: 0;
+  --node-tools: 24px;
+  padding: 0 10px 7px 12px;
+  border-radius: 11px;
 }
 .compact .page.proxies .nodes.stacked .node-flag {
-  left: 14px;
+  left: 12px;
 }
 .compact .page.proxies .nodes.stacked .node-name {
-  inset-inline: 52px 14px;
-  top: 32%;
+  inset-inline: 12px 12px;
+  top: 31%;
+}
+.compact .page.proxies .nodes.stacked .node:has(.node-flag) .node-name {
+  inset-inline: 44px 12px;
 }
 .compact .page.proxies .nodes.stacked .node > :is(.node-insecure, .node-more) {
-  width: 28px;
-  min-width: 28px;
+  width: 26px;
+  min-width: 26px;
 }
 .compact .page.proxies .nodes.stacked .delay:not(.untested) {
-  justify-content: flex-end;
-  min-width: 41px;
+  justify-content: center;
+  min-width: 44px;
 }
 .compact .page.proxies .nodes.stacked .node-more::after {
-  inset-inline: -4px -12px;
+  inset-inline: -4px -10px;
 }
 /* A measured delay replaces the caption in a two-column phone tile.
    Keep the primary target full-size even when all controls are present. */
 .compact .page.proxies .nodes.dense .node {
   justify-content: flex-end;
   gap: 0;
-  padding: 0 0 7px;
-  border-radius: var(--radius-control);
+  padding: 0 2px 8px 0;
+  border-radius: 12px;
 }
 .compact .page.proxies .nodes.dense .node-select {
   position: absolute;
   inset: 0;
-  padding: 0 44px 7px 9px;
+  padding: 0 42px 8px 10px;
 }
 .compact .page.proxies .nodes.dense .node:has(.node-insecure) .node-select {
-  padding-right: 88px;
+  padding-right: 84px;
 }
 .compact .page.proxies .nodes.dense .node-flag {
-  top: 25%;
-  left: 9px;
+  top: 28%;
+  left: 10px;
   zoom: 0.72;
 }
 .compact .page.proxies .nodes.dense .node-meta {
   padding-left: 0;
 }
 .compact .page.proxies .nodes.dense .node-name {
-  inset-inline: 34px 9px;
-  top: 25%;
+  inset-inline: 10px 10px;
+  top: 28%;
   font-size: var(--type-secondary);
+}
+.compact .page.proxies .nodes.dense .node:has(.node-flag) .node-name {
+  inset-inline: 34px 10px;
 }
 .compact .page.proxies .nodes.dense .node-name-tail {
   max-width: 48%;
@@ -4583,9 +4637,10 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 .compact .page.proxies .nodes.dense .node .delay {
   order: -1;
   z-index: 1;
+  margin-left: 8px;
   margin-right: auto;
-  padding: 0 8px;
-  font-size: var(--type-caption);
+  padding: 0 7px;
+  font-size: max(var(--font-min), 11px);
   white-space: nowrap;
 }
 .compact .page.proxies .nodes.dense .node:has(.node-insecure) .delay {
@@ -4628,9 +4683,12 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   grid-column: 1 / -1;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
   margin: 0;
-  padding: 4px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface-2) 72%, var(--surface));
   color: var(--text-3);
   font-size: var(--type-caption);
 }
@@ -4643,31 +4701,35 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 .page.proxies .group-quota-usage .usage-bar {
   flex: 1 1 auto;
   min-width: 48px;
-  height: 6px;
+  height: 5px;
 }
 .page.proxies .group-quota-figure {
   flex: none;
-  color: var(--text-2);
-  font-weight: 600;
+  color: var(--text);
+  font-weight: 620;
   font-variant-numeric: tabular-nums;
 }
 .page.proxies .group-quota-pct {
   flex: none;
-  min-width: 3.2em;
-  text-align: right;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--control-track);
+  color: var(--text-2);
+  font-weight: 640;
+  text-align: center;
   font-variant-numeric: tabular-nums;
 }
 .page.proxies .group-quota-tags {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 4px 12px;
   min-width: 0;
 }
 .page.proxies .group-quota .group-info-item {
   max-width: 100%;
   padding: 0;
   overflow: hidden;
-  color: var(--text-2);
+  color: var(--text-3);
   text-overflow: ellipsis;
   white-space: nowrap;
 }

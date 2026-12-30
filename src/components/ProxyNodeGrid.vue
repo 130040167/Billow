@@ -9,8 +9,8 @@ import { DENSITY_ROWS, densityRows } from '../lib/ui/density'
  */
 export const NODE_ROW = {
   phoneList: { height: 48, gap: 0 },
-  phoneLong: { height: 74, gap: 0 },
-  phoneGrid: { height: 72, gap: 8 },
+  phoneLong: { height: 64, gap: 0 },
+  phoneGrid: { height: 74, gap: 8 },
   desktopList: { height: DENSITY_ROWS.comfortable.nodeList, gap: 0 },
   desktopCard: DENSITY_ROWS.comfortable.nodeCard,
 } as const

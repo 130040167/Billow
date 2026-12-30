@@ -2002,7 +2002,7 @@ describe('UI/UX polish', () => {
       const sideStatus = /\n\.side-status\s*\{([^}]*)\}/.exec(baseCss)?.[1]
       expect(sideStatus).toBeTruthy()
       expect(sideStatus).toContain('border: 1px solid var(--card-border-subtle)')
-      expect(sideStatus).not.toContain('box-shadow')
+      expect(sideStatus).toContain('box-shadow: var(--card-highlight)')
       expect(baseCss).toMatch(/\.icon-btn\s*>\s*\.menu-trigger-badge\.warn\s*\{[^}]*color:\s*var\(--fair-ink\);/)
       expect(baseCss).not.toMatch(/\.icon-btn\s*>\s*\.menu-trigger-badge\.warn\s*\{[^}]*background:\s*var\(--fair\);/)
 

@@ -557,27 +557,40 @@ button.lan-endpoint:hover,
   padding: 10px var(--row-pad-x);
   gap: 9px;
 }
+.settings-phone [data-group='tools'] > .sgroup-card {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
 .tool-shortcuts {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  padding: 6px;
+  gap: 10px;
+  padding: 0;
 }
 .tool-shortcut {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 5px;
+  justify-content: center;
+  gap: 7px;
   min-width: 0;
-  padding: 8px 2px;
-  border-radius: var(--radius-control);
+  padding: 13px 6px 11px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--card-highlight);
   color: var(--text);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
 }
 .tool-shortcut:active {
-  background: var(--hover);
+  background: var(--surface-2);
+  transform: scale(0.98);
 }
 .tool-shortcut-label {
   font-size: var(--text-sm);
-  font-weight: 540;
+  font-weight: 580;
 }
 @media (max-width: 370px) {
   .tool-shortcut-label {
