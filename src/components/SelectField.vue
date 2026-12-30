@@ -6,6 +6,7 @@ import NodeNameParts from './NodeNameParts.vue'
 import { useWindowedRows } from '../lib/ui/windowedRows'
 import { registerLayer } from '../lib/ui/focus'
 import GroupIcon from './GroupIcon.vue'
+import GroupMark from './GroupMark.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 
@@ -18,9 +19,11 @@ export interface SelectOption {
   keywords?: string
   /** Built-in Icon name when the option has a semantic glyph. */
   icon?: string
-  /** Optional proxy-group remote/data icon URL (rendered via GroupIcon). */
+  /** Optional proxy-group name for rich GroupMark rendering (remote icon + smart fallback). */
+  groupName?: string
+  /** Optional proxy-group remote/data icon URL (rendered via GroupIcon / GroupMark). */
   groupIcon?: string | null
-  /** Optional proxy-group type for GroupIcon fallback glyph. */
+  /** Optional proxy-group type for GroupIcon / GroupMark fallback glyph. */
   groupType?: string
 }
 
@@ -374,8 +377,16 @@ onBeforeUnmount(detachDesktopListeners)
   >
     <span v-if="triggerLabel" class="select-trigger-text">{{ triggerLabel }}</span>
     <template v-else>
+      <GroupMark
+        v-if="current?.groupName"
+        :name="current.groupName"
+        :icon="current.groupIcon"
+        :type="current.groupType"
+        :size="18"
+        class="select-option-icon"
+      />
       <GroupIcon
-        v-if="current && (current.groupIcon !== undefined || current.groupType)"
+        v-else-if="current && (current.groupIcon !== undefined || current.groupType)"
         :icon="current.groupIcon"
         :type="current.groupType"
         :size="18"
@@ -445,8 +456,16 @@ onBeforeUnmount(detachDesktopListeners)
             @focus="activeIndex = index"
             @click="choose(option)"
           >
+            <GroupMark
+              v-if="option.groupName"
+              :name="option.groupName"
+              :icon="option.groupIcon"
+              :type="option.groupType"
+              :size="20"
+              class="select-option-icon"
+            />
             <GroupIcon
-              v-if="option.groupIcon !== undefined || option.groupType"
+              v-else-if="option.groupIcon !== undefined || option.groupType"
               :icon="option.groupIcon"
               :type="option.groupType"
               :size="20"
@@ -525,8 +544,16 @@ onBeforeUnmount(detachDesktopListeners)
           >
             <Icon v-if="option.value === modelValue" name="check" :size="14" :stroke="2.5" class="select-option-check" />
             <span v-else class="select-option-check-slot" aria-hidden="true" />
+            <GroupMark
+              v-if="option.groupName"
+              :name="option.groupName"
+              :icon="option.groupIcon"
+              :type="option.groupType"
+              :size="18"
+              class="select-option-icon"
+            />
             <GroupIcon
-              v-if="option.groupIcon !== undefined || option.groupType"
+              v-else-if="option.groupIcon !== undefined || option.groupType"
               :icon="option.groupIcon"
               :type="option.groupType"
               :size="18"

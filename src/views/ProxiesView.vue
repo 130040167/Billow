@@ -812,7 +812,15 @@ const currentJump = computed(() =>
   groups.value.find((group) => group.name === lastJump.value && isOpen(group.name))?.name ??
   groups.value.find((group) => isOpen(group.name))?.name ?? '',
 )
-const jumpOptions = computed(() => groups.value.map(({ name }) => ({ value: name, label: name })))
+const jumpOptions = computed(() =>
+  groups.value.map(({ name, icon, group_type }) => ({
+    value: name,
+    label: name,
+    groupName: name,
+    groupIcon: icon,
+    groupType: group_type,
+  })),
+)
 const groupLabels = computed(() => {
   const names = groups.value.map((group) => group.name)
   const { tail } = nodeNameLayout(names)
