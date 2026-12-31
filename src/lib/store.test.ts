@@ -1080,4 +1080,152 @@ describe('node retest, unused group and custom rule hints (R8–R10)', () => {
     store.openRulesAction('custom')
     expect(store.rulesActionRequest.value?.editRuleId).toBeNull()
   })
+
+  it('persists homeLayout & websiteCheckTargets with single-source sync and legacy backup compatibility', async () => {
+    const { backend, store, settle } = await open()
+    expect(store.homeLayout.value.hidden).toEqual([])
+    expect(store.websiteCheckTargets.value.length).toBe(5)
+
+    // Hiding exit_ip & today_usage via homeLayout updates AppInfo single-source flags.
+    await store.setHomeLayout({
+      order: ['websites', 'groups', 'traffic', 'runtime', 'plan', 'today_usage', 'exit_ip', 'tailscale'],
+      hidden: ['exit_ip', 'today_usage'],
+    })
+    await flushPromises()
+    expect(store.homeLayout.value.order[0]).toBe('websites')
+    expect(store.app.value?.auto_exit_ip).toBe(false)
+    expect(store.app.value?.home_today_usage).toBe(false)
+
+    // Turning autoExitIp back on from Settings updates homeLayout.hidden cleanly.
+    await store.setAutoExitIp(true)
+    await flushPromises()
+    expect(store.app.value?.auto_exit_ip).toBe(true)
+    expect(store.homeLayout.value.hidden).not.toContain('exit_ip')
+    expect(store.homeLayout.value.hidden).toContain('today_usage')
+
+    // Custom website targets persist and prune invalid URLs.
+    await store.setWebsiteCheckTargets([
+      { id: 'gh', name: 'GitHub', url: 'https://github.com' },
+      { id: 'bad', name: 'Bad', url: 'javascript:alert(1)' },
+    ])
+    await flushPromises()
+    expect(store.websiteCheckTargets.value).toEqual([
+      { id: 'gh', name: 'GitHub', url: 'https://github.com' },
+    ])
+
+    // Legacy backup JSON missing home_layout / website_check_targets / floating_window restores cleanly.
+    const legacyBackup = JSON.stringify({
+      format: 'billow-backup',
+      version: 1,
+      app_version: '0.1.95',
+      platform: 'desktop',
+      device: 'Legacy-PC',
+      created_ms: Date.now(),
+      profiles: {
+        active_id: null,
+        profiles: [],
+        settings: store.snapshot.value.settings,
+        tun_wanted: false,
+        excluded_packages: [],
+        included_packages: [],
+        app_mode: 'exclude',
+        chosen_mode: 'rule',
+      },
+      shell: {
+        theme: 'dark',
+        palette: 'sapphire',
+        close_to_tray: true,
+        silent_start: false,
+        language: 'zh-CN',
+        auto_exit_ip: false,
+        home_today_usage: true,
+      },
+    })
+    await settle(backend.restoreBackup(legacyBackup))
+    const restoredShell = await backend.shell()
+    const restoredApp = await backend.appInfo()
+    expect(restoredApp.auto_exit_ip).toBe(false)
+    expect(restoredApp.home_today_usage).toBe(true)
+    expect(restoredShell.home_layout?.hidden).toContain('exit_ip')
+    expect(restoredShell.home_layout?.hidden).not.toContain('today_usage')
+    expect(restoredShell.website_check_targets?.length).toBe(5)
+
+    // Reset restores defaults.
+    await store.resetHomeLayout()
+    await flushPromises()
+    expect(store.homeLayout.value.hidden).toEqual([])
+    expect(store.app.value?.auto_exit_ip).toBe(true)
+    expect(store.app.value?.home_today_usage).toBe(true)
+  })
+
+  it('runs website connectivity probe strictly on-demand, streams results, cancels, and marks stale on switch/disconnect', async () => {
+    const backend = createDemoBackend({ profiles: true })
+    const probeSpy = vi.spyOn(backend, 'websiteProbe')
+    const scope = effectScope()
+    const store = scope.run(() => createStore(backend))!
+    cleanup.push(() => { store.stop(); scope.stop() })
+    const settle = async <T>(action: Promise<T>, ms = 700) => {
+      await vi.advanceTimersByTimeAsync(ms)
+      const result = await action
+      await flushPromises()
+      return result
+    }
+
+    await settle(store.start())
+    await settle(store.connect(), 1100)
+    // Zero silent background probing before user clicks test.
+    expect(probeSpy).not.toHaveBeenCalled()
+    expect(Object.keys(store.websiteProbeResults.value)).toEqual([])
+
+    const results = await settle(store.runWebsiteProbe(), 500)
+    expect(probeSpy).toHaveBeenCalledTimes(1)
+    expect(results.length).toBe(5)
+    expect(store.websiteProbeResults.value.google?.ok).toBe(true)
+    expect(store.websiteProbeStale.value).toBe(false)
+
+    // Switching node marks existing results stale.
+    const primary = store.snapshot.value.node_catalog.find((g) => g.name === '节点选择')!
+    const nextNode = primary.nodes.find((n) => n.name !== primary.now)!.name
+    await settle(store.selectNode('节点选择', nextNode))
+    expect(store.websiteProbeStale.value).toBe(true)
+
+    // Re-running clears stale; cancellation aborts an in-flight probe cleanly.
+    const inflight = store.runWebsiteProbe()
+    expect(store.websiteProbeBusy.value).toBe(true)
+    expect(await store.cancelWebsiteProbe()).toBe(true)
+    expect(store.websiteProbeBusy.value).toBe(false)
+    await settle(inflight, 500)
+
+    await settle(store.runWebsiteProbe(), 500)
+    expect(store.websiteProbeStale.value).toBe(false)
+    await settle(store.disconnect(), 500)
+    expect(store.websiteProbeStale.value).toBe(true)
+
+    // Offline manual probe does not invoke backend.
+    probeSpy.mockClear()
+    expect(await store.runWebsiteProbe()).toEqual([])
+    expect(probeSpy).not.toHaveBeenCalled()
+  })
+
+  it('tracks up to 10 session latency samples per node across single and batch tests including timeouts', async () => {
+    const { store, nodesOf, settle } = await open()
+    const nodeName = nodesOf('节点选择').nodes[0]!.name
+    expect(store.nodeDelaySamples(nodeName)).toEqual([])
+
+    // Run 12 tests for the same node; history caps cleanly at 10 most recent samples.
+    for (let i = 0; i < 12; i += 1) {
+      await settle(store.testNode(nodeName), 5000)
+    }
+    const samples = store.nodeDelaySamples(nodeName)
+    expect(samples.length).toBe(10)
+    expect(samples.every((s) => typeof s.at === 'number' && (s.failed || typeof s.delay === 'number'))).toBe(true)
+
+    // Timeout batch also records failed samples with delay: null.
+    const { store: timeoutStore, nodesOf: timeoutNodesOf, settle: timeoutSettle } = await open({ nodeTest: 'timeout' })
+    const failedNode = timeoutNodesOf('自动选择').nodes[0]!.name
+    await timeoutSettle(timeoutStore.testNode(failedNode), 5000)
+    const failedSamples = timeoutStore.nodeDelaySamples(failedNode)
+    expect(failedSamples.length).toBe(1)
+    expect(failedSamples[0]).toMatchObject({ delay: null, failed: true })
+  })
 })

@@ -20,6 +20,12 @@ use crate::diagnostics::ExitIp;
 
 /// Concurrent service checks per run.
 pub const PROBE_CONCURRENCY: usize = 8;
+/// Maximum concurrent website connectivity probes per run (R6).
+pub const WEBSITE_PROBE_CONCURRENCY: usize = 6;
+/// Default per-site timeout for website connectivity probes (R6).
+pub const WEBSITE_PROBE_TIMEOUT_MS: u64 = 5_000;
+/// Maximum response bytes drained for one website connectivity probe (R6).
+pub const WEBSITE_PROBE_BODY_LIMIT: u64 = 4 * 1024;
 /// Default upper bound for one response body.
 pub const PROBE_BODY_LIMIT: u64 = 256 * 1024;
 const BODY_LIMIT_512K: u64 = 512 * 1024;
@@ -1380,6 +1386,168 @@ fn run_service_probe_streaming_bounded(
                 name: service.name.to_string(),
                 verdict: ProbeVerdict::failed("no_response"),
                 elapsed_ms: 0,
+            })
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// On-demand Home website connectivity probe (R6)
+// ---------------------------------------------------------------------------
+
+/// One website connectivity check result returned to the Home Bento card (R6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WebsiteProbeResult {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Progressive `website-probe-item` event emitted as each site finishes (R6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WebsiteProbeItemEvent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
+    pub result: WebsiteProbeResult,
+}
+
+fn probe_one_website(
+    agent: &ureq::Agent,
+    target: &crate::shell::WebsiteCheckTarget,
+    cancel: &AtomicBool,
+) -> WebsiteProbeResult {
+    if cancel.load(Ordering::SeqCst) {
+        return WebsiteProbeResult {
+            id: target.id.clone(),
+            name: target.name.clone(),
+            url: target.url.clone(),
+            ok: false,
+            status_code: None,
+            latency_ms: None,
+            error: Some(REASON_CANCELLED.to_string()),
+        };
+    }
+    if crate::http_url::parse(&target.url).is_none() {
+        return WebsiteProbeResult {
+            id: target.id.clone(),
+            name: target.name.clone(),
+            url: target.url.clone(),
+            ok: false,
+            status_code: None,
+            latency_ms: None,
+            error: Some("invalid_url".to_string()),
+        };
+    }
+    let started = Instant::now();
+    let result = agent
+        .get(&target.url)
+        .set("User-Agent", PROBE_USER_AGENT)
+        .set("Accept", "*/*")
+        .set("Accept-Language", "en-US,en;q=0.9")
+        .call();
+    if cancel.load(Ordering::SeqCst) {
+        return WebsiteProbeResult {
+            id: target.id.clone(),
+            name: target.name.clone(),
+            url: target.url.clone(),
+            ok: false,
+            status_code: None,
+            latency_ms: None,
+            error: Some(REASON_CANCELLED.to_string()),
+        };
+    }
+    match result {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => {
+            let status = response.status();
+            let mut sink = [0u8; 1024];
+            let mut reader = response.into_reader().take(WEBSITE_PROBE_BODY_LIMIT);
+            while let Ok(n) = reader.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+            }
+            let elapsed_ms = (started.elapsed().as_millis() as u64).max(1);
+            // Any non-407 HTTP 1xx..4xx proves TCP+TLS+HTTP reachability through the
+            // active proxy (e.g. 204 generate_204, 200 OK, or 403 bot challenge);
+            // 407 proxy auth and 5xx (502/503/504 gateway errors) mark failure.
+            let ok = (100..500).contains(&status) && status != 407;
+            WebsiteProbeResult {
+                id: target.id.clone(),
+                name: target.name.clone(),
+                url: target.url.clone(),
+                ok,
+                status_code: Some(status),
+                latency_ms: ok.then_some(elapsed_ms),
+                error: (!ok).then(|| format!("http_{status}")),
+            }
+        }
+        Err(ureq::Error::Transport(transport)) => WebsiteProbeResult {
+            id: target.id.clone(),
+            name: target.name.clone(),
+            url: target.url.clone(),
+            ok: false,
+            status_code: None,
+            latency_ms: None,
+            error: Some(transport_message(&transport)),
+        },
+    }
+}
+
+/// Concurrently probes website connectivity through `proxy_url` (connected mixed port),
+/// bounded to at most [`WEBSITE_PROBE_CONCURRENCY`] (6) in-flight requests, streaming
+/// each result through `on_item` and preserving `targets` order in the return value (R6).
+pub fn probe_websites_streaming(
+    targets: &[crate::shell::WebsiteCheckTarget],
+    proxy_url: &str,
+    timeout_ms: u64,
+    cancel: &AtomicBool,
+    on_item: &(dyn Fn(&WebsiteProbeResult) + Sync),
+) -> Result<Vec<WebsiteProbeResult>, String> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let per_request = Duration::from_millis(timeout_ms.clamp(500, 15_000));
+    let timeouts = ProbeTimeouts {
+        connect: Duration::from_secs(3).min(per_request),
+        per_request,
+    };
+    let agent = probe_agent(Some(proxy_url), timeouts)?;
+    let next = AtomicUsize::new(0);
+    let slots: Mutex<Vec<Option<WebsiteProbeResult>>> = Mutex::new(vec![None; targets.len()]);
+    let workers = targets.len().min(WEBSITE_PROBE_CONCURRENCY);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::SeqCst);
+                let Some(target) = targets.get(index) else { break };
+                let result = probe_one_website(&agent, target, cancel);
+                on_item(&result);
+                if let Ok(mut slots) = slots.lock() {
+                    slots[index] = Some(result);
+                }
+            });
+        }
+    });
+    let slots = slots.into_inner().map_err(|_| "website probe worker panicked".to_string())?;
+    Ok(slots
+        .into_iter()
+        .zip(targets)
+        .map(|(slot, target)| {
+            slot.unwrap_or_else(|| WebsiteProbeResult {
+                id: target.id.clone(),
+                name: target.name.clone(),
+                url: target.url.clone(),
+                ok: false,
+                status_code: None,
+                latency_ms: None,
+                error: Some("no_response".to_string()),
             })
         })
         .collect())
@@ -8211,5 +8379,115 @@ mod tests {
             .iter()
             .all(|item| item.status == BandwidthBatchItemStatus::Cancelled));
         assert!(cancel_events.last().is_some_and(|e| e.done && e.cancelled));
+    }
+
+    #[test]
+    fn website_probe_streams_concurrent_results_validates_urls_and_honours_cancel() {
+        use std::io::{BufRead, BufReader};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let active_srv = Arc::clone(&active);
+        let max_srv = Arc::clone(&max_seen);
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_loop = Arc::clone(&stop_srv);
+
+        let server = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let mut handles = Vec::new();
+            while !stop_srv_loop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let active = Arc::clone(&active_srv);
+                        let max_seen = Arc::clone(&max_srv);
+                        handles.push(std::thread::spawn(move || {
+                            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_seen.fetch_max(cur, Ordering::SeqCst);
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut req_line = String::new();
+                            let _ = reader.read_line(&mut req_line);
+                            loop {
+                                let mut hdr = String::new();
+                                if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr.trim().is_empty() {
+                                    break;
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
+                            let response = if req_line.contains("/502") {
+                                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad"
+                            } else if req_line.contains("/403") {
+                                "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\ncf"
+                            } else {
+                                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            };
+                            let _ = stream.write_all(response.as_bytes());
+                            active.fetch_sub(1, Ordering::SeqCst);
+                        }));
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        let targets = vec![
+            crate::shell::WebsiteCheckTarget { id: "ok1".into(), name: "Google".into(), url: "http://google.test/204".into() },
+            crate::shell::WebsiteCheckTarget { id: "cf".into(), name: "ChatGPT".into(), url: "http://chatgpt.test/403".into() },
+            crate::shell::WebsiteCheckTarget { id: "err502".into(), name: "Broken".into(), url: "http://broken.test/502".into() },
+            crate::shell::WebsiteCheckTarget { id: "badurl".into(), name: "Bad".into(), url: "javascript:alert(1)".into() },
+            crate::shell::WebsiteCheckTarget { id: "ok2".into(), name: "Site2".into(), url: "http://s2.test/204".into() },
+            crate::shell::WebsiteCheckTarget { id: "ok3".into(), name: "Site3".into(), url: "http://s3.test/204".into() },
+            crate::shell::WebsiteCheckTarget { id: "ok4".into(), name: "Site4".into(), url: "http://s4.test/204".into() },
+            crate::shell::WebsiteCheckTarget { id: "ok5".into(), name: "Site5".into(), url: "http://s5.test/204".into() },
+        ];
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        let cancel = AtomicBool::new(false);
+        let streamed = Mutex::new(Vec::new());
+        let results = probe_websites_streaming(
+            &targets,
+            &proxy_url,
+            WEBSITE_PROBE_TIMEOUT_MS,
+            &cancel,
+            &|item| {
+                streamed.lock().unwrap().push(item.id.clone());
+            },
+        )
+        .unwrap();
+
+        assert_eq!(results.len(), targets.len());
+        assert_eq!(streamed.lock().unwrap().len(), targets.len());
+        assert!(max_seen.load(Ordering::SeqCst) <= WEBSITE_PROBE_CONCURRENCY);
+
+        assert!(results[0].ok);
+        assert_eq!(results[0].status_code, Some(204));
+        assert!(results[0].latency_ms.is_some());
+
+        // 403 proves reachability through proxy without false failure.
+        assert!(results[1].ok);
+        assert_eq!(results[1].status_code, Some(403));
+
+        // 502 proxy error marks failure.
+        assert!(!results[2].ok);
+        assert_eq!(results[2].status_code, Some(502));
+        assert_eq!(results[2].error.as_deref(), Some("http_502"));
+
+        // Invalid URL is rejected before hitting proxy.
+        assert!(!results[3].ok);
+        assert_eq!(results[3].error.as_deref(), Some("invalid_url"));
+
+        // Pre-cancelled run immediately yields cancelled results.
+        let pre_cancel = AtomicBool::new(true);
+        let cancelled = probe_websites_streaming(&targets[..2], &proxy_url, WEBSITE_PROBE_TIMEOUT_MS, &pre_cancel, &|_| {}).unwrap();
+        assert!(cancelled.iter().all(|r| !r.ok && r.error.as_deref() == Some(REASON_CANCELLED)));
+
+        stop_srv.store(true, Ordering::Relaxed);
+        let _ = server.join();
     }
 }

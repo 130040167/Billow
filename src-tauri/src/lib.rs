@@ -956,16 +956,17 @@ fn apply_native_palette(_app: &AppHandle, _palette: &str, _theme: &str) {}
 
 #[cfg(desktop)]
 fn apply_native_theme(app: &AppHandle, theme: &str) {
-    let Some(window) = app.get_webview_window("main") else {
-        return;
-    };
     let native = match theme {
         "light" => Some(tauri::Theme::Light),
         "dark" => Some(tauri::Theme::Dark),
         _ => None,
     };
-    if let Err(err) = window.set_theme(native) {
-        eprintln!("Billow window theme was not applied: {err}");
+    for label in ["main", "floating"] {
+        if let Some(window) = app.get_webview_window(label) {
+            if let Err(err) = window.set_theme(native) {
+                eprintln!("Billow {label} window theme was not applied: {err}");
+            }
+        }
     }
 }
 
@@ -1649,6 +1650,8 @@ struct ShellInfo {
     locale: &'static str,
     favorite_nodes: std::collections::BTreeMap<String, Vec<String>>,
     home_pinned_groups: Vec<String>,
+    home_layout: shell::HomeLayoutConfig,
+    website_check_targets: Vec<shell::WebsiteCheckTarget>,
 }
 
 impl ShellInfo {
@@ -1661,6 +1664,8 @@ impl ShellInfo {
             locale: i18n::locale().tag(),
             favorite_nodes: state.favorite_nodes.clone(),
             home_pinned_groups: state.home_pinned_groups.clone(),
+            home_layout: state.effective_home_layout(),
+            website_check_targets: state.effective_website_check_targets(),
         }
     }
 }
@@ -1689,10 +1694,12 @@ fn set_theme(app: AppHandle, theme: String) -> ShellInfo {
     };
     apply_native_theme(&app, &resolved);
     apply_native_palette(&app, &state.palette, &state.theme);
+    let info = ShellInfo::of(&state);
     if changed {
+        let _ = app.emit("shell-changed", &info);
         notify_sync_local_change(&app);
     }
-    ShellInfo::of(&state)
+    info
 }
 
 #[tauri::command]
@@ -1707,10 +1714,12 @@ fn set_palette(app: AppHandle, palette: String) -> ShellInfo {
         (state.clone(), changed)
     };
     apply_native_palette(&app, &state.palette, &state.theme);
+    let info = ShellInfo::of(&state);
     if changed {
+        let _ = app.emit("shell-changed", &info);
         notify_sync_local_change(&app);
     }
-    ShellInfo::of(&state)
+    info
 }
 
 /// Switch the UI language now: the webview, the tray and later background text
@@ -1732,10 +1741,12 @@ fn set_language(app: AppHandle, language: String) -> ShellInfo {
     // The notification, the tile and the widget render their own text in this
     // language, so they are republished with the new one (R41, R42).
     publish_android(&app);
+    let info = ShellInfo::of(&state);
     if changed {
+        let _ = app.emit("shell-changed", &info);
         notify_sync_local_change(&app);
     }
-    ShellInfo::of(&state)
+    info
 }
 
 #[tauri::command(async)]
@@ -1789,10 +1800,81 @@ fn set_home_pinned_groups(app: AppHandle, groups: Vec<String>) -> ShellInfo {
         }
         (state.clone(), changed)
     };
+    let info = ShellInfo::of(&state);
     if changed {
+        let _ = app.emit("shell-changed", &info);
         notify_sync_local_change(&app);
     }
-    ShellInfo::of(&state)
+    info
+}
+
+/// Persists Home Bento module order/visibility and reconciles `auto_exit_ip` and
+/// `home_today_usage` as a single source of truth (R4). `None` restores defaults.
+#[tauri::command(async)]
+fn set_home_layout(app: AppHandle, layout: Option<shell::HomeLayoutConfig>) -> ShellInfo {
+    let (state, changed) = {
+        let store = app.state::<Store>();
+        let mut state = lock(&store.state);
+        let before = (state.home_layout.clone(), state.auto_exit_ip, state.home_today_usage);
+        match layout {
+            Some(raw) => {
+                let normalized = raw.normalized();
+                state.auto_exit_ip = !normalized.is_hidden("exit_ip");
+                state.home_today_usage = !normalized.is_hidden("today_usage");
+                state.home_layout = Some(normalized);
+            }
+            None => {
+                state.home_layout = None;
+                state.auto_exit_ip = true;
+                state.home_today_usage = true;
+            }
+        }
+        let changed = before != (state.home_layout.clone(), state.auto_exit_ip, state.home_today_usage);
+        if changed {
+            persist(&app, &state);
+        }
+        (state.clone(), changed)
+    };
+    let info = ShellInfo::of(&state);
+    if changed {
+        let _ = app.emit("shell-changed", &info);
+        notify_sync_local_change(&app);
+    }
+    info
+}
+
+/// Persists custom Home website connectivity probe targets (R6). `None` restores defaults.
+#[tauri::command(async)]
+fn set_website_check_targets(
+    app: AppHandle,
+    targets: Option<Vec<shell::WebsiteCheckTarget>>,
+) -> ShellInfo {
+    let cleaned = targets.as_deref().map(shell::clean_website_check_targets);
+    let (state, changed) = {
+        let store = app.state::<Store>();
+        let mut state = lock(&store.state);
+        let changed = state.website_check_targets != cleaned;
+        if changed {
+            state.website_check_targets = cleaned;
+            persist(&app, &state);
+        }
+        (state.clone(), changed)
+    };
+    let info = ShellInfo::of(&state);
+    if changed {
+        let _ = app.emit("shell-changed", &info);
+        notify_sync_local_change(&app);
+    }
+    info
+}
+
+/// Brings up or recreates the main window (used by the floating window on double-click / context menu, R10).
+#[tauri::command]
+fn show_main_window(app: AppHandle) {
+    #[cfg(desktop)]
+    show_main(&app);
+    #[cfg(not(desktop))]
+    let _ = app;
 }
 
 #[tauri::command(async)]
@@ -4134,6 +4216,95 @@ fn cancel_service_probe() -> bool {
     }
 }
 
+/// Cancel flag of the running Home website connectivity probe (R6).
+static WEBSITE_PROBE_CANCEL: Mutex<Option<std::sync::Arc<AtomicBool>>> = Mutex::new(None);
+
+fn begin_website_probe() -> std::sync::Arc<AtomicBool> {
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    let mut slot = WEBSITE_PROBE_CANCEL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(previous) = slot.replace(std::sync::Arc::clone(&flag)) {
+        previous.store(true, Ordering::SeqCst);
+    }
+    flag
+}
+
+fn end_website_probe(flag: &std::sync::Arc<AtomicBool>) {
+    let mut slot = WEBSITE_PROBE_CANCEL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot
+        .as_ref()
+        .is_some_and(|current| std::sync::Arc::ptr_eq(current, flag))
+    {
+        *slot = None;
+    }
+}
+
+/// On-demand concurrent website connectivity check through the active mixed proxy port (R6).
+#[tauri::command]
+async fn website_probe(
+    app: AppHandle,
+    targets: Option<Vec<shell::WebsiteCheckTarget>>,
+    run_id: Option<u64>,
+) -> Result<Vec<probe::WebsiteProbeResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let port = with_profile(&app, |session| {
+            if !session.book.is_connected() {
+                return Err(i18n::tr(i18n::Key::DiagnosticsNotConnected).to_string());
+            }
+            session
+                .book
+                .connected_mixed_port()
+                .ok_or_else(|| i18n::tr(i18n::Key::DiagnosticsNotConnected).to_string())
+        })?;
+        let targets = match targets {
+            Some(custom) => custom,
+            None => {
+                let store = app.state::<Store>();
+                let state = lock(&store.state);
+                state.effective_website_check_targets()
+            }
+        };
+        let cancel = begin_website_probe();
+        let on_item = |result: &probe::WebsiteProbeResult| {
+            let _ = app.emit(
+                "website-probe-item",
+                probe::WebsiteProbeItemEvent {
+                    run_id,
+                    result: result.clone(),
+                },
+            );
+        };
+        let outcome = probe::probe_websites_streaming(
+            &targets,
+            &format!("http://127.0.0.1:{port}"),
+            probe::WEBSITE_PROBE_TIMEOUT_MS,
+            &cancel,
+            &on_item,
+        );
+        end_website_probe(&cancel);
+        outcome
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn cancel_website_probe() -> bool {
+    let slot = WEBSITE_PROBE_CANCEL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match slot.as_ref() {
+        Some(flag) => {
+            flag.store(true, Ordering::SeqCst);
+            true
+        }
+        None => false,
+    }
+}
+
 /// On-demand bounded speed test (idle latency, download, upload): runs strictly
 /// on explicit user action, enforces duration/byte caps, streams
 /// `bandwidth-test-progress` events, and never alters user selections.
@@ -5664,6 +5835,10 @@ struct AppInfo {
     traffic_history: bool,
     /// macOS menu bar live speed display; off by default (R3).
     show_tray_speed: bool,
+    /// Windows/Linux compact floating speed status window; off by default (R10).
+    floating_window: bool,
+    /// True on Linux Wayland sessions where compositors limit always-on-top / absolute positioning (R10).
+    floating_window_limited: bool,
     /// ipapi.is purity details on the exit IP card; off by default (R3).
     exit_ip_details: bool,
     /// Static insecure node marks; off by default (R4).
@@ -5675,6 +5850,14 @@ struct AppInfo {
     data_dir: Option<String>,
 }
 
+fn floating_window_supported() -> bool {
+    cfg!(any(target_os = "windows", target_os = "linux"))
+}
+
+fn floating_window_limited() -> bool {
+    cfg!(target_os = "linux") && hotkeys::wayland_session()
+}
+
 #[tauri::command]
 fn app_info(app: AppHandle) -> AppInfo {
     let (
@@ -5684,6 +5867,7 @@ fn app_info(app: AppHandle) -> AppInfo {
         auto_exit_ip,
         traffic_history,
         show_tray_speed,
+        floating_window,
         (exit_ip_details, insecure_node_marks, traffic_insights, home_today_usage),
     ) = {
         let store = app.state::<Store>();
@@ -5695,6 +5879,7 @@ fn app_info(app: AppHandle) -> AppInfo {
             state.auto_exit_ip,
             state.traffic_history,
             state.show_tray_speed,
+            floating_window_supported() && state.floating_window,
             (state.exit_ip_details, state.insecure_node_marks, state.traffic_insights, state.home_today_usage),
         )
     };
@@ -5709,6 +5894,8 @@ fn app_info(app: AppHandle) -> AppInfo {
         auto_exit_ip,
         traffic_history,
         show_tray_speed,
+        floating_window,
+        floating_window_limited: floating_window_limited(),
         exit_ip_details,
         insecure_node_marks,
         traffic_insights,
@@ -5779,8 +5966,9 @@ fn set_app_behavior(
     silent_start: bool,
     release_ui_on_close: bool,
     show_tray_speed: Option<bool>,
+    floating_window: Option<bool>,
 ) -> AppInfo {
-    let speed_changed = {
+    let (speed_changed, floating_target) = {
         let store = app.state::<Store>();
         let mut state = lock(&store.state);
         state.close_to_tray = close_to_tray;
@@ -5795,8 +5983,16 @@ fn set_app_behavior(
         } else {
             false
         };
+        let floating_target = if let Some(enabled) = floating_window {
+            let effective = floating_window_supported() && enabled;
+            let changed = state.floating_window != effective;
+            state.floating_window = effective;
+            changed.then_some(effective)
+        } else {
+            None
+        };
         persist(&app, &state);
-        speed_changed
+        (speed_changed, floating_target)
     };
     #[cfg(desktop)]
     if speed_changed {
@@ -5808,7 +6004,46 @@ fn set_app_behavior(
     }
     #[cfg(not(desktop))]
     let _ = speed_changed;
+    if let Some(enabled) = floating_target {
+        sync_floating_window(&app, enabled);
+        let snapshot = with_profile(&app, |session| session.book.snapshot());
+        refresh_tray(&app, &snapshot);
+    }
     notify_sync_local_change(&app);
+    app_info(app)
+}
+
+/// Toggles the Windows/Linux compact floating speed status window (R10).
+fn set_floating_window_enabled(app: &AppHandle, enabled: bool) -> bool {
+    let effective = floating_window_supported() && enabled;
+    let changed = {
+        let store = app.state::<Store>();
+        let mut state = lock(&store.state);
+        if state.floating_window != effective {
+            state.floating_window = effective;
+            persist(app, &state);
+            true
+        } else {
+            false
+        }
+    };
+    sync_floating_window(app, effective);
+    let snapshot = with_profile(app, |session| session.book.snapshot());
+    refresh_tray(app, &snapshot);
+    if changed {
+        let info = {
+            let store = app.state::<Store>();
+            ShellInfo::of(&lock(&store.state))
+        };
+        let _ = app.emit("shell-changed", info);
+        notify_sync_local_change(app);
+    }
+    effective
+}
+
+#[tauri::command]
+fn set_floating_window(app: AppHandle, enabled: bool) -> AppInfo {
+    set_floating_window_enabled(&app, enabled);
     app_info(app)
 }
 
@@ -5816,18 +6051,27 @@ fn set_app_behavior(
 /// the frontend is the only caller, and nothing runs in the background.
 #[tauri::command]
 fn set_exit_ip_auto(app: AppHandle, enabled: bool) -> AppInfo {
-    let changed = {
+    let (changed, info) = {
         let store = app.state::<Store>();
         let mut state = lock(&store.state);
+        let mut changed = false;
         if state.auto_exit_ip != enabled {
             state.auto_exit_ip = enabled;
-            persist(&app, &state);
-            true
-        } else {
-            false
+            changed = true;
         }
+        if let Some(layout) = state.home_layout.as_mut() {
+            if layout.is_hidden("exit_ip") == enabled {
+                layout.set_hidden("exit_ip", !enabled);
+                changed = true;
+            }
+        }
+        if changed {
+            persist(&app, &state);
+        }
+        (changed, ShellInfo::of(&state))
     };
     if changed {
+        let _ = app.emit("shell-changed", info);
         notify_sync_local_change(&app);
     }
     app_info(app)
@@ -5891,7 +6135,27 @@ fn set_traffic_insights(app: AppHandle, enabled: bool) -> AppInfo {
 
 #[tauri::command(async)]
 fn set_home_today_usage(app: AppHandle, enabled: bool) -> AppInfo {
-    if set_shell_flag(&app, |state| &mut state.home_today_usage, enabled) {
+    let (changed, info) = {
+        let store = app.state::<Store>();
+        let mut state = lock(&store.state);
+        let mut changed = false;
+        if state.home_today_usage != enabled {
+            state.home_today_usage = enabled;
+            changed = true;
+        }
+        if let Some(layout) = state.home_layout.as_mut() {
+            if layout.is_hidden("today_usage") == enabled {
+                layout.set_hidden("today_usage", !enabled);
+                changed = true;
+            }
+        }
+        if changed {
+            persist(&app, &state);
+        }
+        (changed, ShellInfo::of(&state))
+    };
+    if changed {
+        let _ = app.emit("shell-changed", info);
         notify_sync_local_change(&app);
     }
     app_info(app)
@@ -6720,6 +6984,7 @@ enum BackendAction {
     ToggleConnection,
     SystemProxy,
     Tun,
+    FloatingWindow,
     Mode(String),
     ModeCycle,
     Profile(String),
@@ -6742,6 +7007,7 @@ impl BackendAction {
             TrayCommand::ToggleConnection => Self::ToggleConnection,
             TrayCommand::SystemProxy => Self::SystemProxy,
             TrayCommand::Tun => Self::Tun,
+            TrayCommand::FloatingWindow => Self::FloatingWindow,
             TrayCommand::Mode(mode) => Self::Mode(mode),
             TrayCommand::Profile(id) => Self::Profile(id),
             TrayCommand::Node { group, node } => Self::Node { group, node },
@@ -7146,7 +7412,15 @@ fn dispatch(app: &AppHandle, action: BackendAction, notify_failure: bool) {
         BackendAction::Show => show_main(app),
         BackendAction::Navigate(target) => navigate_main(app, &target),
         BackendAction::ToggleWindow => toggle_main_window(app),
+        BackendAction::FloatingWindow => {
+            let current = {
+                let store = app.state::<Store>();
+                lock(&store.state).floating_window
+            };
+            set_floating_window_enabled(app, !current);
+        }
         BackendAction::Quit => {
+            close_floating_window_for_exit(app);
             release_proxy_on_exit(app);
             app.exit(0);
         }
@@ -7225,6 +7499,7 @@ fn apply_action(app: &AppHandle, action: BackendAction) -> Result<ProfileSnapsho
         BackendAction::Show
         | BackendAction::Navigate(_)
         | BackendAction::ToggleWindow
+        | BackendAction::FloatingWindow
         | BackendAction::TestAll
         | BackendAction::TestGroup(_)
         | BackendAction::SelectFastest(_)
@@ -7280,13 +7555,17 @@ fn build_menu_items(
 
 #[cfg(desktop)]
 fn tray_menu(app: &AppHandle, snapshot: &ProfileSnapshot) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    let favorites = app
+    let (favorites, floating_toggle) = app
         .try_state::<Store>()
-        .map(|store| lock(&store.state).favorite_nodes.clone())
-        .unwrap_or_default();
+        .map(|store| {
+            let state = lock(&store.state);
+            let floating = floating_window_supported().then_some(state.floating_window);
+            (state.favorite_nodes.clone(), floating)
+        })
+        .unwrap_or_else(|| (std::collections::BTreeMap::new(), floating_window_supported().then_some(false)));
     let items = build_menu_items(
         app,
-        &tray::model_with_favorites(snapshot, &favorites, i18n::locale()),
+        &tray::model_with_options(snapshot, &favorites, floating_toggle, i18n::locale()),
     )?;
     let refs: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = items.iter().map(|item| item.as_ref()).collect();
     tauri::menu::Menu::with_items(app, &refs)
@@ -7750,6 +8029,7 @@ fn release_proxy_on_exit(app: &AppHandle) {
 
 pub(crate) fn cleanup_for_exit(app: &AppHandle) {
     shutdown::run_exit_cleanup_once(|| {
+        close_floating_window_for_exit(app);
         if let Some(sync_store) = app.try_state::<SyncStore>() {
             sync_store.wake_worker();
         }
@@ -7758,7 +8038,192 @@ pub(crate) fn cleanup_for_exit(app: &AppHandle) {
     });
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+static FLOATING_POS_SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn monitor_to_rect(monitor: &tauri::Monitor) -> shell::MonitorRect {
+    let scale = monitor.scale_factor().max(0.1);
+    let pos = monitor.position().to_logical::<f64>(scale);
+    let size = monitor.size().to_logical::<f64>(scale);
+    shell::MonitorRect {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn sync_floating_window(app: &AppHandle, enabled: bool) {
+    if !enabled {
+        let Some(window) = app.get_webview_window("floating") else {
+            set_floating_window_visible(app, false);
+            return;
+        };
+        set_floating_window_visible(app, false);
+        // If the main window was already destroyed by lightweight mode, destroying
+        // the floating window leaves zero windows; prevent Tauri from exiting.
+        let need_prevent_exit = app.get_webview_window("main").is_none() && has_tray(app);
+        if need_prevent_exit {
+            RELEASING_UI.store(true, Ordering::SeqCst);
+        }
+        if let Err(err) = window.destroy() {
+            if need_prevent_exit {
+                RELEASING_UI.store(false, Ordering::SeqCst);
+            }
+            eprintln!("Billow floating window was not destroyed: {err}");
+        }
+        return;
+    }
+
+    if let Some(window) = app.get_webview_window("floating") {
+        let _ = window.show();
+        let _ = window.set_always_on_top(true);
+        set_floating_window_visible(app, true);
+        return;
+    }
+
+    let (saved_pos, theme) = {
+        let store = app.state::<Store>();
+        let state = lock(&store.state);
+        (
+            state.floating_window_x.zip(state.floating_window_y),
+            state.theme.clone(),
+        )
+    };
+    let monitors: Vec<shell::MonitorRect> = app
+        .available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(monitor_to_rect)
+        .collect();
+    let primary = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .as_ref()
+        .map(monitor_to_rect);
+    let (x, y) = shell::clamp_floating_position(
+        saved_pos,
+        shell::FLOATING_WIDTH,
+        shell::FLOATING_HEIGHT,
+        &monitors,
+        primary,
+    );
+
+    let builder = tauri::WebviewWindowBuilder::new(
+        app,
+        "floating",
+        tauri::WebviewUrl::App("index.html?window=floating".into()),
+    )
+    .title("Billow")
+    .inner_size(shell::FLOATING_WIDTH, shell::FLOATING_HEIGHT)
+    .position(x, y)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .resizable(false)
+    .skip_taskbar(true)
+    .shadow(false);
+
+    match builder.build() {
+        Ok(window) => {
+            let _ = window.set_always_on_top(true);
+            apply_native_theme(app, &theme);
+            set_floating_window_visible(app, true);
+            // If clamped away from corrupted saved coords, persist the repaired coords.
+            if saved_pos.is_some_and(|(sx, sy)| (sx - x).abs() >= 1.0 || (sy - y).abs() >= 1.0) {
+                let store = app.state::<Store>();
+                let mut state = lock(&store.state);
+                state.floating_window_x = Some(x);
+                state.floating_window_y = Some(y);
+                persist(app, &state);
+            }
+        }
+        Err(err) => {
+            eprintln!("Billow floating window was not created: {err}");
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn sync_floating_window(_app: &AppHandle, _enabled: bool) {}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn close_floating_window_for_exit(app: &AppHandle) {
+    set_floating_window_visible(app, false);
+    if let Some(window) = app.get_webview_window("floating") {
+        let _ = window.destroy();
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn close_floating_window_for_exit(_app: &AppHandle) {}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn remember_floating_position(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("floating") else {
+        return;
+    };
+    let Ok(physical) = window.outer_position() else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0).max(0.1);
+    let logical = physical.to_logical::<f64>(scale);
+    if !logical.x.is_finite() || !logical.y.is_finite() {
+        return;
+    }
+    let changed = {
+        let store = app.state::<Store>();
+        let mut state = lock(&store.state);
+        let same = state
+            .floating_window_x
+            .zip(state.floating_window_y)
+            .is_some_and(|(sx, sy)| (sx - logical.x).abs() < 1.0 && (sy - logical.y).abs() < 1.0);
+        if same {
+            false
+        } else {
+            state.floating_window_x = Some(logical.x);
+            state.floating_window_y = Some(logical.y);
+            true
+        }
+    };
+    if !changed {
+        return;
+    }
+    let seq = FLOATING_POS_SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if FLOATING_POS_SAVE_SEQ.load(Ordering::SeqCst) != seq {
+            return;
+        }
+        let store = app.state::<Store>();
+        let state = lock(&store.state).clone();
+        persist(&app, &state);
+    });
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn remember_floating_position(_app: &AppHandle) {}
+
 fn on_window_event(app: &AppHandle, label: &str, event: tauri::WindowEvent) {
+    if label == "floating" {
+        match event {
+            tauri::WindowEvent::Moved(_) => remember_floating_position(app),
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                api.prevent_close();
+                set_floating_window_enabled(app, false);
+            }
+            tauri::WindowEvent::Destroyed => {
+                #[cfg(desktop)]
+                set_floating_window_visible(app, false);
+            }
+            _ => {}
+        }
+        return;
+    }
     if label != "main" {
         return;
     }
@@ -7806,14 +8271,19 @@ fn on_window_event(app: &AppHandle, label: &str, event: tauri::WindowEvent) {
                     return;
                 };
                 if release_ui {
-                    // Lightweight mode: destroy the webview so its memory goes
-                    // back, and leave the tray, shortcuts, the kernel and
-                    // background tasks running (R44).
-                    RELEASING_UI.store(true, Ordering::SeqCst);
+                    // Lightweight mode: destroy the main webview so its memory goes
+                    // back, and leave the tray, shortcuts, the floating window (if
+                    // enabled), the kernel and background tasks running (R44, R10).
+                    let is_last_window = app.get_webview_window("floating").is_none();
+                    if is_last_window {
+                        RELEASING_UI.store(true, Ordering::SeqCst);
+                    }
                     #[cfg(desktop)]
                     set_desktop_window_visible(app, false);
                     if let Err(err) = window.destroy() {
-                        RELEASING_UI.store(false, Ordering::SeqCst);
+                        if is_last_window {
+                            RELEASING_UI.store(false, Ordering::SeqCst);
+                        }
                         eprintln!("Billow window was not released: {err}");
                     }
                     return;
@@ -7971,18 +8441,22 @@ fn current_android_metric_demand() -> AndroidMetricDemand {
 #[cfg(desktop)]
 static DESKTOP_WINDOW_VISIBLE: AtomicBool = AtomicBool::new(true);
 #[cfg(desktop)]
+static FLOATING_WINDOW_VISIBLE: AtomicBool = AtomicBool::new(false);
+#[cfg(desktop)]
 static TRAFFIC_HISTORY_ENABLED: AtomicBool = AtomicBool::new(false);
 #[cfg(desktop)]
 static SHOW_TRAY_SPEED: AtomicBool = AtomicBool::new(false);
 
 /// On-demand desktop controller stream policy (R10):
 /// - Visible main window: live traffic + memory watch.
-/// - Hidden or released (`release_ui_on_close`) window: stop memory watch and
-///   keep traffic watch only when traffic history is enabled, or on macOS when
-///   menu bar live speed is enabled and Billow is actively connected.
+/// - Hidden or released (`release_ui_on_close`) main window: stop memory watch
+///   and keep live traffic watch only when the Windows/Linux floating status
+///   window is visible, traffic history is enabled, or macOS menu bar live speed
+///   is enabled while actively connected.
 #[cfg(any(desktop, test))]
 fn desktop_metric_demand(
     window_visible: bool,
+    floating_visible: bool,
     traffic_history: bool,
     show_tray_speed: bool,
     connected: bool,
@@ -7991,7 +8465,8 @@ fn desktop_metric_demand(
     if window_visible {
         (Some(diagnostics::TrafficCadence::Live), true)
     } else {
-        let traffic = (traffic_history
+        let traffic = (floating_visible
+            || traffic_history
             || (is_macos && macos_tray_speed_active(show_tray_speed, connected)))
             .then_some(diagnostics::TrafficCadence::Live);
         (traffic, false)
@@ -8016,6 +8491,13 @@ fn set_desktop_window_visible(app: &AppHandle, visible: bool) {
     }
     #[cfg(target_os = "windows")]
     set_webview_memory_low(app, !visible);
+}
+
+#[cfg(desktop)]
+fn set_floating_window_visible(app: &AppHandle, visible: bool) {
+    if FLOATING_WINDOW_VISIBLE.swap(visible, Ordering::SeqCst) != visible {
+        sync_desktop_controller_metrics(app);
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -8067,6 +8549,7 @@ fn controller_metrics_requested() -> (Option<diagnostics::TrafficCadence>, bool)
     {
         desktop_metric_demand(
             DESKTOP_WINDOW_VISIBLE.load(Ordering::Relaxed),
+            FLOATING_WINDOW_VISIBLE.load(Ordering::Relaxed),
             TRAFFIC_HISTORY_ENABLED.load(Ordering::Relaxed),
             SHOW_TRAY_SPEED.load(Ordering::Relaxed),
             TRAY_CONNECTED.load(Ordering::Relaxed),
@@ -9468,6 +9951,7 @@ fn apply_remote_sync_backup(
     i18n::apply_preference(&shell_after.language);
     apply_native_theme(app, &shell_after.theme);
     apply_native_palette(app, &shell_after.palette, &shell_after.theme);
+    sync_floating_window(app, floating_window_supported() && shell_after.floating_window);
     refresh_tray(app, &restored);
     sync_ios_shortcuts_index(&restored);
     let _ = app.emit("profile-changed", &restored);
@@ -10019,6 +10503,10 @@ pub fn run() {
             set_last_entry,
             set_favorite_nodes,
             set_home_pinned_groups,
+            set_home_layout,
+            set_website_check_targets,
+            set_floating_window,
+            show_main_window,
             kernel_state,
             kernel_engines,
             set_kernel_engine,
@@ -10178,6 +10666,8 @@ pub fn run() {
             service_probe,
             service_probe_group,
             cancel_service_probe,
+            website_probe,
+            cancel_website_probe,
             bandwidth_test,
             cancel_bandwidth_test,
             bandwidth_test_batch,
@@ -10242,11 +10732,18 @@ pub fn run() {
                 apply_native_palette(app.handle(), &init_palette, &init_theme);
                 // Bindings from the previous run come back before the window loads (R39).
                 hotkeys::prepare(app.handle());
-                let (silent, release_ui) = {
+                let (silent, release_ui, floating_on) = {
                     let store = app.state::<Store>();
                     let state = lock(&store.state);
-                    (state.silent_start, shell::releases_ui_on_close(&state))
+                    (
+                        state.silent_start,
+                        shell::releases_ui_on_close(&state),
+                        floating_window_supported() && state.floating_window,
+                    )
                 };
+                if floating_on {
+                    sync_floating_window(app.handle(), true);
+                }
                 let autostarted = std::env::args().any(|arg| arg == "--autostart");
                 #[cfg(target_os = "macos")]
                 let autostarted = autostarted || (ios_vpn::mac_packet_tunnel()
@@ -10267,9 +10764,14 @@ pub fn run() {
                         // Lightweight mode keeps no webview in the background,
                         // so a silent start releases it like a close does (R44).
                         if release_ui && has_tray(app.handle()) {
-                            RELEASING_UI.store(true, Ordering::SeqCst);
+                            let is_last = app.get_webview_window("floating").is_none();
+                            if is_last {
+                                RELEASING_UI.store(true, Ordering::SeqCst);
+                            }
                             if window.destroy().is_err() {
-                                RELEASING_UI.store(false, Ordering::SeqCst);
+                                if is_last {
+                                    RELEASING_UI.store(false, Ordering::SeqCst);
+                                }
                                 let _ = window.hide();
                             }
                         } else {
@@ -10841,28 +11343,33 @@ mod tests {
 
         // Visible window always requests live traffic + memory.
         assert_eq!(
-            desktop_metric_demand(true, false, false, false, false),
+            desktop_metric_demand(true, false, false, false, false, false),
             (Some(TrafficCadence::Live), true)
         );
-        // Hidden or destroyed (release_ui_on_close) with no history and no tray speed -> stops both.
-        assert_eq!(desktop_metric_demand(false, false, false, true, true), (None, false));
-        assert_eq!(desktop_metric_demand(false, false, false, true, false), (None, false));
+        // Hidden or destroyed (release_ui_on_close) with no floating window, history or tray speed -> stops both.
+        assert_eq!(desktop_metric_demand(false, false, false, false, true, true), (None, false));
+        assert_eq!(desktop_metric_demand(false, false, false, false, true, false), (None, false));
+        // Floating status window open while main window is hidden/released -> keeps live traffic, stops memory watch.
+        assert_eq!(
+            desktop_metric_demand(false, true, false, false, true, false),
+            (Some(TrafficCadence::Live), false)
+        );
         // Traffic history enabled -> keeps traffic stream, pauses memory watch.
         assert_eq!(
-            desktop_metric_demand(false, true, false, true, false),
+            desktop_metric_demand(false, false, true, false, true, false),
             (Some(TrafficCadence::Live), false)
         );
         // macOS show_tray_speed enabled -> keeps traffic stream ONLY while connected on macOS.
         assert_eq!(
-            desktop_metric_demand(false, false, true, true, true),
+            desktop_metric_demand(false, false, false, true, true, true),
             (Some(TrafficCadence::Live), false)
         );
         assert_eq!(
-            desktop_metric_demand(false, false, true, false, true),
+            desktop_metric_demand(false, false, false, true, false, true),
             (None, false)
         );
         assert_eq!(
-            desktop_metric_demand(false, false, true, true, false),
+            desktop_metric_demand(false, false, false, true, true, false),
             (None, false)
         );
     }
@@ -11854,6 +12361,12 @@ rules:
         for required in [
             "set_favorite_nodes",
             "set_home_pinned_groups",
+            "set_home_layout",
+            "set_website_check_targets",
+            "set_floating_window",
+            "show_main_window",
+            "website_probe",
+            "cancel_website_probe",
             "open_data_dir",
             "reorder_profiles",
             "reorder_custom_nodes",

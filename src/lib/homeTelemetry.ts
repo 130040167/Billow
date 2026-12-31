@@ -2,7 +2,7 @@ import { canPickNode } from './format'
 import { tr } from './i18n'
 import type { Mode, NodeGroup } from './types'
 
-/** Ordered pickable groups with user-pinned groups first and GLOBAL promoted in global mode. */
+/** Ordered pickable groups: user-pinned > manual (select) > automatic strategy groups (GLOBAL promoted in global mode). */
 export function orderPickableGroups(
   catalog: readonly NodeGroup[],
   mode: Mode | null | undefined,
@@ -22,13 +22,20 @@ export function orderPickableGroups(
     }
   }
   const rest = list.filter((group) => !pinnedSeen.has(group.name))
+  const manualRest = rest.filter((group) => group.kind === 'manual')
+  const autoRest = rest.filter((group) => group.kind !== 'manual')
   if (mode === 'global') {
     const globalGroup = rest.find((group) => group.name === 'GLOBAL')
     if (globalGroup) {
-      return [...pinned, globalGroup, ...rest.filter((group) => group.name !== 'GLOBAL')]
+      return [
+        ...pinned,
+        globalGroup,
+        ...manualRest.filter((group) => group.name !== 'GLOBAL'),
+        ...autoRest.filter((group) => group.name !== 'GLOBAL'),
+      ]
     }
   }
-  return [...pinned, ...rest]
+  return [...pinned, ...manualRest, ...autoRest]
 }
 
 /** Primary group featured on Home. */

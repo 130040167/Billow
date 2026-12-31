@@ -549,6 +549,8 @@ pub fn merge_platform(
     backup.shell.release_ui_on_close = local_shell.release_ui_on_close;
     // Menu bar speed display is a desktop-only tray preference (R3).
     backup.shell.show_tray_speed = local_shell.show_tray_speed;
+    // Floating speed status window is a Windows/Linux desktop preference (R10).
+    backup.shell.floating_window = local_shell.floating_window;
     // Global shortcuts belong to this keyboard and this desktop's other apps,
     // so a restore from the other platform keeps the local bindings (R39).
     backup.shell.hotkeys = local_shell.hotkeys.clone();
@@ -1222,13 +1224,18 @@ fn diff_app_settings_category(local: &BackupFile, incoming: &BackupFile) -> Cate
         || ls.silent_start != rs.silent_start
         || ls.release_ui_on_close != rs.release_ui_on_close
         || ls.show_tray_speed != rs.show_tray_speed
+        || ls.floating_window != rs.floating_window
     {
         modified.push("tray_and_window".to_string());
     }
     if ls.hotkeys != rs.hotkeys {
         modified.push("hotkeys".to_string());
     }
-    if ls.favorite_nodes != rs.favorite_nodes || ls.home_pinned_groups != rs.home_pinned_groups {
+    if ls.favorite_nodes != rs.favorite_nodes
+        || ls.home_pinned_groups != rs.home_pinned_groups
+        || ls.home_layout != rs.home_layout
+        || ls.website_check_targets != rs.website_check_targets
+    {
         modified.push("favorites_and_home".to_string());
     }
     if ls.wifi_scene != rs.wifi_scene {
@@ -1290,6 +1297,7 @@ fn align_platform_with_backup(incoming: &mut BackupFile, local: &BackupFile) -> 
     incoming.shell.silent_start = local.shell.silent_start;
     incoming.shell.release_ui_on_close = local.shell.release_ui_on_close;
     incoming.shell.show_tray_speed = local.shell.show_tray_speed;
+    incoming.shell.floating_window = local.shell.floating_window;
     incoming.shell.hotkeys = local.shell.hotkeys.clone();
     incoming.platform = local.platform.clone();
     true
@@ -3437,5 +3445,55 @@ mod tests {
             .find(|c| c.category == BackupCategory::AppSettings)
             .unwrap();
         assert!(app_diff.changed);
+    }
+
+    #[test]
+    fn home_layout_website_targets_and_floating_window_backup_compat_and_platform_merge() {
+        let mut local = sample_file();
+        local.platform = "desktop".into();
+        local.shell.floating_window = true;
+
+        let mut remote = sample_file();
+        remote.platform = "android".into();
+        remote.shell.floating_window = false;
+        remote.shell.home_layout = Some(crate::shell::HomeLayoutConfig {
+            order: vec!["websites".into(), "groups".into()],
+            hidden: vec!["plan".into()],
+        }.normalized());
+        remote.shell.website_check_targets = Some(vec![crate::shell::WebsiteCheckTarget {
+            id: "gh".into(),
+            name: "GitHub".into(),
+            url: "https://github.com".into(),
+        }]);
+
+        // Cross-platform merge carries portable home_layout & website_check_targets
+        // while preserving local desktop floating_window toggle.
+        let mut merged = remote.clone();
+        let mut local_shell = ShellState::default();
+        local_shell.floating_window = true;
+        assert!(merge_platform(&mut merged, "desktop", &local.profiles, &local_shell));
+        assert!(merged.shell.floating_window);
+        assert_eq!(merged.shell.home_layout, remote.shell.home_layout);
+        assert_eq!(merged.shell.website_check_targets, remote.shell.website_check_targets);
+
+        // Diff reports favorites_and_home change for home_layout/website_check_targets.
+        let diff = diff_backups(&local, &merged);
+        let app_diff = diff
+            .categories
+            .iter()
+            .find(|c| c.category == BackupCategory::AppSettings)
+            .unwrap();
+        assert!(app_diff.modified.contains(&"favorites_and_home".to_string()));
+
+        // Legacy backup JSON missing new fields parses cleanly to None/false.
+        let mut json_val = serde_json::to_value(&merged).unwrap();
+        let shell_obj = json_val["shell"].as_object_mut().unwrap();
+        shell_obj.remove("home_layout");
+        shell_obj.remove("website_check_targets");
+        shell_obj.remove("floating_window");
+        let parsed: BackupFile = serde_json::from_value(json_val).unwrap();
+        assert_eq!(parsed.shell.home_layout, None);
+        assert_eq!(parsed.shell.website_check_targets, None);
+        assert!(!parsed.shell.floating_window);
     }
 }

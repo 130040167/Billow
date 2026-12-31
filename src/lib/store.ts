@@ -58,11 +58,15 @@ import { haptic } from './ui/haptics'
 import { findDuplicateVisualRule } from './visualRules'
 import {
   dnsHostOf,
+  defaultHomeLayout,
   defaultSyncStatus,
+  defaultWebsiteCheckTargets,
   defaultWifiSceneStatus,
   emptySnapshot,
   formatVisualRuleLine,
+  normalizeHomeLayout,
   normalizePalette,
+  normalizeWebsiteCheckTargets,
   PALETTES,
   visualRuleSupportsNoResolve,
   type AppInfo,
@@ -90,6 +94,11 @@ import {
   type DnsQueryType,
   type EnginesState,
   type FullOverridePreview,
+  type HomeLayoutConfig,
+  type NodeDelaySample,
+  type WebsiteCheckTarget,
+  type WebsiteProbeItemEvent,
+  type WebsiteProbeResult,
   type IosEngineState,
   type IosVpnStatus,
   type ExitIpInfo,
@@ -649,6 +658,17 @@ export function createStore(backend: Backend) {
   const favoriteNodes = ref<FavoriteNodesMap>(loadFavoriteNodes())
   /** Pinned proxy group names on HomeView persisted in backend shell state (R7). */
   const homePinnedGroups = ref<string[]>(loadHomePinnedGroups())
+  const homeLayout = ref<HomeLayoutConfig>(defaultHomeLayout())
+  const websiteCheckTargets = ref<WebsiteCheckTarget[]>(defaultWebsiteCheckTargets())
+  const websiteProbeResults = ref<Record<string, WebsiteProbeResult>>({})
+  const websiteProbeBusy = ref(false)
+  const websiteProbeBusyIds = ref<Set<string>>(new Set())
+  const websiteProbeStale = ref(false)
+  const websiteProbeError = ref<string | null>(null)
+  let websiteProbeRunId = 0
+  const MAX_NODE_DELAY_HISTORY = 10
+  const nodeDelayHistory = ref<Record<string, NodeDelaySample[]>>({})
+  let recordedDelayHistoryInRun = new Set<string>()
   /** Latest direct latency test result per custom node id (R7). */
   const customNodeDelays = ref<Record<string, CustomNodeDelayResult>>({})
   /** Latest on-demand Tailscale node status snapshots keyed by runtime node name (R4, R7). */
@@ -775,6 +795,7 @@ export function createStore(backend: Backend) {
   let unlistenShell: (() => void) | null = null
   let unlistenKillSwitch: (() => void) | null = null
   let unlistenServiceProbeItem: (() => void) | null = null
+  let unlistenWebsiteProbeItem: (() => void) | null = null
   let unlistenLeakTestItem: (() => void) | null = null
   let unlistenBandwidthProgress: (() => void) | null = null
   let unlistenBandwidthBatchProgress: (() => void) | null = null
@@ -957,6 +978,177 @@ export function createStore(backend: Backend) {
       homePinnedGroups.value = backendPinned
       saveHomePinnedGroups(backendPinned)
     }
+
+    if (shell.home_layout !== undefined) {
+      const normalized = normalizeHomeLayout(shell.home_layout)
+      homeLayout.value = normalized
+      if (app.value) {
+        const autoExitIpNext = !normalized.hidden.includes('exit_ip')
+        const homeTodayUsageNext = !normalized.hidden.includes('today_usage')
+        if (
+          app.value.auto_exit_ip !== autoExitIpNext ||
+          app.value.home_today_usage !== homeTodayUsageNext
+        ) {
+          app.value = {
+            ...app.value,
+            auto_exit_ip: autoExitIpNext,
+            home_today_usage: homeTodayUsageNext,
+          }
+        }
+      }
+    }
+    if (shell.website_check_targets !== undefined) {
+      const normalized = normalizeWebsiteCheckTargets(shell.website_check_targets)
+      websiteCheckTargets.value = normalized
+      const keep = new Set(normalized.map((item) => item.id))
+      const nextResults: Record<string, WebsiteProbeResult> = {}
+      for (const [id, result] of Object.entries(websiteProbeResults.value)) {
+        if (keep.has(id)) nextResults[id] = result
+      }
+      websiteProbeResults.value = nextResults
+    }
+  }
+
+  async function setHomeLayout(layout: HomeLayoutConfig | null) {
+    const optimistic = layout
+      ? normalizeHomeLayout(layout)
+      : defaultHomeLayout()
+    homeLayout.value = optimistic
+    if (app.value) {
+      app.value = {
+        ...app.value,
+        auto_exit_ip: !optimistic.hidden.includes('exit_ip'),
+        home_today_usage: !optimistic.hidden.includes('today_usage'),
+      }
+    }
+    try {
+      const updated = await backend.setHomeLayout(layout ? optimistic : null)
+      applyShellPreferences(updated, false)
+    } catch (error) {
+      console.error(error)
+      toast(error instanceof Error ? error.message : String(error), 'error')
+    }
+  }
+
+  async function resetHomeLayout() {
+    await setHomeLayout(null)
+  }
+
+  async function setWebsiteCheckTargets(targets: readonly WebsiteCheckTarget[] | null) {
+    const payload = targets === null ? null : normalizeWebsiteCheckTargets(targets)
+    const next = payload ?? defaultWebsiteCheckTargets()
+    websiteCheckTargets.value = next
+    const keep = new Set(next.map((item) => item.id))
+    const pruned: Record<string, WebsiteProbeResult> = {}
+    for (const [id, result] of Object.entries(websiteProbeResults.value)) {
+      if (keep.has(id)) pruned[id] = result
+    }
+    websiteProbeResults.value = pruned
+    try {
+      const updated = await backend.setWebsiteCheckTargets(payload)
+      applyShellPreferences(updated, false)
+    } catch (error) {
+      console.error(error)
+      toast(error instanceof Error ? error.message : String(error), 'error')
+    }
+  }
+
+  async function resetWebsiteCheckTargets() {
+    await setWebsiteCheckTargets(null)
+  }
+
+  function handleWebsiteProbeItem(event: WebsiteProbeItemEvent) {
+    if (event.run_id != null && event.run_id !== websiteProbeRunId) return
+    websiteProbeResults.value = {
+      ...websiteProbeResults.value,
+      [event.result.id]: event.result,
+    }
+    if (websiteProbeBusyIds.value.has(event.result.id)) {
+      const next = new Set(websiteProbeBusyIds.value)
+      next.delete(event.result.id)
+      websiteProbeBusyIds.value = next
+    }
+  }
+
+  function invalidateWebsiteProbe(markStale: boolean) {
+    if (websiteProbeBusy.value) {
+      websiteProbeRunId += 1
+      websiteProbeBusy.value = false
+      websiteProbeBusyIds.value = new Set()
+      void backend.cancelWebsiteProbe?.().catch(() => undefined)
+    }
+    if (markStale && Object.keys(websiteProbeResults.value).length > 0) {
+      websiteProbeStale.value = true
+    }
+  }
+
+  /** On-demand website connectivity probe (R6): strictly manual, zero background polling. */
+  async function runWebsiteProbe(targetIds?: readonly string[]): Promise<WebsiteProbeResult[]> {
+    if (stopped || !snapshot.value.connected || !backend.websiteProbe) return []
+    const allTargets = websiteCheckTargets.value
+    const targets = targetIds?.length
+      ? allTargets.filter((item) => targetIds.includes(item.id))
+      : allTargets
+    if (!targets.length) return []
+    const isFullRun = !targetIds?.length || targets.length === allTargets.length
+    const session = generation
+    const runId = ++websiteProbeRunId
+    websiteProbeBusy.value = true
+    websiteProbeError.value = null
+    websiteProbeBusyIds.value = new Set(targets.map((item) => item.id))
+    if (isFullRun) websiteProbeStale.value = false
+    try {
+      const results = await backend.websiteProbe(targets, runId)
+      if (!isCurrent(session) || runId !== websiteProbeRunId) return results
+      const merged = { ...websiteProbeResults.value }
+      for (const item of results) merged[item.id] = item
+      websiteProbeResults.value = merged
+      if (isFullRun) websiteProbeStale.value = false
+      return results
+    } catch (error) {
+      if (isCurrent(session) && runId === websiteProbeRunId) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (!isCancellation(message)) websiteProbeError.value = message
+      }
+      return []
+    } finally {
+      if (runId === websiteProbeRunId) {
+        websiteProbeBusy.value = false
+        websiteProbeBusyIds.value = new Set()
+      }
+    }
+  }
+
+  async function cancelWebsiteProbe(): Promise<boolean> {
+    if (!websiteProbeBusy.value) return false
+    websiteProbeRunId += 1
+    websiteProbeBusy.value = false
+    websiteProbeBusyIds.value = new Set()
+    return (await backend.cancelWebsiteProbe?.().catch(() => false)) ?? false
+  }
+
+  function appendNodeDelaySample(
+    node: string,
+    delay: number | null,
+    failed: boolean,
+    at = Date.now(),
+  ) {
+    if (!node) return
+    const prev = nodeDelayHistory.value[node] ?? []
+    const nextSample: NodeDelaySample = {
+      delay: failed ? null : delay,
+      failed,
+      at,
+    }
+    const next = [...prev, nextSample].slice(-MAX_NODE_DELAY_HISTORY)
+    nodeDelayHistory.value = {
+      ...nodeDelayHistory.value,
+      [node]: next,
+    }
+  }
+
+  function nodeDelaySamples(node: string): readonly NodeDelaySample[] {
+    return nodeDelayHistory.value[node] ?? []
   }
 
   function isFavoriteNode(groupName: string, nodeName: string): boolean {
@@ -1259,6 +1451,7 @@ export function createStore(backend: Backend) {
   async function setAutoExitIp(enabled: boolean) {
     try {
       app.value = await backend.setExitIpAuto(enabled)
+      homeLayout.value = normalizeHomeLayout(homeLayout.value, { autoExitIp: enabled })
     } catch (error) {
       toast(error instanceof Error ? error.message : String(error), 'error')
     }
@@ -1909,6 +2102,11 @@ export function createStore(backend: Backend) {
   /** Today's usage card on Home (R7). */
   async function setHomeTodayUsage(enabled: boolean) {
     await setAppPreference('pref:todayUsage', () => backend.setHomeTodayUsage(enabled))
+    if (app.value) {
+      homeLayout.value = normalizeHomeLayout(homeLayout.value, {
+        homeTodayUsage: app.value.home_today_usage !== false,
+      })
+    }
   }
 
   /**
@@ -2308,7 +2506,10 @@ export function createStore(backend: Backend) {
         failed: event.failed,
         ...(event.delay_kind ? { delay_kind: event.delay_kind } : {}),
       }
-      testTimes.value[event.node] = Date.now()
+      const now = Date.now()
+      testTimes.value[event.node] = now
+      appendNodeDelaySample(event.node, event.delay, event.failed, now)
+      recordedDelayHistoryInRun.add(event.node)
     }
     testProgress.value = { tested: event.tested, total: event.total }
   }
@@ -2368,6 +2569,7 @@ export function createStore(backend: Backend) {
     activeTest.value = scope
     testProfileId = snapshot.value.active_id
     testResults.value = {}
+    recordedDelayHistoryInRun = new Set()
     pendingTests.value = new Set(names)
     testProgress.value = { tested: 0, total: pendingTests.value.size }
     busy[key] = true
@@ -2378,6 +2580,25 @@ export function createStore(backend: Backend) {
       if (stopped || epoch !== testEpoch) return undefined
       if (testProfileId !== null && result.active_id !== testProfileId) return undefined
       applyAction(result)
+      if (!result.nodes_error && names.length > 0) {
+        const now = Date.now()
+        const seen = new Set<string>()
+        for (const group of result.node_catalog) {
+          for (const node of group.nodes) {
+            if (
+              seen.has(node.name) ||
+              recordedDelayHistoryInRun.has(node.name) ||
+              !names.includes(node.name)
+            ) {
+              continue
+            }
+            if (node.failed || node.delay_ms != null) {
+              seen.add(node.name)
+              appendNodeDelaySample(node.name, node.failed ? null : node.delay_ms, node.failed, now)
+            }
+          }
+        }
+      }
       const changed = newFailure(before, result)
       if (changed) {
         toast(
@@ -2676,6 +2897,7 @@ export function createStore(backend: Backend) {
       else if (connected && !was && exitIpSheetOpen.value && !exitIp.value) void queryExitIp({ manual: true })
       if (!connected && was) {
         clearExitIp()
+        invalidateWebsiteProbe(true)
       }
     },
   )
@@ -2700,6 +2922,7 @@ export function createStore(backend: Backend) {
     if (!prev || !next || next === prev) return
     if (!snapshot.value.connected || snapshot.value.node_catalog.length === 0) return
     if (exitIp.value) exitIpStale.value = true
+    invalidateWebsiteProbe(true)
     if (autoExitIp.value) void queryExitIp()
   })
 
@@ -2969,6 +3192,21 @@ export function createStore(backend: Backend) {
       }
     }
     if (!isCurrent(session)) return
+    if (backend.onWebsiteProbeItem) {
+      try {
+        const release = await backend.onWebsiteProbeItem((event) => {
+          if (isCurrent(session)) handleWebsiteProbeItem(event)
+        })
+        if (!isCurrent(session)) {
+          release()
+          return
+        }
+        unlistenWebsiteProbeItem = release
+      } catch (error) {
+        console.error(error)
+      }
+    }
+    if (!isCurrent(session)) return
     if (backend.onLeakTestItem) {
       try {
         const release = await backend.onLeakTestItem((event) => {
@@ -3064,6 +3302,12 @@ export function createStore(backend: Backend) {
     unlistenKillSwitch = null
     unlistenServiceProbeItem?.()
     unlistenServiceProbeItem = null
+    unlistenWebsiteProbeItem?.()
+    unlistenWebsiteProbeItem = null
+    websiteProbeRunId += 1
+    websiteProbeBusy.value = false
+    websiteProbeBusyIds.value = new Set()
+    nodeDelayHistory.value = {}
     unlistenLeakTestItem?.()
     unlistenLeakTestItem = null
     unlistenBandwidthProgress?.()
@@ -3678,6 +3922,21 @@ export function createStore(backend: Backend) {
     isHomeGroupPinned,
     setHomePinnedGroups,
     toggleHomePinnedGroup,
+    homeLayout,
+    setHomeLayout,
+    resetHomeLayout,
+    websiteCheckTargets,
+    setWebsiteCheckTargets,
+    resetWebsiteCheckTargets,
+    websiteProbeResults,
+    websiteProbeBusy,
+    websiteProbeBusyIds,
+    websiteProbeStale,
+    websiteProbeError,
+    runWebsiteProbe,
+    cancelWebsiteProbe,
+    nodeDelayHistory,
+    nodeDelaySamples,
     customNodeDelays,
     tailscaleStatuses,
     overrideLibrary,
@@ -4746,8 +5005,26 @@ export function createStore(backend: Backend) {
       silentStart: boolean,
       releaseUiOnClose: boolean,
       showTraySpeed?: boolean,
+      floatingWindow?: boolean,
     ) {
-      app.value = await backend.setAppBehavior(closeToTray, silentStart, releaseUiOnClose, showTraySpeed)
+      app.value = await backend.setAppBehavior(
+        closeToTray,
+        silentStart,
+        releaseUiOnClose,
+        showTraySpeed,
+        floatingWindow,
+      )
+    },
+    async setFloatingWindow(enabled: boolean) {
+      if (!backend.setFloatingWindow) return
+      try {
+        app.value = await backend.setFloatingWindow(enabled)
+      } catch (error) {
+        toast(error instanceof Error ? error.message : String(error), 'error')
+      }
+    },
+    async showMainWindow() {
+      await backend.showMainWindow?.().catch(() => undefined)
     },
   }
 }

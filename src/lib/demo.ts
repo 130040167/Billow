@@ -30,6 +30,7 @@ import {
   VISUAL_RULE_TYPES,
   defaultLandingPresets,
   defaultTailscaleRoutingState,
+  defaultWebsiteCheckTargets,
   defaultWifiSceneCapabilities,
   defaultWifiSceneSettings,
   emptyConfigValues,
@@ -47,6 +48,7 @@ import {
   normalizeCustomNodesState,
   normalizeDesktopAppSplit,
   normalizeExternalController,
+  normalizeHomeLayout,
   normalizeNodeTestMode,
   normalizeOverrideItemView,
   normalizePalette,
@@ -55,6 +57,7 @@ import {
   normalizeTailscaleRouting,
   normalizeVisualProvidersState,
   normalizeVisualRulesState,
+  normalizeWebsiteCheckTargets,
   shiftDateKey,
   visualRuleSupportsNoResolve,
   type AppInfo,
@@ -91,8 +94,12 @@ import {
   type EnginesState,
   type ExitIpInfo,
   type FullOverridePreview,
+  type HomeLayoutConfig,
   type HourlyTrafficPoint,
   type InsightRow,
+  type WebsiteCheckTarget,
+  type WebsiteProbeItemEvent,
+  type WebsiteProbeResult,
   type InsightsView,
   type KillSwitchEvent,
   type LeakCheck,
@@ -557,6 +564,8 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   let language: LanguagePreference = 'system'
   let favoriteNodes: Record<string, string[]> = {}
   let homePinnedGroups: string[] = []
+  let homeLayout: HomeLayoutConfig | null = null
+  let websiteCheckTargets: WebsiteCheckTarget[] | null = null
   /** WebDAV account, the last connection test and the backups in the cloud (R38). */
   let webdav = { url: '', username: '', password: '' }
   let webdavVerified = false
@@ -587,6 +596,8 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     auto_exit_ip: options.statistics !== false,
     traffic_history: options.statistics !== false,
     show_tray_speed: false,
+    floating_window: false,
+    floating_window_limited: false,
     data_dir: demoDataDir,
     exit_ip_details: options.statistics !== false,
     insecure_node_marks: false,
@@ -600,6 +611,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   /** Diagnostics in flight (R1, R2); `cancel_service_probe` flips the flag. */
   let probeCancel: { cancelled: boolean; wake?: () => void } | null = null
   const serviceProbeListeners = new Set<(event: ServiceProbeItemEvent) => void>()
+  /** Home website connectivity check cancel flag & listeners (R6). */
+  let websiteProbeCancel: { cancelled: boolean; wake?: () => void } | null = null
+  const websiteProbeListeners = new Set<(event: WebsiteProbeItemEvent) => void>()
   const leakTestListeners = new Set<(event: LeakTestItemEvent) => void>()
   /** On-demand bandwidth test cancel flag & listeners (R8). */
   const bandwidthScenario = options.bandwidth
@@ -1982,6 +1996,17 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     return options.latin ? latinize(result) : result
   }
 
+  function effectiveHomeLayout(): HomeLayoutConfig {
+    return normalizeHomeLayout(homeLayout, {
+      autoExitIp: app.auto_exit_ip,
+      homeTodayUsage: app.home_today_usage !== false,
+    })
+  }
+
+  function effectiveWebsiteCheckTargets(): WebsiteCheckTarget[] {
+    return websiteCheckTargets ? websiteCheckTargets.map((item) => ({ ...item })) : defaultWebsiteCheckTargets()
+  }
+
   function currentShellState(): ShellState {
     return {
       theme,
@@ -1991,6 +2016,8 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       locale: resolveLanguage(language, systemLocale),
       favorite_nodes: structuredClone(favoriteNodes),
       home_pinned_groups: [...homePinnedGroups],
+      home_layout: effectiveHomeLayout(),
+      website_check_targets: effectiveWebsiteCheckTargets(),
     }
   }
 
@@ -3039,9 +3066,18 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           silent_start: app.silent_start,
           release_ui_on_close: app.release_ui_on_close,
           show_tray_speed: app.show_tray_speed,
+          floating_window: Boolean(app.floating_window),
           language,
+          auto_exit_ip: app.auto_exit_ip,
+          traffic_history: app.traffic_history,
+          exit_ip_details: Boolean(app.exit_ip_details),
+          insecure_node_marks: Boolean(app.insecure_node_marks),
+          traffic_insights: Boolean(app.traffic_insights),
+          home_today_usage: Boolean(app.home_today_usage),
           favorite_nodes: favoriteNodes,
           home_pinned_groups: homePinnedGroups,
+          ...(homeLayout ? { home_layout: effectiveHomeLayout() } : {}),
+          ...(websiteCheckTargets ? { website_check_targets: effectiveWebsiteCheckTargets() } : {}),
           wifi_scene: wifiSettings,
         },
       },
@@ -3460,6 +3496,36 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     if (shell.home_pinned_groups !== undefined) {
       homePinnedGroups = normalizeHomePinnedGroups(shell.home_pinned_groups)
     }
+    app = {
+      ...app,
+      close_to_tray: typeof shell.close_to_tray === 'boolean' ? shell.close_to_tray : app.close_to_tray,
+      silent_start: typeof shell.silent_start === 'boolean' ? shell.silent_start : app.silent_start,
+      release_ui_on_close:
+        typeof shell.release_ui_on_close === 'boolean' ? shell.release_ui_on_close : app.release_ui_on_close,
+      show_tray_speed:
+        typeof shell.show_tray_speed === 'boolean' ? shell.show_tray_speed : app.show_tray_speed,
+      floating_window:
+        typeof shell.floating_window === 'boolean' ? shell.floating_window : Boolean(app.floating_window),
+      auto_exit_ip: typeof shell.auto_exit_ip === 'boolean' ? shell.auto_exit_ip : app.auto_exit_ip,
+      traffic_history: typeof shell.traffic_history === 'boolean' ? shell.traffic_history : app.traffic_history,
+      exit_ip_details: typeof shell.exit_ip_details === 'boolean' ? shell.exit_ip_details : app.exit_ip_details,
+      insecure_node_marks:
+        typeof shell.insecure_node_marks === 'boolean' ? shell.insecure_node_marks : app.insecure_node_marks,
+      traffic_insights: typeof shell.traffic_insights === 'boolean' ? shell.traffic_insights : app.traffic_insights,
+      home_today_usage:
+        typeof shell.home_today_usage === 'boolean' ? shell.home_today_usage : app.home_today_usage,
+    }
+    homeLayout =
+      shell.home_layout !== undefined && shell.home_layout !== null
+        ? normalizeHomeLayout(shell.home_layout, {
+            autoExitIp: app.auto_exit_ip,
+            homeTodayUsage: app.home_today_usage !== false,
+          })
+        : null
+    websiteCheckTargets =
+      shell.website_check_targets !== undefined && shell.website_check_targets !== null
+        ? normalizeWebsiteCheckTargets(shell.website_check_targets)
+        : null
     if (shell.wifi_scene && typeof shell.wifi_scene === 'object') {
       const ws = shell.wifi_scene as Record<string, unknown>
       wifiSettings = normalizeDemoWifiSettings({
@@ -3473,22 +3539,6 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       emitWifiSceneChanged()
     }
     emitShellChanged()
-    if (
-      typeof shell.close_to_tray === 'boolean' ||
-      typeof shell.silent_start === 'boolean' ||
-      typeof shell.release_ui_on_close === 'boolean' ||
-      typeof shell.show_tray_speed === 'boolean'
-    ) {
-      app = {
-        ...app,
-        close_to_tray: typeof shell.close_to_tray === 'boolean' ? shell.close_to_tray : app.close_to_tray,
-        silent_start: typeof shell.silent_start === 'boolean' ? shell.silent_start : app.silent_start,
-        release_ui_on_close:
-          typeof shell.release_ui_on_close === 'boolean' ? shell.release_ui_on_close : app.release_ui_on_close,
-        show_tray_speed:
-          typeof shell.show_tray_speed === 'boolean' ? shell.show_tray_speed : app.show_tray_speed,
-      }
-    }
   }
 
   function backupStamp(): string {
@@ -3712,6 +3762,29 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       emitShellChanged()
       return currentShellState()
     },
+    async setHomeLayout(layout) {
+      if (layout === null) {
+        homeLayout = null
+        app = { ...app, auto_exit_ip: true, home_today_usage: true }
+      } else {
+        const normalized = normalizeHomeLayout(layout)
+        homeLayout = normalized
+        app = {
+          ...app,
+          auto_exit_ip: !normalized.hidden.includes('exit_ip'),
+          home_today_usage: !normalized.hidden.includes('today_usage'),
+        }
+      }
+      markSyncDirty()
+      emitShellChanged()
+      return currentShellState()
+    },
+    async setWebsiteCheckTargets(targets) {
+      websiteCheckTargets = targets === null ? null : normalizeWebsiteCheckTargets(targets)
+      markSyncDirty()
+      emitShellChanged()
+      return currentShellState()
+    },
     async appInfo() {
       return app
     },
@@ -3722,16 +3795,24 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       app = { ...app, autostart: enabled }
       return app
     },
-    async setAppBehavior(closeToTray, silentStart, releaseUiOnClose, showTraySpeed) {
+    async setAppBehavior(closeToTray, silentStart, releaseUiOnClose, showTraySpeed, floatingWindow) {
       app = {
         ...app,
         close_to_tray: closeToTray,
         silent_start: silentStart,
         release_ui_on_close: releaseUiOnClose,
         show_tray_speed: typeof showTraySpeed === 'boolean' ? showTraySpeed : app.show_tray_speed,
+        floating_window: typeof floatingWindow === 'boolean' ? floatingWindow : app.floating_window,
       }
       return app
     },
+    async setFloatingWindow(enabled) {
+      const supported = app.platform === 'windows' || app.platform === 'linux'
+      app = { ...app, floating_window: supported && enabled }
+      emitShellChanged()
+      return app
+    },
+    async showMainWindow() {},
     /** Pretends the lookup went through the mixed port and ip.sb (R40). */
     async exitIp() {
       if (!state.connected) throw new Error(translate(locale.value, 'exitIp.offline'))
@@ -3759,6 +3840,13 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     },
     async setExitIpAuto(enabled) {
       app = { ...app, auto_exit_ip: enabled }
+      if (homeLayout) {
+        homeLayout = normalizeHomeLayout(homeLayout, {
+          autoExitIp: enabled,
+          homeTodayUsage: app.home_today_usage !== false,
+        })
+      }
+      emitShellChanged()
       return app
     },
     async trafficHistory(range, from, to) {
@@ -3882,6 +3970,83 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     async onServiceProbeItem(handler) {
       serviceProbeListeners.add(handler)
       return () => serviceProbeListeners.delete(handler)
+    },
+    async websiteProbe(targets, runId) {
+      if (!state.connected) throw new Error('还没有连接，连接后才能检测')
+      if (websiteProbeCancel) {
+        websiteProbeCancel.cancelled = true
+        websiteProbeCancel.wake?.()
+      }
+      const flag: { cancelled: boolean; wake?: () => void } = { cancelled: false }
+      websiteProbeCancel = flag
+      const list = targets ? targets.map((item) => ({ ...item })) : effectiveWebsiteCheckTargets()
+      const results: WebsiteProbeResult[] = []
+      try {
+        for (const [index, target] of list.entries()) {
+          if (!flag.cancelled) {
+            await waitCancelable(index === 0 ? 45 : 25, flag)
+          }
+          let result: WebsiteProbeResult
+          if (flag.cancelled) {
+            result = {
+              id: target.id,
+              name: target.name,
+              url: target.url,
+              ok: false,
+              status_code: null,
+              latency_ms: null,
+              error: 'cancelled',
+            }
+          } else if (!parseHttpUrl(target.url)) {
+            result = {
+              id: target.id,
+              name: target.name,
+              url: target.url,
+              ok: false,
+              status_code: null,
+              latency_ms: null,
+              error: 'invalid_url',
+            }
+          } else if (diagnosticsFail) {
+            result = {
+              id: target.id,
+              name: target.name,
+              url: target.url,
+              ok: false,
+              status_code: null,
+              latency_ms: null,
+              error: 'timeout',
+            }
+          } else {
+            const baseLatency = 68 + ((index * 47 + target.name.length * 13) % 210)
+            result = {
+              id: target.id,
+              name: target.name,
+              url: target.url,
+              ok: true,
+              status_code: target.url.includes('generate_204') ? 204 : 200,
+              latency_ms: baseLatency,
+              error: null,
+            }
+          }
+          results.push(result)
+          const event: WebsiteProbeItemEvent = { run_id: runId ?? null, result }
+          websiteProbeListeners.forEach((handler) => handler(event))
+        }
+        return results
+      } finally {
+        if (websiteProbeCancel === flag) websiteProbeCancel = null
+      }
+    },
+    async cancelWebsiteProbe() {
+      if (!websiteProbeCancel) return false
+      websiteProbeCancel.cancelled = true
+      websiteProbeCancel.wake?.()
+      return true
+    },
+    async onWebsiteProbeItem(handler) {
+      websiteProbeListeners.add(handler)
+      return () => websiteProbeListeners.delete(handler)
     },
     async bandwidthTest(options?: BandwidthTestOptions): Promise<BandwidthTestResult> {
       if (!state.connected) throw new Error('请先连接代理后再进行带宽测速')
@@ -4373,6 +4538,13 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     },
     async setHomeTodayUsage(enabled) {
       app = { ...app, home_today_usage: enabled }
+      if (homeLayout) {
+        homeLayout = normalizeHomeLayout(homeLayout, {
+          autoExitIp: app.auto_exit_ip,
+          homeTodayUsage: enabled,
+        })
+      }
+      emitShellChanged()
       return app
     },
     async trafficInsights(range, from, to) {

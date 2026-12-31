@@ -26,8 +26,9 @@ use crate::secret_store::{
     SecretBackend, SecretStoreError, SecretStoreStatus, WEBDAV_SYNC_PASSPHRASE_KEY,
 };
 use crate::shell::{
-    ShellBackup, ShellState, clean_favorite_nodes, clean_home_pinned_groups, read_shell_state,
-    resolve_entry, resolve_language, resolve_palette, resolve_theme, write_shell_state,
+    HomeLayoutConfig, ShellBackup, ShellState, WebsiteCheckTarget, clean_favorite_nodes,
+    clean_home_pinned_groups, clean_website_check_targets, read_shell_state, resolve_entry,
+    resolve_language, resolve_palette, resolve_theme, write_shell_state,
 };
 use crate::sync::{self, SyncContext, SyncTransport, WebDavSyncTransport};
 use crate::takeover::{self, HostTun, HostVpn, MemoryProxy};
@@ -128,6 +129,7 @@ pub struct ServerState {
     traffic: Mutex<TrafficHistory>,
     webdav_ok: AtomicBool,
     probe_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    website_probe_cancel: Mutex<Option<Arc<AtomicBool>>>,
     node_test_cancel: Mutex<Option<Arc<AtomicBool>>>,
     exit_ip_cancel: Mutex<Option<Arc<AtomicBool>>>,
     run_seq: AtomicU64,
@@ -210,6 +212,7 @@ impl ServerState {
             traffic: Mutex::new(traffic),
             webdav_ok: AtomicBool::new(false),
             probe_cancel: Mutex::new(None),
+            website_probe_cancel: Mutex::new(None),
             node_test_cancel: Mutex::new(None),
             exit_ip_cancel: Mutex::new(None),
             // Browsers drop events of runs older than the last one they saw, so
@@ -407,6 +410,8 @@ impl ServerState {
             "locale": i18n::locale().tag(),
             "favorite_nodes": state.favorite_nodes,
             "home_pinned_groups": state.home_pinned_groups,
+            "home_layout": state.effective_home_layout(),
+            "website_check_targets": state.effective_website_check_targets(),
             "server_mode": true,
         })
     }
@@ -426,6 +431,8 @@ impl ServerState {
             "auto_exit_ip": state.auto_exit_ip,
             "traffic_history": state.traffic_history,
             "show_tray_speed": false,
+            "floating_window": false,
+            "floating_window_limited": false,
             "exit_ip_details": state.exit_ip_details,
             "insecure_node_marks": state.insecure_node_marks,
             "traffic_insights": state.traffic_insights,
@@ -573,6 +580,9 @@ impl ServerState {
                 let enabled = req_bool(&args, &["enabled"])?;
                 let mut st = self.shell.lock().unwrap_or_else(|p| p.into_inner());
                 st.auto_exit_ip = enabled;
+                if let Some(layout) = st.home_layout.as_mut() {
+                    layout.set_hidden("exit_ip", !enabled);
+                }
                 self.persist_shell(&st)?;
                 drop(st);
                 let payload = self.app_info_payload();
@@ -593,6 +603,9 @@ impl ServerState {
                 let enabled = req_bool(&args, &["enabled"])?;
                 let mut st = self.shell.lock().unwrap_or_else(|p| p.into_inner());
                 st.home_today_usage = enabled;
+                if let Some(layout) = st.home_layout.as_mut() {
+                    layout.set_hidden("today_usage", !enabled);
+                }
                 self.persist_shell(&st)?;
                 drop(st);
                 let payload = self.app_info_payload();
@@ -669,7 +682,46 @@ impl ServerState {
                 self.emit("shell-changed", payload.clone());
                 Ok(payload)
             }
-            "set_autostart" | "set_app_behavior" => Ok(self.app_info_payload()),
+            "set_home_layout" => {
+                let layout: Option<HomeLayoutConfig> = opt_parse_field(&args, &["layout"])?;
+                {
+                    let mut st = self.shell.lock().unwrap_or_else(|p| p.into_inner());
+                    match layout {
+                        Some(raw) => {
+                            let normalized = raw.normalized();
+                            st.auto_exit_ip = !normalized.is_hidden("exit_ip");
+                            st.home_today_usage = !normalized.is_hidden("today_usage");
+                            st.home_layout = Some(normalized);
+                        }
+                        None => {
+                            st.home_layout = None;
+                            st.auto_exit_ip = true;
+                            st.home_today_usage = true;
+                        }
+                    }
+                    self.persist_shell(&st)?;
+                }
+                let payload = self.shell_payload();
+                self.emit("shell-changed", payload.clone());
+                Ok(payload)
+            }
+            "set_website_check_targets" => {
+                let targets: Option<Vec<WebsiteCheckTarget>> =
+                    opt_parse_field(&args, &["targets"])?;
+                let cleaned = targets.as_deref().map(clean_website_check_targets);
+                {
+                    let mut st = self.shell.lock().unwrap_or_else(|p| p.into_inner());
+                    st.website_check_targets = cleaned;
+                    self.persist_shell(&st)?;
+                }
+                let payload = self.shell_payload();
+                self.emit("shell-changed", payload.clone());
+                Ok(payload)
+            }
+            "set_autostart" | "set_app_behavior" | "set_floating_window" => {
+                Ok(self.app_info_payload())
+            }
+            "show_main_window" => Ok(json!(null)),
             "sync_tray" => Ok(json!(null)),
             "hotkey_settings" => Ok(json!({ "supported": false, "bindings": {}, "failures": {} })),
             "set_hotkey" => Err("全局快捷键仅在桌面端原生应用中可用".to_string()),
@@ -2108,6 +2160,78 @@ impl ServerState {
                     flag.store(true, Ordering::Release);
                 }
                 Ok(json!(true))
+            }
+            "website_probe" => {
+                let custom_targets: Option<Vec<WebsiteCheckTarget>> =
+                    opt_parse_field(&args, &["targets"])?;
+                let run_id = opt_u64(&args, &["runId", "run_id"])
+                    .or_else(|| Some(self.run_seq.fetch_add(1, Ordering::Relaxed)));
+                let targets = match custom_targets {
+                    Some(list) => list,
+                    None => self
+                        .shell
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .effective_website_check_targets(),
+                };
+                let proxy_url = {
+                    let s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                    if !s.book.is_connected() {
+                        return Err(i18n::tr(i18n::Key::DiagnosticsNotConnected).to_string());
+                    }
+                    s.book
+                        .connected_mixed_port()
+                        .map(|p| format!("http://127.0.0.1:{p}"))
+                        .ok_or_else(|| i18n::tr(i18n::Key::DiagnosticsNotConnected).to_string())?
+                };
+                let cancel = Arc::new(AtomicBool::new(false));
+                {
+                    let mut slot = self
+                        .website_probe_cancel
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if let Some(prev) = slot.replace(Arc::clone(&cancel)) {
+                        prev.store(true, Ordering::Release);
+                    }
+                }
+                let on_item = |result: &probe::WebsiteProbeResult| {
+                    if let Ok(val) = serde_json::to_value(probe::WebsiteProbeItemEvent {
+                        run_id,
+                        result: result.clone(),
+                    }) {
+                        self.emit("website-probe-item", val);
+                    }
+                };
+                let results = probe::probe_websites_streaming(
+                    &targets,
+                    &proxy_url,
+                    probe::WEBSITE_PROBE_TIMEOUT_MS,
+                    &cancel,
+                    &on_item,
+                );
+                {
+                    let mut slot = self
+                        .website_probe_cancel
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cancel)) {
+                        *slot = None;
+                    }
+                }
+                to_json(results?)
+            }
+            "cancel_website_probe" => {
+                if let Some(flag) = self
+                    .website_probe_cancel
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+                {
+                    flag.store(true, Ordering::Release);
+                    Ok(json!(true))
+                } else {
+                    Ok(json!(false))
+                }
             }
             "bandwidth_test" => {
                 let source_id = opt_str(&args, &["sourceId", "source_id"]);

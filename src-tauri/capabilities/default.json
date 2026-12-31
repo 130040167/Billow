@@ -3,7 +3,8 @@
   "identifier": "default",
   "description": "Billow 主窗口使用的默认权限",
   "windows": [
-    "main"
+    "main",
+    "floating"
   ],
   "permissions": [
     "core:default",
@@ -15,6 +16,10 @@
     "allow-set-exit-ip-auto",
     "allow-set-favorite-nodes",
     "allow-set-home-pinned-groups",
+    "allow-set-home-layout",
+    "allow-set-website-check-targets",
+    "allow-set-floating-window",
+    "allow-show-main-window",
     "allow-wifi-scene-status",
     "allow-set-wifi-scene-settings",
     "allow-request-wifi-scene-permission",
@@ -30,6 +35,8 @@
     "allow-set-insecure-node-marks",
     "allow-service-probe",
     "allow-cancel-service-probe",
+    "allow-website-probe",
+    "allow-cancel-website-probe",
     "allow-leak-test",
     "allow-kill-switch-status",
     "allow-set-kill-switch",

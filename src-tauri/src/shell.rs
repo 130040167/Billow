@@ -12,6 +12,241 @@ const MAX_EDGE: f64 = 10000.0;
 pub const MAX_FAVORITE_GROUPS: usize = 200;
 pub const MAX_FAVORITE_NODES_PER_GROUP: usize = 200;
 pub const MAX_HOME_PINNED_GROUPS: usize = 64;
+pub const MAX_WEBSITE_CHECK_TARGETS: usize = 12;
+pub const FLOATING_WIDTH: f64 = 204.0;
+pub const FLOATING_HEIGHT: f64 = 48.0;
+pub const FLOATING_MARGIN: f64 = 24.0;
+
+/// Canonical optional module IDs for Home Bento customization (R4).
+pub const HOME_LAYOUT_MODULES: &[&str] = &[
+    "traffic",
+    "runtime",
+    "plan",
+    "today_usage",
+    "exit_ip",
+    "websites",
+    "groups",
+    "tailscale",
+];
+
+/// Persisted order and visibility of optional Home Bento modules (R4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HomeLayoutConfig {
+    pub order: Vec<String>,
+    pub hidden: Vec<String>,
+}
+
+impl Default for HomeLayoutConfig {
+    fn default() -> Self {
+        Self {
+            order: HOME_LAYOUT_MODULES.iter().map(|id| (*id).to_string()).collect(),
+            hidden: Vec::new(),
+        }
+    }
+}
+
+impl HomeLayoutConfig {
+    pub fn normalized(self) -> Self {
+        let mut order = Vec::with_capacity(HOME_LAYOUT_MODULES.len());
+        let mut seen_order = std::collections::HashSet::new();
+        for raw in self.order {
+            let id = raw.trim();
+            if HOME_LAYOUT_MODULES.contains(&id) && seen_order.insert(id.to_string()) {
+                order.push(id.to_string());
+            }
+        }
+        for &id in HOME_LAYOUT_MODULES {
+            if seen_order.insert(id.to_string()) {
+                order.push(id.to_string());
+            }
+        }
+        let mut hidden = Vec::new();
+        let mut seen_hidden = std::collections::HashSet::new();
+        for raw in self.hidden {
+            let id = raw.trim();
+            if HOME_LAYOUT_MODULES.contains(&id) && seen_hidden.insert(id.to_string()) {
+                hidden.push(id.to_string());
+            }
+        }
+        Self { order, hidden }
+    }
+
+    pub fn is_hidden(&self, id: &str) -> bool {
+        self.hidden.iter().any(|item| item == id)
+    }
+
+    pub fn set_hidden(&mut self, id: &str, hide: bool) {
+        if !HOME_LAYOUT_MODULES.contains(&id) {
+            return;
+        }
+        if hide {
+            if !self.is_hidden(id) {
+                self.hidden.push(id.to_string());
+            }
+        } else {
+            self.hidden.retain(|item| item != id);
+        }
+    }
+
+    /// Reconcile `exit_ip` and `today_usage` visibility with single-source flags.
+    pub fn sync_flags(mut self, auto_exit_ip: bool, home_today_usage: bool) -> Self {
+        self = self.normalized();
+        self.set_hidden("exit_ip", !auto_exit_ip);
+        self.set_hidden("today_usage", !home_today_usage);
+        self
+    }
+}
+
+/// One user-configurable target for the Home on-demand website connectivity probe (R6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebsiteCheckTarget {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+}
+
+/// Built-in representative website targets (R6).
+pub fn default_website_check_targets() -> Vec<WebsiteCheckTarget> {
+    [
+        ("google", "Google", "https://www.google.com/generate_204"),
+        ("github", "GitHub", "https://github.com"),
+        ("youtube", "YouTube", "https://www.youtube.com/generate_204"),
+        ("chatgpt", "ChatGPT", "https://chatgpt.com"),
+        ("cloudflare", "Cloudflare", "https://cp.cloudflare.com/generate_204"),
+    ]
+    .into_iter()
+    .map(|(id, name, url)| WebsiteCheckTarget {
+        id: id.to_string(),
+        name: name.to_string(),
+        url: url.to_string(),
+    })
+    .collect()
+}
+
+/// Clean and validate website probe targets (`http`/`https` only, deduped, capped at 12).
+pub fn clean_website_check_targets(raw: &[WebsiteCheckTarget]) -> Vec<WebsiteCheckTarget> {
+    let mut cleaned = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_urls = std::collections::HashSet::new();
+    for (idx, item) in raw.iter().enumerate() {
+        if cleaned.len() >= MAX_WEBSITE_CHECK_TARGETS {
+            break;
+        }
+        let url = clean_field(&item.url, 512, true);
+        let Some(parsed) = crate::http_url::parse(&url) else {
+            continue;
+        };
+        let url_key = url.to_ascii_lowercase();
+        if !seen_urls.insert(url_key) {
+            continue;
+        }
+        let mut name = clean_field(&item.name, 48, true);
+        if name.is_empty() {
+            name = parsed
+                .host_str()
+                .unwrap_or("Site")
+                .trim_start_matches("www.")
+                .to_string();
+        }
+        let mut id = clean_field(&item.id, 64, true);
+        if id.is_empty() || !seen_ids.insert(id.clone()) {
+            let mut seq = idx + 1;
+            loop {
+                let candidate = format!("site-{seq}");
+                if seen_ids.insert(candidate.clone()) {
+                    id = candidate;
+                    break;
+                }
+                seq += 1;
+            }
+        }
+        cleaned.push(WebsiteCheckTarget { id, name, url });
+    }
+    cleaned
+}
+
+/// Screen bounds in logical pixels used to keep the desktop floating status window visible (R10).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Validates saved floating window coordinates against available monitors.
+/// - Finite coordinates overlapping a monitor are clamped inside that monitor.
+/// - Missing, non-finite, or off-screen coordinates (e.g. `(-5000, -5000)` or an
+///   unplugged monitor) reset to the primary monitor's bottom-right safe corner.
+pub fn clamp_floating_position(
+    saved: Option<(f64, f64)>,
+    window_width: f64,
+    window_height: f64,
+    monitors: &[MonitorRect],
+    primary: Option<MonitorRect>,
+) -> (f64, f64) {
+    let w = if window_width.is_finite() && window_width > 0.0 {
+        window_width
+    } else {
+        FLOATING_WIDTH
+    };
+    let h = if window_height.is_finite() && window_height > 0.0 {
+        window_height
+    } else {
+        FLOATING_HEIGHT
+    };
+    let valid_monitor = |m: &MonitorRect| {
+        m.x.is_finite() && m.y.is_finite() && m.width.is_finite() && m.height.is_finite() && m.width > 0.0 && m.height > 0.0
+    };
+    let valid_monitors: Vec<MonitorRect> = monitors.iter().copied().filter(valid_monitor).collect();
+    let valid_primary = primary.filter(valid_monitor);
+    let fallback = valid_primary.or_else(|| valid_monitors.first().copied());
+    let Some(fallback_rect) = fallback else {
+        return (FLOATING_MARGIN, FLOATING_MARGIN);
+    };
+
+    let clamp_into = |x: f64, y: f64, rect: MonitorRect| {
+        let max_x = rect.x + (rect.width - w).max(0.0);
+        let max_y = rect.y + (rect.height - h).max(0.0);
+        (x.clamp(rect.x, max_x), y.clamp(rect.y, max_y))
+    };
+
+    let default_corner = |rect: MonitorRect| {
+        let x = rect.x + (rect.width - w - FLOATING_MARGIN).max(0.0);
+        let y = rect.y + (rect.height - h - FLOATING_MARGIN).max(0.0);
+        (x, y)
+    };
+
+    if let Some((x, y)) = saved {
+        if x.is_finite() && y.is_finite() {
+            let cx = x + w * 0.5;
+            let cy = y + h * 0.5;
+            let candidates: Vec<MonitorRect> = if valid_monitors.is_empty() {
+                vec![fallback_rect]
+            } else {
+                valid_monitors
+            };
+            if let Some(m) = candidates
+                .iter()
+                .find(|m| cx >= m.x && cx <= m.x + m.width && cy >= m.y && cy <= m.y + m.height)
+            {
+                return clamp_into(x, y, *m);
+            }
+            let min_overlap_w = 16.0_f64.min(w * 0.25);
+            let min_overlap_h = 12.0_f64.min(h * 0.25);
+            if let Some(m) = candidates.iter().find(|m| {
+                let ox = (x + w).min(m.x + m.width) - x.max(m.x);
+                let oy = (y + h).min(m.y + m.height) - y.max(m.y);
+                ox >= min_overlap_w && oy >= min_overlap_h
+            }) {
+                return clamp_into(x, y, *m);
+            }
+        }
+    }
+
+    default_corner(fallback_rect)
+}
 pub const MAX_TRUSTED_SSIDS: usize = 100;
 pub const MAX_SCENE_RULES: usize = 64;
 pub const MAX_SCENE_NODE_SELECTIONS: usize = 16;
@@ -372,6 +607,39 @@ pub struct ShellState {
     /// Show the "today's usage" card on Home (R7). On for new installations.
     #[serde(default)]
     pub home_today_usage: bool,
+    /// Optional Home Bento module order and hidden set (R4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_layout: Option<HomeLayoutConfig>,
+    /// Optional custom website connectivity probe targets (R6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website_check_targets: Option<Vec<WebsiteCheckTarget>>,
+    /// Compact always-on-top floating speed status window on Windows/Linux (R10).
+    #[serde(default)]
+    pub floating_window: bool,
+    /// Last saved logical X coordinate of the floating window (machine-local, R10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating_window_x: Option<f64>,
+    /// Last saved logical Y coordinate of the floating window (machine-local, R10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating_window_y: Option<f64>,
+}
+
+impl ShellState {
+    /// Effective normalized Home layout reconciled with single-source flags (R4).
+    pub fn effective_home_layout(&self) -> HomeLayoutConfig {
+        self.home_layout
+            .clone()
+            .unwrap_or_default()
+            .sync_flags(self.auto_exit_ip, self.home_today_usage)
+    }
+
+    /// Effective website probe targets, falling back to built-in defaults (R6).
+    pub fn effective_website_check_targets(&self) -> Vec<WebsiteCheckTarget> {
+        match &self.website_check_targets {
+            Some(targets) => clean_website_check_targets(targets),
+            None => default_website_check_targets(),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -443,6 +711,11 @@ impl Default for ShellState {
             insecure_node_marks: false,
             traffic_insights: true,
             home_today_usage: true,
+            home_layout: None,
+            website_check_targets: None,
+            floating_window: false,
+            floating_window_x: None,
+            floating_window_y: None,
         }
     }
 }
@@ -487,6 +760,15 @@ pub struct ShellBackup {
     pub traffic_insights: bool,
     /// Home "today's usage" card opt-in (R7).
     pub home_today_usage: bool,
+    /// Home Bento module order and hidden set (R4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_layout: Option<HomeLayoutConfig>,
+    /// Website connectivity probe targets (R6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website_check_targets: Option<Vec<WebsiteCheckTarget>>,
+    /// Windows/Linux desktop floating status window toggle (R10).
+    #[serde(default)]
+    pub floating_window: bool,
 }
 
 impl Default for ShellBackup {
@@ -509,6 +791,9 @@ impl Default for ShellBackup {
             insecure_node_marks: false,
             traffic_insights: false,
             home_today_usage: false,
+            home_layout: None,
+            website_check_targets: None,
+            floating_window: false,
         }
     }
 }
@@ -533,6 +818,15 @@ impl ShellBackup {
             insecure_node_marks: state.insecure_node_marks,
             traffic_insights: state.traffic_insights,
             home_today_usage: state.home_today_usage,
+            home_layout: state
+                .home_layout
+                .clone()
+                .map(|layout| layout.sync_flags(state.auto_exit_ip, state.home_today_usage)),
+            website_check_targets: state
+                .website_check_targets
+                .as_deref()
+                .map(clean_website_check_targets),
+            floating_window: state.floating_window,
         }
     }
 
@@ -560,6 +854,15 @@ impl ShellBackup {
             insecure_node_marks: self.insecure_node_marks,
             traffic_insights: self.traffic_insights,
             home_today_usage: self.home_today_usage,
+            home_layout: self
+                .home_layout
+                .clone()
+                .map(|layout| layout.sync_flags(self.auto_exit_ip, self.home_today_usage)),
+            website_check_targets: self
+                .website_check_targets
+                .as_deref()
+                .map(clean_website_check_targets),
+            floating_window: self.floating_window,
             ..current.clone()
         }
     }
@@ -654,6 +957,19 @@ pub fn normalize(mut state: ShellState) -> ShellState {
     state.hotkeys = crate::hotkeys::clean_bindings(&state.hotkeys);
     state.favorite_nodes = clean_favorite_nodes(&state.favorite_nodes);
     state.home_pinned_groups = clean_home_pinned_groups(&state.home_pinned_groups);
+    state.home_layout = state
+        .home_layout
+        .map(|layout| layout.sync_flags(state.auto_exit_ip, state.home_today_usage));
+    state.website_check_targets = state
+        .website_check_targets
+        .as_deref()
+        .map(clean_website_check_targets);
+    if state.floating_window_x.is_some_and(|v| !v.is_finite())
+        || state.floating_window_y.is_some_and(|v| !v.is_finite())
+    {
+        state.floating_window_x = None;
+        state.floating_window_y = None;
+    }
     state.wifi_scene = state.wifi_scene.normalized();
     state.webdav_sync_interval_mins = resolve_sync_interval_mins(state.webdav_sync_interval_mins);
     state.webdav_sync_max_remote = resolve_sync_max_remote(state.webdav_sync_max_remote);
@@ -885,6 +1201,11 @@ mod tests {
             insecure_node_marks: true,
             traffic_insights: true,
             home_today_usage: true,
+            home_layout: None,
+            website_check_targets: None,
+            floating_window: false,
+            floating_window_x: None,
+            floating_window_y: None,
         };
         write_shell_state(&path, &state).unwrap();
         let loaded = read_shell_state(&path);
@@ -1298,5 +1619,136 @@ mod tests {
         assert_eq!(multi.rules[1].actions.mode, None);
         assert!(multi.rules[1].actions.disconnect);
         assert_eq!(multi.trusted_ssids, vec!["Corp"]);
+    }
+
+    #[test]
+    fn home_layout_and_website_targets_normalize_and_preserve_legacy_compatibility() {
+        // Legacy JSON missing new fields deserializes cleanly without errors.
+        let legacy_state: ShellState = serde_json::from_str(r#"{"theme":"dark","auto_exit_ip":false,"home_today_usage":true}"#).unwrap();
+        assert_eq!(legacy_state.home_layout, None);
+        assert_eq!(legacy_state.website_check_targets, None);
+        assert!(!legacy_state.floating_window);
+        assert_eq!(legacy_state.floating_window_x, None);
+        assert_eq!(legacy_state.floating_window_y, None);
+        let eff_layout = legacy_state.effective_home_layout();
+        assert_eq!(eff_layout.order.len(), HOME_LAYOUT_MODULES.len());
+        assert!(eff_layout.is_hidden("exit_ip"));
+        assert!(!eff_layout.is_hidden("today_usage"));
+        assert_eq!(legacy_state.effective_website_check_targets().len(), 5);
+
+        let legacy_backup: ShellBackup = serde_json::from_str(r#"{"theme":"light"}"#).unwrap();
+        assert_eq!(legacy_backup.home_layout, None);
+        assert_eq!(legacy_backup.website_check_targets, None);
+        assert!(!legacy_backup.floating_window);
+
+        // Layout normalization filters unknown IDs, deduplicates, appends missing IDs, and reconciles flags.
+        let layout = HomeLayoutConfig {
+            order: vec!["websites".into(), "unknown".into(), "websites".into(), "groups".into()],
+            hidden: vec!["plan".into(), "plan".into(), "bogus".into()],
+        }
+        .sync_flags(true, false);
+        assert_eq!(layout.order[0], "websites");
+        assert_eq!(layout.order[1], "groups");
+        assert_eq!(layout.order.len(), HOME_LAYOUT_MODULES.len());
+        assert!(layout.is_hidden("plan"));
+        assert!(layout.is_hidden("today_usage"));
+        assert!(!layout.is_hidden("exit_ip"));
+
+        // Website target cleaning rejects invalid URLs, deduplicates URLs/IDs, fills fallback names, and caps at 12.
+        let mut raw_targets = vec![
+            WebsiteCheckTarget { id: "g".into(), name: "Google".into(), url: "https://google.com".into() },
+            WebsiteCheckTarget { id: "g".into(), name: "".into(), url: "https://example.org/ping".into() },
+            WebsiteCheckTarget { id: "dup".into(), name: "Dup".into(), url: "HTTPS://GOOGLE.COM".into() },
+            WebsiteCheckTarget { id: "bad1".into(), name: "Bad".into(), url: "javascript:alert(1)".into() },
+            WebsiteCheckTarget { id: "bad2".into(), name: "Bad2".into(), url: "http:///no-host".into() },
+        ];
+        for i in 0..15 {
+            raw_targets.push(WebsiteCheckTarget {
+                id: format!("extra-{i}"),
+                name: format!("Site {i}"),
+                url: format!("https://site{i}.example.com"),
+            });
+        }
+        let cleaned = clean_website_check_targets(&raw_targets);
+        assert_eq!(cleaned.len(), MAX_WEBSITE_CHECK_TARGETS);
+        assert_eq!(cleaned[0].id, "g");
+        assert_eq!(cleaned[1].name, "example.org");
+        assert_ne!(cleaned[1].id, "g");
+
+        // Backup round-trip keeps portable layout/targets and keeps machine-local floating coords local.
+        let mut current = ShellState::default();
+        current.floating_window_x = Some(320.0);
+        current.floating_window_y = Some(180.0);
+        let mut source = ShellState::default();
+        source.home_layout = Some(layout.clone());
+        source.auto_exit_ip = true;
+        source.home_today_usage = false;
+        source.website_check_targets = Some(cleaned[..2].to_vec());
+        source.floating_window = true;
+        source.floating_window_x = Some(999.0);
+        let backup = ShellBackup::of(&source);
+        let restored = backup.apply(&current);
+        assert_eq!(restored.home_layout, Some(layout));
+        assert_eq!(restored.website_check_targets.as_ref().map(Vec::len), Some(2));
+        assert!(restored.floating_window);
+        assert_eq!(restored.floating_window_x, Some(320.0));
+        assert_eq!(restored.floating_window_y, Some(180.0));
+    }
+
+    #[test]
+    fn clamp_floating_position_handles_multi_monitor_edges_and_offscreen_reset() {
+        let primary = MonitorRect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 };
+        let left = MonitorRect { x: -1920.0, y: 0.0, width: 1920.0, height: 1080.0 };
+        let monitors = [primary, left];
+
+        // Normal coordinate on primary monitor stays intact.
+        assert_eq!(
+            clamp_floating_position(Some((500.0, 200.0)), FLOATING_WIDTH, FLOATING_HEIGHT, &monitors, Some(primary)),
+            (500.0, 200.0)
+        );
+
+        // Negative coordinate on a left secondary monitor stays intact.
+        assert_eq!(
+            clamp_floating_position(Some((-600.0, 300.0)), FLOATING_WIDTH, FLOATING_HEIGHT, &monitors, Some(primary)),
+            (-600.0, 300.0)
+        );
+
+        // Partially clipping right/bottom edge clamps cleanly inside the monitor.
+        assert_eq!(
+            clamp_floating_position(Some((1860.0, 1060.0)), FLOATING_WIDTH, FLOATING_HEIGHT, &monitors, Some(primary)),
+            (1920.0 - FLOATING_WIDTH, 1080.0 - FLOATING_HEIGHT)
+        );
+
+        // Wildly off-screen corrupted coordinate `(-5000, -5000)` resets to primary bottom-right safe corner.
+        let expected_corner = (
+            1920.0 - FLOATING_WIDTH - FLOATING_MARGIN,
+            1080.0 - FLOATING_HEIGHT - FLOATING_MARGIN,
+        );
+        assert_eq!(
+            clamp_floating_position(Some((-5000.0, -5000.0)), FLOATING_WIDTH, FLOATING_HEIGHT, &monitors, Some(primary)),
+            expected_corner
+        );
+
+        // Unplugged monitor coordinate resets to primary safe corner.
+        assert_eq!(
+            clamp_floating_position(Some((2500.0, 200.0)), FLOATING_WIDTH, FLOATING_HEIGHT, &[primary], Some(primary)),
+            expected_corner
+        );
+
+        // Missing or NaN coordinates reset to primary safe corner.
+        assert_eq!(
+            clamp_floating_position(None, FLOATING_WIDTH, FLOATING_HEIGHT, &monitors, Some(primary)),
+            expected_corner
+        );
+        assert_eq!(
+            clamp_floating_position(Some((f64::NAN, 100.0)), FLOATING_WIDTH, FLOATING_HEIGHT, &monitors, Some(primary)),
+            expected_corner
+        );
+
+        // No monitors available falls back to safe margin.
+        assert_eq!(
+            clamp_floating_position(Some((-5000.0, -5000.0)), FLOATING_WIDTH, FLOATING_HEIGHT, &[], None),
+            (FLOATING_MARGIN, FLOATING_MARGIN)
+        );
     }
 }

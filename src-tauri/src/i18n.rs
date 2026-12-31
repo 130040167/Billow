@@ -118,6 +118,7 @@ pub enum Key {
     TraySystemProxy,
     TrayTun,
     TraySettings,
+    TrayFloatingWindow,
     TrayQuit,
     TrayUnfixGroup,
     BackupUnknown,
@@ -270,6 +271,7 @@ impl Key {
             Self::TraySystemProxy => ("系统代理", Some("System proxy")),
             Self::TrayTun => ("TUN 模式", Some("TUN mode")),
             Self::TraySettings => ("设置…", Some("Settings…")),
+            Self::TrayFloatingWindow => ("桌面悬浮状态窗", Some("Floating status window")),
             Self::TrayQuit => ("退出 Billow", Some("Quit Billow")),
             Self::TrayUnfixGroup => ("恢复自动选择", Some("Restore automatic")),
             Self::BackupUnknown => (
@@ -736,6 +738,7 @@ mod tests {
             Key::TraySystemProxy,
             Key::TrayTun,
             Key::TraySettings,
+            Key::TrayFloatingWindow,
             Key::TrayQuit,
             Key::TrayUnfixGroup,
             Key::BackupUnknown,

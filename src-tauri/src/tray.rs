@@ -376,6 +376,7 @@ pub enum TrayCommand {
     ToggleConnection,
     SystemProxy,
     Tun,
+    FloatingWindow,
     Mode(String),
     Profile(String),
     Node { group: String, node: String },
@@ -665,6 +666,16 @@ pub fn model_with_favorites(
     favorites: &BTreeMap<String, Vec<String>>,
     locale: Locale,
 ) -> Vec<TrayEntry> {
+    model_with_options(snapshot, favorites, None, locale)
+}
+
+/// Tray menu model with persisted favorite nodes and optional Windows/Linux floating status window toggle (R7, R10).
+pub fn model_with_options(
+    snapshot: &ProfileSnapshot,
+    favorites: &BTreeMap<String, Vec<String>>,
+    floating_window: Option<bool>,
+    locale: Locale,
+) -> Vec<TrayEntry> {
     let mut entries = vec![
         TrayEntry::Label(status_line(snapshot, locale)),
         action("show", i18n::tr_at(locale, Key::TrayShow), true),
@@ -728,6 +739,14 @@ pub fn model_with_favorites(
 
     entries.push(TrayEntry::Separator);
     entries.push(quick_pages_menu(locale));
+    if let Some(enabled) = floating_window {
+        entries.push(check(
+            "floating-window",
+            i18n::tr_at(locale, Key::TrayFloatingWindow),
+            enabled,
+            true,
+        ));
+    }
     entries.push(action(format!("nav{SEP}settings"), i18n::tr_at(locale, Key::TraySettings), true));
     entries.push(action("quit", i18n::tr_at(locale, Key::TrayQuit), true));
     entries
@@ -740,6 +759,7 @@ pub fn parse(id: &str) -> Option<TrayCommand> {
         "connect" => return Some(TrayCommand::ToggleConnection),
         "proxy" => return Some(TrayCommand::SystemProxy),
         "tun" => return Some(TrayCommand::Tun),
+        "floating-window" => return Some(TrayCommand::FloatingWindow),
         "test-all" => return Some(TrayCommand::TestAll),
         "refresh-profiles" => return Some(TrayCommand::RefreshAllProfiles),
         "copy-proxy-env" => return Some(TrayCommand::CopyProxyEnv),
@@ -1356,5 +1376,25 @@ mod tests {
             panic!("capped groups");
         };
         assert_eq!(capped.len(), MAX_GROUPS + 2);
+    }
+
+    #[test]
+    fn floating_window_toggle_appears_only_when_supported_and_parses_cleanly() {
+        let zh_hidden = model_with_options(&connected(), &BTreeMap::new(), None, Locale::ZhCn);
+        assert!(find(&zh_hidden, "桌面悬浮状态窗").is_none());
+
+        let zh_shown = model_with_options(&connected(), &BTreeMap::new(), Some(true), Locale::ZhCn);
+        assert!(matches!(
+            find(&zh_shown, "桌面悬浮状态窗"),
+            Some(TrayEntry::Check { id, checked: true, enabled: true, .. })
+                if parse(id) == Some(TrayCommand::FloatingWindow)
+        ));
+
+        let en_shown = model_with_options(&connected(), &BTreeMap::new(), Some(false), Locale::En);
+        assert!(matches!(
+            find(&en_shown, "Floating status window"),
+            Some(TrayEntry::Check { id, checked: false, enabled: true, .. })
+                if parse(id) == Some(TrayCommand::FloatingWindow)
+        ));
     }
 }

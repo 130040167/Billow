@@ -1,3 +1,5 @@
+import { parseHttpUrl } from './httpUrl'
+
 export type Mode = 'rule' | 'global' | 'direct'
 export type ThemePreference = 'system' | 'light' | 'dark'
 export type PalettePreference = 'sapphire' | 'teal' | 'indigo' | 'terracotta' | 'berry' | 'graphite'
@@ -1379,6 +1381,191 @@ export function normalizeServiceProbeResults(raw: unknown): ServiceProbeResult[]
   })
 }
 
+/** One session-scoped node latency sample for sparkline & stability metrics (R8). */
+export interface NodeDelaySample {
+  delay: number | null
+  failed: boolean
+  at: number
+}
+
+export const HOME_LAYOUT_MODULES = [
+  'traffic',
+  'runtime',
+  'plan',
+  'today_usage',
+  'exit_ip',
+  'websites',
+  'groups',
+  'tailscale',
+] as const
+
+export type HomeLayoutModuleId = (typeof HOME_LAYOUT_MODULES)[number]
+
+/** Persisted order and visibility of optional Home Bento modules (R4). */
+export interface HomeLayoutConfig {
+  order: HomeLayoutModuleId[]
+  hidden: HomeLayoutModuleId[]
+}
+
+export function defaultHomeLayout(): HomeLayoutConfig {
+  return {
+    order: [...HOME_LAYOUT_MODULES],
+    hidden: [],
+  }
+}
+
+export function normalizeHomeLayout(
+  raw: unknown,
+  flags?: { autoExitIp?: boolean; homeTodayUsage?: boolean },
+): HomeLayoutConfig {
+  const valid = new Set<string>(HOME_LAYOUT_MODULES)
+  const record = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+  const rawOrder = Array.isArray(record.order) ? record.order : []
+  const rawHidden = Array.isArray(record.hidden) ? record.hidden : []
+
+  const order: HomeLayoutModuleId[] = []
+  const seenOrder = new Set<string>()
+  for (const item of rawOrder) {
+    if (typeof item !== 'string') continue
+    const id = item.trim()
+    if (valid.has(id) && !seenOrder.has(id)) {
+      seenOrder.add(id)
+      order.push(id as HomeLayoutModuleId)
+    }
+  }
+  for (const id of HOME_LAYOUT_MODULES) {
+    if (!seenOrder.has(id)) {
+      seenOrder.add(id)
+      order.push(id)
+    }
+  }
+
+  const hidden: HomeLayoutModuleId[] = []
+  const seenHidden = new Set<string>()
+  for (const item of rawHidden) {
+    if (typeof item !== 'string') continue
+    const id = item.trim()
+    if (valid.has(id) && !seenHidden.has(id)) {
+      seenHidden.add(id)
+      hidden.push(id as HomeLayoutModuleId)
+    }
+  }
+
+  const applyFlag = (id: HomeLayoutModuleId, enabled: boolean | undefined) => {
+    if (typeof enabled !== 'boolean') return
+    const idx = hidden.indexOf(id)
+    if (!enabled && idx === -1) hidden.push(id)
+    else if (enabled && idx !== -1) hidden.splice(idx, 1)
+  }
+  applyFlag('exit_ip', flags?.autoExitIp)
+  applyFlag('today_usage', flags?.homeTodayUsage)
+
+  return { order, hidden }
+}
+
+export const MAX_WEBSITE_CHECK_TARGETS = 12
+
+/** One user-configurable target for the Home on-demand website connectivity probe (R6). */
+export interface WebsiteCheckTarget {
+  id: string
+  name: string
+  url: string
+}
+
+export const DEFAULT_WEBSITE_CHECK_TARGETS: readonly WebsiteCheckTarget[] = [
+  { id: 'google', name: 'Google', url: 'https://www.google.com/generate_204' },
+  { id: 'github', name: 'GitHub', url: 'https://github.com' },
+  { id: 'youtube', name: 'YouTube', url: 'https://www.youtube.com/generate_204' },
+  { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com' },
+  { id: 'cloudflare', name: 'Cloudflare', url: 'https://cp.cloudflare.com/generate_204' },
+]
+
+export function defaultWebsiteCheckTargets(): WebsiteCheckTarget[] {
+  return DEFAULT_WEBSITE_CHECK_TARGETS.map((item) => ({ ...item }))
+}
+
+export function normalizeWebsiteCheckTargets(raw: unknown): WebsiteCheckTarget[] {
+  if (!Array.isArray(raw)) return defaultWebsiteCheckTargets()
+  const out: WebsiteCheckTarget[] = []
+  const seenIds = new Set<string>()
+  const seenUrls = new Set<string>()
+  for (let i = 0; i < raw.length; i += 1) {
+    if (out.length >= MAX_WEBSITE_CHECK_TARGETS) break
+    const item = raw[i]
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const url = typeof rec.url === 'string' ? rec.url.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 512) : ''
+    const parsed = parseHttpUrl(url)
+    if (!parsed) continue
+    const urlKey = url.toLowerCase()
+    if (seenUrls.has(urlKey)) continue
+    seenUrls.add(urlKey)
+    let name = typeof rec.name === 'string' ? rec.name.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 48) : ''
+    if (!name) name = parsed.hostname.replace(/^www\./i, '') || 'Site'
+    let id = typeof rec.id === 'string' ? rec.id.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 64) : ''
+    if (!id || seenIds.has(id)) {
+      let seq = i + 1
+      while (seenIds.has(`site-${seq}`)) seq += 1
+      id = `site-${seq}`
+    }
+    seenIds.add(id)
+    out.push({ id, name, url })
+  }
+  return out
+}
+
+/** One website connectivity check result returned to the Home Bento card (R6). */
+export interface WebsiteProbeResult {
+  id: string
+  name: string
+  url: string
+  ok: boolean
+  status_code: number | null
+  latency_ms: number | null
+  error: string | null
+}
+
+export function normalizeWebsiteProbeResult(raw: unknown): WebsiteProbeResult | null {
+  const row = obj(raw)
+  const id = str(row.id)
+  if (!id) return null
+  const statusCode = num(row.status_code)
+  const latencyMs = num(row.latency_ms)
+  return {
+    id,
+    name: str(row.name) || id,
+    url: str(row.url),
+    ok: Boolean(row.ok),
+    status_code: statusCode !== null ? Math.trunc(statusCode) : null,
+    latency_ms: latencyMs !== null ? Math.max(0, Math.round(latencyMs)) : null,
+    error: optStr(row.error),
+  }
+}
+
+export function normalizeWebsiteProbeResults(raw: unknown): WebsiteProbeResult[] {
+  return list(raw).flatMap((item) => {
+    const normalized = normalizeWebsiteProbeResult(item)
+    return normalized ? [normalized] : []
+  })
+}
+
+/** Progressive `website-probe-item` event emitted as each site finishes (R6). */
+export interface WebsiteProbeItemEvent {
+  run_id: number | null
+  result: WebsiteProbeResult
+}
+
+export function normalizeWebsiteProbeItemEvent(raw: unknown): WebsiteProbeItemEvent | null {
+  const value = obj(raw)
+  const result = normalizeWebsiteProbeResult(value.result)
+  if (!result) return null
+  const runId = num(value.run_id)
+  return {
+    run_id: runId !== null ? Math.trunc(runId) : null,
+    result,
+  }
+}
+
 /** Progressive `service-probe-item` event emitted as each service finishes. */
 export interface ServiceProbeItemEvent {
   run_id: number | null
@@ -2468,6 +2655,10 @@ export interface AppInfo {
   traffic_history: boolean
   /** macOS menu bar live speed display; off by default (R3). */
   show_tray_speed: boolean
+  /** Windows/Linux compact floating speed status window; off by default (R10). */
+  floating_window?: boolean
+  /** True on Linux Wayland sessions where compositors restrict always-on-top / positioning (R10). */
+  floating_window_limited?: boolean
   data_dir: string | null
   /** ASN organisation, IP type, risk and flag on the exit IP card; on for new installations (R3). */
   exit_ip_details?: boolean
@@ -2603,6 +2794,10 @@ export interface ShellState {
   favorite_nodes: Record<string, string[]>
   /** Pinned proxy group names on the Home page (R7), synced via ShellBackup. */
   home_pinned_groups: string[]
+  /** Home Bento module order and hidden set (R4), synced via ShellBackup. */
+  home_layout?: HomeLayoutConfig
+  /** Custom website connectivity probe targets (R6), synced via ShellBackup. */
+  website_check_targets?: WebsiteCheckTarget[]
   /** True when the UI is served by standalone `billow-server`. */
   server_mode?: boolean
 }

@@ -19,6 +19,7 @@ import {
   normalizeExitIp,
   normalizeFullOverridePreview,
   normalizeGroupUsage,
+  normalizeHomeLayout,
   normalizeKernel,
   normalizeIosEngines,
   normalizeLinuxTunStatus,
@@ -46,6 +47,9 @@ import {
   normalizeLeakTestItemEvent,
   normalizeServiceProbeItemEvent,
   normalizeServiceProbeResults,
+  normalizeWebsiteCheckTargets,
+  normalizeWebsiteProbeItemEvent,
+  normalizeWebsiteProbeResults,
   normalizeVisualRulesPreview,
   normalizeWifiSceneStatus,
   normalizeWinServiceStatus,
@@ -63,6 +67,10 @@ import {
   type ConnectionRuleHit,
   type CuratedRulePack,
   type CustomNodeDelayResult,
+  type HomeLayoutConfig,
+  type WebsiteCheckTarget,
+  type WebsiteProbeItemEvent,
+  type WebsiteProbeResult,
   type CustomNodeShare,
   type CustomNodesImportResult,
   type DelayKind,
@@ -188,6 +196,10 @@ export interface Backend {
   setFavoriteNodes(favoriteNodes: Record<string, string[]>): Promise<ShellState>
   /** Persist Home pinned proxy group names (R7). */
   setHomePinnedGroups(groups: string[]): Promise<ShellState>
+  /** Persist Home Bento module order/visibility (`null` restores defaults, R4). */
+  setHomeLayout(layout: HomeLayoutConfig | null): Promise<ShellState>
+  /** Persist custom Home website connectivity probe targets (`null` restores defaults, R6). */
+  setWebsiteCheckTargets(targets: WebsiteCheckTarget[] | null): Promise<ShellState>
   appInfo(): Promise<AppInfo>
   /** Open the local data directory on desktop and return its resolved path (R7). */
   openDataDir(): Promise<string>
@@ -197,7 +209,12 @@ export interface Backend {
     silentStart: boolean,
     releaseUiOnClose: boolean,
     showTraySpeed?: boolean,
+    floatingWindow?: boolean,
   ): Promise<AppInfo>
+  /** Toggle the Windows/Linux compact floating speed status window (R10). */
+  setFloatingWindow?(enabled: boolean): Promise<AppInfo>
+  /** Bring up or recreate the desktop main window (R10). */
+  showMainWindow?(): Promise<void>
   /** Desktop global shortcuts and whether this platform supports them (R39). */
   hotkeySettings(): Promise<HotkeySettings>
   /** Bind one action; an empty combo clears it. A rejection names the conflict. */
@@ -424,6 +441,12 @@ export interface Backend {
   cancelServiceProbe(): Promise<boolean>
   /** Progressive `service-probe-item` stream emitted as each service check completes. */
   onServiceProbeItem?(handler: (event: ServiceProbeItemEvent) => void): Promise<() => void>
+  /** On-demand concurrent website connectivity check through the active proxy (R6). */
+  websiteProbe?(targets?: WebsiteCheckTarget[] | null, runId?: number | null): Promise<WebsiteProbeResult[]>
+  /** Cancel an in-flight website connectivity check (R6). */
+  cancelWebsiteProbe?(): Promise<boolean>
+  /** Progressive `website-probe-item` stream emitted as each website check completes (R6). */
+  onWebsiteProbeItem?(handler: (event: WebsiteProbeItemEvent) => void): Promise<() => void>
   /** On-demand bounded speed test (idle latency, download, upload) through the current exit or a specific node. */
   bandwidthTest(options?: BandwidthTestOptions): Promise<BandwidthTestResult>
   /**
@@ -859,6 +882,8 @@ function createRpcBackend(transport: RpcTransport): Backend {
     locale?: unknown
     favorite_nodes?: unknown
     home_pinned_groups?: unknown
+    home_layout?: unknown
+    website_check_targets?: unknown
     server_mode?: unknown
   }): ShellState => ({
     theme: raw.theme === 'light' || raw.theme === 'dark' ? raw.theme : 'system',
@@ -868,6 +893,8 @@ function createRpcBackend(transport: RpcTransport): Backend {
     locale: normalizeLocale(raw.locale),
     favorite_nodes: toPlainFavoriteNodes(normalizeFavoriteNodes(raw.favorite_nodes)),
     home_pinned_groups: normalizeHomePinnedGroups(raw.home_pinned_groups),
+    home_layout: normalizeHomeLayout(raw.home_layout),
+    website_check_targets: normalizeWebsiteCheckTargets(raw.website_check_targets),
     ...(typeof raw.server_mode === 'boolean' ? { server_mode: raw.server_mode } : {}),
   })
 
@@ -898,16 +925,31 @@ function createRpcBackend(transport: RpcTransport): Backend {
         await call<Record<string, unknown>>('set_home_pinned_groups', { groups }),
       )
     },
+    async setHomeLayout(layout) {
+      return shellInfo(
+        await call<Record<string, unknown>>('set_home_layout', { layout }),
+      )
+    },
+    async setWebsiteCheckTargets(targets) {
+      return shellInfo(
+        await call<Record<string, unknown>>('set_website_check_targets', { targets }),
+      )
+    },
     appInfo: () => call<AppInfo>('app_info'),
     openDataDir: () => call<string>('open_data_dir'),
     setAutostart: (enabled) => call<AppInfo>('set_autostart', { enabled }),
-    setAppBehavior: (closeToTray, silentStart, releaseUiOnClose, showTraySpeed) =>
+    setAppBehavior: (closeToTray, silentStart, releaseUiOnClose, showTraySpeed, floatingWindow) =>
       call<AppInfo>('set_app_behavior', {
         closeToTray,
         silentStart,
         releaseUiOnClose,
         showTraySpeed: typeof showTraySpeed === 'boolean' ? showTraySpeed : null,
+        floatingWindow: typeof floatingWindow === 'boolean' ? floatingWindow : null,
       }),
+    setFloatingWindow: (enabled) => call<AppInfo>('set_floating_window', { enabled }),
+    showMainWindow: async () => {
+      await call<void>('show_main_window')
+    },
     hotkeySettings: async () => normalizeHotkeys(await call<unknown>('hotkey_settings')),
     setHotkey: async (action, combo) =>
       normalizeHotkeys(await call<unknown>('set_hotkey', { action, combo })),
@@ -1192,6 +1234,20 @@ function createRpcBackend(transport: RpcTransport): Backend {
     onServiceProbeItem(handler) {
       return transport.listen('service-probe-item', (payload) => {
         const parsed = normalizeServiceProbeItemEvent(payload)
+        if (parsed) handler(parsed)
+      })
+    },
+    websiteProbe: async (targets, runId) =>
+      normalizeWebsiteProbeResults(
+        await call<unknown>('website_probe', {
+          targets: targets ?? null,
+          ...(runId != null ? { runId } : {}),
+        }),
+      ),
+    cancelWebsiteProbe: async () => Boolean(await call<unknown>('cancel_website_probe')),
+    onWebsiteProbeItem(handler) {
+      return transport.listen('website-probe-item', (payload) => {
+        const parsed = normalizeWebsiteProbeItemEvent(payload)
         if (parsed) handler(parsed)
       })
     },
