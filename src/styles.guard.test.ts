@@ -203,7 +203,7 @@ describe('design system & stylesheet guards', () => {
     for (const selector of ['card', 'sgroup-card', 'list-card', 'table-card', 'log-card']) {
       expect(base).not.toMatch(new RegExp('\\.' + selector + '\\b[^{}]*\\{[^}]*backdrop-filter:'))
     }
-    // Frameless minimalist tables and logs: no outer --table-frame border, no vertical column lines,
+    // Tables and logs have the edge of any other card, but no --table-frame border and no vertical column lines:
     // sticky header with subtle bottom divider, horizontal row lines, and preserved resize/scroll mechanics (R1).
     const tableFrameBlockStart = tools.indexOf('.page > .table-card')
     expect(tableFrameBlockStart).toBeGreaterThan(-1)
@@ -211,7 +211,8 @@ describe('design system & stylesheet guards', () => {
     for (const selector of ['.table-card', '.rule-scroll', '.conn-list-scroll']) {
       expect(tableFrameBlock, selector).toContain(selector)
     }
-    expect(tableFrameBlock).not.toMatch(/border:|box-shadow:/)
+    expect(tableFrameBlock).toContain('border: 1px solid var(--card-border-subtle);')
+    expect(tableFrameBlock).not.toMatch(/box-shadow:/)
     // WebKit leaves a nested flex box with `max-height: max-content` at its flex basis, so on macOS and iOS
     // the log took 240px of the page. The outer box fills the room and the scroller inside ends with its rows.
     expect(base.match(/[^{}]*\{[^}]*max-height:\s*max-content[^}]*\}/g)?.join('') ?? '').not.toContain('.log-card')
@@ -657,6 +658,22 @@ describe('restrained surfaces (R7, R9)', () => {
         for (const [, value] of body.matchAll(/box-shadow:\s*([^;]+)/g)) expect(value, selector).toBe('var(--card-highlight)')
       }
     }
+
+    // Whatever else is drawn as a card, in a stylesheet or a component, has the same edge.
+    const inCard = ['.rule-scroll', '.page.proxies .group.open .group-head']
+    let cards = 0
+    for (const file of sourceFiles(join(__dirname), ['.css', '.vue'])) {
+      const text = read(file)
+      const styles = file.endsWith('.vue') ? [...text.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map(([, style]) => style).join('\n') : text
+      for (const [, head, body] of styles.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+        if (!/background(-color)?:\s*var\(--(card-bg|surface)\)/.test(body!) || !/border-radius:[^;]*var\(--radius-card\)/.test(body!)) continue
+        const name = head!.trim().replace(/\s+/g, ' ')
+        if (inCard.includes(name)) continue
+        cards += 1
+        expect(body, `${file}: ${name}`).toMatch(/border:\s*1px solid var\(--card-border-subtle\);/)
+      }
+    }
+    expect(cards).toBeGreaterThan(15)
   })
 
   it('keeps the sidebar status plain and edges on overlays, fields and focus', () => {

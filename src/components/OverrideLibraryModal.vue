@@ -1564,6 +1564,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
 
 /* On the page the lists are white groups; in the dialog they lie flat on it. */
 .ov-workspace :is(.ov-list, .ov-bound-list, .ov-empty, .ov-preview-panel) {
+  border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--card-bg);
 }

@@ -102,6 +102,7 @@
 .page > .table-card,
 .conn-list-scroll,
 .page > .rule-scroll {
+  border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--surface);
 }

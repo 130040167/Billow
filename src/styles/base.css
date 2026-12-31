@@ -1183,7 +1183,7 @@ html[data-keyboard] .compact .tabbar {
 
 /* ───────────── 6. Shared Primitives: Cards, Bento, Page Tabs & Inset Grouped Lists ───────────── */
 
-/* Page cards are plain fills; the border only shows in high-contrast modes. */
+/* Page cards are plain fills with one quiet edge, which high contrast darkens. */
 .card {
   background: var(--card-bg);
   border: 1px solid var(--card-border-subtle);
@@ -2072,6 +2072,7 @@ button.delay:hover:not(:disabled) {
 .sk-list,
 .sk-detail,
 .sk-card {
+  border: 1px solid var(--card-border-subtle);
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
