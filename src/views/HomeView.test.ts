@@ -1291,7 +1291,7 @@ describe('HomeView across desktop and mobile (R3)', () => {
     expect(touch).toMatch(/\.home-power\s*\{[^}]*height:\s*var\(--touch-min\)/)
     expect(touch).toMatch(/\.home-takeover-label::after\s*\{[^}]*inset:\s*calc\(\(100% - var\(--touch-min\)\) \/ 2\)/)
     expect(touch).toMatch(/\.home-rates\s*\{[^}]*min-height:\s*var\(--touch-min\)/)
-    for (const target of ['.icon-btn', '.link-btn', '.home-lan > .link-btn', '.list-row-reveal', '.home-node-actions', '.grouped-list-action > .link-btn', '.toggle::before']) {
+    for (const target of ['.icon-btn', '.link-btn', '.home-lan > .link-btn', '.list-row-reveal', '.grouped-list-action > .link-btn', '.toggle::before']) {
       expect(touch).toContain(target)
     }
   })
@@ -1528,7 +1528,33 @@ describe('HomeView quick actions: speed area, retest, pin and the group menu', (
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
     expect(css).toMatch(/\n\.home-reveal,\n[^{]*\{[^}]*opacity:\s*0;/)
     expect(css).toMatch(/\.home-node-row:is\(:hover, :focus-within\) :is\(\.home-reveal, \.home-more\)/)
-    expect(css).toMatch(/@media \(hover: none\) \{\s*\.home-reveal\s*\{\s*opacity:\s*1;/)
+  })
+
+  it('keeps test and pin of the current node off touch screens and clear of its name elsewhere', async () => {
+    const { wrapper, store } = await mountHome()
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    store.toggleHomePinnedGroup('节点选择')
+    await flushPromises()
+    const row = wrapper.get('.home-node-row')
+    expect(row.findAll('.home-node-actions > .icon-btn').map((button) => button.attributes('data-testid')))
+      .toEqual(['home-retest-primary', 'pin-group-节点选择'])
+    // Their distance from the edge assumes this slot, so it is there without a delay too.
+    expect(row.find('.home-node-slot').exists()).toBe(true)
+    // A tablet has the wide layout but no hover: the menu button is its keyboard and screen reader entry.
+    const more = row.get('[data-testid="home-primary-more"]')
+    vi.spyOn(more.element, 'getBoundingClientRect').mockReturnValue(new DOMRect(300, 200, 40, 40))
+    await more.trigger('click')
+    expect(document.querySelector('[role="menu"]')?.getAttribute('aria-label')).toBe('节点选择')
+    expect(inBody('home-group-menu-pin')!.textContent).toContain('取消置顶')
+    const menu = wrapper.findAllComponents({ name: 'ContextMenu' }).find((item) => item.props('open'))!
+    expect(menu.props()).toMatchObject({ x: 300, y: 244 })
+
+    const { readFileSync } = await import('node:fs')
+    const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8').replace(/\r\n/g, '\n')
+    expect(css).toMatch(/@media \(hover: none\) \{[^@]*\n  \.home-node-actions \{\s*display: none;/)
+    expect(css).toMatch(/\.home-node-row:has\(> \.home-node-actions > :nth-child\(2\)\) \.home-node-text \{\s*margin-right: calc\(var\(--icon-btn-sm\) \* 2/)
+    expect(css).toMatch(/\.home-node-actions \{[^}]*right: calc\(var\(--node-slot\) \+ 30px\)/)
   })
 
   it('says how traffic is taken over once: by the switches while it is, in words only when it is not', async () => {

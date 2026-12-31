@@ -832,6 +832,11 @@ function onGroupMenuSelect(item: MenuItem) {
 function openGroupMenu(group: string, point = { x: 0, y: 0 }) {
   groupMenu.value = { open: true, group, ...point }
 }
+/** Below its button, which on a tablet is far from the corner the menu would open in. */
+function openGroupMenuAt(event: MouseEvent, group: string) {
+  const { left, bottom } = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  openGroupMenu(group, { x: left, y: bottom + 4 })
+}
 
 let pressPoint = { x: 0, y: 0 }
 const groupPress = useLongPress<string>((name) => openGroupMenu(name, pressPoint), { ignore: '.icon-btn' })
@@ -1096,32 +1101,33 @@ function onPrimary() {
                   <span v-if="primaryNode.group.now" class="home-node-group">{{ primaryNode.group.name }}</span>
                 </span>
               </span>
-              <span
-                v-if="primaryNode.delay.tone !== 'none'"
-                class="delay home-node-delay"
-                :class="primaryNode.delay.tone"
-                :title="primaryNode.delay.delayKind === 'tcping' ? tr('TCPing 握手延迟：{0}', { 0: primaryNode.delay.text }) : undefined"
-              >
-                <span v-if="primaryNode.delay.delayKind === 'tcping'" class="home-delay-kind">TCP</span>
-                {{ primaryNode.delay.text }}
+              <span class="home-node-slot">
+                <span
+                  v-if="primaryNode.delay.tone !== 'none'"
+                  class="delay home-node-delay"
+                  :class="primaryNode.delay.tone"
+                  :title="primaryNode.delay.delayKind === 'tcping' ? tr('TCPing 握手延迟：{0}', { 0: primaryNode.delay.text }) : undefined"
+                >
+                  <span v-if="primaryNode.delay.delayKind === 'tcping'" class="home-delay-kind">TCP</span>
+                  {{ primaryNode.delay.text }}
+                </span>
               </span>
               <Icon name="chevron-right" :size="16" class="home-chevron" />
             </button>
-            <span v-if="compact" class="home-node-actions">
-              <button
-                type="button"
-                class="icon-btn sm home-more"
-                :title="tr('更多操作')"
-                :aria-label="`${primaryNode.group.name} · ${tr('更多操作')}`"
-                aria-haspopup="menu"
-                :aria-expanded="groupMenu.open && groupMenu.group === primaryNode.group.name"
-                data-testid="home-primary-more"
-                @click="openGroupMenu(primaryNode.group.name)"
-              >
-                <Icon name="more" :size="15" />
-              </button>
-            </span>
-            <span v-else-if="canTest || primaryNode.pinned" class="home-node-actions">
+            <!-- Touch screens long-press the row instead; there this is the keyboard and screen reader entry. -->
+            <button
+              type="button"
+              class="icon-btn sm home-more home-node-more"
+              :title="tr('更多操作')"
+              :aria-label="`${primaryNode.group.name} · ${tr('更多操作')}`"
+              aria-haspopup="menu"
+              :aria-expanded="groupMenu.open && groupMenu.group === primaryNode.group.name"
+              data-testid="home-primary-more"
+              @click="openGroupMenuAt($event, primaryNode.group.name)"
+            >
+              <Icon name="more" :size="15" />
+            </button>
+            <span v-if="!compact && (canTest || primaryNode.pinned)" class="home-node-actions">
               <button
                 v-if="canTest"
                 type="button"
@@ -1400,7 +1406,7 @@ function onPrimary() {
               aria-haspopup="menu"
               :aria-expanded="groupMenu.open && groupMenu.group === group.name"
               :data-testid="`home-group-more-${group.name}`"
-              @click="openGroupMenu(group.name)"
+              @click="openGroupMenuAt($event, group.name)"
             >
               <Icon name="more" :size="15" />
             </button>

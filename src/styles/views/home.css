@@ -380,17 +380,35 @@
   margin-right: -2px;
   color: var(--text-4);
 }
-/* Beside the delay, over the free end of the name's line. */
+/* Beside the delay, whose slot is wide enough for "TCP 1234 ms" and stays without one. The name ends before them. */
+.shell:not(.compact) .home-node-row {
+  --node-slot: calc(var(--text-md) * 6.5);
+}
+.shell:not(.compact) .home-node-slot {
+  min-width: var(--node-slot);
+  text-align: right;
+}
+.home-node-slot {
+  flex: none;
+  white-space: nowrap;
+}
+.compact .home-node-slot:not(:has(.home-node-delay)) {
+  display: none;
+}
 .home-node-actions {
   position: absolute;
   top: 50%;
-  right: 92px;
+  right: calc(var(--node-slot) + 30px);
   display: flex;
   gap: 2px;
   transform: translateY(-50%);
 }
-.home-node-row:not(:has(.home-node-delay)) > .home-node-actions {
-  right: 24px;
+/* A narrow window has one button, in the place of the chevron. */
+.home-node-more {
+  position: absolute;
+  top: 50%;
+  right: max(-12px, calc(6px - var(--icon-btn-sm) / 2));
+  transform: translateY(-50%);
 }
 .home-node-note {
   gap: 12px;
@@ -508,6 +526,13 @@
     justify-content: space-between;
   }
 }
+/* The narrowest windows: the longer name takes what TUN leaves. */
+@container home-pane (max-width: 319px) {
+  .shell .home-takeover {
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 16px;
+  }
+}
 
 /* Speed: only while connected, below everything that can be pressed. */
 .home-telemetry {
@@ -576,9 +601,9 @@
   max-width: none;
 }
 
-/* Secondary actions appear on hover or keyboard focus, and always where there is no hover. */
+/* Secondary actions appear on hover or keyboard focus. */
 .home-reveal,
-.home-node-actions > .home-more {
+.home-node-more {
   opacity: 0;
   transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
@@ -587,9 +612,27 @@
 .home-more[aria-expanded='true'] {
   opacity: 1;
 }
+@media not all and (hover: none) {
+  .shell:not(.compact) .home-node-more {
+    display: none;
+  }
+  .shell:not(.compact) .home-node-row:has(> .home-node-actions) .home-node-text {
+    margin-right: var(--icon-btn-sm);
+  }
+  .shell:not(.compact) .home-node-row:has(> .home-node-actions > :nth-child(2)) .home-node-text {
+    margin-right: calc(var(--icon-btn-sm) * 2 + 2px);
+  }
+  .compact .home-node-row:is(:hover, :focus-within, :has(> .home-more[aria-expanded='true'])) .home-chevron {
+    opacity: 0;
+  }
+}
 @media (hover: none) {
-  .home-reveal {
-    opacity: 1;
+  /* Testing and pinning are in the menu of a long press, testing also in the node picker. */
+  .home-node-actions {
+    display: none;
+  }
+  .home-node-row:has(> .home-more:focus-visible) .home-chevron {
+    opacity: 0;
   }
   /* Touch opens this menu with a long press; screen readers and keyboards find the button. */
   .home-more:not(:focus-visible) {
@@ -862,11 +905,11 @@
   }
 
   /* Test and pin stand side by side; each reaches outwards. */
-  :is(.home-node-actions, .list-row-reveal) > .icon-btn:first-child:not(:last-child)::after {
+  .list-row-reveal > .icon-btn:first-child:not(:last-child)::after {
     right: -1px;
     left: calc(var(--icon-btn-sm) + 1px - var(--touch-min));
   }
-  :is(.home-node-actions, .list-row-reveal) > .icon-btn:last-child:not(:first-child)::after {
+  .list-row-reveal > .icon-btn:last-child:not(:first-child)::after {
     right: calc(var(--icon-btn-sm) + 1px - var(--touch-min));
     left: -1px;
   }
