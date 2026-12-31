@@ -340,11 +340,12 @@ const customRuleLookup = computed(() => {
   const activeId = snap.value.active_id
   const relevant = store.visualRules.value.rules.filter(
     (rule) =>
-      rule.scope.kind === 'global' ||
-      (rule.scope.kind === 'profile' && activeId != null && rule.scope.profile_id === activeId),
+      rule.enabled &&
+      (rule.scope.kind === 'global' ||
+        (rule.scope.kind === 'profile' && activeId != null && rule.scope.profile_id === activeId)),
   )
-  // Higher-priority rules overwrite lower-priority entries: profile > global, enabled > disabled.
-  const rank = (rule: VisualRule) => (rule.enabled ? 2 : 0) + (rule.scope.kind === 'profile' ? 1 : 0)
+  // Higher-priority rules overwrite lower-priority entries: profile > global.
+  const rank = (rule: VisualRule) => (rule.scope.kind === 'profile' ? 1 : 0)
   for (const vr of [...relevant].sort((a, b) => rank(a) - rank(b))) {
     const key = customRuleKey(vr.rule_type, vr.value, vr.policy)
     if (key) map.set(key, vr)

@@ -372,23 +372,17 @@ describe('RulesView & ConnectionsView linkage, overview bar & batch disconnect (
     expect(rows.map((r) => r.attributes('data-rule-source'))).toEqual(['custom', 'ruleset', 'subscription', 'subscription'])
     expect(rows.map((r) => r.get('[data-testid="rule-source-tag"]').text())).toEqual(['自定义', '规则集', '订阅', '订阅'])
 
-    // Only the matched custom rule exposes inline edit & custom toggle buttons.
+    // Only the matched custom rule exposes inline edit & custom toggle buttons; subscription rows keep temporary toggle.
     expect(rows[0]!.find('[data-testid="rule-edit-custom"]').exists()).toBe(true)
     expect(rows[0]!.find('[data-testid="rule-custom-toggle"]').exists()).toBe(true)
+    expect(rows[0]!.find('[data-testid="rule-toggle"]').exists()).toBe(false)
     expect(rows[2]!.find('[data-testid="rule-edit-custom"]').exists()).toBe(false)
     expect(rows[2]!.find('[data-testid="rule-custom-toggle"]').exists()).toBe(false)
+    expect(rows[2]!.find('[data-testid="rule-toggle"]').exists()).toBe(true)
 
     // Rules with hits > 0 offer one-click jump to hit connections; 0-hit rules stay static text.
     expect(rows[0]!.find('[data-testid="rule-view-hits"]').exists()).toBe(true)
     expect(rows[2]!.find('[data-testid="rule-view-hits"]').exists()).toBe(false)
-
-    // Inline toggle disables the custom rule and refreshes effective rules.
-    const rulesCallsBefore = rulesSpy.mock.calls.length
-    await rows[0]!.get('[data-testid="rule-custom-toggle"]').trigger('click')
-    await flushPromises()
-    expect(saveSpy).toHaveBeenCalledTimes(1)
-    expect(saveSpy.mock.calls[0]![0]).toEqual([expect.objectContaining({ id: 'vr-custom-1', enabled: false })])
-    expect(rulesSpy.mock.calls.length).toBeGreaterThan(rulesCallsBefore)
 
     // Clicking "查看命中连接" jumps to Connections with prefilled rule filter and keeps ruleReturn for the return bar.
     await rulesWrapper.get('input[data-page-search]').setValue('example')
@@ -424,7 +418,7 @@ describe('RulesView & ConnectionsView linkage, overview bar & batch disconnect (
     expect(connWrapper.get('[data-testid="conn-active-chip-rule"]').text()).toContain('DOMAIN-SUFFIX (example.com)')
     expect(connWrapper.findAll('[data-testid="connection-row"]').map((r) => r.attributes('data-connection-id'))).toEqual(['hit-1'])
 
-    // Clicking inline edit opens the Custom Rules tab directly targeting that rule.
+    // Return to RulesView while custom rule is still enabled: restored filter + inline edit opens Custom Rules tab.
     rulesWrapper.unmount()
     store.go('rules')
     const rulesWrapper2 = mount(RulesView, {
@@ -439,6 +433,89 @@ describe('RulesView & ConnectionsView linkage, overview bar & batch disconnect (
     await rulesWrapper2.get('[data-testid="rule-edit-custom"]').trigger('click')
     await flushPromises()
     expect(store.tabs.rules).toBe('custom')
+
+    // Switch back to effective rules and inline-toggle disables the custom rule and refreshes effective rules.
+    store.tabs.rules = 'running'
+    await flushPromises()
+    const rulesCallsBefore = rulesSpy.mock.calls.length
+    await rulesWrapper2.get('[data-testid="rule-custom-toggle"]').trigger('click')
+    await flushPromises()
+    expect(saveSpy).toHaveBeenCalledTimes(1)
+    expect(saveSpy.mock.calls[0]![0]).toEqual([expect.objectContaining({ id: 'vr-custom-1', enabled: false })])
+    expect(rulesSpy.mock.calls.length).toBeGreaterThan(rulesCallsBefore)
+  })
+
+  it('ignores disabled custom rules when matching subscription or ruleset effective rows', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    await store.start()
+    await store.connect()
+    const disabledOverlap: VisualRule = {
+      id: 'vr-disabled-geoip',
+      enabled: false,
+      scope: { kind: 'global' },
+      rule_type: 'GEOIP',
+      value: 'CN',
+      policy: 'DIRECT',
+      no_resolve: false,
+      note: '',
+      position: 'prepend',
+    }
+    const disabledRulesetOverlap: VisualRule = {
+      id: 'vr-disabled-domain',
+      enabled: false,
+      scope: { kind: 'global' },
+      rule_type: 'DOMAIN-SUFFIX',
+      value: 'example.com',
+      policy: '节点选择',
+      no_resolve: false,
+      note: '',
+      position: 'prepend',
+    }
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: true,
+      kernel_running: true,
+      visual_rules: { next_id: 3, rules: [disabledOverlap, disabledRulesetOverlap] },
+    }
+    pollFixture(backend, store)
+    vi.spyOn(backend, 'rules').mockResolvedValue({ rules: sampleRules, error: null, disabled: [] })
+
+    const desktopWrapper = mount(RulesView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      desktopWrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    const desktopRows = desktopWrapper.findAll('[data-testid="rule-row"]')
+    expect(desktopRows).toHaveLength(4)
+    expect(desktopRows.map((r) => r.attributes('data-rule-source'))).toEqual(['subscription', 'ruleset', 'subscription', 'subscription'])
+    expect(desktopRows.map((r) => r.get('[data-testid="rule-source-tag"]').text())).toEqual(['订阅', '规则集', '订阅', '订阅'])
+    for (const row of desktopRows) {
+      expect(row.find('[data-testid="rule-edit-custom"]').exists()).toBe(false)
+      expect(row.find('[data-testid="rule-custom-toggle"]').exists()).toBe(false)
+      expect(row.find('[data-testid="rule-toggle"]').exists()).toBe(true)
+    }
+
+    // Compact/mobile view also must not render custom rule action bar for disabled custom rules.
+    const mobileWrapper = mount(RulesView, {
+      attachTo: document.body,
+      props: { compact: true },
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => mobileWrapper.unmount())
+    await flushPromises()
+
+    const mobileRows = mobileWrapper.findAll('[data-testid="rule-row"]')
+    expect(mobileRows).toHaveLength(4)
+    expect(mobileRows.map((r) => r.attributes('data-rule-source'))).toEqual(['subscription', 'ruleset', 'subscription', 'subscription'])
+    expect(mobileWrapper.find('[data-testid="rule-edit-custom"]').exists()).toBe(false)
+    expect(mobileWrapper.find('[data-testid="rule-custom-toggle"]').exists()).toBe(false)
   })
 
   it('shows real-time routing overview bar with clickable route/top chips and hides when empty', async () => {
@@ -592,5 +669,92 @@ describe('RulesView & ConnectionsView linkage, overview bar & batch disconnect (
     await wrapper.get('[data-testid="conn-overview-route-proxy"]').trigger('click')
     await flushPromises()
     expect(wrapper.findAll('[data-testid="connection-row"]').map((r) => r.attributes('data-connection-id'))).toEqual(['c4'])
+  })
+
+  it('uses selected-connections copy for batch close confirmation and resets batch flag on cancel', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    await store.start()
+    const initial: ConnectionRow[] = [
+      { ...makeConn('b1', 'a.example.com', 'Chrome'), chains: ['香港 01', '节点选择'], outbound: '香港 01' },
+      { ...makeConn('b2', 'b.example.com', 'Chrome'), chains: ['香港 01', '节点选择'], outbound: '香港 01' },
+      { ...makeConn('b3', 'c.local', 'curl'), chains: ['DIRECT'], outbound: 'DIRECT' },
+    ]
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: true,
+      kernel_running: true,
+      connections: initial,
+      connection_total: initial.length,
+    }
+    pollFixture(backend, store)
+    const closeSpy = vi.spyOn(backend, 'closeConnections').mockImplementation(async (ids) => {
+      const drop = ids ? new Set(ids) : null
+      const remaining = drop ? store.snapshot.value.connections.filter((row) => !drop.has(row.id)) : []
+      store.snapshot.value = {
+        ...store.snapshot.value,
+        connections: remaining,
+        connection_total: remaining.length,
+      }
+      return store.snapshot.value
+    })
+
+    const wrapper = mount(ConnectionsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    // Open toolbar overflow menu and enter batch multi-select mode with NO active filters.
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+    await flushPromises()
+    document.querySelector<HTMLElement>('[data-testid="toggle-conn-batch"]')!.click()
+    await flushPromises()
+
+    const checkboxes = wrapper.findAll('[data-testid="connection-row"] input[type="checkbox"]')
+    expect(checkboxes).toHaveLength(3)
+    await checkboxes[0]!.setValue(true)
+    await checkboxes[1]!.setValue(true)
+    await flushPromises()
+
+    await wrapper.get('[data-testid="conn-batch-close"]').trigger('click')
+    await flushPromises()
+
+    // Title and body reflect batch selection rather than filter results.
+    expect(document.querySelector('.modal-head h2')!.textContent).toBe('关闭已选')
+    const batchBody = document.querySelector('[data-testid="close-connections-count"]')!.textContent!
+    expect(batchBody).toContain('2')
+    expect(batchBody).not.toContain('仅当前筛选结果')
+
+    // Cancelling resets confirmFromBatch so a subsequent filtered disconnect displays filter-results copy.
+    document.querySelector<HTMLElement>('[data-testid="cancel-disconnect-all"]')!.click()
+    await flushPromises()
+    expect(closeSpy).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-testid="conn-overview-route-proxy"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="disconnect-filtered-connections"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('.modal-head h2')!.textContent).toBe('关闭筛选结果')
+    expect(document.querySelector('[data-testid="close-connections-count"]')!.textContent).toContain('仅当前筛选结果')
+    document.querySelector<HTMLElement>('[data-testid="cancel-disconnect-all"]')!.click()
+    await flushPromises()
+
+    // Clear filter and confirm batch close -> closes only the 2 selected connections.
+    await wrapper.get('[data-testid="conn-overview-route-proxy"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="conn-batch-close"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('.modal-head h2')!.textContent).toBe('关闭已选')
+    document.querySelector<HTMLElement>('[data-testid="confirm-disconnect-all"]')!.click()
+    await flushPromises()
+
+    expect(closeSpy).toHaveBeenCalledWith(['b1', 'b2'])
+    expect(wrapper.findAll('[data-testid="connection-row"]').map((r) => r.attributes('data-connection-id'))).toEqual(['b3'])
   })
 })

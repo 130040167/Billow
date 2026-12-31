@@ -2496,12 +2496,18 @@ function askCloseAggregate(item: AggregatedConnectionRow) {
   confirmAll.value = true
 }
 
-async function disconnectAll() {
-  const fromBatch = confirmFromBatch.value
+function closeConfirmAll() {
   confirmAll.value = false
+  confirmIds.value = null
   confirmGroupLabel.value = null
   confirmFromBatch.value = false
-  await executeCloseIds(confirmIds.value, fromBatch)
+}
+
+async function disconnectAll() {
+  const ids = confirmIds.value
+  const fromBatch = confirmFromBatch.value
+  closeConfirmAll()
+  await executeCloseIds(ids, fromBatch)
 }
 
 function confirmClearClosedAction() {
@@ -4196,19 +4202,19 @@ function onMore(item: MenuItem) {
 
     <Modal
       :open="confirmAll"
-      :title="confirmGroupLabel ? tr('断开「{0}」的连接', { 0: confirmGroupLabel }) : confirmIds ? tr('关闭筛选结果') : tr('全部关闭')"
-      @close="confirmAll = false; confirmGroupLabel = null"
+      :title="confirmGroupLabel ? tr('断开「{0}」的连接', { 0: confirmGroupLabel }) : confirmFromBatch ? tr('关闭已选') : confirmIds ? tr('关闭筛选结果') : tr('全部关闭')"
+      @close="closeConfirmAll"
     >
       <p class="small" data-testid="close-connections-count">
         <template v-if="confirmGroupLabel">
           {{ tr('关闭「{0}」下的 {1} 条连接，已建立的连接会立即中断。', { 0: confirmGroupLabel, 1: confirmCount }) }}
         </template>
         <template v-else>
-          {{ tr('关闭') }} {{ confirmCount }} {{ tr('条连接') }}<template v-if="confirmIds">{{ tr('（仅当前筛选结果）') }}</template>{{ tr('，已建立的连接会立即中断。') }}
+          {{ tr('关闭') }} {{ confirmCount }} {{ tr('条连接') }}<template v-if="confirmIds && !confirmFromBatch">{{ tr('（仅当前筛选结果）') }}</template>{{ tr('，已建立的连接会立即中断。') }}
         </template>
       </p>
       <template #footer>
-        <button type="button" class="btn ghost" data-testid="cancel-disconnect-all" @click="confirmAll = false; confirmGroupLabel = null">{{ tr('取消') }}</button>
+        <button type="button" class="btn ghost" data-testid="cancel-disconnect-all" @click="closeConfirmAll">{{ tr('取消') }}</button>
         <button type="button" class="btn danger" data-testid="confirm-disconnect-all" @click="disconnectAll">{{ tr('关闭') }} {{ confirmCount }} {{ tr('条') }}</button>
       </template>
     </Modal>
