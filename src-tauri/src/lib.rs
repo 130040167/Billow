@@ -1873,10 +1873,14 @@ fn set_website_check_targets(
 }
 
 /// Brings up or recreates the main window (used by the floating window on double-click / context menu, R10).
+/// Must be `async` so Windows WebView2 never deadlocks when `show_main` recreates
+/// the `"main"` webview or calls `with_webview` from another WebView2 IPC callback.
 #[tauri::command]
-fn show_main_window(app: AppHandle) {
+async fn show_main_window(app: AppHandle) {
     #[cfg(desktop)]
-    show_main(&app);
+    {
+        let _ = tauri::async_runtime::spawn_blocking(move || show_main(&app)).await;
+    }
     #[cfg(not(desktop))]
     let _ = app;
 }
@@ -5970,7 +5974,7 @@ fn set_autostart(app: AppHandle, enabled: bool) -> Result<AppInfo, String> {
 }
 
 #[tauri::command]
-fn set_app_behavior(
+async fn set_app_behavior(
     app: AppHandle,
     close_to_tray: bool,
     silent_start: bool,
@@ -5978,53 +5982,57 @@ fn set_app_behavior(
     show_tray_speed: Option<bool>,
     floating_window: Option<bool>,
 ) -> AppInfo {
-    let (speed_changed, floating_target) = {
-        let store = app.state::<Store>();
-        let mut state = lock(&store.state);
-        state.close_to_tray = close_to_tray;
-        state.silent_start = silent_start;
-        state.release_ui_on_close = release_ui_on_close;
-        let speed_changed = if let Some(enabled) = show_tray_speed {
-            let changed = state.show_tray_speed != enabled;
-            state.show_tray_speed = enabled;
-            #[cfg(desktop)]
-            SHOW_TRAY_SPEED.store(enabled, Ordering::Relaxed);
-            changed
-        } else {
-            false
+    let handle = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let (speed_changed, floating_target) = {
+            let store = handle.state::<Store>();
+            let mut state = lock(&store.state);
+            state.close_to_tray = close_to_tray;
+            state.silent_start = silent_start;
+            state.release_ui_on_close = release_ui_on_close;
+            let speed_changed = if let Some(enabled) = show_tray_speed {
+                let changed = state.show_tray_speed != enabled;
+                state.show_tray_speed = enabled;
+                #[cfg(desktop)]
+                SHOW_TRAY_SPEED.store(enabled, Ordering::Relaxed);
+                changed
+            } else {
+                false
+            };
+            let floating_target = if let Some(enabled) = floating_window {
+                let effective = floating_window_supported() && enabled;
+                let changed = state.floating_window != effective;
+                state.floating_window = effective;
+                changed.then_some(effective)
+            } else {
+                None
+            };
+            persist(&handle, &state);
+            (speed_changed, floating_target)
         };
-        let floating_target = if let Some(enabled) = floating_window {
-            let effective = floating_window_supported() && enabled;
-            let changed = state.floating_window != effective;
-            state.floating_window = effective;
-            changed.then_some(effective)
-        } else {
-            None
-        };
-        persist(&app, &state);
-        (speed_changed, floating_target)
-    };
-    #[cfg(desktop)]
-    if speed_changed {
-        sync_desktop_controller_metrics(&app);
-        #[cfg(target_os = "macos")]
-        if !SHOW_TRAY_SPEED.load(Ordering::Relaxed) {
-            clear_macos_tray_title(&app);
+        #[cfg(desktop)]
+        if speed_changed {
+            sync_desktop_controller_metrics(&handle);
+            #[cfg(target_os = "macos")]
+            if !SHOW_TRAY_SPEED.load(Ordering::Relaxed) {
+                clear_macos_tray_title(&handle);
+            }
         }
-    }
-    #[cfg(not(desktop))]
-    let _ = speed_changed;
-    if let Some(enabled) = floating_target {
-        sync_floating_window(&app, enabled);
-        let snapshot = with_profile(&app, |session| session.book.snapshot());
-        refresh_tray(&app, &snapshot);
-        let info = {
-            let store = app.state::<Store>();
-            ShellInfo::of(&lock(&store.state))
-        };
-        let _ = app.emit("shell-changed", info);
-    }
-    notify_sync_local_change(&app);
+        #[cfg(not(desktop))]
+        let _ = speed_changed;
+        if let Some(enabled) = floating_target {
+            sync_floating_window(&handle, enabled);
+            let snapshot = with_profile(&handle, |session| session.book.snapshot());
+            refresh_tray(&handle, &snapshot);
+            let info = {
+                let store = handle.state::<Store>();
+                ShellInfo::of(&lock(&store.state))
+            };
+            let _ = handle.emit("shell-changed", info);
+        }
+        notify_sync_local_change(&handle);
+    })
+    .await;
     app_info(app)
 }
 
@@ -6057,8 +6065,12 @@ fn set_floating_window_enabled(app: &AppHandle, enabled: bool) -> bool {
 }
 
 #[tauri::command]
-fn set_floating_window(app: AppHandle, enabled: bool) -> AppInfo {
-    set_floating_window_enabled(&app, enabled);
+async fn set_floating_window(app: AppHandle, enabled: bool) -> AppInfo {
+    let handle = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        set_floating_window_enabled(&handle, enabled);
+    })
+    .await;
     app_info(app)
 }
 
@@ -13036,5 +13048,20 @@ rules:
             json.get("floating_window").and_then(|v| v.as_bool()),
             Some(floating_window_supported())
         );
+    }
+
+    #[test]
+    fn window_lifecycle_commands_are_async_to_prevent_windows_webview2_deadlock() {
+        let source = include_str!("lib.rs");
+        for signature in [
+            "async fn show_main_window(",
+            "async fn set_floating_window(",
+            "async fn set_app_behavior(",
+        ] {
+            assert!(
+                source.contains(signature),
+                "expected `{signature}` so WebviewWindowBuilder::build / with_webview never deadlock Windows WebView2"
+            );
+        }
     }
 }
