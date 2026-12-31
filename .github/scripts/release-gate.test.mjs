@@ -94,6 +94,8 @@ test('tag workflow waits for the exact build on main and propagates its outcome'
     [[{ ...completed, conclusion: 'failure' }], 71, /ended with failure/],
     [[{ status: 'in_progress' }], 71, /Timed out/],
     [[], undefined, /Could not identify/],
+    [[{ httpStatus: 404 }, { httpStatus: 502 }, completed], 71, null],
+    [[{ httpStatus: 403 }], 71, /HTTP 403/],
   ]) {
     let reads = 0;
     const promise = forwarder.dispatchRelease({
@@ -107,7 +109,9 @@ test('tag workflow waits for the exact build on main and propagates its outcome'
         },
         async getWorkflowRun(request) {
           assert.deepEqual(request, { ...repo, run_id: id });
-          return { data: states[reads++] };
+          const state = states[reads++];
+          if (state.httpStatus) throw Object.assign(new Error(`HTTP ${state.httpStatus}`), { status: state.httpStatus });
+          return { data: state };
         },
       } } },
       repo, tag, sha, log() {}, attempts: Math.max(1, states.length),

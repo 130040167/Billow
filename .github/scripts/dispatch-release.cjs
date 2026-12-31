@@ -23,8 +23,16 @@ async function dispatchRelease({
   const url = `https://github.com/${repo.owner}/${repo.repo}/actions/runs/${run_id}`;
   log(`Building ${tag} on main: ${url}`);
   for (let attempt = 0; attempt < attempts; attempt += 1) {
-    const { data: run } = await github.rest.actions.getWorkflowRun({ ...repo, run_id });
-    if (run.status === 'completed') {
+    let run;
+    try {
+      ({ data: run } = await github.rest.actions.getWorkflowRun({ ...repo, run_id }));
+    } catch (error) {
+      // GitHub can answer 404 for a run it has only just created, and 5xx at any time.
+      const starting = error.status === 404 && attempt < 15;
+      if (!starting && !(error.status >= 500)) throw error;
+      log(`Could not read the build yet (${error.status}); trying again`);
+    }
+    if (run?.status === 'completed') {
       if (run.conclusion !== 'success') {
         throw new Error(`Release build ended with ${run.conclusion}: ${url}`);
       }
