@@ -530,13 +530,21 @@ pre,
   margin-top: 6px;
 }
 
-/* Connection state on every page but Home: plain text on the rail, no card (R1). */
+/* Compact cross-page live status card on the rail (R1, R10). */
 .side-status {
   --status-dot: var(--text-4);
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 4px 6px 0 12px;
+  gap: 7px;
+  padding: 10px 10px 10px 12px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: var(--card-highlight);
+  transition:
+    background var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease);
 }
 .side-status.on {
   --status-dot: var(--good);
@@ -558,7 +566,13 @@ pre,
   height: 8px;
   border-radius: 50%;
   background: var(--status-dot);
-  transition: background var(--dur-base) var(--ease);
+  transition: background var(--dur-base) var(--ease), box-shadow var(--dur-base) var(--ease);
+}
+.side-status.on .side-status-head::before {
+  box-shadow: 0 0 0 3px var(--good-soft);
+}
+.side-status:is(.pending, .bare) .side-status-head::before {
+  box-shadow: 0 0 0 3px var(--fair-soft);
 }
 .side-status-body {
   display: flex;
@@ -581,6 +595,20 @@ pre,
   line-height: 1.3;
   transition: color var(--dur-fast) var(--ease);
 }
+.side-profile-name {
+  min-width: 0;
+  font-size: var(--type-caption);
+  line-height: 1.35;
+  color: var(--text-3);
+}
+.side-status-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--separator);
+  min-width: 0;
+}
 .side-status-link {
   display: flex;
   align-items: center;
@@ -601,6 +629,22 @@ pre,
 .side-status-link:hover {
   background: var(--hover);
   color: var(--text);
+}
+.side-status-route {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+}
+.side-status-mode {
+  display: block;
+  min-width: 0;
+  color: var(--text-2);
+  font-size: var(--type-caption);
+  font-weight: 520;
+}
+.side-status-mode.warn {
+  color: var(--fair-ink);
+  font-weight: 580;
 }
 .side-status-rates {
   display: flex;
@@ -680,7 +724,8 @@ pre,
 .sidebar.collapsed .side-search .palette-kbd,
 .sidebar.collapsed .nav-item-label,
 .sidebar.collapsed .nav-update-tag,
-.sidebar.collapsed .side-status-body {
+.sidebar.collapsed .side-status-body,
+.sidebar.collapsed .side-status-meta {
   display: none;
 }
 .sidebar.collapsed .side-search,
@@ -701,6 +746,10 @@ pre,
   width: 42px;
   height: 42px;
   padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  box-shadow: none;
   align-items: center;
   justify-content: center;
 }
@@ -1173,15 +1222,20 @@ html[data-keyboard] .compact .tabbar {
 
 /* ───────────── 6. Shared Primitives: Cards, Bento, Page Tabs & Inset Grouped Lists ───────────── */
 
-/* Page cards are plain fills with one quiet edge, which high contrast darkens. */
+/* Elevated cards: quiet hairline border and subtle native depth on every surface (R1). */
 .card {
   background: var(--card-bg);
   border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
+  box-shadow: var(--card-highlight);
   padding: var(--card-pad);
+}
+.card-elevated {
+  box-shadow: var(--card-shadow);
 }
 .modal :is(.card, .sgroup-card) {
   background: var(--surface-2);
+  box-shadow: none;
 }
 .compact .table-card,
 .compact .log-card {
@@ -1229,6 +1283,7 @@ html[data-keyboard] .compact .tabbar {
   border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--card-bg);
+  box-shadow: var(--card-highlight);
 }
 .sgroup-card > :is(.srow, .list-row):not(:first-child)::before {
   content: '';
@@ -2065,6 +2120,7 @@ button.delay:hover:not(:disabled) {
   padding: var(--card-pad);
   background: var(--card-bg);
   border-radius: var(--radius-card);
+  box-shadow: var(--card-highlight);
 }
 .sk-row {
   display: flex;
@@ -4619,8 +4675,8 @@ html[data-keyboard] .toasts {
     display: none;
   }
   .side-status {
-    gap: 2px;
-    padding-block: 4px;
+    gap: 6px;
+    padding-block: 8px;
   }
   .side-status-body,
   .side-status-link {
@@ -4698,7 +4754,9 @@ html[data-keyboard] .toasts {
   .overlay-fade-leave-to .modal,
   .overlay-fade-leave-to .palette,
   .menu-pop-enter-from,
-  .menu-pop-leave-to {
+  .menu-pop-leave-to,
+  .btn.primary:active:not(:disabled),
+  .side-power:active:not(:disabled) {
     transform: none !important;
   }
   .spinner {
@@ -4723,7 +4781,7 @@ html[data-keyboard] .toasts {
 }
 
 /* ───────────── Figures: UI font with tabular digits; monospace stays for addresses, rules and logs ───────────── */
-:is(.home-rate-value, .home-node-delay, .conn-table .num.mono, .rule-hit.mono, .delay) {
+:is(.home-rate-value, .home-node-delay, .home-metric-value, .conn-table .num.mono, .rule-hit.mono, .delay, .floating-rate) {
   font-family: var(--font);
   font-variant-numeric: tabular-nums;
 }

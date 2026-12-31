@@ -1,6 +1,8 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { PALETTE_META } from './lib/palettes'
+import { PALETTES } from './lib/types'
 
 const texts = new Map<string, string>()
 /** Most checks look at the same sheets and components; each file is read from disk once. */
@@ -153,7 +155,7 @@ describe('design system & stylesheet guards', () => {
       { label: 'var(--hero-wash)', pattern: /var\(--hero-wash\)/ },
       { label: '--ambient-canvas token (decorative canvas gradient removed in R1)', pattern: /--ambient-canvas\b/ },
       { label: 'group shadow token', pattern: /--card-elevation\b/ },
-      { label: 'gradient fill token', pattern: /--(hero-ambient|primary-gradient)\b/ },
+      { label: 'gradient fill token', pattern: /--primary-gradient\b/ },
     ]
     const allSources = sourceFiles(__dirname, ['.css', '.vue', '.ts'])
     const bannedHits: string[] = []
@@ -185,31 +187,100 @@ describe('design system & stylesheet guards', () => {
   })
 })
 
-describe('restrained surfaces (R7, R9)', () => {
+function relativeLuminance(hex: string): number {
+  const channels = hex
+    .slice(1)
+    .match(/.{2}/g)!
+    .map((pair) => parseInt(pair, 16) / 255)
+    .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
+  return 0.2126 * channels[0]! + 0.7152 * channels[1]! + 0.0722 * channels[2]!
+}
+
+function contrastRatio(a: string, b: string): number {
+  const la = relativeLuminance(a)
+  const lb = relativeLuminance(b)
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+}
+
+function mixHex(fg: string, pct: number, bg: string): string {
+  const a = fg.slice(1).match(/.{2}/g)!.map((pair) => parseInt(pair, 16))
+  const b = bg.slice(1).match(/.{2}/g)!.map((pair) => parseInt(pair, 16))
+  const ratio = pct / 100
+  return `#${[0, 1, 2].map((i) => Math.round(a[i]! * ratio + b[i]! * (1 - ratio)).toString(16).padStart(2, '0')).join('')}`
+}
+
+function extractBlockTokens(css: string, selector: string): Record<string, string> {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const match = css.match(new RegExp(`${escaped}\\s*\\{([^}]+)\\}`))
+  expect(match, `CSS block for ${selector}`).toBeTruthy()
+  const tokens: Record<string, string> = {}
+  for (const line of match![1]!.split('\n')) {
+    const tokenMatch = line.match(/^\s*(--[a-z0-9-]+)\s*:\s*([^;]+);/i)
+    if (tokenMatch) tokens[tokenMatch[1]!] = tokenMatch[2]!.trim().toLowerCase()
+  }
+  return tokens
+}
+
+describe('modern native elevation, atmosphere tokens & reduced motion (R1)', () => {
   const css = sourceFiles(join(__dirname, 'styles'), ['.css']).map((file) => read(file)).join('\n')
   const bodiesOf = (selector: string) =>
     [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
       .filter(([, head]) => head!.split(',').some((part) => part.trim().endsWith(selector)))
       .map(([, , body]) => body!)
 
-  it('gives page cards one quiet edge that darkens in high-contrast modes, while overlays keep their shadow', () => {
+  it('provides tokenized card borders and restrained elevation while suppressing nested modal card shadows', () => {
     const tokens = read(join(__dirname, 'styles', 'tokens.css')).replace(/\/\*[\s\S]*?\*\//g, '')
-    // Declared once, so every theme shares the hairline and none brings a shadow back; only high contrast redefines the edge.
-    const declared = (token: string) => [...tokens.matchAll(new RegExp(`${token}:\\s*([^;]+);`, 'g'))].map((match) => match[1])
-    expect(declared('--card-border-subtle')).toEqual(['var(--border)', 'var(--border-strong)'])
-    for (const token of ['--card-highlight', '--card-shadow']) expect(declared(token), token).toEqual([])
-    expect(tokens).toMatch(/@media \(prefers-contrast: more\), \(forced-colors: active\) \{\s*:root:root:root \{\s*--card-border: var\(--border-strong\);\s*--card-border-subtle: var\(--border-strong\);/)
+    const declared = (token: string) => [...tokens.matchAll(new RegExp(`(?<![\\w-])${token}:\\s*([^;]+);`, 'g'))].map((match) => match[1]!.trim())
 
-    for (const selector of ['.card', '.sgroup-card', '.grouped-list-body', '.detail-panel', '.tool-shortcut']) {
+    // Card hairline border is shared across themes and darkened in high-contrast modes, where shadows flatten.
+    expect(declared('--card-border-subtle')).toEqual(['var(--border)', 'var(--border-strong)'])
+    expect(tokens).toMatch(/@media \(prefers-contrast: more\), \(forced-colors: active\) \{\s*:root:root:root \{\s*--card-border: var\(--border-strong\);\s*--card-border-subtle: var\(--border-strong\);\s*--card-highlight: none;\s*--card-shadow: none;/)
+
+    // Restrained elevation tokens exist in light, system dark, explicit dark, and high-contrast reset.
+    for (const token of ['--card-highlight', '--card-shadow', '--card-shadow-hover']) {
+      const vals = declared(token)
+      expect(vals.length, token).toBe(4)
+      expect(vals[3], `${token} high-contrast`).toBe('none')
+    }
+
+    // Connection-state atmosphere tokens are declared for idle, sysproxy, TUN and bare kernel states.
+    for (const token of [
+      '--hero-state-accent',
+      '--hero-state-tint',
+      '--hero-state-idle-accent',
+      '--hero-state-idle-tint',
+      '--hero-state-proxy-accent',
+      '--hero-state-proxy-tint',
+      '--hero-state-tun-accent',
+      '--hero-state-tun-tint',
+      '--hero-state-bare-accent',
+      '--hero-state-bare-tint',
+    ]) {
+      expect(declared(token).length, token).toBeGreaterThanOrEqual(1)
+    }
+
+    // Primary surface cards carry both the subtle hairline border and tokenized elevation.
+    for (const selector of ['.card', '.sgroup-card', '.grouped-list-body', '.detail-panel', '.side-status']) {
       const bodies = bodiesOf(selector).filter((body) => /background:\s*var\(--(card-bg|surface)\)/.test(body))
       expect(bodies.length, selector).toBeGreaterThan(0)
       for (const body of bodies) {
         expect(body, selector).toMatch(/border:\s*1px solid var\(--card-border-subtle\);/)
-        expect(body, selector).not.toMatch(/box-shadow:(?!\s*none)/)
+        expect(body, selector).toMatch(/box-shadow:\s*var\(--card-(highlight|shadow)\);/)
+      }
+    }
+    for (const selector of ['.tool-shortcut']) {
+      const bodies = bodiesOf(selector).filter((body) => /background:\s*var\(--(card-bg|surface)\)/.test(body))
+      expect(bodies.length, selector).toBeGreaterThan(0)
+      for (const body of bodies) {
+        expect(body, selector).toMatch(/border:\s*1px solid var\(--card-border-subtle\);/)
       }
     }
 
-    // Whatever else is drawn as a card, in a stylesheet or a component, has the same edge.
+    // Nested cards inside modals keep a flat inset surface without stacking shadows.
+    const base = read(join(__dirname, 'styles', 'base.css'))
+    expect(base).toMatch(/\.modal :is\(\.card, \.sgroup-card\)\s*\{[^}]*background:\s*var\(--surface-2\);[^}]*box-shadow:\s*none;/)
+
+    // Whatever else is drawn as a card, in a stylesheet or a component, keeps the subtle hairline border.
     const inCard = ['.rule-scroll', '.page.proxies .group.open .group-head']
     let cards = 0
     for (const file of sourceFiles(join(__dirname), ['.css', '.vue'])) {
@@ -224,5 +295,53 @@ describe('restrained surfaces (R7, R9)', () => {
       }
     }
     expect(cards).toBeGreaterThan(15)
+  })
+
+  it('synchronizes --grad-a/--grad-b with PALETTE_META and keeps WCAG >= 4.5:1 on connection-state tints across all 6 palettes', () => {
+    const tokensCss = read(join(__dirname, 'styles', 'tokens.css'))
+    const palettesCss = read(join(__dirname, 'styles', 'palettes.css'))
+    const rootLight = extractBlockTokens(tokensCss, ':root')
+    const rootDark = extractBlockTokens(tokensCss, ":root[data-theme='dark']")
+    const mediaDark = extractBlockTokens(tokensCss, ":root:not([data-theme='light'])")
+
+    expect([rootLight['--grad-a'], rootLight['--grad-b']]).toEqual(PALETTE_META.sapphire.light.grad)
+    expect([rootDark['--grad-a'], rootDark['--grad-b']]).toEqual(PALETTE_META.sapphire.dark.grad)
+    expect([mediaDark['--grad-a'], mediaDark['--grad-b']]).toEqual(PALETTE_META.sapphire.dark.grad)
+
+    for (const id of PALETTES) {
+      for (const mode of ['light', 'dark'] as const) {
+        const prefix = mode === 'light' ? ':root' : ":root[data-theme='dark']"
+        const tokens = {
+          ...rootLight,
+          ...(mode === 'dark' ? rootDark : {}),
+          ...(id === 'sapphire' ? {} : extractBlockTokens(palettesCss, `${prefix}[data-palette='${id}']`)),
+        }
+        expect([tokens['--grad-a'], tokens['--grad-b']], `${id}.${mode} --grad-a/--grad-b`).toEqual(PALETTE_META[id][mode].grad)
+        if (id !== 'sapphire' && mode === 'dark') {
+          const mediaPalette = extractBlockTokens(palettesCss, `:root:not([data-theme='light'])[data-palette='${id}']`)
+          expect([mediaPalette['--grad-a'], mediaPalette['--grad-b']], `${id}.media-dark --grad-a/--grad-b`).toEqual(PALETTE_META[id].dark.grad)
+        }
+
+        const resolveTint = (tokenName: string) => {
+          const expr = tokens[tokenName]!
+          const match = expr.match(/color-mix\(in srgb,\s*var\((--[a-z0-9-]+)\)\s*([\d.]+)%,\s*var\((--[a-z0-9-]+)\)\)/)
+          expect(match, `${id}.${mode} ${tokenName}`).toBeTruthy()
+          return mixHex(tokens[match![1]!]!, Number(match![2]!), tokens[match![3]!]!)
+        }
+
+        for (const tintToken of ['--hero-state-proxy-tint', '--hero-state-tun-tint', '--hero-state-bare-tint']) {
+          const surface = resolveTint(tintToken)
+          for (const ink of ['--text', '--text-2', '--text-3', '--accent-ink', '--good-ink', '--fair-ink', '--poor-ink']) {
+            expect(contrastRatio(tokens[ink]!, surface), `${id}.${mode} ${ink} on ${tintToken}`).toBeGreaterThanOrEqual(4.5)
+          }
+        }
+      }
+    }
+  })
+
+  it('enforces tabular numerals for numeric figures and prefers-reduced-motion degradation in base.css', () => {
+    const base = read(join(__dirname, 'styles', 'base.css'))
+    expect(base).toMatch(/\.tabular\s*\{[^}]*font-variant-numeric:\s*tabular-nums;/)
+    expect(base).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*animation-duration:\s*0\.001ms !important;[\s\S]*transition-duration:\s*0\.001ms !important;/)
   })
 })

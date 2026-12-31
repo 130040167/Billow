@@ -31,6 +31,7 @@
   min-height: var(--control-h);
   color: var(--text-3);
   font-size: var(--type-body);
+  transition: color var(--dur-fast) var(--ease);
 }
 .page-header-tab:hover {
   color: var(--text);
@@ -179,6 +180,7 @@
   border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--card-bg);
+  box-shadow: var(--card-highlight);
 }
 .grouped-list-foot {
   padding: 0 12px;
@@ -208,6 +210,7 @@
   color: var(--text-3);
   font-size: var(--type-secondary);
   font-weight: 400;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .group-choice.failed {
@@ -237,6 +240,7 @@
   min-width: 0;
   min-height: var(--row-min-h);
   color: var(--text);
+  transition: background var(--dur-fast) var(--ease);
 }
 .list-row-hit {
   display: flex;
@@ -387,6 +391,7 @@ button.list-row-hit::after {
   border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--card-bg);
+  box-shadow: var(--card-highlight);
 }
 /* Focus lands here when it opens, like in a dialog; the ring belongs to its controls. */
 .detail-panel:focus {
@@ -437,6 +442,7 @@ button.list-row-hit::after {
 }
 .detail-step-value {
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 .modal .detail-step {
   padding-inline: 0;

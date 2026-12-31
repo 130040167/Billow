@@ -22,6 +22,9 @@
   --card-border: rgba(60, 60, 67, 0.055);
   /* The one quiet edge of page cards and proxy nodes, in every theme; the high-contrast block below darkens it. */
   --card-border-subtle: var(--border);
+  --card-highlight: 0 1px 2px rgba(0, 0, 0, 0.03), 0 4px 14px -6px rgba(0, 0, 0, 0.06);
+  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px -10px rgba(0, 0, 0, 0.09);
+  --card-shadow-hover: 0 2px 6px rgba(0, 0, 0, 0.05), 0 10px 26px -10px rgba(0, 0, 0, 0.11);
   /* Sticky headers share the card fill, so the table keeps one clear edge; rows use horizontal hairlines only (R1). */
   --table-head: var(--surface);
   --table-row: var(--separator);
@@ -59,9 +62,22 @@
   --on-accent: #ffffff;
   --primary-fill: var(--accent);
   --brand-tile: linear-gradient(145deg, #2997ff 0%, #0071e3 54%, #005bb5 100%);
-  /* Progress fills are plain. SubscriptionUsage.vue still uses these names. */
-  --flow-gradient: var(--accent);
+  --grad-a: #2997ff;
+  --grad-b: #0071e3;
+  --flow-gradient: linear-gradient(90deg, var(--grad-a), var(--grad-b));
   --flow-gradient-warn: var(--fair);
+
+  /* ── Connection State Atmosphere (R1: restrained state strip & subtle wash) ── */
+  --hero-state-accent: var(--hero-state-idle-accent);
+  --hero-state-tint: var(--hero-state-idle-tint);
+  --hero-state-idle-accent: rgba(60, 60, 67, 0.16);
+  --hero-state-idle-tint: transparent;
+  --hero-state-proxy-accent: var(--accent);
+  --hero-state-proxy-tint: color-mix(in srgb, var(--accent) 5%, var(--surface));
+  --hero-state-tun-accent: var(--good);
+  --hero-state-tun-tint: color-mix(in srgb, var(--good) 6%, var(--surface));
+  --hero-state-bare-accent: var(--fair);
+  --hero-state-bare-tint: color-mix(in srgb, var(--fair) 7%, var(--surface));
 
   /* ── Semantic States & Apple System Tinted Icon Pill Tones ── */
   --good: #28cd41;
@@ -199,6 +215,7 @@
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
 
   /* ── Elevation ── */
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.08), 0 1px 2px -1px rgba(0, 0, 0, 0.04);
   --shadow-md: 0 8px 24px -8px rgba(0, 0, 0, 0.16), 0 2px 6px -2px rgba(0, 0, 0, 0.06);
   --shadow-lg: 0 20px 48px -12px rgba(0, 0, 0, 0.24), 0 4px 12px -4px rgba(0, 0, 0, 0.08);
 
@@ -242,6 +259,9 @@
     --border-input: rgba(255, 255, 255, 0.16);
     --border-strong: #8e8e93;
     --card-border: rgba(255, 255, 255, 0.065);
+    --card-highlight: 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.06);
+    --card-shadow: 0 6px 20px -8px rgba(0, 0, 0, 0.50), inset 0 0.5px 0 rgba(255, 255, 255, 0.07);
+    --card-shadow-hover: 0 10px 26px -8px rgba(0, 0, 0, 0.60), inset 0 0.5px 0 rgba(255, 255, 255, 0.09);
 
     --overlay-border: rgba(255, 255, 255, 0.10);
     --tabbar-bg: #141416;
@@ -268,6 +288,14 @@
     --accent-border: color-mix(in srgb, var(--accent) 36%, transparent);
     --on-accent: #06182c;
     --brand-tile: linear-gradient(145deg, #5ac8fa 0%, #0a84ff 54%, #0066cc 100%);
+    --grad-a: #5ac8fa;
+    --grad-b: #0a84ff;
+
+    --hero-state-idle-accent: rgba(255, 255, 255, 0.14);
+    --hero-state-idle-tint: transparent;
+    --hero-state-proxy-tint: color-mix(in srgb, var(--accent) 7%, var(--surface));
+    --hero-state-tun-tint: color-mix(in srgb, var(--good) 7%, var(--surface));
+    --hero-state-bare-tint: color-mix(in srgb, var(--fair) 8%, var(--surface));
 
     --good: #30d158;
     --good-soft: rgba(48, 209, 88, 0.16);
@@ -305,6 +333,7 @@
     --data-down: #58a6ff;
     --data-up: #30d158;
 
+    --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.44);
     --shadow-md: 0 12px 30px -8px rgba(0, 0, 0, 0.66);
     --shadow-lg: 0 26px 64px -14px rgba(0, 0, 0, 0.80);
   }
@@ -324,6 +353,9 @@
   --border-input: rgba(255, 255, 255, 0.16);
   --border-strong: #8e8e93;
   --card-border: rgba(255, 255, 255, 0.065);
+  --card-highlight: 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.06);
+  --card-shadow: 0 6px 20px -8px rgba(0, 0, 0, 0.50), inset 0 0.5px 0 rgba(255, 255, 255, 0.07);
+  --card-shadow-hover: 0 10px 26px -8px rgba(0, 0, 0, 0.60), inset 0 0.5px 0 rgba(255, 255, 255, 0.09);
 
   --overlay-border: rgba(255, 255, 255, 0.10);
   --tabbar-bg: #141416;
@@ -350,6 +382,14 @@
   --accent-border: color-mix(in srgb, var(--accent) 36%, transparent);
   --on-accent: #06182c;
   --brand-tile: linear-gradient(145deg, #5ac8fa 0%, #0a84ff 54%, #0066cc 100%);
+  --grad-a: #5ac8fa;
+  --grad-b: #0a84ff;
+
+  --hero-state-idle-accent: rgba(255, 255, 255, 0.14);
+  --hero-state-idle-tint: transparent;
+  --hero-state-proxy-tint: color-mix(in srgb, var(--accent) 7%, var(--surface));
+  --hero-state-tun-tint: color-mix(in srgb, var(--good) 7%, var(--surface));
+  --hero-state-bare-tint: color-mix(in srgb, var(--fair) 8%, var(--surface));
 
   --good: #30d158;
   --good-soft: rgba(48, 209, 88, 0.16);
@@ -387,6 +427,7 @@
   --data-down: #58a6ff;
   --data-up: #30d158;
 
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.44);
   --shadow-md: 0 12px 30px -8px rgba(0, 0, 0, 0.66);
   --shadow-lg: 0 26px 64px -14px rgba(0, 0, 0, 0.80);
 }
@@ -397,6 +438,9 @@
   :root:root:root {
     --card-border: var(--border-strong);
     --card-border-subtle: var(--border-strong);
+    --card-highlight: none;
+    --card-shadow: none;
+    --card-shadow-hover: none;
   }
 }
 
