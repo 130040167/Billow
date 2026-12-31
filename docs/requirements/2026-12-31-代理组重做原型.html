@@ -1,0 +1,37 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>代理组重做方案</title>
+<style>
+*{box-sizing:border-box;margin:0}body{font:15px/1.4 "Segoe UI","Microsoft YaHei",sans-serif;background:#dfe1e6;color:#1b1c20;padding:28px}
+h1{font-size:22px;margin-bottom:4px}.lead{color:#5c5f68;margin-bottom:22px}
+.row{display:flex;gap:26px;align-items:flex-start;margin-bottom:34px}.opt h2{font-size:17px;margin-bottom:2px}.opt>p{color:#5c5f68;font-size:13px;margin-bottom:10px;max-width:390px;min-height:38px}
+.ph{width:390px;height:800px;background:#f4f5f7;border-radius:30px;overflow:hidden;position:relative;padding:22px 16px}
+.top{display:flex;align-items:center;gap:10px;margin-bottom:16px}.top b{font-size:25px;flex:1}.seg{display:flex;background:#e4e5ea;border-radius:12px;padding:3px;font-size:13px;font-weight:600}.seg i{font-style:normal;padding:6px 12px;border-radius:9px;color:#55585f}.seg i:first-child{background:#fff;color:#111}
+.ic{width:34px;text-align:center;color:#55585f}
+.search{height:42px;border-radius:12px;background:#e6e7eb;color:#7b7e87;display:flex;align-items:center;padding:0 14px;margin-bottom:16px}
+.card{background:#fff;border:1px solid #e6e7eb;border-radius:14px}
+.g{display:flex;align-items:center;gap:12px}.em{font-size:23px;width:30px;text-align:center;flex:none}.g strong{font-weight:600;font-size:16px}.mut{color:#80838c}.chev{color:#b0b3ba;flex:none}
+.sp{flex:1;min-width:0}.r{color:#80838c;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:170px}
+.bar{position:absolute;left:0;right:0;bottom:0;height:64px;background:#fff;border-top:1px solid #e6e7eb;display:flex;justify-content:space-around;align-items:center;font-size:12px;color:#666}.bar b{color:#0067c0}
+.a .card{margin-bottom:9px;padding:0 14px;height:56px}
+.b .tiles{display:grid;grid-template-columns:1fr 1fr;gap:10px}.b .card{height:62px;padding:0 13px}
+.sec{font-size:13px;color:#80838c;font-weight:600;margin:16px 4px 8px}.c .main{padding:14px;margin-bottom:10px}.c .main .sub{font-size:14px;color:#5c5f68;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.c .tiles{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}.c .tile{height:86px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;font-size:14px;font-weight:600}
+.pc{width:860px;background:#f4f5f7;border-radius:16px;padding:20px}.pc .top b{font-size:22px}
+.pc.a .card{height:50px;margin-bottom:8px}.pc.a .r{max-width:380px}
+.pc.b .tiles{grid-template-columns:repeat(4,1fr)}.pc.c .mains{display:grid;grid-template-columns:1fr 1fr;gap:10px}.pc.c .main{margin:0}.pc.c .tiles{grid-template-columns:repeat(6,1fr)}
+.nodes{border-top:1px solid #eceef1;margin:0 -14px;padding:4px 14px}.open{height:auto!important}.n{display:flex;align-items:center;height:46px;border-bottom:1px solid #f0f1f4}.n:last-child{border:0}.n.on{color:#0062b8;font-weight:600}.n span:first-child{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ok{color:#2b7d3b;font-size:13px}
+</style>
+<h1>代理组重做 · 三个方案</h1><p class="lead">数据取自你的截图。三个方案收起时都不显示延迟，只有超时或节点失效才用红字提示。</p>
+<div class="row" id="phones"></div><div id="pcs"></div>
+<script>
+const G=[['🌐','Available','香港 hyperpo…','m'],['😈','klm','Hong Kong 08','m'],['✈️','Telegram','Available'],['▶️','YouTube','Available'],['🅽','Netflix','klm'],['🏰','Disney','Available'],['🤖','ChatGPT','klm'],['🎵','Spotify','直连'],['🍎','Apple','直连'],['🎮','Steam','直连'],['🐟','漏网之鱼','Available']]
+const top_='<div class="top"><b>代理</b><div class="seg"><i>规则</i><i>全局</i><i>直连</i></div><span class="ic">⚡</span><span class="ic">···</span></div>'
+const s='<div class="search">搜索代理组或节点</div>'
+const bar='<div class="bar"><span>首页</span><b>代理</b><span>配置</span><span>设置</span></div>'
+const nodes='<div class="nodes"><div class="n on"><span>🇭🇰 香港 hyperpool</span><span class="ok">109 ms</span></div><div class="n"><span>🇭🇰 香港 02</span><span class="ok">121 ms</span></div><div class="n"><span>🇯🇵 日本 01</span><span class="ok">86 ms</span></div></div>'
+const a=(o)=>G.map((g,i)=>`<div class="card ${o&&i==0?'open':''}"><div class="g" style="height:${o===2?48:54}px"><span class="em">${g[0]}</span><strong>${g[1]}</strong><span class="sp"></span><span class="r">${o&&i==0?'':g[2]}</span><span class="chev">${o&&i==0?'⌃':'⌄'}</span></div>${o&&i==0?nodes:''}</div>`).join('')
+const b=()=>'<div class="tiles">'+G.map(g=>`<div class="card g"><span class="em">${g[0]}</span><strong>${g[1]}</strong></div>`).join('')+'</div>'
+const c=()=>{const m=G.filter(g=>g[3]),t=G.filter(g=>!g[3]);return '<div class="sec">节点</div><div class="mains">'+m.map(g=>`<div class="card main g"><span class="em">${g[0]}</span><div class="sp"><strong>${g[1]}</strong><div class="sub">${g[2]}</div></div><span class="chev">›</span></div>`).join('')+'</div><div class="sec">应用</div><div class="tiles">'+t.map(g=>`<div class="card tile"><span class="em">${g[0]}</span>${g[1]}</div>`).join('')+'</div>'}
+const T=[['A 单行列表','每组一行：图标、组名、它选了什么。跟随别的组就写组名，不再重复长节点名。点开原地展开。',a],['B 只有名字','两列小卡片，只有图标和组名。点开后从底部弹出节点，当前节点和延迟在里面看。',b],['C 分两类','选节点的组放上面，显示当前节点。Telegram、YouTube 这类应用组只留图标和名字。',c]]
+phones.innerHTML=T.map((t,i)=>`<div class="opt"><h2>${t[0]}</h2><p>${t[1]}</p><div class="ph ${'abc'[i]}">${top_}${s}${t[2](i==0?1:0)}${bar}</div></div>`).join('')
+pcs.innerHTML=T.map((t,i)=>`<div class="opt" style="margin-bottom:26px"><h2>桌面 ${t[0]}</h2><div class="pc ${'abc'[i]}" style="margin-top:8px">${top_}${t[2](i==0?2:0)}</div></div>`).join('')
+</script></html>
