@@ -138,9 +138,6 @@
   pointer-events: none;
 }
 /* Dragging to reorder: a bar where the row will land. */
-.profile[draggable='true'] {
-  cursor: grab;
-}
 :is(.profile, .custom-node-card).dragging {
   opacity: 0.45;
 }
