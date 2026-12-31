@@ -114,6 +114,10 @@ impl Encoder {
         packets
     }
 
+    pub fn pending_flush(&self) -> bool {
+        self.start.is_some()
+    }
+
     pub fn flush(&mut self) -> Vec<Vec<u8>> {
         if self
             .start
@@ -388,6 +392,10 @@ impl Decoder {
         self.arrivals.insert((now, n));
         self.waiting.insert(n, (now, data));
         Some(())
+    }
+
+    pub fn pending_release(&self) -> bool {
+        !self.waiting.is_empty()
     }
 
     pub fn release(&mut self) -> Vec<(u32, Frame)> {

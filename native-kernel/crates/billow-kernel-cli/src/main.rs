@@ -4,6 +4,9 @@
 //! identity banner around the public `billow_kernel` API; T6 reuses that API
 //! for the desktop/Android process lifecycle.
 
+#[cfg(target_os = "macos")]
+mod darwin_alloc;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 

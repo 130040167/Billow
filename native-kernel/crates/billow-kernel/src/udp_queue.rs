@@ -47,6 +47,16 @@ pub(crate) async fn bind_socket(
     tokio::net::UdpSocket::from_std(socket?)
 }
 
+/// Darwin caps a single UDP send by SO_SNDBUF (commonly 9216 bytes).
+/// Preserve larger defaults and avoid changing the system-wide limit.
+#[cfg(target_vendor = "apple")]
+pub(crate) fn allow_full_datagram(socket: &socket2::Socket) {
+    let size = u16::MAX as usize;
+    if socket.send_buffer_size().is_ok_and(|bytes| bytes < size) {
+        let _ = socket.set_send_buffer_size(size);
+    }
+}
+
 pub(crate) const QUEUED_BYTES: usize = 1024 * 1024;
 pub(crate) const FLOW_PACKETS: usize = 256;
 // A 1 MiB stage admits at most 4096 packets, including empty datagrams.

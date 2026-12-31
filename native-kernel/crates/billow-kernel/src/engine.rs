@@ -2429,6 +2429,7 @@ async fn serve(
     // and upstream sockets exactly like a kernel stop does.
     let closed = Arc::new(tokio::sync::Notify::new());
     let mut network_reset = context.connections.subscribe_network_reset();
+    let counters = context.counters.clone();
     let session = async {
         let kind = &entry.kind;
         let deadline = tokio::time::Instant::now() + context.limits.handshake_timeout;
@@ -2472,7 +2473,7 @@ async fn serve(
                 ),
             ).await.unwrap_or(Err(HandshakeError::TooLarge)),
         };
-        serve_request(client, peer, id, request, &context, &closed, auth, &entry, listener_addr, listeners).await
+        serve_request(client, peer, id, request, context, &closed, auth, &entry, listener_addr, listeners).await
     };
     let outcome = tokio::select! {
         biased;
@@ -2491,10 +2492,9 @@ async fn serve(
         outcome = session => Some(outcome),
     };
     let Some(outcome) = outcome else {
-        context.counters.active.fetch_sub(1, Ordering::Relaxed);
+        counters.active.fetch_sub(1, Ordering::Relaxed);
         return;
     };
-    let counters = &context.counters;
     match outcome {
         Ok(()) => {
             counters.completed.fetch_add(1, Ordering::Relaxed);
@@ -3117,15 +3117,16 @@ async fn serve_request(
     peer: SocketAddr,
     id: u64,
     request: Result<inbound::Request, HandshakeError>,
-    context: &SessionContext,
+    session: impl std::ops::Deref<Target = SessionContext>,
     closed: &Arc<tokio::sync::Notify>,
     auth: &InboundAuth,
     entry: &ExtraInbound,
     listener_addr: SocketAddr,
     listeners: watch::Receiver<Option<Arc<InboundListeners>>>,
 ) -> Result<(), SessionOutcome> {
+    let context = &*session;
     let limits = context.limits;
-    let counters = &context.counters;
+    let counters = context.counters.clone();
     let config: &Config = &context.runtime.config;
 
     let mut request = match request {
@@ -3377,6 +3378,11 @@ async fn serve_request(
         None
     };
 
+    // A routed TCP stream already owns its transport and accounting state.
+    // Release the accepted session before the potentially long relay, so
+    // live connections do not pin every previous generation of rules. A
+    // multiplexed inbound borrows its context for subsequent streams.
+    drop(session);
     let relayed = relay(
         client,
         upstream,
@@ -3772,20 +3778,49 @@ impl UdpSource {
                 }
             }
         };
-        counters.record_download(payload.len() as u64, download);
         #[cfg(target_os = "linux")]
         if let Some(source) = self.original_destination() {
-            if let Err(err) = transparent::udp_reply(source, peer, payload).await {
-                debug!(%source, %peer, %err, "transparent UDP reply failed");
+            match transparent::udp_reply(source, peer, payload).await {
+                Ok(()) => counters.record_download(payload.len() as u64, download),
+                Err(err) => debug!(%source, %peer, %err, "transparent UDP reply failed"),
             }
             return;
         }
-        if socks {
+        let result = if socks {
             let reply = outbound::udp::socks_packet(reply_from, payload);
-            let _ = relay.send_to(&reply, peer).await;
+            relay.send_to(&reply, peer).await
         } else {
-            let _ = relay.send_to(payload, peer).await;
+            relay.send_to(payload, peer).await
+        };
+        match result {
+            Ok(_) => counters.record_download(payload.len() as u64, download),
+            Err(err) => debug!(%peer, %err, "UDP reply failed"),
         }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn udp_download_counts_only_forwarded_payload_bytes() {
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = client.local_addr().unwrap();
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let source = UdpSource::Socks { relay: Arc::new(InboundSocket::new(relay)), peer };
+    let from = outbound::Target { host: "127.0.0.1".into(), port: 53 };
+    let counters = Counters::default();
+    let route = AtomicU64::new(0);
+    // The SOCKS header pushes the first datagram past IPv4's payload limit.
+    source.send_reply(&from, &vec![0; 65_507], peer, &counters, Some(&route)).await;
+    assert_eq!(counters.snapshot().bytes_down, 0);
+    assert_eq!(route.load(Ordering::Relaxed), 0);
+    for payload in [b"".as_slice(), b"abc"] {
+        source.send_reply(&from, payload, peer, &counters, Some(&route)).await;
+        let mut packet = [0; 32];
+        let n = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut packet))
+            .await.unwrap().unwrap();
+        assert_eq!(&packet[..n], outbound::udp::socks_packet(&from, payload));
+        assert_eq!(counters.snapshot().bytes_down, payload.len() as u64);
+        assert_eq!(route.load(Ordering::Relaxed), payload.len() as u64);
     }
 }
 
@@ -6119,24 +6154,64 @@ async fn finish_relay(
     }
 }
 
-/// Re-poll interval for a suspended read: 1 ms at first, backing off to 128 ms.
-///
-/// A read that should wake on new bytes has been observed to stay pending on
-/// this host (darwin reactor) while the peer suite's extra processes run.
-/// `AsyncRead::read` is cancel-safe, so re-polling cannot lose bytes; the
-/// backoff keeps an idle tunnel at a few wake-ups per second.
+/// Darwin reads have occasionally missed a reactor wake while the peer
+/// suite runs. Keep a fast first retry and a bounded fallback. Normal I/O
+/// wakes the original future immediately, even during the longest backoff.
 #[cfg(target_os = "macos")]
-async fn with_relay_read_retry<F: std::future::Future>(read: F) -> F::Output {
-    const MIN: Duration = Duration::from_millis(1);
-    const MAX: Duration = Duration::from_millis(128);
-    let mut interval = MIN;
+async fn with_relay_read_retry<F: Future>(read: F) -> F::Output {
+    const MAX: Duration = Duration::from_secs(4);
+    let mut interval = Duration::from_millis(1);
     tokio::pin!(read);
-    loop {
-        match tokio::time::timeout(interval, &mut read).await {
-            Ok(result) => return result,
-            Err(_) => interval = (interval * 2).min(MAX),
+    let mut timer = std::pin::pin!(None::<tokio::time::Sleep>);
+    poll_fn(|cx| {
+        if let Poll::Ready(value) = read.as_mut().poll(cx) {
+            return Poll::Ready(value);
         }
-    }
+        // A ready transfer needs neither a timer nor a clock read.
+        if timer.is_none() {
+            timer.set(Some(tokio::time::sleep(interval)));
+        }
+        let mut sleep = timer.as_mut().as_pin_mut().expect("initialized above");
+        // Poll again after reset to register this task for the next retry.
+        while sleep.as_mut().poll(cx).is_ready() {
+            interval = (interval * 4).min(MAX);
+            sleep.as_mut().reset(tokio::time::Instant::now() + interval);
+        }
+        Poll::Pending
+    }).await
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test(start_paused = true)]
+async fn relay_retries_a_lost_wake_and_backs_off_when_idle() {
+    let start = tokio::time::Instant::now();
+    let mut polls = 0;
+    with_relay_read_retry(poll_fn(|_| {
+        polls += 1;
+        if start.elapsed() >= Duration::from_secs(20) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })).await;
+    assert!(polls <= 14, "idle relay was polled {polls} times");
+    assert!(start.elapsed() < Duration::from_secs(24));
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test(start_paused = true)]
+async fn relay_wakes_on_data_and_half_close_during_long_backoff() {
+    let (mut peer, mut relay) = tokio::io::duplex(64);
+    let reader = tokio::spawn(async move {
+        let mut data = Vec::new();
+        with_relay_read_retry(relay.read_to_end(&mut data)).await.unwrap();
+        data
+    });
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    peer.write_all(b"resume").await.unwrap();
+    peer.shutdown().await.unwrap();
+    let data = tokio::time::timeout(Duration::from_millis(10), reader).await.unwrap().unwrap();
+    assert_eq!(data, b"resume");
 }
 
 thread_local! {
@@ -6452,6 +6527,38 @@ mod rule_hit_tests {
         Kernel::start_from_yaml(yaml, None, Limits::default())
             .expect("test kernel must start")
             .0
+    }
+
+    #[tokio::test]
+    async fn tcp_relay_releases_replaced_rules_without_losing_the_stream() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let yaml = format!("port: {port}\nrules: ['MATCH,DIRECT']\n");
+        let mut kernel = start_test_kernel(&yaml);
+        let rules = Arc::downgrade(&kernel.runtime_snapshot().rules);
+        let config = Arc::downgrade(&kernel.config());
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = origin.local_addr().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut client = TcpStream::connect(kernel.listen_addr()).await.unwrap();
+            let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            let (mut server, _) = origin.accept().await.unwrap();
+            let mut response = Vec::new();
+            while !response.ends_with(b"\r\n\r\n") {
+                response.push(client.read_u8().await.unwrap());
+            }
+            assert!(response.starts_with(b"HTTP/1.1 200"));
+            kernel.reload(&yaml.replace("DIRECT", "REJECT")).unwrap();
+            assert_eq!(kernel.evaluate("now.test", None).0, Action::Reject);
+            while rules.strong_count() > 0 || config.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            client.write_all(b"q").await.unwrap();
+            assert_eq!(server.read_u8().await.unwrap(), b'q');
+            server.write_all(b"a").await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), b'a');
+        }).await.expect("old configuration must be released while TCP is still open");
+        kernel.stop().unwrap();
     }
 
     #[tokio::test]

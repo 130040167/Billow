@@ -82,7 +82,13 @@ impl Credentials {
     /// Each derivation needs 64 MiB. Bound memory across all concurrent node
     /// checks, including jobs whose waiting callers have timed out.
     pub(crate) async fn derive(password: String) -> io::Result<Self> {
-        static SLOTS: Semaphore = Semaphore::const_new(2);
+        // Packet tunnel extensions share a much smaller memory budget.
+        const JOBS: usize = if cfg!(any(target_os = "ios", target_os = "android")) {
+            1
+        } else {
+            2
+        };
+        static SLOTS: Semaphore = Semaphore::const_new(JOBS);
         let password = Zeroizing::new(password);
         let slot = SLOTS.acquire().await.map_err(io::Error::other)?;
         tokio::task::spawn_blocking(move || {
@@ -100,9 +106,35 @@ impl Credentials {
         let params = Params::new(64 * 1024, 3, 4, Some(32))
             .map_err(|_| invalid("tsubasa: invalid Argon2id parameters"))?;
         let mut psk = Zeroizing::new([0; 32]);
-        Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-            .hash_password_into(password.as_bytes(), b"tsubasa-psk-v1\0\0", psk.as_mut())
-            .map_err(|_| invalid("tsubasa: credential derivation failed"))?;
+        // A heap allocator may cache a freed 64 MiB allocation for the
+        // lifetime of the process. An anonymous mapping releases the pages
+        // when this scope ends, even on an early error.
+        {
+            use argon2::Block;
+            let count = params.block_count();
+            let mut scratch = memmap2::MmapMut::map_anon(count * std::mem::size_of::<Block>())?;
+            let ptr = scratch.as_mut_ptr().cast::<Block>();
+            if !ptr.is_aligned() {
+                return Err(io::Error::other("unaligned tsubasa workspace"));
+            }
+            // SAFETY: the exclusive mapping has space for exactly count
+            // aligned Blocks. Initialize each before constructing the slice.
+            // The slice is used only here, while scratch is still mapped.
+            let blocks = unsafe {
+                for index in 0..count {
+                    ptr.add(index).write(Block::default());
+                }
+                std::slice::from_raw_parts_mut(ptr, count)
+            };
+            Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+                .hash_password_into_with_memory(
+                    password.as_bytes(),
+                    b"tsubasa-psk-v1\0\0",
+                    psk.as_mut(),
+                    blocks,
+                )
+                .map_err(|_| invalid("tsubasa: credential derivation failed"))?;
+        }
         let mask = Sha256::new()
             .chain_update(b"tsubasa-obfs-v1\0")
             .chain_update(psk.as_slice())

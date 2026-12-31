@@ -3400,6 +3400,40 @@ fn lan_toggle_rebinds_the_same_port_and_restores_it_after_a_conflict() {
     survives(&mut client, &mut established);
 }
 
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn shared_linux_ports_stay_disabled_on_start_reload_and_patch() {
+    // Even a port already occupied on this host must not break a shared profile.
+    let (_tcp, _udp, busy) = bind_tcp_udp();
+    let mixed = free_port();
+    let port = busy.port();
+    let yaml = format!(
+        "mixed-port: {mixed}\nexternal-controller: 127.0.0.1:{}\nredir-port: {port}\ntproxy-port: '{port}'\n",
+        free_port()
+    );
+    let harness = Harness::start(&yaml);
+    let settings = || harness.request("GET", "/configs", &[], "").json();
+    let check = || {
+        let config = settings();
+        assert_eq!(config["redir-port"], 0);
+        assert_eq!(config["tproxy-port"], 0);
+        assert_eq!(config["mixed-port"], mixed);
+        TcpStream::connect(("127.0.0.1", mixed)).unwrap();
+    };
+    check();
+    let body = serde_json::json!({"payload": format!("{yaml}mode: global\n")});
+    assert_eq!(harness.request("PUT", "/configs", &[], &body.to_string()).status, 204);
+    check();
+    let patch = |body: serde_json::Value| harness.request("PATCH", "/configs", &[], &body.to_string()).status;
+    assert_eq!(patch(serde_json::json!({"redir-port": port, "tproxy-port": port, "tcp-concurrent": true})), 204);
+    check();
+    assert_eq!(settings()["tcp-concurrent"], true);
+    for key in ["redir-port", "tproxy-port"] {
+        assert_eq!(patch(serde_json::json!({(key): 65536, "tcp-concurrent": false})), 400);
+        assert_eq!(settings()["tcp-concurrent"], true);
+    }
+}
+
 #[test]
 fn live_settings_survive_listener_replacement_and_failed_patches() {
     let harness = Harness::start(concat!(

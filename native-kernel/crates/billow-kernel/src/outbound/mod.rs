@@ -1711,9 +1711,13 @@ fn enlarge_udp_buffers(socket: &socket2::Socket) {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
         let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUFFER);
-        let _ = socket.set_send_buffer_size(UDP_SOCKET_BUFFER);
+        if socket.set_send_buffer_size(UDP_SOCKET_BUFFER).is_ok() {
+            return;
+        }
     }
-    #[cfg(any(target_os = "ios", target_os = "android"))]
+    #[cfg(target_vendor = "apple")]
+    crate::udp_queue::allow_full_datagram(socket);
+    #[cfg(target_os = "android")]
     let _ = socket;
 }
 

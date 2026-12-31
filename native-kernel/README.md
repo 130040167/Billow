@@ -101,9 +101,10 @@ Billow-consumed RESTful control interface (see [Control API](#control-api-t25)):
 `/version`, `/configs` (GET/PATCH/PUT reload), `/proxies` (list/detail/select/
 delay), `/rules`, `/connections` (list + close), `/providers/proxies` and
 `/providers/rules` (list/update), `/logs`, `/traffic`, `/memory`, `secret`
-auth, CORS, and the TCP/Unix/TLS controller listeners. **Not implemented
-yet** (rejected with
-`[unsupported]`, never ignored): `redir`/`tproxy`, the
+auth, CORS, and the TCP/Unix/TLS controller listeners. Transparent
+`redir` and `tproxy` listeners require Linux. On other platforms, explicit
+entries in `listeners` are rejected, while top-level transparent ports
+are disabled with a warning. The kernel rejects unsupported protocol
 families listed under
 [Protocol families outside this slice](#protocol-families-outside-this-slice),
 and the protocol options listed in [Not implemented](#not-implemented). T24
@@ -299,7 +300,8 @@ rules:
 * Use binary byte sizes such as `256K` and `2M` for `conn-window`,
   `stream-window` and `stream-send-buffer`. The send buffer is an upper
   bound, also capped at 32 pending writes per stream. `max-rate` paces
-  stream packets in decimal bits per second, e.g. `2M`. UDP supports
+  stream packets in decimal bits per second, e.g. `2M`. A listener
+  shares its budget across client sessions. UDP supports
   fragmentation and grouped repairs. `reorder-hold` defaults to 40 ms,
   `reorder-depth` to 256, `fec-gen` to 16 and `fec-flush` to 25 ms.
   With FEC enabled the encoder sends at least one repair per group,
@@ -311,7 +313,9 @@ rules:
 ### Naive, Hysteria2 and Sudoku
 
 * Naive supports HTTP/1.1, HTTP/2 and HTTP/3 CONNECT, padding negotiation
-  and UDP-over-TCP versions 1 and 2. Configure a `type: naive` listener
+  and UDP-over-TCP versions 1 and 2. A QUIC outbound needs a UDP-capable
+  `dialer-proxy` when chaining. HTTPS reuse is scoped to the selected
+  route. Configure a `type: naive` listener
   with `users: [{username: alice, password: "example-password"}]`.
   For QUIC, include `udp` in `network: [tcp, udp]` and supply
   `certificate` and `private-key`. Inbound ECH is unsupported, HTTP/3
@@ -515,7 +519,11 @@ Rust engine the `tun` block is kept
 it stripped and the Android fd arrives as `--tun-fd`; a `tun` block that reaches
 the loader is validated strictly, and only a launch with `--tun` (feature
 `desktop-tun`) creates a device, `geox-url` selects the database sources, `port: 0`/`socks-port: 0`/`redir-port: 0`/
-`tproxy-port: 0` are inert disabled listeners.
+`tproxy-port: 0` are inert disabled listeners. On Windows, macOS and
+other non-Linux targets, nonzero top-level `redir-port` and `tproxy-port`
+are validated and ignored with a warning. Shared profiles can start,
+reload and accept PATCH updates. GET /configs reports both ports as 0.
+Use the mixed, HTTP or SOCKS listeners or a supported TUN for traffic.
 `tcp-concurrent` and the global keep-alive keys configure outbound TCP.
 `GET /configs` reports the configured keep-alive values. A zero interval or
 idle value uses the default 15-second socket setting when keep-alive is on.

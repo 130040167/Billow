@@ -144,7 +144,7 @@ pub(super) async fn bind_association(ip: IpAddr, routing_mark: u32) -> io::Resul
     let addr = SocketAddr::new(ip, 0);
     crate::udp_queue::bind_socket(addr, move |addr| listener_socket(addr, routing_mark))
         .await
-        .map(with_receive_buffer)
+        .map(with_listener_buffers)
 }
 
 pub(super) fn bind(addr: SocketAddr, _kind: &InboundKind, routing_mark: u32) -> Result<UdpSocket, StartError> {
@@ -155,10 +155,12 @@ pub(super) fn bind(addr: SocketAddr, _kind: &InboundKind, routing_mark: u32) -> 
         }
         UdpSocket::from_std(listener_socket(addr, routing_mark)?)
     };
-    bind().map(with_receive_buffer).map_err(|source| StartError::Bind { addr, source: Arc::new(source) })
+    bind().map(with_listener_buffers).map_err(|source| StartError::Bind { addr, source: Arc::new(source) })
 }
 
-fn with_receive_buffer(socket: UdpSocket) -> UdpSocket {
+fn with_listener_buffers(socket: UdpSocket) -> UdpSocket {
+    #[cfg(target_vendor = "apple")]
+    crate::udp_queue::allow_full_datagram(&socket2::SockRef::from(&socket));
     // A shared listener can receive a whole burst before the router runs.
     // Ask for the same headroom as the dispatch queue on desktop, keeping
     // larger system defaults and accepting platforms that cap the request.

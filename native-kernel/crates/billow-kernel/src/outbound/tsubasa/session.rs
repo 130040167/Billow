@@ -27,6 +27,44 @@ const MAX_STREAMS: usize = 1024;
 const MAX_IN_FLIGHT: usize = 192;
 const RETRY: Duration = Duration::from_millis(180);
 
+const TICK: Duration = Duration::from_millis(20);
+
+/// The quiet timer still observes dropped stream receivers, expired
+/// fragments and vanished pool owners. New traffic restores the fast
+/// cadence without extending a deadline already in progress.
+struct Maintenance {
+    timer: time::Interval,
+    quiet_until: Option<Instant>,
+}
+
+impl Maintenance {
+    fn new() -> Self {
+        let mut timer = time::interval(TICK);
+        timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        Self {
+            timer,
+            quiet_until: None,
+        }
+    }
+
+    fn idle(&mut self, remaining: Duration, keep: Option<Duration>) {
+        let delay = remaining
+            .min(keep.unwrap_or(Duration::MAX))
+            .min(Duration::from_secs(1));
+        if delay > TICK {
+            let deadline = Instant::now() + delay;
+            self.timer.reset_at(deadline);
+            self.quiet_until = Some(deadline);
+        }
+    }
+
+    fn active(&mut self) {
+        if let Some(deadline) = self.quiet_until.take() {
+            self.timer.reset_at(deadline.min(Instant::now() + TICK));
+        }
+    }
+}
+
 struct Pending {
     frame: Vec<u8>,
     at: Instant,
@@ -546,7 +584,9 @@ impl Session {
         Ok(())
     }
 
-    fn credit(&mut self) {
+    /// Return whether application reads may free more credit before the next packet.
+    fn credit(&mut self) -> bool {
+        let mut pending = false;
         let mut closed = Vec::new();
         for (&id, flow) in &mut self.flows {
             if flow.abandoned() {
@@ -559,6 +599,7 @@ impl Session {
             // has crossed its update threshold.
             self.consumed += n - flow.accounted;
             flow.accounted = n;
+            pending |= n < flow.high;
             if n - flow.credited >= self.windows.stream.min(self.windows.connection) / 8 {
                 flow.credited = n;
                 self.tx
@@ -575,6 +616,7 @@ impl Session {
                 .queue
                 .push_back(Frame::Credit(0, self.advertised + self.windows.connection));
         }
+        pending
     }
 
     pub async fn run(
@@ -582,20 +624,26 @@ impl Session {
         mut commands: mpsc::Receiver<Input>,
         mut incoming: mpsc::Receiver<Incoming>,
     ) -> io::Result<()> {
-        let mut timer = time::interval(Duration::from_millis(20));
-        timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut maintenance = Maintenance::new();
         let mut keep = Instant::now();
         loop {
             tokio::select! {
                 _ = time::sleep_until(self.tx.ready), if self.tx.rate > 0 && self.token.is_some()
                     && !self.tx.queue.is_empty() && self.tx.flight.len() < MAX_IN_FLIGHT => {}
-                Some(cmd) = commands.recv(), if self.tx.queue.len() < 128 => self.input(cmd).await?,
+                Some(cmd) = commands.recv(), if self.tx.queue.len() < 128 => {
+                    maintenance.active();
+                    self.input(cmd).await?;
+                }
                 packet = incoming.recv() => match packet {
-                    Some(data) => self.receive(data).await?,
+                    Some(data) => {
+                        maintenance.active();
+                        self.receive(data).await?;
+                    }
                     None => break,
                 },
-                _ = timer.tick() => {
-                    self.credit();
+                _ = maintenance.timer.tick() => {
+                    maintenance.quiet_until = None;
+                    let pending_read = self.credit();
                     self.decoder.expire();
                     if let Some(path) = &self.link.paths[0] {
                         self.datagrams(path.peer);
@@ -614,6 +662,15 @@ impl Session {
                         self.link.send(0, vec![0x43], true).await?;
                         keep = Instant::now();
                     }
+                    if !pending_read && self.tx.flight.is_empty()
+                        && self.tx.queue.is_empty() && self.tx.stripe.is_empty()
+                        && !self.encoder.pending_flush() && !self.decoder.pending_release()
+                    {
+                        maintenance.idle(
+                            self.idle.saturating_sub(self.last_rx.elapsed().max(self.last_live.elapsed())),
+                            (!self.keepalive.is_zero()).then(|| self.keepalive.saturating_sub(keep.elapsed())),
+                        );
+                    }
                 }
             }
             if !self.blocked.is_empty() {
@@ -628,5 +685,35 @@ impl Session {
         }
         let _ = self.link.send(0, vec![3, 2, 0], false).await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_sessions_follow_keepalive_and_resume_fast_ticks_on_traffic() {
+        let mut timer = Maintenance::new();
+        let start = timer.timer.tick().await;
+        timer.idle(Duration::from_secs(120), None);
+        assert_eq!(timer.timer.tick().await - start, Duration::from_secs(1));
+
+        let now = Instant::now();
+        timer.idle(Duration::from_secs(120), Some(Duration::from_millis(300)));
+        assert_eq!(timer.timer.tick().await - now, Duration::from_millis(300));
+
+        let now = Instant::now();
+        timer.idle(Duration::from_secs(120), None);
+        timer.active();
+        time::advance(TICK / 2).await;
+        timer.active();
+        assert_eq!(timer.timer.tick().await - now, TICK);
+
+        let now = Instant::now();
+        timer.idle(Duration::from_millis(55), None);
+        time::advance(Duration::from_millis(50)).await;
+        timer.active();
+        assert_eq!(timer.timer.tick().await - now, Duration::from_millis(55));
     }
 }
