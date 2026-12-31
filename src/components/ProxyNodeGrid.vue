@@ -20,7 +20,14 @@ export const NODE_ROW = {
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { NodeItem } from '../lib/types'
 
-const props = defineProps<{ nodes: NodeItem[]; dense: boolean; list?: boolean; compact?: boolean; longNames?: boolean }>()
+const props = defineProps<{
+  nodes: NodeItem[]
+  dense: boolean
+  list?: boolean
+  compact?: boolean
+  longNames?: boolean
+  deferOffscreen?: boolean
+}>()
 const root = ref<HTMLElement | null>(null)
 const header = ref<HTMLElement | null>(null)
 const columns = ref(1)
@@ -40,7 +47,7 @@ const gap = computed(() => geometry.value.gap)
 const height = computed(() => geometry.value.height)
 const stride = computed(() => height.value + gap.value)
 // Small groups retain their natural wrapping and keyboard order.
-const virtual = computed(() => props.nodes.length > 80)
+const virtual = computed(() => props.nodes.length > 40)
 /**
  * Off-screen grids wait as a sized placeholder until they scroll near the viewport, so
  * opening the page with many expanded groups only builds the cards that are visible.
@@ -49,11 +56,16 @@ const PARK_MIN = 24
 /** First paint only builds what is on screen; scrolling prepares grids a little ahead. */
 const PARK_MOUNT_MARGIN = 120
 const PARK_MARGIN = 600
-const parked = ref(props.nodes.length > PARK_MIN && typeof IntersectionObserver !== 'undefined')
-const parkedHeight = ref(0)
+// A page can restore dozens of small groups at once. Reserve space before any
+// grid measures its position so later groups don't all appear to be on screen.
+const parked = ref(typeof IntersectionObserver !== 'undefined' && props.nodes.length > 0 &&
+  (props.deferOffscreen || props.nodes.length > PARK_MIN))
 let parkObserver: IntersectionObserver | null = null
 let parkSize: ResizeObserver | null = null
 const rows = computed(() => Math.ceil(props.nodes.length / columns.value))
+// Hold the full row height even while Vue replaces both spacers and the old
+// window. Otherwise WebKit can clamp scrollTop to a transient shorter page.
+const rowsHeight = computed(() => Math.max(0, rows.value * stride.value - gap.value))
 const range = computed<{ start: number; end: number }>((previous) => {
   if (!virtual.value) return { start: 0, end: rows.value }
   const start = Math.min(Math.max(0, Math.floor(top.value / stride.value) - 3), Math.max(0, rows.value - 1))
@@ -85,20 +97,20 @@ function measure() {
   viewport.value = scroller.clientHeight || 600
 }
 
-// Only layout changes require resolving grid tracks and measuring the header.
-// A scrolling page can have dozens of expanded groups sharing this scroller.
-function schedule() {
-  if (disposed || !virtual.value || frame !== null) return
-  frame = requestAnimationFrame(() => {
-    frame = null
-    if (layoutDirty) measure()
-    else if (scroller) top.value = scroller.scrollTop - origin
-  })
+// Scroll events already run before paint. Waiting for another animation frame
+// can leave the spacer on screen for an entire fling or PageDown.
+function syncScroll() {
+  if (layoutDirty) measure()
+  else if (scroller) top.value = scroller.scrollTop - origin
 }
 
 function invalidateLayout() {
   layoutDirty = true
-  schedule()
+  if (disposed || !virtual.value || frame !== null) return
+  frame = requestAnimationFrame(() => {
+    frame = null
+    if (layoutDirty) measure()
+  })
 }
 
 function unpark() {
@@ -110,12 +122,11 @@ function unpark() {
   if (mounted) observe()
 }
 
-function updateParkedHeight() {
+function measureParkedColumns() {
   const el = root.value
   if (!parked.value || !el) return
   const tracks = getComputedStyle(el).gridTemplateColumns.split(' ').filter(Boolean).length
-  const perRow = Math.max(1, tracks)
-  parkedHeight.value = Math.max(0, Math.ceil(props.nodes.length / perRow) * stride.value - gap.value)
+  columns.value = Math.max(1, tracks)
 }
 
 /** Sized like the real grid (tracks resolve without items), or rendered now when already in view. */
@@ -132,7 +143,7 @@ function park() {
     unpark()
     return
   }
-  updateParkedHeight()
+  measureParkedColumns()
   // The sidebar and window can both change the number of tracks before the
   // group is visible. Ignore height changes caused by our own spacer.
   if (typeof ResizeObserver !== 'undefined') {
@@ -140,7 +151,7 @@ function park() {
     parkSize = new ResizeObserver(([entry]) => {
       if (!entry || entry.contentRect.width === width) return
       width = entry.contentRect.width
-      updateParkedHeight()
+      measureParkedColumns()
     })
     parkSize.observe(el)
   }
@@ -253,7 +264,7 @@ async function onKeydown(event: KeyboardEvent) {
 function observe() {
   if (!virtual.value || parked.value || scroller) return
   scroller = root.value?.closest<HTMLElement>('.main') ?? null
-  scroller?.addEventListener('scroll', schedule, { passive: true })
+  scroller?.addEventListener('scroll', syncScroll, { passive: true })
   window.addEventListener('resize', invalidateLayout)
   if (typeof ResizeObserver !== 'undefined' && scroller) {
     observer = new ResizeObserver(invalidateLayout)
@@ -269,7 +280,7 @@ function observe() {
 function disconnect() {
   observer?.disconnect()
   observer = null
-  scroller?.removeEventListener('scroll', schedule)
+  scroller?.removeEventListener('scroll', syncScroll)
   scroller = null
   window.removeEventListener('resize', invalidateLayout)
   if (frame !== null) cancelAnimationFrame(frame)
@@ -283,10 +294,10 @@ watch(virtual, (enabled) => {
 }, { flush: 'post' })
 watch([() => props.nodes, geometry], () => {
   if (parked.value) {
-    if (props.nodes.length <= PARK_MIN) {
+    if (!props.nodes.length || (!props.deferOffscreen && props.nodes.length <= PARK_MIN)) {
       unpark()
     } else {
-      updateParkedHeight()
+      measureParkedColumns()
     }
   }
   if (!parked.value) invalidateLayout()
@@ -305,11 +316,15 @@ defineExpose({ reveal })
     ref="root"
     class="nodes"
     :class="{ dense, list, stacked, 'long-names': longNames, 'windowed-nodes': virtual }"
-    :style="{ '--node-height': `${height}px`, '--node-gap': `${gap}px` }"
+    :style="{
+      '--node-height': `${height}px`,
+      '--node-gap': `${gap}px`,
+      minHeight: virtual && !parked ? `${rowsHeight}px` : undefined,
+    }"
     @keydown="onKeydown"
   >
     <div v-if="$slots.header" ref="header" class="node-grid-header"><slot name="header" /></div>
-    <div v-if="parked" class="node-spacer" :style="{ height: `${parkedHeight}px` }" aria-hidden="true" data-testid="node-grid-parked" />
+    <div v-if="parked" class="node-spacer" :style="{ height: `${rowsHeight}px` }" aria-hidden="true" data-testid="node-grid-parked" />
     <template v-else>
       <div v-if="range.start > 0" class="node-spacer" :style="{ height: `${before}px` }" aria-hidden="true" />
       <slot :nodes="visible" />
