@@ -29377,14 +29377,15 @@ proxy-groups:
 rules:
   - MATCH,Main
 "#;
+        // Long enough for a second request on a busy machine.
         let started = Instant::now();
-        let err = wait_for_probe_providers(&mut runtime, yaml, Duration::from_millis(250), None).unwrap_err();
+        let err = wait_for_probe_providers(&mut runtime, yaml, Duration::from_secs(1), None).unwrap_err();
         let elapsed = started.elapsed();
         stop.store(true, Ordering::SeqCst);
         handle.join().unwrap();
         assert!(err.contains("订阅节点尚未加载完成"), "{err}");
-        assert!(elapsed >= Duration::from_millis(200), "must wait before giving up: {elapsed:?}");
-        assert!(elapsed < Duration::from_millis(1500), "wait must stay bounded: {elapsed:?}");
+        assert!(elapsed >= Duration::from_millis(950), "must wait before giving up: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(4), "wait must stay bounded: {elapsed:?}");
         assert!(requests.load(Ordering::SeqCst) >= 2);
     }
 
