@@ -16,7 +16,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function setup(count: number, withHeader = false) {
+function setup(count: number, deferOffscreen = false) {
   const nodes: NodeItem[] = Array.from({ length: count }, (_, i) => ({
     name: `node ${i}`, node_type: 'ss', tags: [], selected: false, delay_ms: null, failed: false,
   }))
@@ -26,10 +26,9 @@ function setup(count: number, withHeader = false) {
   Object.defineProperty(host, 'clientHeight', { value: 600 })
   const wrapper = mount(ProxyNodeGrid, {
     attachTo: host,
-    props: { nodes, dense: false },
+    props: { nodes, dense: false, deferOffscreen },
     slots: {
       default: ({ nodes }: { nodes: NodeItem[] }) => nodes.map((node) => h('div', { class: 'node', 'data-node': node.name }, [h('button', node.name)])),
-      ...(withHeader ? { header: h('p', '自动选择延迟最低的节点') } : {}),
     },
   })
   // Layout is absent in happy-dom: simulate the document position as the parent scrolls.
@@ -39,17 +38,34 @@ function setup(count: number, withHeader = false) {
 }
 
 describe('proxy grid windowing', () => {
+  it('covers the first group after a fast scroll in either direction before the next frame', async () => {
+    const { wrapper, host } = setup(95)
+    await nextTick()
+    expect(wrapper.findAll('.node').length).toBeLessThan(30)
+    // A fling can cross the whole overscan buffer before the next animation frame.
+    const { height, gap } = NODE_ROW.desktopCard
+    for (const row of [35, 85, 0]) {
+      expect((wrapper.element as HTMLElement).style.minHeight).toBe(`${95 * (height + gap) - gap}px`)
+      host.scrollTop = row * (height + gap)
+      host.dispatchEvent(new Event('scroll'))
+      await nextTick()
+      expect(wrapper.find(`[data-node="node ${row}"]`).exists()).toBe(true)
+      expect(wrapper.find(`[data-node="node ${row + 9}"]`).exists()).toBe(true)
+    }
+  })
 
   it('bounds DOM size and reveals the last node without truncating the data', async () => {
     const { wrapper, nodes } = setup(2000)
     expect(wrapper.findAll('.node').length).toBeLessThan(30)
     expect(wrapper.text()).not.toContain('node 1999')
+
     await wrapper.vm.reveal('node 1999')
     expect(wrapper.find('[data-node="node 1999"]').exists()).toBe(true)
     expect(wrapper.findAll('.node').length).toBeLessThan(30)
     expect(nodes).toHaveLength(2000)
     await wrapper.setProps({ nodes: [nodes[1999]!] })
     expect(wrapper.findAll('.node')).toHaveLength(1)
+    expect((wrapper.element as HTMLElement).style.minHeight).toBe('')
     expect(wrapper.findAll('.node-spacer')).toHaveLength(0)
   })
 })
@@ -83,6 +99,28 @@ describe('off-screen grids', () => {
     await wrapper.vm.reveal('node 30')
     expect(disconnect).toHaveBeenCalledOnce()
     expect(wrapper.findAll('.node')).toHaveLength(40)
+  })
+
+  it('defers small off-screen groups restored together until they approach the viewport', async () => {
+    let intersect!: (entries: { isIntersecting: boolean }[]) => void
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: typeof intersect) { intersect = callback }
+      observe() {}
+      disconnect() {}
+    })
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      return { top: this.classList.contains('main') ? 0 : 1500, width: 960 } as DOMRect
+    })
+    vi.spyOn(window, 'getComputedStyle').mockReturnValue({ gridTemplateColumns: '650px' } as CSSStyleDeclaration)
+    const { height, gap } = NODE_ROW.desktopCard
+    const small = setup(6, true).wrapper
+    await nextTick()
+    expect(small.findAll('.node')).toHaveLength(0)
+    expect((small.get('.node-spacer').element as HTMLElement).style.height).toBe(`${6 * (height + gap) - gap}px`)
+    intersect([{ isIntersecting: true }])
+    await nextTick()
+    expect(small.findAll('.node')).toHaveLength(6)
+    expect(small.find('.node-spacer').exists()).toBe(false)
   })
 })
 
@@ -155,6 +193,15 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
       .findAll(`[data-group-card="${groupName}"] .node[data-node]`)
       .map((el) => el.attributes('data-node') ?? '')
   }
+
+  it('keeps the flag and original node name without laying out a duplicate emoji', async () => {
+    const { wrapper } = await mountProxies()
+    const name = wrapper.get('[data-group-card="节点选择"] [data-node="🇭🇰 香港 01"] .node-name')
+    expect(name.element.textContent).toBe('🇭🇰 香港 01')
+    expect(name.get('.flag-emoji').attributes('aria-label')).toBe('🇭🇰')
+    expect(name.get('.flag-emoji img').attributes('src')).toBeTruthy()
+    expect(name.get('.flag-emoji-text').attributes('hidden')).toBeDefined()
+  })
 
   it('freezes delay sort and hide-failed during active latency tests, exposes cancel & retest-failed, and shows node switching state', async () => {
     const { wrapper, store } = await mountProxies()

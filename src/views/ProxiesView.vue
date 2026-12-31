@@ -1,4 +1,4 @@
-<script setup lang="ts">import { t, tr } from '../lib/i18n'
+<script setup lang="ts">import { locale, t, tr } from '../lib/i18n'
 
 import { computed, defineAsyncComponent, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ContextMenu from '../components/ContextMenu.vue'
@@ -411,24 +411,6 @@ const favoriteCount = computed(() => {
   return seen.size
 })
 
-watch(quickFilters, (chips) => {
-  if (activeTag.value && !chips.some((chip) => chip.id === activeTag.value)) {
-    activeTag.value = null
-  }
-})
-
-watch(regionFilters, (regions) => {
-  if (activeRegion.value && !regions.some((region) => region.id === activeRegion.value)) {
-    activeRegion.value = null
-  }
-})
-
-watch(favoriteCount, (count) => {
-  if (count === 0 && favoritesOnly.value) {
-    favoritesOnly.value = false
-  }
-})
-
 function toggleQuickTag(id: string) {
   activeTag.value = activeTag.value === id ? null : id
 }
@@ -463,6 +445,17 @@ const activeQuickFilter = computed(() =>
 const activeRegionFilter = computed(() =>
   activeRegion.value ? (regionFilters.value.find((region) => region.id === activeRegion.value) ?? null) : null,
 )
+// Leave the filter inventories lazy until the panel opens or a selection needs validation.
+watch([activeTag, activeQuickFilter], ([id, chip]) => {
+  if (id && !chip) activeTag.value = null
+})
+watch([activeRegion, activeRegionFilter], ([id, region]) => {
+  if (id && !region) activeRegion.value = null
+})
+watch(() => favoritesOnly.value && !favoriteCount.value, (empty) => {
+  if (empty) favoritesOnly.value = false
+})
+
 const activeFilters = computed<string[]>(() => {
   const labels: string[] = []
   if (activeRegionFilter.value) labels.push(nodeRegionLabel(activeRegionFilter.value.id))
@@ -594,7 +587,7 @@ function toggle(name: string) {
   const wasOpen = open.value.has(name)
   const card = wasOpen ? document.querySelector(`[data-group-card="${CSS.escape(name)}"]`) : null
   const beforeTop = card instanceof HTMLElement ? card.getBoundingClientRect().top : null
-  const barBottom = toolbarEl.value?.getBoundingClientRect().bottom ?? 0
+  const barBottom = wasOpen ? toolbarEl.value?.getBoundingClientRect().bottom ?? 0 : 0
   const next = new Set(open.value)
   if (wasOpen) next.delete(name)
   else {
@@ -2157,6 +2150,7 @@ onBeforeUnmount(() => {
               v-for="(group, index) in groups"
               :key="group.name"
               type="button"
+              v-memo="[group, locale, groupLabels, isOpen(group.name), store.focusGroup.value === group.name, store.activeTest.value?.group === group.name, currentJump === group.name, groupOverflow, !currentJump]"
               class="group-pill"
               :class="{
                 open: isOpen(group.name),
@@ -2620,9 +2614,9 @@ onBeforeUnmount(() => {
               <Icon name="more" :size="14" />
             </button>
             <Menu
-              :open="openGroupMenuName === group.name"
-              :items="openGroupMenuName === group.name ? groupMenuItems(group) : []"
-              :info="openGroupMenuName === group.name ? groupMenuInfo(group) : []"
+              v-if="openGroupMenuName === group.name"
+              :items="groupMenuItems(group)"
+              :info="groupMenuInfo(group)"
               :label="tr('{0} 更多操作', { 0: group.name })"
               @select="(item) => onGroupMoreSelect(group, item)"
               @close="openGroupMenuName = null"
@@ -2642,6 +2636,7 @@ onBeforeUnmount(() => {
         :id="`group-nodes-${index}`"
         :ref="(el) => { if (el) grids.set(group.name, el as InstanceType<typeof ProxyNodeGrid>); else grids.delete(group.name) }"
         :nodes="group.nodes"
+        :defer-offscreen="hasSearchOrTag || open.size > 1"
         :long-names="groupStats.get(group.name)?.longNames"
         :dense="dense"
         :list="listView"
@@ -3093,7 +3088,12 @@ onBeforeUnmount(() => {
 </template>
 
 <style>
-/* ProxyNodeGrid owns row heights for both the list and the virtual grid. */
+/* Virtual rows are replaced by equal-height spacers. Anchoring to a recycled
+   row can move the viewport a second time, beyond the freshly rendered rows. */
+.main[data-page='proxies'] {
+  overflow-anchor: none;
+}
+
 .page.proxies :is(.test-progress, .group-test-progress) {
   /* The mono face has no Chinese and would fall back to a serif. */
   font-family: inherit;
@@ -3645,6 +3645,11 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   border-radius: inherit;
   background: var(--surface);
   transition: background var(--dur-fast) var(--ease);
+}
+/* The header keeps its minimum height even when the browser skips its
+   off-screen contents. An open menu needs to paint beyond those bounds. */
+.page.proxies .group-head:not(.menu-open) {
+  content-visibility: auto;
 }
 @media (hover: hover) {
   .page.proxies .group:not(.open) .group-head:hover {

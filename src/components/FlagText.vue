@@ -19,12 +19,12 @@ const segments = computed(() =>
       class="flag-emoji"
       role="img"
       :aria-label="segment.text"
-      ><img class="flag-emoji-image" :src="segment.url" alt="" aria-hidden="true" /><span
-        class="flag-emoji-text"
-        aria-hidden="true"
-        >{{ segment.text }}</span
-      ></span
-    ><template v-else>{{ segment.text }}</template>
+    >
+      <img class="flag-emoji-image" :src="segment.url" alt="" aria-hidden="true" />
+      <!-- Keep the original text for textContent without making WebKit lay out a second flag glyph. -->
+      <span class="flag-emoji-text" hidden>{{ segment.text }}</span>
+    </span>
+    <template v-else>{{ segment.text }}</template>
   </template>
 </template>
 
@@ -46,16 +46,5 @@ const segments = computed(() =>
   width: 100%;
   height: 100%;
   object-fit: contain;
-}
-.flag-emoji-text {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
 }
 </style>
