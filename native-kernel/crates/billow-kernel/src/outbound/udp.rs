@@ -531,18 +531,11 @@ pub(crate) fn dialer_network(protocol: &Protocol, requested: NetworkKind) -> Net
         | Protocol::Vless(_)
         | Protocol::TrustTunnel(_)
         | Protocol::Mieru(_)
+        | Protocol::Naive(_) // QUIC already selected UDP above.
         | Protocol::Sudoku(_)
         | Protocol::Snell(_)
         | Protocol::GostRelay(_)
         | Protocol::Vmess(_) => NetworkKind::Tcp,
-        Protocol::Naive(option)
-            if matches!(
-                option.protocol,
-                crate::proxies::NaiveProtocol::Https | crate::proxies::NaiveProtocol::Http
-            ) =>
-        {
-            NetworkKind::Tcp
-        }
         Protocol::Shadowsocks(option) if option.udp_over_tcp => NetworkKind::Tcp,
         _ => NetworkKind::Udp,
     }

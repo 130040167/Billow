@@ -357,13 +357,17 @@ pub(crate) fn uses_quic_relay(protocol: &Protocol) -> bool {
     matches!(
         protocol,
         Protocol::Tuic(_) | Protocol::Hysteria(_) | Protocol::Hysteria2(_) | Protocol::ShadowQuic(_)
-    ) || matches!(protocol, Protocol::Vless(option)
-        if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.uses_quic()))
+    ) || matches!(protocol, Protocol::Naive(option)
+        if option.protocol == crate::proxies::NaiveProtocol::Quic)
+        || matches!(protocol, Protocol::Vless(option)
+            if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.uses_quic()))
 }
 
 fn needs_transport_dial(protocol: &Protocol) -> bool {
+    // Naive selects its own transport and looks up the route's HTTPS/QUIC
+    // pool before opening any hop connections.
     uses_quic_relay(protocol)
-        || matches!(protocol, Protocol::Ssh(_) | Protocol::Tailscale(_) | Protocol::Tsubasa(_) | Protocol::Tsudoku(_))
+        || matches!(protocol, Protocol::Naive(_) | Protocol::Ssh(_) | Protocol::Tailscale(_) | Protocol::Tsubasa(_) | Protocol::Tsudoku(_))
         || matches!(protocol, Protocol::Vmess(option) if matches!(option.network, VmessNetwork::Mkcp(_) | VmessNetwork::Mekya(_)))
         || matches!(protocol, Protocol::Vless(option)
             if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.needs_transport_dial()))
@@ -382,6 +386,7 @@ pub(crate) fn chain_supports_half_close(chain: &[Arc<Proxy>]) -> bool {
                 if matches!(option.network, VlessNetwork::H2(_) | VlessNetwork::Xhttp(_)) => return true,
             Protocol::Vmess(option) if matches!(option.network, VmessNetwork::H2(_)) => return true,
             Protocol::Sudoku(option) if option.multiplex == SudokuMultiplex::On => return true,
+            Protocol::Naive(option) if option.protocol == crate::proxies::NaiveProtocol::Http => continue,
             protocol if protocol.grpc().is_some() || needs_transport_dial(protocol) => return true,
             _ => {}
         }
@@ -530,10 +535,6 @@ fn supports_stream_transport(proxy: &Proxy) -> bool {
             | Protocol::Shadowsocks(_)
             | Protocol::Snell(_)
             | Protocol::Anytls(_)
-            | Protocol::Naive(crate::proxies::NaiveOutbound {
-                protocol: crate::proxies::NaiveProtocol::Https | crate::proxies::NaiveProtocol::Http,
-                ..
-            })
             | Protocol::Vless(_)
             | Protocol::Vmess(crate::proxies::VmessOutbound {
                 network: crate::proxies::VmessNetwork::Http(_) | crate::proxies::VmessNetwork::H2(_),
@@ -557,9 +558,6 @@ async fn dial_over(
             .map_err(|error| handshake("ss", error))?,
         Protocol::Anytls(option) => {
             anytls::connect_stream(stream, option, target, peer_of(proxy), tls).await?
-        }
-        Protocol::Naive(option) => {
-            naive::connect_stream(stream, option, target, tls).await?
         }
         Protocol::Snell(option) => {
             snell::connect_stream(stream, peer_of(proxy), option, target).await?

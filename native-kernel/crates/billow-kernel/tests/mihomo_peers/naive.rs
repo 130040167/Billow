@@ -208,7 +208,7 @@ impl Identity {
                 "-subj",
                 "/CN=localhost",
                 "-addext",
-                "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                "subjectAltName=DNS:localhost,DNS:naive.invalid,IP:127.0.0.1",
                 "-addext",
                 "basicConstraints=critical,CA:FALSE",
                 "-out",
@@ -263,6 +263,10 @@ fn exercise(tcp: SocketAddr, socks: SocketAddr) {
         stream.read_exact(&mut buf).unwrap();
         assert_eq!(buf, [i + 1; 512]);
     }
+    exercise_uot(socks);
+}
+
+fn exercise_uot(socks: SocketAddr) {
     let echo = UdpEcho::start();
     let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
     let (_control, relay) = udp_associate(socks);
@@ -510,4 +514,143 @@ fn quic_only_listener_reloads_credentials_on_the_same_port() {
     );
     let (next, _) = start_kernel(&node.replace("password: secret", "password: rotated"));
     exercise(next.proxy, next.proxy);
+}
+
+#[test]
+fn chained_quic_uses_socks5_udp_for_connect_and_uot() {
+    let identity = Identity::new();
+    let server = rust_listener(Some(&identity));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    for (version, via) in [(1, "hop"), (2, "via")] {
+        // A guarded, unused advertised address can only reach the listener
+        // through the SOCKS5 UDP relay, never through direct QUIC.
+        let hop = runtime.block_on(common::UdpHop::start(server.listen_addr()));
+        let node = proxy(hop.advertised.port(), "quic", version, Some(&identity))
+            .replace("type: naive", &format!("type: naive, dialer-proxy: {via}"))
+            .replace("sni: localhost", "sni: naive.invalid");
+        let config = format!(
+            "{node}  - {{name: hop, type: socks5, server: 127.0.0.1, port: {}, udp: true}}\nproxy-groups:\n  - {{name: via, type: select, proxies: [hop]}}\n",
+            hop.address.port(),
+        );
+        if via == "via" {
+            let disabled = config.replace("type: select", "type: select, disable-udp: true");
+            let (client, _) = start_kernel(&disabled);
+            let (response, _) = connect(client.proxy, "127.0.0.1:80", b"blocked");
+            assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+            assert_eq!(hop.associations.load(Ordering::Relaxed), 0);
+        }
+        let (client, _) = start_kernel(&config);
+        if version == 2 {
+            exercise_uot(client.proxy);
+        }
+        exercise(client.proxy, client.proxy);
+        assert_eq!(hop.associations.load(Ordering::Relaxed), 1);
+        hop.assert_no_direct_datagrams();
+    }
+}
+
+#[test]
+fn chained_https_reuses_connect_and_uot_only_on_the_selected_socks5_route() {
+    let identity = Identity::new();
+    let server = rust_listener(Some(&identity));
+    let node = proxy(server.listen_addr().port(), "https", 2, Some(&identity))
+        .replace("type: naive", "type: naive, dialer-proxy: via");
+    let first = Socks5Hop::start();
+    let second = Socks5Hop::start();
+    let config = format!(
+        "{node}  - {{name: first, type: socks5, server: 127.0.0.1, port: {}}}\n  - {{name: second, type: socks5, server: 127.0.0.1, port: {}}}\nproxy-groups:\n  - {{name: via, type: select, proxies: [first, second]}}\n",
+        first.port, second.port,
+    );
+    let (client, _) = start_kernel(&config);
+    exercise(client.proxy, client.proxy);
+    exercise(client.proxy, client.proxy);
+    let expected = [server.listen_addr().to_string()];
+    assert_eq!(first.targets(), expected);
+    assert!(second.targets().is_empty());
+    assert!(client.kernel().select_group("via", "second").unwrap());
+    exercise(client.proxy, client.proxy);
+    assert_eq!(first.targets(), expected);
+    assert_eq!(second.targets(), expected);
+    assert_eq!(server.stats().accepted, 2);
+}
+
+#[test]
+fn chained_quic_keeps_the_exit_ca_separate_from_the_socks5_tls_ca() {
+    let identity = Identity::new();
+    let hop_identity = Identity::new();
+    let server = rust_listener(Some(&identity));
+    let config = format!(
+        "listeners:\n{}rules: ['MATCH,DIRECT']\n",
+        listener(
+            "socks",
+            0,
+            ", udp: true, certificate: cert.pem, private-key: key.pem"
+        )
+    );
+    let (hop, _) =
+        Kernel::start_from_yaml(&config, Some(hop_identity.0.clone()), Limits::default()).unwrap();
+    let node = proxy(server.listen_addr().port(), "quic", 2, Some(&identity))
+        .replace("type: naive", "type: naive, dialer-proxy: hop");
+    let hop_ca = std::fs::read_to_string(hop_identity.0.join("cert.pem")).unwrap();
+    let config = format!(
+        "{node}  - {{name: hop, type: socks5, server: 127.0.0.1, port: {}, udp: true, tls: true, sni: localhost}}\ntls:\n  custom-cert: [{}]\n",
+        hop.listen_addr().port(), serde_json::to_string(&hop_ca).unwrap(),
+    );
+    let (client, _) = start_kernel(&config);
+    exercise(client.proxy, client.proxy);
+    assert_eq!(hop.stats().accepted, 1);
+}
+
+#[test]
+fn chained_http_uses_tcp_only_socks5_for_both_connect_and_uot() {
+    let server = rust_listener(None);
+    let hop = Socks5Hop::start();
+    let node = proxy(server.listen_addr().port(), "http", 1, None)
+        .replace("type: naive", "type: naive, dialer-proxy: via");
+    let config = format!(
+        "{node}  - {{name: hop, type: socks5, server: 127.0.0.1, port: {}}}\nproxy-groups:\n  - {{name: via, type: select, proxies: [hop], disable-udp: true}}\n",
+        hop.port,
+    );
+    let (client, _) = start_kernel(&config);
+    exercise(client.proxy, client.proxy);
+    assert_eq!(hop.targets(), vec![server.listen_addr().to_string(); 2]);
+}
+
+#[test]
+fn chained_quic_can_also_be_an_intermediate_hop_for_tcp() {
+    let identity = Identity::new();
+    let server = rust_listener(Some(&identity));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let hop = runtime.block_on(common::UdpHop::start(server.listen_addr()));
+    let middle = proxy(hop.advertised.port(), "quic", 2, Some(&identity))
+        .replace("name: p0", "name: middle, dialer-proxy: hop");
+    let exit = Socks5Hop::start();
+    let config = format!(
+        "  - {{name: p0, type: socks5, server: 127.0.0.1, port: {}, dialer-proxy: middle}}\n{middle}  - {{name: hop, type: socks5, server: 127.0.0.1, port: {}, udp: true}}\n",
+        exit.port, hop.address.port(),
+    );
+    let (client, _) = start_kernel(&config);
+    let sink = common::bind_loopback();
+    let target = sink.local_addr().unwrap().to_string();
+    let (mut stream, response) = connect_h1(client.proxy, "CONNECT", &target, "", b"probe");
+    assert!(response.starts_with("http/1.1 200"), "{response}");
+    let mut peer = accept_peer(&sink);
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut buf = [0; 5];
+    peer.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"probe");
+    peer.write_all(b"reply").unwrap();
+    stream.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"reply");
+    assert_eq!(exit.targets(), [target]);
+    assert_eq!(hop.associations.load(Ordering::Relaxed), 1);
+    hop.assert_no_direct_datagrams();
 }

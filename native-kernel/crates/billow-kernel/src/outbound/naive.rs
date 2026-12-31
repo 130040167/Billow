@@ -147,7 +147,7 @@ async fn open_transport(
     tls: &ClientTls,
 ) -> Result<(Transport, SocketAddr), DialError> {
     if option.protocol == NaiveProtocol::Quic {
-        return open_quic(option, via, timeout, effective_tls(option, tls)).await;
+        return open_quic(option, via, timeout, tls).await;
     }
     let (stream, peer): (BoxStream, SocketAddr) = if via.is_empty() {
         let tcp = connect_tcp(&option.server, option.port).await?;
@@ -169,15 +169,6 @@ async fn open_transport(
         (underlay, peer)
     };
     Ok((prepare_stream(stream, option, tls).await?, peer))
-}
-
-pub(super) async fn connect_stream(
-    stream: BoxStream,
-    option: &NaiveOutbound,
-    target: &Target,
-    tls: &ClientTls,
-) -> Result<BoxStream, DialError> {
-    tunnel(prepare_stream(stream, option, tls).await?, option, target).await
 }
 
 async fn prepare_stream(
@@ -419,16 +410,15 @@ async fn open_quic(
     quic_opts.max_concurrent_uni_streams = Some(8);
     quic_opts.max_concurrent_bidi_streams = Some(0);
     quic_opts.max_idle_timeout = Some(pool::idle_timeout(option));
-    let sni = option.tls_settings.sni.as_deref().unwrap_or(&option.server);
-    let (connection, endpoint) = quic::connect_via(
+    let (connection, endpoint) = quic::connect_via_with_server_tls(
         &option.server,
-        sni,
         option.port,
         &option.tls_settings,
-        tls,
+        effective_tls(option, tls),
         &quic_opts,
         timeout,
         via,
+        tls,
     )
     .await?;
     let peer = connection.remote_address();

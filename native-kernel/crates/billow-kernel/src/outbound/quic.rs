@@ -1739,6 +1739,22 @@ pub(crate) async fn connect_via(
     connect_crypto_via(server, address, port, settings, options, timeout, crypto, tls, hops).await
 }
 
+/// Apply the node's trust store only to its QUIC handshake. Any encrypted
+/// proxies carrying the UDP relay use the kernel trust store.
+pub(super) async fn connect_via_with_server_tls(
+    server: &str,
+    port: u16,
+    settings: &TlsSettings,
+    server_tls: &ClientTls,
+    options: &QuicOptions,
+    timeout: Duration,
+    hops: &[&Proxy],
+    hop_tls: &ClientTls,
+) -> Result<(Connection, Endpoint), DialError> {
+    let crypto = client_crypto(server, settings, server_tls, options).await?;
+    connect_crypto_via(server, server, port, settings, options, timeout, crypto, hop_tls, hops).await
+}
+
 async fn client_crypto(
     server: &str,
     settings: &TlsSettings,
