@@ -4957,6 +4957,10 @@ fn parse_mekya_options(entry: &mut Entry<'_>) -> Result<MekyaOptions, ConfigErro
         ("packet-writing-buffer", &mut value.packet_writing_buffer),
     ] {
         let read = block_int(entry, "mekya-opts", block, key)?;
+        if key == "polling-interval-initial" && read <= 0 {
+            // Alpha uses its default delay for any nonpositive initial interval.
+            continue;
+        }
         if !(0..=i64::from(u32::MAX)).contains(&read) {
             return Err(entry.invalid(format!("option 'mekya-opts.{key}' is out of range")));
         }
@@ -8055,6 +8059,30 @@ pub fn unsupported_common_options() -> BTreeMap<&'static str, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mekya_normalizes_only_nonpositive_initial_poll_values() {
+        let config = |settings: &str| {
+            let yaml = format!(
+                "mixed-port: 1\nproxies:\n  - {{name: local, type: vmess, server: 127.0.0.1, port: 31234, uuid: 00000000-0000-0000-0000-000000000001, cipher: auto, alterId: 0, network: mekya, mekya-opts: {{{settings}}}}}\n"
+            );
+            crate::config::load_config(&yaml, "example.yaml")
+        };
+        for (settings, expected) in [
+            ("", 0),
+            ("polling-interval-initial: 0", 0),
+            ("polling-interval-initial: -1", 0),
+            ("polling-interval-initial: 17", 17),
+        ] {
+            let loaded = config(settings).unwrap();
+            let Protocol::Vmess(proxy) = &loaded.config.proxies[0].protocol else { panic!() };
+            let VmessNetwork::Mekya(opts) = &proxy.network else { panic!() };
+            assert_eq!(opts.polling_interval_initial, expected);
+        }
+        for invalid in ["polling-interval-initial: 4294967296", "max-request-size: -1"] {
+            assert!(config(invalid).is_err());
+        }
+    }
 
     #[test]
     fn proxy_copies_share_settings_until_overridden() {

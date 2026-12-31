@@ -310,6 +310,22 @@ rules:
   or adaptive congestion and repair tuning. The listener and outbound
   use bounded queues. Slow streams can be reset when those limits are hit.
 
+### VMess over Mekya and mKCP
+
+* With `network: mekya`, an omitted or nonpositive
+  `mekya-opts.polling-interval-initial` defaults to 200 ms. A positive
+  value sets the minimum start-to-start interval for each regular
+  receive lane. Uploads and extra HTTP/2 requests can run in parallel.
+* The default backs off after fast empty replies. One lane renews long
+  polls immediately to catch server pushes. Data and acknowledgements
+  briefly enable faster polling. Keepalives alone do not trigger it.
+  A server with no packet buffer can drop replies while no receiver
+  is ready. KCP retransmits them, which can increase latency.
+* The async mKCP worker skips periodic ticks when both queues are
+  drained and no acknowledgement or window update is pending. Incoming
+  packets and application writes still wake it. The three-second ping
+  interval and 30-second inactivity timeout are unchanged.
+
 ### Naive, Hysteria2 and Sudoku
 
 * Naive supports HTTP/1.1, HTTP/2 and HTTP/3 CONNECT, padding negotiation
