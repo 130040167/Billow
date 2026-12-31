@@ -4,6 +4,9 @@ import { createDemoBackend } from '../lib/demo'
 import { applyLocale } from '../lib/i18n'
 import { createStore, STORE } from '../lib/store'
 import type { NodeGroup } from '../lib/types'
+import NodePickerModal from '../components/NodePickerModal.vue'
+import NodeShareModal from '../components/NodeShareModal.vue'
+import ProfilesView from './ProfilesView.vue'
 import ProxiesView from './ProxiesView.vue'
 
 const cleanups: (() => void)[] = []
@@ -360,5 +363,267 @@ describe('ProxiesView R3/R8/R10 upgrades: TCPing badge, in-place probe enable, t
         group_test_urls: expect.objectContaining({ 节点选择: 'https://example.com/204' }),
       }),
     )
+  })
+})
+
+describe('ProxiesView & ProfilesView T4 visual anchors, exposed region strip & latency history (R1, R8)', () => {
+  it('restores group jump icon capsules, header latency health bar, node count and selected checkmark', async () => {
+    const { wrapper } = await mountProxies(false)
+
+    // Group jump capsules carry GroupMark icons on desktop (> 2 groups).
+    const jumpBar = wrapper.get('[data-testid="group-jump-bar"]')
+    expect(jumpBar.findAll('.group-pill .group-pill-mark').length).toBe(3)
+
+    // Group header shows node count and proportional latency health spread bar.
+    const head = wrapper.get('[data-group-card="节点选择"] .group-head')
+    expect(head.get('[data-testid="group-node-count"]').text()).toBe('5 个节点')
+    const spread = head.get('[data-testid="latency-spread"]')
+    expect(spread.find('.good').exists()).toBe(true)
+    expect(spread.find('.fair').exists()).toBe(true)
+    expect(spread.find('.poor').exists()).toBe(true)
+    expect(spread.find('.failed').exists()).toBe(true)
+    expect(spread.find('.untested').exists()).toBe(true)
+
+    // Selected node shows checkmark icon; unselected nodes do not.
+    expect(wrapper.find('[data-group-card="节点选择"] [data-node="日本 01"] [data-testid="node-selected-check"]').exists()).toBe(true)
+    expect(wrapper.find('[data-group-card="节点选择"] [data-node="香港 01"] [data-testid="node-selected-check"]').exists()).toBe(false)
+
+    // Compact mode keeps jump pills without desktop icon clutter and hides desktop-only spread bar.
+    const compact = await mountProxies(true)
+    expect(compact.wrapper.findAll('[data-testid="group-jump-bar"] .group-pill-mark')).toHaveLength(0)
+    expect(compact.wrapper.find('[data-group-card="节点选择"] [data-testid="latency-spread"]').exists()).toBe(false)
+    expect(compact.wrapper.get('[data-group-card="节点选择"] [data-testid="group-node-count"]').text()).toBe('5')
+  })
+
+  it('exposes the horizontal region filter strip below toolbar when >= 2 regions exist and hides it for 0-1 regions', async () => {
+    const { wrapper, store } = await mountProxies(false)
+
+    // Multi-region catalog exposes the strip immediately without opening 显示 menu.
+    const regionBar = wrapper.get('[data-testid="proxy-region-bar"]')
+    expect(regionBar.get('[data-testid="proxy-region-chip-all"]').text()).toContain('全部')
+    expect(regionBar.get('[data-testid="proxy-region-chip-HK"] .region-flag').attributes('data-region')).toBe('HK')
+    expect(regionBar.get('[data-testid="proxy-region-chip-HK"]').text()).toContain('香港')
+    expect(regionBar.get('[data-testid="proxy-region-chip-JP"]').text()).toContain('日本')
+
+    // Clicking HK filters visible nodes across groups to HK only; clicking again clears.
+    await regionBar.get('[data-testid="proxy-region-chip-HK"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-group-card="节点选择"] .node[data-node]').map((el) => el.attributes('data-node'))).toEqual(['香港 01'])
+    expect(wrapper.get('[data-testid="active-filter-count"]').text()).toBe('1')
+
+    // Clicking the active chip again cancels the filter.
+    await regionBar.get('[data-testid="proxy-region-chip-HK"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-group-card="节点选择"] .node[data-node]').length).toBe(5)
+
+    // Clicking a chip then toolbar clear button resets cleanly.
+    await regionBar.get('[data-testid="proxy-region-chip-JP"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-group-card="节点选择"] .node[data-node]').map((el) => el.attributes('data-node'))).toEqual(['日本 01'])
+    await wrapper.get('[data-testid="clear-active-filters"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-group-card="节点选择"] .node[data-node]').length).toBe(5)
+
+    // Single-region catalog automatically hides the exposed region bar.
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      node_catalog: [
+        group('节点选择', '香港 01', [['香港 01', 60], ['香港 02', 85]]),
+      ],
+    }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="proxy-region-bar"]').exists()).toBe(false)
+  })
+
+  it('shows LatencySparkline and stability summary on desktop hover/focus, mobile sheet, NodeShareModal and NodePickerModal only when >= 2 samples exist', async () => {
+    const { wrapper, store } = await mountProxies(false)
+
+    // 0 or 1 sample: no hover popover.
+    store.nodeDelayHistory.value = {
+      '香港 01': [{ delay: 100, failed: false, at: 1000 }],
+    }
+    await flushPromises()
+    await wrapper.get('[data-group-card="节点选择"] [data-node="香港 01"]').trigger('mouseenter')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="node-delay-history-popover"]').exists()).toBe(false)
+
+    // 3 samples including 1 timeout: 100 ms, timeout, 140 ms -> avg = 120 ms, timeouts = 1.
+    store.nodeDelayHistory.value = {
+      '香港 01': [
+        { delay: 100, failed: false, at: 1000 },
+        { delay: null, failed: true, at: 2000 },
+        { delay: 140, failed: false, at: 3000 },
+      ],
+      '新加坡 01': [
+        { delay: null, failed: true, at: 1000 },
+        { delay: null, failed: true, at: 2000 },
+      ],
+    }
+    await flushPromises()
+
+    const hkNode = wrapper.get('[data-group-card="节点选择"] [data-node="香港 01"]')
+    await hkNode.trigger('mouseenter')
+    await flushPromises()
+    const popover = wrapper.get('[data-testid="node-delay-history-popover"]')
+    const points = popover.findAll('[data-testid="latency-sparkline-point"]')
+    expect(points).toHaveLength(3)
+    expect(points.map((pt) => pt.attributes('data-sample-state'))).toEqual(['ok', 'timeout', 'ok'])
+    expect(popover.get('[data-testid="latency-sparkline-latest"]').text()).toBe('最近 140 ms')
+    expect(popover.get('[data-testid="latency-sparkline-avg"]').text()).toBe('均值 120 ms')
+    expect(popover.get('[data-testid="latency-sparkline-timeouts"]').text()).toBe('超时 1 次')
+
+    await hkNode.trigger('mouseleave')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="node-delay-history-popover"]').exists()).toBe(false)
+
+    // Keyboard focus triggers the same popover; all-timeout samples omit NaN/0ms average.
+    const sgNode = wrapper.get('[data-group-card="节点选择"] [data-node="新加坡 01"]')
+    await sgNode.trigger('focusin')
+    await flushPromises()
+    const sgPopover = wrapper.get('[data-testid="node-delay-history-popover"]')
+    expect(sgPopover.findAll('[data-testid="latency-sparkline-point"]')).toHaveLength(2)
+    expect(sgPopover.find('[data-testid="latency-sparkline-avg"]').exists()).toBe(false)
+    expect(sgPopover.get('[data-testid="latency-sparkline-timeouts"]').text()).toBe('超时 2 次')
+    await sgNode.trigger('focusout')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="node-delay-history-popover"]').exists()).toBe(false)
+
+    // NodePickerModal renders compact sparkline & summary for >= 2 samples only.
+    const picker = mount(NodePickerModal, {
+      attachTo: document.body,
+      props: { open: true, group: store.snapshot.value.node_catalog[0]! },
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => picker.unmount())
+    await flushPromises()
+    const hkPickerRow = document.querySelector<HTMLElement>('[data-node-item="香港 01"]')!
+    expect(hkPickerRow.querySelectorAll('[data-testid="latency-sparkline-point"]')).toHaveLength(3)
+    expect(hkPickerRow.querySelector('[data-testid="latency-sparkline-avg"]')?.textContent?.trim()).toBe('均值 120 ms')
+    expect(hkPickerRow.querySelector('[data-testid="latency-sparkline-timeouts"]')?.textContent?.trim()).toBe('超时 1 次')
+    const jpPickerRow = document.querySelector<HTMLElement>('[data-node-item="日本 01"]')!
+    expect(jpPickerRow.querySelector('[data-testid="latency-sparkline"]')).toBeNull()
+
+    // NodeShareModal (node detail) displays latency history section for >= 2 samples.
+    const detailSpy = vi.spyOn(store.backend, 'nodeDetail').mockResolvedValue({
+      name: '香港 01',
+      protocol: 'vless',
+      source: 'profile',
+      server: 'hk.example.com',
+      port: 443,
+      transport: 'ws',
+      tls: true,
+      sni: 'hk.example.com',
+      udp: true,
+      tags: ['UDP'],
+      insecure: [],
+      fields: [],
+      has_sensitive_fields: false,
+      stripped_keys: [],
+      share: {
+        name: '香港 01',
+        protocol: 'vless',
+        uri: 'vless://demo@hk.example.com:443#HK',
+        yaml: 'name: 香港 01\ntype: vless\n',
+        has_secret: false,
+      },
+    } as never)
+    const detailModal = mount(NodeShareModal, {
+      attachTo: document.body,
+      props: { open: true, nodeName: '香港 01' },
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => detailModal.unmount())
+    await flushPromises()
+    expect(detailSpy).toHaveBeenCalledWith('香港 01')
+    const detailHistory = document.querySelector<HTMLElement>('[data-testid="node-detail-latency-history"]')!
+    expect(detailHistory).not.toBeNull()
+    expect(detailHistory.querySelectorAll('[data-testid="latency-sparkline-point"]')).toHaveLength(3)
+    expect(detailHistory.querySelector('[data-testid="latency-sparkline-avg"]')?.textContent?.trim()).toBe('均值 120 ms')
+    expect(detailHistory.querySelector('[data-testid="latency-sparkline-timeouts"]')?.textContent?.trim()).toBe('超时 1 次')
+
+    // Mobile node sheet shows latency history when >= 2 samples exist.
+    const mobile = await mountProxies(true)
+    mobile.store.nodeDelayHistory.value = {
+      '香港 01': [
+        { delay: 90, failed: false, at: 1000 },
+        { delay: 110, failed: false, at: 2000 },
+      ],
+    }
+    await flushPromises()
+    await mobile.wrapper.get('[data-testid="node-actions-香港 01"]').trigger('click')
+    await flushPromises()
+    const mobileHistory = document.querySelector<HTMLElement>('[data-testid="mobile-node-history"]')!
+    expect(mobileHistory).not.toBeNull()
+    expect(mobileHistory.querySelector('[data-testid="latency-sparkline-avg"]')?.textContent?.trim()).toBe('均值 100 ms')
+  })
+
+  it('restores source domain, node count and relative updated time on ProfilesView active card and list rows', async () => {
+    const store = createStore(createDemoBackend())
+    const now = Date.now()
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      active_id: 'sub-1',
+      profiles: [
+        {
+          id: 'sub-1',
+          name: '主力机场',
+          kind: 'subscription',
+          source: 'https://sub.example.net/api/v1/client/subscribe?token=abc',
+          user_agent: '',
+          current: true,
+          updated_ms: now - 300_000,
+          last_success_ms: now - 300_000,
+          proxy_count: 42,
+          used: 10 * 1024 ** 3,
+          total: 100 * 1024 ** 3,
+          expire: null,
+          interval_hours: 12,
+          override_text: '',
+          override_ids: [],
+          override_error: null,
+          failure: null,
+          age_recipients: [],
+        },
+        {
+          id: 'sub-2',
+          name: '备用线路',
+          kind: 'subscription',
+          source: 'https://backup.vendor.org/sub',
+          user_agent: '',
+          current: false,
+          updated_ms: now - 7_200_000,
+          last_success_ms: now - 7_200_000,
+          proxy_count: 18,
+          used: null,
+          total: null,
+          expire: null,
+          interval_hours: 24,
+          override_text: '',
+          override_ids: [],
+          override_error: null,
+          failure: null,
+          age_recipients: [],
+        },
+      ],
+    }
+    const wrapper = mount(ProfilesView, {
+      attachTo: document.body,
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    const activeCard = wrapper.get('[data-profile="sub-1"]')
+    expect(activeCard.get('[data-testid="profile-source"]').text()).toBe('sub.example.net')
+    expect(activeCard.get('[data-testid="profile-node-count"]').text()).toBe('42 个节点')
+    expect(activeCard.get('[data-testid="profile-updated"]').text()).toContain('更新于')
+
+    const otherRow = wrapper.get('[data-profile="sub-2"]')
+    expect(otherRow.get('[data-testid="profile-source"]').text()).toBe('backup.vendor.org')
+    expect(otherRow.get('[data-testid="profile-node-count"]').text()).toBe('18 个节点')
+    expect(otherRow.get('[data-testid="profile-updated"]').text()).toContain('更新于')
   })
 })

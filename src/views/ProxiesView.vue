@@ -6,10 +6,12 @@ import EmptyState from '../components/EmptyState.vue'
 import GroupChoice from '../components/GroupChoice.vue'
 import GroupMark from '../components/GroupMark.vue'
 import HighlightText from '../components/HighlightText.vue'
+import LatencySparkline, { formatDelayHistoryTitle } from '../components/LatencySparkline.vue'
 import NodeNameParts from '../components/NodeNameParts.vue'
 import { nodeNameLayout, splitNodeName, type NameParts } from '../lib/ui/nodeName'
 import PageHeader from '../components/PageHeader.vue'
 import ProxyNodeGrid from '../components/ProxyNodeGrid.vue'
+import RegionFlag from '../components/RegionFlag.vue'
 import Icon from '../components/Icon.vue'
 import Menu, { type MenuInfo, type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
@@ -397,6 +399,9 @@ const quickFilters = computed<QuickFilter[]>(() => {
 const regionFilters = computed<NodeRegionCount[]>(() =>
   collectNodeRegions(distinctProxies.value.keys(), { dedupe: false }),
 )
+/** Expose the horizontal region filter strip below the toolbar only when >= 2 regions exist (R8). */
+const showRegionStrip = computed(() => regionFilters.value.length >= 2)
+const regionBarEl = ref<HTMLElement | null>(null)
 
 const favoriteCount = computed(() => {
   const seen = new Set<string>()
@@ -466,8 +471,8 @@ const activeFilters = computed<string[]>(() => {
   return labels
 })
 const hasFilterOptions = computed(() =>
-  quickFilters.value.length > 0 || regionFilters.value.length > 0 || favoriteCount.value > 0 ||
-  failedNodeCount.value > 0 || insecureNodeCount.value > 0 || autoHiddenCount.value > 0,
+  quickFilters.value.length > 0 || (!showRegionStrip.value && regionFilters.value.length > 0) || favoriteCount.value > 0 ||
+  failedNodeCount.value > 0 || insecureNodeCount.value > 0 || autoHiddenCount.value > 0 || activeRegion.value !== null,
 )
 const displayTitle = computed(() => {
   if (activeFilters.value.length) return tr('显示选项，已筛选：{0}', { 0: activeFilters.value.join('、') })
@@ -868,6 +873,16 @@ function nodeTone(node: NodeItem): string {
   return delayTone(state.delay, state.failed)
 }
 
+function nodeDelayTitle(node: NodeItem): string {
+  const base = canTest.value
+    ? nodeDelayKind(node) === 'tcping' && nodeDelay(node)
+      ? tr('TCPing 握手延迟：{0}', { 0: nodeDelay(node) })
+      : tr('测试延迟')
+    : tr('连接后才能测速')
+  const history = formatDelayHistoryTitle(store.nodeDelaySamples(node.name))
+  return history ? `${base} · ${history}` : base
+}
+
 /** What each header shows. The key redraws a header whose own group did not change, only one it leads through. */
 const groupChoices = computed(() => {
   const source = {
@@ -1114,6 +1129,7 @@ const groupStats = computed(() => {
     let longNames = false
     let failed = 0
     let ok = 0
+    let untested = 0
     let best: { node: NodeItem; delay: number } | null = null
     const speeds = { good: 0, fair: 0, poor: 0 }
     for (const node of group.nodes) {
@@ -1128,7 +1144,10 @@ const groupStats = computed(() => {
         continue
       }
       const delay = live ? live.delay : node.delay_ms
-      if (delay == null) continue
+      if (delay == null) {
+        untested++
+        continue
+      }
       ok++
       const tone = delayTone(delay, false)
       speeds[tone === 'good' || tone === 'fair' ? tone : 'poor']++
@@ -1143,8 +1162,15 @@ const groupStats = computed(() => {
         if (proxies.has(node.name) && (results[node.name]?.failed ?? node.failed)) retry++
       }
     }
+    const spreadParts = ([
+      { tone: 'good', count: speeds.good },
+      { tone: 'fair', count: speeds.fair },
+      { tone: 'poor', count: speeds.poor },
+      { tone: 'failed', count: failed },
+      { tone: 'untested', count: untested },
+    ] as const).filter((part) => part.count > 0)
     return [group.name, {
-      latest: latest || null, retry, longNames, speeds,
+      latest: latest || null, retry, longNames, speeds, spreadParts,
       health: ok + failed > 0 ? { ok, tested: ok + failed } : null,
       best: best?.node.selected ? null : best,
     }]
@@ -1219,6 +1245,48 @@ function copyNodeName(node: NodeItem) {
 const ctxMenu = ref<{ x: number; y: number; items: MenuItem[]; info?: MenuInfo[]; group: NodeGroup; node: NodeItem | null } | null>(null)
 const shareNodeName = ref<string | null>(null)
 const mobileSheetTarget = ref<{ group: NodeGroup; node: NodeItem } | null>(null)
+const mobileSheetHistory = computed(() =>
+  mobileSheetTarget.value ? store.nodeDelaySamples(mobileSheetTarget.value.node.name) : [],
+)
+
+/** Desktop hover / keyboard-focus latency trend popover (R8, R11); zero DOM cost inside virtual rows. */
+const hoveredHistory = ref<{ name: string; top: number; left: number; placement: 'above' | 'below' } | null>(null)
+const hoveredHistorySamples = computed(() =>
+  hoveredHistory.value ? store.nodeDelaySamples(hoveredHistory.value.name) : [],
+)
+const showHoveredHistory = computed(
+  () => !touchInteractions.value && Boolean(hoveredHistory.value) && hoveredHistorySamples.value.length >= 2,
+)
+
+function showNodeHistoryPopover(event: MouseEvent | FocusEvent, nodeName: string) {
+  if (touchInteractions.value) return
+  if (store.nodeDelaySamples(nodeName).length < 2) {
+    if (hoveredHistory.value?.name === nodeName) hoveredHistory.value = null
+    return
+  }
+  const target = event.currentTarget as HTMLElement | null
+  if (!target) return
+  const rect = target.getBoundingClientRect()
+  const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1280
+  const popWidth = 256
+  const left = Math.min(Math.max(12, rect.left + rect.width / 2 - popWidth / 2), Math.max(12, viewportW - popWidth - 12))
+  const placeAbove = rect.top > 96
+  const top = placeAbove ? Math.max(8, rect.top - 8) : rect.bottom + 8
+  hoveredHistory.value = { name: nodeName, top, left, placement: placeAbove ? 'above' : 'below' }
+}
+
+function hideNodeHistoryPopover(event: MouseEvent | FocusEvent, nodeName: string) {
+  if (event instanceof FocusEvent) {
+    const container = event.currentTarget as HTMLElement | null
+    const next = event.relatedTarget
+    if (next instanceof Node && container?.contains(next)) return
+  }
+  if (hoveredHistory.value?.name === nodeName) hoveredHistory.value = null
+}
+
+function clearNodeHistoryPopover() {
+  if (hoveredHistory.value) hoveredHistory.value = null
+}
 
 /** Touch layouts open the node sheet on a long press; the buttons inside a row keep their own taps. */
 const nodePress = useLongPress<{ group: NodeGroup; node: NodeItem }>(
@@ -1727,7 +1795,10 @@ async function jumpToGroup(name: string, behavior: ScrollBehavior = 'smooth') {
   scheduleLocateClear(name)
 }
 
+let mainScrollEl: HTMLElement | null = null
 onMounted(() => {
+  mainScrollEl = toolbarEl.value?.closest<HTMLElement>('.main') ?? document.querySelector<HTMLElement>('.main')
+  mainScrollEl?.addEventListener('scroll', clearNodeHistoryPopover, { passive: true })
   void (async () => {
     const target = store.focusGroup.value
     if (target) {
@@ -2013,7 +2084,18 @@ watch(
   { flush: 'post' },
 )
 
+watch(
+  [regionBarEl, () => regionFilters.value.length],
+  () => {
+    void nextTick(() => updateScrollFade(regionBarEl.value))
+  },
+  { flush: 'post' },
+)
+
 onBeforeUnmount(() => {
+  mainScrollEl?.removeEventListener('scroll', clearNodeHistoryPopover)
+  mainScrollEl = null
+  hoveredHistory.value = null
   stopPillsDrag()
   clickSuppressCleanup?.()
 })
@@ -2150,7 +2232,7 @@ onBeforeUnmount(() => {
               v-for="(group, index) in groups"
               :key="group.name"
               type="button"
-              v-memo="[group, locale, groupLabels, isOpen(group.name), store.focusGroup.value === group.name, store.activeTest.value?.group === group.name, currentJump === group.name, groupOverflow, !currentJump]"
+              v-memo="[group, locale, compact, groupLabels, isOpen(group.name), store.focusGroup.value === group.name, store.activeTest.value?.group === group.name, currentJump === group.name, groupOverflow, !currentJump]"
               class="group-pill"
               :class="{
                 open: isOpen(group.name),
@@ -2166,6 +2248,7 @@ onBeforeUnmount(() => {
               :data-testid="`jump-group-${group.name}`"
               @click="jumpToGroup(group.name)"
             >
+              <GroupMark v-if="!compact" class="group-pill-mark" :name="group.name" :type="group.group_type" :icon="group.icon" :size="18" />
               <span class="group-pill-name"><NodeNameParts :parts="groupLabels.get(group.name)!" /></span>
               <span class="sr-only">{{ tr('{0} 个节点', { 0: group.nodes.length }) }}</span>
             </button>
@@ -2401,7 +2484,7 @@ onBeforeUnmount(() => {
                   </button>
                 </div>
                 <div
-                  v-if="regionFilters.length"
+                  v-if="!showRegionStrip && regionFilters.length"
                   class="proxy-quick-filters"
                   role="group"
                   :aria-label="tr('按地区筛选')"
@@ -2432,6 +2515,52 @@ onBeforeUnmount(() => {
 
       <div v-if="testAllProgressPct != null" class="test-progress-track" aria-hidden="true">
         <span class="test-progress-fill" :style="{ width: `${testAllProgressPct}%` }" />
+      </div>
+    </div>
+
+    <div
+      v-if="listed.length && showRegionStrip"
+      class="proxy-region-bar-wrap"
+      data-testid="proxy-region-bar"
+    >
+      <div
+        ref="regionBarEl"
+        class="proxy-region-bar"
+        :class="{ dragging: draggingRow !== null && draggingRow === regionBarEl }"
+        role="group"
+        :aria-label="tr('按地区筛选')"
+        @mousedown="onPillsMouseDown"
+        @wheel="onHorizontalWheel"
+        @scroll.passive="onHorizontalScroll"
+      >
+        <div class="proxy-region-track">
+          <button
+            type="button"
+            class="chip-btn proxy-region-chip"
+            :class="{ active: activeRegion === null }"
+            :aria-pressed="activeRegion === null"
+            data-testid="proxy-region-chip-all"
+            @click="activeRegion = null"
+          >
+            <span>{{ tr('全部') }}</span>
+            <span class="proxy-quick-count">{{ distinctProxies.size }}</span>
+          </button>
+          <button
+            v-for="region in regionFilters"
+            :key="region.id"
+            type="button"
+            class="chip-btn proxy-region-chip"
+            :class="{ active: activeRegion === region.id }"
+            :aria-pressed="activeRegion === region.id"
+            :data-testid="`proxy-region-chip-${region.id}`"
+            @click="toggleRegionFilter(region.id)"
+          >
+            <RegionFlag v-if="region.id !== 'OTHER'" :region="region.id" :size="15" class="region-chip-flag" />
+            <Icon v-else name="globe" :size="13" class="region-chip-flag" />
+            <span>{{ nodeRegionLabel(region.id) }}</span>
+            <span class="proxy-quick-count">{{ region.count }}</span>
+          </button>
+        </div>
       </div>
     </div>
 
@@ -2542,7 +2671,7 @@ onBeforeUnmount(() => {
     <section
       v-for="(group, index) in groups"
       :key="group.name"
-      v-memo="[group, groupChoices.get(group.name)!.key, autoNowKey, isOpen(group.name), view, compact, touchInteractions, hideFailed, showAutoGroups, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, kernelRunning, offlineProbe, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupStats.get(group.name), busyKeys, store.isHomeGroupPinned(group.name), batchSelectMode, batchSelected.size, openGroupMenuName === group.name, snap.settings?.group_test_urls?.[group.name]]"
+      v-memo="[group, groupChoices.get(group.name)!.key, autoNowKey, isOpen(group.name), view, compact, touchInteractions, hideFailed, showAutoGroups, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, kernelRunning, offlineProbe, store.testProgress.value, store.testResults.value, store.nodeDelayHistory.value, store.activeTest.value, store.pendingTests.value.size, groupStats.get(group.name), busyKeys, store.isHomeGroupPinned(group.name), batchSelectMode, batchSelected.size, openGroupMenuName === group.name, snap.settings?.group_test_urls?.[group.name]]"
       class="card group"
       :class="{
         open: isOpen(group.name),
@@ -2565,7 +2694,7 @@ onBeforeUnmount(() => {
           <span class="group-title">
             <span class="group-name">
               <strong :title="group.name"><NodeNameParts :parts="groupLabels.get(group.name)!" /></strong>
-              <span v-if="!compact" class="group-count" aria-hidden="true">{{ tr('{0} 个节点', { 0: group.nodes.length }) }}</span>
+              <span class="group-count" aria-hidden="true" data-testid="group-node-count">{{ compact ? group.nodes.length : tr('{0} 个节点', { 0: group.nodes.length }) }}</span>
             </span>
             <span
               v-if="group.fixed"
@@ -2580,6 +2709,20 @@ onBeforeUnmount(() => {
             <span v-if="groupTestedAt(group)" class="group-tested sr-only">{{ tr('测速') }} {{ formatRelative(groupTestedAt(group)!) }}</span>
           </span>
         </button>
+        <span
+          v-if="!compact && groupStats.get(group.name)?.health"
+          class="latency-spread group-spread"
+          aria-hidden="true"
+          data-testid="latency-spread"
+          :title="groupHealthText(group)"
+        >
+          <span
+            v-for="part in groupStats.get(group.name)!.spreadParts"
+            :key="part.tone"
+            :class="part.tone"
+            :style="{ flex: `${part.count} 1 0` }"
+          />
+        </span>
         <!-- With a mouse these wait for hover or focus; phones keep only ···, whose menu starts with the test. -->
         <div class="group-head-controls">
           <button
@@ -2714,6 +2857,10 @@ onBeforeUnmount(() => {
             :data-node="node.name"
             @contextmenu.prevent="openNodeContextMenu($event, group, node)"
             @keydown="onNodeKeydown($event, group, node)"
+            @mouseenter="showNodeHistoryPopover($event, node.name)"
+            @mouseleave="hideNodeHistoryPopover($event, node.name)"
+            @focusin="showNodeHistoryPopover($event, node.name)"
+            @focusout="hideNodeHistoryPopover($event, node.name)"
             @pointerdown="nodePress.start($event, { group, node })"
             @pointermove="nodePress.move"
             @pointerup="nodePress.end"
@@ -2737,6 +2884,14 @@ onBeforeUnmount(() => {
               @keydown.space.prevent="onNodeSelectClick(group, node)"
             >
               <span class="node-name" :title="nameTitle(node)">
+                <Icon
+                  v-if="node.selected && !isSmartGroup(group)"
+                  name="check"
+                  :size="13"
+                  :stroke="2.5"
+                  class="node-check"
+                  data-testid="node-selected-check"
+                />
                 <NodeNameParts :parts="nameParts(group, node)">
                   <span v-if="isSmartGroup(group) && node.selected" class="node-recent">{{ tr('最近常用') }}</span>
                   <span
@@ -2818,7 +2973,7 @@ onBeforeUnmount(() => {
               :aria-describedby="!kernelRunning && offlineProbe ? 'proxy-test-hint' : undefined"
               :disabled="!canTest || store.testing.value"
               :aria-busy="store.pendingTests.value.has(node.name) || undefined"
-              :title="canTest ? (nodeDelayKind(node) === 'tcping' && nodeDelay(node) ? tr('TCPing 握手延迟：{0}', { 0: nodeDelay(node) }) : tr('测试延迟')) : tr('连接后才能测速')"
+              :title="nodeDelayTitle(node)"
               :data-testid="`test-node-${node.name}`"
               @click="store.testNode(node.name)"
             >
@@ -2864,6 +3019,17 @@ onBeforeUnmount(() => {
       @close="mobileSheetTarget = null"
     >
       <div v-if="mobileSheetTarget" class="mobile-node-sheet" data-testid="mobile-node-sheet">
+        <div
+          v-if="mobileSheetHistory.length >= 2"
+          class="mobile-node-history"
+          data-testid="mobile-node-history"
+        >
+          <div class="mobile-node-history-head">
+            <span class="muted small">{{ tr('延迟趋势') }}</span>
+            <span class="muted small mono">{{ tr('最近 {0} 次测速', { 0: mobileSheetHistory.length }) }}</span>
+          </div>
+          <LatencySparkline :samples="mobileSheetHistory" show-summary />
+        </div>
         <button
           v-if="canPickNode(mobileSheetTarget.group) && mobileSheetTarget.group.kind === 'auto' && mobileSheetTarget.group.fixed !== mobileSheetTarget.node.name"
           type="button"
@@ -3084,6 +3250,22 @@ onBeforeUnmount(() => {
       :node-name="shareNodeName"
       @close="shareNodeName = null"
     />
+
+    <div
+      v-if="showHoveredHistory && hoveredHistory"
+      class="node-history-popover"
+      :class="hoveredHistory.placement"
+      :style="{ top: `${hoveredHistory.top}px`, left: `${hoveredHistory.left}px` }"
+      role="status"
+      data-testid="node-delay-history-popover"
+      @mouseleave="clearNodeHistoryPopover"
+    >
+      <div class="node-history-popover-head">
+        <strong class="ellipsis">{{ hoveredHistory.name }}</strong>
+        <span class="muted small mono">{{ tr('最近 {0} 次测速', { 0: hoveredHistorySamples.length }) }}</span>
+      </div>
+      <LatencySparkline :samples="hoveredHistorySamples" show-summary />
+    </div>
   </div>
 </template>
 
@@ -3453,7 +3635,7 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   }
 }
 
-/* ───────────── Group jump bar: plain names, the current one darker and bolder ───────────── */
+/* ───────────── Group jump bar: icon capsules with crisp active pill (R1, R8) ───────────── */
 .page.proxies .proxy-group-nav-row {
   display: flex;
   flex: 1 1 100%;
@@ -3466,23 +3648,24 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 .page.proxies .proxy-group-nav-row.overflowing {
   gap: 10px;
 }
-.page.proxies .group-pills::-webkit-scrollbar {
+.page.proxies .group-pills::-webkit-scrollbar,
+.page.proxies .proxy-region-bar::-webkit-scrollbar {
   display: none;
 }
-.page.proxies .group-pills.dragging,
-.page.proxies .group-pills.dragging * {
+.page.proxies :is(.group-pills, .proxy-region-bar).dragging,
+.page.proxies :is(.group-pills, .proxy-region-bar).dragging * {
   cursor: grabbing;
   user-select: none;
 }
-.page.proxies .group-pills[data-fade='right'] {
+.page.proxies :is(.group-pills, .proxy-region-bar)[data-fade='right'] {
   mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
   -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
 }
-.page.proxies .group-pills[data-fade='left'] {
+.page.proxies :is(.group-pills, .proxy-region-bar)[data-fade='left'] {
   mask-image: linear-gradient(to left, #000 calc(100% - 24px), transparent);
   -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 24px), transparent);
 }
-.page.proxies .group-pills[data-fade='both'] {
+.page.proxies :is(.group-pills, .proxy-region-bar)[data-fade='both'] {
   mask-image: linear-gradient(to right, transparent, #000 20px, #000 calc(100% - 28px), transparent);
   -webkit-mask-image: linear-gradient(to right, transparent, #000 20px, #000 calc(100% - 28px), transparent);
 }
@@ -3493,8 +3676,7 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   align-items: center;
   width: 0;
   min-width: 0;
-  /* The first name starts at the page edge; its padding reaches past it. */
-  margin: 0 0 0 -10px;
+  margin: 0;
   padding: 0;
   overflow-x: auto;
   overscroll-behavior-x: contain;
@@ -3511,9 +3693,11 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   display: flex;
   flex: none;
   align-items: center;
+  gap: 6px;
+  padding-block: 1px;
   width: max-content;
 }
-.shell:not(.compact) .page.proxies .group-pills:not([data-fade='none']) {
+.shell:not(.compact) .page.proxies :is(.group-pills, .proxy-region-bar):not([data-fade='none']) {
   cursor: grab;
 }
 .page.proxies .group-jump-all {
@@ -3552,30 +3736,39 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   flex: none;
   align-items: center;
   justify-content: center;
-  min-height: var(--control-h);
-  padding: 0 10px;
-  border-radius: var(--radius-control);
-  color: var(--text-3);
+  gap: 6px;
+  min-height: var(--control-h-sm);
+  padding: 0 11px 0 7px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-2);
   font-size: var(--type-secondary);
-  font-weight: 500;
+  font-weight: 520;
   white-space: nowrap;
   -webkit-tap-highlight-color: transparent;
-  transition: color var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.page.proxies .group-pill-mark {
+  flex: none;
+  border-radius: 999px;
 }
 .page.proxies .group-pill:focus-visible {
   outline-offset: -2px;
 }
-:is(.compact .page.proxies, .page.proxies.touch-device) .group-pill {
-  min-width: var(--touch-min);
-  min-height: var(--touch-min);
-}
-.page.proxies .group-pill:is(:hover, [aria-current], .focused) {
+.page.proxies .group-pill:hover {
+  border-color: var(--border-input);
+  background: var(--hover);
   color: var(--text);
 }
 .page.proxies .group-pill:is([aria-current], .focused) {
-  font-weight: 650;
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 620;
 }
 .page.proxies .group-pill.testing {
+  border-color: var(--accent-border);
   color: var(--accent-ink);
 }
 .page.proxies .group-pill-name {
@@ -3583,8 +3776,103 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   align-items: baseline;
   max-width: 160px;
   overflow: hidden;
-  padding-block: 6px;
+  padding-block: 4px;
   text-overflow: ellipsis;
+}
+.compact .page.proxies .group-pill {
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
+  padding: 6px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.compact .page.proxies .group-pill:hover,
+.compact .page.proxies .group-pill:is([aria-current], .focused) {
+  border-color: transparent;
+  background: transparent;
+}
+.compact .page.proxies .group-pill .group-pill-name {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--text-sm);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.compact .page.proxies .group-pill:is([aria-current], .focused) .group-pill-name {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 620;
+}
+
+/* ───────────── Exposed horizontal region filter strip below toolbar (R8) ───────────── */
+.page.proxies .proxy-region-bar-wrap {
+  min-width: 0;
+  margin-top: -2px;
+}
+.page.proxies .proxy-region-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x;
+  scrollbar-width: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.page.proxies .proxy-region-track {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding-block: 1px;
+  width: max-content;
+}
+.page.proxies .proxy-region-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: var(--type-caption);
+  font-weight: 520;
+  white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.page.proxies .proxy-region-chip:hover {
+  border-color: var(--border-input);
+  background: var(--hover);
+  color: var(--text);
+}
+.page.proxies .proxy-region-chip.active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 620;
+}
+.page.proxies .region-chip-flag {
+  flex: none;
+  border-radius: 2px;
+}
+:is(.compact .page.proxies, .page.proxies.touch-device) .proxy-region-chip {
+  min-height: var(--touch-min);
+  padding: 0 12px;
+  font-size: var(--type-footnote);
 }
 
 .page.proxies .test-progress-track {
@@ -3747,23 +4035,23 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   white-space: nowrap;
 }
 .page.proxies .group-count {
-  display: none;
+  display: inline;
   flex: none;
   color: var(--text-3);
   font-size: max(var(--font-min), 11.5px);
   font-variant-numeric: tabular-nums;
+}
+.page.proxies .group-spread {
+  flex: 0 0 60px;
+  min-width: 38px;
+  height: 4px;
+  opacity: 0.86;
 }
 .page.proxies .group-test-progress {
   flex: none;
   color: var(--text-3);
   font-size: var(--type-secondary);
   font-variant-numeric: tabular-nums;
-}
-/* Narrower panels leave the size to the menu. */
-@container main (min-width: 680px) {
-  .page.proxies .group-count {
-    display: inline;
-  }
 }
 /* Latency is coloured text; a node's figure is also the button that measures it again. */
 .page.proxies .node .delay {
@@ -3827,13 +4115,9 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   .page.proxies .node:is(:hover, :focus-within) .delay.untested:not(.busy):disabled {
     opacity: 0.4;
   }
-  /* The same for a group, except that its row closes up: size, test and ··· stay while it is being tested or its menu is open. */
-  .shell:not(.compact) .page.proxies:not(.touch-device) .group:not(:hover, .testing) .group-head:not(.menu-open):not(:has(:focus-visible)) :is(.group-count, .group-test, .group-more) {
+  /* Group test and ··· appear cleanly on hover or focus without hiding node count or colliding with health bar. */
+  .shell:not(.compact) .page.proxies:not(.touch-device) .group:not(:hover, .testing) .group-head:not(.menu-open):not(:has(:focus-visible)) :is(.group-test, .group-more) {
     opacity: 0;
-  }
-  /* Until then the pick ends at the arrow; it makes room for them, as on Home. */
-  .shell:not(.compact) .page.proxies:not(.touch-device) .group:not(:hover, .testing) .group-head:not(.menu-open):not(:has(:focus-visible)) .group-head-controls {
-    margin-left: calc((var(--icon-btn) + 2px) * -2);
   }
 }
 .page.proxies .group-count {
@@ -3876,6 +4160,52 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+.mobile-node-history {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+}
+.mobile-node-history-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.page.proxies .node-history-popover {
+  position: fixed;
+  z-index: var(--z-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 220px;
+  max-width: 290px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-control);
+  background: var(--overlay-surface);
+  box-shadow: var(--shadow-md);
+  pointer-events: none;
+}
+.page.proxies .node-history-popover.above {
+  transform: translateY(-100%);
+}
+.page.proxies .node-history-popover-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: var(--type-footnote);
+}
+.page.proxies .node-history-popover-head strong {
+  min-width: 0;
+  color: var(--text);
+  font-weight: 620;
 }
 .mobile-node-action {
   display: flex;
@@ -4001,6 +4331,9 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   .page.proxies .node:hover:not(.locked) {
     background: var(--hover);
   }
+  .page.proxies .nodes:not(.list) .node:hover:not(.locked, .selected, .switching) {
+    border-color: var(--border-input);
+  }
 }
 .compact .page.proxies .node:active:not(.locked) {
   background: var(--hover);
@@ -4068,6 +4401,12 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 .page.proxies .node.selected .node-name {
   color: var(--accent-ink);
   font-weight: 620;
+}
+.page.proxies .node-check {
+  flex: none;
+  align-self: center;
+  margin-right: 4px;
+  color: var(--accent-ink);
 }
 .page.proxies .node-recent {
   margin-right: 6px;
@@ -4406,6 +4745,7 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   .page.proxies .node .node-fav,
   .page.proxies .node .delay,
   .page.proxies .group-pill,
+  .page.proxies .proxy-region-chip,
   .page.proxies .test-progress-fill,
   .page.proxies .group-head .chevron {
     transition: none;

@@ -490,6 +490,7 @@ const profileRows = computed(() => filteredProfiles.value.map((profile) => {
     profile,
     status: profileStatus(profile),
     updatedLabel: profileUpdatedLabel(profile),
+    boundOverrides: boundOverrideCount(profile),
     hasHeaderQuota,
     hasInfoQuota,
   }
@@ -2440,7 +2441,7 @@ watch(
     <template v-else>
     <GroupedList v-for="group in profileGroups" :key="group.id" :title="group.title" :data-testid="`profiles-${group.id}`">
       <article
-        v-for="{ profile, status, updatedLabel, hasHeaderQuota, hasInfoQuota } in group.rows"
+        v-for="{ profile, status, updatedLabel, boundOverrides, hasHeaderQuota, hasInfoQuota } in group.rows"
         :key="profile.id"
         class="profile"
         :class="[
@@ -2518,7 +2519,17 @@ watch(
             </div>
           </header>
           <p class="profile-meta">
+            <span class="profile-source ellipsis" data-testid="profile-source">{{ profileSubtitle(profile) }}</span>
+            <span v-if="profile.proxy_count" data-testid="profile-node-count">{{ tr('{0} 个节点', { 0: profile.proxy_count }) }}</span>
             <span data-testid="profile-updated">{{ updatedLabel }}</span>
+            <button
+              v-if="boundOverrides > 0"
+              type="button"
+              class="link-btn profile-override-link"
+              data-testid="profile-override-count"
+              :title="tr('管理覆写')"
+              @click.stop="openOverrideLibrary(profile.id)"
+            >{{ boundOverrides === 1 ? tr('1 项覆写') : tr('{0} 项覆写', { 0: boundOverrides }) }}</button>
           </p>
           <SubscriptionUsage v-if="hasHeaderQuota" :profile="profile" quota-notice />
           <div
@@ -2570,8 +2581,17 @@ watch(
           </div>
         </template>
         <ListRow v-else :title="profile.name" clickable :disabled="store.busy[`enable:${profile.id}`]">
-          <template v-if="compact && hasHeaderQuota" #subtitle>
-            <SubscriptionUsage :profile="profile" quota-notice near-expiry plain />
+          <template #subtitle>
+            <SubscriptionUsage v-if="compact && hasHeaderQuota" :profile="profile" quota-notice near-expiry plain />
+            <span class="profile-row-meta">
+              <span class="profile-source" data-testid="profile-source">{{ profileSubtitle(profile) }}</span>
+              <template v-if="profile.proxy_count">
+                <span class="profile-meta-sep" aria-hidden="true">·</span>
+                <span data-testid="profile-node-count">{{ tr('{0} 个节点', { 0: profile.proxy_count }) }}</span>
+              </template>
+              <span class="profile-meta-sep" aria-hidden="true">·</span>
+              <span data-testid="profile-updated">{{ updatedLabel }}</span>
+            </span>
           </template>
           <template v-if="status || (!compact && hasHeaderQuota)" #value>
             <span

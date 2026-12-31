@@ -90,4 +90,34 @@
   font-size: max(var(--font-min), 11px);
   font-weight: 600;
   opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+/* Share of nodes per latency class; the same colours as the figures (R1, R8). */
+.latency-spread {
+  display: flex;
+  gap: 2px;
+  width: 100%;
+  height: 4px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+}
+.latency-spread > span {
+  min-width: 3px;
+  border-radius: 2px;
+  background: var(--control-track);
+}
+.latency-spread > .good {
+  background: var(--good);
+}
+.latency-spread > .fair {
+  background: var(--fair);
+}
+.latency-spread > .poor {
+  background: color-mix(in srgb, var(--poor) 62%, var(--fair));
+}
+.latency-spread > .failed {
+  background: var(--poor);
+}
+.latency-spread > .untested {
+  background: var(--control-track);
 }

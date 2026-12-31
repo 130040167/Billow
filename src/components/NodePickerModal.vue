@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import EmptyState from './EmptyState.vue'
 import HighlightText from './HighlightText.vue'
 import Icon from './Icon.vue'
+import LatencySparkline, { formatDelayHistoryTitle } from './LatencySparkline.vue'
 import Menu, { type MenuItem } from './Menu.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
@@ -36,7 +37,7 @@ import FlagText from './FlagText.vue'
 import NodeNameParts from './NodeNameParts.vue'
 import { useStore } from '../lib/store'
 import { listContentTop, useVirtualList } from '../lib/ui/virtual'
-import type { DelayKind, NodeGroup, NodeItem } from '../lib/types'
+import type { DelayKind, NodeDelaySample, NodeGroup, NodeItem } from '../lib/types'
 
 const BUILTIN_POLICIES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE', 'COMPATIBLE'])
 const NON_PROTOCOL_TYPES = new Set([
@@ -543,6 +544,8 @@ interface PickerRowModel {
   canTest: boolean
   delayLabel: string
   delayKind: DelayKind | null
+  delayHistory: readonly NodeDelaySample[]
+  delayHistoryTitle: string
   tone: string
   testing: boolean
 }
@@ -587,6 +590,8 @@ const visibleRows = computed<PickerRowModel[]>(() => {
       canTest: canTestNode(node),
       delayLabel: delayText(state.delay, state.failed),
       delayKind: state.failed ? null : state.delayKind,
+      delayHistory: store.nodeDelaySamples(node.name),
+      delayHistoryTitle: formatDelayHistoryTitle(store.nodeDelaySamples(node.name)),
       tone: delayTone(state.delay, state.failed),
       testing: pending.has(node.name),
     }
@@ -1223,6 +1228,14 @@ function onSearchKeydown(event: KeyboardEvent) {
               </span>
             </button>
 
+            <LatencySparkline
+              v-if="switchingNode !== row.node.name && row.delayHistory.length >= 2"
+              class="node-picker-sparkline"
+              :samples="row.delayHistory"
+              compact
+              :show-summary="!compact"
+            />
+
             <button
               v-if="!compact && switchingNode !== row.node.name"
               type="button"
@@ -1249,7 +1262,12 @@ function onSearchKeydown(event: KeyboardEvent) {
               :disabled="!canTest || store.testing.value || isSwitching"
               :aria-busy="row.testing || undefined"
               :aria-label="tr('测速 {0}', { 0: row.node.name })"
-              :title="canTest ? (row.delayKind === 'tcping' && row.delayLabel ? tr('TCPing 握手延迟：{0}', { 0: row.delayLabel }) : tr('测试延迟')) : tr('连接后才能测速')"
+              :title="canTest
+                ? [
+                    row.delayKind === 'tcping' && row.delayLabel ? tr('TCPing 握手延迟：{0}', { 0: row.delayLabel }) : tr('测试延迟'),
+                    row.delayHistoryTitle,
+                  ].filter(Boolean).join(' · ')
+                : tr('连接后才能测速')"
               :data-testid="`picker-test-node-${row.node.name}`"
               @click.stop="store.testNode(row.node.name)"
             >
@@ -1267,7 +1285,10 @@ function onSearchKeydown(event: KeyboardEvent) {
               v-else-if="switchingNode !== row.node.name && row.delayLabel"
               class="delay node-picker-delay-static"
               :class="row.tone"
-              :title="row.delayKind === 'tcping' ? tr('TCPing 握手延迟：{0}', { 0: row.delayLabel }) : undefined"
+              :title="[
+                row.delayKind === 'tcping' ? tr('TCPing 握手延迟：{0}', { 0: row.delayLabel }) : '',
+                row.delayHistoryTitle,
+              ].filter(Boolean).join(' · ') || undefined"
             >
               <span v-if="row.delayKind === 'tcping'" class="delay-kind">TCP</span>
               {{ row.delayLabel }}
@@ -1524,6 +1545,11 @@ function onSearchKeydown(event: KeyboardEvent) {
 .node-picker-delay-static {
   flex: none;
   margin-right: 10px;
+}
+
+.node-picker-sparkline {
+  flex: none;
+  margin-right: 4px;
 }
 
 .node-picker-row-more {

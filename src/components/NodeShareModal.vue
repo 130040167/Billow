@@ -6,6 +6,7 @@ import { encodeQrMatrix, matrixToSvgPath } from '../lib/qrEncode'
 import { useStore } from '../lib/store'
 import type { CustomNode, CustomNodeShare, NodeDetailView } from '../lib/types'
 import Icon from './Icon.vue'
+import LatencySparkline from './LatencySparkline.vue'
 import Modal from './Modal.vue'
 import QrPreview from './QrPreview.vue'
 
@@ -368,6 +369,12 @@ const detailBasicItems = computed(() => {
   return rows
 })
 
+/** Session-scoped delay history samples for this node (R8). */
+const delayHistory = computed(() => {
+  const name = props.nodeName || detail.value?.name || props.node?.name || share.value?.name || ''
+  return name ? store.nodeDelaySamples(name) : []
+})
+
 const maskedUri = computed(() => share.value?.uri ? maskShareUri(share.value.uri) : '')
 const displayedUri = computed(() => secretsRevealed.value ? share.value?.uri : maskedUri.value)
 
@@ -679,6 +686,19 @@ async function copyYaml() {
         </dl>
       </section>
 
+      <section
+        v-if="delayHistory.length >= 2"
+        class="node-detail-history"
+        :aria-label="tr('延迟历史趋势')"
+        data-testid="node-detail-latency-history"
+      >
+        <div class="node-detail-history-head">
+          <span class="muted small">{{ tr('延迟趋势') }}</span>
+          <span class="muted small mono">{{ tr('最近 {0} 次测速', { 0: delayHistory.length }) }}</span>
+        </div>
+        <LatencySparkline :samples="delayHistory" show-summary />
+      </section>
+
       <p
         v-if="detail && detail.stripped_keys.length"
         class="muted small node-share-note"
@@ -890,6 +910,23 @@ async function copyYaml() {
   margin: 0;
   text-align: right;
   overflow-wrap: anywhere;
+}
+
+.node-detail-history {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+}
+
+.node-detail-history-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .node-detail-params {
