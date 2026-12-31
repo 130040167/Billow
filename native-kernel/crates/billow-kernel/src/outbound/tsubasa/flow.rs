@@ -68,6 +68,8 @@ pub(super) struct Flow {
     pub high: u64,
     window: u64,
     pub pending: VecDeque<(Vec<u8>, bool, OwnedSemaphorePermit)>,
+    backlog: Vec<u8>,
+    draining_since: Option<tokio::time::Instant>,
     contiguous: u64,
     end: Option<u64>,
     queued: BTreeMap<u64, Vec<u8>>,
@@ -86,14 +88,47 @@ impl Flow {
             accounted: 0,
             high: 0,
             pending: VecDeque::new(),
+            backlog: Vec::new(),
+            draining_since: None,
             contiguous: 0,
             end: None,
             queued: BTreeMap::new(),
         }
     }
 
-    pub fn abandoned(&self) -> bool {
-        self.pipe.tx.is_closed() && self.pipe.budget.available_permits() == self.pipe.slots
+    pub fn abandoned(&mut self) -> bool {
+        if !self.pipe.tx.is_closed() {
+            return false;
+        }
+        // A pending DATA record owns a permit until peer credit arrives.
+        // Only wait for records still in the command channel, or a graceful
+        // shutdown that needs to drain its last bytes before FIN.
+        if self.pipe.budget.available_permits() + self.pending.len() < self.pipe.slots {
+            return false;
+        }
+        if self.pending.back().is_some_and(|(_, fin, _)| *fin) {
+            return self
+                .draining_since
+                .get_or_insert_with(tokio::time::Instant::now)
+                .elapsed()
+                >= std::time::Duration::from_secs(30);
+        }
+        true
+    }
+
+    pub fn deliver(&mut self) {
+        if !self.backlog.is_empty() {
+            let Ok(slot) = self.pipe.tx.try_reserve() else {
+                return;
+            };
+            slot.send(Received::Data(std::mem::take(&mut self.backlog)));
+        }
+        if !self.read_done
+            && self.end == Some(self.contiguous)
+            && self.pipe.tx.try_send(Received::End).is_ok()
+        {
+            self.read_done = true;
+        }
     }
 
     pub fn consumed(&self) -> u64 {
@@ -134,16 +169,21 @@ impl Flow {
             self.queued.insert(offset, data);
             while let Some(chunk) = self.queued.remove(&self.contiguous) {
                 self.contiguous += chunk.len() as u64;
-                self.pipe
-                    .tx
-                    .try_send(Received::Data(chunk))
-                    .map_err(|_| closed())?;
+                if self.backlog.is_empty() {
+                    if let Ok(slot) = self.pipe.tx.try_reserve() {
+                        slot.send(Received::Data(chunk));
+                        continue;
+                    }
+                }
+                // Flow control is byte based. Coalesce small writes when the
+                // application falls behind without losing the trailing FIN.
+                if self.backlog.len() + chunk.len() > 64 << 20 {
+                    return Err(closed());
+                }
+                self.backlog.extend_from_slice(&chunk);
             }
         }
-        if !self.read_done && self.end == Some(self.contiguous) {
-            self.pipe.tx.try_send(Received::End).map_err(|_| closed())?;
-            self.read_done = true;
-        }
+        self.deliver();
         self.high = self.high.max(end);
         Ok(charge)
     }
@@ -348,5 +388,45 @@ impl DatagramReader {
             Some(Received::End) => Ok(None),
             None => Err(closed()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn cancelled_writer_releases_a_zero_credit_stream() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let (mut tcp, pipe) = Tcp::pair(1, tx, 1024, 1024);
+        let mut flow = Flow::new(pipe, 0, STREAM_WINDOW);
+        tcp.write_all(b"waiting").await.unwrap();
+        drop(tcp);
+        assert!(!flow.abandoned());
+        let Some(Input::Data(_, data, fin, permit)) = rx.recv().await else {
+            panic!()
+        };
+        flow.pending.push_back((data, fin, permit));
+        assert!(flow.send(1, 0).is_none());
+        assert!(flow.abandoned());
+    }
+
+    #[tokio::test]
+    async fn small_chunks_and_fin_fit_in_a_byte_window() {
+        let (tx, _) = mpsc::channel(4);
+        let (mut tcp, pipe) = Tcp::pair(1, tx, 1024, 1024);
+        let mut flow = Flow::new(pipe, 0, STREAM_WINDOW);
+        for n in 0..8200 {
+            flow.receive(n * 512, vec![n as u8; 512], n == 8199, CONN_WINDOW)
+                .unwrap();
+        }
+        let mut buf = [0; 512];
+        for n in 0..8200 {
+            flow.deliver();
+            tcp.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, [n as u8; 512]);
+        }
+        assert_eq!(tcp.read(&mut buf).await.unwrap(), 0);
     }
 }

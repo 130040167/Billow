@@ -8,11 +8,17 @@ use super::{
 };
 
 fn address(value: &str) -> Result<Value, String> {
-    if value.parse::<std::net::IpAddr>().is_ok()
-        || value
+    let ip = value.parse::<std::net::IpAddr>().ok().or_else(|| {
+        value
             .parse::<std::net::SocketAddr>()
-            .is_ok_and(|a| a.port() != 0)
-    {
+            .ok()
+            .filter(|a| a.port() != 0)
+            .map(|a| a.ip())
+    });
+    if ip.is_some_and(|ip| {
+        let ip = ip.to_canonical();
+        !ip.is_unspecified() && !ip.is_multicast()
+    }) {
         Ok(Value::String(value.to_owned()))
     } else {
         Err("Tsubasa 的 also 地址无效".into())
@@ -167,6 +173,19 @@ mod tests {
             "pass@host:1?also=host",
         ] {
             assert!(parse(rest).is_err());
+        }
+    }
+
+    #[test]
+    fn additional_addresses_reject_unspecified_and_multicast_ips() {
+        for addr in [
+            "0.0.0.0",
+            "ff02::1",
+            "::ffff:224.0.0.1",
+            "[::]:55",
+            "127.0.0.1:0",
+        ] {
+            assert!(address(addr).is_err(), "{addr}");
         }
     }
 }

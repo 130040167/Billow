@@ -70,7 +70,8 @@ pub(super) fn parse(entry: &mut Entry<'_>) -> Result<TsubasaOutbound, ConfigErro
     }
     let obfs = entry.bool("obfs")?.unwrap_or(false);
     let tls_prefix = match entry.string("obfs-prefix")?.as_deref() {
-        None | Some("" | "none") => false,
+        None | Some("") => false,
+        Some("none") if obfs => false,
         Some("tls") if obfs => true,
         _ => return Err(entry.invalid("tsubasa: invalid obfs-prefix (tls requires obfs)")),
     };
@@ -119,10 +120,11 @@ pub(super) fn parse(entry: &mut Entry<'_>) -> Result<TsubasaOutbound, ConfigErro
             .map(|ip| SocketAddr::new(ip, port))
             .or_else(|_| value.parse::<SocketAddr>())
             .map_err(|_| entry.invalid("tsubasa: invalid additional IP address"))?;
-        if addr.port() == 0 {
-            return Err(entry.invalid("tsubasa: invalid additional port"));
+        let ip = addr.ip().to_canonical();
+        if addr.port() == 0 || ip.is_unspecified() || ip.is_multicast() {
+            return Err(entry.invalid("tsubasa: invalid additional address"));
         }
-        also.push(addr);
+        also.push(SocketAddr::new(ip, addr.port()));
     }
     let windows = Windows::parse(
         &entry.string("conn-window")?.unwrap_or_default(),

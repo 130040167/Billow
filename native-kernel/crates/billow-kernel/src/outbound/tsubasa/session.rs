@@ -15,6 +15,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     io,
     net::SocketAddr,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -43,10 +44,11 @@ struct Sender {
     path: usize,
     rate: u64,
     ready: Instant,
+    line: Option<Arc<Mutex<Instant>>>,
 }
 
 impl Sender {
-    fn new(packets: Packets, windows: Windows) -> Self {
+    fn new(packets: Packets, windows: Windows, line: Option<Arc<Mutex<Instant>>>) -> Self {
         let mut queue = VecDeque::new();
         if windows.connection != CONN_WINDOW || windows.stream != STREAM_WINDOW {
             queue.push_back(Frame::Windows(windows.stream, windows.connection));
@@ -57,6 +59,7 @@ impl Sender {
             queue,
             packets,
             rate: windows.rate,
+            line,
             ready: Instant::now(),
             stripe: Vec::new(),
             first: 0,
@@ -143,7 +146,17 @@ impl Sender {
         if self.rate > 0 {
             let cost = Duration::from_secs_f64((size + 28) as f64 * 8.0 / self.rate as f64);
             let now = Instant::now();
-            self.ready = self.ready.max(now - Duration::from_millis(2)) + cost;
+            // One rate budget per listener. Each session reserves its next
+            // send time under a short lock and waits outside the lock so
+            // feedback and other sessions keep making progress.
+            let advance = |ready: Instant| ready.max(now - Duration::from_millis(2)) + cost;
+            if let Some(line) = &self.line {
+                let mut next = line.lock().unwrap();
+                *next = advance(*next);
+                self.ready = *next;
+            } else {
+                self.ready = advance(self.ready);
+            }
         }
     }
 
@@ -187,6 +200,7 @@ impl Sender {
 
 pub(super) struct Listener {
     pub sender: mpsc::Sender<Accepted>,
+    pub line: Arc<Mutex<Instant>>,
     pub user: Option<String>,
 }
 
@@ -229,6 +243,7 @@ impl Session {
         packets: Packets,
         windows: Windows,
     ) -> Self {
+        let line = listener.as_ref().map(|l| l.line.clone());
         Self {
             token: listener.is_none().then(rand::random),
             link,
@@ -239,7 +254,7 @@ impl Session {
             low_id: 0,
             early: HashMap::new(),
             early_count: 0,
-            tx: Sender::new(packets, windows),
+            tx: Sender::new(packets, windows, line),
             windows,
             rx: Receiver::default(),
             encoder: super::datagram::Encoder::new(packets),
@@ -538,6 +553,7 @@ impl Session {
                 closed.push((id, !flow.send_done));
                 continue;
             }
+            flow.deliver();
             let n = flow.consumed();
             // The connection may be full even when no individual stream
             // has crossed its update threshold.

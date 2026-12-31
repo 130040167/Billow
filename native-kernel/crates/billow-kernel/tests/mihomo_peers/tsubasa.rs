@@ -161,6 +161,11 @@ fn invalid_credentials_transports_and_options_are_rejected_at_load_time() {
         "password: x, mtu: 507",
         "password: x, mtu: 65508",
         "password: x, obfs-prefix: tls",
+        "password: x, obfs-prefix: none",
+        "password: x, also: ['0.0.0.0']",
+        "password: x, also: ['ff02::1']",
+        "password: x, also: ['[::ffff:0.0.0.0]:53']",
+        "password: x, also: ['::ffff:224.0.0.1']",
         "password: x, obfs: true, look: quic",
         "password: x, look: quic, mtu: 1249",
         "password: x, look-name: example.org",
@@ -482,4 +487,44 @@ fn fallback_server_replaces_an_unresponsive_primary() {
     exercise(client.proxy);
     blackhole.set_nonblocking(true).unwrap();
     assert!(blackhole.recv(&mut [0; 4096]).is_ok(), "skipped primary");
+}
+
+#[test]
+fn listener_rate_is_shared_across_independent_clients() {
+    let port = free_port();
+    let options = format!(", password: {PASSWORD}, max-rate: 2M");
+    let config = format!(
+        "listeners:\n{}rules: ['MATCH,DIRECT']\n",
+        listener("tsubasa", port, &options)
+    );
+    let _server = Kernel::start_from_yaml(&config, None, Limits::default())
+        .unwrap()
+        .0;
+    let (first, _) = start_kernel(&proxy(port, ""));
+    let (second, _) = start_kernel(&proxy(port, ""));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let echo = common::spawn_endpoint(common::EchoMode::Echo).await;
+        let (a, b) = tokio::join!(
+            common::socks5_connect(first.proxy, "127.0.0.1", echo.port),
+            common::socks5_connect(second.proxy, "127.0.0.1", echo.port)
+        );
+        let exchange = |mut stream: tokio::net::TcpStream| async move {
+            let data = vec![23; 256 * 1024];
+            stream.write_all(&data).await.unwrap();
+            let mut response = vec![0; data.len()];
+            stream.read_exact(&mut response).await.unwrap();
+            assert!(response == data);
+        };
+        let start = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(exchange(a.unwrap()), exchange(b.unwrap()));
+        })
+        .await
+        .expect("shared rate stopped a client");
+        assert!(start.elapsed() >= Duration::from_millis(1950));
+    });
 }

@@ -215,7 +215,7 @@ impl Group {
         }
         if let Some(n) = self.count {
             let missing = n - self.held;
-            if missing > 0 && missing <= self.repairs.len() && n <= 256 {
+            if missing > 0 && missing <= self.repairs.len() {
                 let mut reconstructed = self.symbols.clone();
                 if wire::recover_symbols(&mut reconstructed, &self.repairs, true) {
                     for (old, data) in self.symbols.iter().zip(reconstructed) {
@@ -249,6 +249,9 @@ pub(super) struct Decoder {
     arrivals: BTreeSet<(Instant, u64)>,
     fragments: HashMap<(u32, u16), Assembly>,
     groups: HashMap<u32, Group>,
+    // Completed generations can receive extra parity or a late original.
+    // A direct-mapped history bounds memory even when IDs jump or wrap.
+    finished: Vec<Option<u32>>,
     memory: usize,
     next: u64,
     waiting: BTreeMap<u64, (Instant, Vec<u8>)>,
@@ -302,6 +305,10 @@ impl Decoder {
     fn protected(&mut self, kind: u8, b: &[u8]) -> Option<()> {
         let id = dword(b)?;
         let index = word(&b[4..])?;
+        let slot = id as usize % (MAX_ENTRIES * 4);
+        if self.finished.get(slot) == Some(&Some(id)) {
+            return None;
+        }
         if self.memory + b.len() > MAX_BYTES
             || self.groups.len() >= MAX_ENTRIES && !self.groups.contains_key(&id)
         {
@@ -314,6 +321,10 @@ impl Decoder {
         if group.count == Some(group.held) {
             self.memory -= group.bytes;
             self.groups.remove(&id);
+            if self.finished.is_empty() {
+                self.finished.resize(MAX_ENTRIES * 4, None);
+            }
+            self.finished[slot] = Some(id);
         }
         for record in output {
             if let Some((&tag, data)) = record.split_first() {
@@ -570,5 +581,56 @@ mod tests {
         assert_eq!(tx.flush().len(), 2);
         assert_eq!(tx.bytes, 0);
         assert!(tx.flush().is_empty());
+    }
+
+    #[test]
+    fn extra_repairs_and_late_originals_never_reopen_completed_generations() {
+        let mut tx = Encoder::new(Packets {
+            fec: true,
+            group: 2,
+            repairs: 2,
+            ..Default::default()
+        });
+        let mut rx = Decoder::default();
+        for _ in 0..1025 {
+            let first = tx.encode(9, 1, b"one", 1280);
+            for frame in first
+                .iter()
+                .chain(tx.encode(9, 1, b"two", 1280).iter())
+                .chain(&first)
+            {
+                rx.receive(frame[0], &frame[1..]);
+            }
+            assert_eq!(rx.release().len(), 2);
+            assert!(rx.groups.is_empty());
+            assert_eq!(rx.memory, 0);
+        }
+    }
+
+    #[test]
+    fn recovers_a_missing_source_in_a_large_group() {
+        let mut tx = Encoder::new(Packets {
+            fec: true,
+            group: 1024,
+            ..Default::default()
+        });
+        let mut rx = Decoder::new(Packets {
+            depth: 2048,
+            ..Default::default()
+        });
+        for n in 0..1024u32 {
+            let frames = tx.encode(1, 1, &n.to_be_bytes(), 1280);
+            if n != 8 {
+                for frame in frames {
+                    rx.receive(frame[0], &frame[1..]);
+                }
+            }
+        }
+        let received = rx.release();
+        assert_eq!(received.len(), 1024);
+        assert_eq!(
+            received[8],
+            (1, Frame::Datagram(1, 8u32.to_be_bytes().to_vec()))
+        );
     }
 }

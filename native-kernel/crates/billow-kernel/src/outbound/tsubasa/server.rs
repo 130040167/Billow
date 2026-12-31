@@ -23,6 +23,7 @@ pub(crate) struct Server {
     opts: Arc<Options>,
     sessions: HashMap<u32, mpsc::Sender<Incoming>>,
     tasks: JoinSet<u32>,
+    line: Arc<std::sync::Mutex<tokio::time::Instant>>,
     output: mpsc::Sender<Incoming>,
     accepted: mpsc::Sender<Accepted>,
     limit: usize,
@@ -51,6 +52,7 @@ impl Server {
             accepted,
             sessions: HashMap::new(),
             tasks: JoinSet::new(),
+            line: Arc::new(std::sync::Mutex::new(tokio::time::Instant::now())),
             limit,
         })
     }
@@ -108,6 +110,7 @@ impl Server {
                 );
                 let listener = Listener {
                     sender: self.accepted.clone(),
+                    line: self.line.clone(),
                     user: user.name.clone(),
                 };
                 let session = Session::new(
