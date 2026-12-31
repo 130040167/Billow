@@ -240,7 +240,6 @@ pub(super) struct Receiver {
     cipher: Cipher,
     streams: HashMap<u32, ReplayWindow>,
     slots: Vec<Fragments>,
-    pub(super) last_verified: Option<Instant>,
 }
 
 impl Receiver {
@@ -249,7 +248,6 @@ impl Receiver {
             cipher: Cipher::new(&material[16..32], &material[44..56]),
             streams: HashMap::new(),
             slots: Vec::new(),
-            last_verified: None,
         }
     }
 
@@ -288,7 +286,6 @@ impl Receiver {
             .decrypt_in_place_detached((&nonce).into(), header, payload, (&*tag).into())
             .ok()?;
         self.streams.entry(ssrc).or_default().commit(index);
-        self.last_verified = Some(Instant::now());
         let plain = if header[0] & 0x20 != 0 {
             let padding = usize::from(*payload.last()?);
             &payload[..payload.len().checked_sub(padding)?]

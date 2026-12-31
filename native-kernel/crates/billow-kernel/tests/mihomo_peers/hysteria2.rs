@@ -218,3 +218,107 @@ fn listener_reload_replaces_webrtc_sessions_and_credentials_on_the_same_port() {
     assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
     assert_eq!(sink.accepted.load(Ordering::Relaxed), 0);
 }
+
+// Exercise the real QUIC teardown path with a single permitted carrier.
+// wait_idle ensures the authenticated close reaches the server before reuse.
+fn authenticate_from(target: SocketAddr, source: std::net::UdpSocket, password: &str) -> u16 {
+    use billow_kernel::{
+        keys::Secret,
+        outbound::{h3, quic, tls::ClientTls},
+        proxies::TlsSettings,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let deadline = Duration::from_secs(4);
+        tokio::time::timeout(deadline, async {
+            let mut options = quic::QuicOptions::new(vec!["h3".into()]);
+            options.obfs = Some(quic::Obfs::WebRtc(Secret::new("test-obfs")));
+            options.datagrams = true;
+            let tls = TlsSettings {
+                skip_cert_verify: true,
+                ..Default::default()
+            };
+            let (connection, endpoint) = quic::connect_over_socket(
+                source,
+                target,
+                "localhost",
+                &tls,
+                &ClientTls::new(&[]),
+                &options,
+                deadline,
+            )
+            .await
+            .unwrap();
+            let session = h3::Session::open(connection.clone(), endpoint.clone())
+                .await
+                .unwrap();
+            let response = session
+                .request(&[
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", "hysteria"),
+                    (":path", "/auth"),
+                    ("hysteria-auth", password),
+                ])
+                .await
+                .unwrap();
+            connection.close(0u32.into(), b"done");
+            endpoint.wait_idle().await;
+            response.status
+        })
+        .await
+        .expect("WebRTC carrier did not complete")
+    })
+}
+
+fn single_carrier_server() -> (Kernel, SocketAddr) {
+    let port = free_port();
+    let server = Kernel::start_from_yaml(
+        &server_config(port, MODES[3]),
+        cert_dir(),
+        Limits {
+            max_sessions: 1,
+            ..Limits::default()
+        },
+    )
+    .unwrap()
+    .0;
+    (server, SocketAddr::from(([127, 0, 0, 1], port)))
+}
+
+#[test]
+fn webrtc_short_connections_release_their_source_port_after_auth_failure() {
+    let (_server, target) = single_carrier_server();
+    // More than max_sessions + 8 distinct ports must not exhaust the table.
+    for _ in 0..10 {
+        assert_eq!(
+            authenticate_from(target, common::bind_loopback_udp(), "wrong"),
+            404
+        );
+    }
+    assert_eq!(
+        authenticate_from(target, common::bind_loopback_udp(), HYSTERIA2_PASSWORD),
+        233
+    );
+}
+
+#[test]
+fn webrtc_short_connections_can_reconnect_on_the_same_and_fresh_ports() {
+    let (_server, target) = single_carrier_server();
+    let source = common::bind_loopback_udp();
+    for _ in 0..3 {
+        assert_eq!(
+            authenticate_from(target, source.try_clone().unwrap(), HYSTERIA2_PASSWORD),
+            233
+        );
+    }
+    for _ in 0..10 {
+        assert_eq!(
+            authenticate_from(target, common::bind_loopback_udp(), HYSTERIA2_PASSWORD),
+            233
+        );
+    }
+}

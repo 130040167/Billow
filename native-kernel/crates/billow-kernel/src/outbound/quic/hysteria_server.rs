@@ -16,7 +16,7 @@ use super::{salamander_frame, salamander_unframe, Gecko, Obfs, Salamander};
 enum Codec {
     Salamander(Salamander),
     Gecko(Gecko),
-    WebRtc(Mutex<Server>),
+    WebRtc(Arc<Mutex<Server>>),
 }
 
 struct Socket {
@@ -30,21 +30,77 @@ impl std::fmt::Debug for Socket {
     }
 }
 
+pub(crate) struct Sessions(Option<Arc<Mutex<Server>>>);
+
+pub(crate) struct Lease(Option<Owner>);
+
+struct Owner {
+    table: Arc<Mutex<Server>>,
+    peer: SocketAddr,
+    generation: [u8; 32],
+    replaced: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl Sessions {
+    pub(crate) fn claim(&self, incoming: &quinn::Incoming) -> Option<Lease> {
+        let Some(table) = &self.0 else {
+            return Some(Lease(None));
+        };
+        let peer = incoming.remote_address();
+        let (generation, replaced) = table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .claim(peer, incoming.orig_dst_cid())?;
+        Some(Lease(Some(Owner {
+            table: table.clone(),
+            peer,
+            generation,
+            replaced,
+        })))
+    }
+}
+
+impl Lease {
+    pub(crate) async fn hold(mut self, task: impl std::future::Future<Output = ()>) {
+        match &mut self.0 {
+            None => task.await,
+            Some(owner) => tokio::select! {
+                _ = &mut owner.replaced => (),
+                _ = task => (),
+            },
+        }
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release(self.peer, self.generation);
+    }
+}
+
 pub(crate) fn wrap(
     inner: Arc<dyn AsyncUdpSocket>,
     obfs: Option<Obfs>,
     limit: usize,
-) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+) -> io::Result<(Arc<dyn AsyncUdpSocket>, Sessions)> {
     let codec = match obfs {
-        None => return Ok(inner),
+        None => return Ok((inner, Sessions(None))),
         Some(Obfs::Salamander(v)) => Codec::Salamander(v),
         Some(Obfs::Gecko(v)) => Codec::Gecko(v),
-        Some(Obfs::WebRtc(v)) => {
-            Codec::WebRtc(Mutex::new(Server::new(v.expose().as_bytes(), limit)))
-        }
+        Some(Obfs::WebRtc(v)) => Codec::WebRtc(Arc::new(Mutex::new(Server::new(
+            v.expose().as_bytes(),
+            limit,
+        )))),
         _ => return Err(io::ErrorKind::Unsupported.into()),
     };
-    Ok(Arc::new(Socket { inner, codec }))
+    let sessions = Sessions(match &codec {
+        Codec::WebRtc(table) => Some(table.clone()),
+        _ => None,
+    });
+    Ok((Arc::new(Socket { inner, codec }), sessions))
 }
 
 impl AsyncUdpSocket for Socket {

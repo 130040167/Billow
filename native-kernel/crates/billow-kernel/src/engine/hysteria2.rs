@@ -43,7 +43,12 @@ struct Session<'a> {
     local: SocketAddr,
 }
 
-fn endpoint(listener: &Arc<Listener>, opts: &Options, limit: usize) -> io::Result<Endpoint> {
+fn endpoint(
+    listener: &Arc<Listener>,
+    opts: &Options,
+    limit: usize,
+    socket: Arc<dyn quinn::AsyncUdpSocket>,
+) -> io::Result<Endpoint> {
     let mut tls = listener
         .entry
         .tls
@@ -69,11 +74,6 @@ fn endpoint(listener: &Arc<Listener>, opts: &Options, limit: usize) -> io::Resul
         .datagram_receive_buffer_size(Some(256 * 1024))
         .datagram_send_buffer_size(256 * 1024);
     config.transport_config(Arc::new(transport));
-    let socket = quic::hysteria_server_socket(
-        Arc::new(StagedSocket(Arc::downgrade(listener))),
-        opts.obfs(),
-        limit,
-    )?;
     Endpoint::new_with_abstract_socket(
         Default::default(),
         Some(config),
@@ -99,7 +99,13 @@ async fn run(
     context: &SessionContext,
     updates: Updates,
 ) -> io::Result<()> {
-    let endpoint = endpoint(&listener, opts, context.limits.max_sessions)?;
+    let limit = context.limits.max_sessions;
+    let (socket, sessions) = quic::hysteria_server_socket(
+        Arc::new(StagedSocket(Arc::downgrade(&listener))),
+        opts.obfs(),
+        limit,
+    )?;
+    let endpoint = endpoint(&listener, opts, limit, socket)?;
     let slots = context
         .counters
         .hysteria2_quic_slots
@@ -109,9 +115,17 @@ async fn run(
     let mut id = 0_u64;
     loop {
         tokio::select! {
+            // Release finished and superseded sessions before admitting new ones.
+            biased;
             Some(_) = connections.next(), if !connections.is_empty() => (),
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { return Ok(()) };
+                // Claim before authentication so failures and timeouts also
+                // discard their media keys. Ignore stale queued Initials.
+                let Some(lease) = sessions.claim(&incoming) else {
+                    incoming.ignore();
+                    continue;
+                };
                 let Ok(permit) = slots.try_acquire() else {
                     incoming.refuse();
                     continue;
@@ -123,7 +137,7 @@ async fn run(
                     listeners: updates.clone(),
                     peer: canonical_addr(incoming.remote_address()),
                 };
-                let drive = async move {
+                let drive = lease.hold(async move {
                     let _permit = permit;
                     let handshake = async {
                         let connection = incoming.await.map_err(io::Error::other)?;
@@ -133,7 +147,7 @@ async fn run(
                     if let Ok(Ok((connection,user,_controls))) = timeout(context.limits.handshake_timeout, handshake).await {
                         session.accept(&connection, &user).await;
                     }
-                };
+                });
                 let runtime = &context.runtime;
                 connections.push(Box::pin(runtime.groups.egress.scope(outbound::with_tcp_keepalive(
                     runtime.config.tcp_keepalive,
