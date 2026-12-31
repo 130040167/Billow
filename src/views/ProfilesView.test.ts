@@ -394,8 +394,8 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(card('p1').find('[data-testid="profile-quota-low"]').exists()).toBe(false)
     await change('p1', { used: 85, total: 100 })
     expect(card('p1').get('[data-testid="profile-quota-low"]').text()).toBe('流量不足 · 已用 85%')
-    // The distant expiry gives way on the card and moves to the menu.
-    expect(card('p1').find('[data-testid="profile-expiry"]').exists()).toBe(false)
+    // The profile in use always names its expiry (R4).
+    expect(card('p1').get('[data-testid="profile-expiry"]').attributes('data-status')).toBe('valid')
     await openMenu('p1')
     expect(menuInfo('expiry')).toMatch(/到期$/)
     await openMenu('p1')
@@ -1349,6 +1349,7 @@ describe('ProfilesView R4 & R8 upgrades: type filter, single-banner priority, WK
     expect(infoQuota.text()).toContain('170 GB')
     expect(infoQuota.text()).toContain('200 GB')
     expect(infoQuota.get('[data-testid="profile-quota-low"]').text()).toBe('流量不足 · 已用 85%')
+    expect(infoQuota.get('[data-testid="profile-expiry"]').text()).toContain('到期')
   })
 
   it('embeds OverrideLibraryModal in the 覆写 tab, jumps there from the card menu, and guards unsaved edits on tab switch & page leave (R4, R6)', async () => {

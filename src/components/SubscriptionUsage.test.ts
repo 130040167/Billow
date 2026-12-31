@@ -26,7 +26,7 @@ describe('subscription usage', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
-  it('names a low quota only where asked, in place of a distant expiry', async () => {
+  it('names a low quota only where asked, next to the expiry', async () => {
     const distant = Math.floor(Date.now() / 1000) + 90 * 86400
     const wrapper = mount(SubscriptionUsage, {
       props: { profile: { used: 90, total: 100, expire: distant } },
@@ -37,7 +37,7 @@ describe('subscription usage', () => {
     expect(wrapper.find('[data-testid="profile-expiry"]').exists()).toBe(true)
     await wrapper.setProps({ quotaNotice: true })
     expect(wrapper.get('[data-testid="profile-quota-low"]').text()).toBe('流量不足 · 已用 90%')
-    expect(wrapper.find('[data-testid="profile-expiry"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="profile-expiry"]').attributes('data-status')).toBe('valid')
     await wrapper.setProps({ profile: { used: 84, total: 100, expire: distant } })
     expect(wrapper.find('[data-testid="profile-quota-low"]').exists()).toBe(false)
     expect(wrapper.find('i').exists()).toBe(false)

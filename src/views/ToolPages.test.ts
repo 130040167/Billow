@@ -321,6 +321,21 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
     expect(wrapper.text()).not.toMatch(/异常 \d/)
   })
 
+  it('counts several chosen levels on a phone, where their names do not fit', async () => {
+    const { wrapper } = await mountPage(LogsView, { connected: true, compact: true })
+    const trigger = wrapper.get('[data-testid="toggle-log-filters"]')
+    expect(trigger.text()).toBe('级别')
+    expect(trigger.attributes('aria-label')).toBe('按级别筛选')
+    for (const level of ['info', 'warning', 'error']) {
+      await trigger.trigger('click')
+      await flushPromises()
+      document.body.querySelector<HTMLElement>(`[data-testid="log-level-${level}"]`)!.click()
+      await flushPromises()
+    }
+    expect(trigger.text()).toBe('3 个级别')
+    expect(trigger.attributes('aria-label')).toBe('按级别筛选 · 信息 · 警告 · 错误')
+  })
+
   it.each([
     ['desktop', false],
     ['phone', true],

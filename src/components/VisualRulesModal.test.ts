@@ -121,6 +121,22 @@ describe('editing instead of repeating a rule (R10)', () => {
     expect(find('[data-testid="visual-rule-notice"]').textContent).toContain('已被删除')
   })
 
+  it('keeps the form as a new rule when the edited one is deleted elsewhere', async () => {
+    const { wrapper, store } = await mountModal({ rules: [rule('a', 'one.test'), rule('b', 'two.test')] })
+    await wrapper.setProps({ embedded: true })
+    const [first, second] = store.visualRules.value.rules
+    await wrapper.setProps({ edit: { id: first!.id } })
+    await flushPromises()
+    await store.saveVisualRules([second!])
+    await flushPromises()
+    expect(find('[data-testid="visual-rule-form"] h3').textContent).toBe('添加分流规则')
+    expect(find('[data-testid="visual-rule-notice"]').textContent).toContain('已被删除')
+    await setInput('[data-testid="visual-rule-value"]', 'three.test')
+    await click('[data-testid="visual-rule-add"]')
+    expect(document.querySelectorAll('.vr-row')).toHaveLength(2)
+    expect(document.body.textContent).toContain('three.test')
+  })
+
   it('asks before a request from elsewhere replaces a form in use', async () => {
     const { wrapper, store } = await mountModal({ rules: [rule('a', 'one.test')] })
     await click('[data-testid="visual-rules-add-toggle"]')

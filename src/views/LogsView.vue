@@ -188,6 +188,12 @@ const levelItems = computed<MenuItem[]>(() => FILTERS.filter(({ id }) => !isPres
   testId: `log-level-${id}`,
 })))
 const chosenLevels = computed(() => (isIssuesPreset.value ? [] : selectedLevels.value.map(levelName)))
+/** A phone has room for a word or two beside the presets; the full text is the button's name. */
+const levelMenuText = computed(() => {
+  const names = chosenLevels.value
+  if (!names.length) return props.compact ? tr('级别') : tr('按级别筛选')
+  return props.compact && names.length > 1 ? tr('{0} 个级别', { 0: names.length }) : names.join(tr('、'))
+})
 const levelMenuLabel = computed(() => [tr('按级别筛选'), ...chosenLevels.value].join(' · '))
 
 /** From 警告与错误, choosing one level narrows to it instead of taking it away. */
@@ -855,7 +861,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
           data-testid="toggle-log-filters"
           @click="levelMenuOpen = !levelMenuOpen"
         >
-          {{ chosenLevels.length ? chosenLevels.join(tr('、')) : tr('按级别筛选') }}<Icon name="chevron-down" :size="13" />
+          {{ levelMenuText }}<Icon name="chevron-down" :size="13" />
         </button>
         <Menu
           :open="levelMenuOpen"

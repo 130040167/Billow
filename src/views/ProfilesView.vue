@@ -976,7 +976,7 @@ function profileInfo(profile: ProfileItem): MenuInfo[] {
   } else {
     info.push({ id: 'success', text: tr('更新于 {0}', { 0: formatRelative(profile.updated_ms ?? profile.last_success_ms) }) })
   }
-  // Rows only name an expiry that is near, and a low quota takes its place on the card.
+  // Rows only name an expiry that is near.
   const quota = profile.current ? activeInfoQuotaView.value : null
   if (profile.expire) info.push({ id: 'expiry', text: tr('{0} 到期', { 0: formatDate(profile.expire) }) })
   else if (quota?.expiry) info.push({ id: 'expiry', text: tr('{0} 到期', { 0: quota.expiry.date }) })
@@ -2541,7 +2541,7 @@ watch(
                 data-testid="profile-quota-low"
               >{{ activeInfoQuotaView.notice }}</span>
               <span
-                v-if="activeInfoQuotaView.expiry && !(activeInfoQuotaView.notice && activeInfoQuotaView.expiry.state === 'valid')"
+                v-if="activeInfoQuotaView.expiry"
                 :class="{
                   'text-error': activeInfoQuotaView.expiry.state === 'expired',
                   'text-warn': activeInfoQuotaView.expiry.state === 'expiring',

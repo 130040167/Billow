@@ -33,4 +33,5 @@ export default {
   '全局规则中已有相同的规则': 'The global rules already have this rule',
   '「{0}」的规则中已有相同的规则': 'The rules of “{0}” already have this rule',
   '原来的自定义规则已被删除，请新建规则': 'The custom rule was deleted. Create a new one',
+  '原来的自定义规则已被删除，提交后会新建一条': 'The custom rule was deleted. Submitting creates a new one',
 } satisfies Record<string, string>

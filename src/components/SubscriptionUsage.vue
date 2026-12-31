@@ -6,7 +6,7 @@ import type { ProfileItem } from '../lib/types'
 
 const props = defineProps<{
   profile: Pick<ProfileItem, 'used' | 'total' | 'expire'>
-  /** Spell out a quota of 85% and above in place of a distant expiry; pages with their own notice leave it off. */
+  /** Spell out a quota of 85% and above; pages with their own notice leave it off. */
   quotaNotice?: boolean
   /** Name the expiry only once it is a week away or less. */
   nearExpiry?: boolean
@@ -79,7 +79,7 @@ const danger = computed(() => expiry.value?.state === 'expired' || (percent.valu
         data-testid="profile-quota-low"
       >{{ notice }}</span>
       <span
-        v-if="expiry && !((notice || nearExpiry) && expiry.state === 'valid')"
+        v-if="expiry && !(nearExpiry && expiry.state === 'valid')"
         :class="{ 'text-error': expiry.state === 'expired', 'text-warn': expiry.state === 'expiring' }"
         :data-status="expiry.state"
         :title="expiry.date"
@@ -146,6 +146,10 @@ const danger = computed(() => expiry.value?.state === 'expired' || (percent.valu
   flex-wrap: wrap;
   justify-content: flex-start;
   gap: 0 10px;
+}
+/* The update state of a row takes some of the width, and an expiry must stay readable beside it. */
+.compact .usage.plain .usage-text > span {
+  white-space: normal;
 }
 .usage.plain strong {
   color: inherit;

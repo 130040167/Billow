@@ -526,6 +526,13 @@ function openRequested() {
   formNotice.value = tr('原来的自定义规则已被删除，请新建规则')
 }
 
+/** The rule in the form was deleted elsewhere. What it held stays on screen as a new rule. */
+function keepAsNewRule() {
+  editingRuleId.value = null
+  formPrefill.value = {}
+  formNotice.value = tr('原来的自定义规则已被删除，提交后会新建一条')
+}
+
 /** The form stays open with another rule in it, so the focus moves to its first field. */
 function editExisting(ruleId: string) {
   startEditRule(ruleId)
@@ -595,6 +602,7 @@ watch(
   (next) => {
     if (props.open && props.embedded && !isDirty.value) {
       syncFromStore(next)
+      if (editingRuleId.value && !editingRule.value) keepAsNewRule()
     }
   },
 )
