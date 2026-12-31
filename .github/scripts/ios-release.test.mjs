@@ -286,7 +286,7 @@ test('a failed start leaves its reason in a file of its own until the tunnel sta
   const tunnel = read(`${apple}/widget-extension/WidgetTunnel.swift`)
   assert.doesNotMatch(tunnel, /WidgetSharedState\([^)]*\)\.write|"status\//, 'the files of the app and the tunnel are read only')
   // Saving, loading, starting and waiting are all covered, and the reason is kept before the cleanup.
-  assert.match(tunnel, /do \{\s+try await manager\.saveToPreferences\(\)[\s\S]*?loadFromPreferences\(\)[\s\S]*?startVPNTunnel\(\)[\s\S]*?waitUntilConnected[\s\S]*?\} catch \{[\s\S]*?record\(error\)[\s\S]*?stopVPNTunnel/)
+  assert.match(tunnel, /do \{[\s\S]*?status == \.disconnecting[\s\S]*?try await manager\.saveToPreferences\(\)[\s\S]*?loadFromPreferences\(\)[\s\S]*?startVPNTunnel\(\)[\s\S]*?waitUntilConnected[\s\S]*?\} catch \{[\s\S]*?record\(error\)[\s\S]*?stopVPNTunnel/)
   assert.ok(Number(/startLimit: TimeInterval = (\d+)/.exec(tunnel)[1]) <= 20, 'the system ends an intent after about 30 seconds')
   assert.match(tunnel, /hasProfile == false \{ throw WidgetProblem\.noProfile \}/)
 

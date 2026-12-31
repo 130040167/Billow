@@ -187,19 +187,16 @@ struct WidgetTunnelRecord: Decodable, Equatable {
     var running: Bool
     var lastError: String?
     var errorCode: Int?
-    var startedAt: Date?
     var writtenAt = Date.distantPast
 
     private enum CodingKeys: String, CodingKey {
-        case running, lastError, errorCode, startedAt
+        case running, lastError, errorCode
     }
 
     static func read(root: URL, edition: String) -> WidgetTunnelRecord? {
         let url = root.appendingPathComponent("status/\(edition).json")
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
         guard let data = try? Data(contentsOf: url),
-              var record = try? decoder.decode(WidgetTunnelRecord.self, from: data) else { return nil }
+              var record = try? JSONDecoder().decode(WidgetTunnelRecord.self, from: data) else { return nil }
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
         record.writtenAt = attributes?[.modificationDate] as? Date ?? .distantPast
         return record
@@ -214,10 +211,10 @@ struct WidgetTunnelRecord: Decodable, Equatable {
         return failure.map(End.failed) ?? .stopped
     }
 
-    /// The reason to show while disconnected. A failed start from the widget is the
-    /// newer one, unless the tunnel has started since.
+    /// The reason to show while disconnected. Every start removes the file of the
+    /// widget, so a reason in it is still current. Times cannot tell: a slow kernel
+    /// can finish starting after the widget gave up and just before it is stopped.
     static func reason(tunnel: WidgetTunnelRecord?, start: WidgetStartFailure?) -> WidgetProblem? {
-        if let start, (tunnel?.startedAt ?? .distantPast) <= start.at { return start.reason }
-        return tunnel?.failure
+        start?.reason ?? tunnel?.failure
     }
 }

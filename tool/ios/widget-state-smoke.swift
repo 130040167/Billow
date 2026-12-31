@@ -79,10 +79,16 @@ precondition(WidgetTunnelRecord.reason(tunnel: onRequest, start: timedOut) == .t
 precondition(WidgetTunnelRecord.reason(tunnel: nil, start: timedOut) == .timeout)
 precondition(WidgetTunnelRecord.reason(tunnel: kernel, start: timedOut) == .timeout)
 
-// A connection from anywhere makes the old reason obsolete, also after it ended.
+// The kernel finished starting after the timeout, and only then the stop got through.
+let startedLate = try tunnelRecord(#"{"engine":"rust","running":false,"startedAt":"\#(late)"}"#, writtenAt: now)
+precondition(WidgetTunnelRecord.reason(tunnel: startedLate, start: timedOut) == .timeout, "a slow start loses the timeout")
+
+// Every start removes the old reason, so a connection that ended later shows none.
 let reconnected = try tunnelRecord(#"{"engine":"rust","running":true,"startedAt":"\#(late)"}"#, writtenAt: now)
 precondition(reconnected.end(since: begin) == nil, "a crash after the start is taken for a stop on request")
-precondition(WidgetTunnelRecord.reason(tunnel: reconnected, start: timedOut) == nil, "the old reason is still shown")
+try timedOut.write(root: widgetRoot, edition: "rust")
+WidgetStartFailure.clear(root: widgetRoot, edition: "rust")
 let ended = try tunnelRecord(#"{"engine":"rust","running":false,"startedAt":"\#(late)"}"#, writtenAt: now)
-precondition(WidgetTunnelRecord.reason(tunnel: ended, start: timedOut) == nil)
+let cleared = WidgetStartFailure.read(root: widgetRoot, edition: "rust")
+precondition(WidgetTunnelRecord.reason(tunnel: ended, start: cleared) == nil, "the old reason is still shown")
 print("ok: widget state and start failures are stored per edition and expire")

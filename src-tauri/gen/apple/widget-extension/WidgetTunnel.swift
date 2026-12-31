@@ -144,12 +144,19 @@ enum WidgetTunnel {
         manager.protocolConfiguration = proto
         manager.isEnabled = true
         var accepted = false
+        let deadline = began.addingTimeInterval(startLimit)
         do {
+            // A tunnel that is still stopping has yet to write its record, which
+            // would read as the end of this start.
+            while manager.connection.status == .disconnecting, Date() < deadline {
+                try await Task.sleep(nanoseconds: 200_000_000)
+            }
+            let launched = Date()
             try await manager.saveToPreferences()
             try await manager.loadFromPreferences()
             try manager.connection.startVPNTunnel()
             accepted = true
-            guard try await waitUntilConnected(manager, since: began) else { return }
+            guard try await waitUntilConnected(manager, since: launched, until: deadline) else { return }
         } catch {
             // First, because the system may end the intent during the cleanup.
             let problem = record(error)
@@ -191,8 +198,8 @@ enum WidgetTunnel {
     }
 
     /// False when someone stopped the tunnel meanwhile, which is not a failure.
-    private static func waitUntilConnected(_ manager: NETunnelProviderManager, since began: Date) async throws -> Bool {
-        let deadline = began.addingTimeInterval(startLimit)
+    private static func waitUntilConnected(_ manager: NETunnelProviderManager, since began: Date,
+                                           until deadline: Date) async throws -> Bool {
         var started = false
         while Date() < deadline {
             switch manager.connection.status {
