@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import EmptyState from './EmptyState.vue'
 import GroupMark from './GroupMark.vue'
 import Icon from './Icon.vue'
+import LatencySparkline, { formatDelayHistoryTitle } from './LatencySparkline.vue'
 import Menu, { type MenuItem } from './Menu.vue'
 import NodeNameParts from './NodeNameParts.vue'
 import Segmented from './Segmented.vue'
@@ -21,7 +22,7 @@ import { insecureReasonLabel } from '../lib/i18n/diagnostics'
 import { buildFrozenNodeOrder, sortProxyNodes, type ProxyNodeSort } from '../lib/proxyFilters'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
-import type { DelayKind, NodeGroup, NodeItem } from '../lib/types'
+import type { DelayKind, NodeDelaySample, NodeGroup, NodeItem } from '../lib/types'
 import { registerLayer } from '../lib/ui/focus'
 import { nodeNameTails, splitNodeName, type NameParts } from '../lib/ui/nodeName'
 import { listContentTop, useVirtualList } from '../lib/ui/virtual'
@@ -287,6 +288,8 @@ interface QuickRowModel {
   canTest: boolean
   delayLabel: string
   delayKind: DelayKind | null
+  delayHistory: readonly NodeDelaySample[]
+  delayHistoryTitle: string
   tone: string
   testing: boolean
 }
@@ -299,11 +302,13 @@ const visibleRows = computed<QuickRowModel[]>(() => {
   if (!group) return []
   const favs = groupFavorites.value
   const pending = store.pendingTests.value
+  const delayHistoryMap = store.nodeDelayHistory.value
   const nodes = filteredNodes.value
   const { start, end } = windowed.value ? vlist.window.value : { start: 0, end: nodes.length }
   return nodes.slice(start, end).map((node) => {
     const nested = nestedGroupOf(node)
     const state = nodeState(node)
+    const delayHistory = delayHistoryMap[node.name] ?? []
     const warning = store.app.value?.insecure_node_marks && node.insecure?.length
       ? tr('不安全：{0}', { 0: node.insecure.map(insecureReasonLabel).join('、') })
       : ''
@@ -320,6 +325,8 @@ const visibleRows = computed<QuickRowModel[]>(() => {
       canTest: canTestNode(node),
       delayLabel: delayText(state.delay, state.failed),
       delayKind: state.failed ? null : state.delayKind,
+      delayHistory,
+      delayHistoryTitle: formatDelayHistoryTitle(delayHistory),
       tone: delayTone(state.delay, state.failed),
       testing: pending.has(node.name),
     }
@@ -407,18 +414,24 @@ const panelStyle = computed((): Record<string, string> => {
   const left = Math.min(Math.max(margin, Math.round(anchor.left)), Math.max(margin, vw - clampedW - margin))
   const spaceBelow = vh - anchor.bottom - margin
   const spaceAbove = anchor.top - margin
-  let top: number
-  let availH: number
   if (spaceBelow >= 300 || spaceBelow >= spaceAbove) {
-    top = Math.min(vh - margin - 260, Math.round(anchor.bottom + 8))
-    availH = Math.min(clampedH, Math.max(240, vh - top - margin))
-  } else {
-    availH = Math.min(clampedH, Math.max(240, spaceAbove - 8))
-    top = Math.max(margin, Math.round(anchor.top - availH - 8))
+    const top = Math.max(margin, Math.min(vh - margin - 240, Math.round(anchor.bottom + 8)))
+    const availH = Math.min(clampedH, Math.max(160, vh - top - margin))
+    return {
+      left: `${left}px`,
+      top: `${top}px`,
+      width: `${clampedW}px`,
+      maxHeight: `${availH}px`,
+    }
   }
+  const bottom = Math.min(
+    Math.max(margin, Math.round(vh - anchor.top + 8)),
+    Math.max(margin, vh - margin - 240),
+  )
+  const availH = Math.min(clampedH, Math.max(160, vh - bottom - margin))
   return {
     left: `${left}px`,
-    top: `${top}px`,
+    bottom: `${bottom}px`,
     width: `${clampedW}px`,
     maxHeight: `${availH}px`,
   }
@@ -794,6 +807,7 @@ function onMenuSelect(item: MenuItem) {
                 switching: switchingNode === row.node.name,
                 failed: failedNode?.name === row.node.name,
               }"
+              :data-node-item="row.node.name"
             >
               <div class="quick-picker-row-wrap">
                 <button
@@ -803,7 +817,9 @@ function onMenuSelect(item: MenuItem) {
                   :disabled="rowDisabled"
                   :aria-current="row.selected ? 'true' : undefined"
                   :aria-busy="switchingNode === row.node.name || undefined"
-                  :title="offlineAutoGroup ? tr('内核没有运行，连接后才能固定节点') : row.node.name"
+                  :title="offlineAutoGroup
+                    ? tr('内核没有运行，连接后才能固定节点')
+                    : [row.node.name, row.delayHistoryTitle].filter(Boolean).join(' · ')"
                   :data-picker-node="row.node.name"
                   :data-testid="`picker-node-${row.node.name}`"
                   @click="pickNode(row.node)"
@@ -813,11 +829,21 @@ function onMenuSelect(item: MenuItem) {
                       <NodeNameParts :parts="row.nameParts" />
                       <span v-if="row.fixed" class="plain-tag">{{ tr('已固定') }}</span>
                     </span>
-                    <span v-if="row.protocol || row.via || row.nestedLabel || row.warning" class="quick-picker-meta">
-                      <span v-if="row.nestedLabel">{{ row.nestedLabel }}</span>
-                      <span v-if="row.via">→ {{ row.via }}</span>
-                      <span v-if="row.protocol">{{ row.protocol }}</span>
-                      <span v-if="row.warning" class="text-warn">{{ row.warning }}</span>
+                    <span
+                      v-if="row.protocol || row.via || row.nestedLabel || row.warning || (switchingNode !== row.node.name && row.delayHistory.length >= 2)"
+                      class="quick-picker-meta"
+                    >
+                      <span v-if="row.nestedLabel" class="quick-picker-meta-text">{{ row.nestedLabel }}</span>
+                      <span v-if="row.via" class="quick-picker-meta-text">→ {{ row.via }}</span>
+                      <span v-if="row.protocol" class="quick-picker-meta-text">{{ row.protocol }}</span>
+                      <span v-if="row.warning" class="quick-picker-meta-text text-warn">{{ row.warning }}</span>
+                      <LatencySparkline
+                        v-if="switchingNode !== row.node.name && row.delayHistory.length >= 2"
+                        class="quick-picker-sparkline"
+                        :samples="row.delayHistory"
+                        compact
+                        show-summary
+                      />
                     </span>
                   </span>
                   <span
@@ -839,6 +865,10 @@ function onMenuSelect(item: MenuItem) {
                       v-else-if="row.tone !== 'none'"
                       class="delay tabular quick-picker-delay"
                       :class="row.tone"
+                      :title="[
+                        row.delayKind === 'tcping' && row.delayLabel ? tr('TCPing 握手延迟：{0}', { 0: row.delayLabel }) : '',
+                        row.delayHistoryTitle,
+                      ].filter(Boolean).join(' · ') || undefined"
                     >
                       <span v-if="row.delayKind === 'tcping'" class="home-delay-kind">TCP</span>
                       {{ row.delayLabel }}
@@ -908,7 +938,7 @@ function onMenuSelect(item: MenuItem) {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  overflow: hidden;
+  overflow: visible;
   border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-panel);
   background: var(--overlay-surface);
@@ -919,8 +949,10 @@ function onMenuSelect(item: MenuItem) {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  overflow: hidden;
   padding: 12px 12px 10px 16px;
   border-bottom: 1px solid var(--separator);
+  border-radius: calc(var(--radius-panel) - 1px) calc(var(--radius-panel) - 1px) 0 0;
 }
 .quick-picker-title-wrap {
   display: flex;
@@ -990,6 +1022,7 @@ function onMenuSelect(item: MenuItem) {
   min-height: 120px;
   overflow-y: auto;
   padding: 6px 8px 8px;
+  border-radius: 0 0 calc(var(--radius-panel) - 1px) calc(var(--radius-panel) - 1px);
 }
 .quick-picker-list {
   display: flex;
@@ -1052,13 +1085,21 @@ function onMenuSelect(item: MenuItem) {
 }
 .quick-picker-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  overflow: hidden;
+  gap: 2px 6px;
+  min-width: 0;
   color: var(--text-3);
   font-size: var(--text-xs);
+}
+.quick-picker-meta-text {
+  min-width: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.quick-picker-sparkline {
+  flex: none;
 }
 .quick-picker-trailing {
   display: inline-flex;
@@ -1087,11 +1128,51 @@ function onMenuSelect(item: MenuItem) {
   align-items: center;
   gap: 2px;
   padding-right: 4px;
-  opacity: 0;
   transition: opacity var(--dur-fast) var(--ease);
 }
-.quick-picker-row-wrap:is(:hover, :focus-within) .quick-picker-row-tools {
-  opacity: 1;
+@media (hover: hover) {
+  .quick-picker-row-tools {
+    opacity: 0;
+  }
+  .quick-picker-row-wrap:is(:hover, :focus-within) .quick-picker-row-tools {
+    opacity: 1;
+  }
+}
+@media (hover: none) {
+  .quick-picker-row-tools {
+    opacity: 1;
+    gap: 4px;
+  }
+  .quick-picker-row-tools > .icon-btn,
+  .quick-picker-btns > .icon-btn,
+  .quick-picker-btns > .menu-anchor > .icon-btn {
+    position: relative;
+    width: max(var(--icon-btn-sm), 40px);
+    height: max(var(--icon-btn-sm), 40px);
+  }
+  .quick-picker-head > .icon-btn {
+    position: relative;
+  }
+  .quick-picker-row-tools > .icon-btn::after,
+  .quick-picker-btns > .icon-btn::after,
+  .quick-picker-btns > .menu-anchor > .icon-btn::after,
+  .quick-picker-head > .icon-btn::after {
+    content: '';
+    position: absolute;
+    inset: min(0px, calc((100% - var(--touch-min)) / 2));
+  }
+  .quick-picker-btns {
+    gap: 6px;
+  }
+  .quick-picker-fastest {
+    position: relative;
+    min-height: var(--control-h-sm);
+  }
+  .quick-picker-fastest::after {
+    content: '';
+    position: absolute;
+    inset: min(0px, calc((100% - var(--touch-min)) / 2)) 0;
+  }
 }
 .quick-picker-row-tools .is-fav {
   color: var(--fair-ink);
@@ -1101,5 +1182,11 @@ function onMenuSelect(item: MenuItem) {
   align-items: center;
   gap: 8px;
   padding: 6px 10px 8px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .quick-picker-row,
+  .quick-picker-row-tools {
+    transition: none;
+  }
 }
 </style>

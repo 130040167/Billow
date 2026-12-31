@@ -989,8 +989,10 @@
 .home-info-pct.danger {
   color: var(--poor-ink);
 }
-.shell:not(.compact) .home-info-card:is(:hover, :focus-within):has(.home-card-action) .home-info-pct {
-  opacity: 0;
+@media not all and (hover: none) {
+  .home-info-card:is(:hover, :focus-within, :has(.home-card-action[aria-busy='true'])):has(.home-card-action) .home-info-pct {
+    opacity: 0;
+  }
 }
 .home-info-value {
   overflow: hidden;
@@ -1044,12 +1046,12 @@
 }
 .home-card-action {
   position: absolute;
-  top: 8px;
+  top: 6px;
   right: 8px;
 }
 .home-card-actions {
   position: absolute;
-  top: 8px;
+  top: 6px;
   right: 8px;
   display: inline-flex;
   gap: 2px;
@@ -1075,6 +1077,51 @@
   white-space: normal;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
+}
+
+/* Touch screens (phones 360/390 & touch tablets 768/1024): always-visible summary card actions reserve header height & width
+   so refresh never overlaps .home-info-pct, 40px tablet buttons never invade second-line IP text, and adjacent 44px hit areas never collide (R2, R11). */
+@media (hover: none) {
+  .home-info-card {
+    --home-card-btn: max(var(--icon-btn-sm), 36px);
+    --home-card-btn-gap: max(4px, calc(var(--touch-min) - var(--home-card-btn)));
+  }
+  .home-info-card > .home-info-hit {
+    padding-top: 6px;
+  }
+  .home-info-card .home-info-head {
+    min-height: var(--home-card-btn);
+  }
+  .home-info-card:has(> .home-card-action) .home-info-head {
+    padding-right: calc(var(--home-card-btn) - 2px);
+  }
+  .home-info-card:has(> .home-card-actions) .home-info-head {
+    padding-right: calc(var(--home-card-btn) * 2 + var(--home-card-btn-gap));
+  }
+  .home-info-card .home-card-action,
+  .home-info-card .home-card-actions > .icon-btn {
+    width: var(--home-card-btn);
+    height: var(--home-card-btn);
+  }
+  .home-info-card .home-card-action {
+    top: 6px;
+    right: 6px;
+  }
+  .home-info-card .home-card-actions {
+    top: 6px;
+    right: 6px;
+    gap: var(--home-card-btn-gap);
+  }
+}
+@media (hover: hover) and (max-width: 759px) {
+  .home-card-actions > .icon-btn:first-child:not(:last-child)::after {
+    right: -1px;
+    left: calc(var(--icon-btn-sm) + 1px - var(--touch-min));
+  }
+  .home-card-actions > .icon-btn:last-child:not(:first-child)::after {
+    right: calc(var(--icon-btn-sm) + 1px - var(--touch-min));
+    left: -1px;
+  }
 }
 
 .home-info-value.action {
@@ -1327,6 +1374,21 @@
   flex-direction: column;
   gap: 6px;
 }
+.home-customize-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.home-customize-section + .home-customize-section {
+  margin-top: 6px;
+}
+.home-customize-heading {
+  margin: 4px 2px 0;
+  color: var(--text-3);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
 .home-customize-row {
   display: flex;
   align-items: center;
@@ -1456,6 +1518,13 @@
   .list-row-reveal > .icon-btn:last-child:not(:first-child)::after {
     right: calc(var(--icon-btn-sm) + 1px - var(--touch-min));
     left: -1px;
+  }
+  .home-customize-controls {
+    gap: 8px;
+  }
+  .home-customize-controls > .icon-btn {
+    width: max(var(--icon-btn-sm), 36px);
+    height: max(var(--icon-btn-sm), 36px);
   }
   .home-controls {
     row-gap: 14px;

@@ -374,8 +374,10 @@ describe('HomeView Bento modules: plan bar, customization, websites & quick pick
     expect(exitCard?.classList.contains('home-info-card--wide')).toBe(true)
   })
 
-  it('customizes module visibility and order with single-source sync and resets to default (R4)', async () => {
+  it('customizes module visibility and partitioned hero/bento order with single-source sync and resets to default (R4)', async () => {
     const { wrapper } = await mountHome()
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
     expect(wrapper.find('[data-testid="home-websites-card"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="groups-card"]').exists()).toBe(true)
 
@@ -383,6 +385,27 @@ describe('HomeView Bento modules: plan bar, customization, websites & quick pick
     await flushPromises()
     const modal = document.body.querySelector<HTMLElement>('[data-testid="home-customize-modal"]')
     expect(modal).not.toBeNull()
+
+    // Hero telemetry modules and Bento cards are partitioned into separate zones so every move changes visual order.
+    const heroZone = modal!.querySelector<HTMLElement>('[data-testid="home-customize-zone-hero"]')!
+    const bentoZone = modal!.querySelector<HTMLElement>('[data-testid="home-customize-zone-bento"]')!
+    expect(heroZone.querySelector('[data-testid="home-module-row-traffic"]')).not.toBeNull()
+    expect(heroZone.querySelector('[data-testid="home-module-row-runtime"]')).not.toBeNull()
+    expect(bentoZone.querySelector('[data-testid="home-module-row-plan"]')).not.toBeNull()
+    expect(bentoZone.querySelector('[data-testid="home-module-row-groups"]')).not.toBeNull()
+
+    // Cross-zone boundary controls are disabled so runtime cannot move into Bento and plan cannot move into Hero.
+    expect(modal!.querySelector<HTMLButtonElement>('[data-testid="home-module-up-traffic"]')?.disabled).toBe(true)
+    expect(modal!.querySelector<HTMLButtonElement>('[data-testid="home-module-down-runtime"]')?.disabled).toBe(true)
+    expect(modal!.querySelector<HTMLButtonElement>('[data-testid="home-module-up-plan"]')?.disabled).toBe(true)
+    expect(modal!.querySelector<HTMLButtonElement>('[data-testid="home-module-down-groups"]')?.disabled).toBe(true)
+
+    // Moving runtime up within Hero zone visibly reorders runtime above traffic chart.
+    modal!.querySelector<HTMLButtonElement>('[data-testid="home-module-up-runtime"]')?.click()
+    await flushPromises()
+    const runtimeCard = wrapper.get('[data-testid="home-runtime-card"]').element
+    const trafficCard = wrapper.get('[data-testid="traffic-card"]').element
+    expect(runtimeCard.compareDocumentPosition(trafficCard) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 
     // Toggle websites off -> card immediately hides.
     modal!.querySelector<HTMLButtonElement>('[data-testid="home-module-toggle-websites"]')?.click()
@@ -399,9 +422,12 @@ describe('HomeView Bento modules: plan bar, customization, websites & quick pick
     const websitesEl = wrapper.get('[data-testid="home-websites-card"]').element
     expect(groupsEl.compareDocumentPosition(websitesEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 
-    // Reset layout restores default order (websites before groups).
+    // Reset layout restores default order in both Hero and Bento zones.
     document.body.querySelector<HTMLButtonElement>('[data-testid="home-layout-reset"]')?.click()
     await flushPromises()
+    const trafficAfter = wrapper.get('[data-testid="traffic-card"]').element
+    const runtimeAfter = wrapper.get('[data-testid="home-runtime-card"]').element
+    expect(trafficAfter.compareDocumentPosition(runtimeAfter) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     const groupsAfter = wrapper.get('[data-testid="groups-card"]').element
     const websitesAfter = wrapper.get('[data-testid="home-websites-card"]').element
     expect(websitesAfter.compareDocumentPosition(groupsAfter) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
@@ -531,6 +557,105 @@ describe('HomeView Bento modules: plan bar, customization, websites & quick pick
     await settle(300)
     await modePromise
     expect(wrapper.find('[data-testid="home-groups-direct-hint"]').exists()).toBe(true)
+  })
+
+  it('renders LatencySparkline and stability summary in desktop HomeQuickGroupPicker when >= 2 samples exist, anchors upward by bottom, and guards touch/overflow rules (R2, R5, R8, R11)', async () => {
+    const { wrapper, store } = await mountHome()
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+
+    const streamGroup = store.snapshot.value.node_catalog.find((g) => g.name === '流媒体')!
+    const [firstNode, secondNode, thirdNode] = streamGroup.nodes
+    expect(firstNode && secondNode && thirdNode).toBeTruthy()
+
+    // 1 sample -> no sparkline; 3 samples (100, timeout, 140) -> avg 120 ms & 1 timeout; 2 timeouts -> omit avg & 2 timeouts.
+    store.nodeDelayHistory.value = {
+      [firstNode!.name]: [{ delay: 90, failed: false, at: 1000 }],
+      [secondNode!.name]: [
+        { delay: 100, failed: false, at: 1000 },
+        { delay: null, failed: true, at: 2000 },
+        { delay: 140, failed: false, at: 3000 },
+      ],
+      [thirdNode!.name]: [
+        { delay: null, failed: true, at: 1000 },
+        { delay: null, failed: true, at: 2000 },
+      ],
+    }
+    await flushPromises()
+
+    // Simulate clicking a group row near the bottom of an 800px viewport so quick picker opens upward anchored via bottom.
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 })
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
+    const rowHit = wrapper.get('[data-group="流媒体"] .list-row-hit')
+    vi.spyOn(rowHit.element, 'getBoundingClientRect').mockReturnValue({
+      top: 680,
+      bottom: 728,
+      left: 120,
+      right: 520,
+      width: 400,
+      height: 48,
+      x: 120,
+      y: 680,
+      toJSON: () => ({}),
+    })
+
+    await rowHit.trigger('click')
+    await flushPromises()
+    const picker = document.body.querySelector<HTMLElement>('[data-testid="home-node-picker"]')!
+    expect(picker).not.toBeNull()
+    expect(picker.style.bottom).toBe('128px')
+    expect(picker.style.top).toBe('')
+
+    // Verify LatencySparkline parity in HomeQuickGroupPicker.
+    const firstRow = picker.querySelector<HTMLElement>(`[data-node-item="${firstNode!.name}"]`)!
+    expect(firstRow.querySelector('[data-testid="latency-sparkline"]')).toBeNull()
+
+    const secondRow = picker.querySelector<HTMLElement>(`[data-node-item="${secondNode!.name}"]`)!
+    const sparkline = secondRow.querySelector<HTMLElement>('[data-testid="latency-sparkline"]')!
+    expect(sparkline).not.toBeNull()
+    expect(sparkline.getAttribute('title')).toContain('最近 140 ms')
+    expect(sparkline.getAttribute('title')).toContain('均值 120 ms')
+    expect(sparkline.getAttribute('title')).toContain('超时 1 次')
+    expect(secondRow.querySelectorAll('[data-testid="latency-sparkline-point"]')).toHaveLength(3)
+    expect(secondRow.querySelector('[data-testid="latency-sparkline-avg"]')?.textContent?.trim()).toBe('均值 120 ms')
+    expect(secondRow.querySelector('[data-testid="latency-sparkline-timeouts"]')?.textContent?.trim()).toBe('超时 1 次')
+
+    const thirdRow = picker.querySelector<HTMLElement>(`[data-node-item="${thirdNode!.name}"]`)!
+    expect(thirdRow.querySelectorAll('[data-testid="latency-sparkline-point"]')).toHaveLength(2)
+    expect(thirdRow.querySelector('[data-testid="latency-sparkline-avg"]')).toBeNull()
+    expect(thirdRow.querySelector('[data-testid="latency-sparkline-timeouts"]')?.textContent?.trim()).toBe('超时 2 次')
+
+    // Reopen from upper viewport -> anchors downward via top without bottom.
+    picker.querySelector<HTMLButtonElement>('.modal-head .icon-btn')!.click()
+    await flushPromises()
+    vi.spyOn(rowHit.element, 'getBoundingClientRect').mockReturnValue({
+      top: 200,
+      bottom: 248,
+      left: 120,
+      right: 520,
+      width: 400,
+      height: 48,
+      x: 120,
+      y: 200,
+      toJSON: () => ({}),
+    })
+    await rowHit.trigger('click')
+    await flushPromises()
+    const pickerDown = document.body.querySelector<HTMLElement>('[data-testid="home-node-picker"]')!
+    expect(pickerDown.style.top).toBe('256px')
+    expect(pickerDown.style.bottom).toBe('')
+
+    // Verify stylesheet guards for overflow clipping, touch summary card anti-overlap, and touch tablet row tools.
+    const { readFileSync } = await import('node:fs')
+    const pickerSfc = readFileSync(`${process.cwd()}/src/components/HomeQuickGroupPicker.vue`, 'utf8')
+    expect(pickerSfc).toMatch(/\.quick-picker\s*\{[^}]*overflow:\s*visible;/)
+    expect(pickerSfc).toMatch(/@media\s*\(hover:\s*none\)\s*\{[\s\S]*\.quick-picker-row-tools\s*\{[^}]*opacity:\s*1;/)
+
+    const homeCss = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
+    expect(homeCss).toMatch(/@media\s+not\s+all\s+and\s+\(hover:\s*none\)\s*\{[\s\S]*\.home-info-pct\s*\{\s*opacity:\s*0;/)
+    expect(homeCss).toMatch(/@media\s*\(hover:\s*none\)\s*\{[\s\S]*\.home-info-card:has\(>\s*\.home-card-action\)\s+\.home-info-head\s*\{[^}]*padding-right:/)
+    expect(homeCss).toMatch(/@media\s*\(hover:\s*none\)\s*\{[\s\S]*\.home-info-card:has\(>\s*\.home-card-actions\)\s+\.home-info-head\s*\{[^}]*padding-right:/)
+    expect(homeCss).toMatch(/@media\s*\(hover:\s*none\)\s*\{[\s\S]*\.home-info-card\s+\.home-info-head\s*\{[^}]*min-height:\s*var\(--home-card-btn\);/)
   })
 })
 

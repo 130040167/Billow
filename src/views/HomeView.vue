@@ -225,16 +225,41 @@ const MODULE_METAS: Record<HomeLayoutModuleId, Omit<ModuleMeta, 'id'>> = {
   },
 }
 
-const configurableModules = computed<ModuleMeta[]>(() =>
+const HERO_TELEMETRY_MODULES = new Set<HomeLayoutModuleId>(['traffic', 'runtime'])
+
+function toModuleMeta(id: HomeLayoutModuleId): ModuleMeta {
+  return {
+    id,
+    icon: MODULE_METAS[id].icon,
+    label: MODULE_METAS[id].label,
+    desc: MODULE_METAS[id].desc,
+  }
+}
+
+const heroConfigurableModules = computed<ModuleMeta[]>(() =>
   homeLayout.value.order
-    .filter((id) => id !== 'tailscale' || store.tailscaleFeatureEnabled.value)
-    .map((id) => ({
-      id,
-      icon: MODULE_METAS[id].icon,
-      label: MODULE_METAS[id].label,
-      desc: MODULE_METAS[id].desc,
-    })),
+    .filter((id) => HERO_TELEMETRY_MODULES.has(id))
+    .map(toModuleMeta),
 )
+
+const bentoConfigurableModules = computed<ModuleMeta[]>(() =>
+  homeLayout.value.order
+    .filter((id) => !HERO_TELEMETRY_MODULES.has(id) && (id !== 'tailscale' || store.tailscaleFeatureEnabled.value))
+    .map(toModuleMeta),
+)
+
+const customizeZones = computed(() => [
+  {
+    id: 'hero' as const,
+    label: tr('顶部监控区'),
+    modules: heroConfigurableModules.value,
+  },
+  {
+    id: 'bento' as const,
+    label: tr('下方卡片区'),
+    modules: bentoConfigurableModules.value,
+  },
+])
 
 function toggleHomeModule(id: HomeLayoutModuleId, visible: boolean) {
   const hidden = homeLayout.value.hidden.filter((item) => item !== id)
@@ -246,11 +271,12 @@ function toggleHomeModule(id: HomeLayoutModuleId, visible: boolean) {
 }
 
 function moveHomeModule(id: HomeLayoutModuleId, delta: -1 | 1) {
-  const visibleIds = configurableModules.value.map((item) => item.id)
-  const visIndex = visibleIds.indexOf(id)
+  const zoneIds = (HERO_TELEMETRY_MODULES.has(id) ? heroConfigurableModules.value : bentoConfigurableModules.value)
+    .map((item) => item.id)
+  const visIndex = zoneIds.indexOf(id)
   const targetVisIndex = visIndex + delta
-  if (visIndex < 0 || targetVisIndex < 0 || targetVisIndex >= visibleIds.length) return
-  const targetId = visibleIds[targetVisIndex]!
+  if (visIndex < 0 || targetVisIndex < 0 || targetVisIndex >= zoneIds.length) return
+  const targetId = zoneIds[targetVisIndex]!
   const nextOrder = [...homeLayout.value.order]
   const a = nextOrder.indexOf(id)
   const b = nextOrder.indexOf(targetId)
@@ -2088,48 +2114,56 @@ function refreshExitIp() {
           <span class="plain-tag">{{ tr('固定') }}</span>
         </div>
 
-        <div
-          v-for="(mod, index) in configurableModules"
-          :key="mod.id"
-          class="home-customize-row"
-          :data-testid="`home-module-row-${mod.id}`"
+        <section
+          v-for="zone in customizeZones"
+          :key="zone.id"
+          class="home-customize-section"
+          :data-testid="`home-customize-zone-${zone.id}`"
         >
-          <span class="home-customize-icon"><Icon :name="mod.icon" :size="16" /></span>
-          <div class="home-customize-text">
-            <strong>{{ mod.label }}</strong>
-            <span class="muted small">{{ mod.desc }}</span>
+          <h3 class="home-customize-heading">{{ zone.label }}</h3>
+          <div
+            v-for="(mod, index) in zone.modules"
+            :key="mod.id"
+            class="home-customize-row"
+            :data-testid="`home-module-row-${mod.id}`"
+          >
+            <span class="home-customize-icon"><Icon :name="mod.icon" :size="16" /></span>
+            <div class="home-customize-text">
+              <strong>{{ mod.label }}</strong>
+              <span class="muted small">{{ mod.desc }}</span>
+            </div>
+            <div class="home-customize-controls">
+              <button
+                type="button"
+                class="icon-btn sm"
+                :disabled="index === 0"
+                :aria-label="tr('上移 {0}', { 0: mod.label })"
+                :title="tr('上移')"
+                :data-testid="`home-module-up-${mod.id}`"
+                @click="moveHomeModule(mod.id, -1)"
+              >
+                <Icon name="up" :size="13" />
+              </button>
+              <button
+                type="button"
+                class="icon-btn sm"
+                :disabled="index === zone.modules.length - 1"
+                :aria-label="tr('下移 {0}', { 0: mod.label })"
+                :title="tr('下移')"
+                :data-testid="`home-module-down-${mod.id}`"
+                @click="moveHomeModule(mod.id, 1)"
+              >
+                <Icon name="down" :size="13" />
+              </button>
+              <Toggle
+                :model-value="isModuleVisible(mod.id)"
+                :label="mod.label"
+                :data-testid="`home-module-toggle-${mod.id}`"
+                @update:model-value="(val) => toggleHomeModule(mod.id, val)"
+              />
+            </div>
           </div>
-          <div class="home-customize-controls">
-            <button
-              type="button"
-              class="icon-btn sm"
-              :disabled="index === 0"
-              :aria-label="tr('上移 {0}', { 0: mod.label })"
-              :title="tr('上移')"
-              :data-testid="`home-module-up-${mod.id}`"
-              @click="moveHomeModule(mod.id, -1)"
-            >
-              <Icon name="up" :size="13" />
-            </button>
-            <button
-              type="button"
-              class="icon-btn sm"
-              :disabled="index === configurableModules.length - 1"
-              :aria-label="tr('下移 {0}', { 0: mod.label })"
-              :title="tr('下移')"
-              :data-testid="`home-module-down-${mod.id}`"
-              @click="moveHomeModule(mod.id, 1)"
-            >
-              <Icon name="down" :size="13" />
-            </button>
-            <Toggle
-              :model-value="isModuleVisible(mod.id)"
-              :label="mod.label"
-              :data-testid="`home-module-toggle-${mod.id}`"
-              @update:model-value="(val) => toggleHomeModule(mod.id, val)"
-            />
-          </div>
-        </div>
+        </section>
       </div>
       <template #footer>
         <button type="button" class="btn ghost" data-testid="home-layout-reset" @click="resetHomeLayout">{{ tr('恢复默认布局') }}</button>
