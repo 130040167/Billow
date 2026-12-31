@@ -122,13 +122,19 @@ pub fn client_certificate(identity: &WarpIdentity) -> Result<Vec<u8>, String> {
     let rng = SystemRandom::new();
     let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &identity.pkcs8, &rng)
         .map_err(|_| "the private key cannot sign".to_string())?;
+    p256_certificate(&key)
+}
+
+/// One-day self-signed identity, also used for WebRTC's ephemeral DTLS key.
+pub(super) fn p256_certificate(key: &EcdsaKeyPair) -> Result<Vec<u8>, String> {
+    let rng = SystemRandom::new();
     let not_before = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_secs();
     // x509.CreateCertificate with a one-day NotAfter in the pinned template.
     let not_after = not_before + 24 * 60 * 60;
-    let tbs = tbs_certificate(identity, not_before, not_after);
+    let tbs = tbs_certificate(key.public_key().as_ref(), not_before, not_after);
     let signature = key
         .sign(&rng, &tbs)
         .map_err(|_| "the private key cannot sign".to_string())?;
@@ -178,7 +184,7 @@ pub fn spki_of_certificate(certificate: &[u8]) -> Option<Vec<u8>> {
     tbs.get(start..end).map(|bytes| bytes.to_vec())
 }
 
-fn tbs_certificate(identity: &WarpIdentity, not_before: u64, not_after: u64) -> Vec<u8> {
+fn tbs_certificate(point: &[u8], not_before: u64, not_after: u64) -> Vec<u8> {
     let mut version = Vec::new();
     version.extend_from_slice(&der_tlv(0x02, &[2])); // v3
     let mut tbs = Vec::new();
@@ -191,7 +197,7 @@ fn tbs_certificate(identity: &WarpIdentity, not_before: u64, not_after: u64) -> 
     validity.extend_from_slice(&der_tlv(0x17, utc_time(not_after).as_bytes()));
     tbs.extend_from_slice(&der_tlv(0x30, &validity));
     tbs.extend_from_slice(&der_tlv(0x30, &[])); // subject: empty Name
-    tbs.extend_from_slice(&identity.spki);
+    tbs.extend_from_slice(&spki_of_point(point));
     der_tlv(0x30, &tbs)
 }
 

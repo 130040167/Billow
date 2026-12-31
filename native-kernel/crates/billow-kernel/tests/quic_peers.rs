@@ -1300,6 +1300,23 @@ async fn hysteria2_transport_options_are_parsed() {
     assert!(billow_kernel::load_config(bad_range, "hysteria2-gecko-bad.yaml").is_err());
 }
 
+#[test]
+fn hysteria2_webrtc_requires_a_separate_obfs_password() {
+    let yaml = "mixed-port: 17890\nproxies:\n  - {name: h2, type: hysteria2, server: 127.0.0.1, port: 443, password: p, obfs: webrtc, obfs-password: rtc-secret}\nrules:\n  - MATCH,h2\n";
+    let loaded = billow_kernel::load_config(yaml, "webrtc.yaml").unwrap();
+    let billow_kernel::proxies::Protocol::Hysteria2(proxy) = &loaded.config.proxies[0].protocol else {
+        panic!("expected hysteria2")
+    };
+    assert_eq!(proxy.obfs.as_deref(), Some("webrtc"));
+    assert_eq!(proxy.obfs_password.as_ref().unwrap().expose(), "rtc-secret");
+    assert!(!format!("{proxy:?}").contains("rtc-secret"));
+    for value in ["", ", obfs-password: ''"] {
+        let invalid = yaml.replace(", obfs-password: rtc-secret", value);
+        let err = billow_kernel::load_config(&invalid, "webrtc.yaml").unwrap_err();
+        assert!(err.to_string().contains("requires 'obfs-password'"), "{err}");
+    }
+}
+
 /// `realm-opts` owns the UDP socket, so the pinned client rejects a non-empty
 /// port pool; the realm block now carries the control TLS identity instead of
 /// accepting `fingerprint`/`certificate`/`private-key` and dropping them.

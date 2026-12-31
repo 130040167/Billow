@@ -69,6 +69,7 @@ pub enum Protocol {
     Socks5,
     HttpConnect,
     HttpForward,
+    Hysteria2,
     Forward,
 }
 
@@ -79,6 +80,7 @@ impl Protocol {
             Protocol::Socks5 => "socks5",
             Protocol::HttpConnect => "http-connect",
             Protocol::HttpForward => "http-forward",
+            Protocol::Hysteria2 => "hysteria2",
             Protocol::Forward => "tunnel",
         }
     }
@@ -286,6 +288,7 @@ where
 {
     match request.protocol {
         // SOCKS4 acknowledges the handshake before routing, as Mihomo does.
+        Protocol::Hysteria2 => stream.write_all(&[0, 0, 0]).await,
         Protocol::Socks4 | Protocol::Forward | Protocol::HttpForward => Ok(()),
         Protocol::Socks5 => {
             stream
@@ -382,6 +385,7 @@ where
     S: AsyncWrite + Unpin,
 {
     match protocol {
+        Protocol::Hysteria2 => { let _ = stream.write_all(&[1, 0, 0]).await; }
         Protocol::Socks4 | Protocol::Forward => {}
         Protocol::Socks5 => {
             let _ = stream
@@ -547,7 +551,7 @@ where
     }
 }
 
-async fn read_socks_address<S>(stream: &mut S, atyp: u8) -> Result<String, HandshakeError>
+pub(crate) async fn read_socks_address<S>(stream: &mut S, atyp: u8) -> Result<String, HandshakeError>
 where
     S: AsyncRead + Unpin,
 {
