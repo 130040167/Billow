@@ -47,6 +47,7 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
             completeStart(error: BillowVPNError.make(.resourceInvalid, "App Group unavailable"))
             return
         }
+        WidgetStartFailure.clear(root: store.rootURL, edition: BillowEngineIdentity.engine)
         let eng = BillowRustEngine(provider: self)
         engine = eng
         eng.failedHandler = { [weak self, weak eng] error in

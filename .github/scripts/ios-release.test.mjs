@@ -267,13 +267,36 @@ test('a control that cannot connect explains itself in every size and never clai
   assert.match(control, /\.controlWidgetStatus\(entry\.controlText\(isOn: isOn\)\)/)
   assert.match(control, /return isConnected \? "Connected" : "Connecting"/)
   const problems = [...control.matchAll(/case \.\w+: return "([^"]+)"/g)].map((match) => match[1])
-  const cases = /enum WidgetProblem[^{]*\{([\s\S]*?)\n\n    \/\/\/ Status codes/.exec(read(`${apple}/widget-extension/WidgetTunnel.swift`))[1]
+  const cases = /enum WidgetProblem[^{]*\{([\s\S]*?)\n\n    \/\/\/ Status codes/.exec(read(`${apple}/network-extension/Shared/BillowSurfaces.swift`))[1]
   assert.equal(problems.length, cases.match(/^    case /gm).length)
   const zh = strings(`${apple}/localization/widget/zh-Hans.lproj/Localizable.strings`)
   for (const text of problems) {
     assert.match(text, /Open Billow/)
     assert.match(zh.get(text), /请打开 Billow/)
   }
+})
+
+test('a failed start leaves its reason in a file of its own until the tunnel starts again', () => {
+  const shared = read(`${apple}/network-extension/Shared/BillowSurfaces.swift`)
+  const record = /struct WidgetStartFailure[^{]*\{([\s\S]*?)\n\}/.exec(shared)[1]
+  // The kind and the time only: system errors can name servers.
+  assert.deepEqual([...record.matchAll(/^    var (\w+: \w+)$/gm)].map((match) => match[1]), ['reason: WidgetProblem', 'at: Date'])
+  assert.match(record, /"widget-failure"/)
+
+  const tunnel = read(`${apple}/widget-extension/WidgetTunnel.swift`)
+  assert.doesNotMatch(tunnel, /WidgetSharedState\([^)]*\)\.write|"status\//, 'the files of the app and the tunnel are read only')
+  // Saving, loading, starting and waiting are all covered, and the reason is kept before the cleanup.
+  assert.match(tunnel, /do \{\s+try await manager\.saveToPreferences\(\)[\s\S]*?loadFromPreferences\(\)[\s\S]*?startVPNTunnel\(\)[\s\S]*?waitUntilConnected[\s\S]*?\} catch \{[\s\S]*?record\(error\)[\s\S]*?stopVPNTunnel/)
+  assert.ok(Number(/startLimit: TimeInterval = (\d+)/.exec(tunnel)[1]) <= 20, 'the system ends an intent after about 30 seconds')
+  assert.match(tunnel, /hasProfile == false \{ throw WidgetProblem\.noProfile \}/)
+
+  for (const name of ['RustExtension/RustTunnelProvider', 'MihomoExtension/MihomoTunnelProvider']) {
+    const start = /private func start\(([\s\S]*?)eng\.start\(/.exec(read(`${apple}/network-extension/${name}.swift`))[1]
+    assert.match(start, /WidgetStartFailure\.clear\(root: store\.rootURL, edition: BillowEngineIdentity\.engine\)/, name)
+  }
+  const intents = read(`${apple}/network-extension/Host/BillowVPNIntents.swift`)
+  assert.match(intents, /if BillowSurfaces\.isPermissionError\(error\) \{\s+self = \.permission/)
+  assert.doesNotMatch(intents, /domain == NEVPNErrorDomain/)
 })
 
 test('widgets link to pages the app accepts and read the files the app writes', () => {

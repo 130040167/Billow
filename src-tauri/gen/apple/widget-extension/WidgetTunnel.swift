@@ -22,32 +22,6 @@ enum WidgetEnvironment {
     }
 }
 
-/// Why the tunnel is not or cannot be connected from here.
-enum WidgetProblem: Error, Equatable {
-    /// Billow has not prepared a profile yet.
-    case noProfile
-    /// No VPN configuration exists. Only the app creates one, because saving the
-    /// first one shows the system permission dialog.
-    case notAuthorized
-    case resources
-    case engine
-    case network
-    case failed
-    /// The system did not let the extension read the VPN configuration.
-    case unreadable
-
-    /// Status codes are `BillowVPNError.Code`. The recorded message is not shown:
-    /// it is English and may name servers.
-    init(statusCode: Int?) {
-        switch statusCode {
-        case 1: self = .resources
-        case 2, 4: self = .engine
-        case 5: self = .network
-        default: self = .failed
-        }
-    }
-}
-
 /// Reads, starts and stops the packet tunnel from the widget extension. It only
 /// uses VPN configurations the app already saved and never creates one.
 enum WidgetTunnel {
@@ -63,10 +37,10 @@ enum WidgetTunnel {
 
     private struct ActiveVersion: Decodable { var active: String }
     private struct Manifest: Decodable { var engines: [String] }
-    private struct ProviderFailure: Decodable {
-        var lastError: String?
-        var errorCode: Int?
-    }
+
+    /// The system ends an intent after about 30 seconds. This counts from the tap
+    /// and leaves room to stop the tunnel and read the final state.
+    private static let startLimit: TimeInterval = 20
 
     static func managers() async throws -> [NETunnelProviderManager] {
         let all: [NETunnelProviderManager] = try await withCheckedThrowingContinuation { continuation in
@@ -102,8 +76,10 @@ enum WidgetTunnel {
         }
     }
 
-    /// Fails with the reason when the resources for a start are missing.
+    /// Fails with the reason when the profile or the resources for a start are
+    /// missing. Before the app has shared its state only the resources can tell.
     static func checkResources() throws {
+        if WidgetEnvironment.state?.hasProfile == false { throw WidgetProblem.noProfile }
         guard let root = WidgetEnvironment.root,
               let data = try? Data(contentsOf: root.appendingPathComponent("current.json")),
               let version = try? JSONDecoder().decode(ActiveVersion.self, from: data).active,
@@ -120,16 +96,21 @@ enum WidgetTunnel {
         }
     }
 
-    /// The failure the tunnel recorded when it last stopped, if it did not stop
-    /// on request.
+    /// Why the last start failed or the tunnel ended, unless that was on request.
     static func lastFailure() -> WidgetProblem? {
-        guard let root = WidgetEnvironment.root,
-              let data = try? Data(contentsOf: root.appendingPathComponent("status/\(WidgetEnvironment.edition).json")),
-              let status = try? JSONDecoder().decode(ProviderFailure.self, from: data),
-              status.lastError != nil else {
-            return nil
+        guard let root = WidgetEnvironment.root else { return nil }
+        let edition = WidgetEnvironment.edition
+        return WidgetTunnelRecord.reason(tunnel: WidgetTunnelRecord.read(root: root, edition: edition),
+                                         start: WidgetStartFailure.read(root: root, edition: edition))
+    }
+
+    /// Keeps the reason for the next redraw, which can happen in another process.
+    private static func record(_ error: Error) -> WidgetProblem {
+        let problem = WidgetProblem(startError: error)
+        if let root = WidgetEnvironment.root {
+            try? WidgetStartFailure(reason: problem, at: Date()).write(root: root, edition: WidgetEnvironment.edition)
         }
-        return WidgetProblem(statusCode: status.errorCode)
+        return problem
     }
 
     static func set(connected: Bool) async throws {
@@ -141,25 +122,43 @@ enum WidgetTunnel {
     }
 
     private static func connect() async throws {
-        guard let manager = preferred(try await managers()) else { throw WidgetProblem.notAuthorized }
+        let began = Date()
+        let saved: NETunnelProviderManager?
+        do {
+            saved = preferred(try await managers())
+        } catch {
+            throw record(error)
+        }
+        // What is missing up to here shows without a record, and a record would
+        // outlive the repair.
+        guard let manager = saved else { throw WidgetProblem.notAuthorized }
         guard link(of: manager) == .disconnected else { return }
         try checkResources()
         guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else {
             throw WidgetProblem.notAuthorized
         }
+        if let root = WidgetEnvironment.root {
+            WidgetStartFailure.clear(root: root, edition: WidgetEnvironment.edition)
+        }
         proto.providerConfiguration = proto.providerConfiguration?.filter { identityKeys.contains($0.key) }
         manager.protocolConfiguration = proto
         manager.isEnabled = true
-        try await manager.saveToPreferences()
-        try await manager.loadFromPreferences()
-        try manager.connection.startVPNTunnel()
+        var accepted = false
         do {
-            try await waitUntilConnected(manager)
+            try await manager.saveToPreferences()
+            try await manager.loadFromPreferences()
+            try manager.connection.startVPNTunnel()
+            accepted = true
+            guard try await waitUntilConnected(manager, since: began) else { return }
         } catch {
-            // Without this On-Demand would keep retrying a tunnel that fails.
-            try? await pauseOnDemand(manager)
-            manager.connection.stopVPNTunnel()
-            throw error
+            // First, because the system may end the intent during the cleanup.
+            let problem = record(error)
+            if accepted {
+                // Without this On-Demand would keep retrying a tunnel that fails.
+                try? await pauseOnDemand(manager)
+                manager.connection.stopVPNTunnel()
+            }
+            throw problem
         }
         // Give back the automation a manual disconnect paused. The rules are
         // still on the manager.
@@ -191,19 +190,45 @@ enum WidgetTunnel {
         try await manager.saveToPreferences()
     }
 
-    /// The system ends an intent after about 30 seconds.
-    private static func waitUntilConnected(_ manager: NETunnelProviderManager) async throws {
-        let deadline = Date().addingTimeInterval(20)
+    /// False when someone stopped the tunnel meanwhile, which is not a failure.
+    private static func waitUntilConnected(_ manager: NETunnelProviderManager, since began: Date) async throws -> Bool {
+        let deadline = began.addingTimeInterval(startLimit)
         var started = false
         while Date() < deadline {
             switch manager.connection.status {
-            case .connected: return
+            case .connected: return true
             case .invalid: throw WidgetProblem.notAuthorized
-            case .disconnected: if started { throw lastFailure() ?? WidgetProblem.failed }
+            case .disconnected:
+                // A start can also end between two looks at the state.
+                guard started || end(since: began) != nil else { break }
+                // The tunnel finishes its record while the state already changes.
+                try await Task.sleep(nanoseconds: 300_000_000)
+                switch end(since: began) {
+                case .failed(let problem)?: throw problem
+                case .stopped?: return false
+                case nil:
+                    // No word from the tunnel: it crashed, or was stopped before it
+                    // ran. The system has an error for the first only.
+                    guard let error = await lastDisconnectError(manager.connection) else { return false }
+                    throw error
+                }
             default: started = true
             }
             try await Task.sleep(nanoseconds: 200_000_000)
         }
-        throw WidgetProblem.failed
+        throw WidgetProblem.timeout
+    }
+
+    private static func end(since began: Date) -> WidgetTunnelRecord.End? {
+        guard let root = WidgetEnvironment.root else { return nil }
+        return WidgetTunnelRecord.read(root: root, edition: WidgetEnvironment.edition)?.end(since: began)
+    }
+
+    private static func lastDisconnectError(_ connection: NEVPNConnection) async -> Error? {
+        // Buttons in widgets need iOS 17, so no start comes from an older system.
+        guard #available(iOS 16.0, *) else { return WidgetProblem.failed }
+        return await withCheckedContinuation { continuation in
+            connection.fetchLastDisconnectError { continuation.resume(returning: $0) }
+        }
     }
 }

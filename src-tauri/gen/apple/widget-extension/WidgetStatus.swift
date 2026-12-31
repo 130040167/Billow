@@ -57,8 +57,7 @@ struct BillowEntry: TimelineEntry {
         } catch {
             // The first connection prepares the profile. Without a name there is
             // no profile at all; with one, Billow has to connect once.
-            let state = WidgetEnvironment.state
-            guard state?.profile != nil || state?.customProfile == true else { return .problem(.noProfile) }
+            guard WidgetEnvironment.state?.hasProfile == true else { return .problem(.noProfile) }
             return .problem(manager == nil ? .notAuthorized : .resources)
         }
         guard manager != nil else { return .problem(.notAuthorized) }
@@ -74,7 +73,7 @@ extension BillowEntry {
         case .link(.connecting): return "Connecting"
         case .link(.disconnected): return "Not Connected"
         case .problem(.noProfile): return "No Profile"
-        case .problem(.notAuthorized): return "VPN Not Allowed Yet"
+        case .problem(.notAuthorized): return "Connect in Billow"
         case .problem(.unreadable): return "Status Unavailable"
         case .problem: return "Connection Failed"
         }
@@ -149,10 +148,11 @@ extension WidgetProblem {
     var hint: LocalizedStringKey {
         switch self {
         case .noProfile: return "Add a profile in Billow"
-        case .notAuthorized: return "Connect once in Billow to allow VPN"
+        case .notAuthorized: return "The VPN configuration is unavailable"
         case .resources: return "Reconnect in Billow to prepare the profile"
         case .engine: return "The kernel could not start"
         case .network: return "The network is unavailable"
+        case .timeout: return "The connection timed out"
         case .failed: return "Open Billow for details"
         case .unreadable: return "Open Billow to check"
         }
@@ -160,7 +160,7 @@ extension WidgetProblem {
 
     var canRetry: Bool {
         switch self {
-        case .engine, .network, .failed: return true
+        case .engine, .network, .timeout, .failed: return true
         case .noProfile, .notAuthorized, .resources, .unreadable: return false
         }
     }

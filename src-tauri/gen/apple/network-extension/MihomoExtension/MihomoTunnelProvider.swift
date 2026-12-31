@@ -42,6 +42,7 @@ final class MihomoTunnelProvider: NEPacketTunnelProvider {
             completeStart(error: BillowVPNError.make(.resourceInvalid, "App Group unavailable"))
             return
         }
+        WidgetStartFailure.clear(root: store.rootURL, edition: BillowEngineIdentity.engine)
         activeStore = store
         let eng = BillowMihomoEngine(provider: self)
         engine = eng

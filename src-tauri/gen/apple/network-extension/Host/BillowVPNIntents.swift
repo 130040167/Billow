@@ -78,7 +78,7 @@ enum BillowIntentError: Error, CustomLocalizedStringResourceConvertible {
             return
         }
         let ns = error as NSError
-        if ns.domain == NEVPNErrorDomain {
+        if BillowSurfaces.isPermissionError(error) {
             self = .permission
             return
         }

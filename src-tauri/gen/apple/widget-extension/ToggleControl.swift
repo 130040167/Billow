@@ -4,10 +4,9 @@ import WidgetKit
 
 /// Control Center, Lock Screen and Action button toggle.
 ///
-/// A control cannot open the app only when switching fails: its template has no
-/// conditional content, and an intent that opens the app does so every time. So a
-/// failure is explained in the label and, for sizes that show the icon only, in
-/// the status text Control Center displays after a change.
+/// We found no reliable public way for a control to open the app only when
+/// switching fails. So a failure is explained in the label and, for sizes that show
+/// the icon only, in the status text Control Center displays after a change.
 @available(iOS 18.0, *)
 struct BillowToggleControl: ControlWidget {
     struct Provider: ControlValueProvider {
@@ -68,10 +67,11 @@ extension WidgetProblem: CustomLocalizedStringResourceConvertible {
     var localizedStringResource: LocalizedStringResource {
         switch self {
         case .noProfile: return "No profile. Open Billow to add one."
-        case .notAuthorized: return "VPN not allowed yet. Open Billow and connect once."
+        case .notAuthorized: return "The VPN configuration is unavailable. Open Billow to connect."
         case .resources: return "Profile not ready. Open Billow and connect again."
         case .engine: return "The kernel could not start. Open Billow for details."
         case .network: return "The network is unavailable. Open Billow for details."
+        case .timeout: return "The connection timed out. Open Billow for details."
         case .failed: return "Connection failed. Open Billow for details."
         case .unreadable: return "Status unavailable. Open Billow to check."
         }

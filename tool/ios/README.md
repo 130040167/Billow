@@ -79,9 +79,15 @@ requires exactly one engine identity, and the App Intents are marked
 - The extension reads and switches the VPN configurations the app saved. It never
   creates one: before the first connection it asks to open Billow. A disconnect
   pauses On-Demand, and a later connect turns it back on if the user has it on.
-- The Control Center toggle does not open Billow when it cannot connect. iOS 18
-  controls have no conditional content, and an intent that opens the app does so on
-  every tap. The toggle returns to off and names the reason and the next step.
+- The Control Center toggle does not open Billow when it cannot connect. We found
+  no reliable public way to open the app only in that case. The toggle returns to
+  off and names the reason and the next step.
+- A start from a widget or the toggle gives up 20 seconds after the tap, because
+  the system ends an intent after about 30. Billow itself waits longer.
+- When such a start fails, the extension writes `widget-failure/<edition>.json` in
+  the App Group: the kind of failure and the time, never the system's error text. The
+  next start of the tunnel from anywhere removes it. `widget/` belongs to the app
+  and `status/` to the tunnels; the extension only reads them.
 - The app writes `widget/<edition>.json` in the App Group: profile name, exit node,
   mode, today's traffic with its date, allowance and time. It contains no links or
   passwords. Choices are written at once, growing traffic every five minutes.
@@ -106,10 +112,14 @@ iOS 17:
 
 1. Before adding a profile, add the small and medium widgets. Both say that there
    is no profile, and a tap opens the profile page.
-2. Add a profile without connecting. The widget says that VPN is not allowed yet,
-   and a tap opens Billow without a permission dialog.
+2. Add a profile without connecting. The widget says "Connect in Billow", and a tap
+   opens Billow without a permission dialog.
 3. Connect once in Billow, then disconnect and connect with the widget button. The
-   widget, Billow and Settings › VPN agree each time.
+   widget, Billow and Settings › VPN agree each time. If the VPN is connected but the
+   widget still says "Connect in Billow" and that the VPN configuration is
+   unavailable, the extension cannot see the configuration. It may then need the
+   `networkextension` entitlement, which it does not declare today. Record the iOS
+   version and how the app was signed.
 4. Turn on trusted Wi-Fi in Billow. Disconnect with the widget: the VPN stays off.
    Connect with the widget: Connect On Demand is on again in Settings.
 5. Switch node, mode and profile. The widget follows. In direct mode it shows
@@ -117,11 +127,19 @@ iOS 17:
 6. Compare today's usage and the remaining allowance with Billow. After midnight
    yesterday's usage is gone. With traffic history off the row is absent.
 7. Break the profile and connect with the widget. It shows a failure, and a tap
-   opens the diagnostics page.
-8. Turn the VPN on and off in Settings. The widgets follow.
-9. Add both Lock Screen widgets. A tap opens Billow.
-10. Check light and dark mode, and Chinese and English as the system language.
-11. Measure the packet tunnel's memory again; it now loads WidgetKit.
+   opens the diagnostics page. Repeat with a start that takes over 20 seconds (it
+   says that the connection timed out) and with a tunnel process that is killed while
+   connecting (it says that the connection failed).
+8. After each failure connect once in Billow, once with Shortcuts and once in
+   Settings, then disconnect. The widget says "Not Connected" without the old reason.
+9. Tap Connect in the widget and stop the VPN in Settings before it is connected. The
+   widget says "Not Connected", not a failure.
+10. Disconnect and delete the profile in use. The widget says that there is no
+    profile and has no Connect button. The Control Center toggle does not connect.
+11. Turn the VPN on and off in Settings. The widgets follow.
+12. Add both Lock Screen widgets. A tap opens Billow.
+13. Check light and dark mode, and Chinese and English as the system language.
+14. Measure the packet tunnel's memory again; it now loads WidgetKit.
 
 iOS 18 and later:
 
@@ -142,6 +160,8 @@ Shortcuts:
    They still run with the same profile, group and node.
 2. With Chinese as the system language, no Billow action, parameter, result or
    common error is in English.
+3. Refuse the VPN permission and run Connect. The result says that Billow needs VPN
+   permission. Any other VPN error keeps the system's own text.
 
 Re-signing:
 

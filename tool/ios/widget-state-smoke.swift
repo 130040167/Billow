@@ -18,4 +18,71 @@ shared.today = .init(date: WidgetSharedState.day(of: now), bytes: 7)
 precondition(shared.usage(on: now) == 7)
 let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: now)!
 precondition(shared.usage(on: tomorrow) == nil, "yesterday's usage is still shown")
-print("ok: widget state is stored per edition and drops usage after midnight")
+
+// The app shares this once the profile in use was deleted.
+precondition(shared.hasProfile)
+let deleted = try JSONDecoder().decode(WidgetSharedState.self,
+                                       from: Data(#"{"customProfile":false,"todayKnown":true,"updatedAtMs":43}"#.utf8))
+precondition(!deleted.hasProfile, "a deleted profile can still be connected")
+let customOnly = try JSONDecoder().decode(WidgetSharedState.self, from: Data(#"{"customProfile":true}"#.utf8))
+precondition(customOnly.hasProfile, "custom nodes count as a profile")
+
+// A failed start is kept per edition, next to the files of the app and the tunnel.
+let secret = NSError(domain: NEVPNErrorDomain, code: NEVPNError.connectionFailed.rawValue,
+                     userInfo: [NSLocalizedDescriptionKey: "vpn.example.com refused"])
+let failure = WidgetStartFailure(reason: WidgetProblem(startError: secret), at: now)
+precondition(WidgetStartFailure.read(root: widgetRoot, edition: "rust") == nil)
+try failure.write(root: widgetRoot, edition: "rust")
+precondition(WidgetStartFailure.read(root: widgetRoot, edition: "rust") == failure)
+precondition(WidgetStartFailure.read(root: widgetRoot, edition: "mihomo") == nil, "editions share a failure")
+let failureURL = WidgetStartFailure.url(root: widgetRoot, edition: "rust")
+precondition(failureURL != WidgetSharedState.url(root: widgetRoot, edition: "rust"))
+let stored = try JSONSerialization.jsonObject(with: Data(contentsOf: failureURL)) as! [String: Any]
+precondition(Set(stored.keys) == ["reason", "at"] && stored["reason"] as? String == "failed", "more than the kind is stored")
+WidgetStartFailure.clear(root: widgetRoot, edition: "rust")
+precondition(WidgetStartFailure.read(root: widgetRoot, edition: "rust") == nil)
+
+// Only a refused configuration is a permission problem.
+let refused = NSError(domain: NEVPNErrorDomain, code: NEVPNError.configurationReadWriteFailed.rawValue)
+precondition(BillowSurfaces.isPermissionError(refused))
+for code in [NEVPNError.configurationInvalid, .configurationDisabled, .connectionFailed, .configurationStale] {
+    precondition(!BillowSurfaces.isPermissionError(NSError(domain: NEVPNErrorDomain, code: code.rawValue)))
+}
+precondition(!BillowSurfaces.isPermissionError(NSError(domain: NSPOSIXErrorDomain, code: refused.code)))
+precondition(WidgetProblem(startError: refused) == .notAuthorized)
+precondition(WidgetProblem(startError: CancellationError()) == .timeout)
+precondition(WidgetProblem(startError: WidgetProblem.timeout) == .timeout, "a timeout is reported as something else")
+
+// The tunnel's record, in the format of ProviderSupport.encodeStatus.
+let statusURL = widgetRoot.appendingPathComponent("status/rust.json")
+try FileManager.default.createDirectory(at: statusURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+func tunnelRecord(_ json: String, writtenAt: Date) throws -> WidgetTunnelRecord {
+    try Data(json.utf8).write(to: statusURL, options: .atomic)
+    try FileManager.default.setAttributes([.modificationDate: writtenAt], ofItemAtPath: statusURL.path)
+    return WidgetTunnelRecord.read(root: widgetRoot, edition: "rust")!
+}
+let early = ISO8601DateFormatter().string(from: now.addingTimeInterval(-60))
+let late = ISO8601DateFormatter().string(from: now.addingTimeInterval(60))
+let begin = now.addingTimeInterval(-20)
+
+let kernel = try tunnelRecord(#"{"engine":"rust","running":false,"lastError":"dial vpn.example.com","errorCode":2}"#, writtenAt: now)
+precondition(kernel.end(since: begin) == .failed(.engine))
+precondition(kernel.end(since: now.addingTimeInterval(5)) == nil, "an earlier failure explains a later start")
+precondition(WidgetTunnelRecord.reason(tunnel: kernel, start: nil) == .engine)
+
+let onRequest = try tunnelRecord(#"{"engine":"rust","running":false,"startedAt":"\#(early)"}"#, writtenAt: now)
+precondition(onRequest.end(since: begin) == .stopped, "a stop on request is reported as a failure")
+precondition(WidgetTunnelRecord.reason(tunnel: onRequest, start: nil) == nil)
+// The stop after a timeout writes the same record, and the reason survives it.
+let timedOut = WidgetStartFailure(reason: .timeout, at: now)
+precondition(WidgetTunnelRecord.reason(tunnel: onRequest, start: timedOut) == .timeout)
+precondition(WidgetTunnelRecord.reason(tunnel: nil, start: timedOut) == .timeout)
+precondition(WidgetTunnelRecord.reason(tunnel: kernel, start: timedOut) == .timeout)
+
+// A connection from anywhere makes the old reason obsolete, also after it ended.
+let reconnected = try tunnelRecord(#"{"engine":"rust","running":true,"startedAt":"\#(late)"}"#, writtenAt: now)
+precondition(reconnected.end(since: begin) == nil, "a crash after the start is taken for a stop on request")
+precondition(WidgetTunnelRecord.reason(tunnel: reconnected, start: timedOut) == nil, "the old reason is still shown")
+let ended = try tunnelRecord(#"{"engine":"rust","running":false,"startedAt":"\#(late)"}"#, writtenAt: now)
+precondition(WidgetTunnelRecord.reason(tunnel: ended, start: timedOut) == nil)
+print("ok: widget state and start failures are stored per edition and expire")
