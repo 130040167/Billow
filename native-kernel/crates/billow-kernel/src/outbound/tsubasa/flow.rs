@@ -7,17 +7,18 @@ use super::{codec::Frame, Target};
 use bytes::{Buf, Bytes};
 use std::{
     collections::{BTreeMap, VecDeque},
+    future::Future,
     io,
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     task::{ready, Context, Poll},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{mpsc, OwnedSemaphorePermit, Semaphore},
+    sync::{futures::OwnedNotified, mpsc, Notify, OwnedSemaphorePermit, Semaphore},
 };
 use tokio_util::sync::{PollSemaphore, PollSender};
 
@@ -50,6 +51,47 @@ pub(super) struct Pipe {
 // Limit application writes separately for each stream. A stream which
 // exhausts its peer credit must not stop other streams on the same mux.
 const SEND_SLOTS: usize = 32;
+const MIN_SEND_BYTES: usize = 32 << 10;
+const SHARED_SEND_BYTES: usize = 8 << 20;
+
+/// Active TCP writers share the default allowance (Mihomo 341c0dd, credit.go).
+/// Keep the per-stream slot cap as well. No memory is reserved for idle streams.
+#[derive(Clone)]
+pub(super) enum SendBudget {
+    Fixed(usize),
+    Shared(Arc<SharedBudget>),
+}
+
+pub(super) struct SharedBudget {
+    bytes: AtomicUsize,
+    growth: Arc<Notify>,
+}
+
+impl SendBudget {
+    pub fn new(bytes: usize) -> Self {
+        if bytes == 0 {
+            Self::Shared(Arc::new(SharedBudget {
+                bytes: AtomicUsize::new(SHARED_SEND_BYTES),
+                growth: Arc::default(),
+            }))
+        } else {
+            Self::Fixed(bytes)
+        }
+    }
+
+    pub fn update(&self, writers: usize) {
+        if let Self::Shared(limit) = self {
+            let bytes = (SHARED_SEND_BYTES / writers.max(1)).max(MIN_SEND_BYTES);
+            let old = limit.bytes.load(Ordering::Relaxed);
+            if old != bytes {
+                limit.bytes.store(bytes, Ordering::Release);
+                if old < bytes {
+                    limit.growth.notify_waiters();
+                }
+            }
+        }
+    }
+}
 
 impl Drop for Pipe {
     fn drop(&mut self) {
@@ -212,6 +254,8 @@ pub(super) struct Tcp {
     id: u64,
     tx: PollSender<Input>,
     budget: PollSemaphore,
+    shared: Option<Arc<SharedBudget>>,
+    growth: Option<Pin<Box<OwnedNotified>>>,
     permit: Option<OwnedSemaphorePermit>,
     rx: mpsc::Receiver<Received>,
     consumed: Arc<AtomicU64>,
@@ -222,19 +266,69 @@ pub(super) struct Tcp {
 }
 
 impl Tcp {
+    fn slot(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<OwnedSemaphorePermit>> {
+        let Some(limit) = &self.shared else {
+            return self.budget.poll_acquire(cx).map(|p| p.ok_or_else(closed));
+        };
+        loop {
+            // Wait for enough free slots to fit under the current share. Only
+            // one permit travels with the record. A smaller share never revokes
+            // accepted writes or takes slots away from another stream.
+            let slots = (limit.bytes.load(Ordering::Acquire) / self.max).clamp(1, SEND_SLOTS);
+            let required = 1 + SEND_SLOTS - slots;
+            match self.budget.poll_acquire_many(cx, required as u32) {
+                Poll::Ready(result) => {
+                    self.growth = None;
+                    let mut permit = result.ok_or_else(closed)?;
+                    return Poll::Ready(Ok(if required == 1 {
+                        permit
+                    } else {
+                        permit.split(1).expect("at least one slot reserved")
+                    }));
+                }
+                Poll::Pending if required == 1 => {
+                    self.growth = None;
+                    return Poll::Pending;
+                }
+                Poll::Pending => {
+                    // Another flow may drain before this one. Arm the signal
+                    // only on contention and recheck the allowance after arming.
+                    if let Some(wait) = self.growth.as_mut() {
+                        ready!(wait.as_mut().poll(cx));
+                        self.growth = None;
+                    } else {
+                        self.growth = Some(Box::pin(limit.growth.clone().notified_owned()));
+                    }
+                }
+            }
+        }
+    }
+
     fn reserve(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<OwnedSemaphorePermit>> {
         if self.permit.is_none() {
-            self.permit = Some(ready!(self.budget.poll_acquire(cx)).ok_or_else(closed)?);
+            self.permit = Some(ready!(self.slot(cx))?);
         }
         ready!(self.tx.poll_reserve(cx)).map_err(|_| closed())?;
         Poll::Ready(Ok(self.permit.take().expect("reserved above")))
     }
 
-    pub fn pair(id: u64, tx: mpsc::Sender<Input>, max: usize, buffer: usize) -> (Self, Pipe) {
+    pub fn pair(id: u64, tx: mpsc::Sender<Input>, max: usize, buffer: &SendBudget) -> (Self, Pipe) {
         let (sender, rx) = mpsc::channel(8192);
         let consumed = Arc::new(AtomicU64::new(0));
-        let max = max.min(buffer);
-        let available = (buffer / max).clamp(1, SEND_SLOTS);
+        let (max, available, shared) = match buffer {
+            SendBudget::Fixed(bytes) => {
+                let max = max.min(*bytes);
+                (max, (bytes / max).clamp(1, SEND_SLOTS), None)
+            }
+            SendBudget::Shared(limit) => {
+                let max = max.min(MIN_SEND_BYTES);
+                (
+                    max,
+                    SEND_SLOTS,
+                    (max * SEND_SLOTS > MIN_SEND_BYTES).then(|| limit.clone()),
+                )
+            }
+        };
         let slots = Arc::new(Semaphore::new(available));
         let budget = PollSemaphore::new(slots.clone());
         let pipe = Pipe {
@@ -248,6 +342,8 @@ impl Tcp {
             Self {
                 id,
                 budget,
+                shared,
+                growth: None,
                 permit: None,
                 tx: PollSender::new(tx),
                 rx,
@@ -396,10 +492,72 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[tokio::test(start_paused = true)]
+    async fn shrinking_and_growing_the_default_budget_wakes_only_pending_writers() {
+        use std::time::Duration;
+        let budget = SendBudget::new(0);
+        let (tx, mut rx) = mpsc::channel(128);
+        let (mut stream, pipe) = Tcp::pair(1, tx.clone(), 8192, &budget);
+        let (mut other, _other_pipe) = Tcp::pair(3, tx, 8192, &budget);
+        // A quiet session still uses the bounded queue. With 256 writers
+        // each stream gets four of these 8 KiB records.
+        budget.update(256);
+        stream.write_all(&[1; 32768]).await.unwrap();
+        let write = tokio::spawn(async move {
+            stream.write_all(&[2; 8192]).await.unwrap();
+            stream
+        });
+        tokio::task::yield_now().await;
+        assert!(!write.is_finished());
+        other.write_all(b"ready").await.unwrap();
+        assert_eq!(rx.len(), 5);
+        budget.update(128);
+        let mut stream = tokio::time::timeout(Duration::from_secs(1), write)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rx.len(), 6, "growth alone must wake the writer");
+        budget.update(1024);
+        let write = tokio::spawn(async move {
+            stream.write_all(&[3; 8192]).await.unwrap();
+            stream
+        });
+        tokio::task::yield_now().await;
+        assert!(!write.is_finished());
+        drop(rx.recv().await.unwrap());
+        tokio::task::yield_now().await;
+        assert!(!write.is_finished(), "four slots still in use");
+        drop(rx.recv().await.unwrap());
+        let stream = tokio::time::timeout(Duration::from_secs(1), write)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(stream);
+        drop(rx);
+        assert_eq!(pipe.budget.available_permits(), SEND_SLOTS);
+    }
+
+    #[tokio::test]
+    async fn explicit_buffer_and_cancelled_default_writer_release_their_slots() {
+        use futures_util::FutureExt;
+        for (bytes, slots) in [(0, 4), (64 << 10, 8)] {
+            let budget = SendBudget::new(bytes);
+            budget.update(512);
+            let (tx, rx) = mpsc::channel(64);
+            let (mut stream, pipe) = Tcp::pair(1, tx, 8192, &budget);
+            stream.write_all(&vec![0; slots * 8192]).await.unwrap();
+            assert!(stream.write(&[1]).now_or_never().is_none());
+            assert_eq!(rx.len(), slots);
+            drop(stream);
+            drop(rx);
+            assert_eq!(pipe.budget.available_permits(), pipe.slots);
+        }
+    }
+
     #[tokio::test]
     async fn cancelled_writer_releases_a_zero_credit_stream() {
         let (tx, mut rx) = mpsc::channel(4);
-        let (mut tcp, pipe) = Tcp::pair(1, tx, 1024, 1024);
+        let (mut tcp, pipe) = Tcp::pair(1, tx, 1024, &SendBudget::new(1024));
         let mut flow = Flow::new(pipe, 0, STREAM_WINDOW);
         tcp.write_all(b"waiting").await.unwrap();
         drop(tcp);
@@ -415,7 +573,7 @@ mod tests {
     #[tokio::test]
     async fn small_chunks_and_fin_fit_in_a_byte_window() {
         let (tx, _) = mpsc::channel(4);
-        let (mut tcp, pipe) = Tcp::pair(1, tx, 1024, 1024);
+        let (mut tcp, pipe) = Tcp::pair(1, tx, 1024, &SendBudget::new(1024));
         let mut flow = Flow::new(pipe, 0, STREAM_WINDOW);
         for n in 0..8200 {
             flow.receive(n * 512, vec![n as u8; 512], n == 8199, CONN_WINDOW)

@@ -106,6 +106,7 @@ impl Frame {
 
 pub(super) struct Repair {
     pub first: u64,
+    pub last: u64,
     pub count: usize,
     pub whole: bool,
     pub seed: u32,
@@ -119,6 +120,8 @@ pub(super) struct Packet {
     pub number: u64,
     pub base: u64,
     pub member: Option<(u64, usize)>,
+    pub brief: bool,
+    pub copied: bool,
     pub repair: Option<Repair>,
     pub frames: Vec<Frame>,
     pub body: Vec<u8>,
@@ -159,7 +162,7 @@ impl Packet {
                         r.int()?;
                     }
                 }
-                21 => {}
+                21 => self.copied = true,
                 _ => return None,
             }
         }
@@ -206,6 +209,7 @@ impl Packet {
                 10 => Frame::Datagram(r.int()?, r.vector()?.to_vec()),
                 14 => Frame::Windows(r.int()?, r.int()?),
                 11 | 16 => {
+                    p.brief = tag == 16;
                     let index = u8::try_from(r.int()?).ok()?;
                     let back = r.int()?;
                     if !r.0.is_empty() || back >= 1024 || u64::from(index) > back {
@@ -215,6 +219,7 @@ impl Packet {
                     continue;
                 }
                 24..=27 => {
+                    p.brief = tag & 2 != 0;
                     let (id, offset) = (r.int()?, r.int()?);
                     let data = r.take(r.0.len().checked_sub(3)?)?;
                     let index = r.byte()?;
@@ -258,6 +263,7 @@ impl Packet {
                     }
                     p.repair = Some(Repair {
                         first,
+                        last: first + span,
                         count: count as usize,
                         whole,
                         seed,

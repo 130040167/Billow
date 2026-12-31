@@ -169,6 +169,15 @@ fn invalid_credentials_transports_and_options_are_rejected_at_load_time() {
         "password: x, obfs: true, look: quic",
         "password: x, look: quic, mtu: 1249",
         "password: x, look-name: example.org",
+        "password: x, look: quic, look-name: ' ,  '",
+        "password: x, look: quic, look-name: 'good.example bad..example'",
+        "password: x, look: quic, look-name: 'good.example,127.0.0.1'",
+        "password: x, renew-flows: true",
+        "password: x, ports: '1-9'",
+        "password: x, ports: '123-125,124'",
+        "password: x, ports: '123,,456'",
+        "password: x, ports: '0,123'",
+        "password: x, ports: '65536'",
         "password: x, hello: browser",
         "password: x, also: [example.org]",
         "password: x, also: ['192.0.2.1:0']",
@@ -487,6 +496,108 @@ fn fallback_server_replaces_an_unresponsive_primary() {
     exercise(client.proxy);
     blackhole.set_nonblocking(true).unwrap();
     assert!(blackhole.recv(&mut [0; 4096]).is_ok(), "skipped primary");
+}
+
+#[test]
+fn port_list_fails_over_without_contacting_the_overridden_ports() {
+    let silent = common::bind_loopback_udp();
+    let excluded = common::bind_loopback_udp();
+    let first = silent.local_addr().unwrap().port();
+    let ignored = excluded.local_addr().unwrap().port();
+    let port = free_port();
+    let _server = rust_listener(port);
+    let opts = format!(", ports: '{first}/{port}', servers: ['127.0.0.1:{ignored}']");
+    let node = proxy(ignored, &opts).replace("server: 127.0.0.1", "server: '::1'");
+    let (client, _) = start_kernel(&node);
+    exercise(client.proxy);
+    for sock in [&silent, &excluded] {
+        sock.set_nonblocking(true).unwrap();
+    }
+    assert!(
+        silent.recv(&mut [0; 4096]).is_ok(),
+        "skipped first fallback port"
+    );
+    assert_eq!(
+        excluded.recv(&mut [0; 4096]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn quic_name_list_tries_another_handshake_on_the_same_endpoint() {
+    let port = free_port();
+    let _server = rust_listener(port);
+    let bridge = common::bind_loopback_udp();
+    let (client, _) = start_kernel(&proxy(
+        bridge.local_addr().unwrap().port(),
+        ", look: quic, look-name: 'first.example second.example'",
+    ));
+    bridge.set_nonblocking(true).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let server = SocketAddr::from(([127, 0, 0, 1], port));
+        let bridge = tokio::net::UdpSocket::from_std(bridge).unwrap();
+        let relay = tokio::spawn(async move {
+            let mut buf = vec![0; 65536];
+            let (_, first) = bridge.recv_from(&mut buf).await.unwrap();
+            let mut selected = None;
+            while let Ok((n, src)) = bridge.recv_from(&mut buf).await {
+                if src == first {
+                    continue;
+                }
+                let dest = if src == server {
+                    selected.expect("no client for server response")
+                } else {
+                    selected = Some(src);
+                    server
+                };
+                bridge.send_to(&buf[..n], dest).await.unwrap();
+            }
+        });
+        let echo = common::spawn_endpoint(common::EchoMode::Echo).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut stream = common::socks5_connect(client.proxy, "127.0.0.1", echo.port)
+                .await
+                .unwrap();
+            stream.write_all(b"second name").await.unwrap();
+            let mut response = [0; 11];
+            stream.read_exact(&mut response).await.unwrap();
+            assert_eq!(&response, b"second name");
+        })
+        .await
+        .unwrap();
+        relay.abort();
+    });
+}
+
+#[test]
+#[ignore = "requires a Tsubasa-enabled Mihomo Alpha via MIHOMO_ALPHA"]
+fn ports_only_with_quic_names_reaches_alpha_after_a_silent_first_port() {
+    let Some(bin) = alpha() else {
+        return skip("tsubasa", "set MIHOMO_ALPHA");
+    };
+    let silent = common::bind_loopback_udp();
+    let first = silent.local_addr().unwrap().port();
+    let port = free_port();
+    let _server = start_mihomo_with_ports(
+        bin,
+        cert_dir().unwrap(),
+        free_port(),
+        &listener("tsubasa", port, &format!(", password: {PASSWORD}")),
+        "MATCH,DIRECT",
+        None,
+        &[],
+    )
+    .unwrap();
+    let opts = format!(", ports: '{first},{port}', look: quic, look-name: 'a.example, b.example', renew-flows: false");
+    let node = proxy(0, &opts).replace("port: 0, ", "");
+    let (client, _) = start_kernel(&node);
+    exercise(client.proxy);
+    silent.set_nonblocking(true).unwrap();
+    assert!(silent.recv(&mut [0; 4096]).is_ok());
 }
 
 #[test]

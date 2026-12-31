@@ -6,7 +6,7 @@ use base64::Engine;
 use serde_yaml::{Mapping, Value};
 
 #[path = "share_links/tsubasa.rs"]
-mod tsubasa;
+pub(crate) mod tsubasa;
 #[path = "share_links/xhttp.rs"]
 mod xhttp;
 

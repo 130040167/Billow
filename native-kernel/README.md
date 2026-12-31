@@ -297,9 +297,19 @@ rules:
   `dialer-proxy` for a packet-capable relay. If a server stays silent for 200 ms,
   the initial dial starts the next candidate while the earlier one can
   still answer. Active sessions do not migrate.
+* A client can replace `port` with `ports: "443,8443,9000-9002"`. Use up
+  to eight distinct ports in the range 1–65535. The list applies to
+  fallback servers and bare IPs in `also`. An explicit address with a
+  port in `also` keeps that port. A share URI uses a comma-separated
+  list of individual port numbers in the `ports` query parameter.
+  With `look: quic`, separate multiple names in `look-name` with spaces
+  or commas. `renew-flows: true` is unsupported.
 * Use binary byte sizes such as `256K` and `2M` for `conn-window`,
   `stream-window` and `stream-send-buffer`. The send buffer is an upper
-  bound, also capped at 32 pending writes per stream. `max-rate` paces
+  bound, also capped at 32 pending writes per stream. By default, the
+  kernel divides an 8 MiB allowance among blocked TCP writers, with a
+  32 KiB floor per writer before the slot limit. This is a scheduling
+  allowance and does not reserve memory for idle streams. `max-rate` paces
   stream packets in decimal bits per second, e.g. `2M`. A listener
   shares its budget across client sessions. UDP supports
   fragmentation and grouped repairs. `reorder-hold` defaults to 40 ms,

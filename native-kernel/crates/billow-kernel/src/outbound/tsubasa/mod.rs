@@ -2,7 +2,7 @@
 // Adapted from MetaCubeX/mihomo@4629332. See native-kernel/THIRD_PARTY_NOTICES.md.
 //! Tsubasa v2 Streams over UDP. The dialer uses the same packet transports
 //! as the other UDP-based protocols, including named dialers and VPN binds.
-//! Protocol reference: MetaCubeX/mihomo@4629332, transport/tsubasa (GPL-3.0).
+//! Protocol references: MetaCubeX/mihomo@4629332 and @341c0dd (GPL-3.0).
 mod codec;
 mod datagram;
 mod flow;
@@ -100,6 +100,7 @@ struct Client {
     dialer: DialerOptions,
     via: Vec<u64>,
     next: AtomicU64,
+    send_budget: flow::SendBudget,
     sender: mpsc::Sender<Input>,
 }
 
@@ -107,8 +108,9 @@ async fn negotiate(
     socket: &mut udp::PacketTransport,
     credentials: Credentials,
     option: &TsubasaOutbound,
+    name: Option<&str>,
 ) -> io::Result<Wire> {
-    let mut hello = if let Some(name) = &option.quic_name {
+    let mut hello = if let Some(name) = name {
         ClientHandshake::quic(credentials, name, option.browser)?
     } else {
         let mode = if option.tls_prefix {
@@ -164,32 +166,44 @@ async fn connect(
     let (socket, server, wire) = select_server(option, via, limit, tls, credentials).await?;
     let mut sockets = vec![(socket, server)];
     for path in 1..option.paths {
-        let address = option.also.get(path - 1).copied().unwrap_or(server);
+        let mut address = option.also.get(path - 1).copied().unwrap_or(server);
+        if address.port() == 0 {
+            // A bare alternate IP shares the working server port.
+            let port = if option.ports.is_empty() || option.ports.contains(&server.port()) {
+                server.port()
+            } else {
+                option.port
+            };
+            address.set_port(port);
+        }
         let socket = udp::PacketTransport::connect_resolved(vec![address], via, limit, tls).await?;
         sockets.push((socket, address));
     }
     let (carrier, incoming) = Carrier::connect(sockets);
     let (sender, commands) = mpsc::channel(256);
-    let client = Arc::new(Client {
-        generation,
-        server,
-        udp: wire.supports_udp(),
-        datagram_packets: wire.datagram_packets(),
-        dialer,
-        via: hops,
-        next: AtomicU64::new(1),
-        sender: sender.clone(),
-    });
+    let udp = wire.supports_udp();
+    let datagram_packets = wire.datagram_packets();
     let link = Link::new(wire, carrier, server, option.mtu);
     let session = Session::new(
         link,
         None,
-        sender,
+        sender.clone(),
         option.keepalive,
         Duration::from_secs(120),
         option.packets,
         option.windows,
     );
+    let client = Arc::new(Client {
+        generation,
+        server,
+        udp,
+        datagram_packets,
+        dialer,
+        via: hops,
+        next: AtomicU64::new(1),
+        send_budget: session.send_budget.clone(),
+        sender,
+    });
     tokio::spawn(async move {
         if let Err(err) = session.run(commands, incoming).await {
             tracing::debug!(%err, "Tsubasa outbound session closed");
@@ -238,6 +252,37 @@ where
     Err(failure)
 }
 
+// Each port list overrides the single port, including on fallback servers.
+// An explicit port on an additional IP belongs to that address alone.
+fn candidates<'a>(
+    resolved: &'a [SocketAddr],
+    additional: &'a [SocketAddr],
+    ports: &'a [u16],
+    name: Option<&'a str>,
+) -> impl Iterator<Item = (SocketAddr, Option<&'a str>)> {
+    let mut names = crate::proxies::tsubasa::look_names(name.unwrap_or_default());
+    let first = name.map(|_| names.next().unwrap_or_default());
+    std::iter::once(first)
+        .chain(names.map(Some))
+        .flat_map(move |name| {
+            ports.iter().enumerate().flat_map(move |(i, &port)| {
+                let targets = resolved.iter().copied().map(move |mut addr| {
+                    addr.set_port(port);
+                    addr
+                });
+                let others = additional.iter().copied().filter_map(move |mut addr| {
+                    if addr.port() == 0 {
+                        addr.set_port(port);
+                    } else if i > 0 {
+                        return None;
+                    }
+                    Some(addr)
+                });
+                targets.chain(others).map(move |addr| (addr, name))
+            })
+        })
+}
+
 async fn select_server(
     option: &TsubasaOutbound,
     via: &[&Proxy],
@@ -252,19 +297,23 @@ async fn select_server(
             host: host.clone(),
             port: *port,
         };
-        let mut addresses = match udp::resolve_all(&target).await {
+        let addresses = match udp::resolve_all(&target).await {
             Ok(addresses) => addresses,
             Err(_) if i == 0 && !option.also.is_empty() => Vec::new(),
             Err(err) => return Err(error(err)),
         };
-        if i == 0 {
-            addresses.extend(option.also.iter().copied());
-        }
+        let additional = if i == 0 { option.also.as_slice() } else { &[] };
+        let ports = if option.ports.is_empty() {
+            std::slice::from_ref(port)
+        } else {
+            &option.ports
+        };
+        let targets = candidates(&addresses, additional, ports, option.quic_name.as_deref());
         staggered(
-            addresses.into_iter().map(|server| async move {
+            targets.map(|(server, name)| async move {
                 let mut socket =
                     udp::PacketTransport::connect_resolved(vec![server], via, limit, tls).await?;
-                let wire = negotiate(&mut socket, credentials.clone(), option)
+                let wire = negotiate(&mut socket, credentials.clone(), option, name)
                     .await
                     .map_err(error)?;
                 Ok((socket, server, wire))
@@ -306,7 +355,7 @@ async fn open(
         let (rx, tx, pipe) = flow::datagrams(id, target.clone(), client.sender.clone(), limit);
         (Stream::Udp(rx, tx), pipe)
     } else {
-        let (stream, pipe) = Tcp::pair(id, client.sender.clone(), max, option.windows.send_buffer);
+        let (stream, pipe) = Tcp::pair(id, client.sender.clone(), max, &client.send_budget);
         (Stream::Tcp(Box::new(stream)), pipe)
     };
     client
@@ -356,6 +405,42 @@ pub(super) async fn dial_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_ports_replace_the_endpoint_port_except_for_explicit_forwarders() {
+        let resolved = ["127.0.0.1:8000".parse().unwrap()];
+        let more = [
+            "[::1]:0".parse().unwrap(),
+            "192.0.2.33:456".parse().unwrap(),
+        ];
+        let attempts: Vec<_> = candidates(
+            &resolved,
+            &more,
+            &[443, 8443],
+            Some("a.test, b.test  c.test"),
+        )
+        .collect();
+        assert_eq!(attempts.len(), 15);
+        for (batch, name) in attempts.chunks(5).zip(["a.test", "b.test", "c.test"]) {
+            assert!(batch.iter().all(|(_, n)| *n == Some(name)));
+            assert_eq!(
+                batch.iter().map(|(a, _)| a.to_string()).collect::<Vec<_>>(),
+                [
+                    "127.0.0.1:443",
+                    "[::1]:443",
+                    "192.0.2.33:456",
+                    "127.0.0.1:8443",
+                    "[::1]:8443"
+                ]
+            );
+        }
+        for name in [None, Some("")] {
+            assert_eq!(
+                candidates(&resolved, &[], &[8000], name).collect::<Vec<_>>(),
+                [(resolved[0], name)]
+            );
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn fallback_overlaps_silent_dials_and_drops_the_loser() {

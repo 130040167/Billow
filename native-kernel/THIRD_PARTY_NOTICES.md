@@ -12,7 +12,10 @@ list every upstream source and its license.
 
 The following Rust implementations and test fixtures use protocol details
 and adaptations from [MetaCubeX/mihomo at 4629332](https://github.com/MetaCubeX/mihomo/tree/4629332adae24aa39b5d6668364e76c4978a1da7),
-including its adapters and listener options. The Rust code is part of
+including its adapters and listener options. Tsubasa also follows the
+configuration, subscription and stream buffering changes in
+[341c0dd](https://github.com/MetaCubeX/mihomo/tree/341c0ddb0d98fb8364b3d56bcb5c81ffa5308af2).
+The Rust code is part of
 the GPL-3.0-only kernel. Paths in the left column are relative to
 `crates/billow-kernel/`.
 

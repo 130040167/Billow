@@ -254,6 +254,7 @@ pub(super) struct Session {
     early_count: usize,
     tx: Sender,
     windows: Windows,
+    pub(super) send_budget: flow::SendBudget,
     rx: Receiver,
     encoder: super::datagram::Encoder,
     decoder: super::datagram::Decoder,
@@ -294,6 +295,7 @@ impl Session {
             early_count: 0,
             tx: Sender::new(packets, windows, line),
             windows,
+            send_budget: flow::SendBudget::new(windows.send_buffer),
             rx: Receiver::default(),
             encoder: super::datagram::Encoder::new(packets),
             decoder: super::datagram::Decoder::new(packets),
@@ -363,6 +365,9 @@ impl Session {
             }
             !flow.pending.is_empty()
         });
+        // Only streams with unsent data compete for space. Idle, read-only
+        // and UDP associations do not reduce the TCP write allowance.
+        self.send_budget.update(self.blocked.len());
     }
 
     fn forget(&mut self, id: u64, reset: bool) {
@@ -409,7 +414,7 @@ impl Session {
             let (rx, tx, pipe) = flow::datagrams(id, target.clone(), self.input.clone(), limit);
             (Stream::Udp(rx, tx), pipe)
         } else {
-            let (tcp, pipe) = Tcp::pair(id, self.input.clone(), max, self.windows.send_buffer);
+            let (tcp, pipe) = Tcp::pair(id, self.input.clone(), max, &self.send_budget);
             (Stream::Tcp(Box::new(tcp)), pipe)
         };
         if listener
@@ -526,7 +531,7 @@ impl Session {
             self.tx.ack(next);
         }
         if packet.number != 0 {
-            for frame in self.rx.accept(packet)? {
+            for frame in self.rx.accept_on(packet, path).await? {
                 self.frame(frame, peer);
             }
             self.link

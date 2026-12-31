@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Adapted from MetaCubeX/mihomo@4629332. See native-kernel/THIRD_PARTY_NOTICES.md.
-//! Tsubasa v2 Streams, following Mihomo Alpha 4629332.
+// Adapted from MetaCubeX/mihomo@341c0dd. See native-kernel/THIRD_PARTY_NOTICES.md.
+//! Tsubasa v2 Streams, following Mihomo Alpha.
 use super::{Arc, ConfigError, Entry, IpAddr, Secret, SocketAddr};
 use std::time::Duration;
 
@@ -8,6 +8,7 @@ use std::time::Duration;
 pub struct TsubasaOutbound {
     pub server: String,
     pub port: u16,
+    pub ports: Vec<u16>,
     pub password: Secret,
     pub udp: bool,
     pub mtu: usize,
@@ -55,9 +56,26 @@ pub(crate) fn interval(value: &str) -> Option<Duration> {
     (duration.as_nanos() <= i64::MAX as u128).then_some(duration)
 }
 
+pub(crate) fn look_names(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+}
+
 pub(super) fn parse(entry: &mut Entry<'_>) -> Result<TsubasaOutbound, ConfigError> {
     let server = entry.server()?;
-    let port = entry.port()?;
+    let ports =
+        crate::share_links::tsubasa::client_ports(&entry.string("ports")?.unwrap_or_default())
+            .map_err(|e| entry.invalid(format!("tsubasa: {e}")))?;
+    let port = if let Some(&first) = ports.first() {
+        if let Some(value) = entry.int("port")? {
+            if !(0..=65535).contains(&value) {
+                return Err(entry.invalid("tsubasa: invalid port"));
+            }
+        }
+        first
+    } else {
+        entry.port()?
+    };
     let password = Secret::new(entry.required_string("password")?);
     let udp = entry.bool("udp")?.unwrap_or(false);
     let paths = entry.int("paths")?.unwrap_or(1);
@@ -79,7 +97,10 @@ pub(super) fn parse(entry: &mut Entry<'_>) -> Result<TsubasaOutbound, ConfigErro
     let quic_name = match entry.string("look")?.as_deref() {
         None | Some("") if name.is_empty() => None,
         Some("quic") if !obfs && mtu >= 1250 && paths == 1 => {
-            if !name.is_empty() && !crate::outbound::tsubasa::valid_look_name(&name) {
+            if !name.is_empty()
+                && (look_names(&name).next().is_none()
+                    || !look_names(&name).all(crate::outbound::tsubasa::valid_look_name))
+            {
                 return Err(entry.invalid("tsubasa: invalid look-name"));
             }
             Some(name)
@@ -91,6 +112,10 @@ pub(super) fn parse(entry: &mut Entry<'_>) -> Result<TsubasaOutbound, ConfigErro
         }
         _ => return Err(entry.invalid("tsubasa: invalid look or look-name")),
     };
+    if entry.bool("renew-flows")? == Some(true) {
+        return Err(entry
+            .invalid("tsubasa: renew-flows requires QUIC flow migration, which is not supported"));
+    }
     let browser = match entry.string("hello")?.as_deref() {
         None | Some("") => false,
         Some("browser") if quic_name.is_some() => true,
@@ -110,18 +135,25 @@ pub(super) fn parse(entry: &mut Entry<'_>) -> Result<TsubasaOutbound, ConfigErro
         .into_iter()
         .map(|value| {
             crate::inbound::parse_authority(&value)
+                .map(|(host, fallback)| (host, ports.first().copied().unwrap_or(fallback)))
                 .map_err(|_| entry.invalid("tsubasa: invalid fallback server, expected host:port"))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut also = Vec::new();
     for value in entry.string_list("also")? {
-        let addr = value
-            .parse::<IpAddr>()
-            .map(|ip| SocketAddr::new(ip, port))
-            .or_else(|_| value.parse::<SocketAddr>())
-            .map_err(|_| entry.invalid("tsubasa: invalid additional IP address"))?;
+        // Port zero is internal only. A bare IP follows the selected port,
+        // whereas an explicit forwarding address always keeps its own port.
+        let addr = if let Ok(ip) = value.parse::<IpAddr>() {
+            SocketAddr::new(ip, 0)
+        } else {
+            value
+                .parse::<SocketAddr>()
+                .ok()
+                .filter(|a| a.port() != 0)
+                .ok_or_else(|| entry.invalid("tsubasa: invalid additional IP address"))?
+        };
         let ip = addr.ip().to_canonical();
-        if addr.port() == 0 || ip.is_unspecified() || ip.is_multicast() {
+        if ip.is_unspecified() || ip.is_multicast() {
             return Err(entry.invalid("tsubasa: invalid additional address"));
         }
         also.push(SocketAddr::new(ip, addr.port()));
@@ -152,6 +184,8 @@ pub(super) fn parse(entry: &mut Entry<'_>) -> Result<TsubasaOutbound, ConfigErro
     entry.reject_unknown(
         &[
             "servers",
+            "ports",
+            "renew-flows",
             "hello",
             "window",
             "policy",
@@ -193,6 +227,7 @@ pub(super) fn parse(entry: &mut Entry<'_>) -> Result<TsubasaOutbound, ConfigErro
         windows,
         server,
         port,
+        ports,
         password,
         udp,
         mtu: mtu as usize,
@@ -270,13 +305,10 @@ impl Windows {
             0 => connection / 4,
             n => n,
         };
-        let send_buffer = match size(buffer)
+        // A zero budget is shared by the session's active TCP writers.
+        let send_buffer = size(buffer)
             .and_then(|n| usize::try_from(n).ok())
-            .ok_or("invalid stream-send-buffer")?
-        {
-            0 => 8 << 20,
-            n => n,
-        };
+            .ok_or("invalid stream-send-buffer")?;
         let rate = rate(max_rate).ok_or("invalid max-rate")?;
         Ok(Self {
             connection,
