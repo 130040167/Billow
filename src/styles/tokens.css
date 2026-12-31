@@ -73,11 +73,11 @@
   --hero-state-idle-accent: rgba(60, 60, 67, 0.16);
   --hero-state-idle-tint: transparent;
   --hero-state-proxy-accent: var(--accent);
-  --hero-state-proxy-tint: color-mix(in srgb, var(--accent) 5%, var(--surface));
-  --hero-state-tun-accent: var(--good);
-  --hero-state-tun-tint: color-mix(in srgb, var(--good) 6%, var(--surface));
+  --hero-state-proxy-tint: color-mix(in srgb, var(--accent) 3.5%, var(--surface));
+  --hero-state-tun-accent: var(--accent);
+  --hero-state-tun-tint: color-mix(in srgb, var(--accent) 3.5%, var(--surface));
   --hero-state-bare-accent: var(--fair);
-  --hero-state-bare-tint: color-mix(in srgb, var(--fair) 7%, var(--surface));
+  --hero-state-bare-tint: color-mix(in srgb, var(--fair) 4.5%, var(--surface));
 
   /* ── Semantic States & Apple System Tinted Icon Pill Tones ── */
   --good: #28cd41;
@@ -293,9 +293,9 @@
 
     --hero-state-idle-accent: rgba(255, 255, 255, 0.14);
     --hero-state-idle-tint: transparent;
-    --hero-state-proxy-tint: color-mix(in srgb, var(--accent) 7%, var(--surface));
-    --hero-state-tun-tint: color-mix(in srgb, var(--good) 7%, var(--surface));
-    --hero-state-bare-tint: color-mix(in srgb, var(--fair) 8%, var(--surface));
+    --hero-state-proxy-tint: color-mix(in srgb, var(--accent) 4%, var(--surface));
+    --hero-state-tun-tint: color-mix(in srgb, var(--accent) 4%, var(--surface));
+    --hero-state-bare-tint: color-mix(in srgb, var(--fair) 5%, var(--surface));
 
     --good: #30d158;
     --good-soft: rgba(48, 209, 88, 0.16);
@@ -387,9 +387,9 @@
 
   --hero-state-idle-accent: rgba(255, 255, 255, 0.14);
   --hero-state-idle-tint: transparent;
-  --hero-state-proxy-tint: color-mix(in srgb, var(--accent) 7%, var(--surface));
-  --hero-state-tun-tint: color-mix(in srgb, var(--good) 7%, var(--surface));
-  --hero-state-bare-tint: color-mix(in srgb, var(--fair) 8%, var(--surface));
+  --hero-state-proxy-tint: color-mix(in srgb, var(--accent) 4%, var(--surface));
+  --hero-state-tun-tint: color-mix(in srgb, var(--accent) 4%, var(--surface));
+  --hero-state-bare-tint: color-mix(in srgb, var(--fair) 5%, var(--surface));
 
   --good: #30d158;
   --good-soft: rgba(48, 209, 88, 0.16);

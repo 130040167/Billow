@@ -291,6 +291,8 @@ describe('HomeView Bento Hero, dual-color TrafficChart & runtime metrics (R1, R2
     await flushPromises()
     expect(telemetry().get('[data-testid="runtime-connections"]').text()).toContain('17')
     expect(telemetry().get('[data-testid="runtime-session-traffic"]').text()).toContain('12')
+    // Desktop hides duplicate session traffic in the left Hero status line when the runtime strip shows it.
+    expect(controls.find('[data-testid="hero-session-total"]').exists()).toBe(false)
     expect(telemetry().find('[data-testid="runtime-memory"]').exists()).toBe(false)
     expect(telemetry().get('[data-testid="runtime-engine"]').text()).toContain('Billow Rust')
 
@@ -314,6 +316,8 @@ describe('HomeView Bento Hero, dual-color TrafficChart & runtime metrics (R1, R2
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
     // Hero keeps explicit opaque background-color so idle transparent tint never bleeds through.
     expect(css).toMatch(/\.home-hero-card\s*\{[^}]*background-color:\s*var\(--surface\);/)
+    // Website tiles stack name above latency in a 2-row grid so mobile names never truncate to 1-2 letters.
+    expect(css).toMatch(/\.home-site-tile\s*\{[^}]*grid-template-rows:\s*auto auto;/)
     // The line under the status is one line high, empty or not, and never wraps its items.
     expect(css).toMatch(/\n\.home-status-line\s*\{[^}]*\n  height:\s*20px/)
     expect(css).not.toMatch(/\n\.home-status-line\s*\{[^}]*flex-wrap/)

@@ -311,7 +311,7 @@ describe('modern native elevation, atmosphere tokens & reduced motion (R1)', () 
     expect(palettesCss).toMatch(/@media \(max-width:\s*680px\)\s*\{\s*\.palette-picker\s*\{\s*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/)
     expect(palettesCss).toMatch(/@container main \(max-width:\s*625px\)\s*\{\s*\.palette-picker\s*\{\s*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/)
     expect(homeCss).toMatch(/:root\[data-palette='newyear'\]\s*\.home-hero-card/)
-    expect(homeCss).toMatch(/:root\[data-palette='newyear'\]\s*\.home-hero-card:is\(\.state-idle,\s*\.state-proxy\)::before/)
+    expect(homeCss).toMatch(/:root\[data-palette='newyear'\]\s*\.home-hero-card:is\(\.state-idle,\s*\.state-proxy,\s*\.state-tun\)::before/)
 
     expect([rootLight['--grad-a'], rootLight['--grad-b']]).toEqual(PALETTE_META.sapphire.light.grad)
     expect([rootDark['--grad-a'], rootDark['--grad-b']]).toEqual(PALETTE_META.sapphire.dark.grad)

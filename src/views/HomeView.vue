@@ -1398,7 +1398,7 @@ function refreshExitIp() {
               <span :class="showRouteSummary ? 'home-status-text' : 'sr-only'" data-testid="hero-eyebrow"><span v-if="eyebrowParts.lead" class="sr-only">{{ eyebrowParts.lead }}</span>{{ eyebrowParts.text }}</span>
               <span v-if="uptimeLabel && !store.connectStage.value && !showRouteSummary" class="tabular" data-testid="runtime-uptime">{{ uptimeLabel }}</span>
               <span
-                v-if="sessionTotalCompact && !store.connectStage.value && !showRouteSummary"
+                v-if="sessionTotalCompact && (compact || !showRuntimeModule) && !store.connectStage.value && !showRouteSummary"
                 class="home-session tabular"
                 data-testid="hero-session-total"
               >{{ sessionTotalCompact }}</span>
