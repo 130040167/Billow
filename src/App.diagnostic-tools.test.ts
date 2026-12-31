@@ -69,7 +69,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       await openPage(wrapper, 'rules')
 
       // Matching needs a running kernel. The offline view offers connection and top-level custom rules tab.
-      expect(wrapper.find('.rules [data-testid="page-toolbar-more"]').exists()).toBe(false)
+      expect(wrapper.find('.rules [data-testid="rule-match-toggle"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="rule-matcher-panel"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="empty-connect"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="rules-tab-custom"]').exists()).toBe(true)

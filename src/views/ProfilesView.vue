@@ -28,6 +28,7 @@ import SelectField from '../components/SelectField.vue'
 import SubscriptionUsage from '../components/SubscriptionUsage.vue'
 import Toggle from '../components/Toggle.vue'
 import YamlEditor from '../components/YamlEditor.vue'
+import { exportedText } from '../lib/exports'
 import { daysLeft, formatBytes, formatDate, formatRelative, hostOf, redactSecretUrl } from '../lib/format'
 import { t, tr } from '../lib/i18n'
 import { computeLineDiff } from '../lib/lineDiff'
@@ -63,6 +64,7 @@ import { mergeOverrideAppend } from '../lib/yaml/mergeOverride'
 import { overrideLanguage, scriptTemplate, yamlTemplate, type OverrideLanguage } from '../lib/yaml/script'
 
 const OverrideLibraryModal = defineAsyncComponent(() => import('../components/OverrideLibraryModal.vue'))
+const ProxySetForm = defineAsyncComponent(() => import('../components/resources/ProxySetForm.vue'))
 const ResourcesView = defineAsyncComponent(() => import('./ResourcesView.vue'))
 const SnapshotsModal = defineAsyncComponent(() => import('../components/SnapshotsModal.vue'))
 const REORDER_MIME = 'application/x-billow-reorder'
@@ -343,6 +345,9 @@ const profilesMoreItems = computed<MenuItem[]>(() => {
     divider: items.length > 0,
     testId: 'open-snapshots',
   })
+  if (!store.proxySetsVisible.value) {
+    items.push({ id: 'proxy-set', label: tr('添加代理集'), icon: 'plus', testId: 'add-first-proxy-set' })
+  }
   return items
 })
 
@@ -354,12 +359,23 @@ const landingRulesOpen = ref(false)
 const showCustomTab = computed(
   () => store.customNodesVisible.value && (store.hasCustomNodes.value || store.customProfileActive.value),
 )
-const activeTab = computed<ProfilesTab>(() =>
-  store.tabs.profiles === 'nodes' && !showCustomTab.value ? 'subscriptions' : store.tabs.profiles,
-)
+const activeTab = computed<ProfilesTab>(() => {
+  const tab = store.tabs.profiles
+  const hidden = (tab === 'nodes' && !showCustomTab.value) || (tab === 'providers' && !store.proxySetsVisible.value)
+  return hidden ? 'subscriptions' : tab
+})
 
 function switchTab(next: ProfilesTab, onSwitched?: () => void) {
   store.setTab('profiles', next, onSwitched)
+}
+
+/** The first proxy set is added from ···; its tab appears with it. */
+const proxySetOpen = ref(false)
+async function closeProxySet() {
+  proxySetOpen.value = false
+  // The form has to be gone before the switch, or it would ask about its text.
+  await nextTick()
+  if (store.proxySetsVisible.value) switchTab('providers')
 }
 const tabs = computed<PageTab[]>(() => {
   const list: PageTab[] = [
@@ -371,8 +387,8 @@ const tabs = computed<PageTab[]>(() => {
       alert: overrideLibraryAttentionCount.value ? tr('{0} 条覆写需要处理', { 0: overrideLibraryAttentionCount.value }) : undefined,
       testId: 'profiles-tab-overrides',
     },
-    { id: 'providers', label: tr('代理集'), testId: 'profiles-tab-providers' },
   ]
+  if (store.proxySetsVisible.value) list.push({ id: 'providers', label: tr('代理集'), testId: 'profiles-tab-providers' })
   if (showCustomTab.value) list.push({ id: 'nodes', label: tr('自建节点'), testId: 'profiles-tab-custom' })
   return list
 })
@@ -628,6 +644,7 @@ function onProfilesMoreSelect(item: MenuItem) {
   moreMenuOpen.value = false
   if (item.id === 'retry-failed') void store.refreshAll(failedSubscriptionIds.value)
   else if (item.id === 'snapshots') openSnapshots()
+  else if (item.id === 'proxy-set') proxySetOpen.value = true
 }
 
 // One-shot clipboard import detection (R3): runs once on mount, zero polling, silent on error.
@@ -750,8 +767,9 @@ async function confirmShowSubQr() {
 async function exportProfileYaml(profile: ProfileItem) {
   menuFor.value = null
   const savedPath = await store.exportProfileYaml(profile.id)
+  if (savedPath === '') return
   if (savedPath) {
-    store.toast(tr('配置 YAML 已导出'), 'success')
+    store.toast(exportedText(savedPath), 'success')
   } else if (!store.lastRunError.value) {
     store.toast(tr('导出配置 YAML 失败'), 'error')
   }
@@ -3611,6 +3629,8 @@ watch(
       :compact="compact"
       @close="landingRulesOpen = false"
     />
+
+    <ProxySetForm v-if="proxySetOpen" open :item="null" :compact="compact" @close="closeProxySet" />
 
     <SnapshotsModal
       v-if="snapshotsOpen"

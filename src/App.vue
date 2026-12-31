@@ -1403,6 +1403,8 @@ defineExpose({ store })
       :debug-logging="(snap.settings.log_level ?? snap.config_values.log_level ?? 'info') === 'debug'"
       :tailscale-enabled="store.tailscaleFeatureEnabled.value"
       :custom-nodes-enabled="store.customNodesFeatureEnabled.value"
+      :proxy-sets="store.proxySetsVisible.value"
+      :rule-sets="store.ruleSetsVisible.value"
       :connected="store.connected.value"
       :kernel-running="snap.kernel_running"
       :has-profiles="store.hasProfiles.value"

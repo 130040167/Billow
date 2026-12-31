@@ -1302,7 +1302,7 @@ async function main() {
     if (!VARIANTS[name]) console.warn(`Unknown variant ${name}; skipped`)
     return Boolean(VARIANTS[name])
   })
-  const screensOf = (name) => (args.screens ?? RUNS[name] ?? RUNS[isDesktopForm(VARIANTS[name].form) ? 'windows-light' : 'ios-dark']).filter((screen) => {
+  const screensOf = (name) => ((args.screens?.includes('all') ? null : args.screens) ?? RUNS[name] ?? RUNS[isDesktopForm(VARIANTS[name].form) ? 'windows-light' : 'ios-dark']).filter((screen) => {
     if (!SCREEN_ACTIONS[screen]) console.warn(`Unknown screen ${screen}; skipped`)
     return Boolean(SCREEN_ACTIONS[screen])
   })

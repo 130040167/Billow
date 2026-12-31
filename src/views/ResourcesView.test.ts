@@ -46,6 +46,9 @@ async function setup() {
   await mountSets(store, 'rule')
   store.start()
   await settle(300)
+  // The tab is there once the first snapshot says so.
+  await vi.dynamicImportSettled()
+  await settle(300)
   return { backend, store }
 }
 
@@ -166,6 +169,50 @@ describe('GEO download URLs', () => {
     expect(update).toHaveBeenLastCalledWith(['geoip'], false, expect.any(Function))
     expect(button('geo-files').textContent).toContain('自定义地址')
     expect(update.mock.calls[0][0]).toEqual(geoKeys)
+  })
+})
+
+describe('a profile without sets', () => {
+  it('hides both tabs, offers the first set and GEO in the ··· menu, and shows the tab once a set is there', async () => {
+    const backend = createDemoBackend()
+    const state = backend.state.bind(backend)
+    const save = backend.saveVisualProviders.bind(backend)
+    const bare = <T extends object>(snapshot: T): T => ({ ...snapshot, has_proxy_sets: false, has_rule_sets: false })
+    backend.state = async (...args) => bare(await state(...args))
+    backend.saveVisualProviders = async (next) => bare(await save(next))
+    const store = createStore(backend)
+    store.start()
+    await flushPromises()
+    store.go('proxy-providers')
+    expect([store.page.value, store.tabs.profiles]).toEqual(['profiles', 'subscriptions'])
+    const profiles = await mountSets(store, 'proxy')
+    expect(profiles.find('[data-testid="profiles-tab-providers"]').exists()).toBe(false)
+    await chooseMenu(profiles, 'profiles-more-trigger', 'add-first-proxy-set')
+    await vi.waitFor(() => expect(document.querySelector('.modal')).not.toBeNull())
+    document.querySelector<HTMLButtonElement>('.modal-head .icon-btn')!.click()
+    await flushPromises()
+    profiles.unmount()
+
+    store.go('rule-providers')
+    expect([store.page.value, store.tabs.rules]).toEqual(['rules', 'running'])
+    const rules = await mountSets(store, 'rule')
+    expect(rules.find('[data-testid="rules-tab-sets"]').exists()).toBe(false)
+    await chooseMenu(rules, 'page-toolbar-more', 'open-geo')
+    await vi.waitFor(() => expect(button('geo-settings')).not.toBeNull())
+    document.querySelector<HTMLButtonElement>('.modal-head .icon-btn')!.click()
+    await flushPromises()
+
+    await chooseMenu(rules, 'page-toolbar-more', 'add-first-rule-set')
+    await vi.waitFor(() => expect(button('vrp-save')).not.toBeNull())
+    for (const [id, value] of [['vrp-name', 'mine'], ['vrp-url', 'https://example.com/mine.mrs']]) {
+      const input = document.querySelector<HTMLInputElement>(`[data-testid="${id}"]`)!
+      input.value = value!
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    button('vrp-save').click()
+    await vi.waitFor(() => {
+      expect(rules.get('[data-testid="rules-tab-sets"]').attributes('aria-selected')).toBe('true')
+    })
   })
 })
 

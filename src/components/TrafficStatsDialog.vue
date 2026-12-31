@@ -22,6 +22,7 @@ import {
   spanLabel,
 } from './traffic/labels'
 import { historyRows, insightRowsOf, sortRows, sumUsage, type TrafficRow, type TrafficSort, type TrafficTarget, type Usage } from './traffic/rows'
+import { exportedText } from '../lib/exports'
 import { formatBytes } from '../lib/format'
 import { t, tr } from '../lib/i18n'
 import { insightNameLabel } from '../lib/i18n/diagnostics'
@@ -620,8 +621,9 @@ async function exportStats(format: 'csv' | 'json') {
   const filename = trafficExportName(span, format)
   try {
     const savedPath = await store.exportTrafficStats(filename, content)
+    if (savedPath === '') return
     if (!savedPath) downloadInBrowser(content, mime, filename)
-    store.toast(savedPath ? tr('已导出到 {0}', { 0: savedPath }) : t('traffic.exported'), 'success')
+    store.toast(savedPath ? exportedText(savedPath) : t('traffic.exported'), 'success')
   } catch (error) {
     store.toast(tr('导出失败：{0}', { 0: error instanceof Error ? error.message : String(error) }), 'error')
   }

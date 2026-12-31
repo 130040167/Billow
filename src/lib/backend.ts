@@ -242,6 +242,10 @@ export interface Backend {
   /** Deep-copy a profile into an independent editable local copy without switching active state (R3). */
   duplicateProfile(id: string): Promise<Snapshot>
   /** Export a profile's YAML content to Downloads/Documents and return its saved path (R3). */
+  /**
+   * The exports below ask where to save. They return where the file went, `''` when the user
+   * closed the save window, and `null` when the page has to download the file itself.
+   */
   exportProfileYaml(id: string): Promise<string>
   /** Create or update a local multi-subscription composite profile (R8). */
   compositeProfileSave(input: SaveCompositeProfileInput): Promise<Snapshot>
@@ -831,6 +835,9 @@ function createRpcBackend(transport: RpcTransport): Backend {
   let nextExitRunId = Date.now() * 1000
   const call = <T>(command: string, args?: Record<string, unknown>): Promise<T> =>
     transport.call<T>(command, args)
+  /** `null`: the user closed the save window. */
+  const saved = async (command: string, args?: Record<string, unknown>): Promise<string> =>
+    (await call<string | null>(command, args)) ?? ''
   const snap = async (command: string, args?: Record<string, unknown>) =>
     normalizeSnapshot(await call<unknown>(command, args))
   const kern = async (command: string, args?: Record<string, unknown>) =>
@@ -957,7 +964,7 @@ function createRpcBackend(transport: RpcTransport): Backend {
     refreshAll: () => snap('refresh_all_profiles'),
     remove: (id) => snap('delete_profile', { id }),
     duplicateProfile: (id) => snap('duplicate_profile', { id }),
-    exportProfileYaml: (id) => call<string>('export_profile_yaml', { id }),
+    exportProfileYaml: (id) => saved('export_profile_yaml', { id }),
     compositeProfileSave: (input) => snap('composite_profile_save', { input }),
     resyncCompositeProfile: (id) => snap('resync_composite_profile', { id }),
     rename: (id, name) => snap('rename_profile', { id, name }),
@@ -1130,7 +1137,7 @@ function createRpcBackend(transport: RpcTransport): Backend {
     closeConnection: (id) => snap('close_connection', { id }),
     closeConnections: (ids) => snap('close_connections', { ids }),
     exportConnections: (filename, content) =>
-      call<string>('export_connections', { filename, content }),
+      saved('export_connections', { filename, content }),
     dnsQuery: async (name, qtype) => normalizeDnsQueryResult(await call<unknown>('dns_query', { name, qtype })),
     dnsCompareQuery: async (name, qtype, directServer) =>
       normalizeDnsCompareResult(
@@ -1165,7 +1172,7 @@ function createRpcBackend(transport: RpcTransport): Backend {
     setTrafficRecording: (enabled) => call<AppInfo>('set_traffic_history', { enabled }),
     clearTrafficHistory: () => call<void>('clear_traffic_history'),
     exportTrafficStats: (filename, content) =>
-      call<string>('export_traffic_stats', { filename, content }),
+      saved('export_traffic_stats', { filename, content }),
     serviceProbe: async (node, services, runId) =>
       normalizeServiceProbeResults(
         await call<unknown>('service_probe', {
@@ -1317,7 +1324,7 @@ function createRpcBackend(transport: RpcTransport): Backend {
     clearLogs: () => snap('clear_logs'),
     setRuntimeLogLevel: async (level) =>
       normalizeRuntimeLogLevelResult(await call<unknown>('set_runtime_log_level', { level })),
-    exportLogs: (content) => call<string>('export_logs', { content }),
+    exportLogs: (content) => saved('export_logs', { content }),
     clearNotice: () => snap('clear_notice'),
     saveSettings: (settings) => snap('save_kernel_settings', { settings }),
     async syncTray() {
@@ -1325,7 +1332,7 @@ function createRpcBackend(transport: RpcTransport): Backend {
     },
 
     exportBackup: async (passphrase) =>
-      call<string>('export_backup', { passphrase: normalizeBackupWritePassphrase(passphrase) }),
+      saved('export_backup', { passphrase: normalizeBackupWritePassphrase(passphrase) }),
     inspectBackupText: async (text, passphrase) =>
       normalizeRemoteBackupDetail(
         await call<unknown>('inspect_backup_text', { text, passphrase: passphrase || null }),

@@ -26,12 +26,18 @@ const props = defineProps<{
   query?: string
   /** The row is filtered out. The sheet and its questions stay, in case one is open. */
   hidden?: boolean
+  /** Only the sheet, open from the start. */
+  dialog?: boolean
 }>()
+const emit = defineEmits<{ close: [] }>()
 const store = useStore()
 const resources = useResources(store)
 const { geoFiles, geoStatus, geoBusy, activationFailed, failedGeo } = resources
 const snap = computed(() => store.snapshot.value)
-const open = ref(false)
+const open = ref(Boolean(props.dialog))
+watch(open, (now) => {
+  if (!now) emit('close')
+})
 
 const GEO_INTERVALS = [
   { id: '24', get label() { return tr('每天') } },
@@ -223,7 +229,7 @@ onMounted(() => void resources.loadGeo())
 </script>
 
 <template>
-  <GroupedList v-show="!hidden" class="geo-card" data-testid="geo-card">
+  <GroupedList v-if="!dialog" v-show="!hidden" class="geo-card" data-testid="geo-card">
     <ListRow :title="tr('GEO 数据库')" :nav="!missingFiles.length && !geoBusy" clickable data-testid="open-geo-settings" @click="openSettings">
       <template #subtitle>
         <span :class="{ 'geo-missing': missingFiles.length }" data-testid="geo-summary">{{ summary }}</span>
@@ -285,6 +291,16 @@ onMounted(() => void resources.loadGeo())
         @retry="update(failedGeo, $event)"
       />
       <SettingsSection :title="tr('本地文件')">
+        <template v-if="dialog" #action>
+          <button
+            type="button"
+            class="btn ghost sm"
+            :disabled="downloadBlocked"
+            :aria-busy="geoBusy || undefined"
+            data-testid="upgrade-geo"
+            @click="update()"
+          >{{ geoBusy ? tr('更新中') : tr('全部更新') }}</button>
+        </template>
         <ul class="geo-file-list" data-testid="geo-file-list">
           <li v-for="file in files" :key="file.key" :class="{ missing: !file.exists }">
             <div class="grow min0">

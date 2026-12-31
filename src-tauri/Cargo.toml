@@ -35,6 +35,7 @@ md-5 = "0.10"
 url = "2"
 tauri = { version = "2.12.5", features = ["tray-icon", "image-png"] }
 tauri-plugin-deep-link = "2"
+tauri-plugin-dialog = "2.8"
 tauri-plugin-opener = "2"
 ureq = "2.12"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
@@ -62,6 +63,7 @@ windows-core = "0.62"
 # rquickjs ships no prebuilt Android bindings; generate them with the NDK sysroot.
 rquickjs = { version = "0.14", default-features = false, features = ["std", "bindgen"] }
 jni = "0.21"
+tauri-plugin-fs = "2.6"
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -87,12 +89,15 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSStatusItem",
     "NSText",
     "NSView",
+    "NSWorkspace",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
+    "NSArray",
     "NSAttributedString",
     "NSDictionary",
     "NSString",
+    "NSURL",
     "NSValue",
 ] }
 

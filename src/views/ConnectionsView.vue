@@ -119,6 +119,7 @@ export function computeConnTableMinWidth({ containerWidth, batchMode, visibleCol
 </script>
 
 <script setup lang="ts">
+import { exportedText } from '../lib/exports'
 import { tr } from '../lib/i18n'
 
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch, type Ref } from 'vue'
@@ -2724,8 +2725,9 @@ async function exportCurrentView(format: 'csv' | 'json') {
   const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8'
   try {
     const savedPath = await store.exportConnections(filename, content)
+    if (savedPath === '') return
     if (savedPath) {
-      store.toast(tr('已导出到 {0}', { 0: savedPath }), 'success')
+      store.toast(exportedText(savedPath), 'success')
       return
     }
     triggerBrowserDownload(content, mime, filename)

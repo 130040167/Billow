@@ -27,7 +27,6 @@ const parityMessages: Record<string, string> = {
   '已按分类合并并同步至云端': 'Merged by category and synced to cloud',
   '创建检查点失败': 'Could not create checkpoint',
   '已创建手动检查点': 'Manual checkpoint created',
-  '配置 YAML 已导出': 'Profile YAML exported',
   '导出配置 YAML 失败': 'Could not export profile YAML',
   '导出连接失败': 'Could not export connections',
   '连接列表已导出': 'Connections exported',

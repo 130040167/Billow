@@ -7,6 +7,7 @@ import Icon from '../components/Icon.vue'
 import Menu, { type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import PageToolbar from '../components/PageToolbar.vue'
+import { exportedText } from '../lib/exports'
 import { formatClock } from '../lib/format'
 import { tr } from '../lib/i18n'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
@@ -637,9 +638,10 @@ async function exportLogs() {
   if (!lines.value.length) return
   try {
     const path = await store.backend.exportLogs(lines.value.map(textOf).join('\n'))
+    if (!path) return
     const feedback = isFiltered.value
       ? tr('已导出筛选出的 {0} 行日志到 {1}', { 0: lines.value.length, 1: path })
-      : tr('已导出到 {0}', { 0: path })
+      : exportedText(path)
     store.toast(feedback, 'success')
   } catch (err) {
     store.toast(tr('导出失败：{0}', { 0: err instanceof Error ? err.message : String(err) }), 'error')

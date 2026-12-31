@@ -218,8 +218,12 @@ describe('ConnectionsView quick-add rules, >500 search & export (R1)', () => {
 
     await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
+    // Closing the save window is not an export: nothing is announced.
+    exportSpy.mockResolvedValueOnce('')
+    const announced = store.toasts.value.length
     document.querySelector<HTMLElement>('[data-testid="export-connections-json"]')!.click()
     await flushPromises()
+    expect(store.toasts.value).toHaveLength(announced)
     expect(exportSpy).toHaveBeenCalledTimes(2)
     const [jsonName, jsonBody] = exportSpy.mock.calls[1]!
     expect(jsonName).toMatch(/^billow-connections-active-\d{8}-\d{6}\.json$/)

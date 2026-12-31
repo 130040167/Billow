@@ -257,7 +257,7 @@ describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions,
     await settle(300)
     expect(exportSpy).toHaveBeenCalledWith(profile.id)
     // The file can end up outside Downloads, so the message says where it is.
-    expect(store.toasts.value.map((toast) => toast.text).join()).toContain('配置 YAML 已导出')
+    expect(store.toasts.value.map((toast) => toast.text).join()).toMatch(/已导出到 .*billow-profile-.*\.yaml/)
 
     // Local profile does NOT offer subscription QR share
     const local = store.snapshot.value.profiles.find((p) => p.kind === 'local')!

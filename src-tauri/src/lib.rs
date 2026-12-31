@@ -16,6 +16,7 @@ mod android_network;
 #[cfg(target_os = "android")]
 mod android_tile;
 mod diagnostics;
+mod save_export;
 mod engine;
 #[cfg(target_os = "windows")]
 mod elevation;
@@ -2968,13 +2969,14 @@ fn write_profile_yaml_export(
 }
 
 #[tauri::command(async)]
-fn export_profile_yaml(app: AppHandle, id: String) -> Result<String, String> {
+fn export_profile_yaml(app: AppHandle, id: String) -> Result<Option<String>, String> {
     let (name, content) = with_profile(&app, |session| session.book.profile_name_and_content(&id))
         .ok_or_else(|| i18n::tr(i18n::Key::MissingProfile).to_string())?;
-    let directory = export_directory(&app)
-        .map_err(|_| i18n::tr(i18n::Key::ExportProfileFailed).to_string())?;
-    write_profile_yaml_export(&directory, &name, &content, diagnostics::now_ms())
-        .map(|path| path.display().to_string())
+    save_export::save(
+        &app,
+        |folder| write_profile_yaml_export(folder, &name, &content, diagnostics::now_ms()),
+        i18n::tr(i18n::Key::ExportProfileFailed),
+    )
 }
 
 #[tauri::command(async)]
@@ -3810,17 +3812,18 @@ fn write_connections_export(
     Ok(path)
 }
 
-/// Writes filtered active/closed connections CSV or JSON to Downloads/Documents (R1).
+/// Saves filtered active/closed connections as CSV or JSON (R1).
 #[tauri::command(async)]
 fn export_connections(
     app: AppHandle,
     filename: String,
     content: String,
-) -> Result<String, String> {
-    let directory = export_directory(&app)
-        .map_err(|_| i18n::tr(i18n::Key::ExportConnectionsFailed).to_string())?;
-    write_connections_export(&directory, &filename, &content)
-        .map(|path| path.display().to_string())
+) -> Result<Option<String>, String> {
+    save_export::save(
+        &app,
+        |folder| write_connections_export(folder, &filename, &content),
+        i18n::tr(i18n::Key::ExportConnectionsFailed),
+    )
 }
 
 /// Only explicit troubleshooting requests register a cancellation token. Automatic
@@ -4958,25 +4961,12 @@ fn clear_logs(app: AppHandle) -> ProfileSnapshot {
 /// Writes the visible log text to Downloads (desktop) or the app's external
 /// documents directory (Android). A write failure leaves the log buffer alone.
 #[tauri::command(async)]
-fn export_logs(app: AppHandle, content: String) -> Result<String, String> {
-    let directory = export_directory(&app)?;
-    diagnostics::export_logs(&directory, &content, diagnostics::now_ms())
-        .map(|path| path.display().to_string())
-}
-
-#[cfg(any(target_os = "android", target_os = "ios"))]
-fn export_directory(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-    app.path()
-        .document_dir()
-        .map_err(|_| "日志没有导出".to_string())
-}
-
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn export_directory(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-    app.path()
-        .download_dir()
-        .or_else(|_| app.path().app_data_dir())
-        .map_err(|_| "日志没有导出".to_string())
+fn export_logs(app: AppHandle, content: String) -> Result<Option<String>, String> {
+    save_export::save(
+        &app,
+        |folder| diagnostics::export_logs(folder, &content, diagnostics::now_ms()),
+        "日志没有导出",
+    )
 }
 
 #[tauri::command(async)]
@@ -5017,24 +5007,17 @@ fn current_backup(app: &AppHandle) -> Result<backup::BackupFile, String> {
     ))
 }
 
-fn backup_directory(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-    export_directory(app).map_err(|_| i18n::tr(i18n::Key::BackupExportFailed).to_string())
-}
-
 /// Write a backup with profiles, 覆写, age keys, kernel settings and app
 /// settings. WebDAV credentials, window size, traffic history and kernel/GEO
 /// files are deliberately left out.
 #[tauri::command(async)]
-fn export_backup(app: AppHandle, passphrase: Option<String>) -> Result<String, String> {
-    let directory = backup_directory(&app)?;
+fn export_backup(app: AppHandle, passphrase: Option<String>) -> Result<Option<String>, String> {
     let file = current_backup(&app)?;
-    backup::export_with_passphrase(
-        &directory,
-        &file,
-        diagnostics::now_ms(),
-        passphrase.as_deref(),
+    save_export::save(
+        &app,
+        |folder| backup::export_with_passphrase(folder, &file, diagnostics::now_ms(), passphrase.as_deref()),
+        i18n::tr(i18n::Key::BackupExportFailed),
     )
-    .map(|path| path.display().to_string())
 }
 
 /// Inspect a local backup text without restoring anything; returns outer
@@ -6050,16 +6033,14 @@ fn write_traffic_stats_export(
     Ok(path)
 }
 
-/// Writes exported CSV/JSON traffic stats to Downloads (desktop) or Documents (mobile).
+/// Saves the traffic stats as CSV or JSON.
 #[tauri::command(async)]
 fn export_traffic_stats(
     app: AppHandle,
     filename: String,
     content: String,
-) -> Result<String, String> {
-    let directory = export_directory(&app).map_err(|_| "流量统计没有导出".to_string())?;
-    write_traffic_stats_export(&directory, &filename, &content)
-        .map(|path| path.display().to_string())
+) -> Result<Option<String>, String> {
+    save_export::save(&app, |folder| write_traffic_stats_export(folder, &filename, &content), "流量统计没有导出")
 }
 
 fn with_session_raw<T>(app: &AppHandle, change: impl FnOnce(&mut ProfileSession) -> T) -> T {
@@ -9974,7 +9955,12 @@ pub fn run() {
     if elevation::run_helper_if_requested() { return; }
     #[cfg(target_os = "windows")]
     shutdown::configure_main_process();
-    let builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        // The save window of the exports; Android also needs fs to write to what it returns.
+        .plugin(tauri_plugin_dialog::init());
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_fs::init());
     // The single-instance plugin must come before deep links (R44): a second
     // launch hands its arguments over and exits, and the deep-link feature lets
     // the running instance stage a `billow://` link it was started with.

@@ -1976,6 +1976,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       delete state.linux_system_proxy
     }
     const result = structuredClone(state)
+    const declared = Boolean(state.active_id) && state.active_id !== CUSTOM_PROFILE_ID
+    result.has_proxy_sets = declared && providerRows.some((row) => row.kind === 'proxy')
+    result.has_rule_sets = declared && providerRows.some((row) => row.kind === 'rule')
     return options.latin ? latinize(result) : result
   }
 

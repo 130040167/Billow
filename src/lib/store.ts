@@ -804,6 +804,9 @@ export function createStore(backend: Backend) {
   const customProfileActive = computed(() => snapshot.value.custom_profile_active)
   const customNodesFeatureEnabled = ref<boolean>(readCustomNodesEnabled())
   const customNodesVisible = computed(() => customNodesFeatureEnabled.value || customProfileActive.value)
+  /** 代理集 and 规则集 are tabs only while the profile, or the user, has any. */
+  const proxySetsVisible = computed(() => snapshot.value.has_proxy_sets || snapshot.value.visual_providers.proxy_providers.length > 0)
+  const ruleSetsVisible = computed(() => snapshot.value.has_rule_sets || snapshot.value.visual_providers.rule_providers.length > 0)
   let tailscalePreferenceExplicit = readTailscaleEnabledPreference() !== null
   const tailscaleFeatureEnabled = ref<boolean>(readTailscaleEnabled())
   const hasActiveTailscale = computed(() => hasActiveTailscaleConfig(snapshot.value))
@@ -3154,10 +3157,13 @@ export function createStore(backend: Backend) {
     }
   }
 
-  /** Tabs of features that are switched off fall back to the first tab of their page. */
+  /** Tabs that are switched off or have nothing to show fall back to the first tab of their page. */
   function availablePlace(target: NavTarget): Place {
     const next = resolveTarget(target)
     if (next.page === 'profiles' && next.tab === 'nodes' && !customNodesVisible.value) return { page: 'profiles', tab: PAGE_TABS.profiles[0] }
+    // Until the first snapshot nobody knows; the pages show their first tab meanwhile.
+    if (loaded.value && next.tab === 'providers' && !proxySetsVisible.value) return { page: 'profiles', tab: PAGE_TABS.profiles[0] }
+    if (loaded.value && next.tab === 'sets' && !ruleSetsVisible.value) return { page: 'rules', tab: PAGE_TABS.rules[0] }
     return next
   }
 
@@ -3698,6 +3704,8 @@ export function createStore(backend: Backend) {
     customProfileActive,
     customNodesFeatureEnabled,
     customNodesVisible,
+    proxySetsVisible,
+    ruleSetsVisible,
     tailscaleFeatureEnabled,
     hasActiveTailscale,
     landingPresets,

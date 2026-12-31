@@ -27,12 +27,17 @@ import { LANDING_GROUP_NAME } from '../lib/types'
 import { buildRulePrefill } from '../lib/visualRules'
 
 const ResourcesView = defineAsyncComponent(() => import('./ResourcesView.vue'))
+const GeoPanel = defineAsyncComponent(() => import('../components/resources/GeoPanel.vue'))
+const RulePacks = defineAsyncComponent(() => import('../components/resources/RulePacks.vue'))
+const RuleSetForm = defineAsyncComponent(() => import('../components/resources/RuleSetForm.vue'))
 const VisualRulesModal = defineAsyncComponent(() => import('../components/VisualRulesModal.vue'))
 
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
-const activeTab = computed(() => store.tabs.rules)
+const activeTab = computed<RulesTab>(() =>
+  store.tabs.rules === 'sets' && !store.ruleSetsVisible.value ? 'running' : store.tabs.rules,
+)
 const visualRulesProfileId = ref<string | null>(null)
 const visualRulePrefill = ref<VisualRulePrefill | null>(null)
 const visualRuleEdit = shallowRef<{ id: string } | null>(null)
@@ -47,7 +52,7 @@ const tabs = computed<PageTab[]>(() => [
     alert: warningCount.value ? tr('{0} 条规则的策略已失效', { 0: warningCount.value }) : undefined,
     testId: 'rules-tab-custom',
   },
-  { id: 'sets', label: tr('规则集'), testId: 'rules-tab-sets' },
+  ...(store.ruleSetsVisible.value ? [{ id: 'sets', label: tr('规则集'), testId: 'rules-tab-sets' }] : []),
 ])
 provideTabMemory()
 
@@ -66,6 +71,15 @@ watch(activeTab, async (next) => {
   pendingRestoreScrollTop = null
   virtual.measure(scroller.value)
 })
+
+/** What the 规则集 tab offers, for profiles without one: the tab appears with the first set. */
+const setDialog = ref<'form' | 'packs' | 'geo' | null>(null)
+async function closeSetForm() {
+  setDialog.value = null
+  // The form has to be gone before the switch, or it would ask about its text.
+  await nextTick()
+  if (store.ruleSetsVisible.value) switchTab('sets')
+}
 
 function openVisualRules(prefill: VisualRulePrefill | null = null, profileId?: string | null, editRuleId?: string | null) {
   visualRulePrefill.value = prefill
@@ -985,8 +999,19 @@ const menuInfo = computed<MenuInfo[]>(() => {
 })
 
 const moreItems = computed<MenuItem[]>(() => {
-  // Custom rules live in the top-level tab; this menu holds running-rules actions only (R4).
-  if (!snap.value.kernel_running) return []
+  // Custom rules live in the top-level tab (R4).
+  const items = snap.value.kernel_running ? runningItems() : []
+  if (!store.ruleSetsVisible.value) {
+    items.push(
+      { id: 'add-set', label: tr('添加规则集'), icon: 'plus', divider: items.length > 0, testId: 'add-first-rule-set' },
+      { id: 'packs', label: tr('精选规则包'), icon: 'layers', testId: 'open-first-packs' },
+    )
+  }
+  items.push({ id: 'geo', label: tr('GEO 数据库'), icon: 'database', divider: items.length > 0 && store.ruleSetsVisible.value, testId: 'open-geo' })
+  return items
+})
+
+function runningItems(): MenuItem[] {
   const items: MenuItem[] = []
   if (props.compact && hasHits.value) {
     items.push({ id: 'sort-hits', label: tr('按命中次数排序'), icon: 'sort', checked: sort.value === 'hits', testId: 'rule-sort-hits' })
@@ -1015,7 +1040,7 @@ const moreItems = computed<MenuItem[]>(() => {
     items.push({ id: 'reset-cols', label: tr('恢复列宽'), icon: 'refresh', testId: 'reset-rule-cols' })
   }
   return items
-})
+}
 
 const moreOpen = ref(false)
 const moreAnchor = ref<HTMLElement | null>(null)
@@ -1025,6 +1050,9 @@ function onMore(item: MenuItem) {
   else if (item.id === 'restore-all') void restoreAllDisabled()
   else if (item.id === 'refresh') void load()
   else if (item.id === 'reset-cols') ruleCols.resetAll()
+  else if (item.id === 'add-set') setDialog.value = 'form'
+  else if (item.id === 'packs') setDialog.value = 'packs'
+  else if (item.id === 'geo') setDialog.value = 'geo'
 }
 </script>
 
@@ -1054,9 +1082,9 @@ function onMore(item: MenuItem) {
       </template>
       <template #actions>
         <div :ref="(el) => { header.actions.value = el as HTMLElement | null }" class="tab-actions" />
-        <template v-if="activeTab === 'running' && snap.kernel_running">
+        <template v-if="activeTab === 'running'">
           <button
-            v-if="rules.length && !compact"
+            v-if="snap.kernel_running && rules.length && !compact"
             type="button"
             class="btn ghost sm"
             :class="{ active: filtersOpen || activeFilters.length }"
@@ -1066,6 +1094,7 @@ function onMore(item: MenuItem) {
             @click="filtersOpen = !filtersOpen"
           >{{ activeFilters.length ? tr('筛选（{0}）', { 0: activeFilters.length }) : tr('筛选') }}</button>
           <button
+            v-if="snap.kernel_running"
             type="button"
             class="btn ghost sm rule-matcher-toggle"
             :class="{ active: matcherOpen }"
@@ -1087,7 +1116,7 @@ function onMore(item: MenuItem) {
             >
               <Icon name="more" :size="16" />
             </button>
-            <Menu :open="moreOpen" :items="moreItems" :info="menuInfo" :label="tr('更多操作')" :anchor="moreAnchor" @select="onMore" @close="moreOpen = false" />
+            <Menu :open="moreOpen" :items="moreItems" :info="snap.kernel_running ? menuInfo : undefined" :label="tr('更多操作')" :anchor="moreAnchor" @select="onMore" @close="moreOpen = false" />
           </div>
         </template>
       </template>
@@ -1780,6 +1809,10 @@ function onMore(item: MenuItem) {
       @saved="onVisualRulesSaved"
     />
     </div>
+
+    <RuleSetForm v-if="setDialog === 'form'" open :item="null" :compact="compact" @close="closeSetForm" />
+    <RulePacks v-if="setDialog === 'packs'" open :compact="compact" @close="setDialog = null" />
+    <GeoPanel v-if="setDialog === 'geo'" dialog :compact="compact" @close="setDialog = null" />
   </div>
 </template>
 

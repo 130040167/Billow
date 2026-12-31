@@ -905,6 +905,7 @@ export const UI_EN: Record<string, string> = {
   '已导入 {0}': 'Imported {0}',
   '已导入 {0} 个应用': 'Imported {0} apps',
   '已导出到 {0}': 'Exported to {0}',
+  '已导出 {0}': 'Exported {0}',
   '已开启，连接后生效': 'On; applies after connecting',
   '已恢复 {0}': 'Restored {0}',
   '已恢复自动选择': 'Automatic selection restored',

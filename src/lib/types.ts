@@ -2328,6 +2328,9 @@ export interface Snapshot {
   visual_rule_warnings: VisualRuleWarning[]
   visual_providers: VisualProvidersState
   visual_provider_warnings: VisualProviderWarning[]
+  /** The active configuration declares proxy sets or rule sets, connected or not. */
+  has_proxy_sets: boolean
+  has_rule_sets: boolean
   /** Managed Tailnet routing / MagicDNS effective status & diagnostics (R3, ADR-5). */
   tailscale_routing_state: TailscaleRoutingState
   /** The Kill Switch keeps the network closed after the kernel died (R5); absent while false. */
@@ -3093,6 +3096,8 @@ export function emptySnapshot(): Snapshot {
     visual_rule_warnings: [],
     visual_providers: emptyVisualProvidersState(),
     visual_provider_warnings: [],
+    has_proxy_sets: false,
+    has_rule_sets: false,
     tailscale_routing_state: defaultTailscaleRoutingState(),
   }
 }
@@ -4600,6 +4605,9 @@ export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_
     visual_provider_warnings: list(source.visual_provider_warnings)
       .map(normalizeVisualProviderWarning)
       .filter((item): item is VisualProviderWarning => item !== null),
+    // A server that does not say keeps both tabs.
+    has_proxy_sets: source.has_proxy_sets !== false,
+    has_rule_sets: source.has_rule_sets !== false,
     tailscale_routing_state: normalizeTailscaleRoutingState(source.tailscale_routing_state),
     // Omitted while false, like the backend payload (R5).
     ...(source.kill_switch_blocking === true && { kill_switch_blocking: true }),

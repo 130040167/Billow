@@ -64,6 +64,9 @@ const props = withDefaults(
     /** Feature visibility flags (R7, R8): hide disabled features from cluttering default results. */
     tailscaleEnabled?: boolean
     customNodesEnabled?: boolean
+    /** The tabs 代理集 and 规则集 exist. */
+    proxySets?: boolean
+    ruleSets?: boolean
     edition?: KernelEngine | null
     debugLogging?: boolean
     os?: 'macos' | 'windows' | 'linux' | null
@@ -73,6 +76,8 @@ const props = withDefaults(
     offlineNodeTest: null,
     tailscaleEnabled: true,
     customNodesEnabled: true,
+    proxySets: true,
+    ruleSets: true,
     edition: null,
     debugLogging: undefined,
     os: null,
@@ -148,6 +153,8 @@ const query = ref('')
 const active = ref(0)
 const availablePages = computed(() =>
   props.pages.filter((page) => {
+    if (page.id === 'proxy-providers') return props.proxySets
+    if (page.id === 'rule-providers') return props.ruleSets
     return page.id !== 'apps' || props.platform === 'android'
   }),
 )

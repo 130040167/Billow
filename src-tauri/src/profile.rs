@@ -1976,6 +1976,11 @@ pub struct ProfileSnapshot {
     pub visual_providers: VisualProvidersState,
     #[serde(default)]
     pub visual_provider_warnings: Vec<VisualProviderWarning>,
+    /// The active configuration declares proxy sets or rule sets, connected or not.
+    #[serde(default)]
+    pub has_proxy_sets: bool,
+    #[serde(default)]
+    pub has_rule_sets: bool,
     /// The Kill Switch holds the network closed after the kernel died (R5);
     /// omitted while false so the payload is unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -5094,6 +5099,8 @@ pub struct ProfileBook {
     lingering_proxy_failure: bool,
     input_error: Option<String>,
     mixed_port: Option<i64>,
+    has_proxy_sets: bool,
+    has_rule_sets: bool,
     mode: Option<String>,
     platform: ClientPlatform,
     /// User-selected engine; persisted and defaults to Mihomo for old installs.
@@ -5259,6 +5266,8 @@ impl ProfileBook {
             lingering_proxy_failure: false,
             input_error: None,
             mixed_port: None,
+            has_proxy_sets: false,
+            has_rule_sets: false,
             mode: None,
             platform: ClientPlatform::current(),
             engine: Engine::Mihomo,
@@ -5481,6 +5490,8 @@ impl ProfileBook {
             visual_rule_warnings: self.visual_rule_warnings(),
             visual_providers: self.visual_providers.clone(),
             visual_provider_warnings: self.visual_provider_warnings(),
+            has_proxy_sets: self.has_proxy_sets,
+            has_rule_sets: self.has_rule_sets,
             kill_switch_blocking: self.kill_switch_block.is_some(),
             linux_system_proxy,
             tailscale_routing_state: self.tailscale_routing_state(),
@@ -8117,6 +8128,8 @@ impl ProfileBook {
     fn recompute_effective(&mut self) {
         self.mixed_port = None;
         self.mode = None;
+        self.has_proxy_sets = false;
+        self.has_rule_sets = false;
         let Some(active) = self.active_id.as_deref() else {
             return;
         };
@@ -8158,6 +8171,8 @@ impl ProfileBook {
                 .and_then(|yaml| serde_yaml::from_str::<Value>(yaml).ok())
                 .and_then(|value| read_i64(&value, "mixed-port"));
             self.mixed_port = running.or(configured);
+            self.has_proxy_sets = declares_any(&prepared.value, "proxy-providers");
+            self.has_rule_sets = declares_any(&prepared.value, "rule-providers");
             self.mode = self.chosen_mode.clone().or(prepared.mode);
         }
     }
@@ -16528,6 +16543,11 @@ struct PipelinePrepared {
     steps: Vec<OverrideStepTrace>,
     #[allow(dead_code)]
     visual_rule_warnings: Vec<VisualRuleWarning>,
+}
+
+/// Whether a section of the configuration has entries.
+fn declares_any(config: &Value, section: &str) -> bool {
+    config.get(section).and_then(Value::as_mapping).is_some_and(|entries| !entries.is_empty())
 }
 
 #[allow(dead_code)]
@@ -32588,6 +32608,27 @@ rules:
         // Second call when already empty performs zero reloads.
         let _ = book.restore_all_disabled_rules(&mut kernel).unwrap();
         assert_eq!(kernel.reload_calls, 1);
+    }
+
+    #[test]
+    fn a_snapshot_says_whether_the_active_configuration_has_sets_while_disconnected() {
+        let dir = temp_dir("has-sets");
+        let mut book = ProfileBook::open(&dir.0);
+        let mut kernel = FakeKernel { running: None, fail: false, calls: 0 };
+        let plain = "mixed-port: 7890\nproxy-providers: {}\nproxies: []\nrules:\n  - MATCH,DIRECT\n";
+        let sets = "mixed-port: 7890\nproxy-providers:\n  airport: {type: http, url: 'https://example.com/a'}\nrule-providers:\n  ads: {type: http, behavior: domain, url: 'https://example.com/b'}\nrules:\n  - MATCH,DIRECT\n";
+        for (content, has) in [(plain, false), (sets, true)] {
+            let id = book.add_local("Local", content).profiles.last().unwrap().id.clone();
+            book.active_id = Some(id);
+            book.recompute_effective();
+            let snapshot = book.snapshot();
+            assert!(!snapshot.connected);
+            assert_eq!((snapshot.has_proxy_sets, snapshot.has_rule_sets), (has, has));
+        }
+        book.active_id = Some(book.profiles[0].id.clone());
+        book.recompute_effective();
+        assert!(book.apply_curated_rule_pack("ai", "DIRECT", true, &mut kernel).unwrap().has_rule_sets);
+        assert!(!book.apply_curated_rule_pack("ai", "DIRECT", false, &mut kernel).unwrap().has_rule_sets);
     }
 
     #[test]
