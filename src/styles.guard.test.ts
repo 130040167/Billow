@@ -640,11 +640,11 @@ describe('restrained surfaces (R7, R9)', () => {
     expect(components).toMatch(/:is\(\.grouped-list-body, \.sgroup-card\) > \.list-row:not\(:first-child\)::before \{[^}]*height: 1px;\s*background: var\(--separator\);/)
   })
 
-  it('draws page cards as plain fills that regain an edge in high-contrast modes, while overlays keep their shadow', () => {
+  it('gives page cards one quiet edge that darkens in high-contrast modes, while overlays keep their shadow', () => {
     const tokens = read(join(__dirname, 'styles', 'tokens.css')).replace(/\/\*[\s\S]*?\*\//g, '')
-    // Declared once, so no theme brings an edge or a shadow back; only high contrast redefines the edge.
+    // Declared once, so every theme shares the hairline and none brings a shadow back; only high contrast redefines the edge.
     const declared = (token: string) => [...tokens.matchAll(new RegExp(`${token}:\\s*([^;]+);`, 'g'))].map((match) => match[1])
-    expect(declared('--card-border-subtle')).toEqual(['transparent', 'var(--border-strong)'])
+    expect(declared('--card-border-subtle')).toEqual(['var(--border)', 'var(--border-strong)'])
     expect(declared('--card-highlight')).toEqual(['none'])
     expect(declared('--card-shadow')).toEqual(['none'])
     expect(tokens).toMatch(/@media \(prefers-contrast: more\), \(forced-colors: active\) \{\s*:root:root:root \{\s*--card-border: var\(--border-strong\);\s*--card-border-subtle: var\(--border-strong\);/)
@@ -653,7 +653,6 @@ describe('restrained surfaces (R7, R9)', () => {
       const bodies = bodiesOf(selector).filter((body) => /background:\s*var\(--(card-bg|surface)\)/.test(body))
       expect(bodies.length, selector).toBeGreaterThan(0)
       for (const body of bodies) {
-        // The transparent border is what turns visible in high contrast, so it has to stay.
         expect(body, selector).toMatch(/border:\s*1px solid var\(--card-border-subtle\);/)
         for (const [, value] of body.matchAll(/box-shadow:\s*([^;]+)/g)) expect(value, selector).toBe('var(--card-highlight)')
       }

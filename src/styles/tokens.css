@@ -21,8 +21,8 @@
   --border-strong: #636366;
   /* Hairline of small floating pieces (popovers, scroll arrows). */
   --card-border: rgba(60, 60, 67, 0.055);
-  /* Page cards stand out by fill alone, in every theme; the high-contrast block below draws their edge. */
-  --card-border-subtle: transparent;
+  /* The one quiet edge of page cards and proxy nodes, in every theme; the high-contrast block below darkens it. */
+  --card-border-subtle: var(--border);
   --card-highlight: none;
   --card-shadow: none;
   /* Sticky headers share the card fill, so the table keeps one clear edge; rows use horizontal hairlines only (R1). */
@@ -418,7 +418,7 @@
   --shadow-lg: 0 26px 64px -14px rgba(0, 0, 0, 0.80);
 }
 
-/* ── High contrast: fills alone no longer separate a card from the canvas ── */
+/* ── High contrast: a hairline no longer separates a card from the canvas ── */
 @media (prefers-contrast: more), (forced-colors: active) {
   /* Repeated to win over the dark theme blocks. */
   :root:root:root {

@@ -1,4 +1,4 @@
-<script setup lang="ts">import { tr } from '../lib/i18n'
+<script setup lang="ts">import { t, tr } from '../lib/i18n'
 
 import { computed, defineAsyncComponent, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ChainPath from '../components/ChainPath.vue'
@@ -31,6 +31,7 @@ import {
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import type { LatencySpread as LatencySpreadCounts } from '../lib/ui/visuals'
 import { registerLayer } from '../lib/ui/focus'
+import { useLongPress } from '../lib/ui/longPress'
 import { insecureReasonLabel } from '../lib/i18n/diagnostics'
 import { useStore } from '../lib/store'
 import type { DelayKind, Mode, NodeGroup, NodeItem, NodeTestMode } from '../lib/types'
@@ -1245,79 +1246,27 @@ const ctxMenu = ref<{ x: number; y: number; items: MenuItem[]; info?: MenuInfo[]
 const shareNodeName = ref<string | null>(null)
 const mobileSheetTarget = ref<{ group: NodeGroup; node: NodeItem } | null>(null)
 
-let longPressTimer: ReturnType<typeof setTimeout> | null = null
-let suppressClickTimer: ReturnType<typeof setTimeout> | null = null
-let longPressStart: { x: number; y: number } | null = null
-let suppressNextSelectClick = false
-
-function clearSuppressClickTimer() {
-  if (suppressClickTimer !== null) {
-    clearTimeout(suppressClickTimer)
-    suppressClickTimer = null
-  }
-}
-
-function clearLongPress(resetSuppress = false) {
-  if (longPressTimer !== null) {
-    clearTimeout(longPressTimer)
-    longPressTimer = null
-  }
-  longPressStart = null
-  if (resetSuppress) {
-    clearSuppressClickTimer()
-    suppressNextSelectClick = false
-  }
-}
+/** Touch layouts open the node sheet on a long press; the buttons inside a row keep their own taps. */
+const nodePress = useLongPress<{ group: NodeGroup; node: NodeItem }>(
+  ({ group, node }) => openMobileNodeSheet(group, node),
+  { enabled: () => touchInteractions.value, ignore: '.delay, .node-fav, .node-more, .node-open-auto, .node-insecure' },
+)
 
 function openNodeDetail(node: NodeItem) {
   shareNodeName.value = node.name
 }
 
 function openMobileNodeSheet(group: NodeGroup, node: NodeItem) {
-  clearLongPress()
   mobileSheetTarget.value = { group, node }
 }
 
-function onNodePointerDown(event: PointerEvent, group: NodeGroup, node: NodeItem) {
-  if (!touchInteractions.value) return
-  if (event.button !== 0 && event.pointerType !== 'touch') return
-  const target = event.target as HTMLElement | null
-  if (target?.closest('.delay, .node-fav, .node-more, .node-open-auto, .node-insecure')) return
-  clearLongPress(true)
-  longPressStart = { x: event.clientX, y: event.clientY }
-  longPressTimer = setTimeout(() => {
-    longPressTimer = null
-    longPressStart = null
-    clearSuppressClickTimer()
-    openMobileNodeSheet(group, node)
-    suppressNextSelectClick = true
-  }, 480)
-}
-
-function onNodePointerMove(event: PointerEvent) {
-  if (!longPressStart || longPressTimer === null) return
-  if (Math.hypot(event.clientX - longPressStart.x, event.clientY - longPressStart.y) > 10) {
-    clearLongPress()
-  }
-}
-
-function onNodePointerEnd() {
-  clearLongPress()
-  if (suppressNextSelectClick) {
-    clearSuppressClickTimer()
-    suppressClickTimer = setTimeout(() => {
-      suppressClickTimer = null
-      suppressNextSelectClick = false
-    }, 350)
-  }
+/** The finger lifts over the open sheet; its emulated click would pick an option there or close it. */
+function onNodeTouchEnd(event: TouchEvent) {
+  if (nodePress.consumeClick()) event.preventDefault()
 }
 
 function onNodeSelectClick(group: NodeGroup, node: NodeItem) {
-  if (suppressNextSelectClick) {
-    clearSuppressClickTimer()
-    suppressNextSelectClick = false
-    return
-  }
+  if (nodePress.consumeClick()) return
   if (batchSelectMode.value) {
     if (isFilterableProxyNode(node)) toggleBatchNode(node.name)
     return
@@ -1356,12 +1305,13 @@ function probeMenuItem(): MenuItem {
   }
 }
 
-/** Group type, health and last test: facts that do not need a place in the header. */
+/** Group type, size, health and last test: facts that do not need a place in the header. */
 function groupMenuInfo(group: NodeGroup): MenuInfo[] {
   const health = groupHealthStats(group)
   const testedAt = groupTestedAt(group)
   const text = [
     autoTypeLabel(group),
+    tr('{0} 个节点', { 0: group.nodes.length }),
     health ? tr('可用 {0}/{1}', { 0: health.ok, 1: health.tested }) : '',
     testedAt ? `${tr('测速')} ${formatRelative(testedAt)}` : '',
   ].filter(Boolean).join(' · ')
@@ -1865,7 +1815,6 @@ watch(toolbarEl, (element, previous) => {
 })
 
 onBeforeUnmount(() => {
-  clearLongPress(true)
   toolbarObserver?.disconnect()
   toolbarObserver = null
   if (locateTimer) clearTimeout(locateTimer)
@@ -2105,7 +2054,7 @@ onBeforeUnmount(() => {
         />
         <span
           v-if="store.testing.value && store.testProgress.value.total > 0"
-          class="test-progress small mono"
+          class="test-progress small"
           :class="{ 'sr-only': compact }"
           data-testid="test-progress"
           aria-live="polite"
@@ -2128,7 +2077,7 @@ onBeforeUnmount(() => {
           <span :class="{ 'sr-only': compact }">{{ tr('取消测速') }}</span>
         </button>
         <!-- Without groups there is nothing to test; the empty state below owns the next step.
-             Disconnected, the connect bar's 「立即连接」 is the only primary action. -->
+             It is the page's one filled button, and only while there is a connection to test. -->
         <button
           v-else-if="canTest && snap.node_catalog.length"
           type="button"
@@ -2174,20 +2123,14 @@ onBeforeUnmount(() => {
       class="proxies-connect-bar"
       data-testid="proxies-connect-bar"
     >
-      <span class="proxies-connect-text small">
-        {{ !kernelRunning && !offlineProbe ? tr('当前未连接，连接后即可测速与实时生效') : tr('当前未连接，测速可用；连接后切换与固定节点才会实时生效') }}
-      </span>
+      <span class="proxies-connect-text">{{ offlineProbe ? tr('未连接，切换节点在连接后生效') : tr('未连接，测速和切换在连接后生效') }}</span>
       <button
         type="button"
-        class="btn primary sm"
+        class="link-btn"
         :disabled="store.connecting.value"
         data-testid="proxies-connect"
         @click="store.connect()"
-      >
-        <span v-if="store.connecting.value" class="spinner xs" />
-        <Icon v-else name="power" :size="14" />
-        {{ store.connecting.value ? tr('连接中') : tr('立即连接') }}
-      </button>
+      >{{ store.connecting.value ? tr('连接中') : t('action.connect') }}</button>
     </div>
 
     <div
@@ -2195,15 +2138,14 @@ onBeforeUnmount(() => {
       class="proxies-connect-bar direct-bar"
       data-testid="proxies-direct-bar"
     >
-      <span class="proxies-connect-text small">
-        {{ tr('当前为直连模式，选择的代理节点不会生效') }} </span>
+      <span class="proxies-connect-text">{{ tr('当前为直连模式，选择的代理节点不会生效') }}</span>
       <button
         type="button"
-        class="btn ghost sm"
+        class="link-btn"
         :disabled="Boolean(store.busy.mode)"
         data-testid="proxies-switch-rule"
         @click="store.setMode('rule')"
-      > {{ tr('切回规则模式') }} </button>
+      >{{ tr('切回规则模式') }}</button>
     </div>
 
     <div v-if="listed.length" ref="toolbarEl" class="toolbar proxies-toolbar" data-testid="proxy-toolbar">
@@ -2238,7 +2180,6 @@ onBeforeUnmount(() => {
               :data-testid="`jump-group-${group.name}`"
               @click="jumpToGroup(group.name)"
             >
-              <GroupMark v-if="!compact" class="group-pill-mark" :name="group.name" :type="group.group_type" :icon="group.icon" :size="20" />
               <span class="group-pill-name"><NodeNameParts :parts="groupLabels.get(group.name)!" /></span>
               <span class="sr-only">{{ tr('{0} 个节点', { 0: group.nodes.length }) }}</span>
             </button>
@@ -2617,7 +2558,11 @@ onBeforeUnmount(() => {
       :key="group.name"
       v-memo="[group, autoNowKey, isOpen(group.name), view, compact, touchInteractions, hideFailed, showAutoGroups, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, kernelRunning, offlineProbe, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupStats.get(group.name), busyKeys, store.isHomeGroupPinned(group.name), batchSelectMode, batchSelected.size, openGroupMenuName === group.name, snap.settings?.group_test_urls?.[group.name]]"
       class="card group"
-      :class="{ open: isOpen(group.name), located: store.focusGroup.value === group.name }"
+      :class="{
+        open: isOpen(group.name),
+        located: store.focusGroup.value === group.name,
+        testing: store.activeTest.value?.group === group.name || store.busy[`test:${group.name}`],
+      }"
       :data-group-card="group.name"
     >
       <header class="group-head" :class="{ 'menu-open': openGroupMenuName === group.name }" @contextmenu="openGroupContextMenu($event, group)">
@@ -2634,7 +2579,7 @@ onBeforeUnmount(() => {
             <span class="group-name">
               <strong :title="group.name"><NodeNameParts :parts="groupLabels.get(group.name)!" /></strong>
               <span v-if="autoTypeLabel(group)" class="group-kind" data-testid="group-kind">{{ autoTypeLabel(group) }}</span>
-              <span class="group-count" aria-hidden="true">{{ compact ? group.nodes.length : tr('{0} 个节点', { 0: group.nodes.length }) }}</span>
+              <span v-if="!compact" class="group-count" aria-hidden="true">{{ tr('{0} 个节点', { 0: group.nodes.length }) }}</span>
               <span
                 v-if="group.fixed"
                 class="plain-tag fixed-tag"
@@ -2659,14 +2604,16 @@ onBeforeUnmount(() => {
                 <span v-if="groupNowDelayKind(group) === 'tcping'" class="delay-kind">TCP</span>
                 {{ groupNowDelay(group) }}
               </span>
-              <span v-if="store.activeTest.value?.group === group.name" class="small mono" data-testid="group-test-progress" aria-live="polite">{{ tr('已测') }} {{ store.testProgress.value.tested }}/{{ store.testProgress.value.total }}</span>
+              <span v-if="store.activeTest.value?.group === group.name" class="group-test-progress small" data-testid="group-test-progress" aria-live="polite">{{ tr('已测') }} {{ store.testProgress.value.tested }}/{{ store.testProgress.value.total }}</span>
               <span v-else-if="groupTestedAt(group)" class="group-tested sr-only">{{ tr('测速') }} {{ formatRelative(groupTestedAt(group)!) }}</span>
             </span>
           </span>
         </button>
         <LatencySpread v-if="!compact && groupStats.get(group.name)?.health" class="group-spread" :spread="groupStats.get(group.name)!.spread" />
+        <!-- With a mouse these wait for hover or focus; phones keep only ···, whose menu starts with the test. -->
         <div class="group-head-controls">
           <button
+            v-if="!compact"
             type="button"
             class="icon-btn group-test"
             :aria-label="tr('测速 {0}', { 0: group.name })"
@@ -2796,11 +2743,12 @@ onBeforeUnmount(() => {
             :data-node="node.name"
             @contextmenu.prevent="openNodeContextMenu($event, group, node)"
             @keydown="onNodeKeydown($event, group, node)"
-            @pointerdown="onNodePointerDown($event, group, node)"
-            @pointermove="onNodePointerMove"
-            @pointerup="onNodePointerEnd"
-            @pointercancel="onNodePointerEnd"
-            @pointerleave="onNodePointerEnd"
+            @pointerdown="nodePress.start($event, { group, node })"
+            @pointermove="nodePress.move"
+            @pointerup="nodePress.end"
+            @pointercancel="nodePress.end"
+            @pointerleave="nodePress.end"
+            @touchend="onNodeTouchEnd"
           >
             <button
               type="button"
@@ -2817,9 +2765,7 @@ onBeforeUnmount(() => {
               @keydown.enter.prevent="onNodeSelectClick(group, node)"
               @keydown.space.prevent="onNodeSelectClick(group, node)"
             >
-              <GroupMark v-if="autoOf(node)" class="node-flag" :name="node.name" :type="autoOf(node)!.group_type" :icon="autoOf(node)!.icon" :size="20" />
               <span class="node-name" :title="nameTitle(node)">
-                <Icon v-if="node.selected && !isSmartGroup(group)" name="check" :size="14" :stroke="2.6" class="node-check" />
                 <NodeNameParts :parts="nameParts(group, node)">
                   <span v-if="isSmartGroup(group) && node.selected" class="node-recent">{{ tr('最近常用') }}</span>
                   <span
@@ -3172,11 +3118,19 @@ onBeforeUnmount(() => {
 
 <style>
 /* ProxyNodeGrid owns row heights for both the list and the virtual grid. */
+.page.proxies :is(.test-progress, .group-test-progress) {
+  /* The mono face has no Chinese and would fall back to a serif. */
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
+}
 .page.proxies .test-progress {
   color: var(--text-3);
   font-size: var(--type-caption);
-  font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+/* 取消测速 is taller than 全部测速; the page below must not move when a test starts. */
+.shell:not(.compact) .page.proxies .page-header {
+  min-height: var(--control-h);
 }
 /* Phones keep the title, mode and actions on one line. */
 .compact .page.proxies .page-header {
@@ -3211,30 +3165,34 @@ onBeforeUnmount(() => {
   color: var(--accent-ink);
 }
 
-/* Connection and routing exceptions stay next to their actions. */
+/* Connection and routing exceptions: one line of text, then its action as a link. */
 .page.proxies .proxies-connect-bar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 10px;
-  min-height: 36px;
-  padding: 2px 0;
-}
-.page.proxies .proxies-connect-bar.direct-bar .proxies-connect-text {
-  color: var(--fair-ink);
+  min-height: 28px;
 }
 .page.proxies .proxies-connect-text {
-  display: flex;
-  align-items: center;
-  gap: 8px;
   min-width: 0;
   color: var(--text-2);
   font-size: var(--type-footnote);
   /* Narrow screens: balanced lines instead of a one-word orphan (R11). */
   text-wrap: balance;
 }
-.page.proxies .proxies-connect-bar .btn {
+.page.proxies .proxies-connect-bar.direct-bar .proxies-connect-text {
+  color: var(--fair-ink);
+}
+.page.proxies .proxies-connect-bar .link-btn {
   flex: none;
+  font-size: var(--type-footnote);
+}
+:is(.compact .page.proxies, .page.proxies.touch-device) .proxies-connect-bar .link-btn {
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
+}
+:is(.compact .page.proxies, .page.proxies.touch-device) .proxies-connect-bar:not(.batch-bandwidth-bar) {
+  gap: 4px;
+  min-height: var(--touch-min);
 }
 
 /* ───────────── Sticky toolbar: search, locate and 显示, then the group jump bar ───────────── */
@@ -3450,6 +3408,7 @@ onBeforeUnmount(() => {
 }
 
 .page.proxies .batch-bandwidth-bar {
+  justify-content: space-between;
   padding: 8px 12px;
   border-radius: var(--radius-control);
   background: var(--accent-tint);
@@ -3522,7 +3481,7 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   }
 }
 
-/* ───────────── Group jump bar (compact height to keep node cards prominent) ───────────── */
+/* ───────────── Group jump bar: plain names, the current one darker and bolder ───────────── */
 .page.proxies .proxy-group-nav-row {
   display: flex;
   flex: 1 1 100%;
@@ -3562,7 +3521,8 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   align-items: center;
   width: 0;
   min-width: 0;
-  margin: 0;
+  /* The first name starts at the page edge; its padding reaches past it. */
+  margin: 0 0 0 -10px;
   padding: 0;
   overflow-x: auto;
   overscroll-behavior-x: contain;
@@ -3579,7 +3539,6 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   display: flex;
   flex: none;
   align-items: center;
-  gap: 6px;
   width: max-content;
 }
 .shell:not(.compact) .page.proxies .group-pills:not([data-fade='none']) {
@@ -3620,88 +3579,29 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   display: inline-flex;
   flex: none;
   align-items: center;
+  justify-content: center;
   min-height: var(--control-h);
   padding: 0 10px;
   border-radius: var(--radius-control);
-  color: var(--text-2);
+  color: var(--text-3);
   font-size: var(--type-secondary);
   font-weight: 500;
   white-space: nowrap;
   -webkit-tap-highlight-color: transparent;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition: color var(--dur-fast) var(--ease);
 }
-.compact .page.proxies .proxy-group-nav-row .group-pills {
-  margin-left: -8px;
+.page.proxies .group-pill:focus-visible {
+  outline-offset: -2px;
 }
-.compact .page.proxies .group-pills-track {
-  gap: 6px;
-}
-/* Mobile group jump chips keep a true 44px tap height inside the horizontal scroller (R7). */
-.compact .page.proxies .group-pill {
-  min-height: var(--touch-min);
+:is(.compact .page.proxies, .page.proxies.touch-device) .group-pill {
   min-width: var(--touch-min);
-  padding: 6px 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  font-size: var(--type-secondary);
+  min-height: var(--touch-min);
 }
-.compact .page.proxies .group-pill:hover {
-  background: transparent;
-}
-.compact .page.proxies .group-pill:first-child {
-  margin-left: 8px;
-}
-.compact .page.proxies .group-pill .group-pill-name {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 28px;
-  padding: 0 11px;
-  border-radius: var(--radius-pill);
-  background: var(--control-track);
-  border: 0;
-  box-shadow: none;
-  color: var(--text-2);
-  font-size: var(--text-sm);
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
-}
-.compact .page.proxies .group-pill[aria-current] .group-pill-name,
-.compact .page.proxies .group-pill.focused .group-pill-name {
-  background: var(--accent-soft);
-  border: 0;
-  color: var(--accent-ink);
-  font-weight: 600;
-  box-shadow: none;
-}
-.page.proxies .group-pill:hover {
-  background: var(--hover);
+.page.proxies .group-pill:is(:hover, [aria-current], .focused) {
   color: var(--text);
 }
-.page.proxies .group-pill[aria-current],
-.page.proxies .group-pill.focused {
-  color: var(--accent-ink);
-  font-weight: 600;
-}
-.shell:not(.compact) .page.proxies .group-pill {
-  gap: 6px;
-  min-height: 30px;
-  padding: 0 11px 0 6px;
-  border: 0;
-  border-radius: var(--radius-pill);
-  background: var(--control-track);
-  box-shadow: none;
-  color: var(--text-2);
-  font-size: var(--text-sm);
-}
-.shell:not(.compact) .page.proxies .group-pill:hover {
-  background: color-mix(in srgb, var(--text) 10%, transparent);
-  color: var(--text);
-}
-.shell:not(.compact) .page.proxies .group-pill:is([aria-current], .focused) {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-  box-shadow: none;
+.page.proxies .group-pill:is([aria-current], .focused) {
+  font-weight: 650;
 }
 .page.proxies .group-pill.testing {
   color: var(--accent-ink);
@@ -3747,13 +3647,12 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   order: 1;
 }
 
-/* The group is a clean elevated card; servers sit as crisp tonal tiles inside it. */
+/* Every group is a card of its own; its servers are outlined cells inside it. */
 .page.proxies .group {
   padding: 0;
-  border: 1px solid var(--card-border);
+  border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--surface);
-  box-shadow: var(--card-shadow);
   overflow: visible;
 }
 .page.proxies .group.located {
@@ -3900,12 +3799,6 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
     flex: 1 1 0;
     gap: 8px;
   }
-  .shell:not(.compact) .page.proxies .group-now .group-delay {
-    margin-left: auto;
-  }
-}
-.page.proxies .group-now > .group-now-mark {
-  flex: none;
 }
 .page.proxies .group-name strong {
   display: flex;
@@ -3951,6 +3844,7 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   color: var(--text-2);
   font-weight: 500;
 }
+/* Latency is coloured text; a node's figure is also the button that measures it again. */
 .page.proxies .group-delay,
 .page.proxies .node .delay {
   position: relative;
@@ -3958,51 +3852,42 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   flex: none;
   align-items: center;
   justify-content: center;
-  min-width: 50px;
   height: 22px;
-  padding: 0 8px;
   border: 0;
-  border-radius: var(--radius-pill);
+  border-radius: 7px;
   background: transparent;
   color: var(--text-3);
-  font-family: var(--mono);
-  font-size: max(var(--font-min), 11px);
-  font-weight: 650;
+  font-family: inherit;
+  font-size: max(var(--font-min), 12px);
+  font-weight: 560;
   font-variant-numeric: tabular-nums;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
-.page.proxies .group-delay {
-  min-width: 0;
-  height: 20px;
+.page.proxies .node .delay {
+  min-width: 50px;
   padding: 0 7px;
-  font-size: max(var(--font-min), 11px);
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .page.proxies :is(.group-delay, .node .delay).good {
-  background: var(--good-soft);
   color: var(--good-ink);
 }
 .page.proxies :is(.group-delay, .node .delay).fair {
-  background: var(--fair-soft);
   color: var(--fair-ink);
 }
 .page.proxies :is(.group-delay, .node .delay):is(.poor, .fail) {
-  background: var(--poor-soft);
   color: var(--poor-ink);
 }
 .page.proxies .node .delay.untested {
   min-width: 28px;
   width: 28px;
   padding: 0;
-  background: transparent;
 }
-.page.proxies .node button.delay:hover:not(:disabled) {
-  box-shadow: 0 0 0 1.5px var(--accent);
+@media (hover: hover) {
+  .page.proxies .node .delay:hover:not(:disabled) {
+    background: var(--hover);
+  }
 }
-.page.proxies .node .delay.untested:hover:not(:disabled),
-.page.proxies .node .delay.untested:focus-visible {
-  background: var(--accent-soft);
+.page.proxies .node .delay.untested:is(:hover, :focus-visible):not(:disabled) {
   color: var(--accent-ink);
-  box-shadow: none;
 }
 .page.proxies .node .delay:disabled {
   cursor: default;
@@ -4022,6 +3907,14 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   .page.proxies .node:is(:hover, :focus-within) .delay.untested:not(.busy):disabled {
     opacity: 0.4;
   }
+  /* The same for a group: its size, test and ··· stay while it is being tested or its menu is open. */
+  .shell:not(.compact) .page.proxies:not(.touch-device) .group:not(:hover, .testing) .group-head:not(.menu-open):not(:has(:focus-visible)) :is(.group-count, .group-spread, .group-test, .group-more) {
+    opacity: 0;
+  }
+}
+.page.proxies .group-count,
+.page.proxies .group-spread {
+  transition: opacity var(--dur-fast) var(--ease);
 }
 
 .page.proxies .group-test,
@@ -4050,30 +3943,11 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   transform: rotate(180deg);
 }
 .page.proxies .node-more {
-  position: relative;
-  flex: none;
-  width: 24px;
-  height: 24px;
-  min-width: 24px;
-  min-height: 24px;
+  align-self: center;
+  width: var(--touch-min);
+  min-width: var(--touch-min);
+  height: var(--touch-min);
   color: var(--text-3);
-}
-.page.proxies .node-more::after {
-  content: '';
-  position: absolute;
-  inset: -10px -8px;
-}
-.compact .page.proxies .node-more {
-  width: 28px;
-  height: 28px;
-  min-width: 28px;
-  min-height: 28px;
-  color: var(--text-3);
-}
-.compact .page.proxies .node-more::after {
-  content: '';
-  position: absolute;
-  inset: -8px;
 }
 .mobile-node-sheet {
   display: flex;
@@ -4102,13 +3976,7 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   opacity: 0.5;
   cursor: default;
 }
-/* Mobile elevated group cards + 2-row header: full 44px tap targets dock top-right so row-2 node name spans full card width (R1, R3, R7). */
-.compact .page.proxies .group {
-  border: 1px solid var(--card-border);
-  border-radius: var(--radius-card);
-  background: var(--surface);
-  box-shadow: var(--card-shadow);
-}
+/* Phone cards: a 2-row header with the 44px controls docked top-right, so the current node spans the full width (R1, R3, R7). */
 .compact .page.proxies .group:not(.open) {
   overflow: clip;
 }
@@ -4146,7 +4014,7 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 }
 .compact .page.proxies .group-name {
   min-height: 28px;
-  padding-right: 124px;
+  padding-right: 80px;
 }
 .compact .page.proxies .group-now {
   min-height: 22px;
@@ -4163,7 +4031,7 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   gap: 0;
   flex: none;
 }
-.compact .page.proxies :is(.group-test, .group-more, .group-chevron) {
+.compact .page.proxies :is(.group-more, .group-chevron) {
   width: var(--touch-min);
   height: var(--touch-min);
 }
@@ -4171,180 +4039,93 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   width: 34px;
 }
 
-/* ───────────── Nodes (strictly synced with ProxyNodeGrid NODE_ROW height) ───────────── */
+/* ───────────── Nodes (row heights and gaps come from src/lib/ui/density.ts) ───────────── */
 .page.proxies .nodes {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--node-min)), 1fr));
-  padding: 12px;
-  background: transparent;
+  grid-template-columns: minmax(0, 1fr);
+  column-gap: 8px;
+  padding: 8px;
 }
-.shell:not(.compact) .page.proxies .nodes.list {
-  padding: 0;
-  background: transparent;
+.compact .page.proxies .nodes.dense {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
-/* Desktop adaptive 2 / 3 / 4 / 5+ column grid aligned with .main content breakpoints:
-   <780px: 2 cols (comfortable card width in ~1000px desktop windows);
-   780-1079px: 3 cols; 1080-1399px: 4 cols; >=1400px: 5+ cols. */
+/* Desktop columns follow the panel, not the window: the default 1280px window has 4. */
 .shell:not(.compact) .page.proxies .nodes:not(.list) {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
-@container main (min-width: 780px) {
+@container main (min-width: 740px) {
   .shell:not(.compact) .page.proxies .nodes:not(.list) {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
-@container main (min-width: 1080px) {
+@container main (min-width: 960px) {
   .shell:not(.compact) .page.proxies .nodes:not(.list) {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
-@container main (min-width: 1400px) {
+@container main (min-width: 1300px) {
   .shell:not(.compact) .page.proxies .nodes:not(.list) {
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(232px, 1fr));
   }
 }
-.page.proxies .nodes.list,
-.compact .page.proxies .nodes:not(.dense) {
-  grid-template-columns: minmax(0, 1fr);
-  padding: 0 0 6px;
-}
-.compact .page.proxies .nodes:not(.dense) {
-  padding: 6px 8px 8px;
-}
-.compact .page.proxies .nodes.dense {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  padding: 10px 10px 12px;
-}
-/* Mobile 2-col tiles: calm Apple inset tiles with crisp active accent ring. */
-.compact .page.proxies .nodes.dense .node {
-  border: 1px solid transparent;
-  background: var(--surface-2);
-}
-.compact .page.proxies .nodes.dense .node.selected {
-  --node-tint: var(--accent-soft);
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--accent) 22%, transparent);
-}
-.compact .page.proxies .nodes.dense .node.batch-selected {
-  --node-tint: var(--accent-soft);
-  border-color: var(--accent);
-  background: var(--node-tint);
-  box-shadow: inset 0 0 0 1px var(--accent);
-}
-.compact .page.proxies .nodes.dense .node.switching {
-  border-color: var(--accent-border);
-  background: var(--accent-soft);
+.page.proxies .nodes.list {
+  padding: 0;
+  overflow: clip;
+  border-radius: 0 0 var(--radius-card) var(--radius-card);
 }
 .page.proxies .node-grid-header {
-  padding-top: 2px;
+  gap: 8px;
+  padding: 4px 12px 8px;
 }
 .page.proxies .nodes.list > .node-grid-header {
-  padding: 10px 12px 6px;
-}
-.compact .page.proxies .nodes:not(.dense) > .node-grid-header {
-  padding: 4px 2px 8px;
+  padding: 12px 20px 8px;
 }
 
+/* A node has a hairline edge and no fill until it is hovered, picked or switching. */
 .page.proxies .node {
   position: relative;
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
-  padding: 0 var(--space-4);
+  padding: 0 12px;
   border: 1px solid var(--card-border-subtle);
-  border-radius: 12px;
-  background: var(--surface-2);
+  border-radius: 10px;
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
 .page.proxies .node.locked {
   cursor: default;
 }
 @media (hover: hover) {
-  .page.proxies .node:hover:not(.selected):not(.batch-selected):not(.locked) {
-    background: color-mix(in srgb, var(--text) 5%, var(--surface-2));
-    border-color: var(--border-input);
+  .page.proxies .node:hover:not(.locked) {
+    background: var(--hover);
   }
 }
+.compact .page.proxies .node:active:not(.locked) {
+  background: var(--hover);
+}
+.page.proxies .node.switching,
 .page.proxies .node.selected {
-  --node-tint: var(--accent-tint);
   border-color: var(--accent-border);
   background: var(--accent-soft);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
+/* A full accent ring: nodes picked for a batch must not read as the node in use. */
 .page.proxies .node.batch-selected {
-  --node-tint: var(--accent-soft);
-  border-color: var(--accent);
-  background: var(--node-tint);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 .page.proxies .node.located {
   animation: proxy-locate 1.6s var(--ease) both;
 }
-.page.proxies .node.failed-node:not(.selected) .node-name {
-  color: var(--text-3);
-}
-.page.proxies .node.switching {
-  background: var(--accent-soft);
-}
 .page.proxies .node.auto-hidden-node {
   opacity: 0.6;
 }
-
-/* List rows (desktop 列表 & mobile single-column): clean inset rows with crisp rounded selection pill. */
-.page.proxies .nodes.list .node {
-  padding: 0 14px 0 16px;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-}
-.compact .page.proxies .nodes:not(.dense) .node {
-  padding: 0 10px 0 12px;
-  border: 1px solid transparent;
-  border-radius: 11px;
-  background: transparent;
-  box-shadow: none;
-}
-.page.proxies .nodes.list .node.selected {
-  background: var(--accent-tint);
-  box-shadow: inset 3px 0 0 var(--accent);
-}
-.compact .page.proxies .nodes:not(.dense) .node.selected {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  box-shadow: none;
-}
-.page.proxies .nodes.list .node.batch-selected,
-.compact .page.proxies .nodes:not(.dense) .node.batch-selected {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-}
-.page.proxies .nodes.list {
-  overflow: clip;
-  border-radius: 0 0 var(--radius-card) var(--radius-card);
-}
-.page.proxies .nodes.list .node + .node {
-  box-shadow: inset 0 1px var(--separator);
-}
-.page.proxies .nodes.list .node.selected + .node,
-.page.proxies .nodes.list .node + .node.selected {
-  box-shadow: inset 0 1px transparent;
-}
-.compact .page.proxies .nodes:not(.dense) .node + .node:not(.selected)::before {
-  content: '';
-  position: absolute;
-  inset: 0 12px auto 12px;
-  height: 1px;
-  background: var(--separator);
-  pointer-events: none;
-}
-.compact .page.proxies .nodes:not(.dense) .node.selected + .node::before {
-  display: none;
-}
-.compact .page.proxies .nodes:not(.dense) .node:active:not(.locked) {
-  background: var(--hover);
+@media (prefers-contrast: more), (forced-colors: active) {
+  .page.proxies .node.selected {
+    outline: 1px solid var(--accent);
+    outline-offset: -1px;
+  }
 }
 
 .page.proxies .node-select {
@@ -4362,32 +4143,8 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   color: inherit;
   text-align: left;
 }
-/* Flag or group sign: in the row of a list, centred at the left edge of a card. */
-.page.proxies .node-flag {
-  flex: none;
-}
-.compact .page.proxies .nodes:not(.dense):not(.stacked) .node-select:has(.node-flag) {
-  padding-left: 38px;
-}
-.compact .page.proxies .nodes:not(.dense):not(.stacked) .node-flag,
-.page.proxies .nodes.stacked .node-flag {
-  position: absolute;
-  top: 50%;
-  left: 12px;
-  transform: translateY(-50%);
-  pointer-events: none;
-}
-.page.proxies .node.failed-node:not(.selected) .node-flag {
-  opacity: 0.45;
-}
 .page.proxies .node.locked .node-select {
   cursor: default;
-}
-.page.proxies .nodes.list .node-select {
-  flex-direction: row;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 16px;
 }
 /* The head gives way first, so a name that does not fit loses its middle and keeps its number. */
 .page.proxies .node-name {
@@ -4397,36 +4154,20 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   overflow: hidden;
   color: var(--text);
   font-size: var(--type-body);
-  font-weight: 540;
+  font-weight: 500;
   line-height: 1.3;
   white-space: nowrap;
-}
-.page.proxies .node-name::before,
-.page.proxies .node-name::after {
-  content: none;
 }
 .page.proxies .node-name-tail {
   flex: none;
   max-width: 75%;
 }
-.compact .page.proxies .nodes:not(.dense) .node-name {
-  font-size: var(--type-body);
-  font-weight: 460;
-}
-.page.proxies .nodes.list .node-name {
-  flex: 1 1 0;
-  min-width: 0;
+.page.proxies .node.failed-node:not(.selected) .node-name {
+  color: var(--text-3);
 }
 .page.proxies .node.selected .node-name {
   color: var(--accent-ink);
-  font-weight: 640;
-}
-.page.proxies .node-check {
-  display: inline-block;
-  flex: none;
-  margin-right: 5px;
-  color: var(--accent);
-  vertical-align: -2px;
+  font-weight: 620;
 }
 .page.proxies .node-recent {
   margin-right: 6px;
@@ -4456,15 +4197,6 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* One column of figures, tested or not, keeps the protocols aligned. */
-.page.proxies .nodes.list .node .delay.untested {
-  width: 50px;
-}
-.page.proxies .nodes.list .node-meta {
-  flex: 0 1 auto;
-  max-width: 30%;
-  text-align: right;
-}
 .page.proxies .node-meta .node-type {
   color: inherit;
   font-size: inherit;
@@ -4475,6 +4207,53 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   max-width: 100%;
   margin-left: 0;
   color: var(--text-2);
+}
+
+/* One row per node, on desktop and on phones: hairlines between rows instead of an edge around each. */
+:is(.page.proxies .nodes.list, .compact .page.proxies .nodes:not(.dense)) .node {
+  border-color: transparent;
+}
+.compact .page.proxies .nodes:not(.dense) .node:not(.selected, .switching, .batch-selected) + .node:not(.selected, .switching, .batch-selected)::before {
+  content: '';
+  position: absolute;
+  inset: -1px 12px auto;
+  height: 1px;
+  background: var(--separator);
+  pointer-events: none;
+}
+.page.proxies .nodes.list .node {
+  padding: 0 14px 0 20px;
+  border-radius: 0;
+}
+.page.proxies .nodes.list .node + .node::before {
+  content: '';
+  position: absolute;
+  inset: 0 14px auto 20px;
+  height: 1px;
+  background: var(--separator);
+  pointer-events: none;
+}
+.page.proxies .nodes.list .node-select {
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 16px;
+}
+.page.proxies .nodes.list .node-name {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.page.proxies .nodes.list .node-meta {
+  flex: 0 1 auto;
+  max-width: 30%;
+  text-align: right;
+}
+/* One column of figures, tested or not, keeps the protocols aligned. */
+.page.proxies .nodes.list .node .delay {
+  justify-content: flex-end;
+}
+.page.proxies .nodes.list .node .delay.untested {
+  width: 50px;
 }
 
 /* Row accessories: favourite star, insecure mark, nested-group link, switching state. */
@@ -4488,57 +4267,13 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   border-radius: 7px;
   color: var(--text-3);
 }
-.page.proxies .node-fav {
-  transition: color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
-}
 .page.proxies .node-fav:hover,
 .page.proxies .node-fav.active {
+  background: transparent;
   color: var(--accent-ink);
 }
 .page.proxies .node-insecure {
-  width: 24px;
-  height: 24px;
   color: var(--fair-ink);
-}
-@media (hover: none) {
-  .page.proxies .node-fav {
-    opacity: 0.42;
-  }
-  .page.proxies .node-fav.active {
-    opacity: 1;
-  }
-}
-/* Landscape tablets and other wide touch screens never require hover to reach card controls (R3). */
-.page.proxies.touch-device .node :is(.node-fav, .node-open-auto, .delay.untested:not(.busy):not(:disabled), .node-more) {
-  opacity: 1;
-}
-.page.proxies.touch-device .node .node-fav:not(.active) {
-  opacity: 0.55;
-}
-.page.proxies.touch-device .node :is(.node-fav, .node-open-auto, .node-insecure, .delay)::after {
-  content: '';
-  position: absolute;
-  inset: -10px -6px;
-}
-/* Compact mobile touch targets: comfortable >=44px effective tap hit areas without breaking row height. */
-.compact .page.proxies .node-insecure {
-  width: 28px;
-  height: 28px;
-  min-width: 28px;
-  min-height: 28px;
-}
-.compact .page.proxies .node-insecure::after {
-  content: '';
-  position: absolute;
-  inset: -8px -4px;
-}
-.compact .page.proxies .node .delay {
-  min-height: 28px;
-}
-.compact .page.proxies .node .delay::after {
-  content: '';
-  position: absolute;
-  inset: -8px -2px;
 }
 .page.proxies .node-switching-state {
   display: inline-flex;
@@ -4550,13 +4285,14 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   font-weight: 600;
 }
 
-/* Give the single-line title the full card width. The provider, protocol and
-   controls share a second line so latency changes cannot shift the name. */
+/* Cards and rows with long names: the name has the full width to itself, and the source,
+   protocol and controls share the line below, so latency changes cannot shift or cover it. */
 .page.proxies .nodes.stacked .node {
   --node-tools: 19px;
+  --node-pad: 5px;
+  --name-right: 12px;
   align-items: flex-end;
-  border-radius: 12px;
-  padding: 0 11px 6px;
+  padding-bottom: var(--node-pad);
 }
 .page.proxies .nodes.stacked .node-select {
   justify-content: flex-end;
@@ -4568,157 +4304,127 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   inset: 0;
   border-radius: inherit;
 }
-.page.proxies .nodes.stacked .node-meta {
-  position: relative;
-  line-height: var(--node-tools);
-}
-.page.proxies .nodes.stacked .node:has(.node-flag) .node-meta {
-  padding-left: 30px;
-}
-.page.proxies .nodes.stacked .node-name {
-  position: absolute;
-  inset-inline: 12px 12px;
-  top: 32%;
-  transform: translateY(-50%);
-  align-items: center;
-  font-size: var(--type-body);
-  font-weight: 500;
-  line-height: 1.25;
-}
-.page.proxies .nodes.stacked .node:has(.node-flag) .node-name {
-  inset-inline: 42px 12px;
-}
-.page.proxies .nodes.stacked .node.selected .node-name {
-  font-weight: 610;
-}
-.page.proxies .nodes.stacked .node-check {
-  order: 1;
-  margin: 0 0 0 auto;
-  box-sizing: content-box;
-  padding-left: 6px;
-}
-.page.proxies .nodes.stacked .node-name-tail {
-  max-width: 64%;
-}
-.page.proxies .nodes.stacked .node > :is(.node-fav, .delay, .node-insecure, .node-open-auto, .node-switching-state, .node-more) {
-  height: var(--node-tools);
-}
-.page.proxies .nodes.stacked .node > :is(.node-fav, .node-open-auto, .node-insecure, .node-more) {
-  width: 22px;
-  min-width: 22px;
-}
-.page.proxies .nodes.stacked .node .delay.untested {
-  min-width: 26px;
-  width: 26px;
-}
-.page.proxies .nodes.stacked .delay:not(.untested) {
-  padding-inline: 7px;
-  min-width: 0;
-  font-size: max(var(--font-min), 11px);
-  font-weight: 640;
-}
-.compact .page.proxies .nodes.stacked .node {
-  --node-tools: 24px;
-  padding: 0 10px 7px 12px;
-  border-radius: 11px;
-}
-.compact .page.proxies .nodes.stacked .node-flag {
-  left: 12px;
-}
-.compact .page.proxies .nodes.stacked .node-name {
-  inset-inline: 12px 12px;
-  top: 31%;
-}
-.compact .page.proxies .nodes.stacked .node:has(.node-flag) .node-name {
-  inset-inline: 44px 12px;
-}
-.compact .page.proxies .nodes.stacked .node > :is(.node-insecure, .node-more) {
-  width: 26px;
-  min-width: 26px;
-}
-.compact .page.proxies .nodes.stacked .delay:not(.untested) {
-  justify-content: center;
-  min-width: 44px;
-}
-.compact .page.proxies .nodes.stacked .node-more::after {
-  inset-inline: -4px -10px;
-}
-/* A measured delay replaces the caption in a two-column phone tile.
-   Keep the primary target full-size even when all controls are present. */
-.compact .page.proxies .nodes.dense .node {
-  justify-content: flex-end;
-  gap: 0;
-  padding: 0 2px 8px 0;
-  border-radius: 12px;
-}
-.compact .page.proxies .nodes.dense .node-select {
-  position: absolute;
-  inset: 0;
-  padding: 0 42px 8px 10px;
-}
-.compact .page.proxies .nodes.dense .node:has(.node-insecure) .node-select {
-  padding-right: 84px;
-}
-.compact .page.proxies .nodes.dense .node-flag {
-  top: 28%;
-  left: 10px;
-  zoom: 0.72;
-}
-.compact .page.proxies .nodes.dense .node-meta {
-  padding-left: 0;
-}
-.compact .page.proxies .nodes.dense .node-name {
-  inset-inline: 10px 10px;
-  top: 28%;
-  font-size: var(--type-secondary);
-}
-.compact .page.proxies .nodes.dense .node:has(.node-flag) .node-name {
-  inset-inline: 34px 10px;
-}
-.compact .page.proxies .nodes.dense .node-name-tail {
-  max-width: 48%;
-}
-.compact .page.proxies .nodes.dense .node-check {
-  padding-left: 3px;
-}
-.compact .page.proxies .nodes.dense .node .delay {
-  order: -1;
-  z-index: 1;
-  margin-left: 8px;
-  margin-right: auto;
-  padding: 0 7px;
-  font-size: max(var(--font-min), 11px);
-  white-space: nowrap;
-}
-.compact .page.proxies .nodes.dense .node:has(.node-insecure) .delay {
-  padding-inline: 3px;
-}
-.compact .page.proxies .nodes.dense .node > :is(.delay, .node-more) {
-  min-width: 44px;
-}
-.compact .page.proxies .nodes.dense .node > .node-insecure {
-  flex: 0 1 44px;
-  min-width: 26px;
-  min-height: 28px;
-  background: transparent;
-}
-.compact .page.proxies .nodes.dense .node > :is(.delay, .node-more, .node-insecure)::after {
-  inset: -9px 0 -7px;
-}
-.compact .page.proxies .nodes.dense .node-switching-state {
-  margin-inline: 9px;
+.page.proxies .nodes.stacked .node-select:focus-visible {
+  outline: none;
 }
 .page.proxies .nodes.stacked .node-select:focus-visible::before {
   outline: 2px solid var(--accent-ring);
   outline-offset: -2px;
 }
-.page.proxies .nodes.stacked .node-select:focus-visible {
-  outline: none;
+.page.proxies .nodes.stacked .node-meta {
+  position: relative;
+  line-height: var(--node-tools);
+}
+/* Centred in what the controls line leaves of the row. */
+.page.proxies .nodes.stacked .node-name {
+  position: absolute;
+  inset-inline: 12px var(--name-right);
+  top: calc((100% - var(--node-tools) - var(--node-pad)) / 2 + 1px);
+  transform: translateY(-50%);
+  align-items: center;
+  line-height: 1.25;
+}
+.page.proxies .nodes.stacked .node-name-tail {
+  max-width: 64%;
+}
+.page.proxies .nodes.stacked .node > :is(.node-fav, .delay, .node-insecure, .node-open-auto, .node-switching-state) {
+  height: var(--node-tools);
+}
+.page.proxies .nodes.stacked .node > :is(.node-fav, .node-open-auto, .node-insecure) {
+  width: 22px;
+}
+.page.proxies .nodes.stacked .node .delay {
+  min-width: 0;
+}
+/* The figure ends where the name does. */
+.page.proxies .nodes.stacked .node .delay:last-child {
+  margin-right: -7px;
+}
+
+/* Touch: every control answers across 44px while the row keeps its height. */
+:is(.compact .page.proxies, .page.proxies.touch-device) .node {
+  gap: 4px;
+  padding-right: 2px;
+}
+:is(.compact .page.proxies, .page.proxies.touch-device) .nodes .node .delay {
+  justify-content: flex-end;
+  min-width: var(--touch-min);
+}
+:is(.compact .page.proxies, .page.proxies.touch-device) .node :is(.delay, .node-insecure)::after {
+  content: '';
+  position: absolute;
+  inset: calc((100% - var(--touch-min)) / 2) 0;
+}
+:is(.compact .page.proxies, .page.proxies.touch-device) .nodes .node .node-insecure {
+  width: 28px;
+}
+:is(.compact .page.proxies, .page.proxies.touch-device) .node .node-insecure::after {
+  inset-inline: -16px 0;
+}
+:is(.compact .page.proxies, .page.proxies.touch-device) .nodes.stacked .node {
+  --name-right: 48px;
+}
+/* The controls line ends near the row's edge, so its tap areas grow upwards. */
+:is(.compact .page.proxies, .page.proxies.touch-device) .nodes.stacked .node :is(.delay, .node-insecure)::after {
+  top: calc(100% + var(--node-pad) - var(--touch-min));
+  bottom: calc(var(--node-pad) * -1);
+}
+.compact .page.proxies .nodes.stacked .node {
+  --node-tools: 24px;
+  --node-pad: 6px;
+}
+
+/* Two columns on a phone: a measured delay replaces the caption, and the name keeps the whole width. */
+.compact .page.proxies .nodes.dense .node {
+  --node-tools: 28px;
+  --name-right: 10px;
+  justify-content: flex-end;
+  gap: 0;
+  padding-inline: 0;
+}
+.compact .page.proxies .nodes.dense .node-select {
+  position: absolute;
+  inset: 0;
+  padding: 0 44px var(--node-pad) 10px;
+}
+.compact .page.proxies .nodes.dense .node:has(.node-insecure) .node-select {
+  padding-right: 84px;
+}
+.compact .page.proxies .nodes.dense .node-name {
+  left: 10px;
+  font-size: var(--type-secondary);
+}
+.compact .page.proxies .nodes.dense .node-name-tail {
+  max-width: 48%;
+}
+.compact .page.proxies .nodes.dense .node .delay {
+  order: -1;
+  z-index: 1;
+  justify-content: flex-start;
+  margin-right: auto;
+  padding: 0 0 0 10px;
+  white-space: nowrap;
+}
+.compact .page.proxies .nodes.dense .node .node-more {
+  align-self: flex-end;
+  height: var(--node-tools);
+}
+.compact .page.proxies .nodes.dense .node .node-more::after {
+  inset: calc(100% + var(--node-pad) - var(--touch-min)) 0 calc(var(--node-pad) * -1);
+}
+.compact .page.proxies .nodes.dense .node .node-insecure {
+  flex: 0 1 44px;
+  min-width: 26px;
+}
+.compact .page.proxies .nodes.dense .node .node-insecure::after {
+  inset-inline: 0;
+}
+.compact .page.proxies .nodes.dense .node-switching-state {
+  margin-inline: 10px;
 }
 
 /* ───────────── Group extras: strategy hint, quota, hidden-failed note ───────────── */
 .page.proxies .group-strategy {
-  grid-column: 1 / -1;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -4727,15 +4433,10 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   font-size: var(--type-caption);
 }
 .page.proxies .group-quota {
-  grid-column: 1 / -1;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 6px;
   margin: 0;
-  padding: 10px 12px;
-  border: 1px solid var(--card-border-subtle);
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--surface-2) 72%, var(--surface));
   color: var(--text-3);
   font-size: var(--type-caption);
 }
@@ -4758,12 +4459,7 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 }
 .page.proxies .group-quota-pct {
   flex: none;
-  padding: 1px 7px;
-  border-radius: var(--radius-pill);
-  background: var(--control-track);
   color: var(--text-2);
-  font-weight: 640;
-  text-align: center;
   font-variant-numeric: tabular-nums;
 }
 .page.proxies .group-quota-tags {
@@ -4820,27 +4516,8 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 .shell:not(.compact) .page.proxies.touch-device .node > :is(.node-fav, .node-open-auto) {
   display: none;
 }
-.shell:not(.compact) .page.proxies.touch-device .node .node-more {
-  align-self: center;
-  width: var(--touch-min);
-  min-width: var(--touch-min);
-  height: var(--touch-min);
-}
-.shell:not(.compact) .page.proxies.touch-device .node .delay {
-  justify-content: flex-end;
-  min-width: var(--touch-min);
-}
-.shell:not(.compact) .page.proxies.touch-device .node .delay::after {
-  inset: calc((100% - var(--touch-min)) / 2) 0 calc((100% - var(--touch-min)) / 2) -4px;
-}
-.shell:not(.compact) .page.proxies.touch-device .nodes.stacked .node {
-  padding-right: 4px;
-}
-.shell:not(.compact) .page.proxies.touch-device .nodes.stacked .node .node-more {
-  margin-bottom: -8px;
-}
-.shell:not(.compact) .page.proxies.touch-device .nodes.stacked .node-name {
-  right: 48px;
+.shell:not(.compact) .page.proxies.touch-device .group-toggle {
+  min-height: var(--touch-min);
 }
 .shell:not(.compact) .page.proxies.touch-device .group-head-controls {
   gap: 4px;
@@ -4849,12 +4526,16 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   min-width: var(--touch-min);
   min-height: var(--touch-min);
 }
-.shell:not(.compact) .page.proxies.touch-device :is(.group-pill, .group-jump-all) {
+.shell:not(.compact) .page.proxies.touch-device .group-jump-all {
   min-height: var(--touch-min);
 }
 @media (hover: none) {
-  .proxy-filter-drawer:not(.sheet) :is(.display-row, .display-disclosure, .toggle) {
+  .proxy-filter-drawer:not(.sheet) :is(.display-row, .display-disclosure) {
     min-height: var(--touch-min);
+  }
+  /* The switch keeps its shape; its tap area is as high as the row. */
+  .proxy-filter-drawer:not(.sheet) .toggle::before {
+    inset-block: calc((100% - var(--touch-min)) / 2);
   }
   .proxy-filter-drawer:not(.sheet) .segmented .segment {
     height: var(--touch-min);

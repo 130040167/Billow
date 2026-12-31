@@ -5,6 +5,7 @@ import {
   DENSITIES,
   DENSITY_ROWS,
   DENSITY_STORAGE_KEY,
+  PHONE_NODE_ROWS,
   density,
   densityPreference,
   densityRows,
@@ -248,10 +249,12 @@ describe('density tokens', () => {
       })
     }
     expect(DENSITIES.map((tier) => DENSITY_ROWS[tier].nodeCard)).toEqual([
-      { height: 56, gap: 8 },
-      { height: 58, gap: 9 },
-      { height: 60, gap: 10 },
+      { height: 50, gap: 8 },
+      { height: 52, gap: 8 },
+      { height: 54, gap: 8 },
     ])
+    // Phone rows are the same in every tier and leave room for a 44px control.
+    expect(PHONE_NODE_ROWS).toEqual({ list: { height: 48, gap: 0 }, long: { height: 60, gap: 0 }, grid: { height: 68, gap: 8 } })
     expect(DENSITIES.map((tier) => DENSITY_ROWS[tier].nodeList)).toEqual([40, 42, 44])
     for (const token of ['card-pad', 'row-gap', 'page-pad', 'search-h', 'segment-h']) {
       expect(tiers.compact[token]!, token).toBeLessThan(tiers.standard[token]!)

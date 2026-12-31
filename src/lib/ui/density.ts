@@ -30,10 +30,17 @@ export interface DensityRowMetrics {
 
 /** Pixel row heights for virtual lists; mirrors --rule-row-h, --conn-row-h and --row-min-h in tokens.css, plus desktop node grid geometry. */
 export const DENSITY_ROWS: Readonly<Record<Density, DensityRowMetrics>> = {
-  compact: { rule: 44, connection: 50, setting: 44, nodeCard: { height: 56, gap: 8 }, nodeList: 40 },
-  standard: { rule: 47, connection: 52, setting: 46, nodeCard: { height: 58, gap: 9 }, nodeList: 42 },
-  comfortable: { rule: 50, connection: 54, setting: 48, nodeCard: { height: 60, gap: 10 }, nodeList: 44 },
+  compact: { rule: 44, connection: 50, setting: 44, nodeCard: { height: 50, gap: 8 }, nodeList: 40 },
+  standard: { rule: 47, connection: 52, setting: 46, nodeCard: { height: 52, gap: 8 }, nodeList: 42 },
+  comfortable: { rule: 50, connection: 54, setting: 48, nodeCard: { height: 54, gap: 8 }, nodeList: 44 },
 }
+
+/** Phone node rows, which no density tier changes: one line of controls, long names above them, and the two-column view. */
+export const PHONE_NODE_ROWS = {
+  list: { height: 48, gap: 0 },
+  long: { height: 60, gap: 0 },
+  grid: { height: 68, gap: 8 },
+} as const satisfies Record<string, NodeRowGeometry>
 
 /** Extra room a growing window needs beyond a threshold before the tier loosens. */
 export const DENSITY_HYSTERESIS = 40

@@ -516,17 +516,56 @@ describe('ProxiesView native layout', () => {
     store.snapshot.value = { ...store.snapshot.value, connected: false, kernel_running: false, offline_node_test: true }
     await flushPromises()
     expect(wrapper.get('[data-testid="test-all"]').classes()).toContain('ghost')
-    expect(wrapper.get('[data-testid="proxies-connect-bar"]').text()).toContain('测速可用')
+    expect(wrapper.get('[data-testid="proxies-connect-bar"] .proxies-connect-text').text()).toBe('未连接，切换节点在连接后生效')
     expect(wrapper.get('[data-testid="test-group-节点选择"]').attributes('disabled')).toBeUndefined()
     expect(wrapper.get('[data-testid="test-node-香港 01"]').attributes('disabled')).toBeUndefined()
 
     store.snapshot.value = { ...store.snapshot.value, offline_node_test: false }
     await flushPromises()
     expect(wrapper.find('[data-testid="test-all"]').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="proxies-connect-bar"]').text()).toContain('连接后即可测速')
+    expect(wrapper.get('[data-testid="proxies-connect-bar"]').text()).toContain('未连接，测速和切换在连接后生效')
     expect(wrapper.get('[data-testid="test-group-节点选择"]').attributes('disabled')).toBeDefined()
     expect(wrapper.get('[data-testid="test-node-香港 01"]').attributes('disabled')).toBeDefined()
     expect(wrapper.get('[data-testid="test-node-香港 01"]').attributes('title')).toBe('连接后才能测速')
+  })
+
+  it('says it is disconnected in one line with a text link that connects, in both languages', async () => {
+    const { wrapper, store } = await mountProxies()
+    expect(wrapper.find('[data-testid="proxies-connect-bar"]').exists()).toBe(false)
+    store.snapshot.value = { ...store.snapshot.value, connected: false, kernel_running: false, offline_node_test: true }
+    await flushPromises()
+    const link = () => wrapper.get('[data-testid="proxies-connect"]')
+    expect(link().text()).toBe('连接')
+    expect(link().classes()).toEqual(['link-btn'])
+    expect(link().find('svg').exists()).toBe(false)
+    expect(wrapper.findAll('.page.proxies .btn.primary')).toHaveLength(0)
+    applyLocale('en')
+    cleanups.push(() => applyLocale('zh-CN'))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="proxies-connect-bar"]').text()).toMatch(/^Offline\. .*Connect$/)
+    const connect = vi.spyOn(store, 'connect').mockResolvedValue(undefined as never)
+    await link().trigger('click')
+    expect(connect).toHaveBeenCalledTimes(1)
+  })
+
+  it('marks a group under test so its header keeps the controls that otherwise wait for hover', async () => {
+    const { wrapper, store } = await mountProxies()
+    const classes = (name: string) => wrapper.get(`[data-group-card="${name}"]`).classes()
+    expect(classes('节点选择')).not.toContain('testing')
+    store.activeTest.value = { kind: 'group', group: '节点选择' }
+    await flushPromises()
+    expect(classes('节点选择')).toContain('testing')
+    expect(classes('流媒体')).not.toContain('testing')
+
+    const css = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
+    const rule = css.match(/\n  (\.shell:not\(\.compact\)[^{]*\.group:not\([^{]*)\{\s*opacity: 0;/)![1]!
+    for (const part of ['.page.proxies:not(.touch-device)', '.group:not(:hover, .testing)', ':not(.menu-open)', ':not(:has(:focus-visible))', '.group-count', '.group-test', '.group-more']) {
+      expect(rule).toContain(part)
+    }
+    // Hidden by opacity alone: Tab still reaches them. Only devices that can hover hide them.
+    expect(css.lastIndexOf('@media', css.indexOf(rule))).toBe(css.lastIndexOf('@media (hover: hover) {', css.indexOf(rule)))
+    // Expanding does not depend on hover.
+    expect(rule).not.toContain('.group-chevron')
   })
 
   it('shows speed test progress in place and lets the user cancel it', async () => {
@@ -777,50 +816,64 @@ describe('ProxiesView native layout', () => {
     expect(sharedCss).toMatch(/\.node-tag\.chained\s*\{[^}]*background:\s*transparent;/)
   })
 
-  it('de-crowds group headers, upgrades selected node cues, and provides compliant mobile touch targets', () => {
+  it('draws nodes with one hairline edge and no fill, marks the picked one by tint and gives touch controls 44px', () => {
     const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
+    const style = proxiesVue.slice(proxiesVue.indexOf('<style>')).replace(/\/\*[\s\S]*?\*\//g, '')
+    const body = (selector: string) => {
+      const start = style.indexOf(`\n${selector} {`)
+      expect(start, selector).toBeGreaterThan(-1)
+      return style.slice(style.indexOf('{', start) + 1, style.indexOf('}', start))
+    }
     expect(proxiesVue).not.toContain('var(--hero-glow)')
-    // The group is the elevated card; servers are crisp tonal tiles inside it, and the one in use gets the accent edge. List rows share an inset divider.
-    expect(proxiesVue).toMatch(/\n\.page\.proxies \.group \{[^}]*border: 1px solid var\(--card-border\);/)
-    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node \{[^}]*border: 1px solid var\(--card-border-subtle\);/)
-    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node\.selected \{[^}]*border-color: var\(--accent-border\);/)
-    expect(proxiesVue).toMatch(/\.nodes\.list \.node \+ \.node\s*\{[^}]*inset 0 1px var\(--separator\)/)
-    expect(proxiesVue).toMatch(/\n\.page\.proxies \.node\.selected \{[^}]*--node-tint: var\(--accent-tint\);/)
-    expect(proxiesVue).not.toMatch(/\.node\.selected::before/)
-    expect(proxiesVue).toMatch(/\.page\.proxies \.nodes\.stacked \.node \{[^}]*padding: 0 11px 6px;/)
-    expect(proxiesVue).toMatch(/\.page\.proxies \.nodes\.stacked \.node-name \{[^}]*top: 32%;/)
-    // Compact interactive controls expand effective touch hit areas without breaking ProxyNodeGrid NODE_ROW height.
-    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node-insecure::after\s*\{[^}]*position:\s*absolute;/)
-    expect(proxiesVue).toMatch(/\.compact \.page\.proxies :is\(\.group-test, \.group-more, \.group-chevron\)\s*\{[^}]*height:\s*var\(--touch-min\);/)
-    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node\s+\.delay::after\s*\{[^}]*position:\s*absolute;/)
-    // Compact group headers stay on one flex line (no absolute positioning or hardcoded padding-right) (R3).
-    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-head\s*\{[^}]*display:\s*flex;/)
-    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-toggle\s*\{[^}]*flex:\s*1 1 0;/)
-    expect(proxiesVue).not.toMatch(/\.compact\s+\.page\.proxies\s+\.group-name\s*\{[^}]*padding-right:\s*92px/)
-    // Adaptive 2/3/4/5+ column grid aligns with .main container breakpoints (<640px 2 cols, 640-919px 3 cols, 920-1259px 4 cols, >=1260px 5+ cols)
-    // and open group headers stick cleanly below the toolbar (R3).
-    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.nodes\s*\{[^}]*minmax\(min\(100%, var\(--node-min\)\), 1fr\)/)
-    expect(proxiesVue).toMatch(/\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\);/)
-    expect(proxiesVue).toMatch(/@container main \(min-width: 780px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(3, minmax\(0, 1fr\)\);/)
-    expect(proxiesVue).toMatch(/@container main \(min-width: 1080px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(4, minmax\(0, 1fr\)\);/)
-    expect(proxiesVue).toMatch(/@container main \(min-width: 1400px\)\s*\{\s*\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.nodes:not\(\.list\)\s*\{\s*grid-template-columns:\s*repeat\(auto-fill, minmax\(min\(100%, 260px\), 1fr\)\);/)
-    // Verify batch-selected rule overrides active .node.selected at equal specificity (R10).
-    const selectedIdx = proxiesVue.indexOf('\n.page.proxies .node.selected {')
-    const batchSelectedIdx = proxiesVue.indexOf('\n.page.proxies .node.batch-selected {')
-    expect(selectedIdx).toBeGreaterThan(-1)
-    expect(batchSelectedIdx).toBeGreaterThan(selectedIdx)
-    expect(proxiesVue).not.toContain('36cqi')
-    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.group\.open\s+\.group-head\s*\{[^}]*position:\s*sticky;[^}]*top:\s*var\(--toolbar-h\);[^}]*z-index:\s*3;[^}]*background:\s*var\(--surface\);/s)
-    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group\.open\s+\.group-head\s*\{[^}]*top:\s*calc\(var\(--safe-top\) \+ var\(--toolbar-h\)\);/)
-    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.proxies-toolbar\s*\{[^}]*background:\s*var\(--glass\);/)
-    expect(proxiesVue).toMatch(/\.compact \.page\.proxies \.proxies-toolbar\s*\{[^}]*background:\s*var\(--glass\);/)
+    // Cards and their nodes share one quiet edge, which high contrast darkens.
+    expect(body('.page.proxies .group')).toContain('border: 1px solid var(--card-border-subtle);')
+    expect(body('.page.proxies .group')).not.toContain('box-shadow')
+    expect(body('.page.proxies .node')).toContain('border: 1px solid var(--card-border-subtle);')
+    expect(body('.page.proxies .node')).not.toMatch(/(^|\s)(background|box-shadow):/)
+    expect(body('.page.proxies .node.switching,\n.page.proxies .node.selected')).toMatch(/^\s*border-color: var\(--accent-border\);\s*background: var\(--accent-soft\);\s*$/)
+    expect(body('.page.proxies .node.selected .node-name')).toContain('color: var(--accent-ink);')
+    expect(style).toMatch(/@media \(hover: hover\) \{\s*\.page\.proxies \.node:hover:not\(\.locked\) \{\s*background: var\(--hover\);/)
+    expect(style).toMatch(/\.node-select:focus-visible::before \{\s*outline: 2px solid var\(--accent-ring\);/)
+    expect(style).toMatch(/@media \(prefers-contrast: more\), \(forced-colors: active\) \{\s*\.page\.proxies \.node\.selected \{\s*outline:/)
+    // Rows of a list are told apart by separators, so their edge is off; the batch ring is a shadow of its own.
+    for (const [, head, rule] of style.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      if (!head!.split(',').some((part) => /\.node(\.[\w-]+)*$/.test(part.trim()))) continue
+      if (/box-shadow:/.test(rule!) && !/located/.test(head!)) expect(head!.trim()).toBe('.page.proxies .node.batch-selected')
+    }
+    expect(style).toMatch(/:is\(\.page\.proxies \.nodes\.list, \.compact \.page\.proxies \.nodes:not\(\.dense\)\) \.node \{\s*border-color: transparent;/)
+    // A picked batch node wins over the one in use at equal specificity (R10).
+    expect(style.indexOf('\n.page.proxies .node.batch-selected {')).toBeGreaterThan(style.indexOf('\n.page.proxies .node.selected {'))
+
+    expect(body('.page.proxies .node-more')).toMatch(/width: var\(--touch-min\);[^}]*height: var\(--touch-min\);/)
+    expect(style).toMatch(/\.compact \.page\.proxies :is\(\.group-more, \.group-chevron\)\s*\{[^}]*height:\s*var\(--touch-min\);/)
+    // Sticky headers dock below the toolbar.
+    expect(body('.page.proxies .group.open .group-head')).toMatch(/position:\s*sticky;[^}]*top:\s*var\(--toolbar-h\);[^}]*z-index:\s*3;[^}]*background:\s*var\(--surface\);/)
+    expect(style).toMatch(/\.compact\s+\.page\.proxies\s+\.group\.open\s+\.group-head\s*\{[^}]*top:\s*calc\(var\(--safe-top\) \+ var\(--toolbar-h\)\);/)
+    expect(body('.page.proxies .proxies-toolbar')).toContain('background: var(--glass);')
   })
 
-  it('shows the node count as a bare number on phones', async () => {
-    const { wrapper } = await mountProxies(true)
-    const card = wrapper.get('[data-group-card="节点选择"]')
-    expect(card.find('.group-health').exists()).toBe(true)
-    expect(card.get('.group-count').text()).toBe('5')
+  it('goes from 2 to 5 or more columns with the panel width, 4 in the default window', () => {
+    const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
+    const grid = String.raw`\s*\.shell:not\(\.compact\) \.page\.proxies \.nodes:not\(\.list\) \{\s*grid-template-columns: `
+    expect(proxiesVue).toMatch(new RegExp(String.raw`\n${grid}repeat\(2, `))
+    // The panel of a 1280px window is about 1040 to 1070px wide beside the open sidebar.
+    for (const [width, columns] of [[740, '3, '], [960, '4, '], [1300, 'auto-fill, minmax\\(232px, ']] as const) {
+      expect(proxiesVue).toMatch(new RegExp(String.raw`@container main \(min-width: ${width}px\) \{${grid}repeat\(${columns}`))
+    }
+  })
+
+  it('keeps only ··· on a phone group header, with the size and the latency test in its menu', async () => {
+    const { wrapper, store } = await mountProxies(true)
+    const head = wrapper.get('[data-group-card="节点选择"] .group-head')
+    expect(head.findAll('button').map((button) => button.attributes('data-testid'))).toEqual(['group-toggle-节点选择', 'group-more-节点选择'])
+    expect(head.find('.group-count').exists()).toBe(false)
+    expect(head.find('.group-health').exists()).toBe(true)
+    const test = vi.spyOn(store, 'testGroup').mockResolvedValue(undefined as never)
+    const item = await groupMenuItem(wrapper, '节点选择', 'group-menu-test-节点选择')
+    expect(item!.closest('[role="menu"], .menu')!.textContent).toContain('5 个节点')
+    item!.click()
+    await flushPromises()
+    expect(test).toHaveBeenCalledWith('节点选择')
   })
 
   it('clears the sticky group header height in locateActiveNode, docks open groups in scrollToGroup, and raises z-index while group menu is open', async () => {
@@ -910,7 +963,10 @@ describe('ProxiesView focused rows (R3)', () => {
     await flushPromises()
     const row = wrapper.get('[data-node="日本 01"]')
     expect(row.text().replace(/\s+/g, ' ')).toMatch(/^日本 01 ?VLESS ?450 ms$/)
-    expect(row.find('.node-check').exists()).toBe(true)
+    // The one in use is told by its tint and state, not by another icon.
+    expect(row.find('svg.node-check, .node-select svg').exists()).toBe(false)
+    expect(row.classes()).toContain('selected')
+    expect(row.get('.node-select').attributes('aria-pressed')).toBe('true')
     const full = 'VLESS · UDP · Reality · Vision · 链式（前置：中转 01）'
     expect(row.get('[data-testid="node-meta"]').attributes('title')).toBe(full)
     expect(row.get('.node-select').attributes('aria-label')).toBe(`日本 01, ${full}`)
@@ -922,6 +978,9 @@ describe('ProxiesView focused rows (R3)', () => {
     expect(wrapper.get('.page-header-actions > .sr-only').text()).toBe('3 个代理组')
     expect(wrapper.find('.group-pill-count').exists()).toBe(false)
     const jumps = wrapper.findAll('.group-pill')
+    // Names only: the icons are in the group headers.
+    expect(jumps.some((item) => item.find('.group-mark, svg').exists())).toBe(false)
+    expect(jumps.map((item) => item.attributes('aria-current'))).toEqual(['location', undefined, undefined])
     expect(jumps.map((item) => item.get('.sr-only').text())).toEqual(['5 个节点', '2 个节点', '1 个节点'])
     expect(jumps[0]!.attributes('title')).toBe('节点选择 · 5 个节点')
     expect(jumps[1]!.attributes('aria-expanded')).toBe('false')
@@ -1309,6 +1368,21 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
       await flushPromises()
       expect(selectSpy).not.toHaveBeenCalled()
 
+      // The finger lifts over the open sheet: without its emulated click the sheet stays open
+      const lift = () => new Event('touchend', { bubbles: true, cancelable: true })
+      await nodeCard.trigger('pointerdown', { button: 0, pointerType: 'touch', clientX: 50, clientY: 100 })
+      await vi.advanceTimersByTimeAsync(700)
+      await nodeCard.trigger('pointerup')
+      const afterHold = lift()
+      nodeCard.element.dispatchEvent(afterHold)
+      expect(afterHold.defaultPrevented).toBe(true)
+      // A tap keeps its click
+      const afterTap = lift()
+      await nodeCard.trigger('pointerdown', { button: 0, pointerType: 'touch', clientX: 50, clientY: 100 })
+      await nodeCard.trigger('pointerup')
+      nodeCard.element.dispatchEvent(afterTap)
+      expect(afterTap.defaultPrevented).toBe(false)
+
       // After the post-release suppression window clears, a normal tap selects the node
       await vi.advanceTimersByTimeAsync(400)
       await wrapper.get('[data-testid="node-select-日本 01"]').trigger('click')
@@ -1426,8 +1500,8 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
     for (const [index, [locale, label]] of ([['zh-CN', '恢复自动'], ['en', 'Resume automatic']] as const).entries()) {
       applyLocale(locale)
       await flushPromises()
-      // The header itself keeps the same three buttons whatever state the group is in.
-      expect(head.findAll('button').filter((button) => !button.element.closest('.menu'))).toHaveLength(3)
+      // The header itself keeps the same two buttons whatever state the group is in.
+      expect(head.findAll('button').filter((button) => !button.element.closest('.menu'))).toHaveLength(2)
       const item = await groupMenuItem(wrapper, '自动选择', 'unfix-group-自动选择')
       expect(item!.textContent).toContain(label)
       // An automatic group has no manual fastest pick.

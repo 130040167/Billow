@@ -19,7 +19,7 @@
 // Each run also prints pages or open dialogs that scroll horizontally. `--check` adds
 // overlapping siblings, cards inside cards, more than one filled primary button, one shared title
 // edge on desktop, 12px whole-pixel type on low-DPI desktops, and virtual rows that match their
-// density, and page cards without an edge or shadow. Home is also held to three cards, the proxy groups
+// density, and page cards with one hairline edge and no shadow. Home is also held to three cards, the proxy groups
 // that fit above the fold and controls that stay put while connecting or switching the mode; the proxies
 // page to the nodes above the fold. Phones and tablets also report controls that answer taps across less than 44px. `--screens all` includes every
 // settings pane, the common dialogs and the tool states below.
@@ -493,11 +493,11 @@ async function auditLayout(page) {
       for (const card of cards) {
         const outer = cards.find((other) => other !== card && other.contains(card))
         if (outer) found.push(`card ${name(card)} inside card ${name(outer)}`)
-        // Floating layers keep their shadow; what sits in the page stands out by its fill alone.
+        // Floating layers keep their shadow; what sits in the page has a hairline edge instead.
         const own = getComputedStyle(card)
         if (layer !== main || /absolute|fixed/.test(own.position)) continue
         const clear = /^(transparent|rgba\(.*, 0\))$/
-        if (parseFloat(own.borderTopWidth) > 0 && !clear.test(own.borderTopColor)) found.push(`card ${name(card)} has a border`)
+        if (!(parseFloat(own.borderTopWidth) > 0) || clear.test(own.borderTopColor)) found.push(`card ${name(card)} has no edge`)
         if (own.boxShadow !== 'none') found.push(`card ${name(card)} has a shadow`)
       }
     }

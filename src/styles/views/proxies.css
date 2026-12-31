@@ -32,16 +32,13 @@
   font-weight: 640;
 }
 .group-delay.good {
-  background: var(--good-soft);
   color: var(--good-ink);
 }
 .group-delay.fair {
-  background: var(--fair-soft);
   color: var(--fair-ink);
 }
 .group-delay.poor,
 .group-delay.fail {
-  background: var(--poor-soft);
   color: var(--poor-ink);
 }
 .chevron {

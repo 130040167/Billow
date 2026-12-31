@@ -1,16 +1,16 @@
 <script lang="ts">
-import { DENSITY_ROWS, densityRows } from '../lib/ui/density'
+import { DENSITY_ROWS, PHONE_NODE_ROWS, densityRows } from '../lib/ui/density'
 
 /**
  * Row geometry is the single source for both the windowing math and the CSS: every row
  * renders at exactly `--node-height`, so a virtualised group scrolls with the same stride
  * it paints. Card titles stay on one line regardless of the subscription's naming scheme.
- * Desktop rows track the active density tier in src/lib/ui/density.ts.
+ * Every size comes from src/lib/ui/density.ts; desktop rows track the active tier.
  */
 export const NODE_ROW = {
-  phoneList: { height: 48, gap: 0 },
-  phoneLong: { height: 64, gap: 0 },
-  phoneGrid: { height: 74, gap: 8 },
+  phoneList: PHONE_NODE_ROWS.list,
+  phoneLong: PHONE_NODE_ROWS.long,
+  phoneGrid: PHONE_NODE_ROWS.grid,
   desktopList: { height: DENSITY_ROWS.comfortable.nodeList, gap: 0 },
   desktopCard: DENSITY_ROWS.comfortable.nodeCard,
 } as const
