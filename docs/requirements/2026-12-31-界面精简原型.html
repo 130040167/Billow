@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Billow 界面精简原型</title>
+<style>
+  :root { --bg:#f5f5f7; --side:#eaeaee; --card:#fff; --fill:#ececf0; --line:#e6e6ea; --text:#1d1d1f; --sub:#66666b; --blue:#0071e3; --blue-soft:#e3effc; --green:#1f8a4c; --dot:#30c552; --off:#b8b8be; --red:#c4232b; --amber:#9a5b00; --knob:#fff; --seg:#fff; }
+  .dark { --bg:#0b0b0d; --side:#141416; --card:#1c1c1e; --fill:#2a2a2d; --line:#2d2d30; --text:#f5f5f7; --sub:#a1a1a6; --blue:#58a6ff; --blue-soft:#1b2c42; --green:#4cc97c; --off:#636368; --red:#ff7b7b; --amber:#f0b45a; --knob:#fff; --seg:#48484c; }
+  * { box-sizing:border-box; margin:0 }
+  body { font:14px/1.45 "Segoe UI Variable","Segoe UI",-apple-system,"PingFang SC","Microsoft YaHei",sans-serif; background:#d9dadf; color:#1d1d1f; min-height:100vh }
+  button { font:inherit; color:inherit; background:none; border:0; cursor:pointer; padding:0; text-align:left }
+  button:focus-visible { outline:2px solid var(--blue); outline-offset:2px }
+  /* 原型外框 */
+  .bar { position:sticky; top:0; z-index:9; background:#fff; border-bottom:1px solid #ccc; padding:10px 20px; display:flex; flex-wrap:wrap; gap:10px 22px; align-items:center }
+  .pick { display:flex; gap:4px; align-items:center }
+  .pick span { color:#666; margin-right:4px }
+  .pick button { padding:5px 11px; border-radius:7px }
+  .pick button[aria-pressed=true] { background:#1d1d1f; color:#fff }
+  .note { max-width:1280px; margin:14px auto 0; padding:0 20px; color:#444 }
+  .stage { display:flex; justify-content:center; padding:16px 20px 50px; overflow:auto }
+  .win { background:var(--bg); color:var(--text); overflow:hidden; box-shadow:0 14px 50px #0003; flex:none; position:relative }
+  .desk { width:1280px; height:800px; border-radius:12px; display:grid; grid-template-columns:200px 1fr }
+  .phone { width:390px; height:844px; border-radius:44px; display:flex; flex-direction:column; padding-top:44px }
+  /* 应用框架 */
+  aside { background:var(--side); padding:22px 12px; display:flex; flex-direction:column; gap:2px }
+  aside b { font-size:16px; padding:0 12px 18px }
+  aside button { padding:9px 12px; border-radius:9px }
+  aside button.on { background:var(--blue-soft); color:var(--blue); font-weight:600 }
+  aside i { flex:1 }
+  main { padding:20px 36px 12px; overflow:auto; min-width:0; flex:1 }
+  .phone main { padding:12px 16px 20px }
+  .tabs { display:flex; border-top:1px solid var(--line); padding:9px 0 26px; background:var(--card) }
+  .tabs button { flex:1; text-align:center; font-size:12px; min-height:44px; color:var(--sub) }
+  .tabs button.on { color:var(--blue); font-weight:600 }
+  .head { display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; min-height:36px }
+  h1 { font-size:22px; font-weight:650 }
+  .sub { color:var(--sub); font-size:13px }
+  .num { font-variant-numeric:tabular-nums }
+  .card { background:var(--card); border-radius:16px; padding:22px 24px; margin-bottom:16px }
+  .phone .card { padding:18px; margin-bottom:12px }
+  .row { display:flex; align-items:center; justify-content:space-between; gap:16px }
+  .state { font-size:22px; font-weight:650; display:flex; align-items:center; gap:10px }
+  .state::before { content:""; width:9px; height:9px; border-radius:50%; background:var(--off) }
+  .live .state::before { background:var(--dot) }
+  .cta { background:var(--blue); color:#fff; border-radius:20px; min-width:96px; height:38px; text-align:center; font-weight:600 }
+  .dark .cta { color:#0b1c30 }
+  .live .cta { background:var(--fill); color:var(--text) }
+  .phone .cta { height:44px; border-radius:22px }
+  .seg { display:flex; background:var(--fill); border-radius:10px; padding:3px }
+  .seg button { padding:5px 15px; border-radius:8px; color:var(--sub); text-align:center; flex:1; white-space:nowrap }
+  .seg .on { background:var(--seg); color:var(--text); font-weight:600 }
+  .phone .seg button { padding:9px 0 }
+  .sw { display:flex; align-items:center; gap:10px }
+  .sw i { width:38px; height:23px; border-radius:12px; background:var(--off); position:relative }
+  .sw i::after { content:""; position:absolute; inset:2px auto 2px 2px; width:19px; border-radius:50%; background:var(--knob) }
+  .sw.on i { background:var(--blue) } .sw.on i::after { left:17px }
+  .speed { display:flex; gap:36px } .speed strong { font-size:26px; font-weight:650 } .speed small { color:var(--sub); font-size:13px; margin-left:4px }
+  svg { display:block; width:100% }
+  .go { width:100%; display:flex; justify-content:space-between; align-items:center; gap:12px; min-height:44px }
+  .go::after { content:"›"; color:var(--sub); font-size:18px }
+  .go > :first-child { flex:1; min-width:0 }
+  .big { font-size:16px; font-weight:600 }
+  .ms { color:var(--green); font-size:13px } .ms.mid { color:var(--amber) }
+  .three { display:grid; grid-template-columns:repeat(3,1fr); gap:24px }
+  .three strong { display:block; font-size:18px; font-weight:650; margin:2px 0 }
+  .phone .three { gap:10px } .phone .three strong { font-size:15px } .phone .three .sub { font-size:12px }
+  .label { font-size:13px; color:var(--sub); margin:4px 4px 8px; display:flex; justify-content:space-between }
+  .label button { color:var(--blue) }
+  .list { padding:4px 24px !important }
+  .list .go { min-height:46px; border-top:1px solid var(--line) } .list .go:first-child { border:0 }
+  .list .go > :first-child { font-weight:600 } .list .cur { color:var(--sub) }
+  .phone .list { padding:2px 18px !important }
+  .two { display:grid; grid-template-columns:4fr 3fr; gap:16px } .two .card { margin-bottom:16px }
+  .grid3 { display:grid; grid-template-columns:repeat(3,1fr); gap:12px } .grid3 .card { margin:0; padding:16px 20px }
+  .phone .two { display:block } .phone .grid3 { grid-template-columns:1fr 1fr } .phone .grid3 .three:last-child { grid-column:1/-1 }
+  .solo { display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; gap:26px; min-height:600px } .phone .solo { min-height:620px }
+  .orb { width:132px; height:132px; border-radius:50%; background:var(--blue); color:#fff; font-size:17px; font-weight:600; text-align:center }
+  .live .orb { background:var(--card); color:var(--text) }
+  .solo .seg { width:300px } .solo .go { width:300px; background:var(--card); border-radius:14px; padding:10px 18px; text-align:left }
+  /* 代理页 */
+  .fold { padding:4px 24px } .phone .fold { padding:4px 18px }
+  .act { display:flex; gap:16px; color:var(--blue) } .desk .act { opacity:0 } .desk .card:hover .act, .desk .act:focus-within { opacity:1 }
+  .chips { display:flex; gap:20px; margin-bottom:16px; white-space:nowrap; overflow:hidden } .chips button { color:var(--sub); min-height:32px } .chips .on { color:var(--text); font-weight:600 }
+  .nodes { display:grid; grid-template-columns:repeat(4,1fr); gap:2px 8px; margin-top:12px } .phone .nodes { grid-template-columns:1fr }
+  .nodes button { padding:8px 12px; border-radius:10px; display:flex; justify-content:space-between; align-items:center; min-height:46px }
+  .nodes button:hover { background:var(--fill) } .nodes .on { background:var(--blue-soft); color:var(--blue); font-weight:600 }
+  .nodes small { display:block; color:var(--sub); font-weight:400; font-size:12px }
+  .find { background:var(--fill); border-radius:10px; padding:7px 14px; color:var(--sub); width:220px } .phone .find { width:100%; padding:11px 14px; margin-bottom:12px }
+  .link { color:var(--blue) }
+  /* iOS 系统入口 */
+  .ios { width:900px; border-radius:24px; padding:40px; background:linear-gradient(150deg,#41648f,#7d6b94); display:grid; grid-template-columns:auto auto 1fr; gap:36px 32px; align-items:start; color:#fff }
+  .ios figure { margin:0 } .ios figcaption { margin-top:10px; font-size:13px; opacity:.9 }
+  .w { background:var(--card); color:var(--text); border-radius:24px; padding:16px; height:164px; display:flex; flex-direction:column; justify-content:space-between }
+  .w .state { font-size:16px } .w .cta { height:34px; width:100% }
+  .lock { display:flex; gap:14px; align-items:center } .lock div { background:#fff3; border-radius:16px; padding:12px 16px } .lock .c { width:66px; height:66px; border-radius:50%; padding:0; display:grid; place-items:center; font-size:12px }
+  .cc { width:150px; height:70px; border-radius:35px; background:#fff3; display:flex; align-items:center; gap:12px; padding:0 14px; font-weight:600 } .cc i { width:44px; height:44px; border-radius:50%; background:#fff5 } .live .cc i { background:#0071e3 }
+</style>
+</head>
+<body>
+<div class="bar" id="bar"></div>
+<p class="note" id="note"></p>
+<div class="stage" id="stage"></div>
+<script>
+const opts = {
+  page: ['看什么', { home: '首页', proxies: '代理页', ios: 'iOS 小组件' }],
+  plan: ['首页方案', { a: 'A 三块', b: 'B 双卡片减法', c: 'C 极简' }],
+  size: ['尺寸', { desk: '桌面', phone: '手机' }],
+  theme: ['主题', { light: '浅色', dark: '深色' }],
+  live: ['状态', { on: '已连接', off: '未连接' }],
+}
+const s = { page: 'home', plan: 'a', size: 'desk', theme: 'light', live: 'on' }
+for (const [k, v] of new URLSearchParams(location.search)) if (opts[k]?.[1][v]) s[k] = v
+const local = { mode: 0, sys: true, tun: false, group: 0, node: 0 }
+const notes = {
+  a: 'A：连接、节点、速度和开关在一块，余量、用量和出口 IP 合成一行，代理组是一个列表。连上后共 3 张卡片，现在约 11 张。',
+  b: 'B：保留现在的双卡片布局，去掉小图标、渐变、节点行底色和重复的“实时速率”标题。卡片数量不变。',
+  c: 'C：只有连接、节点和速度。余量在配置页看，用量在活动页看，出口 IP 在诊断页看，换其他代理组要去代理页。',
+  proxies: '代理页：保留每组一张独立卡片。节点去掉边框和底色，桌面从 3 列改为 4 列；分组标签不带图标；组内的测速和更多按钮在桌面悬停时才出现，手机收进 ···。点节点可以试切换。侧栏图标在原型里省略，实际保留。',
+  ios: 'iOS：小组件和控制中心都能直接开关连接。控制中心开关需要 iOS 18。文案与尺寸为示意，以真机效果为准。',
+}
+const groups = [['自动选择', '香港 02', 38], ['故障转移', '香港 01', 42], ['流媒体', '香港 01', 42], ['OpenAI', '美国 01', 168], ['国内网站', '直连', 0], ['漏网之鱼', '香港 01', 42]]
+const names = ['香港 01 VLESS 42', '香港 02 Trojan 38', '香港 03 SS 51', '日本 01 Hy2 66', '日本 02 VMess 71', '日本 03 TUIC 69', '新加坡 01 VLESS 58', '新加坡 02 Trojan 63', '新加坡 03 SS 77', '美国 01 Hy2 168', '美国 02 VMess 174', '台湾 01 TUIC 49', '台湾 02 VLESS 53', '韩国 01 Trojan 82', '韩国 02 SS 88', '德国 01 Hy2 211', '德国 02 VMess 219', '英国 01 TUIC 203', '英国 02 VLESS 207'].map(x => { const p = x.split(' '); return [p[0] + ' ' + p[1], p[2], +p[3]] })
+const on = () => s.live === 'on', desk = () => s.size === 'desk'
+const ms = n => n && on() ? `<span class="ms num ${n > 150 ? 'mid' : ''}">${n} ms</span>` : ''
+const cur = () => names[local.node]
+const cta = () => `<button class="cta" data-live>${on() ? '断开' : '连接'}</button>`
+const mode = () => `<div class="seg">${['规则', '全局', '直连'].map((x, i) => `<button data-mode="${i}" class="${i === local.mode ? 'on' : ''}">${x}</button>`).join('')}</div>`
+const sw = (k, t) => `<button class="sw ${local[k] ? 'on' : ''}" data-sw="${k}" role="switch" aria-checked="${local[k]}">${t}<i></i></button>`
+const speed = () => `<div class="speed num"><div><span class="sub">下载</span><br><strong>948</strong><small>KB/s</small></div><div><span class="sub">上传</span><br><strong>29.4</strong><small>KB/s</small></div></div>`
+const curve = h => `<svg viewBox="0 0 400 60" height="${h}" preserveAspectRatio="none" aria-hidden="true"><path d="M0 40C30 38 45 20 75 24S120 46 150 34 200 10 230 18 280 40 310 30 370 14 400 20" fill="none" stroke="var(--blue)" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>`
+const node = () => `<button class="go" data-page="proxies"><span><span class="big">${cur()[0]}</span><br><span class="sub">节点选择</span></span>${ms(cur()[2])}</button>`
+const status = () => `<div><div class="state">${on() ? '已连接' : '未连接'}</div>${on() ? '<div class="sub num" style="margin-left:19px">1 小时 12 分</div>' : ''}</div>`
+const usage = [['订阅余量', '114 GB', '2 月 10 日到期'], ['今日用量', '260 MB', '代理占 75%'], ['出口 IP', '203.0.113.42', '香港']]
+const use = i => { const u = i === 2 && !on() ? ['出口 IP', '—', '连接后显示'] : usage[i]; return `<button><span class="sub">${u[0]}</span><strong class="num">${u[1]}</strong><span class="sub">${u[2]}</span></button>` }
+const switches = () => desk() ? `<div style="display:flex;gap:28px">${sw('sys', '系统代理')}${sw('tun', 'TUN')}</div>` : ''
+const groupList = n => `<div class="label"><span>常用代理组</span><button data-page="proxies">全部</button></div><div class="card list">${groups.slice(0, n).map(g => `<button class="go" data-page="proxies"><span>${g[0]}</span><span class="cur">${g[1]}</span>${ms(g[2])}</button>`).join('')}</div>`
+
+const home = {
+  a: () => `<div class="card"><div class="row">${status()}${cta()}</div>
+    ${on() ? `<div class="${desk() ? 'row' : ''}" style="margin:20px 0 10px">${speed()}<div style="flex:1;max-width:${desk() ? 520 : 400}px;margin-top:8px">${curve(desk() ? 56 : 44)}</div></div>` : '<div style="height:14px"></div>'}
+    ${node()}<div class="row" style="margin-top:12px">${desk() ? mode() : `<div style="flex:1">${mode()}</div>`}${switches()}</div></div>
+    <div class="card three">${use(0)}${use(1)}${use(2)}</div>${groupList(desk() ? 5 : 3)}`,
+  b: () => `<div class="two"><div class="card"><div class="row">${status()}${cta()}</div><div style="margin:18px 0">${node()}</div><div class="row">${desk() ? mode() : `<div style="flex:1">${mode()}</div>`}${switches()}</div></div>
+    <div class="card">${on() ? speed() + `<div style="margin-top:18px">${curve(desk() ? 80 : 46)}</div>` : '<span class="sub">连接后显示实时速度</span>'}</div></div>
+    <div class="grid3">${[0, 1, 2].map(i => `<div class="card three" style="display:block">${use(i)}</div>`).join('')}</div>
+    <div class="label" style="margin-top:20px"><span>常用代理组</span><button data-page="proxies">全部</button></div>
+    <div class="grid3">${groups.map(g => `<button class="card" data-page="proxies"><b>${g[0]}</b><div class="row sub"><span>${g[1]}</span>${ms(g[2])}</div></button>`).join('')}</div>`,
+  c: () => `<div class="solo"><button class="orb" data-live>${on() ? '断开' : '连接'}</button><div>${on() ? '<div class="big">已连接</div><div class="sub num">1 小时 12 分</div>' : '<div class="big">未连接</div>'}</div>${on() ? speed() : ''}${node()}${mode()}${switches()}</div>`,
+}
+const proxies = () => `${desk() ? '' : '<div class="find">搜索节点</div>'}<div class="chips">${['节点选择', '流媒体', 'OpenAI', '国内网站', '漏网之鱼'].map((x, i) => `<button class="${i ? '' : 'on'}">${x}</button>`).join('')}</div>
+  <div class="card"><div class="row"><span class="big">节点选择</span><span class="row"><span class="act">${desk() ? "<button>测速</button>" : ""}<button aria-label="更多">···</button></span><span class="sub">${cur()[0]}</span></span></div>
+  <div class="nodes">${names.map((n, i) => `<button data-node="${i}" class="${i === local.node ? 'on' : ''}"><span>${n[0]}<small>${n[1]}</small></span>${ms(n[2])}</button>`).join('')}</div></div>
+  ${groups.slice(2, 4).map(g => `<div class="card fold"><button class="go"><span class="big">${g[0]}</span><span class="sub">${g[1]}</span></button></div>`).join('')}`
+const ios = () => `<div class="ios">
+  <figure><div class="w" style="width:164px"><div><div class="state">${on() ? '已连接' : '未连接'}</div><div class="sub" style="margin-top:4px">${cur()[0]}</div></div>${cta()}</div><figcaption>小号</figcaption></figure>
+  <figure><div class="w" style="width:344px"><div class="row"><div><div class="state">${on() ? '已连接' : '未连接'}</div><div class="sub" style="margin-top:4px">${cur()[0]} · 星河云</div></div><div style="width:92px">${cta()}</div></div><div class="row"><div><span class="sub">今日用量</span><br><b class="num">260 MB</b></div><div><span class="sub">订阅余量</span><br><b class="num">114 GB</b></div></div></div><figcaption>中号</figcaption></figure>
+  <figure><button class="cc" data-live><i></i><span>Billow<br><small>${on() ? '已连接' : '未连接'}</small></span></button><figcaption>控制中心</figcaption></figure>
+  <figure style="grid-column:1/-1"><div class="lock"><div class="c">${on() ? '已连接' : '关闭'}</div><div><b>Billow ${on() ? '已连接' : '未连接'}</b><br>${cur()[0]}</div></div><figcaption>锁屏</figcaption></figure></div>`
+
+function frame(title, right, body) {
+  const nav = desk() ? ['首页', '代理', '配置', '规则', '活动', '', '诊断', '设置'] : ['首页', '代理', '配置', '设置']
+  const items = nav.map(x => x ? `<button class="${x === title ? 'on' : ''}" ${x === '首页' ? 'data-page="home"' : x === '代理' ? 'data-page="proxies"' : ''}>${x}</button>` : '<i></i>').join('')
+  const main = `<main><div class="head"><h1>${title}</h1>${right}</div>${body}</main>`
+  return desk() ? `<div class="win desk"><aside><b>Billow</b>${items}</aside>${main}</div>` : `<div class="win phone">${main}<div class="tabs">${items}</div></div>`
+}
+function render() {
+  bar.innerHTML = Object.entries(opts).filter(([k]) => !(k === 'plan' && s.page !== 'home') && !(k === 'size' && s.page === 'ios')).map(([k, [t, vs]]) => `<div class="pick"><span>${t}</span>${Object.entries(vs).map(([v, l]) => `<button data-k="${k}" data-v="${v}" aria-pressed="${s[k] === v}">${l}</button>`).join('')}</div>`).join('')
+  note.textContent = s.page === 'home' ? notes[s.plan] : notes[s.page]
+  stage.className = `stage ${s.theme} ${on() ? 'live' : ''}`
+  const profile = '<button class="sub">星河云 ⌄</button>'
+  const tools = desk() ? `<div class="row"><div class="find">搜索节点</div>${mode()}<button class="link">测速</button><button aria-label="更多">···</button></div>` : '<div class="row"><button class="link">测速</button><button aria-label="更多">···</button></div>'
+  stage.innerHTML = s.page === 'ios' ? ios() : s.page === 'proxies' ? frame('代理', tools, proxies()) : frame('首页', profile, home[s.plan]())
+}
+document.addEventListener('click', e => {
+  const d = e.target.closest('button')?.dataset
+  if (!d) return
+  if (d.k) s[d.k] = d.v
+  else if ('live' in d) s.live = on() ? 'off' : 'on'
+  else if (d.mode) local.mode = +d.mode
+  else if (d.sw) local[d.sw] = !local[d.sw]
+  else if (d.node) local.node = +d.node
+  else if (d.page) s.page = d.page
+  else return
+  render()
+})
+render()
+</script>
+</body>
+</html>
