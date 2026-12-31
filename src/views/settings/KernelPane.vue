@@ -509,7 +509,7 @@ function resetOverrides() {
     <div v-if="showExternalController" class="sgroup-part" data-testid="external-controller-section">
       <SettingsRow
         :title="tr('外置控制接口')"
-        :description="extCtrl.enabled ? tr('变更监听地址或端口需重启内核') : tr('供 Zashboard、MetaCubeXD 等面板连接')"
+        :description="extCtrl.enabled ? tr('变更监听地址或端口需重启内核') : undefined"
         setting="external-controller"
         data-testid="external-controller-row"
       >
@@ -634,7 +634,6 @@ function resetOverrides() {
     </div>
     <SettingsRow
       :title="tr('全部跟随配置')"
-      :description="overrideCount ? undefined : tr('当前没有覆盖项')"
       setting="kernel-reset"
     >
       <button type="button" class="btn ghost sm" :disabled="!overrideCount" data-testid="reset-overrides" @click="confirmReset = true">

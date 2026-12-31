@@ -426,7 +426,6 @@ onMounted(() => {
   <div class="sgroup-part" data-testid="wifi-scene-section">
     <SettingsRow
       :title="supportsFullRules ? tr('网络场景自动化') : tr('Wi-Fi 场景自动化')"
-      :description="!wifi.enabled && !isIosOnDemand ? tr('按所在网络自动切换配置、模式或节点') : undefined"
       :badge="savedBadge"
       setting="wifi-scene"
       data-testid="wifi-scene-row"
@@ -896,12 +895,10 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 8px 10px;
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
+  padding: 8px 0;
 }
-.scene-rule-row.active {
-  background: var(--accent-soft);
+.scene-rule-row + .scene-rule-row {
+  border-top: 1px solid var(--separator);
 }
 .scene-rule-row.disabled {
   opacity: 0.6;

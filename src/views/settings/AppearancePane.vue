@@ -7,7 +7,7 @@ import SettingsSection from '../../components/settings/SettingsSection.vue'
 import { tr } from '../../lib/i18n'
 import { PALETTE_LIST } from '../../lib/palettes'
 import { useStore } from '../../lib/store'
-import { density, densityPreference, setDensityPreference, type DensityPreference } from '../../lib/ui/density'
+import { densityPreference, setDensityPreference, type DensityPreference } from '../../lib/ui/density'
 import type { ThemePreference } from '../../lib/types'
 
 /** 外观: theme, interface density (desktop) and the accent palette. */
@@ -27,11 +27,6 @@ const DENSITIES = computed<{ id: DensityPreference; label: string }[]>(() => [
   { id: 'standard', label: tr('标准') },
   { id: 'comfortable', label: tr('宽松') },
 ])
-const densityDescription = computed(() =>
-  densityPreference.value === 'auto'
-    ? tr('当前为{0}', { 0: DENSITIES.value.find((item) => item.id === density.value)!.label })
-    : undefined,
-)
 const PALETTE_OPTIONS = computed(() =>
   PALETTE_LIST.map((meta) => ({
     id: meta.id,
@@ -78,7 +73,7 @@ function movePalette(event: KeyboardEvent, index: number) {
     <SettingsRow :title="tr('主题')" setting="theme" :stacked="compact">
       <Segmented :model-value="store.theme.value" :options="THEMES" size="sm" :label="tr('主题')" @update:model-value="store.setTheme" />
     </SettingsRow>
-    <SettingsRow v-if="showDensity" :title="tr('界面密度')" :description="densityDescription" setting="density" data-testid="density-setting">
+    <SettingsRow v-if="showDensity" :title="tr('界面密度')" setting="density" data-testid="density-setting">
       <Segmented
         :model-value="densityPreference"
         :options="DENSITIES"

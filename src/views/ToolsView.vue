@@ -19,6 +19,8 @@ interface Tool {
   id: Exclude<DiagnosticsTab, 'troubleshooting'>
   icon: string
   title: string
+  /** Does nothing without a connection, unless there is a last result to look at. */
+  online?: boolean
   /** What it is for; read out while there is no result. */
   hint: string
   open: () => void
@@ -33,19 +35,19 @@ const tools = computed<Tool[]>(() => {
       open: () => store.openDnsQuery(),
     },
     {
-      id: 'exit-ip', icon: 'globe', title: tr('出口 IP'), hint: tr('当前出口与归属地'),
+      id: 'exit-ip', icon: 'globe', online: true, title: tr('出口 IP'), hint: tr('当前出口与归属地'),
       open: () => store.openExitIpSheet(), resultId: 'exit-ip', recent: exitIp.value,
     },
     {
-      id: 'service-check', icon: 'check-circle', title: tr('服务可用性检测'), hint: tr('ChatGPT、Netflix 等能否使用'),
+      id: 'service-check', icon: 'check-circle', online: true, title: tr('服务可用性检测'), hint: tr('ChatGPT、Netflix 等能否使用'),
       open: () => store.openNetworkCheck('services'), resultId: 'service', recent: services.value,
     },
     {
-      id: 'leak-test', icon: 'shield-check', title: tr('泄漏检测'), hint: tr('检查 DNS、IPv6 与 WebRTC'),
+      id: 'leak-test', icon: 'shield-check', online: true, title: tr('泄漏检测'), hint: tr('检查 DNS、IPv6 与 WebRTC'),
       open: () => store.openNetworkCheck('leak'), resultId: 'leak', recent: leak.value,
     },
     {
-      id: 'bandwidth-test', icon: 'zap', title: tr('带宽测速'), hint: tr('下载与上传速度'),
+      id: 'bandwidth-test', icon: 'zap', online: true, title: tr('带宽测速'), hint: tr('下载与上传速度'),
       open: () => store.openBandwidthTest(), resultId: 'bandwidth', recent: bandwidth.value,
     },
   ]
@@ -77,6 +79,7 @@ watch(
       nav
       :title="tool.title"
       :icon="tool.icon"
+      :disabled="!connected && tool.online && !tool.recent"
       :data-tool="tool.id"
       :data-testid="'tool-' + tool.id"
       @click="launch(tool)"
@@ -97,9 +100,6 @@ watch(
         <ToolResult v-else-if="!props.compact" :recent="tool.recent" :data-testid="`tool-${tool.resultId}-recent`" />
       </template>
     </ListRow>
-    <template v-if="!connected" #footnote>
-      <span data-testid="tools-offline">{{ tr('当前未连接，这些工具需连接后使用，上次结果仍可查看') }}</span>
-    </template>
   </GroupedList>
 </template>
 

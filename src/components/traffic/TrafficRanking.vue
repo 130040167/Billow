@@ -39,6 +39,8 @@ const sort = defineModel<TrafficSort>('sort', { default: 'total' })
 const WINDOW_FROM = 60
 
 const root = ref<HTMLElement | null>(null)
+const searchInput = ref<HTMLInputElement | null>(null)
+const searchButton = ref<HTMLButtonElement | null>(null)
 const body = ref<HTMLTableSectionElement | null>(null)
 const expanded = ref(false)
 
@@ -118,18 +120,47 @@ function focusRow(key: string): boolean {
   return Boolean(button)
 }
 
-function clearSearch() {
-  query.value = ''
-  void nextTick(() => root.value?.querySelector<HTMLElement>('input')?.focus())
+// ── Search: a button until it is needed, and in sight for as long as it filters the list ──
+const searchOpen = ref(Boolean(query.value))
+const searching = computed(() => searchOpen.value || Boolean(query.value))
+
+async function openSearch() {
+  searchOpen.value = true
+  await nextTick()
+  searchInput.value?.focus()
 }
 
-/** Escape first empties the search; only an empty one leaves the page. */
-function onSearchEscape(event: KeyboardEvent) {
-  if (!query.value || event.isComposing) return
+function clearSearch() {
+  query.value = ''
+  void openSearch()
+}
+
+/** Escape first empties the search, then folds it; the next one leaves the page. */
+async function onSearchEscape(event: KeyboardEvent) {
+  if (event.isComposing) return
   event.preventDefault()
   event.stopPropagation()
-  query.value = ''
+  if (query.value) {
+    searchOpen.value = true
+    query.value = ''
+    return
+  }
+  searchOpen.value = false
+  await nextTick()
+  searchButton.value?.focus({ preventScroll: true })
 }
+
+/** An empty search folds once the click or Tab that left it is done, so nothing moves from under the pointer. */
+function foldIdleSearch() {
+  setTimeout(() => {
+    if (!query.value && document.activeElement !== searchInput.value) searchOpen.value = false
+  })
+}
+watch(searchOpen, (open, _, onCleanup) => {
+  if (!open) return
+  document.addEventListener('click', foldIdleSearch)
+  onCleanup(() => document.removeEventListener('click', foldIdleSearch))
+})
 
 async function toggleAll() {
   expanded.value = !expanded.value
@@ -147,9 +178,23 @@ defineExpose({ focusRow })
 <template>
   <div ref="root" class="ranking">
     <div v-if="controls" class="ranking-controls">
-      <label class="search ranking-search">
+      <button
+        v-if="!searching"
+        ref="searchButton"
+        type="button"
+        class="icon-btn ranking-search-toggle"
+        :aria-label="tr('搜索名称')"
+        :title="tr('搜索名称')"
+        aria-expanded="false"
+        data-testid="traffic-search-toggle"
+        @click="openSearch"
+      >
+        <Icon name="search" :size="16" />
+      </button>
+      <label v-else class="search ranking-search">
         <Icon name="search" :size="15" />
         <input
+          ref="searchInput"
           v-model="query"
           type="search"
           :placeholder="tr('搜索名称')"
@@ -159,6 +204,7 @@ defineExpose({ focusRow })
           data-traffic-search
           data-testid="traffic-search"
           @keydown.escape="onSearchEscape"
+          @keydown.tab="foldIdleSearch"
         />
         <span v-if="tokens.length" class="ranking-count muted small" role="status" data-testid="traffic-match-count">{{ tr('匹配 {0} 项', { 0: matched.length }) }}</span>
         <button v-if="query" type="button" class="icon-btn sm" :aria-label="tr('清除搜索')" data-testid="traffic-search-clear" @click="clearSearch">
@@ -185,7 +231,8 @@ defineExpose({ focusRow })
       </template>
     </EmptyState>
 
-    <table v-else class="traffic-table small" :class="{ single: !split }" :aria-label="label" :aria-rowcount="listed.length + 1">
+    <div v-else class="ranking-list">
+    <table class="traffic-table small" :class="{ single: !split }" :aria-label="label" :aria-rowcount="listed.length + 1">
       <thead>
         <tr>
           <th scope="col">{{ column ?? label }}</th>
@@ -236,6 +283,7 @@ defineExpose({ focusRow })
         </tr>
       </tbody>
     </table>
+    </div>
 
     <button v-if="foldable" type="button" class="btn ghost sm ranking-more" :aria-expanded="expanded" data-testid="traffic-show-all" @click="toggleAll">
       {{ expanded ? tr('只看前 {0} 项', { 0: limit }) : tr('展开全部 {0} 项', { 0: matched.length }) }}
@@ -268,6 +316,10 @@ defineExpose({ focusRow })
   margin: 0;
 }
 
+.ranking-search-toggle {
+  flex: none;
+}
+
 .ranking-count {
   flex: none;
   white-space: nowrap;
@@ -278,19 +330,28 @@ defineExpose({ focusRow })
   flex-wrap: wrap;
   justify-content: space-between;
   gap: 8px;
-  width: 100%;
-  max-width: 100%;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.ranking-search + .ranking-options {
+  flex-basis: 100%;
 }
 
 .ranking-more {
   align-self: center;
 }
 
-.traffic-table {
-  border: 0;
+.ranking-list {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--card-bg);
-  overflow: hidden;
+}
+
+.traffic-table {
+  border: 0;
 }
 
 /* Narrow first: name and total on one line, the split below. A wide page turns it into columns. */
@@ -455,9 +516,9 @@ button.traffic-label-text:focus-visible {
     max-width: 320px;
   }
 
-  .ranking-options {
+  .ranking-options,
+  .ranking-search + .ranking-options {
     flex: none;
-    width: auto;
     justify-content: flex-start;
     margin-left: auto;
     flex-wrap: nowrap;

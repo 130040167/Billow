@@ -28,7 +28,7 @@ import SelectField from '../components/SelectField.vue'
 import SubscriptionUsage from '../components/SubscriptionUsage.vue'
 import Toggle from '../components/Toggle.vue'
 import YamlEditor from '../components/YamlEditor.vue'
-import { daysLeft, formatBytes, formatDate, formatRelative, hostOf, redactSecretUrl, usagePercent } from '../lib/format'
+import { daysLeft, formatBytes, formatDate, formatRelative, hostOf, redactSecretUrl } from '../lib/format'
 import { t, tr } from '../lib/i18n'
 import { computeLineDiff } from '../lib/lineDiff'
 import { takeProfileEdit, useProfileRecovery } from '../lib/profileRecovery'
@@ -325,17 +325,6 @@ const profilesMoreLabel = computed(() => {
 const profilesMoreItems = computed<MenuItem[]>(() => {
   void moreMenuOpen.value
   const items: MenuItem[] = []
-  // Phones keep only 添加 and ··· in the header.
-  if (props.compact && subscriptions.value > 0) {
-    items.push({
-      id: 'update-all',
-      label: updateAllLabel.value,
-      icon: 'refresh',
-      disabled: Boolean(store.busy.refreshAll),
-      reason: '',
-      testId: 'update-all-profiles',
-    })
-  }
   const hasRetry = failedSubscriptionIds.value.length > 0 && !store.busy.refreshAll
   if (hasRetry) {
     items.push({
@@ -484,7 +473,6 @@ const profileRows = computed(() => filteredProfiles.value.map((profile) => {
     profile,
     status: profileStatus(profile),
     updatedLabel: profileUpdatedLabel(profile),
-    boundOverrides: boundOverrideCount(profile),
     hasHeaderQuota,
     hasInfoQuota,
   }
@@ -639,7 +627,6 @@ async function scanQrImageFile(file: File) {
 function onProfilesMoreSelect(item: MenuItem) {
   moreMenuOpen.value = false
   if (item.id === 'retry-failed') void store.refreshAll(failedSubscriptionIds.value)
-  else if (item.id === 'update-all') void store.refreshAll()
   else if (item.id === 'snapshots') openSnapshots()
 }
 
@@ -989,8 +976,11 @@ function profileInfo(profile: ProfileItem): MenuInfo[] {
   } else {
     info.push({ id: 'success', text: tr('更新于 {0}', { 0: formatRelative(profile.updated_ms ?? profile.last_success_ms) }) })
   }
-  // A low quota takes the place of a distant expiry on the card.
-  if (profile.expire && (usagePercent(profile.used, profile.total) ?? 0) >= 85) info.push({ id: 'expiry', text: tr('{0} 到期', { 0: formatDate(profile.expire) }) })
+  // Rows only name an expiry that is near, and a low quota takes its place on the card.
+  const quota = profile.current ? activeInfoQuotaView.value : null
+  if (profile.expire) info.push({ id: 'expiry', text: tr('{0} 到期', { 0: formatDate(profile.expire) }) })
+  else if (quota?.expiry) info.push({ id: 'expiry', text: tr('{0} 到期', { 0: quota.expiry.date }) })
+  if (quota?.resetText) info.push({ id: 'reset', text: quota.resetText })
   if (profile.proxy_count) info.push({ id: 'nodes', text: tr('节点数：{0}', { 0: profile.proxy_count }) })
   if (profile.kind === 'subscription') info.push({ id: 'interval', text: tr('自动更新：{0}', { 0: intervalText(profile.interval_hours) }) })
   if (profile.override_text.trim()) info.push({ id: 'override', text: tr('已设置本配置覆写') })
@@ -2075,6 +2065,12 @@ const updateAllLabel = computed(() => {
   if (store.busy.refreshAll) return tr('正在更新 {0}/{1}', { 0: Math.min(progress.done + 1, Math.max(progress.total, 1)), 1: progress.total })
   return tr('全部更新')
 })
+/** A phone header has room for the figures only; the banner below says the rest. */
+const updateAllText = computed(() => {
+  if (!props.compact || !store.busy.refreshAll) return updateAllLabel.value
+  const { done, total } = store.refreshProgress.value
+  return `${done}/${total}`
+})
 
 const failedSubscriptionIds = computed(() =>
   snap.value.profiles
@@ -2182,16 +2178,17 @@ watch(
         <div :ref="(el) => { header.actions.value = el as HTMLElement | null }" class="tab-actions" />
         <template v-if="activeTab === 'subscriptions'">
           <button
-            v-if="subscriptions > 0 && !compact"
+            v-if="subscriptions > 0"
             type="button"
             class="btn ghost sm"
             :disabled="Boolean(store.busy.refreshAll)"
             :aria-busy="Boolean(store.busy.refreshAll) || undefined"
+            :aria-label="updateAllLabel"
             data-testid="update-all-profiles"
             @click="store.refreshAll()"
           >
             <span v-if="store.busy.refreshAll" class="spinner xs" aria-hidden="true" />
-            {{ updateAllLabel }}
+            {{ updateAllText }}
           </button>
           <div class="menu-anchor" @keydown.esc.stop.prevent="moreMenuOpen = false">
             <button
@@ -2430,7 +2427,7 @@ watch(
     <template v-else>
     <GroupedList v-for="group in profileGroups" :key="group.id" :title="group.title" :data-testid="`profiles-${group.id}`">
       <article
-        v-for="{ profile, status, updatedLabel, boundOverrides, hasHeaderQuota, hasInfoQuota } in group.rows"
+        v-for="{ profile, status, updatedLabel, hasHeaderQuota, hasInfoQuota } in group.rows"
         :key="profile.id"
         class="profile"
         :class="[
@@ -2508,17 +2505,7 @@ watch(
             </div>
           </header>
           <p class="profile-meta">
-            <span class="ellipsis">{{ profileSubtitle(profile) }}</span>
-            <span v-if="profile.proxy_count" data-testid="profile-node-count">{{ tr('{0} 个节点', { 0: profile.proxy_count }) }}</span>
             <span data-testid="profile-updated">{{ updatedLabel }}</span>
-            <button
-              v-if="boundOverrides > 0"
-              type="button"
-              class="link-btn profile-override-link"
-              data-testid="profile-override-count"
-              :title="tr('管理覆写')"
-              @click.stop="openOverrideLibrary(profile.id)"
-            >{{ boundOverrides === 1 ? tr('1 项覆写') : tr('{0} 项覆写', { 0: boundOverrides }) }}</button>
           </p>
           <SubscriptionUsage v-if="hasHeaderQuota" :profile="profile" quota-notice />
           <div
@@ -2570,24 +2557,19 @@ watch(
           </div>
         </template>
         <ListRow v-else :title="profile.name" clickable :disabled="store.busy[`enable:${profile.id}`]">
-          <template #subtitle>
-            <SubscriptionUsage v-if="compact && hasHeaderQuota" :profile="profile" quota-notice plain />
-            <span class="profile-row-meta">
-              <span
-                v-if="status"
-                :data-status="status.id"
-                :data-update-state="status.id"
-                aria-live="polite"
-                data-testid="profile-status"
-              >{{ status.label }}</span>
-              <template v-else>
-                <template v-if="!compact || !hasHeaderQuota">{{ profileSubtitle(profile) }} · </template>
-                <span data-testid="profile-updated">{{ updatedLabel }}</span>
-              </template>
-            </span>
+          <template v-if="compact && hasHeaderQuota" #subtitle>
+            <SubscriptionUsage :profile="profile" quota-notice near-expiry plain />
           </template>
-          <template v-if="!compact && hasHeaderQuota" #value>
-            <SubscriptionUsage :profile="profile" quota-notice plain />
+          <template v-if="status || (!compact && hasHeaderQuota)" #value>
+            <span
+              v-if="status"
+              class="profile-status"
+              :data-status="status.id"
+              :data-update-state="status.id"
+              aria-live="polite"
+              data-testid="profile-status"
+            >{{ status.label }}</span>
+            <SubscriptionUsage v-if="!compact && hasHeaderQuota" :profile="profile" quota-notice near-expiry plain />
           </template>
           <template v-if="!compact" #reveal>
             <span class="profile-switch-hint" data-testid="profile-switch-hint" aria-hidden="true">{{ tr('启用') }}</span>

@@ -320,7 +320,7 @@ const uwpOpen = ref(false)
     >
       <SettingsRow
         :title="tr('系统代理守卫')"
-        :description="proxy.guard ? tr('只守护 Billow 开启的系统代理，手动关闭或断开后停止') : tr('被其他程序改动时自动恢复')"
+        :description="proxy.guard ? tr('只守护 Billow 开启的系统代理，手动关闭或断开后停止') : undefined"
         setting="proxy-guard"
         data-testid="proxy-guard-setting"
       >
@@ -356,7 +356,7 @@ const uwpOpen = ref(false)
           <button
             v-if="hostDirty || hostError"
             type="button"
-            class="btn primary sm"
+            class="btn sm"
             :disabled="busy"
             data-testid="save-proxy-host"
             @mousedown.prevent

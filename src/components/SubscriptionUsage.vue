@@ -8,6 +8,8 @@ const props = defineProps<{
   profile: Pick<ProfileItem, 'used' | 'total' | 'expire'>
   /** Spell out a quota of 85% and above in place of a distant expiry; pages with their own notice leave it off. */
   quotaNotice?: boolean
+  /** Name the expiry only once it is a week away or less. */
+  nearExpiry?: boolean
   /** Text only, for a row of a list. */
   plain?: boolean
 }>()
@@ -77,7 +79,7 @@ const danger = computed(() => expiry.value?.state === 'expired' || (percent.valu
         data-testid="profile-quota-low"
       >{{ notice }}</span>
       <span
-        v-if="expiry && !(notice && expiry.state === 'valid')"
+        v-if="expiry && !((notice || nearExpiry) && expiry.state === 'valid')"
         :class="{ 'text-error': expiry.state === 'expired', 'text-warn': expiry.state === 'expiring' }"
         :data-status="expiry.state"
         :title="expiry.date"

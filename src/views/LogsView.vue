@@ -2,14 +2,13 @@
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Ref } from 'vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
-import FilterToggle from '../components/FilterToggle.vue'
 import HighlightText from '../components/HighlightText.vue'
 import Icon from '../components/Icon.vue'
 import Menu, { type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import PageToolbar from '../components/PageToolbar.vue'
 import { formatClock } from '../lib/format'
-import { locale, tr } from '../lib/i18n'
+import { tr } from '../lib/i18n'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useTabMemory } from '../lib/navigation'
 import { useStore } from '../lib/store'
@@ -33,14 +32,16 @@ interface ExtractedLogTarget {
   port: number | null
 }
 
-const FILTERS: { id: Filter; label: string; shortLabel: string }[] = [
-  { id: 'all', get label() { return tr('全部') }, get shortLabel() { return tr('全部') } },
-  { id: 'issues', get label() { return tr('警告与错误') }, get shortLabel() { return 'WRN+ERR' } },
-  { id: 'debug', get label() { return tr('调试') }, get shortLabel() { return 'DBG' } },
-  { id: 'info', get label() { return tr('信息') }, get shortLabel() { return 'INF' } },
-  { id: 'warning', get label() { return tr('警告') }, get shortLabel() { return 'WRN' } },
-  { id: 'error', get label() { return tr('错误') }, get shortLabel() { return 'ERR' } },
+const FILTERS: { id: Filter; label: string }[] = [
+  { id: 'all', get label() { return tr('全部') } },
+  { id: 'issues', get label() { return tr('警告与错误') } },
+  { id: 'debug', get label() { return tr('调试') } },
+  { id: 'info', get label() { return tr('信息') } },
+  { id: 'warning', get label() { return tr('警告') } },
+  { id: 'error', get label() { return tr('错误') } },
 ]
+/** Always on the page; a single level is in the menu beside them. */
+const isPreset = (id: Filter) => id === 'all' || id === 'issues'
 const ALL_LOG_LEVELS: readonly LogLevel[] = ['debug', 'info', 'warning', 'error']
 /** Names in the log itself, which the search also finds. */
 const LABEL: Record<LogLevel, string> = { debug: 'DBG', info: 'INF', warning: 'WRN', error: 'ERR' }
@@ -176,11 +177,26 @@ const isIssuesPreset = computed(
 const isSingleLevel = (level: LogLevel) =>
   selectedLevels.value.length === 1 && selectedLevels.value[0] === level
 
-/** Phones fold the levels behind one button, as the rules page does. */
-const filtersOpen = ref(false)
-const activeLevels = computed(() => filterOptions.value.filter(({ id }) =>
-  // The combined filter lights up both of its levels; name it once.
-  isIssuesPreset.value ? id === 'issues' : id !== 'all' && isFilterOptionActive(id)))
+const levelMenuOpen = ref(false)
+const levelMenuAnchor = ref<HTMLElement | null>(null)
+const levelItems = computed<MenuItem[]>(() => FILTERS.filter(({ id }) => !isPreset(id)).map(({ id, label }) => ({
+  id,
+  label,
+  badge: countOfFilter(id) || undefined,
+  // The combined filter is shown beside the menu, not as two levels chosen here.
+  checked: !isIssuesPreset.value && isFilterOptionActive(id),
+  testId: `log-level-${id}`,
+})))
+const chosenLevels = computed(() => (isIssuesPreset.value ? [] : selectedLevels.value.map(levelName)))
+const levelMenuLabel = computed(() => [tr('按级别筛选'), ...chosenLevels.value].join(' · '))
+
+/** From 警告与错误, choosing one level narrows to it instead of taking it away. */
+function onLevelSelect(item: MenuItem) {
+  levelMenuOpen.value = false
+  const level = item.id as LogLevel
+  if (isIssuesPreset.value) selectedLevels.value = [level]
+  else onFilterOptionClick(level)
+}
 
 function isFilterOptionActive(id: Filter): boolean {
   if (id === 'all') return isAllLevels.value
@@ -355,12 +371,11 @@ function countOfFilter(id: Filter): number {
 
 // Only the actionable warning/error total needs to compete with the messages.
 const filterOptions = computed(() =>
-  FILTERS.map((option) => {
+  FILTERS.filter(({ id }) => isPreset(id)).map((option) => {
     const count = countOfFilter(option.id)
-    const label = props.compact && locale.value === 'en' ? option.shortLabel : option.label
     return {
       id: option.id,
-      label: option.id === 'issues' && count ? `${label} ${count}` : label,
+      label: option.id === 'issues' && count ? `${option.label} ${count}` : option.label,
       accessibleLabel: `${option.label} ${count}`,
     }
   }),
@@ -807,38 +822,51 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
             <span>{{ paused ? tr('继续') : tr('暂停') }}</span>
           </button>
         </template>
-        <template v-if="compact && (!idleEmpty || isFiltered)" #actions>
-          <FilterToggle
-            v-model:open="filtersOpen"
-            controls="log-level-filter"
-            :active="activeLevels.map((option) => option.label)"
-            :issue="counts.warning + counts.error ? tr('警告与错误') : undefined"
-            data-testid="toggle-log-filters"
-          />
-        </template>
       </PageToolbar>
     </Teleport>
-    <div
-      v-if="(!idleEmpty || isFiltered) && (!compact || filtersOpen)"
-      id="log-level-filter"
-      class="segmented sm log-level-filter"
-      :class="{ 'has-warnings': counts.warning, 'has-errors': counts.error }"
-      role="group"
-      :aria-label="tr('日志级别')"
-    >
-      <button
-        v-for="option in filterOptions"
-        :key="option.id"
-        type="button"
-        class="segment"
-        :class="{ active: isFilterOptionActive(option.id) }"
-        :data-value="option.id"
-        :aria-pressed="isFilterOptionActive(option.id)"
-        :aria-label="option.accessibleLabel"
-        @click="onFilterOptionClick(option.id)"
+    <div v-if="!idleEmpty || isFiltered" class="log-levels" role="group" :aria-label="tr('日志级别')">
+      <div
+        class="segmented sm log-level-filter"
+        :class="{ 'has-warnings': counts.warning, 'has-errors': counts.error }"
       >
-        {{ option.label }}
-      </button>
+        <button
+          v-for="option in filterOptions"
+          :key="option.id"
+          type="button"
+          class="segment"
+          :class="{ active: isFilterOptionActive(option.id) }"
+          :data-value="option.id"
+          :aria-pressed="isFilterOptionActive(option.id)"
+          :aria-label="option.accessibleLabel"
+          @click="onFilterOptionClick(option.id)"
+        >
+          {{ option.label }}
+        </button>
+      </div>
+      <div ref="levelMenuAnchor" class="menu-anchor" @keydown.esc.stop.prevent="levelMenuOpen = false">
+        <button
+          type="button"
+          class="btn ghost sm log-level-menu"
+          :class="{ active: chosenLevels.length }"
+          aria-haspopup="menu"
+          :aria-expanded="levelMenuOpen"
+          :aria-label="levelMenuLabel"
+          :title="levelMenuLabel"
+          data-testid="toggle-log-filters"
+          @click="levelMenuOpen = !levelMenuOpen"
+        >
+          {{ chosenLevels.length ? chosenLevels.join(tr('、')) : tr('按级别筛选') }}<Icon name="chevron-down" :size="13" />
+        </button>
+        <Menu
+          :open="levelMenuOpen"
+          :items="levelItems"
+          :label="tr('按级别筛选')"
+          align="start"
+          :anchor="levelMenuAnchor"
+          @select="onLevelSelect"
+          @close="levelMenuOpen = false"
+        />
+      </div>
     </div>
     <span class="sr-only" data-testid="log-count">{{ tr('{0} 条', { 0: source.length }) }}</span>
     <p v-if="paused" class="small log-status" role="status" data-testid="log-paused">
@@ -1155,10 +1183,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
 .log-detail-message {
   max-height: 44vh;
   margin: 0;
-  padding: 14px 16px;
   overflow-y: auto;
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
   font-size: var(--text-md);
   line-height: var(--leading-relaxed);
   overflow-wrap: anywhere;

@@ -1040,9 +1040,10 @@ describe('SettingsView & panes (T7)', () => {
     try {
       mobileStore.start()
       await flushPromises()
-      // Disconnected: the exit-ip tool opens the in-place sheet (which explains it needs a connection) and does not query.
+      // Disconnected: the row is greyed out; a link still opens the in-place sheet, which does not query.
       const pageBefore = mobileStore.page.value
-      await mobileTools.get('[data-testid="tool-exit-ip"] button').trigger('click')
+      expect(mobileTools.get('[data-testid="tool-exit-ip"] button').attributes('disabled')).toBeDefined()
+      mobileStore.openExitIpSheet()
       await flushPromises()
       expect(exitIpSpy).not.toHaveBeenCalled()
       expect(mobileStore.exitIpSheetOpen.value).toBe(true)
@@ -1492,20 +1493,22 @@ describe('SettingsView & panes (T7)', () => {
         store.go('settings')
       }
 
-      // Diagnostics lists on-demand checks only and says once that they need a connection.
+      // Diagnostics lists on-demand checks only; offline, those that need a connection are greyed out.
       const tools = mount(DiagnosticsView, { attachTo: document.body, props: { compact: true }, global: { provide: { [STORE]: store } } })
       const grid = tools.get('[data-testid="tool-grid"]')
       expect(grid.findAll('[data-tool]').map((row) => row.attributes('data-tool'))).toEqual([
         'dns-query', 'exit-ip', 'service-check', 'leak-test', 'bandwidth-test',
       ])
       expect(grid.find('[data-tool="apps"]').exists()).toBe(false)
-      expect(grid.findAll('[data-testid="tools-offline"]')).toHaveLength(1)
-      expect(grid.text()).not.toContain('连接后可用')
-      expect(grid.text().match(/连接后/g)).toHaveLength(1)
+      expect(grid.text()).not.toContain('连接后')
+      expect(grid.findAll('button:disabled')).toHaveLength(4)
 
       await grid.get('[data-tool="dns-query"] button').trigger('click')
       expect(store.dnsQueryOpen.value).toBe(true)
       store.dnsQueryOpen.value = false
+      store.snapshot.value = { ...store.snapshot.value, connected: true, kernel_running: true }
+      await flushPromises()
+      expect(grid.findAll('button:disabled')).toHaveLength(0)
       await grid.get('[data-tool="service-check"] button').trigger('click')
       expect(store.networkCheck.value?.tab).toBe('services')
       store.networkCheck.value = null

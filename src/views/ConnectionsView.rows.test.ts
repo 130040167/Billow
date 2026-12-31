@@ -202,6 +202,60 @@ describe('Connection summaries and folded paths', () => {
     expect(store.rulesActionRequest.value).toMatchObject({ prefill: { rule_type: 'DOMAIN-SUFFIX', value: 'api.example.com', policy: 'DIRECT' } })
   })
 
+  describe('a connection that matched a custom rule (R10)', () => {
+    const saved = {
+      id: 'vr7', enabled: true, scope: { kind: 'global' as const }, rule_type: 'DOMAIN-SUFFIX' as const,
+      value: 'example.com', policy: '节点选择', no_resolve: false, note: '', position: 'prepend' as const,
+    }
+    const open = async (rules = [saved]) => {
+      const mounted = await mountRows([
+        { ...makeConn('a', 'api.example.com'), rule: 'DomainSuffix', rule_payload: 'example.com' },
+        makeConn('b', 'other.test'),
+      ])
+      const { wrapper, store } = mounted
+      store.snapshot.value = { ...store.snapshot.value, visual_rules: { next_id: 8, rules } }
+      const match = vi.spyOn(store.backend, 'matchCustomRule').mockImplementation(async (hit) => (hit.rule_payload === 'example.com' ? 'vr7' : null))
+      await wrapper.get('[data-connection-id="a"]').trigger('click')
+      await flushPromises()
+      return { ...mounted, match }
+    }
+    const main = () => document.querySelector<HTMLElement>('[data-testid="connection-inspector"] .btn.primary, .modal .btn.primary, .detail-panel .btn.primary')!
+
+    it('edits that rule with the main button, while other connections still start a new one', async () => {
+      const { wrapper, store, match } = await open()
+      expect(match).toHaveBeenCalledWith({ rule: 'DomainSuffix', rule_payload: 'example.com', policy: '节点选择' })
+      expect(main().textContent).toBe('编辑规则')
+      // Another rule for the same site is still one menu away.
+      document.querySelector<HTMLElement>('[data-testid="conn-detail-actions"]')!.click()
+      await flushPromises()
+      expect(document.querySelector('[data-testid="context-menu"] [data-menu-item="new-rule"]')).not.toBeNull()
+      document.querySelector<HTMLElement>('[data-testid="conn-detail-actions"]')!.click()
+
+      await wrapper.get('[data-connection-id="b"]').trigger('click')
+      await flushPromises()
+      expect(main().textContent).toBe('新建规则')
+      await wrapper.get('[data-connection-id="a"]').trigger('click')
+      await flushPromises()
+      main().click()
+      await flushPromises()
+      expect(store.isAt('rules')).toBe(false)
+      expect(store.tabs.rules).toBe('custom')
+      expect(store.rulesActionRequest.value).toMatchObject({ tab: 'custom', editRuleId: 'vr7' })
+    })
+
+    it.each([
+      ['deleted', []],
+      ['changed', [{ ...saved, value: 'example.org' }]],
+    ])('starts a new rule and says why when it was %s meanwhile', async (_case, rules) => {
+      const { store } = await open()
+      store.snapshot.value = { ...store.snapshot.value, visual_rules: { next_id: 8, rules } }
+      main().click()
+      await flushPromises()
+      expect(store.rulesActionRequest.value).toMatchObject({ editRuleId: null, prefill: { value: 'api.example.com' } })
+      expect(store.toasts.value.map((toast) => toast.text)).toContain('原来的自定义规则已被删除或修改，请新建规则')
+    })
+  })
+
   it('looks up the logs of a connection by its domain', async () => {
     const { wrapper, store } = await mountRows([makeConn('a', 'api.example.com')])
     await wrapper.get('[data-connection-id="a"]').trigger('click')
@@ -343,7 +397,25 @@ describe('ConnectionsView quick-add rules, >500 search & export (R1)', () => {
     await pickQuickRule('quick-rule-reject')
     await flushPromises()
     expect(store.visualRules.value.rules.length).toBe(countAfterFirst)
-    expect(store.toasts.value.some((t) => t.text.includes('规则已存在，未重复添加'))).toBe(true)
+    const repeated = store.toasts.value.find((t) => t.text.includes('规则已存在，未重复添加'))!
+    expect(repeated.action?.label).toBe('编辑已有规则')
+    // A rule for every profile covers the one that would be added for this profile only.
+    const added = store.visualRules.value.rules.find((r) => r.value === 'openai.com')!
+    expect(added.scope.kind).toBe('profile')
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      visual_rules: { ...store.visualRules.value, rules: store.visualRules.value.rules.map((r) => (r.id === added.id ? { ...r, scope: { kind: 'global' } } : r)) },
+    }
+    await wrapper.get('[data-connection-id="c1"]').trigger('contextmenu')
+    await flushPromises()
+    await pickQuickRule('quick-rule-direct')
+    await flushPromises()
+    expect(store.visualRules.value.rules.length).toBe(countAfterFirst)
+    const openRules = vi.spyOn(store, 'openRulesAction').mockImplementation(() => {})
+    store.toasts.value.find((t) => t.text.includes('规则已存在'))!.action!.onClick()
+    // The store's own reference is used by the page as well.
+    expect(openRules.mock.calls[0]?.[1]).toEqual({ editRuleId: added.id })
+    openRules.mockRestore()
 
     // Desktop row right-click -> quick-add via proxy group opens picker when multiple groups exist
     await wrapper.get('[data-connection-id="c2"]').trigger('contextmenu')
@@ -634,7 +706,7 @@ describe('ConnectionsView text-only list (R5)', () => {
     expect(wrapper.get('.conn-table table').attributes('style')).toContain('--conn-table-w: 1246px')
   })
 
-  it('keeps totals and speed in ···, names a pause above the list, and keeps one menu per phone row (R5)', async () => {
+  it('shows the session totals above the list with the speed in ···, names a pause beside them, and keeps one menu per phone row (R5)', async () => {
     const backend = createDemoBackend()
     const store = createStore(backend)
     await store.start()
@@ -661,11 +733,11 @@ describe('ConnectionsView text-only list (R5)', () => {
     })
     await flushPromises()
 
-    // A plain live list has nothing above it.
-    expect(wrapper.find('[data-testid="conn-session-summary"]').exists()).toBe(false)
+    // A plain live list has only this session's totals above it.
+    expect(wrapper.get('[data-testid="conn-session-summary"]').text().replace(/\s+/g, ' ')).toBe('本次流量 ↓下载 1.00 MB↑上传 256 KB')
     await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
-    expect(document.querySelector('[data-menu-info="download"]')!.textContent).toContain('1.00 MB')
+    expect(document.querySelector('[data-menu-info="download"]')).toBeNull()
     expect(document.querySelector('[role="menu"]')!.parentElement!.textContent).toContain('2.00 KB/s')
     await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
 

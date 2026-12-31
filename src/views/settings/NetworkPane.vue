@@ -300,9 +300,9 @@ const profileKeepAlive = computed(() => {
 
 // ── Extra listeners, outbound interface and routing mark (R34), edited together.
 type PortKey = 'socks_port' | 'http_port' | 'redir_port' | 'tproxy_port'
-const PORT_FIELDS: { key: PortKey; label: () => string; hint: () => string }[] = [
-  { key: 'socks_port', label: () => tr('SOCKS 端口'), hint: () => tr('单独的 SOCKS5 入站') },
-  { key: 'http_port', label: () => tr('HTTP 端口'), hint: () => tr('单独的 HTTP 代理入站') },
+const PORT_FIELDS: { key: PortKey; label: () => string; hint?: () => string }[] = [
+  { key: 'socks_port', label: () => tr('SOCKS 端口') },
+  { key: 'http_port', label: () => tr('HTTP 端口') },
   { key: 'redir_port', label: () => tr('redir 端口'), hint: () => tr('配合防火墙重定向使用') },
   { key: 'tproxy_port', label: () => tr('tproxy 端口'), hint: () => tr('配合 iptables / nftables TProxy 使用') },
 ]
@@ -479,7 +479,7 @@ void props
         <button
           v-if="portDirty || portError"
           type="button"
-          class="btn primary sm"
+          class="btn sm"
           :disabled="busy"
           data-testid="save-port"
           @mousedown.prevent
@@ -489,7 +489,6 @@ void props
     </SettingsRow>
     <SettingsRow
       :title="tr('局域网连接')"
-      :description="tr('允许同网设备使用本机代理')"
       :badge="settings.allow_lan != null ? overridden : undefined"
       setting="allow-lan"
     >
@@ -700,7 +699,7 @@ void props
             :aria-label="field.label()"
             :data-testid="`port-${field.key}`"
           />
-          <span class="muted small field-note">{{ field.hint() }} · {{ configPort(field.key) }}</span>
+          <span class="muted small field-note">{{ field.hint ? `${field.hint()} · ` : '' }}{{ configPort(field.key) }}</span>
           <span v-if="portClashes[field.key]" class="field-error small" role="alert" :data-testid="`port-clash-${field.key}`">
             <Icon name="alert" :size="13" /><span>{{ portClashes[field.key] }}</span>
           </span>
@@ -721,7 +720,7 @@ void props
           />
         </div>
         <span class="muted small field-note">
-          {{ tr('让代理流量从指定网卡发出') }}{{ config.interface_name ? tr(' · 配置中为 {0}', { 0: config.interface_name }) : tr(' · 配置未设置') }}
+          {{ config.interface_name ? tr('配置中为 {0}', { 0: config.interface_name }) : tr('配置未设置') }}
         </span>
       </div>
       <label v-if="showRoutingMark" class="field">

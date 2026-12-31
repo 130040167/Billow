@@ -294,7 +294,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   },
   // 系统代理
   { id: 'system-proxy', tab: 'proxy', title: () => tr('启用系统代理'), keywords: 'system proxy 系统代理 浏览器 应用 系统设置 browser apps', when: desktopTakeover },
-  { id: 'proxy-guard', tab: 'proxy', title: () => tr('系统代理守卫'), description: () => tr('定期核查系统代理是否被外部修改并自动恢复'), keywords: 'system proxy guard protect restore 守卫 守护 保护 恢复', when: desktopTakeover },
+  { id: 'proxy-guard', tab: 'proxy', title: () => tr('系统代理守卫'), description: () => tr('定期核查系统代理是否被外部修改并自动恢复'), keywords: 'system proxy guard protect restore 守卫 守护 保护 恢复 其他程序 改动 other program change', when: desktopTakeover },
   { id: 'proxy-mode', tab: 'proxy', title: () => tr('代理模式'), description: () => tr('手动或 PAC'), keywords: 'pac manual mode url http https socks mixed port 混合端口 脚本 网址', when: desktopTakeover },
   {
     id: 'pac-script',
@@ -396,8 +396,8 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   },
   // 网络
   { id: 'mixed-port', tab: 'network', title: () => tr('混合代理端口'), keywords: 'mixed-port port http socks5 系统代理 端口 7890 共用 shared' },
-  { id: 'extra-ports', tab: 'network', title: () => tr('更多端口与出口'), description: () => tr('SOCKS / HTTP 端口、出口网卡与路由标记'), keywords: 'socks-port port redir tproxy interface-name routing-mark 网卡 端口', when: desktop },
-  { id: 'allow-lan', tab: 'network', title: () => tr('局域网连接'), keywords: 'allow-lan lan share 共享 局域网 允许 同一网络 其他设备 本机代理 same network devices' },
+  { id: 'extra-ports', tab: 'network', title: () => tr('更多端口与出口'), description: () => tr('SOCKS / HTTP 端口、出口网卡与路由标记'), keywords: 'socks-port port redir tproxy interface-name routing-mark 网卡 端口 单独 入站 socks5 指定网卡 代理流量 separate inbound proxy traffic', when: desktop },
+  { id: 'allow-lan', tab: 'network', title: () => tr('局域网连接'), keywords: 'allow-lan lan share 共享 局域网 允许 同一网络 同网设备 其他设备 本机代理 same network devices' },
   {
     id: 'lan-access',
     tab: 'network',
@@ -415,7 +415,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     tab: 'network',
     title: () => tr('网络场景自动化'),
     description: () => tr('按 Wi-Fi SSID、蜂窝或有线网络按顺序自动切换配置、模式、节点或断开代理'),
-    keywords: 'wifi ssid cellular wired trusted scene rule automation on-demand NEOnDemandRule 场景 自动化 规则 受信任 旁路由 软路由 按需 蜂窝 有线',
+    keywords: 'wifi ssid cellular wired trusted scene rule automation on-demand NEOnDemandRule 场景 自动化 所在网络 规则 受信任 旁路由 软路由 按需 蜂窝 有线',
   },
   { id: 'process-mode', tab: 'network', title: () => tr('进程匹配'), keywords: 'find-process-mode process 进程 识别 应用 连接页 进程规则 identify app rules', when: desktopTakeover },
   // 节点与订阅；域名嗅探在 DNS 子页
@@ -555,7 +555,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     when: debugLogEnabled,
     requires: { setting: 'log-level', hint: () => tr('请先将日志级别切换为调试（debug）') },
   },
-  { id: 'kernel-reset', tab: 'kernel', title: () => tr('全部跟随配置'), description: () => tr('将已覆盖的内核选项恢复为跟随配置'), keywords: 'reset follow 恢复 覆盖 高级与维护 内核选项 配置文件 kernel options profile' },
+  { id: 'kernel-reset', tab: 'kernel', title: () => tr('全部跟随配置'), description: () => tr('将已覆盖的内核选项恢复为跟随配置'), keywords: 'reset follow 恢复 覆盖 覆盖项 override 高级与维护 内核选项 配置文件 kernel options profile' },
   // 首页与统计
   { id: 'exit-ip', tab: 'stats', title: () => tr('自动查询出口 IP'), description: () => tr('开启后在首页显示出口 IP 卡片并自动查询，关闭时隐藏'), keywords: 'exit ip 出口 ip.sb ipinfo 连接 切换节点 备用 fallback switch' },
   {

@@ -193,7 +193,7 @@
 .settings .srow-input {
   -webkit-appearance: none;
   appearance: none;
-  border: 1px solid transparent;
+  border: 1px solid var(--border-input);
   border-radius: var(--radius-control);
   background: var(--surface-2);
   background-clip: padding-box;
@@ -462,14 +462,6 @@
   overflow-wrap: anywhere;
   user-select: text;
 }
-.lan-block {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-  padding: var(--space-3);
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
-}
 .lan-address {
   display: flex;
   flex-wrap: wrap;
@@ -580,7 +572,6 @@ button.lan-endpoint:hover,
   border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--surface);
-  box-shadow: var(--card-highlight);
   color: var(--text);
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
 }
@@ -862,9 +853,6 @@ div.tail-preview-inner {
 }
 .tail-template {
   margin: 6px 0;
-  padding: 10px 12px;
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
   font-size: var(--text-xs);
   line-height: 1.55;
   overflow-x: auto;

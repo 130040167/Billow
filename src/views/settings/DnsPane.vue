@@ -683,7 +683,7 @@ async function resetDns() {
             <button
               v-if="rangeDirty || rangeError"
               type="button"
-              class="btn primary sm"
+              class="btn sm"
               :disabled="busy"
               data-testid="save-dns-range"
               @mousedown.prevent
@@ -720,7 +720,7 @@ async function resetDns() {
             <button
               v-if="range6Dirty || range6Error"
               type="button"
-              class="btn primary sm"
+              class="btn sm"
               :disabled="busy"
               data-testid="save-dns-range6"
               @mousedown.prevent
@@ -796,7 +796,7 @@ async function resetDns() {
           <button
             v-if="listenDirty || listenError"
             type="button"
-            class="btn primary sm"
+            class="btn sm"
             :disabled="busy"
             data-testid="save-dns-listen"
             @mousedown.prevent

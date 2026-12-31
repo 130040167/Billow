@@ -169,6 +169,7 @@
   color: var(--text-2);
 }
 .rule-kind {
+  color: var(--text-3);
   font-size: var(--text-sm);
 }
 .rule-kind.filtered,
@@ -270,7 +271,7 @@ button.rule-proxy-badge:hover {
 }
 .rule-hit {
   flex: none;
-  color: var(--text-2);
+  color: var(--text-3);
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
@@ -530,9 +531,6 @@ button.rule-proxy-badge:hover {
 }
 .geo-results {
   gap: var(--space-2);
-  padding: var(--space-3);
-  background: var(--surface-2);
-  border-radius: var(--radius-control);
 }
 .geo-sheet .is-failed,
 .geo-card .is-failed {

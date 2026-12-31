@@ -3,7 +3,6 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, r
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
 import HighlightText from '../components/HighlightText.vue'
-import GroupMark from '../components/GroupMark.vue'
 import Icon from '../components/Icon.vue'
 import Menu, { type MenuInfo, type MenuItem } from '../components/Menu.vue'
 import PageHeader, { type PageTab } from '../components/PageHeader.vue'
@@ -36,6 +35,7 @@ const snap = computed(() => store.snapshot.value)
 const activeTab = computed(() => store.tabs.rules)
 const visualRulesProfileId = ref<string | null>(null)
 const visualRulePrefill = ref<VisualRulePrefill | null>(null)
+const visualRuleEdit = shallowRef<{ id: string } | null>(null)
 const warningCount = computed(() => store.visualRuleWarnings.value.length)
 const customRulesCount = computed(() => store.visualRules.value.rules.filter((rule) => rule.enabled).length)
 const tabs = computed<PageTab[]>(() => [
@@ -55,7 +55,10 @@ function switchTab(next: RulesTab, onSwitched?: () => void) {
   store.setTab('rules', next, onSwitched)
 }
 watch(activeTab, async (next) => {
-  if (next !== 'custom') visualRulePrefill.value = null
+  if (next !== 'custom') {
+    visualRulePrefill.value = null
+    visualRuleEdit.value = null
+  }
   // Back from a rule set: the filters are still here, the list comes back where it was.
   if (next !== 'running' || !restoreRuleReturn()) return
   await nextTick()
@@ -64,8 +67,9 @@ watch(activeTab, async (next) => {
   virtual.measure(scroller.value)
 })
 
-function openVisualRules(prefill: VisualRulePrefill | null = null, profileId?: string | null) {
+function openVisualRules(prefill: VisualRulePrefill | null = null, profileId?: string | null, editRuleId?: string | null) {
   visualRulePrefill.value = prefill
+  visualRuleEdit.value = editRuleId ? { id: editRuleId } : null
   visualRulesProfileId.value = profileId ?? snap.value.active_id
   switchTab('custom')
 }
@@ -403,7 +407,6 @@ async function copyRuleRow(rule: RuleRow) {
 
 /** Policies that name a proxy group can be opened; DIRECT/REJECT and plain nodes stay labels. */
 const groupNames = computed(() => new Set(store.nodeCatalog.value.map((group) => group.name)))
-const groupInfo = computed(() => new Map(store.nodeCatalog.value.map((group) => [group.name, group])))
 const isGroup = (name: string) => groupNames.value.has(name)
 
 // ── Static rule matcher panel (R2, R4) ──
@@ -794,7 +797,7 @@ function consumeRulesActionRequest(): boolean {
   if (!req) return false
   store.clearRulesAction()
   if (req.tab === 'custom') {
-    openVisualRules(req.prefill ?? null, req.profileId ?? null)
+    openVisualRules(req.prefill ?? null, req.profileId ?? null, req.editRuleId)
   } else {
     switchTab(req.tab)
   }
@@ -1218,7 +1221,7 @@ function onMore(item: MenuItem) {
           <button
             type="submit"
             class="btn sm"
-            :class="{ primary: !newRulePrefill }"
+            :class="{ primary: !newRulePrefill && snap.kernel_running }"
             :disabled="!snap.kernel_running || matchPending"
             :aria-busy="matchPending || undefined"
             data-testid="rule-match-submit"
@@ -1315,7 +1318,7 @@ function onMore(item: MenuItem) {
         </div>
 
         <p v-if="!snap.kernel_running" class="muted small rule-matcher-status" role="status" data-testid="rule-match-blocked">
-          <Icon name="info" :size="13" /> {{ tr('内核未运行，连接后可测试规则匹配') }}
+          {{ tr('内核未运行，连接后可测试规则匹配') }}
         </p>
         <p v-if="matchError" class="field-error small rule-matcher-status" role="alert" data-testid="rule-match-error">
           <Icon name="alert" :size="13" /> {{ matchError }}
@@ -1396,7 +1399,7 @@ function onMore(item: MenuItem) {
         </div>
         <div v-else class="rule-matcher-miss-block">
           <p class="muted small rule-matcher-miss" data-testid="rule-match-miss">
-            <Icon name="info" :size="13" /> {{ tr('未静态命中任何规则') }}
+            {{ tr('未静态命中任何规则') }}
           </p>
           <div class="rule-matcher-actions">
             <button
@@ -1422,6 +1425,7 @@ function onMore(item: MenuItem) {
             primary
             @submit="saveNewRule"
             @cancel="closeNewRule"
+            @edit-existing="(id) => store.openRulesAction('custom', { editRuleId: id })"
           />
           <p v-if="newRuleError" class="field-error small" role="alert">{{ newRuleError }}</p>
         </div>
@@ -1670,7 +1674,6 @@ function onMore(item: MenuItem) {
           <template v-else>—</template>
         </span>
         <span class="rule-proxy" :data-policy="rule.proxy.toUpperCase()">
-          <GroupMark v-if="isGroup(rule.proxy)" :name="rule.proxy" :type="groupInfo.get(rule.proxy)?.group_type" :icon="groupInfo.get(rule.proxy)?.icon" :size="22" />
           <component
             :is="compact ? 'span' : 'button'"
             :type="compact ? undefined : 'button'"
@@ -1773,6 +1776,7 @@ function onMore(item: MenuItem) {
       :profile-id="visualRulesProfileId ?? snap.active_id"
       :compact="compact"
       :prefill="visualRulePrefill"
+      :edit="visualRuleEdit"
       @saved="onVisualRulesSaved"
     />
     </div>
@@ -1968,6 +1972,8 @@ function onMore(item: MenuItem) {
 
 .rule-matcher-new :deep(.vr-panel) {
   padding: 0;
+  border: 0;
+  background: none;
 }
 
 .rule-matcher-actions {

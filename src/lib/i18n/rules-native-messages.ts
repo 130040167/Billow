@@ -28,4 +28,9 @@ export default {
   '规则集条目': 'Rule set entry',
   '域名、IP 或网址': 'Domain, IP or URL',
   '按匹配值自动判断': 'Set from the match value',
+  '编辑已有规则': 'Edit existing rule',
+  '仍然添加': 'Add anyway',
+  '全局规则中已有相同的规则': 'The global rules already have this rule',
+  '「{0}」的规则中已有相同的规则': 'The rules of “{0}” already have this rule',
+  '原来的自定义规则已被删除，请新建规则': 'The custom rule was deleted. Create a new one',
 } satisfies Record<string, string>

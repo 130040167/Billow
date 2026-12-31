@@ -660,6 +660,9 @@ describe('TrafficStatsDialog browsing and drill-down (R1-R3)', () => {
     await flushPromises()
   }
   const search = async (value: string) => {
+    const toggle = document.querySelector<HTMLElement>('[data-level="root"] [data-testid="traffic-search-toggle"]')
+    toggle?.click()
+    await flushPromises()
     const input = find<HTMLInputElement>('[data-level="root"] [data-testid="traffic-search"]')
     input.value = value
     input.dispatchEvent(new Event('input', { bubbles: true }))
@@ -794,6 +797,40 @@ describe('TrafficStatsDialog browsing and drill-down (R1-R3)', () => {
     await click('traffic-no-match-clear')
     expect(rows().length).toBeGreaterThan(5)
     expect(text('traffic-total-all')).toBe(total)
+  })
+
+  it('folds the search into a button: focused when opened, kept while it filters, cleared then folded by Escape (R4)', async () => {
+    const { store } = await setupDemo()
+    await choose('traffic-range', 'month')
+    const tick = async () => {
+      await new Promise((resolve) => setTimeout(resolve))
+      await flushPromises()
+    }
+    expect(has('traffic-search')).toBe(false)
+    await search('chrome')
+    const input = find<HTMLInputElement>('[data-testid="traffic-search"]')
+    expect(document.activeElement).toBe(input)
+    // Filtering, it stays when the user goes on to something else.
+    input.blur()
+    find('[data-testid="traffic-period-title"]').click()
+    await tick()
+    expect(has('traffic-search')).toBe(true)
+
+    input.focus()
+    await press('Escape')
+    expect(input.value).toBe('')
+    expect(has('traffic-search')).toBe(true)
+    await press('Escape')
+    expect(has('traffic-search')).toBe(false)
+    expect(document.activeElement).toBe(find('[data-testid="traffic-search-toggle"]'))
+    expect(store.isAt('traffic')).toBe(true)
+
+    // Empty, it folds with the next click elsewhere.
+    await click('traffic-search-toggle')
+    find<HTMLInputElement>('[data-testid="traffic-search"]').blur()
+    find('[data-testid="traffic-period-title"]').click()
+    await tick()
+    expect(has('traffic-search')).toBe(false)
   })
 
   it('restores the period kind and grouping, but not the date', async () => {

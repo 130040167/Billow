@@ -79,6 +79,59 @@ async function mountModal(options?: {
   return { backend, store, wrapper }
 }
 
+describe('editing instead of repeating a rule (R10)', () => {
+  const rule = (id: string, value: string, scope: VisualRule['scope'] = { kind: 'global' }): VisualRule => ({
+    id, enabled: true, scope, rule_type: 'DOMAIN-SUFFIX', value, policy: 'DIRECT', no_resolve: false, note: '', position: 'prepend',
+  })
+  const add = async (value: string) => {
+    await click('[data-testid="visual-rules-add-toggle"]')
+    await setInput('[data-testid="visual-rule-value"]', value)
+    await click('[data-testid="visual-rule-add"]')
+  }
+
+  it('offers the existing rule when a new one repeats it', async () => {
+    await mountModal({ rules: [rule('a', 'one.test'), rule('b', 'two.test')] })
+    await add('two.test')
+    expect(find('[data-testid="visual-rule-error"]').textContent).toContain('已存在相同的启用规则')
+    // Within one scope a second copy cannot be saved at all.
+    expect(document.querySelector('[data-testid="visual-rule-add-anyway"]')).toBeNull()
+    await click('[data-testid="visual-rule-edit-existing"]')
+    expect(find('[data-testid="visual-rule-form"] h3').textContent).toBe('编辑分流规则')
+    expect(find<HTMLInputElement>('[data-testid="visual-rule-value"]').value).toBe('two.test')
+    expect(document.activeElement).toBe(find('[data-testid="visual-rule-value"]'))
+  })
+
+  it('points out the same rule in the other scope, and still lets a profile differ on purpose', async () => {
+    const { store } = await mountModal({ rules: [rule('a', 'one.test', { kind: 'profile', profile_id: 'p1' })] })
+    await add('one.test')
+    expect(find('[data-testid="visual-rule-error"]').textContent).toContain('「星河云」的规则中已有相同的规则')
+    expect(find('[data-testid="visual-rule-edit-existing"]')).toBeTruthy()
+    await click('[data-testid="visual-rule-add-anyway"]')
+    expect(document.querySelector('[data-testid="visual-rule-form"]')).toBeNull()
+    expect(document.querySelectorAll('.vr-row')).toHaveLength(2)
+    expect(store.visualRules.value.rules).toHaveLength(1)
+  })
+
+  it('falls back to a new rule with a reason when the requested one is gone', async () => {
+    const { wrapper } = await mountModal({ rules: [rule('a', 'one.test')] })
+    await wrapper.setProps({ edit: { id: 'gone' }, prefill: { value: 'api.one.test' } })
+    await flushPromises()
+    expect(find('[data-testid="visual-rule-form"] h3').textContent).toBe('添加分流规则')
+    expect(find<HTMLInputElement>('[data-testid="visual-rule-value"]').value).toBe('api.one.test')
+    expect(find('[data-testid="visual-rule-notice"]').textContent).toContain('已被删除')
+  })
+
+  it('asks before a request from elsewhere replaces a form in use', async () => {
+    const { wrapper, store } = await mountModal({ rules: [rule('a', 'one.test')] })
+    await click('[data-testid="visual-rules-add-toggle"]')
+    await setInput('[data-testid="visual-rule-value"]', 'draft.test')
+    await wrapper.setProps({ edit: { id: store.visualRules.value.rules[0]!.id } })
+    await flushPromises()
+    expect(find<HTMLInputElement>('[data-testid="visual-rule-value"]').value).toBe('draft.test')
+    expect(document.querySelector('[data-testid="keep-editing"]')).not.toBeNull()
+  })
+})
+
 describe('VisualRulesModal redesign (R4)', () => {
   it('offers one set of empty-state actions and shows save once there is a rule', async () => {
     const { store } = await mountModal()

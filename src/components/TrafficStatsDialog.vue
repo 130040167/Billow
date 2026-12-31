@@ -485,8 +485,8 @@ function leaveAll() {
 function onEscape(event: KeyboardEvent) {
   const level = levels.value.at(-1)
   if (event.key !== 'Escape' || event.isComposing || !level || layerDepth() > level.depth) return
-  const field = event.target
-  if (field instanceof HTMLInputElement && field.matches('[data-traffic-search]') && field.value) return
+  // An open search is emptied and folded before the level is left.
+  if (event.target instanceof HTMLElement && event.target.matches('[data-traffic-search]')) return
   event.preventDefault()
   event.stopPropagation()
   void back()
@@ -762,7 +762,7 @@ onBeforeUnmount(() => {
                 @select="selectHour"
               />
               <p v-else class="traffic-no-hours muted small" data-testid="traffic-no-hours">
-                <Icon name="clock" :size="15" /><span>{{ tr('这一天没有小时数据，小时数据只保留最近 7 天') }}</span>
+                <span>{{ tr('这一天没有小时数据，小时数据只保留最近 7 天') }}</span>
               </p>
               <!-- Keeps its line, so choosing a bar does not move the ranking. -->
               <p v-if="multiDay || hours" class="traffic-chart-hint muted small">
@@ -827,16 +827,13 @@ onBeforeUnmount(() => {
                 {{ route === 'direct' ? tr('这个范围内没有直连流量') : tr('这个范围内没有代理流量') }}
               </p>
               <p v-if="insightKind && uncounted" class="traffic-note muted small" data-testid="traffic-uncounted">
-                <Icon name="info" :size="13" />
                 <span>{{ grouping === 'app' ? tr('另有 {0} 没有应用记录，例如开启流量洞察之前的流量', { 0: formatBytes(uncounted) }) : tr('另有 {0} 没有域名记录，例如直接访问 IP 的连接或开启流量洞察之前的流量', { 0: formatBytes(uncounted) }) }}</span>
               </p>
               <p v-if="hasUnknownApp" class="traffic-note muted small" data-testid="traffic-unknown-app-note">
-                <Icon name="info" :size="13" />
                 <span>{{ tr('无法识别进程的连接计入「未知应用」：Mihomo 取决于 find-process-mode 设置，iOS 与 macOS VPN 扩展无法获取进程信息') }}</span>
               </p>
             </template>
             <p v-else-if="insightKind ? !insightsError : shown.view.entries.length" class="traffic-note muted small" data-testid="traffic-rank-empty">
-              <Icon name="info" :size="13" />
               <span>{{ insightKind && insightsExpired
                 ? tr('应用与域名数据只保留最近 30 天，这段时间已超出范围')
                 : insightKind && scopeBytes ? tr('这段时间没有应用与域名记录，开启流量洞察后产生的连接才会计入') : t('traffic.empty') }}</span>
@@ -980,6 +977,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 18px;
   padding: 16px;
+  border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--card-bg);
 }

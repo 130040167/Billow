@@ -10,5 +10,4 @@ export default {
   '正在检查：{0}': 'Checking: {0}',
   '检查详情': 'Check details',
   '{0} 项有问题': '{0} with problems',
-  '当前未连接，这些工具需连接后使用，上次结果仍可查看': 'Not connected. These tools need a connection; last results stay available',
 } satisfies Record<string, string>

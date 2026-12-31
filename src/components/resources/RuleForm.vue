@@ -13,6 +13,7 @@ import {
 import { registerLayer } from '../../lib/ui/focus'
 import {
   analyzeVisualRuleInput,
+  findDuplicateVisualRule,
   getVisualRuleGroups,
   getVisualRuleTypeMeta,
   prepareVisualRuleCandidate,
@@ -54,7 +55,7 @@ const props = defineProps<{
   busy?: boolean
   compact?: boolean
 }>()
-const emit = defineEmits<{ submit: [rule: Omit<VisualRule, 'id'>]; cancel: [] }>()
+const emit = defineEmits<{ submit: [rule: Omit<VisualRule, 'id'>]; cancel: []; editExisting: [ruleId: string] }>()
 
 const store = useStore()
 const profiles = computed(() => store.snapshot.value.profiles)
@@ -77,6 +78,8 @@ const scopeProfileId = ref(start?.scope.kind === 'profile' ? start.scope.profile
 const advancedOpen = ref(Boolean(note.value) || (Boolean(start) && (scope.value === 'profile' || position.value === 'before_match')))
 const error = ref<string | null>(null)
 const errorField = ref<'value' | 'policy' | 'note' | 'general' | null>(null)
+/** The rule a new one would repeat. One with another scope may be repeated on purpose, e.g. to route one profile differently. */
+const duplicate = ref<{ id: string; allowed: boolean } | null>(null)
 
 const typePickerOpen = ref(false)
 const typePickerQuery = ref('')
@@ -275,7 +278,9 @@ watch(type, (next) => {
 function clearError() {
   error.value = null
   errorField.value = null
+  duplicate.value = null
 }
+watch(scope, clearError)
 
 function onPolicySelect(next: string | number) {
   clearError()
@@ -324,8 +329,8 @@ function currentScope(): VisualRuleScope {
   return scope.value === 'profile' && id ? { kind: 'profile', profile_id: id } : { kind: 'global' }
 }
 
-/** False when the rule is not valid; the reason is shown. */
-function submit(): boolean {
+/** False when the rule is not valid or already there; the reason is shown. */
+function submit(repeat = false): boolean {
   clearError()
   tidyValue()
   const prepared = prepareVisualRuleCandidate(
@@ -346,6 +351,17 @@ function submit(): boolean {
     error.value = prepared.error?.message ?? tr('规则格式无效')
     errorField.value = prepared.error?.field ?? 'general'
     if (errorField.value === 'note') advancedOpen.value = true
+    if (prepared.error?.duplicateId) duplicate.value = { id: prepared.error.duplicateId, allowed: false }
+    return false
+  }
+  const same = props.rule || repeat ? null : findDuplicateVisualRule(props.rules, prepared.rule, props.profileId)
+  if (same) {
+    const owner = same.scope.kind === 'profile' ? same.scope.profile_id : null
+    error.value = owner
+      ? tr('「{0}」的规则中已有相同的规则', { 0: profiles.value.find((p) => p.id === owner)?.name ?? owner })
+      : tr('全局规则中已有相同的规则')
+    errorField.value = 'value'
+    duplicate.value = { id: same.id, allowed: true }
     return false
   }
   emit('submit', prepared.rule)
@@ -356,7 +372,7 @@ const filled = computed(() => Boolean(value.value.trim()))
 const state = () => JSON.stringify([type.value, value.value, policy.value, noResolve.value, position.value, note.value, scope.value])
 const initial = state()
 const changed = computed(() => state() !== initial)
-defineExpose({ submit, filled, changed, scope: currentScope })
+defineExpose({ submit: () => submit(), filled, changed, scope: currentScope })
 </script>
 
 <template>
@@ -364,7 +380,7 @@ defineExpose({ submit, filled, changed, scope: currentScope })
     class="vr-panel vr-form-card stack-sm"
     novalidate
     data-testid="visual-rule-form"
-    @submit.prevent="submit"
+    @submit.prevent="submit()"
   >
     <div class="vr-panel-head">
       <button type="button" class="icon-btn sm" :aria-label="tr('返回')" :title="tr('返回')" data-panel-back data-testid="visual-rule-cancel-edit" @click="emit('cancel')">
@@ -533,7 +549,6 @@ defineExpose({ submit, filled, changed, scope: currentScope })
           />
         </div>
         <p class="muted small vr-inline-note">
-          <Icon name="info" :size="13" />
           <span>{{ tr('前置规则优先级高于订阅原规则；兜底前规则仅在订阅规则均未命中时生效') }}</span>
         </p>
 
@@ -556,7 +571,6 @@ defineExpose({ submit, filled, changed, scope: currentScope })
       class="muted small vr-inline-note"
       data-testid="visual-rule-process-hint"
     >
-      <Icon name="info" :size="13" />
       <span>{{ tr('提示：iOS 等不支持进程名识别的系统会忽略 PROCESS-NAME 规则，但不影响保存与桌面端生效。') }}</span>
     </p>
 
@@ -564,6 +578,10 @@ defineExpose({ submit, filled, changed, scope: currentScope })
       <Icon name="alert" :size="13" />
       <span>{{ error }}</span>
     </p>
+    <div v-if="duplicate" class="vr-duplicate">
+      <button type="button" class="btn sm" data-testid="visual-rule-edit-existing" @click="emit('editExisting', duplicate.id)">{{ tr('编辑已有规则') }}</button>
+      <button v-if="duplicate.allowed" type="button" class="btn ghost sm" data-testid="visual-rule-add-anyway" @click="submit(true)">{{ tr('仍然添加') }}</button>
+    </div>
 
     <div class="vr-form-foot">
       <button
@@ -690,6 +708,7 @@ defineExpose({ submit, filled, changed, scope: currentScope })
 .vr-panel {
   min-width: 0;
   padding: 14px var(--row-pad-x);
+  border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--card-bg);
 }
@@ -724,6 +743,15 @@ defineExpose({ submit, filled, changed, scope: currentScope })
   align-items: center;
   gap: 6px;
   margin: 0;
+}
+
+.vr-duplicate {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+:global(.compact .vr-duplicate .btn) {
+  min-height: var(--touch-min);
 }
 
 .vr-form-foot {

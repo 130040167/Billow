@@ -14,7 +14,11 @@ export default {
   '网站与应用': 'Site and app',
   '当前速度': 'Current speed',
 
+  '本次流量': 'This session',
+
   // Connection details
+  '编辑规则': 'Edit rule',
+  '原来的自定义规则已被删除或修改，请新建规则': 'The custom rule was deleted or changed. Create a new one',
   '{0}，已下载 {1}': '{0}, {1} downloaded',
   '谁在访问': 'App',
   '内核没有提供应用信息': 'The kernel did not report an app',
@@ -39,6 +43,7 @@ export default {
   '规则集 {0}': 'Rule set {0}',
 
   // Logs
+  '按级别筛选': 'Filter by level',
   '只看{0}级别': 'Show {0} only',
   '当前级别不记录连接': 'Connections are not logged at this level',
   '内核输出级别为「{0}」。切换到信息级别后，新的连接会出现在这里。':

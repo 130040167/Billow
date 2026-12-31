@@ -304,7 +304,19 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
   it('names the combined filter 警告与错误 and sets it apart from single levels', async () => {
     const { wrapper } = await mountPage(LogsView, { connected: true })
     const segments = wrapper.findAll('.log-level-filter .segment')
-    expect(segments.map((item) => item.attributes('data-value'))).toEqual(['all', 'issues', 'debug', 'info', 'warning', 'error'])
+    expect(segments.map((item) => item.attributes('data-value'))).toEqual(['all', 'issues'])
+    await wrapper.get('[data-testid="toggle-log-filters"]').trigger('click')
+    await flushPromises()
+    const levels = [...document.body.querySelectorAll<HTMLElement>('[role="menu"] [data-menu-item]')]
+    expect(levels.map((item) => item.dataset.menuItem)).toEqual(['debug', 'info', 'warning', 'error'])
+    // From the combined filter, one level narrows the list to it.
+    await segments[1]!.trigger('click')
+    document.body.querySelector<HTMLElement>('[data-testid="log-level-error"]')!.click()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="toggle-log-filters"]').text()).toBe('错误')
+    expect(wrapper.find('.log-level-filter .active').exists()).toBe(false)
+    await segments[0]!.trigger('click')
+    expect(wrapper.get('[data-testid="toggle-log-filters"]').text()).toBe('按级别筛选')
     expect(segments[1]!.text()).toContain('警告与错误')
     expect(wrapper.text()).not.toMatch(/异常 \d/)
   })
@@ -314,8 +326,10 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
     ['phone', true],
   ])('keeps the kernel output level in the ··· menu on %s and leaves the view filter alone (R6)', async (_label, compact) => {
     const { wrapper, store } = await mountPage(LogsView, { connected: true, compact })
-    if (compact) await wrapper.get('[data-testid="toggle-log-filters"]').trigger('click')
-    await wrapper.get('.log-level-filter [data-value="info"]').trigger('click')
+    await wrapper.get('[data-testid="toggle-log-filters"]').trigger('click')
+    await flushPromises()
+    document.body.querySelector<HTMLElement>('[data-testid="log-level-info"]')!.click()
+    await flushPromises()
     const setLevel = vi.spyOn(store, 'setRuntimeLogLevel')
     const openLevels = async () => {
       await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
@@ -330,7 +344,7 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
     document.body.querySelector<HTMLElement>('[data-testid="runtime-log-level-warning"]')!.click()
     await settle(400)
     expect(setLevel).toHaveBeenCalledWith('warning')
-    expect(wrapper.get('.log-level-filter [data-value="info"]').classes()).toContain('active')
+    expect(wrapper.get('[data-testid="toggle-log-filters"]').text()).toBe('信息')
     expect(await openLevels()).toContain('警告')
   })
 
@@ -423,7 +437,7 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
     expect(wrapper.find('.large-title-header p').exists()).toBe(false)
     const levels = wrapper.get('.log-level-filter')
     expect(levels.text()).not.toMatch(/\d/)
-    expect(levels.get('[data-value="info"]').attributes('aria-label')).toBe('信息 1')
+    expect(levels.get('[data-value="all"]').attributes('aria-label')).toBe('全部 1')
 
     store.snapshot.value = {
       ...store.snapshot.value,
@@ -436,7 +450,6 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
     expect(levels.get('[data-value="issues"]').text()).toBe('警告与错误 1')
     expect(levels.classes()).toContain('has-warnings')
     expect(levels.classes()).not.toContain('has-errors')
-    expect(levels.get('[data-value="error"]').text()).toBe('错误')
     await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     expect(document.body.querySelector('[role="menu"]')?.textContent).toContain('信息 1 · 警告 1')

@@ -276,7 +276,7 @@ const nodesAdvancedSummary = computed(() => tr('测速细节与节点检测'))
         <button
           v-if="testUrlDirty || testUrlError"
           type="button"
-          class="btn primary sm"
+          class="btn sm"
           :disabled="busy"
           data-testid="save-test-url"
           @mousedown.prevent
@@ -317,7 +317,7 @@ const nodesAdvancedSummary = computed(() => tr('测速细节与节点检测'))
         <button
           v-if="uaDirty || uaError"
           type="button"
-          class="btn primary sm"
+          class="btn sm"
           :disabled="busy"
           data-testid="save-subscription-ua"
           @mousedown.prevent
@@ -362,7 +362,7 @@ const nodesAdvancedSummary = computed(() => tr('测速细节与节点检测'))
         <button
           v-if="timeoutDirty || timeoutError"
           type="button"
-          class="btn primary sm"
+          class="btn sm"
           :disabled="busy"
           data-testid="save-test-timeout"
           @mousedown.prevent
@@ -398,7 +398,7 @@ const nodesAdvancedSummary = computed(() => tr('测速细节与节点检测'))
         <button
           v-if="concurrencyDirty || concurrencyError"
           type="button"
-          class="btn primary sm"
+          class="btn sm"
           :disabled="busy"
           data-testid="save-test-concurrency"
           @mousedown.prevent

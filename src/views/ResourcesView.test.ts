@@ -603,6 +603,19 @@ describe('RulesView & LogsView R6 closures and VisualRulesModal frameless list',
     })
     await vi.waitFor(() => expect(wrapper.find('[data-testid="visual-rule-form"]').exists()).toBe(false))
 
+    // The same rule again is not saved twice: the saved one opens for editing instead (R10).
+    await openForm()
+    await wrapper.get('[data-testid="visual-rule-value"]').setValue('openai.com')
+    await wrapper.get('[data-testid="visual-rule-add"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="visual-rule-error"]').text()).toContain('已存在相同的启用规则')
+    const request = vi.spyOn(store, 'openRulesAction').mockImplementation(() => {})
+    await wrapper.get('[data-testid="visual-rule-edit-existing"]').trigger('click')
+    expect(request).toHaveBeenCalledWith('custom', { editRuleId: store.visualRules.value.rules.find((rule) => rule.value === 'openai.com')!.id })
+    request.mockRestore()
+    await wrapper.get('[data-testid="visual-rule-cancel-edit"]').trigger('click')
+    await flushPromises()
+
     // Verify VisualRulesModal drops --table-frame border from .vr-list (R1)
     const { readFileSync } = await import('node:fs')
     const { resolve } = await import('node:path')
@@ -638,6 +651,39 @@ describe('RulesView & LogsView R6 closures and VisualRulesModal frameless list',
     expect(atomicSpy).toHaveBeenCalledTimes(1)
     expect(singleSpy).not.toHaveBeenCalled()
     expect(store.snapshot.value.connected).toBe(true)
+  })
+
+  it('RulesView opens a requested rule with every option, saves it in place and asks before changes are lost (R10)', async () => {
+    const { store, wrapper } = await mountConnectedView(RulesView)
+    const rule = {
+      id: '', enabled: true, scope: { kind: 'profile' as const, profile_id: 'p1' }, rule_type: 'IP-CIDR' as const,
+      value: '203.0.113.0/24', policy: 'DIRECT', no_resolve: true, note: '办公网络', position: 'before_match' as const,
+    }
+    await store.saveVisualRules([rule, { ...rule, rule_type: 'DOMAIN', value: 'a.test', no_resolve: false, note: '', position: 'prepend' }])
+    const saved = store.visualRules.value.rules[0]!
+    store.openRulesAction('custom', { editRuleId: saved.id, prefill: { value: 'fallback.test' } })
+    await vi.dynamicImportSettled()
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="visual-rule-form"]').exists()).toBe(true))
+    expect(wrapper.get('[data-testid="visual-rule-form"] h3').text()).toBe('编辑分流规则')
+    expect(wrapper.get<HTMLInputElement>('[data-testid="visual-rule-value"]').element.value).toBe('203.0.113.0/24')
+
+    // Untouched, it does not hold the user back.
+    store.setTab('rules', 'running')
+    await flushPromises()
+    expect(store.tabs.rules).toBe('running')
+    store.openRulesAction('custom', { editRuleId: saved.id })
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="visual-rule-form"]').exists()).toBe(true))
+    await wrapper.get('[data-testid="visual-rule-note"]').setValue('办公网络 2')
+    store.go('home')
+    await flushPromises()
+    expect(store.page.value).not.toBe('home')
+    document.querySelector<HTMLButtonElement>('[data-testid="keep-editing"]')!.click()
+    await flushPromises()
+
+    await wrapper.get('.vr-embed-footer .btn.primary').trigger('click')
+    await vi.waitFor(() => expect(store.visualRules.value.rules[0]!.note).toBe('办公网络 2'))
+    expect(store.visualRules.value.rules).toHaveLength(2)
+    expect(store.visualRules.value.rules[0]).toEqual({ ...saved, note: '办公网络 2' })
   })
 
   it('RulesView offers unified Running/Custom tabs offline & online, consumes openRulesAction, and guards dirty edits on page leave (R4)', async () => {
@@ -713,11 +759,9 @@ describe('RulesView & LogsView R6 closures and VisualRulesModal frameless list',
     expect(setLevel).toHaveBeenCalledWith('warning')
 
     // Multi-select level filter: INF + WRN together
-    await wrapper.get('.log-level-filter [data-value="info"]').trigger('click')
-    await wrapper.get('.log-level-filter [data-value="warning"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.get('.log-level-filter [data-value="info"]').attributes('aria-pressed')).toBe('true')
-    expect(wrapper.get('.log-level-filter [data-value="warning"]').attributes('aria-pressed')).toBe('true')
+    await chooseMenu(wrapper, 'toggle-log-filters', 'log-level-info')
+    await chooseMenu(wrapper, 'toggle-log-filters', 'log-level-warning')
+    expect(wrapper.get('[data-testid="toggle-log-filters"]').text()).toBe('信息、警告')
     const shownText = wrapper.findAll('.log-line').map((el) => el.text())
     expect(shownText).toHaveLength(2)
     expect(shownText.join('\n')).toContain('info connect')

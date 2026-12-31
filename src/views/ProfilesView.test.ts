@@ -299,11 +299,12 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     }
     await flushPromises()
     const card = wrapper.get('[data-profile="p1"]')
-    // Up to 3 lines of text and 1 usage bar: header, usage+expiry, updated+override link.
+    // Up to 3 lines of text and 1 usage bar: header, updated, usage+expiry.
     expect(card.get('.profile-name').text()).toBe('星河云使用中')
     expect(card.get('.usage-text').text()).toMatch(/^86\.4 GB \/ 200 GB\s*\d{4}\/\d\d\/\d\d 到期$/)
     expect(card.element.children).toHaveLength(3)
-    expect(card.get('[data-testid="profile-override-count"]').text()).toBe('1 项覆写')
+    expect(card.get('.profile-meta').text()).toMatch(/^更新于 /)
+    expect(card.text()).not.toMatch(/sub\.example\.com|个节点|覆写/)
     expect(card.get('[role="progressbar"]').attributes('aria-valuetext')).toBe('剩余 114 GB')
     expect(card.find('.profile-kind').exists()).toBe(false)
 
@@ -318,6 +319,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     // The last attempt only differs from the last success after a failure.
     expect(menuInfo('attempt')).toBeUndefined()
     expect(menuInfo('remaining')).toBe('剩余 114 GB')
+    expect(menuInfo('expiry')).toMatch(/^\d{4}\/\d\d\/\d\d 到期$/)
     expect(menuInfo('nodes')).toBe('节点数：19')
     expect(menuInfo('interval')).toBe('自动更新：每 2 天')
     expect(menuInfo('override')).toBe('已设置本配置覆写')
@@ -332,6 +334,36 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     await card.trigger('contextmenu', { clientX: 40, clientY: 40 })
     await flushPromises()
     expect(document.querySelector('[data-testid="context-menu"] [data-menu-info="nodes"]')?.textContent).toBe('节点数：19')
+  })
+
+  it('shows only name and usage for the other profiles, and a reason once something is wrong (R4)', async () => {
+    const { wrapper, store } = await mountProfiles()
+    const day = 86_400
+    const now = Math.floor(Date.now() / 1000)
+    const patch = async (change: Record<string, unknown>) => {
+      store.snapshot.value = {
+        ...store.snapshot.value,
+        profiles: store.snapshot.value.profiles.map((item) => (item.id === 'p2' ? { ...item, ...change } : item)),
+      }
+      await flushPromises()
+    }
+    const row = () => wrapper.get('[data-profile="p2"] .list-row-hit')
+    await patch({ used: 10 * 1024 ** 3, total: 50 * 1024 ** 3, expire: now + 60 * day })
+    expect(row().text().replace(/\s+/g, ' ')).toBe('备用机场10.0 GB / 50.0 GB')
+    expect(row().find('.list-row-subtitle').exists()).toBe(false)
+    // What the row leaves out is in the menu.
+    await openMenu('p2')
+    expect(menuInfo('source')).toBe('来源：backup.example.net')
+    expect(menuInfo('success')).toMatch(/^上次成功 /)
+    expect(menuInfo('expiry')).toMatch(/到期$/)
+    expect(menuInfo('nodes')).toMatch(/^节点数：/)
+    await openMenu('p2')
+
+    await patch({ expire: now + 5 * day })
+    expect(row().text()).toMatch(/到期 · 剩 \d 天/)
+    await patch({ used: 44 * 1024 ** 3, expire: now + 60 * day })
+    expect(row().text()).toContain('流量不足 · 已用 88%')
+    expect(wrapper.get('[data-profile="p3"] .list-row-hit').text()).toBe('home-lab.yaml')
   })
 
   it('updates a single subscription from its menu, on phones too', async () => {
@@ -496,7 +528,7 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(document.querySelector('[data-testid="override-library-modal"]')).not.toBeNull()
   })
 
-  it('compact header keeps tabs, ··· and 添加 on one row, with update-all and snapshots in ···', async () => {
+  it('compact header keeps tabs, 全部更新, ··· and 添加 on one row, with snapshots in ···', async () => {
     vi.useFakeTimers()
     document.documentElement.classList.add('compact')
     const backend = createDemoBackend()
@@ -512,15 +544,14 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(add.classes()).toContain('primary')
     expect(add.text()).toBe('')
     expect(add.attributes('aria-label')).toBe('添加')
-    expect(wrapper.findAll('.page-header-actions button').map((item) => item.attributes('data-testid'))).toEqual(['profiles-more-trigger', 'add-profile'])
+    expect(wrapper.findAll('.page-header-actions button').map((item) => item.attributes('data-testid'))).toEqual(['update-all-profiles', 'profiles-more-trigger', 'add-profile'])
     expect(wrapper.find('[data-testid="profiles-tab-subscriptions"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="profiles-tab-overrides"]').exists()).toBe(true)
     // One button per card (excluding optional override count link when bound): everything else is in its menu.
     expect(wrapper.findAll('[data-profile="p1"] button')).toHaveLength(1)
-    await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
-    await flushPromises()
     const refreshAll = vi.spyOn(store, 'refreshAll').mockResolvedValue(undefined as never)
-    document.querySelector<HTMLElement>('[data-testid="update-all-profiles"]')!.click()
+    expect(wrapper.get('[data-testid="update-all-profiles"]').text()).toBe('全部更新')
+    await wrapper.get('[data-testid="update-all-profiles"]').trigger('click')
     await flushPromises()
     expect(refreshAll).toHaveBeenCalledTimes(1)
     await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
@@ -1320,7 +1351,7 @@ describe('ProfilesView R4 & R8 upgrades: type filter, single-banner priority, WK
     expect(infoQuota.get('[data-testid="profile-quota-low"]').text()).toBe('流量不足 · 已用 85%')
   })
 
-  it('embeds OverrideLibraryModal in the 覆写 tab, jumps via card override count, and guards unsaved edits on tab switch & page leave (R4, R6)', async () => {
+  it('embeds OverrideLibraryModal in the 覆写 tab, jumps there from the card menu, and guards unsaved edits on tab switch & page leave (R4, R6)', async () => {
     const { wrapper, store } = await mountProfiles()
     store.snapshot.value = {
       ...store.snapshot.value,
@@ -1329,8 +1360,9 @@ describe('ProfilesView R4 & R8 upgrades: type filter, single-banner priority, WK
     }
     await flushPromises()
 
-    // Clicking the card override count jumps directly to 覆写 tab targeting p1
-    await wrapper.get('[data-profile="p1"] [data-testid="profile-override-count"]').trigger('click')
+    // The card menu jumps directly to the 覆写 tab targeting p1
+    await openMenu('p1')
+    menuItem('override-library')!.click()
     await vi.dynamicImportSettled()
     await settle(100)
     expect(wrapper.get('[data-testid="profiles-tab-overrides"]').attributes('aria-selected')).toBe('true')

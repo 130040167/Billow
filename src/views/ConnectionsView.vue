@@ -1684,8 +1684,6 @@ const menuInfo = computed<MenuInfo[]>(() => {
         id: 'speed',
         text: `${tr('当前速度')} ↓ ${formatSpeed(displayDownSpeed.value)} ↑ ${formatSpeed(displayUpSpeed.value)}`,
       },
-      { id: 'download', text: `${tr('本次累计下载')} ${formatBytes(displayDown.value)}` },
-      { id: 'upload', text: `${tr('本次累计上传')} ${formatBytes(displayUp.value)}` },
     )
   }
   return info
@@ -2006,12 +2004,12 @@ const detail = computed<DetailEntry[]>(() => {
 })
 
 /** Same starting point as the rule matcher: the site, else the address, else the app. */
-function openNewRule(row: ConnectionRow, fromDetail = false) {
+function newRulePrefill(row: ConnectionRow) {
   const ip = extractEndpointIp(row.destination)?.ip ?? extractEndpointIp(row.host)?.ip ?? null
   const group = store.nodeCatalog.value.find(
     (item) => item.kind === 'manual' && !item.hidden && item.name !== 'GLOBAL' && item.name !== LANDING_GROUP_NAME,
   )
-  const prefill = buildRulePrefill(
+  return buildRulePrefill(
     {
       host: dnsDomainOf(row),
       ip: ip && !isFakeIp(ip) ? ip : null,
@@ -2020,9 +2018,41 @@ function openNewRule(row: ConnectionRow, fromDetail = false) {
     },
     group?.name ?? null,
   )
+}
+
+function openNewRule(row: ConnectionRow, fromDetail = false, editRuleId: string | null = null) {
+  const prefill = newRulePrefill(row)
   saveReturnContext('rules', fromDetail)
   if (fromDetail) closeDetail(false)
-  store.openRulesAction('custom', { prefill })
+  store.openRulesAction('custom', { prefill, editRuleId })
+}
+
+/** The custom rule the connection in the panel matched; the main button edits it instead of adding another (R10). */
+const detailRule = shallowRef<VisualRule | null>(null)
+let ruleLookup: Promise<void> = Promise.resolve()
+const lookupKey = computed(() => {
+  const row = selecting.value === null ? null : detailSource.value
+  return row ? JSON.stringify([idOf(row), row.rule, row.rule_payload, row.chains.at(-1)]) : null
+})
+watch(lookupKey, (key) => {
+  detailRule.value = null
+  const row = detailSource.value
+  if (key === null || !row) return
+  ruleLookup = store.customRuleOf(row).then((rule) => {
+    if (lookupKey.value === key) detailRule.value = rule
+  })
+}, { immediate: true })
+
+/** Looks the rule up once more: it may have been deleted or changed while the panel was open. */
+async function openDetailRule(row: ConnectionRow) {
+  const key = lookupKey.value
+  await ruleLookup
+  const shown = detailRule.value
+  const rule = shown && await store.customRuleOf(row)
+  if (key === null || lookupKey.value !== key) return
+  const same = rule && shown && rule.id === shown.id && rule.rule_type === shown.rule_type && rule.value === shown.value
+  if (shown && !same) store.toast(tr('原来的自定义规则已被删除或修改，请新建规则'), 'info')
+  openNewRule(row, true, same ? rule.id : null)
 }
 
 const logTermOf = (row: ConnectionRow) => dnsDomainOf(row) ?? extractEndpointIp(row.destination)?.ip ?? row.host.trim()
@@ -2103,29 +2133,6 @@ function currentRuleScope() {
     : ({ kind: 'global' } as const)
 }
 
-function normalizeVisualRuleValue(type: VisualRuleType, raw: string): string {
-  const trimmed = raw.trim()
-  if (type === 'DOMAIN' || type === 'DOMAIN-SUFFIX' || type === 'DOMAIN-KEYWORD' || type === 'GEOSITE') {
-    return trimmed.toLowerCase().replace(/^\.+|\.+$/g, '')
-  }
-  if (type === 'GEOIP') return trimmed.toUpperCase()
-  return trimmed
-}
-
-function isDuplicateVisualRule(candidate: VisualRule): boolean {
-  const scopeKey = candidate.scope.kind === 'profile' ? `profile:${candidate.scope.profile_id}` : 'global'
-  const norm = normalizeVisualRuleValue(candidate.rule_type, candidate.value)
-  return store.visualRules.value.rules.some((existing) => {
-    if (!existing.enabled) return false
-    const existingScope = existing.scope.kind === 'profile' ? `profile:${existing.scope.profile_id}` : 'global'
-    return (
-      existingScope === scopeKey &&
-      existing.rule_type === candidate.rule_type &&
-      normalizeVisualRuleValue(existing.rule_type, existing.value) === norm
-    )
-  })
-}
-
 function parseGeneratedVisualRule(ruleText: string): VisualRule | null {
   const parts = ruleText.split(',').map((part) => part.trim()).filter(Boolean)
   if (parts.length < 3) return null
@@ -2155,8 +2162,12 @@ async function quickAddVisualRule(candidate: VisualRule | null): Promise<boolean
     store.toast(tr('无法识别该规则类型'), 'error')
     return false
   }
-  if (isDuplicateVisualRule(candidate)) {
-    store.toast(tr('规则已存在，未重复添加'), 'info')
+  const existing = store.duplicateRuleOf(candidate)
+  if (existing) {
+    store.toast(tr('规则已存在，未重复添加'), 'info', {
+      label: tr('编辑已有规则'),
+      onClick: () => store.openRulesAction('custom', { editRuleId: existing.id }),
+    })
     return false
   }
   const res = await store.addVisualRule(candidate, true)
@@ -2445,7 +2456,8 @@ function buildRowActions(row: ConnectionRow & { closed_at_ms?: number }): MenuIt
 /** The panel already offers these as buttons and links. */
 const IN_PANEL = new Set(['detail', 'new-rule', 'match-rule', 'find-logs', 'dns-query', 'open-group', 'open-ruleset', 'close'])
 function buildDetailActions(row: ConnectionRow & { closed_at_ms?: number }): MenuItem[] {
-  const items = buildRowActions(row).filter((item) => !IN_PANEL.has(item.id))
+  // While the main button edits the matched rule, adding another one is in here.
+  const items = buildRowActions(row).filter((item) => !IN_PANEL.has(item.id) || (item.id === 'new-rule' && detailRule.value))
   return [
     { id: 'copy-summary', label: tr('复制摘要'), icon: 'copy' },
     ...items,
@@ -2547,7 +2559,7 @@ function onContextSelect(item: MenuItem) {
   if (!row) return
   const directRule = connectionRules(row, 'DIRECT')[0]
   if (item.id === 'detail') openDetail(row)
-  else if (item.id === 'new-rule') openNewRule(row)
+  else if (item.id === 'new-rule') openNewRule(row, fromDetail)
   else if (item.id === 'find-logs') openConnectionLogs(row)
   else if (item.id === 'copy-summary') void copySummary()
   else if (item.id === 'previous') stepSelection(-1)
@@ -2946,12 +2958,17 @@ function onMore(item: MenuItem) {
       </PageToolbar>
     </Teleport>
 
-    <!-- Only what differs from the plain live list; the header stays the same either way. -->
+    <!-- The totals of this session, then what differs from the plain live list. -->
     <div
-      v-if="(showToolbar && activeFilterChips.length) || (snap.connected && tab === 'active' && paused) || snap.smart_events.length"
+      v-if="snap.connected || snap.smart_events.length"
       class="conn-state"
       data-testid="conn-session-summary"
     >
+      <span v-if="snap.connected" data-testid="conn-session-traffic">
+        {{ tr('本次流量') }}
+        <span class="conn-session-total"><span aria-hidden="true">↓</span><span class="sr-only">{{ tr('下载') }}</span> {{ formatBytes(displayDown) }}</span>
+        <span class="conn-session-total"><span aria-hidden="true">↑</span><span class="sr-only">{{ tr('上传') }}</span> {{ formatBytes(displayUp) }}</span>
+      </span>
       <span v-if="snap.connected && tab === 'active' && paused" class="conn-paused" role="status" data-testid="connections-paused-bar">
         {{ tr('列表已暂停于') }} {{ formatClock(pausedAt ?? 0) }}
         <template v-if="newCount">{{ tr('· 已缓存') }} <span data-testid="new-connections">{{ newCount }} {{ tr('条新连接') }}</span></template>
@@ -3914,7 +3931,7 @@ function onMore(item: MenuItem) {
           </div>
 
           <template #footer>
-            <button type="button" class="btn primary" data-testid="new-conn-rule" :disabled="!detailSource" @click="detailSource && openNewRule(detailSource, true)">{{ tr('新建规则') }}</button>
+            <button type="button" class="btn primary" :data-testid="detailRule ? 'edit-conn-rule' : 'new-conn-rule'" :disabled="!detailSource" @click="detailSource && openDetailRule(detailSource)">{{ detailRule ? tr('编辑规则') : tr('新建规则') }}</button>
             <button
               v-if="!detailFromClosed"
               type="button"
@@ -4213,6 +4230,7 @@ function onMore(item: MenuItem) {
 }
 .conn-main-pane > .table-card {
   flex: 1 1 240px;
+  border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--surface);
 }

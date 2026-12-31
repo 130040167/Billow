@@ -213,7 +213,7 @@ describe('guided connection checks', () => {
     expect(check('kernel').attributes('data-status')).toBe('fail')
     // Checks that cannot run share one line instead of a row each.
     const pending = body().get('[data-testid="trouble-pending"]').text()
-    expect(pending).toContain('需要先连接')
+    expect(pending).toMatch(/^未检查：/)
     expect(pending).toContain('出口 IP')
     expect(body().find('[data-check="exit"]').exists()).toBe(false)
     // Without a connection the way out takes the place of the start button.

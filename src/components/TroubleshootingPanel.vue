@@ -111,8 +111,8 @@ const pending = computed(() => {
   // Before the first run the conclusion already names what is left to check.
   if (report.value.conclusion.status === 'todo' && canProbe.value) return ''
   const names = report.value.items.filter((item) => item.status === 'todo').map((item) => item.title).join(tr('、'))
-  if (!names) return ''
-  return canProbe.value ? tr('未检查：{0}', { 0: names }) : tr('需要先连接：{0}', { 0: names })
+  // Offline, the answer above already says that a connection comes first.
+  return names ? tr('未检查：{0}', { 0: names }) : ''
 })
 
 // ── Run ──

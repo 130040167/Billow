@@ -559,7 +559,7 @@ watch(
             <button
               v-if="mtuDirty || mtuError"
               type="button"
-              class="btn primary sm"
+              class="btn sm"
               :disabled="busy"
               data-testid="save-tun-mtu"
               @mousedown.prevent
@@ -851,7 +851,7 @@ watch(
           <button
             v-if="mtuDirty || mtuError"
             type="button"
-            class="btn primary sm"
+            class="btn sm"
             :disabled="busy"
             data-testid="save-tun-mtu"
             @mousedown.prevent
@@ -881,7 +881,7 @@ watch(
           <button
             v-if="deviceDirty || deviceError"
             type="button"
-            class="btn primary sm"
+            class="btn sm"
             :disabled="busy"
             data-testid="save-tun-device"
             @mousedown.prevent

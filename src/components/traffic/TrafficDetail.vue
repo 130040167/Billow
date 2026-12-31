@@ -202,14 +202,13 @@ function testRules() {
       <span class="grow min0">{{ tr('关联数据读取失败：{0}', { 0: tr(failure) }) }}</span>
       <button type="button" class="btn ghost sm" data-testid="traffic-detail-retry" @click="load">{{ tr('重试') }}</button>
     </div>
-    <p v-if="linksNote" class="detail-note muted small" data-testid="traffic-links-note"><Icon name="info" :size="14" /><span>{{ linksNote }}</span></p>
-    <p v-if="foldedNote" class="detail-note muted small" data-testid="traffic-folded-note"><Icon name="info" :size="14" /><span>{{ foldedNote }}</span></p>
+    <p v-if="linksNote" class="detail-note muted small" data-testid="traffic-links-note"><span>{{ linksNote }}</span></p>
+    <p v-if="foldedNote" class="detail-note muted small" data-testid="traffic-folded-note"><span>{{ foldedNote }}</span></p>
     <div v-if="target.kind === 'node' && !insightsOn" class="detail-note muted small" data-testid="traffic-detail-insights-off">
-      <Icon name="info" :size="14" />
       <span class="grow min0">{{ tr('开启流量洞察后，可查看经过这里的应用和域名') }}</span>
       <button type="button" class="btn ghost sm" @click="emit('enable')">{{ tr('开启流量洞察') }}</button>
     </div>
-    <p v-if="partialNote" class="detail-note muted small" data-testid="traffic-partial-note"><Icon name="info" :size="14" /><span>{{ partialNote }}</span></p>
+    <p v-if="partialNote" class="detail-note muted small" data-testid="traffic-partial-note"><span>{{ partialNote }}</span></p>
 
     <p v-if="linkKind && !detail && !failure" class="muted small" role="status">{{ t('traffic.loading') }}</p>
     <div v-for="section in sections" :key="section.id" class="detail-section" :data-testid="`traffic-related-${section.id}`">
@@ -276,6 +275,7 @@ function testRules() {
   flex-direction: column;
   gap: 16px;
   padding: 16px;
+  border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--card-bg);
 }

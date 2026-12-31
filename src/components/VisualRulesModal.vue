@@ -48,6 +48,8 @@ const props = withDefaults(
     profileId?: string | null
     compact?: boolean
     prefill?: VisualRulePrefill | null
+    /** Open this saved rule for editing; `prefill` starts a new one when it is gone. A new object asks again. */
+    edit?: { id: string } | null
     embedded?: boolean
   }>(),
   { open: true, embedded: false },
@@ -81,8 +83,10 @@ const openRuleMenuId = ref<string | null>(null)
 /** The open form and what it starts from; a new key starts it afresh. */
 const ruleForm = ref<{ submit: () => boolean; filled: boolean; changed: boolean; scope: () => VisualRuleScope } | null>(null)
 const formFilled = computed(() => Boolean(ruleForm.value?.filled))
-/** A form filled in from elsewhere, e.g. a connection, holds no work of the user's until it is changed. */
-const formTouched = computed(() => Boolean(formPrefill.value ? ruleForm.value?.changed : ruleForm.value?.filled))
+/** A form filled in from elsewhere, e.g. a connection or a saved rule, holds no work of the user's until it is changed. */
+const formTouched = computed(() => Boolean(formPrefill.value || editingRuleId.value ? ruleForm.value?.changed : ruleForm.value?.filled))
+/** Why a new rule is on screen when an existing one was asked for. */
+const formNotice = ref<string | null>(null)
 const formKey = ref(0)
 const formPrefill = ref<VisualRulePrefill | null>(null)
 const editingRule = computed(() => draftRules.value.find((rule) => rule.id === editingRuleId.value) ?? null)
@@ -254,7 +258,7 @@ const isDirty = computed(
   () =>
     props.open &&
     (currentDraftSignature.value !== initialSnapshot.value ||
-      (formOpen.value && (formTouched.value || editingRuleId.value !== null)) ||
+      (formOpen.value && formTouched.value) ||
       (batchOpen.value && Boolean(batchText.value.trim()))),
 )
 
@@ -408,6 +412,7 @@ function resetFilters() {
 function resetForm() {
   editingRuleId.value = null
   formPrefill.value = null
+  formNotice.value = null
   formError.value = null
   formKey.value += 1
 }
@@ -504,6 +509,29 @@ function applyPrefill(prefill: VisualRulePrefill) {
   activePanel.value = 'form'
 }
 
+/** What another page asked for: an existing rule, else a new one. */
+function openRequested() {
+  const { edit, prefill } = props
+  if (!edit) {
+    if (prefill) applyPrefill(prefill)
+    return
+  }
+  // The list keeps its own unsaved changes; only a form in use would be lost.
+  if (formOpen.value && formTouched.value && !guard.request(openRequested)) return
+  if (draftRules.value.some((rule) => rule.id === edit.id)) {
+    startEditRule(edit.id)
+    return
+  }
+  applyPrefill(prefill ?? {})
+  formNotice.value = tr('原来的自定义规则已被删除，请新建规则')
+}
+
+/** The form stays open with another rule in it, so the focus moves to its first field. */
+function editExisting(ruleId: string) {
+  startEditRule(ruleId)
+  void nextTick(() => root.value?.querySelector<HTMLElement>('[data-testid="visual-rule-value"]')?.focus())
+}
+
 const guard = useUnsavedGuard(store, {
   dirty: () => props.open && isDirty.value,
   busy: () => props.open && Boolean(store.busy['visualRules:save']),
@@ -557,9 +585,7 @@ watch(
     previewProfileId.value = null
     previewError.value = null
     resetForm()
-    if (props.prefill) {
-      applyPrefill(props.prefill)
-    }
+    openRequested()
   },
   { immediate: true },
 )
@@ -573,14 +599,9 @@ watch(
   },
 )
 
-watch(
-  () => props.prefill,
-  (next) => {
-    if (props.open && next) {
-      applyPrefill(next)
-    }
-  },
-)
+watch([() => props.prefill, () => props.edit], () => {
+  if (props.open) openRequested()
+})
 
 watch(missingTargetCount, (count) => {
   if (count === 0 && statusFilter.value === 'warning') {
@@ -1188,6 +1209,8 @@ const PanelShell = defineComponent({
         <span>{{ formError }}</span>
       </p>
 
+      <p v-if="formOpen && formNotice" class="small vr-form-notice" role="status" data-testid="visual-rule-notice">{{ formNotice }}</p>
+
       <RuleForm
         v-if="formOpen"
         ref="ruleForm"
@@ -1200,6 +1223,7 @@ const PanelShell = defineComponent({
         :compact="compact"
         @submit="putRule"
         @cancel="closeRuleForm"
+        @edit-existing="editExisting"
       />
 
       <!-- Batch Paste Import -->
@@ -1720,9 +1744,15 @@ const PanelShell = defineComponent({
   white-space: nowrap;
 }
 
+.vr-form-notice {
+  margin: 0;
+  color: var(--fair-ink);
+}
+
 .vr-panel {
   min-width: 0;
   padding: 14px var(--row-pad-x);
+  border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--card-bg);
 }
@@ -1978,6 +2008,7 @@ const PanelShell = defineComponent({
   margin: 0;
   padding: 0;
   overflow: hidden;
+  border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--card-bg);
 }

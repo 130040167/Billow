@@ -183,7 +183,6 @@ function confirmDisableTailscaleAction() {
     </SettingsRow>
     <SettingsRow
       title="Tailscale"
-      :description="tr('开启后在首页和设置中显示')"
       setting="tailscale-feature"
       data-testid="tailscale-feature-setting"
     >
