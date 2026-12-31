@@ -507,6 +507,7 @@ function onLibraryDragStart(event: DragEvent, id: string) {
 function onLibraryDragOver(event: DragEvent, targetId: string) {
   if (!draggingId.value && !event.dataTransfer?.types.includes(REORDER_MIME)) return
   event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
   dragOverId.value = targetId
 }
 
@@ -540,6 +541,7 @@ function onBoundDragStart(event: DragEvent, id: string) {
 function onBoundDragOver(event: DragEvent, targetId: string) {
   if (!draggingBoundId.value && !event.dataTransfer?.types.includes(REORDER_MIME)) return
   event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
   dragOverBoundId.value = targetId
 }
 
