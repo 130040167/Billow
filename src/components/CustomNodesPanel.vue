@@ -116,6 +116,7 @@ function onNodeDragOver(event: DragEvent, targetId: string) {
   if (!canReorder.value || !isNodeReorderDrag(event)) return
   event.preventDefault()
   event.stopPropagation()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
   dragOverNodeId.value = targetId
   dropClass.value = dropMark(event, nodes.value.map((node) => node.id), draggingNodeId.value, targetId)
 }
@@ -1404,9 +1405,5 @@ async function confirmDelete() {
 .custom-node-card:has(.menu),
 .custom-node-card.menu-open {
   z-index: 40;
-}
-
-.custom-node-card[draggable='true'] {
-  cursor: grab;
 }
 </style>

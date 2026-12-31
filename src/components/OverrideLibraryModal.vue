@@ -507,6 +507,7 @@ function onLibraryDragStart(event: DragEvent, id: string) {
 function onLibraryDragOver(event: DragEvent, targetId: string) {
   if (!draggingId.value && !event.dataTransfer?.types.includes(REORDER_MIME)) return
   event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
   dragOverId.value = targetId
 }
 
@@ -540,6 +541,7 @@ function onBoundDragStart(event: DragEvent, id: string) {
 function onBoundDragOver(event: DragEvent, targetId: string) {
   if (!draggingBoundId.value && !event.dataTransfer?.types.includes(REORDER_MIME)) return
   event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
   dragOverBoundId.value = targetId
 }
 
@@ -1630,7 +1632,6 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   align-items: center;
   gap: 6px;
   padding: 6px 0;
-  cursor: grab;
 }
 
 .ov-bound-row + .ov-bound-row {
@@ -1678,7 +1679,6 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   flex-direction: column;
   gap: 8px;
   padding: 12px 0;
-  cursor: grab;
 }
 .ov-card + .ov-card {
   border-top: 1px solid var(--table-row);
