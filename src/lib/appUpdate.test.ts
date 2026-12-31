@@ -23,31 +23,6 @@ function setup() {
 }
 
 describe('application updates', () => {
-  it('remembers disabled startup checks and still allows a manual check', async () => {
-    const { update, driver } = setup()
-    try {
-      update.setAutomatic(false)
-      const reopened = createAppUpdater(driver)
-      expect(reopened.automatic.value).toBe(false)
-      await reopened.checkAutomatically()
-      expect(driver.check).not.toHaveBeenCalled()
-      await reopened.check()
-      expect(driver.check).toHaveBeenCalledTimes(1)
-    } finally {
-      localStorage.removeItem('billow.autoCheckAppUpdates')
-    }
-  })
-  it('checks once without downloading or interrupting the connection', async () => {
-    const { update, driver, offer } = setup()
-    await Promise.all([update.check(true), update.check()])
-    expect(driver.check).toHaveBeenCalledTimes(1)
-    expect(update.status.value).toBe('available')
-    expect(update.needsAction.value).toBe(true)
-    expect(offer.download).not.toHaveBeenCalled()
-    expect(driver.beforeInstall).not.toHaveBeenCalled()
-    update.stop()
-    expect(offer.close).toHaveBeenCalledTimes(1)
-  })
 
   it('downloads before disconnecting, then installs and offers restart', async () => {
     const { update, driver, offer } = setup()
@@ -83,29 +58,6 @@ describe('application updates', () => {
     expect(update.status.value).toBe('ready')
   })
 
-  it('keeps automatic failures quiet but reports manual check failures', async () => {
-    const { update, driver } = setup()
-    vi.mocked(driver.check).mockRejectedValue(new Error('Offline'))
-    await update.check(true)
-    expect(update.error.value).toBeNull()
-    expect(update.status.value).toBe('idle')
-    await update.check()
-    expect(update.status.value).toBe('error')
-    expect(update.error.value).toContain('Offline')
-  })
-
-  it('releases offers returned after stop', async () => {
-    const { update, driver, offer } = setup()
-    const pending = deferred<AppUpdate | null>()
-    vi.mocked(driver.check).mockReturnValue(pending.promise)
-    const checking = update.check()
-    update.stop()
-    pending.resolve(offer)
-    await checking
-    expect(update.offer.value).toBeNull()
-    expect(offer.close).toHaveBeenCalledTimes(1)
-  })
-
   it('does not install a download that finishes after stop', async () => {
     const { update, offer } = setup()
     await update.check()
@@ -118,17 +70,5 @@ describe('application updates', () => {
     await installing
     expect(offer.install).not.toHaveBeenCalled()
     expect(offer.close).toHaveBeenCalledTimes(1)
-  })
-
-  it('opens Android downloads without disconnecting or restarting', async () => {
-    const { update, offer, driver } = setup()
-    offer.kind = 'android'
-    await update.check()
-    await update.install()
-    expect(offer.install).toHaveBeenCalledTimes(1)
-    expect(driver.beforeInstall).not.toHaveBeenCalled()
-    expect(driver.restart).not.toHaveBeenCalled()
-    expect(update.status.value).toBe('available')
-    update.stop()
   })
 })

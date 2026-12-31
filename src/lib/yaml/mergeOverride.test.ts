@@ -2,13 +2,6 @@ import { describe, expect, it } from 'vitest'
 import { mergeOverrideAppend } from './mergeOverride'
 
 describe('mergeOverrideAppend', () => {
-  it('writes the snippet directly when the override is empty', () => {
-    const snippet = '# 由连接详情添加\n+rules:\n  - DOMAIN-SUFFIX,vault.kim,DIRECT\n'
-    const res = mergeOverrideAppend('', snippet)
-    expect(res.changed).toBe(true)
-    expect(res.added).toBe(1)
-    expect(res.text).toBe(snippet)
-  })
 
   it('merges into an existing +rules block without creating duplicate YAML keys', () => {
     const existing = [

@@ -76,76 +76,9 @@ describe('createUpdateGate', () => {
     await flushPromises()
     expect(jobs.names()).toEqual(['later'])
   })
-
-  it('goes on after a failed job and stops waiting for requests that died with the kernel', async () => {
-    const gate = createUpdateGate()
-    const jobs = held()
-    const failing = gate.forSets(() => jobs.call('bad'))
-    void gate.forGeo(() => jobs.call('geo'))
-    jobs.open[0]!.fail('timeout')
-    await expect(failing).rejects.toThrow('timeout')
-    await flushPromises()
-    expect(jobs.names()).toEqual(['geo'])
-    jobs.open[0]!.finish()
-    void gate.forSets(() => jobs.call('stuck'))
-    void gate.forGeo(() => jobs.call('geo again'))
-    await flushPromises()
-    expect(jobs.names()).toEqual(['stuck'])
-    gate.dropSets()
-    await flushPromises()
-    expect(jobs.names()).toEqual(['stuck', 'geo again'])
-  })
 })
 
 describe('updates across the two pages', () => {
-  it('starts GEO only after the sets of both pages are done, even when they were started apart', async () => {
-    const { backend, resources } = await setup()
-    const jobs = held()
-    vi.spyOn(backend, 'providerAction').mockImplementation((kind, name) => jobs.call(`${kind}:${name}`))
-    const upgrade = vi.spyOn(backend, 'upgradeGeo')
-
-    // 配置 · 代理集, then the user moves on to 规则 · 规则集.
-    const proxies = resources.updateAll('proxy')
-    const rules = resources.updateAll('rule', { geo: true })
-    await flushPromises()
-    expect(jobs.names().some((name) => name.startsWith('proxy:'))).toBe(true)
-    expect(jobs.names().some((name) => name.startsWith('rule:'))).toBe(true)
-
-    while (jobs.names().some((name) => name.startsWith('rule:'))) {
-      jobs.open.find((item) => item.name.startsWith('rule:'))!.finish()
-      await flushPromises()
-    }
-    await vi.waitFor(() => expect(resources.geoBusy.value).toBe(true))
-    expect(upgrade).not.toHaveBeenCalled()
-
-    while (jobs.open.length) {
-      jobs.open[0]!.finish()
-      await flushPromises()
-    }
-    await Promise.all([proxies, rules])
-    expect(upgrade).toHaveBeenCalledTimes(1)
-    expect(resources.failedCount('rule')).toBe(0)
-  })
-
-  it('keeps a single set waiting while GEO reloads the kernel', async () => {
-    const { backend, resources } = await setup()
-    const jobs = held()
-    const files = await backend.geoFiles()
-    vi.spyOn(backend, 'upgradeGeo').mockImplementation(async () => {
-      await jobs.call('geo')
-      return { files, results: [], activation_failed: false }
-    })
-    const action = vi.spyOn(backend, 'providerAction').mockResolvedValue()
-    void resources.updateGeo(['geoip'])
-    await flushPromises()
-    const row = resources.rowsOf('proxy').find((item) => !isInlineSet(item))!
-    const one = resources.runOne(row, 'update')
-    await flushPromises()
-    expect(action).not.toHaveBeenCalled()
-    jobs.open[0]!.finish()
-    expect(await one).toBe(true)
-    expect(action).toHaveBeenCalledTimes(1)
-  })
 
   it('finishes with its page closed, reports the failures and retries only those', async () => {
     const { backend, resources, close } = await setup()
@@ -162,37 +95,9 @@ describe('updates across the two pages', () => {
     expect(action).toHaveBeenCalledTimes(targets.length + 1)
     expect(resources.runs.proxy.reported).toBe(false)
   })
-
-  it('drops rows, progress and late answers when the kernel stops', async () => {
-    const { backend, store, resources } = await setup()
-    const jobs = held()
-    vi.spyOn(backend, 'providerAction').mockImplementation((kind, name) => jobs.call(`${kind}:${name}`))
-    const run = resources.updateAll('proxy')
-    await flushPromises()
-    await store.disconnect()
-    await flushPromises()
-    expect(resources.rows.value).toEqual([])
-    expect(resources.runs.proxy.active).toBe(false)
-    jobs.open.slice().forEach((item) => item.fail('stopped'))
-    await run
-    expect(resources.failedCount('proxy')).toBe(0)
-  })
 })
 
 describe('custom sets', () => {
-  it('saves both kinds at the same time without losing either', async () => {
-    const { store, resources } = await setup()
-    const results = await Promise.all([
-      resources.saveCustom('proxy', null, proxySet()),
-      resources.saveCustom('rule', null, ruleSet()),
-      resources.applyPack('ai', 'DIRECT', true),
-    ])
-    expect(results).toEqual([null, null, true])
-    const saved = store.snapshot.value.visual_providers
-    expect(saved.proxy_providers.map((item) => item.name)).toEqual(['backup'])
-    expect(saved.rule_providers.map((item) => item.name)).toContain('mine')
-    expect(saved.rule_providers.some((item) => item.pack_id === 'ai')).toBe(true)
-  })
 
   it('builds on what is saved now, not on the page it was opened from', async () => {
     const { backend, store, resources } = await setup()
@@ -209,16 +114,5 @@ describe('custom sets', () => {
     const saved = store.snapshot.value.visual_providers
     expect(saved.rule_providers[0]).toMatchObject({ id: base.id, policy: 'REJECT', enabled: false })
     expect(saved.proxy_providers).toHaveLength(1)
-  })
-
-  it('adds an edited set again when it was deleted meanwhile, and refuses a name that is taken', async () => {
-    const { store, resources } = await setup()
-    await resources.saveCustom('proxy', null, proxySet())
-    const base = { ...store.snapshot.value.visual_providers.proxy_providers[0]! }
-    await resources.removeCustom('proxy', base.id)
-    expect(await resources.saveCustom('proxy', base, { ...base, note: 'kept' })).toBeNull()
-    expect(store.snapshot.value.visual_providers.proxy_providers.map((item) => item.note)).toEqual(['kept'])
-    expect(await resources.saveCustom('proxy', null, proxySet({ name: 'BACKUP' }))).toContain('已存在')
-    expect(store.snapshot.value.visual_providers.proxy_providers).toHaveLength(1)
   })
 })

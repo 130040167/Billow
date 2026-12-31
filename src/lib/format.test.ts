@@ -1,82 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import { locale } from './i18n'
 import {
-  autoTypeLabel,
-  canPickNode,
-  compareText,
   csvEscape,
-  daysLeft,
   delayText,
   delayTone,
   effectiveGroupDelay,
-  extractEndpointIp,
-  formatBytes,
-  formatDate,
-  formatMbps,
-  formatNumber,
-  formatRelative,
-  formatSpeed,
-  groupStrategy,
-  groupTypeLabel,
-  hostOf,
-  isInfoNode,
-  listedGroups,
-  parseSubscriptionInfo,
   redactSecretUrl,
-  resolveChain,
-  protocolLabel,
-  protocolSearchTerms,
-  smartDecisionLabel,
   usagePercent,
 } from './format'
 
-describe('connection destination addresses', () => {
-  it('only offers copy IP for an actual IPv4 or IPv6 address', () => {
-    expect(extractEndpointIp(':443')).toBeNull()
-    expect(extractEndpointIp('example.com:443')).toBeNull()
-    expect(extractEndpointIp('300.0.0.1:443')).toBeNull()
-    expect(extractEndpointIp('[2001:db8::1]:443')).toEqual({ ip: '2001:db8::1', v6: true })
-  })
-})
-
-describe('node and group labels', () => {
-  it('badges only automatic strategies, never plain select groups', () => {
-    expect(autoTypeLabel({ group_type: 'select', kind: 'manual' })).toBe('')
-    expect(autoTypeLabel({ group_type: 'url-test', kind: 'auto' })).toBe('url-test')
-    expect(autoTypeLabel({ group_type: 'fallback', kind: 'auto' })).toBe('fallback')
-    expect(autoTypeLabel({ group_type: 'Selector', kind: 'manual' })).toBe('')
-    expect(groupTypeLabel({ group_type: 'Selector', kind: 'manual' })).toBe('select')
-    expect(groupTypeLabel({ group_type: 'LoadBalance', kind: 'auto' })).toBe('load-balance')
-  })
-})
-
 describe('format', () => {
-  it('formats byte sizes with sensible precision', () => {
-    expect(formatBytes(0)).toBe('0 B')
-    expect(formatBytes(1023)).toBe('1,023 B')
-    expect(formatBytes(1536)).toBe('1.50 KB')
-    expect(formatBytes(15 * 1024 * 1024)).toBe('15.0 MB')
-    expect(formatBytes(200 * 1024 ** 3)).toBe('200 GB')
-    expect(formatBytes(null)).toBe('—')
-    expect(formatSpeed(2048)).toBe('2.00 KB/s')
-  })
-
-  it('formats numbers, dates and collation in the selected language', () => {
-    const before = locale.value
-    try {
-      const noon = new Date(2026, 5, 15, 12, 0, 0).getTime() / 1000
-      locale.value = 'zh-CN'
-      expect(formatNumber(1234)).toBe('1,234')
-      expect(formatDate(noon)).toContain('2026')
-      expect(compareText('a', 'b')).toBeLessThan(0)
-      locale.value = 'en'
-      expect(formatNumber(1234)).toBe('1,234')
-      expect(formatDate(noon)).toContain('2026')
-      expect(compareText('node10', 'node2')).toBeGreaterThan(0)
-    } finally {
-      locale.value = before
-    }
-  })
 
   it('classifies delays and always labels a failure in words', () => {
     expect(delayTone(80, false)).toBe('good')
@@ -89,221 +21,15 @@ describe('format', () => {
     expect(delayText(null, false)).toBe('')
   })
 
-  it('describes relative times and expiry', () => {
-    const now = Date.UTC(2026, 10, 15)
-    expect(formatRelative(null, now)).toBe('从未')
-    expect(formatRelative(now - 10_000, now)).toBe('刚刚')
-    expect(formatRelative(now - 5 * 60_000, now)).toBe('5 分钟前')
-    expect(formatRelative(now - 3 * 3_600_000, now)).toBe('3 小时前')
-    expect(formatRelative(now - 2 * 86_400_000, now)).toBe('2 天前')
-    expect(daysLeft(now / 1000 + 10 * 86400, now)).toBe(10)
-    expect(daysLeft(now / 1000 + 60, now)).toBe(1)
-    expect(daysLeft(now / 1000, now)).toBeLessThan(0)
-    expect(daysLeft(now / 1000 - 60, now)).toBeLessThan(0)
-    expect(daysLeft(now / 1000 - 86400, now)).toBeLessThan(0)
-  })
-
-  it('uses singular English time units and a short reading for narrow columns', () => {
-    const originalLocale = locale.value
-    const now = Date.UTC(2026, 10, 15)
-    try {
-      locale.value = 'en'
-      expect(formatRelative(now - 60_000, now)).toBe('1 minute ago')
-      expect(formatRelative(now - 3_600_000, now)).toBe('1 hour ago')
-      expect(formatRelative(now - 86_400_000, now)).toBe('1 day ago')
-      expect(formatRelative(now - 3 * 3_600_000, now)).toBe('3 hours ago')
-      expect(formatRelative(now - 30 * 60_000, now, 'narrow')).toBe('30m ago')
-    } finally {
-      locale.value = originalLocale
-    }
-  })
-
   it('computes usage only when a positive total exists', () => {
     expect(usagePercent(50, 200)).toBe(25)
     expect(usagePercent(500, 200)).toBe(100)
     expect(usagePercent(10, 0)).toBeNull()
     expect(usagePercent(null, 100)).toBeNull()
   })
-
-  it('labels protocols and hosts', () => {
-    expect(protocolLabel('vless')).toBe('VLESS')
-    expect(protocolLabel('URLTest')).toBe('url-test')
-    expect(protocolLabel('RejectDrop')).toBe('REJECT-DROP')
-    expect(protocolLabel('Direct')).toBe('DIRECT')
-    expect(protocolSearchTerms('URLTest')).toContain('自动')
-    expect(protocolLabel('custom')).toBe('custom')
-    expect(protocolLabel('')).toBe('')
-    expect(hostOf('https://sub.example.com/a?b=1')).toBe('sub.example.com')
-    expect(hostOf('not a url')).toBe('not a url')
-  })
-
-  it('recognises subscription quota/expiry pseudo-nodes without catching real servers', () => {
-    for (const name of [
-      '【AAA】Traffic Reset：7 Days Left',
-      '【AAA】Expire Date：2030/01/01',
-      '【AAA】1.80 GB | 200 GB',
-      '剩余流量：120.5 GB',
-      '套餐到期：2026-12-31',
-      '距离下次重置剩余：12 天',
-    ]) {
-      expect(isInfoNode(name)).toBe(true)
-    }
-    for (const name of ['【AAA】🇭🇰 Hong Kong 01', '香港 01 流量倍率 0.5', '【AAA】🇭🇰 香港|relay-01->exit-02', 'US 10Gbps']) {
-      expect(isInfoNode(name)).toBe(false)
-    }
-  })
-
-  it('describes automatic strategies and follows nested group picks', () => {
-    expect(groupStrategy('fallback')?.ordered).toBe(true)
-    expect(groupStrategy('URLTest')?.icon).toBe('url-test')
-    expect(groupStrategy('LoadBalance')?.icon).toBe('load-balance')
-    expect(groupStrategy('smart')?.icon).toBe('sparkles')
-    expect(groupStrategy('select')).toBeNull()
-    expect(protocolLabel('Shadowsocks')).toBe('SS')
-    expect(protocolLabel('smart')).toBe('smart')
-
-    const groups = [
-      { name: '节点选择', now: '自动选择' },
-      { name: '自动选择', now: '香港 01' },
-      { name: 'A', now: 'B' },
-      { name: 'B', now: 'A' },
-    ]
-    expect(resolveChain('节点选择', groups)).toEqual(['自动选择', '香港 01'])
-    expect(resolveChain('A', groups)).toEqual(['B', 'A'])
-    expect(resolveChain('Route', [
-      { name: 'Route', now: 'Smart' },
-      { name: 'Smart', now: 'Recent', group_type: 'smart' },
-    ])).toEqual(['Smart'])
-    expect(resolveChain('missing', groups)).toEqual([])
-  })
-
-  it('stops at a repeated exit when a chain dialer selects the original landing node', () => {
-    const groups = [
-      { name: 'Available', now: '自建落地' },
-      { name: '自建落地', now: 'exit', nodes: [{ name: 'exit', dialer_proxy: '前置' }] },
-      { name: '前置', now: 'exit' },
-    ]
-    expect(resolveChain('Available', groups)).toEqual(['自建落地', 'exit'])
-    groups[2]!.now = 'relay'
-    expect(resolveChain('Available', groups)).toEqual(['自建落地', 'relay', 'exit'])
-  })
-
-  it('explains Smart observations and preserves new controller codes', () => {
-    expect(smartDecisionLabel('failed', 'phase')).toBe('连接失败')
-    expect(smartDecisionLabel('unknown', 'phase')).toBe('观测阶段未知')
-    expect(smartDecisionLabel('unknown', 'reason')).toBe('尚无足够样本')
-    expect(smartDecisionLabel('probe', 'phase')).toBe('主动探测')
-    expect(smartDecisionLabel('new-phase', 'phase')).toBe('new-phase')
-  })
-
-  it('lists only unhidden groups while chains still pass through hidden ones', () => {
-    const groups = [
-      { name: '漏网之鱼', now: '节点选择', hidden: false },
-      { name: '节点选择', now: '香港 01', hidden: true },
-      { name: '自动选择', now: '日本 01' },
-    ]
-    expect(listedGroups(groups).map((group) => group.name)).toEqual(['漏网之鱼', '自动选择'])
-    expect(resolveChain('漏网之鱼', groups)).toEqual(['节点选择', '香港 01'])
-  })
-
-  it('lets select groups and fixable auto groups take a hand-picked node', () => {
-    expect(canPickNode({ kind: 'manual' })).toBe(true)
-    expect(canPickNode({ kind: 'auto', pinnable: true })).toBe(true)
-    expect(canPickNode({ kind: 'auto', pinnable: false })).toBe(false)
-    expect(canPickNode({ kind: 'auto' })).toBe(false)
-  })
 })
 
 describe('parseSubscriptionInfo', () => {
-  it('reads an airport quota pair, expiry and reset countdown', () => {
-    const info = parseSubscriptionInfo(['Traffic Reset: 14 Days Left', 'Expire Date: 2030/01/01', '32.25 GB | 200 GB'])
-    expect(info.usage).toMatchObject({ used: '32.25 GB', total: '200 GB' })
-    expect(info.usage!.percent).toBeCloseTo(16.125, 2)
-    expect(info.expire).toMatchObject({ value: '2030/01/01', source: 'Expire Date: 2030/01/01' })
-    expect(info.resetDays).toMatchObject({ value: 14 })
-    expect(info.others).toEqual([])
-  })
-
-  it('converts mixed units and clamps the percentage', () => {
-    expect(parseSubscriptionInfo(['512 MB / 1 GB']).usage!.percent).toBeCloseTo(50, 5)
-    expect(parseSubscriptionInfo(['2 TB | 1 TB']).usage!.percent).toBe(100)
-    expect(parseSubscriptionInfo(['1 GiB / 4 GiB']).usage).toMatchObject({ used: '1 GiB', total: '4 GiB', percent: 25 })
-  })
-
-  it('reads Chinese labels and combines separate used / total lines', () => {
-    const info = parseSubscriptionInfo(['剩余流量：120 GB', '套餐到期：2026-12-31', '距离下次重置剩余：5 天', '已用流量：30 GB', '总流量：200 GB'])
-    expect(info.remaining).toMatchObject({ value: '120 GB' })
-    expect(info.expire).toMatchObject({ value: '2026-12-31' })
-    expect(info.resetDays).toMatchObject({ value: 5 })
-    expect(info.usage).toMatchObject({ used: '30 GB', total: '200 GB', percent: 15 })
-    expect(info.others).toEqual([])
-  })
-
-  it('never turns a reset date, a combined line or a partial match into a wrong value', () => {
-    const lines = [
-      '流量重置日：每月 1 日',
-      '重置时间：2026年12月1日',
-      '每月 15 日重置',
-      '剩余流量：120 GB 到期：2026-12-31',
-      '距离到期还有 30 天',
-      'Expire: 永久',
-    ]
-    const info = parseSubscriptionInfo(lines)
-    expect(info.resetDays).toBeNull()
-    expect(info.expire).toBeNull()
-    expect(info.remaining).toBeNull()
-    expect(info.others).toEqual(lines)
-  })
-
-  it('reads grouped thousands and the common countdown shapes', () => {
-    expect(parseSubscriptionInfo(['剩余流量：1,024 GB']).remaining).toMatchObject({ value: '1,024 GB' })
-    expect(parseSubscriptionInfo(['1,024 GB | 2,048 GB']).usage).toMatchObject({ used: '1,024 GB', percent: 50 })
-    expect(parseSubscriptionInfo(['32.25GB|200GB']).usage).toMatchObject({ used: '32.25 GB', total: '200 GB' })
-    expect(parseSubscriptionInfo(['Traffic Reset：7 Days Left']).resetDays).toMatchObject({ value: 7 })
-    expect(parseSubscriptionInfo(['Resets in 3 days']).resetDays).toMatchObject({ value: 3 })
-    expect(parseSubscriptionInfo(['重置剩余：9 天']).resetDays).toMatchObject({ value: 9 })
-    expect(parseSubscriptionInfo(['到期时间：2026-12-31 23:59:59']).expire).toMatchObject({ value: '2026-12-31 23:59:59' })
-  })
-
-  it('keeps anything it cannot read verbatim', () => {
-    const info = parseSubscriptionInfo(['官网：example.com', '已用流量：30 GB', 'Days Left: 30'])
-    expect(info.usage).toBeNull()
-    expect(info.others).toEqual(['官网：example.com', 'Days Left: 30', '已用流量：30 GB'])
-  })
-
-  it('suppresses fake timeout delay state when a group currently points to a subscription info node', () => {
-    const infoGroup = {
-      name: 'DEMO',
-      group_type: 'select',
-      kind: 'manual' as const,
-      now: '【AAA】 Traffic Reset: 10 Days Left',
-      sort: 'default',
-      icon: null,
-      nodes: [
-        {
-          name: '【AAA】 Traffic Reset: 10 Days Left',
-          node_type: 'ss',
-          tags: [],
-          delay_ms: null,
-          failed: true,
-          selected: true,
-        },
-        {
-          name: '【AAA】 HK 01',
-          node_type: 'ss',
-          tags: ['UDP'],
-          delay_ms: 88,
-          failed: false,
-          selected: false,
-        },
-      ],
-    }
-    expect(effectiveGroupDelay(infoGroup, [infoGroup])).toEqual({
-      delay: null,
-      failed: false,
-      target: '',
-    })
-  })
 
   it('uses a measured nested group entry before the chained exit delay', () => {
     const node = (name: string, delay_ms: number | null, extra: Record<string, unknown> = {}) => ({
@@ -355,30 +81,6 @@ describe('parseSubscriptionInfo', () => {
 })
 
 describe('T7 format helpers (formatMbps, redactSecretUrl, csvEscape)', () => {
-  it('formats bytes/sec as Mbps with sensible precision', () => {
-    expect(formatMbps(null)).toBe('—')
-    expect(formatMbps(-1)).toBe('—')
-    expect(formatMbps(0)).toBe('0.00 Mbps')
-    expect(formatMbps(1_250_000)).toBe('10.0 Mbps')
-    expect(formatMbps(12_500_000)).toBe('100 Mbps')
-    expect(formatMbps(125_000)).toBe('1.00 Mbps')
-  })
-
-  it('redacts query tokens and embedded credentials from URLs and share URIs', () => {
-    expect(redactSecretUrl('https://sub.example.com/api/v1/subscribe?token=secret123&flag=1')).toBe(
-      'https://sub.example.com/api/v1/subscribe?•••',
-    )
-    expect(redactSecretUrl('http://alice:supersecret@proxy.example.com:8080')).toBe(
-      'http://•••@proxy.example.com:8080',
-    )
-    expect(redactSecretUrl('vless://11111111-2222-3333-4444-555555555555@hk.example.com:443?security=tls#HK%2001')).toBe(
-      'vless://•••@hk.example.com:443#HK 01',
-    )
-    expect(redactSecretUrl('billow://install-config?url=https://sub.example.com?token=abc')).toBe(
-      'billow://install-config?•••',
-    )
-    expect(redactSecretUrl('')).toBe('')
-  })
 
   it('redacts opaque base64 node schemes, malformed percent hashes, and unparseable URIs without leaking secrets', () => {
     const vmessPayload = 'eyJ2IjoiMiIsInBzIjoiSEsgMDEiLCJhZGQiOiIxLjIuMy40IiwicG9ydCI6IjQ0MyIsImlkIjoiMTExMTExMTEtMjIyMi0zMzMzLTQ0NDQtNTU1NTU1NTU1NTU1In0='

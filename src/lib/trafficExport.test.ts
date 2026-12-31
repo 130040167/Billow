@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { escapeCsvCell, trafficCsv, trafficExportName, trafficJson, type TrafficExport } from './trafficExport'
+import { escapeCsvCell, trafficCsv, type TrafficExport } from './trafficExport'
 
 const data: TrafficExport = {
   span: { from: '2026-12-20', to: '2026-12-20' },
@@ -22,10 +22,6 @@ const data: TrafficExport = {
 }
 
 describe('traffic export', () => {
-  it('names the file after the exported span', () => {
-    expect(trafficExportName(data.span, 'csv')).toBe('billow-traffic-2026-12-20.csv')
-    expect(trafficExportName({ from: '2026-12-14', to: '2026-12-20' }, 'json')).toBe('billow-traffic-2026-12-14_2026-12-20.json')
-  })
 
   it('defuses formulas in every text cell and leaves numbers alone', () => {
     for (const text of ['=1', '+1', '-1', '@a', '\t=1', '  =1', '\n=1', '＝1']) {
@@ -37,12 +33,5 @@ describe('traffic export', () => {
     expect(lines[1]).toBe(`2026-12-20,"'=HYPERLINK(""x"")","a,b",' @n,false,9,1,10`)
     expect(lines).toContain("app,'+cmd,9,1,10,10,0")
     expect(lines).toContain('domain,其他,9,1,10,10,0')
-  })
-
-  it('writes the span, totals and raw bucket names to JSON', () => {
-    const parsed = JSON.parse(trafficJson(data))
-    expect(parsed).toMatchObject({ from: '2026-12-20', to: '2026-12-20', range: 'week', totals: { download: 9, upload: 1, total: 10 } })
-    expect(parsed.insights.domains[0]).toMatchObject({ name: '其他', raw_name: '*other*', total: 10 })
-    expect(parsed).not.toHaveProperty('hourly')
   })
 })

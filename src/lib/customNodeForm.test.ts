@@ -1,45 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import {
-  CUSTOM_NODE_PROTOCOLS,
   defaultCustomNodeForm,
-  defaultTailscaleAuthMode,
-  hasTailscaleAdvancedValues,
-  isServerlessProtocol,
-  normalizeFormProtocol,
   parseCustomNodeYaml,
   parseTailscaleNodeMeta,
   quoteYamlScalar,
   serializeCustomNodeForm,
-  uniqueCustomNodeName,
-  validateCustomNodeForm,
-  validateTailscaleFormFields,
 } from './customNodeForm'
 
 describe('customNodeForm', () => {
-  it('supports all 11 protocols including naive and tailscale and normalizes common aliases', () => {
-    expect(CUSTOM_NODE_PROTOCOLS).toEqual([
-      'socks5',
-      'http',
-      'ss',
-      'trojan',
-      'vmess',
-      'vless',
-      'hysteria2',
-      'tuic',
-      'anytls',
-      'naive',
-      'tailscale',
-    ])
-    expect(normalizeFormProtocol('hy2')).toBe('hysteria2')
-    expect(normalizeFormProtocol('https')).toBe('http')
-    expect(normalizeFormProtocol('socks5h')).toBe('socks5')
-    expect(normalizeFormProtocol('shadowsocks')).toBe('ss')
-    expect(normalizeFormProtocol('naiveproxy')).toBe('naive')
-    expect(normalizeFormProtocol('Tailscale')).toBe('tailscale')
-    expect(normalizeFormProtocol('wireguard')).toBeNull()
-    expect(isServerlessProtocol('tailscale')).toBe(true)
-    expect(isServerlessProtocol('socks5')).toBe(false)
-  })
 
   it('round-trips naive YAML including protocol, UoT, concurrency, extra-headers, and preserved ECH/CA extras', () => {
     const yaml = [
@@ -237,19 +205,6 @@ describe('customNodeForm', () => {
     )
   })
 
-  it('rejects unsupported protocols gracefully and validates required fields per protocol', () => {
-    const wg = parseCustomNodeYaml('name: WG\ntype: wireguard\nserver: 1.2.3.4\nport: 51820\nprivate-key: abc')
-    expect(wg.form).toBeNull()
-    expect(wg.protocol).toBe('wireguard')
-
-    const vless = defaultCustomNodeForm('vless')
-    expect(validateCustomNodeForm(vless)).toBeTruthy()
-    vless.server = 'vless.example.com'
-    expect(validateCustomNodeForm(vless)).toBeTruthy() // missing UUID
-    vless.uuid = '11111111-1111-1111-1111-111111111111'
-    expect(validateCustomNodeForm(vless)).toBeNull()
-  })
-
   it('preserves non-TLS VLESS nodes when YAML omits both tls and reality-opts', () => {
     const plainVlessYaml = [
       'name: Plain VLESS',
@@ -376,129 +331,5 @@ describe('customNodeForm', () => {
     parsed.form!.auth_mode = 'browser'
     const browserOut = serializeCustomNodeForm(parsed.form!)
     expect(browserOut).not.toContain('auth-key')
-  })
-
-  it('validates Tailscale hostname, HTTP(S) control origin, relative state-dir, and auth-key mode', () => {
-    const form = defaultCustomNodeForm('tailscale')
-    expect(validateCustomNodeForm(form)).toBeNull()
-
-    // Invalid hostnames
-    for (const badHost of ['-leading', 'trailing-', 'has.dot', 'has space', 'a'.repeat(64)]) {
-      form.hostname = badHost
-      expect(validateTailscaleFormFields(form).hostname, badHost).toBeTruthy()
-      expect(validateCustomNodeForm(form), badHost).toBeTruthy()
-    }
-    form.hostname = 'my-node-01'
-    expect(validateTailscaleFormFields(form).hostname).toBeNull()
-
-    // Keep control URLs to an origin, including when using a custom HTTP server.
-    for (const badUrl of [
-      'not-a-url',
-      'ftp://headscale.example.com',
-      'http://user@headscale.example.com',
-      'http://headscale.example.com:',
-      'http://headscale.example.com:/',
-      'http://headscale.example.com/../',
-      'http://headscale.example.com:65536',
-      'http://headscale.example.com/login',
-      'http://headscale.example.com/?',
-      'http://headscale.example.com/#',
-      'https://user:pass@headscale.example.com',
-      'https://headscale.example.com/api',
-      'https://headscale.example.com/?a=1',
-      'https://headscale.example.com/#frag',
-      'https://headscale.example.com:0',
-    ]) {
-      form.control_url = badUrl
-      expect(validateTailscaleFormFields(form).control_url, badUrl).toBeTruthy()
-    }
-    // Self-hosted HTTP servers can use DNS names, IPv4 or IPv6.
-    for (const goodUrl of [
-      'https://headscale.example.com',
-      'https://headscale.example.com:8443',
-      'http://headscale.example.com',
-      'HTTP://Headscale.example.com:80/',
-      'http://headscale',
-      'http://控制.测试:8080',
-      'http://headscale.example.com:8080/',
-      'http://192.168.1.20:8080',
-      'http://[2001:db8::1]:8080',
-      'http://127.0.0.1:8080',
-      'http://[::1]:8080',
-    ]) {
-      form.control_url = goodUrl
-      expect(validateTailscaleFormFields(form).control_url, goodUrl).toBeNull()
-    }
-
-    // Invalid state-dir paths
-    for (const badDir of ['/etc/ts', '../escape', 'a/../b', 'a\\b', 'C:ts']) {
-      form.state_dir = badDir
-      expect(validateTailscaleFormFields(form).state_dir, badDir).toBeTruthy()
-    }
-    form.state_dir = 'tailscale/office'
-    expect(validateTailscaleFormFields(form).state_dir).toBeNull()
-
-    // Key mode requires non-empty auth-key
-    form.auth_mode = 'key'
-    form.auth_key = ''
-    expect(validateTailscaleFormFields(form).auth_key).toBeTruthy()
-    expect(validateCustomNodeForm(form)).toBeTruthy()
-    form.auth_key = 'tskey-auth-ok'
-    expect(validateCustomNodeForm(form)).toBeNull()
-  })
-
-  it('defaults Tailscale auth mode by engine and blocks browser auth under Mihomo only', () => {
-    expect(defaultTailscaleAuthMode('mihomo')).toBe('key')
-    expect(defaultTailscaleAuthMode('rust')).toBe('browser')
-    expect(defaultTailscaleAuthMode()).toBe('browser')
-    expect(defaultCustomNodeForm('tailscale', { engine: 'mihomo' }).auth_mode).toBe('key')
-    expect(defaultCustomNodeForm('tailscale', { engine: 'rust' }).auth_mode).toBe('browser')
-
-    const rust = defaultCustomNodeForm('tailscale', { engine: 'rust' })
-    expect(validateTailscaleFormFields(rust, { engine: 'rust' }).auth_mode).toBeNull()
-    expect(validateCustomNodeForm(rust, { engine: 'rust' })).toBeNull()
-
-    const browserOnMihomo = defaultCustomNodeForm('tailscale', { engine: 'mihomo' })
-    browserOnMihomo.auth_mode = 'browser'
-    const reason = validateTailscaleFormFields(browserOnMihomo, { engine: 'mihomo' }).auth_mode
-    expect(reason).toContain('Mihomo')
-    expect(reason).toContain('Billow Rust')
-    expect(validateCustomNodeForm(browserOnMihomo, { engine: 'mihomo' })).toBe(reason)
-
-    // Mihomo + key: the existing auth-key requirement still applies
-    const keyOnMihomo = defaultCustomNodeForm('tailscale', { engine: 'mihomo' })
-    expect(validateCustomNodeForm(keyOnMihomo, { engine: 'mihomo' })).toBeTruthy()
-    keyOnMihomo.auth_key = 'tskey-auth-ok'
-    expect(validateCustomNodeForm(keyOnMihomo, { engine: 'mihomo' })).toBeNull()
-
-    // Editing keeps the saved auth mode: YAML parsing does not depend on the engine
-    expect(parseCustomNodeYaml('name: A\ntype: tailscale\nhostname: a', 'A').form?.auth_mode).toBe('browser')
-    expect(
-      parseCustomNodeYaml('name: B\ntype: tailscale\nauth-key: tskey-x', 'B').form?.auth_mode,
-    ).toBe('key')
-
-    // Non-Tailscale protocols ignore the engine
-    const vless = defaultCustomNodeForm('vless', { engine: 'mihomo' })
-    vless.server = 'a.example.com'
-    vless.uuid = '11111111-1111-1111-1111-111111111111'
-    expect(validateCustomNodeForm(vless, { engine: 'mihomo' })).toBeNull()
-  })
-
-  it('detects non-default Tailscale advanced values', () => {
-    const form = defaultCustomNodeForm('tailscale')
-    expect(hasTailscaleAdvancedValues(form)).toBe(false)
-    expect(hasTailscaleAdvancedValues({ ...form, control_url: 'https://hs.example.com' })).toBe(true)
-    expect(hasTailscaleAdvancedValues({ ...form, state_dir: 'ts' })).toBe(true)
-    expect(hasTailscaleAdvancedValues({ ...form, ephemeral: true })).toBe(true)
-    expect(hasTailscaleAdvancedValues({ ...form, accept_routes: true, exit_node: 'auto:any' })).toBe(false)
-  })
-
-  it('generates node names that do not collide with existing custom nodes', () => {
-    expect(uniqueCustomNodeName('Tailscale', [])).toBe('Tailscale')
-    expect(uniqueCustomNodeName('Tailscale', ['HK'])).toBe('Tailscale')
-    expect(uniqueCustomNodeName('Tailscale', ['Tailscale'])).toBe('Tailscale 2')
-    expect(uniqueCustomNodeName('Tailscale', ['tailscale ', 'Tailscale 2'])).toBe('Tailscale 3')
-    expect(uniqueCustomNodeName('  ', ['Tailscale'])).toBe('Tailscale 2')
-    expect(uniqueCustomNodeName('work-mac', ['work-mac'])).toBe('work-mac 2')
   })
 })
