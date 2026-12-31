@@ -87,6 +87,9 @@ test('source capability index covers config, protocols, rules and platforms', as
   assert.equal(index.upstream.version, pinnedIndex.upstream.version)
   assert.equal(index.upstream.treeSha256, pinnedIndex.upstream.treeSha256)
   assert.equal(index.upstream.commit, probe.androidCommit)
+  for (const section of ['proxies', 'listeners']) {
+    assert.deepEqual(index[section], pinnedIndex[section], `regenerate the ${section} capability index from the pinned source`)
+  }
   const fieldNames = index.configFields.map((field) => field.name)
   for (const expected of ['mixed-port', 'mode', 'rules', 'dns', 'tun', 'listeners', 'proxy-providers']) {
     assert.ok(fieldNames.includes(expected), `config field ${expected} is indexed`)
@@ -151,21 +154,30 @@ test('the Rust mapping names only pinned entries and explains partial support', 
   for (const type of ['ssh', 'tuic', 'hysteria', 'hysteria2']) {
     assert.equal(mapping.proxies[type]?.status, 'partial', `${type} is partially implemented with the gaps named`)
   }
+  for (const section of ['proxies', 'listeners']) {
+    assert.equal(mapping[section].naive?.status, 'partial')
+    assert.match(mapping[section].naive.reason, /UoT/)
+    assert.match(mapping[section].naive.reason, /QPACK/)
+  }
+  assert.equal(mapping.listeners.hysteria2?.status, 'partial')
+  assert.match(mapping.listeners.hysteria2.reason, /Realm/)
+  assert.ok(mapping.proxies.sudoku.options.includes('server-key'))
+  assert.ok(mapping.proxies.sudoku.options.includes('udp-mode'))
   // T14 delivered RFC 9298 CONNECT-UDP and rejects the pinned CONNECT-IP flow
   // by name, so masque is partial, never implemented.
   assert.equal(mapping.proxies.masque?.status, 'partial')
   assert.match(mapping.proxies.masque?.reason ?? '', /CONNECT-IP/)
   // T13 delivered the clean-room mieru TCP slice; its rejected pieces are named
   // in `reason`/`notImplemented`. T17 translated the pinned GPL-3.0
-  // `transport/sudoku`: it is partial (HTTP tunnel modes and UoT rejected) and
-  // its licence entry must say so, never claiming plain MIT.
+  // `transport/sudoku`. Legacy UoT and the v2 server-key path have distinct
+  // options and the licence entry must retain their provenance.
   for (const type of ['mieru']) {
     assert.equal(mapping.proxies[type]?.status, 'partial', `${type} is implemented for TCP with its gaps named`)
     assert.match(mapping.proxies[type]?.reason ?? '', /rejected at load/, `${type} names the rejected pieces`)
   }
   assert.equal(mapping.proxies.sudoku?.status, 'partial', 'sudoku is a GPL-3.0-derived translation with named gaps')
-  assert.match(mapping.proxies.sudoku?.reason ?? '', /UoT/, 'sudoku names the rejected UoT association')
-  assert.match(mapping.proxies.sudoku?.reason ?? '', /HTTP tunnel/, 'sudoku names the rejected HTTP tunnel modes')
+  assert.match(mapping.proxies.sudoku?.reason ?? '', /UoT/, 'sudoku names the legacy UoT association')
+  assert.match(mapping.proxies.sudoku?.reason ?? '', /HTTP tunnel/, 'sudoku distinguishes legacy HTTP tunnel limitations')
   assert.match(mapping.proxies.sudoku?.license ?? '', /GPL-3\.0/, 'sudoku records its GPL-3.0 provenance')
   // T15 delivered shadowquic as a partial family (TCP/UDP + JLS, named
   // zero-rtt/QUIC-v2/Brutal rejections); it must not be claimed as fully

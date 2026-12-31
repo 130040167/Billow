@@ -884,8 +884,8 @@
     },
     "sudoku": {
       "status": "partial",
-      "reason": "TCP sessions with the legacy HTTP mask, the pure and packed downlink codecs, table rotation, all three record AEAD methods, the session mux (`multiplex: on`) and `dialer-proxy` (the exit's server connection is carried by a socks5 hop chain, repaired in T17-A3) are translated from the pinned GPL-3.0 `transport/sudoku` (T17); the HTTP tunnel modes (`stream`/`poll`/`auto`/`ws`) are rejected at load with the reason recorded, and T33 implements the UoT association (`udp: true`) verified against the pinned sudoku listener. T28: the shared stream dialer applies `tfo`/`mptcp`/`interface-name`/`routing-mark`/`ip-version`.",
-      "license": "GPL-3.0-derived translation of Mihomo `transport/sudoku` v1.19.34 (commit 0455d0d28c4526937380505153e65a843d8612e8); the kernel workspace is GPL-3.0-only, any distribution of the combined work must follow GPL-3.0 (source availability etc.), see native-kernel/COPYING.GPL-3.0 and THIRD_PARTY_NOTICES.md",
+      "reason": "The legacy implementation supports TCP, UoT and a header mask. Legacy HTTP tunnel modes remain unsupported. A server-key selects Sudoku v2 with stream multiplexing, native QUIC, addressed UDP and an optional HTTP mask. V2 HTTP uploads are sequential and the legacy mode, path-root and multiplex settings inside httpmask are rejected.",
+      "license": "GPL-3.0-derived translation of Mihomo transport/sudoku (legacy v1.19.34) and transport/sudoku/tsudoku (Alpha 4629332). See native-kernel/THIRD_PARTY_NOTICES.md and COPYING.GPL-3.0.",
       "options": [
         "server",
         "port",
@@ -908,13 +908,21 @@
         "interface-name",
         "routing-mark",
         "ip-version",
-        "udp: true (KIP StartUoT; u16 addr len | u16 payload len | addr | payload frames, one association per proxy)"
+        "udp: true (KIP StartUoT; u16 addr len | u16 payload len | addr | payload frames, one association per proxy)",
+        "server-key",
+        "udp-mode",
+        "conns",
+        "padding-rate",
+        "httpmask.disable",
+        "httpmask.host",
+        "httpmask.tls"
       ],
-      "udp": "implemented: `udp: true` opens the KIP `StartUoT` session (features OPEN_TCP|UOT, `KIPTypeStartUoT` after the rekey) and frames every datagram as `u16 address length | u16 payload length | SOCKS5 address | payload` (`transport/sudoku/uot.go`); one association serves every destination, through one socks5 `dialer-proxy` hop like TCP, and both the mixed inbound and the TUN data plane build it.",
+      "udp": "Legacy uses KIP StartUoT and addressed datagrams. V2 supports UDP over the stream and QUIC datagrams according to udp-mode.",
       "notImplemented": [
-        "http-mask-mode: stream/poll/auto/ws"
+        "legacy http-mask-mode: stream/poll/auto/ws",
+        "v2 httpmask.mode, httpmask.path-root and httpmask.multiplex"
       ],
-      "notes": "the module files carry `SPDX-License-Identifier: GPL-3.0-only` and the upstream version/commit; `src/keys.rs` (`sudoku_seed`) and `src/proxies.rs` (`SudokuOutbound`, `parse_sudoku`) are mixed files with the same header on the derived item and the scope stated in their module docs; distribution must follow GPL-3.0 (native-kernel/COPYING.GPL-3.0),`dialer-proxy`: the dispatch builds the exit's server connection through the hop chain (`src/outbound/mod.rs::connect_via_hops`) and runs the sudoku handshake over it; the exit is never dropped, and exits other than socks5/sudoku (whose protocols cannot run over a stream) fail with a named chain error instead of letting a hop dial the target. The mux session cache key includes the hop chain and is cleared when the engine stops; with `multiplex: on` a new session performs the KIP `StartMux` handshake over the hop tunnel and a cache hit reuses the session without opening a hop connection (T17-A4),multiplex is the translated client side of `transport/sudoku/multiplex/session.go` (frames open/data/close/reset/ping/pong, one shared session per configuration, recreated after failure); frames are queued whole so streams do not interleave,the HTTP tunnel modes are a mihomo extension (`transport/sudoku/obfs/httpmask/tunnel_*`, ~1.8k lines) and stay rejected by name; the legacy header mask is implemented,tables are built once per configuration (288-grid shuffle, 1820 puzzle candidates per byte) and cached in-process,`multiplex: auto` behaves like `off`: the pinned mode only reuses an HTTP tunnel connection, and the HTTP tunnel layer is rejected T33: the UoT association is implemented (KIP StartUoT plus the pinned uot.go framing) and verified against the pinned sudoku listener; the HTTP tunnel modes stream/poll/auto/ws remain a named residual."
+      "notes": "Omit server-key to keep the legacy protocol. The v2 client requires a private key and the peer public key. The v2 UDP mode can be on, off or force."
     },
     "tuic": {
       "status": "partial",
@@ -1042,7 +1050,7 @@
         "ech-opts"
       ],
       "udp": "Addressed Hysteria2 QUIC datagram sessions (mixed SOCKS5 and TUN). The server must enable UDP in its HTTP/3 authentication response and negotiate QUIC datagrams.",
-      "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). Realm ECH applies to the peer QUIC session."
+      "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). Realm ECH applies to the peer QUIC session. Alpha WebRTC obfuscation is available with obfs-password. The pinned v1.19.36 reference predates this transport."
     },
     "shadowquic": {
       "status": "partial",
@@ -1249,6 +1257,28 @@
       "evidence": [
         "tool/kernel-compat/peers/openvpn-docker/Dockerfile"
       ]
+    },
+    "naive": {
+      "status": "partial",
+      "reason": "HTTP, HTTPS and QUIC CONNECT support padding, authentication and UoT v1/v2. HTTPS and QUIC pools are isolated by route, with at most 64 cached partitions per pool. HTTP/3 uses static QPACK. A chained QUIC connection requires a UDP relay.",
+      "options": [
+        "server",
+        "port",
+        "username",
+        "password",
+        "protocol",
+        "sni",
+        "ech-opts",
+        "insecure-concurrency",
+        "extra-headers",
+        "idle-timeout",
+        "tunnel-timeout",
+        "ca",
+        "udp",
+        "udp-over-tcp",
+        "udp-over-tcp-version",
+        "dialer-proxy"
+      ]
     }
   },
   "listeners": {
@@ -1287,6 +1317,14 @@
         "ECH",
         "reality-config"
       ]
+    },
+    "naive": {
+      "status": "partial",
+      "reason": "HTTP/1.1, HTTP/2 and HTTP/3 authenticate individual CONNECT requests and negotiate padding. UDP uses UoT v1 or v2. HTTP/3 uses static QPACK. Inbound ECH is unsupported and BBR profiles are approximate."
+    },
+    "hysteria2": {
+      "status": "partial",
+      "reason": "The QUIC listener supports TCP and UDP, user authentication, TLS client certificates, Salamander and Gecko. Alpha also adds WebRTC. Realm, ECH, masquerade, mux-option and bandwidth limits are unsupported on the listener."
     }
   },
   "groups": {

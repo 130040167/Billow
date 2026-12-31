@@ -8,7 +8,7 @@
     "version": "v1.19.36",
     "commit": "d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0",
     "archiveSha256": "b7a7576aae4317ede2e4fb1f211fe785aa79295a3fc4ea81f764a48b62201889",
-    "treeSha256": "c288c680c71dfa21de1fd91f5889a381853cd2dccabfed678e2fe346f36dc6a3",
+    "treeSha256": "e401a1cbbf12fc82255b361b2e6315bb9d0e89b1c1bfcd844d3875b1beb6b94f",
     "goDirective": "1.20",
     "androidBuildTags": [
       "with_gvisor",
@@ -5195,7 +5195,7 @@
           "ech-opts"
         ],
         "udp": "Addressed Hysteria2 QUIC datagram sessions (mixed SOCKS5 and TUN). The server must enable UDP in its HTTP/3 authentication response and negotiate QUIC datagrams.",
-        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). Realm ECH applies to the peer QUIC session."
+        "notes": "BasicOption dialer knobs are applied by the shared stream dialer: tfo (Linux TCP_FASTOPEN_CONNECT, macOS TCP_FASTOPEN), mptcp (IPPROTO_MPTCP, TCP fallback when the stack lacks it), interface-name (SO_BINDTODEVICE on Linux, IP_BOUND_IF/IPV6_BOUND_IF on macOS), routing-mark (SO_MARK on Linux; accepted and logged on other platforms exactly like the pinned dialer) and ip-version (address-family filter/order for the proxy-server name). Realm ECH applies to the peer QUIC session. Alpha WebRTC obfuscation is available with obfs-password. The pinned v1.19.36 reference predates this transport."
       }
     },
     {
@@ -7138,103 +7138,111 @@
         },
         {
           "name": "name",
-          "source": "adapter/outbound/sudoku.go:31"
-        },
-        {
-          "name": "server",
-          "source": "adapter/outbound/sudoku.go:32"
-        },
-        {
-          "name": "port",
-          "source": "adapter/outbound/sudoku.go:33"
-        },
-        {
-          "name": "key",
-          "source": "adapter/outbound/sudoku.go:34"
-        },
-        {
-          "name": "aead-method",
-          "source": "adapter/outbound/sudoku.go:35"
-        },
-        {
-          "name": "padding-min",
-          "source": "adapter/outbound/sudoku.go:36"
-        },
-        {
-          "name": "padding-max",
-          "source": "adapter/outbound/sudoku.go:37"
-        },
-        {
-          "name": "table-type",
-          "source": "adapter/outbound/sudoku.go:38"
-        },
-        {
-          "name": "enable-pure-downlink",
-          "source": "adapter/outbound/sudoku.go:39"
-        },
-        {
-          "name": "http-mask",
-          "source": "adapter/outbound/sudoku.go:40"
-        },
-        {
-          "name": "http-mask-mode",
-          "source": "adapter/outbound/sudoku.go:41"
-        },
-        {
-          "name": "http-mask-tls",
-          "source": "adapter/outbound/sudoku.go:42"
-        },
-        {
-          "name": "http-mask-host",
-          "source": "adapter/outbound/sudoku.go:43"
-        },
-        {
-          "name": "path-root",
-          "source": "adapter/outbound/sudoku.go:44"
-        },
-        {
-          "name": "multiplex",
-          "source": "adapter/outbound/sudoku.go:45"
-        },
-        {
-          "name": "http-mask-multiplex",
-          "source": "adapter/outbound/sudoku.go:46"
-        },
-        {
-          "name": "httpmask",
           "source": "adapter/outbound/sudoku.go:47"
         },
         {
-          "name": "httpmask.disable",
-          "source": "adapter/outbound/sudoku.go:53"
-        },
-        {
-          "name": "httpmask.mode",
-          "source": "adapter/outbound/sudoku.go:54"
-        },
-        {
-          "name": "httpmask.tls",
-          "source": "adapter/outbound/sudoku.go:55"
-        },
-        {
-          "name": "httpmask.host",
-          "source": "adapter/outbound/sudoku.go:56"
-        },
-        {
-          "name": "httpmask.path-root",
-          "source": "adapter/outbound/sudoku.go:57"
-        },
-        {
-          "name": "httpmask.multiplex",
-          "source": "adapter/outbound/sudoku.go:58"
-        },
-        {
-          "name": "custom-table",
+          "name": "server",
           "source": "adapter/outbound/sudoku.go:48"
         },
         {
-          "name": "custom-tables",
+          "name": "port",
           "source": "adapter/outbound/sudoku.go:49"
+        },
+        {
+          "name": "key",
+          "source": "adapter/outbound/sudoku.go:50"
+        },
+        {
+          "name": "aead-method",
+          "source": "adapter/outbound/sudoku.go:51"
+        },
+        {
+          "name": "padding-rate",
+          "source": "adapter/outbound/sudoku.go:52"
+        },
+        {
+          "name": "table-type",
+          "source": "adapter/outbound/sudoku.go:53"
+        },
+        {
+          "name": "enable-pure-downlink",
+          "source": "adapter/outbound/sudoku.go:54"
+        },
+        {
+          "name": "http-mask",
+          "source": "adapter/outbound/sudoku.go:55"
+        },
+        {
+          "name": "http-mask-mode",
+          "source": "adapter/outbound/sudoku.go:56"
+        },
+        {
+          "name": "http-mask-tls",
+          "source": "adapter/outbound/sudoku.go:57"
+        },
+        {
+          "name": "http-mask-host",
+          "source": "adapter/outbound/sudoku.go:58"
+        },
+        {
+          "name": "path-root",
+          "source": "adapter/outbound/sudoku.go:59"
+        },
+        {
+          "name": "multiplex",
+          "source": "adapter/outbound/sudoku.go:60"
+        },
+        {
+          "name": "http-mask-multiplex",
+          "source": "adapter/outbound/sudoku.go:61"
+        },
+        {
+          "name": "httpmask",
+          "source": "adapter/outbound/sudoku.go:62"
+        },
+        {
+          "name": "httpmask.disable",
+          "source": "adapter/outbound/sudoku.go:76"
+        },
+        {
+          "name": "httpmask.mode",
+          "source": "adapter/outbound/sudoku.go:77"
+        },
+        {
+          "name": "httpmask.tls",
+          "source": "adapter/outbound/sudoku.go:78"
+        },
+        {
+          "name": "httpmask.host",
+          "source": "adapter/outbound/sudoku.go:79"
+        },
+        {
+          "name": "httpmask.path-root",
+          "source": "adapter/outbound/sudoku.go:80"
+        },
+        {
+          "name": "httpmask.multiplex",
+          "source": "adapter/outbound/sudoku.go:81"
+        },
+        {
+          "name": "custom-table",
+          "source": "adapter/outbound/sudoku.go:63"
+        },
+        {
+          "name": "custom-tables",
+          "source": "adapter/outbound/sudoku.go:64"
+        },
+        {
+          "name": "server-key",
+          "source": "adapter/outbound/sudoku.go:67"
+        },
+        {
+          "name": "udp-mode",
+          "source": "adapter/outbound/sudoku.go:68"
+        },
+        {
+          "name": "conns",
+          "source": "adapter/outbound/sudoku.go:69"
         },
         {
           "name": "smux.enabled",
@@ -7287,8 +7295,8 @@
       ],
       "rustMapping": {
         "status": "partial",
-        "reason": "TCP sessions with the legacy HTTP mask, the pure and packed downlink codecs, table rotation, all three record AEAD methods, the session mux (`multiplex: on`) and `dialer-proxy` (the exit's server connection is carried by a socks5 hop chain, repaired in T17-A3) are translated from the pinned GPL-3.0 `transport/sudoku` (T17); the HTTP tunnel modes (`stream`/`poll`/`auto`/`ws`) are rejected at load with the reason recorded, and T33 implements the UoT association (`udp: true`) verified against the pinned sudoku listener. T28: the shared stream dialer applies `tfo`/`mptcp`/`interface-name`/`routing-mark`/`ip-version`.",
-        "license": "GPL-3.0-derived translation of Mihomo `transport/sudoku` v1.19.34 (commit 0455d0d28c4526937380505153e65a843d8612e8); the kernel workspace is GPL-3.0-only, any distribution of the combined work must follow GPL-3.0 (source availability etc.), see native-kernel/COPYING.GPL-3.0 and THIRD_PARTY_NOTICES.md",
+        "reason": "The legacy implementation supports TCP, UoT and a header mask. Legacy HTTP tunnel modes remain unsupported. A server-key selects Sudoku v2 with stream multiplexing, native QUIC, addressed UDP and an optional HTTP mask. V2 HTTP uploads are sequential and the legacy mode, path-root and multiplex settings inside httpmask are rejected.",
+        "license": "GPL-3.0-derived translation of Mihomo transport/sudoku (legacy v1.19.34) and transport/sudoku/tsudoku (Alpha 4629332). See native-kernel/THIRD_PARTY_NOTICES.md and COPYING.GPL-3.0.",
         "options": [
           "server",
           "port",
@@ -7311,13 +7319,21 @@
           "interface-name",
           "routing-mark",
           "ip-version",
-          "udp: true (KIP StartUoT; u16 addr len | u16 payload len | addr | payload frames, one association per proxy)"
+          "udp: true (KIP StartUoT; u16 addr len | u16 payload len | addr | payload frames, one association per proxy)",
+          "server-key",
+          "udp-mode",
+          "conns",
+          "padding-rate",
+          "httpmask.disable",
+          "httpmask.host",
+          "httpmask.tls"
         ],
-        "udp": "implemented: `udp: true` opens the KIP `StartUoT` session (features OPEN_TCP|UOT, `KIPTypeStartUoT` after the rekey) and frames every datagram as `u16 address length | u16 payload length | SOCKS5 address | payload` (`transport/sudoku/uot.go`); one association serves every destination, through one socks5 `dialer-proxy` hop like TCP, and both the mixed inbound and the TUN data plane build it.",
+        "udp": "Legacy uses KIP StartUoT and addressed datagrams. V2 supports UDP over the stream and QUIC datagrams according to udp-mode.",
         "notImplemented": [
-          "http-mask-mode: stream/poll/auto/ws"
+          "legacy http-mask-mode: stream/poll/auto/ws",
+          "v2 httpmask.mode, httpmask.path-root and httpmask.multiplex"
         ],
-        "notes": "the module files carry `SPDX-License-Identifier: GPL-3.0-only` and the upstream version/commit; `src/keys.rs` (`sudoku_seed`) and `src/proxies.rs` (`SudokuOutbound`, `parse_sudoku`) are mixed files with the same header on the derived item and the scope stated in their module docs; distribution must follow GPL-3.0 (native-kernel/COPYING.GPL-3.0),`dialer-proxy`: the dispatch builds the exit's server connection through the hop chain (`src/outbound/mod.rs::connect_via_hops`) and runs the sudoku handshake over it; the exit is never dropped, and exits other than socks5/sudoku (whose protocols cannot run over a stream) fail with a named chain error instead of letting a hop dial the target. The mux session cache key includes the hop chain and is cleared when the engine stops; with `multiplex: on` a new session performs the KIP `StartMux` handshake over the hop tunnel and a cache hit reuses the session without opening a hop connection (T17-A4),multiplex is the translated client side of `transport/sudoku/multiplex/session.go` (frames open/data/close/reset/ping/pong, one shared session per configuration, recreated after failure); frames are queued whole so streams do not interleave,the HTTP tunnel modes are a mihomo extension (`transport/sudoku/obfs/httpmask/tunnel_*`, ~1.8k lines) and stay rejected by name; the legacy header mask is implemented,tables are built once per configuration (288-grid shuffle, 1820 puzzle candidates per byte) and cached in-process,`multiplex: auto` behaves like `off`: the pinned mode only reuses an HTTP tunnel connection, and the HTTP tunnel layer is rejected T33: the UoT association is implemented (KIP StartUoT plus the pinned uot.go framing) and verified against the pinned sudoku listener; the HTTP tunnel modes stream/poll/auto/ws remain a named residual."
+        "notes": "Omit server-key to keep the legacy protocol. The v2 client requires a private key and the peer public key. The v2 UDP mode can be on, off or force."
       }
     },
     {
@@ -7770,9 +7786,186 @@
       }
     },
     {
+      "type": "naive",
+      "constructor": "outbound.NewNaive",
+      "source": "adapter/parser.go:198",
+      "referenceOptions": [
+        {
+          "name": "tfo",
+          "source": "adapter/outbound/base.go:194"
+        },
+        {
+          "name": "mptcp",
+          "source": "adapter/outbound/base.go:195"
+        },
+        {
+          "name": "interface-name",
+          "source": "adapter/outbound/base.go:196"
+        },
+        {
+          "name": "routing-mark",
+          "source": "adapter/outbound/base.go:197"
+        },
+        {
+          "name": "ip-version",
+          "source": "adapter/outbound/base.go:198"
+        },
+        {
+          "name": "dialer-proxy",
+          "source": "adapter/outbound/base.go:199"
+        },
+        {
+          "name": "name",
+          "source": "adapter/outbound/naive_stub.go:13"
+        },
+        {
+          "name": "server",
+          "source": "adapter/outbound/naive_stub.go:14"
+        },
+        {
+          "name": "port",
+          "source": "adapter/outbound/naive_stub.go:15"
+        },
+        {
+          "name": "username",
+          "source": "adapter/outbound/naive_stub.go:16"
+        },
+        {
+          "name": "password",
+          "source": "adapter/outbound/naive_stub.go:17"
+        },
+        {
+          "name": "protocol",
+          "source": "adapter/outbound/naive_stub.go:18"
+        },
+        {
+          "name": "sni",
+          "source": "adapter/outbound/naive_stub.go:19"
+        },
+        {
+          "name": "ech-opts",
+          "source": "adapter/outbound/naive_stub.go:20"
+        },
+        {
+          "name": "ech-opts.enable",
+          "source": "adapter/outbound/ech.go:13"
+        },
+        {
+          "name": "ech-opts.config",
+          "source": "adapter/outbound/ech.go:14"
+        },
+        {
+          "name": "ech-opts.query-server-name",
+          "source": "adapter/outbound/ech.go:16"
+        },
+        {
+          "name": "insecure-concurrency",
+          "source": "adapter/outbound/naive_stub.go:21"
+        },
+        {
+          "name": "extra-headers",
+          "source": "adapter/outbound/naive_stub.go:22"
+        },
+        {
+          "name": "idle-timeout",
+          "source": "adapter/outbound/naive_stub.go:23"
+        },
+        {
+          "name": "tunnel-timeout",
+          "source": "adapter/outbound/naive_stub.go:24"
+        },
+        {
+          "name": "ca",
+          "source": "adapter/outbound/naive_stub.go:25"
+        },
+        {
+          "name": "udp",
+          "source": "adapter/outbound/naive_stub.go:26"
+        },
+        {
+          "name": "udp-over-tcp",
+          "source": "adapter/outbound/naive_stub.go:27"
+        },
+        {
+          "name": "udp-over-tcp-version",
+          "source": "adapter/outbound/naive_stub.go:28"
+        },
+        {
+          "name": "smux.enabled",
+          "source": "adapter/outbound/singmux.go:24"
+        },
+        {
+          "name": "smux.protocol",
+          "source": "adapter/outbound/singmux.go:25"
+        },
+        {
+          "name": "smux.max-connections",
+          "source": "adapter/outbound/singmux.go:26"
+        },
+        {
+          "name": "smux.min-streams",
+          "source": "adapter/outbound/singmux.go:27"
+        },
+        {
+          "name": "smux.max-streams",
+          "source": "adapter/outbound/singmux.go:28"
+        },
+        {
+          "name": "smux.padding",
+          "source": "adapter/outbound/singmux.go:29"
+        },
+        {
+          "name": "smux.statistic",
+          "source": "adapter/outbound/singmux.go:30"
+        },
+        {
+          "name": "smux.only-tcp",
+          "source": "adapter/outbound/singmux.go:31"
+        },
+        {
+          "name": "smux.brutal-opts",
+          "source": "adapter/outbound/singmux.go:32"
+        },
+        {
+          "name": "smux.brutal-opts.enabled",
+          "source": "adapter/outbound/singmux.go:36"
+        },
+        {
+          "name": "smux.brutal-opts.up",
+          "source": "adapter/outbound/singmux.go:37"
+        },
+        {
+          "name": "smux.brutal-opts.down",
+          "source": "adapter/outbound/singmux.go:38"
+        }
+      ],
+      "rustMapping": {
+        "status": "partial",
+        "reason": "HTTP, HTTPS and QUIC CONNECT support padding, authentication and UoT v1/v2. HTTPS and QUIC pools are isolated by route, with at most 64 cached partitions per pool. HTTP/3 uses static QPACK. A chained QUIC connection requires a UDP relay.",
+        "options": [
+          "server",
+          "port",
+          "username",
+          "password",
+          "protocol",
+          "sni",
+          "ech-opts",
+          "insecure-concurrency",
+          "extra-headers",
+          "idle-timeout",
+          "tunnel-timeout",
+          "ca",
+          "udp",
+          "udp-over-tcp",
+          "udp-over-tcp-version",
+          "dialer-proxy"
+        ]
+      }
+    },
+    {
       "type": "openvpn",
       "constructor": "outbound.NewOpenVPN",
-      "source": "adapter/parser.go:198",
+      "source": "adapter/parser.go:205",
       "referenceOptions": [
         {
           "name": "tfo",
@@ -8024,7 +8217,7 @@
     {
       "type": "tailscale",
       "constructor": "outbound.NewTailscale",
-      "source": "adapter/parser.go:205",
+      "source": "adapter/parser.go:212",
       "referenceOptions": [
         {
           "name": "tfo",
@@ -8079,16 +8272,20 @@
           "source": "adapter/outbound/tailscale_stub.go:19"
         },
         {
-          "name": "accept-routes",
+          "name": "advertise-tags",
           "source": "adapter/outbound/tailscale_stub.go:21"
         },
         {
+          "name": "accept-routes",
+          "source": "adapter/outbound/tailscale_stub.go:23"
+        },
+        {
           "name": "exit-node",
-          "source": "adapter/outbound/tailscale_stub.go:22"
+          "source": "adapter/outbound/tailscale_stub.go:24"
         },
         {
           "name": "exit-node-allow-lan-access",
-          "source": "adapter/outbound/tailscale_stub.go:23"
+          "source": "adapter/outbound/tailscale_stub.go:25"
         },
         {
           "name": "smux.enabled",
@@ -8160,7 +8357,7 @@
     {
       "type": "zerotier",
       "constructor": "outbound.NewZeroTier",
-      "source": "adapter/parser.go:212",
+      "source": "adapter/parser.go:219",
       "referenceOptions": [
         {
           "name": "tfo",
@@ -8357,7 +8554,7 @@
     {
       "type": "easytier",
       "constructor": "outbound.NewEasyTier",
-      "source": "adapter/parser.go:219",
+      "source": "adapter/parser.go:226",
       "referenceOptions": [
         {
           "name": "tfo",
@@ -11199,8 +11396,8 @@
         }
       ],
       "rustMapping": {
-        "status": "unimplemented",
-        "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+        "status": "partial",
+        "reason": "The QUIC listener supports TCP and UDP, user authentication, TLS client certificates, Salamander and Gecko. Alpha also adds WebRTC. Realm, ECH, masquerade, mux-option and bandwidth limits are unsupported on the listener."
       }
     },
     {
@@ -11759,68 +11956,80 @@
           "source": "listener/inbound/sudoku.go:17"
         },
         {
-          "name": "padding-min",
+          "name": "table-type",
           "source": "listener/inbound/sudoku.go:18"
         },
         {
-          "name": "padding-max",
+          "name": "handshake-timeout",
           "source": "listener/inbound/sudoku.go:19"
         },
         {
-          "name": "table-type",
+          "name": "enable-pure-downlink",
           "source": "listener/inbound/sudoku.go:20"
         },
         {
-          "name": "handshake-timeout",
+          "name": "custom-table",
           "source": "listener/inbound/sudoku.go:21"
         },
         {
-          "name": "enable-pure-downlink",
+          "name": "custom-tables",
           "source": "listener/inbound/sudoku.go:22"
         },
         {
-          "name": "custom-table",
+          "name": "disable-http-mask",
           "source": "listener/inbound/sudoku.go:23"
         },
         {
-          "name": "custom-tables",
+          "name": "http-mask-mode",
           "source": "listener/inbound/sudoku.go:24"
         },
         {
-          "name": "disable-http-mask",
+          "name": "path-root",
           "source": "listener/inbound/sudoku.go:25"
         },
         {
-          "name": "http-mask-mode",
+          "name": "fallback",
           "source": "listener/inbound/sudoku.go:26"
         },
         {
-          "name": "path-root",
+          "name": "httpmask",
           "source": "listener/inbound/sudoku.go:27"
         },
         {
-          "name": "fallback",
-          "source": "listener/inbound/sudoku.go:28"
-        },
-        {
-          "name": "httpmask",
-          "source": "listener/inbound/sudoku.go:29"
-        },
-        {
           "name": "httpmask.disable",
-          "source": "listener/inbound/sudoku.go:36"
+          "source": "listener/inbound/sudoku.go:47"
         },
         {
           "name": "httpmask.mode",
-          "source": "listener/inbound/sudoku.go:37"
+          "source": "listener/inbound/sudoku.go:48"
         },
         {
           "name": "httpmask.path-root",
-          "source": "listener/inbound/sudoku.go:38"
+          "source": "listener/inbound/sudoku.go:49"
+        },
+        {
+          "name": "users",
+          "source": "listener/inbound/sudoku.go:30"
+        },
+        {
+          "name": "users.key",
+          "source": "listener/inbound/sudoku.go:39"
+        },
+        {
+          "name": "users.alias",
+          "source": "listener/inbound/sudoku.go:40"
+        },
+        {
+          "name": "padding-rate",
+          "source": "listener/inbound/sudoku.go:31"
+        },
+        {
+          "name": "udp-mode",
+          "source": "listener/inbound/sudoku.go:32"
         },
         {
           "name": "mux-option",
-          "source": "listener/inbound/sudoku.go:32"
+          "source": "listener/inbound/sudoku.go:35"
         },
         {
           "name": "mux-option.padding",
@@ -11921,6 +12130,81 @@
       "rustMapping": {
         "status": "unimplemented",
         "reason": "not recorded by the Rust kernel; treat as unimplemented (T4/T5 scope)"
+      }
+    },
+    {
+      "type": "naive",
+      "constructor": "IN.NewNaive",
+      "source": "listener/parse.go:178",
+      "referenceOptions": [
+        {
+          "name": "name",
+          "source": "listener/inbound/base.go:93"
+        },
+        {
+          "name": "listen",
+          "source": "listener/inbound/base.go:94"
+        },
+        {
+          "name": "port",
+          "source": "listener/inbound/base.go:95"
+        },
+        {
+          "name": "rule",
+          "source": "listener/inbound/base.go:96"
+        },
+        {
+          "name": "proxy",
+          "source": "listener/inbound/base.go:97"
+        },
+        {
+          "name": "routing-mark",
+          "source": "listener/inbound/base.go:98"
+        },
+        {
+          "name": "users",
+          "source": "listener/inbound/naive.go:15"
+        },
+        {
+          "name": "certificate",
+          "source": "listener/inbound/naive.go:16"
+        },
+        {
+          "name": "private-key",
+          "source": "listener/inbound/naive.go:17"
+        },
+        {
+          "name": "client-auth-type",
+          "source": "listener/inbound/naive.go:18"
+        },
+        {
+          "name": "client-auth-cert",
+          "source": "listener/inbound/naive.go:19"
+        },
+        {
+          "name": "ech-key",
+          "source": "listener/inbound/naive.go:20"
+        },
+        {
+          "name": "network",
+          "source": "listener/inbound/naive.go:21"
+        },
+        {
+          "name": "congestion-controller",
+          "source": "listener/inbound/naive.go:22"
+        },
+        {
+          "name": "cwnd",
+          "source": "listener/inbound/naive.go:23"
+        },
+        {
+          "name": "bbr-profile",
+          "source": "listener/inbound/naive.go:24"
+        }
+      ],
+      "rustMapping": {
+        "status": "partial",
+        "reason": "HTTP/1.1, HTTP/2 and HTTP/3 authenticate individual CONNECT requests and negotiate padding. UDP uses UoT v1 or v2. HTTP/3 uses static QPACK. Inbound ECH is unsupported and BBR profiles are approximate."
       }
     }
   ],
@@ -13029,6 +13313,14 @@
         ]
       },
       {
+        "expression": "!no_naive",
+        "locations": [
+          "adapter/outbound/naive.go",
+          "constant/features/no_naive_stub.go",
+          "listener/inbound/naive_test.go"
+        ]
+      },
+      {
         "expression": "!no_tailscale",
         "locations": [
           "constant/features/no_tailscale_stub.go"
@@ -13198,6 +13490,13 @@
         "expression": "no_fake_tcp",
         "locations": [
           "constant/features/no_fake_tcp.go"
+        ]
+      },
+      {
+        "expression": "no_naive",
+        "locations": [
+          "adapter/outbound/naive_stub.go",
+          "constant/features/no_naive.go"
         ]
       },
       {
@@ -13474,9 +13773,9 @@
   },
   "coverage": {
     "mapped": 75,
-    "partial": 58,
-    "unimplemented": 22,
-    "total": 155,
+    "partial": 61,
+    "unimplemented": 21,
+    "total": 157,
     "note": "mapped counts only entries the Rust kernel implements and tests observe; partial and unimplemented entries are not compatibility claims."
   }
 }
