@@ -135,6 +135,25 @@ function confirmDisableTailscaleAction() {
         @update:model-value="(on) => store.setBehavior(app!.close_to_tray, app!.silent_start, app!.release_ui_on_close, on)"
       />
     </SettingsRow>
+    <SettingsRow
+      v-if="store.isWindows.value || store.isLinux.value"
+      :title="tr('桌面悬浮状态窗')"
+      :description="tr('在桌面显示紧凑置顶网速小窗，主窗口最小化或释放界面内存后仍可独立运行')"
+      setting="floating-window"
+      data-testid="floating-window-setting"
+    >
+      <template v-if="app.floating_window_limited" #below>
+        <p class="srow-desc floating-limited-note" data-testid="floating-window-limited-note">
+          {{ tr('当前为 Wayland 会话，合成器可能限制置顶显示与窗口坐标记忆。') }}
+        </p>
+      </template>
+      <Toggle
+        :model-value="Boolean(app.floating_window)"
+        :label="tr('桌面悬浮状态窗')"
+        data-testid="floating-window-toggle"
+        @update:model-value="store.setFloatingWindow"
+      />
+    </SettingsRow>
   </SettingsSection>
   <SettingsSection :title="desktopWindow ? tr('界面与功能') : undefined" data-testid="settings-features">
     <!-- Phones have no window options, so startup joins this group instead of standing alone. -->
@@ -250,3 +269,10 @@ function confirmDisableTailscaleAction() {
     </template>
   </Modal>
 </template>
+
+<style scoped>
+.floating-limited-note {
+  margin-top: 4px;
+  color: var(--fair-ink);
+}
+</style>

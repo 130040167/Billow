@@ -2,6 +2,8 @@ import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import App from './App.vue'
+import FloatingWindow from './components/FloatingWindow.vue'
+import { isFloatingWindowUrl } from './main'
 import { createDemoBackend } from './lib/demo'
 import type { Store } from './lib/store'
 import { openPlace } from './lib/testing'
@@ -1177,5 +1179,258 @@ describe('App', () => {
     await wrapper.find('.proxies .page-header-actions [data-value="rule"]').trigger('click')
     await settle(200)
     expect(wrapper.find('[data-group-card="GLOBAL"]').exists()).toBe(false)
+  })
+
+  it('R10: renders desktop sidebar standalone status card and quick-control popover in expanded and collapsed states', async () => {
+    const { wrapper, backend } = await mountApp({ os: 'windows' }, 1280)
+    const setModeSpy = vi.spyOn(backend, 'setMode')
+    const setProxySpy = vi.spyOn(backend, 'setSystemProxy')
+    const setTunSpy = vi.spyOn(backend, 'setTun')
+
+    // Connect on Home, then navigate to Rules so the sidebar status card appears.
+    await wrapper.find('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    expect(wrapper.find('[data-testid="side-status"]').exists()).toBe(false)
+
+    await openPage(wrapper, 'rules')
+    await flushPromises()
+    const card = wrapper.get('[data-testid="side-status"]')
+    expect(card.classes()).toContain('on')
+    expect(wrapper.get('[data-testid="side-exit-node"]').text().trim().length).toBeGreaterThan(0)
+    expect(wrapper.get('[data-testid="side-status-route"]').text()).toContain('规则')
+    expect(wrapper.get('[data-testid="side-status-route"]').text()).toContain('系统代理')
+    expect(wrapper.find('[data-testid="side-status-rates"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="side-power"]').exists()).toBe(true)
+
+    // Open quick-control popover from the expanded sidebar status card and switch mode/proxy/TUN.
+    await wrapper.get('[data-testid="side-status-route"]').trigger('click')
+    await flushPromises()
+    const popover = () => document.body.querySelector<HTMLElement>('[data-testid="side-quick-popover"]')
+    expect(popover()).not.toBeNull()
+    expect(popover()!.querySelector('[data-testid="side-quick-proxy"]')).not.toBeNull()
+    expect(popover()!.querySelector('[data-testid="side-quick-tun"]')).not.toBeNull()
+    expect(popover()!.querySelector('[data-testid="side-quick-lan"]')).toBeNull()
+
+    popover()!.querySelector<HTMLElement>('[data-testid="side-quick-mode"] [data-value="global"]')!.click()
+    await settle(300)
+    expect(setModeSpy).toHaveBeenCalledWith('global')
+    expect(storeOf(wrapper).snapshot.value.mode).toBe('global')
+    expect(wrapper.get('[data-testid="side-status-route"]').text()).toContain('全局')
+
+    popover()!.querySelector<HTMLElement>('[data-testid="side-quick-tun"]')!.click()
+    await settle(600)
+    expect(setTunSpy).toHaveBeenCalledWith(true)
+    expect(storeOf(wrapper).snapshot.value.tun).toBe(true)
+
+    popover()!.querySelector<HTMLElement>('[data-testid="side-quick-proxy"]')!.click()
+    await settle(400)
+    expect(setProxySpy).toHaveBeenCalledWith(false)
+    expect(storeOf(wrapper).snapshot.value.system_proxy).toBe(false)
+
+    // Escape closes the popover cleanly.
+    press(document, 'Escape')
+    await flushPromises()
+    expect(popover()).toBeNull()
+
+    // Collapse the sidebar rail: hovering or clicking the bottom indicator opens the same quick-control popover.
+    await wrapper.get('[data-testid="sidebar-toggle"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="side-collapsed-trigger"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="side-status-meta"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="side-status"]').trigger('mouseenter')
+    await flushPromises()
+    expect(popover()).not.toBeNull()
+    await wrapper.get('[data-testid="side-status"]').trigger('mouseleave')
+    await settle(250)
+    expect(popover()).toBeNull()
+
+    // Clicking pins the collapsed popover open and lets the user toggle mode & disconnect.
+    await wrapper.get('[data-testid="side-collapsed-trigger"]').trigger('click')
+    await flushPromises()
+    expect(popover()).not.toBeNull()
+    popover()!.querySelector<HTMLElement>('[data-testid="side-quick-mode"] [data-value="direct"]')!.click()
+    await settle(300)
+    expect(storeOf(wrapper).snapshot.value.mode).toBe('direct')
+
+    // Return to Home: synced with sidebar quick controls.
+    popover()!.querySelector<HTMLElement>('[data-testid="side-quick-home"]')!.click()
+    await flushPromises()
+    expect(popover()).toBeNull()
+    expect(wrapper.find('[data-testid="mode-segmented"] [data-value="direct"]').attributes('aria-checked')).toBe('true')
+    expect(wrapper.find('[data-testid="toggle-tun"]').attributes('aria-checked')).toBe('true')
+    expect(wrapper.find('[data-testid="toggle-proxy"]').attributes('aria-checked')).toBe('false')
+  })
+
+  it('R10: shows LAN sharing and TUN toggles in the sidebar quick-control popover under Web Panel mode', async () => {
+    vi.useFakeTimers()
+    const demo = createDemoBackend({ os: 'linux' })
+    const saveSettingsSpy = vi.spyOn(demo, 'saveSettings')
+    const setTunSpy = vi.spyOn(demo, 'setTun')
+    const originalFetch = globalThis.fetch
+    const originalEventSource = globalThis.EventSource
+    class StubEventSource {
+      addEventListener() {}
+      removeEventListener() {}
+      close() {}
+    }
+    vi.stubGlobal('EventSource', StubEventSource as unknown as typeof EventSource)
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/api/auth/status')) {
+        return new Response(
+          JSON.stringify({ mode: 'server', auth_required: false, authenticated: true, version: '0.1.95' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.includes('/api/rpc/')) {
+        const cmd = url.split('/api/rpc/')[1] ?? ''
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        if (cmd === 'shell_state') {
+          return new Response(JSON.stringify({ ...(await demo.shell()), server_mode: true }), { status: 200 })
+        }
+        if (cmd === 'app_info') return new Response(JSON.stringify(await demo.appInfo()), { status: 200 })
+        if (cmd === 'profile_state') return new Response(JSON.stringify(await demo.state()), { status: 200 })
+        if (cmd === 'kernel_state') return new Response(JSON.stringify(await demo.kernel()), { status: 200 })
+        if (cmd === 'kernel_engines') return new Response(JSON.stringify(await demo.engines()), { status: 200 })
+        if (cmd === 'kill_switch_status') return new Response(JSON.stringify(await demo.killSwitchStatus()), { status: 200 })
+        if (cmd === 'wifi_scene_status') return new Response(JSON.stringify(await demo.wifiSceneStatus()), { status: 200 })
+        if (cmd === 'webdav_sync_status') return new Response(JSON.stringify(await demo.webdavSyncStatus()), { status: 200 })
+        if (cmd === 'save_kernel_settings') {
+          return new Response(JSON.stringify(await demo.saveSettings(body.settings)), { status: 200 })
+        }
+        if (cmd === 'set_tun_enabled') {
+          return new Response(JSON.stringify(await demo.setTun(Boolean(body.enabled))), { status: 200 })
+        }
+        return new Response(JSON.stringify({}), { status: 200 })
+      }
+      return new Response(null, { status: 204 })
+    })
+    globalThis.fetch = fetchMock as unknown as typeof fetch
+
+    try {
+      const wrapper = mount(App, { props: { width: 1280 }, attachTo: document.body })
+      mounted.push(wrapper)
+      await settle(100)
+      await openPage(wrapper, 'rules')
+      await flushPromises()
+      await wrapper.get('[data-testid="side-status-route"]').trigger('click')
+      await flushPromises()
+
+      const popover = document.body.querySelector<HTMLElement>('[data-testid="side-quick-popover"]')
+      expect(popover).not.toBeNull()
+      expect(popover!.querySelector('[data-testid="side-quick-proxy"]')).toBeNull()
+      const lanToggle = popover!.querySelector<HTMLElement>('[data-testid="side-quick-lan"]')
+      const tunToggle = popover!.querySelector<HTMLElement>('[data-testid="side-quick-tun"]')
+      expect(lanToggle).not.toBeNull()
+      expect(tunToggle).not.toBeNull()
+
+      lanToggle!.click()
+      await settle(400)
+      expect(saveSettingsSpy).toHaveBeenCalledWith(expect.objectContaining({ allow_lan: true }))
+
+      tunToggle!.click()
+      await settle(400)
+      expect(setTunSpy).toHaveBeenCalledWith(true)
+    } finally {
+      globalThis.fetch = originalFetch
+      vi.stubGlobal('EventSource', originalEventSource)
+    }
+  })
+
+  it('R10: exposes the floating status window toggle only on Windows/Linux with Wayland notice', async () => {
+    // Windows: toggle visible and invokes setFloatingWindow.
+    const win = await mountApp({ os: 'windows' }, 1280)
+    const setFloatingSpy = vi.spyOn(win.backend, 'setFloatingWindow')
+    storeOf(win.wrapper).openSettings('general')
+    await flushPromises()
+    expect(win.wrapper.find('[data-testid="floating-window-setting"]').exists()).toBe(true)
+    expect(win.wrapper.find('[data-testid="floating-window-limited-note"]').exists()).toBe(false)
+    expect(win.wrapper.get('[data-testid="floating-window-toggle"]').attributes('aria-checked')).toBe('false')
+
+    await win.wrapper.get('[data-testid="floating-window-toggle"]').trigger('click')
+    await settle(200)
+    expect(setFloatingSpy).toHaveBeenCalledWith(true)
+    expect(win.wrapper.get('[data-testid="floating-window-toggle"]').attributes('aria-checked')).toBe('true')
+
+    // Linux Wayland: shows compositor limitation note.
+    const linux = await mountApp({ os: 'linux' }, 1280)
+    const linuxStore = storeOf(linux.wrapper)
+    linuxStore.app.value = { ...linuxStore.app.value!, floating_window_limited: true }
+    linuxStore.openSettings('general')
+    await flushPromises()
+    expect(linux.wrapper.find('[data-testid="floating-window-setting"]').exists()).toBe(true)
+    expect(linux.wrapper.get('[data-testid="floating-window-limited-note"]').text()).toContain('Wayland')
+
+    // macOS: hidden (uses native menu bar speed toggle instead).
+    const mac = await mountApp({ os: 'macos' }, 1280)
+    storeOf(mac.wrapper).openSettings('general')
+    await flushPromises()
+    expect(mac.wrapper.find('[data-testid="floating-window-setting"]').exists()).toBe(false)
+    expect(mac.wrapper.find('[data-testid="tray-speed-setting"]').exists()).toBe(true)
+  })
+
+  it('R10: detects ?window=floating and runs FloatingWindow with live rates, double-click and right-click controls', async () => {
+    expect(isFloatingWindowUrl('?window=floating')).toBe(true)
+    expect(isFloatingWindowUrl('?demo=desktop&window=floating')).toBe(true)
+    expect(isFloatingWindowUrl('?window=main')).toBe(false)
+    expect(isFloatingWindowUrl('')).toBe(false)
+
+    vi.useFakeTimers()
+    const backend = createDemoBackend({ os: 'windows' })
+    const showMainSpy = vi.spyOn(backend, 'showMainWindow')
+    const setFloatingSpy = vi.spyOn(backend, 'setFloatingWindow')
+    const setModeSpy = vi.spyOn(backend, 'setMode')
+    const setProxySpy = vi.spyOn(backend, 'setSystemProxy')
+    const setTunSpy = vi.spyOn(backend, 'setTun')
+
+    const wrapper = mount(FloatingWindow, { props: { backend }, attachTo: document.body })
+    mounted.push(wrapper)
+    await settle(100)
+
+    expect(wrapper.get('[data-testid="floating-dot"]').classes()).toContain('off')
+    expect(wrapper.get('[data-testid="floating-mode"]').text()).toBe('规则')
+    expect(wrapper.get('[data-testid="floating-down"]').text()).toBe('0 B/s')
+
+    // Double-clicking the floating pill brings up the main window.
+    await wrapper.get('[data-testid="floating-pill"]').trigger('dblclick')
+    await flushPromises()
+    expect(showMainSpy).toHaveBeenCalledTimes(1)
+
+    // Right-clicking opens the quick-control context menu.
+    await wrapper.get('[data-testid="floating-pill"]').trigger('contextmenu')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="floating-context-menu"]').exists()).toBe(true)
+
+    // Connect from context menu and check live status dot & speeds.
+    await wrapper.get('[data-testid="floating-menu-power"]').trigger('click')
+    await settle(1500)
+    expect(wrapper.get('[data-testid="floating-dot"]').classes()).toContain('on')
+
+    // Switch mode, toggle proxy & TUN, then close floating window from context menu.
+    await wrapper.get('[data-testid="floating-pill"]').trigger('contextmenu')
+    await flushPromises()
+    await wrapper.get('[data-testid="floating-menu-mode-global"]').trigger('click')
+    await settle(300)
+    expect(setModeSpy).toHaveBeenCalledWith('global')
+    expect(wrapper.get('[data-testid="floating-mode"]').text()).toBe('全局')
+
+    await wrapper.get('[data-testid="floating-pill"]').trigger('contextmenu')
+    await flushPromises()
+    await wrapper.get('[data-testid="floating-menu-tun"]').trigger('click')
+    await settle(400)
+    expect(setTunSpy).toHaveBeenCalledWith(true)
+
+    await wrapper.get('[data-testid="floating-pill"]').trigger('contextmenu')
+    await flushPromises()
+    await wrapper.get('[data-testid="floating-menu-proxy"]').trigger('click')
+    await settle(400)
+    expect(setProxySpy).toHaveBeenCalledWith(false)
+
+    await wrapper.get('[data-testid="floating-pill"]').trigger('contextmenu')
+    await flushPromises()
+    await wrapper.get('[data-testid="floating-menu-close"]').trigger('click')
+    await settle(200)
+    expect(setFloatingSpy).toHaveBeenCalledWith(false)
   })
 })

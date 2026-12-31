@@ -9,7 +9,9 @@ import BrandMark from './components/BrandMark.vue'
 import DnsImpactNotice from './components/DnsImpactNotice.vue'
 import Icon from './components/Icon.vue'
 import Modal from './components/Modal.vue'
+import Segmented from './components/Segmented.vue'
 import TitleBar from './components/TitleBar.vue'
+import Toggle from './components/Toggle.vue'
 import WebLoginGate from './components/WebLoginGate.vue'
 import {
   createBackend,
@@ -20,14 +22,15 @@ import {
   probeWebServer,
   type Backend,
 } from './lib/backend'
-import type { WebServerStatus } from './lib/types'
+import type { Mode, WebServerStatus } from './lib/types'
 import { WEB_SESSION } from './lib/webSession'
 import { getPlatformSurfaceBg, paletteFaviconDataUrl } from './lib/palettes'
 import { formatSpeed } from './lib/format'
-import { resolveTakeoverBadge } from './lib/homeTelemetry'
+import { pickPrimaryGroup, resolveTakeoverBadge } from './lib/homeTelemetry'
 import { inReturnTarget, isPage, PAGES, placeKey, resolveTarget, samePlace, SHORTCUT_PAGES, type NavTarget, type PageId, type Place } from './lib/navigation'
 import { createStore, setNativeSystemDark, STORE, type SettingsTab, type Toast } from './lib/store'
-import { closeTopLayer as dismissTopLayer, layerDepth, onLayerChange } from './lib/ui/focus'
+import { closeTopLayer as dismissTopLayer, layerDepth, onLayerChange, registerLayer } from './lib/ui/focus'
+import { groupChoice } from './lib/ui/groupChoice'
 import { haptic } from './lib/ui/haptics'
 import { useHotkeys } from './lib/ui/hotkeys'
 import { installInsets, onNativeSystemDark, readNativeSystemDark, syncSystemBars } from './lib/ui/insets'
@@ -196,12 +199,38 @@ const sideStatusWord = computed(() => {
 const activeProfileName = computed(
   () => store.current.value?.name ?? (snap.value.custom_profile_active ? t('customNodes.standaloneActive') : null),
 )
+const sidePrimaryGroup = computed(() =>
+  pickPrimaryGroup(store.nodeCatalog.value, snap.value.mode, store.homePinnedGroups.value),
+)
+const sideExitNode = computed(() => {
+  if (snap.value.mode === 'direct') return tr('直连出站')
+  const group = sidePrimaryGroup.value
+  if (!group) return null
+  const choice = groupChoice(group, {
+    index: store.nodeIndex.value,
+    results: store.testResults.value,
+    times: store.testTimes.value,
+    connected: snap.value.connected,
+  })
+  return choice.exit || choice.name || group.now || group.name
+})
+const sideSecondaryLine = computed(
+  () => sideExitNode.value ?? activeProfileName.value ?? tr('还没有配置'),
+)
 const sideShowRates = computed(() => !sidebarCollapsed.value && snap.value.connected)
 const sideDownText = computed(() => formatSpeed(snap.value.download))
 const sideUpText = computed(() => formatSpeed(snap.value.upload))
-/** State, profile and takeover: the sidebar shows the state only, the rest is in its tooltip and accessible name. */
+const sideShowTakeoverControls = computed(
+  () => !store.isAndroid.value && !store.isIos.value && !snap.value.packet_tunnel,
+)
+const sideModeOptions = computed<{ id: Mode; label: string }[]>(() => [
+  { id: 'rule', label: tr('规则') },
+  { id: 'global', label: tr('全局') },
+  { id: 'direct', label: tr('直连') },
+])
+/** Full status digest for tooltips and screen readers. */
 const sideStatusDigest = computed(() => {
-  const parts = [sideStatusWord.value, activeProfileName.value ?? tr('还没有配置')]
+  const parts = [sideStatusWord.value, sideSecondaryLine.value]
   if (snap.value.connected || snap.value.kernel_running) parts.push(sideTakeover.value.modeAndTakeover)
   return parts.join(' · ')
 })
@@ -210,6 +239,119 @@ const sideStatusTitle = computed(() =>
   sidebarCollapsed.value && snap.value.connected
     ? `${sideStatusDigest.value} · ↓ ${sideDownText.value} ↑ ${sideUpText.value}`
     : sideStatusDigest.value,
+)
+
+// ── Sidebar quick-control popover (R10) ──
+const sideStatusEl = ref<HTMLElement | null>(null)
+const sideQuickEl = ref<HTMLElement | null>(null)
+const sideQuickOpen = ref(false)
+const sideQuickStyle = ref<Record<string, string>>({})
+let sideQuickPinned = false
+let sideQuickTriggerEl: HTMLElement | null = null
+let sideQuickHoverTimer: ReturnType<typeof setTimeout> | null = null
+let releaseSideQuickLayer: (() => void) | null = null
+
+function clearSideQuickHoverTimer() {
+  if (sideQuickHoverTimer !== null) {
+    clearTimeout(sideQuickHoverTimer)
+    sideQuickHoverTimer = null
+  }
+}
+
+function updateSideQuickPosition() {
+  const rect = sideStatusEl.value?.getBoundingClientRect()
+  if (!rect || (rect.width === 0 && rect.height === 0)) {
+    sideQuickStyle.value = {
+      left: sidebarCollapsed.value ? '76px' : '222px',
+      bottom: '16px',
+    }
+    return
+  }
+  const popoverWidth = 248
+  const left = Math.min(rect.right + 10, Math.max(8, window.innerWidth - popoverWidth - 8))
+  const bottom = Math.max(12, Math.min(window.innerHeight - 160, window.innerHeight - rect.bottom))
+  sideQuickStyle.value = {
+    left: `${Math.round(left)}px`,
+    bottom: `${Math.round(bottom)}px`,
+  }
+}
+
+function onSideQuickPointerDown(event: PointerEvent) {
+  if (!sideQuickOpen.value) return
+  const target = event.target
+  if (target instanceof Node) {
+    if (sideQuickEl.value?.contains(target) || sideStatusEl.value?.contains(target)) return
+  }
+  closeSideQuick()
+}
+
+function onSideQuickKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && sideQuickOpen.value) {
+    event.preventDefault()
+    event.stopPropagation()
+    closeSideQuick(true)
+  }
+}
+
+function openSideQuick(options: { trigger?: HTMLElement | null; pinned?: boolean } = {}) {
+  clearSideQuickHoverTimer()
+  if (options.trigger) sideQuickTriggerEl = options.trigger
+  if (options.pinned) sideQuickPinned = true
+  if (!sideQuickOpen.value) {
+    sideQuickOpen.value = true
+    releaseSideQuickLayer?.()
+    releaseSideQuickLayer = registerLayer(() => closeSideQuick(true))
+    document.addEventListener('pointerdown', onSideQuickPointerDown, true)
+    document.addEventListener('keydown', onSideQuickKeydown, true)
+  }
+  updateSideQuickPosition()
+  void nextTick(updateSideQuickPosition)
+}
+
+function closeSideQuick(restoreFocus = false) {
+  clearSideQuickHoverTimer()
+  sideQuickPinned = false
+  if (!sideQuickOpen.value) return
+  sideQuickOpen.value = false
+  releaseSideQuickLayer?.()
+  releaseSideQuickLayer = null
+  document.removeEventListener('pointerdown', onSideQuickPointerDown, true)
+  document.removeEventListener('keydown', onSideQuickKeydown, true)
+  if (restoreFocus && sideQuickTriggerEl?.isConnected) {
+    sideQuickTriggerEl.focus({ preventScroll: true })
+  }
+  sideQuickTriggerEl = null
+}
+
+function toggleSideQuick(trigger: HTMLElement | null) {
+  if (sideQuickOpen.value && sideQuickPinned) {
+    closeSideQuick()
+    return
+  }
+  openSideQuick({ trigger, pinned: true })
+}
+
+function onSideStatusMouseEnter() {
+  if (!sidebarCollapsed.value) return
+  clearSideQuickHoverTimer()
+  if (!sideQuickOpen.value) openSideQuick({ pinned: false })
+}
+
+function scheduleSideQuickHoverClose() {
+  if (!sidebarCollapsed.value || sideQuickPinned || !sideQuickOpen.value) return
+  clearSideQuickHoverTimer()
+  sideQuickHoverTimer = setTimeout(() => {
+    sideQuickHoverTimer = null
+    if (!sideQuickPinned) closeSideQuick()
+  }, 180)
+}
+
+watch(
+  [() => store.page.value, compact, sidebarCollapsed],
+  ([page, isCompact]) => {
+    if (page === 'home' || isCompact) closeSideQuick()
+    else if (sideQuickOpen.value) void nextTick(updateSideQuickPosition)
+  },
 )
 
 const views = {
@@ -1074,6 +1216,7 @@ async function connectWebPanel() {
 }
 
 onBeforeUnmount(() => {
+  closeSideQuick()
   window.removeEventListener('resize', onResize)
   window.removeEventListener('popstate', onPopState)
   document.removeEventListener('contextmenu', onGlobalContextMenu)
@@ -1239,16 +1382,20 @@ defineExpose({ store })
         <!-- Home shows all of this itself. -->
         <div
           v-if="store.page.value !== 'home'"
+          ref="sideStatusEl"
           class="side-status"
           :class="{
             on: snap.connected && !store.connecting.value,
             bare: sideBareKernel && !store.connecting.value,
             pending: store.connecting.value || store.restarting.value,
+            'quick-open': sideQuickOpen,
           }"
           :role="!store.hasProfiles.value && sidebarCollapsed ? 'status' : undefined"
           :aria-label="!store.hasProfiles.value && sidebarCollapsed ? sideStatusTitle : undefined"
-          :title="sideStatusTitle"
+          :title="sidebarCollapsed ? sideStatusTitle : undefined"
           data-testid="side-status"
+          @mouseenter="onSideStatusMouseEnter"
+          @mouseleave="scheduleSideQuickHoverClose"
         >
           <div class="side-status-top">
             <div
@@ -1256,6 +1403,7 @@ defineExpose({ store })
               role="button"
               tabindex="0"
               :aria-label="`${sideStatusDigest} · ${tr('返回首页')}`"
+              :title="sideStatusDigest"
               data-testid="side-status-body"
               @click="store.go('home')"
               @keydown.enter.prevent="store.go('home')"
@@ -1264,42 +1412,189 @@ defineExpose({ store })
               <div class="side-status-head">
                 <span>{{ sideStatusWord }}</span>
               </div>
+              <div
+                class="side-profile-name ellipsis"
+                :title="sideSecondaryLine"
+                data-testid="side-exit-node"
+              >{{ sideSecondaryLine }}</div>
             </div>
             <button
-              v-if="store.hasProfiles.value"
+              v-if="sidebarCollapsed"
+              type="button"
+              class="side-power side-collapsed-trigger"
+              :aria-expanded="sideQuickOpen"
+              aria-haspopup="dialog"
+              :aria-label="`${sideStatusTitle} · ${tr('快捷控制')}`"
+              :title="sideStatusTitle"
+              data-testid="side-collapsed-trigger"
+              @click="toggleSideQuick($event.currentTarget as HTMLElement)"
+            >
+              <span v-if="store.connecting.value" class="spinner sm" />
+              <Icon v-else navigation name="power" :size="16" :stroke="2.2" />
+            </button>
+            <button
+              v-else-if="store.hasProfiles.value"
               type="button"
               class="side-power"
               :disabled="store.connecting.value"
-              :aria-label="sidebarCollapsed ? `${sideStatusTitle} · ${snap.connected ? tr('断开') : t('action.connect')}` : (snap.connected ? tr('断开') : t('action.connect'))"
-              :title="sidebarCollapsed ? sideStatusTitle : (snap.connected ? tr('断开') : t('action.connect'))"
+              :aria-label="snap.connected ? tr('断开') : t('action.connect')"
+              :title="snap.connected ? tr('断开') : t('action.connect')"
               data-testid="side-power"
               @click="store.toggleConnection()"
             >
               <span v-if="store.connecting.value" class="spinner sm" />
               <Icon v-else navigation name="power" :size="15" :stroke="2.2" />
             </button>
-            <Icon v-else-if="sidebarCollapsed" navigation name="power" :size="16" class="muted" aria-hidden="true" />
           </div>
-          <button
-            v-if="sideShowRates"
-            type="button"
-            class="side-status-link side-status-rates"
-            :aria-label="tr('查看实时速率与连接')"
-            data-testid="side-status-rates"
-            @click="store.go('connections')"
-          >
-            <span class="side-status-rate down">
-              <Icon name="down" :size="11" :stroke="2.4" />
-              <span class="ellipsis">{{ sideDownText }}</span>
-            </span>
-            <span class="side-status-rate up">
-              <Icon name="up" :size="11" :stroke="2.4" />
-              <span class="ellipsis">{{ sideUpText }}</span>
-            </span>
-          </button>
+          <div v-if="!sidebarCollapsed" class="side-status-meta" data-testid="side-status-meta">
+            <button
+              type="button"
+              class="side-status-link side-status-route"
+              :class="{ active: sideQuickOpen }"
+              :aria-expanded="sideQuickOpen"
+              aria-haspopup="dialog"
+              :aria-label="`${sideTakeover.modeAndTakeover} · ${tr('快捷控制')}`"
+              :title="tr('切换出站模式与流量接管')"
+              data-testid="side-status-route"
+              @click="toggleSideQuick($event.currentTarget as HTMLElement)"
+            >
+              <span class="side-status-route-row">
+                <span class="side-status-mode ellipsis" :class="{ warn: sideBareKernel }">{{ sideTakeover.modeAndTakeover }}</span>
+                <Icon name="sliders" :size="12" class="side-status-quick-icon" />
+              </span>
+            </button>
+            <button
+              v-if="sideShowRates"
+              type="button"
+              class="side-status-link side-status-rates"
+              :title="tr('点击查看实时连接')"
+              :aria-label="tr('查看实时速率与连接')"
+              data-testid="side-status-rates"
+              @click="store.go('connections')"
+            >
+              <span class="side-status-rate down">
+                <Icon name="down" :size="11" :stroke="2.4" />
+                <span class="ellipsis">{{ sideDownText }}</span>
+              </span>
+              <span class="side-status-rate up">
+                <Icon name="up" :size="11" :stroke="2.4" />
+                <span class="ellipsis">{{ sideUpText }}</span>
+              </span>
+            </button>
+          </div>
         </div>
       </div>
     </aside>
+
+    <Teleport to="body">
+      <div
+        v-if="sideQuickOpen && !compact && store.page.value !== 'home'"
+        ref="sideQuickEl"
+        class="side-quick-popover"
+        :style="sideQuickStyle"
+        role="dialog"
+        :aria-label="tr('快捷控制')"
+        data-testid="side-quick-popover"
+        @mouseenter="clearSideQuickHoverTimer"
+        @mouseleave="scheduleSideQuickHoverClose"
+      >
+        <div class="side-quick-head">
+          <div class="side-quick-head-text">
+            <div class="side-quick-status">
+              <span
+                class="side-quick-dot"
+                :class="{
+                  on: snap.connected && !store.connecting.value,
+                  bare: sideBareKernel && !store.connecting.value,
+                  pending: store.connecting.value || store.restarting.value,
+                }"
+                aria-hidden="true"
+              />
+              <span>{{ sideStatusWord }}</span>
+            </div>
+            <div class="side-quick-node ellipsis" :title="sideSecondaryLine">{{ sideSecondaryLine }}</div>
+          </div>
+          <button
+            v-if="store.hasProfiles.value"
+            type="button"
+            class="side-power side-quick-power"
+            :class="{ on: snap.connected && !store.connecting.value }"
+            :disabled="store.connecting.value"
+            :aria-label="snap.connected ? tr('断开') : t('action.connect')"
+            :title="snap.connected ? tr('断开') : t('action.connect')"
+            data-testid="side-quick-power"
+            @click="store.toggleConnection()"
+          >
+            <span v-if="store.connecting.value" class="spinner sm" />
+            <Icon v-else navigation name="power" :size="15" :stroke="2.2" />
+          </button>
+        </div>
+
+        <div class="side-quick-section">
+          <span class="side-quick-label">{{ tr('出站模式') }}</span>
+          <div data-testid="side-quick-mode">
+            <Segmented
+              :model-value="snap.mode"
+              :options="sideModeOptions"
+              :label="tr('出站模式')"
+              :disabled="Boolean(store.busy.mode)"
+              size="sm"
+              block
+              @update:model-value="store.setMode"
+            />
+          </div>
+        </div>
+
+        <div v-if="sideShowTakeoverControls" class="side-quick-section side-quick-toggles">
+          <div v-if="isWebServerMode" class="side-quick-row">
+            <span class="side-quick-row-label">{{ tr('局域网共享') }}</span>
+            <Toggle
+              :model-value="sideLanOn"
+              :busy="Boolean(store.busy.settings)"
+              :label="tr('局域网共享')"
+              data-testid="side-quick-lan"
+              @update:model-value="(on) => store.saveSettings({ allow_lan: on })"
+            />
+          </div>
+          <div v-else class="side-quick-row">
+            <span class="side-quick-row-label">{{ tr('系统代理') }}</span>
+            <Toggle
+              :model-value="snap.system_proxy"
+              :busy="Boolean(store.busy.proxy)"
+              :label="tr('系统代理')"
+              data-testid="side-quick-proxy"
+              @update:model-value="store.setSystemProxy"
+            />
+          </div>
+          <div class="side-quick-row">
+            <span class="side-quick-row-label">TUN</span>
+            <Toggle
+              :model-value="snap.tun"
+              :busy="Boolean(store.busy.tun)"
+              :label="tr('TUN 模式')"
+              data-testid="side-quick-tun"
+              @update:model-value="store.setTun"
+            />
+          </div>
+        </div>
+
+        <div class="side-quick-foot">
+          <button
+            type="button"
+            class="side-quick-link"
+            data-testid="side-quick-home"
+            @click="closeSideQuick(); store.go('home')"
+          >{{ tr('返回首页') }}</button>
+          <button
+            v-if="sidePrimaryGroup && snap.mode !== 'direct'"
+            type="button"
+            class="side-quick-link"
+            data-testid="side-quick-proxies"
+            @click="closeSideQuick(); store.go('proxies', sidePrimaryGroup.name)"
+          >{{ tr('切换节点') }}</button>
+        </div>
+      </div>
+    </Teleport>
 
     <TitleBar v-if="chrome && !isWebServerMode" :chrome="chrome" :brand="compact" />
 
@@ -1561,5 +1856,152 @@ defineExpose({ store })
 
 .side-logout:hover:not(:disabled) {
   color: var(--poor-ink);
+}
+
+.side-status-route-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  width: 100%;
+}
+
+.side-status-quick-icon {
+  flex: none;
+  color: var(--text-3);
+  transition: color var(--dur-fast) var(--ease);
+}
+
+.side-status-route:is(:hover, .active) .side-status-quick-icon {
+  color: var(--accent-ink);
+}
+
+.side-status-route.active {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.side-quick-popover {
+  position: fixed;
+  z-index: var(--z-popover);
+  width: 248px;
+  padding: 12px;
+  border-radius: var(--radius-panel);
+  border: 1px solid var(--card-border-subtle);
+  background: var(--overlay-surface);
+  box-shadow: var(--shadow-lg);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.side-quick-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.side-quick-head-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.side-quick-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-md);
+  font-weight: 640;
+  line-height: 1.3;
+}
+
+.side-quick-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--text-4);
+}
+
+.side-quick-dot.on {
+  background: var(--good);
+  box-shadow: 0 0 0 3px var(--good-soft);
+}
+
+.side-quick-dot.bare,
+.side-quick-dot.pending {
+  background: var(--fair);
+  box-shadow: 0 0 0 3px var(--fair-soft);
+}
+
+.side-quick-node {
+  font-size: var(--type-caption);
+  color: var(--text-3);
+  line-height: 1.3;
+}
+
+.side-quick-power.on {
+  color: var(--text);
+  background: var(--control-track);
+}
+
+.side-quick-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--separator);
+}
+
+.side-quick-label {
+  font-size: var(--type-caption);
+  color: var(--text-3);
+  font-weight: 560;
+}
+
+.side-quick-toggles {
+  gap: 8px;
+}
+
+.side-quick-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.side-quick-row-label {
+  font-size: var(--text-md);
+  color: var(--text);
+  font-weight: 520;
+}
+
+.side-quick-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--separator);
+}
+
+.side-quick-link {
+  padding: 4px 8px;
+  border-radius: var(--radius-xs);
+  color: var(--accent-ink);
+  font-size: var(--text-sm);
+  font-weight: 540;
+  transition: background var(--dur-fast) var(--ease);
+}
+
+.side-quick-link:hover {
+  background: var(--accent-soft);
 }
 </style>
