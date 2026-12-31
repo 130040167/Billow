@@ -2616,11 +2616,16 @@ fn remove_kernel_pid(work_dir: &std::path::Path, pid: u32) {
 }
 
 #[cfg(target_os = "macos")]
-fn reap_stale_unix_kernel(work_dir: &std::path::Path) {
+fn reap_stale_unix_kernel(runtime: &ProcessRuntime) {
+    let work_dir = &runtime.work_dir;
     let Ok(raw) = fs::read_to_string(work_dir.join("kernel.pid")) else { return };
     let mut lines = raw.lines();
     let Some(pid) = lines.next().and_then(|s| s.parse::<i32>().ok()) else { return };
     let Some(exe) = lines.next().map(std::path::Path::new) else { return };
+    // The marker alone cannot authorize signalling an arbitrary executable.
+    if runtime.rust_path.as_deref() != Some(exe) && runtime.kernel_path.as_deref() != Some(exe) {
+        return;
+    }
     if crate::unix_probe::stop_recorded_kernel(pid, exe, work_dir, None) {
         remove_kernel_pid(work_dir, pid as u32);
     }
@@ -2628,7 +2633,8 @@ fn reap_stale_unix_kernel(work_dir: &std::path::Path) {
 
 /// Reap a stray kernel left behind by an earlier crashed or force-quit session.
 #[cfg(all(unix, not(any(target_os = "android", target_os = "macos"))))]
-fn reap_stale_unix_kernel(work_dir: &std::path::Path) {
+fn reap_stale_unix_kernel(runtime: &ProcessRuntime) {
+    let work_dir = &runtime.work_dir;
     let pid_file = work_dir.join("kernel.pid");
     let Ok(raw) = fs::read_to_string(&pid_file) else { return };
     let _ = fs::remove_file(&pid_file);
@@ -3938,7 +3944,7 @@ impl ProcessRuntime {
         self.stop();
         #[cfg(all(unix, not(target_os = "android")))]
         if !self.controller_only {
-            reap_stale_unix_kernel(&self.work_dir);
+            reap_stale_unix_kernel(self);
             #[cfg(target_os = "macos")]
             if self.engine == Engine::Rust {
                 crate::unix_probe::reap_orphaned_rust_kernel(&path, &self.work_dir, &self.home_dir);
@@ -4391,7 +4397,7 @@ impl KernelLaunch for ProcessRuntime {
         self.stop();
         #[cfg(all(unix, not(target_os = "android")))]
         if !self.controller_only {
-            reap_stale_unix_kernel(&self.work_dir);
+            reap_stale_unix_kernel(self);
         }
     }
 
@@ -17897,6 +17903,7 @@ proxy-groups:
         // Darwin's /bin/sh can exec a different executable after launch.
         let shell = if cfg!(target_os = "macos") { "/bin/bash" } else { "/bin/sh" };
         let mut child = Command::new(shell).arg(&config)
+            .arg("--geosite-dir").arg(&dir.0)
             .stdin(Stdio::piped()).process_group(0).spawn().unwrap();
         let record = dir.0.join("kernel.pid");
         let mut runtime = ProcessRuntime::new(&dir.0);
@@ -17906,9 +17913,17 @@ proxy-groups:
         #[cfg(target_os = "macos")]
         assert!(record.exists(), "unverified PID must not consume the record");
         fs::write(&record, format!("{}\n{shell}", child.id())).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            // Even a matching record must not authorize a foreign image.
+            runtime.stop_kernel();
+            assert!(child.try_wait().unwrap().is_none());
+            assert!(record.is_file());
+            runtime.rust_path = Some(shell.into());
+        }
         runtime.stop(); // First step of launch on the replacement host.
         assert!(record.is_file());
-        reap_stale_unix_kernel(&dir.0);
+        reap_stale_unix_kernel(&runtime);
         let ended = child.try_wait().unwrap().is_some();
         drop(child.stdin.take());
         child.wait().unwrap();

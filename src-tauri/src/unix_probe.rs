@@ -196,7 +196,7 @@ fn matches_kernel(argv: &[u8], exe: &Path, dir: &Path, home: Option<&Path>) -> b
         [_, path, b"--geosite-dir", base, b""]
         | [_, path, b"--geosite-dir", base, b"--tun", b""]
             if home.is_none_or(|p| p.as_os_str().as_bytes() == *base) => *path,
-        [_, path, b""] | [_, b"-d", _, b"-f", path, b""] if home.is_none() => *path,
+        [_, b"-d", _, b"-f", path, b""] if home.is_none() => *path,
         _ => return false,
     };
     let path = Path::new(std::ffi::OsStr::from_bytes(config));
@@ -376,6 +376,8 @@ mod tests {
         let home = Path::new("/kernel home");
         let valid = b"/Billow Rust/runtime/billow-kernel\0/a b/profiles/runtime-123.yaml\0--geosite-dir\0/kernel home\0--tun\0";
         assert!(matches_kernel(valid, exe, dir, Some(home)));
+        let bare = b"/Billow Rust/runtime/billow-kernel\0/a b/profiles/runtime-123.yaml\0";
+        assert!(!matches_kernel(bare, exe, dir, None));
         assert!(!matches_kernel(valid, exe, dir, Some(Path::new("/other"))));
         assert!(!matches_kernel(valid, exe, Path::new("/a b"), Some(home)));
         assert!(!matches_kernel(valid, Path::new("/Billow"), dir, Some(home)));
