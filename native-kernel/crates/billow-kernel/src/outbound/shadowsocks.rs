@@ -30,7 +30,17 @@ use crate::proxies::{ShadowsocksCipher, ShadowsocksOutbound, SsCipher};
 const TAG_LEN: usize = 16;
 const MAX_PAYLOAD: usize = 0x3FFF;
 const SEALED_LENGTH: usize = 2 + TAG_LEN;
-const MAX_SEALED_PAYLOAD: usize = MAX_PAYLOAD + TAG_LEN;
+const READ_LIMIT: usize = MAX_PAYLOAD + TAG_LEN + SEALED_LENGTH;
+
+// Keep at most one complete record per direction per worker. A stream
+// owns any partial record across Pending, task migration or cancellation.
+// No borrow of the slot survives a call into the underlying transport.
+const SHARED_RECORD_MIN: usize = 2048;
+const WRITE_LIMIT: usize = MAX_PAYLOAD + 1 + 2 * (SEALED_LENGTH + TAG_LEN);
+thread_local! {
+    static READ_RECORD: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    static WRITE_RECORD: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
 
 /// aes-gcm 0.10 only aliases the 128/256-bit AES-GCM types; shadowsocks'
 /// aes-192-gcm is the same construction with a 24-byte key.
@@ -217,17 +227,17 @@ pub struct SsStream<S> {
     psk: Vec<u8>,
     write_aead: Aead,
     read_aead: Option<Aead>,
-    /// The server's salt is read incrementally; a poll may end midway.
-    read_salt: Vec<u8>,
-    read_salt_filled: usize,
-    write_nonce: Vec<u8>,
-    read_nonce: Vec<u8>,
+    /// First the server salt, then each authenticated length. Both can
+    /// arrive across multiple polls. No payload is stored in this array.
+    read_header: [u8; 32],
+    write_nonce: [u8; 24],
+    read_nonce: [u8; 24],
     /// Bytes waiting to be sent. The first write can include the salt, target
     /// and payload.
     write_buf: Vec<u8>,
     write_pos: usize,
     write_state: WriteState,
-    /// One buffer for the sealed length, sealed payload and remaining plaintext.
+    /// Encrypted payload or unread authenticated plaintext.
     read_buf: Vec<u8>,
     read_state: ReadState,
     read_pos: usize,
@@ -243,7 +253,7 @@ enum WriteState {
 enum ReadState {
     Length,
     Payload(usize),
-    Plaintext(usize),
+    Plaintext { len: usize, next_header: usize },
 }
 
 impl<S> SsStream<S> {
@@ -252,19 +262,20 @@ impl<S> SsStream<S> {
     fn queue_chunk(&mut self, payload: &[u8]) {
         debug_assert!(payload.len() <= MAX_PAYLOAD);
         self.write_buf.reserve(SEALED_LENGTH + payload.len() + TAG_LEN);
+        let nonce = &mut self.write_nonce[..self.cipher.nonce_len()];
         let mut length = (payload.len() as u16).to_be_bytes();
         let length_tag = self.write_aead
-            .seal_detached(&self.write_nonce, &mut length)
+            .seal_detached(nonce, &mut length)
             .expect("seal length record");
-        increment(&mut self.write_nonce);
+        increment(nonce);
         self.write_buf.extend_from_slice(&length);
         self.write_buf.extend_from_slice(&length_tag);
         let start = self.write_buf.len();
         self.write_buf.extend_from_slice(payload);
         let body_tag = self.write_aead
-            .seal_detached(&self.write_nonce, &mut self.write_buf[start..])
+            .seal_detached(nonce, &mut self.write_buf[start..])
             .expect("seal payload record");
-        increment(&mut self.write_nonce);
+        increment(nonce);
         self.write_buf.extend_from_slice(&body_tag);
     }
 
@@ -295,6 +306,11 @@ impl<S: AsyncWrite + Unpin> SsStream<S> {
             return Poll::Ready(Err(error));
         }
         self.write_buf.clear();
+        if (SHARED_RECORD_MIN..=WRITE_LIMIT).contains(&self.write_buf.capacity()) {
+            WRITE_RECORD.set(std::mem::take(&mut self.write_buf));
+        } else if self.write_buf.capacity() > WRITE_LIMIT {
+            self.write_buf = Vec::new();
+        }
         self.write_pos = 0;
         self.write_state = WriteState::Ready;
         Poll::Ready(Ok(()))
@@ -316,8 +332,24 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SsStream<S> {
         if !matches!(this.write_state, WriteState::Ready) {
             ready!(this.poll_write_queue(cx))?;
         }
-        let len = buf.len().min(MAX_PAYLOAD);
-        this.queue_chunk(&buf[..len]);
+        // The default 16 KiB relay read exceeds the SIP004 chunk limit
+        // by a single byte. Seal the tail as its own authenticated chunk
+        // in the same write, avoiding a second transport call.
+        let len = if buf.len() == MAX_PAYLOAD + 1 {
+            buf.len()
+        } else {
+            buf.len().min(MAX_PAYLOAD)
+        };
+        let needed = len + len.div_ceil(MAX_PAYLOAD) * (SEALED_LENGTH + TAG_LEN);
+        if needed >= SHARED_RECORD_MIN {
+            if this.write_buf.is_empty() {
+                this.write_buf = WRITE_RECORD.take();
+            }
+            this.write_buf.reserve_exact(needed);
+        }
+        for chunk in buf[..len].chunks(MAX_PAYLOAD) {
+            this.queue_chunk(chunk);
+        }
         this.write_state = WriteState::DrainingPayload;
         if let Poll::Ready(Err(error)) = this.poll_write_queue(cx) {
             return Poll::Ready(Err(error));
@@ -351,43 +383,58 @@ impl<S: AsyncRead + Unpin> AsyncRead for SsStream<S> {
             return Poll::Ready(Ok(()));
         }
         if this.read_aead.is_none() {
-            if !ready!(read_exact_poll(
-                &mut this.inner, cx, &mut this.read_salt, &mut this.read_salt_filled,
+            let key_len = this.cipher.key_len();
+            let salt = &mut this.read_header[..key_len];
+            if !ready!(read_record_poll(
+                &mut this.inner, cx, salt, key_len, &mut this.read_pos,
             ))? {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "shadowsocks server closed before its salt",
                 )));
             }
-            let key_len = this.cipher.key_len();
-            let subkey = hkdf_sha1_with_salt(&this.read_salt, &std::mem::take(&mut this.psk), key_len);
+            this.read_pos = 0;
+            let subkey = hkdf_sha1_with_salt(salt, &std::mem::take(&mut this.psk), key_len);
             this.read_aead = Some(Aead::new(this.cipher, &subkey));
         }
         loop {
             let record_len = match this.read_state {
                 ReadState::Length => SEALED_LENGTH,
                 ReadState::Payload(len) => len + TAG_LEN,
-                ReadState::Plaintext(len) => {
+                ReadState::Plaintext { len, next_header } => {
                     let n = buf.remaining().min(len - this.read_pos);
                     buf.put_slice(&this.read_buf[this.read_pos..this.read_pos + n]);
                     this.read_pos += n;
                     if this.read_pos == len {
+                        if this.read_buf.len() >= SHARED_RECORD_MIN {
+                            // Keep reusable storage free of the previous stream's plaintext.
+                            this.read_buf[..len].fill(0);
+                            READ_RECORD.set(std::mem::take(&mut this.read_buf));
+                        }
                         this.read_state = ReadState::Length;
-                        this.read_pos = 0;
+                        this.read_pos = next_header;
                     }
                     return Poll::Ready(Ok(()));
                 }
             };
-            if this.read_buf.len() < record_len {
-                // Grow geometrically up to one record. Keep it initialized
-                // so the next record only overwrites bytes read from the wire.
-                let len = (this.read_buf.len() * 2).max(record_len).min(MAX_SEALED_PAYLOAD);
-                this.read_buf.reserve_exact(len - this.read_buf.len());
-                this.read_buf.resize(len, 0);
-            }
-            let record = &mut this.read_buf[..record_len];
-            if !ready!(read_exact_poll(
-                &mut this.inner, cx, record, &mut this.read_pos,
+            let record = if this.read_state == ReadState::Length {
+                &mut this.read_header[..SEALED_LENGTH]
+            } else {
+                // Accept the next encrypted length if the transport already
+                // has it. Never wait for the next record to deliver this one.
+                let capacity = record_len + SEALED_LENGTH;
+                if this.read_buf.len() < capacity && capacity >= SHARED_RECORD_MIN {
+                    this.read_buf = READ_RECORD.take();
+                }
+                if this.read_buf.len() < capacity {
+                    let len = (this.read_buf.len() * 2).max(capacity).min(READ_LIMIT);
+                    this.read_buf.reserve_exact(len - this.read_buf.len());
+                    this.read_buf.resize(len, 0);
+                }
+                &mut this.read_buf[..capacity]
+            };
+            if !ready!(read_record_poll(
+                &mut this.inner, cx, record, record_len, &mut this.read_pos,
             ))? {
                 if this.read_state == ReadState::Length && this.read_pos == 0 {
                     return Poll::Ready(Ok(()));
@@ -397,12 +444,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for SsStream<S> {
                     "shadowsocks record ended before it was complete",
                 )));
             }
+            let nonce = &mut this.read_nonce[..this.cipher.nonce_len()];
             let plaintext_len = this.read_aead.as_ref().expect("derived above")
-                .open(&this.read_nonce, record)?;
-            increment(&mut this.read_nonce);
+                .open(nonce, &mut record[..record_len])?;
+            increment(nonce);
+            let received = this.read_pos;
             this.read_pos = 0;
             if this.read_state == ReadState::Length {
-                let declared = u16::from_be_bytes([this.read_buf[0], this.read_buf[1]]) as usize & MAX_PAYLOAD;
+                let declared = u16::from_be_bytes([this.read_header[0], this.read_header[1]]) as usize & MAX_PAYLOAD;
                 if declared == 0 {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -411,20 +460,23 @@ impl<S: AsyncRead + Unpin> AsyncRead for SsStream<S> {
                 }
                 this.read_state = ReadState::Payload(declared);
             } else {
-                this.read_state = ReadState::Plaintext(plaintext_len);
+                let next_header = received - record_len;
+                this.read_header[..next_header].copy_from_slice(&this.read_buf[record_len..received]);
+                this.read_state = ReadState::Plaintext { len: plaintext_len, next_header };
             }
         }
     }
 }
 
-/// Fill one record across polls. A clean EOF is checked by the frame reader.
-fn read_exact_poll<R: AsyncRead + Unpin>(
+/// Fill at least one record across polls. Spare space is for read-ahead only.
+fn read_record_poll<R: AsyncRead + Unpin>(
     reader: &mut R,
     cx: &mut Context<'_>,
     buf: &mut [u8],
+    required: usize,
     filled: &mut usize,
 ) -> Poll<io::Result<bool>> {
-    while *filled < buf.len() {
+    while *filled < required {
         let mut view = ReadBuf::new(&mut buf[*filled..]);
         ready!(Pin::new(&mut *reader).poll_read(cx, &mut view))?;
         if view.filled().is_empty() {
@@ -703,10 +755,9 @@ pub(super) fn layer_with_salt<S>(
         write_aead: Aead::new(cipher, &write_subkey),
         psk,
         read_aead: None,
-        read_salt: vec![0u8; cipher.key_len()],
-        read_salt_filled: 0,
-        write_nonce: vec![0u8; cipher.nonce_len()],
-        read_nonce: vec![0u8; cipher.nonce_len()],
+        read_header: [0; 32],
+        write_nonce: [0; 24],
+        read_nonce: [0; 24],
         write_buf: Vec::new(),
         write_pos: 0,
         write_state: WriteState::Ready,
@@ -727,6 +778,143 @@ pub async fn read_to_end<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec
 mod tests {
     use super::*;
     use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn coalesced_length_survives_every_split_and_partial_plaintext_read() {
+        let cipher = SsCipher::Aes128Gcm;
+        let salt = [7; 16];
+        let mut writer = layer_with_salt((), cipher, "fixture", &salt);
+        writer.queue_chunk(b"first");
+        let first_end = writer.write_buf.len();
+        writer.queue_chunk(b"second");
+        for n in 0..=SEALED_LENGTH {
+            let (mut peer, pipe) = tokio::io::duplex(1024);
+            let mut reader = layer_with_salt(pipe, cipher, "fixture", &[0; 16]);
+            let split = first_end + n;
+            peer.write_all(&salt).await.unwrap();
+            peer.write_all(&writer.write_buf[..split]).await.unwrap();
+            let first = tokio::time::timeout(std::time::Duration::from_secs(1), reader.read_u8())
+                .await.expect("first payload must not wait for the next length").unwrap();
+            assert_eq!(first, b'f');
+            assert!(matches!(reader.read_state,
+                ReadState::Plaintext { len: 5, next_header } if next_header == n
+            ));
+            let mut tail = [0; 4];
+            reader.read_exact(&mut tail).await.unwrap();
+            assert_eq!(&tail, b"irst");
+            assert!(reader.read_u8().now_or_never().is_none());
+            peer.write_all(&writer.write_buf[split..]).await.unwrap();
+            peer.shutdown().await.unwrap();
+            assert_eq!(read_to_end(&mut reader).await.unwrap(), b"second");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_ahead_still_rejects_a_partial_or_tampered_next_length() {
+        let cipher = SsCipher::Aes128Gcm;
+        let salt = [5; 16];
+        let mut writer = layer_with_salt((), cipher, "fixture", &salt);
+        writer.queue_chunk(b"a");
+        let first_end = writer.write_buf.len();
+        writer.queue_chunk(b"b");
+        writer.write_buf[first_end] ^= 1;
+        for (n, expected) in [
+            (1, io::ErrorKind::UnexpectedEof),
+            (SEALED_LENGTH, io::ErrorKind::InvalidData),
+        ] {
+            let mut wire = salt.to_vec();
+            wire.extend_from_slice(&writer.write_buf[..first_end + n]);
+            let mut reader = layer_with_salt(wire.as_slice(), cipher, "fixture", &[0; 16]);
+            assert_eq!(reader.read_u8().await.unwrap(), b'a');
+            assert_eq!(reader.read_u8().await.unwrap_err().kind(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_streams_release_records_after_large_writes_and_partial_reads() {
+        let cipher = SsCipher::Aes128Gcm;
+        let mut streams = Vec::new();
+        for value in 1..=3 {
+            let (writer, reader) = tokio::io::duplex(64 * 1024);
+            let salt = [value; 16];
+            let mut writer = layer_with_salt(writer, cipher, "fixture", &salt);
+            let mut reader = layer_with_salt(reader, cipher, "fixture", &[0; 16]);
+            writer.inner.write_all(&salt).await.unwrap();
+            let data = vec![value; MAX_PAYLOAD + 1];
+            writer.write_all(&data).await.unwrap();
+            writer.flush().await.unwrap();
+            assert!(writer.write_buf.capacity() < SHARED_RECORD_MIN);
+            let mut first = [0; 17];
+            reader.read_exact(&mut first).await.unwrap();
+            assert_eq!(first, [value; 17]);
+            // Other streams on this thread must not reuse unread plaintext.
+            streams.push((reader, writer, value));
+        }
+        for (mut reader, mut writer, value) in streams {
+            let mut rest = vec![0; MAX_PAYLOAD + 1 - 17];
+            reader.read_exact(&mut rest).await.unwrap();
+            assert!(rest.iter().all(|x| *x == value));
+            assert!(reader.read_buf.capacity() < SHARED_RECORD_MIN);
+            let spare = READ_RECORD.take();
+            assert!(spare.capacity() <= READ_LIMIT);
+            assert!(spare[..MAX_PAYLOAD].iter().all(|x| *x == 0));
+            READ_RECORD.set(spare);
+            writer.write_all(b"resume").await.unwrap();
+            writer.shutdown().await.unwrap();
+            assert_eq!(read_to_end(&mut reader).await.unwrap(), b"resume");
+        }
+    }
+
+    #[tokio::test]
+    async fn large_backpressured_records_preserve_accepted_bytes() {
+        let cipher = SsCipher::Aes128Gcm;
+        let salt = [0xab; 16];
+        let (writer, reader) = tokio::io::duplex(127);
+        let mut writer = layer_with_salt(writer, cipher, "fixture", &salt);
+        let mut reader = layer_with_salt(reader, cipher, "fixture", &[0; 16]);
+        writer.inner.write_all(&salt).await.unwrap();
+        let mut expected = vec![0x77; MAX_PAYLOAD + 1];
+        let accepted = writer.write(&expected).now_or_never().expect("queued one relay buffer");
+        assert_eq!(accepted.unwrap(), expected.len());
+        assert!(writer.write(b"cancel").now_or_never().is_none());
+        expected.extend_from_slice(b"last");
+        let ((), reply) = tokio::join!(
+            async {
+                writer.write_all(b"last").await.unwrap();
+                writer.shutdown().await.unwrap();
+            },
+            read_to_end(&mut reader),
+        );
+        assert_eq!(reply.unwrap(), expected);
+        assert!(writer.write_buf.capacity() < SHARED_RECORD_MIN);
+    }
+
+    #[tokio::test]
+    async fn partial_and_invalid_records_do_not_expose_reused_storage() {
+        let salt = [9; 16];
+        for truncated in [true, false] {
+            let cipher = SsCipher::Aes128Gcm;
+            let mut writer = layer_with_salt((), cipher, "fixture", &salt);
+            writer.queue_chunk(&vec![0x42; MAX_PAYLOAD]);
+            let mut wire = salt.to_vec();
+            wire.extend_from_slice(&writer.write_buf);
+            if truncated {
+                wire.pop();
+            } else {
+                *wire.last_mut().unwrap() ^= 1;
+            }
+            let mut reader = layer_with_salt(wire.as_slice(), cipher, "fixture", &[0; 16]);
+            let mut destination = [0xa5; 57];
+            let error = reader.read(&mut destination).await.unwrap_err();
+            let expected = if truncated {
+                io::ErrorKind::UnexpectedEof
+            } else {
+                io::ErrorKind::InvalidData
+            };
+            assert_eq!(error.kind(), expected);
+            assert_eq!(destination, [0xa5; 57]);
+        }
+    }
 
     #[tokio::test]
     async fn target_opener_is_sent_on_first_write_or_flush() {
@@ -826,7 +1014,7 @@ mod tests {
         stream.flush().await.expect("flush");
         assert_eq!(read_to_end(&mut stream).await.expect("read response"), reply);
         assert_eq!(server_task.await.expect("server"), expected);
-        assert!(stream.read_buf.capacity() <= MAX_SEALED_PAYLOAD,
+        assert!(stream.read_buf.capacity() <= READ_LIMIT,
             "receive capacity was {} bytes", stream.read_buf.capacity());
     }
 
