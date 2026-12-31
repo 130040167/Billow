@@ -202,7 +202,7 @@ impl Session {
 
 /// Open the client control stream (0x00) with a SETTINGS frame carrying the
 /// given values, then the QPACK encoder (0x02) and decoder (0x03) streams.
-async fn control_streams(
+pub(crate) async fn control_streams(
     connection: &Connection,
     settings: &[(u64, u64)],
 ) -> io::Result<Vec<SendStream>> {
@@ -524,7 +524,7 @@ pub fn decode_field_section(bytes: &[u8]) -> Result<Vec<(String, String)>, Strin
     decode_field_section_limited(bytes, 1 << 20)
 }
 
-fn decode_field_section_limited(
+pub(crate) fn decode_field_section_limited(
     bytes: &[u8],
     limit: usize,
 ) -> Result<Vec<(String, String)>, String> {

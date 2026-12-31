@@ -5,6 +5,7 @@
 //! plus optional sing UoT v1/v2 over the CONNECT stream.
 
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
@@ -16,21 +17,25 @@ use tokio::io::{
     ReadBuf,
 };
 
-use super::h2_stream::H2Tunnel;
+mod pool;
+use super::h2_stream;
 use super::tls::ClientTls;
-use super::{base64, connect_tcp, h3, handshake, quic, tls, BoxStream, DialError, DialSetup, Dialed, Target};
+use super::{
+    base64, connect_tcp, h3, handshake, quic, tls, BoxStream, DialError, DialSetup, Dialed, Target,
+};
 use crate::proxies::{NaiveOutbound, NaiveProtocol, Proxy};
+pub(crate) use pool::Pool;
+use pool::{Session, Transport, Tunnel};
 
 const MAX_HEAD: usize = 16 * 1024;
 const PADDED_FRAMES: usize = 8;
 const MAX_FRAME_SIZE: usize = 64 << 10;
-const H3_NO_ERROR: u32 = 0x100;
 const MAX_H3_FIELD_SECTION_SIZE: u64 = 64 * 1024;
 
 /// Generate a NaiveProxy `Padding` header value matching
 /// `listener/naive/padding.go`: 16 non-Huffman symbols (64 random bits)
 /// followed by 14..=46 `~` characters (total length 30..=62).
-fn padding_header() -> String {
+pub(crate) fn padding_header() -> String {
     const SYMBOLS: &[u8; 16] = b"!#$()+<>?@[]^`{}";
     let mut rng = rand::thread_rng();
     let mut bits: u64 = rng.gen();
@@ -46,23 +51,28 @@ fn padding_header() -> String {
 /// Inspect CONNECT response headers for NaiveProxy padding negotiation.
 /// Variant 1 (`Padding-Type-Reply: 1` or legacy `Padding` header) enables the
 /// 8-frame per-direction padding codec.
-fn response_uses_padding(headers: &[(String, String)]) -> bool {
-    if let Some((_, reply)) = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("padding-type-reply"))
-    {
-        return reply.trim() == "1";
+fn response_uses_padding<'a>(
+    headers: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+) -> io::Result<bool> {
+    let mut legacy = false;
+    let mut reply = None;
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("padding-type-reply") {
+            reply = Some(match (reply, value.trim_ascii()) {
+                (None, b"1") => true,
+                (None, b"0") => false,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid or duplicate Naive padding-type-reply",
+                    ))
+                }
+            });
+        } else if name.eq_ignore_ascii_case("padding") {
+            legacy = true;
+        }
     }
-    headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("padding"))
-}
-
-fn response_uses_padding_h2(headers: &http::HeaderMap) -> bool {
-    if let Some(reply) = headers.get("padding-type-reply") {
-        return reply.to_str().is_ok_and(|v| v.trim() == "1");
-    }
-    headers.contains_key("padding")
+    Ok(reply.unwrap_or(legacy))
 }
 
 fn basic_auth_header(option: &NaiveOutbound) -> Option<String> {
@@ -79,7 +89,10 @@ fn basic_auth_header(option: &NaiveOutbound) -> Option<String> {
     if user.is_empty() && pass.is_empty() {
         return None;
     }
-    Some(format!("Basic {}", base64(format!("{user}:{pass}").as_bytes())))
+    Some(format!(
+        "Basic {}",
+        base64(format!("{user}:{pass}").as_bytes())
+    ))
 }
 
 /// Parse `extra-headers` (`Key: Value\r\nKey2: Value2`) into header pairs.
@@ -91,15 +104,14 @@ pub fn parse_extra_headers(raw: &str) -> Result<Vec<(String, String)>, String> {
             continue;
         }
         let Some((name, value)) = trimmed.split_once(':') else {
-            return Err(format!("invalid extra-headers line: {trimmed:?}"));
+            return Err("invalid naive extra-headers line".into());
         };
         let name = name.trim();
         let value = value.trim();
-        if name.is_empty()
-            || name.bytes().any(|b| b <= 0x20 || b >= 0x7f || b == b':')
-            || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        if http::HeaderName::from_bytes(name.as_bytes()).is_err()
+            || http::HeaderValue::from_str(value).is_err()
         {
-            return Err(format!("invalid extra-headers entry: {trimmed:?}"));
+            return Err("invalid naive extra-headers entry".into());
         }
         out.push((name.to_string(), value.to_string()));
     }
@@ -117,39 +129,46 @@ pub async fn dial(
     timeout: Duration,
     tls: &ClientTls,
 ) -> Result<Dialed, DialError> {
-    let tls_ctx = effective_tls(option, tls);
-    match option.protocol {
-        NaiveProtocol::Quic => dial_quic(option, target, via, timeout, tls_ctx).await,
-        NaiveProtocol::Https | NaiveProtocol::Http => {
-            if via.is_empty() {
-                let tcp = connect_tcp(&option.server, option.port).await?;
-                let server = tcp.peer_addr().map_err(|e| handshake("naive", e))?;
-                let stream = connect_stream(Box::new(tcp), option, target, tls_ctx).await?;
-                Ok(Dialed {
-                    stream,
-                    server,
-                    setup: DialSetup::Fresh,
-                })
-            } else {
-                let server_target = Target {
-                    host: option.server.clone(),
-                    port: option.port,
-                };
-                let underlay = super::connect_via_hops(via, &server_target, timeout, tls).await?;
-                let stream = connect_stream(underlay, option, target, tls_ctx).await?;
-                let server = option
-                    .server
-                    .parse::<std::net::IpAddr>()
-                    .map(|ip| std::net::SocketAddr::new(ip, option.port))
-                    .unwrap_or_else(|_| std::net::SocketAddr::from(([0, 0, 0, 0], option.port)));
-                Ok(Dialed {
-                    stream,
-                    server,
-                    setup: DialSetup::Unknown,
-                })
-            }
-        }
+    let (transport, server, setup) = option.pool.acquire(option, via, timeout, tls).await?;
+    let stream = tokio::time::timeout(timeout, tunnel(transport, option, target))
+        .await
+        .map_err(|_| DialError::Timeout(timeout))??;
+    Ok(Dialed {
+        stream,
+        server,
+        setup,
+    })
+}
+
+async fn open_transport(
+    option: &NaiveOutbound,
+    via: &[&Proxy],
+    timeout: Duration,
+    tls: &ClientTls,
+) -> Result<(Transport, SocketAddr), DialError> {
+    if option.protocol == NaiveProtocol::Quic {
+        return open_quic(option, via, timeout, effective_tls(option, tls)).await;
     }
+    let (stream, peer): (BoxStream, SocketAddr) = if via.is_empty() {
+        let tcp = connect_tcp(&option.server, option.port).await?;
+        let peer = tcp.peer_addr().map_err(|e| handshake("naive", e))?;
+        (Box::new(tcp), peer)
+    } else {
+        let server_target = Target {
+            host: option.server.clone(),
+            port: option.port,
+        };
+        let underlay = super::connect_via_hops(via, &server_target, timeout, tls).await?;
+        let peer = SocketAddr::new(
+            option
+                .server
+                .parse()
+                .unwrap_or_else(|_| [0, 0, 0, 0].into()),
+            option.port,
+        );
+        (underlay, peer)
+    };
+    Ok((prepare_stream(stream, option, tls).await?, peer))
 }
 
 pub(super) async fn connect_stream(
@@ -158,34 +177,36 @@ pub(super) async fn connect_stream(
     target: &Target,
     tls: &ClientTls,
 ) -> Result<BoxStream, DialError> {
-    let tls_ctx = effective_tls(option, tls);
+    tunnel(prepare_stream(stream, option, tls).await?, option, target).await
+}
+
+async fn prepare_stream(
+    stream: BoxStream,
+    option: &NaiveOutbound,
+    tls: &ClientTls,
+) -> Result<Transport, DialError> {
     match option.protocol {
-        NaiveProtocol::Http => {
-            let (conn, padded) = connect_h1(stream, option, target)
-                .await
-                .map_err(|e| handshake("naive", e))?;
-            Ok(wrap_padding(conn, padded))
-        }
+        NaiveProtocol::Http => Ok(Transport::Http1(stream)),
         NaiveProtocol::Https => {
             let mut settings = option.tls_settings.as_ref().clone();
             if settings.alpn.is_empty() {
                 settings.alpn = vec!["h2".to_string(), "http/1.1".to_string()];
             }
-            let tls_stream = tls::wrap_stream(stream, &option.server, &settings, tls_ctx)
-                .await
-                .map_err(|e| handshake("naive tls", e))?;
-            let is_h1 = tls_stream.get_ref().1.alpn_protocol() == Some(b"http/1.1");
-            if is_h1 {
-                let (conn, padded) = connect_h1(Box::new(tls_stream), option, target)
-                    .await
-                    .map_err(|e| handshake("naive h1", e))?;
-                Ok(wrap_padding(conn, padded))
-            } else {
-                let (tunnel, padded) = connect_h2(Box::new(tls_stream), option, target)
-                    .await
-                    .map_err(|e| handshake("naive h2", e))?;
-                Ok(wrap_padding(Box::new(tunnel), padded))
+            let tls_stream = tls::wrap_stream(
+                stream,
+                &option.server,
+                &settings,
+                effective_tls(option, tls),
+            )
+            .await
+            .map_err(|e| handshake("naive tls", e))?;
+            if tls_stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+                return Ok(Transport::Http1(Box::new(tls_stream)));
             }
+            let (sender, driver) = h2_stream::open(tls_stream)
+                .await
+                .map_err(|e| handshake("naive h2", e))?;
+            Ok(Session::Http2(sender, driver).transport(option))
         }
         NaiveProtocol::Quic => Err(handshake(
             "naive",
@@ -197,7 +218,36 @@ pub(super) async fn connect_stream(
     }
 }
 
-fn wrap_padding(stream: BoxStream, padded: bool) -> BoxStream {
+async fn tunnel(
+    transport: Transport,
+    option: &NaiveOutbound,
+    target: &Target,
+) -> Result<BoxStream, DialError> {
+    let authority = target.authority();
+    if authority.parse::<http::uri::Authority>().is_err() || authority.contains('@') {
+        return Err(handshake(
+            "naive",
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Naive CONNECT authority",
+            ),
+        ));
+    }
+    let (result, carrier) = match transport {
+        Transport::Http1(stream) => (connect_h1(stream, option, target).await, None),
+        Transport::Shared(carrier) => {
+            let result = match &carrier.session {
+                Session::Http2(sender, _) => connect_h2(sender, option, target).await,
+                Session::Http3(session) => connect_h3(session, option, target).await,
+            };
+            (result, Some(carrier))
+        }
+    };
+    let (stream, padded) = result.map_err(|e| handshake("naive connect", e))?;
+    Ok(Tunnel::wrap(wrap_padding(stream, padded), carrier, option))
+}
+
+pub(crate) fn wrap_padding(stream: BoxStream, padded: bool) -> BoxStream {
     if padded {
         Box::new(PaddingStream::new(stream))
     } else {
@@ -233,7 +283,7 @@ async fn connect_h1_request<S: AsyncBufRead + AsyncWrite + Unpin>(
     if let Some(auth) = basic_auth_header(option) {
         request.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
     }
-    request.push_str("Padding-Type-Request: 1\r\n");
+    request.push_str("Padding-Type-Request: 1, 0\r\n");
     request.push_str(&format!("Padding: {pad}\r\n"));
     for (name, value) in &option.extra_headers {
         request.push_str(&format!("{name}: {value}\r\n"));
@@ -258,12 +308,19 @@ async fn connect_h1_request<S: AsyncBufRead + AsyncWrite + Unpin>(
             ));
         }
     }
-    let text = String::from_utf8_lossy(&head);
+    parse_h1_response(&head)
+}
+
+fn parse_h1_response(head: &[u8]) -> io::Result<bool> {
+    let text = String::from_utf8_lossy(head);
     let mut lines = text.split("\r\n");
     let status = lines.next().unwrap_or_default();
-    let code = status
-        .split_whitespace()
-        .nth(1)
+    let mut words = status.split_ascii_whitespace();
+    let code = words
+        .next()
+        .filter(|version| matches!(*version, "HTTP/1.0" | "HTTP/1.1"))
+        .and_then(|_| words.next())
+        .filter(|code| code.len() == 3 && code.bytes().all(|c| c.is_ascii_digit()))
         .and_then(|c| c.parse::<u16>().ok());
     match code {
         Some(200..=299) => {}
@@ -287,25 +344,40 @@ async fn connect_h1_request<S: AsyncBufRead + AsyncWrite + Unpin>(
         }
     }
     let mut headers = Vec::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.push((k.trim().to_string(), v.trim().to_string()));
+    for line in lines.take_while(|line| !line.is_empty()) {
+        let (k, v) = line.split_once(':').ok_or(io::ErrorKind::InvalidData)?;
+        if http::HeaderName::from_bytes(k.as_bytes()).is_err()
+            || http::HeaderValue::from_str(v).is_err()
+        {
+            return Err(io::ErrorKind::InvalidData.into());
         }
+        headers.push((k, v.as_bytes()));
     }
-    Ok(response_uses_padding(&headers))
+    response_uses_padding(headers)
+}
+
+pub(crate) fn accept_h2_stream(
+    recv: h2::RecvStream,
+    send: h2::SendStream<bytes::Bytes>,
+) -> BoxStream {
+    use super::h2_stream::{BodyReader, BodyWriter};
+    Box::new(tokio::io::join(
+        BodyReader::new(recv, "naive"),
+        BodyWriter::new(send, "naive"),
+    ))
 }
 
 async fn connect_h2(
-    stream: BoxStream,
+    sender: &h2::client::SendRequest<bytes::Bytes>,
     option: &NaiveOutbound,
     target: &Target,
-) -> io::Result<(H2Tunnel, bool)> {
+) -> io::Result<(BoxStream, bool)> {
     let authority = target.authority();
     let pad = padding_header();
     let mut builder = http::Request::builder()
         .method(http::Method::CONNECT)
         .uri(authority)
-        .header("padding-type-request", "1")
+        .header("padding-type-request", "1, 0")
         .header("padding", pad);
     if let Some(auth) = basic_auth_header(option) {
         builder = builder.header(http::header::PROXY_AUTHORIZATION, auth);
@@ -314,7 +386,9 @@ async fn connect_h2(
         builder = builder.header(name.as_str(), value.as_str());
     }
     let request = builder.body(()).map_err(io::Error::other)?;
-    let (tunnel, status, headers) = H2Tunnel::connect_with_headers(stream, request, "naive").await?;
+    let (response, send) = h2_stream::request(sender, request, false).await?;
+    let response = response.await.map_err(io::Error::other)?;
+    let status = response.status();
     if !status.is_success() {
         let kind = if status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
             io::ErrorKind::PermissionDenied
@@ -326,32 +400,26 @@ async fn connect_h2(
             format!("Naive HTTP/2 CONNECT failed with status {status}"),
         ));
     }
-    let padded = response_uses_padding_h2(&headers);
-    Ok((tunnel, padded))
+    let padded = response_uses_padding(
+        response
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_bytes())),
+    )?;
+    Ok((accept_h2_stream(response.into_body(), send), padded))
 }
 
-async fn dial_quic(
+async fn open_quic(
     option: &NaiveOutbound,
-    target: &Target,
     via: &[&Proxy],
     timeout: Duration,
     tls: &ClientTls,
-) -> Result<Dialed, DialError> {
+) -> Result<(Transport, SocketAddr), DialError> {
     let mut quic_opts = quic::QuicOptions::new(vec!["h3".to_string()]);
     quic_opts.max_concurrent_uni_streams = Some(8);
     quic_opts.max_concurrent_bidi_streams = Some(0);
-    quic_opts.max_idle_timeout = Some(Duration::from_secs(
-        if option.idle_timeout > 0 {
-            u64::from(option.idle_timeout)
-        } else {
-            300
-        },
-    ));
-    let sni = option
-        .tls_settings
-        .sni
-        .as_deref()
-        .unwrap_or(&option.server);
+    quic_opts.max_idle_timeout = Some(pool::idle_timeout(option));
+    let sni = option.tls_settings.sni.as_deref().unwrap_or(&option.server);
     let (connection, endpoint) = quic::connect_via(
         &option.server,
         sni,
@@ -368,82 +436,81 @@ async fn dial_quic(
         .await
         .map_err(|_| DialError::Timeout(timeout))?
         .map_err(|e| handshake("naive h3", e))?;
+    Ok((Session::Http3(session).transport(option), peer))
+}
 
+async fn connect_h3(
+    session: &h3::Session,
+    option: &NaiveOutbound,
+    target: &Target,
+) -> io::Result<(BoxStream, bool)> {
     let authority = target.authority();
     let pad = padding_header();
     let auth = basic_auth_header(option);
     let mut fields: Vec<(&str, &str)> = vec![
         (":method", "CONNECT"),
         (":authority", &authority),
-        ("padding-type-request", "1"),
+        ("padding-type-request", "1, 0"),
         ("padding", &pad),
     ];
     if let Some(auth) = auth.as_deref() {
         fields.push(("proxy-authorization", auth));
     }
-    for (k, v) in &option.extra_headers {
-        fields.push((k.as_str(), v.as_str()));
+    let extra: Vec<_> = option
+        .extra_headers
+        .iter()
+        .map(|(key, value)| (key.to_ascii_lowercase(), value))
+        .collect();
+    for (key, value) in &extra {
+        fields.push((key.as_str(), value.as_str()));
     }
-    let (send, mut recv) = session
-        .open_request(&fields)
-        .await
-        .map_err(|e| handshake("naive h3 connect", e))?;
-    let response = tokio::time::timeout(
-        timeout,
-        h3::read_response_limited(&mut recv, MAX_H3_FIELD_SECTION_SIZE, 1024),
+    let (send, mut recv) = session.open_request(&fields).await?;
+    let response = h3::read_response_limited(
+        &mut recv,
+        MAX_H3_FIELD_SECTION_SIZE,
+        MAX_H3_FIELD_SECTION_SIZE as usize,
     )
-    .await
-    .map_err(|_| DialError::Timeout(timeout))?
-    .map_err(|e| handshake("naive h3 response", e))?;
+    .await?;
     if !(200..300).contains(&response.status) {
         let kind = if response.status == 407 {
             io::ErrorKind::PermissionDenied
         } else {
             io::ErrorKind::ConnectionRefused
         };
-        session.close(H3_NO_ERROR, "connect rejected");
-        return Err(handshake(
-            "naive h3",
-            io::Error::new(
-                kind,
-                format!("Naive HTTP/3 CONNECT failed with status {}", response.status),
+        return Err(io::Error::new(
+            kind,
+            format!(
+                "Naive HTTP/3 CONNECT failed with status {}",
+                response.status
             ),
         ));
     }
-    let padded = response_uses_padding(&response.headers);
-    let h3_stream: BoxStream = Box::new(H3ConnectStream::new(session, send, recv));
-    Ok(Dialed {
-        stream: wrap_padding(h3_stream, padded),
-        server: peer,
-        setup: if via.is_empty() {
-            DialSetup::Fresh
-        } else {
-            DialSetup::Unknown
-        },
-    })
+    let padded = response_uses_padding(
+        response
+            .headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_bytes())),
+    )?;
+    Ok((Box::new(H3ConnectStream::new(send, recv)), padded))
 }
 
 /// Bidirectional HTTP/3 DATA-frame stream on a CONNECT request stream.
-struct H3ConnectStream {
-    session: h3::Session,
+pub(crate) struct H3ConnectStream {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
     read_buf: BytesMut,
     data_remaining: u64,
     write_buf: BytesMut,
-    eof: bool,
 }
 
 impl H3ConnectStream {
-    fn new(session: h3::Session, send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
+    pub(crate) fn new(send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
         Self {
-            session,
             send,
             recv,
             read_buf: BytesMut::new(),
             data_remaining: 0,
             write_buf: BytesMut::new(),
-            eof: false,
         }
     }
 
@@ -459,12 +526,6 @@ impl H3ConnectStream {
             self.write_buf.advance(n);
         }
         Poll::Ready(Ok(()))
-    }
-}
-
-impl Drop for H3ConnectStream {
-    fn drop(&mut self) {
-        self.session.close(H3_NO_ERROR, "naive stream closed");
     }
 }
 
@@ -508,16 +569,16 @@ impl AsyncRead for H3ConnectStream {
         let this = self.get_mut();
         loop {
             if this.data_remaining > 0 && !this.read_buf.is_empty() {
-                let take = (this.data_remaining as usize)
-                    .min(this.read_buf.len())
-                    .min(buf.remaining());
+                let take = this
+                    .data_remaining
+                    .min(this.read_buf.len() as u64)
+                    .min(buf.remaining() as u64) as usize;
                 buf.put_slice(&this.read_buf.split_to(take));
                 this.data_remaining -= take as u64;
                 return Poll::Ready(Ok(()));
             }
             if this.data_remaining == 0 {
                 // Try to parse next HTTP/3 frame header from read_buf.
-                let mut consumed = false;
                 while let Some((frame_type, type_len)) = decode_h3_varint_prefix(&this.read_buf) {
                     let Some((frame_len, len_len)) =
                         decode_h3_varint_prefix(&this.read_buf[type_len..])
@@ -529,35 +590,37 @@ impl AsyncRead for H3ConnectStream {
                         // DATA frame
                         this.read_buf.advance(header_len);
                         this.data_remaining = frame_len;
-                        consumed = true;
-                        break;
+                        if frame_len != 0 {
+                            break;
+                        }
                     } else {
                         // Skip non-DATA frames (e.g. GREASE / unknown) when buffered.
-                        let total = header_len.saturating_add(frame_len as usize);
+                        if frame_len > MAX_H3_FIELD_SECTION_SIZE {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Naive HTTP/3 extension frame too large",
+                            )));
+                        }
+                        let total = header_len + frame_len as usize;
                         if this.read_buf.len() < total {
                             break;
                         }
                         this.read_buf.advance(total);
-                        consumed = true;
                     }
                 }
-                if consumed && this.data_remaining > 0 && !this.read_buf.is_empty() {
+                if this.data_remaining > 0 && !this.read_buf.is_empty() {
                     continue;
                 }
-            }
-            if this.eof {
-                return Poll::Ready(Ok(()));
             }
             let mut tmp = [0u8; 8192];
             let mut rb = ReadBuf::new(&mut tmp);
             ready!(Pin::new(&mut this.recv).poll_read(cx, &mut rb))?;
             let n = rb.filled().len();
             if n == 0 {
-                this.eof = true;
-                if this.data_remaining > 0 {
+                if this.data_remaining > 0 || !this.read_buf.is_empty() {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
-                        "truncated HTTP/3 DATA frame",
+                        "truncated HTTP/3 frame",
                     )));
                 }
                 return Poll::Ready(Ok(()));
@@ -656,15 +719,12 @@ impl<S> PaddingStream<S> {
             } else {
                 let need = 3 - self.header_len;
                 let n = (len - r).min(need);
-                self.header[self.header_len..self.header_len + n]
-                    .copy_from_slice(&data[r..r + n]);
+                self.header[self.header_len..self.header_len + n].copy_from_slice(&data[r..r + n]);
                 self.header_len += n;
                 r += n;
                 if self.header_len == 3 {
-                    self.payload_rem = usize::from(u16::from_be_bytes([
-                        self.header[0],
-                        self.header[1],
-                    ]));
+                    self.payload_rem =
+                        usize::from(u16::from_be_bytes([self.header[0], self.header[1]]));
                     self.skip_rem = usize::from(self.header[2]);
                     self.read_frames += 1;
                     self.header_len = 0;
@@ -703,10 +763,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for PaddingStream<S> {
                 return Poll::Ready(Ok(()));
             }
             let decoded = this.unpad_in_place(&mut buf.filled_mut()[before..after]);
-            // Shrink ReadBuf filled cursor back to before + decoded.
-            let kept = buf.filled()[..before + decoded].to_vec();
-            buf.clear();
-            buf.put_slice(&kept);
+            buf.set_filled(before + decoded);
             if decoded > 0 {
                 return Poll::Ready(Ok(()));
             }
@@ -744,8 +801,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PaddingStream<S> {
             .extend_from_slice(&(size as u16).to_be_bytes());
         this.write_buf.extend_from_slice(&[padding as u8]);
         this.write_buf.extend_from_slice(&buf[..size]);
-        this.write_buf
-            .resize(this.write_buf.len() + padding, 0u8);
+        this.write_buf.resize(this.write_buf.len() + padding, 0u8);
         this.written_frames += 1;
         while !this.write_buf.is_empty() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
@@ -807,7 +863,10 @@ pub async fn dial_uot(
             .write_all(&super::udp::uot_v2_request(target)?)
             .await
             .map_err(|e| handshake("naive uot", e))?;
-        stream.flush().await.map_err(|e| handshake("naive uot", e))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| handshake("naive uot", e))?;
     }
     Ok(stream)
 }
@@ -816,6 +875,37 @@ pub async fn dial_uot(
 mod tests {
     use super::*;
     use crate::keys::Secret;
+
+    #[test]
+    fn rejects_invalid_http1_connect_responses() {
+        for response in [
+            "proxy 200 OK\r\n\r\n",
+            "HTTP/1.1 +200 OK\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nPadding-Type-Reply 1\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nPadding-Type-Reply: 2\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nPadding-Type-Reply: 0\r\npadding-type-reply: 1\r\n\r\n",
+        ] {
+            assert_eq!(
+                parse_h1_response(response.as_bytes()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_and_duplicate_padding_replies() {
+        let reply = "Padding-Type-Reply";
+        let legacy = ("Padding", b"legacy".as_slice());
+        let off = (reply, b"0".as_slice());
+        let on = (reply, b" 1 ".as_slice());
+        assert!(response_uses_padding([legacy]).unwrap());
+        assert!(response_uses_padding([on]).unwrap());
+        assert!(!response_uses_padding([legacy, off]).unwrap());
+        assert!(response_uses_padding([off, on]).is_err());
+        for value in ["2", "1, 0", "", "01"] {
+            assert!(response_uses_padding([legacy, (reply, value.as_bytes())]).is_err());
+        }
+    }
 
     #[test]
     fn padding_header_matches_mihomo_format() {
@@ -878,7 +968,7 @@ mod tests {
             let text = String::from_utf8_lossy(&req);
             assert!(text.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"));
             assert!(text.contains("Proxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n"));
-            assert!(text.contains("Padding-Type-Request: 1\r\n"));
+            assert!(text.contains("Padding-Type-Request: 1, 0\r\n"));
             assert!(text.contains("Padding: "));
             assert!(text.contains("X-Custom: ok\r\n"));
 
@@ -900,6 +990,7 @@ mod tests {
         });
 
         let option = NaiveOutbound {
+            pool: Default::default(),
             server: addr.ip().to_string(),
             port: addr.port(),
             username: Some(Secret::new("alice")),
@@ -1015,11 +1106,27 @@ proxies:
             .expect("v1.19.35-36 config parses")
             .config;
         assert!(cfg.dns.fake_ip_disable_mapping);
-        assert!(cfg.dns.fake_ip_filter.iter().any(|d| d == "dns.msftncsi.com"));
-        assert!(cfg.dns.fake_ip_filter.iter().any(|d| d == "www.msftncsi.com"));
-        assert!(!cfg.dns.fake_ip_filter.iter().any(|d| d.contains("msftnsci")));
+        assert!(cfg
+            .dns
+            .fake_ip_filter
+            .iter()
+            .any(|d| d == "dns.msftncsi.com"));
+        assert!(cfg
+            .dns
+            .fake_ip_filter
+            .iter()
+            .any(|d| d == "www.msftncsi.com"));
+        assert!(!cfg
+            .dns
+            .fake_ip_filter
+            .iter()
+            .any(|d| d.contains("msftnsci")));
 
-        let naive = cfg.proxies.iter().find(|p| p.name == "naive-https").unwrap();
+        let naive = cfg
+            .proxies
+            .iter()
+            .find(|p| p.name == "naive-https")
+            .unwrap();
         assert_eq!(naive.type_name(), "naive");
         assert_eq!(naive.adapter_type_name(), "Naive");
         assert!(naive.udp_enabled());
@@ -1038,7 +1145,10 @@ proxies:
         let snell = cfg.proxies.iter().find(|p| p.name == "snell-v6").unwrap();
         match &snell.protocol {
             crate::proxies::Protocol::Snell(o) => {
-                assert_eq!(o.userkey.as_ref().map(|k| k.expose()), Some("alice-device-1"));
+                assert_eq!(
+                    o.userkey.as_ref().map(|k| k.expose()),
+                    Some("alice-device-1")
+                );
             }
             _ => panic!("expected snell"),
         }
@@ -1048,18 +1158,29 @@ proxies:
             crate::proxies::Protocol::GostRelay(o) => {
                 assert!(o.ws);
                 assert_eq!(o.ws_path, "/relay");
-                assert_eq!(o.ws_headers, vec![("Host".into(), "cdn.example.com".into())]);
+                assert_eq!(
+                    o.ws_headers,
+                    vec![("Host".into(), "cdn.example.com".into())]
+                );
             }
             _ => panic!("expected gost-relay"),
         }
 
-        let vless = cfg.proxies.iter().find(|p| p.name == "vless-xhttp").unwrap();
+        let vless = cfg
+            .proxies
+            .iter()
+            .find(|p| p.name == "vless-xhttp")
+            .unwrap();
         match &vless.protocol {
             crate::proxies::Protocol::Vless(o) => match &o.network {
                 crate::proxies::VlessNetwork::Xhttp(opts) => {
                     assert_eq!(opts.request.max_receive_buffer_per_stream, 8_388_608);
                     assert_eq!(
-                        opts.download.as_ref().unwrap().request.max_receive_buffer_per_stream,
+                        opts.download
+                            .as_ref()
+                            .unwrap()
+                            .request
+                            .max_receive_buffer_per_stream,
                         16_777_216
                     );
                 }
@@ -1068,7 +1189,11 @@ proxies:
             _ => panic!("expected vless"),
         }
 
-        let sudoku = cfg.proxies.iter().find(|p| p.name == "sudoku-rate").unwrap();
+        let sudoku = cfg
+            .proxies
+            .iter()
+            .find(|p| p.name == "sudoku-rate")
+            .unwrap();
         match &sudoku.protocol {
             crate::proxies::Protocol::Sudoku(o) => {
                 assert_eq!((o.padding_min, o.padding_max), (0, 25));
