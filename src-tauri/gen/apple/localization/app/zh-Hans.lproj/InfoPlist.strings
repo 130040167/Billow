@@ -1,0 +1,3 @@
+/* Permission texts from project.yml. */
+"NSCameraUsageDescription" = "Billow 使用相机扫描订阅和节点二维码。";
+"NSLocalNetworkUsageDescription" = "Billow 需要连接你在本地网络中选择的代理、Headscale 服务器和下载来源。";

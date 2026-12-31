@@ -11,6 +11,29 @@ case "$edition" in
   *) echo "Invalid iOS edition" >&2; exit 1 ;;
 esac
 
+# The configured project says which extensions this source tree has. A recovery
+# build runs this script on an older tag, which only has the packet tunnel.
+release_extensions() {
+  [[ -f "$1" ]] || return 1
+  echo "$tunnel_name"
+  if node -e 'process.exit("BillowWidget" in JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).targets ? 0 : 1)' "$1"; then
+    echo BillowWidget
+  fi
+}
+# The app must contain exactly these extensions.
+check_extensions() {
+  local plugins=$1 expected=$2 found
+  found=$(cd "$plugins" && for item in *; do echo "${item%.appex}"; done | LC_ALL=C sort)
+  if [[ "$found" != "$(LC_ALL=C sort <<< "$expected")" ]]; then
+    printf 'Unexpected app extensions:\n%s\n' "$found" >&2
+    return 1
+  fi
+}
+if [[ "$output" == --check-extensions ]]; then
+  check_extensions "${3:?Expected a PlugIns directory}" "$(release_extensions "${2:?Expected a project file}")"
+  exit
+fi
+
 # App Store Connect rejects apps built with an older iOS SDK.
 minimum_sdk=26.2
 sdk=$(xcrun --sdk iphoneos --show-sdk-version)
@@ -40,6 +63,7 @@ else
 fi
 mkdir -p "$root/Externals/arm64/device" "$root/assets"
 ruby tool/ios/configure-release-project.rb "$edition"
+expected=$(release_extensions "$root/project.release.json")
 (cd "$root" && xcodegen generate --spec project.release.json)
 # The final Xcode executable links the Swift bridge. Rust's intermediate
 # static library can reference those symbols, while a standalone dylib cannot.
@@ -53,9 +77,10 @@ ditto -x -k "$ipa" "$scratch/ipa"
 apps=("$scratch/ipa/Payload/"*.app)
 [[ ${#apps[@]} == 1 ]]
 app=${apps[0]}
-extensions=("$app/PlugIns/"*.appex)
-[[ ${#extensions[@]} == 1 && "${extensions[0]##*/}" == "$tunnel_name.appex" ]]
-tunnel=${extensions[0]}
+check_extensions "$app/PlugIns" "$expected"
+tunnel="$app/PlugIns/$tunnel_name.appex"
+widget=
+if grep -qx BillowWidget <<< "$expected"; then widget="$app/PlugIns/BillowWidget.appex"; fi
 plist=/usr/libexec/PlistBuddy
 version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$app/Info.plist")
 build=$(/usr/bin/plutil -extract CFBundleVersion raw -o - "$app/Info.plist")
@@ -78,6 +103,18 @@ fi
   -c "Add :NSExtension:NSExtensionPrincipalClass string $principal" \
   "$tunnel/Info.plist"
 
+check_widget() {
+  local info="$1/Info.plist"
+  [[ $("$plist" -c 'Print :CFBundleIdentifier' "$info") == "$host_id.widget" ]]
+  [[ $("$plist" -c 'Print :CFBundleShortVersionString' "$info") == "$version" ]]
+  [[ $("$plist" -c 'Print :CFBundleVersion' "$info") == "$build" ]]
+  [[ $("$plist" -c 'Print :NSExtension:NSExtensionPointIdentifier' "$info") == com.apple.widgetkit-extension ]]
+  [[ $("$plist" -c 'Print :BillowEdition' "$info") == "$edition" ]]
+  [[ $("$plist" -c 'Print :BillowTunnelBundleId' "$info") == "$host_id.$edition" ]]
+  [[ $("$plist" -c 'Print :BillowAppGroup' "$info") == "$($plist -c 'Print :BillowAppGroup' "$app/Info.plist")" ]]
+}
+if [[ -n "$widget" ]]; then check_widget "$widget"; fi
+
 # Tauri resolves the iOS resource directory to .app/assets. Stage the same
 # checksummed snapshot as Android and desktop before sealing the app bundle.
 geo_path=assets/runtime/geo
@@ -88,6 +125,9 @@ JS
 
 # Preserve the signed entitlement metadata for tools that re-sign the app.
 codesign --force --sign - --entitlements "$root/network-extension/${tunnel_name#Billow}Extension/$tunnel_name.entitlements" "$tunnel"
+if [[ -n "$widget" ]]; then
+  codesign --force --sign - --entitlements "$root/widget-extension/BillowWidget.entitlements" "$widget"
+fi
 codesign --force --sign - --entitlements "$root/billow_iOS/billow_iOS.entitlements" "$app"
 codesign --verify --deep --strict "$app"
 ditto -c -k --keepParent "$scratch/ipa/Payload" "$scratch/Billow.ipa"
@@ -98,6 +138,8 @@ checked_tunnel="$checked_app/PlugIns/$tunnel_name.appex/Info.plist"
 [[ $(/usr/bin/plutil -extract CFBundleVersion raw -o - "$checked_tunnel") == "$build" ]]
 [[ $(/usr/bin/plutil -extract NSExtension.NSExtensionPointIdentifier raw -o - "$checked_tunnel") == "$point" ]]
 [[ $(/usr/bin/plutil -extract NSExtension.NSExtensionPrincipalClass raw -o - "$checked_tunnel") == "$principal" ]]
+check_extensions "$checked_app/PlugIns" "$expected"
+if [[ -n "$widget" ]]; then check_widget "$checked_app/PlugIns/BillowWidget.appex"; fi
 diff -qr "$app/$geo_path" "$checked_app/$geo_path"
 codesign --verify --deep --strict "$checked_app"
 cp "$scratch/Billow.ipa" "$output"

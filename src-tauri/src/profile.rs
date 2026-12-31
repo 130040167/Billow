@@ -2000,6 +2000,18 @@ impl ProfileSnapshot {
         self.node_catalog_revision = Some(revision);
         self
     }
+
+    /// `rule`, `global` or `direct`, whatever spelling the profile uses.
+    #[allow(dead_code)]
+    pub fn outbound_mode(&self) -> Option<&'static str> {
+        self.mode.as_deref().and_then(normalize_outbound)
+    }
+
+    /// The exit server for the iOS widgets, resolved like the home card.
+    #[allow(dead_code)]
+    pub fn exit_node(&self) -> Option<String> {
+        hero_exit_node(&self.node_catalog, self.outbound_mode()).0
+    }
 }
 
 fn default_true() -> bool {
@@ -2067,7 +2079,7 @@ pub struct LinkStatus {
 /// The exit node the home hero card shows (R8): GLOBAL in global mode,
 /// otherwise the first visible group with a selection, followed through nested
 /// groups to the real server. The delay is the cached test result only.
-#[cfg(any(target_os = "android", test))]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
 fn hero_exit_node(catalog: &[NodeGroupView], mode: Option<&str>) -> (Option<String>, Option<u64>) {
     if mode == Some("direct") {
         return (None, None);

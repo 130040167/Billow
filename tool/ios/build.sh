@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproducible iOS build of the two Packet Tunnel extensions and the
+# Reproducible iOS build of the two Packet Tunnel extensions, the widget and the
 # xcodegen project of the host (Mihomo + Rust placeholder).
 #
 #   tool/ios/build.sh [--platform device|simulator|all] [--sign]
@@ -15,7 +15,7 @@
 #   2. (cd src-tauri/gen/apple && xcodegen generate)
 #        project.yml is the only source of truth for billow.xcodeproj
 #   3. xcodebuild build -sdk iphoneos|iphonesimulator CODE_SIGNING_ALLOWED=NO
-#        for BillowMihomo and BillowRust
+#        for BillowMihomo, BillowRust and BillowWidget
 #   4. (signed only) `npx tauri ios build` builds libapp.a through the
 #      "Build Rust Code" script and the host, then exports the IPA
 #
@@ -71,7 +71,7 @@ mkdir -p "$root/build/rust-kernel"
 
 build_extensions() {
   local sdk=$1 dest=$2
-  for target in BillowMihomo BillowRust; do
+  for target in BillowMihomo BillowRust BillowWidget; do
     echo "== xcodebuild $target ($sdk)"
     if (cd "$root" && xcodebuild build \
       -project billow.xcodeproj -scheme "$target" -configuration debug \

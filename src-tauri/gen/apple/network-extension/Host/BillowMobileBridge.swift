@@ -333,6 +333,8 @@ private final class BillowIOSWebShell: NSObject, WKScriptMessageHandler, UIGestu
         } else {
             statusName = "unknown"
         }
+        // Covers changes made in Settings, by On-Demand and by the widgets.
+        if ["connected", "disconnected", "invalid"].contains(statusName) { BillowSurfaces.refresh() }
         DispatchQueue.main.async { [weak self] in
             guard let view = self?.webView else { return }
             view.evaluateJavaScript(
@@ -907,6 +909,7 @@ public func billowReadScopedFile(_ urlString: UnsafePointer<CChar>?) -> UnsafeMu
 ///   { "command": "secretSet", "service"?: "app.billow.client", "account": "webdav-sync-passphrase", "value": "…" }
 ///   { "command": "secretDelete", "service"?: "app.billow.client", "account": "webdav-sync-passphrase" }
 ///   { "command": "updateShortcutsIndex", "index": { "mode"?: "rule", "activeProfileId"?: "p1", "profiles": [...], "groups": [...], "updatedAtMs"?: 0 } }
+///   { "command": "updateWidgetState", "engine": "rust", "state": WidgetSharedState }
 ///
 /// Responses: `{ "ok": true, "data": … }` or
 /// `{ "ok": false, "error": { "code", "message", "domain" } }`. Codes are the
@@ -1248,6 +1251,25 @@ enum BillowMobileHost {
                     "profiles": saved.profiles.count,
                     "groups": saved.groups.count,
                 ])
+
+            case "updateWidgetState":
+                let engine = try engine(object)
+                guard let body = object["state"] as? [String: Any],
+                      let data = try? JSONSerialization.data(withJSONObject: body),
+                      var state = try? JSONDecoder().decode(WidgetSharedState.self, from: data) else {
+                    throw BillowVPNError.make(.configurationMissing, "state object is required")
+                }
+                guard let store = AppGroupStore(groupId: BillowVPNManager.shared.appGroupId) else {
+                    throw BillowVPNError.make(.resourceInvalid, "App Group unavailable (entitlement missing?)")
+                }
+                if state.todayKnown != true {
+                    // This process cannot read the history, so the last number stays.
+                    state.today = WidgetSharedState.read(root: store.rootURL, edition: engine.rawValue)?.today
+                }
+                state.tunnelId = engine.bundleId
+                try state.write(root: store.rootURL, edition: engine.rawValue)
+                BillowSurfaces.refresh()
+                return success([:])
 
             default:
                 throw BillowVPNError.make(.unsupportedCommand, "unknown host command '\(command)'")

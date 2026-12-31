@@ -1,0 +1,10 @@
+/* Siri phrases. Each one has to contain the app name. */
+"Toggle ${applicationName}" = "切换 ${applicationName}";
+"Toggle ${applicationName} VPN" = "切换 ${applicationName} VPN";
+"Connect ${applicationName}" = "连接 ${applicationName}";
+"Start ${applicationName} VPN" = "开启 ${applicationName} VPN";
+"Disconnect ${applicationName}" = "断开 ${applicationName}";
+"Stop ${applicationName} VPN" = "关闭 ${applicationName} VPN";
+"Check ${applicationName} status" = "查看 ${applicationName} 状态";
+"Set ${applicationName} mode to ${mode}" = "将 ${applicationName} 模式设为${mode}";
+"Switch ${applicationName} to ${mode} mode" = "将 ${applicationName} 切换到${mode}模式";

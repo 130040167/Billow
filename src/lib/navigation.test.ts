@@ -92,6 +92,14 @@ describe('last place', () => {
     expect(startPlace(null, { last: null, tabs: {} })).toEqual({ page: 'home' })
   })
 
+  it('opens a linked page as asked, whatever place was open last', () => {
+    const saved = { last: resolveTarget('diagnostics'), tabs: {} }
+    expect(startPlace('home', saved)).toEqual({ page: 'diagnostics', tab: 'troubleshooting' })
+    expect(startPlace('open:home', saved)).toEqual({ page: 'home' })
+    expect(startPlace('open:profiles', saved)).toEqual({ page: 'profiles', tab: 'subscriptions' })
+    expect(startPlace('open:nope', saved)).toEqual({ page: 'home' })
+  })
+
   it('opens the rule list for the tray, whatever tab was open last', () => {
     for (const tab of ['custom', 'sets'] as const) {
       expect(entryOf({ page: 'rules', tab })).not.toBe('rules')

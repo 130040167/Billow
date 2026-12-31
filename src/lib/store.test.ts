@@ -81,6 +81,20 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
+describe('page links', () => {
+  it('starts on the linked page instead of the last one, without changing anything else', async () => {
+    localStorage.setItem('billow.places', JSON.stringify({ last: { page: 'diagnostics', tab: 'dns-query' }, tabs: {} }))
+    const { backend, store } = setup()
+    const shell = await backend.shell()
+    vi.spyOn(backend, 'shell').mockResolvedValue({ ...shell, last_entry: 'open:home' })
+    const connect = vi.spyOn(backend, 'connect')
+    await store.start()
+    expect(store.place.value).toEqual({ page: 'home' })
+    expect(connect).not.toHaveBeenCalled()
+    localStorage.removeItem('billow.places')
+  })
+})
+
 describe('settings tab resolution', () => {
   it('lets a focus id pick the catalog tab that owns the row, whatever tab the caller passed', () => {
     const { store } = setup()

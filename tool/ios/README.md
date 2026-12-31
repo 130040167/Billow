@@ -1,4 +1,4 @@
-# iOS host and Packet Tunnel extensions (T3)
+# iOS host, Packet Tunnel and widget extensions
 
 Source of truth: `src-tauri/gen/apple/project.yml` (xcodegen). Do not edit
 `billow.xcodeproj` by hand; regenerate it. `src-tauri/tauri.ios.conf.json` is
@@ -10,8 +10,9 @@ in `project.yml`.
 | `billow_iOS` | app | `app.billow.client` | Tauri `Sources/`, `network-extension/Host`, `network-extension/Shared` |
 | `BillowMihomo` | packet-tunnel extension | `app.billow.client.mihomo` | `network-extension/Shared`, `network-extension/MihomoExtension`, `libmihomo_ios.a` |
 | `BillowRust` | packet-tunnel extension (Rust kernel via libapp.a, T7) | `app.billow.client.rust` | `network-extension/Shared`, `network-extension/RustExtension` + `Externals/arm64/<platform>/rust/libapp.a` |
+| `BillowWidget` | widget and Control Center extension | `app.billow.client.widget` | `widget-extension`, `network-extension/Shared/BillowSurfaces.swift`, `localization/widget` |
 
-Both extensions are embedded and signed with the host and carry
+Both packet tunnels are embedded and signed with the host and carry
 `com.apple.developer.networking.networkextension = packet-tunnel-provider`
 plus the App Group `group.app.billow.client` (same for the host). Neither
 extension links `libapp.a` or runs Tauri's "Build Rust Code" script.
@@ -64,19 +65,107 @@ Android), and `current_desktop_os()` had no `ios` branch. The host also gets
 requires exactly one engine identity, and the App Intents are marked
 `@available(iOS 16.0, *)` while the deployment target stays 15.0.
 
+## Widgets, Control Center and Shortcuts
+
+`BillowWidget` installs from iOS 15 and holds the App Group entitlement only.
+
+| System | What is available |
+| --- | --- |
+| iOS 15 | small and medium Home Screen widgets; a tap opens Billow |
+| iOS 16 | also circular and rectangular Lock Screen widgets, and Shortcuts |
+| iOS 17 | connect and disconnect on the Home Screen widgets |
+| iOS 18 | also the toggle for Control Center, Lock Screen and Action button |
+
+- The extension reads and switches the VPN configurations the app saved. It never
+  creates one: before the first connection it asks to open Billow. A disconnect
+  pauses On-Demand, and a later connect turns it back on if the user has it on.
+- The Control Center toggle does not open Billow when it cannot connect. iOS 18
+  controls have no conditional content, and an intent that opens the app does so on
+  every tap. The toggle returns to off and names the reason and the next step.
+- The app writes `widget/<edition>.json` in the App Group: profile name, exit node,
+  mode, today's traffic with its date, allowance and time. It contains no links or
+  passwords. Choices are written at once, growing traffic every five minutes.
+- The app and both packet tunnels ask for a redraw when the connection changes.
+  The system decides when it happens.
+- `billow://open/<page>` opens `home`, `proxies`, `profiles`, `rules`, `activity`,
+  `diagnostics` or `settings`. Any other page, query or fragment is refused.
+- Texts are in `localization/app` (App Intents, Siri phrases, permissions) and
+  `localization/widget`. The keys are the English literals in the Swift code.
+  Never rename an App Intent type, parameter, enum value or entity id: saved
+  shortcuts refer to them.
+
+CI type-checks every target and builds the widget of both editions. Behaviour on
+a device has to be checked by hand with [verify-device.md](verify-device.md) and
+the list below.
+
+### Device checklist
+
+Use a signed build. Repeat for the Mihomo and the Billow Rust edition.
+
+iOS 17:
+
+1. Before adding a profile, add the small and medium widgets. Both say that there
+   is no profile, and a tap opens the profile page.
+2. Add a profile without connecting. The widget says that VPN is not allowed yet,
+   and a tap opens Billow without a permission dialog.
+3. Connect once in Billow, then disconnect and connect with the widget button. The
+   widget, Billow and Settings › VPN agree each time.
+4. Turn on trusted Wi-Fi in Billow. Disconnect with the widget: the VPN stays off.
+   Connect with the widget: Connect On Demand is on again in Settings.
+5. Switch node, mode and profile. The widget follows. In direct mode it shows
+   "Direct".
+6. Compare today's usage and the remaining allowance with Billow. After midnight
+   yesterday's usage is gone. With traffic history off the row is absent.
+7. Break the profile and connect with the widget. It shows a failure, and a tap
+   opens the diagnostics page.
+8. Turn the VPN on and off in Settings. The widgets follow.
+9. Add both Lock Screen widgets. A tap opens Billow.
+10. Check light and dark mode, and Chinese and English as the system language.
+11. Measure the packet tunnel's memory again; it now loads WidgetKit.
+
+iOS 18 and later:
+
+1. Add the Billow toggle to Control Center, the Lock Screen and the Action button.
+   Each one connects and disconnects.
+2. Change the connection in Billow, a widget and Settings, then open Control
+   Center again. The toggle is right each time.
+3. Tap the toggle without a profile, without a VPN configuration and with a
+   broken profile. Billow does not open. In every size the toggle goes back to off
+   and never stays at "Connected". Medium and large sizes show the reason and
+   "Open Billow" in the label. The small size, which has only an icon, shows them
+   as the status text of Control Center. Repeat on the Lock Screen and with the
+   Action button, and note where no text appears.
+
+Shortcuts:
+
+1. Create shortcuts with all seven actions in the previous release and update.
+   They still run with the same profile, group and node.
+2. With Chinese as the system language, no Billow action, parameter, result or
+   common error is in English.
+
+Re-signing:
+
+1. Sign all three bundles with their own profiles. Widgets and VPN work.
+2. Change the bundle ids while signing. After opening Billow once, the widget
+   button still controls the right tunnel.
+3. Delete `PlugIns/BillowWidget.appex` before signing. The app installs, and the
+   VPN and Shortcuts work.
+
 ## GitHub release IPA
 
 Each release includes an ARM64 IPA with a local ad-hoc code signature. Download
-the installer for your edition and re-sign the application and its Packet
-Tunnel extension before installing on a device. Both signatures need the
-`packet-tunnel-provider` Network Extensions entitlement and the same App Group
-as their Apple provisioning profiles. GitHub Actions applies the local
+the installer for your edition and re-sign the application, its Packet Tunnel
+extension and its widget extension before installing on a device. The app and the
+tunnel need the `packet-tunnel-provider` Network Extensions entitlement, and all
+three need the same App Group as their Apple provisioning profiles. The widget
+(`PlugIns/BillowWidget.appex`) needs a profile of its own. It can be deleted
+before signing, which removes the widgets and the Control Center toggle only. GitHub Actions applies the local
 signature and verifies the bundle IDs, versions and embedded extension.
 
-| Edition | Host bundle ID | Packet Tunnel bundle ID | App Group |
-| --- | --- | --- | --- |
-| Mihomo | `app.billow.client` | `app.billow.client.mihomo` | `group.app.billow.client` |
-| Rust | `app.billow.client.rust` | `app.billow.client.rust.rust` | `group.app.billow.client` |
+| Edition | Host bundle ID | Packet Tunnel bundle ID | Widget bundle ID | App Group |
+| --- | --- | --- | --- | --- |
+| Mihomo | `app.billow.client` | `app.billow.client.mihomo` | `app.billow.client.widget` | `group.app.billow.client` |
+| Rust | `app.billow.client.rust` | `app.billow.client.rust.rust` | `app.billow.client.rust.widget` | `group.app.billow.client` |
 
 ## macOS Rust Packet Tunnel
 

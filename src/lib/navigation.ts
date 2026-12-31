@@ -169,11 +169,17 @@ export function rememberPlaces(places: SavedPlaces) {
   }
 }
 
+/** Marks a start entry that comes from a `billow://open/<page>` link (`PageLinkInbox` in lib.rs). */
+const LINKED_ENTRY = 'open:'
+
 /**
- * Where to start. The backend entry wins, because the tray or an older version may
- * have written it since; the local place says exactly where when both agree.
+ * Where to start. A linked page is opened as asked, also when it is Home, which
+ * otherwise stands for places the backend has no name for. Next the backend entry
+ * wins, because the tray or an older version may have written it since; the local
+ * place says exactly where when both agree.
  */
 export function startPlace(entry: string | null | undefined, saved: SavedPlaces): Place {
+  if (entry?.startsWith(LINKED_ENTRY)) return resolveTarget(entry.slice(LINKED_ENTRY.length))
   return saved.last && entryOf(saved.last) === entry ? saved.last : resolveTarget(entry)
 }
 

@@ -103,6 +103,7 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
             self.teardown()
             self.completeStart(error: BillowVPNError.make(.engineStopped, "Tunnel stopped before start completed"))
             self.publishStatus(snapshot: snapshot, running: false)
+            BillowSurfaces.refresh()
             completionHandler()
         }
     }
@@ -221,7 +222,10 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
             log.error("startTunnel failed: \(error.localizedDescription)")
         }
         publishStatus(lastError: error as NSError?)
+        if error != nil { BillowSurfaces.refresh() }
         completionHandler(error)
+        // The system reports "connected" only after the completion handler.
+        if error == nil { BillowSurfaces.refresh(after: 1) }
     }
 
     /// Unrecoverable runtime failure after a successful start: stop the
@@ -236,6 +240,7 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
         let snapshot = engine?.status
         teardown()
         publishStatus(snapshot: snapshot, lastError: error)
+        BillowSurfaces.refresh()
         cancelTunnelWithError(error)
     }
 

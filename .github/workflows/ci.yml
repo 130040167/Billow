@@ -27,6 +27,48 @@ jobs:
       - run: npm run build
       - run: node --test .github/scripts/*.test.mjs
 
+  ios:
+    # No signing and no kernel archives: the release build links those.
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Select the newest Xcode
+        run: |
+          set -euo pipefail
+          xcode=$(for app in /Applications/Xcode*.app; do
+            version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null) || continue
+            printf '%s %s\n' "$version" "$app"
+          done | sort -t. -k1,1n -k2,2n -k3,3n | tail -1 | cut -d' ' -f2-)
+          test -n "$xcode"
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
+      - name: Type-check the app, both packet tunnels and the widget
+        run: |
+          plutil -lint src-tauri/gen/apple/localization/*/*.lproj/*.strings
+          bash tool/ios/verify-host-sources.sh --types-only
+      - name: Build the widget extension of both editions
+        run: |
+          set -euo pipefail
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          cd src-tauri/gen/apple
+          mkdir -p Externals/arm64/device assets
+          for edition in mihomo rust; do
+            (cd ../../.. && ruby tool/ios/configure-release-project.rb "$edition")
+            xcodegen generate --spec project.release.json
+            xcodebuild build -project billow.xcodeproj -scheme BillowWidget -configuration release \
+              -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/widget-$edition" \
+              CODE_SIGNING_ALLOWED=NO -quiet
+            info=$(find "$RUNNER_TEMP/widget-$edition/Build/Products" -path '*BillowWidget.appex/Info.plist' | head -1)
+            test "$(/usr/libexec/PlistBuddy -c 'Print :BillowEdition' "$info")" = "$edition"
+            test -d "$(dirname "$info")/zh-Hans.lproj"
+          done
+
   rust:
     strategy:
       fail-fast: false

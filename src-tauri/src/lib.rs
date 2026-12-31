@@ -1429,6 +1429,10 @@ fn spawn_traffic_recorder(handle: impl SessionHost, store: TrafficStore) {
             });
             if let Some((read, idle_totals)) = read {
                 sample_traffic_history(&store, &read.endpoint, &read.name, idle_totals, read.revision);
+                #[cfg(target_os = "ios")]
+                if let Some(app) = handle.ui() {
+                    publish_ios_widget_usage(&app, false);
+                }
             }
             next_sleep = if connected {
                 traffic_sample_interval(&store)
@@ -1492,7 +1496,72 @@ fn parse_yaml_file_stem(url: &tauri::Url) -> Option<String> {
     Some(stem.to_string())
 }
 
+/// Pages a `billow://open/<page>` link may show.
+const LINK_PAGES: [&str; 7] = ["home", "proxies", "profiles", "rules", "activity", "diagnostics", "settings"];
+
+/// The page of a `billow://open/<page>` link. Only the exact form with a known
+/// page counts: a query, fragment, further path or other scheme does not, so a
+/// link can show a page and nothing else.
+fn parse_page_link(raw: &str) -> Option<&'static str> {
+    const PREFIX: &str = "billow://open/";
+    let raw = raw.trim();
+    let page = raw.get(PREFIX.len()..)?;
+    if !raw[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    LINK_PAGES.into_iter().find(|known| *known == page)
+}
+
+/// A linked page that arrived before the web page could hear about it.
+#[derive(Default)]
+struct PageLinkInbox {
+    page_loaded: bool,
+    pending: Option<&'static str>,
+}
+
+impl PageLinkInbox {
+    /// Returns the page when the running web page can open it now.
+    fn offer(&mut self, page: &'static str, has_window: bool) -> Option<&'static str> {
+        if self.page_loaded && has_window {
+            return Some(page);
+        }
+        self.pending = Some(page);
+        None
+    }
+
+    /// The start entry for a web page that just loaded. `open:` marks a linked
+    /// page, which wins over the place stored in the web view.
+    fn start_entry(&mut self) -> Option<String> {
+        self.page_loaded = true;
+        self.pending.take().map(|page| format!("open:{page}"))
+    }
+}
+
+static PAGE_LINKS: Mutex<PageLinkInbox> = Mutex::new(PageLinkInbox { page_loaded: false, pending: None });
+
+fn open_linked_page(app: &AppHandle, page: &'static str) {
+    let has_window = app.get_webview_window("main").is_some();
+    let (ready, loaded) = {
+        let mut inbox = lock_mutex(&PAGE_LINKS);
+        (inbox.offer(page, has_window), inbox.page_loaded)
+    };
+    // During a cold start the window is about to appear by itself.
+    #[cfg(desktop)]
+    if loaded {
+        show_main(app);
+    }
+    #[cfg(not(desktop))]
+    let _ = loaded;
+    if let Some(page) = ready {
+        let _ = app.emit("tray-navigate", page);
+    }
+}
+
 fn accept_install_link(app: &AppHandle, link: &str) {
+    if let Some(page) = parse_page_link(link) {
+        open_linked_page(app, page);
+        return;
+    }
     let store = app.state::<ProfileStore>();
     if let Ok(parsed) = tauri::Url::parse(link) {
         if let Some(stem) = parse_yaml_file_stem(&parsed) {
@@ -1599,7 +1668,11 @@ impl ShellInfo {
 fn shell_state(app: AppHandle) -> ShellInfo {
     let store = app.state::<Store>();
     let state = lock(&store.state).clone();
-    ShellInfo::of(&state)
+    let mut info = ShellInfo::of(&state);
+    if let Some(entry) = lock_mutex(&PAGE_LINKS).start_entry() {
+        info.last_entry = entry;
+    }
+    info
 }
 
 #[tauri::command]
@@ -2536,6 +2609,7 @@ fn use_custom_profile(app: AppHandle) -> Result<ProfileSnapshot, String> {
             .change_node_test_target(book, |book| book.use_custom_profile(runtime))
     })?;
     refresh_tray(&app, &snapshot);
+    sync_ios_shortcuts_index(&snapshot);
     publish_android(&app);
     notify_sync_local_change(&app);
     Ok(snapshot)
@@ -2838,6 +2912,7 @@ fn delete_profile(app: AppHandle, id: String) -> ProfileSnapshot {
         app.state::<ProfileStore>()
             .change_node_test_target(&mut session.book, |book| book.delete_profile(&id))
     });
+    sync_ios_shortcuts_index(&snapshot);
     notify_sync_local_change(&app);
     snapshot
 }
@@ -3014,6 +3089,7 @@ fn resync_composite_profile(app: AppHandle, id: String) -> Result<ProfileSnapsho
 #[tauri::command(async)]
 fn rename_profile(app: AppHandle, id: String, name: String) -> ProfileSnapshot {
     let snapshot = with_profile(&app, |session| session.book.rename_profile(&id, &name));
+    sync_ios_shortcuts_index(&snapshot);
     notify_sync_local_change(&app);
     snapshot
 }
@@ -3513,7 +3589,9 @@ async fn refresh_profile(app: AppHandle, id: String) -> Result<ProfileSnapshot, 
     tauri::async_runtime::spawn_blocking(move || {
         refresh_one(&app, &subscription_client(&app), &id);
         notify_sync_local_change(&app);
-        with_profile(&app, |session| session.book.snapshot())
+        let snapshot = with_profile(&app, |session| session.book.snapshot());
+        sync_ios_shortcuts_index(&snapshot);
+        snapshot
     }).await.map_err(|error| error.to_string())
 }
 
@@ -3549,7 +3627,9 @@ fn refresh_ids(app: &AppHandle, ids: &[String]) -> ProfileSnapshot {
             });
         }
     });
-    profile_snapshot(app, true)
+    let snapshot = profile_snapshot(app, true);
+    sync_ios_shortcuts_index(&snapshot);
+    snapshot
 }
 
 #[tauri::command(async)]
@@ -5909,6 +5989,8 @@ fn set_traffic_history(app: AppHandle, enabled: bool) -> AppInfo {
         sync_desktop_controller_metrics(&app);
     }
     if changed {
+        #[cfg(target_os = "ios")]
+        publish_ios_widget_usage(&app, true);
         notify_sync_local_change(&app);
     }
     app_info(app)
@@ -5919,6 +6001,8 @@ fn set_traffic_history(app: AppHandle, enabled: bool) -> AppInfo {
 fn clear_traffic_history(app: AppHandle) {
     let store = app.state::<TrafficStore>();
     store.lock().history.clear_all();
+    #[cfg(target_os = "ios")]
+    publish_ios_widget_usage(&app, true);
 }
 
 const MAX_TRAFFIC_EXPORT_BYTES: usize = 16 * 1024 * 1024;
@@ -9520,10 +9604,49 @@ fn sync_ios_shortcuts_index(snapshot: &ProfileSnapshot) {
     {
         let index = ios_vpn::build_shortcuts_index(snapshot, diagnostics::now_ms());
         let _ = ios_vpn::update_shortcuts_index(index);
+        publish_ios_widget(snapshot);
     }
     #[cfg(not(target_os = "ios"))]
     {
         let _ = snapshot;
+    }
+}
+
+/// Today's recorded traffic for the widgets, `None` while recording is off.
+#[cfg(any(target_os = "ios", test))]
+fn widget_usage(store: &TrafficStore, today: &str) -> Option<ios_vpn::WidgetUsage> {
+    let mut state = store.lock();
+    if !state.history.enabled() {
+        return None;
+    }
+    state.history.load_if_needed();
+    let bytes = state.history.entries(today, today).iter().fold(0u64, |sum, row| {
+        sum.saturating_add(row.entry.upload).saturating_add(row.entry.download)
+    });
+    Some(ios_vpn::WidgetUsage { date: today.to_string(), bytes })
+}
+
+/// Hands the names and counters the widgets show to the App Group. Unchanged
+/// and too frequent updates stop in the publisher.
+#[cfg(target_os = "ios")]
+fn publish_ios_widget(snapshot: &ProfileSnapshot) {
+    let app = IOS_APP.lock().ok().and_then(|slot| slot.clone());
+    // A headless intent has no recorder; the file then keeps its usage.
+    let today = app
+        .as_ref()
+        .and_then(|app| app.try_state::<TrafficStore>())
+        .map(|store| widget_usage(&store, &traffic_history::today()));
+    let state = ios_vpn::build_widget_state(snapshot, today, diagnostics::now_ms());
+    // Each edition has its own file, named after the engine it ships.
+    let engine = Engine::packaged().map_or(snapshot.engine.as_str(), |engine| engine.as_str());
+    let _ = ios_vpn::publish_widget_state(engine, state);
+}
+
+/// Called after the recorder sampled or its switch changed.
+#[cfg(target_os = "ios")]
+fn publish_ios_widget_usage(app: &AppHandle, force: bool) {
+    if force || ios_vpn::widget_usage_due() {
+        publish_ios_widget(&with_profile(app, |session| session.book.snapshot()));
     }
 }
 
@@ -9569,8 +9692,9 @@ fn execute_ios_intent_with_book(
         ios_vpn::IosIntentRequest::SetMode { mode } => {
             let trimmed = mode.trim().to_ascii_lowercase();
             if !matches!(trimmed.as_str(), "rule" | "global" | "direct") {
-                return ios_vpn::IosIntentResponse::err(
+                return ios_vpn::IosIntentResponse::refuse(
                     8,
+                    ios_vpn::IosIntentReason::UnsupportedMode,
                     format!("Unsupported outbound mode '{mode}'"),
                 );
             }
@@ -9588,7 +9712,7 @@ fn execute_ios_intent_with_book(
                         if let Ok(prepared) = stage_ios(&yaml, None, rust) {
                             let reconnect = rust && live_version != Some(prepared.version.as_str());
                             return ios_vpn::IosIntentResponse::ok(ios_vpn::IosIntentPayload {
-                                message: Some(format!("Billow mode set to {trimmed}.")),
+                                outcome: Some(ios_vpn::IosIntentOutcome::ModeSet { mode: trimmed }),
                                 needs_reload: Some(!reconnect),
                                 needs_reconnect: Some(reconnect),
                                 version: Some(prepared.version),
@@ -9604,7 +9728,7 @@ fn execute_ios_intent_with_book(
                 let _ = stage_ios(&yaml, None, rust);
             }
             ios_vpn::IosIntentResponse::ok(ios_vpn::IosIntentPayload {
-                message: Some(format!("Billow mode set to {trimmed}.")),
+                outcome: Some(ios_vpn::IosIntentOutcome::ModeSet { mode: trimmed }),
                 needs_reload: Some(false),
                 needs_reconnect: Some(false),
                 version: None,
@@ -9633,15 +9757,17 @@ fn execute_ios_intent_with_book(
                     {
                         Some(found) => found.id.clone(),
                         None => {
-                            return ios_vpn::IosIntentResponse::err(
+                            return ios_vpn::IosIntentResponse::refuse(
                                 2,
+                                ios_vpn::IosIntentReason::ProfileNotFound,
                                 format!("Profile '{profile_id}' not found"),
                             );
                         }
                     }
                 } else {
-                    return ios_vpn::IosIntentResponse::err(
+                    return ios_vpn::IosIntentResponse::refuse(
                         2,
+                        ios_vpn::IosIntentReason::ProfileNotFound,
                         format!("Profile '{profile_id}' not found"),
                     );
                 }
@@ -9688,7 +9814,7 @@ fn execute_ios_intent_with_book(
                         is_connected && rust && live_version != Some(prepared.version.as_str());
                     let reload = is_connected && !reconnect;
                     ios_vpn::IosIntentResponse::ok(ios_vpn::IosIntentPayload {
-                        message: Some(format!("Switched Billow profile to {display}.")),
+                        outcome: Some(ios_vpn::IosIntentOutcome::ProfileSwitched { profile: display }),
                         needs_reload: Some(reload),
                         needs_reconnect: Some(reconnect),
                         version: Some(prepared.version),
@@ -9703,7 +9829,7 @@ fn execute_ios_intent_with_book(
                 return ios_vpn::IosIntentResponse::err(0, err);
             }
             ios_vpn::IosIntentResponse::ok(ios_vpn::IosIntentPayload {
-                message: Some(format!("Selected {node} in {group}.")),
+                outcome: Some(ios_vpn::IosIntentOutcome::NodeSelected { group, node }),
                 needs_reload: Some(false),
                 needs_reconnect: Some(false),
                 version: None,
@@ -9756,8 +9882,12 @@ fn execute_ios_intent_json(raw_json: &str) -> String {
     let request: ios_vpn::IosIntentRequest = match serde_json::from_str(raw_json) {
         Ok(req) => req,
         Err(err) => {
-            return ios_vpn::IosIntentResponse::err(8, format!("Invalid intent request: {err}"))
-                .to_json();
+            return ios_vpn::IosIntentResponse::refuse(
+                8,
+                ios_vpn::IosIntentReason::InvalidRequest,
+                format!("Invalid intent request: {err}"),
+            )
+            .to_json();
         }
     };
 
@@ -10626,6 +10756,76 @@ mod tests {
     }
 
     #[test]
+    fn page_links_open_known_pages_only_and_leave_install_links_alone() {
+        for page in LINK_PAGES {
+            assert_eq!(parse_page_link(&format!("billow://open/{page}")), Some(page));
+        }
+        assert_eq!(parse_page_link("BILLOW://Open/home"), Some("home"));
+        for link in [
+            "billow://open",
+            "billow://open/",
+            "billow://open/unknown",
+            "billow://open/Home",
+            "billow://open/home/",
+            "billow://open/home/connect",
+            "billow://open/home?connect=1",
+            "billow://open/home#connect",
+            "billow://open/%68ome",
+            "billow://user@open/home",
+            "billow://connect/home",
+            "billow://connect",
+            "clash://open/home",
+            "https://open/home",
+            "billow://打开/首页",
+            "billow://install-config?url=https://example.com/sub",
+        ] {
+            assert_eq!(parse_page_link(link), None, "{link}");
+        }
+
+        // A refused page link is an invalid link like before: nothing is staged.
+        let dir = tempfile::tempdir().unwrap();
+        let mut book = ProfileBook::open(dir.path());
+        let refused = book.stage_install_link("billow://open/home?url=https://example.com/sub");
+        assert!(refused.input_error.is_some() && refused.pending_url.is_none());
+        let staged = book.stage_install_link("billow://install-config?url=https://example.com/sub");
+        assert_eq!(staged.pending_url.as_deref(), Some("https://example.com/sub"));
+    }
+
+    #[test]
+    fn a_page_link_waits_for_the_web_page_and_is_used_once() {
+        let mut inbox = PageLinkInbox::default();
+        assert_eq!(inbox.offer("profiles", true), None);
+        assert_eq!(inbox.offer("home", true), None);
+        assert_eq!(inbox.start_entry().as_deref(), Some("open:home"));
+        assert_eq!(inbox.start_entry(), None);
+        assert_eq!(inbox.offer("settings", true), Some("settings"));
+        assert_eq!(inbox.start_entry(), None);
+        // A released desktop window reads the page when it loads again.
+        assert_eq!(inbox.offer("rules", false), None);
+        assert_eq!(inbox.start_entry().as_deref(), Some("open:rules"));
+    }
+
+    #[test]
+    fn widget_usage_sums_today_and_is_absent_while_recording_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("traffic-history.json");
+        std::fs::write(
+            &path,
+            r#"{"version":2,"days":{
+                "2026-12-30":[{"profile":"A","group":"G","node":"N","upload":500,"download":500}],
+                "2026-12-31":[{"profile":"A","group":"G","node":"N","upload":1,"download":2},
+                              {"profile":"B","group":"DIRECT","node":"DIRECT","direct":true,"upload":3,"download":4}]}}"#,
+        )
+        .unwrap();
+        let store = TrafficStore::new(traffic_history::TrafficHistory::new(path), TrafficConnection::Poll);
+        assert_eq!(widget_usage(&store, "2026-12-31"), None);
+        store.set_enabled(true);
+        let usage = widget_usage(&store, "2026-12-31").unwrap();
+        assert_eq!((usage.date.as_str(), usage.bytes), ("2026-12-31", 10));
+        assert_eq!(widget_usage(&store, "2027-01-01").unwrap().bytes, 0);
+    }
+
+    #[test]
     fn ios_bundle_metadata_registers_billow_scheme_yaml_types_and_launch_assets() {
         let info_plist = include_str!("../gen/apple/billow_iOS/Info.plist");
         let project_yml = include_str!("../gen/apple/project.yml");
@@ -11370,6 +11570,10 @@ rules:
         let data_a = switch_a.data.unwrap();
         assert_eq!(data_a.needs_reconnect, Some(true));
         assert_eq!(data_a.version.as_deref(), Some("v-alpha"));
+        assert_eq!(
+            data_a.outcome,
+            Some(ios_vpn::IosIntentOutcome::ProfileSwitched { profile: "Alpha".into() })
+        );
 
         // Build shortcuts index from snapshot.
         let index = ios_vpn::build_shortcuts_index(&book.snapshot(), 1_700_000_000_000);
@@ -11399,6 +11603,10 @@ rules:
             },
         );
         assert!(mode_res.ok, "{mode_res:?}");
+        assert_eq!(
+            mode_res.data.unwrap().outcome,
+            Some(ios_vpn::IosIntentOutcome::ModeSet { mode: "direct".into() })
+        );
         assert_eq!(book.snapshot().mode.as_deref(), Some("direct"));
         assert!(
             staged_mode_yaml.contains("mode: direct"),
@@ -11417,6 +11625,16 @@ rules:
             |_, _, _| unreachable!(),
         );
         assert!(!bad_mode.ok);
+        assert_eq!(bad_mode.error.unwrap().reason, Some(ios_vpn::IosIntentReason::UnsupportedMode));
+        let missing = execute_ios_intent_with_book(
+            ios_vpn::IosIntentRequest::SwitchProfile { profile_id: "gone".into(), profile_name: None },
+            &mut book,
+            &mut runtime,
+            None,
+            None,
+            |_, _, _| unreachable!(),
+        );
+        assert_eq!(missing.error.unwrap().reason, Some(ios_vpn::IosIntentReason::ProfileNotFound));
 
         // Select node JP-01 in Proxy group.
         let node_res = execute_ios_intent_with_book(
@@ -11431,6 +11649,10 @@ rules:
             |_, _, _| unreachable!(),
         );
         assert!(node_res.ok, "{node_res:?}");
+        assert_eq!(
+            node_res.data.unwrap().outcome,
+            Some(ios_vpn::IosIntentOutcome::NodeSelected { group: "Proxy".into(), node: "JP-01".into() })
+        );
 
         // Switch to Beta profile while disconnected -> stages without reconnect/reload.
         let switch_b = execute_ios_intent_with_book(

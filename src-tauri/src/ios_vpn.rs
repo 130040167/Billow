@@ -26,6 +26,10 @@ pub struct IosVpnError {
     pub code: i32,
     pub message: String,
     pub domain: String,
+    /// Stable name of a common failure. The App Intents show their own text for
+    /// it in the system language instead of `message`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<IosIntentReason>,
 }
 
 impl IosVpnError {
@@ -34,6 +38,7 @@ impl IosVpnError {
             code,
             message: message.into(),
             domain: ERROR_DOMAIN.to_string(),
+            reason: None,
         }
     }
 
@@ -236,6 +241,55 @@ pub struct IosShortcutsIndexSummary {
     pub groups: usize,
 }
 
+/// Today's recorded traffic with the local date it belongs to, so a widget
+/// can drop it after midnight.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetUsage {
+    pub date: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetQuota {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    /// Unix seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expire: Option<u64>,
+}
+
+/// Everything the iOS widgets may show, written to `widget/<engine>.json` in the
+/// App Group. Only names and counters: never a subscription link, a server
+/// address or a password. The connection state is read from the system.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// The custom-node profile, which the widget names in the system language.
+    #[serde(default)]
+    pub custom_profile: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// The exit server after following nested groups.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub today: Option<WidgetUsage>,
+    /// False when this process cannot read the history; the host then keeps the
+    /// usage already in the file.
+    #[serde(default)]
+    pub today_known: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota: Option<WidgetQuota>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "action")]
 pub enum IosIntentRequest {
@@ -251,11 +305,30 @@ pub enum IosIntentRequest {
     SelectNode { group: String, node: String },
 }
 
+/// Failures the App Intents explain in the system language.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum IosIntentReason {
+    InvalidRequest,
+    UnsupportedMode,
+    ProfileNotFound,
+}
+
+/// What an intent did. Swift words it in the system language, so no display
+/// text is sent.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum IosIntentOutcome {
+    ModeSet { mode: String },
+    ProfileSwitched { profile: String },
+    NodeSelected { group: String, node: String },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct IosIntentPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
+    pub outcome: Option<IosIntentOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs_reload: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -289,6 +362,14 @@ impl IosIntentResponse {
             data: None,
             error: Some(IosVpnError::new(code, message)),
         }
+    }
+
+    pub fn refuse(code: i32, reason: IosIntentReason, message: impl Into<String>) -> Self {
+        let mut response = Self::err(code, message);
+        if let Some(error) = response.error.as_mut() {
+            error.reason = Some(reason);
+        }
+        response
     }
 
     #[allow(dead_code)]
@@ -505,6 +586,8 @@ pub struct HostRequest {
     pub value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<ShortcutsIndex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<WidgetState>,
     #[serde(default, rename = "allowLan", skip_serializing_if = "Option::is_none")]
     pub allow_lan: Option<bool>,
     #[serde(default, rename = "routeExcludeAddress", skip_serializing_if = "Option::is_none")]
@@ -533,6 +616,7 @@ impl HostRequest {
             account: None,
             value: None,
             index: None,
+            state: None,
             allow_lan: None,
             route_exclude_address: None,
             mtu: None,
@@ -750,6 +834,7 @@ pub(crate) fn dispatch<T: HostTransport>(
         } else {
             error.domain
         },
+        reason: None,
     })
 }
 
@@ -1303,6 +1388,120 @@ pub(crate) fn update_shortcuts_index(
     update_shortcuts_index_with(&PlatformTransport, index)
 }
 
+/// `today` is `None` when this process has no access to the traffic history and
+/// `Some(None)` when recording is off.
+#[allow(dead_code)]
+pub(crate) fn build_widget_state(
+    snapshot: &crate::profile::ProfileSnapshot,
+    today: Option<Option<WidgetUsage>>,
+    now_ms: u64,
+) -> WidgetState {
+    let active = snapshot
+        .profiles
+        .iter()
+        .find(|entry| snapshot.active_id.as_deref() == Some(entry.id.as_str()));
+    let quota = active
+        .map(|entry| WidgetQuota { used: entry.used, total: entry.total, expire: entry.expire })
+        .filter(|quota| quota.total.is_some() || quota.expire.is_some());
+    WidgetState {
+        profile: active.map(|entry| entry.name.clone()),
+        custom_profile: snapshot.custom_profile_active,
+        mode: snapshot.outbound_mode().map(str::to_string),
+        node: snapshot.exit_node(),
+        today_known: today.is_some(),
+        today: today.flatten(),
+        quota,
+        updated_at_ms: now_ms,
+    }
+}
+
+/// Traffic alone rewrites the widget file at most this often. The system limits
+/// how often a widget may refresh, and every write asks for one.
+#[allow(dead_code)]
+pub(crate) const WIDGET_USAGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Decides which widget states are worth writing: a changed name, node, mode or
+/// allowance at once, growing traffic every [`WIDGET_USAGE_INTERVAL`], and an
+/// unchanged state never.
+#[allow(dead_code)]
+#[derive(Default)]
+pub(crate) struct WidgetPublisher {
+    last: Option<(String, WidgetState, std::time::Instant)>,
+}
+
+#[allow(dead_code)]
+impl WidgetPublisher {
+    pub(crate) const fn new() -> Self {
+        Self { last: None }
+    }
+
+    /// Whether the interval for traffic-only updates has passed, checked before
+    /// a snapshot is built for one.
+    pub(crate) fn usage_due(&self, now: std::time::Instant) -> bool {
+        self.last
+            .as_ref()
+            .is_none_or(|(_, _, at)| now.saturating_duration_since(*at) >= WIDGET_USAGE_INTERVAL)
+    }
+
+    fn accepts(&self, engine: &str, next: &WidgetState, now: std::time::Instant) -> bool {
+        let Some((last_engine, last, _)) = &self.last else { return true };
+        let without_usage = |state: &WidgetState| WidgetState {
+            today: None,
+            today_known: false,
+            updated_at_ms: 0,
+            ..state.clone()
+        };
+        if last_engine != engine || without_usage(last) != without_usage(next) {
+            return true;
+        }
+        if !next.today_known || (last.today_known && last.today == next.today) {
+            return false;
+        }
+        match (&last.today, &next.today) {
+            // A new day or cleared history must not wait behind the old number.
+            (Some(old), Some(new)) if old.date == new.date && new.bytes >= old.bytes => self.usage_due(now),
+            _ => true,
+        }
+    }
+
+    /// Returns whether the state was handed to the host. A failed write is not
+    /// remembered, so the next change tries again.
+    pub(crate) fn publish_with(
+        &mut self,
+        transport: &impl HostTransport,
+        engine: &str,
+        state: WidgetState,
+        now: std::time::Instant,
+    ) -> Result<bool, IosVpnError> {
+        if !self.accepts(engine, &state, now) {
+            return Ok(false);
+        }
+        let mut request = HostRequest::new("updateWidgetState").engine(engine);
+        request.state = Some(state.clone());
+        dispatch(transport, &request)?;
+        self.last = Some((engine.to_string(), state, now));
+        Ok(true)
+    }
+}
+
+#[allow(dead_code)]
+static WIDGET_PUBLISHER: std::sync::Mutex<WidgetPublisher> = std::sync::Mutex::new(WidgetPublisher::new());
+
+#[allow(dead_code)]
+fn widget_publisher() -> std::sync::MutexGuard<'static, WidgetPublisher> {
+    WIDGET_PUBLISHER.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[allow(dead_code)]
+pub(crate) fn publish_widget_state(engine: &str, state: WidgetState) -> Result<bool, IosVpnError> {
+    widget_publisher().publish_with(&PlatformTransport, engine, state, std::time::Instant::now())
+}
+
+#[allow(dead_code)]
+pub(crate) fn widget_usage_due() -> bool {
+    widget_publisher().usage_due(std::time::Instant::now())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1812,7 +2011,7 @@ mod tests {
         );
 
         let reply = IosIntentResponse::ok(IosIntentPayload {
-            message: Some("Switched".into()),
+            outcome: Some(IosIntentOutcome::ProfileSwitched { profile: "Work".into() }),
             needs_reload: Some(true),
             needs_reconnect: Some(false),
             version: Some("v2".into()),
@@ -1823,6 +2022,131 @@ mod tests {
         assert_eq!(parsed["data"]["needsReload"], true);
         assert_eq!(parsed["data"]["needsReconnect"], false);
         assert_eq!(parsed["data"]["version"], "v2");
+        assert_eq!(
+            parsed["data"]["outcome"],
+            serde_json::json!({ "kind": "profileSwitched", "profile": "Work" })
+        );
+        let outcome = |value: IosIntentOutcome| serde_json::to_value(value).unwrap();
+        assert_eq!(
+            outcome(IosIntentOutcome::ModeSet { mode: "rule".into() }),
+            serde_json::json!({ "kind": "modeSet", "mode": "rule" })
+        );
+        assert_eq!(
+            outcome(IosIntentOutcome::NodeSelected { group: "Proxy".into(), node: "HK-01".into() }),
+            serde_json::json!({ "kind": "nodeSelected", "group": "Proxy", "node": "HK-01" })
+        );
+
+        let refused: serde_json::Value = serde_json::from_str(
+            &IosIntentResponse::refuse(2, IosIntentReason::ProfileNotFound, "x").to_json(),
+        )
+        .unwrap();
+        assert_eq!(refused["error"]["reason"], "profileNotFound");
+        let plain: serde_json::Value =
+            serde_json::from_str(&IosIntentResponse::err(0, "x").to_json()).unwrap();
+        assert!(plain["error"].get("reason").is_none());
+    }
+
+    fn widget_state(node: &str, usage: Option<(&str, u64)>) -> WidgetState {
+        WidgetState {
+            profile: Some("Main".into()),
+            mode: Some("rule".into()),
+            node: Some(node.into()),
+            today: usage.map(|(date, bytes)| WidgetUsage { date: date.into(), bytes }),
+            today_known: true,
+            updated_at_ms: 1,
+            ..WidgetState::default()
+        }
+    }
+
+    #[test]
+    fn widget_state_is_written_at_once_for_choices_and_throttled_for_traffic() {
+        use std::time::{Duration, Instant};
+        let host = Mock::new(r#"{"ok":true,"data":{}}"#);
+        let mut publisher = WidgetPublisher::new();
+        let start = Instant::now();
+        let day = "2026-12-31";
+        assert!(publisher.usage_due(start));
+        let mut publish = |state: WidgetState, after: u64| {
+            publisher.publish_with(&host, "rust", state, start + Duration::from_secs(after)).unwrap()
+        };
+        assert!(publish(widget_state("HK", Some((day, 10))), 0));
+        // The same content is not written again, whatever its timestamp says.
+        assert!(!publish(WidgetState { updated_at_ms: 9, ..widget_state("HK", Some((day, 10))) }, 1));
+        // Traffic waits for the interval, a node switch does not.
+        assert!(!publish(widget_state("HK", Some((day, 20))), 299));
+        assert!(publish(widget_state("JP", Some((day, 20))), 299));
+        assert!(!publish(widget_state("JP", Some((day, 30))), 400));
+        assert!(publish(widget_state("JP", Some((day, 30))), 599));
+        // A new day, cleared history and switched-off recording are not delayed.
+        assert!(publish(widget_state("JP", Some(("2027-01-01", 40))), 600));
+        assert!(publish(widget_state("JP", Some(("2027-01-01", 0))), 601));
+        assert!(publish(widget_state("JP", None), 602));
+        // A process without the history has nothing new to say about usage.
+        assert!(!publish(WidgetState { today_known: false, ..widget_state("JP", None) }, 9000));
+        assert_eq!(host.seen.borrow().len(), 6);
+
+        let sent: serde_json::Value = serde_json::from_str(&host.seen.borrow()[0]).unwrap();
+        assert_eq!(sent["command"], "updateWidgetState");
+        assert_eq!(sent["engine"], "rust");
+        assert_eq!(sent["state"]["node"], "HK");
+        assert_eq!(sent["state"]["today"], serde_json::json!({ "date": day, "bytes": 10 }));
+        assert_eq!(sent["state"]["todayKnown"], true);
+    }
+
+    #[test]
+    fn a_failed_widget_write_is_tried_again() {
+        let mut publisher = WidgetPublisher::new();
+        let now = std::time::Instant::now();
+        let broken = Mock::new(r#"{"ok":false,"error":{"code":1,"message":"App Group unavailable","domain":"d"}}"#);
+        assert!(publisher.publish_with(&broken, "rust", widget_state("HK", None), now).is_err());
+        let host = Mock::new(r#"{"ok":true,"data":{}}"#);
+        assert!(publisher.publish_with(&host, "rust", widget_state("HK", None), now).unwrap());
+    }
+
+    #[test]
+    fn widget_state_names_the_exit_server_and_carries_no_links_or_secrets() {
+        use crate::profile::ProfileBook;
+        let dir = tempfile::tempdir().unwrap();
+        let mut book = ProfileBook::open(dir.path());
+        let empty = build_widget_state(&book.snapshot(), Some(None), 1);
+        assert_eq!((empty.profile, empty.node, empty.quota), (None, None, None));
+
+        let added = book.add_local(
+            "Main",
+            "mode: rule\nproxies:\n  - {name: HK-01, type: ss, server: secret.example.com, port: 443, cipher: aes-128-gcm, password: hunter2}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: [Region]}\n  - {name: Region, type: select, proxies: [HK-01]}\nrules:\n  - MATCH,Proxy\n",
+        );
+        let id = added.profiles[0].id.clone();
+        let mut snapshot = book.snapshot();
+        snapshot.active_id = Some(id);
+        snapshot.mode = Some("rule".into());
+        snapshot.profiles[0].source = "https://sub.example.com/?token=abc".into();
+        snapshot.profiles[0].used = Some(3);
+        snapshot.profiles[0].total = Some(10);
+        snapshot.profiles[0].expire = Some(1_800_000_000);
+        let group = |name: &str, now: &str| crate::nodes::NodeGroupView {
+            name: name.into(),
+            now: now.into(),
+            nodes: vec![crate::nodes::NodeItemView { name: now.into(), ..Default::default() }],
+            ..Default::default()
+        };
+        snapshot.node_catalog = vec![group("Proxy", "Region"), group("Region", "HK-01")];
+
+        let usage = WidgetUsage { date: "2026-12-31".into(), bytes: 7 };
+        let state = build_widget_state(&snapshot, Some(Some(usage.clone())), 42);
+        assert_eq!(state.profile.as_deref(), Some("Main"));
+        assert_eq!(state.node.as_deref(), Some("HK-01"));
+        assert_eq!(state.today, Some(usage));
+        assert_eq!(state.quota, Some(WidgetQuota { used: Some(3), total: Some(10), expire: Some(1_800_000_000) }));
+        assert_eq!(state.updated_at_ms, 42);
+        let json = serde_json::to_string(&state).unwrap();
+        for secret in ["http", "token", "example.com", "hunter2", "password", "server"] {
+            assert!(!json.contains(secret), "{secret} leaked into {json}");
+        }
+
+        snapshot.mode = Some("Direct".into());
+        let direct = build_widget_state(&snapshot, None, 42);
+        assert_eq!((direct.mode.as_deref(), direct.node), (Some("direct"), None));
+        assert!(!direct.today_known);
     }
 
 

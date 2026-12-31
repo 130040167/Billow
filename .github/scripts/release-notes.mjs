@@ -5,6 +5,7 @@ import cp from 'node:child_process'
 export const INSTALLER_NOTES = [
   'Windows x64: NSIS · macOS Apple Silicon: DMG · Linux x64: deb/AppImage · Android ARM64: APK。',
   'iOS ARM64 提供本地自签的 IPA，下载后可自行重新签名安装。VPN 所用的签名描述文件需包含 Network Extensions 和 App Groups。',
+  'IPA 含有小组件扩展 BillowWidget.appex，重签时需为它单独准备含 App Groups 的描述文件。也可以删除 PlugIns 中的这个扩展再签名：App、VPN 和快捷指令不受影响，但没有小组件和控制中心开关。',
   '',
   'macOS 使用 ad-hoc 签名，未经过 Apple 公证。',
 ].join('\n')

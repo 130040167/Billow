@@ -33,7 +33,7 @@ final class BillowVPNManager {
     }
 
     private enum OnDemandKey {
-        static let enabled = "onDemandEnabled"
+        static let enabled = BillowSurfaces.onDemandEnabledKey
         static let trustedSsids = "onDemandTrustedSsids"
     }
 
@@ -292,6 +292,7 @@ final class BillowVPNManager {
                         try await manager.saveToPreferences()
                     }
                     #endif
+                    BillowSurfaces.refresh()
                     return
                 }
                 if state == .invalid || (state == .disconnected && sawActivity) { break }
@@ -333,6 +334,7 @@ final class BillowVPNManager {
             guard Engine.matching(manager.protocolConfiguration) != nil else { continue }
             try await stop(manager.connection)
         }
+        BillowSurfaces.refresh()
     }
 
     static func normalizedTrustedSsids(_ ssids: [String]) -> [String] {

@@ -4,7 +4,10 @@
 # or device is needed, but every file in the target is included (nothing is
 # excluded to hide an undefined symbol).
 #
-#   tool/ios/verify-host-sources.sh
+#   tool/ios/verify-host-sources.sh [--types-only]
+#
+# --types-only stops after the type checks and the widget state smoke (CI); the
+# default also runs the packet tunnel smokes on the Mac.
 #
 # Catches the T7-A2 regression where the host compiled Shared/PacketPump.swift
 # with BILLOW_ENGINE_MIHOMO and referenced the Go symbol that only the Mihomo
@@ -15,6 +18,7 @@ cd "$(dirname "$0")/../.."
 sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
 target="arm64-apple-ios15.0-simulator"
 root=src-tauri/gen/apple/network-extension
+widget=src-tauri/gen/apple/widget-extension
 shared=("$root"/Shared/*.swift)
 common=(-typecheck -swift-version 5 -target "$target" -sdk "$sdk")
 
@@ -40,6 +44,19 @@ xcrun swiftc "${common[@]}" -D BILLOW_ENGINE_RUST \
   "${shared[@]}" "$root"/RustExtension/*.swift
 echo "   ok"
 
+echo "== BillowWidget: widget-extension + Shared/BillowSurfaces.swift"
+xcrun swiftc "${common[@]}" -parse-as-library -application-extension \
+  "$root/Shared/BillowSurfaces.swift" "$widget"/*.swift
+echo "   ok"
+
+echo "== widget state file"
+cat "$root/Shared/BillowSurfaces.swift" tool/ios/widget-state-smoke.swift | xcrun swift -
+
+if [[ "${1:-}" == --types-only ]]; then
+  echo "ok: all iOS Swift targets type-check"
+  exit
+fi
+
 echo "== ProviderStatus codec (reply + stats + status file keys)"
 # Runs the real Shared model on the macOS host; no simulator/device needed.
 cat "$root"/Shared/BillowVPNError.swift tool/ios/status-codec-smoke.swift | xcrun swift -
@@ -62,4 +79,4 @@ xcrun clang++ -fsyntax-only -std=c++17 -target "$target" -isysroot "$sdk" \
   -I src-tauri/gen/apple/Sources/billow src-tauri/gen/apple/Sources/billow/main.mm
 echo "   ok"
 
-echo "ok: all three iOS Swift targets type-check with their own condition"
+echo "ok: all iOS Swift targets type-check with their own condition"

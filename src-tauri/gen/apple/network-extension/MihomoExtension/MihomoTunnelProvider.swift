@@ -94,6 +94,7 @@ final class MihomoTunnelProvider: NEPacketTunnelProvider {
             self.pendingStart = nil
             start?(BillowVPNError.make(.engineStopped, "Tunnel stopped before start completed"))
             self.publishStatus(snapshot: snapshot, running: false)
+            BillowSurfaces.refresh()
             completionHandler()
         }
     }
@@ -237,11 +238,14 @@ final class MihomoTunnelProvider: NEPacketTunnelProvider {
             let snapshot = engine?.status()
             teardown()
             publishStatus(snapshot: snapshot, lastError: mapped)
+            BillowSurfaces.refresh()
             completionHandler(mapped)
             return
         }
         publishStatus()
         completionHandler(nil)
+        // The system reports "connected" only after the completion handler.
+        BillowSurfaces.refresh(after: 1)
     }
 
     private func teardown() {
@@ -278,6 +282,7 @@ final class MihomoTunnelProvider: NEPacketTunnelProvider {
         let snapshot = engine?.status()
         teardown()
         publishStatus(snapshot: snapshot, lastError: error)
+        BillowSurfaces.refresh()
         cancelTunnelWithError(error)
     }
 

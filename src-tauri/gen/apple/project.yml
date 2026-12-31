@@ -1,8 +1,9 @@
 name: billow
 options:
   bundleIdPrefix: app.billow.client
+  developmentLanguage: en
   deploymentTarget:
-    iOS: 15.0
+    iOS: "15.0"
 fileGroups: [../../src]
 configs:
   debug: debug
@@ -39,6 +40,8 @@ targets:
       # Host-side VPN management (T6/T7 call BillowVPNManager from Tauri).
       - path: network-extension/Host
       - path: network-extension/Shared
+      # App Intents, Siri phrases and permission texts in English and Chinese.
+      - path: localization/app
       # Exclude built static libs: regenerating with xcodegen after a build
       # otherwise turns the per-configuration libapp.a copies into colliding
       # resources ("Multiple commands produce …/libapp.a"). They are linked
@@ -136,6 +139,9 @@ targets:
       - target: BillowRust
         embed: true
         codeSign: true
+      - target: BillowWidget
+        embed: true
+        codeSign: true
       - framework: libapp.a
         embed: false
       - sdk: AVFoundation.framework
@@ -216,6 +222,51 @@ targets:
     dependencies:
       - sdk: NetworkExtension.framework
       - sdk: CryptoKit.framework
+  # ---------------------------------------------------------------------------
+  # Home Screen, Lock Screen and Control Center. It holds the App Group
+  # entitlement only and links neither libapp.a nor a kernel. Release builds set
+  # the ids and the edition in tool/ios/release-project.mjs.
+  # ---------------------------------------------------------------------------
+  BillowWidget:
+    type: app-extension
+    scheme: {}
+    platform: iOS
+    sources:
+      - path: widget-extension
+        excludes: ["Info.plist", "*.entitlements"]
+      - path: network-extension/Shared/BillowSurfaces.swift
+      - path: localization/widget
+    info:
+      path: widget-extension/Info.plist
+      properties:
+        CFBundleDisplayName: Billow
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        BillowAppGroup: group.app.billow.client
+        BillowEdition: mihomo
+        BillowTunnelBundleId: app.billow.client.mihomo
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: widget-extension/BillowWidget.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.app.billow.client
+    settings:
+      base:
+        PRODUCT_NAME: BillowWidget
+        PRODUCT_BUNDLE_IDENTIFIER: app.billow.client.widget
+        PRODUCT_MODULE_NAME: BillowWidget
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_ENTITLEMENTS: widget-extension/BillowWidget.entitlements
+        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
+        ENABLE_BITCODE: false
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: NetworkExtension.framework
   BillowRust:
     type: app-extension
     scheme: {}

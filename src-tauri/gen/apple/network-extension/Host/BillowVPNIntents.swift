@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import NetworkExtension
 
 // Headless Rust intent execution entry points linked from libapp.a on iOS.
 // Declared in global C namespace so Swift resolves them without a bridging header.
@@ -10,9 +11,18 @@ private func billowIOSIntentExecute(_ request: UnsafePointer<CChar>?) -> UnsafeM
 private func billowIOSIntentFree(_ pointer: UnsafeMutablePointer<CChar>?)
 
 @available(iOS 16.0, *)
-private struct BillowIntentResponse: Decodable {
+struct BillowIntentResponse: Decodable {
+    /// What the action did; see `IosIntentOutcome` in src-tauri/src/ios_vpn.rs.
+    struct Outcome: Decodable {
+        var kind: String
+        var mode: String?
+        var profile: String?
+        var group: String?
+        var node: String?
+    }
+
     struct Payload: Decodable {
-        var message: String?
+        var outcome: Outcome?
         var needsReload: Bool?
         var needsReconnect: Bool?
         var version: String?
@@ -22,11 +32,89 @@ private struct BillowIntentResponse: Decodable {
         var code: Int?
         var message: String?
         var domain: String?
+        var reason: String?
     }
 
     var ok: Bool
     var data: Payload?
     var error: Failure?
+}
+
+/// Failures in the language of the system. Common ones have their own text; the
+/// rest keep the detail the kernel or the system gave.
+@available(iOS 16.0, *)
+enum BillowIntentError: Error, CustomLocalizedStringResourceConvertible {
+    case noProfile
+    case resources
+    case kernel
+    case permission
+    case network
+    case busy
+    case invalidRequest
+    case profileNotFound
+    case other(String)
+
+    var localizedStringResource: LocalizedStringResource {
+        switch self {
+        case .noProfile: return "No profile is ready. Open Billow and connect once."
+        case .resources: return "The profile files are not available. Open Billow and connect again."
+        case .kernel: return "The kernel could not start. Check the profile in Billow."
+        case .permission: return "Billow needs VPN permission. Open Billow and connect once."
+        case .network: return "The network is unavailable."
+        case .busy: return "The VPN did not respond in time. Try again."
+        case .invalidRequest: return "Billow does not support this action."
+        case .profileNotFound: return "This profile no longer exists in Billow."
+        case .other(let detail): return "Billow could not finish the action: \(detail)"
+        }
+    }
+
+    init(_ error: Error) {
+        if let known = error as? BillowIntentError {
+            self = known
+            return
+        }
+        if let group = error as? AppGroupError {
+            self = group == .missingVersion || group == .hostNotReady ? .noProfile : .resources
+            return
+        }
+        let ns = error as NSError
+        if ns.domain == NEVPNErrorDomain {
+            self = .permission
+            return
+        }
+        guard ns.domain == BillowVPNError.domain, let code = BillowVPNError.Code(rawValue: ns.code) else {
+            self = .other(ns.localizedDescription)
+            return
+        }
+        switch code {
+        case .resourceInvalid: self = .resources
+        case .engineStartFailed, .engineNotAvailable: self = .kernel
+        case .configurationMissing, .hostNotReady: self = .noProfile
+        case .networkUnavailable: self = .network
+        case .providerFailed, .engineStopped: self = .busy
+        case .unsupportedCommand: self = .invalidRequest
+        case .loopbackFailed, .tunnelSetupFailed: self = .other(ns.localizedDescription)
+        }
+    }
+
+    init(_ failure: BillowIntentResponse.Failure?) {
+        switch failure?.reason {
+        case "profileNotFound": self = .profileNotFound
+        case "unsupportedMode", "invalidRequest": self = .invalidRequest
+        default: self = .other(failure?.message ?? "")
+        }
+    }
+
+    /// Runs an action and words its failure. Cancellation passes through.
+    static func wording<Value>(_ action: () async throws -> Value) async throws -> Value {
+        do {
+            return try await action()
+        } catch let error as CancellationError {
+            throw error
+        } catch {
+            throw BillowIntentError(error)
+        }
+    }
 }
 
 @available(iOS 16.0, *)
@@ -67,12 +155,7 @@ private enum BillowIntentBridge {
             throw BillowVPNError.make(.providerFailed, "Billow intent bridge returned invalid JSON")
         }
 
-        guard response.ok else {
-            let domain = response.error?.domain.flatMap { $0.isEmpty ? nil : $0 } ?? BillowVPNError.domain
-            let code = response.error?.code ?? BillowVPNError.Code.providerFailed.rawValue
-            let message = response.error?.message.flatMap { $0.isEmpty ? nil : $0 } ?? "Billow intent failed"
-            throw NSError(domain: domain, code: code, userInfo: [NSLocalizedDescriptionKey: message])
-        }
+        guard response.ok else { throw BillowIntentError(response.error) }
 
         let payload = response.data ?? BillowIntentResponse.Payload()
         let manager = BillowVPNManager.shared
@@ -118,9 +201,9 @@ enum BillowModeAppEnum: String, AppEnum {
 
     var displayName: String {
         switch self {
-        case .rule: return "Rule"
-        case .global: return "Global"
-        case .direct: return "Direct"
+        case .rule: return String(localized: "Rule")
+        case .global: return String(localized: "Global")
+        case .direct: return String(localized: "Direct")
         }
     }
 }
@@ -247,7 +330,16 @@ struct BillowProxyNodeQuery: EntityStringQuery {
     }
 }
 
-/// App Intents surfaced in iOS Shortcuts and Siri. They reuse `BillowVPNManager`
+/// Starts the prepared profile.
+@available(iOS 16.0, *)
+private func connectActiveVersion(_ manager: BillowVPNManager, _ engine: BillowVPNManager.Engine) async throws {
+    guard let store = AppGroupStore(groupId: manager.appGroupId) else { throw AppGroupError.missingGroup }
+    try await manager.connect(engine: engine, requestedVersion: try store.activeVersion())
+}
+
+/// App Intents surfaced in iOS Shortcuts and Siri. Type names, parameter names,
+/// enum values and entity ids are stored in people's shortcuts and must not
+/// change; the texts are keys of localization/app. They reuse `BillowVPNManager`
 /// and the headless Rust C-ABI bridge so background execution works without
 /// opening the app UI.
 @available(iOS 16.0, *)
@@ -259,15 +351,15 @@ struct ToggleBillowVPNIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let manager = BillowVPNManager.shared
         let engine = manager.selected()
-        if try await manager.isConnected(engine: engine) {
-            try await manager.disconnect()
-            return .result(dialog: "Billow VPN disconnected.")
-        } else {
-            let installer = ResourcesInstaller()
-            let version = try installer.activeVersion()
-            try await manager.connect(engine: engine, requestedVersion: version)
-            return .result(dialog: "Billow VPN connected.")
+        let connected = try await BillowIntentError.wording {
+            if try await manager.isConnected(engine: engine) {
+                try await manager.disconnect()
+                return false
+            }
+            try await connectActiveVersion(manager, engine)
+            return true
         }
+        return .result(dialog: connected ? "Billow VPN connected." : "Billow VPN disconnected.")
     }
 }
 
@@ -280,13 +372,12 @@ struct ConnectBillowVPNIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let manager = BillowVPNManager.shared
         let engine = manager.selected()
-        if try await manager.isConnected(engine: engine) {
-            return .result(dialog: "Billow VPN is already connected.")
+        let started = try await BillowIntentError.wording {
+            if try await manager.isConnected(engine: engine) { return false }
+            try await connectActiveVersion(manager, engine)
+            return true
         }
-        let installer = ResourcesInstaller()
-        let version = try installer.activeVersion()
-        try await manager.connect(engine: engine, requestedVersion: version)
-        return .result(dialog: "Billow VPN connected.")
+        return .result(dialog: started ? "Billow VPN connected." : "Billow VPN is already connected.")
     }
 }
 
@@ -297,7 +388,7 @@ struct DisconnectBillowVPNIntent: AppIntent {
     static let openAppWhenRun = false
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        try await BillowVPNManager.shared.disconnect()
+        try await BillowIntentError.wording { try await BillowVPNManager.shared.disconnect() }
         return .result(dialog: "Billow VPN disconnected.")
     }
 }
@@ -311,7 +402,7 @@ struct BillowVPNStatusIntent: AppIntent {
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> & ProvidesDialog {
         let manager = BillowVPNManager.shared
         let engine = manager.selected()
-        let connected = try await manager.isConnected(engine: engine)
+        let connected = try await BillowIntentError.wording { try await manager.isConnected(engine: engine) }
         let message = connected
             ? IntentDialog("Billow VPN is connected.")
             : IntentDialog("Billow VPN is disconnected.")
@@ -333,12 +424,14 @@ struct SetBillowModeIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        let payload = try await BillowIntentBridge.execute([
-            "action": "setMode",
-            "mode": mode.rawValue,
-        ])
-        let message = payload.message ?? "Billow mode set to \(mode.displayName)."
-        return .result(dialog: IntentDialog("\(message)"))
+        let payload = try await BillowIntentError.wording {
+            try await BillowIntentBridge.execute([
+                "action": "setMode",
+                "mode": mode.rawValue,
+            ])
+        }
+        let applied = payload.outcome?.mode.flatMap(BillowModeAppEnum.init(rawValue:)) ?? mode
+        return .result(dialog: "Billow mode set to \(applied.displayName).")
     }
 }
 
@@ -356,13 +449,14 @@ struct SwitchBillowProfileIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        let payload = try await BillowIntentBridge.execute([
-            "action": "switchProfile",
-            "profileId": profile.id,
-            "profileName": profile.name,
-        ])
-        let message = payload.message ?? "Switched Billow profile to \(profile.name)."
-        return .result(dialog: IntentDialog("\(message)"))
+        let payload = try await BillowIntentError.wording {
+            try await BillowIntentBridge.execute([
+                "action": "switchProfile",
+                "profileId": profile.id,
+                "profileName": profile.name,
+            ])
+        }
+        return .result(dialog: "Switched Billow profile to \(payload.outcome?.profile ?? profile.name).")
     }
 }
 
@@ -383,13 +477,15 @@ struct SelectBillowNodeIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        let payload = try await BillowIntentBridge.execute([
-            "action": "selectNode",
-            "group": group.name,
-            "node": node.name,
-        ])
-        let message = payload.message ?? "Selected \(node.name) in \(group.name)."
-        return .result(dialog: IntentDialog("\(message)"))
+        let payload = try await BillowIntentError.wording {
+            try await BillowIntentBridge.execute([
+                "action": "selectNode",
+                "group": group.name,
+                "node": node.name,
+            ])
+        }
+        let selected = payload.outcome?.node ?? node.name
+        return .result(dialog: "Selected \(selected) in \(payload.outcome?.group ?? group.name).")
     }
 }
 

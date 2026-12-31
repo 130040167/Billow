@@ -1,0 +1,10 @@
+/* Siri phrases. Each one has to contain the app name. */
+"Toggle ${applicationName}" = "Toggle ${applicationName}";
+"Toggle ${applicationName} VPN" = "Toggle ${applicationName} VPN";
+"Connect ${applicationName}" = "Connect ${applicationName}";
+"Start ${applicationName} VPN" = "Start ${applicationName} VPN";
+"Disconnect ${applicationName}" = "Disconnect ${applicationName}";
+"Stop ${applicationName} VPN" = "Stop ${applicationName} VPN";
+"Check ${applicationName} status" = "Check ${applicationName} status";
+"Set ${applicationName} mode to ${mode}" = "Set ${applicationName} mode to ${mode}";
+"Switch ${applicationName} to ${mode} mode" = "Switch ${applicationName} to ${mode} mode";
