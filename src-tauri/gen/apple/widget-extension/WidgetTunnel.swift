@@ -151,6 +151,9 @@ enum WidgetTunnel {
             while manager.connection.status == .disconnecting, Date() < deadline {
                 try await Task.sleep(nanoseconds: 200_000_000)
             }
+            // A start now would be given up at once, and it could still reach the
+            // tunnel, which would then remove the reason recorded here.
+            guard Date() < deadline else { throw WidgetProblem.timeout }
             let launched = Date()
             try await manager.saveToPreferences()
             try await manager.loadFromPreferences()
@@ -179,6 +182,10 @@ enum WidgetTunnel {
 
     private static func disconnect() async throws {
         let managers = try await Self.managers()
+        // A timed out start can connect after all, so its reason may still be here.
+        if let root = WidgetEnvironment.root {
+            WidgetStartFailure.clear(root: root, edition: WidgetEnvironment.edition)
+        }
         // On-Demand first, or the system reconnects right after the stop.
         for manager in managers { try await pauseOnDemand(manager) }
         for manager in managers {

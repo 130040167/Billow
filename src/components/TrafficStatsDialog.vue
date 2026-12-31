@@ -889,6 +889,9 @@ onBeforeUnmount(() => {
   --data-up: color-mix(in srgb, var(--accent) 38%, var(--card-bg));
   container: traffic / inline-size;
   min-width: 0;
+  /* A refresh appends rows. Chromium would keep the fold button or a note below the ranking in place
+     and scroll a reader at the end of the list away from the rows, so nothing in here is an anchor. */
+  overflow-anchor: none;
 }
 
 .traffic-page,

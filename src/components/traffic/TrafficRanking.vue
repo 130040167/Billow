@@ -297,9 +297,6 @@ defineExpose({ focusRow })
   flex-direction: column;
   gap: 12px;
   min-width: 0;
-  /* The fold button after the table can otherwise pull a reader to the new
-     bottom when a live refresh appends rows while returning from detail. */
-  overflow-anchor: none;
 }
 
 .ranking-controls {

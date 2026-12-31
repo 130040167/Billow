@@ -272,15 +272,9 @@ function openTool(open: () => void) {
   color: var(--good-ink);
 }
 .exit-sheet-chip.risk-medium {
-  padding: 2px 9px;
-  border-radius: var(--radius-pill);
-  background: var(--fair-soft);
   color: var(--fair-ink);
 }
 .exit-sheet-chip.risk-high {
-  padding: 2px 9px;
-  border-radius: var(--radius-pill);
-  background: var(--poor-soft);
   color: var(--poor-ink);
 }
 .exit-sheet-stale {
@@ -288,9 +282,6 @@ function openTool(open: () => void) {
   align-items: center;
   gap: 5px;
   margin: 4px 0 0;
-  padding: 4px 10px;
-  border-radius: var(--radius-pill);
-  background: var(--fair-soft);
   color: var(--fair-ink);
   font-size: var(--type-caption);
   font-weight: 580;

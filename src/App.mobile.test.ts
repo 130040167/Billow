@@ -370,31 +370,41 @@ describe('phone layout', () => {
 
     const query = wrapper.get('.log-toolbar input')
     await query.setValue('api.example')
-    // Search and the filter button share one row; the levels open below on demand.
-    expect(wrapper.find('.log-level-filter').exists()).toBe(false)
+    // The search has its row to itself; the two common choices and the menu with single levels are below it.
+    expect(wrapper.findAll('.log-toolbar .menu-trigger, .log-toolbar .btn')).toHaveLength(0)
+    expect(wrapper.findAll('.log-level-filter .segment').map((item) => item.attributes('data-value'))).toEqual(['all', 'issues'])
+    const active = () => wrapper.findAll('.log-level-filter .active').map((item) => item.attributes('data-value'))
     const filters = wrapper.get('[data-testid="toggle-log-filters"]')
-    await filters.trigger('click')
-    expect(filters.attributes('aria-expanded')).toBe('true')
-    await wrapper.get('.log-level-filter [data-value="error"]').trigger('click')
-    expect(filters.attributes('aria-label')).toMatch(/^筛选 · 错误/)
-    await wrapper.get('.log-level-filter [data-value="all"]').trigger('click')
-    await wrapper.get('.log-level-filter [data-value="issues"]').trigger('click')
-    expect(filters.get('.proxy-quick-count').text()).toBe('1')
-    expect(filters.attributes('aria-label')).toMatch(/^筛选 · 警告与错误[ \d]*$/)
-    await filters.trigger('click')
-    expect(wrapper.find('.log-level-filter').exists()).toBe(false)
+    const chooseLevel = async (level: string) => {
+      await filters.trigger('click')
+      expect(filters.attributes('aria-expanded')).toBe('true')
+      await body().get(`[role="menu"] [data-testid="log-level-${level}"]`).trigger('click')
+      await flushPromises()
+    }
+    await chooseLevel('error')
+    expect(filters.attributes('aria-expanded')).toBe('false')
+    expect(filters.attributes('aria-label')).toBe('按级别筛选 · 错误')
+    expect(filters.text()).toBe('错误')
     expect(filters.classes()).toContain('active')
-    expect(wrapper.findAll('.log-toolbar .menu-trigger, .log-toolbar .btn')).toHaveLength(1)
+    expect(active()).toEqual([])
+    // Several levels are counted on a phone; the name of the button still lists them.
+    await chooseLevel('info')
+    expect(filters.text()).toBe('2 个级别')
+    expect(filters.attributes('aria-label')).toBe('按级别筛选 · 错误 · 信息')
+    await wrapper.get('.log-level-filter [data-value="all"]').trigger('click')
+    expect(filters.classes()).not.toContain('active')
+    await wrapper.get('.log-level-filter [data-value="issues"]').trigger('click')
+    expect(active()).toEqual(['issues'])
+    expect(wrapper.get('.log-level-filter [data-value="issues"]').attributes('aria-label')).toMatch(/^警告与错误 \d+$/)
     await wrapper.get('#mobile-back-actions [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     await body().get('[data-testid="reset-log-toolbar"]').trigger('click')
     expect((query.element as HTMLInputElement).value).toBe('')
     expect(filters.classes()).not.toContain('active')
-    await filters.trigger('click')
-    expect(wrapper.get('.log-level-filter .active').attributes('data-value')).toBe('all')
+    expect(active()).toEqual(['all'])
   })
 
-  it('keeps only the connection count beside mobile search and the totals with sorting in the menu', async () => {
+  it('keeps only the connection count beside mobile search, the totals above the list and sorting in the menu', async () => {
     const { wrapper } = await mountPhone()
     await connect(wrapper)
     storeOf(wrapper).go('connections')
@@ -424,8 +434,9 @@ describe('phone layout', () => {
     }
     const sort = await openSort()
     expect(body().get('[data-menu-info="routes"]').text()).toMatch(/代理 \d+ · 直连 \d+ · 拦截 \d+/)
-    expect(body().get('[data-menu-info="download"]').text()).toContain('本次累计下载')
-    expect(body().get('[data-menu-info="upload"]').text()).toContain('本次累计上传')
+    // The totals of the session are on the page, so the menu does not repeat them.
+    expect(wrapper.get('[data-testid="conn-session-traffic"]').text()).toMatch(/本次流量.*下载 [\d.]+ [KMGT]?B.*上传 [\d.]+ [KMGT]?B/)
+    expect(body().findAll('[data-menu-info]').map((item) => item.attributes('data-menu-info'))).toEqual(['routes', 'speed'])
     expect(sort.text()).toContain('时间 ↓')
     await sort.trigger('click')
     await body().get('[data-testid="connection-sort-option-download"]').trigger('click')
@@ -517,12 +528,13 @@ describe('phone layout', () => {
     await settle(300)
     await connect(wrapper)
 
-    // Home & dock: no live dot on tabbar, no hero dot, no collecting dot, directional legend icons instead of dots
+    // Home & dock: no live dot on tabbar, no hero dot, no collecting dot, and plain words as the legend
     expect(wrapper.find('.tabbar .tab-live-dot').exists()).toBe(false)
     expect(wrapper.find('.tabbar .update-dot').exists()).toBe(false)
     expect(wrapper.find('.hero-dot').exists()).toBe(false)
     expect(wrapper.find('.chart-collecting-dot').exists()).toBe(false)
-    expect(wrapper.findAll('[data-testid="rates"] .rate-label .icon')).toHaveLength(2)
+    expect(wrapper.findAll('[data-testid="rates"] .rate-label').map((label) => label.text())).toEqual(['下载', '上传'])
+    expect(wrapper.find('[data-testid="rates"] .icon').exists()).toBe(false)
 
     // Proxies: options button never renders a marked corner dot even when sort/view are non-default
     storeOf(wrapper).go('proxies')
@@ -586,8 +598,8 @@ describe('phone layout', () => {
     expect(toolbar.get('[data-testid="locate-active-node"]').attributes('aria-label')).toBeTruthy()
     const head = wrapper.get('[data-group-card="节点选择"] .group-head')
     const buttons = head.findAll('button')
-    // Toggle, test, and the group menu that also holds pin to Home (R3).
-    expect(buttons).toHaveLength(3)
+    // Toggle and the group menu, which holds the speed test and pin to Home (R3).
+    expect(buttons).toHaveLength(2)
     for (const button of buttons) expect(button.findAll('button')).toHaveLength(0)
     const groupItem = async (id: string) => {
       await wrapper.get('[data-testid="group-more-节点选择"]').trigger('click')
@@ -598,6 +610,9 @@ describe('phone layout', () => {
       await body().get('[data-testid="menu-sheet-cancel"]').trigger('click')
       await flushPromises()
     }
+    expect((await groupItem('group-menu-test-节点选择')).text()).toContain('测试该组延迟')
+    expect(body().get('[role="menu"] [data-menu-info="status"]').text()).toMatch(/\d+ 个节点/)
+    await closeMenu()
     expect((await groupItem('proxies-pin-group-节点选择')).text()).toBe('在首页置顶')
     await closeMenu()
     // Only icons set in the config are shown.

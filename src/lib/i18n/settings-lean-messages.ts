@@ -4,7 +4,6 @@ const settingsLeanMessages: Record<string, string> = {
   '启动与窗口': 'Startup & window',
   '界面与功能': 'Interface & features',
   '关闭后停用并隐藏入口': 'Turning this off disables and hides it',
-  '开启后在首页和设置中显示': 'Shown on Home and in Settings when on',
 
   // Appearance & home
   '当前为{0}': 'Currently {0}',
@@ -14,7 +13,6 @@ const settingsLeanMessages: Record<string, string> = {
   // System proxy
   '终端代理命令': 'Terminal proxy command',
   '复制可在终端执行的代理环境变量': 'Copies proxy environment variables to run in a terminal',
-  '被其他程序改动时自动恢复': 'Restores it when another program changes it',
   '系统代理守卫、代理主机与 UWP 工具': 'System proxy guard, proxy host and UWP tool',
   '系统代理守卫与代理主机': 'System proxy guard and proxy host',
 
@@ -31,8 +29,6 @@ const settingsLeanMessages: Record<string, string> = {
     'Applies to every app in TUN mode. With only the system proxy on, it covers apps that follow the system proxy and needs process matching. Billow and kernel processes are always excluded.',
 
   // Network & DNS
-  '允许同网设备使用本机代理': 'Lets devices on the same network use this proxy',
-  '按所在网络自动切换配置、模式或节点': 'Switches profile, mode or node based on the current network',
   'DNS 设置在开启覆写或 TUN 兜底时生效': 'DNS settings apply when the override or TUN fallback is on',
   '仅填 IP': 'IP addresses only',
   '不要与本地网络冲突': 'Must not overlap your local network',
@@ -50,8 +46,6 @@ const settingsLeanMessages: Record<string, string> = {
   '日志级别与外置控制接口': 'Log level and external controller',
   '日志级别与恢复默认': 'Log level and restore defaults',
   '变更监听地址或端口需重启内核': 'Changing the address or port needs a kernel restart',
-  '供 Zashboard、MetaCubeXD 等面板连接': 'For panels such as Zashboard and MetaCubeXD',
-  '当前没有覆盖项': 'Nothing is overridden',
 
   // Backup
   '作用于本地导出与 WebDAV 手动上传；口令仅本次会话有效，不用于自动同步':

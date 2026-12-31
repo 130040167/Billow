@@ -34,6 +34,8 @@ export interface VisualRulePrefill {
   policy?: string
   no_resolve?: boolean
   note?: string
+  /** A new rule is enabled unless this says otherwise. */
+  enabled?: boolean
 }
 
 /**
@@ -335,7 +337,7 @@ function submit(repeat = false): boolean {
   tidyValue()
   const prepared = prepareVisualRuleCandidate(
     {
-      enabled: props.rule?.enabled ?? true,
+      enabled: props.rule?.enabled ?? props.prefill?.enabled ?? true,
       scope: currentScope(),
       rule_type: type.value,
       value: value.value,

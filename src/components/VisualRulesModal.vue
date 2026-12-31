@@ -87,6 +87,10 @@ const formFilled = computed(() => Boolean(ruleForm.value?.filled))
 const formTouched = computed(() => Boolean(formPrefill.value || editingRuleId.value ? ruleForm.value?.changed : ruleForm.value?.filled))
 /** Why a new rule is on screen when an existing one was asked for. */
 const formNotice = ref<string | null>(null)
+/** The saved rule the form was filled from, to notice when it changes elsewhere. Empty for a rule not saved yet. */
+const formSource = ref('')
+/** The form holds the user's changes to a rule that was changed elsewhere as well. */
+const formOutdated = ref(false)
 const formKey = ref(0)
 const formPrefill = ref<VisualRulePrefill | null>(null)
 const editingRule = computed(() => draftRules.value.find((rule) => rule.id === editingRuleId.value) ?? null)
@@ -413,6 +417,8 @@ function resetForm() {
   editingRuleId.value = null
   formPrefill.value = null
   formNotice.value = null
+  formSource.value = ''
+  formOutdated.value = false
   formError.value = null
   formKey.value += 1
 }
@@ -526,10 +532,50 @@ function openRequested() {
   formNotice.value = tr('原来的自定义规则已被删除，请新建规则')
 }
 
+const savedRule = (id: string, rules: readonly VisualRule[] = store.visualRules.value.rules) => rules.find((rule) => rule.id === id)
+
+/** The list has changes of its own, so it does not follow the saved rules. */
+const listChanged = () => currentDraftSignature.value !== initialSnapshot.value
+
+/**
+ * The rule in the form was changed or deleted elsewhere. An untouched form follows; one with
+ * changes stays as it is and says so, and the user decides which version to keep.
+ */
+function followSavedRule(rules: readonly VisualRule[], held: VisualRule | null) {
+  const id = editingRuleId.value
+  if (!id || !formSource.value) return
+  const saved = savedRule(id, rules)
+  if (!saved) {
+    draftRules.value = draftRules.value.filter((rule) => rule.id !== id)
+    keepAsNewRule(held?.enabled)
+    return
+  }
+  if (serializeRules([saved]) === formSource.value) {
+    formOutdated.value = false
+    return
+  }
+  // Changes made in the list, such as another policy, are the user's as well.
+  if (!formTouched.value && held && serializeRules([held]) === formSource.value) loadSavedRule(rules)
+  else formOutdated.value = true
+}
+
+/** Starts the form over from what is saved now. */
+function loadSavedRule(rules: readonly VisualRule[] = store.visualRules.value.rules) {
+  const id = editingRuleId.value
+  const saved = id && savedRule(id, rules)
+  if (!saved) return
+  const focused = document.activeElement?.closest('.vr-form-card, .vr-form-notice')
+  draftRules.value = draftRules.value.map((rule) => (rule.id === id ? copyRule(saved) : rule))
+  if (focused) editExisting(id)
+  else startEditRule(id)
+}
+
 /** The rule in the form was deleted elsewhere. What it held stays on screen as a new rule. */
-function keepAsNewRule() {
+function keepAsNewRule(enabled = true) {
   editingRuleId.value = null
-  formPrefill.value = {}
+  formSource.value = ''
+  formOutdated.value = false
+  formPrefill.value = { enabled }
   formNotice.value = tr('原来的自定义规则已被删除，提交后会新建一条')
 }
 
@@ -552,13 +598,17 @@ const guard = useUnsavedGuard(store, {
 })
 const beforeClose = () => guard.request()
 
-function syncFromStore(source: readonly VisualRule[] = store.visualRules.value.rules) {
-  draftRules.value = source.map((r) => ({
+function copyRule(r: VisualRule): VisualRule {
+  return {
     ...r,
     id: r.id || `draft-${tempRuleSeq++}`,
     scope: r.scope.kind === 'global' ? { kind: 'global' } : { kind: 'profile', profile_id: r.scope.profile_id },
     position: r.position === 'before_match' ? 'before_match' : 'prepend',
-  }))
+  }
+}
+
+function syncFromStore(source: readonly VisualRule[] = store.visualRules.value.rules) {
+  draftRules.value = source.map(copyRule)
   initialSnapshot.value = serializeRules(draftRules.value)
 }
 
@@ -600,10 +650,11 @@ watch(
 watch(
   () => store.visualRules.value.rules,
   (next) => {
-    if (props.open && props.embedded && !isDirty.value) {
-      syncFromStore(next)
-      if (editingRuleId.value && !editingRule.value) keepAsNewRule()
-    }
+    if (!props.open || !props.embedded) return
+    const held = editingRule.value
+    // Changes in the form alone do not hold the list back, or saving them would undo what was changed elsewhere.
+    if (!listChanged()) syncFromStore(next)
+    followSavedRule(next, held)
   },
 )
 
@@ -647,6 +698,8 @@ function startEditRule(ruleId: string) {
   openRuleMenuId.value = null
   resetForm()
   editingRuleId.value = ruleId
+  const saved = savedRule(ruleId)
+  formSource.value = saved ? serializeRules([saved]) : ''
   activePanel.value = 'form'
 }
 
@@ -1218,6 +1271,10 @@ const PanelShell = defineComponent({
       </p>
 
       <p v-if="formOpen && formNotice" class="small vr-form-notice" role="status" data-testid="visual-rule-notice">{{ formNotice }}</p>
+      <div v-else-if="formOpen && formOutdated" class="small vr-form-notice" role="status" data-testid="visual-rule-notice">
+        <span>{{ tr('这条规则已在别处被修改，提交后会覆盖那边的内容') }}</span>
+        <button type="button" class="link-btn small" data-testid="visual-rule-load-saved" @click="loadSavedRule()">{{ tr('放弃我的改动并载入最新内容') }}</button>
+      </div>
 
       <RuleForm
         v-if="formOpen"
@@ -1753,6 +1810,10 @@ const PanelShell = defineComponent({
 }
 
 .vr-form-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
   margin: 0;
   color: var(--fair-ink);
 }

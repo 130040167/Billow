@@ -15,10 +15,6 @@
 .shell:not(.compact) :is(.conn-toolbar, .log-toolbar, .rule-toolbar) > .btn {
   flex: none;
 }
-.shell:not(.compact) .log-level-filter {
-  flex: none;
-  margin-right: auto;
-}
 .shell:not(.compact) .main > .page:is(.connections, .logs, .rules) {
   padding-bottom: var(--page-pad);
 }
@@ -38,7 +34,7 @@
 }
 
 @container main (max-width: 710px) {
-  .shell:not(.compact) :is(.conn-toolbar, .log-toolbar) .segment {
+  .shell:not(.compact) .conn-toolbar .segment {
     font-size: var(--text-xs);
     padding-inline: 7px;
   }
@@ -51,53 +47,16 @@
 
 /* English labels are longer, so they tighten earlier to stay on one row. */
 @container main (max-width: 850px) {
-  :lang(en) .shell:not(.compact) .log-toolbar .segment {
-    font-size: var(--text-xs);
-    padding-inline: 7px;
-  }
   :lang(en) .shell:not(.compact) .page-toolbar.log-toolbar > .search {
     min-width: 100px;
     flex-basis: 100px;
   }
 }
 
-/* Too narrow for one row: the filter moves below, never the menu alone. English labels need more room. */
-@container main (max-width: 670px) {
-  .shell:not(.compact) :is(.log-toolbar:has(> .log-level-filter)) {
-    &::after {
-      content: '';
-      order: 1;
-      flex: 0 0 100%;
-      margin-top: -8px;
-    }
-    & > .log-level-filter {
-      order: 2;
-    }
-  }
-}
-
-@container main (max-width: 730px) {
-  :lang(en) .shell:not(.compact) :is(.log-toolbar:has(> .log-level-filter)) {
-    &::after {
-      content: '';
-      order: 1;
-      flex: 0 0 100%;
-      margin-top: -8px;
-    }
-    & > .log-level-filter {
-      order: 2;
-    }
-  }
-}
 .compact :is(.conn-toolbar, .rule-toolbar, .log-toolbar) > .search {
   order: 0;
   flex: 1 1 0;
   min-width: 0;
-}
-.compact .log-level-filter {
-  order: 3;
-  flex: 1 1 100%;
-  width: 100%;
 }
 .page > .table-card,
 .conn-list-scroll,

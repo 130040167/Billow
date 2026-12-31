@@ -8,5 +8,4 @@ export default {
   '仅更新规则集': 'Update rule sets only',
   '仅更新 GEO 数据库': 'Update GEO databases only',
   '未检查：{0}': 'Not checked: {0}',
-  '需要先连接：{0}': 'Connect first to check: {0}',
 }

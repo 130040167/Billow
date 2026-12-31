@@ -200,7 +200,7 @@ describe('palette metadata single source of truth', () => {
     const pageCss = (name: string) => pageSheets.find(([label]) => label === `views/${name}.css`)![1]
 
     // No other stylesheet redefines the base tokens.
-    const baseTokens = /^\s*--(bg|chrome|surface|surface-2|sunken|text|text-2|text-3|border|font|mono|radius-[a-z]+|space-\d|text-(xs|sm|md|base|lg|xl|2xl|3xl)|control-h(-sm)?|input-h(-sm)?|toggle-[whk][a-z]*|rule-row-h|conn-row-h|menu-item-h|tab-h|group-gap|tighten|node-min|profile-min|content-max|font-min|dur-[a-z]+|ease|shadow-(sm|md|lg)|good|fair|poor)\s*:/m
+    const baseTokens = /^\s*--(bg|chrome|surface|surface-2|sunken|text|text-2|text-3|border|font|mono|radius-[a-z]+|space-\d|text-(xs|sm|md|base|lg|xl|2xl|3xl)|control-h(-sm)?|input-h(-sm)?|toggle-[whk][a-z]*|rule-row-h|conn-row-h|menu-item-h|tab-h|group-gap|tighten|profile-min|content-max|font-min|dur-[a-z]+|ease|shadow-(md|lg)|good|fair|poor)\s*:/m
     for (const [label, css] of [
       ['palettes.css', palettesCss],
       ['base.css', baseCss],
@@ -266,13 +266,13 @@ describe('palette metadata single source of truth', () => {
     expect(componentsCss).toMatch(/\.list-row-hit:focus-visible::after\s*\{[^}]*outline:\s*2px solid var\(--accent-ring\)/)
     expect(pageCss('activity')).not.toMatch(/\.conn-list \.conn\s*\{[^}]*(?<!min-)height:\s*92px/)
     const homeCss = pageCss('home')
-    // Home card order comes from the template; wide windows render the Bento cockpit grid over groups + data strip.
+    // The order of the three Home blocks comes from the template: connection, usage, groups.
     expect(homeCss.replace(/@container main[^{]*\{(?:[^{}]|\{[^{}]*\})*\}/g, '')).not.toMatch(/display:\s*contents/)
     expect(homeCss).not.toMatch(/(^|[;{\s])order:/m)
     expect(homeCss).toContain('.home-connect')
-    expect(homeCss).toContain('.home-hero-card')
-    expect(homeCss).toContain('.home-telemetry-card')
-    expect(homeCss).toContain('.home-info-grid')
+    expect(homeCss).toMatch(/\.home-info\s*[,{]/)
+    expect(homeCss).toContain('.home-groups')
+    expect(homeCss).not.toMatch(/\.home-(?:hero-card|telemetry-card|info-grid)\b/)
   })
 
   it('keeps unified translucent glass secondary text AA-readable and feeds palette gradients to appearance previews', () => {

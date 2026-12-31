@@ -34,4 +34,6 @@ export default {
   '「{0}」的规则中已有相同的规则': 'The rules of “{0}” already have this rule',
   '原来的自定义规则已被删除，请新建规则': 'The custom rule was deleted. Create a new one',
   '原来的自定义规则已被删除，提交后会新建一条': 'The custom rule was deleted. Submitting creates a new one',
+  '这条规则已在别处被修改，提交后会覆盖那边的内容': 'This rule was changed elsewhere. Submitting replaces that version',
+  '放弃我的改动并载入最新内容': 'Discard my changes and load the latest',
 } satisfies Record<string, string>

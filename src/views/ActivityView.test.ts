@@ -31,6 +31,7 @@ const inputValue = (wrapper: VueWrapper, id: string) => (wrapper.get(`[data-test
 
 beforeEach(() => localStorage.clear())
 afterEach(() => {
+  vi.restoreAllMocks()
   mounted.splice(0).forEach((wrapper) => wrapper.unmount())
   localStorage.clear()
   vi.useRealTimers()
@@ -77,6 +78,8 @@ describe('activity page', () => {
     await tab(wrapper, 'logs').trigger('click')
     await settle(200)
 
+    // The demo drops connections at random on each refresh, which could take the only one to this host.
+    vi.spyOn(Math, 'random').mockReturnValue(0.5)
     const host = store.snapshot.value.connections[0]!.host
     store.openConnectionSearch(host)
     await settle(200)

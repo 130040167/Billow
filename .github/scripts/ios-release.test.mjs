@@ -288,6 +288,11 @@ test('a failed start leaves its reason in a file of its own until the tunnel sta
   // Saving, loading, starting and waiting are all covered, and the reason is kept before the cleanup.
   assert.match(tunnel, /do \{[\s\S]*?status == \.disconnecting[\s\S]*?try await manager\.saveToPreferences\(\)[\s\S]*?loadFromPreferences\(\)[\s\S]*?startVPNTunnel\(\)[\s\S]*?waitUntilConnected[\s\S]*?\} catch \{[\s\S]*?record\(error\)[\s\S]*?stopVPNTunnel/)
   assert.ok(Number(/startLimit: TimeInterval = (\d+)/.exec(tunnel)[1]) <= 20, 'the system ends an intent after about 30 seconds')
+  const body = (name) => new RegExp(`private static func ${name}\\([^)]*\\) async throws \\{([\\s\\S]*?)\\n    \\}\\n`).exec(tunnel)[1]
+  // Waiting for the last stop can use up the limit; nothing is saved or started after that.
+  assert.match(body('connect'), /status == \.disconnecting, Date\(\) < deadline \{[\s\S]*?\n            \}\n(?:\s*\/\/.*\n)*\s*guard Date\(\) < deadline else \{ throw WidgetProblem\.timeout \}\n[\s\S]*?saveToPreferences\(\)[\s\S]*?startVPNTunnel\(\)/)
+  // A disconnect on request leaves no reason of an earlier start behind.
+  assert.match(body('disconnect'), /WidgetStartFailure\.clear\(root: root, edition: WidgetEnvironment\.edition\)[\s\S]*?stopVPNTunnel\(\)/)
   assert.match(tunnel, /hasProfile == false \{ throw WidgetProblem\.noProfile \}/)
 
   for (const name of ['RustExtension/RustTunnelProvider', 'MihomoExtension/MihomoTunnelProvider']) {

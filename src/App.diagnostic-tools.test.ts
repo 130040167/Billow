@@ -553,7 +553,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       await settle(40)
 
       // Filter to error row and use row menu to jump to Rules match tester with extracted host.
-      await wrapper.find('.log-level-filter [data-value="error"]').trigger('click')
+      await (await menuItem(wrapper, 'log-level-error', 'toggle-log-filters')).trigger('click')
       await settle(40)
       expect(wrapper.findAll('.log-line')).toHaveLength(1)
       await wrapper.find('[data-testid="log-line-more"]').trigger('click')
@@ -866,7 +866,7 @@ describe('Smart connection diagnostics', () => {
     const setLogLevelSpy = vi.spyOn(backend, 'setRuntimeLogLevel')
     await openPage(wrapper, 'logs')
     await settle(100)
-    await wrapper.get('.log-level-filter [data-value="debug"]').trigger('click')
+    await (await menuItem(wrapper, 'log-level-debug', 'toggle-log-filters')).trigger('click')
     await flushPromises()
     const enableDebugBtn = wrapper.find('[data-testid="logs-enable-debug"]')
     expect(enableDebugBtn.exists()).toBe(true)

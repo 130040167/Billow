@@ -631,6 +631,12 @@ onBeforeUnmount(() => {
   min-width: var(--touch-min);
   min-height: var(--touch-min);
 }
+/* English labels wrap on a tablet, and rows this close would cover each other's tap areas. */
+@media (hover: none) {
+  .custom-qr-actions .btn {
+    min-height: var(--touch-min);
+  }
+}
 
 .custom-error-item {
   display: flex;

@@ -132,7 +132,6 @@ const minimalUpgradeMessages: Record<string, string> = {
   // ConnectionsView (R5)
   '源/目标 IP': 'Source / Dest IP',
   '协议类型': 'Protocol',
-  '实时速度': 'Live speed',
   '按节点': 'By node',
   '按规则': 'By rule',
   '无规则': 'No rule',

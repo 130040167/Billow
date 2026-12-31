@@ -830,7 +830,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
         </template>
       </PageToolbar>
     </Teleport>
-    <div v-if="!idleEmpty || isFiltered" class="log-levels" role="group" :aria-label="tr('日志级别')">
+    <div v-if="!idleEmpty || isFiltered" class="log-levels" data-testid="log-levels" role="group" :aria-label="tr('日志级别')">
       <div
         class="segmented sm log-level-filter"
         :class="{ 'has-warnings': counts.warning, 'has-errors': counts.error }"

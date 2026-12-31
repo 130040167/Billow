@@ -113,14 +113,15 @@ describe('UI/UX polish', () => {
     const { wrapper } = await mountApp()
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1200)
-    // No "collecting" placeholder (R3 one-screen Home): the curves start over a zero baseline.
+    // No "collecting" placeholder (R3 one-screen Home): the one curve starts over a zero baseline.
     expect(wrapper.find('[data-testid="chart-collecting"]').exists()).toBe(false)
-    expect(wrapper.findAll('.chart-line')).toHaveLength(2)
+    expect(wrapper.findAll('.chart-line')).toHaveLength(1)
 
     await settle(6000)
     expect(wrapper.find('[data-testid="chart-collecting"]').exists()).toBe(false)
-    expect(wrapper.findAll('.chart-line')).toHaveLength(2)
-    // The rate column is the chart's key on Home: download first, and the chart does not repeat it.
+    expect(wrapper.findAll('.chart-line')).toHaveLength(1)
+    expect(wrapper.get('.chart-line').attributes('d')).toMatch(/\d/)
+    // The rates above it name both directions, download first, and the chart does not repeat them.
     const key = wrapper.findAll('[data-testid="rates"] .rate-label').map((item) => item.text())
     expect(key).toEqual(['下载', '上传'])
     expect(wrapper.find('[data-testid="chart-legend"]').exists()).toBe(false)
@@ -376,9 +377,13 @@ describe('UI/UX polish', () => {
     await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
     await more.trigger('click')
     const facts = new DOMWrapper(document.body).findAll('[data-menu-info]').map((item) => item.text())
+    expect(facts).toHaveLength(2)
     expect(facts[1]).toContain('当前速度')
-    expect(facts[2]).toContain('本次累计下载')
-    expect(facts[3]).toContain('本次累计上传')
+    // The totals of the session are on the page itself.
+    const session = wrapper.get('[data-testid="conn-session-traffic"]').text()
+    expect(session).toContain('本次流量')
+    expect(session.indexOf('下载')).toBeGreaterThan(-1)
+    expect(session.indexOf('下载')).toBeLessThan(session.indexOf('上传'))
     await more.trigger('click')
 
     // The header buttons own sorting; the duplicate switch is phone-only.
@@ -705,13 +710,13 @@ describe('UI/UX polish', () => {
       expect(entry.find('[data-testid="node-via"] .node-via-target').text()).toBe(`→ ${autoNow!}`)
       expect(entry.find('[data-testid="node-via"] .node-via-target').attributes('title')).toBe(`url-test → ${autoNow}`)
 
-      // Home tiles fold the middle hops but keep the server.
+      // Home rows name the server only; the whole way there is the title.
       await openPage(wrapper, 'home')
       const expandGroups = wrapper.find('[data-testid="home-groups-expand"]')
       if (expandGroups.exists()) await expandGroups.trigger('click')
       const tile = wrapper.find('[data-group="漏网之鱼"] [data-testid="home-group-now"]')
-      expect(tile.find('.chain-via').text()).toBe('节点选择')
-      expect(tile.find('.chain-more').text()).toBe('+1')
+      expect(tile.find('.chain-via').exists()).toBe(false)
+      expect(tile.find('.chain-more').exists()).toBe(false)
       expect(tile.find('.chain-exit').text()).toBe(autoNow!)
       expect(tile.find('.chain').attributes('title')).toBe(`节点选择 → 自动选择 → ${autoNow}`)
     })

@@ -9,6 +9,7 @@ import type { Backend } from '../lib/backend'
 import { normalizeTrafficHistory, type TrafficHistoryEntry, type TrafficHistoryView } from '../lib/types'
 import TrafficStatsDialog from './TrafficStatsDialog.vue'
 import rankingSource from './traffic/TrafficRanking.vue?raw'
+import statsSource from './TrafficStatsDialog.vue?raw'
 
 const cleanups: (() => void)[] = []
 beforeEach(() => {
@@ -1133,8 +1134,8 @@ describe('TrafficStatsDialog browsing and drill-down (R1-R3)', () => {
   })
 
   // Only a real browser anchors scrolling, so the rule itself is all that can be checked here.
-  it('keeps both the windowed rows and their fold button out of scroll anchoring', () => {
-    expect(rankingSource).toMatch(/\.ranking \{[^}]*overflow-anchor: none;/)
+  it('keeps the windowed rows and everything around them out of scroll anchoring', () => {
+    expect(statsSource).toMatch(/\.traffic-stats \{[^}]*overflow-anchor: none;/)
     expect(rankingSource).toMatch(/\.traffic-table tr\[data-key\] td \{[^}]*border-bottom: 1px solid var\(--table-row\)/)
     expect(rankingSource).not.toContain('border-collapse: collapse')
   })

@@ -700,10 +700,10 @@ describe('App', () => {
     expect(first).toContain('星河云')
     expect(first).toContain('86.4 GB / 200 GB')
     expect(first).toContain('到期')
-    // Where it comes from and how many nodes it has are on the card; ··· holds the full facts.
-    expect(first).toContain('sub.example.com')
-    expect(cards[0].get('[data-testid="profile-node-count"]').text()).toMatch(/\d+ 个节点/)
     expect(cards[0].find('[data-testid="profile-updated"]').exists()).toBe(true)
+    // Where it comes from and how many nodes it has are facts of the ··· menu.
+    expect(first).not.toContain('sub.example.com')
+    expect(first).not.toContain('个节点')
     await cards[0].get('[aria-label="更多操作"]').trigger('click')
     await flushPromises()
     const fact = (id: string) => document.body.querySelector(`[role="menu"] [data-menu-info="${id}"]`)?.textContent
@@ -1476,17 +1476,23 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="status"]').text()).toBe('未连接')
   })
 
-  it('replaces the spinning refresh glyph with update progress text', async () => {
+  it('leads from the quota on Home to the update, which shows its progress as text', async () => {
     const { wrapper } = await mountApp()
-    const button = () => wrapper.find('[data-testid="update-subscription"]')
-    expect(button().text()).toBe('更新')
+    await wrapper.get('[data-testid="profile-card"]').trigger('click')
+    await settle(100)
+    expect(wrapper.find('.main').attributes('data-page')).toBe('profiles')
+
+    const card = () => wrapper.get('[data-profile="p1"]')
+    const button = () => card().get('.profile-actions > .icon-btn')
+    expect(button().attributes('aria-label')).toBe('更新订阅')
+    expect(card().find('[data-testid="profile-status"]').exists()).toBe(false)
     await button().trigger('click')
     await settle(100)
-    expect(button().text()).toContain('更新中')
+    expect(card().get('[data-testid="profile-status"]').text()).toContain('更新中')
     expect(button().attributes('aria-busy')).toBe('true')
     expect(button().find('.spin').exists()).toBe(false)
     await settle(1200)
-    expect(button().text()).toBe('更新')
+    expect(card().find('[data-update-state="updating"]').exists()).toBe(false)
     expect(button().attributes('aria-busy')).toBeUndefined()
   })
 
@@ -1979,11 +1985,14 @@ describe('App', () => {
 
   it('gives every group a mark: its configured image, a service logo, or a sign for its purpose', async () => {
     const { wrapper } = await mountApp()
-    expect(wrapper.find('[data-testid="groups-card"] [data-group="流媒体"] .group-mark').exists()).toBe(true)
+    // Only the headers of the proxies page carry them: Home and the jump links are text.
+    expect(wrapper.find('[data-testid="groups-card"] .group-mark').exists()).toBe(false)
 
     await wrapper.find('.sidebar [data-page="proxies"]').trigger('click')
     await flushPromises()
-    const mark = (group: string) => wrapper.get(`[data-testid="jump-group-${group}"] .group-mark`)
+    expect(wrapper.get('[data-testid="jump-group-流媒体"]').text()).toMatch(/^流媒体/)
+    expect(wrapper.find('[data-testid="jump-group-流媒体"] :is(.group-mark, svg, img)').exists()).toBe(false)
+    const mark = (group: string) => wrapper.get(`[data-group-card="${group}"] .group-head .group-mark`)
     const media = mark('流媒体').get('img')
     expect(media.attributes('src')).toBe('https://icons.example.com/media.png')
     expect(media.attributes('alt')).toBe('')
@@ -2306,11 +2315,12 @@ describe('App', () => {
     await more.trigger('click')
     const factsOf = () => [
       summary.text(),
+      wrapper.get('[data-testid="conn-session-traffic"]').text(),
       ...new DOMWrapper(document.body).findAll('[data-menu-info]').map((item) => item.text()),
     ]
     const frozen = factsOf()
-    expect(frozen).toHaveLength(5)
-    expect(frozen[3]).toContain('本次累计下载')
+    expect(frozen).toHaveLength(4)
+    expect(frozen[1]).toContain('本次流量')
     expect(wrapper.find('[data-testid="pause-connections"]').attributes('aria-pressed')).toBe('true')
 
     await settle(3000)
@@ -2716,7 +2726,7 @@ describe('App', () => {
     await flushPromises()
     expect(String(clipboard.mock.calls[0]?.[0])).toContain('line-0')
 
-    await wrapper.find('.log-level-filter [data-value="error"]').trigger('click')
+    await (await menuItem('toggle-log-filters', 'log-level-error')).trigger('click')
     await flushPromises()
     const visibleErrors = wrapper.findAll('[data-testid="copy-log-line"]').length
     expect(visibleErrors).toBe(4)
@@ -2813,7 +2823,7 @@ describe('App', () => {
     expect(gap()).toBe(0)
     expect(wrapper.find('[data-testid="log-jump"]').exists()).toBe(false)
 
-    await wrapper.find('.log-level-filter [data-value="warning"]').trigger('click')
+    await (await menuItem('toggle-log-filters', 'log-level-warning')).trigger('click')
     await flushPromises()
     expect(wrapper.find('.log-toolbar .page-toolbar-count').text()).toBe('100/1000')
     const warningRows = wrapper.findAll('.log-line')
@@ -3580,10 +3590,12 @@ describe('App', () => {
     await wrapper.find('.tabbar [data-page="proxies"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="proxies-connect-bar"]').exists()).toBe(true)
-    // Disconnected, 「立即连接」 stays the page's only primary action; test-all is available as a secondary action.
+    // Disconnected, one line of text with a link connects; the page has no filled button for it.
     expect(wrapper.find('[data-testid="test-all"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="test-all"]').attributes('disabled')).toBeUndefined()
-    expect(wrapper.findAll('.page.proxies .btn.primary')).toHaveLength(1)
+    expect(wrapper.findAll('.page.proxies .btn.primary')).toHaveLength(0)
+    expect(wrapper.get('[data-testid="proxies-connect-bar"]').text()).toMatch(/^未连接，.*连接$/)
+    expect(wrapper.get('[data-testid="proxies-connect"]').classes()).toContain('link-btn')
 
     // Tapping a second group pill on mobile (after expanding options) collapses the previously open group for zero clutter
     expect(wrapper.find('[data-group-card="节点选择"]').classes('open')).toBe(true)
@@ -3896,7 +3908,8 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="proxies-connect-bar"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="test-all"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="test-all"]').attributes('disabled')).toBeUndefined()
-    expect(wrapper.findAll('.page.proxies .btn.primary').map((button) => button.attributes('data-testid'))).toEqual(['proxies-connect'])
+    expect(wrapper.findAll('.page.proxies .btn.primary')).toHaveLength(0)
+    expect(wrapper.get('[data-testid="proxies-connect"]').classes()).toContain('link-btn')
     await wrapper.find('[data-testid="proxies-connect"]').trigger('click')
     await settle(1500)
     expect(store.snapshot.value.connected).toBe(true)

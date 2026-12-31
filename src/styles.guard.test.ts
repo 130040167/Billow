@@ -646,8 +646,7 @@ describe('restrained surfaces (R7, R9)', () => {
     // Declared once, so every theme shares the hairline and none brings a shadow back; only high contrast redefines the edge.
     const declared = (token: string) => [...tokens.matchAll(new RegExp(`${token}:\\s*([^;]+);`, 'g'))].map((match) => match[1])
     expect(declared('--card-border-subtle')).toEqual(['var(--border)', 'var(--border-strong)'])
-    expect(declared('--card-highlight')).toEqual(['none'])
-    expect(declared('--card-shadow')).toEqual(['none'])
+    for (const token of ['--card-highlight', '--card-shadow']) expect(declared(token), token).toEqual([])
     expect(tokens).toMatch(/@media \(prefers-contrast: more\), \(forced-colors: active\) \{\s*:root:root:root \{\s*--card-border: var\(--border-strong\);\s*--card-border-subtle: var\(--border-strong\);/)
 
     for (const selector of ['.card', '.sgroup-card', '.grouped-list-body', '.detail-panel', '.tool-shortcut']) {
@@ -655,7 +654,7 @@ describe('restrained surfaces (R7, R9)', () => {
       expect(bodies.length, selector).toBeGreaterThan(0)
       for (const body of bodies) {
         expect(body, selector).toMatch(/border:\s*1px solid var\(--card-border-subtle\);/)
-        for (const [, value] of body.matchAll(/box-shadow:\s*([^;]+)/g)) expect(value, selector).toBe('var(--card-highlight)')
+        expect(body, selector).not.toMatch(/box-shadow:(?!\s*none)/)
       }
     }
 

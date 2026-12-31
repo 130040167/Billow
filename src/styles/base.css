@@ -4755,7 +4755,7 @@ html[data-keyboard] .toasts {
 }
 
 /* ───────────── Figures: UI font with tabular digits; monospace stays for addresses, rules and logs ───────────── */
-:is(.home-rate-value, .home-node-delay, .home-group-delay, .conn-table .num.mono, .rule-hit.mono, .delay, .group-delay, .chart-peak) {
+:is(.home-rate-value, .home-node-delay, .home-group-delay, .conn-table .num.mono, .rule-hit.mono, .delay, .group-delay) {
   font-family: var(--font);
   font-variant-numeric: tabular-nums;
 }

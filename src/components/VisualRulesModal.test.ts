@@ -137,6 +137,97 @@ describe('editing instead of repeating a rule (R10)', () => {
     expect(document.body.textContent).toContain('three.test')
   })
 
+  /** The rule list on its page, with the first rule open for editing and a second place that saves rules. */
+  async function editFirst(rules = [rule('a', 'one.test'), rule('b', 'two.test')]) {
+    const { wrapper, store } = await mountModal({ rules })
+    await wrapper.setProps({ embedded: true })
+    await wrapper.setProps({ edit: { id: store.visualRules.value.rules[0]!.id } })
+    await flushPromises()
+    const elsewhere = async (change: (rules: VisualRule[]) => VisualRule[]) => {
+      await store.saveVisualRules(change(store.visualRules.value.rules.map((item) => ({ ...item }))))
+      await flushPromises()
+    }
+    return { store, elsewhere }
+  }
+  const field = (id: string) => find<HTMLInputElement>(`[data-testid="${id}"]`)
+  const save = async (store: Awaited<ReturnType<typeof mountModal>>['store'], done: (rules: VisualRule[]) => boolean) => {
+    await click('[data-testid="visual-rules-save"]')
+    await vi.waitFor(() => expect(done(store.visualRules.value.rules)).toBe(true))
+  }
+
+  it('follows a change made elsewhere while the form is untouched', async () => {
+    const { store, elsewhere } = await editFirst()
+    await elsewhere(([first, second]) => [{ ...first!, value: 'moved.test', note: '同事改的' }, second!])
+    expect(field('visual-rule-value').value).toBe('moved.test')
+    expect(field('visual-rule-note').value).toBe('同事改的')
+    expect(document.querySelector('[data-testid="visual-rule-notice"]')).toBeNull()
+
+    // Saving one more change keeps what was written elsewhere.
+    await setInput('[data-testid="visual-rule-value"]', 'mine.test')
+    await click('[data-testid="visual-rule-add"]')
+    await save(store, (rules) => rules[0]!.value === 'mine.test')
+    expect(store.visualRules.value.rules.map(({ value, note }) => [value, note])).toEqual([['mine.test', '同事改的'], ['two.test', '']])
+  })
+
+  it('keeps a changed form when its rule changes elsewhere, says so and lets the user choose', async () => {
+    const { store, elsewhere } = await editFirst()
+    await setInput('[data-testid="visual-rule-value"]', 'mine.test')
+    // Another rule is none of this form's business, and is not lost either.
+    await elsewhere(([first, second]) => [first!, { ...second!, note: '另一条' }])
+    expect(document.querySelector('[data-testid="visual-rule-notice"]')).toBeNull()
+
+    await elsewhere(([first, second]) => [{ ...first!, policy: 'REJECT' }, second!])
+    expect(field('visual-rule-value').value).toBe('mine.test')
+    expect(find('[data-testid="visual-rule-notice"]').textContent).toContain('已在别处被修改')
+    expect(store.visualRules.value.rules[0]!.policy).toBe('REJECT')
+
+    await click('[data-testid="visual-rule-load-saved"]')
+    expect(field('visual-rule-value').value).toBe('one.test')
+    expect(find('[data-testid="visual-rule-policy"]').textContent).toContain('REJECT')
+    expect(document.querySelector('[data-testid="visual-rule-notice"]')).toBeNull()
+
+    // The other choice: submitting replaces that version, and only that rule.
+    await setInput('[data-testid="visual-rule-value"]', 'mine.test')
+    await elsewhere(([first, second]) => [{ ...first!, policy: 'DIRECT' }, second!])
+    expect(find('[data-testid="visual-rule-notice"]')).toBeTruthy()
+    await click('[data-testid="visual-rule-add"]')
+    await save(store, (rules) => rules[0]!.value === 'mine.test')
+    expect(store.visualRules.value.rules.map(({ value, policy, note }) => [value, policy, note]))
+      .toEqual([['mine.test', 'REJECT', ''], ['two.test', 'DIRECT', '另一条']])
+  })
+
+  it('turns a changed form into a new rule when its rule is deleted elsewhere, instead of bringing it back', async () => {
+    const { store, elsewhere } = await editFirst([{ ...rule('a', 'one.test'), enabled: false }, rule('b', 'two.test')])
+    const id = store.visualRules.value.rules[0]!.id
+    await setInput('[data-testid="visual-rule-value"]', 'mine.test')
+    await elsewhere(([, second]) => [second!])
+    expect(find('[data-testid="visual-rule-form"] h3').textContent).toBe('添加分流规则')
+    expect(field('visual-rule-value').value).toBe('mine.test')
+    expect(find('[data-testid="visual-rule-notice"]').textContent).toContain('已被删除')
+    expect(document.querySelectorAll('.vr-row')).toHaveLength(1)
+
+    await click('[data-testid="visual-rule-add"]')
+    await save(store, (rules) => rules.length === 2)
+    const added = store.visualRules.value.rules.find((item) => item.value === 'mine.test')!
+    expect(added.id).not.toBe(id)
+    // It was off before, and stays off.
+    expect(added.enabled).toBe(false)
+  })
+
+  it('says so when the rule changes elsewhere while the list has unsaved changes', async () => {
+    const { store, elsewhere } = await editFirst()
+    await setInput('[data-testid="visual-rule-value"]', 'mine.test')
+    await click('[data-testid="visual-rule-add"]')
+    await click('[data-testid="visual-rule-edit-0"]')
+    expect(field('visual-rule-value').value).toBe('mine.test')
+    await elsewhere(([first, second]) => [{ ...first!, note: '别处' }, second!])
+    // The form shows an unsaved version of the rule, so it is not replaced behind the user's back.
+    expect(field('visual-rule-value').value).toBe('mine.test')
+    await click('[data-testid="visual-rule-load-saved"]')
+    expect([field('visual-rule-value').value, field('visual-rule-note').value]).toEqual(['one.test', '别处'])
+    expect(store.visualRules.value.rules[0]!.value).toBe('one.test')
+  })
+
   it('asks before a request from elsewhere replaces a form in use', async () => {
     const { wrapper, store } = await mountModal({ rules: [rule('a', 'one.test')] })
     await click('[data-testid="visual-rules-add-toggle"]')

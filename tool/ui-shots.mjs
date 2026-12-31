@@ -29,9 +29,11 @@
 // bandwidth-running, bandwidth-done, bandwidth-upload-fail, bandwidth-history, service-check,
 // node-matrix, service-check-cancel, service-check-cancel-issues, node-matrix-cancel, leak-cancel,
 // troubleshoot-cancel, tools-cancel, troubleshoot, troubleshoot-fail, service-check-fail, leak-fail, exit-ip-fail,
-// proxies-long-names, proxies-fold.
-// `traffic-return` also drills into a long ranking and back, and with `--check` reports a lost
-// scroll position or focus. `proxies-long-names` checks the columns per window width and density,
+// proxies-long-names, proxies-fold, home-long-node, logs-levels.
+// `traffic-return` also drills into a long ranking and back while a refresh adds rows, and with
+// `--check` reports a lost scroll position or focus. `home-long-node` puts the longest node name and
+// a TCP latency into the current-node row of a pinned group, at every window width and in both
+// languages. `logs-levels` selects one and several levels on phones. `proxies-long-names` checks the columns per window width and density,
 // that alike names stay distinguishable, and that hovering a card does not move its name.
 // They need a connection, so `--offline` and `--demo empty` skip them, along with the menus
 // and details of rows that are not there.
@@ -53,6 +55,8 @@ const VARIANTS = {
   'macos-dark': { form: 'macos', theme: 'dark' },
   'windows-light': { form: 'windows', theme: 'light' },
   'windows-dark': { form: 'windows', theme: 'dark' },
+  'linux-light': { form: 'linux', theme: 'light' },
+  'linux-dark': { form: 'linux', theme: 'dark' },
   'ios-light': { form: 'ios', theme: 'light' },
   'ios-dark': { form: 'ios', theme: 'dark' },
   'android-light': { form: 'android', theme: 'light' },
@@ -132,6 +136,8 @@ const TOOL_STATES = {
   'proxies-long-names': 'same-prefix',
   // The usual demo group has 22 nodes, fewer than the first screen has to hold.
   'proxies-fold': 'same-prefix',
+  'home-long-node': 'long',
+  'logs-levels': 'many',
 }
 
 /** What must be on screen without scrolling (`--check`). */
@@ -164,7 +170,7 @@ const NEEDS_PROFILE = ['node-picker', 'proxies-display', 'proxies-menu', 'profil
 const NEEDS_CONNECTION = ['conn-detail', 'connections-menu', ...Object.keys(TOOL_STATES)]
 
 function isDesktopForm(form) {
-  return form === 'macos' || form === 'windows'
+  return form === 'macos' || form === 'windows' || form === 'linux'
 }
 
 function parseArgs(argv) {
@@ -306,7 +312,9 @@ function variantContextOptions(variant, lang) {
       deviceScaleFactor: 2,
       userAgent: mac
         ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
-        : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36',
+        : variant.form === 'linux'
+          ? 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
+          : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36',
     }
   }
   const ios = variant.form === 'ios'
@@ -1021,9 +1029,24 @@ function openMiddleRow(page) {
   })
 }
 
+/** Every read of the insights finds a few more apps and domains, as while browsing goes on. */
+function growTraffic(page) {
+  return withStore(page, (store) => {
+    const read = store.backend.trafficInsights.bind(store.backend)
+    let extra = 0
+    store.backend.trafficInsights = async (...args) => {
+      const view = await read(...args)
+      extra += 4
+      const more = (rows) => [...rows, ...Array.from({ length: extra }, (_, index) => ({ ...rows[0], name: `new-${index}.example`, upload: 1000 + index, download: 1000 + index }))]
+      return { ...view, apps: more(view.apps), domains: more(view.domains) }
+    }
+  })
+}
+
 /** A long ranking, a row, and back: the scroll position and the focus have to return (R3). */
 async function checkTrafficReturn(page) {
   const found = []
+  await growTraffic(page)
   const state = () => page.evaluate(() => ({
     top: document.querySelector('.main').scrollTop,
     focus: document.activeElement?.closest('tr')?.dataset.key ?? null,
@@ -1046,7 +1069,9 @@ async function checkTrafficReturn(page) {
       const how = index % 2 ? 'back button' : 'Escape'
       if (index % 2) await press(page, 'traffic-back')
       else await page.keyboard.press('Escape')
-      await settle(page, 250)
+      // What the timer does every ten seconds; it must not move the reader, not even at the very end.
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+      await settle(page, 400)
       const after = await state()
       const at = `${grouping} list at ${Math.round(before.top)}px, ${how}`
       if (!key || inside.open !== 1 || after.open !== 0) found.push(`traffic return: ${at}: the detail did not open and close`)
@@ -1279,7 +1304,145 @@ async function checkLongNames(page, variant) {
   return found
 }
 
+const HOME_WIDTHS = [[360, 800], [600, 800], [768, 1024], [1024, 768], [1280, 800]]
+
+/** The current-node row with a long name and a TCP latency: nothing covers anything, and touch screens show no hover buttons. */
+async function checkHomeNodeRow(page) {
+  const found = []
+  const original = page.viewportSize()
+  const language = await withStore(page, (store) => store.language.value)
+  await withStore(page, async (store) => {
+    const { name } = store.nodeCatalog.value.find((group) => group.kind === 'manual')
+    const groups = store.nodeIndex.value.byName
+    const longest = groups.get(name).nodes.filter((node) => !groups.has(node.name)).sort((a, b) => b.name.length - a.name.length)[0].name
+    await store.selectNode(name, longest)
+    if (!store.isHomeGroupPinned(name)) store.toggleHomePinnedGroup(name)
+    store.testResults.value = { ...store.testResults.value, [longest]: { delay: 1234, failed: false, delay_kind: 'tcping' } }
+    store.go('home')
+  })
+  const touch = await page.evaluate(() => matchMedia('(hover: none)').matches)
+  for (const lang of ['zh-CN', 'en']) {
+    await withStore(page, async (store, value) => {
+      await store.setLanguage(value)
+      for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
+    }, lang)
+    for (const [width, height] of HOME_WIDTHS) {
+      await page.setViewportSize({ width, height })
+      await page.mouse.move(1, 1)
+      await settle(page, 300)
+      for (const state of touch ? ['at rest'] : ['at rest', 'hovered', 'focused']) {
+        if (state === 'hovered') await page.hover('.home-node')
+        if (state === 'focused') {
+          await page.mouse.move(1, 1)
+          await page.focus('.home-node')
+          await page.keyboard.press('Tab')
+        }
+        await settle(page, 300)
+        const { missing, clashes, buttons, gaps } = await page.evaluate(() => {
+          const row = document.querySelector('.home-node-row')
+          const shown = (el) => {
+            for (let at = el; at && at !== row; at = at.parentElement) {
+              const style = getComputedStyle(at)
+              if (style.opacity === '0' || style.display === 'none' || style.visibility === 'hidden' || style.clipPath !== 'none') return false
+            }
+            return el.getBoundingClientRect().width > 2
+          }
+          /** The text itself, cut off where its box cuts it. */
+          const ink = (el) => {
+            const box = el.getBoundingClientRect()
+            const range = document.createRange()
+            range.selectNodeContents(el)
+            const text = range.getBoundingClientRect()
+            return { left: Math.max(box.left, text.left), right: Math.min(box.right, text.right), top: box.top, bottom: box.bottom }
+          }
+          const texts = ['.chain-exit', '.home-node-delay'].map((selector) => [selector, row?.querySelector(selector)])
+          const parts = [
+            ...texts.filter(([, el]) => el && shown(el)).map(([id, el]) => [id, ink(el)]),
+            ...[...(row?.querySelectorAll('.icon-btn') ?? [])].filter(shown).map((el) => [el.dataset.testid, el.getBoundingClientRect()]),
+          ]
+          const clashes = parts.flatMap(([id, a], index) => parts.slice(0, index).flatMap(([other, b]) => {
+            const x = Math.min(a.right, b.right) - Math.max(a.left, b.left)
+            const y = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top)
+            return x > 0.5 && y > 0.5 ? [`${other} / ${id} by ${Math.round(x)}px`] : []
+          }))
+          return {
+            missing: texts.filter(([, el]) => !el || !shown(el)).map(([id]) => id),
+            clashes,
+            buttons: parts.map(([id]) => id).filter((id) => /^(home-retest-primary|pin-group-)/.test(id)),
+            gaps: [...document.querySelectorAll('.home-takeover-cell')].map((cell) =>
+              cell.querySelector('.toggle').getBoundingClientRect().left - ink(cell.querySelector('.home-takeover-label')).right),
+          }
+        })
+        const at = `current node ${lang} ${width}px ${state}`
+        for (const id of missing) found.push(`${at}: ${id} is not shown`)
+        for (const clash of clashes) found.push(`${at}: overlap ${clash}`)
+        if (touch && buttons.length) found.push(`${at}: hover buttons on a touch screen: ${buttons.join(', ')}`)
+        if (state === 'hovered' && width >= 1024 && buttons.length < 2) found.push(`${at}: hovering does not offer the retest and the pin`)
+        for (const gap of gaps) if (gap < 8) found.push(`${at}: ${gap.toFixed(1)}px between a switch and its name`)
+      }
+      for (const item of await horizontalOverflow(page)) found.push(`current node ${lang} ${width}px: ${item}`)
+    }
+  }
+  await withStore(page, (store, value) => store.setLanguage(value), language)
+  await page.setViewportSize(original)
+  await page.mouse.move(1, 1)
+  await page.evaluate(() => document.activeElement?.blur())
+  await settle(page, 300)
+  return found
+}
+
+/** The level buttons of the logs with one to three levels chosen and a four-digit count, in both languages. */
+async function checkLogLevels(page) {
+  const found = []
+  if (await isWideShell(page)) return found
+  const original = page.viewportSize()
+  const language = await withStore(page, (store) => store.language.value)
+  for (const lang of ['zh-CN', 'en']) {
+    await withStore(page, (store, value) => store.setLanguage(value), lang)
+    for (const width of [360, original.width]) {
+      await page.setViewportSize({ width, height: original.height })
+      await settle(page, 200)
+      for (const levels of [['debug'], ['warning'], ['info', 'warning'], ['info', 'warning', 'error']]) {
+        await press(page, 'log-levels', 'all')
+        for (const level of levels) {
+          await press(page, 'toggle-log-filters')
+          await press(page, `log-level-${level}`)
+        }
+        const problems = await page.evaluate(() => {
+          const row = document.querySelector('.log-levels')
+          const issues = row.querySelector('[data-value="issues"]')
+          const label = [...issues.childNodes].find((node) => node.nodeType === 3 && node.data.trim())
+          const before = label.data
+          label.data = `${before.trim().replace(/\s*\d+$/, '')} 1999`
+          const edge = row.getBoundingClientRect().right
+          const button = row.querySelector('.log-level-menu')
+          const box = button.getBoundingClientRect()
+          const problems = []
+          // Fonts differ a little between devices, so touching the edge is already too much.
+          if (edge - box.right < 4) problems.push(`the level button ends ${(edge - box.right).toFixed(1)}px before the edge`)
+          if (button.scrollWidth > button.clientWidth) problems.push('the level button cuts its label')
+          if (issues.scrollWidth > issues.clientWidth) problems.push('the warnings button cuts its label')
+          if (box.left < issues.getBoundingClientRect().right) problems.push('the level button overlaps the presets')
+          if (!button.classList.contains('active')) problems.push('the level button does not show that levels are chosen')
+          label.data = before
+          return problems
+        })
+        for (const problem of problems) found.push(`log levels ${lang} ${width}px ${levels.join('+')}: ${problem}`)
+      }
+    }
+  }
+  await withStore(page, (store, value) => store.setLanguage(value), language)
+  await page.setViewportSize(original)
+  await settle(page, 200)
+  return found
+}
+
 Object.assign(SCREEN_ACTIONS, {
+  'home-long-node': checkHomeNodeRow,
+  'logs-levels': async (page, variant) => {
+    await goToolPage(page, variant, 'logs')
+    return checkLogLevels(page)
+  },
   'proxies-long-names': async (page, variant) => {
     await withStore(page, (store) => store.go('proxies'))
     await page.waitForSelector('[data-group-card="节点选择"] .node', { timeout: 5000 })
