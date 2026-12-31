@@ -4396,7 +4396,7 @@ export function createStore(backend: Backend) {
       else toast(ids ? tr('已关闭 {0} 条连接', { 0: ids.length }) : tr('已关闭全部连接'), 'success')
       return result
     },
-    /** Export filtered connections CSV/JSON to Downloads/Documents (R1). */
+    /** Export filtered connections as CSV/JSON (R1). */
     exportConnections: (filename: string, content: string): Promise<string | null> =>
       backend.exportConnections(filename, content),
     /** Runs outside the action queue: a slow resolver must not hold up other controls. */

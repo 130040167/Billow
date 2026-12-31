@@ -4,19 +4,29 @@
 //! window suggests, and the folder goes away with every outcome.
 
 use std::path::Path;
+use std::sync::{Mutex, TryLockError};
 
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
 
 /// Lets the user save what `write` puts into the folder it is given.
 ///
-/// Returns where the file went, or `None` when the user closed the window. Phones answer
-/// with an address nobody can read, so they get the file name instead.
+/// Returns where the file went, or `None` when the user closed the window or another one
+/// is still open. Phones answer with an address nobody can read, so they get the file
+/// name instead.
 pub(crate) fn save(
     app: &AppHandle,
     write: impl FnOnce(&Path) -> Result<std::path::PathBuf, String>,
     failed: &str,
 ) -> Result<Option<String>, String> {
+    // One window at a time: phones keep a single pending answer, so a second tap would
+    // leave the first export waiting forever.
+    static OPEN: Mutex<()> = Mutex::new(());
+    let _open = match OPEN.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(guard)) => guard.into_inner(),
+        Err(TryLockError::WouldBlock) => return Ok(None),
+    };
     let refused = |error: std::io::Error| format!("{failed}：{error}");
     let folder = staging(app).map_err(refused)?;
     let file = write(folder.path())?;
@@ -40,7 +50,8 @@ fn staging(_app: &AppHandle) -> std::io::Result<tempfile::TempDir> {
 /// Leaves no half-written file where there was none before.
 #[cfg(desktop)]
 fn copy_to(file: &Path, target: &Path) -> std::io::Result<()> {
-    let existed = target.exists();
+    // Not `exists`, which is false for a link whose target is gone.
+    let existed = target.symlink_metadata().is_ok();
     std::fs::copy(file, target).map(drop).inspect_err(|_| {
         if !existed {
             let _ = std::fs::remove_file(target);
@@ -74,7 +85,16 @@ fn deliver(app: &AppHandle, file: &Path, name: &str) -> std::io::Result<Option<S
     let documents = app.path().document_dir().map_err(std::io::Error::other)?;
     std::fs::create_dir_all(&documents)?;
     let offered = documents.join(name);
-    std::fs::copy(file, &offered)?;
+    // An earlier export the user keeps here steps aside meanwhile.
+    let earlier = file.with_extension("earlier");
+    let had_earlier = std::fs::rename(&offered, &earlier).is_ok();
+    let restore = || {
+        let _ = std::fs::remove_file(&offered);
+        if had_earlier {
+            let _ = std::fs::rename(&earlier, &offered);
+        }
+    };
+    std::fs::copy(file, &offered).inspect_err(|_| restore())?;
     let saved = app.dialog().file().set_file_name(name).blocking_save_file();
     // The system has made its own copy by now, unless the user picked this very file:
     // the Files app shows the Documents folder of Billow too.
@@ -82,7 +102,7 @@ fn deliver(app: &AppHandle, file: &Path, name: &str) -> std::io::Result<Option<S
         matches!((target.canonicalize(), offered.canonicalize()), (Ok(target), Ok(offered)) if target == offered)
     });
     if !kept {
-        let _ = std::fs::remove_file(&offered);
+        restore();
     }
     Ok(saved.map(|_| name.to_string()))
 }
