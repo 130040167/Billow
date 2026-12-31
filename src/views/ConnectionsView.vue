@@ -4182,7 +4182,6 @@ function onMore(item: MenuItem) {
   border: 1px solid var(--card-border);
   border-radius: var(--radius-card);
   background: var(--overlay-surface);
-  backdrop-filter: var(--glass-blur);
   box-shadow: var(--shadow-md);
 }
 .conn-columns-head {

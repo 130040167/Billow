@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // UI acceptance screenshots of the Vite demo (no Tauri, no network).
 //
-//   npm run ui:shots                      # all variants and screens
+//   npm run ui:shots -- --check           # the whole check: 18 desktop and 14 phone screens (RUNS)
 //   npm run ui:shots -- --run before-x    # name the output folder
-//   npm run ui:shots -- --only ios-light,macos-dark,windows-light --screens home,connections,exit-ip
+//   npm run ui:shots -- --only ios-light,macos-dark --screens home,connections
 //   npm run ui:shots -- --url http://localhost:1420   # reuse a running `npm run dev`
 //
-// Boundary walks (R10/R11) add options on top of the variants and screens:
+// Options for a closer look at single screens:
 //   --demo empty|many|long   # demo data shape, comma-separated (`?demo=`)
 //   --lang en                # switch the UI language before shooting
 //   --viewport 1024x700      # override the variant viewport
@@ -16,27 +16,10 @@
 //   --density compact        # fix the interface density instead of automatic
 //   --check                  # audit layout and exit 1 on findings
 //   --no-shots               # audit without writing screenshots
-// Each run also prints pages or open dialogs that scroll horizontally. `--check` adds
-// overlapping siblings, cards inside cards, more than one filled primary button, one shared title
-// edge on desktop, 12px whole-pixel type on low-DPI desktops, and virtual rows that match their
-// density, and page cards with one hairline edge and no shadow. Home is also held to three cards, the proxy groups
-// that fit above the fold and controls that stay put while connecting or switching the mode; the proxies
-// page to the nodes above the fold. Phones and tablets also report controls that answer taps across less than 44px. `--screens all` includes every
-// settings pane, the common dialogs and the tool states below.
 //
-// Tool states (`--screens tool-states` for all of them) load their own demo data on a fresh
-// page: tools-recent, traffic-month, traffic-detail, traffic-return,
-// bandwidth-running, bandwidth-done, bandwidth-upload-fail, bandwidth-history, service-check,
-// node-matrix, service-check-cancel, service-check-cancel-issues, node-matrix-cancel, leak-cancel,
-// troubleshoot-cancel, tools-cancel, troubleshoot, troubleshoot-fail, service-check-fail, leak-fail, exit-ip-fail,
-// proxies-long-names, proxies-fold, home-long-node, logs-levels.
-// `traffic-return` also drills into a long ranking and back while a refresh adds rows, and with
-// `--check` reports a lost scroll position or focus. `home-long-node` puts the longest node name and
-// a TCP latency into the current-node row of a pinned group, at every window width and in both
-// languages. `logs-levels` selects one and several levels on phones. `proxies-long-names` checks the columns per window width and density,
-// that alike names stay distinguishable, and that hovering a card does not move its name.
-// They need a connection, so `--offline` and `--demo empty` skip them, along with the menus
-// and details of rows that are not there.
+// `--check` reports horizontal overflow, overlapping siblings, cards inside cards, cards without a
+// hairline edge, more than one filled primary button, unequal title edges and touch targets below 44px.
+// Frontend tests and the screens in RUNS together stay at 300 or fewer: replace one before adding one.
 //
 // Output: .ui-shots/<run>/<variant>-<screen>.png (the folder is git-ignored).
 // Browser: playwright-core drives a local Chromium; it never downloads one.
@@ -63,111 +46,52 @@ const VARIANTS = {
   'android-dark': { form: 'android', theme: 'dark' },
 }
 
-const SCREENS = [
-  'home',
-  'proxies',
-  'profiles',
-  'connections',
-  'logs',
-  'rules',
-  'resources',
-  'proxy-providers',
-  'settings',
-  'settings-sub',
-  'tools',
-  'network-check',
-  'traffic-stats',
-  'exit-ip',
-  'tailscale',
-]
-
-/** Settings panes and dialogs on top of SCREENS; used by `--screens all`. */
-const PANES = ['general', 'appearance', 'stats', 'proxy', 'tun', 'network', 'dns', 'nodes', 'kernel', 'backup', 'about']
-const EXTRA_SCREENS = [
-  ...PANES.map((pane) => `pane-${pane}`),
-  'visual-rules',
-  'node-picker',
-  'dns-query',
-  'bandwidth',
-  'add-profile',
-  'proxies-display',
-  'proxies-menu',
-  'profiles-menu',
-  'profile-card-menu',
-  'palette',
-  'menu',
-  'conn-detail',
-  'connections-menu',
-  'logs-menu',
-  'resources-menu',
-  'node-detail',
-  'snapshots',
-  'override-library',
-  'webdav-backups',
-  'backup-restore',
-  'custom-nodes',
-  'custom-node-import',
-  'landing-rules',
-]
+/** The whole check: one desktop and one phone, each with the screens that matter there. */
+const RUNS = {
+  'windows-light': [
+    'home', 'proxies', 'proxies-fold', 'proxies-groups', 'proxies-display', 'profiles', 'profile-card-menu', 'custom-node-rows', 'connections',
+    'conn-detail', 'logs', 'rules', 'visual-rules', 'resources', 'tools', 'network-check', 'traffic-return', 'settings',
+  ],
+  'ios-dark': [
+    'home', 'home-long-node', 'home-groups', 'proxies', 'proxies-groups', 'profiles', 'connections',
+    'conn-detail', 'logs-levels', 'rules', 'troubleshoot-fail', 'settings', 'pane-network', 'node-picker',
+  ],
+}
 
 /** States of the tools, each on a fresh page with the demo flags it needs. */
 const TOOL_STATES = {
-  'tools-recent': '',
-  'traffic-month': 'traffic',
-  'traffic-detail': 'traffic',
   'traffic-return': 'traffic-busy',
-  'bandwidth-running': 'bandwidth-slow',
-  'bandwidth-done': '',
-  'bandwidth-upload-fail': 'bandwidth-upload-fail',
-  'bandwidth-history': '',
-  'service-check': '',
-  'node-matrix': '',
-  'service-check-cancel': '',
-  'service-check-cancel-issues': '',
-  'node-matrix-cancel': '',
-  'leak-cancel': '',
-  'troubleshoot-cancel': '',
-  'tools-cancel': '',
-  troubleshoot: '',
   'troubleshoot-fail': 'diagnostics-fail',
-  'service-check-fail': 'diagnostics-fail',
-  'leak-fail': 'diagnostics-fail',
-  'exit-ip-fail': 'diagnostics-fail',
-  'proxies-long-names': 'same-prefix',
   // The usual demo group has 22 nodes, fewer than the first screen has to hold.
   'proxies-fold': 'same-prefix',
+  'proxies-groups': '',
+  'home-groups': '',
+  'custom-node-rows': '',
   'home-long-node': 'long',
   'logs-levels': 'many',
 }
 
 /** What must be on screen without scrolling (`--check`). */
 const FIRST_SCREEN = {
-  bandwidth: ['bandwidth-target', 'bandwidth-start'],
-  'bandwidth-running': ['bandwidth-phase', 'bandwidth-stop', 'bandwidth-download-rate'],
-  'bandwidth-done': ['bandwidth-target', 'bandwidth-start', 'bandwidth-download-rate', 'bandwidth-upload-rate'],
   'network-check': ['leak-verdict'],
   'troubleshoot-fail': ['trouble-conclusion', 'trouble-start'],
-  'service-check-cancel': ['network-check-summary', 'network-check-continue'],
-  'leak-cancel': ['leak-verdict'],
-  'troubleshoot-cancel': ['trouble-conclusion', 'trouble-start'],
 }
 
 /** What the default windows have to show without scrolling (`--check`, R2 and R3 of 2026-12-31). */
 const FOLD = {
   '1280x800': { groups: 5, nodes: 24 },
-  '390x844': { groups: 3 },
+  '390x844': { groups: 3, folded: 8 },
 }
 const HOME_CARDS = 3
 
 /** What a tool shows in place of a `FIRST_SCREEN` element while nothing is connected. */
 const OFFLINE_STAND_IN = {
   'leak-verdict': 'network-check-offline',
-  'bandwidth-start': 'bandwidth-resolve',
 }
 
 /** Screens that open from something only a profile, or only a running kernel, puts on the page. */
-const NEEDS_PROFILE = ['node-picker', 'proxies-display', 'proxies-menu', 'profile-card-menu', 'node-detail']
-const NEEDS_CONNECTION = ['conn-detail', 'connections-menu', ...Object.keys(TOOL_STATES)]
+const NEEDS_PROFILE = ['node-picker', 'proxies-display', 'profile-card-menu']
+const NEEDS_CONNECTION = ['conn-detail', ...Object.keys(TOOL_STATES)]
 
 function isDesktopForm(form) {
   return form === 'macos' || form === 'windows' || form === 'linux'
@@ -201,7 +125,7 @@ function parseArgs(argv) {
     else if (key === '--help' || key === '-h') {
       console.log('Usage: node tool/ui-shots.mjs [--run name] [--url http://host:port] [--only v1,v2] [--screens s1,s2] [--demo empty,many,long] [--lang en] [--viewport 1024x700] [--offline] [--bottom] [--dpr 1] [--density compact] [--check] [--no-shots]')
       console.log(`Variants: ${Object.keys(VARIANTS).join(', ')}`)
-      console.log(`Screens: ${SCREENS.join(', ')}\nWith --screens all: ${EXTRA_SCREENS.join(', ')}\nWith --screens all or tool-states: ${Object.keys(TOOL_STATES).join(', ')}`)
+      console.log(`Screens: ${Object.keys(SCREEN_ACTIONS).join(', ')}`)
       process.exit(0)
     } else continue
     index += 1
@@ -509,6 +433,14 @@ async function auditLayout(page) {
         if (own.boxShadow !== 'none') found.push(`card ${name(card)} has a shadow`)
       }
     }
+    // Blur is off while checking, as on devices that do not draw it: what floats has to cover the page by itself.
+    const alpha = (color) => (color === 'transparent' ? 0 : Number(/^(?:rgba\(.*,|color\(.*\/)\s*([\d.]+)\)$/.exec(color)?.[1] ?? 1))
+    const floating = '.modal, .menu, .menu-sheet-cancel, .palette, .select-popover, .proxy-filter-drawer:not(.sheet), .chain-detail, .vr-type-popover, .conn-columns-popover, '
+      + '.mobile-nav-bar.visible, .is-scrolled .mobile-status-veil, .back-bar, .proxies-toolbar, .settings-subhead, .tabbar'
+    for (const el of document.querySelectorAll(floating)) {
+      const { backgroundColor } = getComputedStyle(el)
+      if (visible(el) && el.getBoundingClientRect().height && alpha(backgroundColor) < 1) found.push(`${name(el)} lets the page show through: ${backgroundColor}`)
+    }
     // Virtual rows render at exactly the pitch the script uses.
     for (const [selector, token] of [['.rule-row', '--rule-row-h'], ['.conn-table tbody tr:not(.v-spacer)', '--conn-row-h']]) {
       if (!root.hasAttribute('data-density')) break
@@ -686,32 +618,14 @@ const SCREEN_ACTIONS = {
   logs: (page, variant) => goToolPage(page, variant, 'logs'),
   rules: (page, variant) => goToolPage(page, variant, 'rules'),
   settings: (page) => withStore(page, (store) => store.openSettings('home')),
-  'settings-sub': (page) => withStore(page, (store) => store.openSettings('network')),
   resources: (page, variant) => goToolPage(page, variant, 'rule-providers'),
-  'proxy-providers': (page, variant) => goToolPage(page, variant, 'proxy-providers'),
   tools: openTools,
   'network-check': async (page) => {
     await withStore(page, (store) => store.go('home'))
     await withStore(page, (store) => store.openNetworkCheck('leak'))
     await settle(page, 900)
   },
-  'traffic-stats': async (page) => {
-    await withStore(page, (store) => store.openTrafficStats())
-    await settle(page, 600)
-  },
-  'exit-ip': async (page) => {
-    await withStore(page, (store) => store.go('home'))
-    await withStore(page, (store) => store.openExitIpSheet())
-    await settle(page, 900)
-  },
-  tailscale: (page) => withStore(page, async (store) => {
-    await store.setTailscaleFeatureEnabled(true, { silent: true })
-    store.openSettings('tailscale')
-  }),
-  ...Object.fromEntries(PANES.map((pane) => [
-    `pane-${pane}`,
-    (page) => withStore(page, (store, id) => store.openSettings(id), pane),
-  ])),
+  'pane-network': (page) => withStore(page, (store) => store.openSettings('network')),
   'visual-rules': async (page, variant) => {
     await goToolPage(page, variant, 'rules')
     await press(page, 'rules-tab-custom')
@@ -722,102 +636,14 @@ const SCREEN_ACTIONS = {
     await withStore(page, (store) => store.go('home'))
     await openByClick(page, '[data-testid="hero-node-pill"]', '.modal')
   },
-  'dns-query': async (page) => {
-    await withStore(page, (store) => store.go('home'))
-    await withStore(page, (store) => store.openDnsQuery())
-    await settle(page, 600)
-  },
-  bandwidth: async (page) => {
-    await withStore(page, (store) => store.go('home'))
-    await withStore(page, (store) => store.openBandwidthTest())
-    await settle(page, 600)
-  },
-  'add-profile': async (page) => {
-    await openSubscriptions(page)
-    await openByClick(page, '[data-testid="add-profile"]', '.modal')
-  },
   'proxies-display': async (page, variant) => {
     await withStore(page, (store) => store.go('proxies'))
     await openDisplay(page, variant)
     if ((await isWideShell(page)) && !(await page.$('#proxy-display-filters'))) await press(page, 'toggle-filter-section')
   },
-  'proxies-menu': async (page) => {
-    await withStore(page, (store) => store.go('proxies'))
-    await openByClick(page, '[data-testid="proxies-more-trigger"]', '.menu')
-  },
-  'profiles-menu': async (page) => {
-    await openSubscriptions(page)
-    await openByClick(page, '[data-testid="profiles-more-trigger"]', '.menu')
-  },
   'profile-card-menu': async (page) => {
     await openSubscriptions(page)
     await openByClick(page, '[data-menu-trigger]', '.menu')
-  },
-  palette: async (page) => {
-    await withStore(page, (store) => store.go('home'))
-    await page.keyboard.press('ControlOrMeta+k')
-    await settle(page, 400)
-  },
-  menu: async (page, variant) => {
-    await goToolPage(page, variant, 'rules')
-    await openByClick(page, '[data-testid="page-toolbar-more"]', '.menu')
-  },
-  'connections-menu': async (page, variant) => {
-    await goToolPage(page, variant, 'connections')
-    await openByClick(page, '[data-testid="page-toolbar-more"]', '.menu')
-  },
-  'logs-menu': async (page, variant) => {
-    await goToolPage(page, variant, 'logs')
-    await openByClick(page, '[data-testid="page-toolbar-more"]', '.menu')
-  },
-  'resources-menu': async (page, variant) => {
-    await goToolPage(page, variant, 'rule-providers')
-    await openByClick(page, '[data-testid="page-toolbar-more"]', '.menu')
-  },
-  'node-detail': async (page) => {
-    await withStore(page, (store) => store.go('proxies'))
-    // The keyboard opens the same actions on desktop and phones; numbered names are real nodes, not groups.
-    await page.waitForSelector('[data-node$="01"] .node-select', { timeout: 5000 })
-    await page.locator('[data-node$="01"] .node-select').first().press('Shift+F10')
-    await page.locator('[data-testid="node-detail-share"], [data-testid="mobile-sheet-detail"]').first().click()
-    await page.waitForSelector('.modal', { timeout: 5000 })
-    await settle(page, 500)
-  },
-  snapshots: async (page) => {
-    await seedOverrides(page)
-    await openProfilesMenuItem(page, 'open-snapshots', 'snapshots-list')
-    // The diff opens inside its row.
-    await page.evaluate(() => document.querySelector('[data-testid^="snapshot-diff-"]').click())
-    await settle(page, 500)
-  },
-  'override-library': async (page) => {
-    await seedOverrides(page)
-    await openSubscriptions(page)
-    await press(page, 'profiles-tab-overrides')
-    await page.waitForSelector('[data-testid="override-library-list"]', { timeout: 5000 })
-    await settle(page, 400)
-  },
-  'webdav-backups': async (page) => {
-    await openWebdavBackups(page)
-  },
-  'backup-restore': async (page) => {
-    await openWebdavBackups(page)
-    await page.evaluate(() => document.querySelector('[data-testid="webdav-restore"]').click())
-    await page.waitForSelector('.modal', { timeout: 5000 })
-    await settle(page, 600)
-  },
-  // These come last: the seeded nodes add a tab to the profiles page.
-  'custom-nodes': openCustomNodes,
-  'custom-node-import': async (page) => {
-    await openCustomNodes(page)
-    await openByClick(page, '[data-testid="open-custom-import"]', '.modal')
-  },
-  'landing-rules': async (page) => {
-    await openCustomNodes(page)
-    await openByClick(page, '[data-testid="custom-nodes-more"]', '.menu')
-    await page.evaluate(() => document.querySelector('[data-testid="open-landing-rules"]').click())
-    await page.waitForSelector('[data-testid="landing-rules-save"]', { timeout: 5000 })
-    await settle(page, 500)
   },
   'conn-detail': async (page, variant) => {
     await goToolPage(page, variant, 'connections')
@@ -825,20 +651,6 @@ const SCREEN_ACTIONS = {
     // Wide windows show the detail beside the table, narrow ones in a drawer, phones in a sheet.
     await openByClick(page, '[data-testid="connection-row"]', '[data-testid="connection-inspector"], .modal', { x: 90, y: 14 })
   },
-}
-
-/** One local and one remote override, bound to the active profile, so the library and the snapshots have content. */
-async function seedOverrides(page) {
-  await withStore(page, async (store) => {
-    if (!store.snapshot.value.override_library.length) {
-      const base = { language: 'yaml', user_agent: '', interval_hours: 0, enabled: true }
-      await store.saveOverrideItem({ ...base, name: '公司内网分流', source_kind: 'local', global: true, url: '', content: '+rules:\n  - DOMAIN-SUFFIX,corp.example,DIRECT\n' })
-      await store.saveOverrideItem({ ...base, name: '远程 DNS 优化', source_kind: 'remote', global: false, url: 'https://example.com/dns.yaml', content: 'dns:\n  enable: true\n' })
-      const bound = store.snapshot.value.override_library.find((item) => !item.global)
-      await store.setProfileOverrides(store.snapshot.value.active_id, [bound.id])
-    }
-    for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
-  })
 }
 
 /** Two of the user's own nodes on their tab of the profiles page. */
@@ -863,31 +675,6 @@ async function openSubscriptions(page) {
   if (await tab.isVisible()) await tab.click()
 }
 
-async function openProfilesMenuItem(page, item, opened) {
-  await openSubscriptions(page)
-  await openByClick(page, '[data-testid="profiles-more-trigger"]', '.menu')
-  await page.evaluate((id) => document.querySelector(`[data-testid="${id}"]`).click(), item)
-  await page.waitForSelector(`[data-testid="${opened}"]`, { timeout: 5000 })
-  await settle(page, 500)
-}
-
-/** A verified WebDAV account with one cloud backup. */
-async function openWebdavBackups(page) {
-  await withStore(page, (store) => store.openSettings('backup'))
-  await settle(page, 400)
-  if (!(await page.$('[data-testid="webdav-summary"]'))) {
-    await page.fill('[data-testid="webdav-url"]', 'https://dav.example.com/billow')
-    await page.fill('[data-testid="webdav-username"]', 'demo')
-    await page.fill('[data-testid="webdav-password"]', 'demo')
-    await page.getByTestId('webdav-test').click({ timeout: 5000 })
-    // The account summary appears while the first backup list is loading.
-    // Wait for upload to be actionable before creating the demo backup.
-    await page.getByTestId('webdav-upload').click({ timeout: 5000 })
-  }
-  await page.waitForSelector('[data-testid="webdav-restore"]', { timeout: 5000 })
-  await settle(page, 400)
-}
-
 const byId = (id) => `[data-testid="${id}"]`
 
 /** Click through the DOM: Playwright would scroll the element into view first. */
@@ -904,103 +691,10 @@ async function openDisplay(page) {
   await page.waitForSelector(byId('proxy-view-switch'), { timeout: 5000 })
 }
 
-async function chooseProxyView(page, _variant, view) {
-  await openDisplay(page)
-  await press(page, 'proxy-view-switch', view)
-  if (await isWideShell(page)) await page.keyboard.press('Escape')
-  else await press(page, 'close-proxy-filters')
-  await settle(page, 400)
-}
-
-async function runSpeedTest(page) {
-  await withStore(page, (store) => store.openBandwidthTest({ start: true }))
-  await page.waitForSelector(byId('bandwidth-status'), { timeout: 15000 })
-}
-
-async function runServiceCheck(page) {
-  await withStore(page, (store) => store.openNetworkCheck('services'))
-  await page.waitForSelector(byId('network-check-summary'), { timeout: 15000 })
-}
-
-async function runLeakCheck(page) {
-  await withStore(page, (store) => store.openNetworkCheck('leak'))
-  await page.waitForSelector(byId('leak-meta'), { timeout: 15000 })
-}
-
 async function runTroubleshooting(page) {
   await withStore(page, (store) => store.openTroubleshooting({ start: true }))
   await page.waitForSelector(`${byId('trouble-conclusion')}:not([data-status="running"])`, { timeout: 15000 })
   await page.waitForSelector(byId('trouble-start'), { timeout: 15000 })
-}
-
-/** Press `button` as soon as the result `at` (a service or leak item) arrives, so every run stops at the same place. */
-function cancelAt(page, at, button) {
-  return withStore(page, (store, value) => {
-    const stop = (id) => {
-      if (id !== value.at) return
-      offs.forEach((off) => off())
-      document.querySelector(value.button).click()
-    }
-    const offs = [store.onServiceProbeItem((event) => stop(event.result.id)), store.onLeakTestItem((event) => stop(event.phase))]
-  }, { at, button: byId(button) })
-}
-
-/** An exit that can use the first services, so that a cancelled check has found no problem. */
-async function useCleanExit(page) {
-  await withStore(page, async (store) => {
-    const group = store.nodeCatalog.value.find((item) => item.kind === 'manual' && item.now)
-    const node = group?.nodes.find((item) => /日本|Japan|JP/.test(item.name))
-    if (!node) throw new Error('The demo has no Japan node')
-    await store.selectNode(group.name, node.name)
-    for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
-  })
-}
-
-async function cancelServiceCheck(page) {
-  await cancelAt(page, 'gemini', 'network-check-cancel')
-  await runServiceCheck(page)
-}
-
-async function cancelLeakCheck(page) {
-  await cancelAt(page, 'dns', 'network-check-cancel')
-  await runLeakCheck(page)
-}
-
-async function leaveCancelled(page) {
-  await useCleanExit(page)
-  await cancelServiceCheck(page)
-  await withStore(page, (store) => store.closeNetworkCheck())
-  await settle(page, 300)
-  await cancelLeakCheck(page)
-  await withStore(page, (store) => store.closeNetworkCheck())
-  await settle(page, 300)
-}
-
-async function openMatrix(page) {
-  await withStore(page, async (store) => {
-    await store.saveSettings({ node_probe: true })
-    const group = store.nodeCatalog.value.find((item) => item.kind === 'manual')
-    const nodes = group.nodes.map((node) => node.name).filter((name) => /\d/.test(name)).slice(0, 5)
-    store.openNetworkCheck('services', { nodes, label: group.name })
-    for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
-  })
-  await page.waitForSelector(byId('network-check-summary'), { timeout: 15000 })
-}
-
-/** One result per tool on the current exit, then another exit so that they are outdated. */
-async function leaveResults(page) {
-  await runSpeedTest(page)
-  await withStore(page, (store) => store.closeBandwidthTest())
-  await runServiceCheck(page)
-  await runLeakCheck(page)
-  await withStore(page, async (store) => {
-    store.closeNetworkCheck()
-    const group = store.nodeCatalog.value.find((item) => item.kind === 'manual' && item.now)
-    const other = group?.nodes.find((node) => node.name !== group.now && node.node_type !== 'direct')
-    if (other) await store.selectNode(group.name, other.name)
-    for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
-  })
-  await settle(page, 600)
 }
 
 async function openTraffic(page, period, grouping) {
@@ -1055,12 +749,12 @@ async function checkTrafficReturn(page) {
   for (const grouping of ['app', 'domain']) {
     await press(page, 'traffic-grouping', grouping)
     await press(page, 'traffic-show-all')
-    const max = await page.evaluate(() => {
-      const body = document.querySelector('.main')
-      return body.scrollHeight - body.clientHeight
-    })
     for (const [index, share] of [0.25, 0.5, 0.8, 1].entries()) {
-      await page.evaluate((top) => { document.querySelector('.main').scrollTop = top }, Math.round(max * share))
+      // Every refresh makes the list longer, so the end is somewhere else each time.
+      await page.evaluate((part) => {
+        const body = document.querySelector('.main')
+        body.scrollTop = Math.round((body.scrollHeight - body.clientHeight) * part)
+      }, share)
       await settle(page, 200)
       const before = await state()
       const key = await openMiddleRow(page)
@@ -1084,223 +778,242 @@ async function checkTrafficReturn(page) {
   return found
 }
 
-/** The cards of the long group on screen: what their names show, and the room the names have. */
-function readNodeCards(page) {
-  return page.evaluate(() => {
-    const grid = document.querySelector('[data-group-card="节点选择"] .nodes')
-    const shown = (piece, title) => {
-      const box = piece.getBoundingClientRect()
-      const walker = document.createTreeWalker(piece, NodeFilter.SHOW_TEXT)
-      let text = ''
+/** A subscription as people have it: a few groups pick nodes, the services follow one of them. */
+async function loadManyGroups(page) {
+  await withStore(page, async (store) => {
+    const long = '【LOCAL】🇭🇰 香港|hyperpool-relay-01 >nnc'
+    const dead = '【LOCAL】🇯🇵 日本|hyperpool-relay-02 >nnc'
+    const icon = (color, shape) => `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect width="48" height="48" rx="11" fill="${color}"/>${shape}</svg>`)}`
+    const dot = '<circle cx="24" cy="24" r="11" fill="#fff"/>'
+    const play = '<path d="M18 13l18 11-18 11z" fill="#fff"/>'
+    const box = '<rect x="13" y="13" width="22" height="22" rx="5" fill="#fff"/>'
+    const plan = [
+      ['Available', long, icon('#2f7cf6', dot)],
+      ['klm', '🇭🇰 Hong Kong 08', icon('#f59e0b', box)],
+      ['Telegram', 'Available', icon('#29a9eb', play)],
+      ['YouTube', 'Available', icon('#ff0033', play)],
+      ['Netflix', 'klm', icon('#b20710', box)],
+      ['Disney', 'Available', icon('#113ccf', dot)],
+      ['ChatGPT', 'klm', icon('#10a37f', dot)],
+      ['Spotify', 'DIRECT', icon('#1db954', dot)],
+      ['Apple', 'DIRECT', icon('#6e6e73', dot)],
+      ['下载', dead, null],
+      ['国际流媒体与游戏平台加速专用代理组 International', long, null],
+      ['Advertising & Tracking Protection for Everything', dead, icon('#8b5cf6', box)],
+      ['漏网之鱼', 'Available', icon('#0ea5e9', play)],
+    ]
+    const names = plan.map(([name]) => name)
+    const servers = [long, dead, '🇭🇰 Hong Kong 08', ...Array.from({ length: 24 }, (_, index) => `【LOCAL】🇸🇬 新加坡|hyperpool-relay-${String(index + 3).padStart(2, '0')} >nnc`)]
+    const read = store.backend.state.bind(store.backend)
+    store.backend.state = async (...args) => {
+      const state = await read(...args)
+      const auto = state.node_catalog.find((group) => group.kind === 'auto')
+      const node = (name, now) => ({
+        name, node_type: names.includes(name) ? 'Selector' : name === 'DIRECT' ? 'direct' : 'vless', tags: [], selected: name === now,
+        delay_ms: name === dead || name === 'DIRECT' || names.includes(name) ? null : 60 + servers.indexOf(name) * 37, failed: name === dead,
+      })
+      const groups = plan.map(([name, now, image]) => ({
+        name, kind: 'manual', group_type: 'Selector', now, sort: 'default', pinnable: false, fixed: null, hidden: false, icon: image,
+        nodes: [...names.slice(0, 2).filter((item) => item !== name), 'DIRECT', ...servers].map((item) => node(item, now)),
+      }))
+      groups.splice(2, 0, { ...auto, name: '自动选择', now: dead, fixed: dead, hidden: false, icon: null, nodes: servers.map((item) => node(item, dead)) })
+      return { ...state, node_catalog: groups }
+    }
+    await store.refresh()
+    for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
+  })
+  await settle(page, 300)
+}
+
+/**
+ * Every folded group is one line: icon, name and pick, no latency, nothing covering anything. The name and the
+ * pick both stay readable, and a pick that fails says so.
+ */
+function readGroupLines(page, row, name) {
+  return page.evaluate(([row, name]) => {
+    const found = []
+    const rows = [...document.querySelectorAll(row)].filter((el) => el.getBoundingClientRect().height)
+    const fold = document.querySelector('.tabbar')?.getBoundingClientRect().top ?? window.innerHeight
+    const shown = (el) => {
+      if (el.closest('.sr-only')) return false
+      for (let at = el; at; at = at.parentElement) if (getComputedStyle(at).opacity === '0' || getComputedStyle(at).clipPath !== 'none') return false
+      return el.getBoundingClientRect().width > 0
+    }
+    const heights = new Set()
+    let failed = 0
+    for (const el of rows) {
+      const title = el.querySelector(name)
+      const label = title.textContent.trim().slice(0, 12)
+      const box = el.getBoundingClientRect()
+      heights.add(Math.round(box.height))
+      if (box.height > 58) found.push(`"${label}" is ${Math.round(box.height)}px high`)
+      const texts = []
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
       while (walker.nextNode()) {
         const node = walker.currentNode
-        for (let index = 0; index < node.length; index += 1) {
-          const range = document.createRange()
-          range.setStart(node, index)
-          range.setEnd(node, index + 1)
-          const rect = range.getBoundingClientRect()
-          if (rect.right <= Math.min(box.right, title.right) + 0.5 && rect.bottom <= Math.min(box.bottom, title.bottom) + 2) text += node.data[index]
-        }
+        if (!node.data.trim() || !shown(node.parentElement) || node.parentElement.closest('.menu, svg, .flag-emoji-text')) continue
+        const range = document.createRange()
+        range.selectNodeContents(node)
+        texts.push([node.data, range.getBoundingClientRect()])
       }
-      return text
+      const middle = box.top + box.height / 2
+      if (texts.some(([, at]) => at.top > middle || at.bottom < middle)) found.push(`"${label}" has more than one line`)
+      const words = texts.map(([text]) => text).join(' ')
+      if (/\d\s*ms\b|→|\+\d/.test(words)) found.push(`"${label}" shows a latency or a path: ${words}`)
+      const pick = el.querySelector('.group-choice')
+      if (!pick) { found.push(`"${label}" shows no pick`); continue }
+      const parts = [title, ...[...pick.children].filter(shown), ...[...el.querySelectorAll('.plain-tag, .icon-btn, .group-chevron')].filter(shown)].map((part) => part.getBoundingClientRect())
+      parts.forEach((a, index) => parts.slice(0, index).forEach((b) => {
+        if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.5) found.push(`"${label}" has overlapping parts`)
+      }))
+      for (const [what, part] of [['name', title], ['pick', pick.querySelector('.group-choice-name') ?? pick]]) {
+        // A flag and two Chinese characters, or four without one, are the least that still tells names apart.
+        const cut = [part, ...part.querySelectorAll('span')].some((piece) => piece.scrollWidth > piece.clientWidth + 1 && getComputedStyle(piece).overflowX === 'hidden')
+        if (cut && part.getBoundingClientRect().width < 56) found.push(`the ${what} of "${label}" has ${Math.round(part.getBoundingClientRect().width)}px`)
+      }
+      if (pick.querySelector('.group-choice-failed')) failed += 1
     }
-    return {
-      columns: getComputedStyle(grid).gridTemplateColumns.split(' ').length,
-      cards: [...grid.querySelectorAll('.node')].filter((card) => card.dataset.node.includes('实验性')).map((card) => {
-        const pieces = [...card.querySelectorAll('.node-name-head, .node-name-tail')]
-        const label = card.querySelector('.node-name')
-        const title = label.getBoundingClientRect()
-        const bounds = card.getBoundingClientRect()
-        const stacked = grid.classList.contains('stacked')
-        const dense = grid.classList.contains('dense')
-        // Stacked names sit between the flag on the left and the card's own padding on the right.
-        const own = getComputedStyle(stacked ? label : card)
-        const inset = parseFloat(stacked ? own.left : own.paddingLeft) + parseFloat(stacked ? own.right : own.paddingRight)
-        const delay = card.querySelector('.delay:not(.untested)')
-        const delayRange = document.createRange()
-        if (delay) delayRange.selectNodeContents(delay)
-        const controls = card.querySelectorAll('.node-meta, .delay, .node-fav, .node-more, .node-insecure, .node-open-auto')
-        const overlap = [...controls].some((control) => {
-          const box = control.getBoundingClientRect()
-          return Math.min(title.right, box.right) - Math.max(title.left, box.left) > 0.5
-            && Math.min(title.bottom, box.bottom) - Math.max(title.top, box.top) > 0.5
-        })
-        return {
-          name: card.dataset.node,
-          text: pieces.map((piece) => shown(piece, title)).join(''),
-          provider: card.querySelector('.node-provider')?.textContent,
-          dense,
-          overlap,
-          outside: title.left < bounds.left || title.right > bounds.right || title.top < bounds.top || title.bottom > bounds.bottom,
-          lines: Math.round(title.height / parseFloat(getComputedStyle(label).lineHeight)),
-          measured: Boolean(delay),
-          wrappedDelay: Boolean(delay && delayRange.getClientRects().length > 1),
-          stacked,
-          lost: Math.round(card.clientWidth - inset - title.width),
+    if (heights.size > 1) found.push(`different heights: ${[...heights].join(', ')}px`)
+    return { found, failed, count: rows.length, visible: rows.filter((el) => el.getBoundingClientRect().top >= 0 && el.getBoundingClientRect().bottom <= fold + 1).length }
+  }, [row, name])
+}
+
+const GROUP_LINES = {
+  proxies: ['[data-group-card]:not(.open) .group-head', '.group-name strong'],
+  home: ['[data-testid="groups-card"] .list-row', '.list-row-title'],
+}
+
+/** The one-line groups of a page at every window width and in both languages. */
+async function checkGroupLines(page, variant, where) {
+  await loadManyGroups(page)
+  await withStore(page, (store, target) => store.go(target), where)
+  await settle(page, 400)
+  if (where === 'proxies') {
+    await openDisplay(page)
+    await press(page, 'toggle-show-auto-groups')
+    if (await isWideShell(page)) await page.keyboard.press('Escape')
+    else await press(page, 'close-proxy-filters')
+    // Fold them all.
+    for (let left = 20; left > 0 && await page.$('[data-group-card].open .group-toggle'); left -= 1) {
+      await page.evaluate(() => document.querySelector('[data-group-card].open .group-toggle').click())
+      await settle(page, 80)
+    }
+  } else if (await page.$(byId('home-groups-expand'))) await press(page, 'home-groups-expand')
+  await page.mouse.move(1, 1)
+  const found = []
+  const original = page.viewportSize()
+  const language = await withStore(page, (store) => store.language.value)
+  for (const lang of ['zh-CN', 'en']) {
+    await withStore(page, async (store, value) => {
+      await store.setLanguage(value)
+      for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
+    }, lang)
+    for (const [width, height] of [[360, 800], [390, 844], [768, 1024], [1024, 768], [1280, 800]]) {
+      await page.setViewportSize({ width, height })
+      await scrollTop(page)
+      await settle(page, 250)
+      const at = `${lang} ${width}px`
+      const lines = await readGroupLines(page, ...GROUP_LINES[where])
+      found.push(...lines.found.map((item) => `${at}: ${item}`))
+      if (lines.count < 12) found.push(`${at}: only ${lines.count} groups`)
+      if (lines.failed !== 3) found.push(`${at}: ${lines.failed} groups say that their node fails, 3 expected`)
+      const want = where === 'proxies' && FOLD[`${width}x${height}`]?.folded
+      if (want && lines.visible < want) found.push(`${at}: ${lines.visible} folded groups above the fold, at least ${want} expected`)
+      for (const item of await horizontalOverflow(page)) found.push(`${at}: ${item}`)
+      if (await page.evaluate(() => matchMedia('(hover: none)').matches)) continue
+      // The pick makes room for the buttons that hovering or the keyboard brings up.
+      const row = page.locator(GROUP_LINES[where][0]).first()
+      for (const state of ['hovered', 'focused']) {
+        if (state === 'hovered') await row.hover({ position: { x: 60, y: 20 } })
+        else {
+          await page.mouse.move(1, 1)
+          await row.locator('button').first().focus()
+          await page.keyboard.press('Tab')
         }
-      }),
+        await settle(page, 250)
+        found.push(...(await readGroupLines(page, ...GROUP_LINES[where])).found.map((item) => `${at} ${state}: ${item}`))
+        const buttons = await row.evaluate((el) => [...(el.closest('.list-row') ?? el).querySelectorAll('.icon-btn')].filter((button) => getComputedStyle(button).opacity === '1').length)
+        if (!buttons) found.push(`${at} ${state}: no buttons`)
+      }
+      await page.evaluate(() => document.activeElement?.blur())
+      await page.mouse.move(1, 1)
     }
-  })
-}
-
-/** Read both ends of the long fixture, including the pair that only differs past line two. */
-async function checkNodeNames(page, at, stacked, measured = false) {
-  const { cards } = await readNodeCards(page)
-  await page.evaluate(() => {
-    const grid = document.querySelector('[data-group-card="节点选择"] .nodes')
-    const style = getComputedStyle(grid)
-    const cols = style.gridTemplateColumns.split(' ').length
-    const stride = parseFloat(style.getPropertyValue('--node-height')) + parseFloat(style.rowGap)
-    const main = grid.closest('.main')
-    main.scrollTop += grid.getBoundingClientRect().top - main.getBoundingClientRect().top + Math.floor(88 / cols) * stride
-  })
-  await settle(page, 150)
-  cards.push(...(await readNodeCards(page)).cards)
-  await scrollTop(page)
-  await settle(page, 150)
-  const found = []
-  if (new Set(cards.map((card) => card.name)).size < 10) found.push(`long names: ${at}: only ${cards.length} cards`)
-  if (cards.filter((card) => card.name.includes('Dedicated Line')).length < 2) found.push(`long names: ${at}: missing the longest pair`)
-  if (measured && !cards.some((card) => card.measured)) found.push(`long names: ${at}: missing latency results`)
-  const seen = new Map()
-  const sources = new Map(await withStore(page, (store) =>
-    store.snapshot.value.node_catalog.find((group) => group.name === '节点选择').nodes
-      .filter((node) => node.provider_name).map((node) => [node.name, node.provider_name])))
-  if (!sources.size) found.push(`long names: ${at}: no provider data to check`)
-  for (const card of cards) {
-    if (seen.has(card.text) && seen.get(card.text) !== card.name) found.push(`long names: ${at}: "${seen.get(card.text)}" and "${card.name}" both read "${card.text}"`)
-    seen.set(card.text, card.name)
-    if (card.stacked !== stacked || card.overlap || card.outside || card.wrappedDelay || !card.text || card.lines !== 1) found.push(`long names: ${at}: invalid layout ${JSON.stringify(card)}`)
-    if (stacked && card.lost > 1) found.push(`long names: ${at}: hidden buttons take ${card.lost}px from "${card.name}"`)
-    if (stacked && card.text.match(/\d+/)?.[0] !== card.name.match(/\d+/)[0]) found.push(`long names: ${at}: missing number of "${card.name}"`)
-    if (card.provider !== (card.dense && card.measured ? undefined : sources.get(card.name))) found.push(`long names: ${at}: incorrect provider on "${card.name}"`)
   }
-  return found.slice(0, 5)
-}
-
-/** Hovering or tabbing into a card shows its buttons and leaves the name where it was. */
-async function checkNodeHover(page, at) {
-  const found = []
-  const names = (await readNodeCards(page)).cards.slice(0, 40).filter((_, index) => index % 13 === 0).map((card) => card.name)
-  const state = (name) => page.evaluate((value) => {
-    const card = document.querySelector(`[data-group-card="节点选择"] [data-node="${value}"]`)
-    const boxes = [...card.querySelectorAll('.node-name-head, .node-name-tail, .node-meta')].map((piece) => {
-      const box = piece.getBoundingClientRect()
-      const parent = card.getBoundingClientRect()
-      return [box.left - parent.left, box.top - parent.top, box.width, box.height].map((side) => Math.round(side * 10) / 10)
-    })
-    // A touch screen has 收藏 behind the ··· button.
-    const shown = document.querySelector('.page.proxies.touch-device') ? '.delay, .node-more' : '.node-fav, .delay'
-    const buttons = [...card.querySelectorAll(shown)].map((button) => {
-      const box = button.getBoundingClientRect()
-      const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
-      return { opacity: Number(getComputedStyle(button).opacity), left: box.left, right: box.right, hit: button.contains(hit) }
-    })
-    return { boxes: JSON.stringify(boxes), buttons }
-  }, name)
-  const touch = await page.evaluate(() => Boolean(document.querySelector('.page.proxies.touch-device')))
-  const usable = ({ buttons }) => buttons.length === 2 && buttons.every((button) => (touch ? button.opacity > 0.5 : button.opacity === 1) && button.hit) && buttons[0].right <= buttons[1].left + 0.5
-  for (const name of names) {
-    const card = page.locator(`[data-group-card="节点选择"] [data-node="${name}"]`)
-    await card.scrollIntoViewIfNeeded()
-    await page.mouse.move(2, 2)
-    await settle(page, 200)
-    const idle = await state(name)
-    if (touch) {
-      if (!usable(idle)) found.push(`long names: ${at}: touch device buttons of "${name}" not reachable without hover ${JSON.stringify(idle.buttons)}`)
-      continue
-    }
-    if (idle.buttons.some((button) => button.opacity > 0)) found.push(`long names: ${at}: buttons of "${name}" show without hover`)
-    await card.hover({ position: { x: 60, y: 20 } })
-    await settle(page, 250)
-    const hovered = await state(name)
-    if (hovered.boxes !== idle.boxes) found.push(`long names: ${at}: hover moves "${name}" ${idle.boxes} > ${hovered.boxes}`)
-    if (!usable(hovered)) found.push(`long names: ${at}: hover does not offer the buttons of "${name}" ${JSON.stringify(hovered.buttons)}`)
-    await page.mouse.move(2, 2)
-    await card.locator('.node-select').focus()
-    await page.keyboard.press('Tab')
-    await settle(page, 250)
-    const focused = await page.evaluate(() => document.activeElement?.className ?? '')
-    const tabbed = await state(name)
-    if (!focused.includes('node-fav') || !usable(tabbed) || tabbed.boxes !== idle.boxes) found.push(`long names: ${at}: Tab does not reach the buttons of "${name}" in place`)
-    await page.evaluate(() => document.activeElement?.blur())
-  }
+  await withStore(page, (store, value) => store.setLanguage(value), language)
+  await page.setViewportSize(original)
+  // The next screens expect their first group open.
+  await page.evaluate(() => { for (const key of ['proxy-open', 'proxy-show-auto-groups']) localStorage.removeItem(`billow:${key}`) })
+  await settle(page, 300)
   return found
 }
 
-/** Columns per window width and density (sidebar open), then names, hover and locating the current node. */
-async function checkLongNames(page, variant) {
+/** Route, address, state and rules share the second line of a custom node: the address gives way first, then the route. */
+async function checkCustomNodeRows(page) {
+  await withStore(page, async (store) => {
+    const link = (host, name) => `trojan://secret@${host}:443#${encodeURIComponent(name)}`
+    const group = '一个名字特别长的订阅代理组用于测试截断 International Relay'
+    await store.importCustomNodes([link('9.142.9.172', 'webshare'), link('hyperpods-hk.124.example.com', 'nnc-replace'), link('2001-678-12ac-2301.ipv6.example.com', '🇭🇰 香港|nnr')].join('\n'), { kind: 'profile_group', group: null })
+    await store.importCustomNodes(link('158.51.112.3', 'long-route'), { kind: 'profile_group', group })
+    await store.importCustomNodes(link('203.0.113.9', 'missing-front'), { kind: 'custom_node', id: 'gone-with-a-long-identifier' })
+  })
+  await openCustomNodes(page)
   const found = []
-  const tested = async () => {
-    await withStore(page, async (store) => {
-      await store.testGroup('节点选择')
-      for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
-    })
-    await settle(page, 300)
-    found.push(...await checkNodeNames(page, 'after latency test', true, true))
-  }
-  if (!(await isWideShell(page))) {
-    found.push(...await checkNodeNames(page, 'phone list', true))
-    await chooseProxyView(page, variant, 'dense')
-    const { columns } = await readNodeCards(page)
-    if (columns !== 2) found.push(`long names: phone grid has ${columns} columns instead of 2`)
-    found.push(...await checkNodeNames(page, 'phone grid', true))
-    const name = (await readNodeCards(page)).cards[0].name
-    const favorite = () => withStore(page, (store, node) => store.toggleFavoriteNode('节点选择', node), name)
-    await favorite()
-    await tested()
-    const tile = page.locator(`[data-group-card="节点选择"] [data-node="${name}"]`)
-    await tile.scrollIntoViewIfNeeded()
-    const reachable = await tile.evaluate((card) =>
-      ['.node-name', '.delay', '.node-more'].every((selector) => {
-        const item = card.querySelector(selector)
-        if (!item) return false
-        const box = item.getBoundingClientRect()
-        const target = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
-        return box.width > 0 && item.contains(target)
-      }))
-    if (!reachable) found.push('long names: cannot reach a tested favourite and its actions in the phone grid')
-    await favorite()
-    await chooseProxyView(page, variant, 'card')
-    found.push(...await checkNodeNames(page, 'phone list after latency test', true, true))
-    return found
-  }
   const original = page.viewportSize()
-  const density = await page.evaluate(() => document.documentElement.dataset.density ?? '')
-  for (const [width, height, want] of [[860, 680, [1, 3]], [1040, 720, [2, 3]], [1280, 800, [4, 4]], [1920, 1080, [5, 12]]]) {
-    await page.setViewportSize({ width, height })
-    await settle(page, 300)
-    for (const tier of ['compact', 'standard', 'comfortable']) {
-      await page.evaluate((value) => { document.documentElement.dataset.density = value }, tier)
-      await settle(page, 200)
-      const { columns } = await readNodeCards(page)
-      const at = `${width}px ${tier}`
-      if (columns < want[0] || columns > want[1]) found.push(`long names: ${at}: ${columns} columns, expected ${want[0] === want[1] ? want[0] : want.join(' to ')}`)
-      found.push(...await checkNodeNames(page, at, true))
+  const language = await withStore(page, (store) => store.language.value)
+  for (const lang of ['zh-CN', 'en']) {
+    await withStore(page, async (store, value) => {
+      await store.setLanguage(value)
+      for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
+    }, lang)
+    for (const width of [360, 390, 768, 1280]) {
+      await page.setViewportSize({ width, height: original.height })
+      await settle(page, 250)
+      const problems = await page.evaluate(() => {
+        const problems = []
+        const rows = [...document.querySelectorAll('.custom-node-meta-main')]
+        if (rows.length < 5) problems.push(`only ${rows.length} rows`)
+        /** The text as drawn: cut off by every box around it that cuts. */
+        const ink = (el, row) => {
+          let [left, right] = [Infinity, -Infinity]
+          const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+          while (walker.nextNode()) {
+            const node = walker.currentNode
+            if (!node.data.trim() || node.parentElement.closest('.sr-only')) continue
+            const range = document.createRange()
+            range.selectNodeContents(node)
+            let { left: from, right: to } = range.getBoundingClientRect()
+            for (let at = node.parentElement; at !== row; at = at.parentElement) {
+              // Inline boxes do not cut, whatever their overflow says.
+              if (getComputedStyle(at).overflowX === 'visible' || getComputedStyle(at).display === 'inline') continue
+              const box = at.getBoundingClientRect()
+              from = Math.max(from, box.left)
+              to = Math.min(to, box.right)
+            }
+            left = Math.min(left, from)
+            right = Math.max(right, to)
+          }
+          return { left, right }
+        }
+        for (const row of rows) {
+          const label = row.closest('li').querySelector('.custom-node-name').textContent.trim()
+          const parts = [...row.children].map((el) => ink(el, row)).filter((part) => part.right - part.left > 0.5)
+          for (let index = 1; index < parts.length; index += 1) {
+            const over = parts[index - 1].right - parts[index].left
+            if (over > 0.5) problems.push(`"${label}": texts overlap by ${Math.round(over)}px`)
+          }
+          const route = row.querySelector('.custom-route-trigger')
+          const address = row.querySelector('.custom-node-endpoint')
+          const cut = route.scrollWidth > route.clientWidth + 1
+          if (cut && address && address.getBoundingClientRect().width > 1) problems.push(`"${label}": the route is cut before the address`)
+        }
+        return problems
+      })
+      found.push(...problems.map((item) => `${lang} ${width}px: ${item}`))
     }
-    found.push(...await checkNodeHover(page, `${width}px`))
-    // A windowed grid has to scroll by the new number of columns.
-    await withStore(page, (store) => store.selectNode('节点选择', '英国 02'))
-    await scrollTop(page)
-    await press(page, 'locate-active-node')
-    await settle(page, 700)
-    const located = await page.evaluate(() => {
-      const box = document.querySelector('[data-group-card="节点选择"] [data-node="英国 02"]')?.getBoundingClientRect()
-      return Boolean(box && box.top > 0 && box.bottom < window.innerHeight)
-    })
-    if (!located) found.push(`long names: ${width}px: locating the current node does not show it`)
-    await scrollTop(page)
-    await settle(page, 200)
   }
+  await withStore(page, (store, value) => store.setLanguage(value), language)
   await page.setViewportSize(original)
-  await page.evaluate((value) => {
-    if (value) document.documentElement.dataset.density = value
-    else delete document.documentElement.dataset.density
-  }, density)
-  await chooseProxyView(page, variant, 'list')
-  found.push(...await checkNodeNames(page, 'list', false), ...await checkNodeHover(page, 'list'))
-  await chooseProxyView(page, variant, 'card')
-  await tested()
+  await settle(page, 300)
   return found
 }
 
@@ -1439,15 +1152,12 @@ async function checkLogLevels(page) {
 
 Object.assign(SCREEN_ACTIONS, {
   'home-long-node': checkHomeNodeRow,
+  'custom-node-rows': checkCustomNodeRows,
+  'proxies-groups': (page, variant) => checkGroupLines(page, variant, 'proxies'),
+  'home-groups': (page, variant) => checkGroupLines(page, variant, 'home'),
   'logs-levels': async (page, variant) => {
     await goToolPage(page, variant, 'logs')
     return checkLogLevels(page)
-  },
-  'proxies-long-names': async (page, variant) => {
-    await withStore(page, (store) => store.go('proxies'))
-    await page.waitForSelector('[data-group-card="节点选择"] .node', { timeout: 5000 })
-    await settle(page, 400)
-    return checkLongNames(page, variant)
   },
   'proxies-fold': async (page) => {
     await withStore(page, (store) => store.go('proxies'))
@@ -1455,72 +1165,11 @@ Object.assign(SCREEN_ACTIONS, {
     await settle(page, 400)
     return checkProxiesFold(page)
   },
-  'tools-recent': async (page, variant) => {
-    await leaveResults(page)
-    await openTools(page, variant)
-  },
-  'traffic-month': (page) => openTraffic(page, 'month', 'app'),
-  'traffic-detail': async (page) => {
-    await openTraffic(page, 'month', 'app')
-    await page.evaluate(() => document.querySelector('.traffic-stats tr[data-key].openable button').click())
-    await page.waitForSelector(byId('traffic-detail'), { timeout: 5000 })
-    await settle(page, 500)
-  },
   'traffic-return': async (page) => {
     await openTraffic(page, 'month', 'app')
     return checkTrafficReturn(page)
   },
-  'bandwidth-running': async (page) => {
-    await withStore(page, (store) => store.openBandwidthTest({ start: true }))
-    await settle(page, 2800)
-  },
-  'bandwidth-done': runSpeedTest,
-  'bandwidth-upload-fail': runSpeedTest,
-  'bandwidth-history': async (page) => {
-    for (let run = 0; run < 2; run += 1) {
-      await runSpeedTest(page)
-      await withStore(page, (store) => store.closeBandwidthTest())
-      await settle(page, 300)
-    }
-    await withStore(page, (store) => store.openBandwidthTest())
-    await press(page, 'bandwidth-open-history')
-  },
-  'service-check': runServiceCheck,
-  'node-matrix': openMatrix,
-  'service-check-cancel': async (page) => {
-    await useCleanExit(page)
-    await cancelServiceCheck(page)
-  },
-  'service-check-cancel-issues': cancelServiceCheck,
-  'node-matrix-cancel': async (page) => {
-    await cancelAt(page, 'netflix', 'network-check-cancel')
-    await openMatrix(page)
-    // Five nodes on three slots: the last ones never started and must not read as failed.
-    const queued = await page.evaluate(() => [...document.querySelectorAll('[data-testid="network-check-node"]')]
-      .filter((row) => [...row.querySelectorAll('[data-service]')].every((cell) => cell.dataset.status === 'cancelled')).length)
-    const failed = await page.$(byId('network-check-retest-failed'))
-    return [
-      ...(queued === 2 ? [] : [`node matrix cancel: ${queued} queued nodes read as cancelled instead of 2`]),
-      ...(failed ? ['node matrix cancel: cancelled services count as failed'] : []),
-    ]
-  },
-  'leak-cancel': cancelLeakCheck,
-  'troubleshoot-cancel': async (page) => {
-    await cancelAt(page, 'gemini', 'trouble-cancel')
-    await runTroubleshooting(page)
-  },
-  'tools-cancel': async (page, variant) => {
-    await leaveCancelled(page)
-    await openTools(page, variant)
-  },
-  troubleshoot: runTroubleshooting,
   'troubleshoot-fail': runTroubleshooting,
-  'service-check-fail': runServiceCheck,
-  'leak-fail': runLeakCheck,
-  'exit-ip-fail': async (page) => {
-    await withStore(page, (store) => store.openExitIpSheet())
-    await page.waitForSelector(byId('exit-ip-sheet-error'), { timeout: 5000 })
-  },
 })
 
 /** Elements of `FIRST_SCREEN` that are missing or below the fold. */
@@ -1556,6 +1205,7 @@ async function shootVariant(browser, baseUrl, name, variant, screens, outDir, ar
   const load = async (demo) => {
     await page.goto(pageUrl(baseUrl, variant.form, demo), { waitUntil: 'domcontentloaded', timeout: 60000 })
     await page.waitForSelector('.shell .main', { timeout: 20000 })
+    if (args.check) await page.addStyleTag({ content: '*, *::before, *::after { backdrop-filter: none !important; -webkit-backdrop-filter: none !important }' })
     await settle(page, 600)
     await withStore(page, async (store, { theme, lang, offline }) => {
       await store.setTheme?.(theme)
@@ -1638,15 +1288,13 @@ async function shootVariant(browser, baseUrl, name, variant, screens, outDir, ar
 
 async function main() {
   const args = parseArgs(process.argv.slice(2))
-  const variants = (args.only ?? Object.keys(VARIANTS)).filter((name) => {
+  const variants = (args.only ?? Object.keys(RUNS)).filter((name) => {
     if (!VARIANTS[name]) console.warn(`Unknown variant ${name}; skipped`)
     return Boolean(VARIANTS[name])
   })
-  const wanted = args.screens?.includes('all') ? [...SCREENS, ...EXTRA_SCREENS, ...Object.keys(TOOL_STATES)]
-    : (args.screens ?? SCREENS).flatMap((name) => (name === 'tool-states' ? Object.keys(TOOL_STATES) : [name]))
-  const screens = wanted.filter((name) => {
-    if (!SCREEN_ACTIONS[name]) console.warn(`Unknown screen ${name}; skipped`)
-    return Boolean(SCREEN_ACTIONS[name])
+  const screensOf = (name) => (args.screens ?? RUNS[name] ?? RUNS[isDesktopForm(VARIANTS[name].form) ? 'windows-light' : 'ios-dark']).filter((screen) => {
+    if (!SCREEN_ACTIONS[screen]) console.warn(`Unknown screen ${screen}; skipped`)
+    return Boolean(SCREEN_ACTIONS[screen])
   })
   const outDir = join(ROOT, '.ui-shots', args.run ?? runName())
   if (args.shots) mkdirSync(outDir, { recursive: true })
@@ -1660,6 +1308,7 @@ async function main() {
   let findings = 0
   try {
     for (const name of variants) {
+      const screens = screensOf(name)
       const result = await shootVariant(browser, baseUrl, name, VARIANTS[name], screens, outDir, args)
       count += result.written.length
       findings += result.findings

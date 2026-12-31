@@ -1,12 +1,11 @@
 <script setup lang="ts">import { t, tr } from '../lib/i18n'
 
 import { computed, defineAsyncComponent, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import ChainPath from '../components/ChainPath.vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
+import GroupChoice from '../components/GroupChoice.vue'
 import GroupMark from '../components/GroupMark.vue'
 import HighlightText from '../components/HighlightText.vue'
-import LatencySpread from '../components/LatencySpread.vue'
 import NodeNameParts from '../components/NodeNameParts.vue'
 import { nodeNameLayout, splitNodeName, type NameParts } from '../lib/ui/nodeName'
 import PageHeader from '../components/PageHeader.vue'
@@ -17,7 +16,7 @@ import Modal from '../components/Modal.vue'
 import Segmented from '../components/Segmented.vue'
 import SelectField from '../components/SelectField.vue'
 import Toggle from '../components/Toggle.vue'
-import { autoTypeLabel, canPickNode, compareText, delayText, delayTone, effectiveGroupDelay, formatRelative, groupStrategy, groupTypeLabel, isInfoNode, isSmartGroup, listedGroups, parseSubscriptionInfo, protocolLabel, protocolSearchTerms, rowProtocol, type SubscriptionInfo } from '../lib/format'
+import { canPickNode, compareText, delayText, delayTone, formatRelative, groupStrategy, groupTypeLabel, isInfoNode, isSmartGroup, listedGroups, parseSubscriptionInfo, protocolLabel, protocolSearchTerms, rowProtocol, type SubscriptionInfo } from '../lib/format'
 import {
   buildFrozenNodeOrder,
   collectNodeRegions,
@@ -29,8 +28,8 @@ import {
   type ProxyNodeSort,
 } from '../lib/proxyFilters'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
-import type { LatencySpread as LatencySpreadCounts } from '../lib/ui/visuals'
 import { registerLayer } from '../lib/ui/focus'
+import { choiceInfo, choiceTitle, groupChoice } from '../lib/ui/groupChoice'
 import { useLongPress } from '../lib/ui/longPress'
 import { insecureReasonLabel } from '../lib/i18n/diagnostics'
 import { useStore } from '../lib/store'
@@ -236,12 +235,6 @@ const catalogByName = computed(() => store.nodeIndex.value.byName)
 function autoOf(node: NodeItem): NodeGroup | null {
   const group = catalogByName.value.get(node.name)
   return group && group.kind === 'auto' ? group : null
-}
-
-/** Where a group currently leads, ending at the server that carries the traffic. */
-function groupHops(group: NodeGroup): string[] {
-  const chain = store.nodeIndex.value.resolve(group.name)
-  return chain.length ? chain : group.now ? [group.now] : []
 }
 
 /** The server an auto entry currently resolves to, following nested groups (R14). */
@@ -882,26 +875,19 @@ function nodeTone(node: NodeItem): string {
   return delayTone(state.delay, state.failed)
 }
 
-function groupNowDelay(group: NodeGroup): string {
-  const state = effectiveGroupDelay(group, store.nodeIndex.value, store.testResults.value)
-  if (!state.target) return ''
-  return delayText(state.delay, state.failed)
-}
-
-function groupNowDelayKind(group: NodeGroup): DelayKind | null {
-  const state = effectiveGroupDelay(group, store.nodeIndex.value, store.testResults.value)
-  if (!state.target || state.failed || state.delay == null) return null
-  const live = store.testResults.value[state.target]
-  if (live) return live.delay_kind ?? null
-  const item = group.nodes.find((node) => node.name === state.target) ?? store.nodeIndex.value.measured.get(state.target)
-  return item?.delay_kind ?? null
-}
-
-function groupNowTone(group: NodeGroup): string {
-  const state = effectiveGroupDelay(group, store.nodeIndex.value, store.testResults.value)
-  if (!state.target) return 'none'
-  return delayTone(state.delay, state.failed)
-}
+/** What each header shows. The key redraws a header whose own group did not change, only one it leads through. */
+const groupChoices = computed(() => {
+  const source = {
+    index: store.nodeIndex.value,
+    results: store.testResults.value,
+    times: store.testTimes.value,
+    connected: snap.value.connected,
+  }
+  return new Map(groups.value.map((group) => {
+    const choice = groupChoice(group, source)
+    return [group.name, { choice, key: `${choiceTitle(group, choice)}\0${choice.failed}` }]
+  }))
+})
 
 function countDistinct(predicate: (node: NodeItem) => boolean): number {
   let count = 0
@@ -1136,7 +1122,7 @@ const groupStats = computed(() => {
     let failed = 0
     let ok = 0
     let best: { node: NodeItem; delay: number } | null = null
-    const spread: LatencySpreadCounts = { good: 0, fair: 0, poor: 0, failed: 0, untested: 0 }
+    const speeds = { good: 0, fair: 0, poor: 0 }
     for (const node of group.nodes) {
       // Phone rows with long names or a provider keep the controls below the title.
       if (node.name.length > 16 || node.provider_name) longNames = true
@@ -1146,18 +1132,13 @@ const groupStats = computed(() => {
       const live = results[node.name]
       if (live ? live.failed : node.failed) {
         failed++
-        spread.failed++
         continue
       }
       const delay = live ? live.delay : node.delay_ms
-      if (delay == null) {
-        spread.untested++
-        continue
-      }
+      if (delay == null) continue
       ok++
       const tone = delayTone(delay, false)
-      if (tone === 'good' || tone === 'fair') spread[tone]++
-      else spread.poor++
+      speeds[tone === 'good' || tone === 'fair' ? tone : 'poor']++
       if (group.kind === 'manual' && delay > 0 && (!best || delay < best.delay)) best = { node, delay }
     }
     // Retry operates on the original group even when filters hide failures.
@@ -1170,7 +1151,7 @@ const groupStats = computed(() => {
       }
     }
     return [group.name, {
-      latest: latest || null, retry, longNames, spread,
+      latest: latest || null, retry, longNames, speeds,
       health: ok + failed > 0 ? { ok, tested: ok + failed } : null,
       best: best?.node.selected ? null : best,
     }]
@@ -1305,17 +1286,28 @@ function probeMenuItem(): MenuItem {
   }
 }
 
-/** Group type, size, health and last test: facts that do not need a place in the header. */
+/** The server in use, group type, size, health and last test: facts that do not need a place in the header. */
 function groupMenuInfo(group: NodeGroup): MenuInfo[] {
+  const { speeds } = groupStats.value.get(group.name)!
   const health = groupHealthStats(group)
   const testedAt = groupTestedAt(group)
   const text = [
-    autoTypeLabel(group),
+    groupTypeLabel(group),
+    group.fixed ? tr('已固定') : '',
     tr('{0} 个节点', { 0: group.nodes.length }),
     health ? tr('可用 {0}/{1}', { 0: health.ok, 1: health.tested }) : '',
     testedAt ? `${tr('测速')} ${formatRelative(testedAt)}` : '',
   ].filter(Boolean).join(' · ')
-  return text ? [{ id: 'status', text }] : []
+  const spread = [
+    speeds.good ? tr('300 ms 内 {0} 个', { 0: speeds.good }) : '',
+    speeds.fair ? tr('300–800 ms {0} 个', { 0: speeds.fair }) : '',
+    speeds.poor ? tr('800 ms 以上 {0} 个', { 0: speeds.poor }) : '',
+  ].filter(Boolean).join(' · ')
+  return [
+    ...choiceInfo(group, groupChoices.value.get(group.name)!.choice),
+    { id: 'status', text },
+    ...(spread ? [{ id: 'spread', text: spread }] : []),
+  ]
 }
 
 function groupMenuItems(group: NodeGroup): MenuItem[] {
@@ -1609,8 +1601,8 @@ function isOpen(name: string) {
 
 /** Gap between the sticky toolbar and a located group header or node. */
 const TOOLBAR_GAP = 12
-const DEFAULT_GROUP_HEAD_H = 50
-const DEFAULT_COMPACT_GROUP_HEAD_H = 56
+const DEFAULT_GROUP_HEAD_H = 46
+const DEFAULT_COMPACT_GROUP_HEAD_H = 52
 
 function stickyToolbarOffset(): number {
   const toolbar = toolbarEl.value
@@ -2556,7 +2548,7 @@ onBeforeUnmount(() => {
     <section
       v-for="(group, index) in groups"
       :key="group.name"
-      v-memo="[group, autoNowKey, isOpen(group.name), view, compact, touchInteractions, hideFailed, showAutoGroups, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, kernelRunning, offlineProbe, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupStats.get(group.name), busyKeys, store.isHomeGroupPinned(group.name), batchSelectMode, batchSelected.size, openGroupMenuName === group.name, snap.settings?.group_test_urls?.[group.name]]"
+      v-memo="[group, groupChoices.get(group.name)!.key, autoNowKey, isOpen(group.name), view, compact, touchInteractions, hideFailed, showAutoGroups, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, kernelRunning, offlineProbe, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupStats.get(group.name), busyKeys, store.isHomeGroupPinned(group.name), batchSelectMode, batchSelected.size, openGroupMenuName === group.name, snap.settings?.group_test_urls?.[group.name]]"
       class="card group"
       :class="{
         open: isOpen(group.name),
@@ -2574,42 +2566,26 @@ onBeforeUnmount(() => {
           :data-testid="`group-toggle-${group.name}`"
           @click="toggle(group.name)"
         >
-          <GroupMark :name="group.name" :type="group.group_type" :icon="group.icon" :size="compact ? 30 : 32" />
+          <GroupMark :name="group.name" :type="group.group_type" :icon="group.icon" :size="28" />
+          <!-- One line in every state: the name and what is picked in the group. The rest is in ··· and the tooltip. -->
           <span class="group-title">
             <span class="group-name">
               <strong :title="group.name"><NodeNameParts :parts="groupLabels.get(group.name)!" /></strong>
-              <span v-if="autoTypeLabel(group)" class="group-kind" data-testid="group-kind">{{ autoTypeLabel(group) }}</span>
               <span v-if="!compact" class="group-count" aria-hidden="true">{{ tr('{0} 个节点', { 0: group.nodes.length }) }}</span>
-              <span
-                v-if="group.fixed"
-                class="plain-tag fixed-tag"
-                :title="tr('已固定使用 {0}，恢复自动后由组策略选择', { 0: group.fixed })"
-                :data-testid="`group-fixed-${group.name}`"
-              >{{ tr('已固定') }}</span>
-              <span
-                v-if="isOpen(group.name) && groupHealthText(group)"
-                class="group-health sr-only"
-              >{{ groupHealthText(group) }}</span>
             </span>
-            <span class="group-now small">
-              <span v-if="isSmartGroup(group) && group.now" class="muted">{{ tr('最近常用') }}</span>
-              <ChainPath v-if="group.now" class="group-now-name" :hops="groupHops(group)" :groups="groupNamesSet" fold />
-              <span v-else-if="group.kind === 'auto'" class="group-now-name">{{ isSmartGroup(group) && kernelRunning ? tr('尚无使用记录') : tr('连接后显示') }}</span>
-              <span
-                v-if="groupNowDelay(group)"
-                class="group-delay mono"
-                :class="groupNowTone(group)"
-                :title="groupNowDelayKind(group) === 'tcping' ? tr('TCPing 握手延迟：{0}', { 0: groupNowDelay(group) }) : undefined"
-              >
-                <span v-if="groupNowDelayKind(group) === 'tcping'" class="delay-kind">TCP</span>
-                {{ groupNowDelay(group) }}
-              </span>
-              <span v-if="store.activeTest.value?.group === group.name" class="group-test-progress small" data-testid="group-test-progress" aria-live="polite">{{ tr('已测') }} {{ store.testProgress.value.tested }}/{{ store.testProgress.value.total }}</span>
-              <span v-else-if="groupTestedAt(group)" class="group-tested sr-only">{{ tr('测速') }} {{ formatRelative(groupTestedAt(group)!) }}</span>
-            </span>
+            <span
+              v-if="group.fixed"
+              class="plain-tag fixed-tag"
+              :title="tr('已固定使用 {0}，恢复自动后由组策略选择', { 0: group.fixed })"
+              :data-testid="`group-fixed-${group.name}`"
+            >{{ tr('已固定') }}</span>
+            <span v-if="store.activeTest.value?.group === group.name" class="group-test-progress" data-testid="group-test-progress" aria-live="polite">{{ tr('已测') }} {{ store.testProgress.value.tested }}/{{ store.testProgress.value.total }}</span>
+            <GroupChoice v-else-if="group.now" :group="group" :choice="groupChoices.get(group.name)!.choice" :compact="compact" data-testid="group-now" />
+            <span v-else-if="group.kind === 'auto'" class="group-choice group-choice-name">{{ isSmartGroup(group) && kernelRunning ? tr('尚无使用记录') : tr('连接后显示') }}</span>
+            <span v-if="isOpen(group.name) && groupHealthText(group)" class="group-health sr-only">{{ groupHealthText(group) }}</span>
+            <span v-if="groupTestedAt(group)" class="group-tested sr-only">{{ tr('测速') }} {{ formatRelative(groupTestedAt(group)!) }}</span>
           </span>
         </button>
-        <LatencySpread v-if="!compact && groupStats.get(group.name)?.health" class="group-spread" :spread="groupStats.get(group.name)!.spread" />
         <!-- With a mouse these wait for hover or focus; phones keep only ···, whose menu starts with the test. -->
         <div class="group-head-controls">
           <button
@@ -3207,9 +3183,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   margin: 0 calc(var(--page-pad-x) * -1);
   padding: 6px var(--page-pad-x) 8px;
-  background: var(--glass);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--bg);
 }
 .shell.chrome-macos:not(.compact) .page.proxies .proxies-toolbar {
   padding-top: 10px;
@@ -3218,7 +3192,7 @@ onBeforeUnmount(() => {
   top: var(--safe-top);
   gap: 4px;
   padding-block: 4px 6px;
-  background: var(--glass);
+  background: var(--bg);
 }
 .page.proxies .proxies-toolbar .search {
   display: flex;
@@ -3309,8 +3283,6 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border-input);
   border-radius: 14px;
   background: var(--overlay-surface);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
   box-shadow: var(--shadow-lg);
 }
 .proxy-filter-drawer .display-row {
@@ -3667,8 +3639,9 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 9px 14px 9px 12px;
+  gap: 8px;
+  min-height: 46px;
+  padding: 0 10px 0 12px;
   border-radius: inherit;
   background: var(--surface);
   transition: background var(--dur-fast) var(--ease);
@@ -3695,11 +3668,11 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 }
 .page.proxies .group.open .node,
 .page.proxies .group.open .node-select {
-  scroll-margin-top: calc(var(--toolbar-h) + 56px);
+  scroll-margin-top: calc(var(--toolbar-h) + 54px);
 }
 .compact .page.proxies .group.open .node,
 .compact .page.proxies .group.open .node-select {
-  scroll-margin-top: calc(var(--safe-top) + var(--toolbar-h) + 64px);
+  scroll-margin-top: calc(var(--safe-top) + var(--toolbar-h) + 60px);
 }
 .page.proxies .group-head-controls {
   display: inline-flex;
@@ -3724,7 +3697,7 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   gap: 11px;
   min-width: 0;
   min-height: 44px;
-  padding: 2px 4px;
+  padding: 0 4px;
   border: 0;
   border-radius: var(--radius-control);
   background: transparent;
@@ -3739,66 +3712,22 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   outline: 1.5px solid color-mix(in srgb, var(--accent-ring) 70%, transparent);
   outline-offset: -1px;
 }
+/* The name keeps its room; the pick at the end of the line gives way first (.group-choice in components.css). */
 .page.proxies .group-title {
   display: flex;
   flex: 1;
-  flex-direction: column;
-  gap: 3px;
+  align-items: center;
+  gap: 12px;
   min-width: 0;
 }
 .page.proxies .group-name {
   display: flex;
+  flex: 0 1 auto;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
-}
-.page.proxies .group-kind {
-  flex: none;
-  padding: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--text-3);
-  font-size: var(--type-caption);
-  font-weight: 480;
-}
-.page.proxies .group-count {
-  flex: none;
-  padding: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--text-3);
-  font-size: max(var(--font-min), 11.5px);
-  font-weight: 480;
-  font-variant-numeric: tabular-nums;
-}
-.page.proxies .group-spread {
-  flex: 0 0 68px;
-  min-width: 40px;
-  height: 3px;
-  opacity: 0.72;
-}
-@container main (min-width: 680px) {
-  .shell:not(.compact) .page.proxies .group-head {
-    padding: 6px 14px 6px 12px;
-  }
-  .shell:not(.compact) .page.proxies .group-toggle {
-    min-height: 40px;
-  }
-  .shell:not(.compact) .page.proxies .group-title {
-    flex-direction: row;
-    align-items: center;
-    gap: 14px;
-  }
-  .shell:not(.compact) .page.proxies .group-name {
-    flex: 0 0 auto;
-    min-width: 156px;
-    max-width: 240px;
-  }
-  .shell:not(.compact) .page.proxies .group-now {
-    flex: 1 1 0;
-    gap: 8px;
-  }
+  margin-right: auto;
 }
 .page.proxies .group-name strong {
   display: flex;
@@ -3812,40 +3741,26 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* The row is the inline-size container: the path folds by its width and the latency sits right beside it. */
-.page.proxies .group-now {
-  display: flex;
-  container-type: inline-size;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--text-2);
-  font-size: var(--type-footnote);
-  white-space: nowrap;
-}
-.page.proxies .group-now > .muted {
+.page.proxies .group-count {
+  display: none;
   flex: none;
   color: var(--text-3);
+  font-size: max(var(--font-min), 11.5px);
+  font-variant-numeric: tabular-nums;
 }
-.page.proxies .group-now-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.page.proxies .group-test-progress {
+  flex: none;
+  color: var(--text-3);
+  font-size: var(--type-secondary);
+  font-variant-numeric: tabular-nums;
 }
-.page.proxies .group-now .chain-box {
-  display: inline-flex;
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 100%;
-  container-type: normal;
-}
-.page.proxies .group-now .chain-exit {
-  color: var(--text-2);
-  font-weight: 500;
+/* Narrower panels leave the size to the menu. */
+@container main (min-width: 680px) {
+  .page.proxies .group-count {
+    display: inline;
+  }
 }
 /* Latency is coloured text; a node's figure is also the button that measures it again. */
-.page.proxies .group-delay,
 .page.proxies .node .delay {
   position: relative;
   display: inline-flex;
@@ -3867,13 +3782,13 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   padding: 0 7px;
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
-.page.proxies :is(.group-delay, .node .delay).good {
+.page.proxies .node .delay.good {
   color: var(--good-ink);
 }
-.page.proxies :is(.group-delay, .node .delay).fair {
+.page.proxies .node .delay.fair {
   color: var(--fair-ink);
 }
-.page.proxies :is(.group-delay, .node .delay):is(.poor, .fail) {
+.page.proxies .node .delay:is(.poor, .fail) {
   color: var(--poor-ink);
 }
 .page.proxies .node .delay.untested {
@@ -3907,13 +3822,16 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   .page.proxies .node:is(:hover, :focus-within) .delay.untested:not(.busy):disabled {
     opacity: 0.4;
   }
-  /* The same for a group: its size, test and ··· stay while it is being tested or its menu is open. */
-  .shell:not(.compact) .page.proxies:not(.touch-device) .group:not(:hover, .testing) .group-head:not(.menu-open):not(:has(:focus-visible)) :is(.group-count, .group-spread, .group-test, .group-more) {
+  /* The same for a group, except that its row closes up: size, test and ··· stay while it is being tested or its menu is open. */
+  .shell:not(.compact) .page.proxies:not(.touch-device) .group:not(:hover, .testing) .group-head:not(.menu-open):not(:has(:focus-visible)) :is(.group-count, .group-test, .group-more) {
     opacity: 0;
   }
+  /* Until then the pick ends at the arrow; it makes room for them, as on Home. */
+  .shell:not(.compact) .page.proxies:not(.touch-device) .group:not(:hover, .testing) .group-head:not(.menu-open):not(:has(:focus-visible)) .group-head-controls {
+    margin-left: calc((var(--icon-btn) + 2px) * -2);
+  }
 }
-.page.proxies .group-count,
-.page.proxies .group-spread {
+.page.proxies .group-count {
   transition: opacity var(--dur-fast) var(--ease);
 }
 
@@ -3976,67 +3894,44 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
   opacity: 0.5;
   cursor: default;
 }
-/* Phone cards: a 2-row header with the 44px controls docked top-right, so the current node spans the full width (R1, R3, R7). */
+/* Phone cards: the same line, with ··· and the arrow as 44px targets. */
 .compact .page.proxies .group:not(.open) {
   overflow: clip;
 }
 .compact .page.proxies .group-head {
-  position: relative;
-  display: flex;
-  align-items: flex-start;
   gap: 0;
-  padding: 8px 12px 9px 14px;
-  background: var(--surface);
-}
-.compact .page.proxies .group.open .group-head {
-  top: calc(var(--safe-top) + var(--toolbar-h));
-  padding: 8px 12px 9px 14px;
+  min-height: 52px;
+  padding: 0 4px 0 12px;
 }
 .compact .page.proxies .group.open .nodes {
   border-radius: 0 0 var(--radius-card) var(--radius-card);
   overflow: clip;
 }
 .compact .page.proxies .group-toggle {
-  flex: 1 1 0;
-  width: auto;
-  min-width: 0;
+  align-self: stretch;
   gap: 10px;
-  min-height: 52px;
-  margin-left: 0;
-  padding: 4px 0;
-  align-items: flex-start;
-}
-.compact .page.proxies .group-toggle > .group-mark {
-  margin-top: 6px;
+  padding: 0;
 }
 .compact .page.proxies .group-title {
-  gap: 4px;
-}
-.compact .page.proxies .group-name {
-  min-height: 28px;
-  padding-right: 80px;
-}
-.compact .page.proxies .group-now {
-  min-height: 22px;
-  gap: 6px;
-  padding-right: 4px;
+  gap: 10px;
 }
 .compact .page.proxies .group-head-controls {
-  position: absolute;
-  top: 2px;
-  right: 2px;
-  z-index: 2;
-  display: inline-flex;
-  align-items: center;
   gap: 0;
-  flex: none;
+}
+/* Beside 超时 a phone has no room for 已固定 and a long name; ··· says it too. */
+.compact .page.proxies .fixed-tag:has(+ .group-choice.failed:not(.short)) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
 .compact .page.proxies :is(.group-more, .group-chevron) {
   width: var(--touch-min);
   height: var(--touch-min);
 }
 .compact .page.proxies .group-chevron {
-  width: 34px;
+  width: 28px;
 }
 
 /* ───────────── Nodes (row heights and gaps come from src/lib/ui/density.ts) ───────────── */
@@ -4049,23 +3944,23 @@ html.compact[data-keyboard]:has(.batch-bandwidth-bar) .toasts {
 .compact .page.proxies .nodes.dense {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
-/* Desktop columns follow the panel, not the window: the default 1280px window has 4. */
+/* Desktop columns follow the panel, not the window: the default 1280px window has 3. */
 .shell:not(.compact) .page.proxies .nodes:not(.list) {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
-@container main (min-width: 740px) {
+@container main (min-width: 780px) {
   .shell:not(.compact) .page.proxies .nodes:not(.list) {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
-@container main (min-width: 960px) {
+@container main (min-width: 1080px) {
   .shell:not(.compact) .page.proxies .nodes:not(.list) {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
-@container main (min-width: 1300px) {
+@container main (min-width: 1400px) {
   .shell:not(.compact) .page.proxies .nodes:not(.list) {
-    grid-template-columns: repeat(auto-fill, minmax(232px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
   }
 }
 .page.proxies .nodes.list {

@@ -196,6 +196,38 @@
   pointer-events: none;
 }
 
+/* ───────────── GroupChoice.vue ───────────── */
+/* At the end of a flex line, after the group name: a long pick is cut first, but never to nothing. */
+.group-choice {
+  display: flex;
+  flex: 0 9999 auto;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: min(40%, 9em);
+  color: var(--text-3);
+  font-size: var(--type-secondary);
+  font-weight: 400;
+  white-space: nowrap;
+}
+.group-choice.failed {
+  min-width: min(60%, 13em);
+}
+.group-choice.short {
+  flex: none;
+  min-width: 0;
+}
+.group-choice-name {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  overflow: hidden;
+}
+.group-choice-failed {
+  flex: none;
+  color: var(--poor-ink);
+}
+
 /* ───────────── ListRow.vue ───────────── */
 .list-row {
   position: relative;

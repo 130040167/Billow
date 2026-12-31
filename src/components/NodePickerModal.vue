@@ -1342,7 +1342,7 @@ function onSearchKeydown(event: KeyboardEvent) {
 <style scoped>
 .node-picker-head {
   margin-top: 0;
-  background: color-mix(in srgb, var(--overlay-surface) 96%, var(--surface));
+  background: var(--overlay-surface);
 }
 
 /* Room for the ··· menu below the toolbar when a group has only a few nodes. */

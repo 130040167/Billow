@@ -170,5 +170,3 @@ export function hostVisual(host: string): HostVisual {
   }
   return visual
 }
-
-export interface LatencySpread { good: number; fair: number; poor: number; failed: number; untested: number }

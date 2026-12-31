@@ -10,10 +10,9 @@
   --surface: #ffffff;
   --surface-2: #f2f2f7;
   --sunken: #e5e5ea;
-  --surface-solid: var(--surface);
-  --overlay-glass: rgba(255, 255, 255, 0.86);
   --card-bg: var(--surface);
-  --overlay-surface: var(--overlay-glass);
+  /* Dialogs, sheets, menus and lists. Opaque: some Android webviews claim to blur what is behind and do not. */
+  --overlay-surface: var(--surface);
   --hover: rgba(0, 0, 0, 0.038);
   --separator: rgba(60, 60, 67, 0.09);
   --border: rgba(60, 60, 67, 0.10);
@@ -27,15 +26,9 @@
   --table-head: var(--surface);
   --table-row: var(--separator);
 
-  /* ── Translucent Liquid Glass bars ── */
-  --glass-translucent: rgba(245, 245, 247, 0.76);
-  --glass-solid: rgba(245, 245, 247, 0.98);
-  --glass: var(--glass-translucent);
-  --glass-border: rgba(60, 60, 67, 0.10);
-  --glass-blur: saturate(200%) blur(28px);
-  --tabbar-glass: rgba(255, 255, 255, 0.97);
-  --tabbar-solid: rgba(255, 255, 255, 0.97);
-  --tabbar-bg: var(--tabbar-glass);
+  /* ── Bars ── */
+  --overlay-border: rgba(60, 60, 67, 0.10);
+  --tabbar-bg: #ffffff;
   --dock-gap: 0px;
 
   /* ── Overlays & Controls ── */
@@ -245,7 +238,6 @@
     --surface: #1c1c1e;
     --surface-2: #2c2c2e;
     --sunken: #3a3a3c;
-    --overlay-glass: rgba(28, 28, 30, 0.86);
     --hover: rgba(255, 255, 255, 0.065);
     --separator: rgba(255, 255, 255, 0.08);
     --border: rgba(255, 255, 255, 0.09);
@@ -253,11 +245,8 @@
     --border-strong: #8e8e93;
     --card-border: rgba(255, 255, 255, 0.065);
 
-    --glass-translucent: rgba(11, 11, 13, 0.80);
-    --glass-solid: rgba(11, 11, 13, 0.98);
-    --glass-border: rgba(255, 255, 255, 0.10);
-    --tabbar-glass: rgba(20, 20, 22, 0.97);
-    --tabbar-solid: rgba(28, 28, 30, 0.98);
+    --overlay-border: rgba(255, 255, 255, 0.10);
+    --tabbar-bg: #141416;
 
     --overlay-rgb: 0, 0, 0;
     --overlay-alpha: 0.62;
@@ -333,7 +322,6 @@
   --surface: #1c1c1e;
   --surface-2: #2c2c2e;
   --sunken: #3a3a3c;
-  --overlay-glass: rgba(28, 28, 30, 0.86);
   --hover: rgba(255, 255, 255, 0.065);
   --separator: rgba(255, 255, 255, 0.08);
   --border: rgba(255, 255, 255, 0.09);
@@ -341,11 +329,8 @@
   --border-strong: #8e8e93;
   --card-border: rgba(255, 255, 255, 0.065);
 
-  --glass-translucent: rgba(11, 11, 13, 0.80);
-  --glass-solid: rgba(11, 11, 13, 0.98);
-  --glass-border: rgba(255, 255, 255, 0.10);
-  --tabbar-glass: rgba(20, 20, 22, 0.97);
-  --tabbar-solid: rgba(28, 28, 30, 0.98);
+  --overlay-border: rgba(255, 255, 255, 0.10);
+  --tabbar-bg: #141416;
 
   --overlay-rgb: 0, 0, 0;
   --overlay-alpha: 0.62;
@@ -418,15 +403,6 @@
   :root:root:root {
     --card-border: var(--border-strong);
     --card-border-subtle: var(--border-strong);
-  }
-}
-
-/* ── Graceful Solid Surface Fallback When backdrop-filter Is Unsupported ── */
-@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  :root {
-    --overlay-surface: var(--surface-solid);
-    --tabbar-bg: var(--tabbar-solid);
-    --glass: var(--glass-solid);
   }
 }
 

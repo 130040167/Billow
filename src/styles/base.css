@@ -875,9 +875,7 @@ pre,
 }
 .shell.compact.is-scrolled .mobile-status-veil,
 .shell.compact.title-collapsed .mobile-status-veil {
-  background: var(--glass);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--bg);
 }
 
 /* Collapsed Large Title Bar (main phone pages only) */
@@ -900,9 +898,7 @@ pre,
   overflow: hidden;
   text-overflow: ellipsis;
   pointer-events: none;
-  background: var(--glass);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--bg);
   box-shadow: 0 0.5px 0 var(--separator);
   opacity: 0;
   transform: translateY(-4px);
@@ -930,9 +926,7 @@ pre,
   width: 34px;
   height: 52px;
   border-radius: 0 26px 26px 0;
-  background: color-mix(in srgb, var(--surface) 92%, transparent);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--surface);
   border: 1px solid var(--border);
   border-left: 0;
   color: var(--text-2);
@@ -965,8 +959,6 @@ pre,
   margin: 0;
   padding: 5px calc(6px + var(--safe-right)) calc(5px + var(--safe-bottom)) calc(6px + var(--safe-left));
   background: var(--tabbar-bg);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
   border-top: 1px solid var(--separator);
   box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.36);
 }
@@ -1065,9 +1057,7 @@ html[data-keyboard] .compact .tabbar {
   margin: 0;
   min-height: calc(var(--safe-top) + 46px);
   padding: var(--safe-top) calc(8px + var(--safe-right)) 0 calc(4px + var(--safe-left));
-  background: var(--glass);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--bg);
   border: 0;
   box-shadow: 0 0.5px 0 var(--separator);
 }
@@ -1906,18 +1896,14 @@ textarea.input,
 button.delay:hover:not(:disabled) {
   background: var(--hover);
 }
-.delay.good,
-.home-group-delay.good {
+.delay.good {
   color: var(--good-ink);
 }
-.delay.fair,
-.home-group-delay.fair {
+.delay.fair {
   color: var(--fair-ink);
 }
 .delay.poor,
-.delay.fail,
-.home-group-delay.poor,
-.home-group-delay.fail {
+.delay.fail {
   color: var(--poor-ink);
 }
 .delay:disabled {
@@ -2454,8 +2440,6 @@ button.delay:hover:not(:disabled) {
   padding: 12px 14px;
   border-radius: 14px;
   background: var(--overlay-surface);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
   border: 1px solid var(--border-input);
   box-shadow: var(--shadow-lg);
   font-size: 12px;
@@ -2518,8 +2502,6 @@ button.delay:hover:not(:disabled) {
   place-items: center;
   padding: var(--space-5);
   background: var(--overlay-bg);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
 }
 .modal {
   width: min(480px, 100%);
@@ -2528,9 +2510,7 @@ button.delay:hover:not(:disabled) {
   display: flex;
   flex-direction: column;
   background: var(--overlay-surface);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  border: 1px solid var(--glass-border);
+  border: 1px solid var(--overlay-border);
   border-radius: var(--radius-panel);
   box-shadow: var(--shadow-lg), inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
@@ -2900,7 +2880,7 @@ html.compact[data-keyboard] .modal-foot {
   box-shadow: 0 0 0 2px var(--bg);
 }
 .icon-btn > .menu-trigger-badge.warn {
-  background: color-mix(in srgb, var(--fair) 14%, var(--surface-solid));
+  background: color-mix(in srgb, var(--fair) 14%, var(--surface));
   color: var(--fair-ink);
   border: 1px solid color-mix(in srgb, var(--fair) 30%, var(--border));
 }
@@ -2923,8 +2903,6 @@ html.compact[data-keyboard] .modal-foot {
   padding: 6px;
   border-radius: 14px;
   background: var(--overlay-surface);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
   border: 1px solid var(--border-input);
   box-shadow: var(--shadow-lg);
   display: flex;
@@ -3191,8 +3169,6 @@ html.compact[data-keyboard] .modal-foot {
   border-radius: var(--radius-card);
   border: 1px solid var(--border-input);
   background: var(--overlay-surface);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
   box-shadow: var(--shadow-lg);
   transform-origin: bottom center;
   animation: sheet var(--dur-slow) var(--ease);
@@ -3276,8 +3252,6 @@ html.compact[data-keyboard] .modal-foot {
   border: 1px solid var(--border-input);
   border-radius: var(--radius-card);
   background: var(--overlay-surface);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
   color: var(--accent-ink);
   font: inherit;
   font-size: var(--type-title-3);
@@ -3297,8 +3271,6 @@ html.compact[data-keyboard] .modal-foot {
   width: min(580px, 100%);
   max-height: min(560px, calc(100dvh - 48px));
   background: var(--overlay-surface);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
   border-radius: var(--radius-panel);
   box-shadow: var(--shadow-lg);
   overflow: hidden;
@@ -3488,8 +3460,6 @@ html.compact[data-keyboard] .modal-foot {
   overflow: hidden;
   border-radius: 14px;
   background: var(--overlay-surface);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
   border: 1px solid var(--border-input);
   box-shadow: var(--shadow-lg);
   transform-origin: top center;
@@ -3725,8 +3695,6 @@ html.compact:has(.modal) .toast:not(.has-action) {
   background: var(--toast-bg);
   color: var(--toast-fg);
   overflow-wrap: anywhere;
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   box-shadow: var(--shadow-lg);
   font-size: var(--text-md);
   font-weight: 560;
@@ -4755,7 +4723,7 @@ html[data-keyboard] .toasts {
 }
 
 /* ───────────── Figures: UI font with tabular digits; monospace stays for addresses, rules and logs ───────────── */
-:is(.home-rate-value, .home-node-delay, .home-group-delay, .conn-table .num.mono, .rule-hit.mono, .delay, .group-delay) {
+:is(.home-rate-value, .home-node-delay, .conn-table .num.mono, .rule-hit.mono, .delay) {
   font-family: var(--font);
   font-variant-numeric: tabular-nums;
 }

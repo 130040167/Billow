@@ -740,7 +740,7 @@
   margin-right: 5px;
 }
 
-/* ───────────── Proxy groups: name, current node, delay ───────────── */
+/* ───────────── Proxy groups: name and what is picked, as on the proxies page ───────────── */
 .home-empty {
   padding: 16px var(--row-pad-x);
   color: var(--text-3);
@@ -750,55 +750,24 @@
   padding: 6px var(--row-pad-x);
 }
 .home-groups .list-row-main {
-  flex: 1 1 42%;
+  flex: 0 1 auto;
+  margin-right: auto;
 }
+/* A long pick gives way before the name, but both stay readable. */
 .home-groups .list-row-value {
-  flex: 1 1 58%;
-  max-width: none;
-  overflow: visible;
-}
-.group-row-side {
   display: flex;
-  align-items: center;
+  flex: 0 9999 auto;
+  align-items: baseline;
   justify-content: flex-end;
   gap: 10px;
-  min-width: 0;
+  min-width: min(45%, 12em);
+  max-width: none;
 }
-.group-row-side .chain {
-  display: flex;
-  justify-content: flex-end;
-}
-.group-row-side .chain-exit {
-  flex: 0 1 auto;
-  font-weight: 400;
-  white-space: nowrap;
-}
-/* The relay marker stays reachable above the button that covers the row. */
-.group-row-side .chain-relay-badge {
-  z-index: 1;
-}
-.group-row-wait {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-/* Kept free without a delay too: test and pin appear here, and the names line up. */
-.group-row-delay {
-  display: inline-flex;
+.home-groups .list-row-value:has(> .group-choice.short) {
   flex: none;
-  justify-content: flex-end;
-  min-width: 64px;
 }
-.compact .group-row-delay {
+.home-groups .list-row-value > .group-choice {
   min-width: 0;
-}
-.compact .group-row-delay:not(:has(.home-group-delay)) {
-  display: none;
-}
-.home-group-delay {
-  min-width: 0;
-  padding: 0;
-  font-size: var(--text-md);
-  font-weight: 600;
 }
 .home-groups .list-row-actions {
   position: absolute;
@@ -809,8 +778,9 @@
   transform: translateY(-50%);
 }
 @media not all and (hover: none) {
-  .shell:not(.compact) .home-groups .list-row:is(:hover, :focus-within, :has([aria-busy='true'])) .home-group-delay {
-    opacity: 0;
+  /* Test and pin take the end of the row; the pick makes room for them. */
+  .shell:not(.compact) .home-groups .list-row:is(:hover, :focus-within, :has([aria-busy='true'])) > .list-row-hit {
+    padding-right: calc(var(--row-pad-x) + var(--icon-btn-sm) * 2 + 8px);
   }
   /* A narrow window has no free slot in the row, so the button keeps its own. */
   .compact .home-groups .list-row-actions {
@@ -833,9 +803,6 @@
   }
   .shell:not(.compact) .home-groups .list-row > .list-row-hit {
     padding-right: 8px;
-  }
-  .shell:not(.compact) .group-row-delay {
-    min-width: 56px;
   }
 }
 /* Direct mode uses none of them; the text keeps its contrast. */

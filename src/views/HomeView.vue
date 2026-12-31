@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import ChainPath from '../components/ChainPath.vue'
+import GroupChoice from '../components/GroupChoice.vue'
 import BrandMark from '../components/BrandMark.vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -8,7 +9,7 @@ import FlagText from '../components/FlagText.vue'
 import GroupedList from '../components/GroupedList.vue'
 import Icon from '../components/Icon.vue'
 import ListRow from '../components/ListRow.vue'
-import Menu, { type MenuItem } from '../components/Menu.vue'
+import Menu, { type MenuInfo, type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import NodePickerModal from '../components/NodePickerModal.vue'
 import PageHeader from '../components/PageHeader.vue'
@@ -19,7 +20,6 @@ import {
   daysLeft,
   delayText,
   delayTone,
-  effectiveGroupDelay,
   formatBytes,
   formatSpeed,
   usagePercent,
@@ -45,8 +45,9 @@ import {
 } from '../lib/tailscaleStage'
 import { useStore } from '../lib/store'
 import { locale, t, tr } from '../lib/i18n'
+import { choiceInfo, groupChoice } from '../lib/ui/groupChoice'
 import { useLongPress } from '../lib/ui/longPress'
-import type { DelayKind, Mode, NodeGroup, ProfileItem, TrafficHistoryView } from '../lib/types'
+import type { Mode, ProfileItem, TrafficHistoryView } from '../lib/types'
 
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -762,54 +763,42 @@ const hasUsage = computed(() => Boolean(
 
 const groupNames = computed(() => new Set(store.nodeCatalog.value.map((group) => group.name)))
 
-/** Latency belongs to the exit server. Untested groups and direct routes have no reading. */
-function groupDelay(group: NodeGroup): { text: string; tone: string; delayKind: DelayKind | null; target: string } {
-  const none = { text: '—', tone: 'none', delayKind: null as DelayKind | null, target: '' }
-  const state = effectiveGroupDelay(group, store.nodeIndex.value, store.testResults.value)
-  if (!state.target) return none
-  const hasSessionMeasurement = Boolean(
-    store.testResults.value[state.target]
-      || store.testTimes.value[state.target]
-      || (group.now && (store.testResults.value[group.now] || store.testTimes.value[group.now])),
-  )
-  if (!snap.value.connected && !hasSessionMeasurement) return { ...none, target: state.target }
-  if (!state.failed && state.delay == null) return { ...none, target: state.target }
-  const live = store.testResults.value[state.target]
-  const nodeItem = group.nodes.find((node) => node.name === state.target) ?? store.nodeIndex.value.measured.get(state.target)
-  const delayKind = state.failed ? null : (live ? (live.delay_kind ?? null) : (nodeItem?.delay_kind ?? null))
-  return { text: delayText(state.delay, state.failed), tone: delayTone(state.delay, state.failed), delayKind, target: state.target }
-}
-
-function groupRow(group: NodeGroup) {
-  const chain = group.now ? store.nodeIndex.value.resolve(group.name) : []
-  const hops = chain.length ? chain : group.now ? [group.now] : []
-  return { group, hops, delay: groupDelay(group), pinned: isGroupPinned(group.name) }
-}
-
-/** Built-in exits read as words in the list. */
-const BUILTIN_EXITS: Record<string, string> = { DIRECT: '直连', REJECT: '拦截' }
-const groupRows = computed(() => manualGroups.value.map((group) => {
-  const row = groupRow(group)
-  return { ...row, hops: row.hops.map((hop, index) => (index === row.hops.length - 1 && BUILTIN_EXITS[hop] ? tr(BUILTIN_EXITS[hop]) : hop)) }
+const choiceSource = computed(() => ({
+  index: store.nodeIndex.value,
+  results: store.testResults.value,
+  times: store.testTimes.value,
+  connected: snap.value.connected,
 }))
+const groupRows = computed(() => manualGroups.value.map((group) => ({
+  group,
+  choice: groupChoice(group, choiceSource.value),
+  pinned: isGroupPinned(group.name),
+})))
+/** Latency belongs to the exit server. Untested groups and direct routes have no reading. */
 const primaryNode = computed(() => {
   const group = primaryGroup.value
   if (!group) return null
-  const row = groupRow(group)
-  const hops = row.hops.length ? row.hops : [group.name]
-  return { ...row, hops }
+  const choice = groupChoice(group, choiceSource.value)
+  const { delay, delayKind, failed, target, current } = choice
+  return {
+    group,
+    choice,
+    hops: choice.hops.length ? choice.hops : [group.name],
+    delay: { text: delayText(delay, failed), tone: current ? delayTone(delay, failed) : 'none', delayKind, target },
+    pinned: isGroupPinned(group.name),
+  }
 })
 const primaryTesting = computed(() => {
   const node = primaryNode.value
   if (!node) return false
   if (store.activeTest.value?.group === node.group.name) return true
-  const target = node.delay.target || effectiveGroupDelay(node.group, store.nodeIndex.value, store.testResults.value).target
+  const { target } = node.delay
   return Boolean(target && store.pendingTests.value.has(target))
 })
 function retestPrimaryNode() {
   const node = primaryNode.value
   if (!node || !canTest.value || store.testing.value) return
-  const target = node.delay.target || effectiveGroupDelay(node.group, store.nodeIndex.value, store.testResults.value).target
+  const { target } = node.delay
   if (target) void store.testNode(target)
   else void store.testGroup(node.group.name)
 }
@@ -822,6 +811,11 @@ const groupMenuItems = computed<MenuItem[]>(() => {
     { id: 'test', label: tr('测试该组延迟'), icon: 'zap', disabled: Boolean(reason), reason, testId: 'home-group-menu-test' },
     { id: 'pin', label: isGroupPinned(groupMenu.value.group) ? tr('取消置顶') : tr('置顶'), icon: 'pin', testId: 'home-group-menu-pin' },
   ]
+})
+const groupMenuInfo = computed<MenuInfo[]>(() => {
+  const { group: name } = groupMenu.value
+  const group = store.nodeIndex.value.byName.get(name)
+  return [{ id: 'group', text: name }, ...(group ? choiceInfo(group, groupChoice(group, choiceSource.value)) : [])]
 })
 function onGroupMenuSelect(item: MenuItem) {
   const name = groupMenu.value.group
@@ -1368,7 +1362,7 @@ function onPrimary() {
         </template>
         <p v-if="!manualGroups.length" class="home-empty">{{ snap.nodes_notice ? tr(snap.nodes_notice) : tr('这份配置没有可手动选择的代理组') }}</p>
         <ListRow
-          v-for="{ group, hops, delay, pinned } in groupRows"
+          v-for="{ group, choice, pinned } in groupRows"
           :key="group.name"
           class="group-row"
           :data-group="group.name"
@@ -1378,23 +1372,9 @@ function onPrimary() {
           @click="onGroupClick(group.name)"
         >
           <template #value>
-            <span class="group-row-side">
-              <ChainPath v-if="hops.length" :hops="hops" :groups="groupNames" fold exit-only data-testid="home-group-now" />
-              <span v-else-if="group.kind === 'auto'" class="group-row-wait">{{ tr('连接后自动优选') }}</span>
-              <span v-if="group.fixed" class="plain-tag" :title="tr('已固定使用 {0}', { 0: group.fixed })" data-testid="home-group-fixed">{{ tr('已固定') }}</span>
-              <span class="group-row-delay">
-                <span
-                  v-if="delay.tone !== 'none'"
-                  class="delay home-group-delay"
-                  :class="delay.tone"
-                  :title="delay.delayKind === 'tcping' ? tr('TCPing 握手延迟：{0}', { 0: delay.text }) : undefined"
-                  data-testid="home-group-delay"
-                >
-                  <span v-if="delay.delayKind === 'tcping'" class="home-delay-kind">TCP</span>
-                  {{ delay.text }}
-                </span>
-              </span>
-            </span>
+            <span v-if="group.fixed" class="plain-tag" :title="tr('已固定使用 {0}', { 0: group.fixed })" data-testid="home-group-fixed">{{ tr('已固定') }}</span>
+            <GroupChoice v-if="group.now" :group="group" :choice="choice" :compact="compact" data-testid="home-group-now" />
+            <span v-else-if="group.kind === 'auto'" class="group-choice group-choice-name">{{ tr('连接后自动优选') }}</span>
           </template>
           <template #reveal>
             <button
@@ -1626,7 +1606,7 @@ function onPrimary() {
       v-if="compact"
       :open="groupMenu.open"
       :items="groupMenuItems"
-      :info="[{ id: 'group', text: groupMenu.group }]"
+      :info="groupMenuInfo"
       :label="groupMenu.group"
       @select="onGroupMenuSelect"
       @close="groupMenu.open = false"

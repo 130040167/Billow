@@ -98,6 +98,7 @@ ensureMenuModalityTracking()
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { tr } from '../lib/i18n'
 import { registerLayer } from '../lib/ui/focus'
+import FlagText from './FlagText.vue'
 import Icon from './Icon.vue'
 
 const props = withDefaults(
@@ -532,7 +533,7 @@ onBeforeUnmount(() => {
       @pointermove="onMenuPointerMove"
     >
       <div v-if="info?.length" :id="`${idPrefix}-info`" class="menu-info" role="presentation" data-testid="menu-info">
-        <p v-for="line in info" :key="line.id" :data-menu-info="line.id">{{ line.text }}</p>
+        <p v-for="line in info" :key="line.id" :data-menu-info="line.id"><FlagText :text="line.text" /></p>
       </div>
       <template v-for="(item, index) in items" :key="item.id">
         <div

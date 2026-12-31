@@ -283,7 +283,7 @@ const backLabel = computed(() => {
 const backTitle = computed(() => PAGES.find((page) => page.id === store.page.value)?.label ?? '')
 /**
  * Phone main pages (and the settings root) open with a large title; once it
- * scrolls away a compact glass title bar takes over, like a UINavigationBar.
+ * scrolls away a compact title bar takes over, like a UINavigationBar.
  * Secondary pages keep their own back bar instead.
  */
 const largeTitlePage = computed(() => {

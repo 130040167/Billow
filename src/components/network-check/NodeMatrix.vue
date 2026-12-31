@@ -152,7 +152,7 @@ thead button.active {
   max-width: 180px;
   padding: 0 10px;
   /* Opaque: the other columns scroll under it. */
-  background: var(--surface-solid);
+  background: var(--surface);
   text-align: left;
 }
 tbody .node button {

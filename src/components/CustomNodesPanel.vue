@@ -1103,10 +1103,10 @@ async function confirmDelete() {
             >
               <span v-if="route.warning" class="custom-hop-warning">
                 <Icon name="alert" :size="12" />
-                {{ route.warning }}
+                <span class="ellipsis">{{ route.warning }}</span>
                 <span class="sr-only">{{ route.label }}</span>
               </span>
-              <span v-else class="ellipsis">{{ route.label }}</span>
+              <template v-else>{{ route.label }}</template>
             </component>
             <span
               v-if="endpoint"

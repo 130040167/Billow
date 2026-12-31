@@ -399,11 +399,18 @@
   font-weight: 500;
   color: var(--text-3);
 }
+/* The address gives way first; a long route is cut only after it. */
+.custom-node-endpoint {
+  flex: 0 9999 auto;
+}
 .custom-route-trigger {
   flex: 0 1 auto;
   min-width: 0;
+  overflow: hidden;
   color: var(--text-3);
   text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .custom-quick-chain-btn {
   min-height: var(--control-h-sm);
@@ -428,6 +435,7 @@ button.custom-route-trigger:hover {
   line-height: 1.22;
   align-items: center;
   gap: var(--space-1);
+  min-width: 0;
   color: var(--poor-ink);
   font-weight: 600;
 }
