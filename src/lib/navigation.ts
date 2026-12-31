@@ -115,12 +115,14 @@ export function placeKey(place: Place): string {
 }
 
 /** Pages the connection list and the rule list can drill into and come back from. */
-export type ReturnTarget = 'proxies' | 'resources' | 'rules'
+export type ReturnTarget = 'proxies' | 'resources' | 'rules' | 'connections'
 
 /** `resources` covers both places a set can be in; `rules` is the rule page without the sets. */
 export function inReturnTarget(target: ReturnTarget, place: Place): boolean {
   const isSet = samePlace(place, LEGACY_TARGETS['proxy-providers']) || samePlace(place, LEGACY_TARGETS['rule-providers'])
-  return target === 'resources' ? isSet : place.page === target && !isSet
+  if (target === 'resources') return isSet
+  if (target === 'connections') return samePlace(place, LEGACY_TARGETS.connections)
+  return place.page === target && !isSet
 }
 
 // ── Last page ──

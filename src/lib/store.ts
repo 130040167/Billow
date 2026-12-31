@@ -425,11 +425,11 @@ export interface ConnectionReturnState {
   rulePolicy: string
 }
 
-/** Saved RulesView state when drilling into a rule-set or proxy group (R5). */
+/** Saved RulesView state when drilling into a rule-set, proxy group, or hit connections (R5, R9). */
 export interface RuleReturnState {
   sessionId: number
   profileId: string | null
-  targetPage: 'resources' | 'proxies'
+  targetPage: 'resources' | 'proxies' | 'connections'
   query: string
   kindFilter: string
   proxyFilter: string
@@ -448,7 +448,7 @@ export interface RuleReturnState {
   matchResult: RuleMatchResult | null
 }
 
-/** One-shot cross-page diagnostic handoff payload (R5). */
+/** One-shot cross-page diagnostic handoff payload (R5, R9). */
 export type DiagnosticTarget =
   | {
       kind: 'rule-match'
@@ -459,6 +459,7 @@ export type DiagnosticTarget =
   | {
       kind: 'connection-search'
       query: string
+      rule?: string | null
     }
   | {
       kind: 'log-search'

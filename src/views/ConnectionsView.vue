@@ -577,6 +577,7 @@ const confirmClearClosed = ref(false)
 const confirmIds = ref<string[] | null>(null)
 const confirmCount = ref(0)
 const confirmGroupLabel = ref<string | null>(null)
+const confirmFromBatch = ref(false)
 const returnNotice = ref<string | null>(null)
 let restoringContext = false
 const rates = shallowRef(new Map<string, { up: number; down: number }>())
@@ -733,6 +734,126 @@ const routeCounts = computed(() => {
   }
   return counts
 })
+
+interface RouteOverviewSegment {
+  route: Exclude<RouteFilter, 'all'>
+  label: string
+  count: number
+  bytes: number
+  share: number
+}
+
+interface RouteOverviewChip {
+  kind: 'node' | 'app'
+  name: string
+  count: number
+  bytes: number
+}
+
+const showRouteOverview = computed(
+  () => snap.value.connected && tab.value === 'active' && activeSourceRows.value.length > 0,
+)
+
+const routeOverview = computed(() => {
+  const list = activeSourceRows.value
+  const totalCount = list.length
+  if (!totalCount) {
+    return { totalCount: 0, totalBytes: 0, segments: [] as RouteOverviewSegment[], chips: [] as RouteOverviewChip[] }
+  }
+  const routeStats: Record<Exclude<RouteFilter, 'all'>, { count: number; bytes: number }> = {
+    proxy: { count: 0, bytes: 0 },
+    direct: { count: 0, bytes: 0 },
+    reject: { count: 0, bytes: 0 },
+  }
+  const nodeStats = new Map<string, { count: number; bytes: number }>()
+  const appStats = new Map<string, { count: number; bytes: number }>()
+  let totalBytes = 0
+
+  for (const row of list) {
+    const bytes = row.download + row.upload
+    totalBytes += bytes
+    const route = connectionRoute(row)
+    routeStats[route].count += 1
+    routeStats[route].bytes += bytes
+
+    if (route === 'proxy') {
+      const node = exitNodeOf(row)
+      if (node && node.toUpperCase() !== 'DIRECT' && !rejectedPolicies.has(node.toUpperCase())) {
+        const prev = nodeStats.get(node)
+        if (prev) {
+          prev.count += 1
+          prev.bytes += bytes
+        } else {
+          nodeStats.set(node, { count: 1, bytes })
+        }
+      }
+    }
+    const app = processBasename(row.process).trim()
+    if (app) {
+      const prev = appStats.get(app)
+      if (prev) {
+        prev.count += 1
+        prev.bytes += bytes
+      } else {
+        appStats.set(app, { count: 1, bytes })
+      }
+    }
+  }
+
+  const rawSegments: Array<{ route: Exclude<RouteFilter, 'all'>; label: string; count: number; bytes: number }> = [
+    { route: 'proxy' as const, label: tr('代理 {0}', { 0: '' }).trim(), ...routeStats.proxy },
+    { route: 'direct' as const, label: tr('直连 {0}', { 0: '' }).trim(), ...routeStats.direct },
+    { route: 'reject' as const, label: tr('拦截 {0}', { 0: '' }).trim(), ...routeStats.reject },
+  ].filter((seg) => seg.count > 0 || routeFilter.value === seg.route)
+
+  const nonZeroCount = rawSegments.filter((seg) => seg.count > 0).length
+  let assigned = 0
+  let nonZeroSeen = 0
+  const segments: RouteOverviewSegment[] = rawSegments.map((seg) => {
+    if (seg.count === 0) return { ...seg, share: 0 }
+    nonZeroSeen += 1
+    const share =
+      nonZeroSeen === nonZeroCount
+        ? Math.max(0, 100 - assigned)
+        : Math.round((seg.count / totalCount) * 100)
+    assigned += share
+    return { ...seg, share }
+  })
+
+  const sortBucket = (a: [string, { count: number; bytes: number }], b: [string, { count: number; bytes: number }]) =>
+    b[1].count - a[1].count || b[1].bytes - a[1].bytes || compareText(a[0], b[0])
+
+  const topNodes: RouteOverviewChip[] = [...nodeStats.entries()]
+    .sort(sortBucket)
+    .slice(0, 2)
+    .map(([name, stat]) => ({ kind: 'node', name, count: stat.count, bytes: stat.bytes }))
+
+  const appLimit = Math.max(1, 3 - topNodes.length)
+  const topApps: RouteOverviewChip[] = [...appStats.entries()]
+    .sort(sortBucket)
+    .slice(0, appLimit)
+    .map(([name, stat]) => ({ kind: 'app', name, count: stat.count, bytes: stat.bytes }))
+
+  const chips: RouteOverviewChip[] = [...topNodes, ...topApps].slice(0, 3)
+
+  return { totalCount, totalBytes, segments, chips }
+})
+
+function toggleOverviewRoute(route: Exclude<RouteFilter, 'all'>) {
+  routeFilter.value = routeFilter.value === route ? 'all' : route
+}
+
+function toggleOverviewChip(chip: RouteOverviewChip) {
+  if (chip.kind === 'node') {
+    quickNode.value = quickNode.value === chip.name ? null : chip.name
+  } else {
+    quickProcess.value = quickProcess.value === chip.name ? null : chip.name
+  }
+}
+
+function isOverviewChipActive(chip: RouteOverviewChip): boolean {
+  return chip.kind === 'node' ? quickNode.value === chip.name : quickProcess.value === chip.name
+}
 
 const routeOptions = computed<{ id: RouteFilter; label: string }[]>(() => [
   { id: 'all', label: tr('全部') },
@@ -1204,6 +1325,7 @@ function toggleSelectConn(id: string) {
 }
 
 const selectableRowIds = computed(() => rows.value.map((r) => r.id).filter(Boolean))
+const filteredClosableIds = selectableRowIds
 const allVisibleSelected = computed(
   () => selectableRowIds.value.length > 0 && selectableRowIds.value.every((id) => selectedConnIds.value.has(id)),
 )
@@ -1218,25 +1340,18 @@ function toggleSelectAllConns() {
   selectedConnIds.value = next
 }
 
-async function closeSelectedConnections() {
+function closeSelectedConnections() {
   const ids = [...selectedConnIds.value].filter(Boolean)
   if (!ids.length) return
-  selectedConnIds.value = new Set()
-  clearArmedClose()
-  const result = await store.closeConnections(ids)
-  if (result && paused.value) {
-    const closed = new Set(ids)
-    const live = new Set(result.connections.map((row) => idOf(row)))
-    const before = frozenRows.value.length
-    const nextRows = frozenRows.value.filter((row) => !closed.has(row.id) || live.has(idOf(row)))
-    const removed = before - nextRows.length
-    frozenRows.value = nextRows
-    frozenIds.value = new Set(nextRows.map(idOf))
-    if (removed > 0) {
-      frozenTotal.value = Math.max(nextRows.length, frozenTotal.value - removed)
-    }
+  if (ids.length === 1) {
+    void executeCloseIds(ids, true)
+    return
   }
-  if (!rows.value.length) batchMode.value = false
+  confirmIds.value = ids
+  confirmCount.value = ids.length
+  confirmGroupLabel.value = null
+  confirmFromBatch.value = true
+  confirmAll.value = true
 }
 
 watch(
@@ -1370,7 +1485,7 @@ function applyDiagnosticTarget() {
   quickProcess.value = null
   quickHost.value = null
   quickNode.value = null
-  quickRule.value = null
+  quickRule.value = target.rule ?? null
 }
 
 async function restoreReturnContext() {
@@ -2305,6 +2420,41 @@ function onInlineCloseClick(row: ConnectionRow) {
   }, 3000)
 }
 
+function syncPausedCacheAfterClose(ids: string[] | null, liveConnections: readonly ConnectionRow[]) {
+  if (!paused.value) return
+  // A paused list keeps its frozen rows; drop the ones the kernel was asked to close.
+  const closed = ids ? new Set(ids) : null
+  const live = new Set(liveConnections.map((row) => idOf(row)))
+  const before = frozenRows.value.length
+  const nextRows = frozenRows.value.filter((row) =>
+    closed ? !closed.has(row.id) || live.has(idOf(row)) : live.has(idOf(row)),
+  )
+  const removed = before - nextRows.length
+  frozenRows.value = nextRows
+  frozenIds.value = new Set(nextRows.map(idOf))
+  if (removed > 0) {
+    frozenTotal.value = Math.max(nextRows.length, frozenTotal.value - removed)
+    const nextRates = new Map<string, { up: number; down: number }>()
+    for (const row of nextRows) {
+      const rate = frozenRates.value.get(idOf(row))
+      if (rate) nextRates.set(idOf(row), rate)
+    }
+    frozenRates.value = nextRates
+  }
+}
+
+async function executeCloseIds(ids: string[] | null, clearBatchSelection = false) {
+  clearArmedClose()
+  const result = await store.closeConnections(ids)
+  if (result) {
+    syncPausedCacheAfterClose(ids, result.connections)
+  }
+  if (clearBatchSelection) {
+    selectedConnIds.value = new Set()
+    if (!rows.value.length) batchMode.value = false
+  }
+}
+
 /** Without a search or route filter this closes everything; otherwise only the listed rows. */
 function askCloseAll() {
   if (!rows.value.length) return
@@ -2314,44 +2464,44 @@ function askCloseAll() {
   confirmIds.value = ids
   confirmCount.value = ids ? ids.length : Math.max(displayTotal.value, rows.value.length)
   confirmGroupLabel.value = null
+  confirmFromBatch.value = false
+  confirmAll.value = true
+}
+
+function askCloseFiltered() {
+  if (tab.value !== 'active' || !isFiltered.value) return
+  const ids = filteredClosableIds.value
+  if (!ids.length) return
+  if (ids.length === 1) {
+    void executeCloseIds(ids)
+    return
+  }
+  confirmIds.value = ids
+  confirmCount.value = ids.length
+  confirmGroupLabel.value = null
+  confirmFromBatch.value = false
   confirmAll.value = true
 }
 
 function askCloseAggregate(item: AggregatedConnectionRow) {
   if (tab.value !== 'active' || !item.rowIds.length) return
+  if (item.rowIds.length === 1) {
+    void executeCloseIds([item.rowIds[0]!])
+    return
+  }
   confirmIds.value = [...item.rowIds]
   confirmCount.value = item.rowIds.length
   confirmGroupLabel.value = item.label
+  confirmFromBatch.value = false
   confirmAll.value = true
 }
 
 async function disconnectAll() {
+  const fromBatch = confirmFromBatch.value
   confirmAll.value = false
   confirmGroupLabel.value = null
-  clearArmedClose()
-  const ids = confirmIds.value
-  const result = await store.closeConnections(ids)
-  if (result && paused.value) {
-    // A paused list keeps its frozen rows; drop the ones the kernel was asked to close.
-    const closed = ids ? new Set(ids) : null
-    const live = new Set(result.connections.map((row) => idOf(row)))
-    const before = frozenRows.value.length
-    const nextRows = frozenRows.value.filter((row) =>
-      closed ? !closed.has(row.id) || live.has(idOf(row)) : live.has(idOf(row)),
-    )
-    const removed = before - nextRows.length
-    frozenRows.value = nextRows
-    frozenIds.value = new Set(nextRows.map(idOf))
-    if (removed > 0) {
-      frozenTotal.value = Math.max(nextRows.length, frozenTotal.value - removed)
-      const nextRates = new Map<string, { up: number; down: number }>()
-      for (const row of nextRows) {
-        const rate = frozenRates.value.get(idOf(row))
-        if (rate) nextRates.set(idOf(row), rate)
-      }
-      frozenRates.value = nextRates
-    }
-  }
+  confirmFromBatch.value = false
+  await executeCloseIds(confirmIds.value, fromBatch)
 }
 
 function confirmClearClosedAction() {
@@ -3003,6 +3153,16 @@ function onMore(item: MenuItem) {
           {{ tr('重置') }}
         </button>
       </div>
+      <button
+        v-if="snap.connected && tab === 'active' && isFiltered && filteredClosableIds.length > 0"
+        type="button"
+        class="btn ghost sm conn-disconnect-filtered"
+        data-testid="disconnect-filtered-connections"
+        @click="askCloseFiltered()"
+      >
+        <Icon name="x" :size="13" />
+        <span>{{ tr('断开筛选结果 ({0})', { 0: filteredClosableIds.length }) }}</span>
+      </button>
       <details v-if="snap.smart_events.length" class="smart-events" data-testid="smart-route-events">
         <summary class="smart-events-summary">
           {{ tr('近期 Smart 诊断') }} {{ snap.smart_events.length }}
@@ -3238,6 +3398,72 @@ function onMore(item: MenuItem) {
       {{ tr('内核仅返回前 {0} 条连接，共 {1} 条', { 0: activeSourceRows.length, 1: displayTotal }) }}
     </p>
 
+    <section
+      v-if="showRouteOverview"
+      class="conn-route-overview"
+      role="region"
+      :aria-label="tr('实时分流占比')"
+      data-testid="conn-route-overview"
+    >
+      <div class="conn-overview-top">
+        <div class="conn-overview-legend" role="group" :aria-label="tr('出站分流占比')">
+          <button
+            v-for="seg in routeOverview.segments"
+            :key="seg.route"
+            type="button"
+            class="conn-overview-stat"
+            :class="[`is-${seg.route}`, { active: routeFilter === seg.route, dimmed: routeFilter !== 'all' && routeFilter !== seg.route }]"
+            :aria-pressed="routeFilter === seg.route"
+            :data-testid="`conn-overview-route-${seg.route}`"
+            :data-share="seg.share"
+            @click="toggleOverviewRoute(seg.route)"
+          >
+            <span class="conn-overview-dot" aria-hidden="true" />
+            <span class="conn-overview-label">{{ seg.label }}</span>
+            <span class="conn-overview-metric tabular">{{ seg.count }} ({{ seg.share }}%)</span>
+            <span class="conn-overview-bytes tabular">{{ formatBytes(seg.bytes) }}</span>
+          </button>
+        </div>
+        <div
+          v-if="routeOverview.chips.length"
+          class="conn-overview-chips"
+          role="group"
+          :aria-label="tr('活跃节点与应用')"
+        >
+          <button
+            v-for="chip in routeOverview.chips"
+            :key="`${chip.kind}:${chip.name}`"
+            type="button"
+            class="chip-btn conn-overview-chip"
+            :class="{ active: isOverviewChipActive(chip) }"
+            :aria-pressed="isOverviewChipActive(chip)"
+            :data-testid="`conn-overview-chip-${chip.kind}-${chip.name}`"
+            :title="`${chip.name} · ${chip.count} · ${formatBytes(chip.bytes)}`"
+            @click="toggleOverviewChip(chip)"
+          >
+            <Icon :name="chip.kind === 'node' ? 'globe' : 'apps'" :size="12" />
+            <span class="conn-quick-label">{{ chip.name }}</span>
+            <span class="proxy-quick-count tabular">{{ chip.count }}</span>
+          </button>
+        </div>
+      </div>
+      <div class="conn-overview-bar" :aria-label="tr('分流比例条')">
+        <button
+          v-for="seg in routeOverview.segments.filter((s) => s.count > 0)"
+          :key="seg.route"
+          type="button"
+          tabindex="-1"
+          class="conn-overview-seg"
+          :class="[`is-${seg.route}`, { active: routeFilter === seg.route, dimmed: routeFilter !== 'all' && routeFilter !== seg.route }]"
+          :style="{ width: `${seg.share}%` }"
+          :title="`${seg.label} ${seg.count} (${seg.share}%) · ${formatBytes(seg.bytes)}`"
+          :data-testid="`conn-overview-bar-${seg.route}`"
+          :data-share="seg.share"
+          @click="toggleOverviewRoute(seg.route)"
+        />
+      </div>
+    </section>
+
     <div ref="workspace" class="conn-workspace detail-layout" :class="{ 'is-split': panelOpen }">
       <div class="conn-main-pane">
     <EmptyState v-if="!snap.connected" compact variant="unavailable" icon="activity" :title="tr('未连接')" :description="tr('连接后这里会实时显示经过 Billow 的连接。')">
@@ -3345,7 +3571,6 @@ function onMore(item: MenuItem) {
             v-for="(item, index) in visibleAggTableRows"
             :key="item.key"
             class="conn-agg-row"
-            :class="{ closable: tab === 'active' }"
             :data-row-index="aggTable.window.value.start + index"
             tabindex="0"
             :title="tr('点击切回明细并按此筛选')"
@@ -3372,10 +3597,10 @@ function onMore(item: MenuItem) {
             <td v-if="tab === 'active'" class="num col-action">
               <button
                 type="button"
-                class="icon-btn sm conn-close"
+                class="icon-btn sm conn-agg-close"
                 :disabled="!item.rowIds.length"
                 :aria-label="tr('断开「{0}」的 {1} 条连接', { 0: item.label, 1: item.rowIds.length })"
-                :title="tr('断开该组连接')"
+                :title="tr('断开该组全部连接')"
                 data-testid="agg-disconnect-group"
                 @click.stop="askCloseAggregate(item)"
               >
@@ -3423,6 +3648,17 @@ function onMore(item: MenuItem) {
               <ConnectionSpeed v-if="tab === 'active'" :down="item.speedDown" :up="item.speedUp" />
             </div>
           </div>
+          <button
+            v-if="tab === 'active' && item.rowIds.length"
+            type="button"
+            class="icon-btn sm conn-agg-close"
+            :aria-label="tr('断开「{0}」的 {1} 条连接', { 0: item.label, 1: item.rowIds.length })"
+            :title="tr('断开该组全部连接')"
+            data-testid="agg-disconnect-group"
+            @click.stop="askCloseAggregate(item)"
+          >
+            <Icon name="x" :size="15" />
+          </button>
           <button
             type="button"
             class="icon-btn sm conn-card-menu"

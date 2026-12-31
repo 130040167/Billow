@@ -183,11 +183,170 @@
   margin-left: 6px;
   font-size: var(--type-footnote);
 }
+.btn.conn-disconnect-filtered {
+  flex: none;
+  margin-left: auto;
+  color: var(--poor-ink);
+  font-size: var(--type-footnote);
+  font-weight: 560;
+}
+.btn.conn-disconnect-filtered:hover {
+  background: var(--poor-soft);
+  color: var(--poor-ink);
+}
 .conn-batch-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+/* ───────────── Real-time routing breakdown overview bar (R9) ───────────── */
+.conn-route-overview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-card);
+  background: var(--card-bg);
+  box-shadow: var(--card-highlight);
+}
+.conn-overview-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  min-width: 0;
+}
+.conn-overview-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-width: 0;
+}
+.conn-overview-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 26px;
+  padding: 2px 8px;
+  margin-left: -4px;
+  border-radius: var(--radius-pill);
+  color: var(--text-2);
+  font-size: var(--type-footnote);
+  transition: background var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.conn-overview-stat:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.conn-overview-stat.active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.conn-overview-stat.is-direct.active {
+  background: var(--good-soft);
+  color: var(--good-ink);
+}
+.conn-overview-stat.is-reject.active {
+  background: var(--poor-soft);
+  color: var(--poor-ink);
+}
+.conn-overview-stat.dimmed {
+  opacity: 0.52;
+}
+.conn-overview-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+.conn-overview-stat.is-direct .conn-overview-dot {
+  background: var(--good);
+}
+.conn-overview-stat.is-reject .conn-overview-dot {
+  background: var(--poor);
+}
+.conn-overview-label {
+  font-weight: 560;
+}
+.conn-overview-metric {
+  color: var(--text);
+}
+.conn-overview-stat.active .conn-overview-metric,
+.conn-overview-stat.active .conn-overview-bytes {
+  color: inherit;
+}
+.conn-overview-bytes {
+  color: var(--text-3);
+}
+.conn-overview-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  touch-action: pan-x pan-y;
+}
+.conn-overview-chips::-webkit-scrollbar {
+  display: none;
+}
+.chip-btn.conn-overview-chip {
+  flex: none;
+  height: 26px;
+  max-width: 180px;
+  padding: 0 9px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--type-footnote);
+}
+.chip-btn.conn-overview-chip:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.chip-btn.conn-overview-chip.active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.conn-overview-bar {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  width: 100%;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  background: var(--control-track);
+}
+.conn-overview-seg {
+  display: block;
+  min-width: 6px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: var(--accent);
+  cursor: pointer;
+  transition: width var(--dur-base) var(--ease), opacity var(--dur-fast) var(--ease);
+}
+.conn-overview-seg.is-direct {
+  background: var(--good);
+}
+.conn-overview-seg.is-reject {
+  background: var(--poor);
+}
+.conn-overview-seg.dimmed {
+  opacity: 0.32;
+}
+.conn-overview-seg:hover {
+  opacity: 0.88;
 }
 
 /* Phone chips stay small to look at but take a full-size tap. */
@@ -206,15 +365,34 @@
 .compact .conn-quick-group {
   gap: 10px 8px;
 }
-.compact :is(.conn-quick-chip, .conn-active-chip, .conn-active-reset, .conn-filter-toggle, .conn-filter-sheet .segment, .log-time, .log-level) {
+.compact :is(.conn-quick-chip, .conn-active-chip, .conn-active-reset, .conn-disconnect-filtered, .conn-overview-stat, .conn-overview-chip, .conn-filter-toggle, .conn-filter-sheet .segment, .log-time, .log-level) {
   position: relative;
 }
-.compact :is(.conn-quick-chip, .conn-active-chip, .conn-active-reset, .conn-filter-toggle, .conn-filter-sheet .segment, .log-time, .log-level)::after {
+.compact :is(.conn-quick-chip, .conn-active-chip, .conn-active-reset, .conn-disconnect-filtered, .conn-overview-stat, .conn-overview-chip, .conn-filter-toggle, .conn-filter-sheet .segment, .log-time, .log-level)::after {
   content: '';
   position: absolute;
   inset: 50% 0 auto;
   height: var(--touch-min);
   transform: translateY(-50%);
+}
+.compact .conn-route-overview {
+  padding: 10px 12px;
+}
+.compact .conn-overview-chips {
+  margin-block: -6px;
+  padding-block: 6px;
+}
+.compact .chip-btn.conn-overview-chip {
+  height: 30px;
+}
+.compact .conn-agg-close {
+  flex: none;
+  width: var(--touch-min);
+  height: var(--touch-min);
+  color: var(--text-3);
+}
+.compact .conn-agg-close:hover {
+  color: var(--poor-ink);
 }
 
 /* ───────────── Connection table ───────────── */
@@ -264,9 +442,23 @@
 .table:not(.custom-cols) th.col-time {
   width: 84px;
 }
-.table:not(.custom-cols) th.col-action,
-.conn-agg-table th.col-action {
+.table:not(.custom-cols) th.col-action {
   width: 12px;
+}
+.conn-agg-table th.col-action {
+  width: 48px;
+}
+.conn-agg-table td.col-action {
+  padding-right: 10px;
+  text-align: right;
+}
+.conn-agg-close {
+  color: var(--text-3);
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.conn-agg-close:hover {
+  background: var(--poor-soft);
+  color: var(--poor-ink);
 }
 .conn-agg-table-inner th.col-agg-name {
   width: auto;
@@ -1117,6 +1309,10 @@ button.log-level:hover {
 .conn-quick-chip:focus-visible,
 .conn-filter-toggle:focus-visible,
 .conn-active-chip:focus-visible,
+.conn-disconnect-filtered:focus-visible,
+.conn-overview-stat:focus-visible,
+.conn-overview-chip:focus-visible,
+.conn-agg-close:focus-visible,
 .conn-card-menu:focus-visible,
 .log-level:focus-visible,
 .log-time:focus-visible,

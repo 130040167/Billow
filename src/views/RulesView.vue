@@ -22,9 +22,8 @@ import { useStore } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
 import { densityRows } from '../lib/ui/density'
 import { useDynamicVirtualList } from '../lib/ui/dynamicVirtual'
-import type { RuleMatchResult, RuleRow, VisualRule } from '../lib/types'
-import { LANDING_GROUP_NAME } from '../lib/types'
-import { buildRulePrefill } from '../lib/visualRules'
+import { LANDING_GROUP_NAME, VISUAL_RULE_TYPES, type RuleMatchResult, type RuleRow, type VisualRule, type VisualRuleType } from '../lib/types'
+import { buildRulePrefill, normalizePolicyValue, visualRuleDedupValueKey } from '../lib/visualRules'
 
 const ResourcesView = defineAsyncComponent(() => import('./ResourcesView.vue'))
 const GeoPanel = defineAsyncComponent(() => import('../components/resources/GeoPanel.vue'))
@@ -203,6 +202,7 @@ const kind = ref<string | number>('all')
 const proxy = ref<string | number>('all')
 const sort = ref<SortKey>('order')
 const toggling = reactive<Record<string, boolean>>({})
+const togglingCustom = reactive<Record<string, boolean>>({})
 const restoringAll = ref(false)
 let loadId = 0
 
@@ -324,7 +324,53 @@ const virtual = useDynamicVirtualList(
     },
   },
 )
+const VALID_VISUAL_TYPES = new Set<string>(VISUAL_RULE_TYPES)
+type RuleSource = 'custom' | 'ruleset' | 'subscription'
+
+function customRuleKey(type: string, value: string, policy: string): string | null {
+  const k = ruleKindLabel(type, value)
+  if (!VALID_VISUAL_TYPES.has(k)) return null
+  const normVal = visualRuleDedupValueKey(k as VisualRuleType, value)
+  const normPolicy = normalizePolicyValue(policy)
+  return `${k}|${normVal}|${normPolicy}`
+}
+
+const customRuleLookup = computed(() => {
+  const map = new Map<string, VisualRule>()
+  const activeId = snap.value.active_id
+  const relevant = store.visualRules.value.rules.filter(
+    (rule) =>
+      rule.scope.kind === 'global' ||
+      (rule.scope.kind === 'profile' && activeId != null && rule.scope.profile_id === activeId),
+  )
+  // Higher-priority rules overwrite lower-priority entries: profile > global, enabled > disabled.
+  const rank = (rule: VisualRule) => (rule.enabled ? 2 : 0) + (rule.scope.kind === 'profile' ? 1 : 0)
+  for (const vr of [...relevant].sort((a, b) => rank(a) - rank(b))) {
+    const key = customRuleKey(vr.rule_type, vr.value, vr.policy)
+    if (key) map.set(key, vr)
+  }
+  return map
+})
+
+function matchedCustomRule(rule: RuleRow): VisualRule | null {
+  const key = customRuleKey(rule.kind, payloadOf(rule), rule.proxy)
+  return key ? (customRuleLookup.value.get(key) ?? null) : null
+}
+
+function ruleSourceLabel(source: RuleSource): string {
+  if (source === 'custom') return tr('自定义')
+  if (source === 'ruleset') return tr('规则集')
+  return tr('订阅')
+}
+
 const visible = computed(() => filtered.value.slice(virtual.window.value.start, virtual.window.value.end))
+const visibleRows = computed(() =>
+  visible.value.map(({ rule, index }) => {
+    const customRule = matchedCustomRule(rule)
+    const source: RuleSource = customRule ? 'custom' : isRuleSet(rule) ? 'ruleset' : 'subscription'
+    return { rule, index, customRule, source }
+  }),
+)
 
 const observedRows = new Map<HTMLElement, number>()
 const observedByKey = new Map<string, HTMLElement>()
@@ -569,7 +615,7 @@ async function locateRuleRow(rowIndex: number, ruleKey?: string | null) {
   }, 3200)
 }
 
-function saveRuleReturn(targetPage: 'resources' | 'proxies') {
+function saveRuleReturn(targetPage: 'resources' | 'proxies' | 'connections') {
   store.ruleReturn.value = {
     sessionId: store.connectionSessionId.value,
     profileId: snap.value.active_id,
@@ -590,6 +636,55 @@ function saveRuleReturn(targetPage: 'resources' | 'proxies') {
     matchResolveDns: matchResolveDns.value,
     matchExtraOpen: matchExtraOpen.value,
     matchResult: matchResult.value,
+  }
+}
+
+function ruleFilterValue(rule: RuleRow): string {
+  const k = kindOf(rule)
+  const p = payloadOf(rule)
+  return p ? `${k} (${p})` : k
+}
+
+function openRuleConnections(rule: RuleRow) {
+  if ((rule.hit_count ?? 0) <= 0) return
+  const filterLabel = ruleFilterValue(rule)
+  store.go('connections', undefined, {
+    onCommit() {
+      store.connectionReturn.value = null
+      saveRuleReturn('connections')
+      store.diagnosticTarget.value = {
+        kind: 'connection-search',
+        query: '',
+        rule: filterLabel,
+      }
+    },
+  })
+}
+
+function editCustomRule(vr: VisualRule) {
+  const profileId = vr.scope.kind === 'profile' ? vr.scope.profile_id : snap.value.active_id
+  openVisualRules(null, profileId, vr.id)
+}
+
+async function toggleCustomRule(vr: VisualRule) {
+  if (togglingCustom[vr.id] || store.busy['visualRules:save']) return
+  togglingCustom[vr.id] = true
+  const nextEnabled = !vr.enabled
+  const context = loadId
+  try {
+    const nextRules = store.visualRules.value.rules.map((item) =>
+      item.id === vr.id ? { ...item, enabled: nextEnabled } : item,
+    )
+    const saved = await store.saveVisualRules(nextRules)
+    if (!saved || context !== loadId) return
+    if (snap.value.kernel_running) {
+      await load(true)
+      if (matcherOpen.value && matchResult.value && matchTarget.value.trim()) {
+        void runMatch()
+      }
+    }
+  } finally {
+    delete togglingCustom[vr.id]
   }
 }
 
@@ -654,6 +749,7 @@ function openDnsFromMatcher() {
 }
 
 function buildRowMenuItems(rule: RuleRow): MenuItem[] {
+  const customRule = matchedCustomRule(rule)
   const items: MenuItem[] = [
     { id: 'copy', get label() { return tr('复制规则') }, icon: 'copy' },
     {
@@ -667,6 +763,22 @@ function buildRowMenuItems(rule: RuleRow): MenuItem[] {
       icon: 'filter',
     },
   ]
+  if ((rule.hit_count ?? 0) > 0) {
+    items.push({ id: 'view-hits', label: tr('查看命中连接'), icon: 'activity', testId: 'rule-menu-view-hits' })
+  }
+  if (customRule) {
+    items.push(
+      { id: 'edit-custom', label: tr('编辑自定义规则'), icon: 'edit', divider: true, testId: 'rule-menu-edit-custom' },
+      {
+        id: 'toggle-custom',
+        label: customRule.enabled ? tr('停用自定义规则') : tr('启用自定义规则'),
+        icon: customRule.enabled ? 'pause' : 'play',
+        disabled: Boolean(togglingCustom[customRule.id]),
+        reason: tr('保存中'),
+        testId: 'rule-menu-toggle-custom',
+      },
+    )
+  }
   if (dnsTargetForRule(rule)) {
     items.push({ id: 'dns-query', get label() { return tr('DNS 查询') }, icon: 'search' })
   }
@@ -720,7 +832,14 @@ function onContextSelect(item: MenuItem) {
   if (item.id === 'copy') void copyRuleRow(target)
   else if (item.id === 'filter-kind') toggleKind(target)
   else if (item.id === 'filter-proxy') proxy.value = proxy.value === target.proxy ? 'all' : target.proxy
-  else if (item.id === 'dns-query') store.openDnsQuery(dnsTargetForRule(target) ?? undefined)
+  else if (item.id === 'view-hits') openRuleConnections(target)
+  else if (item.id === 'edit-custom') {
+    const customRule = matchedCustomRule(target)
+    if (customRule) editCustomRule(customRule)
+  } else if (item.id === 'toggle-custom') {
+    const customRule = matchedCustomRule(target)
+    if (customRule) void toggleCustomRule(customRule)
+  } else if (item.id === 'dns-query') store.openDnsQuery(dnsTargetForRule(target) ?? undefined)
   else if (item.id === 'open-ruleset') openRuleSet(target.payload)
   else if (item.id === 'open-group') openProxyGroup(target.proxy)
   else if (item.id === 'toggle') void toggle(target)
@@ -1654,7 +1773,7 @@ function onMore(item: MenuItem) {
       </div>
       <div v-if="virtual.offset.value" class="rule-spacer" aria-hidden="true" :style="{ height: `${virtual.offset.value}px` }" />
       <div
-        v-for="({ rule, index }, position) in visible"
+        v-for="({ rule, index, customRule, source }, position) in visibleRows"
         :key="rule.key ?? `i${index}`"
         :ref="(el) => bindRuleRow(el, rule.key ?? `i${index}`, virtual.window.value.start + position)"
         class="rule-row"
@@ -1662,6 +1781,7 @@ function onMore(item: MenuItem) {
         :data-row-index="virtual.window.value.start + position"
         :data-rule-index="index"
         :data-rule-key="rule.key ?? undefined"
+        :data-rule-source="source"
         :data-rule-disabled="rule.disabled ? 'true' : undefined"
         :data-rule-highlighted="highlightedRowIndex === index ? 'true' : undefined"
         data-testid="rule-row"
@@ -1681,6 +1801,13 @@ function onMore(item: MenuItem) {
           >
             <span class="ellipsis"><HighlightText :text="kindOf(rule)" :query="query" /></span>
           </component>
+          <span
+            v-if="compact"
+            class="rule-source-tag"
+            :class="`is-${source}`"
+            :data-rule-source="source"
+            data-testid="rule-source-tag"
+          >{{ ruleSourceLabel(source) }}</span>
           <span v-if="rule.disabled && !compact" class="rule-off-tag" :title="tr('临时禁用，重启后恢复')" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
         </span>
         <span v-if="!compact || rule.payload" class="rule-payload ellipsis" :title="payloadOf(rule)">
@@ -1688,19 +1815,26 @@ function onMore(item: MenuItem) {
             <span class="rule-payload-text ellipsis">
               <HighlightText :text="payloadOf(rule)" :query="query" />
             </span>
-            <button
-              v-if="!compact && isRuleSet(rule)"
-              type="button"
-              class="icon-btn xs rule-open-provider"
-              :title="tr('查看规则集「{0}」详情', { 0: rule.payload })"
-              :aria-label="tr('查看规则集 {0}', { 0: rule.payload })"
-              data-testid="rule-open-provider"
-              @click="openRuleSet(rule.payload)"
-            >
-              <Icon name="external" :size="12" />
-            </button>
           </template>
           <template v-else>—</template>
+          <span
+            v-if="!compact"
+            class="rule-source-tag"
+            :class="`is-${source}`"
+            :data-rule-source="source"
+            data-testid="rule-source-tag"
+          >{{ ruleSourceLabel(source) }}</span>
+          <button
+            v-if="!compact && isRuleSet(rule)"
+            type="button"
+            class="icon-btn xs rule-open-provider"
+            :title="tr('查看规则集「{0}」详情', { 0: rule.payload })"
+            :aria-label="tr('查看规则集 {0}', { 0: rule.payload })"
+            data-testid="rule-open-provider"
+            @click="openRuleSet(rule.payload)"
+          >
+            <Icon name="external" :size="12" />
+          </button>
         </span>
         <span class="rule-proxy" :data-policy="rule.proxy.toUpperCase()">
           <component
@@ -1716,14 +1850,26 @@ function onMore(item: MenuItem) {
           </component>
         </span>
         <span v-if="hasHits" class="rule-stats">
-          <span class="rule-hit mono" :title="hitTitle(rule)" data-rule-hit>
+          <button
+            v-if="(rule.hit_count ?? 0) > 0"
+            type="button"
+            class="rule-hit rule-hit-link mono"
+            :title="`${hitTitle(rule)} · ${tr('查看命中连接')}`"
+            :aria-label="`${hitLabel(rule)} · ${tr('查看命中连接')}`"
+            data-rule-hit
+            data-testid="rule-view-hits"
+            @click="openRuleConnections(rule)"
+          >
+            {{ compact ? hitLabel(rule) : hitText(rule) }}
+          </button>
+          <span v-else class="rule-hit mono" :title="hitTitle(rule)" data-rule-hit>
             {{ compact ? hitLabel(rule) : hitText(rule) }}
           </span>
         </span>
-        <div v-if="compact && rule.disabled" class="rule-status small">
-          <span class="rule-off-tag" :title="tr('临时禁用，重启后恢复')" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
+        <div v-if="compact && (rule.disabled || customRule)" class="rule-status small">
+          <span v-if="rule.disabled" class="rule-off-tag" :title="tr('临时禁用，重启后恢复')" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
           <button
-            v-if="rule.key"
+            v-if="rule.disabled && rule.key"
             type="button"
             class="btn ghost sm rule-toggle pinned"
             :disabled="toggling[rule.key]"
@@ -1732,6 +1878,28 @@ function onMore(item: MenuItem) {
             data-testid="rule-toggle"
             @click="toggle(rule)"
           >{{ toggling[rule.key] ? tr('恢复中') : tr('启用') }}</button>
+          <template v-if="customRule">
+            <button
+              type="button"
+              class="btn ghost sm rule-edit-custom"
+              :aria-label="tr('编辑自定义规则 {0}', { 0: labelOf(rule) })"
+              data-testid="rule-edit-custom"
+              @click="editCustomRule(customRule)"
+            >
+              <Icon name="edit" :size="13" />
+              <span>{{ tr('编辑规则') }}</span>
+            </button>
+            <button
+              type="button"
+              class="btn ghost sm rule-toggle rule-custom-toggle pinned"
+              :disabled="Boolean(togglingCustom[customRule.id])"
+              :aria-busy="togglingCustom[customRule.id] || undefined"
+              :aria-pressed="customRule.enabled"
+              :aria-label="customRule.enabled ? tr('停用自定义规则 {0}', { 0: labelOf(rule) }) : tr('启用自定义规则 {0}', { 0: labelOf(rule) })"
+              data-testid="rule-custom-toggle"
+              @click="toggleCustomRule(customRule)"
+            >{{ togglingCustom[customRule.id] ? tr('保存中') : customRule.enabled ? tr('停用') : tr('启用') }}</button>
+          </template>
         </div>
         <span class="rule-actions">
           <button
@@ -1746,7 +1914,33 @@ function onMore(item: MenuItem) {
             <Icon name="copy" :size="13" />
           </button>
           <button
-            v-if="!compact && rule.key"
+            v-if="!compact && customRule"
+            type="button"
+            class="icon-btn sm rule-edit-custom"
+            :aria-label="tr('编辑自定义规则 {0}', { 0: labelOf(rule) })"
+            :title="tr('编辑规则')"
+            data-testid="rule-edit-custom"
+            @click="editCustomRule(customRule)"
+          >
+            <Icon name="edit" :size="13" />
+          </button>
+          <button
+            v-if="!compact && customRule"
+            type="button"
+            class="btn ghost sm rule-toggle rule-custom-toggle"
+            :class="{ pinned: !customRule.enabled || Boolean(togglingCustom[customRule.id]) }"
+            :disabled="Boolean(togglingCustom[customRule.id])"
+            :aria-busy="togglingCustom[customRule.id] || undefined"
+            :aria-pressed="customRule.enabled"
+            :aria-label="customRule.enabled ? tr('停用自定义规则 {0}', { 0: labelOf(rule) }) : tr('启用自定义规则 {0}', { 0: labelOf(rule) })"
+            :title="customRule.enabled ? tr('停用此自定义规则') : tr('启用此自定义规则')"
+            data-testid="rule-custom-toggle"
+            @click="toggleCustomRule(customRule)"
+          >
+            {{ togglingCustom[customRule.id] ? tr('保存中') : customRule.enabled ? tr('停用') : tr('启用') }}
+          </button>
+          <button
+            v-if="!compact && rule.key && (!customRule || rule.disabled)"
             type="button"
             class="btn ghost sm rule-toggle"
             :class="{ pinned: rule.disabled || toggling[rule.key] }"

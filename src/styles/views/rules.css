@@ -83,7 +83,7 @@
 .shell:not(.compact) .rule-scroll {
   --rule-gutter: 16px;
   --rule-inset: 16px;
-  --rule-actions-w: 92px;
+  --rule-actions-w: 124px;
 }
 .rule-scroll.has-hits {
   --rule-stats-w: calc(var(--col-rule-hit) + var(--rule-gutter));
@@ -221,13 +221,36 @@ button.rule-proxy-badge:hover {
 .rule-payload {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   flex: 1 1 auto;
   min-width: 0;
   font-weight: 560;
 }
 .rule-payload-text {
   min-width: 0;
+}
+.rule-source-tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: max(var(--font-min), 10.5px);
+  font-weight: 560;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.rule-source-tag.is-custom {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.rule-source-tag.is-ruleset {
+  background: var(--tint-violet);
+  color: var(--tint-violet-ink);
+}
+.rule-source-tag.is-subscription {
+  background: var(--surface-2);
+  color: var(--text-2);
 }
 .rule-head-proxy,
 .shell:not(.compact) .rule-proxy {
@@ -274,6 +297,22 @@ button.rule-proxy-badge:hover {
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
   text-align: right;
+}
+.rule-hit-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 2px 6px;
+  margin-right: -6px;
+  border-radius: var(--radius-xs);
+  color: var(--accent-ink);
+  font-weight: 560;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.rule-hit-link:hover {
+  background: var(--accent-soft);
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 .rule-actions {
   display: inline-flex;
@@ -335,12 +374,12 @@ button.rule-proxy-badge:hover {
 
 /* Row actions wait for the pointer or the keyboard. Re-enabling a disabled rule never hides,
    and screens without hover always show them. */
-.rule-row :is(.rule-copy, .rule-open-provider, .rule-toggle) {
+.rule-row :is(.rule-copy, .rule-edit-custom, .rule-open-provider, .rule-toggle) {
   transition: opacity var(--dur-fast) var(--ease);
 }
 
 @media not all and (hover: none) {
-  .shell:not(.compact) .rule-row:not(:hover, :focus-within) :is(.rule-copy, .rule-open-provider, .rule-toggle:not(.pinned)) {
+  .shell:not(.compact) .rule-row:not(:hover, :focus-within) :is(.rule-copy, .rule-edit-custom, .rule-open-provider, .rule-toggle:not(.pinned)) {
     opacity: 0;
   }
 }
@@ -383,6 +422,10 @@ button.rule-proxy-badge:hover {
 }
 .compact .rule-kind-cell {
   grid-area: kind;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
   min-width: 0;
 }
 .compact .rule-kind-cell.no-payload {
@@ -431,6 +474,19 @@ button.rule-proxy-badge:hover {
   color: inherit;
   font-family: var(--font);
 }
+.compact .rule-stats .rule-hit-link {
+  position: relative;
+  margin-right: 0;
+  padding: 2px 6px;
+  color: var(--accent-ink);
+}
+.compact .rule-stats .rule-hit-link::after {
+  content: '';
+  position: absolute;
+  inset: 50% -4px auto;
+  height: var(--touch-min);
+  transform: translateY(-50%);
+}
 .compact .rule-actions {
   grid-area: actions;
 }
@@ -442,16 +498,21 @@ button.rule-proxy-badge:hover {
   grid-column: 1 / -1;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
+  margin-top: 2px;
   color: var(--text-2);
 }
 .compact .rule-status .rule-off-tag {
   font-weight: 640;
   color: var(--text);
 }
+.compact .rule-status .rule-edit-custom,
+.compact .rule-status .rule-toggle {
+  min-height: var(--touch-min);
+}
 .compact .rule-status .rule-toggle {
   margin-left: auto;
-  min-height: 40px;
 }
 
 /* ───────────── Rule sets, proxy sets & GEO ───────────── */
@@ -700,6 +761,8 @@ html[data-keyboard] .geo-url-row {
 .rule-matcher-toggle:focus-visible,
 .rule-kind:focus-visible,
 .rule-proxy-badge:focus-visible,
+.rule-hit-link:focus-visible,
+.rule-edit-custom:focus-visible,
 .detail-copy-btn:focus-visible {
   outline: 2px solid var(--accent-ring);
   outline-offset: 2px;
