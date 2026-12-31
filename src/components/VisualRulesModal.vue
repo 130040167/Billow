@@ -2007,10 +2007,6 @@ const PanelShell = defineComponent({
   z-index: 20;
 }
 
-.vr-row[draggable='true'] {
-  cursor: grab;
-}
-
 .vr-row.disabled {
   opacity: 0.6;
 }

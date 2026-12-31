@@ -1406,8 +1406,4 @@ async function confirmDelete() {
 .custom-node-card.menu-open {
   z-index: 40;
 }
-
-.custom-node-card[draggable='true'] {
-  cursor: grab;
-}
 </style>

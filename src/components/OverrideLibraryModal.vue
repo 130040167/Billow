@@ -1632,7 +1632,6 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   align-items: center;
   gap: 6px;
   padding: 6px 0;
-  cursor: grab;
 }
 
 .ov-bound-row + .ov-bound-row {
@@ -1680,7 +1679,6 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   flex-direction: column;
   gap: 8px;
   padding: 12px 0;
-  cursor: grab;
 }
 .ov-card + .ov-card {
   border-top: 1px solid var(--table-row);
