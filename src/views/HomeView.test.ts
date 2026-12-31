@@ -1,4 +1,4 @@
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, type DOMWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import TroubleshootingPanel from '../components/TroubleshootingPanel.vue'
 import { createDemoBackend } from '../lib/demo'
@@ -83,9 +83,10 @@ describe('Home troubleshooting and subscription recovery', () => {
     const plan = wrapper.get('[data-testid="profile-card"]')
     expect(plan.text()).toContain('订阅余量')
     expect(plan.get('[data-testid="home-plan-value"]').text()).toMatch(/^[\d.]+ GB$/)
-    expect(plan.get('[data-testid="home-plan-note"]').text()).toMatch(/^共 200 GB，.+到期$/)
-    expect(plan.text()).not.toContain('上次成功')
-    expect(plan.get('[data-testid="update-subscription"]').attributes('title')).toContain('上次成功')
+    expect(plan.get('[data-testid="home-plan-note"]').text()).toMatch(/^\d+月\d+日到期$/)
+    // The size of the plan is one hover or one tap away; updating lives on the page the item opens.
+    expect(plan.attributes('title')).toMatch(/^已用 .+ \/ 200 GB（\d+%）$/)
+    expect(wrapper.find('[data-testid="update-subscription"]').exists()).toBe(false)
     const { settings } = store.snapshot.value
     store.snapshot.value = {
       ...store.snapshot.value,
@@ -291,7 +292,7 @@ describe('HomeView T4 refinements (R1, R3, R4)', () => {
     expect(card.get('[data-testid="home-custom-profile-summary"]').text()).toBe('1')
     expect(card.text()).toContain('自建节点')
     expect(wrapper.text()).not.toContain('还没有启用配置')
-    await card.get('button').trigger('click')
+    await card.trigger('click')
     expect(store.page.value).toBe('profiles')
   })
 
@@ -465,13 +466,13 @@ describe('HomeView T4 refinements (R1, R3, R4)', () => {
     }
     const inDays = (days: number) => Math.floor(Date.now() / 1000) + days * 86_400
     await setProfile({ used: 84, total: 100, expire: inDays(8) })
-    expect(note().text()).toMatch(/^共 100 B，.+到期$/)
+    expect(note().text()).toMatch(/^\d+月\d+日到期$/)
     expect(note().classes()).not.toContain('warn')
 
     // The countdown reaches its last week while Home stays open, without any state update.
     store.stop()
     await vi.advanceTimersByTimeAsync(86_400_000 + 1000)
-    expect(note().text()).toBe('共 100 B，剩 7 天到期')
+    expect(note().text()).toBe('剩 7 天到期')
     expect(note().classes()).toContain('warn')
 
     await setProfile({ used: 85 })
@@ -479,6 +480,10 @@ describe('HomeView T4 refinements (R1, R3, R4)', () => {
     await setProfile({ used: 100, expire: inDays(-2) })
     expect(note().text()).toBe('流量已用完，已过期')
     expect(note().classes()).toContain('danger')
+
+    // Without a date the line gives the size of the plan.
+    await setProfile({ used: 50, expire: null })
+    expect(note().text()).toBe('共 100 B')
 
     // Nothing reported: the item takes no room.
     await setProfile({ used: null, total: null, expire: null })
@@ -732,7 +737,7 @@ describe('HomeView one-screen layout (R3)', () => {
     for (const compact of [false, true]) {
       const { wrapper } = await mountHome({}, compact)
       const order = wrapper.findAll('.home-grid > *').map((el) => el.attributes('data-testid') ?? el.classes().at(-1))
-      expect(order).toEqual(['home-status', 'home-info-grid', 'groups-card'])
+      expect(order).toEqual(['home-status', 'home-info', 'groups-card'])
     }
     const { readFileSync } = await import('node:fs')
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
@@ -803,23 +808,24 @@ describe('HomeView one-screen layout (R3)', () => {
     expect(more().text()).toBe('另有 1 项')
   })
 
-  it('lists one row of three secondary groups on Home without repeating primaryNode and expands the rest in place', async () => {
-    const { wrapper, store } = await mountHome()
-    const base = store.snapshot.value.node_catalog.find((group) => group.kind === 'manual' && !group.hidden)!
-    store.snapshot.value = {
-      ...store.snapshot.value,
-      node_catalog: Array.from({ length: 8 }, (_, index) => ({ ...base, name: `组 ${index + 1}` })),
+  it('lists six groups besides the current one on every width and expands the rest in place', async () => {
+    for (const compact of [false, true]) {
+      const { wrapper, store } = await mountHome({}, compact)
+      const base = store.snapshot.value.node_catalog.find((group) => group.kind === 'manual' && !group.hidden)!
+      store.snapshot.value = {
+        ...store.snapshot.value,
+        node_catalog: Array.from({ length: 8 }, (_, index) => ({ ...base, name: `组 ${index + 1}` })),
+      }
+      await flushPromises()
+      expect(wrapper.get('[data-testid="hero-node-pill"]').text()).toContain('组 1')
+      const rows = () => wrapper.findAll('[data-testid="groups-card"] .group-row')
+      expect(rows()).toHaveLength(6)
+      expect(rows().map((r) => r.attributes('data-group'))).not.toContain('组 1')
+      const expand = wrapper.find('[data-testid="home-groups-expand"]')
+      expect(expand.text()).toContain('1')
+      await expand.trigger('click')
+      expect(rows()).toHaveLength(7)
     }
-    await flushPromises()
-    // 组 1 is shown in hero-node-pill; desktop Bento grid lists 6 secondary groups (2 balanced 3-col rows) and expands the rest in place.
-    expect(wrapper.get('[data-testid="hero-node-pill"]').text()).toContain('组 1')
-    const rows = () => wrapper.findAll('[data-testid="groups-card"] .group-row')
-    expect(rows()).toHaveLength(6)
-    expect(rows().map((r) => r.attributes('data-group'))).not.toContain('组 1')
-    const expand = wrapper.find('[data-testid="home-groups-expand"]')
-    expect(expand.text()).toContain('1')
-    await expand.trigger('click')
-    expect(rows()).toHaveLength(7)
   })
 })
 
@@ -889,13 +895,12 @@ describe('HomeView exit IP details and today usage (R3, R7, R9)', () => {
 })
 
 describe('HomeView connection block (R3)', () => {
-  it('keeps status, node, mode and switches in one block, beside the live speed, and the controls in place', async () => {
+  it('keeps status, node, mode and switches in place, with the speed below them only while connected', async () => {
     const { wrapper, store, backend } = await mountHome({ statistics: false }, false)
     const exitSpy = vi.spyOn(backend, 'exitIp')
     const block = wrapper.get('[data-testid="home-status"]')
     const controls = block.get('[data-testid="home-hero"]')
-    const telemetry = block.get('[data-testid="home-telemetry"]')
-    expect(controls.classes()).toContain('home-control-center')
+    const telemetry = () => block.find('[data-testid="home-telemetry"]')
     // The same parts in the same order before and after connecting, so nothing below the pointer moves.
     const parts = () => [...controls.element.children].map((el) => el.className)
     const before = parts()
@@ -904,21 +909,20 @@ describe('HomeView connection block (R3)', () => {
       expect(controls.find(`[data-testid="${id}"]`).exists()).toBe(true)
     }
     const onlyConnection = () => {
-      expect(block.element.children).toHaveLength(2)
       expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(false)
       expect(wrapper.text()).not.toMatch(/网络检测|带宽测速|DNS 查询|连接排障|按配置中的规则分流|峰值|128 MB|1\.19\.17/)
     }
-    expect(telemetry.classes()).toContain('idle')
-    expect(telemetry.find('[data-testid="rates"]').exists()).toBe(false)
+    expect(telemetry().exists()).toBe(false)
+    expect(block.element.children).toHaveLength(1)
     onlyConnection()
 
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
     expect(store.connected.value).toBe(true)
     expect(parts()).toEqual(before)
-    expect(telemetry.classes()).not.toContain('idle')
-    expect(telemetry.find('[data-testid="rates"]').exists()).toBe(true)
-    expect(telemetry.find('[data-testid="traffic-card"]').exists()).toBe(true)
+    expect([...block.element.children]).toEqual([controls.element, telemetry().element])
+    expect(telemetry().find('[data-testid="rates"]').text()).toMatch(/^下载.+上传/)
+    expect(telemetry().findAll('.chart-line')).toHaveLength(1)
     onlyConnection()
     expect(exitSpy).not.toHaveBeenCalled()
 
@@ -930,14 +934,29 @@ describe('HomeView connection block (R3)', () => {
     expect(css).not.toMatch(/backdrop-filter/)
   })
 
-  it('puts each settings button after the label it belongs to and before its switch', async () => {
-    const { wrapper } = await mountHome()
-    for (const [tile, label] of [['takeover-tile-proxy', '系统代理'], ['takeover-tile-tun', 'TUN']] as const) {
-      const [name, settings, toggle] = [...wrapper.get(`[data-testid="${tile}"]`).element.children]
-      expect(name!.textContent).toContain(label)
-      expect(settings!.classList).toContain('home-takeover-settings')
-      expect(toggle!.getAttribute('role')).toBe('switch')
+  it('opens the settings from the name of a switch and only switches with the switch itself', async () => {
+    const { wrapper, store } = await mountHome()
+    for (const [tile, link, label, tab] of [
+      ['takeover-tile-proxy', 'proxy-settings-link', '系统代理', 'proxy'],
+      ['takeover-tile-tun', 'tun-settings-link', 'TUN', 'tun'],
+    ] as const) {
+      const [name, toggle, ...rest] = [...wrapper.get(`[data-testid="${tile}"]`).element.children] as HTMLButtonElement[]
+      expect(rest).toEqual([])
+      // Two buttons side by side, so the keyboard reaches each on its own.
+      expect([name!.tagName, toggle!.tagName, toggle!.getAttribute('role')]).toEqual(['BUTTON', 'BUTTON', 'switch'])
+      expect(name!.textContent!.trim()).toBe(label)
+      expect(name!.getAttribute('aria-label')).toContain(label)
+      const before = [store.snapshot.value.system_proxy, store.snapshot.value.tun]
+      await wrapper.get(`[data-testid="${link}"]`).trigger('click')
+      expect(store.page.value).toBe('settings')
+      expect(store.settingsTab.value).toBe(tab)
+      expect([store.snapshot.value.system_proxy, store.snapshot.value.tun]).toEqual(before)
+      store.go('home')
     }
+    await wrapper.get('[data-testid="toggle-tun"]').trigger('click')
+    await settle(800)
+    expect(store.snapshot.value.tun).toBe(true)
+    expect(store.page.value).toBe('home')
   })
 
   it('says on Android only that traffic is not covered, with the full state for screen readers', async () => {
@@ -986,20 +1005,12 @@ describe('HomeView connection block (R3)', () => {
     expect(store.trafficStatsOpen.value).toBe(true)
   })
 
-  it('makes profile-card body navigate to profiles while keeping nested update action isolated', async () => {
-    const { wrapper, store, backend } = await mountHome()
-    const updateSpy = vi.spyOn(backend, 'update')
-    const activeId = store.current.value!.id
-
-    // Clicking nested update-subscription runs update without navigating away to profiles.
-    const profileCard = wrapper.find('[data-testid="profile-card"]')
-    await profileCard.find('[data-testid="update-subscription"]').trigger('click')
-    await settle(300)
-    expect(updateSpy).toHaveBeenCalledWith(activeId)
-    expect(store.page.value).toBe('home')
-
-    await profileCard.get('[data-testid="home-profile-manage"]').trigger('click')
-    await flushPromises()
+  it('opens the profiles page, where the subscription is updated, from the plan', async () => {
+    const { wrapper, store } = await mountHome()
+    const plan = wrapper.get('[data-testid="profile-card"]')
+    expect(plan.element.tagName).toBe('BUTTON')
+    expect(plan.findAll('button')).toHaveLength(0)
+    await plan.trigger('click')
     expect(store.page.value).toBe('profiles')
   })
 })
@@ -1028,17 +1039,15 @@ describe('HomeView across desktop and mobile (R3)', () => {
 
       const hero = wrapper.find('[data-testid="home-hero"]')
       const power = hero.find('[data-testid="power"]')
-      expect(hero.classes()).toContain('home-control-center')
       expect(power.exists()).toBe(true)
       expect(power.classes()).toContain('off')
       expect(hero.find('[data-testid="status"]').text()).toBe('未连接')
       expect(hero.find('[data-testid="mode-segmented"]').exists()).toBe(true)
 
-      const telemetry = wrapper.find('[data-testid="home-telemetry"]')
-      expect(telemetry.classes()).toContain('idle')
+      const telemetry = () => wrapper.find('[data-testid="home-telemetry"]')
+      expect(telemetry().exists()).toBe(false)
       expect(wrapper.find('[data-testid="takeover-card"]').exists()).toBe(false)
       expect(wrapper.findAll('[data-testid="hero-node-pill"]')).toHaveLength(1)
-      expect(telemetry.find('[data-testid="rates"]').exists()).toBe(false)
 
       await power.trigger('click')
       await settle(1500)
@@ -1046,12 +1055,12 @@ describe('HomeView across desktop and mobile (R3)', () => {
       expect(store.connected.value).toBe(true)
       expect(wrapper.find('[data-testid="power"]').classes()).toContain('on')
       expect(wrapper.find('[data-testid="runtime-uptime"]').exists()).toBe(true)
-      expect(telemetry.find('[data-testid="rates"]').exists()).toBe(true)
-      expect(telemetry.find('[data-testid="traffic-card"] .chart-wrap').attributes('data-scale')).toBe('sqrt')
+      expect(telemetry().find('[data-testid="rates"]').exists()).toBe(true)
+      expect(telemetry().find('[data-testid="traffic-card"] .chart-line').exists()).toBe(true)
     }
   })
 
-  it('plots post-connect samples on the unified smooth sqrt scale across both desktop and mobile', async () => {
+  it('plots post-connect samples over the whole width on both desktop and mobile', async () => {
     for (const [opts, compact] of [
       [{}, false],
       [{ platform: 'android' as const }, true],
@@ -1065,10 +1074,7 @@ describe('HomeView across desktop and mobile (R3)', () => {
       }
       store.trafficSamples.value = 4
       await flushPromises()
-      const chart = wrapper.find('[data-testid="traffic-card"] .chart-wrap')
-      expect(chart.attributes('data-scale')).toBe('sqrt')
-      expect(chart.classes()).toContain('soft')
-      const d = wrapper.find('[data-testid="traffic-card"] .chart-line.down').attributes('d')!
+      const d = wrapper.find('[data-testid="traffic-card"] .chart-line').attributes('d')!
       // The first seconds already span the whole chart instead of a stub in the corner.
       const xs = (d.match(/[MC][^MC]*/g) ?? []).map((segment) => Number(segment.slice(1).trim().split(/[\s,]+/).at(-2)))
       expect(xs).toHaveLength(8)
@@ -1100,12 +1106,11 @@ describe('HomeView across desktop and mobile (R3)', () => {
     }
   })
 
-  it('keeps 18 groups focused to three clean unified rows on compact mobile, truncates long names and marks every group', async () => {
+  it('keeps 18 groups to six one-line rows on phones and truncates long names', async () => {
     const { wrapper, store } = await mountHome({ platform: 'android' }, true)
     const base = store.snapshot.value.node_catalog.find((group) => group.kind === 'manual' && !group.hidden)!
     const longNode = '🇭🇰 香港|relay-01->exit-02 专线节点名称特别长的一个节点 01'
     const longGroup = 'DEMO 一个特别特别长的代理组名称用于测试截断'
-    const icon = 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='
     store.snapshot.value = {
       ...store.snapshot.value,
       node_catalog: Array.from({ length: 18 }, (_, index) => ({
@@ -1113,15 +1118,17 @@ describe('HomeView across desktop and mobile (R3)', () => {
         name: index === 1 ? longGroup : `组 ${index + 1}`,
         now: index <= 1 ? longNode : base.now,
         nodes: index <= 1 ? [...base.nodes, { ...base.nodes[0]!, name: longNode }] : base.nodes,
-        icon: index < 3 ? icon : null,
       })),
     }
     await flushPromises()
 
     const rows = wrapper.findAll('[data-testid="groups-card"] .group-row')
-    expect(rows).toHaveLength(3)
+    expect(rows).toHaveLength(6)
     // Primary group (组 1) is in hero-node-pill; secondary rows start at index 1 without duplication (R2).
-    for (const row of rows) expect(row.find('.group-mark').exists()).toBe(true)
+    for (const row of rows) {
+      expect(row.find('.group-mark').exists()).toBe(false)
+      expect(row.find('.list-row-subtitle').exists()).toBe(false)
+    }
     // Long names stay whole in the DOM (title for the full text) and are cut by CSS ellipsis.
     expect(rows[0]!.find('.list-row-title').attributes('title')).toBe(longGroup)
     expect(rows[0]!.find('[data-testid="home-group-now"] .chain-exit').text()).toContain('relay-01->exit-02')
@@ -1133,7 +1140,7 @@ describe('HomeView across desktop and mobile (R3)', () => {
     expect(pill.get('.flag-emoji').attributes('aria-label')).toBe('🇭🇰')
   })
 
-  it('keeps compact mobile proxy groups clean (pinned first, max 3, no pin/type/empty-delay clutter) and opens NodePickerModal', async () => {
+  it('keeps compact mobile proxy groups clean (pinned first, no pin/type/empty-delay clutter) and opens NodePickerModal', async () => {
     const { wrapper, store } = await mountHome({ platform: 'android' }, true)
     store.setHomePinnedGroups(['组 6'])
     sevenGroups(store)
@@ -1143,8 +1150,7 @@ describe('HomeView across desktop and mobile (R3)', () => {
     // Pinned group (组 6) is promoted to primaryNode without repeating in the group list below (R2).
     expect(wrapper.get('[data-testid="hero-node-pill"]').text()).toContain('组 6')
     const rows = card.findAll('.group-row')
-    expect(rows).toHaveLength(3)
-    expect(rows.map((row) => row.attributes('data-group'))).toEqual(['组 1', '组 2', '组 3'])
+    expect(rows.map((row) => row.attributes('data-group'))).toEqual(['组 1', '组 2', '组 3', '组 4', '组 5', '组 7'])
     for (const row of rows) {
       expect(row.find('[data-testid="home-group-now"]').exists()).toBe(true)
       expect(row.find('.group-pin-btn').exists()).toBe(false)
@@ -1169,11 +1175,10 @@ describe('HomeView across desktop and mobile (R3)', () => {
     await flushPromises()
     expect(document.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
 
-    // Connected: 测速 stays in the section header; compact keeps at most three focused groups.
+    // Connected: 测速 stays in the section header.
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
     expect(card.find('[data-testid="home-test-all"]').text()).toContain('测速')
-    expect(card.findAll('.group-row').length).toBeLessThanOrEqual(3)
     expect(card.findAll('[data-testid="home-group-delay"]').every((delay) => delay.text() !== '—')).toBe(true)
   })
 
@@ -1282,9 +1287,10 @@ describe('HomeView across desktop and mobile (R3)', () => {
     const start = css.indexOf('@media (hover: none), (max-width: 759px) {')
     expect(start).toBeGreaterThan(-1)
     const touch = css.slice(start, css.indexOf('\n}\n', start))
-    // The visible button is 36px high; its area reaches the touch minimum.
-    expect(touch).toMatch(/\.home-power::after\s*\{[^}]*inset:\s*calc\(36px - var\(--touch-min\)\) 0 0/)
-    expect(touch).toMatch(/\.home-live-link::after\s*\{[^}]*inset:\s*-12px/)
+    // Disconnect is as high as it can be tapped, without an invisible edge.
+    expect(touch).toMatch(/\.home-power\s*\{[^}]*height:\s*var\(--touch-min\)/)
+    expect(touch).toMatch(/\.home-takeover-label::after\s*\{[^}]*inset:\s*calc\(\(100% - var\(--touch-min\)\) \/ 2\)/)
+    expect(touch).toMatch(/\.home-rates\s*\{[^}]*min-height:\s*var\(--touch-min\)/)
     for (const target of ['.icon-btn', '.link-btn', '.home-lan > .link-btn', '.list-row-reveal', '.home-node-actions', '.grouped-list-action > .link-btn', '.toggle::before']) {
       expect(touch).toContain(target)
     }
@@ -1502,7 +1508,7 @@ describe('HomeView restrained Tailscale linkage (R7)', () => {
   })
 })
 
-describe('HomeView R2 upgrades: live connections, session totals, quick retest and mobile short-screen flow', () => {
+describe('HomeView quick actions: speed area, retest, pin and the group menu', () => {
   it('shows modes as plain text and keeps row actions in the DOM until hover or focus', async () => {
     const { wrapper } = await mountHome()
     await wrapper.get('[data-testid="power"]').trigger('click')
@@ -1513,18 +1519,15 @@ describe('HomeView R2 upgrades: live connections, session totals, quick retest a
       expect(row.get('.list-row-reveal').find(`[data-testid="${id}"]`).exists()).toBe(true)
       expect(row.get(`[data-testid="${id}"]`).attributes('aria-label')).toBeTruthy()
     }
-    // Phones test from the node picker and update from the profile sheet instead.
-    for (const id of ['home-retest-primary', 'update-subscription']) {
-      expect(wrapper.get(`[data-testid="${id}"]`).classes()).toContain('touch-elsewhere')
-    }
+    expect(wrapper.get('[data-testid="home-retest-primary"]').classes()).toContain('home-reveal')
     await row.get('.list-row-hit').trigger('click')
     await flushPromises()
     expect(document.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
 
     const { readFileSync } = await import('node:fs')
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
-    expect(css).toMatch(/\n\.home-reveal\s*\{[^}]*opacity:\s*0;/)
-    expect(css).toMatch(/:is\(:hover, :focus-within\) \.home-reveal/)
+    expect(css).toMatch(/\n\.home-reveal,\n[^{]*\{[^}]*opacity:\s*0;/)
+    expect(css).toMatch(/\.home-node-row:is\(:hover, :focus-within\) :is\(\.home-reveal, \.home-more\)/)
     expect(css).toMatch(/@media \(hover: none\) \{\s*\.home-reveal\s*\{\s*opacity:\s*1;/)
   })
 
@@ -1542,42 +1545,97 @@ describe('HomeView R2 upgrades: live connections, session totals, quick retest a
     expect(wrapper.get('.home-status-line [data-testid="stop-bare-kernel"]').text()).toBe('停止')
   })
 
-  it('shows clickable active connections count and session cumulative traffic only when connected and non-zero', async () => {
+  it('opens the connections from anywhere in the speed area, by pointer and by keyboard', async () => {
     const { wrapper, store } = await mountHome()
-
-    // Disconnected: live meta hidden.
     expect(wrapper.find('[data-testid="home-active-connections"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="home-session-total"]').exists()).toBe(false)
-
-    // Connected with zero cumulative traffic: shows active connections, omits session total.
     await wrapper.get('[data-testid="power"]').trigger('click')
     await settle(1500)
-    store.snapshot.value = {
-      ...store.snapshot.value,
-      connection_total: 14,
-      download_total: 0,
-      upload_total: 0,
+
+    // The count and the traffic of this session are on the page it opens.
+    expect(wrapper.get('[data-testid="home-status"]').text()).not.toMatch(/个连接|已用/)
+    const go = vi.spyOn(store, 'go')
+    const button = wrapper.get('[data-testid="home-active-connections"]')
+    expect(button.element.tagName).toBe('BUTTON')
+    expect(button.text()).toContain('查看实时连接')
+    for (const target of [button, wrapper.get('[data-testid="traffic-card"] .chart')]) {
+      go.mockClear()
+      await target.trigger('click')
+      expect(go.mock.calls).toEqual([['connections']])
+      expect(store.isAt('connections')).toBe(true)
+      store.go('home')
     }
+  })
+
+  /** A finger held on an element, then lifted; the browser sends the click last. */
+  async function hold(el: Pick<DOMWrapper<Element>, 'element' | 'trigger'>, ms: number, move = 0) {
+    await el.trigger('pointerdown', { button: 0, pointerType: 'touch', clientX: 40, clientY: 60 })
+    if (move) await el.trigger('pointermove', { pointerType: 'touch', clientX: 40, clientY: 60 + move })
+    await settle(ms)
+    await el.trigger('pointerup', { pointerType: 'touch' })
+    const lift = new Event('touchend', { bubbles: true, cancelable: true })
+    el.element.dispatchEvent(lift)
+    // A prevented touchend sends no emulated mouse events.
+    if (!lift.defaultPrevented) await el.trigger('click')
     await flushPromises()
+  }
+  const inBody = <T extends HTMLElement>(id: string) => document.querySelector<T>(`[data-testid="${id}"]`)
 
-    const connBtn = wrapper.get('[data-testid="home-active-connections"]')
-    expect(connBtn.text()).toContain('14')
-    expect(wrapper.find('[data-testid="home-session-total"]').exists()).toBe(false)
+  it('opens test and pin with a long press on a group row, and the node picker with a tap', async () => {
+    for (const compact of [true, false]) {
+      const { wrapper, store } = await mountHome({}, compact)
+      await wrapper.get('[data-testid="power"]').trigger('click')
+      await settle(1500)
+      const testGroup = vi.spyOn(store, 'testGroup').mockResolvedValue(undefined as never)
+      const hit = () => wrapper.get('[data-group="流媒体"] .list-row-hit')
 
-    // Non-zero cumulative traffic appears cleanly inline.
-    store.snapshot.value = {
-      ...store.snapshot.value,
-      download_total: 1024 * 1024 * 12,
-      upload_total: 1024 * 512,
+      await hold(hit(), 600)
+      expect(document.querySelector('[role="menu"]')?.getAttribute('aria-label')).toBe('流媒体')
+      expect(inBody('home-node-picker')).toBeNull()
+      inBody('home-group-menu-test')!.click()
+      await flushPromises()
+      expect(testGroup).toHaveBeenCalledWith('流媒体')
+      expect(document.querySelector('[role="menu"]')).toBeNull()
+
+      await hold(hit(), 600)
+      expect(inBody('home-group-menu-pin')!.textContent).toContain('置顶')
+      inBody('home-group-menu-pin')!.click()
+      await flushPromises()
+      expect(store.homePinnedGroups.value).toEqual(['流媒体'])
+
+      // Pinned, it is the current node above the list, where the same press unpins it.
+      await hold(wrapper.get('[data-testid="hero-node-pill"]'), 600)
+      expect(inBody('home-group-menu-pin')!.textContent).toContain('取消置顶')
+      inBody('home-group-menu-pin')!.click()
+      await flushPromises()
+      expect(store.homePinnedGroups.value).toEqual([])
+
+      // Scrolling and a tap are no long press.
+      await hold(hit(), 600, 30)
+      expect(document.querySelector('[role="menu"]')).toBeNull()
+      expect(inBody('home-node-picker')).not.toBeNull()
+      cleanups.splice(0).forEach((cleanup) => cleanup())
+      localStorage.clear()
     }
-    await flushPromises()
-    const total = wrapper.get('[data-testid="home-session-total"]')
-    expect(total.text()).toBe('已用 12.5 MB')
-    expect(total.attributes('title')).toMatch(/↓ 12\.0 MB {2}↑ 512 KB/)
+  })
 
-    // Clicking active connections jumps straight to the connection list.
-    await connBtn.trigger('click')
-    expect(store.isAt('connections')).toBe(true)
+  it('gives phones a button with the same menu for the keyboard and screen readers', async () => {
+    const { wrapper, store } = await mountHome({ platform: 'android' }, true)
+    store.snapshot.value = { ...store.snapshot.value, offline_node_test: false }
+    await flushPromises()
+    for (const [id, group] of [['home-group-more-流媒体', '流媒体'], ['home-primary-more', '节点选择']] as const) {
+      const more = wrapper.get(`[data-testid="${id}"]`)
+      expect(more.attributes('aria-label')).toBe(`${group} · 更多操作`)
+      expect(more.attributes('aria-expanded')).toBe('false')
+      await more.trigger('click')
+      expect(more.attributes('aria-expanded')).toBe('true')
+      expect(document.querySelector('[role="menu"]')?.getAttribute('aria-label')).toBe(group)
+      // Without a kernel the menu says why it cannot test.
+      expect(inBody('home-group-menu-test')!.getAttribute('aria-disabled')).toBe('true')
+      expect(inBody('home-group-menu-test')!.textContent).toContain('未连接')
+      document.querySelector('[role="menu"]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      await flushPromises()
+      expect(document.querySelector('[role="menu"]')).toBeNull()
+    }
   })
 
   it('retests current exit node and individual secondary groups in place without opening NodePickerModal', async () => {
@@ -1742,7 +1800,7 @@ describe('HomeView header and usage (R1, R3)', () => {
 
   it('shows only usage items that are on and have data, and drops the block when none is left', async () => {
     const { wrapper, store } = await mountHome({ statistics: true }, false)
-    const labels = () => wrapper.findAll('.home-info-grid > .home-info-card .home-info-label').map((label) => {
+    const labels = () => wrapper.findAll('.home-info > .home-info-item > .home-info-label').map((label) => {
       const copy = label.element.cloneNode(true) as HTMLElement
       copy.querySelectorAll('.sr-only').forEach((node) => node.remove())
       return copy.textContent
@@ -1762,7 +1820,7 @@ describe('HomeView header and usage (R1, R3)', () => {
       profiles: store.snapshot.value.profiles.map((item) => ({ ...item, used: null, total: null, expire: null })),
     }
     await flushPromises()
-    expect(wrapper.find('.home-info-grid').exists()).toBe(false)
+    expect(wrapper.find('.home-info').exists()).toBe(false)
   })
 
   it('leaves zero untranslated Chinese text on English desktop Home across disconnected and connected states', async () => {
@@ -1773,10 +1831,9 @@ describe('HomeView header and usage (R1, R3)', () => {
     expect(switchAria.replace(store.current.value!.name, '')).not.toMatch(/[\u4e00-\u9fff]/)
     expect(stripDemoNames(wrapper.get('[data-testid="home-hero"]').text())).not.toMatch(/[\u4e00-\u9fff]/)
     expect(wrapper.get('.home-node-kicker').text()).toContain('Current node')
-    expect(stripDemoNames(wrapper.get('[data-testid="home-telemetry"]').text())).not.toMatch(/[\u4e00-\u9fff]/)
     await wrapper.get('[data-testid="power"]').trigger('click')
     await settle(1500)
     expect(stripDemoNames(wrapper.get('[data-testid="home-hero"]').text())).not.toMatch(/[\u4e00-\u9fff]/)
-    expect(wrapper.get('[data-testid="home-live-meta"]').text()).not.toMatch(/[\u4e00-\u9fff]/)
+    expect(wrapper.get('[data-testid="home-telemetry"]').text()).not.toMatch(/[\u4e00-\u9fff]/)
   })
 })

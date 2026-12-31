@@ -1,25 +1,18 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, useId } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { formatSpeed } from '../lib/format'
 import { tr } from '../lib/i18n'
-import Icon from './Icon.vue'
 
 /**
+ * One thin line of the traffic in both directions over the last minute, beside the rates that name them.
  * With `samples`, a fresh session spreads what it has collected over the full
  * width and settles into the one-minute window as it fills (R3).
- * `hideLegend` is for hosts that already label both series (Home's rate column), so the key is not shown twice. */
+ */
 const props = withDefaults(
   defineProps<{
     up: number[]
     down: number[]
     height?: number
-    hideLegend?: boolean
-    /**
-     * `sqrt` lifts small rates so a quiet session still shows readable movement;
-     * it also pads the plot 6px top and bottom and leaves the peak to the
-     * accessible name. `linear` (default) is the original desktop chart.
-     */
-    scale?: 'linear' | 'sqrt'
     /**
      * Samples collected since connecting. When set, the x axis covers only the
      * session so far, up to the whole window.
@@ -31,29 +24,24 @@ const props = withDefaults(
      */
     live?: { up?: number | null; down?: number | null }
   }>(),
-  { height: undefined, hideLegend: false, scale: 'linear', samples: undefined, live: undefined },
+  { height: 56, samples: undefined, live: undefined },
 )
 
 const W = 600
-const H = computed(() => props.height ?? 140)
-const chartUid = useId().replace(/[^a-zA-Z0-9_-]/g, '')
-const downGradId = `chart-down-${chartUid}`
-const upGradId = `chart-up-${chartUid}`
+const H = computed(() => props.height)
 const chartEl = ref<HTMLElement | null>(null)
 const hoverIndex = ref<number | null>(null)
 
-const soft = computed(() => props.scale === 'sqrt')
-/** Vertical padding inside the plot: 6px in the soft (sqrt) chart, the original 5/3 split otherwise. */
-const padTop = computed(() => (soft.value ? 6 : 5))
-const padBottom = computed(() => (soft.value ? 6 : 3))
+/** Room above and below the line. */
+const PAD = 6
 
 /**
- * Soft chart only: share of the plot kept under the zero line, so idle never hugs
- * the bottom edge, and the smallest axis scale, so a lone few-KB/s blip stays a
- * gentle bump instead of a full-height spike over a flat line.
+ * Share of the plot kept under the zero line, so idle never hugs the bottom edge,
+ * and the smallest axis scale, so a lone few-KB/s blip stays a gentle bump instead
+ * of a full-height spike over a flat line.
  */
-const SOFT_BASELINE = 0.16
-const SOFT_MIN_SCALE = 16 * 1024
+const BASELINE = 0.16
+const MIN_SCALE = 16 * 1024
 
 /** Samples collected since connecting, capped to the window; null when the host does not track a session. */
 function collectedOf(values: number[]): number | null {
@@ -76,13 +64,15 @@ function windowOf(values: number[], live: number | null | undefined): number[] {
 }
 const upVals = computed(() => windowOf(props.up, props.live?.up))
 const downVals = computed(() => windowOf(props.down, props.live?.down))
+/** Drawn: what goes in and out together. */
+const totals = computed(() => downVals.value.map((down, index) => down + (upVals.value[index] ?? 0)))
 
-/** Highest rate in the window, shown as 峰值; `peak` below is only the rounded axis scale. */
-const highest = computed(() => Math.max(0, ...upVals.value, ...downVals.value))
+/** Highest rate in the window, spoken as 峰值; `peak` below is only the rounded axis scale. */
+const highest = computed(() => Math.max(0, ...totals.value))
 
 const peak = computed(() => {
-  const max = Math.max(soft.value ? SOFT_MIN_SCALE : 1, highest.value)
-  // Round the scale up to a tidy step so the grid label does not jitter every second.
+  const max = Math.max(MIN_SCALE, highest.value)
+  // Round the scale up to a tidy step so the line does not rescale every second.
   const steps = [1, 2, 5]
   let unit = 1024
   while (true) {
@@ -93,28 +83,22 @@ const peak = computed(() => {
   }
 })
 
-/** Share of the plot height for a rate: linear, or square root above a lifted baseline in the soft chart. */
+/** Share of the plot height for a rate: square root above a lifted baseline, so a quiet session still shows movement. */
 function shareOf(value: number): number {
-  const ratio = Math.min(1, Math.max(0, value / peak.value))
-  return soft.value ? SOFT_BASELINE + (1 - SOFT_BASELINE) * Math.sqrt(ratio) : ratio
+  return BASELINE + (1 - BASELINE) * Math.sqrt(Math.min(1, Math.max(0, value / peak.value)))
 }
 
 function yOfShare(share: number): number {
-  return H.value - padBottom.value - share * (H.value - padTop.value - padBottom.value)
-}
-
-/** Plot y for a rate inside the padding. */
-function yOf(value: number): number {
-  return yOfShare(shareOf(value))
+  return H.value - PAD - share * (H.value - 2 * PAD)
 }
 
 /**
- * Drawn shares. The soft chart eases interior points with a 1-2-1 kernel so a single
- * blip in an idle minute reads as a soft hill; the newest and oldest points stay exact.
+ * Drawn shares. Interior points are eased with a 1-2-1 kernel so a single blip in an
+ * idle minute reads as a soft hill; the newest and oldest points stay exact.
  */
 function sharesOf(values: number[]): number[] {
   const raw = values.map(shareOf)
-  if (!soft.value || raw.length < 3) return raw
+  if (raw.length < 3) return raw
   return raw.map((share, index) =>
     index === 0 || index === raw.length - 1 ? share : (raw[index - 1]! + 2 * share + raw[index + 1]!) / 4,
   )
@@ -180,22 +164,12 @@ function smoothLine(values: number[]): string {
   return parts.join(' ')
 }
 
-/** Fill between the curve and its zero line; the soft chart fills down to its edge. */
-function area(values: number[]): string {
-  const path = smoothLine(values)
-  const zero = (soft.value ? H.value : yOf(0)).toFixed(1)
-  return path ? `${path} L${W},${zero} L0,${zero} Z` : ''
-}
-
 function last(values: number[]): number {
   return values[values.length - 1] ?? 0
 }
 
-const downLine = computed(() => smoothLine(downVals.value))
-const upLine = computed(() => smoothLine(upVals.value))
-const downArea = computed(() => area(downVals.value))
-const upArea = computed(() => area(upVals.value))
-const sampleCount = computed(() => Math.min(downVals.value.length, upVals.value.length))
+const line = computed(() => smoothLine(totals.value))
+const sampleCount = computed(() => totals.value.length)
 
 /** First slot holding real (or live-seeded) data; hovering never reads the lead-in before it. */
 const firstDataIndex = computed(() => {
@@ -212,14 +186,12 @@ const inspected = computed(() => {
   const downVal = downVals.value[clamped] ?? 0
   const upVal = upVals.value[clamped] ?? 0
   const ratioX = clamped / (count - 1)
-  const downY = yOfShare(sharesOf(downVals.value)[clamped] ?? 0)
-  const upY = yOfShare(sharesOf(upVals.value)[clamped] ?? 0)
+  const y = yOfShare(sharesOf(totals.value)[clamped] ?? 0)
   const secsAgo = count - 1 - clamped
   return {
     xPct: ratioX * 100,
     svgX: ratioX * W,
-    downY,
-    upY,
+    y,
     downVal,
     upVal,
     when: secsAgo === 0 ? tr('当前') : tr('{0} 秒前', { 0: secsAgo }),
@@ -288,24 +260,11 @@ const label = computed(() =>
 </script>
 
 <template>
-  <div class="chart-wrap" :class="{ idle: highest === 0, soft }" :data-scale="scale">
-    <!-- One header row: the legend, swapped for the hovered sample's readout, so nothing ever stacks. -->
-    <div class="chart-head" :class="{ inspecting: Boolean(inspected) }">
-      <div v-if="inspected" class="chart-readout mono" aria-hidden="true" data-testid="chart-tooltip">
-        <span class="muted">{{ inspected.when }}</span>
-        <span class="down">↓ {{ formatSpeed(inspected.downVal) }}</span>
-        <span class="up">↑ {{ formatSpeed(inspected.upVal) }}</span>
-      </div>
-      <!-- Same order as the rate cards above: download first (R2). -->
-      <div v-else-if="!hideLegend" class="legend" aria-hidden="true" data-testid="chart-legend">
-        <span class="legend-item down"><Icon name="down" :size="12" />{{ tr('下载') }}</span>
-        <span class="legend-item up"><Icon name="up" :size="12" />{{ tr('上传') }}</span>
-      </div>
-      <span class="chart-head-end">
-        <span v-if="highest > 0 && !soft" class="chart-peak" aria-hidden="true" :title="tr('最近一分钟内的最高速率（下载或上传）')" data-testid="chart-peak"> {{ tr('峰值') }} {{ formatSpeed(highest) }}
-        </span>
-        <slot name="head-end" />
-      </span>
+  <div class="chart-wrap" :class="{ idle: highest === 0 }">
+    <div v-if="inspected" class="chart-readout mono" aria-hidden="true" data-testid="chart-tooltip">
+      <span>{{ inspected.when }}</span>
+      <span>↓ {{ formatSpeed(inspected.downVal) }}</span>
+      <span>↑ {{ formatSpeed(inspected.upVal) }}</span>
     </div>
     <div
       ref="chartEl"
@@ -316,20 +275,7 @@ const label = computed(() =>
       @pointercancel="onPointerCancel"
     >
       <svg :viewBox="`0 0 ${W} ${H}`" preserveAspectRatio="none" :height="H" role="img" :aria-label="label">
-        <defs>
-          <linearGradient :id="downGradId" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="var(--data-down)" stop-opacity="0.28" />
-            <stop offset="100%" stop-color="var(--data-down)" stop-opacity="0.01" />
-          </linearGradient>
-          <linearGradient :id="upGradId" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="var(--data-up)" stop-opacity="0.16" />
-            <stop offset="100%" stop-color="var(--data-up)" stop-opacity="0.0" />
-          </linearGradient>
-        </defs>
-        <path :d="downArea" class="chart-area down" :fill="`url(#${downGradId})`" />
-        <path :d="upArea" class="chart-area up" :fill="`url(#${upGradId})`" />
-        <path :d="downLine" class="chart-line down" vector-effect="non-scaling-stroke" stroke-linecap="round" />
-        <path :d="upLine" class="chart-line up" vector-effect="non-scaling-stroke" stroke-linecap="round" />
+        <path :d="line" class="chart-line" vector-effect="non-scaling-stroke" stroke-linecap="round" />
         <line
           v-if="inspected"
           :x1="inspected.svgX"
@@ -340,63 +286,7 @@ const label = computed(() =>
           vector-effect="non-scaling-stroke"
         />
       </svg>
-      <template v-if="inspected">
-        <span class="chart-dot down" :style="{ left: `${inspected.xPct}%`, top: `${inspected.downY}px` }" aria-hidden="true" />
-        <span class="chart-dot up" :style="{ left: `${inspected.xPct}%`, top: `${inspected.upY}px` }" aria-hidden="true" />
-      </template>
+      <span v-if="inspected" class="chart-dot" :style="{ left: `${inspected.xPct}%`, top: `${inspected.y}px` }" aria-hidden="true" />
     </div>
   </div>
 </template>
-
-<style scoped>
-.chart-wrap {
-  min-width: 0;
-  max-width: 100%;
-}
-
-/* One fixed-height line. Hovering swaps the peak and links for the sample's
-   readout in place, so the chart under the pointer never moves. */
-.chart-head {
-  flex-wrap: nowrap;
-  gap: 10px;
-  height: 18px;
-  min-width: 0;
-  overflow: hidden;
-}
-
-.chart-readout {
-  display: inline-flex;
-  flex: 1 1 auto;
-  flex-wrap: nowrap;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-}
-
-.chart-head-end {
-  min-width: 0;
-  margin-left: auto;
-  white-space: nowrap;
-}
-
-.chart-head.inspecting .chart-head-end {
-  display: none;
-}
-
-.chart {
-  touch-action: pan-y;
-}
-
-:global(.compact .chart-readout) {
-  gap: 8px;
-  font-size: max(var(--font-min), 11px);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .chart-line {
-    transition: none;
-  }
-}
-</style>
