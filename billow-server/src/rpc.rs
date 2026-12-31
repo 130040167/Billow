@@ -26,9 +26,9 @@ use crate::secret_store::{
     SecretBackend, SecretStoreError, SecretStoreStatus, WEBDAV_SYNC_PASSPHRASE_KEY,
 };
 use crate::shell::{
-    HomeLayoutConfig, ShellBackup, ShellState, WebsiteCheckTarget, clean_favorite_nodes,
-    clean_home_pinned_groups, clean_website_check_targets, read_shell_state, resolve_entry,
-    resolve_language, resolve_palette, resolve_theme, write_shell_state,
+    HomeLayoutConfig, MAX_WEBSITE_CHECK_TARGETS, ShellBackup, ShellState, WebsiteCheckTarget,
+    clean_favorite_nodes, clean_home_pinned_groups, clean_website_check_targets, read_shell_state,
+    resolve_entry, resolve_language, resolve_palette, resolve_theme, write_shell_state,
 };
 use crate::sync::{self, SyncContext, SyncTransport, WebDavSyncTransport};
 use crate::takeover::{self, HostTun, HostVpn, MemoryProxy};
@@ -412,6 +412,7 @@ impl ServerState {
             "home_pinned_groups": state.home_pinned_groups,
             "home_layout": state.effective_home_layout(),
             "website_check_targets": state.effective_website_check_targets(),
+            "floating_window": false,
             "server_mode": true,
         })
     }
@@ -457,6 +458,8 @@ impl ServerState {
         let mut traffic = self.traffic.lock().unwrap_or_else(|p| p.into_inner());
         traffic.set_enabled(history);
         traffic.set_insights_enabled(insights);
+        drop(traffic);
+        self.emit("shell-changed", self.shell_payload());
     }
 
     fn kernel_home_path(&self) -> PathBuf {
@@ -2167,7 +2170,10 @@ impl ServerState {
                 let run_id = opt_u64(&args, &["runId", "run_id"])
                     .or_else(|| Some(self.run_seq.fetch_add(1, Ordering::Relaxed)));
                 let targets = match custom_targets {
-                    Some(list) => list,
+                    Some(mut list) => {
+                        list.truncate(MAX_WEBSITE_CHECK_TARGETS);
+                        list
+                    }
                     None => self
                         .shell
                         .lock()

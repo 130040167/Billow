@@ -1513,6 +1513,7 @@ pub fn probe_websites_streaming(
     if targets.is_empty() {
         return Ok(Vec::new());
     }
+    let targets = &targets[..targets.len().min(crate::shell::MAX_WEBSITE_CHECK_TARGETS)];
     let per_request = Duration::from_millis(timeout_ms.clamp(500, 15_000));
     let timeouts = ProbeTimeouts {
         connect: Duration::from_secs(3).min(per_request),
@@ -8486,6 +8487,30 @@ mod tests {
         let pre_cancel = AtomicBool::new(true);
         let cancelled = probe_websites_streaming(&targets[..2], &proxy_url, WEBSITE_PROBE_TIMEOUT_MS, &pre_cancel, &|_| {}).unwrap();
         assert!(cancelled.iter().all(|r| !r.ok && r.error.as_deref() == Some(REASON_CANCELLED)));
+
+        // Oversized custom target lists are capped at MAX_WEBSITE_CHECK_TARGETS (12).
+        let oversized: Vec<crate::shell::WebsiteCheckTarget> = (0..16)
+            .map(|i| crate::shell::WebsiteCheckTarget {
+                id: format!("t-{i}"),
+                name: format!("Target {i}"),
+                url: if i == 0 {
+                    "javascript:alert(1)".into()
+                } else {
+                    format!("http://example.invalid/{i}")
+                },
+            })
+            .collect();
+        let capped = probe_websites_streaming(
+            &oversized,
+            &proxy_url,
+            WEBSITE_PROBE_TIMEOUT_MS,
+            &pre_cancel,
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(capped.len(), crate::shell::MAX_WEBSITE_CHECK_TARGETS);
+        assert_eq!(capped[0].id, "t-0");
+        assert_eq!(capped[11].id, "t-11");
 
         stop_srv.store(true, Ordering::Relaxed);
         let _ = server.join();

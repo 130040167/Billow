@@ -884,6 +884,7 @@ function createRpcBackend(transport: RpcTransport): Backend {
     home_pinned_groups?: unknown
     home_layout?: unknown
     website_check_targets?: unknown
+    floating_window?: unknown
     server_mode?: unknown
   }): ShellState => ({
     theme: raw.theme === 'light' || raw.theme === 'dark' ? raw.theme : 'system',
@@ -895,6 +896,7 @@ function createRpcBackend(transport: RpcTransport): Backend {
     home_pinned_groups: normalizeHomePinnedGroups(raw.home_pinned_groups),
     home_layout: normalizeHomeLayout(raw.home_layout),
     website_check_targets: normalizeWebsiteCheckTargets(raw.website_check_targets),
+    ...(typeof raw.floating_window === 'boolean' ? { floating_window: raw.floating_window } : {}),
     ...(typeof raw.server_mode === 'boolean' ? { server_mode: raw.server_mode } : {}),
   })
 

@@ -247,6 +247,42 @@ pub fn clamp_floating_position(
 
     default_corner(fallback_rect)
 }
+
+/// Decides whether an already-open floating window must be repositioned after a
+/// display resolution, monitor layout, or DPI scale change (R10).
+/// Returns `Some((x, y))` only when monitor geometry is available and the
+/// clamped position differs from the candidate position by at least 1 logical px.
+pub fn reclamp_floating_decision(
+    current: Option<(f64, f64)>,
+    saved: Option<(f64, f64)>,
+    window_width: f64,
+    window_height: f64,
+    monitors: &[MonitorRect],
+    primary: Option<MonitorRect>,
+) -> Option<(f64, f64)> {
+    let valid_monitor = |m: &MonitorRect| {
+        m.x.is_finite()
+            && m.y.is_finite()
+            && m.width.is_finite()
+            && m.height.is_finite()
+            && m.width > 0.0
+            && m.height > 0.0
+    };
+    let has_geometry =
+        monitors.iter().any(valid_monitor) || primary.is_some_and(|m| valid_monitor(&m));
+    if !has_geometry {
+        return None;
+    }
+    let candidate = current.or(saved);
+    let (x, y) = clamp_floating_position(candidate, window_width, window_height, monitors, primary);
+    let moved = match candidate {
+        Some((cx, cy)) => {
+            !cx.is_finite() || !cy.is_finite() || (cx - x).abs() >= 1.0 || (cy - y).abs() >= 1.0
+        }
+        None => true,
+    };
+    moved.then_some((x, y))
+}
 pub const MAX_TRUSTED_SSIDS: usize = 100;
 pub const MAX_SCENE_RULES: usize = 64;
 pub const MAX_SCENE_NODE_SELECTIONS: usize = 16;
@@ -1749,6 +1785,84 @@ mod tests {
         assert_eq!(
             clamp_floating_position(Some((-5000.0, -5000.0)), FLOATING_WIDTH, FLOATING_HEIGHT, &[], None),
             (FLOATING_MARGIN, FLOATING_MARGIN)
+        );
+    }
+
+    #[test]
+    fn reclamp_floating_decision_handles_scale_resolution_and_missing_geometry() {
+        let primary_hd = MonitorRect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 };
+        let primary_scaled = MonitorRect { x: 0.0, y: 0.0, width: 1280.0, height: 720.0 };
+
+        // Still inside bounds after scale change (or sub-pixel drift < 1px) -> no move.
+        assert_eq!(
+            reclamp_floating_decision(
+                Some((400.0, 200.0)),
+                Some((400.0, 200.0)),
+                FLOATING_WIDTH,
+                FLOATING_HEIGHT,
+                &[primary_scaled],
+                Some(primary_scaled),
+            ),
+            None
+        );
+
+        // Resolution/DPI change shrinks logical area so previous right-bottom position is off-screen -> resets to safe corner.
+        let expected_scaled_corner = (
+            1280.0 - FLOATING_WIDTH - FLOATING_MARGIN,
+            720.0 - FLOATING_HEIGHT - FLOATING_MARGIN,
+        );
+        assert_eq!(
+            reclamp_floating_decision(
+                Some((1700.0, 980.0)),
+                Some((1700.0, 980.0)),
+                FLOATING_WIDTH,
+                FLOATING_HEIGHT,
+                &[primary_scaled],
+                Some(primary_scaled),
+            ),
+            Some(expected_scaled_corner)
+        );
+
+        // Partially clipping right edge after resolution shrink -> clamps cleanly inside edge.
+        assert_eq!(
+            reclamp_floating_decision(
+                Some((1220.0, 690.0)),
+                None,
+                FLOATING_WIDTH,
+                FLOATING_HEIGHT,
+                &[primary_scaled],
+                Some(primary_scaled),
+            ),
+            Some((1280.0 - FLOATING_WIDTH, 720.0 - FLOATING_HEIGHT))
+        );
+
+        // Missing live outer_position falls back to corrupted saved coords and repairs them.
+        assert_eq!(
+            reclamp_floating_decision(
+                None,
+                Some((-5000.0, -5000.0)),
+                FLOATING_WIDTH,
+                FLOATING_HEIGHT,
+                &[primary_hd],
+                Some(primary_hd),
+            ),
+            Some((
+                1920.0 - FLOATING_WIDTH - FLOATING_MARGIN,
+                1080.0 - FLOATING_HEIGHT - FLOATING_MARGIN,
+            ))
+        );
+
+        // No monitor geometry available (e.g. Wayland or display hotplug transient) -> do not jump window.
+        assert_eq!(
+            reclamp_floating_decision(
+                Some((500.0, 300.0)),
+                Some((500.0, 300.0)),
+                FLOATING_WIDTH,
+                FLOATING_HEIGHT,
+                &[],
+                None,
+            ),
+            None
         );
     }
 }

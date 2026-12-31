@@ -1007,6 +1007,16 @@ export function createStore(backend: Backend) {
       }
       websiteProbeResults.value = nextResults
     }
+    if (
+      typeof shell.floating_window === 'boolean' &&
+      app.value &&
+      app.value.floating_window !== shell.floating_window
+    ) {
+      app.value = {
+        ...app.value,
+        floating_window: shell.floating_window,
+      }
+    }
   }
 
   async function setHomeLayout(layout: HomeLayoutConfig | null) {
@@ -2508,10 +2518,18 @@ export function createStore(backend: Backend) {
       }
       const now = Date.now()
       testTimes.value[event.node] = now
-      appendNodeDelaySample(event.node, event.delay, event.failed, now)
-      recordedDelayHistoryInRun.add(event.node)
+      if (!nonTestNodeNames(snapshot.value.node_catalog).has(event.node)) {
+        appendNodeDelaySample(event.node, event.delay, event.failed, now)
+        recordedDelayHistoryInRun.add(event.node)
+      }
     }
     testProgress.value = { tested: event.tested, total: event.total }
+  }
+
+  const NON_TEST_POLICY_NAMES = ['REJECT', 'REJECT-DROP', 'PASS'] as const
+
+  function nonTestNodeNames(catalog: Snapshot['node_catalog']): Set<string> {
+    return new Set<string>([...NON_TEST_POLICY_NAMES, ...catalog.map((group) => group.name)])
   }
 
   /**
@@ -2521,7 +2539,7 @@ export function createStore(backend: Backend) {
    */
   function announceNodeTest(result: Snapshot, targetNames?: readonly string[], quiet = false) {
     const targets = targetNames ? new Set(targetNames) : null
-    const skipped = new Set(['REJECT', 'REJECT-DROP', 'PASS', ...result.node_catalog.map((group) => group.name)])
+    const skipped = nonTestNodeNames(result.node_catalog)
     const seen = new Map<string, boolean>()
     result.node_catalog.forEach((group) =>
       group.nodes.forEach((node) => {
@@ -2582,13 +2600,16 @@ export function createStore(backend: Backend) {
       applyAction(result)
       if (!result.nodes_error && names.length > 0) {
         const now = Date.now()
+        const targets = new Set(names)
+        const skipped = nonTestNodeNames(result.node_catalog)
         const seen = new Set<string>()
         for (const group of result.node_catalog) {
           for (const node of group.nodes) {
             if (
+              skipped.has(node.name) ||
               seen.has(node.name) ||
               recordedDelayHistoryInRun.has(node.name) ||
-              !names.includes(node.name)
+              !targets.has(node.name)
             ) {
               continue
             }

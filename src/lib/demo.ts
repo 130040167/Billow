@@ -25,6 +25,7 @@ import {
   INSIGHT_OTHER,
   INSIGHT_UNKNOWN_APP,
   LANDING_GROUP_NAME,
+  MAX_WEBSITE_CHECK_TARGETS,
   RUNTIME_LOG_LEVELS,
   TRAFFIC_DIRECT,
   VISUAL_RULE_TYPES,
@@ -2018,6 +2019,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       home_pinned_groups: [...homePinnedGroups],
       home_layout: effectiveHomeLayout(),
       website_check_targets: effectiveWebsiteCheckTargets(),
+      floating_window: Boolean(app.floating_window),
     }
   }
 
@@ -3505,7 +3507,10 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       show_tray_speed:
         typeof shell.show_tray_speed === 'boolean' ? shell.show_tray_speed : app.show_tray_speed,
       floating_window:
-        typeof shell.floating_window === 'boolean' ? shell.floating_window : Boolean(app.floating_window),
+        (app.platform === 'windows' || app.platform === 'linux') &&
+        (typeof shell.floating_window === 'boolean'
+          ? shell.floating_window
+          : Boolean(app.floating_window)),
       auto_exit_ip: typeof shell.auto_exit_ip === 'boolean' ? shell.auto_exit_ip : app.auto_exit_ip,
       traffic_history: typeof shell.traffic_history === 'boolean' ? shell.traffic_history : app.traffic_history,
       exit_ip_details: typeof shell.exit_ip_details === 'boolean' ? shell.exit_ip_details : app.exit_ip_details,
@@ -3796,14 +3801,19 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       return app
     },
     async setAppBehavior(closeToTray, silentStart, releaseUiOnClose, showTraySpeed, floatingWindow) {
+      const supported = app.platform === 'windows' || app.platform === 'linux'
+      const nextFloating =
+        typeof floatingWindow === 'boolean' ? supported && floatingWindow : app.floating_window
+      const floatingChanged = nextFloating !== app.floating_window
       app = {
         ...app,
         close_to_tray: closeToTray,
         silent_start: silentStart,
         release_ui_on_close: releaseUiOnClose,
         show_tray_speed: typeof showTraySpeed === 'boolean' ? showTraySpeed : app.show_tray_speed,
-        floating_window: typeof floatingWindow === 'boolean' ? floatingWindow : app.floating_window,
+        floating_window: nextFloating,
       }
+      if (floatingChanged) emitShellChanged()
       return app
     },
     async setFloatingWindow(enabled) {
@@ -3979,7 +3989,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       }
       const flag: { cancelled: boolean; wake?: () => void } = { cancelled: false }
       websiteProbeCancel = flag
-      const list = targets ? targets.map((item) => ({ ...item })) : effectiveWebsiteCheckTargets()
+      const list = targets
+        ? targets.slice(0, MAX_WEBSITE_CHECK_TARGETS).map((item) => ({ ...item }))
+        : effectiveWebsiteCheckTargets()
       const results: WebsiteProbeResult[] = []
       try {
         for (const [index, target] of list.entries()) {

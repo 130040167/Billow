@@ -2798,6 +2798,8 @@ export interface ShellState {
   home_layout?: HomeLayoutConfig
   /** Custom website connectivity probe targets (R6), synced via ShellBackup. */
   website_check_targets?: WebsiteCheckTarget[]
+  /** Compact floating speed window switch on Windows/Linux (R10), mirrored from AppInfo for shell-changed sync. */
+  floating_window?: boolean
   /** True when the UI is served by standalone `billow-server`. */
   server_mode?: boolean
 }

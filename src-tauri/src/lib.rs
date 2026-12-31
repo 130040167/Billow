@@ -1652,6 +1652,7 @@ struct ShellInfo {
     home_pinned_groups: Vec<String>,
     home_layout: shell::HomeLayoutConfig,
     website_check_targets: Vec<shell::WebsiteCheckTarget>,
+    floating_window: bool,
 }
 
 impl ShellInfo {
@@ -1666,6 +1667,7 @@ impl ShellInfo {
             home_pinned_groups: state.home_pinned_groups.clone(),
             home_layout: state.effective_home_layout(),
             website_check_targets: state.effective_website_check_targets(),
+            floating_window: floating_window_supported() && state.floating_window,
         }
     }
 }
@@ -2795,6 +2797,7 @@ async fn prepare_app_update(app: AppHandle) -> Result<(), String> {
         // to exit before the Windows NSIS installer launches, otherwise the per-user installer
         // cannot terminate an elevated Billow process and aborts with "Failed to kill Billow".
         APP_UPDATING.store(true, Ordering::SeqCst);
+        close_floating_window_for_exit(&app);
         release_proxy_on_exit(&app);
         #[cfg(target_os = "windows")]
         if let Some(tray) = app.remove_tray_by_id("billow") {
@@ -4260,7 +4263,10 @@ async fn website_probe(
                 .ok_or_else(|| i18n::tr(i18n::Key::DiagnosticsNotConnected).to_string())
         })?;
         let targets = match targets {
-            Some(custom) => custom,
+            Some(mut custom) => {
+                custom.truncate(shell::MAX_WEBSITE_CHECK_TARGETS);
+                custom
+            }
             None => {
                 let store = app.state::<Store>();
                 let state = lock(&store.state);
@@ -5360,6 +5366,7 @@ fn apply_manual_backup(
     i18n::apply_preference(&shell_after.language);
     apply_native_theme(&app, &shell_after.theme);
     apply_native_palette(&app, &shell_after.palette, &shell_after.theme);
+    sync_floating_window(&app, floating_window_supported() && shell_after.floating_window);
     #[cfg(target_os = "android")]
     if shell_after.wifi_scene.enabled != shell_before.wifi_scene.enabled {
         if shell_after.wifi_scene.enabled {
@@ -5391,6 +5398,7 @@ fn apply_manual_backup(
     }
     refresh_tray(&app, &restored);
     sync_ios_shortcuts_index(&restored);
+    let _ = app.emit("shell-changed", ShellInfo::of(&shell_after));
     Ok(restored)
 }
 
@@ -6008,6 +6016,11 @@ fn set_app_behavior(
         sync_floating_window(&app, enabled);
         let snapshot = with_profile(&app, |session| session.book.snapshot());
         refresh_tray(&app, &snapshot);
+        let info = {
+            let store = app.state::<Store>();
+            ShellInfo::of(&lock(&store.state))
+        };
+        let _ = app.emit("shell-changed", info);
     }
     notify_sync_local_change(&app);
     app_info(app)
@@ -8078,6 +8091,7 @@ fn sync_floating_window(app: &AppHandle, enabled: bool) {
     }
 
     if let Some(window) = app.get_webview_window("floating") {
+        reclamp_floating_window(app);
         let _ = window.show();
         let _ = window.set_always_on_top(true);
         set_floating_window_visible(app, true);
@@ -8162,6 +8176,67 @@ fn close_floating_window_for_exit(app: &AppHandle) {
 fn close_floating_window_for_exit(_app: &AppHandle) {}
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
+fn reclamp_floating_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("floating") else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0).max(0.1);
+    let current_pos = window.outer_position().ok().and_then(|physical| {
+        let logical = physical.to_logical::<f64>(scale);
+        (logical.x.is_finite() && logical.y.is_finite()).then_some((logical.x, logical.y))
+    });
+    let (width, height) = window
+        .outer_size()
+        .ok()
+        .and_then(|physical| {
+            let logical = physical.to_logical::<f64>(scale);
+            (logical.width.is_finite()
+                && logical.height.is_finite()
+                && logical.width > 0.0
+                && logical.height > 0.0)
+                .then_some((logical.width, logical.height))
+        })
+        .unwrap_or((shell::FLOATING_WIDTH, shell::FLOATING_HEIGHT));
+    let saved_pos = {
+        let store = app.state::<Store>();
+        let state = lock(&store.state);
+        state.floating_window_x.zip(state.floating_window_y)
+    };
+    let monitors: Vec<shell::MonitorRect> = app
+        .available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(monitor_to_rect)
+        .collect();
+    let primary = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .as_ref()
+        .map(monitor_to_rect);
+    let Some((x, y)) =
+        shell::reclamp_floating_decision(current_pos, saved_pos, width, height, &monitors, primary)
+    else {
+        return;
+    };
+    let _ = window.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
+    let store = app.state::<Store>();
+    let mut state = lock(&store.state);
+    let changed = state
+        .floating_window_x
+        .zip(state.floating_window_y)
+        .is_none_or(|(sx, sy)| (sx - x).abs() >= 1.0 || (sy - y).abs() >= 1.0);
+    if changed {
+        state.floating_window_x = Some(x);
+        state.floating_window_y = Some(y);
+        persist(app, &state);
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn reclamp_floating_window(_app: &AppHandle) {}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn remember_floating_position(app: &AppHandle) {
     let Some(window) = app.get_webview_window("floating") else {
         return;
@@ -8212,6 +8287,7 @@ fn on_window_event(app: &AppHandle, label: &str, event: tauri::WindowEvent) {
     if label == "floating" {
         match event {
             tauri::WindowEvent::Moved(_) => remember_floating_position(app),
+            tauri::WindowEvent::ScaleFactorChanged { .. } => reclamp_floating_window(app),
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 set_floating_window_enabled(app, false);
@@ -8238,7 +8314,10 @@ fn on_window_event(app: &AppHandle, label: &str, event: tauri::WindowEvent) {
         // Windows reports a minimized window as a zero-size resize.
         #[cfg(target_os = "windows")]
         tauri::WindowEvent::Resized(_) => set_webview_memory_low(app, true),
-        tauri::WindowEvent::ScaleFactorChanged { .. } => remember_window_size(app),
+        tauri::WindowEvent::ScaleFactorChanged { .. } => {
+            remember_window_size(app);
+            reclamp_floating_window(app);
+        }
         #[cfg(desktop)]
         tauri::WindowEvent::ThemeChanged(_) => {
             let (palette, theme) = {
@@ -8293,6 +8372,7 @@ fn on_window_event(app: &AppHandle, label: &str, event: tauri::WindowEvent) {
                 set_desktop_window_visible(app, false);
                 return;
             }
+            close_floating_window_for_exit(app);
             release_proxy_on_exit(app);
         }
         _ => {}
@@ -12937,5 +13017,20 @@ rules:
             Some(("Fast".to_string(), 42))
         );
         assert_eq!(fastest_reachable_node_in_group(&snapshot, "MISSING"), None);
+    }
+
+    #[test]
+    fn shell_info_exposes_floating_window_respecting_platform_support() {
+        let mut state = ShellState::default();
+        assert!(!ShellInfo::of(&state).floating_window);
+
+        state.floating_window = true;
+        let info = ShellInfo::of(&state);
+        assert_eq!(info.floating_window, floating_window_supported());
+        let json = serde_json::to_value(&info).expect("serialize ShellInfo");
+        assert_eq!(
+            json.get("floating_window").and_then(|v| v.as_bool()),
+            Some(floating_window_supported())
+        );
     }
 }

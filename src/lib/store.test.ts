@@ -1205,11 +1205,79 @@ describe('node retest, unused group and custom rule hints (R8–R10)', () => {
     probeSpy.mockClear()
     expect(await store.runWebsiteProbe()).toEqual([])
     expect(probeSpy).not.toHaveBeenCalled()
+
+    // Custom targets passed directly to backend.websiteProbe are capped at 12 while keeping invalid_url errors.
+    await settle(store.connect(), 1100)
+    const oversized = Array.from({ length: 15 }, (_, idx) => ({
+      id: `custom-${idx}`,
+      name: `Custom ${idx}`,
+      url: idx === 0 ? 'javascript:alert(1)' : `https://site${idx}.example.com`,
+    }))
+    const capped = await settle(backend.websiteProbe!(oversized, 99), 1000)
+    expect(capped.length).toBe(12)
+    expect(capped[0]).toMatchObject({ id: 'custom-0', ok: false, error: 'invalid_url' })
+    expect(capped[11]?.id).toBe('custom-11')
+  })
+
+  it('syncs floating_window across shell-changed events and manual backup restores', async () => {
+    const backend = createDemoBackend({ profiles: true, os: 'windows' })
+    const scope = effectScope()
+    const store = scope.run(() => createStore(backend))!
+    cleanup.push(() => { store.stop(); scope.stop() })
+    const settle = async <T>(action: Promise<T>, ms = 400) => {
+      await vi.advanceTimersByTimeAsync(ms)
+      const result = await action
+      await flushPromises()
+      return result
+    }
+
+    await settle(store.start())
+    expect(store.app.value?.floating_window).toBe(false)
+
+    // External toggle (e.g. tray or floating window context menu) pushes shell-changed.
+    await backend.setFloatingWindow!(true)
+    await flushPromises()
+    expect(store.app.value?.floating_window).toBe(true)
+
+    // External disable pushes shell-changed back to false.
+    await backend.setFloatingWindow!(false)
+    await flushPromises()
+    expect(store.app.value?.floating_window).toBe(false)
+
+    // Manual backup restore updating floating_window syncs immediately via shell-changed.
+    const backupWithFloating = JSON.stringify({
+      format: 'billow-backup',
+      version: 1,
+      app_version: '0.1.96',
+      platform: 'desktop',
+      device: 'Win-PC',
+      created_ms: Date.now(),
+      profiles: {
+        active_id: null,
+        profiles: [],
+        settings: store.snapshot.value.settings,
+        tun_wanted: false,
+        excluded_packages: [],
+        included_packages: [],
+        app_mode: 'exclude',
+        chosen_mode: 'rule',
+      },
+      shell: {
+        theme: 'dark',
+        palette: 'sapphire',
+        close_to_tray: true,
+        silent_start: false,
+        language: 'zh-CN',
+        floating_window: true,
+      },
+    })
+    await settle(backend.restoreBackup(backupWithFloating))
+    expect(store.app.value?.floating_window).toBe(true)
   })
 
   it('tracks up to 10 session latency samples per node across single and batch tests including timeouts', async () => {
     const { store, nodesOf, settle } = await open()
-    const nodeName = nodesOf('节点选择').nodes[0]!.name
+    const nodeName = nodesOf('自动选择').nodes[0]!.name
     expect(store.nodeDelaySamples(nodeName)).toEqual([])
 
     // Run 12 tests for the same node; history caps cleanly at 10 most recent samples.
@@ -1227,5 +1295,34 @@ describe('node retest, unused group and custom rule hints (R8–R10)', () => {
     const failedSamples = timeoutStore.nodeDelaySamples(failedNode)
     expect(failedSamples.length).toBe(1)
     expect(failedSamples[0]).toMatchObject({ delay: null, failed: true })
+
+    // Group test fallback (without progress events) skips nested group names & reserved policies while recording real nodes.
+    const { backend: skipBackend, store: skipStore, settle: skipSettle } = await open()
+    const baseGroup = skipStore.snapshot.value.node_catalog.find((g) => g.name === '节点选择')!
+    const groupNames = new Set(skipStore.snapshot.value.node_catalog.map((g) => g.name))
+    const realNode = baseGroup.nodes.find(
+      (n) => !groupNames.has(n.name) && n.name !== 'REJECT' && n.name !== 'REJECT-DROP' && n.name !== 'PASS',
+    )!
+    baseGroup.nodes.push(
+      { name: 'REJECT', selected: false, delay_ms: null, failed: false, node_type: 'Reject', tags: [] },
+      { name: 'PASS', selected: false, delay_ms: null, failed: false, node_type: 'Pass', tags: [] },
+    )
+    vi.spyOn(skipBackend, 'testGroup').mockImplementation(async (group) => {
+      const snap = structuredClone(skipStore.snapshot.value)
+      const g = snap.node_catalog.find((item) => item.name === group)!
+      g.nodes = g.nodes.map((n) =>
+        n.name === realNode.name
+          ? { ...n, delay_ms: 88, failed: false }
+          : n.name === '自动选择' || n.name === 'REJECT' || n.name === 'PASS'
+            ? { ...n, delay_ms: 12, failed: false }
+            : n,
+      )
+      return snap
+    })
+    await skipSettle(skipStore.testGroup('节点选择'), 500)
+    expect(skipStore.nodeDelaySamples(realNode.name).at(-1)).toMatchObject({ delay: 88, failed: false })
+    expect(skipStore.nodeDelaySamples('自动选择')).toEqual([])
+    expect(skipStore.nodeDelaySamples('REJECT')).toEqual([])
+    expect(skipStore.nodeDelaySamples('PASS')).toEqual([])
   })
 })
