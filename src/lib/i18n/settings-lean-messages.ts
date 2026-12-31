@@ -6,7 +6,6 @@ const settingsLeanMessages: Record<string, string> = {
   '关闭后停用并隐藏入口': 'Turning this off disables and hides it',
 
   // Appearance & home
-  '当前为{0}': 'Currently {0}',
   '连接或切换节点时查询 ip.sb（备用 ipinfo.io）': 'Queries ip.sb (fallback ipinfo.io) when you connect or switch nodes',
   '仅存于本机，保留 {0} 天': 'Stored only on this device for {0} days',
 

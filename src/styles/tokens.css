@@ -59,8 +59,6 @@
   --on-accent: #ffffff;
   --primary-fill: var(--accent);
   --brand-tile: linear-gradient(145deg, #2997ff 0%, #0071e3 54%, #005bb5 100%);
-  --grad-a: #2997ff;
-  --grad-b: #0071e3;
   /* Progress fills are plain. SubscriptionUsage.vue still uses these names. */
   --flow-gradient: var(--accent);
   --flow-gradient-warn: var(--fair);
@@ -270,8 +268,6 @@
     --accent-border: color-mix(in srgb, var(--accent) 36%, transparent);
     --on-accent: #06182c;
     --brand-tile: linear-gradient(145deg, #5ac8fa 0%, #0a84ff 54%, #0066cc 100%);
-    --grad-a: #5ac8fa;
-    --grad-b: #0a84ff;
 
     --good: #30d158;
     --good-soft: rgba(48, 209, 88, 0.16);
@@ -354,8 +350,6 @@
   --accent-border: color-mix(in srgb, var(--accent) 36%, transparent);
   --on-accent: #06182c;
   --brand-tile: linear-gradient(145deg, #5ac8fa 0%, #0a84ff 54%, #0066cc 100%);
-  --grad-a: #5ac8fa;
-  --grad-b: #0a84ff;
 
   --good: #30d158;
   --good-soft: rgba(48, 209, 88, 0.16);

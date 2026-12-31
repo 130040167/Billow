@@ -16,8 +16,7 @@ export interface PaletteToneMeta {
   /** 145-degree linear-gradient `[top, mid, bottom]` hex stops mirroring `--brand-tile`. */
   brandTile: readonly [string, string, string]
   /**
-   * Gradient pair `[--grad-a, --grad-b]` for the brand color and the appearance
-   * palette previews. Pages and cards stay plain.
+   * Gradient pair for the appearance palette previews. Pages and cards stay plain.
    */
   grad: readonly [string, string]
 }
@@ -60,8 +59,7 @@ export function getPlatformSurfaceBg(_platform: unknown, dark: boolean): string 
 
 /**
  * Single source of truth for all 6 Billow palettes across light and dark modes.
- * High-clarity WCAG-compliant accents, 3-stop `brandTile` gradients and the
- * mobile `grad` pair mirror
+ * High-clarity WCAG-compliant accents and 3-stop `brandTile` gradients mirror
  * `src/styles/tokens.css` (sapphire, default), `src/styles/palettes.css` (alternates),
  * and `src-tauri/src/lib.rs` `palette_tile_stops()`.
  */

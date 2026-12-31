@@ -947,12 +947,15 @@ async function checkGroupLines(page, variant, where) {
   return found
 }
 
-/** Route, address, state and rules share the second line of a custom node: the address gives way first, then the route. */
+/**
+ * Route, address, state and rules share the second line of a custom node: the address gives way first, then the route.
+ * On the first line a name is whole where it fits; where it does not, its start keeps 4em or all of a shorter one.
+ */
 async function checkCustomNodeRows(page) {
   await withStore(page, async (store) => {
     const link = (host, name) => `trojan://secret@${host}:443#${encodeURIComponent(name)}`
     const group = '一个名字特别长的订阅代理组用于测试截断 International Relay'
-    await store.importCustomNodes([link('9.142.9.172', 'webshare'), link('hyperpods-hk.124.example.com', 'nnc-replace'), link('2001-678-12ac-2301.ipv6.example.com', '🇭🇰 香港|nnr')].join('\n'), { kind: 'profile_group', group: null })
+    await store.importCustomNodes([link('9.142.9.172', 'webshare'), link('hyperpods-hk.124.example.com', 'nnc-replace'), link('2001-678-12ac-2301.ipv6.example.com', '🇭🇰 香港|nnr'), link('198.51.100.7', 'US-hyperpods.example.com'), link('198.51.100.8', '🇭🇰 香港 高速专线中转备用节点')].join('\n'), { kind: 'profile_group', group: null })
     await store.importCustomNodes(link('158.51.112.3', 'long-route'), { kind: 'profile_group', group })
     await store.importCustomNodes(link('203.0.113.9', 'missing-front'), { kind: 'custom_node', id: 'gone-with-a-long-identifier' })
   })
@@ -971,7 +974,7 @@ async function checkCustomNodeRows(page) {
       const problems = await page.evaluate(() => {
         const problems = []
         const rows = [...document.querySelectorAll('.custom-node-meta-main')]
-        if (rows.length < 5) problems.push(`only ${rows.length} rows`)
+        if (rows.length < 7) problems.push(`only ${rows.length} rows`)
         /** The text as drawn: cut off by every box around it that cuts. */
         const ink = (el, row) => {
           let [left, right] = [Infinity, -Infinity]
@@ -1005,6 +1008,13 @@ async function checkCustomNodeRows(page) {
           const address = row.querySelector('.custom-node-endpoint')
           const cut = route.scrollWidth > route.clientWidth + 1
           if (cut && address && address.getBoundingClientRect().width > 1) problems.push(`"${label}": the route is cut before the address`)
+          const name = row.closest('li').querySelector('.custom-node-name')
+          const [head, tail] = ['.node-name-head', '.node-name-tail'].map((part) => name.querySelector(part))
+          const lost = (el) => (el ? el.scrollWidth - el.clientWidth : 0)
+          const line = name.parentElement
+          const free = line.getBoundingClientRect().right - line.lastElementChild.getBoundingClientRect().right
+          if ((lost(head) > 1 || lost(tail) > 1) && free > 1) problems.push(`"${label}": the name is cut with ${Math.round(free)}px to spare`)
+          if (head.clientWidth < Math.min(parseFloat(getComputedStyle(name).fontSize) * 4, head.scrollWidth) - 1) problems.push(`"${label}": the start of the name is cut to ${head.clientWidth}px`)
         }
         return problems
       })

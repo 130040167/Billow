@@ -367,9 +367,11 @@
   font-weight: 600;
   line-height: 1.35;
 }
-/* The name is as wide as its text, so a share of that width would cut a short one. The start gives way first. */
+/* The name is as wide as its text, so a share of that width would cut a short one.
+   The start keeps 4em, or all of a shorter one, and grows into what the end leaves free. */
 .custom-node-card .custom-node-name .node-name-head {
-  flex: 0 9999 auto;
+  flex: 1 0 4em;
+  max-width: max-content;
 }
 .custom-node-card .custom-node-name .node-name-tail {
   flex: 0 1 auto;

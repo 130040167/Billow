@@ -3,8 +3,8 @@
    Default palette ("sapphire" / 晴空蓝) and all neutral surfaces live in
    tokens.css. Palettes only override accent/tint tokens (accent, its hover/
    ink/soft variants, on-accent, brand tile, telemetry series) in light and
-   dark modes, plus the unified ambient gradient pair (--grad-a/--grad-b).
-   Accent and gradient values are mirrored in src/lib/palettes.ts.
+   dark modes.
+   Accent and brand tile values are mirrored in src/lib/palettes.ts.
    ═══════════════════════════════════════════════════════════════════════════ */
 
 /* ───────────── 1. Teal / 碧潮 ───────────── */
@@ -16,8 +16,6 @@
   --on-accent: #ffffff;
 
   --brand-tile: linear-gradient(145deg, #14b8a6 0%, #0f766e 54%, #115e59 100%);
-  --grad-a: #14b8a6;
-  --grad-b: #0f766e;
 
   --data-down: #0f766e;
   --data-up: #d97706;
@@ -32,8 +30,6 @@
     --on-accent: #042420;
 
     --brand-tile: linear-gradient(145deg, #5eead4 0%, #14b8a6 54%, #0f766e 100%);
-    --grad-a: #2dd4bf;
-    --grad-b: #06b6d4;
 
     --data-down: #2dd4bf;
     --data-up: #fbbf24;
@@ -48,8 +44,6 @@
   --on-accent: #042420;
 
   --brand-tile: linear-gradient(145deg, #5eead4 0%, #14b8a6 54%, #0f766e 100%);
-  --grad-a: #2dd4bf;
-  --grad-b: #06b6d4;
 
   --data-down: #2dd4bf;
   --data-up: #fbbf24;
@@ -64,8 +58,6 @@
   --on-accent: #ffffff;
 
   --brand-tile: linear-gradient(145deg, #6366f1 0%, #4f46e5 54%, #3730a3 100%);
-  --grad-a: #6366f1;
-  --grad-b: #4f46e5;
 
   --data-down: #4f46e5;
   --data-up: #0f766e;
@@ -80,8 +72,6 @@
     --on-accent: #11133c;
 
     --brand-tile: linear-gradient(145deg, #818cf8 0%, #6366f1 54%, #4338ca 100%);
-    --grad-a: #818cf8;
-    --grad-b: #6366f1;
 
     --data-down: #818cf8;
     --data-up: #2dd4bf;
@@ -96,8 +86,6 @@
   --on-accent: #11133c;
 
   --brand-tile: linear-gradient(145deg, #818cf8 0%, #6366f1 54%, #4338ca 100%);
-  --grad-a: #818cf8;
-  --grad-b: #6366f1;
 
   --data-down: #818cf8;
   --data-up: #2dd4bf;
@@ -112,8 +100,6 @@
   --on-accent: #ffffff;
 
   --brand-tile: linear-gradient(145deg, #ea580c 0%, #c2410c 54%, #9a3412 100%);
-  --grad-a: #ea580c;
-  --grad-b: #c2410c;
 
   --data-down: #c2410c;
   --data-up: #0f766e;
@@ -128,8 +114,6 @@
     --on-accent: #2b1002;
 
     --brand-tile: linear-gradient(145deg, #fb923c 0%, #ea580c 54%, #9a3412 100%);
-    --grad-a: #fb923c;
-    --grad-b: #ea580c;
 
     --data-down: #fb923c;
     --data-up: #2dd4bf;
@@ -144,8 +128,6 @@
   --on-accent: #2b1002;
 
   --brand-tile: linear-gradient(145deg, #fb923c 0%, #ea580c 54%, #9a3412 100%);
-  --grad-a: #fb923c;
-  --grad-b: #ea580c;
 
   --data-down: #fb923c;
   --data-up: #2dd4bf;
@@ -160,8 +142,6 @@
   --on-accent: #ffffff;
 
   --brand-tile: linear-gradient(145deg, #e11d48 0%, #be123c 54%, #881337 100%);
-  --grad-a: #e11d48;
-  --grad-b: #be123c;
 
   --data-down: #be123c;
   --data-up: #0f766e;
@@ -176,8 +156,6 @@
     --on-accent: #310613;
 
     --brand-tile: linear-gradient(145deg, #fb7185 0%, #e11d48 54%, #9f1239 100%);
-    --grad-a: #fb7185;
-    --grad-b: #e11d48;
 
     --data-down: #fb7185;
     --data-up: #2dd4bf;
@@ -192,8 +170,6 @@
   --on-accent: #310613;
 
   --brand-tile: linear-gradient(145deg, #fb7185 0%, #e11d48 54%, #9f1239 100%);
-  --grad-a: #fb7185;
-  --grad-b: #e11d48;
 
   --data-down: #fb7185;
   --data-up: #2dd4bf;
@@ -208,8 +184,6 @@
   --on-accent: #ffffff;
 
   --brand-tile: linear-gradient(145deg, #475569 0%, #1e293b 54%, #0f172a 100%);
-  --grad-a: #475569;
-  --grad-b: #1e293b;
 
   --data-down: #1e293b;
   --data-up: #64748b;
@@ -225,8 +199,6 @@
     --on-accent: #0f172a;
 
     --brand-tile: linear-gradient(145deg, #64748b 0%, #334155 54%, #1e293b 100%);
-    --grad-a: #94a3b8;
-    --grad-b: #64748b;
 
     --data-down: #e2e8f0;
     --data-up: #94a3b8;
@@ -242,8 +214,6 @@
   --on-accent: #0f172a;
 
   --brand-tile: linear-gradient(145deg, #64748b 0%, #334155 54%, #1e293b 100%);
-  --grad-a: #94a3b8;
-  --grad-b: #64748b;
 
   --data-down: #e2e8f0;
   --data-up: #94a3b8;
