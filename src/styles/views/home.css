@@ -1,4 +1,4 @@
-/* Home: notices, then three cards on every width: connection, usage, proxy groups. */
+/* Home: modern native Bento dashboard — dual-column Hero cockpit, adaptive summary grid, on-demand website check, and manual-first proxy groups. */
 
 .page.home,
 .home-grid {
@@ -9,19 +9,21 @@
   flex-direction: column;
   min-width: 0;
 }
-/* One inner edge for all three cards. */
 .shell:not(.compact) .home-grid {
-  --row-pad-x: 24px;
+  --row-pad-x: 20px;
 }
 .compact .page.home {
   gap: 10px;
 }
 .compact .home-grid {
-  gap: 10px;
+  gap: 12px;
 }
 
-/* ───────────── Profile switch in the header ───────────── */
+/* ───────────── Header Actions: Profile Switch & Customize ───────────── */
 .page-header-actions:has(> .home-profile-switch) {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   min-width: 0;
 }
 .home-profile-switch {
@@ -29,18 +31,19 @@
   align-items: center;
   gap: 5px;
   min-width: 0;
-  max-width: 340px;
+  max-width: 300px;
   min-height: 32px;
   margin-right: 0;
   padding: 0 10px 0 12px;
-  border-radius: var(--radius-control);
+  border-radius: var(--radius-pill);
+  background: var(--control-track);
   color: var(--text-2);
   font-size: var(--type-secondary);
   font-weight: 560;
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .home-profile-switch:hover {
-  background: var(--hover);
+  background: color-mix(in srgb, var(--text) 10%, transparent);
   color: var(--text);
 }
 .home-profile-switch > .icon {
@@ -53,11 +56,23 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.home-customize-btn {
+  flex: none;
+  color: var(--text-3);
+}
+.home-customize-btn:hover {
+  color: var(--text);
+}
 .compact .home-profile-switch {
-  max-width: 58vw;
+  max-width: 50vw;
   min-width: var(--touch-min);
   min-height: var(--touch-min);
-  padding: 0 2px 0 10px;
+  padding: 0 6px 0 10px;
+  border-radius: var(--radius-control);
+  background: transparent;
+}
+.compact .home-profile-switch:hover {
+  background: var(--hover);
 }
 
 /* ───────────── Notices ───────────── */
@@ -102,7 +117,6 @@
 }
 .home-notice-text {
   display: flex;
-  /* The buttons go below before they squeeze the text. */
   flex: 1 1 200px;
   flex-direction: column;
   gap: 1px;
@@ -133,7 +147,6 @@
 .compact .home-notice-text {
   flex-basis: calc(100% - 30px);
 }
-/* Under the text, in line with it. */
 .compact .home-notice-actions {
   flex: 1 1 100%;
   justify-content: flex-start;
@@ -143,33 +156,139 @@
 .compact .home-notice-icon {
   margin-top: 2px;
 }
-/* A plain text action starts where the text above it does. */
 .compact .home-notice-actions > .btn.ghost:first-child {
   margin-left: -12px;
 }
 
-/* ───────────── Connection ───────────── */
-.home-connect,
-.home-info {
+/* ───────────── Bento Hero Cockpit (R1, R2, R3) ───────────── */
+.home-connect {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
   min-width: 0;
-  padding: 20px var(--row-pad-x);
-  border: 1px solid var(--card-border-subtle);
-  border-radius: var(--radius-card);
-  background: var(--surface);
-}
-.home-control-center {
-  container: home-pane / inline-size;
-}
-.compact :is(.home-connect, .home-info) {
-  padding-block: 16px;
 }
 
-/* Status, with the button across from it and one line below. */
+/* Connection-state atmosphere tokens */
+.home-hero-card.state-idle {
+  --hero-state-accent: var(--hero-state-idle-accent);
+  --hero-state-tint: var(--hero-state-idle-tint);
+}
+.home-hero-card.state-proxy {
+  --hero-state-accent: var(--hero-state-proxy-accent);
+  --hero-state-tint: var(--hero-state-proxy-tint);
+}
+.home-hero-card.state-tun {
+  --hero-state-accent: var(--hero-state-tun-accent);
+  --hero-state-tint: var(--hero-state-tun-tint);
+}
+.home-hero-card.state-bare {
+  --hero-state-accent: var(--hero-state-bare-accent);
+  --hero-state-tint: var(--hero-state-bare-tint);
+}
+
+.home-hero-card {
+  position: relative;
+  container: home-pane / inline-size;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-width: 0;
+  overflow: hidden;
+  padding: 20px var(--row-pad-x) 18px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-card);
+  background-color: var(--surface);
+  background-image: linear-gradient(180deg, var(--hero-state-tint) 0%, transparent 68%);
+  box-shadow: var(--card-shadow);
+  transition: border-color var(--dur-base) var(--ease), box-shadow var(--dur-base) var(--ease);
+}
+/* Restrained top state ribbon (R1) */
+.home-hero-card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: 2.5px;
+  background: var(--hero-state-accent);
+  opacity: 0.92;
+  transition: background var(--dur-base) var(--ease), opacity var(--dur-base) var(--ease);
+  pointer-events: none;
+}
+.home-hero-card.state-idle::before {
+  opacity: 0.45;
+}
+
+.home-telemetry-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding: 18px var(--row-pad-x) 16px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-card);
+  background-color: var(--surface);
+  box-shadow: var(--card-shadow);
+}
+.home-telemetry-card.idle {
+  display: none;
+}
+.compact .home-hero-card {
+  padding: 16px 16px 15px;
+}
+.compact .home-telemetry-card {
+  padding: 14px 16px;
+}
+
+/* Wide screens (>= 960px viewport -> main container >= 720px): balanced dual-column Bento Hero */
+@container main (min-width: 720px) {
+  .shell:not(.compact) .home-connect:not(.solo-hero) {
+    grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
+    gap: 14px;
+  }
+  .shell:not(.compact) .home-telemetry-card.idle {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+}
+
+.home-idle {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 12px;
+  color: var(--text-3);
+  text-align: center;
+}
+.home-idle-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  color: var(--text-3);
+}
+.home-idle-title {
+  color: var(--text-2);
+  font-size: var(--type-secondary);
+  font-weight: 600;
+}
+.home-idle-sub {
+  color: var(--text-3);
+  font-size: var(--text-xs);
+}
+
+/* Status header, tactile power pill, and fixed-height status line */
 .home-state {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  column-gap: 12px;
+  gap: 3px 12px;
   min-width: 0;
 }
 .home-status-head {
@@ -180,46 +299,63 @@
 }
 .home-status-dot {
   flex: none;
-  width: 9px;
-  height: 9px;
+  width: 10px;
+  height: 10px;
   border-radius: 50%;
   background: var(--text-4);
-  transition: background var(--dur-base) var(--ease);
+  transition: background var(--dur-base) var(--ease), box-shadow var(--dur-base) var(--ease);
 }
-.home-connect.on .home-status-dot {
+.home-hero-card.on:not(.bare) .home-status-dot {
   background: var(--good);
+  box-shadow: 0 0 0 4px var(--good-soft);
 }
-.home-connect:is(.pending, .bare) .home-status-dot {
+.home-hero-card:is(.pending, .bare) .home-status-dot {
   background: var(--fair);
+  box-shadow: 0 0 0 4px var(--fair-soft);
+}
+@keyframes home-live-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 4px var(--good-soft);
+  }
+  50% {
+    box-shadow: 0 0 0 7px color-mix(in srgb, var(--good) 14%, transparent);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .home-hero-card.on:not(.bare) .home-status-dot {
+    animation: home-live-pulse 2.6s ease-in-out infinite;
+  }
 }
 .home-status-word {
   min-width: 0;
-  font-size: 22px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
+  font-size: 21px;
+  font-weight: 660;
+  letter-spacing: -0.024em;
   line-height: 1.22;
 }
 .compact .home-status-word {
-  font-size: 20px;
+  font-size: 19px;
 }
 .compact:lang(en) .home-status-word {
   font-size: 18px;
 }
-/* One line high in every state. A longer text runs into the gap below it, so the controls never move. */
+
+/* One line high in every state, never wraps so controls below never move. */
 .home-status-line {
   display: flex;
   grid-column: 1 / -1;
+  align-items: center;
   gap: 6px;
   min-width: 0;
   height: 20px;
-  padding-left: 19px;
+  padding-left: 20px;
   color: var(--text-3);
   font-size: var(--type-secondary);
   font-variant-numeric: tabular-nums;
   line-height: 20px;
   white-space: nowrap;
 }
-.home-connect.bare .home-status-line {
+.home-hero-card.bare .home-status-line {
   gap: 14px;
   color: var(--fair-ink);
   font-size: var(--text-md);
@@ -235,6 +371,14 @@
   white-space: normal;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
+}
+.home-session {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-3);
+}
+.home-session::before {
+  content: '· ';
 }
 .home-scene {
   position: relative;
@@ -260,7 +404,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.home-connect.bare .home-scene {
+.home-hero-card.bare .home-scene {
   flex: none;
   justify-content: center;
   min-width: 26px;
@@ -271,53 +415,66 @@
   flex: none;
   gap: 14px;
 }
+
 .home-power {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 6px;
   min-width: 96px;
-  height: 38px;
+  height: 36px;
   padding: 0 16px;
   border-radius: var(--radius-pill);
   font-size: var(--type-body);
   font-weight: 600;
   white-space: nowrap;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+  transition:
+    background var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease);
 }
-/* Connect, the spinner and Disconnect share one width. */
+.home-power-icon {
+  flex: none;
+}
 :lang(en) .home-power {
-  min-width: 118px;
+  min-width: 122px;
 }
 .home-power.off {
-  background: var(--accent);
+  background: linear-gradient(180deg, var(--grad-a) 0%, var(--grad-b) 100%);
   color: var(--on-accent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 4px 12px -3px color-mix(in srgb, var(--accent) 42%, transparent);
 }
 .home-power.off:hover {
-  background: var(--accent-hover);
+  filter: brightness(1.04);
 }
-/* Disconnecting is neutral, under the pointer too; red is for errors and deleting. */
-.home-power.on,
-.home-power.pending {
+.home-power.on {
+  border: 1px solid transparent;
   background: var(--control-track);
   color: var(--text);
 }
 .home-power.on:hover {
-  background: color-mix(in srgb, var(--text) 12%, transparent);
+  border-color: color-mix(in srgb, var(--poor) 32%, transparent);
+  background: var(--poor-soft);
+  color: var(--poor-ink);
 }
 .home-power.pending {
+  border: 1px solid var(--card-border-subtle);
+  background: var(--surface-2);
   color: var(--text-3);
 }
 .home-power:active:not(:disabled) {
   transform: scale(0.97);
 }
 
-/* Current node. A note in its place is as high, so switching to direct moves nothing. */
+/* Current node row with GroupMark */
 .home-node-row {
   position: relative;
   display: flex;
   align-items: center;
   min-width: 0;
-  min-height: 52px;
+  min-height: 54px;
   margin: 12px 0 10px;
 }
 .home-node {
@@ -326,9 +483,9 @@
   align-items: center;
   gap: 10px;
   min-width: 0;
-  min-height: 52px;
-  margin-inline: -12px;
-  padding: 4px 12px;
+  min-height: 54px;
+  margin-inline: -10px;
+  padding: 5px 10px;
   border-radius: 12px;
   text-align: left;
   transition: background var(--dur-fast) var(--ease);
@@ -337,6 +494,9 @@
   .home-node-row:hover > .home-node {
     background: var(--hover);
   }
+}
+.home-node-mark {
+  flex: none;
 }
 .home-node-text {
   display: flex;
@@ -347,21 +507,20 @@
 }
 .home-node-name {
   flex: none;
-  font-size: 16px;
+  font-size: 15.5px;
   line-height: 1.35;
 }
 .home-node-name .chain-exit {
   font-weight: 600;
   white-space: nowrap;
 }
-/* The group on the next line and the tooltip name the rest of the chain. */
 .home-node-name .chain-count {
   display: none;
 }
 .home-node-kicker {
   overflow: hidden;
   color: var(--text-3);
-  font-size: var(--text-md);
+  font-size: var(--text-sm);
   line-height: 1.35;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -380,9 +539,8 @@
   margin-right: -2px;
   color: var(--text-4);
 }
-/* Beside the delay, whose slot is wide enough for "TCP 1234 ms" and stays without one. The name ends before them. */
 .shell:not(.compact) .home-node-row {
-  --node-slot: calc(var(--text-md) * 6.5);
+  --node-slot: calc(var(--text-md) * 6.2);
 }
 .shell:not(.compact) .home-node-slot {
   min-width: var(--node-slot);
@@ -398,20 +556,22 @@
 .home-node-actions {
   position: absolute;
   top: 50%;
-  right: calc(var(--node-slot) + 30px);
+  right: calc(var(--node-slot) + 28px);
   display: flex;
   gap: 2px;
   transform: translateY(-50%);
 }
-/* A narrow window has one button, in the place of the chevron. */
 .home-node-more {
   position: absolute;
   top: 50%;
-  right: max(-12px, calc(6px - var(--icon-btn-sm) / 2));
+  right: max(-10px, calc(6px - var(--icon-btn-sm) / 2));
   transform: translateY(-50%);
 }
 .home-node-note {
   gap: 12px;
+  padding: 8px 12px;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
   color: var(--text-2);
   font-size: var(--type-secondary);
   line-height: 1.4;
@@ -424,34 +584,32 @@
   flex: none;
 }
 
-/* Mode on the left, switches on the right. */
+/* Mode and takeover controls */
 .home-controls {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px 20px;
+  gap: 10px 14px;
   min-width: 0;
 }
 .home-mode {
   flex: 0 0 auto;
 }
 .home-mode .segment {
-  padding: 0 16px;
+  padding: 0 14px;
   font-size: var(--type-body);
 }
-/* Leaves room for the longer names of the switches beside it. */
 :lang(en) .home-mode .segment {
-  padding: 0 12px;
+  padding: 0 11px;
 }
 .home-takeover {
   display: flex;
   flex: 0 1 auto;
   align-items: center;
-  gap: 28px;
+  gap: 8px;
   min-width: 0;
 }
-/* The LAN address has its own line under the switches, which stay level with the mode. */
 .home-takeover.web {
   display: grid;
   grid-template-rows: auto auto;
@@ -475,18 +633,24 @@
 .home-takeover-cell {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
-  /* As high as the mode control beside it. */
   min-height: calc(var(--segment-h) + 6px);
+  padding: 4px 8px 4px 12px;
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--control-track) 68%, transparent);
+  transition: background var(--dur-fast) var(--ease);
 }
-/* The name opens the settings of the switch beside it. */
+.home-takeover-cell.on {
+  background: var(--accent-soft);
+}
 .home-takeover-label {
   position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
-  font-size: var(--type-body);
+  font-size: var(--type-secondary);
+  font-weight: 560;
   line-height: 1.3;
   text-align: left;
   white-space: nowrap;
@@ -495,10 +659,11 @@
   color: var(--accent-ink);
 }
 .home-takeover-sub {
-  max-width: 128px;
+  max-width: 120px;
   overflow: hidden;
   color: var(--text-3);
   font-size: var(--text-xs);
+  font-weight: 400;
   text-overflow: ellipsis;
 }
 .compact .home-controls {
@@ -512,7 +677,6 @@
 .compact .home-takeover-cell {
   justify-content: space-between;
 }
-/* Two rows once mode and switches no longer fit side by side. */
 @container home-pane (max-width: 479px) {
   .home-controls {
     flex-direction: column;
@@ -526,88 +690,138 @@
     justify-content: space-between;
   }
 }
-/* The narrowest windows: the longer name takes what TUN leaves. */
 @container home-pane (max-width: 319px) {
   .shell .home-takeover {
     grid-template-columns: minmax(0, 1fr) auto;
-    column-gap: 16px;
+    column-gap: 10px;
   }
 }
 
-/* Speed: only while connected, below everything that can be pressed. */
-.home-telemetry {
+/* ───────────── Telemetry & Runtime Bento Card (R3) ───────────── */
+.home-telemetry-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 36px;
-  margin-top: 20px;
-  cursor: pointer;
+  gap: 12px;
+  min-width: 0;
 }
-.home-rates {
-  flex: none;
-  border-radius: 8px;
-  text-align: left;
+.home-telemetry-title {
+  color: var(--text-2);
+  font-size: var(--type-secondary);
+  font-weight: 620;
 }
 .home-rates-values {
-  display: flex;
-  gap: 24px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  flex: 1 1 auto;
+  min-width: 0;
 }
-/* Wide enough for four digits, so the curve beside it keeps its width. */
 .home-rate {
   display: flex;
   flex-direction: column;
-  min-width: 112px;
+  gap: 2px;
+  min-width: 0;
 }
 .rate-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   color: var(--text-3);
-  font-size: var(--text-md);
-  line-height: 1.35;
+  font-size: var(--text-xs);
+  font-weight: 560;
+}
+.rate-icon.down {
+  color: var(--data-down);
+}
+.rate-icon.up {
+  color: var(--data-up);
 }
 .home-rate-value {
-  font-size: 24px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
-  line-height: 1.25;
-  font-variant-numeric: tabular-nums;
+  font-size: 21px;
+  font-weight: 660;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
   white-space: nowrap;
 }
 .home-rate-value small {
-  margin-left: 4px;
+  margin-left: 3px;
   color: var(--text-3);
-  font-size: var(--text-md);
-  font-weight: 400;
+  font-size: var(--text-xs);
+  font-weight: 500;
   letter-spacing: 0;
 }
-.home-chart {
-  flex: 1 1 0;
-  min-width: 0;
-  max-width: 520px;
-}
-.compact .home-telemetry {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 6px;
-  margin-top: 16px;
-}
-.compact .home-rate {
-  flex: 1 1 0;
-  min-width: 0;
-}
 .compact .home-rate-value {
-  font-size: 20px;
+  font-size: 18px;
 }
-.compact .home-chart {
+.home-live-link {
+  display: inline-flex;
   flex: none;
-  max-width: none;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  color: var(--text-3);
+  font-size: var(--text-xs);
+  font-weight: 560;
+  white-space: nowrap;
+  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+.home-live-link:hover {
+  background: var(--hover);
+  color: var(--accent-ink);
+}
+.home-chart {
+  min-width: 0;
 }
 
-/* Secondary actions appear on hover or keyboard focus. */
+.home-runtime-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding-top: 8px;
+  border-top: 1px solid var(--separator);
+  min-width: 0;
+}
+.home-runtime-metric {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+.home-runtime-metric.clickable {
+  padding: 2px 6px;
+  margin: -2px -6px;
+  border-radius: var(--radius-xs);
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.home-runtime-metric.clickable:hover {
+  background: var(--hover);
+  color: var(--accent-ink);
+}
+.home-runtime-label {
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.home-runtime-value {
+  color: var(--text);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.home-runtime-metric.engine {
+  margin-left: auto;
+}
+
+/* Secondary actions appear on hover or keyboard focus */
 .home-reveal,
 .home-node-more {
   opacity: 0;
   transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
-.home-node-row:is(:hover, :focus-within) :is(.home-reveal, .home-more),
+:is(.home-node-row, .home-info-card):is(:hover, :focus-within) :is(.home-reveal, .home-more),
 .home-reveal[aria-busy='true'],
 .home-more[aria-expanded='true'] {
   opacity: 1;
@@ -627,14 +841,15 @@
   }
 }
 @media (hover: none) {
-  /* Testing and pinning are in the menu of a long press, testing also in the node picker. */
   .home-node-actions {
     display: none;
+  }
+  .home-info-card .home-reveal {
+    opacity: 1;
   }
   .home-node-row:has(> .home-more:focus-visible) .home-chevron {
     opacity: 0;
   }
-  /* Touch opens this menu with a long press; screen readers and keyboards find the button. */
   .home-more:not(:focus-visible) {
     position: absolute;
     width: 1px;
@@ -648,69 +863,212 @@
   color: var(--accent-ink);
 }
 
-/* ───────────── Usage ───────────── */
-/* Equal columns; an item whose figure does not fit, such as an IPv6 address, starts a new line. */
-.home-info {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 14px 24px;
-  padding-block: 16px;
+/* ───────────── Mobile High-Frequency Direct Shortcuts (R7) ───────────── */
+.home-mobile-shortcuts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
 }
-.home-info-item {
+.home-shortcut-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 0;
+  min-height: 56px;
+  padding: 8px 4px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--card-highlight);
+  color: var(--text);
+  transition: background var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+.home-shortcut-tile:active {
+  background: var(--hover);
+  transform: scale(0.97);
+}
+.home-shortcut-icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-ink);
+}
+.home-shortcut-badge {
+  position: absolute;
+  top: -6px;
+  right: -13px;
+  min-width: 16px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 15px;
+  text-align: center;
+}
+.home-shortcut-label {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: var(--text-xs);
+  font-weight: 560;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ───────────── Adaptive Summary Bento Grid (R2) ───────────── */
+.home-info {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+.home-info-card {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--card-highlight);
+  overflow: hidden;
+  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+.home-info-card:hover {
+  border-color: var(--border-input);
+  box-shadow: var(--card-shadow-hover);
+}
+.home-info-hit {
   display: flex;
   flex: 1 1 0;
   flex-direction: column;
-  gap: 1px;
-  max-width: 100%;
-  border-radius: 6px;
+  gap: 4px;
+  min-width: 0;
+  padding: 14px 16px;
   text-align: left;
+  transition: background var(--dur-fast) var(--ease);
 }
-@media (hover: hover) {
-  .home-info-item:hover {
-    background: var(--hover);
-    box-shadow: 0 0 0 8px var(--hover);
-  }
+.home-info-hit:hover {
+  background: var(--hover);
 }
-.home-info-label,
-.home-info-note {
+.home-info-hit:focus-visible {
+  border-radius: var(--radius-card);
+  outline-offset: -4px;
+}
+.home-info-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.home-info-label {
   overflow: hidden;
   color: var(--text-3);
-  font-size: var(--text-md);
-  line-height: 1.4;
+  font-size: var(--text-sm);
+  font-weight: 560;
+  line-height: 1.35;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.home-info-pct {
+  flex: none;
+  color: var(--text-3);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+.home-info-pct.warn {
+  color: var(--fair-ink);
+}
+.home-info-pct.danger {
+  color: var(--poor-ink);
+}
+.shell:not(.compact) .home-info-card:is(:hover, :focus-within):has(.home-card-action) .home-info-pct {
+  opacity: 0;
 }
 .home-info-value {
-  min-width: 128px;
   overflow: hidden;
+  color: var(--text);
   font-size: 18px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
-  line-height: 1.35;
-  font-variant-numeric: tabular-nums;
+  font-weight: 660;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* On a line of its own an address may still be longer than a phone is wide. */
 .home-info-ip {
   overflow-wrap: break-word;
   white-space: normal;
 }
-/* The note never decides the width of its column. */
 .home-info-note {
-  width: 0;
-  min-width: 100%;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: var(--text-sm);
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
+.home-exit-meta {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.home-plan-bar {
+  display: block;
+  width: 100%;
+  height: 5px;
+  margin: 2px 0;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--control-track);
+}
+.home-plan-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--flow-gradient);
+  transition: width var(--dur-base) var(--ease);
+}
+.home-plan-bar > span.warn {
+  background: var(--flow-gradient-warn);
+}
+.home-plan-bar > span.danger {
+  background: var(--poor);
+}
+.home-card-action {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+}
+.home-card-actions {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: inline-flex;
+  gap: 2px;
+}
+
+/* Mobile 390px/360px: 2-column grid with full-width Exit IP so region & ISP are never crushed (R2) */
 .compact .home-info {
-  gap: 14px 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.compact .home-info-card--wide,
+.compact .home-info-card:only-child {
+  grid-column: 1 / -1;
+}
+.compact .home-info-hit {
+  padding: 12px 14px;
 }
 .compact .home-info-value {
-  min-width: 84px;
-  font-size: 14px;
-  line-height: 1.5;
-}
-.compact :is(.home-info-label, .home-info-note) {
-  font-size: var(--text-sm);
+  font-size: 16px;
 }
 .compact .home-info-note {
   display: -webkit-box;
@@ -718,6 +1076,7 @@
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
 }
+
 .home-info-value.action {
   color: var(--accent-ink);
 }
@@ -733,18 +1092,153 @@
 .home-info-value.accent {
   color: var(--accent-ink);
 }
-.home-info-item.stale > .home-info-value {
+.home-info-card.stale .home-info-value {
   opacity: 0.6;
 }
 .home-flag {
   margin-right: 5px;
 }
 
-/* ───────────── Proxy groups: name and what is picked, as on the proxies page ───────────── */
+/* ───────────── Website Connectivity Quick-Test Bento Card (R6) ───────────── */
+.home-websites {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px var(--row-pad-x);
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--card-highlight);
+}
+.compact .home-websites {
+  padding: 14px 14px;
+}
+.home-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+.home-section-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.home-section-title {
+  margin: 0;
+  font-size: var(--type-title-3);
+  font-weight: 640;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.home-section-hint {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.home-section-actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+}
+.home-websites-run {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.home-websites-error {
+  margin: 0;
+}
+.home-websites-empty {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-3);
+  font-size: var(--type-secondary);
+}
+.home-websites-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 8px;
+}
+.compact .home-websites-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.home-site-tile {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 8px 11px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  color: var(--text);
+  text-align: left;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
+}
+.home-site-tile:hover:not(:disabled) {
+  border-color: var(--border-input);
+  background: var(--hover);
+}
+.home-site-tile:disabled {
+  cursor: default;
+}
+.home-site-tile.stale {
+  opacity: 0.68;
+}
+.home-site-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-xs);
+  background: var(--surface);
+  color: var(--text-2);
+}
+.home-site-name {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--type-secondary);
+  font-weight: 560;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.home-site-result {
+  flex: none;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* ───────────── Proxy Groups (R5) ───────────── */
 .home-empty {
   padding: 16px var(--row-pad-x);
   color: var(--text-3);
   font-size: var(--type-body);
+}
+.home-groups-direct {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px var(--row-pad-x);
+  border-bottom: 1px solid var(--separator);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--text-sm);
+}
+.home-group-mark {
+  flex: none;
 }
 .home-groups .list-row > .list-row-hit {
   padding: 6px var(--row-pad-x);
@@ -753,7 +1247,6 @@
   flex: 0 1 auto;
   margin-right: auto;
 }
-/* A long pick gives way before the name, but both stay readable. */
 .home-groups .list-row-value {
   display: flex;
   flex: 0 9999 auto;
@@ -778,11 +1271,9 @@
   transform: translateY(-50%);
 }
 @media not all and (hover: none) {
-  /* Test and pin take the end of the row; the pick makes room for them. */
   .shell:not(.compact) .home-groups .list-row:is(:hover, :focus-within, :has([aria-busy='true'])) > .list-row-hit {
     padding-right: calc(var(--row-pad-x) + var(--icon-btn-sm) * 2 + 8px);
   }
-  /* A narrow window has no free slot in the row, so the button keeps its own. */
   .compact .home-groups .list-row-actions {
     position: static;
     padding-right: 10px;
@@ -805,7 +1296,6 @@
     padding-right: 8px;
   }
 }
-/* Direct mode uses none of them; the text keeps its contrast. */
 .home-groups.direct-dim .list-row-title {
   color: var(--text-3);
 }
@@ -831,9 +1321,100 @@
   transform: rotate(180deg);
 }
 
-/* ───────────── Touch targets ───────────── */
-/* Phones (the compact shell starts below 760px) and touch tablets. Small controls look the same;
-   a transparent area answers taps across at least 44px and ends where the next one begins. */
+/* ───────────── Customize Home & Website Manage Modals (R4, R6) ───────────── */
+.home-customize-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.home-customize-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 52px;
+  padding: 8px 12px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+}
+.home-customize-row.locked {
+  opacity: 0.84;
+}
+.home-customize-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-xs);
+  background: var(--surface);
+  color: var(--text-2);
+}
+.home-customize-text {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.home-customize-text > strong {
+  font-size: var(--type-body);
+  font-weight: 600;
+}
+.home-customize-controls {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+.website-manage {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.website-add-form {
+  display: grid;
+  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.35fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+.compact .website-add-form {
+  grid-template-columns: minmax(0, 1fr);
+}
+.website-manage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.website-manage-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+}
+.website-manage-info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.website-manage-info > strong,
+.website-manage-info > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.website-manage-empty {
+  padding: 12px 4px;
+  text-align: center;
+}
+
+/* ───────────── Touch Targets (>= 44px on phone & touch tablets) ───────────── */
 @media (hover: none), (max-width: 759px) {
   :where(.page.home) :where(.btn, .icon-btn, .link-btn, .home-profile-switch, .segment) {
     position: relative;
@@ -852,15 +1433,13 @@
   .home-notices-more {
     min-height: max(var(--row-min-h), var(--touch-min));
   }
-
   .home-power {
     height: var(--touch-min);
   }
-  /* The links on the status line reach down to the node. */
   .home-node-row {
-    margin-top: 20px;
+    margin-top: 16px;
   }
-  .home-connect.bare .home-status-line,
+  .home-hero-card.bare .home-status-line,
   .home-bare-actions {
     gap: 20px;
   }
@@ -870,8 +1449,6 @@
     position: absolute;
     inset: -4px -10px -20px;
   }
-
-  /* Test and pin stand side by side; each reaches outwards. */
   .list-row-reveal > .icon-btn:first-child:not(:last-child)::after {
     right: -1px;
     left: calc(var(--icon-btn-sm) + 1px - var(--touch-min));
@@ -880,7 +1457,6 @@
     right: calc(var(--icon-btn-sm) + 1px - var(--touch-min));
     left: -1px;
   }
-
   .home-controls {
     row-gap: 14px;
   }
@@ -892,7 +1468,6 @@
   .home-takeover-cell > .toggle::before {
     inset: calc((100% - var(--touch-min)) / 2) min(0px, calc((100% - var(--touch-min)) / 2));
   }
-  /* Below the reach of the switches. */
   .home-takeover.web {
     row-gap: 4px;
   }
@@ -901,11 +1476,6 @@
     height: var(--touch-min);
     line-height: var(--touch-min);
   }
-  .home-rates {
-    min-height: var(--touch-min);
-  }
-
-  /* The header line sits 8px above the rows. */
   .home-groups .grouped-list-action > .link-btn {
     min-width: calc(var(--touch-min) - 18px);
     line-height: 20px;
@@ -968,10 +1538,80 @@
   flex-basis: 100%;
 }
 
-/* ───────────── Traffic Chart (TrafficChart.vue) ───────────── */
+/* ───────────── Dual-Color Area Traffic Chart (TrafficChart.vue, R3) ───────────── */
 .chart-wrap {
   position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   min-width: 0;
+}
+/* Fixed height so hovering/touching swaps legend for readout with zero layout shift. */
+.chart-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 18px;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--text-xs);
+  line-height: 18px;
+}
+.chart-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.chart-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.chart-swatch {
+  width: 8px;
+  height: 2.5px;
+  border-radius: var(--radius-pill);
+}
+.chart-swatch.down {
+  background: var(--data-down);
+}
+.chart-swatch.up {
+  background: var(--data-up);
+}
+.chart-readout {
+  display: inline-flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.chart-when {
+  color: var(--text-3);
+}
+.chart-val.down {
+  color: var(--data-down);
+  font-weight: 600;
+}
+.chart-val.up {
+  color: var(--data-up);
+  font-weight: 600;
+}
+.chart-head-end {
+  margin-left: auto;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.chart-head.inspecting .chart-head-end {
+  display: none;
+}
+.chart-peak {
+  color: var(--text-3);
 }
 .chart {
   position: relative;
@@ -982,14 +1622,30 @@
   width: 100%;
   overflow: visible;
 }
+.chart-baseline {
+  stroke: var(--separator);
+  stroke-width: 1;
+  stroke-dasharray: 2 4;
+}
+.chart-area {
+  pointer-events: none;
+}
 .chart-line {
   fill: none;
-  stroke: var(--data-down);
-  stroke-width: 1.5;
+  stroke-width: 1.75;
   stroke-linejoin: round;
 }
+.chart-line.down {
+  stroke: var(--data-down);
+}
+.chart-line.up {
+  stroke: var(--data-up);
+}
 .chart-wrap.idle .chart-line {
-  opacity: 0.34;
+  opacity: 0.42;
+}
+.chart-wrap.idle .chart-area {
+  opacity: 0.35;
 }
 .chart-cursor {
   stroke: var(--border-strong);
@@ -1000,27 +1656,16 @@
   position: absolute;
   width: 7px;
   height: 7px;
+  border: 1.5px solid var(--surface);
   border-radius: 50%;
-  background: var(--data-down);
   transform: translate(-50%, -50%);
   pointer-events: none;
 }
-/* In the gap above the line, so nothing under the pointer moves. */
-.chart-readout {
-  position: absolute;
-  right: 0;
-  bottom: 100%;
-  z-index: 1;
-  display: flex;
-  gap: 10px;
-  padding-left: 8px;
-  background: var(--surface);
-  color: var(--text-3);
-  font-size: var(--text-xs);
-  font-variant-numeric: tabular-nums;
-  line-height: 18px;
-  white-space: nowrap;
-  pointer-events: none;
+.chart-dot.down {
+  background: var(--data-down);
+}
+.chart-dot.up {
+  background: var(--data-up);
 }
 
 /* ───────────── Profile Switch Sheet ───────────── */

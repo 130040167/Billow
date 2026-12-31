@@ -1,18 +1,21 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, useId } from 'vue'
 import { formatSpeed } from '../lib/format'
 import { tr } from '../lib/i18n'
 
 /**
- * One thin line of the traffic in both directions over the last minute, beside the rates that name them.
- * With `samples`, a fresh session spreads what it has collected over the full
- * width and settles into the one-minute window as it fills (R3).
+ * Dual-series real-time traffic area chart: independent smooth curves for
+ * download (primary data color) and upload (secondary semantic color),
+ * translucent gradient area fills, quiet peak reference, and a fixed-height
+ * hover/touch readout that never shifts surrounding layout (R3).
  */
 const props = withDefaults(
   defineProps<{
     up: number[]
     down: number[]
     height?: number
+    hideLegend?: boolean
+    showPeak?: boolean
     /**
      * Samples collected since connecting. When set, the x axis covers only the
      * session so far, up to the whole window.
@@ -20,27 +23,31 @@ const props = withDefaults(
     samples?: number
     /**
      * Current rates from the live snapshot. While no sample has been collected,
-     * the line runs level at these, matching the rate shown beside the chart.
+     * the lines run level at these, matching the rates shown beside the chart.
      */
     live?: { up?: number | null; down?: number | null }
   }>(),
-  { height: 56, samples: undefined, live: undefined },
+  { height: 76, hideLegend: false, showPeak: true, samples: undefined, live: undefined },
 )
 
 const W = 600
 const H = computed(() => props.height)
+const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '')
+const downGradId = `chart-down-${uid}`
+const upGradId = `chart-up-${uid}`
 const chartEl = ref<HTMLElement | null>(null)
 const hoverIndex = ref<number | null>(null)
 
-/** Room above and below the line. */
-const PAD = 6
+/** Room above and below the curves so stroke caps and dots never clip. */
+const PAD_TOP = 6
+const PAD_BOTTOM = 4
 
 /**
  * Share of the plot kept under the zero line, so idle never hugs the bottom edge,
  * and the smallest axis scale, so a lone few-KB/s blip stays a gentle bump instead
  * of a full-height spike over a flat line.
  */
-const BASELINE = 0.16
+const BASELINE = 0.14
 const MIN_SCALE = 16 * 1024
 
 /** Samples collected since connecting, capped to the window; null when the host does not track a session. */
@@ -62,17 +69,16 @@ function windowOf(values: number[], live: number | null | undefined): number[] {
   const recent = collected ? values.slice(values.length - collected) : [Math.max(0, live ?? 0)]
   return [...Array<number>(Math.max(0, MIN_SLOTS - recent.length)).fill(recent[0]!), ...recent]
 }
+
 const upVals = computed(() => windowOf(props.up, props.live?.up))
 const downVals = computed(() => windowOf(props.down, props.live?.down))
-/** Drawn: what goes in and out together. */
-const totals = computed(() => downVals.value.map((down, index) => down + (upVals.value[index] ?? 0)))
 
-/** Highest rate in the window, spoken as 峰值; `peak` below is only the rounded axis scale. */
-const highest = computed(() => Math.max(0, ...totals.value))
+/** Highest single-direction rate in the window, shown as 峰值; `peak` below is the rounded axis ceiling. */
+const highest = computed(() => Math.max(0, ...downVals.value, ...upVals.value))
 
 const peak = computed(() => {
   const max = Math.max(MIN_SCALE, highest.value)
-  // Round the scale up to a tidy step so the line does not rescale every second.
+  // Round the scale up to a tidy step so curves do not rescale every second.
   const steps = [1, 2, 5]
   let unit = 1024
   while (true) {
@@ -89,7 +95,7 @@ function shareOf(value: number): number {
 }
 
 function yOfShare(share: number): number {
-  return H.value - PAD - share * (H.value - 2 * PAD)
+  return H.value - PAD_BOTTOM - share * (H.value - PAD_TOP - PAD_BOTTOM)
 }
 
 /**
@@ -164,12 +170,23 @@ function smoothLine(values: number[]): string {
   return parts.join(' ')
 }
 
+function areaOf(linePath: string): string {
+  if (!linePath) return ''
+  return `${linePath} L${W},${H.value} L0,${H.value} Z`
+}
+
 function last(values: number[]): number {
   return values[values.length - 1] ?? 0
 }
 
-const line = computed(() => smoothLine(totals.value))
-const sampleCount = computed(() => totals.value.length)
+const downShares = computed(() => sharesOf(downVals.value))
+const upShares = computed(() => sharesOf(upVals.value))
+const downLine = computed(() => smoothLine(downVals.value))
+const upLine = computed(() => smoothLine(upVals.value))
+const downArea = computed(() => areaOf(downLine.value))
+const upArea = computed(() => areaOf(upLine.value))
+const baselineY = computed(() => yOfShare(BASELINE))
+const sampleCount = computed(() => Math.min(downVals.value.length, upVals.value.length))
 
 /** First slot holding real (or live-seeded) data; hovering never reads the lead-in before it. */
 const firstDataIndex = computed(() => {
@@ -186,12 +203,14 @@ const inspected = computed(() => {
   const downVal = downVals.value[clamped] ?? 0
   const upVal = upVals.value[clamped] ?? 0
   const ratioX = clamped / (count - 1)
-  const y = yOfShare(sharesOf(totals.value)[clamped] ?? 0)
+  const downY = yOfShare(downShares.value[clamped] ?? BASELINE)
+  const upY = yOfShare(upShares.value[clamped] ?? BASELINE)
   const secsAgo = count - 1 - clamped
   return {
     xPct: ratioX * 100,
     svgX: ratioX * W,
-    y,
+    downY,
+    upY,
     downVal,
     upVal,
     when: secsAgo === 0 ? tr('当前') : tr('{0} 秒前', { 0: secsAgo }),
@@ -255,16 +274,37 @@ onBeforeUnmount(() => {
 
 // The chart is the summary of the last minute, so the accessible name carries the numbers.
 const label = computed(() =>
-  tr('最近一分钟流量，峰值 {0}，当前下载 {1}，上传 {2}', { 0: formatSpeed(highest.value), 1: formatSpeed(last(downVals.value)), 2: formatSpeed(last(upVals.value)) }),
+  tr('最近一分钟流量，峰值 {0}，当前下载 {1}，上传 {2}', {
+    0: formatSpeed(highest.value),
+    1: formatSpeed(last(downVals.value)),
+    2: formatSpeed(last(upVals.value)),
+  }),
 )
 </script>
 
 <template>
   <div class="chart-wrap" :class="{ idle: highest === 0 }">
-    <div v-if="inspected" class="chart-readout mono" aria-hidden="true" data-testid="chart-tooltip">
-      <span>{{ inspected.when }}</span>
-      <span>↓ {{ formatSpeed(inspected.downVal) }}</span>
-      <span>↑ {{ formatSpeed(inspected.upVal) }}</span>
+    <!-- Fixed-height header row: swaps legend/peak for the hovered sample in place, never shifting layout. -->
+    <div class="chart-head" :class="{ inspecting: Boolean(inspected) }">
+      <div v-if="inspected" class="chart-readout mono" aria-hidden="true" data-testid="chart-tooltip">
+        <span class="chart-when">{{ inspected.when }}</span>
+        <span class="chart-val down">↓ {{ formatSpeed(inspected.downVal) }}</span>
+        <span class="chart-val up">↑ {{ formatSpeed(inspected.upVal) }}</span>
+      </div>
+      <div v-else-if="!hideLegend" class="chart-legend" aria-hidden="true" data-testid="chart-legend">
+        <span class="chart-legend-item down"><span class="chart-swatch down" />{{ tr('下载') }}</span>
+        <span class="chart-legend-item up"><span class="chart-swatch up" />{{ tr('上传') }}</span>
+      </div>
+      <span class="chart-head-end">
+        <span
+          v-if="showPeak && highest > 0"
+          class="chart-peak tabular"
+          aria-hidden="true"
+          :title="tr('最近一分钟内的最高速率（下载或上传）')"
+          data-testid="chart-peak"
+        >{{ tr('峰值') }} {{ formatSpeed(highest) }}</span>
+        <slot name="head-end" />
+      </span>
     </div>
     <div
       ref="chartEl"
@@ -275,7 +315,28 @@ const label = computed(() =>
       @pointercancel="onPointerCancel"
     >
       <svg :viewBox="`0 0 ${W} ${H}`" preserveAspectRatio="none" :height="H" role="img" :aria-label="label">
-        <path :d="line" class="chart-line" vector-effect="non-scaling-stroke" stroke-linecap="round" />
+        <defs>
+          <linearGradient :id="downGradId" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="var(--data-down)" stop-opacity="0.24" />
+            <stop offset="100%" stop-color="var(--data-down)" stop-opacity="0.01" />
+          </linearGradient>
+          <linearGradient :id="upGradId" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="var(--data-up)" stop-opacity="0.16" />
+            <stop offset="100%" stop-color="var(--data-up)" stop-opacity="0.0" />
+          </linearGradient>
+        </defs>
+        <line
+          x1="0"
+          :x2="W"
+          :y1="baselineY"
+          :y2="baselineY"
+          class="chart-baseline"
+          vector-effect="non-scaling-stroke"
+        />
+        <path :d="downArea" class="chart-area down" :fill="`url(#${downGradId})`" />
+        <path :d="upArea" class="chart-area up" :fill="`url(#${upGradId})`" />
+        <path :d="downLine" class="chart-line down" vector-effect="non-scaling-stroke" stroke-linecap="round" />
+        <path :d="upLine" class="chart-line up" vector-effect="non-scaling-stroke" stroke-linecap="round" />
         <line
           v-if="inspected"
           :x1="inspected.svgX"
@@ -286,7 +347,10 @@ const label = computed(() =>
           vector-effect="non-scaling-stroke"
         />
       </svg>
-      <span v-if="inspected" class="chart-dot" :style="{ left: `${inspected.xPct}%`, top: `${inspected.y}px` }" aria-hidden="true" />
+      <template v-if="inspected">
+        <span class="chart-dot down" :style="{ left: `${inspected.xPct}%`, top: `${inspected.downY}px` }" aria-hidden="true" />
+        <span class="chart-dot up" :style="{ left: `${inspected.xPct}%`, top: `${inspected.upY}px` }" aria-hidden="true" />
+      </template>
     </div>
   </div>
 </template>

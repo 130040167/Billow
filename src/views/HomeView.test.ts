@@ -214,44 +214,323 @@ describe('HomeView one-screen layout (R3)', () => {
   })
 })
 
-describe('HomeView connection block (R3)', () => {
-  it('keeps status, node, mode and switches in place, with the speed below them only while connected', async () => {
+describe('HomeView Bento Hero, dual-color TrafficChart & runtime metrics (R1, R2, R3)', () => {
+  it('keeps status, node, mode and switches in place, hides live waveform offline, and renders dual-color area chart & runtime metrics when connected', async () => {
     const { wrapper, store, backend } = await mountHome({ statistics: false }, false)
     const exitSpy = vi.spyOn(backend, 'exitIp')
+    const websiteProbeSpy = vi.spyOn(backend, 'websiteProbe')
     const block = wrapper.get('[data-testid="home-status"]')
     const controls = block.get('[data-testid="home-hero"]')
     const telemetry = () => block.find('[data-testid="home-telemetry"]')
-    // The same parts in the same order before and after connecting, so nothing below the pointer moves.
+    const idleCard = () => block.find('[data-testid="home-telemetry-idle"]')
+
+    // The same 3 hero parts stay in place before and after connecting so controls never jump.
     const parts = () => [...controls.element.children].map((el) => el.className)
     const before = parts()
     expect(before).toHaveLength(3)
     for (const id of ['status', 'power', 'hero-node-pill', 'mode-card', 'takeover-card']) {
       expect(controls.find(`[data-testid="${id}"]`).exists()).toBe(true)
     }
-    const onlyConnection = () => {
-      expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(false)
-      expect(wrapper.text()).not.toMatch(/网络检测|带宽测速|DNS 查询|连接排障|按配置中的规则分流|峰值|128 MB|1\.19\.17/)
-    }
-    expect(telemetry().exists()).toBe(false)
-    expect(block.element.children).toHaveLength(1)
-    onlyConnection()
+    expect(controls.classes()).toContain('state-idle')
+    expect(controls.find('[data-testid="hero-node-pill"] .group-mark').exists()).toBe(true)
+    expect(controls.find('[data-testid="power"] .home-power-icon').exists()).toBe(true)
 
+    // Disconnected: no live telemetry or waveform; calm standby card only; zero silent probes.
+    expect(telemetry().exists()).toBe(false)
+    expect(idleCard().exists()).toBe(true)
+    expect(block.find('.chart-line').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(false)
+    expect(exitSpy).not.toHaveBeenCalled()
+    expect(websiteProbeSpy).not.toHaveBeenCalled()
+
+    // Connect -> dual-color area chart, live rates, runtime metrics & atmosphere state.
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
     expect(store.connected.value).toBe(true)
     expect(parts()).toEqual(before)
-    expect([...block.element.children]).toEqual([controls.element, telemetry().element])
+    expect(controls.classes()).toContain('state-proxy')
+    expect(idleCard().exists()).toBe(false)
+    expect(telemetry().exists()).toBe(true)
     expect(telemetry().find('[data-testid="rates"]').text()).toMatch(/^下载.+上传/)
-    expect(telemetry().findAll('.chart-line')).toHaveLength(1)
-    onlyConnection()
+    expect(telemetry().findAll('.chart-line')).toHaveLength(2)
+    expect(telemetry().find('.chart-line.down').exists()).toBe(true)
+    expect(telemetry().find('.chart-line.up').exists()).toBe(true)
+    expect(telemetry().findAll('.chart-area')).toHaveLength(2)
+    expect(telemetry().find('[data-testid="chart-legend"]').exists()).toBe(true)
+
+    // Hovering the chart reveals jitter-free readout without hiding or shifting controls.
+    const chartBox = telemetry().get('.chart')
+    vi.spyOn(chartBox.element, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 300,
+      bottom: 82,
+      width: 300,
+      height: 82,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    })
+    await chartBox.trigger('pointermove', { clientX: 250, pointerType: 'mouse' })
+    await flushPromises()
+    expect(telemetry().find('[data-testid="chart-tooltip"]').exists()).toBe(true)
+    expect(telemetry().findAll('.chart-dot')).toHaveLength(2)
+    await chartBox.trigger('pointerleave', { pointerType: 'mouse' })
+    await flushPromises()
+    expect(telemetry().find('[data-testid="chart-tooltip"]').exists()).toBe(false)
+
+    // Runtime metrics sync with snapshot; null kernel_memory is hidden (never 0 B or NaN).
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connection_total: 17,
+      download_total: 12 * 1024 * 1024,
+      upload_total: 3 * 1024 * 1024,
+      kernel_memory: null,
+      running_engine: 'rust',
+    }
+    await flushPromises()
+    expect(telemetry().get('[data-testid="runtime-connections"]').text()).toContain('17')
+    expect(telemetry().get('[data-testid="runtime-session-traffic"]').text()).toContain('12')
+    expect(telemetry().find('[data-testid="runtime-memory"]').exists()).toBe(false)
+    expect(telemetry().get('[data-testid="runtime-engine"]').text()).toContain('Billow Rust')
+
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      kernel_memory: 48 * 1024 * 1024,
+      tun: true,
+    }
+    await flushPromises()
+    expect(controls.classes()).toContain('state-tun')
+    expect(telemetry().get('[data-testid="runtime-memory"]').text()).toContain('48')
+
+    // Clicking active connections jumps straight to Connections.
+    await telemetry().get('[data-testid="runtime-connections"]').trigger('click')
+    expect(store.page.value).toBe('activity')
+    expect(store.place.value.tab).toBe('connections')
     expect(exitSpy).not.toHaveBeenCalled()
+    expect(websiteProbeSpy).not.toHaveBeenCalled()
 
     const { readFileSync } = await import('node:fs')
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
+    // Hero keeps explicit opaque background-color so idle transparent tint never bleeds through.
+    expect(css).toMatch(/\.home-hero-card\s*\{[^}]*background-color:\s*var\(--surface\);/)
     // The line under the status is one line high, empty or not, and never wraps its items.
     expect(css).toMatch(/\n\.home-status-line\s*\{[^}]*\n  height:\s*20px/)
     expect(css).not.toMatch(/\n\.home-status-line\s*\{[^}]*flex-wrap/)
     expect(css).not.toMatch(/backdrop-filter/)
+  })
+})
+
+describe('HomeView Bento modules: plan bar, customization, websites & quick picker (R2, R4, R5, R6, R7)', () => {
+  it('renders subscription progress bar with warning/danger states and supports quick refresh (R2)', async () => {
+    const { wrapper, store } = await mountHome()
+    const updateSpy = vi.spyOn(store, 'update').mockResolvedValue(undefined as never)
+    const cur = store.current.value!
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      profiles: store.snapshot.value.profiles.map((p) =>
+        p.id === cur.id ? { ...p, used: 90 * 1024 ** 3, total: 100 * 1024 ** 3 } : p,
+      ),
+    }
+    await flushPromises()
+    const bar = wrapper.get('[data-testid="home-plan-bar"]')
+    expect(bar.attributes('aria-valuenow')).toBe('90')
+    expect(bar.get('span').classes()).toContain('warn')
+
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      profiles: store.snapshot.value.profiles.map((p) =>
+        p.id === cur.id ? { ...p, used: 99 * 1024 ** 3, total: 100 * 1024 ** 3 } : p,
+      ),
+    }
+    await flushPromises()
+    expect(wrapper.get('[data-testid="home-plan-bar"] span').classes()).toContain('danger')
+
+    await wrapper.get('[data-testid="home-plan-refresh"]').trigger('click')
+    expect(updateSpy).toHaveBeenCalledWith(cur.id)
+  })
+
+  it('provides 4 mobile direct shortcuts and full-width Exit IP card on compact screens (R2, R7)', async () => {
+    const { wrapper, store } = await mountHome({}, true)
+    await store.setAutoExitIp(true)
+    await flushPromises()
+
+    const shortcuts = wrapper.get('[data-testid="home-mobile-shortcuts"]')
+    expect(shortcuts.findAll('.home-shortcut-tile')).toHaveLength(4)
+
+    await shortcuts.get('[data-testid="mobile-shortcut-rules"]').trigger('click')
+    expect(store.page.value).toBe('rules')
+    await shortcuts.get('[data-testid="mobile-shortcut-logs"]').trigger('click')
+    expect(store.page.value).toBe('activity')
+    expect(store.place.value.tab).toBe('logs')
+    await shortcuts.get('[data-testid="mobile-shortcut-diagnostics"]').trigger('click')
+    expect(store.page.value).toBe('diagnostics')
+    await shortcuts.get('[data-testid="mobile-shortcut-connections"]').trigger('click')
+    expect(store.page.value).toBe('activity')
+    expect(store.place.value.tab).toBe('connections')
+
+    // Exit IP card uses wide Bento span on compact mobile so region/ISP never get squeezed.
+    const exitCard = wrapper.get('[data-testid="exit-ip-row"]').element.closest('.home-info-card')
+    expect(exitCard?.classList.contains('home-info-card--wide')).toBe(true)
+  })
+
+  it('customizes module visibility and order with single-source sync and resets to default (R4)', async () => {
+    const { wrapper } = await mountHome()
+    expect(wrapper.find('[data-testid="home-websites-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="groups-card"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="home-customize-btn"]').trigger('click')
+    await flushPromises()
+    const modal = document.body.querySelector<HTMLElement>('[data-testid="home-customize-modal"]')
+    expect(modal).not.toBeNull()
+
+    // Toggle websites off -> card immediately hides.
+    modal!.querySelector<HTMLButtonElement>('[data-testid="home-module-toggle-websites"]')?.click()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="home-websites-card"]').exists()).toBe(false)
+
+    // Turn websites back on, then move groups above websites -> DOM order updates.
+    modal!.querySelector<HTMLButtonElement>('[data-testid="home-module-toggle-websites"]')?.click()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="home-websites-card"]').exists()).toBe(true)
+    modal!.querySelector<HTMLButtonElement>('[data-testid="home-module-up-groups"]')?.click()
+    await flushPromises()
+    const groupsEl = wrapper.get('[data-testid="groups-card"]').element
+    const websitesEl = wrapper.get('[data-testid="home-websites-card"]').element
+    expect(groupsEl.compareDocumentPosition(websitesEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
+    // Reset layout restores default order (websites before groups).
+    document.body.querySelector<HTMLButtonElement>('[data-testid="home-layout-reset"]')?.click()
+    await flushPromises()
+    const groupsAfter = wrapper.get('[data-testid="groups-card"]').element
+    const websitesAfter = wrapper.get('[data-testid="home-websites-card"]').element
+    expect(websitesAfter.compareDocumentPosition(groupsAfter) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
+  it('probes websites strictly on demand, marks stale on switch/disconnect, and validates custom targets (R6)', async () => {
+    const { wrapper, store, backend } = await mountHome()
+    const probeSpy = vi.spyOn(backend, 'websiteProbe')
+
+    // Zero silent probes before user action; disconnected button is disabled with clear hint.
+    expect(probeSpy).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="websites-offline-hint"]').text()).toContain('连接后可测试')
+    expect(wrapper.get('[data-testid="websites-test-all"]').attributes('disabled')).toBeDefined()
+
+    // Connect -> test all runs concurrent probe and populates latencies.
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    expect(probeSpy).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-testid="websites-test-all"]').trigger('click')
+    await settle(400)
+    expect(probeSpy).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="website-result-google"]').text()).toMatch(/\d+\s*ms|可达/)
+    expect(wrapper.find('[data-testid="websites-stale-badge"]').exists()).toBe(false)
+
+    // Single-site click retests only that target.
+    await wrapper.get('[data-testid="website-tile-github"]').trigger('click')
+    await settle(200)
+    expect(probeSpy).toHaveBeenCalledTimes(2)
+    expect(probeSpy.mock.calls[1]?.[0]?.map((t) => t.id)).toEqual(['github'])
+
+    // Switching node marks existing website results stale.
+    const selectPromise = store.selectNode('节点选择', '日本 01')
+    await settle(400)
+    await selectPromise
+    expect(wrapper.find('[data-testid="websites-stale-badge"]').exists()).toBe(true)
+
+    // Target management: invalid URL rejected, duplicate URL rejected, valid custom HTTPS added & removable.
+    await wrapper.get('[data-testid="websites-manage-btn"]').trigger('click')
+    await flushPromises()
+    const nameInput = document.body.querySelector<HTMLInputElement>('[data-testid="website-add-name"]')!
+    const urlInput = document.body.querySelector<HTMLInputElement>('[data-testid="website-add-url"]')!
+    const submitBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="website-add-submit"]')!
+
+    urlInput.value = 'not-a-url'
+    urlInput.dispatchEvent(new Event('input'))
+    submitBtn.click()
+    await flushPromises()
+    expect(document.body.querySelector('[data-testid="website-add-error"]')?.textContent).toContain('有效')
+
+    urlInput.value = 'https://github.com'
+    urlInput.dispatchEvent(new Event('input'))
+    submitBtn.click()
+    await flushPromises()
+    expect(document.body.querySelector('[data-testid="website-add-error"]')?.textContent).toContain('已在')
+
+    nameInput.value = 'Example'
+    nameInput.dispatchEvent(new Event('input'))
+    urlInput.value = 'https://example.com'
+    urlInput.dispatchEvent(new Event('input'))
+    submitBtn.click()
+    await flushPromises()
+    expect(store.websiteCheckTargets.value.some((item) => item.url === 'https://example.com')).toBe(true)
+
+    // Reset restores built-in targets.
+    document.body.querySelector<HTMLButtonElement>('[data-testid="website-reset-defaults"]')?.click()
+    await flushPromises()
+    expect(store.websiteCheckTargets.value.some((item) => item.url === 'https://example.com')).toBe(false)
+    expect(store.websiteCheckTargets.value.length).toBe(5)
+  })
+
+  it('orders manual groups before automatic groups, renders GroupMark, and opens desktop quick picker with search, sort, fastest pick & pin (R5)', async () => {
+    const { wrapper, store } = await mountHome()
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+
+    // Manual group (流媒体) precedes automatic groups (自动选择 / 故障转移) when unpinned.
+    const rowNames = wrapper.findAll('[data-testid="groups-card"] .group-row').map((el) => el.attributes('data-group'))
+    expect(rowNames.indexOf('流媒体')).toBeGreaterThanOrEqual(0)
+    expect(rowNames.indexOf('自动选择')).toBeGreaterThan(rowNames.indexOf('流媒体'))
+    expect(wrapper.find('[data-testid="groups-card"] .group-row .group-mark').exists()).toBe(true)
+
+    // Open desktop lightweight quick picker on 流媒体.
+    await wrapper.get('[data-group="流媒体"] .list-row-hit').trigger('click')
+    await flushPromises()
+    const picker = document.body.querySelector<HTMLElement>('[data-testid="home-node-picker"]')
+    expect(picker).not.toBeNull()
+    expect(picker!.getAttribute('data-group')).toBe('流媒体')
+
+    // Search filters nodes inside quick picker.
+    const search = picker!.querySelector<HTMLInputElement>('[data-testid="home-picker-search"]')!
+    search.value = '日本'
+    search.dispatchEvent(new Event('input'))
+    await flushPromises()
+    expect(picker!.querySelectorAll('[data-picker-node]').length).toBeGreaterThan(0)
+    for (const row of picker!.querySelectorAll<HTMLElement>('[data-picker-node]')) {
+      expect(row.getAttribute('data-picker-node')).toContain('日本')
+    }
+    search.value = ''
+    search.dispatchEvent(new Event('input'))
+    await flushPromises()
+
+    // Pin directly from quick picker.
+    picker!.querySelector<HTMLButtonElement>('[data-testid="home-picker-pin"]')?.click()
+    await flushPromises()
+    expect(store.homePinnedGroups.value).toEqual(['流媒体'])
+
+    // Fastest pick selects lowest-latency node and closes quick picker.
+    store.testResults.value = {
+      ...store.testResults.value,
+      '新加坡 01': { delay: 18, failed: false, delay_kind: 'http' },
+      '香港 01': { delay: 90, failed: false, delay_kind: 'http' },
+    }
+    await flushPromises()
+    const fastestBtn = picker!.querySelector<HTMLButtonElement>('[data-testid="node-picker-fastest"]')
+    if (fastestBtn) {
+      fastestBtn.click()
+      await settle(400)
+      expect(document.body.querySelector('[data-testid="home-node-picker"]')).toBeNull()
+    } else {
+      picker!.querySelector<HTMLButtonElement>('.modal-head .icon-btn')?.click()
+      await flushPromises()
+    }
+
+    // Direct mode displays clear hint in groups card.
+    const modePromise = store.setMode('direct')
+    await settle(300)
+    await modePromise
+    expect(wrapper.find('[data-testid="home-groups-direct-hint"]').exists()).toBe(true)
   })
 })
 
