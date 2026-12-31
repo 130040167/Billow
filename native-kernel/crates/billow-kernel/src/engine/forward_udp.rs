@@ -1,7 +1,13 @@
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Weak};
+use std::task::{ready, Context, Poll};
+
+use quinn::udp::{RecvMeta, Transmit};
+use quinn::{AsyncUdpSocket, UdpPoller};
+use tokio::io::ReadBuf;
 
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit};
@@ -17,6 +23,60 @@ use crate::udp_queue::{PacketBudget, FLOW_PACKETS};
 pub(super) struct Listener {
     pub socket: Arc<InboundSocket<UdpSocket>>,
     pub entry: Arc<ExtraInbound>,
+}
+
+// Quinn may briefly outlive its listener while draining. Borrow only the
+// current generation so retired endpoints cannot read packets after reload.
+#[derive(Debug, Clone)]
+pub(super) struct StagedSocket(pub(super) Weak<Listener>);
+
+impl UdpPoller for StagedSocket {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.0.upgrade() {
+            Some(listener) => listener.socket.poll_send_ready(cx),
+            None => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+impl AsyncUdpSocket for StagedSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin((*self).clone())
+    }
+
+    fn try_send(&self, packet: &Transmit<'_>) -> io::Result<()> {
+        // After a reload this UDP port may already belong to the next
+        // generation. Discard final close packets from retired connections.
+        let Some(listener) = self.0.upgrade() else { return Ok(()) };
+        listener.socket.try_send_to(packet.contents, packet.destination)
+            .map(drop)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        // Quinn wakes its driver on endpoint drop and connection events.
+        // A retired listener will never deliver another network packet.
+        let Some(listener) = self.0.upgrade() else { return Poll::Pending };
+        let mut buffer = ReadBuf::new(&mut bufs[0]);
+        let addr = ready!(listener.socket.poll_recv_from(cx, &mut buffer))?;
+        let len = buffer.filled().len();
+        meta[0] = RecvMeta {
+            addr,
+            len,
+            stride: len,
+            ecn: None,
+            dst_ip: None,
+        };
+        Poll::Ready(Ok(1))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.upgrade().ok_or(io::ErrorKind::NotConnected)?.socket.local_addr()
+    }
 }
 
 impl Listener {
@@ -124,6 +184,22 @@ pub(super) async fn serve(
         };
         let mut network_reset = listeners.context.connections.subscribe_network_reset();
         let max_flows = listeners.context.limits.max_sessions.min(512);
+        let mut quic = JoinSet::new();
+        for listener in &listeners.udp {
+            if let InboundKind::Tsubasa(opts) = &listener.entry.kind {
+                quic.spawn(super::tsubasa::serve(
+                    listener.clone(), opts.clone(), listeners.context.clone(), updates.clone(),
+                ));
+            } else if let InboundKind::Hysteria2(opts) = &listener.entry.kind {
+                quic.spawn(super::hysteria2::serve(
+                    listener.clone(), opts.clone(), listeners.context.clone(), updates.clone(),
+                ));
+            } else if matches!(listener.entry.kind, InboundKind::Naive { .. }) {
+                quic.spawn(super::naive::serve_quic(
+                    listener.clone(), listeners.context.clone(), updates.clone(),
+                ));
+            }
+        }
         let mut tasks = JoinSet::new();
         let mut flows: HashMap<(SocketAddr, SocketAddr, Option<SocketAddr>), Flow> = HashMap::new();
         let mut generation = 0u64;
@@ -204,7 +280,7 @@ pub(super) async fn serve(
                         port: destination.port(),
                     })
                 }
-                InboundKind::Http => continue,
+                InboundKind::Http | InboundKind::Naive { .. } | InboundKind::Hysteria2(_) | InboundKind::Tsubasa(_) => continue,
             };
             let Some(packet) = Packet::reserve(&capacity, bytes, dscp, false) else { continue };
             let (sender, queue) = mpsc::channel(FLOW_PACKETS);
@@ -255,6 +331,7 @@ pub(super) async fn serve(
                 },
             );
         }
+        quic.shutdown().await;
         tasks.shutdown().await;
     }
 }
@@ -268,6 +345,10 @@ async fn receive(
         for offset in 0..listeners.len() {
             let index = (*next + offset) % listeners.len();
             let listener = &listeners[index];
+            if matches!(listener.entry.kind, InboundKind::Naive { .. } | InboundKind::Hysteria2(_) | InboundKind::Tsubasa(_)) {
+                // Dedicated protocol listeners own these datagrams.
+                continue;
+            }
             #[cfg(target_os = "linux")]
             if listener.entry.kind.is_transparent() {
                 if let std::task::Poll::Ready(result) = super::transparent::poll_udp(&listener.socket, cx, bytes) {
@@ -305,6 +386,22 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::sync::Semaphore;
+
+    #[test]
+    fn retired_quic_socket_drains_without_new_reads_or_io_errors() {
+        let socket = Arc::new(StagedSocket(Weak::new()));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut poller = socket.clone().create_io_poller();
+        assert!(matches!(poller.as_mut().poll_writable(&mut cx), Poll::Ready(Ok(()))));
+        socket.try_send(&Transmit {
+            destination: SocketAddr::from(([127, 0, 0, 1], 1)),
+            ecn: None,
+            contents: b"close",
+            segment_size: None,
+            src_ip: None,
+        }).unwrap();
+        assert!(socket.poll_recv(&mut cx, &mut [], &mut []).is_pending());
+    }
 
     #[cfg(windows)]
     #[test]

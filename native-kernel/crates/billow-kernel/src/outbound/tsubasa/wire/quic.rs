@@ -18,7 +18,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-pub(super) const CAPS: u64 = CAP_PQ | CAP_STREAM | CAP_DATAGRAM | (1 << 16);
+pub(super) const CAPS: u64 = CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_DATAGRAM_PACKET | (1 << 16);
 const TAIL: usize = 64;
 const MAX_INITIALS: usize = 128;
 const MAX_RESPONSES: usize = 8;

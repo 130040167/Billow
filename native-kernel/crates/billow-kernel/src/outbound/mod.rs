@@ -34,6 +34,7 @@ pub mod mekya;
 pub mod mieru;
 pub mod mkcp;
 pub mod naive;
+pub mod tsubasa;
 pub mod openvpn;
 pub mod shadowsocks;
 pub mod tailscale;
@@ -50,6 +51,7 @@ pub mod socks5;
 pub mod smux;
 mod ss_websocket;
 pub mod sudoku;
+pub mod tsudoku;
 pub mod ssh;
 pub mod ssr;
 pub mod quic;
@@ -361,7 +363,7 @@ pub(crate) fn uses_quic_relay(protocol: &Protocol) -> bool {
 
 fn needs_transport_dial(protocol: &Protocol) -> bool {
     uses_quic_relay(protocol)
-        || matches!(protocol, Protocol::Ssh(_) | Protocol::Tailscale(_))
+        || matches!(protocol, Protocol::Ssh(_) | Protocol::Tailscale(_) | Protocol::Tsubasa(_) | Protocol::Tsudoku(_))
         || matches!(protocol, Protocol::Vmess(option) if matches!(option.network, VmessNetwork::Mkcp(_) | VmessNetwork::Mekya(_)))
         || matches!(protocol, Protocol::Vless(option)
             if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.needs_transport_dial()))
@@ -625,6 +627,8 @@ fn dial_inner<'a>(
             refuse_chain(via, "anytls")?;
             anytls::dial(p, target, tls, timeout).await
         }),
+        Protocol::Tsubasa(p) => Box::pin(tsubasa::dial(p, target, via, timeout, tls)),
+        Protocol::Tsudoku(p) => Box::pin(tsudoku::dial(p, target, via, timeout, tls)),
         Protocol::Naive(p) => Box::pin(naive::dial(p, target, via, timeout, tls)),
         Protocol::Vmess(p) => Box::pin(async move {
             if protocol.grpc().is_none() && !needs_transport_dial(protocol) {

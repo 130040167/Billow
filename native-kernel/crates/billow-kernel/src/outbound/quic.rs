@@ -39,6 +39,9 @@ use crate::proxies::{DialerOptions, Proxy, TlsSettings};
 use crate::smart_udp::{QuicHandshake, DIALER_FEEDBACK};
 
 mod brutal_pacing;
+mod webrtc;
+mod hysteria_server;
+pub(crate) use hysteria_server::wrap as hysteria_server_socket;
 
 use brutal_pacing::BrutalPacedSocket;
 pub(super) use brutal_pacing::BrutalSendRate;
@@ -343,8 +346,7 @@ pub struct QuicOptions {
     /// Hysteria UDP session, so it is applied to the QUIC initial path MTU as
     /// `udp-mtu + 3` (the pinned default 1197 comes from 1200 - 3).
     pub udp_mtu: Option<u16>,
-    /// Hysteria2 `obfs`: Salamander's BLAKE2b-256 salt/XOR, and Gecko's
-    /// long-header fragmentation on top, applied at the UDP socket boundary.
+    /// Hysteria2 Salamander, Gecko or WebRTC at the UDP socket boundary.
     pub obfs: Option<Obfs>,
     /// Hysteria2 `ports`/`hop-interval`: destination-port hopping.
     pub hop: Option<HopConfig>,
@@ -475,6 +477,7 @@ impl std::fmt::Debug for WeChat {
 pub enum Obfs {
     Salamander(Salamander),
     Gecko(Gecko),
+    WebRtc(crate::keys::Secret),
     XPlus(XPlus),
     WeChat(WeChat),
 }
@@ -484,6 +487,7 @@ impl std::fmt::Debug for Obfs {
         match self {
             Obfs::Salamander(salamander) => f.debug_tuple("Salamander").field(salamander).finish(),
             Obfs::Gecko(gecko) => f.debug_tuple("Gecko").field(gecko).finish(),
+            Obfs::WebRtc(_) => f.write_str("WebRtc"),
             Obfs::XPlus(xplus) => f.debug_tuple("XPlus").field(xplus).finish(),
             Obfs::WeChat(wechat) => f.debug_tuple("WeChat").field(wechat).finish(),
         }
@@ -920,6 +924,7 @@ struct LayeredSocket {
     carrier_path: Option<Arc<CarrierPath>>,
     base: SocketAddr,
     obfs: Option<Obfs>,
+    webrtc: Option<Box<webrtc::Session>>,
     hop: Option<HopState>,
     /// Wenxin-style sequence number for `protocol: wechat`.
     wechat_sn: AtomicU32,
@@ -1163,14 +1168,20 @@ impl AsyncUdpSocket for LayeredSocket {
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
         let destination = self.destination(transmit.destination);
-        if let Some(Obfs::Gecko(gecko)) = &self.obfs {
+        if matches!(self.obfs, Some(Obfs::Gecko(_) | Obfs::WebRtc(_))) {
             let stride = transmit.segment_size.unwrap_or(transmit.contents.len());
             if stride == 0 {
                 return Ok(());
             }
             for segment in transmit.contents.chunks(stride) {
                 let initial = self.queue_initial(segment);
-                let mut frames = gecko.frames(segment).into_iter().peekable();
+                let frames = match &self.obfs {
+                    Some(Obfs::Gecko(gecko)) => gecko.frames(segment),
+                    _ => self.webrtc.as_ref()
+                        .ok_or_else(|| io::Error::other("WebRTC session not established"))?
+                        .frames(segment)?,
+                };
+                let mut frames = frames.into_iter().peekable();
                 while let Some(frame) = frames.next() {
                     let transmit = Transmit {
                         destination,
@@ -1214,6 +1225,9 @@ impl AsyncUdpSocket for LayeredSocket {
         if let Some(Obfs::Gecko(gecko)) = &self.obfs {
             return self.poll_recv_gecko(gecko, cx, bufs, meta);
         }
+        if let Some(session) = &self.webrtc {
+            return session.poll_recv(self, cx, bufs, meta);
+        }
         match self.inner.poll_recv(cx, bufs, meta) {
             Poll::Ready(Ok(count)) => {
                 for index in 0..count.min(bufs.len()).min(meta.len()) {
@@ -1242,7 +1256,11 @@ impl AsyncUdpSocket for LayeredSocket {
     }
 
     fn max_transmit_segments(&self) -> usize {
-        self.inner.max_transmit_segments()
+        if self.webrtc.is_some() {
+            1
+        } else {
+            self.inner.max_transmit_segments()
+        }
     }
 
     fn max_receive_segments(&self) -> usize {
@@ -1261,7 +1279,7 @@ impl AsyncUdpSocket for LayeredSocket {
 /// Bridge Quinn's poll-based socket to a UDP association without opening a
 /// local route to the peer. The queue bounds the work held by the endpoint.
 #[derive(Debug)]
-struct RelayedSocket {
+pub(super) struct RelayedSocket {
     peer: SocketAddr,
     changing_port: bool,
     outgoing: tokio::sync::mpsc::Sender<(u16, Vec<u8>, bool)>,
@@ -1278,9 +1296,7 @@ impl RelayedSocket {
         handshake: Option<Weak<QuicHandshake>>,
         carrier_path: Option<Arc<CarrierPath>>,
     ) -> Self {
-        let (outgoing, mut tx) = tokio::sync::mpsc::channel::<(u16, Vec<u8>, bool)>(32);
-        let (rx, incoming) = tokio::sync::mpsc::channel(32);
-        let task = tokio::spawn(async move {
+        Self::spawn(peer, changing_port, move |mut tx, rx| async move {
             let mut buffer = vec![0u8; super::udp::MAX_DATAGRAM];
             let error = loop {
                 tokio::select! {
@@ -1332,7 +1348,21 @@ impl RelayedSocket {
             }
             drop(tx);
             let _ = rx.send(Err(error)).await;
-        });
+        })
+    }
+
+    /// Reuse Quinn's bounded bridge for sessions with their own datagram codec.
+    pub(super) fn spawn<F, Fut>(peer: SocketAddr, changing_port: bool, bridge: F) -> Self
+    where
+        F: FnOnce(
+            tokio::sync::mpsc::Receiver<(u16, Vec<u8>, bool)>,
+            tokio::sync::mpsc::Sender<io::Result<(SocketAddr, Vec<u8>)>>,
+        ) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (outgoing, tx) = tokio::sync::mpsc::channel(32);
+        let (rx, incoming) = tokio::sync::mpsc::channel(32);
+        let task = tokio::spawn(bridge(tx, rx));
         Self {
             peer,
             changing_port,
@@ -2021,17 +2051,23 @@ fn layer_socket(
     options: &QuicOptions,
     wire_port: u16,
     observed: Option<ObservedRelay>,
+    webrtc: Option<Box<webrtc::Session>>,
 ) -> Arc<dyn AsyncUdpSocket> {
     let socket = if options.obfs.is_some() || options.hop.is_some() || observed.is_some() || options.carrier_path.is_some() {
-        Arc::new(LayeredSocket {
+        let layered = Arc::new(LayeredSocket {
             inner: socket,
             observed,
             carrier_path: options.carrier_path.clone(),
             base: target,
             obfs: options.obfs.clone(),
+            webrtc,
             hop: options.hop.as_ref().map(|hop| HopState::new(hop, wire_port)),
             wechat_sn: AtomicU32::new(rand::random()),
-        }) as Arc<dyn AsyncUdpSocket>
+        });
+        if layered.webrtc.is_some() {
+            webrtc::Session::start_keepalive(&layered);
+        }
+        layered as Arc<dyn AsyncUdpSocket>
     } else {
         socket
     };
@@ -2091,7 +2127,7 @@ pub(super) fn start_socket_hopping<T: Send + Sync + 'static>(
                         .map(|socket| socket as Arc<dyn AsyncUdpSocket>)
                 };
                 socket.map(|socket| {
-                    let socket = layer_socket(socket, target, &runtime, &options, peer.port(), None);
+                    let socket = layer_socket(socket, target, &runtime, &options, peer.port(), None, None);
                     socket_options.apply(socket)
                 })
             };
@@ -2152,7 +2188,24 @@ async fn connect_with_async_socket(
         addr: bind.clone(),
         source: io::Error::other("quinn has no default async runtime"),
     })?;
-    let socket = layer_socket(abstract_socket, target, &runtime, options, wire_port, observed);
+    // Authenticate the UDP carrier before Quinn takes ownership of its read path.
+    let (webrtc, timeout) = if let Some(Obfs::WebRtc(password)) = &options.obfs {
+        let started = Instant::now();
+        let mut peer = target;
+        peer.set_port(wire_port);
+        // Keep the extra handshake state out of the futures of other QUIC protocols.
+        let handshake = Box::pin(webrtc::Session::open(
+            &abstract_socket, peer, password.expose().as_bytes(),
+        ));
+        let session = tokio::time::timeout(timeout, handshake)
+            .await
+            .map_err(|_| DialError::Timeout(timeout))?
+            .map_err(|source| DialError::Handshake { protocol: "hysteria2 webrtc", source })?;
+        (Some(Box::new(session)), timeout.saturating_sub(started.elapsed()))
+    } else {
+        (None, timeout)
+    };
+    let socket = layer_socket(abstract_socket, target, &runtime, options, wire_port, observed, webrtc);
     let socket = SocketOptions::current().apply(socket);
     let endpoint = Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
@@ -2455,6 +2508,7 @@ mod tests {
             observed: None,
             carrier_path: None,
             base,
+            webrtc: None,
             obfs: Some(Obfs::Salamander(Salamander {
                 password: password.clone(),
             })),
@@ -2609,6 +2663,7 @@ mod tests {
             observed: None,
             carrier_path: None,
             base: server_addr,
+            webrtc: None,
             obfs: Some(Obfs::Gecko(gecko.clone())),
             hop: None,
             wechat_sn: AtomicU32::new(rand::random()),

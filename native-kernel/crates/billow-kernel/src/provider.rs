@@ -437,8 +437,12 @@ impl RuleProviders {
         }, !unchanged);
         if !unchanged {
             for proxy in &previous.proxies {
-                if let Protocol::Anytls(option) = &proxy.protocol {
-                    option.session_pool.retire();
+                match &proxy.protocol {
+                    Protocol::Tsubasa(option) => option.pool.invalidate(),
+                    Protocol::Tsudoku(option) => option.pool.invalidate(),
+                    Protocol::Naive(option) => option.pool.invalidate(),
+                    Protocol::Anytls(option) => option.session_pool.retire(),
+                    _ => {}
                 }
             }
         }

@@ -64,6 +64,9 @@ impl OpenConnection {
             source_port: target.source_port,
             kind: match target.in_type {
                 Some(InType::Tun) => "Tun",
+                Some(InType::Hysteria2) => "Hysteria2",
+                Some(InType::Naive) => "Naive",
+                Some(InType::Tsubasa) => "Tsubasa",
                 Some(InType::Tunnel) => "Tunnel",
                 Some(InType::Tproxy) => "TProxy",
                 _ => "Socks5",

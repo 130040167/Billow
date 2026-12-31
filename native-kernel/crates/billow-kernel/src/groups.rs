@@ -539,7 +539,10 @@ impl GroupRegistry {
         match protocol {
             Protocol::Ssh(option) => option.pool.invalidate(),
             Protocol::Anytls(option) => option.session_pool.invalidate(),
+            Protocol::Tsubasa(option) => option.pool.invalidate(),
+            Protocol::Tsudoku(option) => option.pool.invalidate(),
             Protocol::Tailscale(option) => option.device.invalidate(),
+            Protocol::Naive(option) => option.pool.invalidate(),
             Protocol::Vmess(VmessOutbound { network: VmessNetwork::Mekya(settings), .. }) => {
                 settings.pool.retire_cached();
             }
@@ -562,7 +565,10 @@ impl GroupRegistry {
         self.for_each_proxy(|proxy| match &proxy.protocol {
             Protocol::Ssh(option) => option.pool.retire(),
             Protocol::Anytls(option) => option.session_pool.retire(),
+            Protocol::Tsubasa(option) => option.pool.invalidate(),
+            Protocol::Tsudoku(option) => option.pool.invalidate(),
             Protocol::Tailscale(option) => option.device.invalidate(),
+            Protocol::Naive(option) => option.pool.invalidate(),
             _ => {}
         });
     }

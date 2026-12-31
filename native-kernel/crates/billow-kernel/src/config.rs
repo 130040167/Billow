@@ -200,6 +200,9 @@ pub enum InType {
     Socks,
     Socks4,
     Socks5,
+    Naive,
+    Hysteria2,
+    Tsubasa,
     Inner,
     Tunnel,
     Redir,
@@ -213,6 +216,9 @@ pub enum InType {
 impl InType {
     pub fn as_str(self) -> &'static str {
         match self {
+            InType::Naive => "NAIVE",
+            InType::Hysteria2 => "HYSTERIA2",
+            InType::Tsubasa => "TSUBASA",
             InType::Http => "HTTP",
             InType::Https => "HTTPS",
             InType::Socks => "SOCKS",
@@ -1319,6 +1325,8 @@ pub struct Config {
 }
 
 pub(crate) mod extra_inbound;
+pub(crate) mod hysteria2;
+pub(crate) mod tsubasa;
 pub(crate) mod packet;
 mod rule_api;
 
@@ -3070,6 +3078,9 @@ fn parse_in_types(payload: &str) -> Result<Vec<InType>, ConfigError> {
     for part in payload.split('/') {
         let name = part.trim().to_ascii_uppercase();
         match name.as_str() {
+            "NAIVE" => types.push(InType::Naive),
+            "HYSTERIA2" => types.push(InType::Hysteria2),
+            "TSUBASA" => types.push(InType::Tsubasa),
             "HTTP" => types.push(InType::Http),
             "HTTPS" => types.push(InType::Https),
             "SOCKS" => types.push(InType::Socks),
@@ -3569,10 +3580,8 @@ fn parse_proxy_groups(
             } else {
                 for &i in &proxy_order {
                     let candidate = &proxies[i].name;
-                    for regex in &filter_regexes {
-                        if regex.is_match(candidate).unwrap_or(false) {
-                            proxies_list.push(candidate.clone());
-                        }
+                    if filter_regexes.iter().any(|regex| regex.is_match(candidate).unwrap_or(false)) {
+                        proxies_list.push(candidate.clone());
                     }
                 }
             }

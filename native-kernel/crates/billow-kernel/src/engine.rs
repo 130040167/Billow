@@ -43,6 +43,9 @@ mod forward_udp;
 mod inbound_stream;
 use inbound_stream::InboundStream;
 mod listener_marks;
+mod hysteria2;
+mod naive;
+mod tsubasa;
 mod traffic;
 mod udp_connections;
 use udp_connections::{UdpConnections, UdpSlot};
@@ -154,6 +157,10 @@ pub(crate) struct Counters {
     pinned_udp_budget: OnceLock<PinnedUdpBudget>,
     udp_sniff_budget: OnceLock<udp_sniff::Budget>,
     udp_dns_slots: OnceLock<Arc<tokio::sync::Semaphore>>,
+    hysteria2_stream_slots: OnceLock<tokio::sync::Semaphore>,
+    hysteria2_quic_slots: OnceLock<tokio::sync::Semaphore>,
+    naive_stream_slots: OnceLock<tokio::sync::Semaphore>,
+    naive_quic_slots: OnceLock<tokio::sync::Semaphore>,
     pub(crate) accepted: AtomicU64,
     active: AtomicU64,
     completed: AtomicU64,
@@ -2169,7 +2176,8 @@ impl InboundListeners {
                 // A TLS client certificate can authorize a negotiated relay,
                 // but a datagram sent to the shared port carries no identity.
                 if entry.udp && entry.kind != InboundKind::Http
-                    && !entry.tls.as_ref().is_some_and(|tls| tls.requires_client_certificate)
+                    && (matches!(entry.kind, InboundKind::Naive { .. } | InboundKind::Hysteria2(_))
+                        || !entry.tls.as_ref().is_some_and(|tls| tls.requires_client_certificate))
                 {
                     let addr = tcp.as_ref().map(|socket| socket.local_addr().expect("bound listener")).unwrap_or(entry.addr);
                     let result = if tcp.is_some() {
@@ -2194,7 +2202,8 @@ impl InboundListeners {
             }
         }
         let tls_watch = crate::server_tls::watch_identities(
-            tcp_listeners.iter().filter_map(|(_, entry)| entry.tls.as_ref()),
+            tcp_listeners.iter().filter_map(|(_, entry)| entry.tls.as_ref())
+                .chain(udp.iter().filter_map(|listener| listener.entry.tls.as_ref())),
         ).map(Arc::new);
         Ok(Self { context, tcp: tcp_listeners, udp, _tls_watch: tls_watch })
     }
@@ -2439,11 +2448,16 @@ async fn serve(
         } else {
             InboundStream::Tcp(stream)
         };
+        if matches!(kind, InboundKind::Naive { .. }) {
+            return Box::pin(naive::serve_tcp(
+                client, peer, id, &context, entry, listeners, deadline,
+            )).await;
+        }
         let request = match kind {
             InboundKind::Forward { host, port } => Ok(forward_request(host.clone(), *port)),
             #[cfg(target_os = "linux")]
             InboundKind::Redir | InboundKind::Tproxy => {
-                match transparent::tcp_target(client.socket(), listener_addr, *kind == InboundKind::Tproxy) {
+                match transparent::tcp_target(client.socket().ok_or(SessionOutcome::Failed)?, listener_addr, *kind == InboundKind::Tproxy) {
                     Ok(target) => Ok(forward_request(target.ip().to_string(), target.port())),
                     Err(err) => {
                         debug!(session = id, %peer, %err, "transparent TCP destination unavailable");
@@ -3028,7 +3042,11 @@ pub(crate) async fn proxy_udp_destination(
 
 /// Observe an aborted inbound without consuming pipelined application bytes.
 /// A client that only finishes its upload can still receive the entire response.
-async fn client_aborted(client: &TcpStream) {
+async fn client_aborted(client: Option<&TcpStream>) {
+    let Some(client) = client else {
+        // Multiplexed streams have their own per-request cancellation.
+        return std::future::pending().await;
+    };
     #[cfg(not(windows))]
     {
         let _ = client.ready(tokio::io::Interest::ERROR).await;
@@ -3160,7 +3178,7 @@ async fn serve_request(
         } else {
             // Explicit CONNECT clients send application data after the proxy reply.
             // As with SOCKS4, any subsequent route failure closes the tunnel.
-            if matches!(protocol, inbound::Protocol::Socks5 | inbound::Protocol::HttpConnect) {
+            if matches!(protocol, inbound::Protocol::Socks5 | inbound::Protocol::HttpConnect | inbound::Protocol::Hysteria2) {
                 inbound::reply_success(&mut client, &request).await.map_err(|_| SessionOutcome::Failed)?;
                 replied = true;
             }
@@ -3186,13 +3204,13 @@ async fn serve_request(
     let inbound_port = if entry.kind.is_transparent() {
         listener_addr.port()
     } else {
-        client.socket().local_addr().map(|address| address.port()).unwrap_or(context.listen_port())
+        client.local_addr().map(|address| address.port()).unwrap_or(context.listen_port())
     };
     let mut target = target
         .with_port(request.port)
         .with_network(NetworkKind::Tcp)
         .with_source(peer.ip(), peer.port())
-        .with_process_peer(client.socket().local_addr().ok().map(canonical_addr))
+        .with_process_peer(client.local_addr().ok().map(canonical_addr))
         .with_inbound(
             inbound_port,
             match protocol {
@@ -3200,7 +3218,10 @@ async fn serve_request(
                 inbound::Protocol::Socks5 => InType::Socks5,
                 inbound::Protocol::HttpConnect => InType::Https,
                 inbound::Protocol::HttpForward => InType::Http,
-                inbound::Protocol::Forward => match entry.kind {
+                inbound::Protocol::Forward | inbound::Protocol::Hysteria2 => match entry.kind {
+                    InboundKind::Hysteria2(_) => InType::Hysteria2,
+                    InboundKind::Naive { .. } => InType::Naive,
+                    InboundKind::Tsubasa(_) => InType::Tsubasa,
                     InboundKind::Redir => InType::Redir,
                     InboundKind::Tproxy => InType::Tproxy,
                     _ => InType::Tunnel,
@@ -3306,7 +3327,10 @@ async fn serve_request(
             inbound::Protocol::Socks5 => "Socks5",
             inbound::Protocol::HttpConnect => "HTTPS",
             inbound::Protocol::HttpForward => "HTTP",
-            inbound::Protocol::Forward => match entry.kind {
+            inbound::Protocol::Forward | inbound::Protocol::Hysteria2 => match entry.kind {
+                InboundKind::Hysteria2(_) => "Hysteria2",
+                InboundKind::Naive { .. } => "Naive",
+                InboundKind::Tsubasa(_) => "Tsubasa",
                 InboundKind::Redir => "Redir",
                 InboundKind::Tproxy => "TProxy",
                 _ => "Tunnel",
@@ -3391,7 +3415,7 @@ async fn serve_udp_associate(
     authenticated: Option<(&str, &InboundAuth)>,
     mut listeners: watch::Receiver<Option<Arc<InboundListeners>>>,
 ) -> Result<(), SessionOutcome> {
-    let local = client.socket().local_addr().map(canonical_addr).map_err(|_| SessionOutcome::Failed)?;
+    let local = client.local_addr().map(canonical_addr).map_err(|_| SessionOutcome::Failed)?;
     let relay = match forward_udp::bind_association(local.ip(), entry.routing_mark).await {
         Ok(socket) => socket,
         Err(error) => {
@@ -3470,7 +3494,33 @@ async fn serve_udp_associate(
     }
 }
 
+type TunnelDatagram = (outbound::Target, Vec<u8>);
+
+/// Route a multiplexed tunnel's packets through the same policy, DNS, Smart
+/// selection and accounting as the socket-based listeners.
+async fn route_tunnel_udp(
+    context: &SessionContext,
+    entry: &ExtraInbound,
+    id: u64,
+    local: SocketAddr,
+    peer: SocketAddr,
+    user: Option<String>,
+    packets: tokio::sync::mpsc::Receiver<TunnelDatagram>,
+    replies: tokio::sync::mpsc::Sender<TunnelDatagram>,
+) -> Result<(), SessionOutcome> {
+    let mut source = UdpSource::Tunnel { local, peer, user, packets, replies };
+    let mut state = UdpClientState::new(context.limits.udp_idle_timeout);
+    route_udp(None, &mut source, id, context, local.port(), Some(entry), &mut state, None).await
+}
+
 enum UdpSource {
+    Tunnel {
+        local: SocketAddr,
+        peer: SocketAddr,
+        user: Option<String>,
+        packets: tokio::sync::mpsc::Receiver<TunnelDatagram>,
+        replies: tokio::sync::mpsc::Sender<TunnelDatagram>,
+    },
     Socks {
         relay: Arc<InboundSocket<UdpSocket>>,
         peer: SocketAddr,
@@ -3512,6 +3562,11 @@ impl UdpSource {
     async fn recv<'a>(&mut self, scratch: &'a mut Vec<u8>) -> io::Result<(std::borrow::Cow<'a, [u8]>, SocketAddr)> {
         use std::borrow::Cow;
         match self {
+            Self::Tunnel { packets, peer, .. } => {
+                let (target, payload) = packets.recv().await.ok_or(io::ErrorKind::UnexpectedEof)?;
+                // Keep the address in the buffered packet for sniff/replay.
+                Ok((Cow::Owned(outbound::udp::socks_packet(&target, &payload)), *peer))
+            }
             Self::Socks { relay, .. } => {
                 let peer = recv_udp_packet(relay, scratch).await?;
                 Ok((Cow::Borrowed(scratch), peer))
@@ -3531,14 +3586,14 @@ impl UdpSource {
 
     fn peer(&self) -> SocketAddr {
         match self {
-            Self::Socks { peer, .. } | Self::Listener { peer, .. } => *peer,
+            Self::Tunnel { peer, .. } | Self::Socks { peer, .. } | Self::Listener { peer, .. } => *peer,
             Self::Pinned { route, .. } => route.peer,
         }
     }
 
     fn datagram(&self, bytes: &[u8]) -> Option<outbound::udp::Datagram> {
         match self {
-            Self::Socks { .. } | Self::Listener { fixed_target: None, .. } => outbound::udp::parse_datagram(bytes),
+            Self::Tunnel { .. } | Self::Socks { .. } | Self::Listener { fixed_target: None, .. } => outbound::udp::parse_datagram(bytes),
             Self::Pinned { route, .. } => Some(outbound::udp::Datagram {
                 target: route
                     .packet_target
@@ -3565,7 +3620,7 @@ impl UdpSource {
         match self {
             Self::Listener { original_destination, .. } => *original_destination,
             Self::Pinned { route, .. } => route.original_destination,
-            Self::Socks { .. } => None,
+            Self::Tunnel { .. } | Self::Socks { .. } => None,
         }
     }
 
@@ -3644,6 +3699,10 @@ impl UdpSource {
     ) {
         let mut reply_from = from;
         let (relay, socks, download) = match self {
+            Self::Tunnel { replies, .. } => {
+                send_tunnel_reply(replies, from, payload, counters, shared_download);
+                return;
+            }
             Self::Socks { relay, .. } => (relay, true, shared_download),
             Self::Listener { relay, fixed_target, .. } => (relay, fixed_target.is_none(), shared_download),
             Self::Pinned { route, .. } => {
@@ -3704,7 +3763,13 @@ impl UdpSource {
                         reply_from = &route.original;
                     }
                 }
-                (&route.relay, route.socks, Some(route.download.as_ref()))
+                match &route.relay {
+                    PinnedRelay::Socket(socket) => (socket, route.socks, Some(route.download.as_ref())),
+                    PinnedRelay::Tunnel { replies, .. } => {
+                        send_tunnel_reply(replies, reply_from, payload, counters, Some(&route.download));
+                        return;
+                    }
+                }
             }
         };
         counters.record_download(payload.len() as u64, download);
@@ -3724,6 +3789,28 @@ impl UdpSource {
     }
 }
 
+fn send_tunnel_reply(
+    replies: &tokio::sync::mpsc::Sender<TunnelDatagram>,
+    from: &outbound::Target,
+    payload: &[u8],
+    counters: &Counters,
+    download: Option<&AtomicU64>,
+) {
+    // A stalled stream must not block other targets or timeout processing.
+    if let Ok(slot) = replies.try_reserve() {
+        slot.send((from.clone(), payload.to_vec()));
+        counters.record_download(payload.len() as u64, download);
+    }
+}
+
+enum PinnedRelay {
+    Socket(Arc<InboundSocket<UdpSocket>>),
+    Tunnel {
+        local: SocketAddr,
+        replies: tokio::sync::mpsc::Sender<TunnelDatagram>,
+    },
+}
+
 /// An upstream association for one ingress target. Separate transports keep
 /// replies and any destination rewrite tied to that target.
 struct PinnedUdpRoute {
@@ -3738,7 +3825,7 @@ struct PinnedUdpRoute {
     bound_peer: Option<SocketAddr>,
     last_reply: Arc<Mutex<Option<tokio::time::Instant>>>,
     flow: PinnedUdpSelection,
-    relay: Arc<InboundSocket<UdpSocket>>,
+    relay: PinnedRelay,
     socks: bool,
     peer: SocketAddr,
     upload: Arc<AtomicU64>,
@@ -3995,8 +4082,11 @@ fn start_pinned_udp(
     let slot = budget.tasks.clone().try_acquire_owned().ok()?;
     let packet = PinnedUdpPacket::reserve(payload, None, &budget.packets, false)?;
     let (relay, socks) = match source {
-        UdpSource::Socks { relay, .. } => (relay.clone(), true),
-        UdpSource::Listener { relay, fixed_target, .. } => (relay.clone(), fixed_target.is_none()),
+        UdpSource::Tunnel { local, replies, .. } => (
+            PinnedRelay::Tunnel { local: *local, replies: replies.clone() }, true,
+        ),
+        UdpSource::Socks { relay, .. } => (PinnedRelay::Socket(relay.clone()), true),
+        UdpSource::Listener { relay, fixed_target, .. } => (PinnedRelay::Socket(relay.clone()), fixed_target.is_none()),
         UdpSource::Pinned { .. } => return None,
     };
     let prepare = crate::smart_udp::association_backup(&plan).is_some();
@@ -4218,10 +4308,20 @@ async fn serve_udp_associate_inner(
     let relay_addr = match udp {
         UdpSource::Socks { relay, .. } => relay.local_addr().ok(),
         UdpSource::Listener { relay, .. } => relay.local_addr().ok(),
-        UdpSource::Pinned { route, .. } => route.relay.local_addr().ok(),
+        UdpSource::Tunnel { local, .. } => Some(*local),
+        UdpSource::Pinned { route, .. } => match &route.relay {
+            PinnedRelay::Socket(socket) => socket.local_addr().ok(),
+            PinnedRelay::Tunnel { local, .. } => Some(*local),
+        },
     };
     let forwarding = matches!(udp, UdpSource::Listener { fixed_target: Some(_), .. });
-    let in_type = if udp.original_destination().is_some() {
+    let in_type = if matches!(entry.map(|e| &e.kind), Some(InboundKind::Tsubasa(_))) {
+        InType::Tsubasa
+    } else if let Some(InboundKind::Hysteria2(_)) = entry.map(|entry| &entry.kind) {
+        InType::Hysteria2
+    } else if let Some(InboundKind::Naive { .. }) = entry.map(|entry| &entry.kind) {
+        InType::Naive
+    } else if udp.original_destination().is_some() {
         InType::Tproxy
     } else if forwarding {
         InType::Tunnel
@@ -4508,6 +4608,9 @@ async fn serve_udp_associate_inner(
                         udp_target.apply_sniffed_host(name.host.clone(), false);
                     }
                     udp_target.in_name = in_name.clone();
+                    if let UdpSource::Tunnel { user, .. } = udp {
+                        udp_target.in_user = user.clone();
+                    }
                     udp_target.special_rules = entry.and_then(|entry| entry.rule.clone());
                     if let UdpSource::Listener { dscp, .. } = udp {
                         udp_target.dscp = dscp.unwrap_or_default();
@@ -4754,7 +4857,8 @@ async fn serve_udp_associate_inner(
                         protocol if outbound::udp::addressed_uot(protocol) => {
                             let key = outbound::udp::UotKey {
                                 proxy: proxy.name.clone(),
-                                target: None,
+                                target: matches!(protocol, crate::proxies::Protocol::Tsubasa(_))
+                                    .then(|| outgoing.clone()),
                             };
                             let proxy_id = proxy.instance_id();
                             let table = relays.streams.get_or_insert_with(|| UdpStreams::new(limits.max_sessions));
@@ -5389,7 +5493,9 @@ fn other_type(protocol: &crate::proxies::Protocol) -> &'static str {
         crate::proxies::Protocol::Hysteria(_) => "hysteria",
         crate::proxies::Protocol::Hysteria2(_) => "hysteria2",
         crate::proxies::Protocol::Mieru(_) => "mieru (udp: false)",
+        crate::proxies::Protocol::Tsubasa(_) => "tsubasa (udp: false)",
         crate::proxies::Protocol::Sudoku(_) => "sudoku (udp: false)",
+        crate::proxies::Protocol::Tsudoku(_) => "sudoku v2",
         crate::proxies::Protocol::Masque(_) => "masque (udp: false)",
         crate::proxies::Protocol::ShadowQuic(_) => "shadowquic",
         crate::proxies::Protocol::Wireguard(_) => "wireguard (udp: false)",

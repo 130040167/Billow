@@ -248,6 +248,107 @@ covered by `tests/desktop_tunnel.rs`; `tests/cli/desktop.rs` proves `--check`/
 Windows device/DNS/route execution compiles by `cfg` but has no run on this
 host, so their real-device acceptance remains pending.
 
+## Mihomo Alpha compatibility
+
+The following additions were checked against
+[Mihomo Alpha 4629332](https://github.com/MetaCubeX/mihomo/tree/4629332adae24aa39b5d6668364e76c4978a1da7).
+The older version pins in this document still identify the original test
+fixtures. The Rust kernel runs these protocols itself.
+
+### Tsubasa v2
+
+This loopback example accepts SOCKS or HTTP connections on port 7890.
+The first rule routes traffic from the Tsubasa listener directly to the
+destination to avoid dialing the proxy recursively. Replace the example
+password on both sides before using it elsewhere.
+
+```yaml
+mixed-port: 7890
+listeners:
+  - name: in-tsubasa
+    type: tsubasa
+    listen: 127.0.0.1
+    port: 15300
+    users:
+      alice: "example-password"
+proxies:
+  - name: local-tsubasa
+    type: tsubasa
+    server: 127.0.0.1
+    port: 15300
+    password: "example-password"
+    udp: true
+    fec: true
+rules:
+  - IN-NAME,in-tsubasa,DIRECT
+  - MATCH,local-tsubasa
+```
+
+* The listener accepts a shared `password`, a `users` map, or a list of
+  `peers` with `username` and `password`. Named credentials support
+  `IN-USER`. Passwords must be unique. An outbound also accepts a
+  `tsubasa://` subscription URI.
+* Outbound modes include native UDP, `obfs: true` with optional
+  `obfs-prefix: tls`, and single-path `look: quic` with optional
+  `look-name` and `hello: browser`. The latter requires an MTU of at
+  least 1250 and cannot be combined with `obfs`. Use `servers` for
+  fallback host:port pairs, `also` for extra IP endpoints and
+  `dialer-proxy` for a packet-capable relay. If a server stays silent for 200 ms,
+  the initial dial starts the next candidate while the earlier one can
+  still answer. Active sessions do not migrate.
+* Use binary byte sizes such as `256K` and `2M` for `conn-window`,
+  `stream-window` and `stream-send-buffer`. The send buffer is an upper
+  bound, also capped at 32 pending writes per stream. `max-rate` paces
+  stream packets in decimal bits per second, e.g. `2M`. UDP supports
+  fragmentation and grouped repairs. `reorder-hold` defaults to 40 ms,
+  `reorder-depth` to 256, `fec-gen` to 16 and `fec-flush` to 25 ms.
+  With FEC enabled the encoder sends at least one repair per group,
+  respecting the configured minimum up to 64 and the group size.
+* No 0-RTT, `look-site` forwarding, path migration, automatic calibration
+  or adaptive congestion and repair tuning. The listener and outbound
+  use bounded queues. Slow streams can be reset when those limits are hit.
+
+### Naive, Hysteria2 and Sudoku
+
+* Naive supports HTTP/1.1, HTTP/2 and HTTP/3 CONNECT, padding negotiation
+  and UDP-over-TCP versions 1 and 2. Configure a `type: naive` listener
+  with `users: [{username: alice, password: "example-password"}]`.
+  For QUIC, include `udp` in `network: [tcp, udp]` and supply
+  `certificate` and `private-key`. Inbound ECH is unsupported, HTTP/3
+  uses static QPACK, and BBR settings map to the available Quinn controls.
+* Hysteria2 supports authenticated listeners and outbound `obfs: webrtc`
+  with `obfs-password`. The listener accepts a map of usernames to
+  passwords, a TLS certificate and a private key. Client certificate
+  checks run before user authentication when configured. WebRTC and
+  QUIC credentials serve separate purposes. Realm, ECH, masquerade,
+  mux-option and up/down bandwidth limits are unsupported on this listener.
+* For a Sudoku v2 outbound set `type: sudoku`, the client's private
+  `key` and the peer's public `server-key`. Omitting `server-key`
+  retains the legacy Sudoku implementation. V2 supports multiplexed
+  TCP, addressed UDP over the stream and native QUIC datagrams. HTTP
+  mask uploads run sequentially. The TLS HTTP/2 and HTTP/3 checks used a
+  separate Go test peer, outside this repository.
+
+### Running the loopback tests
+
+From the repository root, set `MIHOMO_ALPHA_SOURCE` to the checkout of
+the commit above and `MIHOMO_ALPHA` to its executable. The optional
+Go peer uses the checkout's Go dependencies. Unset variables cause the
+corresponding opt-in cases to skip. Inspect the output for skips.
+
+```sh
+export KC_MIHOMO_BIN="$MIHOMO_ALPHA"
+cargo test --manifest-path native-kernel/Cargo.toml --locked -p billow-kernel \
+  --test mihomo_peers -- tsubasa:: naive:: hysteria2_inbound:: hysteria2_webrtc tsudoku:: \
+  --include-ignored --test-threads=1 --nocapture
+```
+
+The Hysteria2 WebRTC inbound test starts the upstream WebRTC transport
+before QUIC. This isolates the Rust listener from a handshake timeout
+also observed between two unmodified Alpha executables. The reverse
+direction uses the Alpha executable. Set `BILLOW_TSUBASA_SOAK_ROUNDS`
+to repeat the keepalive and reload check with a live TCP connection.
+
 ## License
 
 The kernel workspace is **GPL-3.0-only**. The `sudoku` outbound is a
@@ -1131,14 +1232,16 @@ are unavailable.
 
 ## Protocol outbounds
 
-Every proxy establishes a real TCP connection to the configured server
-(optionally over TLS / WebSocket), performs the handshake and hands a byte
-stream to the session. A failed handshake, TLS verification or authentication
+Each proxy establishes its configured transport to the server, performs
+the handshake and hands a byte stream to the session. A failed handshake, TLS verification or authentication
 aborts the session and the client receives the inbound failure reply. The
 identities of the servers are logged as the session exit.
 
 | type | transport options implemented | UDP | verified against the pinned Mihomo |
 | --- | --- | --- | --- |
+| `tsubasa` | v2 multiplexed streams over UDP, optional grouped repairs, fallback servers | `udp: true`, addressed datagrams and fragmentation | Alpha, both directions |
+| `naive` | HTTP/1.1, HTTP/2, HTTP/3 CONNECT and padding | `udp: true` with `udp-over-tcp: true`, v1 or v2 | Alpha, both directions |
+| `sudoku` with `server-key` | v2 sessions and HTTP mask | multiplexed or native QUIC | Alpha listener |
 | `socks5` | plain, `tls: true` (+ `sni`, `skip-cert-verify`, `alpn`), RFC 1929 auth; the server socket is dialled by the shared dialer so `BasicOption` knobs apply | `udp: true`: RFC 1928 `UDP ASSOCIATE` (mixed inbound and TUN data plane) | `listeners: type: socks` (with users), wrong password |
 | `http` | plain, `tls: true`, Basic auth, extra `headers` | no | `listeners: type: http` (with users) |
 | `ss` | AEAD 2017 AES-GCM, ChaCha20-Poly1305 and XChaCha20-Poly1305. AEAD 2022 `2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm` and `2022-blake3-chacha20-poly1305` | `udp: true` enables encrypted datagrams. `udp-over-tcp` carries datagrams over TCP (UoT v1/v2) | Mihomo Shadowsocks TCP and UDP listeners |
@@ -1155,7 +1258,7 @@ identities of the servers are logged as the session exit.
 | `hysteria` | QUIC (ALPN `hysteria`), binary control hello (`auth`/`auth-str`, `up`/`down`), one TCP stream per dial, `ports`/`hop-interval` (destination-port rewrite), `obfs` (XPlus), `protocol: wechat`/`wechat-video`, `fast-open`, `client-fingerprint` (rustls approximation); `protocol: faketcp` loads but is refused by name at dial time | `udp: true`: always enabled (the pinned outbound sets `UDP: true`, so a config's `udp` flag is a tolerated no-op); the pinned `udp=1` session is relayed on the mixed and TUN paths, and the QUIC server connection supports packet-capable `dialer-proxy` routes | controlled `quinn` server implementing the pinned `transport/hysteria/core` framing for TCP and the `udp=1` session, pinned Go XPlus vectors, TUN/mixed execution tests (no Mihomo listener exists) |
 | `hysteria2` | QUIC (ALPN `h3`), HTTP/3 `POST /auth` (status 233) once per QUIC carrier shared by TCP and UDP, `0x401` TCP request frame with deferred response parsing, `down` (sent as `Hysteria-CC-RX`), `handshake-timeout`, `ports`/`hop-interval` (wrapped `AsyncUdpSocket` port rewrite), `obfs: salamander`/`gecko` (Gecko's 2..8-chunk long-header fragmentation and reassembly), `realm-opts` (control HTTP `/connect`, STUN discovery, HYRLMv1 punching, then QUIC over the punched socket), `up` (negotiated Brutal window and pacing), `udp` (QUIC datagram session: session/packet/fragment header, `host:port` destination per message, `udp-mtu` fragmentation with packet-id reassembly, a 10 s age on incomplete reassembly, mixed and TUN relay), `udp-mtu`, `bbr-profile` (BBR initial-window mapping, profile over `cwnd`) | UDP requires the peer's `Hysteria-UDP` response header and QUIC datagrams. The config's `udp` flag is a tolerated no-op. UDP dials can use packet-capable hops for direct server addresses. | `listeners: type: hysteria2` (users map, salamander/gecko obfs, single-port hop pool), `type: hysteria2-realm` control server + a `realm-opts` listener, wrong password (TCP and UDP), unreachable target, UDP echo (two destinations, 3000-byte fragmented datagram) |
 | `mieru` | TCP single session: PBKDF2-SHA256 time-salt key, XChaCha20-Poly1305 implicit nonce with the user hint, 32-byte metadata, session/data segments, a five-second `ackClientToServer` heartbeat, `port`/`port-range`, `handshake-mode` | `udp: true` uses addressed datagrams over the TCP session | `listeners: type: mieru` (transport TCP, users map), wrong password, closed peer port, port range, idle session across the heartbeat |
-| `sudoku` | table-driven obfuscation: key-derived 4x4 Sudoku table, KIP X25519 + HKDF handshake, record layer (chacha20-poly1305 / aes-128-gcm / none with epoch keys and sequence validation), legacy HTTP mask, pure and packed downlink, `table-type` (entropy/ascii/directional), `custom-table(s)` rotation, `padding-min/max`, `path-root`, `multiplex: on` session mux, `dialer-proxy` through a SOCKS5 hop (**GPL-3.0-derived translation**) | `udp: true` uses KIP `StartUoT` | `listeners: type: sudoku` (default, no mask, ascii + packed downlink, directional, custom table, table rotation, aes-128-gcm, none, private/public key material, two-stream and concurrent session mux, a `dialer-proxy` chain through a recording SOCKS5 hop, `multiplex: on` over that chain, wrong key, mismatched table type); pinned Go codec differential in `tool/kernel-compat/peers/sudoku-vectors` |
+| `sudoku` without `server-key` | table-driven obfuscation: key-derived 4x4 Sudoku table, KIP X25519 + HKDF handshake, record layer (chacha20-poly1305 / aes-128-gcm / none with epoch keys and sequence validation), legacy HTTP mask, pure and packed downlink, `table-type` (entropy/ascii/directional), `custom-table(s)` rotation, `padding-min/max`, `path-root`, `multiplex: on` session mux, `dialer-proxy` through a SOCKS5 hop (**GPL-3.0-derived translation**) | `udp: true` uses KIP `StartUoT` | `listeners: type: sudoku` (default, no mask, ascii + packed downlink, directional, custom table, table rotation, aes-128-gcm, none, private/public key material, two-stream and concurrent session mux, a `dialer-proxy` chain through a recording SOCKS5 hop, `multiplex: on` over that chain, wrong key, mismatched table type); pinned Go codec differential in `tool/kernel-compat/peers/sudoku-vectors` |
 | `masque` | two shapes over HTTP/3 (`quinn` 0.11, TLS 1.3, ALPN `h3`): (1) RFC 9484 CONNECT-IP for the pinned Cloudflare WARP configuration — base64 SEC1 P-256 client key → the pinned adapter's self-signed client certificate, `public-key` (DER SPKI) pinning the endpoint, `:protocol cf-connect-ip`, `uri` (default `https://cloudflareaccess.com`), `capsule-protocol: ?1`, a `ROUTE_ADVERTISEMENT` for every IPv4/IPv6 destination, `ADDRESS_ASSIGN`/`ROUTE_ADVERTISEMENT` parsing, whole IP packets in HTTP Datagrams (quarter stream ID + context ID 0), a minimal IPv4/IPv6/UDP stack with header/UDP checksums and a per-destination UDP flow table (32 flows, LRU eviction), `mtu` (default 1280), `ip-stack` mode selection, tunnel DNS (`remote-dns-resolve`/`dns`) and TCP termination with the in-tree minimal client (`src/outbound/tcp.rs`: active open, SYN/SYN-ACK/ACK, data/ACK, FIN/RST, MSS/window limits, RTO backoff and fast retransmit, reordering, half-close; one tunnel and one connection per `dial`); (2) the RFC 9298 CONNECT-UDP subset (`:protocol connect-udp`, one request stream per destination, `DATAGRAM` capsules, UDP only by protocol) | `udp: true` for both shapes; TCP needs the WARP CONNECT-IP shape (CONNECT-UDP cannot carry TCP) | controlled HTTP/3 peers in `tests/quic_peers.rs` (CONNECT-IP: request shape, client certificate and SPKI, endpoint pin, route advertisement, ADDRESS_ASSIGN, IPv4/IPv6 UDP echo with an independent IP codec, tunnel DNS, missing datagram settings, ADDRESS_REQUEST, 403, TCP echo/refusal/timeout/half-close with an independent TCP codec; CONNECT-UDP: request headers, per-destination flows, capsule echo, refusal, missing extended CONNECT/capsule negotiation, untrusted certificate, peer-FIN reopen, 32 closed flows then a new destination) plus the shipped CLI's SOCKS5 UDP ASSOCIATE and HTTP CONNECT (TCP) tunnels in `family_cli.rs`; no Mihomo listener exists and a WARP registration endpoint is not reachable offline |
 
 The mieru module the pinned outbound wraps is GPL-3.0: this repository contains
@@ -1589,7 +1692,7 @@ Provider health checks use the group scheduler.
 
 Transport limits include VMess `alterId` values other than zero, Snell
 versions 4 and 5, TrustTunnel QUIC, SSH private-key paths, Mieru's native
-UDP underlay and Sudoku HTTP tunnel modes. VMess supports `global-padding`
+UDP underlay and legacy Sudoku HTTP tunnel modes. VMess supports `global-padding`
 and `authenticated-length`. Snell v6 supports UDP, reuse and its mode
 setting. Mieru can carry UDP over its TCP underlay.
 
@@ -1637,7 +1740,7 @@ HTTP/1.1 and ALPN HTTP/2. A Realm dialer needs
 TCP and an addressed UDP association that can send to both the STUN server
 and the discovered peer. `mieru` rejects `transport: UDP`,
 `udp: true`, the multiplexing levels (one session per underlay) and
-`traffic-pattern` (padding/nonce/low-entropy shaping). `sudoku` rejects
+`traffic-pattern` (padding/nonce/low-entropy shaping). legacy `sudoku` rejects
 `udp: true` (the UDP-over-TCP/UoT association) and the HTTP tunnel modes
 `http-mask-mode: stream|poll|auto|ws` (a mihomo extension over the protocol,
 `transport/sudoku/obfs/httpmask/tunnel_*`); the legacy header mask, pure and

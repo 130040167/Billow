@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from MetaCubeX/mihomo@4629332. See native-kernel/THIRD_PARTY_NOTICES.md.
 //! Tsubasa v2 UDP sessions. Adapted from MetaCubeX/mihomo
 //! transport/tsubasa/{crypto,handshake,fec}.go @ 4629332 (GPL-3.0).
 //!
@@ -29,8 +31,9 @@ const VERSION: u8 = 2;
 const CAP_PQ: u64 = 1;
 const CAP_STREAM: u64 = 1 << 3;
 const CAP_DATAGRAM: u64 = 1 << 4;
+const CAP_DATAGRAM_PACKET: u64 = 1 << 19;
 const CAP_BACK: u64 = 1 << 12;
-const CAPS: u64 = CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_BACK;
+const CAPS: u64 = CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_DATAGRAM_PACKET | CAP_BACK;
 const PATHS: usize = 16;
 const LIMIT: u64 = 1 << 56;
 const PHASE: u8 = 0x80;
@@ -307,6 +310,10 @@ impl Wire {
 
     pub(crate) fn supports_udp(&self) -> bool {
         self.caps & CAP_DATAGRAM != 0
+    }
+
+    pub(super) fn datagram_packets(&self) -> bool {
+        self.caps & CAP_DATAGRAM_PACKET != 0
     }
 
     pub(crate) fn overhead(&self) -> usize {

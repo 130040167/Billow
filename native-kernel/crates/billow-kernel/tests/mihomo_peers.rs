@@ -38,6 +38,14 @@ mod common;
 use common::udp_associate;
 #[path = "mihomo_peers/http_transports.rs"]
 mod http_transports;
+#[path = "mihomo_peers/hysteria2.rs"]
+mod hysteria2_inbound;
+#[path = "mihomo_peers/naive.rs"]
+mod naive;
+#[path = "mihomo_peers/tsubasa.rs"]
+mod tsubasa;
+#[path = "mihomo_peers/tsudoku.rs"]
+mod tsudoku;
 #[path = "mihomo_peers/xhttp.rs"]
 mod xhttp;
 
@@ -4294,6 +4302,73 @@ fn hysteria2_gecko_obfs_reaches_the_receiving_side_through_mihomo() {
         );
         assert_eq!(status, "HTTP/1.1 200 Connection Established");
     });
+}
+
+#[ignore = "set MIHOMO_ALPHA to a Mihomo build with WebRTC support (75eb788 or newer)"]
+#[test]
+fn hysteria2_webrtc_authenticates_tcp_and_fragmented_udp_against_alpha() {
+    const TEST: &str = "hysteria2-webrtc";
+    let Some(bin) = std::env::var_os("MIHOMO_ALPHA") else {
+        skip(TEST, "set MIHOMO_ALPHA to the Alpha binary");
+        return;
+    };
+    install_kernel_log();
+    let certs = cert_dir().expect("provide openssl or KC_CERT_DIR");
+    let sink = Sink::start();
+    let port = free_port();
+    let hop = free_port();
+    let listeners = format!(
+        "  - {{name: rtc, type: hysteria2, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{alice: '{HYSTERIA2_PASSWORD}'}}, obfs: webrtc, obfs-password: rtc-secret}}\n"
+    );
+    let peer = start_mihomo_quic(
+        bin.clone().into(), certs.clone(), sink.port, &listeners, "MATCH,sink-direct",
+    ).expect("start Alpha Hysteria2 listener");
+    let node = format!(
+        "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: 1, ports: '{port}', password: '{HYSTERIA2_PASSWORD}', skip-cert-verify: true, obfs: webrtc, obfs-password: rtc-secret}}\n"
+    );
+    let target = format!("127.0.0.1:{}", sink.port);
+    let (wrong, _) = start_kernel(&node.replace("rtc-secret", "wrong-secret"));
+    let (status, _) = connect(wrong.proxy, &target, b"must-not-arrive");
+    assert_eq!(status, "HTTP/1.1 502 Bad Gateway", "{}", peer.log());
+    expect_not_reached(TEST, &sink);
+    assert_eq!(sink.accepted.load(Ordering::Relaxed), 0);
+    drop(wrong);
+
+    // Keep the SOCKS hop in its own process. A shared DIRECT adapter would
+    // correctly reject a datagram originating from its own socket as a loop.
+    let relay_peer = start_mihomo(
+        bin.into(), certs, sink.port,
+        &format!("  - {{name: rtc-hop, type: mixed, listen: 127.0.0.1, port: {hop}}}\n"),
+        "MATCH,DIRECT", None,
+    ).expect("start SOCKS relay");
+    let chained = node.replace("}\n", ", dialer-proxy: hop}\n")
+        + &format!("  - {{name: hop, type: socks5, server: 127.0.0.1, port: {hop}, udp: true}}\n");
+    for (name, proxies) in [("direct", node), ("chained", chained)] {
+        let (running, _) = start_kernel(&proxies);
+        eprintln!("Hysteria2 WebRTC testing {name} TCP and fragmented UDP");
+        let marker = format!("rtc-{name}-tcp");
+        let (status, mut back, stream) = connect_keep(
+            running.proxy, &target, format!("{marker}\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(status, "HTTP/1.1 200 Connection Established", "{}", peer.log());
+        let mut stream = stream.unwrap();
+        let expected = b"HTTP/1.1 200 Connection Established\r\n\r\nsink-ack";
+        if back.len() < expected.len() {
+            let received = back.len();
+            back.resize(expected.len(), 0);
+            stream.read_exact(&mut back[received..]).unwrap();
+        }
+        assert_eq!(back, expected);
+        expect_marker(TEST, &sink, &marker);
+        let echo = UdpEcho::start();
+        let echoed = SocketAddr::from(([127, 0, 0, 1], echo.port));
+        let (_control, relay) = udp_associate(running.proxy);
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let data: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
+        udp_exchange_associations(echoed, &[(&udp, relay, &data)]);
+        close_gracefully(stream);
+    }
+    assert!(relay_peer.log().contains(&format!("--> 127.0.0.1:{port} ")), "{}", relay_peer.log());
 }
 
 /// SHA-256 of the peer's leaf certificate DER: the pinned `fingerprint` form
