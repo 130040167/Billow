@@ -110,6 +110,11 @@ tracing = "0.1"
 typenum = "1"
 uuid = { version = "1", features = ["v4"] }
 
+# Tsubasa uses 64 MiB per credential. Keep the standard Argon2id parameters
+# in debug builds without exhausting dial deadlines during concurrent tests.
+[profile.dev.package.argon2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

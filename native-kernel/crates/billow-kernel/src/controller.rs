@@ -491,7 +491,7 @@ impl Request {
 }
 
 async fn serve_connection(mut conn: BoxConn, state: Arc<ControlState>, enforce_auth: bool, local: bool) {
-    let request = match tokio::time::timeout(Duration::from_secs(15), read_request(&mut conn)).await
+    let mut request = match tokio::time::timeout(Duration::from_secs(15), read_request(&mut conn)).await
     {
         Ok(Ok(Some(request))) => request,
         Ok(Ok(None)) => return,
@@ -501,7 +501,7 @@ async fn serve_connection(mut conn: BoxConn, state: Arc<ControlState>, enforce_a
         }
         Err(_) => return,
     };
-    match dispatch(&request, &state, enforce_auth, local).await {
+    match dispatch(&mut request, &state, enforce_auth, local).await {
         Dispatch::Reply(response) => write_response(&mut conn, &request, &state, response).await,
         Dispatch::Stream(kind) => run_stream(&mut conn, &request, &state, kind).await,
     }
@@ -588,7 +588,13 @@ async fn read_chunked(conn: &mut BoxConn, mut pending: Vec<u8>) -> Result<Vec<u8
     loop {
         let line_end = loop {
             if let Some(position) = find_subsequence(&pending, b"\r\n") {
+                if position > 64 * 1024 {
+                    return Err("chunk header too large".to_string());
+                }
                 break position;
+            }
+            if pending.len() > 64 * 1024 + 1 {
+                return Err("chunk header too large".to_string());
             }
             let mut chunk = [0u8; 4096];
             let read = conn
@@ -608,6 +614,10 @@ async fn read_chunked(conn: &mut BoxConn, mut pending: Vec<u8>) -> Result<Vec<u8
         if size == 0 {
             return Ok(out);
         }
+        // Apply the same cumulative budget as Content-Length and HTTP/2.
+        if size > MAX_REQUEST_BODY_BYTES - out.len() {
+            return Err("request body too large".to_string());
+        }
         while pending.len() < size + 2 {
             let mut chunk = [0u8; 4096];
             let read = conn
@@ -619,9 +629,24 @@ async fn read_chunked(conn: &mut BoxConn, mut pending: Vec<u8>) -> Result<Vec<u8
             }
             pending.extend_from_slice(&chunk[..read]);
         }
+        if &pending[size..size + 2] != b"\r\n" {
+            return Err("invalid chunk terminator".to_string());
+        }
         out.extend_from_slice(&pending[..size]);
         pending.drain(..size + 2);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn chunked_requests_obey_the_controller_body_budget() {
+    let mut conn: BoxConn = Box::new(tokio::io::empty());
+    let valid = b"3;ext=1\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+    assert_eq!(read_chunked(&mut conn, valid.to_vec()).await.unwrap(), b"abcde");
+    let over = format!("1\r\na\r\n{MAX_REQUEST_BODY_BYTES:x}\r\n");
+    assert_eq!(read_chunked(&mut conn, over.into_bytes()).await.unwrap_err(), "request body too large");
+    assert!(read_chunked(&mut conn, vec![b'1'; 65_538]).await.is_err());
+    assert!(read_chunked(&mut conn, b"1\r\naXX0\r\n\r\n".to_vec()).await.is_err());
 }
 
 fn split_target(target: &str) -> (String, BTreeMap<String, String>) {
@@ -896,7 +921,7 @@ enum Dispatch {
 }
 
 async fn dispatch(
-    request: &Request,
+    request: &mut Request,
     state: &Arc<ControlState>,
     enforce_auth: bool,
     local: bool,
@@ -1090,7 +1115,7 @@ impl Route {
         }
     }
 
-    async fn respond(&self, request: &Request, state: &Arc<ControlState>) -> Response {
+    async fn respond(&self, request: &mut Request, state: &Arc<ControlState>) -> Response {
         let core = &state.core;
         match self {
             Route::Hello => Response::json(200, "OK", json!({"hello": "mihomo"})),
@@ -1766,37 +1791,30 @@ fn configs_json(runtime: &crate::engine::RuntimeSnapshot, tun_enabled: bool, log
     Value::Object(object)
 }
 
-async fn put_configs(request: &Request, state: &ControlState) -> Response {
-    let body = match serde_json::from_slice::<Value>(&request.body) {
-        Ok(value) => value,
-        Err(_) => return Response::message(400, "Bad Request", "Body invalid"),
-    };
-    let payload = body
-        .get("payload")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let path = body
-        .get("path")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    if payload.is_empty() && path.is_empty() {
-        // Pinned falls back to the config file; the controller does not know
-        // a file path when it was started from YAML text.
-        return Response::message(
-            400,
-            "Bad Request",
-            "config path is empty and no payload was given",
-        );
-    }
-    // `PUT /configs` reads provider files and fetches http(s) providers while
-    // building the replacement generation. That path uses blocking sockets
-    // (`std::net::TcpStream`, 15s connect / 30s read) and the controller runs
-    // on a current_thread runtime, so the whole build must stay off the event
-    // loop or every other control request (accept, /version, /traffic) stalls.
+async fn put_configs(request: &mut Request, state: &ControlState) -> Response {
+    // Decoding a large profile and loading providers must both stay off
+    // the controller's single-threaded event loop. Move the payload through
+    // each stage so the old request does not pin extra copies during reload.
+    let raw = std::mem::take(&mut request.body);
     let core = state.core.clone();
     let built = tokio::task::spawn_blocking(move || -> Result<(), Response> {
+        let mut body = serde_json::from_slice::<Value>(&raw)
+            .map_err(|_| Response::message(400, "Bad Request", "Body invalid"))?;
+        drop(raw);
+        let mut take_string = |key: &str| match body.get_mut(key).map(Value::take) {
+            Some(Value::String(value)) => value,
+            _ => String::new(),
+        };
+        let payload = take_string("payload");
+        let path = take_string("path");
+        drop(body);
+        if payload.is_empty() && path.is_empty() {
+            return Err(Response::message(
+                400,
+                "Bad Request",
+                "config path is empty and no payload was given",
+            ));
+        }
         let yaml = if !payload.is_empty() {
             payload
         } else {
@@ -1862,6 +1880,7 @@ async fn patch_configs(request: &Request, state: &ControlState) -> Response {
         _ => return Response::message(400, "Bad Request", "Body invalid"),
     };
     let mut changed = Vec::new();
+    let mut warnings = Vec::new();
     let mut patch = crate::engine::ConfigPatch::default();
     for (key, value) in &body {
         let unsupported = |detail: String| Response::message(400, "Bad Request", detail);
@@ -1956,15 +1975,11 @@ async fn patch_configs(request: &Request, state: &ControlState) -> Response {
                 match key.as_str() {
                     "port" => patch.http_port = Some(port),
                     "socks-port" => patch.socks_port = Some(port),
-                    "redir-port" | "tproxy-port" => {
-                        if let Err(error) = crate::config::transparent_port(key, port) {
-                            return unsupported(error.to_string());
-                        }
-                        if key == "redir-port" {
-                            patch.redir_port = Some(port);
-                        } else {
-                            patch.tproxy_port = Some(port);
-                        }
+                    "redir-port" => {
+                        patch.redir_port = crate::config::transparent_port(key, port, &mut warnings);
+                    }
+                    "tproxy-port" => {
+                        patch.tproxy_port = crate::config::transparent_port(key, port, &mut warnings);
                     }
                     _ => patch.mixed_port = Some(port),
                 }
@@ -2007,6 +2022,9 @@ async fn patch_configs(request: &Request, state: &ControlState) -> Response {
         Ok(Ok(())) => {}
         Ok(Err(error)) => return Response::message(400, "Bad Request", error.to_string()),
         Err(error) => return Response::message(500, "Internal Server Error", error.to_string()),
+    }
+    for warning in warnings {
+        state.core.log_bus.publish("warning", warning);
     }
     state.core.log_bus.publish("info", "configuration patched");
     Response::empty(204, "No Content")

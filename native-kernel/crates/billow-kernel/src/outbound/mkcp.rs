@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Nonce};
 use bytes::Bytes;
 use rand::RngCore;
@@ -47,6 +47,13 @@ pub trait PacketIo: Send {
 
 const APP_WRITE_BUFFER: usize = 64 * 1024;
 
+/// Preserve the reason for a write across the HTTP upload queue. The
+/// carrier cannot distinguish pings from data after packet protection.
+pub(super) struct QueuedPacket {
+    pub bytes: Bytes,
+    pub active: bool,
+}
+
 /// Both UDP and Mekya use the same event-driven KCP worker. Keep one
 /// datagram until it has been processed without copying queued payloads.
 enum Carrier {
@@ -57,7 +64,7 @@ enum Carrier {
     },
     Queued {
         input: mpsc::Receiver<Bytes>,
-        output: mpsc::Sender<Bytes>,
+        output: mpsc::Sender<QueuedPacket>,
         current: Bytes,
     },
 }
@@ -76,12 +83,12 @@ impl Carrier {
         }
     }
 
-    async fn send(&mut self, packet: Vec<u8>) -> io::Result<()> {
+    async fn send(&mut self, packet: Vec<u8>, active: bool) -> io::Result<()> {
         match self {
             Self::Udp { transport, timeout, .. } => {
                 time::timeout(*timeout, transport.send(&packet)).await?
             }
-            Self::Queued { output, .. } => match output.try_send(packet.into()) {
+            Self::Queued { output, .. } => match output.try_send(QueuedPacket { bytes: packet.into(), active }) {
                 // A Mekya upload may itself need the receive lane to make
                 // progress. KCP recovers lost packets by retransmission.
                 Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
@@ -97,6 +104,8 @@ const COMMAND_DATA: u8 = 1;
 const COMMAND_TERMINATE: u8 = 2;
 const COMMAND_PING: u8 = 3;
 const OPTION_CLOSE: u8 = 1;
+const PING_INTERVAL_MS: u32 = 3_000;
+const IDLE_TIMEOUT_MS: u32 = 30_000;
 
 /// The runtime knobs `MkcpOptions` resolves to (pinned `Config` defaults).
 #[derive(Debug)]
@@ -274,40 +283,42 @@ impl Security {
         }
     }
 
-    fn seal(&self, payload: &[u8]) -> Vec<u8> {
+    /// Append a protected record after the optional camouflage header.
+    /// The segment is serialized directly into the outgoing packet.
+    fn seal_into(&self, packet: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>)) {
+        let start = packet.len();
         match self {
             Security::Simple => {
-                let mut out = Vec::with_capacity(6 + payload.len());
-                out.extend_from_slice(&[0, 0, 0, 0]);
-                out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-                out.extend_from_slice(payload);
-                let checksum = fnv1a32(&out[4..]);
-                out[..4].copy_from_slice(&checksum.to_be_bytes());
-                // The pinned writer pads to a 4-byte boundary for the XOR
-                // chain but returns the unpadded length.
-                let dst_len = out.len();
-                let padding = 4 - dst_len % 4;
-                if padding != 4 {
-                    out.resize(dst_len + padding, 0);
-                    xorfwd(&mut out);
-                    out.truncate(dst_len);
-                } else {
-                    xorfwd(&mut out);
-                }
-                out
+                packet.resize(start + 6, 0);
+                write(packet);
+                let len = packet.len() - start - 6;
+                packet[start + 4..start + 6].copy_from_slice(&(len as u16).to_be_bytes());
+                let checksum = fnv1a32(&packet[start + 4..]);
+                packet[start..start + 4].copy_from_slice(&checksum.to_be_bytes());
+                // Pad only the protected portion, then discard the padding.
+                let end = packet.len();
+                packet.resize(start + (end - start).next_multiple_of(4), 0);
+                xorfwd(&mut packet[start..]);
+                packet.truncate(end);
             }
             Security::AesGcm(gcm) => {
                 let mut nonce = [0u8; 12];
                 rand::thread_rng().fill_bytes(&mut nonce);
-                let sealed = gcm
-                    .encrypt(Nonce::from_slice(&nonce), Payload { msg: payload, aad: &[] })
-                    .expect("AES-GCM encryption cannot fail for a valid key");
-                let mut out = Vec::with_capacity(12 + sealed.len());
-                out.extend_from_slice(&nonce);
-                out.extend_from_slice(&sealed);
-                out
+                packet.extend_from_slice(&nonce);
+                write(packet);
+                let tag = gcm.encrypt_in_place_detached(
+                    Nonce::from_slice(&nonce), &[], &mut packet[start + nonce.len()..],
+                ).expect("AES-GCM encryption cannot fail for a valid key");
+                packet.extend_from_slice(&tag);
             }
         }
+    }
+
+    #[cfg(test)]
+    fn seal(&self, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.seal_into(&mut out, |packet| packet.extend_from_slice(payload));
+        out
     }
 
     fn open(&self, ciphertext: &[u8]) -> Option<Vec<u8>> {
@@ -334,7 +345,9 @@ impl Security {
                 if data.len() - 6 != length {
                     return None;
                 }
-                Some(data[6..].to_vec())
+                data.copy_within(6.., 0);
+                data.truncate(length);
+                Some(data)
             }
             Security::AesGcm(gcm) => {
                 if ciphertext.len() < 12 + 16 {
@@ -493,10 +506,24 @@ fn read_segments(mut data: &[u8]) -> Vec<Segment> {
     out
 }
 
+fn segment_len(segment: &Segment) -> usize {
+    match segment {
+        Segment::Data(data) => DATA_OVERHEAD + data.payload.len(),
+        Segment::Ack(ack) => 17 + 4 * ack.numbers.len(),
+        Segment::Cmd(_) => 16,
+    }
+}
+
+#[cfg(test)]
 fn serialize(segment: &Segment) -> Vec<u8> {
+    let mut out = Vec::with_capacity(segment_len(segment));
+    serialize_into(segment, &mut out);
+    out
+}
+
+fn serialize_into(segment: &Segment, out: &mut Vec<u8>) {
     match segment {
         Segment::Data(data) => {
-            let mut out = Vec::with_capacity(18 + data.payload.len());
             out.extend_from_slice(&data.conv.to_be_bytes());
             out.extend_from_slice(&[COMMAND_DATA, data.option]);
             out.extend_from_slice(&data.timestamp.to_be_bytes());
@@ -504,10 +531,8 @@ fn serialize(segment: &Segment) -> Vec<u8> {
             out.extend_from_slice(&data.sending_next.to_be_bytes());
             out.extend_from_slice(&(data.payload.len() as u16).to_be_bytes());
             out.extend_from_slice(&data.payload);
-            out
         }
         Segment::Ack(ack) => {
-            let mut out = Vec::with_capacity(17 + ack.numbers.len() * 4);
             out.extend_from_slice(&ack.conv.to_be_bytes());
             out.extend_from_slice(&[COMMAND_ACK, ack.option]);
             out.extend_from_slice(&ack.receiving_window.to_be_bytes());
@@ -517,16 +542,13 @@ fn serialize(segment: &Segment) -> Vec<u8> {
             for number in &ack.numbers {
                 out.extend_from_slice(&number.to_be_bytes());
             }
-            out
         }
         Segment::Cmd(cmd) => {
-            let mut out = Vec::with_capacity(16);
             out.extend_from_slice(&cmd.conv.to_be_bytes());
             out.extend_from_slice(&[cmd.cmd, cmd.option]);
             out.extend_from_slice(&cmd.sending_next.to_be_bytes());
             out.extend_from_slice(&cmd.receiving_next.to_be_bytes());
             out.extend_from_slice(&cmd.peer_rto.to_be_bytes());
-            out
         }
     }
 }
@@ -961,12 +983,32 @@ impl Worker {
         self.rto = rto.min(12_500);
     }
 
+    // Only a completely drained, open connection may skip the regular
+    // tick. A reader can advance the advertised window without waking
+    // this worker, so retain the tick while any received data is buffered.
+    fn idle_wait(&self, now: u32) -> Option<Duration> {
+        if self.state != State::Active || !self.send_window.is_empty()
+            || !self.ack_list.is_empty() || self.ack_dirty || self.first_unacked_updated
+        {
+            return None;
+        }
+        let incoming = self.incoming.lock().expect("mKCP receive buffer");
+        if !incoming.packets.is_empty()
+            || self.advertised_window != incoming.next_read.wrapping_add(self.cfg.receive_slots())
+        {
+            return None;
+        }
+        let ping = PING_INTERVAL_MS.saturating_sub(now.wrapping_sub(self.last_ping));
+        let close = IDLE_TIMEOUT_MS.saturating_sub(now.wrapping_sub(self.last_incoming));
+        Some(Duration::from_millis(u64::from(ping.min(close))))
+    }
+
     fn flush(&mut self) -> Vec<Segment> {
         let current = self.elapsed();
         if self.state == State::Terminated {
             return Vec::new();
         }
-        if self.state == State::Active && current.wrapping_sub(self.last_incoming) >= 30_000 {
+        if self.state == State::Active && current.wrapping_sub(self.last_incoming) >= IDLE_TIMEOUT_MS {
             self.set_state(State::ReadyToClose);
         }
         if self.state == State::ReadyToClose && self.send_window.is_empty() {
@@ -987,7 +1029,7 @@ impl Worker {
         }
         let mut segments = self.flush_acks(current);
         segments.extend(self.flush_send(current));
-        if current.wrapping_sub(self.last_ping) >= 3_000 {
+        if current.wrapping_sub(self.last_ping) >= PING_INTERVAL_MS {
             segments.push(self.ping(COMMAND_PING, current));
         }
         segments
@@ -1150,11 +1192,15 @@ impl Worker {
     }
 
     fn encode(&mut self, segment: Segment) -> Vec<u8> {
-        let payload = serialize(&segment);
-        let mut packet = Vec::with_capacity(self.header.size() + self.security.overhead() + payload.len());
+        let record_len = self.security.overhead() + segment_len(&segment);
+        let capacity = match self.security {
+            Security::Simple => record_len.next_multiple_of(4),
+            Security::AesGcm(_) => record_len,
+        };
+        let mut packet = Vec::with_capacity(self.header.size() + capacity);
         self.header.serialize(&mut packet);
-        let sealed = self.security.seal(&payload);
-        packet.extend_from_slice(&sealed);
+        self.security.seal_into(&mut packet, |out| serialize_into(&segment, out));
+        debug_assert_eq!(packet.len(), self.header.size() + record_len);
         packet
     }
 
@@ -1338,7 +1384,7 @@ pub fn connect_packet_io(
 /// Drive KCP on the async runtime when the carrier already exposes bounded queues.
 pub(super) fn connect_packet_queues(
     input: mpsc::Receiver<Bytes>,
-    output: mpsc::Sender<Bytes>,
+    output: mpsc::Sender<QueuedPacket>,
     cancel: CancellationToken,
     options: &MkcpOptions,
 ) -> super::BoxStream {
@@ -1359,6 +1405,7 @@ fn connect_async(
         let _cancel = guard;
         let mut ticker = time::interval(Duration::from_millis(u64::from(worker.cfg.tti)));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut parked = false;
         let mut write_buffer = vec![0; worker.write_chunk_len()];
         let mut app_writes = Some(writes);
         while worker.state != State::Terminated {
@@ -1383,9 +1430,23 @@ fn connect_async(
             };
             if flush {
                 for segment in worker.flush() {
-                    if carrier.send(worker.encode(segment)).await.is_err() {
+                    let active = match &segment {
+                        Segment::Data(_) => true,
+                        Segment::Ack(ack) => !ack.numbers.is_empty(),
+                        Segment::Cmd(_) => false,
+                    };
+                    if carrier.send(worker.encode(segment), active).await.is_err() {
                         return;
                     }
+                }
+                if let Some(wait) = worker.idle_wait(worker.elapsed()) {
+                    ticker.reset_after(wait);
+                    parked = true;
+                } else if parked {
+                    // New application data or a packet can wake select!
+                    // before the keepalive. Resume the retransmission timer.
+                    ticker.reset();
+                    parked = false;
                 }
             }
         }
@@ -1480,6 +1541,37 @@ mod tests {
             transmit,
             accelerated: false,
         }
+    }
+
+    #[test]
+    fn idle_wait_keeps_ack_window_retransmission_and_close_deadlines() {
+        let mut worker = Worker::new(&MkcpOptions::default(), 17);
+        assert_eq!(worker.idle_wait(0), Some(Duration::from_secs(3)));
+        worker.last_ping = u32::MAX - 24;
+        assert_eq!(worker.idle_wait(75), Some(Duration::from_millis(2900)));
+        worker.last_ping = 29_950;
+        assert_eq!(worker.idle_wait(29_980), Some(Duration::from_millis(20)));
+
+        worker.send_window.push_back(queued_data(0, 1));
+        assert_eq!(worker.idle_wait(29_980), None);
+        worker.send_window.clear();
+        worker.ack_list.insert(0, AckItem { timestamp: 0, next_flush: Some(30_001) });
+        assert_eq!(worker.idle_wait(29_980), None);
+        worker.ack_list.clear();
+        worker.ack_dirty = true;
+        assert_eq!(worker.idle_wait(29_980), None);
+        worker.ack_dirty = false;
+        worker.first_unacked_updated = true;
+        assert_eq!(worker.idle_wait(29_980), None);
+        worker.first_unacked_updated = false;
+        worker.incoming.lock().unwrap().packets.insert(1, vec![1]);
+        assert_eq!(worker.idle_wait(29_980), None);
+        worker.incoming.lock().unwrap().packets.clear();
+        worker.advertised_window -= 1;
+        assert_eq!(worker.idle_wait(29_980), None);
+        worker.advertised_window += 1;
+        worker.set_state(State::ReadyToClose);
+        assert_eq!(worker.idle_wait(29_980), None);
     }
 
     #[test]
@@ -1685,7 +1777,8 @@ mod tests {
         stream.write_all(b"request").await.unwrap();
         let packet = time::timeout(Duration::from_millis(100), sent.recv()).await.unwrap().unwrap();
         assert_eq!(time::Instant::now(), started);
-        let sent = read_segments(&Security::Simple.open(&packet).unwrap());
+        assert!(packet.active);
+        let sent = read_segments(&Security::Simple.open(&packet.bytes).unwrap());
         let [Segment::Data(request)] = sent.as_slice() else {
             panic!("expected the request packet");
         };
@@ -1723,6 +1816,40 @@ mod tests {
         let mut out = Vec::new();
         header.serialize(&mut out);
         assert_eq!(out, vec![4, 0, 0, 0]);
+    }
+
+    #[test]
+    fn encoding_preserves_headers_and_authenticates_only_the_segment() {
+        for seed in ["", "test-seed"] {
+            for header in ["none", "srtp", "utp", "wechat-video", "dtls", "wireguard"] {
+                let opts = MkcpOptions {
+                    header: header.into(),
+                    seed: seed.into(),
+                    ..MkcpOptions::default()
+                };
+                let mut worker = Worker::new(&opts, 7);
+                let mut expected_header = worker.header.clone();
+                let mut ack = worker.new_ack(12, 28);
+                ack.numbers = vec![7, 8, 11];
+                let cases = [
+                    Segment::Data(queued_data(9, 1)),
+                    Segment::Ack(ack),
+                    worker.ping(COMMAND_PING, 3_000),
+                ];
+                for segment in cases {
+                    let plain = serialize(&segment);
+                    let mut header_bytes = Vec::new();
+                    expected_header.serialize(&mut header_bytes);
+                    let mut packet = worker.encode(segment);
+                    let prefix = header_bytes.len();
+                    assert_eq!(packet[..prefix], header_bytes);
+                    assert_eq!(packet.len(), prefix + worker.security.overhead() + plain.len());
+                    assert_eq!(worker.security.open(&packet[prefix..]).unwrap(), plain);
+                    *packet.last_mut().unwrap() ^= 1;
+                    assert!(worker.security.open(&packet[prefix..]).is_none());
+                }
+            }
+        }
     }
 
     #[test]

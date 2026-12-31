@@ -38,6 +38,14 @@ mod common;
 use common::udp_associate;
 #[path = "mihomo_peers/http_transports.rs"]
 mod http_transports;
+#[path = "mihomo_peers/hysteria2.rs"]
+mod hysteria2_inbound;
+#[path = "mihomo_peers/naive.rs"]
+mod naive;
+#[path = "mihomo_peers/tsubasa.rs"]
+mod tsubasa;
+#[path = "mihomo_peers/tsudoku.rs"]
+mod tsudoku;
 #[path = "mihomo_peers/xhttp.rs"]
 mod xhttp;
 
@@ -95,8 +103,45 @@ fn mihomo_bin() -> Option<PathBuf> {
     std::env::var_os("KC_MIHOMO_BIN").map(PathBuf::from)
 }
 
+// Darwin's IPv6 wildcard allocator can give the Go DIRECT adapter the
+// port of an existing IPv4 loopback socket. A reply then reaches the
+// fixture instead of DIRECT, even allowing two echo servers to loop.
+// Keep the peer suite's fixtures below Darwin's default dynamic range.
+fn peer_udp_socket() -> std::net::UdpSocket {
+    #[cfg(not(target_os = "macos"))]
+    return common::bind_loopback_udp();
+
+    #[cfg(target_os = "macos")]
+    {
+        use rand::Rng;
+        let mut rng = rand::thread_rng();
+        for _ in 0..64 {
+            let port = rng.gen_range(20_000..49_152);
+            match std::net::UdpSocket::bind(("127.0.0.1", port)) {
+                Ok(socket) if common::reserve_port(port) => return socket,
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(e) => panic!("bind peer UDP fixture: {e}"),
+            }
+        }
+        panic!("no free loopback UDP port for Mihomo peer");
+    }
+}
+
 fn free_port() -> u16 {
-    common::free_port()
+    #[cfg(not(target_os = "macos"))]
+    return common::free_port();
+
+    #[cfg(target_os = "macos")]
+    for _ in 0..64 {
+        let udp = peer_udp_socket();
+        let addr = udp.local_addr().unwrap();
+        if std::net::TcpListener::bind(addr).is_ok() {
+            return addr.port();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    panic!("no free loopback TCP/UDP port for Mihomo peer");
 }
 
 /// `cert.pem`/`key.pem` for the TLS listeners, from `KC_CERT_DIR` or openssl.
@@ -683,7 +728,7 @@ struct UdpEcho {
 
 impl UdpEcho {
     fn start() -> UdpEcho {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = peer_udp_socket();
         let addr = socket.local_addr().unwrap();
         // Cancelling a timed Winsock receive can lose a datagram arriving at
         // the deadline. Wake the blocking reader explicitly only on teardown.
@@ -734,7 +779,7 @@ impl Drop for UdpEcho {
 /// binds the RFC 1928 association to the first source port, so each packet in
 /// one case must come from the same socket; the replies are matched as a set.
 fn send_datagrams(relay: SocketAddr, target: SocketAddr, payloads: &[&[u8]]) {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = peer_udp_socket();
     for payload in payloads {
         let mut packet = vec![0u8, 0u8, 0u8, 0x01];
         packet.extend_from_slice(
@@ -777,7 +822,7 @@ fn send_two_targets(
     second: (SocketAddr, &[u8]),
     retry: Option<Duration>,
 ) {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = peer_udp_socket();
     let mut buffer = [0u8; 65535];
     let targets = [first, second];
     let mut received = [false; 2];
@@ -828,7 +873,7 @@ fn send_two_targets(
 /// One destination, retried on a pinned association socket until the reply
 /// arrives (a QUIC association needs a moment for its handshake).
 fn udp_exchange_retry(relay: SocketAddr, target: SocketAddr, payload: &[u8]) -> Vec<u8> {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = peer_udp_socket();
     let mut buffer = [0u8; 65535];
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
@@ -869,7 +914,7 @@ fn udp_exchange_retry(relay: SocketAddr, target: SocketAddr, payload: &[u8]) -> 
 
 /// Send one SOCKS5 UDP datagram (RSV RSV FRAG ATYP ADDR PORT payload).
 fn send_datagram(relay: SocketAddr, target: SocketAddr, payload: &[u8]) {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = peer_udp_socket();
     let mut packet = vec![0u8, 0u8, 0u8, 0x01];
     packet.extend_from_slice(&target.ip().to_string().parse::<std::net::Ipv4Addr>().unwrap().octets());
     packet.extend_from_slice(&target.port().to_be_bytes());
@@ -905,7 +950,7 @@ fn udp_datagram_with_budget(
     payload: &[u8],
     wait: Duration,
 ) -> Option<Vec<u8>> {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = peer_udp_socket();
     let mut packet = vec![0u8, 0u8, 0u8, 0x01];
     packet.extend_from_slice(&target.ip().to_string().parse::<std::net::Ipv4Addr>().unwrap().octets());
     packet.extend_from_slice(&target.port().to_be_bytes());
@@ -3708,7 +3753,7 @@ fn vmess_over_tlsmirror_reaches_the_receiving_side_through_mihomo() {
 /// Send one SOCKS5 UDP datagram whose destination is a domain name (ATYP
 /// `0x03`) and return the address the reply header named.
 fn send_domain_datagram(relay: SocketAddr, host: &str, port: u16, payload: &[u8]) -> SocketAddr {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = peer_udp_socket();
     let mut packet = vec![0u8, 0u8, 0u8, 0x03, u8::try_from(host.len()).expect("short name")];
     packet.extend_from_slice(host.as_bytes());
     packet.extend_from_slice(&port.to_be_bytes());
@@ -4067,8 +4112,8 @@ fn tuic_tcp_and_udp_modes_reach_mihomo() {
                 }
                 let (first_control, first_relay) = udp_associate(running.proxy);
                 let (_second_control, second_relay) = udp_associate(running.proxy);
-                let first = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-                let second = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let first = peer_udp_socket();
+                let second = peer_udp_socket();
                 let payload = if mode.contains("quic") {
                     large_stream.as_slice()
                 } else if mode.contains("native") && port == v5 {
@@ -4146,8 +4191,8 @@ fn hysteria2_outbound_reaches_the_receiving_side_through_mihomo() {
             let another = SocketAddr::from(([127, 0, 0, 1], second_echo.port));
             let (control_a, relay_a) = udp_associate(running.proxy);
             let (_control_b, relay_b) = udp_associate(running.proxy);
-            let socket_a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            let socket_b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let socket_a = peer_udp_socket();
+            let socket_b = peer_udp_socket();
             let fragmented: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
             udp_exchange_associations(
                 target,
@@ -4244,7 +4289,7 @@ fn hysteria2_wrong_password_blocks_tcp_and_udp() {
         let echo = UdpEcho::start();
         let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
         let (_control, relay) = udp_associate(running.proxy);
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = peer_udp_socket();
         socket
             .set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
@@ -4294,6 +4339,73 @@ fn hysteria2_gecko_obfs_reaches_the_receiving_side_through_mihomo() {
         );
         assert_eq!(status, "HTTP/1.1 200 Connection Established");
     });
+}
+
+#[ignore = "set MIHOMO_ALPHA to a Mihomo build with WebRTC support (75eb788 or newer)"]
+#[test]
+fn hysteria2_webrtc_authenticates_tcp_and_fragmented_udp_against_alpha() {
+    const TEST: &str = "hysteria2-webrtc";
+    let Some(bin) = std::env::var_os("MIHOMO_ALPHA") else {
+        skip(TEST, "set MIHOMO_ALPHA to the Alpha binary");
+        return;
+    };
+    install_kernel_log();
+    let certs = cert_dir().expect("provide openssl or KC_CERT_DIR");
+    let sink = Sink::start();
+    let port = free_port();
+    let hop = free_port();
+    let listeners = format!(
+        "  - {{name: rtc, type: hysteria2, listen: 127.0.0.1, port: {port}, certificate: CERT, private-key: KEY, users: {{alice: '{HYSTERIA2_PASSWORD}'}}, obfs: webrtc, obfs-password: rtc-secret}}\n"
+    );
+    let peer = start_mihomo_quic(
+        bin.clone().into(), certs.clone(), sink.port, &listeners, "MATCH,sink-direct",
+    ).expect("start Alpha Hysteria2 listener");
+    let node = format!(
+        "  - {{name: p0, type: hysteria2, server: 127.0.0.1, port: 1, ports: '{port}', password: '{HYSTERIA2_PASSWORD}', skip-cert-verify: true, obfs: webrtc, obfs-password: rtc-secret}}\n"
+    );
+    let target = format!("127.0.0.1:{}", sink.port);
+    let (wrong, _) = start_kernel(&node.replace("rtc-secret", "wrong-secret"));
+    let (status, _) = connect(wrong.proxy, &target, b"must-not-arrive");
+    assert_eq!(status, "HTTP/1.1 502 Bad Gateway", "{}", peer.log());
+    expect_not_reached(TEST, &sink);
+    assert_eq!(sink.accepted.load(Ordering::Relaxed), 0);
+    drop(wrong);
+
+    // Keep the SOCKS hop in its own process. A shared DIRECT adapter would
+    // correctly reject a datagram originating from its own socket as a loop.
+    let relay_peer = start_mihomo(
+        bin.into(), certs, sink.port,
+        &format!("  - {{name: rtc-hop, type: mixed, listen: 127.0.0.1, port: {hop}}}\n"),
+        "MATCH,DIRECT", None,
+    ).expect("start SOCKS relay");
+    let chained = node.replace("}\n", ", dialer-proxy: hop}\n")
+        + &format!("  - {{name: hop, type: socks5, server: 127.0.0.1, port: {hop}, udp: true}}\n");
+    for (name, proxies) in [("direct", node), ("chained", chained)] {
+        let (running, _) = start_kernel(&proxies);
+        eprintln!("Hysteria2 WebRTC testing {name} TCP and fragmented UDP");
+        let marker = format!("rtc-{name}-tcp");
+        let (status, mut back, stream) = connect_keep(
+            running.proxy, &target, format!("{marker}\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(status, "HTTP/1.1 200 Connection Established", "{}", peer.log());
+        let mut stream = stream.unwrap();
+        let expected = b"HTTP/1.1 200 Connection Established\r\n\r\nsink-ack";
+        if back.len() < expected.len() {
+            let received = back.len();
+            back.resize(expected.len(), 0);
+            stream.read_exact(&mut back[received..]).unwrap();
+        }
+        assert_eq!(back, expected);
+        expect_marker(TEST, &sink, &marker);
+        let echo = UdpEcho::start();
+        let echoed = SocketAddr::from(([127, 0, 0, 1], echo.port));
+        let (_control, relay) = udp_associate(running.proxy);
+        let udp = peer_udp_socket();
+        let data: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
+        udp_exchange_associations(echoed, &[(&udp, relay, &data)]);
+        close_gracefully(stream);
+    }
+    assert!(relay_peer.log().contains(&format!("--> 127.0.0.1:{port} ")), "{}", relay_peer.log());
 }
 
 /// SHA-256 of the peer's leaf certificate DER: the pinned `fingerprint` form
@@ -4433,7 +4545,7 @@ fn hysteria2_realm_carries_tcp_and_udp_through_a_socks5_hop() {
         let echo = UdpEcho::start();
         let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
         let (_udp_control, relay) = udp_associate(running.proxy);
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp = peer_udp_socket();
         udp_exchange_associations(target, &[(&udp, relay, b"hysteria2-realm-hop-udp")]);
         close_gracefully(stream.unwrap());
 
@@ -4491,7 +4603,7 @@ fn shadowquic_listener(port: u16, upstream_port: u16) -> String {
 #[test]
 fn shadowquic_wrong_password_never_reaches_the_sink() {
     let port = free_port();
-    let upstream = std::net::UdpSocket::bind("127.0.0.1:0").expect("camouflage upstream");
+    let upstream = peer_udp_socket();
     let listeners = shadowquic_listener(port, upstream.local_addr().unwrap().port());
     with_quic_peer("shadowquic-wrong", &listeners, |sink, _mihomo| {
         let limits = Limits {
@@ -4522,7 +4634,7 @@ fn shadowquic_wrong_password_never_reaches_the_sink() {
 #[test]
 fn shadowquic_tcp_and_both_udp_modes_roundtrip_through_mihomo() {
     let port = free_port();
-    let upstream = std::net::UdpSocket::bind("127.0.0.1:0").expect("camouflage upstream");
+    let upstream = peer_udp_socket();
     let listeners = shadowquic_listener(port, upstream.local_addr().unwrap().port());
     let echo = UdpEcho::start();
     let target = SocketAddr::from(([127, 0, 0, 1], echo.port));
@@ -4560,8 +4672,8 @@ fn shadowquic_tcp_and_both_udp_modes_roundtrip_through_mihomo() {
 
                 let (first_control, first_relay) = udp_associate(running.proxy);
                 let (_second_control, second_relay) = udp_associate(running.proxy);
-                let first = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-                let second = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let first = peer_udp_socket();
+                let second = peer_udp_socket();
                 let large = vec![0xa5; size];
                 udp_exchange_associations(
                     target,
@@ -5544,7 +5656,7 @@ rules: ['MATCH,choice']\n",
                 Kernel::start_with_dir(&loaded, None, mihomo.dir.clone(), Limits::default()).unwrap();
             let running = Running { proxy: kernel.listen_addr(), kernel: Some(kernel) };
             let (_control, relay) = udp_associate(running.proxy);
-            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let socket = peer_udp_socket();
             let exchange = |payload: &[u8]| udp_exchange_associations(target, &[(&socket, relay, payload)]);
             exchange(b"before");
             assert_eq!(first.targets(), [format!("127.0.0.1:{port}")]);

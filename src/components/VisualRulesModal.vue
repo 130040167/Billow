@@ -909,6 +909,7 @@ function isRuleReorderDrag(event: DragEvent): boolean {
 function onRuleDragOver(event: DragEvent, targetId: string) {
   if (!canReorderVisible.value || !isRuleReorderDrag(event)) return
   event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
   dragOverRuleId.value = targetId
 }
 
@@ -2104,10 +2105,6 @@ const PanelShell = defineComponent({
 
 .vr-row:has(.menu) {
   z-index: 20;
-}
-
-.vr-row[draggable='true'] {
-  cursor: grab;
 }
 
 .vr-row.disabled {

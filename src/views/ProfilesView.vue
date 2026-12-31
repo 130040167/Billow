@@ -286,6 +286,7 @@ function onProfileDragOver(event: DragEvent, targetId: string) {
   if (!reorderableIds.value.includes(targetId) || !isReorderDrag(event)) return
   event.preventDefault()
   event.stopPropagation()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
   dragOverProfileId.value = targetId
   dropClass.value = dropMark(event, reorderableIds.value, draggingProfileId.value, targetId)
 }

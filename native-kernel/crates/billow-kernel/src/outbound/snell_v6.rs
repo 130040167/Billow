@@ -20,7 +20,7 @@ use rand::RngCore;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::snell::{
-    increment, read_reply, request_header, request_header_with_client_id, snell_key, PendingReply,
+    increment, read_reply, request_header_with_client_id, snell_key, PendingReply,
 };
 use super::snell_v6_profile::Profile;
 use super::{connect_tcp, handshake, BoxStream, DialError, DialSetup, Dialed, SocksAddr, Target};
@@ -792,6 +792,7 @@ impl SnellUdp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outbound::snell::request_header;
     use tokio::io::AsyncReadExt;
 
     #[tokio::test]

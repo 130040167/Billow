@@ -304,6 +304,36 @@ impl Drop for KernelProcess {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_host_exit_releases_tcp_and_udp_for_the_replacement() {
+    use std::net::UdpSocket;
+    let port = free_port();
+    let addr = ("127.0.0.1", port);
+    let dir = std::env::temp_dir().join(format!("billow host {} {port}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("runtime-1234.yaml");
+    std::fs::write(&config, format!("mixed-port: {port}\nrules: ['MATCH,DIRECT']\n")).unwrap();
+    for _ in 0..2 {
+        let child = Command::new(env!("CARGO_BIN_EXE_billow-kernel"))
+            .arg(&config).arg("--geosite-dir").arg(&dir)
+            .env("BILLOW_MANAGED_PROFILE", "1")
+            .env("BILLOW_HOST_PIPE", "1")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().unwrap();
+        let mut process = KernelProcess { child, config: config.clone() };
+        wait_for_port(port, &mut process.child);
+        assert!(UdpSocket::bind(addr).is_err());
+        drop(process.child.stdout.take());
+        drop(process.child.stdin.take());
+        let output = wait_with_timeout(&mut process.child, Duration::from_secs(5));
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        TcpListener::bind(addr).expect("old TCP listener released");
+        UdpSocket::bind(addr).expect("old UDP listener released");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn wait_with_timeout(child: &mut Child, timeout: Duration) -> std::process::Output {
     let deadline = Instant::now() + timeout;
     loop {

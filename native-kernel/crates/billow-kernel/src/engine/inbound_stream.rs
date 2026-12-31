@@ -1,5 +1,8 @@
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
+
+use crate::outbound::BoxStream;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
@@ -12,13 +15,23 @@ type Tls = Box<TlsStream<TcpStream>>;
 pub(super) enum InboundStream {
     Tcp(TcpStream),
     Tls(Tls),
+    Tunnel(BoxStream, SocketAddr),
 }
 
 impl InboundStream {
-    pub fn socket(&self) -> &TcpStream {
+    pub fn socket(&self) -> Option<&TcpStream> {
         match self {
-            Self::Tcp(stream) => stream,
-            Self::Tls(stream) => stream.get_ref().0,
+            Self::Tcp(stream) => Some(stream),
+            Self::Tls(stream) => Some(stream.get_ref().0),
+            Self::Tunnel(..) => None,
+        }
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Tcp(stream) => stream.local_addr(),
+            Self::Tls(stream) => stream.get_ref().0.local_addr(),
+            Self::Tunnel(_, local) => Ok(*local),
         }
     }
 
@@ -27,6 +40,10 @@ impl InboundStream {
             Self::Tcp(stream) => {
                 let (rx, tx) = stream.into_split();
                 (InboundRead::Tcp(rx), InboundWrite::Tcp(tx))
+            }
+            Self::Tunnel(stream, _) => {
+                let (rx, tx) = tokio::io::split(stream);
+                (InboundRead::Tunnel(rx), InboundWrite::Tunnel(tx))
             }
             Self::Tls(stream) => {
                 let (rx, tx) = tokio::io::split(stream);
@@ -39,11 +56,13 @@ impl InboundStream {
 pub(super) enum InboundRead {
     Tcp(OwnedReadHalf),
     Tls(ReadHalf<Tls>),
+    Tunnel(ReadHalf<BoxStream>),
 }
 
 pub(super) enum InboundWrite {
     Tcp(OwnedWriteHalf),
     Tls(WriteHalf<Tls>),
+    Tunnel(WriteHalf<BoxStream>),
 }
 
 macro_rules! dispatch {
@@ -51,6 +70,7 @@ macro_rules! dispatch {
         match $self.get_mut() {
             Self::Tcp(stream) => Pin::new(stream).$method($($args),+),
             Self::Tls(stream) => Pin::new(stream).$method($($args),+),
+            Self::Tunnel(stream, ..) => Pin::new(stream).$method($($args),+),
         }
     };
 }

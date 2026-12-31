@@ -88,7 +88,7 @@ async fn serve_stream(
             request.body = body;
             tokio::select! {
                 _ = poll_fn(|cx| sender.poll_reset(cx)) => return,
-                action = dispatch(&request, &state, true, local) => action,
+                action = dispatch(&mut request, &state, true, local) => action,
             }
         }
         Ok(Err(response)) => Dispatch::Reply(response),

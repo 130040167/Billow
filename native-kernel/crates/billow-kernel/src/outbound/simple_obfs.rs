@@ -23,8 +23,6 @@ pub struct HttpObfs<S> {
     pending_pos: usize,
     read_buf: Vec<u8>,
     read_pos: usize,
-    /// Partial HTTP response header, kept across `Pending` polls.
-    header_buf: Vec<u8>,
 }
 
 impl<S> HttpObfs<S> {
@@ -39,7 +37,6 @@ impl<S> HttpObfs<S> {
             pending_pos: 0,
             read_buf: Vec::new(),
             read_pos: 0,
-            header_buf: Vec::new(),
         }
     }
 }
@@ -59,7 +56,7 @@ impl<S: AsyncWrite + Unpin> HttpObfs<S> {
                 Poll::Pending => return Poll::Pending,
             }
         }
-        self.pending.clear();
+        self.pending = Vec::new();
         self.pending_pos = 0;
         Poll::Ready(Ok(()))
     }
@@ -74,65 +71,55 @@ impl<S: AsyncRead + Unpin> AsyncRead for HttpObfs<S> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        if self.first_read {
+            let mut scratch = [0u8; 1024];
+            loop {
+                let mut read = ReadBuf::new(&mut scratch);
+                ready!(Pin::new(&mut self.inner).poll_read(cx, &mut read))?;
+                if read.filled().is_empty() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "simple-obfs peer closed before its HTTP response",
+                    )));
+                }
+                // A delimiter split across reads can start in the last three
+                // bytes. Never rescan a complete prefix on fragmented headers.
+                let start = self.read_buf.len().saturating_sub(3);
+                self.read_buf.extend_from_slice(read.filled());
+                let end = self.read_buf[start..]
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|n| start + n + 4);
+                if end.unwrap_or(self.read_buf.len()) > 16 * 1024 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "simple-obfs response header is too large",
+                    )));
+                }
+                if let Some(end) = end {
+                    self.first_read = false;
+                    if end == self.read_buf.len() {
+                        self.read_buf = Vec::new();
+                    } else {
+                        self.read_pos = end;
+                    }
+                    break;
+                }
+            }
+        }
+        // A response may carry part of the first record. Drain it from the
+        // original header allocation, then discard all handshake storage.
         if self.read_pos < self.read_buf.len() {
-            let available = &self.read_buf[self.read_pos..];
-            let take = available.len().min(buf.remaining());
-            buf.put_slice(&available[..take]);
+            let take = (self.read_buf.len() - self.read_pos).min(buf.remaining());
+            buf.put_slice(&self.read_buf[self.read_pos..self.read_pos + take]);
             self.read_pos += take;
             if self.read_pos == self.read_buf.len() {
-                self.read_buf.clear();
+                self.read_buf = Vec::new();
                 self.read_pos = 0;
             }
             return Poll::Ready(Ok(()));
         }
-        if !self.first_read {
-            return Pin::new(&mut self.inner).poll_read(cx, buf);
-        }
-        // Skip the server's HTTP response header; keep whatever body bytes
-        // arrived in the same read. A partial header stays in `header_buf`
-        // across `Pending` polls instead of being dropped.
-        let mut scratch = [0u8; 1024];
-        loop {
-            let mut read = ReadBuf::new(&mut scratch);
-            match Pin::new(&mut self.inner).poll_read(cx, &mut read) {
-                Poll::Ready(Ok(())) => {
-                    let n = read.filled().len();
-                    if n == 0 {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "simple-obfs peer closed before its HTTP response",
-                        )));
-                    }
-                    self.header_buf.extend_from_slice(&scratch[..n]);
-                    if let Some(end) = self.header_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let body = self.header_buf[end + 4..].to_vec();
-                        self.header_buf.clear();
-                        self.first_read = false;
-                        self.read_buf = body;
-                        self.read_pos = 0;
-                        if self.read_buf.is_empty() {
-                            // The header arrived alone: read the first record
-                            // body with the normal path instead of reporting a
-                            // zero-length read (which would look like EOF).
-                            return Pin::new(&mut self.inner).poll_read(cx, buf);
-                        }
-                        let available = &self.read_buf[self.read_pos..];
-                        let take = available.len().min(buf.remaining());
-                        buf.put_slice(&available[..take]);
-                        self.read_pos += take;
-                        return Poll::Ready(Ok(()));
-                    }
-                    if self.header_buf.len() > 16 * 1024 {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "simple-obfs response header is too large",
-                        )));
-                    }
-                }
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 
@@ -148,18 +135,19 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HttpObfs<S> {
         if self.first_write {
             let mut key = [0u8; 16];
             rand::thread_rng().fill_bytes(&mut key);
-            let key = URL_SAFE.encode(key);
-            let host_header = if self.port == 80 {
-                self.host.clone()
-            } else {
-                format!("{}:{}", self.host, self.port)
-            };
-            let head = format!(
-                "GET / HTTP/1.1\r\nHost: {}\r\nUser-Agent: curl/7.64.0\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nContent-Length: {}\r\n\r\n",
-                host_header,
-                key,
-                buf.len()
-            );
+            // Build the request and first record in one allocation. This
+            // header is emitted once regardless of partial socket writes.
+            use std::fmt::Write as _;
+            let host = std::mem::take(&mut self.host);
+            let mut head = String::with_capacity(192 + host.len() + buf.len());
+            head.push_str("GET / HTTP/1.1\r\nHost: ");
+            head.push_str(&host);
+            if self.port != 80 {
+                write!(head, ":{}", self.port).expect("write port to string");
+            }
+            head.push_str("\r\nUser-Agent: curl/7.64.0\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ");
+            URL_SAFE.encode_string(key, &mut head);
+            write!(head, "\r\nContent-Length: {}\r\n\r\n", buf.len()).expect("write length to string");
             self.pending = head.into_bytes();
             self.pending.extend_from_slice(buf);
             self.pending_pos = 0;
@@ -399,4 +387,77 @@ fn client_hello(out: &mut Vec<u8>, host: &[u8], ticket: &[u8]) {
     let record_length = out.len() - HEADER;
     out[3..5].copy_from_slice(&(record_length as u16).to_be_bytes());
     out[7..9].copy_from_slice(&((record_length - 4) as u16).to_be_bytes());
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+    use futures_util::FutureExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    #[tokio::test]
+    async fn split_header_keeps_coalesced_payload_then_frees_storage() {
+        let (client, mut server) = duplex(256);
+        let mut client = HttpObfs::with_host(client, "cover.invalid", 80);
+        let mut byte = [0; 1];
+        for fragment in [b"HTTP/1.1 101 Switching Protocols\r".as_slice(), b"\n", b"\r"] {
+            server.write_all(fragment).await.unwrap();
+            assert!(client.read(&mut byte).now_or_never().is_none());
+        }
+        server.write_all(b"\nhello").await.unwrap();
+        for expected in b"hello" {
+            assert_eq!(client.read_u8().await.unwrap(), *expected);
+        }
+        assert_eq!(client.read_buf.capacity(), 0);
+        server.write_all(b"next").await.unwrap();
+        let mut next = [0; 4];
+        client.read_exact(&mut next).await.unwrap();
+        assert_eq!(&next, b"next");
+    }
+
+    #[tokio::test]
+    async fn header_alone_never_eof_and_limit_includes_terminator() {
+        let (client, mut server) = duplex(20 * 1024);
+        let mut client = HttpObfs::with_host(client, "cover.invalid", 80);
+        server.write_all(&vec![b'x'; 16 * 1024 - 4]).await.unwrap();
+        server.write_all(b"\r\n\r\n").await.unwrap();
+        assert!(client.read_u8().now_or_never().is_none());
+        assert_eq!(client.read_buf.capacity(), 0);
+        server.write_all(b"z").await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), b'z');
+
+        let (client, mut server) = duplex(20 * 1024);
+        let mut client = HttpObfs::with_host(client, "cover.invalid", 80);
+        server.write_all(&vec![b'x'; 16 * 1024 - 3]).await.unwrap();
+        server.write_all(b"\r\n\r\nbody").await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn pending_first_request_survives_cancelled_write_and_releases_storage() {
+        let (client, mut server) = duplex(17);
+        let mut client = HttpObfs::with_host(client, "cover.invalid", 8123);
+        let first = vec![0x5a; 16 * 1024];
+        client.write_all(&first).await.unwrap();
+        assert!(client.write(b"cancelled").now_or_never().is_none());
+        let ((), wire) = tokio::join!(
+            async {
+                client.write_all(b"end").await.unwrap();
+                client.shutdown().await.unwrap();
+            },
+            async {
+                let mut wire = Vec::new();
+                server.read_to_end(&mut wire).await.unwrap();
+                wire
+            }
+        );
+        let end = wire.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let header = std::str::from_utf8(&wire[..end]).unwrap();
+        assert!(header.contains("Host: cover.invalid:8123\r\n"));
+        assert!(header.contains("Content-Length: 16384\r\n"));
+        assert_eq!(&wire[end..end + first.len()], first);
+        assert_eq!(&wire[end + first.len()..], b"end");
+        assert_eq!(client.pending.capacity(), 0);
+        assert_eq!(client.host.capacity(), 0);
+    }
 }

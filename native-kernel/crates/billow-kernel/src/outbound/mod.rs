@@ -34,6 +34,7 @@ pub mod mekya;
 pub mod mieru;
 pub mod mkcp;
 pub mod naive;
+pub mod tsubasa;
 pub mod openvpn;
 pub mod shadowsocks;
 pub mod tailscale;
@@ -50,6 +51,7 @@ pub mod socks5;
 pub mod smux;
 mod ss_websocket;
 pub mod sudoku;
+pub mod tsudoku;
 pub mod ssh;
 pub mod ssr;
 pub mod quic;
@@ -355,13 +357,17 @@ pub(crate) fn uses_quic_relay(protocol: &Protocol) -> bool {
     matches!(
         protocol,
         Protocol::Tuic(_) | Protocol::Hysteria(_) | Protocol::Hysteria2(_) | Protocol::ShadowQuic(_)
-    ) || matches!(protocol, Protocol::Vless(option)
-        if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.uses_quic()))
+    ) || matches!(protocol, Protocol::Naive(option)
+        if option.protocol == crate::proxies::NaiveProtocol::Quic)
+        || matches!(protocol, Protocol::Vless(option)
+            if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.uses_quic()))
 }
 
 fn needs_transport_dial(protocol: &Protocol) -> bool {
+    // Naive selects its own transport and looks up the route's HTTPS/QUIC
+    // pool before opening any hop connections.
     uses_quic_relay(protocol)
-        || matches!(protocol, Protocol::Ssh(_) | Protocol::Tailscale(_))
+        || matches!(protocol, Protocol::Naive(_) | Protocol::Ssh(_) | Protocol::Tailscale(_) | Protocol::Tsubasa(_) | Protocol::Tsudoku(_))
         || matches!(protocol, Protocol::Vmess(option) if matches!(option.network, VmessNetwork::Mkcp(_) | VmessNetwork::Mekya(_)))
         || matches!(protocol, Protocol::Vless(option)
             if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.needs_transport_dial()))
@@ -380,6 +386,7 @@ pub(crate) fn chain_supports_half_close(chain: &[Arc<Proxy>]) -> bool {
                 if matches!(option.network, VlessNetwork::H2(_) | VlessNetwork::Xhttp(_)) => return true,
             Protocol::Vmess(option) if matches!(option.network, VmessNetwork::H2(_)) => return true,
             Protocol::Sudoku(option) if option.multiplex == SudokuMultiplex::On => return true,
+            Protocol::Naive(option) if option.protocol == crate::proxies::NaiveProtocol::Http => continue,
             protocol if protocol.grpc().is_some() || needs_transport_dial(protocol) => return true,
             _ => {}
         }
@@ -528,10 +535,6 @@ fn supports_stream_transport(proxy: &Proxy) -> bool {
             | Protocol::Shadowsocks(_)
             | Protocol::Snell(_)
             | Protocol::Anytls(_)
-            | Protocol::Naive(crate::proxies::NaiveOutbound {
-                protocol: crate::proxies::NaiveProtocol::Https | crate::proxies::NaiveProtocol::Http,
-                ..
-            })
             | Protocol::Vless(_)
             | Protocol::Vmess(crate::proxies::VmessOutbound {
                 network: crate::proxies::VmessNetwork::Http(_) | crate::proxies::VmessNetwork::H2(_),
@@ -555,9 +558,6 @@ async fn dial_over(
             .map_err(|error| handshake("ss", error))?,
         Protocol::Anytls(option) => {
             anytls::connect_stream(stream, option, target, peer_of(proxy), tls).await?
-        }
-        Protocol::Naive(option) => {
-            naive::connect_stream(stream, option, target, tls).await?
         }
         Protocol::Snell(option) => {
             snell::connect_stream(stream, peer_of(proxy), option, target).await?
@@ -625,6 +625,8 @@ fn dial_inner<'a>(
             refuse_chain(via, "anytls")?;
             anytls::dial(p, target, tls, timeout).await
         }),
+        Protocol::Tsubasa(p) => Box::pin(tsubasa::dial(p, target, via, timeout, tls)),
+        Protocol::Tsudoku(p) => Box::pin(tsudoku::dial(p, target, via, timeout, tls)),
         Protocol::Naive(p) => Box::pin(naive::dial(p, target, via, timeout, tls)),
         Protocol::Vmess(p) => Box::pin(async move {
             if protocol.grpc().is_none() && !needs_transport_dial(protocol) {
@@ -1709,9 +1711,13 @@ fn enlarge_udp_buffers(socket: &socket2::Socket) {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
         let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUFFER);
-        let _ = socket.set_send_buffer_size(UDP_SOCKET_BUFFER);
+        if socket.set_send_buffer_size(UDP_SOCKET_BUFFER).is_ok() {
+            return;
+        }
     }
-    #[cfg(any(target_os = "ios", target_os = "android"))]
+    #[cfg(target_vendor = "apple")]
+    crate::udp_queue::allow_full_datagram(socket);
+    #[cfg(target_os = "android")]
     let _ = socket;
 }
 

@@ -2819,6 +2819,8 @@ async fn socks5_udp_peer_controlled(
 ) -> (u16, Log) {
     let (listener, addr) = spawn_tcp().await;
     let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    #[cfg(target_os = "macos")]
+    socket2::SockRef::from(&relay).set_send_buffer_size(65_535).unwrap();
     let relay_addr = relay.local_addr().unwrap();
     common::reserve_port(relay_addr.port());
     let log: Log = Arc::new(Mutex::new(Vec::new()));
@@ -2858,6 +2860,8 @@ async fn socks5_udp_peer_controlled(
             );
             let bind = if resolved.is_ipv4() { "127.0.0.1:0" } else { "[::1]:0" };
             let socket = tokio::net::UdpSocket::bind(bind).await.unwrap();
+            #[cfg(target_os = "macos")]
+            socket2::SockRef::from(&socket).set_send_buffer_size(65_535).unwrap();
             let _ = socket.send_to(&payload, resolved).await;
             let mut reply = vec![0u8; 65535];
             let Ok(Ok((n, source))) =
@@ -3133,6 +3137,8 @@ fn spawn_a_record_dns() -> (u16, Arc<AtomicU64>) {
 /// A UDP echo on loopback; returns its port and the payload counter.
 async fn udp_echo() -> (u16, Arc<AtomicU64>) {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    #[cfg(target_os = "macos")]
+    socket2::SockRef::from(&socket).set_send_buffer_size(65_535).unwrap();
     let port = socket.local_addr().unwrap().port();
     common::reserve_port(port);
     let received = Arc::new(AtomicU64::new(0));
@@ -5151,6 +5157,7 @@ struct GostMode {
     require_auth: Option<(String, String)>,
     forward: Option<u16>,
     bad_version: bool,
+    delay_response: bool,
     /// Wrap the relay in an smux session (the client must send SYN first).
     mux: bool,
     /// Accept the UDP association command.
@@ -5286,7 +5293,7 @@ where
         pos += 3 + len;
     }
     if mode.bad_version {
-        let _ = stream.write_all(&[0x02, 0x00, 0x00, 0x00]).await;
+        stream.write_all(b"\x02\0\0\0must-not-leak").await.unwrap();
         push(
             &log,
             Attempt {
@@ -5298,7 +5305,7 @@ where
     }
     if let Some((user, pass)) = &mode.require_auth {
         if auth.as_ref() != Some(&(user.clone(), pass.clone())) {
-            let _ = stream.write_all(&[0x01, 0x02, 0x00, 0x00]).await;
+            stream.write_all(b"\x01\x02\0\0must-not-leak").await.unwrap();
             push(
                 &log,
                 Attempt {
@@ -5342,7 +5349,17 @@ where
             return;
         }
     };
-    let _ = stream.write_all(&[0x01, 0x00, 0x00, 0x00]).await;
+    let mut upstream = upstream;
+    if mode.delay_response {
+        // Default GOST peers can wait for the first target byte before
+        // returning the response. The echo target needs a client byte first.
+        let byte = stream.read_u8().await.unwrap();
+        upstream.write_u8(byte).await.unwrap();
+        let echoed = upstream.read_u8().await.unwrap();
+        stream.write_all(&[1, 0, 0, 0, echoed]).await.unwrap();
+    } else {
+        let _ = stream.write_all(&[0x01, 0x00, 0x00, 0x00]).await;
+    }
     push(
         &log,
         Attempt {
@@ -5355,7 +5372,6 @@ where
             forwarded: true,
         },
     );
-    let mut upstream = upstream;
     let _ = tokio::io::copy_bidirectional(stream, &mut upstream).await;
 }
 
@@ -5662,7 +5678,8 @@ async fn gost_roundtrip(proxy: SocketAddr, target: &str, payload: &[u8]) -> io::
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gost_relay_outbound_relays_to_the_address_feature_target() {
-    let (peer_port, log) = gost_peer(GostMode::default(), None).await;
+    let mode = GostMode { delay_response: true, ..GostMode::default() };
+    let (peer_port, log) = gost_peer(mode, None).await;
     let (target_port, received) = echo_target().await;
     let dir = scratch("gost");
     let (mut kernel, _) = start_kernel(
@@ -5673,12 +5690,12 @@ async fn gost_relay_outbound_relays_to_the_address_feature_target() {
     )
     .unwrap();
     let payload = b"tagged-gost-relay-payload";
-    let back = gost_roundtrip(
-        kernel.listen_addr(),
-        &format!("127.0.0.1:{target_port}"),
-        payload,
+    let back = tokio::time::timeout(
+        Duration::from_secs(5),
+        gost_roundtrip(kernel.listen_addr(), &format!("127.0.0.1:{target_port}"), payload),
     )
     .await
+    .expect("the client may write before the peer sends a GOST response")
     .unwrap();
     assert_eq!(back, payload.to_vec());
     wait_for(&received, payload.len() as u64).await;
@@ -5699,10 +5716,8 @@ async fn gost_relay_outbound_sends_user_auth_and_forward_omits_the_address() {
     let mode = GostMode {
         require_auth: Some(("relay-user".into(), "relay-pass".into())),
         forward: Some(target_port),
-        bad_version: false,
-        mux: false,
-        udp: false,
-        };
+        ..GostMode::default()
+    };
     let (peer_port, log) = gost_peer(mode, None).await;
     let dir = scratch("gost-forward");
     let (mut kernel, _) = start_kernel(
@@ -5742,6 +5757,20 @@ async fn gost_relay_outbound_sends_user_auth_and_forward_omits_the_address() {
     kernel.stop().unwrap();
 }
 
+async fn assert_gost_rejection(proxy: SocketAddr, target_port: u16) {
+    // The local CONNECT opens a stream. GOST validates the response on the
+    // first read, before exposing any bytes (including the peer's sentinel).
+    let (mut client, status) = http_connect(proxy, &format!("127.0.0.1:{target_port}"))
+        .await
+        .unwrap();
+    assert_eq!(status, "HTTP/1.1 200 Connection Established");
+    let result = tokio::time::timeout(Duration::from_secs(3), client.read_u8())
+        .await
+        .expect("a rejected tunnel must close promptly");
+    let error = result.expect_err("the invalid response must not reach the client");
+    assert!(matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset), "{error}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gost_relay_outbound_wrong_credentials_never_reach_the_target() {
     let mode = GostMode {
@@ -5760,19 +5789,14 @@ async fn gost_relay_outbound_wrong_credentials_never_reach_the_target() {
         limits(),
     )
     .unwrap();
-    let (_, status) = http_connect(
-        kernel.listen_addr(),
-        &format!("127.0.0.1:{target_port}"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
-    assert_eq!(received.load(Ordering::Relaxed), 0);
+    assert_gost_rejection(kernel.listen_addr(), target_port).await;
     assert!(
         wait_detail_prefix(&log, "unauthorized").await,
         "{:?}",
         detail(&log)
     );
+    assert_eq!(forwarded_count(&log), 0);
+    assert_eq!(received.load(Ordering::Relaxed), 0);
     kernel.stop().unwrap();
 }
 
@@ -5786,7 +5810,7 @@ async fn gost_relay_outbound_rejects_a_bad_response_version() {
         None,
     )
     .await;
-    let (target_port, _received) = echo_target().await;
+    let (target_port, received) = echo_target().await;
     let dir = scratch("gost-bad-version");
     let (mut kernel, _) = start_kernel(
         &dir,
@@ -5795,18 +5819,14 @@ async fn gost_relay_outbound_rejects_a_bad_response_version() {
         limits(),
     )
     .unwrap();
-    let (_, status) = http_connect(
-        kernel.listen_addr(),
-        &format!("127.0.0.1:{target_port}"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(status, "HTTP/1.1 502 Bad Gateway");
+    assert_gost_rejection(kernel.listen_addr(), target_port).await;
     assert!(
         wait_detail_prefix(&log, "bad-version-sent").await,
         "{:?}",
         detail(&log)
     );
+    assert_eq!(forwarded_count(&log), 0);
+    assert_eq!(received.load(Ordering::Relaxed), 0);
     kernel.stop().unwrap();
 }
 
@@ -7066,6 +7086,8 @@ async fn socks5_udp_association_reaches_the_peer_relay() {
     let (control, relay) = udp_associate(kernel.listen_addr());
     let target: SocketAddr = format!("127.0.0.1:{echo_port}").parse().unwrap();
     let socket = common::bind_loopback_udp();
+    #[cfg(target_os = "macos")]
+    socket2::SockRef::from(&socket).set_send_buffer_size(65_535).unwrap();
     let large: Vec<_> = (0..60_000).map(|n| n as u8).collect();
     // Keep one association. A short or empty reply after a large datagram
     // must never include stale bytes from the previous read.

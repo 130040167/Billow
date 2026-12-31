@@ -1,12 +1,31 @@
 # Third-party notices
 
 This file records the provenance and license of material used to implement and
-verify the kernel's outbounds. **The kernel workspace is GPL-3.0-only** because
+verify the kernel transports and listeners. **The kernel workspace is GPL-3.0-only** because
 the `sudoku` outbound is a translation of Mihomo's GPL-3.0 `transport/sudoku`;
 the full license text is in [`COPYING.GPL-3.0`](COPYING.GPL-3.0) (identical to
 the repository root `LICENSE`). A binary that links `billow-kernel` therefore
 carries the GPL-3.0 obligations for the whole combined work. The notices below
 list every upstream source and its license.
+
+## Mihomo Alpha protocol updates (GPL-3.0)
+
+The following Rust implementations and test fixtures use protocol details
+and adaptations from [MetaCubeX/mihomo at 4629332](https://github.com/MetaCubeX/mihomo/tree/4629332adae24aa39b5d6668364e76c4978a1da7),
+including its adapters and listener options. Tsubasa also follows the
+configuration, subscription and stream buffering changes in
+[341c0dd](https://github.com/MetaCubeX/mihomo/tree/341c0ddb0d98fb8364b3d56bcb5c81ffa5308af2).
+The Rust code is part of
+the GPL-3.0-only kernel. Paths in the left column are relative to
+`crates/billow-kernel/`.
+
+| Billow code | Mihomo sources |
+| --- | --- |
+| `src/outbound/tsubasa/`, Tsubasa listener, configuration and link handling | `transport/tsubasa/`, `adapter/outbound/tsubasa.go`, `listener/inbound/tsubasa.go` and the Tsubasa subscription converter |
+| `src/engine/naive.rs`, `src/engine/naive/`, `src/outbound/naive.rs`, `src/outbound/naive/` | `listener/naive/`, `listener/inbound/naive.go`, `adapter/outbound/naive.go` |
+| `src/outbound/quic/webrtc.rs`, `src/outbound/quic/webrtc/`, `src/outbound/quic/hysteria_server.rs`, Hysteria2 configuration and listener | `transport/webrtc-obfs/`, `adapter/outbound/hysteria2.go` and Hysteria2 listeners |
+| `src/outbound/tsudoku/`, `src/proxies/tsudoku.rs` | `transport/sudoku/tsudoku/`, `adapter/outbound/sudoku.go` |
+| `tests/mihomo_peers/` | Local interoperability fixtures. Optional Go test peers import the Alpha packages and run outside the kernel. |
 
 ## Mihomo `transport/sudoku` (GPL-3.0, translated into the kernel)
 

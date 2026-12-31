@@ -508,7 +508,15 @@ pub(super) enum PacketRelay {
 
 /// Network required from the next hop for this outbound's server connection.
 pub(crate) fn dialer_network(protocol: &Protocol, requested: NetworkKind) -> NetworkKind {
+    if let Protocol::Tsudoku(option) = protocol {
+        return if option.over_udp(requested == NetworkKind::Udp) {
+            NetworkKind::Udp
+        } else {
+            NetworkKind::Tcp
+        };
+    }
     if super::uses_quic_relay(protocol)
+        || matches!(protocol, Protocol::Tsubasa(_))
         || matches!(protocol, Protocol::Vmess(option)
             if matches!(option.network, crate::proxies::VmessNetwork::Mkcp(_)))
     {
@@ -523,18 +531,11 @@ pub(crate) fn dialer_network(protocol: &Protocol, requested: NetworkKind) -> Net
         | Protocol::Vless(_)
         | Protocol::TrustTunnel(_)
         | Protocol::Mieru(_)
+        | Protocol::Naive(_) // QUIC already selected UDP above.
         | Protocol::Sudoku(_)
         | Protocol::Snell(_)
         | Protocol::GostRelay(_)
         | Protocol::Vmess(_) => NetworkKind::Tcp,
-        Protocol::Naive(option)
-            if matches!(
-                option.protocol,
-                crate::proxies::NaiveProtocol::Https | crate::proxies::NaiveProtocol::Http
-            ) =>
-        {
-            NetworkKind::Tcp
-        }
         Protocol::Shadowsocks(option) if option.udp_over_tcp => NetworkKind::Tcp,
         _ => NetworkKind::Udp,
     }
@@ -1745,6 +1746,8 @@ pub(crate) fn addressed_uot(protocol: &Protocol) -> bool {
         Protocol::Tuic(option) => option.udp_over_stream,
         Protocol::Mieru(option) => option.udp,
         Protocol::Naive(option) => option.udp && option.udp_over_tcp,
+        Protocol::Tsubasa(option) => option.udp,
+        Protocol::Tsudoku(_) => true,
         _ => false,
     }
 }
@@ -1774,6 +1777,18 @@ pub(crate) async fn connect_addressed_uot(
                 .await?
                 .into_halves();
             Ok((UotReader::Tuic(reader), UotWriter::Tuic(writer)))
+        }
+        Protocol::Tsudoku(option) => {
+            let (reader, writer) = super::tsudoku::dial_udp(
+                option, hops.get(1..).unwrap_or_default(), timeout, tls,
+            ).await?;
+            Ok((UotReader::Tsudoku(reader), UotWriter::Tsudoku(writer)))
+        }
+        Protocol::Tsubasa(option) => {
+            let (reader, writer) = super::tsubasa::dial_udp(
+                option, target, hops.get(1..).unwrap_or_default(), timeout, tls,
+            ).await?;
+            Ok((UotReader::Tsubasa(reader), UotWriter::Tsubasa(writer)))
         }
         Protocol::Naive(option) => {
             let stream = super::naive::dial_uot(
@@ -1934,6 +1949,8 @@ pub enum UotWriter {
     SsUot(SsUotWriter),
     Tuic(TuicUotWriter),
     Mieru(MieruUdpWriter),
+    Tsubasa(super::tsubasa::DatagramWriter),
+    Tsudoku(super::tsudoku::DatagramWriter),
     Vmess(super::vmess::VmessPacketWriter),
 }
 
@@ -1943,6 +1960,8 @@ impl UotWriter {
             UotWriter::Anytls(writer) => writer.send(target, payload).await,
             UotWriter::SsUot(writer) => writer.send(target, payload).await,
             UotWriter::Tuic(writer) => writer.send(target, payload).await,
+            UotWriter::Tsubasa(writer) => writer.send(target, payload).await,
+            UotWriter::Tsudoku(writer) => writer.send(target, payload).await,
             UotWriter::Mieru(writer) => writer.send(target, payload).await,
             UotWriter::Vmess(writer) => writer.send(payload).await,
         }
@@ -1955,6 +1974,8 @@ pub enum UotReader {
     SsUot(SsUotReader),
     Tuic(TuicUotReader),
     Mieru(MieruUdpReader),
+    Tsubasa(super::tsubasa::DatagramReader),
+    Tsudoku(super::tsudoku::DatagramReader),
     Vmess {
         reader: super::vmess::VmessPacketReader,
         /// Plain `command 2` carries no source address on replies; the pinned
@@ -1974,6 +1995,18 @@ impl UotReader {
             UotReader::Anytls(reader) => reader.read_frame(buffer).await,
             UotReader::SsUot(reader) => reader.read_frame(buffer).await,
             UotReader::Tuic(reader) => reader.read_frame(buffer).await,
+            UotReader::Tsubasa(reader) => {
+                let Some((from, payload)) = reader.recv().await? else { return Ok(None) };
+                let len = payload.len();
+                buffer.put_record(payload)?;
+                Ok(Some((from, len)))
+            }
+            UotReader::Tsudoku(reader) => {
+                let Some((from, payload)) = reader.recv().await? else { return Ok(None) };
+                let len = payload.len();
+                buffer.put_record(payload)?;
+                Ok(Some((from, len)))
+            }
             UotReader::Mieru(reader) => reader.read_frame(buffer).await,
             UotReader::Vmess { reader, bound } => {
                 let Some(record) = reader.recv_record().await? else {
@@ -2365,83 +2398,21 @@ impl Hysteria2Udp {
 
     /// Split `target || payload` into datagrams and send them.
     pub async fn send(&mut self, target: &Target, payload: &[u8]) -> io::Result<()> {
-        if payload.len() > HYSTERIA2_MAX_UDP {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "hysteria2: UDP payload of {} bytes exceeds the session maximum of {HYSTERIA2_MAX_UDP} bytes",
-                    payload.len()
-                ),
-            ));
-        }
-        let address = target.authority();
-        let header = hysteria2_header_size(&address);
-        // The configured `udp-mtu` bounds the message; the QUIC path MTU can be
-        // smaller, so the effective limit is the smaller of the two.
-        let path_limit = self.session.lease.connection()
-            .max_datagram_size()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "hysteria2: QUIC peer disabled datagrams"))?;
-        let limit = self.udp_mtu.min(path_limit);
-        if limit <= header {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "hysteria2: udp-mtu {limit} cannot carry the {header}-byte header of a {address} datagram"
-                ),
-            ));
-        }
-        let chunk = limit - header;
-        self.packet_id = self.packet_id.wrapping_add(1);
-        let packet_id = self.packet_id;
-        let total = payload.len().div_ceil(chunk);
-        if total > 255 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "hysteria2: a datagram needs more than 255 fragments",
-            ));
-        }
-        if total <= 1 {
-            self.send_fragment(packet_id, 0, 1, &address, payload)
-                .await
-        } else {
-            for (index, part) in payload.chunks(chunk).enumerate() {
-                self.send_fragment(packet_id, index as u8, total as u8, &address, part)
-                    .await?;
-            }
-            Ok(())
-        }
-    }
-
-    async fn send_fragment(
-        &self,
-        packet_id: u16,
-        fragment_id: u8,
-        fragment_total: u8,
-        address: &str,
-        payload: &[u8],
-    ) -> io::Result<()> {
-        let mut message = Vec::with_capacity(8 + address.len() + 3 + payload.len());
-        message.extend_from_slice(&self.session.id.to_be_bytes());
-        message.extend_from_slice(&packet_id.to_be_bytes());
-        message.push(fragment_id);
-        message.push(fragment_total);
-        super::h3::encode_varint(address.len() as u64, &mut message);
-        message.extend_from_slice(address.as_bytes());
-        message.extend_from_slice(payload);
-        self.session.lease.connection()
-            .send_datagram(bytes::Bytes::from(message))
-            .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("hysteria2: send UDP datagram: {error}"),
-                )
-            })?;
-        if self.observe_carrier {
-            if let Some(path) = &self.session.lease.carrier.path {
-                path.submitted();
-            }
-        }
-        Ok(())
+        send_hysteria2_datagram(
+            self.session.lease.connection(),
+            self.session.id,
+            &mut self.packet_id,
+            self.udp_mtu,
+            target,
+            payload,
+            || {
+                if self.observe_carrier {
+                    if let Some(path) = &self.session.lease.carrier.path {
+                        path.submitted();
+                    }
+                }
+            },
+        )
     }
 
     /// Receive one reassembled datagram. `Ok(None)` when the QUIC connection
@@ -2485,14 +2456,93 @@ impl Hysteria2Udp {
     }
 }
 
-/// One decoded Hysteria2 UDP datagram.
-struct Hysteria2Message<'a> {
+/// Shared Hysteria2 UDP wire format and MTU handling for both directions.
+pub(crate) fn send_hysteria2_datagram(
+    connection: &quinn::Connection,
     session: u32,
-    packet: u16,
-    fragment: u8,
-    total: u8,
-    address: &'a str,
-    data: &'a [u8],
+    packet_id: &mut u16,
+    udp_mtu: usize,
+    target: &Target,
+    payload: &[u8],
+    mut submitted: impl FnMut(),
+) -> io::Result<()> {
+    if payload.len() > HYSTERIA2_MAX_UDP {
+        return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "hysteria2: UDP payload of {} bytes exceeds the session maximum of {HYSTERIA2_MAX_UDP} bytes",
+                    payload.len()
+                ),
+            ));
+    }
+    let address = target.authority();
+    let header = hysteria2_header_size(&address);
+    // The configured `udp-mtu` bounds the message; the QUIC path MTU can be
+    // smaller, so the effective limit is the smaller of the two.
+    let path_limit = connection.max_datagram_size().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "hysteria2: QUIC peer disabled datagrams",
+        )
+    })?;
+    let limit = udp_mtu.min(path_limit);
+    if limit <= header {
+        return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "hysteria2: udp-mtu {limit} cannot carry the {header}-byte header of a {address} datagram"
+                ),
+            ));
+    }
+    let chunk = limit - header;
+    *packet_id = packet_id.wrapping_add(1);
+    let packet_id = *packet_id;
+    let total = payload.len().div_ceil(chunk);
+    if total > 255 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "hysteria2: a datagram needs more than 255 fragments",
+        ));
+    }
+    let mut send_fragment = |fragment_id: u8, payload: &[u8]| {
+        let fragment_total = total.max(1) as u8;
+        let mut message = Vec::with_capacity(8 + address.len() + 3 + payload.len());
+        message.extend_from_slice(&session.to_be_bytes());
+        message.extend_from_slice(&packet_id.to_be_bytes());
+        message.push(fragment_id);
+        message.push(fragment_total);
+        super::h3::encode_varint(address.len() as u64, &mut message);
+        message.extend_from_slice(address.as_bytes());
+        message.extend_from_slice(payload);
+        connection
+            .send_datagram(bytes::Bytes::from(message))
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("hysteria2: send UDP datagram: {error}"),
+                )
+            })?;
+        submitted();
+        Ok(())
+    };
+    if total <= 1 {
+        send_fragment(0, payload)
+    } else {
+        for (index, part) in payload.chunks(chunk).enumerate() {
+            send_fragment(index as u8, part)?;
+        }
+        Ok(())
+    }
+}
+
+/// One decoded Hysteria2 UDP datagram.
+pub(crate) struct Hysteria2Message<'a> {
+    pub(crate) session: u32,
+    pub(crate) packet: u16,
+    pub(crate) fragment: u8,
+    pub(crate) total: u8,
+    pub(crate) address: &'a str,
+    pub(crate) data: &'a [u8],
 }
 
 /// Header bytes before the payload: session, packet, two fragment bytes and
@@ -2510,7 +2560,7 @@ fn hysteria2_varint_len(value: u64) -> usize {
     }
 }
 
-fn decode_hysteria2_datagram(bytes: &[u8]) -> Option<Hysteria2Message<'_>> {
+pub(crate) fn decode_hysteria2_datagram(bytes: &[u8]) -> Option<Hysteria2Message<'_>> {
     if bytes.len() < 8 {
         return None;
     }
@@ -2573,11 +2623,14 @@ fn parse_authority(authority: &str) -> Option<Target> {
 
 /// Reassembly buffers for fragmented datagrams, bounded so a peer cannot grow
 /// memory without limit.
-struct Hysteria2Fragments {
-    pending: lru::LruCache<u16, Hysteria2Pending>,
+type Hysteria2Fragments = Hysteria2Reassembly<u16, MAX_DATAGRAM>;
+pub(crate) type Hysteria2ListenerFragments = Hysteria2Reassembly<(u32, u16), HYSTERIA2_MAX_UDP>;
+
+pub(crate) struct Hysteria2Reassembly<K: std::hash::Hash + Eq, const LIMIT: usize> {
+    pending: lru::LruCache<K, Hysteria2Pending>,
 }
 
-impl Default for Hysteria2Fragments {
+impl<K: std::hash::Hash + Eq + Copy, const LIMIT: usize> Default for Hysteria2Reassembly<K, LIMIT> {
     fn default() -> Self {
         Self {
             pending: lru::LruCache::sparse(std::num::NonZeroUsize::new(Self::MAX_PENDING).unwrap()),
@@ -2605,13 +2658,13 @@ impl Hysteria2Pending {
     }
 }
 
-impl Hysteria2Fragments {
+impl<K: std::hash::Hash + Eq + Copy, const LIMIT: usize> Hysteria2Reassembly<K, LIMIT> {
     const MAX_PENDING: usize = 64;
     const MAX_AGE: Duration = Duration::from_secs(10);
 
-    fn feed(
+    pub(crate) fn feed(
         &mut self,
-        packet: u16,
+        packet: K,
         fragment: u8,
         total: u8,
         address: &str,
@@ -2623,14 +2676,14 @@ impl Hysteria2Fragments {
     fn feed_at(
         &mut self,
         now: std::time::Instant,
-        packet: u16,
+        packet: K,
         fragment: u8,
         total: u8,
         address: &str,
         data: &[u8],
     ) -> Option<(String, Vec<u8>)> {
         if total <= 1 {
-            return (data.len() <= MAX_DATAGRAM).then(|| (address.to_owned(), data.to_vec()));
+            return (data.len() <= LIMIT).then(|| (address.to_owned(), data.to_vec()));
         }
         if fragment >= total {
             return None;
@@ -2646,7 +2699,7 @@ impl Hysteria2Fragments {
             return None;
         }
         // Bound the complete reply before copying any more fragments.
-        if data.len() > MAX_DATAGRAM - entry.size {
+        if data.len() > LIMIT - entry.size {
             self.pending.pop(&packet);
             return None;
         }

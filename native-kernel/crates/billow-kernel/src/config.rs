@@ -200,6 +200,9 @@ pub enum InType {
     Socks,
     Socks4,
     Socks5,
+    Naive,
+    Hysteria2,
+    Tsubasa,
     Inner,
     Tunnel,
     Redir,
@@ -213,6 +216,9 @@ pub enum InType {
 impl InType {
     pub fn as_str(self) -> &'static str {
         match self {
+            InType::Naive => "NAIVE",
+            InType::Hysteria2 => "HYSTERIA2",
+            InType::Tsubasa => "TSUBASA",
             InType::Http => "HTTP",
             InType::Https => "HTTPS",
             InType::Socks => "SOCKS",
@@ -1319,6 +1325,8 @@ pub struct Config {
 }
 
 pub(crate) mod extra_inbound;
+pub(crate) mod hysteria2;
+pub(crate) mod tsubasa;
 pub(crate) mod packet;
 mod rule_api;
 
@@ -1933,6 +1941,16 @@ pub(crate) fn parse_config_document(bytes: &[u8]) -> Result<serde_yaml::Value, S
     if let Some(json) = bytes.strip_prefix(PACKET_CONFIG_JSON.as_bytes()) {
         return serde_json::from_slice(json).map_err(|error| error.to_string());
     }
+    // Controller clients can send a complete JSON profile, including UTF-16
+    // escape pairs for emoji in node and group names. Parse into the same
+    // mapping type (including duplicate-key checks) without a YAML event
+    // buffer. Flow YAML can also start with '{', so keep the YAML fallback.
+    let object = bytes.trim_ascii();
+    if object.starts_with(b"{") && object.ends_with(b"}") {
+        if let Ok(value) = serde_json::from_slice(object) {
+            return Ok(value);
+        }
+    }
     serde_yaml::from_slice(bytes).map_err(|error| error.to_string())
 }
 
@@ -2028,8 +2046,12 @@ fn compile_config(
             "mixed-port" => mixed_port = parse_port(value, path, key)?,
             "port" => http_port = parse_port(value, path, key)?,
             "socks-port" => socks_port = parse_port(value, path, key)?,
-            "redir-port" => redir_port = transparent_port(key, parse_port(value, path, key)?)?,
-            "tproxy-port" => tproxy_port = transparent_port(key, parse_port(value, path, key)?)?,
+            "redir-port" => {
+                redir_port = transparent_port(key, parse_port(value, path, key)?, &mut warnings).unwrap_or(0);
+            }
+            "tproxy-port" => {
+                tproxy_port = transparent_port(key, parse_port(value, path, key)?, &mut warnings).unwrap_or(0);
+            }
             "inbound-tfo" => inbound_tcp.fast_open = parse_bool(value, path, key)?,
             "inbound-mptcp" => inbound_tcp.multipath = parse_bool(value, path, key)?,
             "keep-alive-idle" | "keep-alive-interval" => {
@@ -3070,6 +3092,9 @@ fn parse_in_types(payload: &str) -> Result<Vec<InType>, ConfigError> {
     for part in payload.split('/') {
         let name = part.trim().to_ascii_uppercase();
         match name.as_str() {
+            "NAIVE" => types.push(InType::Naive),
+            "HYSTERIA2" => types.push(InType::Hysteria2),
+            "TSUBASA" => types.push(InType::Tsubasa),
             "HTTP" => types.push(InType::Http),
             "HTTPS" => types.push(InType::Https),
             "SOCKS" => types.push(InType::Socks),
@@ -3569,10 +3594,8 @@ fn parse_proxy_groups(
             } else {
                 for &i in &proxy_order {
                     let candidate = &proxies[i].name;
-                    for regex in &filter_regexes {
-                        if regex.is_match(candidate).unwrap_or(false) {
-                            proxies_list.push(candidate.clone());
-                        }
+                    if filter_regexes.iter().any(|regex| regex.is_match(candidate).unwrap_or(false)) {
+                        proxies_list.push(candidate.clone());
                     }
                 }
             }
@@ -4429,11 +4452,20 @@ pub(crate) fn parse_authentication(
     Ok(users)
 }
 
-pub(crate) fn transparent_port(key: &str, port: u16) -> Result<u16, ConfigError> {
-    if port != 0 && !cfg!(target_os = "linux") {
-        return Err(ConfigError::Unsupported(format!("{key} requires a Linux host")));
+/// Shared profiles can include Linux-only transparent proxy ports. Validate
+/// the value on every platform but never bind a substitute listener. On a
+/// PATCH, None leaves the current listeners (and their UDP sessions) alone.
+pub(crate) fn transparent_port(key: &str, port: u16, warnings: &mut Vec<String>) -> Option<u16> {
+    if cfg!(target_os = "linux") {
+        return Some(port);
     }
-    Ok(port)
+    if port != 0 {
+        warnings.push(format!(
+            "{key}: {port} ignored on {} (transparent proxy listeners require Linux)",
+            std::env::consts::OS
+        ));
+    }
+    None
 }
 
 fn parse_port(value: &serde_yaml::Value, path: &str, key: &str) -> Result<u16, ConfigError> {

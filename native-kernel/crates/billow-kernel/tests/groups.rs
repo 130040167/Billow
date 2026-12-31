@@ -264,7 +264,7 @@ proxies:
   - {name: Zebra, type: socks5, server: 127.0.0.1, port: 1}
   - {name: Alpha, type: socks5, server: 127.0.0.1, port: 2}
 proxy-groups:
-  - {name: all, type: select, include-all: true, filter: '^A'}
+  - {name: all, type: select, include-all: true, filter: '^A`^Al'}
   - {name: all-no-filter, type: select, include-all-proxies: true}
   - {name: all-filtered, type: select, include-all-proxies: true, filter: '^Z`^A`^Al'}
   - {name: custom, type: select, proxies: [Zebra, Alpha], empty-fallback: Alpha}
@@ -277,7 +277,8 @@ rules: ['MATCH,DIRECT']
         loaded.config.proxy_groups[1].proxies,
         ["Alpha", "Zebra"]
     );
-    assert_eq!(loaded.config.proxy_groups[2].proxies, ["Alpha", "Alpha", "Zebra"]);
+    // Alpha matches both ^A and ^Al but must occupy only one selection slot.
+    assert_eq!(loaded.config.proxy_groups[2].proxies, ["Alpha", "Zebra"]);
     assert_eq!(loaded.config.proxy_groups[3].proxies, ["Zebra", "Alpha"]);
     assert_eq!(loaded.config.proxy_groups[3].empty_fallback, EmptyFallback::Proxy(1));
 }

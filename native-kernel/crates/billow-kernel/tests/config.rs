@@ -32,6 +32,28 @@ fn accepts_the_implemented_subset() {
 }
 
 #[test]
+fn json_profiles_preserve_escaped_group_names_and_yaml_validation() {
+    let profile = r#" {
+        "mixed-port": 17890,
+        "proxies": [{"type":"ss","name":"node","server":"127.0.0.1","port":17891,
+            "cipher":"aes-128-gcm","password":"fixture","udp":false,"plugin":"obfs",
+            "plugin-opts":{"mode":"http","host":"cover.invalid"}}],
+        "proxy-groups":[{"name":"\ud83d\ude80","type":"select","proxies":["node"]}],
+        "rules":["DOMAIN-SUFFIX,example.org,\ud83d\ude80","MATCH,DIRECT"]
+    } "#;
+    for load in [load_config, billow_kernel::load_profile_config] {
+        let loaded = load(profile, "fixture.json").unwrap();
+        assert_eq!(loaded.config.proxy_groups[0].name, "🚀");
+        assert_eq!(loaded.config.proxy_groups[0].proxies, ["node"]);
+        assert_eq!(loaded.config.rules[0].action, Action::Group(0));
+        assert!(load(r#"{"mixed-port":123,"mixed-port":456}"#, "duplicate").is_err());
+        assert!(load(r#"{"rules":["MATCH,\ud83d"]}"#, "unpaired").is_err());
+        let flow = load("{mixed-port: 1234, rules: ['MATCH,DIRECT']}", "flow.yaml").unwrap();
+        assert_eq!(flow.config.listen.port(), 1234);
+    }
+}
+
+#[test]
 fn omitted_ports_leave_proxy_listeners_disabled() {
     let loaded = load_config("rules: ['MATCH,DIRECT']\n", "t").unwrap();
     assert_eq!(loaded.config.listen.port(), 0);
@@ -101,12 +123,18 @@ fn billow_launcher_keys_are_inert_or_named() {
     .expect("Billow launcher keys load");
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     assert!(loaded.config.tcp_concurrent);
-    for yaml in [
-        "mixed-port: 1\nredir-port: 7892\n",
-        "mixed-port: 1\ntproxy-port: 7893\n",
-    ] {
-        let expected = if cfg!(target_os = "linux") { "ok" } else { "unsupported" };
-        assert!(err_tag(yaml).starts_with(expected), "{yaml}: {}", err_tag(yaml));
+    for (key, listener) in [("redir-port", "redir-inbound"), ("tproxy-port", "tproxy-inbound")] {
+        let yaml = format!("mixed-port: 1\n{key}: 7892\n");
+        let loaded = load_config(&yaml, "shared.yaml").unwrap();
+        assert_eq!(loaded.config.feature_summary().contains(listener), cfg!(target_os = "linux"));
+        assert_eq!(
+            loaded.warnings.iter().any(|w| w.contains(key) && w.contains("7892")),
+            !cfg!(target_os = "linux"),
+        );
+        for invalid in ["-1", "65536", "not-a-port"] {
+            let error = err_tag(&format!("{key}: {invalid}\n"));
+            assert!(error.starts_with("invalid_value") && error.contains(key), "{error}");
+        }
     }
 }
 

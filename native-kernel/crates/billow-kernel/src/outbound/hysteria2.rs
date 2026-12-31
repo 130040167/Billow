@@ -20,7 +20,7 @@
 //! Implemented: TCP, UDP (QUIC datagram sessions, see `outbound::udp::
 //! Hysteria2Udp`), `password`, `sni`/`skip-cert-verify`/`alpn`, `up`/`down`
 //! validation, `handshake-timeout`, `ports`/`hop-interval`, `obfs:
-//! salamander|gecko`, `udp-mtu`, `bbr-profile`, `realm-opts` (the rendezvous
+//! salamander|gecko|webrtc`, `udp-mtu`, `bbr-profile`, `realm-opts` (the rendezvous
 //! is in `hysteria2_realm`) and the QUIC receive/congestion tuning.
 //!
 //! TCP streams and UDP sessions share an authenticated carrier per outbound
@@ -359,11 +359,12 @@ fn quic_options(option: &Hysteria2Outbound) -> Result<QuicOptions, DialError> {
         ));
     }
     if let (Some(kind), Some(password)) = (option.obfs.as_deref(), &option.obfs_password) {
-        let password = password.expose().as_bytes().to_vec();
+        let password_bytes = || password.expose().as_bytes().to_vec();
         quic_options.obfs = match kind {
-            "salamander" => Some(Obfs::Salamander(Salamander { password })),
+            "webrtc" => Some(Obfs::WebRtc(password.clone())),
+            "salamander" => Some(Obfs::Salamander(Salamander { password: password_bytes() })),
             "gecko" => Some(Obfs::Gecko(Gecko::new(
-                password,
+                password_bytes(),
                 option.obfs_min_packet_size as usize,
                 option.obfs_max_packet_size as usize,
             ))),

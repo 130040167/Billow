@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use base64::Engine;
 use serde_yaml::{Mapping, Value};
 
+#[path = "share_links/tsubasa.rs"]
+pub(crate) mod tsubasa;
 #[path = "share_links/xhttp.rs"]
 mod xhttp;
 
@@ -21,6 +23,7 @@ pub(crate) fn parse_uri(uri: &str) -> Result<Mapping, String> {
         "hysteria" => parse_hysteria(rest),
         "hysteria2" | "hy2" => parse_hysteria2(rest),
         "tuic" => parse_tuic(rest),
+        "tsubasa" => tsubasa::parse(rest),
         "anytls" => parse_anytls(rest),
         "naive" | "naive+https" => parse_naive(rest, "https"),
         "naive+quic" => parse_naive(rest, "quic"),
@@ -1223,6 +1226,7 @@ pub(crate) fn serialize_node_to_uri(map: &Mapping) -> Result<String, String> {
         "tuic" => serialize_tuic(map),
         "anytls" => serialize_anytls(map),
         "naive" => serialize_naive(map),
+        "tsubasa" => tsubasa::serialize(map),
         "socks5" | "socks5h" | "socks" => serialize_socks5(map),
         "http" => serialize_http(map, false),
         "https" => serialize_http(map, true),
@@ -2886,6 +2890,7 @@ mod serialize_tests {
             // hysteria (v1)
             "hysteria://hy1.example.com:36712?protocol=udp&auth=hy1-auth%3A123&peer=hy1.example.com&insecure=1&upmbps=50&downmbps=200&alpn=h3&obfs=xplus#Hysteria-v1",
             // hysteria2
+            "hy2://pass@hy2.example.com:443?obfs=webrtc&obfs-password=rtc%3Akey%2F%3F%26#WebRTC",
             "hysteria2://hy2%3Apass%40word@hy2.example.com:443?sni=hy2.example.com&insecure=1&obfs=salamander&obfs-password=obfs%3Apw&alpn=h3&mport=20000-30000&hop-interval=30&pinSHA256=sha256pin&up=100%20Mbps&down=500%20Mbps#Hysteria2",
             // tuic (v5 uuid:password + v4 token with colon)
             "tuic://77777777-7777-7777-7777-777777777777:tuic%3Apass@tuic5.example.com:443?sni=tuic5.example.com&congestion_control=bbr&udp_relay_mode=native&alpn=h3&disable_sni=1&reduce_rtt=1&allow_insecure=1#TUIC-v5",

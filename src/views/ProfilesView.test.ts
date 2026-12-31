@@ -225,6 +225,72 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
 
 describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions, full pipeline preview, composite profiles and manual snapshots', () => {
 
+  it('keeps a move cursor effect while reordering override library and bound lists', async () => {
+    const { store } = await mountProfiles()
+    const current = store.current.value!
+    const saveFirst = store.saveOverrideItem({ name: 'First', global: false, content: '' })
+    await settle(100)
+    await saveFirst
+    const saveSecond = store.saveOverrideItem({ name: 'Second', global: false, content: '' })
+    await settle(100)
+    await saveSecond
+    const ids = store.snapshot.value.override_library.map((item) => item.id)
+    const bind = store.setProfileOverrides(current.id, ids)
+    await settle(100)
+    await bind
+    store.setTab('profiles', 'overrides')
+    await flushPromises()
+    await vi.dynamicImportSettled()
+    await settle(100)
+
+    const fireDrag = (element: Element, type: string, dataTransfer: object) => {
+      const event = new Event(type, { bubbles: true, cancelable: true })
+      Object.defineProperty(event, 'dataTransfer', { value: dataTransfer })
+      element.dispatchEvent(event)
+      return event
+    }
+    const makeDataTransfer = (initial = 'none') => {
+      const data = new Map<string, string>()
+      return {
+        types: ['application/x-billow-reorder'],
+        effectAllowed: 'move',
+        dropEffect: initial,
+        setData: (kind: string, value: string) => data.set(kind, value),
+        getData: (kind: string) => data.get(kind) ?? '',
+      }
+    }
+
+    const [firstId, secondId] = ids as [string, string]
+    const first = document.querySelector<HTMLElement>(`[data-testid="override-item-${firstId}"]`)!
+    const second = document.querySelector<HTMLElement>(`[data-testid="override-item-${secondId}"]`)!
+    const libraryDt = makeDataTransfer()
+    fireDrag(first, 'dragstart', libraryDt)
+    const libraryOver = fireDrag(second, 'dragover', libraryDt)
+    expect(libraryOver.defaultPrevented).toBe(true)
+    expect(libraryDt.dropEffect).toBe('move')
+    await flushPromises()
+    expect(second.classList.contains('drag-over')).toBe(true)
+    fireDrag(second, 'drop', libraryDt)
+    await settle(100)
+    fireDrag(first, 'dragend', libraryDt)
+    expect(store.snapshot.value.override_library.map((item) => item.id)).toEqual([secondId, firstId])
+
+    const boundFirst = document.querySelector<HTMLElement>(`[data-testid="bound-override-${firstId}"]`)!
+    const boundSecond = document.querySelector<HTMLElement>(`[data-testid="bound-override-${secondId}"]`)!
+    const boundDt = makeDataTransfer()
+    fireDrag(boundFirst, 'dragstart', boundDt)
+    const boundOver = fireDrag(boundSecond, 'dragover', boundDt)
+    expect(boundOver.defaultPrevented).toBe(true)
+    expect(boundDt.dropEffect).toBe('move')
+    await flushPromises()
+    expect(boundSecond.classList.contains('drag-over')).toBe(true)
+    fireDrag(boundSecond, 'drop', boundDt)
+    await settle(100)
+    fireDrag(boundFirst, 'dragend', boundDt)
+    const updated = store.snapshot.value.profiles.find((item) => item.id === current.id)!
+    expect(updated.override_ids).toEqual([secondId, firstId])
+  })
+
   it('duplicates a profile without switching active state, exports YAML, and shares remote subscription QR with risk confirmation and masking', async () => {
     const { store, backend, profile } = await mountProfiles()
     const activeBefore = store.snapshot.value.active_id

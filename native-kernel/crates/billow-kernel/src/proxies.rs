@@ -27,6 +27,10 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
+pub(crate) mod tsubasa;
+pub use tsubasa::TsubasaOutbound;
+pub(crate) mod tsudoku;
+pub use tsudoku::TsudokuOutbound;
 pub(crate) mod xhttp;
 pub use xhttp::XhttpSettings;
 
@@ -697,6 +701,7 @@ pub enum NaiveProtocol {
 /// with NaiveProxy padding and optional sing UoT v1/v2.
 #[derive(Debug, Clone)]
 pub struct NaiveOutbound {
+    pub(crate) pool: Arc<crate::outbound::naive::Pool>,
     pub server: String,
     pub port: u16,
     pub username: Option<Secret>,
@@ -722,7 +727,8 @@ impl PartialEq for NaiveOutbound {
             && self.password == other.password
             && self.protocol == other.protocol
             && self.tls_settings == other.tls_settings
-            && self.custom_tls.is_some() == other.custom_tls.is_some()
+            && self.custom_tls.as_ref().map(|tls| &tls.roots().roots)
+                == other.custom_tls.as_ref().map(|tls| &tls.roots().roots)
             && self.insecure_concurrency == other.insecure_concurrency
             && self.extra_headers == other.extra_headers
             && self.idle_timeout == other.idle_timeout
@@ -1307,7 +1313,7 @@ pub struct Hysteria2Outbound {
     /// `ports` (expanded) + `hop-interval` (seconds, possibly a range).
     pub ports: Vec<u16>,
     pub hop_interval: (u64, u64),
-    /// `obfs: salamander|gecko` with its password.
+    /// `obfs: salamander|gecko|webrtc` with its password.
     pub obfs: Option<String>,
     pub obfs_password: Option<Secret>,
     /// `obfs-min-packet-size` / `obfs-max-packet-size`: the Gecko on-wire
@@ -1552,6 +1558,7 @@ pub enum Protocol {
     Vless(VlessOutbound),
     Anytls(AnytlsOutbound),
     Naive(NaiveOutbound),
+    Tsubasa(TsubasaOutbound),
     Vmess(VmessOutbound),
     Snell(SnellOutbound),
     TrustTunnel(TrustTunnelOutbound),
@@ -1563,6 +1570,7 @@ pub enum Protocol {
     Hysteria2(Hysteria2Outbound),
     Mieru(MieruOutbound),
     Sudoku(SudokuOutbound),
+    Tsudoku(TsudokuOutbound),
     Masque(MasqueOutbound),
     ShadowQuic(ShadowQuicOutbound),
     Wireguard(WireguardOutbound),
@@ -1608,6 +1616,7 @@ impl Protocol {
             Protocol::Vless(p) => p.dialer_proxy = value,
             Protocol::Anytls(p) => p.dialer_proxy = value,
             Protocol::Naive(p) => p.dialer_proxy = value,
+            Protocol::Tsubasa(p) => p.dialer_proxy = value,
             Protocol::Vmess(p) => p.dialer_proxy = value,
             Protocol::Snell(p) => p.dialer_proxy = value,
             Protocol::TrustTunnel(p) => p.dialer_proxy = value,
@@ -1619,6 +1628,7 @@ impl Protocol {
             Protocol::Hysteria2(p) => p.dialer_proxy = value,
             Protocol::Mieru(p) => p.dialer_proxy = value,
             Protocol::Sudoku(p) => p.dialer_proxy = value,
+            Protocol::Tsudoku(p) => p.dialer_proxy = value,
             Protocol::ShadowQuic(p) => p.dialer_proxy = value,
             Protocol::Tailscale(p) => p.dialer_proxy = value,
             Protocol::Masque(_)
@@ -1641,6 +1651,7 @@ impl Protocol {
             Protocol::Vless(p) => p.dialer_proxy.as_deref(),
             Protocol::Anytls(p) => p.dialer_proxy.as_deref(),
             Protocol::Naive(p) => p.dialer_proxy.as_deref(),
+            Protocol::Tsubasa(p) => p.dialer_proxy.as_deref(),
             Protocol::Vmess(p) => p.dialer_proxy.as_deref(),
             Protocol::Snell(p) => p.dialer_proxy.as_deref(),
             Protocol::TrustTunnel(p) => p.dialer_proxy.as_deref(),
@@ -1652,6 +1663,7 @@ impl Protocol {
             Protocol::Hysteria2(p) => p.dialer_proxy.as_deref(),
             Protocol::Mieru(p) => p.dialer_proxy.as_deref(),
             Protocol::Sudoku(p) => p.dialer_proxy.as_deref(),
+            Protocol::Tsudoku(p) => p.dialer_proxy.as_deref(),
             Protocol::Masque(_) => None,
             Protocol::ShadowQuic(p) => p.dialer_proxy.as_deref(),
             Protocol::Wireguard(_) => None,
@@ -1670,21 +1682,27 @@ impl Proxy {
     }
 
     pub(crate) fn isolate_runtime_state(&mut self) {
-        // Clone only settings with per-kernel state when reusing a LoadedConfig.
-        if !matches!(&self.protocol, Protocol::Anytls(_) | Protocol::Tailscale(_)) {
+        // DerefMut clones the config. Only clone nodes with per-kernel state.
+        if !matches!(&self.protocol, Protocol::Anytls(_) | Protocol::Tailscale(_)
+            | Protocol::Naive(_) | Protocol::Tsubasa(_) | Protocol::Tsudoku(_)) {
             return;
         }
-        if let Protocol::Tailscale(option) = &mut self.protocol {
-            option.device = option.device.isolated();
-        } else if let Protocol::Anytls(option) = &mut self.protocol {
-            if option.session_pool.is_retired() || Arc::get_mut(&mut option.session_pool).is_none() {
-                option.session_pool = crate::outbound::anytls::AnytlsPool::new(
-                    option.idle_session_check_interval,
-                    option.idle_session_timeout,
-                    option.min_idle_session,
-                    option.disable_reuse,
-                );
+        match &mut self.protocol {
+            Protocol::Tsudoku(option) => option.pool = Arc::default(),
+            Protocol::Tsubasa(option) => option.pool = Arc::default(),
+            Protocol::Naive(option) => option.pool = Arc::default(),
+            Protocol::Tailscale(option) => option.device = option.device.isolated(),
+            Protocol::Anytls(option) => {
+                if option.session_pool.is_retired() || Arc::get_mut(&mut option.session_pool).is_none() {
+                    option.session_pool = crate::outbound::anytls::AnytlsPool::new(
+                        option.idle_session_check_interval,
+                        option.idle_session_timeout,
+                        option.min_idle_session,
+                        option.disable_reuse,
+                    );
+                }
             }
+            _ => {}
         }
     }
 
@@ -1721,6 +1739,7 @@ impl Proxy {
             Protocol::Vless(_) => "vless",
             Protocol::Anytls(_) => "anytls",
             Protocol::Naive(_) => "naive",
+            Protocol::Tsubasa(_) => "tsubasa",
             Protocol::Vmess(_) => "vmess",
             Protocol::Snell(_) => "snell",
             Protocol::TrustTunnel(_) => "trusttunnel",
@@ -1731,7 +1750,7 @@ impl Proxy {
             Protocol::Hysteria(_) => "hysteria",
             Protocol::Hysteria2(_) => "hysteria2",
             Protocol::Mieru(_) => "mieru",
-            Protocol::Sudoku(_) => "sudoku",
+            Protocol::Sudoku(_) | Protocol::Tsudoku(_) => "sudoku",
             Protocol::Masque(_) => "masque",
             Protocol::ShadowQuic(_) => "shadowquic",
             Protocol::Wireguard(_) => "wireguard",
@@ -1760,6 +1779,7 @@ impl Proxy {
             Protocol::Vless(_) => "Vless",
             Protocol::Anytls(_) => "AnyTLS",
             Protocol::Naive(_) => "Naive",
+            Protocol::Tsubasa(_) => "Tsubasa",
             Protocol::Vmess(_) => "Vmess",
             Protocol::Snell(_) => "Snell",
             Protocol::TrustTunnel(_) => "TrustTunnel",
@@ -1770,7 +1790,7 @@ impl Proxy {
             Protocol::Hysteria(_) => "Hysteria",
             Protocol::Hysteria2(_) => "Hysteria2",
             Protocol::Mieru(_) => "Mieru",
-            Protocol::Sudoku(_) => "Sudoku",
+            Protocol::Sudoku(_) | Protocol::Tsudoku(_) => "Sudoku",
             Protocol::Masque(_) => "Masque",
             Protocol::ShadowQuic(_) => "ShadowQuic",
             Protocol::Wireguard(_) => "WireGuard",
@@ -1792,6 +1812,7 @@ impl Proxy {
             Protocol::Vless(p) => (&p.server, p.port),
             Protocol::Anytls(p) => (&p.server, p.port),
             Protocol::Naive(p) => (&p.server, p.port),
+            Protocol::Tsubasa(p) => (&p.server, p.port),
             Protocol::Vmess(p) => (&p.server, p.port),
             Protocol::Snell(p) => (&p.server, p.port),
             Protocol::TrustTunnel(p) => (&p.server, p.port),
@@ -1808,6 +1829,7 @@ impl Proxy {
                     .unwrap_or(0),
             ),
             Protocol::Sudoku(p) => (&p.server, p.port),
+            Protocol::Tsudoku(p) => (&p.server, p.port),
             Protocol::Masque(p) => (&p.server, p.port),
             Protocol::ShadowQuic(p) => (&p.server, p.port),
             Protocol::Wireguard(p) => p
@@ -1834,6 +1856,7 @@ impl Proxy {
             Protocol::Vmess(p) => p.udp,
             Protocol::Anytls(p) => p.udp,
             Protocol::Naive(p) => p.udp && p.udp_over_tcp,
+            Protocol::Tsubasa(p) => p.udp,
             Protocol::Ssr(p) => p.udp,
             Protocol::GostRelay(p) => p.udp,
             Protocol::TrustTunnel(p) => p.udp,
@@ -1850,6 +1873,7 @@ impl Proxy {
             Protocol::Tuic(_) => true,
             Protocol::ShadowQuic(_) => true,
             Protocol::Sudoku(p) => p.udp,
+            Protocol::Tsudoku(_) => true,
             Protocol::Snell(p) => p.udp,
             // The pinned OpenVPN outbound always advertises UDP; WireGuard
             // follows its `udp` switch. Both are carried by the shared
@@ -3027,6 +3051,7 @@ fn parse_proxy(
         "vless" => Protocol::Vless(parse_vless(&mut entry, &mut warning)?),
         "anytls" => Protocol::Anytls(parse_anytls(&mut entry)?),
         "naive" => Protocol::Naive(parse_naive(&mut entry)?),
+        "tsubasa" => Protocol::Tsubasa(tsubasa::parse(&mut entry)?),
         "vmess" => Protocol::Vmess(parse_vmess(&mut entry, &mut warning)?),
         "snell" => Protocol::Snell(parse_snell(&mut entry)?),
         "trusttunnel" => Protocol::TrustTunnel(parse_trusttunnel(&mut entry)?),
@@ -3037,7 +3062,7 @@ fn parse_proxy(
         "hysteria" => Protocol::Hysteria(parse_hysteria(&mut entry)?),
         "hysteria2" => Protocol::Hysteria2(parse_hysteria2(&mut entry)?),
         "mieru" => Protocol::Mieru(parse_mieru(&mut entry)?),
-        "sudoku" => Protocol::Sudoku(parse_sudoku(&mut entry)?),
+        "sudoku" => tsudoku::parse(&mut entry)?,
         "masque" => Protocol::Masque(parse_masque(&mut entry)?),
         "shadowquic" => Protocol::ShadowQuic(parse_shadowquic(&mut entry)?),
         "wireguard" => Protocol::Wireguard(parse_wireguard(&mut entry)?),
@@ -3048,7 +3073,7 @@ fn parse_proxy(
 
         other => {
             return Err(ConfigError::Unsupported(format!(
-                "{}: protocol type '{other}' is not implemented (implemented: direct, dns, reject, rematch, socks5, http, ss, trojan, vless, anytls, vmess, snell, trusttunnel, gost-relay, ssh, ssr, tuic, hysteria, hysteria2, mieru, sudoku, masque, shadowquic, wireguard, openvpn, tailscale, zerotier)",
+                "{}: protocol type '{other}' is not implemented (implemented: direct, dns, reject, rematch, socks5, http, ss, trojan, vless, anytls, naive, tsubasa, vmess, snell, trusttunnel, gost-relay, ssh, ssr, tuic, hysteria, hysteria2, mieru, sudoku, masque, shadowquic, wireguard, openvpn, tailscale, zerotier)",
                 entry.prefix()
             )))
         }
@@ -4932,6 +4957,10 @@ fn parse_mekya_options(entry: &mut Entry<'_>) -> Result<MekyaOptions, ConfigErro
         ("packet-writing-buffer", &mut value.packet_writing_buffer),
     ] {
         let read = block_int(entry, "mekya-opts", block, key)?;
+        if key == "polling-interval-initial" && read <= 0 {
+            // Alpha uses its default delay for any nonpositive initial interval.
+            continue;
+        }
         if !(0..=i64::from(u32::MAX)).contains(&read) {
             return Err(entry.invalid(format!("option 'mekya-opts.{key}' is out of range")));
         }
@@ -5402,14 +5431,6 @@ fn finish_mieru(
 fn parse_sudoku(entry: &mut Entry<'_>) -> Result<SudokuOutbound, ConfigError> {
     let server = entry.server()?;
     let port = entry.port()?;
-    if entry
-        .string("server-key")?
-        .is_some_and(|value| !value.trim().is_empty())
-    {
-        return Err(entry.unsupported(
-            "option 'server-key' (Sudoku v2 / tsudoku) is not implemented in Billow Rust yet; switch to Mihomo kernel for Sudoku v2",
-        ));
-    }
     let key = Secret::new(entry.required_string("key")?);
     if key.expose().trim().is_empty() {
         return Err(entry.invalid("option 'key' must not be empty"));
@@ -5946,6 +5967,7 @@ fn parse_naive(entry: &mut Entry<'_>) -> Result<NaiveOutbound, ConfigError> {
     ];
     entry.reject_unknown(&allowed, protocol != NaiveProtocol::Http, None)?;
     Ok(NaiveOutbound {
+        pool: Arc::default(),
         server,
         port,
         username,
@@ -6103,9 +6125,9 @@ fn parse_hysteria2(entry: &mut Entry<'_>) -> Result<Hysteria2Outbound, ConfigErr
         .filter(|value| !value.is_empty())
         .map(Secret::new);
     if let Some(kind) = &obfs {
-        if kind != "salamander" && kind != "gecko" {
+        if !matches!(kind.as_str(), "salamander" | "gecko" | "webrtc") {
             return Err(entry.invalid(format!(
-                "option 'obfs' value '{kind}' is unknown (salamander, gecko)"
+                "option 'obfs' value '{kind}' is unknown (salamander, gecko, webrtc)"
             )));
         }
         if obfs_password.is_none() {
@@ -8037,6 +8059,30 @@ pub fn unsupported_common_options() -> BTreeMap<&'static str, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mekya_normalizes_only_nonpositive_initial_poll_values() {
+        let config = |settings: &str| {
+            let yaml = format!(
+                "mixed-port: 1\nproxies:\n  - {{name: local, type: vmess, server: 127.0.0.1, port: 31234, uuid: 00000000-0000-0000-0000-000000000001, cipher: auto, alterId: 0, network: mekya, mekya-opts: {{{settings}}}}}\n"
+            );
+            crate::config::load_config(&yaml, "example.yaml")
+        };
+        for (settings, expected) in [
+            ("", 0),
+            ("polling-interval-initial: 0", 0),
+            ("polling-interval-initial: -1", 0),
+            ("polling-interval-initial: 17", 17),
+        ] {
+            let loaded = config(settings).unwrap();
+            let Protocol::Vmess(proxy) = &loaded.config.proxies[0].protocol else { panic!() };
+            let VmessNetwork::Mekya(opts) = &proxy.network else { panic!() };
+            assert_eq!(opts.polling_interval_initial, expected);
+        }
+        for invalid in ["polling-interval-initial: 4294967296", "max-request-size: -1"] {
+            assert!(config(invalid).is_err());
+        }
+    }
 
     #[test]
     fn proxy_copies_share_settings_until_overridden() {

@@ -36,11 +36,62 @@ use pool::{Connection, RoutePool};
 const BUNDLE_OVERHEAD: usize = 2;
 const PACKET_QUEUE_SIZE: usize = 256;
 const DEFAULT_REQUEST_SIZE: usize = 96_000;
-const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const REDIAL_DELAY: Duration = Duration::from_millis(50);
 const DEFAULT_UPLOAD_LANES: usize = 2;
 const EXTRA_RECEIVE_POLLS: usize = 4;
 const POLL_AFTER_UPLOAD: Duration = Duration::from_millis(400);
+
+#[derive(Clone, Copy)]
+struct PollTiming {
+    idle: Duration,
+    active: Duration,
+}
+
+impl PollTiming {
+    fn new(initial_ms: u32) -> Self {
+        if initial_ms == 0 {
+            // Alpha's initial timeout applies to an empty session. An
+            // unbuffered peer can discard replies between active requests.
+            Self { idle: DEFAULT_POLL_INTERVAL, active: ACTIVE_POLL_INTERVAL }
+        } else {
+            let delay = Duration::from_millis(u64::from(initial_ms));
+            Self { idle: delay, active: delay }
+        }
+    }
+
+    async fn wait(
+        self,
+        started: Instant,
+        primary: bool,
+        activity: &mut watch::Receiver<Option<Instant>>,
+    ) -> io::Result<()> {
+        let recent = activity.borrow_and_update()
+            .is_some_and(|when| when.elapsed() < POLL_AFTER_UPLOAD);
+        if recent || self.idle == self.active {
+            time::sleep_until(started + self.active).await;
+            return Ok(());
+        }
+        // With an unbuffered server the next push can be discarded unless
+        // a request is in flight. Renew one lane if the previous round trip
+        // already blocked for two active intervals. Fast empty replies still
+        // back off, as does the second lane.
+        if primary && started.elapsed() >= self.active * 2 {
+            return Ok(());
+        }
+        // Keep the watch armed even when the normal poll is far away.
+        // Wait for the remainder of the active interval on an early wake.
+        tokio::select! {
+            _ = time::sleep_until(started + self.idle) => {}
+            update = activity.changed() => {
+                update.map_err(|_| io::ErrorKind::BrokenPipe)?;
+                time::sleep_until(started + self.active).await;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Encode 16 random bytes as unpadded base64url (the pinned `X-Session-ID`).
 fn base64url(bytes: &[u8]) -> String {
@@ -105,21 +156,22 @@ fn write_bundle(body: &mut BytesMut, packet: &[u8]) {
 }
 
 struct UploadQueue {
-    packets: mpsc::Receiver<Bytes>,
-    pending: Option<Bytes>,
+    packets: mpsc::Receiver<mkcp::QueuedPacket>,
+    pending: Option<mkcp::QueuedPacket>,
     delay: Duration,
     limit: usize,
 }
 
 impl UploadQueue {
-    async fn next_body(&mut self) -> Option<Bytes> {
+    async fn next_body(&mut self) -> Option<(Bytes, bool)> {
         let first = match self.pending.take() {
             Some(packet) => packet,
             None => self.packets.recv().await?,
         };
-        let mut body = BytesMut::new();
+        let mut body = BytesMut::with_capacity(BUNDLE_OVERHEAD + first.bytes.len());
+        let mut active = first.active;
         let deadline = Instant::now() + self.delay;
-        write_bundle(&mut body, &first);
+        write_bundle(&mut body, &first.bytes);
         // Start with one indivisible KCP packet. The limit bounds aggregation.
         while body.len() + BUNDLE_OVERHEAD < self.limit {
             let next = match self.packets.try_recv() {
@@ -133,13 +185,14 @@ impl UploadQueue {
                 Err(_) => None,
             };
             let Some(packet) = next else { break };
-            if body.len() + BUNDLE_OVERHEAD + packet.len() > self.limit {
+            if body.len() + BUNDLE_OVERHEAD + packet.bytes.len() > self.limit {
                 self.pending = Some(packet);
                 break;
             }
-            write_bundle(&mut body, &packet);
+            active |= packet.active;
+            write_bundle(&mut body, &packet.bytes);
         }
-        Some(body.freeze())
+        Some((body.freeze(), active))
     }
 }
 
@@ -493,21 +546,21 @@ pub(super) async fn connect(
             options.max_request_size as usize
         },
     }));
-    let poll_interval = if options.polling_interval_initial == 0 {
-        DEFAULT_POLL_INTERVAL
-    } else {
-        Duration::from_millis(u64::from(options.polling_interval_initial))
-    };
+    let timing = PollTiming::new(options.polling_interval_initial);
     let cancel = connector.generation.child_token();
     let (activity, active_upload) = watch::channel(None);
     spawn_lane(
         cancel.clone(),
-        poll_after_upload(connector.clone(), requests.clone(), active_upload, poll_interval),
+        poll_after_upload(
+            connector.clone(), requests.clone(), active_upload.clone(),
+            timing.active.min(ACTIVE_POLL_INTERVAL),
+        ),
     );
     let mut first = Some(first);
     // A peer may discard KCP output while no response is being read. Keep
     // staggered receive polls active even while uploads await queue or HTTP/2 capacity.
-    for offset in [Duration::ZERO, poll_interval / 2] {
+    for offset in [Duration::ZERO, timing.active / 2] {
+        let mut active_upload = active_upload.clone();
         let requests = requests.clone();
         let connector = connector.clone();
         let mut lane = Lane {
@@ -516,9 +569,9 @@ pub(super) async fn connect(
         spawn_lane(cancel.clone(), async move {
             time::sleep(offset).await;
             loop {
-                let next_poll = Instant::now() + poll_interval;
+                let started = Instant::now();
                 lane.exchange(&connector, &requests, Bytes::new()).await?;
-                time::sleep_until(next_poll).await;
+                timing.wait(started, offset.is_zero(), &mut active_upload).await?;
             }
         });
     }
@@ -531,8 +584,12 @@ pub(super) async fn connect(
         spawn_lane(cancel.clone(), async move {
             loop {
                 let body = queue.lock().await.next_body().await;
-                let Some(body) = body else { return Ok(()) };
-                activity.send_replace(Some(Instant::now()));
+                let Some((body, active)) = body else { return Ok(()) };
+                // A keepalive still needs its POST, but does not start a
+                // burst of empty receive requests every three seconds.
+                if active {
+                    activity.send_replace(Some(Instant::now()));
+                }
                 lane.exchange(&connector, &requests, body).await?;
             }
         });
@@ -544,6 +601,61 @@ pub(super) async fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_poll_waits_when_idle_and_resumes_on_upload() {
+        let policy = PollTiming::new(0);
+        let (tx, mut rx) = watch::channel(None);
+        let start = Instant::now();
+        policy.wait(start, true, &mut rx).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(200));
+
+        let start = Instant::now();
+        let upload = async {
+            time::sleep(Duration::from_millis(38)).await;
+            tx.send(Some(Instant::now())).unwrap();
+        };
+        let (result, ()) = tokio::join!(policy.wait(start, true, &mut rx), upload);
+        result.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(38));
+        let start = Instant::now();
+        policy.wait(start, true, &mut rx).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(10));
+
+        time::advance(POLL_AFTER_UPLOAD).await;
+        let start = Instant::now();
+        policy.wait(start, true, &mut rx).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(200));
+        drop(tx);
+        assert!(policy.wait(Instant::now(), true, &mut rx).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_long_poll_keeps_one_receiver_but_fast_empty_responses_back_off() {
+        let policy = PollTiming::new(0);
+        let (_tx, mut rx) = watch::channel(None);
+        for (primary, elapsed, expected) in [(true, 24, 24), (false, 24, 200), (true, 1, 200)] {
+            let start = Instant::now();
+            time::advance(Duration::from_millis(elapsed)).await;
+            policy.wait(start, primary, &mut rx).await.unwrap();
+            assert_eq!(start.elapsed(), Duration::from_millis(expected));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn positive_poll_interval_preserves_the_explicit_cadence() {
+        let policy = PollTiming::new(43);
+        let (tx, mut rx) = watch::channel(None);
+        for active in [false, true] {
+            let start = Instant::now();
+            if active {
+                tx.send(Some(start)).unwrap();
+            }
+            time::advance(Duration::from_millis(13)).await;
+            policy.wait(start, true, &mut rx).await.unwrap();
+            assert_eq!(start.elapsed(), Duration::from_millis(43));
+        }
+    }
 
     #[test]
     fn base64url_matches_the_unpadded_alphabet() {
@@ -562,19 +674,23 @@ mod tests {
             delay: Duration::from_millis(10),
             limit: 8,
         };
-        tx.send(Bytes::from_static(b"abc")).await.unwrap();
+        let packet = |data: &'static [u8], active| mkcp::QueuedPacket {
+            bytes: Bytes::from_static(data),
+            active,
+        };
+        tx.send(packet(b"abc", false)).await.unwrap();
         let writer = tokio::spawn(async move {
             time::sleep(Duration::from_millis(3)).await;
-            tx.send(Bytes::from_static(b"d")).await.unwrap();
-            tx.send(Bytes::from_static(b"efgh")).await.unwrap();
+            tx.send(packet(b"d", true)).await.unwrap();
+            tx.send(packet(b"efgh", false)).await.unwrap();
         });
         let start = Instant::now();
         assert_eq!(
             queue.next_body().await.unwrap(),
-            b"\x00\x03abc\x00\x01d".as_slice()
+            (Bytes::from_static(b"\x00\x03abc\x00\x01d"), true)
         );
         assert_eq!(start.elapsed(), Duration::from_millis(3));
-        assert_eq!(queue.next_body().await.unwrap(), b"\x00\x04efgh".as_slice());
+        assert_eq!(queue.next_body().await.unwrap(), (Bytes::from_static(b"\x00\x04efgh"), false));
         assert!(queue.next_body().await.is_none());
         writer.await.unwrap();
     }

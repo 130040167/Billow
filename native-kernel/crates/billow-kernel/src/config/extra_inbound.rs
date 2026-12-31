@@ -9,10 +9,14 @@ use serde_yaml::Value;
 use super::{parse_action_with, parse_socket_mark, parse_unsigned_ranges, Action, ClientAuthMode, ConfigError, RuleContext};
 use crate::inbound::{parse_authority, InboundAuth};
 use crate::server_tls::InboundTls;
+use crate::outbound::quic::{BbrProfile, CongestionController};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InboundKind {
     Mixed,
+    Naive { congestion: CongestionController, initial_window: u64 },
+    Hysteria2(Arc<super::hysteria2::Listener>),
+    Tsubasa(Arc<super::tsubasa::Listener>),
     Http,
     Socks,
     Redir,
@@ -45,7 +49,7 @@ pub(crate) struct ExtraInbound {
 
 impl ExtraInbound {
     pub(crate) fn uses_global_admission(&self) -> bool {
-        self.auth.is_none() && !self.kind.is_transparent() && !matches!(self.kind, InboundKind::Forward { .. })
+        self.auth.is_none() && !self.kind.is_transparent() && !matches!(self.kind, InboundKind::Forward { .. } | InboundKind::Hysteria2(_) | InboundKind::Tsubasa(_))
     }
 }
 
@@ -72,6 +76,11 @@ struct RawListener {
     client_auth_type: Option<String>,
     #[serde(rename = "client-auth-cert")]
     client_auth_cert: Option<String>,
+    #[serde(rename = "congestion-controller")]
+    congestion_controller: Option<String>,
+    #[serde(rename = "bbr-profile")]
+    bbr_profile: Option<String>,
+    cwnd: Option<u32>,
 }
 
 impl RawListener {
@@ -80,17 +89,31 @@ impl RawListener {
         let key = self.private_key.as_deref().unwrap_or_default();
         let mode = ClientAuthMode::from_config(self.client_auth_type.as_deref().unwrap_or_default());
         let ca = self.client_auth_cert.as_deref().unwrap_or_default();
+        let naive = self.kind == "naive";
+        if (naive || self.kind == "hysteria2") && mode == ClientAuthMode::None
+            && self.client_auth_type.as_deref().is_some_and(|value| !value.is_empty())
+        {
+            return Err(ConfigError::InvalidValue(format!("{at}: invalid {} client-auth-type", self.kind)));
+        }
+        if !naive && (self.congestion_controller.is_some() || self.bbr_profile.is_some() || self.cwnd.is_some()) {
+            return Err(ConfigError::Unsupported(format!("{at}: unexpected QUIC congestion options for {}", self.kind)));
+        }
         if mode == ClientAuthMode::None && [cert, key, ca].iter().all(|value| value.is_empty()) {
             return Ok(None);
         }
-        if !matches!(self.kind.as_str(), "mixed" | "http" | "socks") {
-            return Err(ConfigError::Unsupported(format!("{at}: TLS options require a mixed, HTTP or SOCKS listener")));
+        if !matches!(self.kind.as_str(), "mixed" | "http" | "socks" | "naive" | "hysteria2") {
+            return Err(ConfigError::Unsupported(format!("{at}: TLS options require a mixed, HTTP, SOCKS, naive or hysteria2 listener")));
         }
         if cert.is_empty() || key.is_empty() {
             return Err(ConfigError::InvalidValue(format!("{at}: TLS requires both certificate and private-key")));
         }
         InboundTls::new(base, cert, key, mode, ca)
-            .map(|tls| Some(Arc::new(tls)))
+            .map(|mut tls| {
+                if naive {
+                    Arc::make_mut(&mut tls.config).alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+                }
+                Some(Arc::new(tls))
+            })
             .map_err(|error| ConfigError::InvalidValue(format!("{at}: {error}")))
     }
 }
@@ -164,7 +187,10 @@ pub(super) fn parse(
             let at = format!("{key}[{index}]");
             let invalid = |reason: String| ConfigError::InvalidValue(format!("{at}: {reason}"));
             let (entry, ports) = if key == "listeners" {
-                let raw: RawListener = serde_yaml::from_value(value.clone())
+                let mut value = value.clone();
+                let hysteria2 = super::hysteria2::extract(&mut value, &at)?;
+                let tsubasa = super::tsubasa::extract(&mut value, &at)?;
+                let raw: RawListener = serde_yaml::from_value(value)
                     .map_err(|error| invalid(error.to_string()))?;
                 let tls = raw.tls(base, &at)?;
                 let ports = listener_ports(raw.port, &at)?;
@@ -190,14 +216,21 @@ pub(super) fn parse(
                         &invalid,
                     )?
                 } else {
-                    if raw.network.is_some() || raw.target.is_some() {
+                    if (raw.network.is_some() && raw.kind != "naive") || raw.target.is_some() {
                         return Err(invalid(
-                            "target and network require a tunnel listener".into(),
+                            "target requires a tunnel listener, network requires a tunnel or naive listener".into(),
                         ));
                     }
                     let kind = match raw.kind.as_str() {
                         "mixed" => InboundKind::Mixed,
                         "http" => InboundKind::Http,
+                        "naive" => naive_kind(
+                            raw.congestion_controller.as_deref().unwrap_or_default(),
+                            raw.cwnd.unwrap_or_default(),
+                            raw.bbr_profile.as_deref().unwrap_or_default(),
+                        ).map_err(|error| invalid(format!("naive: {error}")))?,
+                        "hysteria2" => InboundKind::Hysteria2(hysteria2.ok_or_else(|| invalid("missing hysteria2 options".into()))?),
+                        "tsubasa" => InboundKind::Tsubasa(tsubasa.ok_or_else(|| invalid("missing Tsubasa options".into()))?),
                         "socks" => InboundKind::Socks,
                         "redir" if cfg!(target_os = "linux") => InboundKind::Redir,
                         "tproxy" if cfg!(target_os = "linux") => InboundKind::Tproxy,
@@ -212,7 +245,28 @@ pub(super) fn parse(
                             "transparent listeners cannot accept proxy credentials".into(),
                         ));
                     }
-                    let udp = kind != InboundKind::Redir && raw.udp.unwrap_or(tls.is_none());
+                    let (tcp, udp) = if matches!(kind, InboundKind::Hysteria2(_)) {
+                        if raw.udp.is_some() {
+                            return Err(invalid("hysteria2 always uses QUIC, remove the udp option".into()));
+                        }
+                        if tls.is_none() {
+                            return Err(invalid("hysteria2 requires certificate and private-key".into()));
+                        }
+                        (false, true)
+                    } else if matches!(kind, InboundKind::Tsubasa(_)) {
+                        if raw.udp.is_some() {
+                            return Err(invalid("tsubasa uses a UDP listener".into()));
+                        }
+                        (false, true)
+                    } else if matches!(kind, InboundKind::Naive { .. }) {
+                        if raw.udp.is_some() {
+                            return Err(invalid("naive: use network to select TCP or QUIC".into()));
+                        }
+                        naive_transports(raw.users.as_deref(), raw.network.as_deref(), tls.is_some())
+                            .map_err(|error| invalid(format!("naive: {error}")))?
+                    } else {
+                        (true, kind != InboundKind::Redir && raw.udp.unwrap_or(tls.is_none()))
+                    };
                     ExtraInbound {
                         addr,
                         listen_host: None,
@@ -229,7 +283,7 @@ pub(super) fn parse(
                         })),
                         tls,
                         proxy: parse_proxy(raw.proxy, context)?,
-                        tcp: true,
+                        tcp,
                         udp,
                     }
                 };
@@ -279,6 +333,67 @@ pub(super) fn parse(
         }
     }
     Ok(entries)
+}
+
+fn naive_kind(
+    controller: &str,
+    cwnd: u32,
+    profile: &str,
+) -> Result<InboundKind, &'static str> {
+    let congestion = match controller {
+        "" => CongestionController::Default,
+        "cubic" => CongestionController::Cubic,
+        "new_reno" => CongestionController::NewReno,
+        "bbr" | "bbr_meta_v1" | "bbr_meta_v2" => CongestionController::Bbr,
+        _ => return Err("invalid congestion-controller"),
+    };
+    // As with the QUIC outbounds, Quinn approximates the profile with
+    // its initial window. The legacy sender uses cwnd alone.
+    let profile = match profile {
+        "" => None,
+        name => Some(BbrProfile::parse(name).ok_or("invalid bbr-profile")?),
+    };
+    let initial_window = u64::from(if cwnd == 0 { 32 } else { cwnd }) * 1200;
+    let initial_window = if controller == "bbr_meta_v1" {
+        initial_window
+    } else {
+        profile.map_or(initial_window, BbrProfile::initial_window)
+    };
+    Ok(InboundKind::Naive { congestion, initial_window })
+}
+
+// The outer network selects HTTP transports. UoT can run over either.
+fn naive_transports(
+    users: Option<&[User]>,
+    network: Option<&[String]>,
+    tls: bool,
+) -> Result<(bool, bool), &'static str> {
+    let users = users.unwrap_or_default();
+    if users.is_empty() {
+        return Err("at least one user is required");
+    }
+    let mut names = BTreeSet::new();
+    for user in users {
+        if user.username.is_empty() || user.username.contains(':') {
+            return Err("username must be nonempty and cannot contain a colon");
+        }
+        if !names.insert(&user.username) {
+            return Err("duplicate username");
+        }
+    }
+    let network = network.unwrap_or_default();
+    let (mut tcp, mut udp) = (network.is_empty(), false);
+    for name in network {
+        match name.to_ascii_lowercase().as_str() {
+            "tcp" => tcp = true,
+            "udp" => udp = true,
+            _ => return Err("network must contain only tcp or udp"),
+        }
+    }
+    if udp && !tls {
+        return Err("QUIC requires a certificate and private-key");
+    }
+    Ok((tcp, udp))
 }
 
 fn parse_proxy(

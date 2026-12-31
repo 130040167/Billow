@@ -1474,6 +1474,28 @@ mod hit_stat_tests {
     }
 
     #[test]
+    fn domain_positions_survive_growth_duplicates_and_pass_rules() {
+        use std::fmt::Write;
+        let mut yaml = String::from("rules:\n");
+        for n in 0..2048 {
+            writeln!(yaml, "  - DOMAIN,d{n}.test,PASS").unwrap();
+            writeln!(yaml, "  - DOMAIN-SUFFIX,d{n}.test,PASS").unwrap();
+            writeln!(yaml, "  - DOMAIN,d{n}.test,REJECT").unwrap();
+            writeln!(yaml, "  - DOMAIN-SUFFIX,d{n}.test,DIRECT").unwrap();
+        }
+        let rules = compile_sample(&yaml);
+        assert!(rules.index.is_some());
+        for n in 0..2048 {
+            for (prefix, expected) in [("", 2), ("x.", 3)] {
+                let target = Target::new(&format!("{prefix}d{n}.test"), None);
+                let step = rules.evaluate_with_process(&target, MatchInput::default(), 0, false, None);
+                let RuleStep::Matched(found) = step else { panic!("missing match for {target:?}") };
+                assert_eq!(found.index, 4 * n + expected);
+            }
+        }
+    }
+
+    #[test]
     fn indexed_process_and_domain_rules_agree_with_a_linear_scan_at_every_start() {
         use std::fmt::Write;
         let mut yaml = String::from("rules:\n  - DOMAIN-SUFFIX,early.test,DIRECT\n");
