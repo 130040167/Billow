@@ -3762,42 +3762,43 @@ describe('App', () => {
     localStorage.clear()
   })
 
-  it('shows cross-page live exit, mode/takeover, and speeds in the desktop sidebar status card (R2)', async () => {
+  it('shows the state and live speeds in the desktop sidebar, with profile and takeover in its tooltip (R1)', async () => {
     localStorage.clear()
     const { wrapper } = await mountApp({}, 1200)
     const store = storeOf(wrapper)
 
-    // Home has its own connect button and status, so the card shows on every other page.
+    // Home has its own connect button and status, so the status shows on every other page.
     expect(wrapper.find('[data-testid="side-status"]').exists()).toBe(false)
     store.go('profiles')
     await flushPromises()
 
-    // Disconnected: compact status without live rate strip
+    // Disconnected: no speeds
     expect(wrapper.find('[data-testid="side-status"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="side-status-meta"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="side-status-rates"]').exists()).toBe(false)
 
-    // Connected: the card shows mode/takeover + live speeds (without repeating the node name)
+    // Connected: state and live speeds; mode and takeover move to the tooltip
     await wrapper.get('[data-testid="side-power"]').trigger('click')
     await settle(1500)
-    const routeBtn = wrapper.get('[data-testid="side-status-route"]')
-    expect(routeBtn.find('.side-status-exit').exists()).toBe(false)
-    expect(routeBtn.text()).toContain('规则')
+    expect(wrapper.get('[data-testid="side-status"]').text()).not.toContain('规则')
+    expect(wrapper.get('[data-testid="side-status"]').attributes('title')).toContain('规则')
     const ratesBtn = wrapper.get('[data-testid="side-status-rates"]')
     expect(ratesBtn.text()).toMatch(/\/s/)
 
-    // Clicking rates jumps to Connections; clicking route jumps to Proxies
+    // Clicking the speeds jumps to Connections; clicking the state returns Home
     await ratesBtn.trigger('click')
     await flushPromises()
     expect(storeOf(wrapper).isAt('connections')).toBe(true)
 
-    await wrapper.get('[data-testid="side-status-route"]').trigger('click')
+    await wrapper.get('[data-testid="side-status-body"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('.main').attributes('data-page')).toBe('proxies')
+    expect(wrapper.find('.main').attributes('data-page')).toBe('home')
+    store.go('proxies')
+    await flushPromises()
 
-    // Collapsing the rail hides detail rows while carrying full digest in tooltip and aria-label
+    // Collapsing the rail hides the speeds while carrying full digest in tooltip and aria-label
     await wrapper.get('[data-testid="sidebar-toggle"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="side-status-meta"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="side-status-rates"]').exists()).toBe(false)
     const collapsedTitle = wrapper.get('[data-testid="side-status"]').attributes('title') ?? ''
     expect(collapsedTitle).toContain('已连接')
     expect(collapsedTitle).toContain('规则')

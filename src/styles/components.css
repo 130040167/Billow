@@ -179,7 +179,6 @@
   border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--card-bg);
-  box-shadow: var(--card-highlight);
 }
 .grouped-list-foot {
   padding: 0 12px;
@@ -356,7 +355,6 @@ button.list-row-hit::after {
   border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-card);
   background: var(--card-bg);
-  box-shadow: var(--card-highlight);
 }
 /* Focus lands here when it opens, like in a dialog; the ring belongs to its controls. */
 .detail-panel:focus {

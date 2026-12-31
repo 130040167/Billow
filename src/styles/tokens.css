@@ -19,10 +19,12 @@
   --border: rgba(60, 60, 67, 0.10);
   --border-input: rgba(60, 60, 67, 0.16);
   --border-strong: #636366;
+  /* Hairline of small floating pieces (popovers, scroll arrows). */
   --card-border: rgba(60, 60, 67, 0.055);
-  --card-border-subtle: rgba(60, 60, 67, 0.04);
-  --card-highlight: 0 1px 2px rgba(0, 0, 0, 0.025), 0 3px 12px -6px rgba(0, 0, 0, 0.05);
-  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.03), 0 6px 20px -10px rgba(0, 0, 0, 0.06);
+  /* Page cards stand out by fill alone, in every theme; the high-contrast block below draws their edge. */
+  --card-border-subtle: transparent;
+  --card-highlight: none;
+  --card-shadow: none;
   /* Sticky headers share the card fill, so the table keeps one clear edge; rows use horizontal hairlines only (R1). */
   --table-head: var(--surface);
   --table-row: var(--separator);
@@ -254,9 +256,6 @@
     --border-input: rgba(255, 255, 255, 0.16);
     --border-strong: #8e8e93;
     --card-border: rgba(255, 255, 255, 0.065);
-    --card-border-subtle: rgba(255, 255, 255, 0.045);
-    --card-highlight: inset 0 0.5px 0 rgba(255, 255, 255, 0.05);
-    --card-shadow: 0 4px 16px -6px rgba(0, 0, 0, 0.42), inset 0 0.5px 0 rgba(255, 255, 255, 0.055);
 
     --glass-translucent: rgba(11, 11, 13, 0.80);
     --glass-solid: rgba(11, 11, 13, 0.98);
@@ -297,7 +296,7 @@
     --fair-ink: #ffbc4d;
     --poor: #ff453a;
     --poor-soft: rgba(255, 69, 58, 0.16);
-    --poor-ink: #ff867e;
+    --poor-ink: #ff918a;
     --danger-bg: #c92a2a;
     --danger-hover: #dc2626;
     --tint-violet: rgba(94, 92, 230, 0.20);
@@ -346,9 +345,6 @@
   --border-input: rgba(255, 255, 255, 0.16);
   --border-strong: #8e8e93;
   --card-border: rgba(255, 255, 255, 0.065);
-  --card-border-subtle: rgba(255, 255, 255, 0.045);
-  --card-highlight: inset 0 0.5px 0 rgba(255, 255, 255, 0.05);
-  --card-shadow: 0 4px 16px -6px rgba(0, 0, 0, 0.42), inset 0 0.5px 0 rgba(255, 255, 255, 0.055);
 
   --glass-translucent: rgba(11, 11, 13, 0.80);
   --glass-solid: rgba(11, 11, 13, 0.98);
@@ -389,7 +385,7 @@
   --fair-ink: #ffbc4d;
   --poor: #ff453a;
   --poor-soft: rgba(255, 69, 58, 0.16);
-  --poor-ink: #ff867e;
+  --poor-ink: #ff918a;
   --danger-bg: #c92a2a;
   --danger-hover: #dc2626;
   --tint-violet: rgba(94, 92, 230, 0.20);
@@ -420,6 +416,15 @@
   --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.46);
   --shadow-md: 0 12px 30px -8px rgba(0, 0, 0, 0.66);
   --shadow-lg: 0 26px 64px -14px rgba(0, 0, 0, 0.80);
+}
+
+/* ── High contrast: fills alone no longer separate a card from the canvas ── */
+@media (prefers-contrast: more), (forced-colors: active) {
+  /* Repeated to win over the dark theme blocks. */
+  :root:root:root {
+    --card-border: var(--border-strong);
+    --card-border-subtle: var(--border-strong);
+  }
 }
 
 /* ── Graceful Solid Surface Fallback When backdrop-filter Is Unsupported ── */

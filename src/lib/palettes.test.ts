@@ -491,8 +491,11 @@ describe('palette metadata single source of truth', () => {
         for (const ink of ['--text', '--accent-ink']) {
           expect(contrastRatio(tokens[ink]!, segment), `${id}.${mode} ${ink} on the active segment`).toBeGreaterThanOrEqual(4.5)
         }
-        for (const ink of ['--good-ink', '--fair-ink', '--poor-ink']) {
-          for (const [name, background] of solid) {
+        // Latency and states are plain text, so they sit right on the row: also hovered, selected or in a filled field.
+        const rows = ['--bg', '--surface', '--surface-2'].flatMap((name) =>
+          ['--accent-soft', '--control-track', '--hover'].map((fill) => [`${fill} on ${name}`, over(tokens[fill]!, tokens[name]!)] as const))
+        for (const ink of ['--good-ink', '--fair-ink', '--poor-ink', '--text-3']) {
+          for (const [name, background] of [...solid, ...rows]) {
             expect(contrastRatio(tokens[ink]!, background), `${id}.${mode} ${ink} on ${name}`).toBeGreaterThanOrEqual(4.5)
           }
         }

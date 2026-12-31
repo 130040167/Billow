@@ -902,8 +902,12 @@ describe('Core workflow polish (R5–R6)', () => {
       expect(skeleton.attributes('aria-busy')).toBe('true')
       expect(skeleton.text()).toContain('正在加载应用状态')
       expect(wrapper.find('.loading .spinner').exists()).toBe(false)
-      expect(skeleton.find('.app-skeleton-hero').exists()).toBe(true)
-      expect(skeleton.findAll('.app-skeleton-bento .sk-card')).toHaveLength(2)
+      // The three blocks of Home: connection, one row of usage, a list of proxy groups.
+      expect(skeleton.findAll('.sk-card').map((block) => block.classes().find((name) => name.startsWith('app-skeleton-')))).toEqual([
+        'app-skeleton-connect', 'app-skeleton-usage', 'app-skeleton-list',
+      ])
+      expect(skeleton.findAll('.app-skeleton-usage > *')).toHaveLength(3)
+      expect(skeleton.findAll('.app-skeleton-list .app-skeleton-row')).toHaveLength(5)
 
       // English localization on loading skeleton
       locale.value = 'en'
@@ -954,23 +958,28 @@ describe('Core workflow polish (R5–R6)', () => {
       expect(wrapper.find('.sidebar').classes()).not.toContain('collapsed')
       expect(wrapper.find('[data-testid="sidebar-theme-toggle"]').exists()).toBe(false)
 
-      // The status card shows state and profile when disconnected, and adds exit, mode/takeover, and live rates once connected (R2).
-      // Home shows all of this itself, so the card belongs to the other pages.
+      // The sidebar shows state and live rates only; profile and takeover are in the tooltip and accessible name (R1).
+      // Home shows all of this itself, so the status belongs to the other pages.
       const status = () => wrapper.get('[data-testid="side-status"]')
+      const name = () => wrapper.get('[data-testid="side-status-body"]').attributes('aria-label')
       const profile = store.current.value!.name
       await openPage(wrapper, 'proxies')
-      expect(status().text()).toBe(`未连接${profile}`)
+      expect(status().text()).toBe('未连接')
+      expect(status().attributes('title')).toBe(`未连接 · ${profile}`)
+      expect(name()).toBe(`未连接 · ${profile} · 返回首页`)
       await openPage(wrapper, 'home')
       await connect(wrapper)
       await openPage(wrapper, 'proxies')
       expect(status().text()).toContain('已连接')
-      expect(status().text()).toContain(profile)
-      expect(wrapper.get('[data-testid="side-status-route"]').text()).toContain('规则')
+      expect(status().text()).not.toContain(profile)
+      expect(status().text()).not.toContain('规则')
       expect(wrapper.get('[data-testid="side-status-rates"]').text()).toMatch(/\/s/)
-      expect(status().attributes('title')).toBeUndefined()
+      expect(status().attributes('title')).toMatch(new RegExp(`^已连接 · ${profile} · 规则 · `))
+      expect(name()).toBe(`${status().attributes('title')} · 返回首页`)
       void store.setMode('global')
       await settle(400)
-      expect(wrapper.get('[data-testid="side-status-route"]').text()).toContain('全局')
+      expect(status().attributes('title')).toContain('全局')
+      expect(name()).toContain('全局')
 
       // Collapsed, the tooltip and accessible label carry the full live digest.
       await wrapper.find('[data-testid="sidebar-toggle"]').trigger('click')

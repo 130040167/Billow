@@ -1951,8 +1951,9 @@ describe('UI/UX polish', () => {
       expect(wrapper.find('[data-testid="side-power"]').exists()).toBe(false)
 
       const css = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
-      expect(css).toMatch(/\.side-status\.on \.side-status-head::before\s*\{[^}]*background:\s*var\(--good\)/)
-      expect(css).toMatch(/\.side-status\.on \.side-power\s*\{[^}]*color:\s*var\(--accent-ink\)/)
+      expect(css).toMatch(/\.side-status\.on\s*\{[^}]*--status-dot:\s*var\(--good\)/)
+      expect(css).toMatch(/\.side-status-head::before\s*\{[^}]*background:\s*var\(--status-dot\)/)
+      expect(css).toMatch(/\.side-status\.on \.side-power\s*\{[^}]*color:\s*var\(--text\)/)
     })
 
     it('skips the 已连接 toast when the status is already visible on desktop', async () => {
@@ -1998,11 +1999,10 @@ describe('UI/UX polish', () => {
     it('distinguishes sidebar selection from connection status and avoids stacked warning dots on RulesView', async () => {
       const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
       expect(baseCss).toMatch(/\.nav-item\.active\s*\{[^}]*background:\s*var\(--accent-soft\);[^}]*color:\s*var\(--accent-ink\);/)
-      // The status card uses a subtle 1px border without outer shadows so active nav selection stays distinct (R1, R2).
+      // The status is plain text on the rail, so the active nav item is the only filled row (R1).
       const sideStatus = /\n\.side-status\s*\{([^}]*)\}/.exec(baseCss)?.[1]
       expect(sideStatus).toBeTruthy()
-      expect(sideStatus).toContain('border: 1px solid var(--card-border-subtle)')
-      expect(sideStatus).toContain('box-shadow: var(--card-highlight)')
+      expect(sideStatus).not.toMatch(/background|border|box-shadow/)
       expect(baseCss).toMatch(/\.icon-btn\s*>\s*\.menu-trigger-badge\.warn\s*\{[^}]*color:\s*var\(--fair-ink\);/)
       expect(baseCss).not.toMatch(/\.icon-btn\s*>\s*\.menu-trigger-badge\.warn\s*\{[^}]*background:\s*var\(--fair\);/)
 

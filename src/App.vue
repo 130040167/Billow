@@ -24,7 +24,7 @@ import type { WebServerStatus } from './lib/types'
 import { WEB_SESSION } from './lib/webSession'
 import { getPlatformSurfaceBg, paletteFaviconDataUrl } from './lib/palettes'
 import { formatSpeed } from './lib/format'
-import { resolvePrimaryRoute, resolveTakeoverBadge } from './lib/homeTelemetry'
+import { resolveTakeoverBadge } from './lib/homeTelemetry'
 import { inReturnTarget, isPage, PAGES, placeKey, resolveTarget, samePlace, SHORTCUT_PAGES, type NavTarget, type PageId, type Place } from './lib/navigation'
 import { createStore, setNativeSystemDark, STORE, type SettingsTab, type Toast } from './lib/store'
 import { closeTopLayer as dismissTopLayer, layerDepth, onLayerChange } from './lib/ui/focus'
@@ -196,33 +196,21 @@ const sideStatusWord = computed(() => {
 const activeProfileName = computed(
   () => store.current.value?.name ?? (snap.value.custom_profile_active ? t('customNodes.standaloneActive') : null),
 )
-const sideRoute = computed(() =>
-  resolvePrimaryRoute(store.nodeCatalog.value, snap.value.mode, store.homePinnedGroups.value, store.nodeIndex.value),
-)
-const sideShowLiveMeta = computed(
-  () => !sidebarCollapsed.value && (snap.value.connected || snap.value.kernel_running),
-)
+const sideShowRates = computed(() => !sidebarCollapsed.value && snap.value.connected)
 const sideDownText = computed(() => formatSpeed(snap.value.download))
 const sideUpText = computed(() => formatSpeed(snap.value.upload))
-/** The collapsed rail hides the card details, so its tooltip carries the full status digest. */
-const sideStatusTitle = computed(() => {
-  if (!sidebarCollapsed.value) return undefined
-  const parts = [sideStatusWord.value, activeProfileName.value]
-  if (snap.value.connected || snap.value.kernel_running) {
-    parts.push(sideTakeover.value.modeAndTakeover)
-  }
-  if (snap.value.connected) {
-    parts.push(`↓ ${sideDownText.value} ↑ ${sideUpText.value}`)
-  }
-  return parts.filter(Boolean).join(' · ')
+/** State, profile and takeover: the sidebar shows the state only, the rest is in its tooltip and accessible name. */
+const sideStatusDigest = computed(() => {
+  const parts = [sideStatusWord.value, activeProfileName.value ?? tr('还没有配置')]
+  if (snap.value.connected || snap.value.kernel_running) parts.push(sideTakeover.value.modeAndTakeover)
+  return parts.join(' · ')
 })
-function onSideRouteClick() {
-  if (sideRoute.value.direct || !sideRoute.value.group) {
-    store.go('home')
-    return
-  }
-  store.go('proxies', sideRoute.value.group.name)
-}
+/** The collapsed rail hides the speeds too, so its tooltip adds them. */
+const sideStatusTitle = computed(() =>
+  sidebarCollapsed.value && snap.value.connected
+    ? `${sideStatusDigest.value} · ↓ ${sideDownText.value} ↑ ${sideUpText.value}`
+    : sideStatusDigest.value,
+)
 
 const views = {
   home: HomeView,
@@ -1267,7 +1255,8 @@ defineExpose({ store })
               class="side-status-body"
               role="button"
               tabindex="0"
-              :aria-label="tr('返回首页')"
+              :aria-label="`${sideStatusDigest} · ${tr('返回首页')}`"
+              data-testid="side-status-body"
               @click="store.go('home')"
               @keydown.enter.prevent="store.go('home')"
               @keydown.space.prevent="store.go('home')"
@@ -1275,19 +1264,13 @@ defineExpose({ store })
               <div class="side-status-head">
                 <span>{{ sideStatusWord }}</span>
               </div>
-              <div
-                class="side-profile-name ellipsis"
-                :class="{ 'sr-only': sideShowLiveMeta }"
-                :title="activeProfileName ?? undefined"
-                data-testid="side-profile"
-              >{{ activeProfileName ?? tr('还没有配置') }}</div>
             </div>
             <button
               v-if="store.hasProfiles.value"
               type="button"
               class="side-power"
               :disabled="store.connecting.value"
-              :aria-label="sidebarCollapsed && sideStatusTitle ? `${sideStatusTitle} · ${snap.connected ? tr('断开') : t('action.connect')}` : (snap.connected ? tr('断开') : t('action.connect'))"
+              :aria-label="sidebarCollapsed ? `${sideStatusTitle} · ${snap.connected ? tr('断开') : t('action.connect')}` : (snap.connected ? tr('断开') : t('action.connect'))"
               :title="sidebarCollapsed ? sideStatusTitle : (snap.connected ? tr('断开') : t('action.connect'))"
               data-testid="side-power"
               @click="store.toggleConnection()"
@@ -1297,36 +1280,23 @@ defineExpose({ store })
             </button>
             <Icon v-else-if="sidebarCollapsed" navigation name="power" :size="16" class="muted" aria-hidden="true" />
           </div>
-          <div v-if="sideShowLiveMeta" class="side-status-meta" data-testid="side-status-meta">
-            <button
-              type="button"
-              class="side-status-link side-status-route"
-              :title="sideTakeover.modeAndTakeover"
-              :aria-label="tr('点击查看代理与节点')"
-              data-testid="side-status-route"
-              @click="onSideRouteClick"
-            >
-              <span class="side-status-mode ellipsis" :class="{ warn: sideBareKernel }">{{ sideTakeover.modeAndTakeover }}</span>
-            </button>
-            <button
-              v-if="snap.connected"
-              type="button"
-              class="side-status-link side-status-rates"
-              :title="tr('点击查看实时连接')"
-              :aria-label="tr('查看实时速率与连接')"
-              data-testid="side-status-rates"
-              @click="store.go('connections')"
-            >
-              <span class="side-status-rate down">
-                <Icon name="down" :size="11" :stroke="2.4" />
-                <span class="ellipsis">{{ sideDownText }}</span>
-              </span>
-              <span class="side-status-rate up">
-                <Icon name="up" :size="11" :stroke="2.4" />
-                <span class="ellipsis">{{ sideUpText }}</span>
-              </span>
-            </button>
-          </div>
+          <button
+            v-if="sideShowRates"
+            type="button"
+            class="side-status-link side-status-rates"
+            :aria-label="tr('查看实时速率与连接')"
+            data-testid="side-status-rates"
+            @click="store.go('connections')"
+          >
+            <span class="side-status-rate down">
+              <Icon name="down" :size="11" :stroke="2.4" />
+              <span class="ellipsis">{{ sideDownText }}</span>
+            </span>
+            <span class="side-status-rate up">
+              <Icon name="up" :size="11" :stroke="2.4" />
+              <span class="ellipsis">{{ sideUpText }}</span>
+            </span>
+          </button>
         </div>
       </div>
     </aside>
@@ -1372,33 +1342,33 @@ defineExpose({ store })
         data-testid="app-loading-skeleton"
       >
         <span class="sr-only">{{ tr('正在加载应用状态') }}</span>
-        <div class="app-skeleton-hero card" aria-hidden="true">
-          <div class="app-skeleton-hero-top">
-            <span class="sk-bar sk-pill" />
-            <span class="sk-bar sk-pill sm" />
-          </div>
-          <div class="app-skeleton-hero-main">
-            <div class="sk-lines">
-              <span class="sk-bar sk-lg sk-w-40" />
-              <span class="sk-bar sk-w-60" />
-            </div>
+        <div class="sk-card app-skeleton-connect" aria-hidden="true">
+          <div class="app-skeleton-row">
+            <span class="sk-bar sk-lg sk-w-25" />
             <span class="sk-bar sk-power" />
           </div>
-          <div class="app-skeleton-hero-foot">
-            <span class="sk-bar sk-w-25" />
-            <span class="sk-bar sk-w-30" />
+          <div class="app-skeleton-row">
+            <div class="sk-lines">
+              <span class="sk-bar sk-w-30" />
+              <span class="sk-bar sk-w-20" />
+            </div>
+          </div>
+          <div class="app-skeleton-row">
+            <span class="sk-bar sk-mode" />
+            <span class="sk-bar sk-switches" />
           </div>
         </div>
-        <div class="app-skeleton-bento" aria-hidden="true">
-          <div class="sk-card">
-            <span class="sk-bar sk-w-35" />
-            <span class="sk-bar sk-w-80" />
-            <span class="sk-bar sk-w-55" />
-          </div>
-          <div class="sk-card">
-            <span class="sk-bar sk-w-40" />
-            <span class="sk-bar sk-w-60" />
+        <div class="sk-card app-skeleton-usage" aria-hidden="true">
+          <div v-for="item in 3" :key="item" class="sk-lines">
             <span class="sk-bar sk-w-45" />
+            <span class="sk-bar sk-lg sk-w-80" />
+            <span class="sk-bar sk-w-60" />
+          </div>
+        </div>
+        <div class="sk-card app-skeleton-list" aria-hidden="true">
+          <div v-for="item in compact ? 3 : 5" :key="item" class="app-skeleton-row">
+            <span class="sk-bar sk-w-25" />
+            <span class="sk-bar sk-w-20" />
           </div>
         </div>
       </div>

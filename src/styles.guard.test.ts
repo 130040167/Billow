@@ -545,7 +545,7 @@ describe('restrained surfaces (R7, R9)', () => {
     }
   })
 
-  it('leaves auxiliary counts and progress words unboxed while letting latency and protocol pills carry subtle tints', () => {
+  it('leaves auxiliary counts and progress words unboxed and draws latency and state tags as colored text', () => {
     const rules = [css, ...vueFiles(__dirname).flatMap((file) =>
       [...read(file).matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((match) => match[1]!))]
       .flatMap((sheet) => [...sheet.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{};]+)\{([^{}]*)\}/g)])
@@ -565,6 +565,17 @@ describe('restrained surfaces (R7, R9)', () => {
         }
       }
     }
+  })
+
+  it('fills neither latency nor state tags, while chips that act keep their fill (R1)', () => {
+    const base = read(join(__dirname, 'styles', 'base.css')).replace(/\/\*[\s\S]*?\*\//g, '')
+    const rules = [...base.matchAll(/([^{};]+)\{([^{}]*)\}/g)].map(([, head, body]) => [head!.trim(), body!] as const)
+    const stateRules = rules.filter(([head]) => head.split(',').some((part) => /^\.(tag|delay|home-group-delay|menu-badge)(\.(sm|accent|ok|warn|danger|good|fair|poor|fail))*$/.test(part.trim())))
+    expect(stateRules.length).toBeGreaterThanOrEqual(10)
+    for (const [head, body] of stateRules) {
+      for (const [, value] of body.matchAll(/(?:^|[;\s])(?:background(?:-color)?|border|box-shadow):\s*([^;]+)/g)) expect(value, head).toBe('transparent')
+    }
+    expect(rules.find(([head]) => /^\.chip,\s*\.chip-btn$/.test(head))?.[1]).toContain('background: var(--surface-2)')
   })
 
   it('badges only what needs attention', () => {
@@ -629,27 +640,39 @@ describe('restrained surfaces (R7, R9)', () => {
     expect(components).toMatch(/:is\(\.grouped-list-body, \.sgroup-card\) > \.list-row:not\(:first-child\)::before \{[^}]*height: 1px;\s*background: var\(--separator\);/)
   })
 
-  it('uses tokenized card borders, subtle elevation, and restrained status gradients while overlays keep shadow-lg', () => {
-    const tokens = read(join(__dirname, 'styles', 'tokens.css'))
-    const base = read(join(__dirname, 'styles', 'base.css'))
-    const components = read(join(__dirname, 'styles', 'components.css'))
+  it('draws page cards as plain fills that regain an edge in high-contrast modes, while overlays keep their shadow', () => {
+    const tokens = read(join(__dirname, 'styles', 'tokens.css')).replace(/\/\*[\s\S]*?\*\//g, '')
+    // Declared once, so no theme brings an edge or a shadow back; only high contrast redefines the edge.
+    const declared = (token: string) => [...tokens.matchAll(new RegExp(`${token}:\\s*([^;]+);`, 'g'))].map((match) => match[1])
+    expect(declared('--card-border-subtle')).toEqual(['transparent', 'var(--border-strong)'])
+    expect(declared('--card-highlight')).toEqual(['none'])
+    expect(declared('--card-shadow')).toEqual(['none'])
+    expect(tokens).toMatch(/@media \(prefers-contrast: more\), \(forced-colors: active\) \{\s*:root:root:root \{\s*--card-border: var\(--border-strong\);\s*--card-border-subtle: var\(--border-strong\);/)
 
-    expect(tokens).toContain('--card-border-subtle:')
-    expect(tokens).toContain('--card-highlight:')
-    expect(tokens).toContain('--card-shadow:')
-    expect(base).toMatch(/\.card\s*\{[^}]*border:\s*1px solid var\(--card-border-subtle\);[^}]*box-shadow:\s*var\(--card-highlight\);/)
-    expect(base).toMatch(/\.sgroup-card\s*\{[^}]*border:\s*1px solid var\(--card-border-subtle\);/)
-    expect(components).toMatch(/\.grouped-list-body\s*\{[^}]*border:\s*1px solid var\(--card-border-subtle\);/)
+    for (const selector of ['.card', '.sgroup-card', '.grouped-list-body', '.detail-panel', '.tool-shortcut']) {
+      const bodies = bodiesOf(selector).filter((body) => /background:\s*var\(--(card-bg|surface)\)/.test(body))
+      expect(bodies.length, selector).toBeGreaterThan(0)
+      for (const body of bodies) {
+        // The transparent border is what turns visible in high contrast, so it has to stay.
+        expect(body, selector).toMatch(/border:\s*1px solid var\(--card-border-subtle\);/)
+        for (const [, value] of body.matchAll(/box-shadow:\s*([^;]+)/g)) expect(value, selector).toBe('var(--card-highlight)')
+      }
+    }
   })
 
-  it('keeps the sidebar status crisp and edges on overlays, fields and focus', () => {
+  it('keeps the sidebar status plain and edges on overlays, fields and focus', () => {
     const base = read(join(__dirname, 'styles', 'base.css'))
     const rule = (selector: string) => {
       const start = base.indexOf(`\n${selector} {`)
       expect(start, selector).toBeGreaterThan(-1)
       return base.slice(start, base.indexOf('}', start))
     }
-    expect(rule('.side-status')).toContain('border: 1px solid var(--card-border-subtle);')
+    expect(rule('.side-status')).not.toMatch(/background|border|box-shadow/)
+    // Disconnect is neutral, hovered too.
+    for (const selector of ['.side-status.on .side-power', '.side-status.on .side-power:hover:not(:disabled)']) {
+      expect(rule(selector), selector).toContain('color: var(--text);')
+      expect(rule(selector), selector).not.toMatch(/--(poor|danger|accent)/)
+    }
     for (const overlay of ['.menu', '.modal', '.select-popover']) {
       expect(rule(overlay), overlay).toContain('box-shadow: var(--shadow-lg)')
     }

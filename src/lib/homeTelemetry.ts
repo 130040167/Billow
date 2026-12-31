@@ -1,8 +1,6 @@
-import { canPickNode, createNodeIndex } from './format'
+import { canPickNode } from './format'
 import { tr } from './i18n'
 import type { Mode, NodeGroup } from './types'
-
-export type NodeIndex = ReturnType<typeof createNodeIndex>
 
 /** Ordered pickable groups with user-pinned groups first and GLOBAL promoted in global mode. */
 export function orderPickableGroups(
@@ -33,7 +31,7 @@ export function orderPickableGroups(
   return [...pinned, ...rest]
 }
 
-/** Primary group featured on Home and mirrored in the desktop sidebar status card. */
+/** Primary group featured on Home. */
 export function pickPrimaryGroup(
   catalog: readonly NodeGroup[],
   mode: Mode | null | undefined,
@@ -48,33 +46,6 @@ export function pickPrimaryGroup(
     return groups[0]!
   }
   return groups.find((group) => Boolean(group.now)) ?? groups[0]!
-}
-
-export interface PrimaryRouteSummary {
-  group: NodeGroup | null
-  hops: string[]
-  exitLabel: string
-  direct: boolean
-}
-
-/** Resolves the current primary exit node and hop chain for Home and Sidebar. */
-export function resolvePrimaryRoute(
-  catalog: readonly NodeGroup[],
-  mode: Mode | null | undefined,
-  pinnedGroups: readonly string[],
-  nodeIndex: NodeIndex,
-): PrimaryRouteSummary {
-  if (mode === 'direct') {
-    return { group: null, hops: [], exitLabel: tr('直连出站'), direct: true }
-  }
-  const group = pickPrimaryGroup(catalog, mode, pinnedGroups)
-  if (!group) {
-    return { group: null, hops: [], exitLabel: '', direct: false }
-  }
-  const chain = group.now ? nodeIndex.resolve(group.name) : []
-  const hops = chain.length ? chain : group.now ? [group.now] : [group.name]
-  const exitLabel = hops[hops.length - 1] ?? group.now ?? group.name
-  return { group, hops, exitLabel, direct: false }
 }
 
 export function modeShortLabel(mode: Mode | null | undefined): string {
@@ -103,7 +74,7 @@ export interface TakeoverBadge {
   modeAndTakeover: string
 }
 
-/** Compact mode + traffic-takeover summary for the desktop sidebar status card. */
+/** Mode and traffic takeover in short, for the tooltip of the sidebar status. */
 export function resolveTakeoverBadge(input: TakeoverBadgeInput): TakeoverBadge {
   const modeLabel = modeShortLabel(input.mode)
   if (input.serverMode) {

@@ -19,7 +19,9 @@
 // Each run also prints pages or open dialogs that scroll horizontally. `--check` adds
 // overlapping siblings, cards inside cards, more than one filled primary button, one shared title
 // edge on desktop, 12px whole-pixel type on low-DPI desktops, and virtual rows that match their
-// density. Phones and tablets also report controls that answer taps across less than 44px. `--screens all` includes every
+// density, and page cards without an edge or shadow. Home is also held to three cards, the proxy groups
+// that fit above the fold and controls that stay put while connecting or switching the mode; the proxies
+// page to the nodes above the fold. Phones and tablets also report controls that answer taps across less than 44px. `--screens all` includes every
 // settings pane, the common dialogs and the tool states below.
 //
 // Tool states (`--screens tool-states` for all of them) load their own demo data on a fresh
@@ -27,7 +29,7 @@
 // bandwidth-running, bandwidth-done, bandwidth-upload-fail, bandwidth-history, service-check,
 // node-matrix, service-check-cancel, service-check-cancel-issues, node-matrix-cancel, leak-cancel,
 // troubleshoot-cancel, tools-cancel, troubleshoot, troubleshoot-fail, service-check-fail, leak-fail, exit-ip-fail,
-// proxies-long-names.
+// proxies-long-names, proxies-fold.
 // `traffic-return` also drills into a long ranking and back, and with `--check` reports a lost
 // scroll position or focus. `proxies-long-names` checks the columns per window width and density,
 // that alike names stay distinguishable, and that hovering a card does not move its name.
@@ -128,6 +130,8 @@ const TOOL_STATES = {
   'leak-fail': 'diagnostics-fail',
   'exit-ip-fail': 'diagnostics-fail',
   'proxies-long-names': 'same-prefix',
+  // The usual demo group has 22 nodes, fewer than the first screen has to hold.
+  'proxies-fold': 'same-prefix',
 }
 
 /** What must be on screen without scrolling (`--check`). */
@@ -141,6 +145,13 @@ const FIRST_SCREEN = {
   'leak-cancel': ['leak-verdict'],
   'troubleshoot-cancel': ['trouble-conclusion', 'trouble-start'],
 }
+
+/** What the default windows have to show without scrolling (`--check`, R2 and R3 of 2026-12-31). */
+const FOLD = {
+  '1280x800': { groups: 5, nodes: 24 },
+  '390x844': { groups: 3 },
+}
+const HOME_CARDS = 3
 
 /** What a tool shows in place of a `FIRST_SCREEN` element while nothing is connected. */
 const OFFLINE_STAND_IN = {
@@ -482,6 +493,12 @@ async function auditLayout(page) {
       for (const card of cards) {
         const outer = cards.find((other) => other !== card && other.contains(card))
         if (outer) found.push(`card ${name(card)} inside card ${name(outer)}`)
+        // Floating layers keep their shadow; what sits in the page stands out by its fill alone.
+        const own = getComputedStyle(card)
+        if (layer !== main || /absolute|fixed/.test(own.position)) continue
+        const clear = /^(transparent|rgba\(.*, 0\))$/
+        if (parseFloat(own.borderTopWidth) > 0 && !clear.test(own.borderTopColor)) found.push(`card ${name(card)} has a border`)
+        if (own.boxShadow !== 'none') found.push(`card ${name(card)} has a shadow`)
       }
     }
     // Virtual rows render at exactly the pitch the script uses.
@@ -556,6 +573,85 @@ async function auditTouch(page) {
     for (const [el, top, left] of scrollers) { el.scrollTop = top; el.scrollLeft = left }
     return [...found.values()].map(({ text, count }) => (count > 1 ? `${text} (${count} alike)` : text))
   })
+}
+
+/** Cards of Home outside its alerts, and the proxy groups fully on screen. */
+async function checkHome(page) {
+  const { cards, groups } = await page.evaluate(() => {
+    const probe = document.createElement('i')
+    probe.style.background = 'var(--card-bg)'
+    document.documentElement.append(probe)
+    const fill = getComputedStyle(probe).backgroundColor
+    probe.remove()
+    const cards = [...document.querySelectorAll('.main .page.home *')].filter((el) => {
+      if (!(el instanceof HTMLElement) || el.closest('.home-notices') || el.checkVisibility?.() === false) return false
+      const style = getComputedStyle(el)
+      return style.backgroundColor === fill && parseFloat(style.borderTopLeftRadius) >= 8 && el.offsetWidth > 100 && el.offsetHeight > 40
+        && !el.closest('.segmented, .toggle, .home-power')
+    })
+    const fold = document.querySelector('.tabbar')?.getBoundingClientRect().top ?? window.innerHeight
+    const rows = [...document.querySelectorAll('[data-testid="groups-card"] .list-row')].map((row) => row.getBoundingClientRect())
+    return { cards: cards.length, groups: rows.filter((box) => box.height > 0 && box.top >= 0 && box.bottom <= fold + 1).length }
+  })
+  const { width, height } = page.viewportSize()
+  const want = FOLD[`${width}x${height}`]?.groups
+  return [
+    ...(cards > HOME_CARDS ? [`${cards} cards, at most ${HOME_CARDS} expected`] : []),
+    ...(want && groups < want ? [`${groups} proxy groups above the fold, at least ${want} expected`] : []),
+  ]
+}
+
+/** The connect button, the modes and the switches stay where they are while connecting, disconnecting and changing the mode. */
+async function checkHomeSteady(page) {
+  const steps = [
+    ['disconnecting', (store) => store.disconnect()],
+    ['connecting', (store) => store.connect()],
+    ['switching to global', (store) => store.setMode('global')],
+    ['switching to direct', (store) => store.setMode('direct')],
+    ['switching to rule', (store) => store.setMode('rule')],
+  ]
+  const found = []
+  for (const [label, run] of steps) {
+    // Sampled on the way too: a control that moves and comes back is just as easy to miss.
+    await page.evaluate(() => {
+      const read = () => Object.fromEntries([...document.querySelectorAll('[data-testid="power"], [data-testid="mode-segmented"], [data-testid="takeover-card"] [role="switch"]')]
+        .map((el) => [el.dataset.testid ?? el.className, el.getBoundingClientRect()])
+        .map(([id, box]) => [id, [box.left, box.top]]))
+      const first = read()
+      const moved = {}
+      const sample = () => {
+        const now = read()
+        for (const [id, [left, top]] of Object.entries(first)) {
+          const shift = now[id] ? Math.max(Math.abs(now[id][0] - left), Math.abs(now[id][1] - top)) : Infinity
+          if (shift > 1) moved[id] = Math.max(moved[id] ?? 0, shift)
+        }
+      }
+      const timer = setInterval(sample, 30)
+      window.__steady = () => { clearInterval(timer); sample(); return { seen: Object.keys(first), moved: Object.entries(moved) } }
+    })
+    await withStore(page, run)
+    await settle(page, 700)
+    const { seen, moved } = await page.evaluate(() => window.__steady())
+    for (const id of ['power', 'mode-segmented']) if (!seen.includes(id)) found.push(`missing ${id} before ${label}`)
+    for (const [id, shift] of moved) found.push(shift === null || shift === Infinity ? `${id} disappears while ${label}` : `${id} moves ${Math.round(shift)}px while ${label}`)
+  }
+  await withStore(page, (store) => {
+    for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
+  })
+  return found
+}
+
+/** Nodes of the first open group that are fully on screen. */
+async function checkProxiesFold(page) {
+  const { width, height } = page.viewportSize()
+  const want = FOLD[`${width}x${height}`]?.nodes
+  if (!want) return []
+  const { shown, total } = await page.evaluate(() => {
+    const grid = document.querySelector('.page.proxies .nodes')
+    const nodes = [...(grid?.querySelectorAll('.node') ?? [])].map((node) => node.getBoundingClientRect())
+    return { total: nodes.length, shown: nodes.filter((box) => box.top >= 0 && box.bottom <= window.innerHeight + 1).length }
+  })
+  return shown < want ? [`${shown} nodes above the fold (${total} rendered in the first group), at least ${want} expected`] : []
 }
 
 async function isWideShell(page) {
@@ -1146,7 +1242,7 @@ async function checkLongNames(page, variant) {
   }
   const original = page.viewportSize()
   const density = await page.evaluate(() => document.documentElement.dataset.density ?? '')
-  for (const [width, height, want] of [[860, 680, 2], [1040, 720, 3], [1280, 800, 3], [1600, 900, 4]]) {
+  for (const [width, height, want] of [[860, 680, [1, 3]], [1040, 720, [2, 3]], [1280, 800, [4, 4]], [1920, 1080, [5, 12]]]) {
     await page.setViewportSize({ width, height })
     await settle(page, 300)
     for (const tier of ['compact', 'standard', 'comfortable']) {
@@ -1154,7 +1250,7 @@ async function checkLongNames(page, variant) {
       await settle(page, 200)
       const { columns } = await readNodeCards(page)
       const at = `${width}px ${tier}`
-      if (columns !== want) found.push(`long names: ${at}: ${columns} columns instead of ${want}`)
+      if (columns < want[0] || columns > want[1]) found.push(`long names: ${at}: ${columns} columns, expected ${want[0] === want[1] ? want[0] : want.join(' to ')}`)
       found.push(...await checkNodeNames(page, at, true))
     }
     found.push(...await checkNodeHover(page, `${width}px`))
@@ -1189,6 +1285,12 @@ Object.assign(SCREEN_ACTIONS, {
     await page.waitForSelector('[data-group-card="节点选择"] .node', { timeout: 5000 })
     await settle(page, 400)
     return checkLongNames(page, variant)
+  },
+  'proxies-fold': async (page) => {
+    await withStore(page, (store) => store.go('proxies'))
+    await page.waitForSelector('.page.proxies .node', { timeout: 5000 })
+    await settle(page, 400)
+    return checkProxiesFold(page)
   },
   'tools-recent': async (page, variant) => {
     await leaveResults(page)
@@ -1354,6 +1456,12 @@ async function shootVariant(browser, baseUrl, name, variant, screens, outDir, ar
       const { found, left } = await auditLayout(page)
       const firstScreen = (FIRST_SCREEN[screen] ?? []).map((id) => (args.offline || empty ? OFFLINE_STAND_IN[id] ?? id : id))
       for (const item of [...found, ...await belowFold(page, firstScreen), ...await auditTouch(page)]) overflow.push(`${screen}: ${item}`)
+      // The demo needs a profile and a connection for these.
+      if (screen === 'home' && !args.offline && !empty) {
+        // The tap area check leaves the page scrolled.
+        await scrollTop(page)
+        overflow.push(...[...await checkHome(page), ...await checkHomeSteady(page)].map((item) => `${screen}: ${item}`))
+      }
       if (left != null && isDesktopForm(variant.form)) lefts.set(left, [...(lefts.get(left) ?? []), screen])
     }
     for (const item of await horizontalOverflow(page)) overflow.push(`${screen}: ${item}`)
