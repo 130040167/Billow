@@ -2615,8 +2615,19 @@ fn remove_kernel_pid(work_dir: &std::path::Path, pid: u32) {
     }
 }
 
-/// Reap a stray kernel left behind on macOS/Linux by an earlier crashed or force-quit session.
-#[cfg(all(unix, not(target_os = "android")))]
+#[cfg(target_os = "macos")]
+fn reap_stale_unix_kernel(work_dir: &std::path::Path) {
+    let Ok(raw) = fs::read_to_string(work_dir.join("kernel.pid")) else { return };
+    let mut lines = raw.lines();
+    let Some(pid) = lines.next().and_then(|s| s.parse::<i32>().ok()) else { return };
+    let Some(exe) = lines.next().map(std::path::Path::new) else { return };
+    if crate::unix_probe::stop_recorded_kernel(pid, exe, work_dir, None) {
+        remove_kernel_pid(work_dir, pid as u32);
+    }
+}
+
+/// Reap a stray kernel left behind by an earlier crashed or force-quit session.
+#[cfg(all(unix, not(any(target_os = "android", target_os = "macos"))))]
 fn reap_stale_unix_kernel(work_dir: &std::path::Path) {
     let pid_file = work_dir.join("kernel.pid");
     let Ok(raw) = fs::read_to_string(&pid_file) else { return };
@@ -3928,6 +3939,10 @@ impl ProcessRuntime {
         #[cfg(all(unix, not(target_os = "android")))]
         if !self.controller_only {
             reap_stale_unix_kernel(&self.work_dir);
+            #[cfg(target_os = "macos")]
+            if self.engine == Engine::Rust {
+                crate::unix_probe::reap_orphaned_rust_kernel(&path, &self.work_dir, &self.home_dir);
+            }
         }
         let effective_yaml =
             match ensure_free_controller_port(config_yaml, self.external_controller_explicit) {
@@ -4029,6 +4044,13 @@ impl ProcessRuntime {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // GitHub macOS builds run a standalone Rust kernel. The Child owns
+        // the only write end, so a crash or updater relaunch also signals EOF.
+        // Packet Tunnel builds return before spawning a process.
+        #[cfg(target_os = "macos")]
+        if self.engine == Engine::Rust && !self.controller_only {
+            command.stdin(Stdio::piped()).env("BILLOW_HOST_PIPE", "1");
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -17802,6 +17824,69 @@ proxy-groups:
         assert!(!fs::read_dir(&dir.0).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("probe-")));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires BILLOW_TEST_RUST_KERNEL, runs an isolated packaged CLI"]
+    fn mac_github_update_reclaims_the_same_port() {
+        use std::net::{TcpListener, UdpSocket};
+        use std::os::unix::process::CommandExt;
+
+        // The short-lived helper reproduces a previous release that did not
+        // use the lifetime pipe and lost its PID record during a failed start.
+        if let Some(root) = std::env::var_os("BILLOW_TEST_ORPHAN_ROOT") {
+            let root = PathBuf::from(root);
+            let child = Command::new(root.join("Contents/Resources/runtime/billow-kernel"))
+                .arg(root.join("runtime-1234.yaml")).arg("--geosite-dir").arg(&root)
+                .env_remove("BILLOW_HOST_PIPE").stdin(Stdio::null()).stdout(Stdio::null())
+                .stderr(Stdio::null()).process_group(0).spawn().unwrap();
+            fs::write(root.join("legacy.pid"), child.id().to_string()).unwrap();
+            return;
+        }
+        let dir = temp_dir("Billow Rust.app");
+        let exe = dir.0.join("Contents/Resources/runtime/billow-kernel");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::copy(std::env::var_os("BILLOW_TEST_RUST_KERNEL").unwrap(), &exe).unwrap();
+        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let yaml = format!("mixed-port: {}\nrules: ['MATCH,DIRECT']\n", addr.port());
+        fs::write(dir.0.join("runtime-1234.yaml"), &yaml).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "profile::tests::mac_github_update_reclaims_the_same_port"])
+            .env("BILLOW_TEST_ORPHAN_ROOT", &dir.0).status().unwrap();
+        assert!(status.success());
+        let legacy = fs::read_to_string(dir.0.join("legacy.pid")).unwrap().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !listener_accepts(addr) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.engine = Engine::Rust;
+        runtime.rust_path = Some(exe.clone());
+        runtime.home_dir = dir.0.clone();
+        crate::unix_probe::reap_orphaned_rust_kernel(&exe, &dir.0, &dir.0.join("another home"));
+        let preserved = listener_accepts(addr);
+        // Replace the executable while its process still holds the port, as
+        // the updater does when replacing the old application bundle.
+        fs::remove_file(&exe).unwrap();
+        fs::copy(std::env::var_os("BILLOW_TEST_RUST_KERNEL").unwrap(), &exe).unwrap();
+        let started = runtime.start_or_reload(&yaml);
+        let missed = crate::unix_probe::stop_recorded_kernel(legacy, &exe, &dir.0, Some(&dir.0));
+        assert!(preserved && !missed, "must only reclaim our own orphan");
+        started.unwrap();
+        let child = runtime.child.as_mut().unwrap();
+        drop(child.stdin.take().expect("host must hold the pipe"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "managed CLI outlived the host");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(child.wait().unwrap().success());
+        runtime.start_or_reload(&yaml).unwrap();
+        assert!(listener_accepts(addr));
+        runtime.shutdown();
+        TcpListener::bind(addr).unwrap();
+        UdpSocket::bind(addr).unwrap();
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn fresh_runtime_preserves_then_reaps_its_recorded_kernel() {
@@ -17809,14 +17894,18 @@ proxy-groups:
         let dir = temp_dir("orphan record with spaces");
         let config = dir.0.join("runtime-1234.yaml");
         fs::write(&config, "read input\n").unwrap();
-        let mut child = Command::new("/bin/sh").arg(&config)
+        // Darwin's /bin/sh can exec a different executable after launch.
+        let shell = if cfg!(target_os = "macos") { "/bin/bash" } else { "/bin/sh" };
+        let mut child = Command::new(shell).arg(&config)
             .stdin(Stdio::piped()).process_group(0).spawn().unwrap();
         let record = dir.0.join("kernel.pid");
         let mut runtime = ProcessRuntime::new(&dir.0);
         fs::write(&record, format!("{}\n/bin/other", child.id())).unwrap();
         runtime.stop_kernel();
         assert!(child.try_wait().unwrap().is_none());
-        fs::write(&record, format!("{}\n/bin/sh", child.id())).unwrap();
+        #[cfg(target_os = "macos")]
+        assert!(record.exists(), "unverified PID must not consume the record");
+        fs::write(&record, format!("{}\n{shell}", child.id())).unwrap();
         runtime.stop(); // First step of launch on the replacement host.
         assert!(record.is_file());
         reap_stale_unix_kernel(&dir.0);

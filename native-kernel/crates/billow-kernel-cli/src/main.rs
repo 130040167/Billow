@@ -230,8 +230,10 @@ fn real_main(mut args: Args) -> Result<ExitCode, String> {
         ..billow_kernel::desktop_tun::DesktopTunOptions::default()
     }).map_err(|error| error.to_string())?;
     let identity = kernel.identity().clone();
-    println!("{}", identity.to_line());
-    println!("features: {}", identity.features);
+    // The app may already have closed its log reader during relaunch.
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout(), "{}", identity.to_line());
+    let _ = writeln!(std::io::stdout(), "features: {}", identity.features);
 
     if args.print_groups || args.probe_groups || args.wait_ms > 0 || !args.selections.is_empty() {
         run_diagnostics(&kernel, &args)?;
@@ -262,7 +264,8 @@ fn real_main(mut args: Args) -> Result<ExitCode, String> {
     tracing::info!(reason, "stop requested");
     kernel.stop().map_err(|e| e.to_string())?;
     let stats = kernel.stats();
-    println!(
+    let _ = writeln!(
+        std::io::stdout(),
         "stopped instance={} accepted={} active={} completed={} rejected={} failed={} bytes_up={} bytes_down={}",
         identity.uuid, stats.accepted, stats.active, stats.completed, stats.rejected, stats.failed, stats.bytes_up, stats.bytes_down
     );
@@ -521,9 +524,32 @@ fn start(
     Ok((kernel, warnings))
 }
 
+#[cfg(target_os = "macos")]
+async fn host_disconnected(receiver: &mut Option<tokio::net::unix::pipe::Receiver>) {
+    use tokio::io::AsyncReadExt;
+    let Some(pipe) = receiver else {
+        return std::future::pending().await;
+    };
+    // Only EOF signals the end of the host's lifetime. No polling timer.
+    let mut buffer = [0u8; 64];
+    loop {
+        match pipe.read(&mut buffer).await {
+            Ok(0) => return,
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                tracing::warn!(%error, "Billow host pipe closed");
+                return;
+            }
+        }
+    }
+}
+
 /// Stop signals, installed before the kernel starts so a signal that arrives
 /// during startup is not handled by the default (process-killing) disposition.
 struct StopSignals {
+    #[cfg(target_os = "macos")]
+    host: Option<tokio::net::unix::pipe::Receiver>,
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
     #[cfg(unix)]
@@ -539,7 +565,19 @@ impl StopSignals {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{signal, SignalKind};
+            #[cfg(target_os = "macos")]
+            let host = if std::env::var_os("BILLOW_HOST_PIPE").as_deref() == Some("1".as_ref()) {
+                use std::os::fd::AsFd;
+                let receiver = std::io::stdin().as_fd().try_clone_to_owned()
+                    .and_then(tokio::net::unix::pipe::Receiver::from_owned_fd)
+                    .map_err(|error| format!("Billow host pipe: {error}"))?;
+                Some(receiver)
+            } else {
+                None
+            };
             Ok(Self {
+                #[cfg(target_os = "macos")]
+                host,
                 interrupt: signal(SignalKind::interrupt())
                     .map_err(|e| format!("SIGINT handler: {e}"))?,
                 terminate: signal(SignalKind::terminate())
@@ -567,6 +605,12 @@ impl StopSignals {
             tokio::select! {
                 _ = self.interrupt.recv() => "SIGINT",
                 _ = self.terminate.recv() => "SIGTERM",
+                _ = async {
+                    #[cfg(target_os = "macos")]
+                    host_disconnected(&mut self.host).await;
+                    #[cfg(not(target_os = "macos"))]
+                    std::future::pending::<()>().await;
+                } => "host exited",
             }
         }
         #[cfg(windows)]

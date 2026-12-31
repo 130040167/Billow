@@ -127,6 +127,19 @@ fn identity(pid: i32) -> io::Result<(PathBuf, Vec<u8>)> {
 fn identity(pid: i32) -> io::Result<(PathBuf, Vec<u8>)> {
     use std::ffi::OsStr;
     let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+    if len <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (_, argv) = launch_arguments(pid)?;
+    Ok((PathBuf::from(OsStr::from_bytes(&path[..len as usize])), argv))
+}
+
+// Unlike proc_pidpath, the executable path preceding argv in KERN_PROCARGS2
+// survives the updater moving or unlinking the previous app bundle.
+#[cfg(target_os = "macos")]
+fn launch_arguments(pid: i32) -> io::Result<(PathBuf, Vec<u8>)> {
+    use std::ffi::OsStr;
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
     if max <= 0 {
@@ -134,20 +147,16 @@ fn identity(pid: i32) -> io::Result<(PathBuf, Vec<u8>)> {
     }
     let mut args = vec![0u8; max as usize];
     let mut size = args.len();
-    // proc_pidpath returns the actual image, KERN_PROCARGS2 preserves argument boundaries.
-    let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
-    if len <= 0
-        || unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                3,
-                args.as_mut_ptr().cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        } != 0
-    {
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            args.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0 {
         return Err(io::Error::last_os_error());
     }
     args.truncate(size);
@@ -169,9 +178,104 @@ fn identity(pid: i32) -> io::Result<(PathBuf, Vec<u8>)> {
         .ok_or_else(invalid)?
         .0;
     Ok((
-        PathBuf::from(OsStr::from_bytes(&path[..len as usize])),
+        PathBuf::from(OsStr::from_bytes(&data[..end])),
         argv[..=last].to_vec(),
     ))
+}
+
+/// Authenticate a standalone macOS launch using argument boundaries, not
+/// a process name or a listening port. The profile may have been removed
+/// after a hot reload, so check its original name without opening the file.
+#[cfg(target_os = "macos")]
+fn matches_kernel(argv: &[u8], exe: &Path, dir: &Path, home: Option<&Path>) -> bool {
+    let args: Vec<_> = argv.split(|&b| b == 0).collect();
+    if args.first().copied() != Some(exe.as_os_str().as_bytes()) {
+        return false;
+    }
+    let config = match args.as_slice() {
+        [_, path, b"--geosite-dir", base, b""]
+        | [_, path, b"--geosite-dir", base, b"--tun", b""]
+            if home.is_none_or(|p| p.as_os_str().as_bytes() == *base) => *path,
+        [_, path, b""] | [_, b"-d", _, b"-f", path, b""] if home.is_none() => *path,
+        _ => return false,
+    };
+    let path = Path::new(std::ffi::OsStr::from_bytes(config));
+    path.parent() == Some(dir)
+        && path.file_name().and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("runtime-")?.strip_suffix(".yaml"))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
+#[cfg(target_os = "macos")]
+fn kernel_process(pid: i32) -> Option<libc::proc_bsdinfo> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let len = std::mem::size_of_val(&info) as i32;
+    // SAFETY: PROC_PIDTBSDINFO writes one proc_bsdinfo. Treat partial reads
+    // as unavailable and only access the result when all bytes were supplied.
+    unsafe {
+        if libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), len) != len {
+            return None;
+        }
+        let info = info.assume_init();
+        (info.pbi_status != libc::SZOMB).then_some(info)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn stop_recorded_kernel(pid: i32, exe: &Path, dir: &Path, home: Option<&Path>) -> bool {
+    if pid <= 1 || pid == std::process::id() as i32 || !exe.is_absolute() {
+        return false;
+    }
+    let Some(process) = kernel_process(pid) else { return false };
+    if process.pbi_pgid != pid as u32 || process.pbi_ruid != unsafe { libc::getuid() }
+        || (process.pbi_ppid != 1 && (home.is_some() || process.pbi_ppid != std::process::id()))
+    {
+        return false;
+    }
+    let same_process = || kernel_process(pid).is_some_and(|current| {
+        current.pbi_start_tvsec == process.pbi_start_tvsec
+            && current.pbi_start_tvusec == process.pbi_start_tvusec
+    });
+    let image = exe.canonicalize().unwrap_or_else(|_| exe.to_owned());
+    // Let the CLI restore TUN routes and close its sockets before replacing it.
+    // Recheck the image, arguments and process birth time before escalating.
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        let launch = if home.is_some() { launch_arguments(pid) } else { identity(pid) };
+        let Ok((actual, argv)) = launch else { return false };
+        if (actual != image && actual != exe) || !matches_kernel(&argv, exe, dir, home) || !same_process() {
+            return false;
+        }
+        // SAFETY: target only the verified positive PID, never its process group.
+        if unsafe { libc::kill(pid, signal) } != 0 {
+            return io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        }
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if !same_process() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn reap_orphaned_rust_kernel(exe: &Path, dir: &Path, home: &Path) {
+    // Older versions consumed kernel.pid even if verification failed. Only
+    // consider launchd-adopted, same-user copies of this packaged CLI.
+    if !exe.ends_with("Contents/Resources/runtime/billow-kernel") {
+        return;
+    }
+    let uid = unsafe { libc::getuid() };
+    let Ok(output) = Command::new("/usr/bin/pgrep")
+        .args(["-P", "1", "-U", &uid.to_string(), "-x", "billow-kernel"])
+        .output() else { return };
+    if !output.status.success() {
+        return;
+    }
+    for pid in String::from_utf8_lossy(&output.stdout).lines().filter_map(|s| s.parse().ok()) {
+        stop_recorded_kernel(pid, exe, dir, Some(home));
+    }
 }
 
 fn terminate(marker: &Path) -> io::Result<()> {
@@ -263,6 +367,23 @@ pub fn reap(dir: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::process::Stdio;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_kernel_identity_checks_boundaries_and_exact_profile_directory() {
+        let exe = Path::new("/Billow Rust/runtime/billow-kernel");
+        let dir = Path::new("/a b/profiles");
+        let home = Path::new("/kernel home");
+        let valid = b"/Billow Rust/runtime/billow-kernel\0/a b/profiles/runtime-123.yaml\0--geosite-dir\0/kernel home\0--tun\0";
+        assert!(matches_kernel(valid, exe, dir, Some(home)));
+        assert!(!matches_kernel(valid, exe, dir, Some(Path::new("/other"))));
+        assert!(!matches_kernel(valid, exe, Path::new("/a b"), Some(home)));
+        assert!(!matches_kernel(valid, Path::new("/Billow"), dir, Some(home)));
+        for bad in ["runtime-1.yaml.bak", "runtime-.yaml", "other/runtime-1.yaml", "runtime-1.yaml --tun"] {
+            let argv = format!("{}\0/a b/profiles/{bad}\0--geosite-dir\0/kernel home\0", exe.display());
+            assert!(!matches_kernel(argv.as_bytes(), exe, dir, Some(home)));
+        }
+    }
 
     #[test]
     fn only_unlocked_staging_records_are_discarded_before_spawn() {
