@@ -305,9 +305,21 @@ impl Receiver {
     }
 
     pub async fn accept_on(&mut self, p: Packet, path: u8) -> io::Result<Vec<Frame>> {
-        // Reject an impossible span before moving the ACK cursor. Otherwise
-        // a discarded packet could acknowledge bytes we never received.
-        if p.number.saturating_sub(p.base) >= SPAN {
+        // A stand-alone repair may arrive after the entire receive window
+        // has filled. Apply it only to an existing gap, without acknowledging
+        // its own number or letting an out-of-window packet advance the base.
+        let outside = p.number.saturating_sub(self.base.max(p.base)) >= SPAN;
+        if outside
+            && (p.base > self.base
+                || p.member.is_some()
+                || !p.frames.is_empty()
+                || !p.repair.as_ref().is_some_and(|r| {
+                    r.first >= self.base
+                        && r.first <= self.largest
+                        && r.last >= self.next
+                        && r.last - self.base < SPAN
+                }))
+        {
             return Ok(vec![]);
         }
         if p.base > self.base {
@@ -323,7 +335,7 @@ impl Receiver {
             }
             self.retire();
         }
-        if !self.fits(&p) || !self.mark(p.number) {
+        if !self.fits(&p) || (!outside && !self.mark(p.number)) {
             return Ok(vec![]);
         }
         let mut out = p.frames;
@@ -561,6 +573,54 @@ mod tests {
         };
         assert_eq!(rx.accept(next).await.unwrap(), [Frame::Credit(1, last + 1)]);
         assert_eq!(ack(&rx), last + 2);
+        assert_eq!(rx.bytes, 32);
+    }
+
+    #[tokio::test]
+    async fn standalone_repair_can_fill_the_oldest_gap_from_beyond_the_window() {
+        use super::super::wire::{encode_repair, repair_seed};
+        let mut rx = Receiver::default();
+        for n in 2..=MAX_STRIPES as u64 {
+            rx.accept(original(n)).await.unwrap();
+        }
+        let repair = || {
+            let mut data = vec![1, 0];
+            Frame::Credit(1, 123).encode(&mut data);
+            data.extend([11, 0, 0]);
+            let seed = repair_seed(0);
+            Packet {
+                number: SPAN + 1,
+                base: 1,
+                repair: Some(Repair {
+                    first: 1,
+                    last: 1,
+                    count: 1,
+                    whole: true,
+                    seed,
+                    data: encode_repair(&[data], seed, false),
+                }),
+                ..Default::default()
+            }
+        };
+        let before = rx.report();
+        for invalid in [
+            Packet {
+                frames: vec![Frame::Credit(1, 999)],
+                ..repair()
+            },
+            Packet {
+                member: Some((SPAN + 1, 0)),
+                ..repair()
+            },
+        ] {
+            assert!(rx.accept(invalid).await.unwrap().is_empty());
+            assert_eq!(rx.report(), before);
+        }
+        assert_eq!(rx.accept(repair()).await.unwrap(), [Frame::Credit(1, 123)]);
+        assert_eq!(ack(&rx), MAX_STRIPES as u64 + 1);
+        assert_eq!(rx.largest, MAX_STRIPES as u64);
+        assert!(rx.seen.is_empty());
+        assert!(rx.accept(repair()).await.unwrap().is_empty());
         assert_eq!(rx.bytes, 32);
     }
 
