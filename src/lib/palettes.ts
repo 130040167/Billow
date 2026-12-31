@@ -58,7 +58,7 @@ export function getPlatformSurfaceBg(_platform: unknown, dark: boolean): string 
 }
 
 /**
- * Single source of truth for all 6 Billow palettes across light and dark modes.
+ * Single source of truth for all 7 Billow palettes across light and dark modes.
  * High-clarity WCAG-compliant accents and 3-stop `brandTile` gradients mirror
  * `src/styles/tokens.css` (sapphire, default), `src/styles/palettes.css` (alternates),
  * and `src-tauri/src/lib.rs` `palette_tile_stops()`.
@@ -99,6 +99,12 @@ export const PALETTE_META: Record<PalettePreference, PaletteMeta> = {
     name: '墨韵',
     light: { ...NEUTRAL_LIGHT, accent: '#1e293b', onAccent: '#ffffff', brandTile: ['#475569', '#1e293b', '#0f172a'], grad: ['#475569', '#1e293b'] },
     dark: { ...NEUTRAL_DARK, accent: '#e2e8f0', onAccent: '#0f172a', brandTile: ['#64748b', '#334155', '#1e293b'], grad: ['#94a3b8', '#64748b'] },
+  },
+  newyear: {
+    id: 'newyear',
+    name: '新年',
+    light: { ...NEUTRAL_LIGHT, accent: '#c81e1e', onAccent: '#ffffff', brandTile: ['#e02424', '#c81e1e', '#b45309'], grad: ['#dc2626', '#d97706'] },
+    dark: { ...NEUTRAL_DARK, accent: '#f87171', onAccent: '#2c0707', brandTile: ['#f87171', '#dc2626', '#d97706'], grad: ['#f87171', '#fbbf24'] },
   },
 }
 

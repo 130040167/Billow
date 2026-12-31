@@ -1,10 +1,13 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
+import { applyLocale, tr } from './i18n'
 import {
+  PALETTE_LIST,
   PALETTE_META,
+  paletteFaviconDataUrl,
 } from './palettes'
-import { PALETTES } from './types'
+import { PALETTES, normalizePalette } from './types'
 
 const HEX_COLOR = /^#[0-9a-f]{6}$/i
 
@@ -40,8 +43,31 @@ function extractBlockTokens(css: string, selector: string): Record<string, strin
 }
 
 describe('palette metadata single source of truth', () => {
+  afterEach(() => {
+    applyLocale('zh-CN')
+  })
 
-  it('keeps text at 4.5:1 and focus rings at 3:1 for every palette in light and dark (R1)', () => {
+  it('registers all 7 official palettes including newyear with sapphire as default and bilingual labels (R13)', () => {
+    expect(PALETTES).toEqual(['sapphire', 'teal', 'indigo', 'terracotta', 'berry', 'graphite', 'newyear'])
+    expect(PALETTE_LIST.map((item) => item.id)).toEqual(PALETTES)
+    expect(normalizePalette('newyear')).toBe('newyear')
+    expect(normalizePalette('unknown-theme')).toBe('sapphire')
+    expect(normalizePalette(null)).toBe('sapphire')
+
+    expect(PALETTE_META.newyear.name).toBe('新年')
+    expect(tr(PALETTE_META.newyear.name)).toBe('新年')
+    applyLocale('en')
+    expect(tr(PALETTE_META.newyear.name)).toBe('New Year')
+
+    for (const dark of [false, true]) {
+      const favicon = decodeURIComponent(paletteFaviconDataUrl('newyear', dark))
+      for (const stop of PALETTE_META.newyear[dark ? 'dark' : 'light'].brandTile) {
+        expect(favicon).toContain(stop)
+      }
+    }
+  })
+
+  it('keeps text at 4.5:1 and focus rings at 3:1 for every palette in light and dark (R1, R13)', () => {
     const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8')
     const palettesCss = readFileSync(resolve(process.cwd(), 'src/styles/palettes.css'), 'utf8')
     const root = extractBlockTokens(tokensCss, ':root')
@@ -62,6 +88,10 @@ describe('palette metadata single source of truth', () => {
           ...(id === 'sapphire' ? {} : extractBlockTokens(palettesCss, `${prefix}[data-palette='${id}']`)),
         }
         expect(tokens['--accent-ring'], `${id}.${mode} ring`).toBe('var(--accent)')
+        expect(
+          contrastRatio(tokens['--on-accent']!, tokens['--accent']!),
+          `${id}.${mode} --on-accent on --accent`,
+        ).toBeGreaterThanOrEqual(4.5)
         const solid = ['--bg', '--chrome', '--surface', '--surface-2'].map((name) => [name, tokens[name]!] as const)
         const filled = solid.slice(0, 3).flatMap(([name, value]) =>
           ['--accent-soft', '--control-track', '--hover'].map((fill) => [`${fill} on ${name}`, over(tokens[fill]!, value)] as const))

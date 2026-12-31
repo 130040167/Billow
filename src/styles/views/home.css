@@ -220,6 +220,32 @@
   opacity: 0.45;
 }
 
+/* Restrained festive red-gold ribbon & warm corner sheen for the New Year palette (R13). */
+:root[data-palette='newyear'] .home-hero-card {
+  background-image:
+    radial-gradient(
+      110% 72% at 100% 0%,
+      color-mix(in srgb, var(--grad-b) 7%, transparent) 0%,
+      transparent 62%
+    ),
+    linear-gradient(180deg, var(--hero-state-tint) 0%, transparent 68%);
+}
+:root[data-palette='newyear'] .home-hero-card:is(.state-idle, .state-proxy)::before {
+  height: 3px;
+  background: linear-gradient(90deg, var(--grad-a) 0%, var(--grad-b) 52%, var(--grad-a) 100%);
+}
+:root[data-palette='newyear'] .home-hero-card.state-idle::before {
+  opacity: 0.55;
+}
+:root[data-palette='newyear'] .home-hero-card.state-proxy::before {
+  opacity: 0.96;
+}
+@media (prefers-contrast: more), (forced-colors: active) {
+  :root[data-palette='newyear'] .home-hero-card {
+    background-image: none;
+  }
+}
+
 .home-telemetry-card {
   display: flex;
   flex-direction: column;

@@ -2,8 +2,8 @@ import { parseHttpUrl } from './httpUrl'
 
 export type Mode = 'rule' | 'global' | 'direct'
 export type ThemePreference = 'system' | 'light' | 'dark'
-export type PalettePreference = 'sapphire' | 'teal' | 'indigo' | 'terracotta' | 'berry' | 'graphite'
-export const PALETTES: readonly PalettePreference[] = ['sapphire', 'teal', 'indigo', 'terracotta', 'berry', 'graphite']
+export type PalettePreference = 'sapphire' | 'teal' | 'indigo' | 'terracotta' | 'berry' | 'graphite' | 'newyear'
+export const PALETTES: readonly PalettePreference[] = ['sapphire', 'teal', 'indigo', 'terracotta', 'berry', 'graphite', 'newyear']
 export function normalizePalette(value: unknown): PalettePreference {
   return typeof value === 'string' && (PALETTES as readonly string[]).includes(value)
     ? (value as PalettePreference)

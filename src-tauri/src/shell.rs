@@ -958,6 +958,7 @@ pub fn resolve_palette(value: &str) -> &'static str {
         "terracotta" => "terracotta",
         "berry" => "berry",
         "graphite" => "graphite",
+        "newyear" => "newyear",
         _ => "sapphire",
     }
 }
@@ -1418,7 +1419,7 @@ mod tests {
 
     #[test]
     fn resolve_palette_accepts_known_palettes_and_falls_back_to_sapphire() {
-        for known in ["sapphire", "teal", "indigo", "terracotta", "berry", "graphite"] {
+        for known in ["sapphire", "teal", "indigo", "terracotta", "berry", "graphite", "newyear"] {
             assert_eq!(resolve_palette(known), known);
         }
         assert_eq!(resolve_palette(""), "sapphire");
@@ -1429,17 +1430,23 @@ mod tests {
         assert_eq!(legacy.palette, "sapphire");
         assert_eq!(legacy.apply(&ShellState::default()).palette, "sapphire");
 
-        // Known palettes survive export/import; unknown values fall back to `sapphire`.
+        // Known palettes (including `newyear`) survive export/import; unknown values fall back to `sapphire`.
+        for expected in ["indigo", "newyear"] {
+            let state = ShellState {
+                palette: expected.to_string(),
+                ..ShellState::default()
+            };
+            let encoded = serde_json::to_string(&ShellBackup::of(&state)).unwrap();
+            let restored = serde_json::from_str::<ShellBackup>(&encoded)
+                .unwrap()
+                .apply(&ShellState::default());
+            assert_eq!(restored.palette, expected);
+        }
+
         let state = ShellState {
-            palette: "indigo".to_string(),
+            palette: "newyear".to_string(),
             ..ShellState::default()
         };
-        let encoded = serde_json::to_string(&ShellBackup::of(&state)).unwrap();
-        let restored = serde_json::from_str::<ShellBackup>(&encoded)
-            .unwrap()
-            .apply(&ShellState::default());
-        assert_eq!(restored.palette, "indigo");
-
         let invalid: ShellBackup = serde_json::from_str(r#"{"palette":"rainbow"}"#).unwrap();
         assert_eq!(invalid.apply(&state).palette, "sapphire");
     }

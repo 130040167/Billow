@@ -252,7 +252,7 @@ const KILL_SWITCH_KEYWORDS =
 export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   // 外观
   { id: 'theme', tab: 'appearance', title: () => tr('主题'), description: () => tr('浅色、深色或跟随系统'), keywords: 'theme dark light 深色 浅色 外观' },
-  { id: 'palette', tab: 'appearance', title: () => tr('配色方案'), description: () => tr('碧潮、晴空蓝、星夜靛、暖砂陶、绯莓、墨韵'), keywords: 'palette color scheme accent 配色 颜色 外观 碧潮 晴空蓝 星夜靛 暖砂陶 绯莓 墨韵 明暗模式 自由组合 适配 系统 原生界面 light dark native' },
+  { id: 'palette', tab: 'appearance', title: () => tr('配色方案'), description: () => tr('碧潮、晴空蓝、星夜靛、暖砂陶、绯莓、墨韵、新年'), keywords: 'palette color scheme accent 配色 颜色 外观 碧潮 晴空蓝 星夜靛 暖砂陶 绯莓 墨韵 新年 红金 节庆 newyear new year 明暗模式 自由组合 适配 系统 原生界面 light dark native' },
   {
     id: 'density',
     tab: 'appearance',

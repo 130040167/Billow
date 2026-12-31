@@ -251,10 +251,58 @@
   --data-up: #94a3b8;
 }
 
+/* ───────────── 6. New Year / 新年 ───────────── */
+:root[data-palette='newyear'] {
+  --accent: #c81e1e;
+  --accent-hover: #a61616;
+  --accent-ink: #a61616;
+  --accent-soft: rgba(200, 30, 30, 0.08);
+  --on-accent: #ffffff;
+
+  --brand-tile: linear-gradient(145deg, #e02424 0%, #c81e1e 54%, #b45309 100%);
+  --grad-a: #dc2626;
+  --grad-b: #d97706;
+
+  --data-down: #c81e1e;
+  --data-up: #b45309;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light'])[data-palette='newyear'] {
+    --accent: #f87171;
+    --accent-hover: #fca5a5;
+    --accent-ink: #fca5a5;
+    --accent-soft: rgba(248, 113, 113, 0.16);
+    --on-accent: #2c0707;
+
+    --brand-tile: linear-gradient(145deg, #f87171 0%, #dc2626 54%, #d97706 100%);
+    --grad-a: #f87171;
+    --grad-b: #fbbf24;
+
+    --data-down: #f87171;
+    --data-up: #fbbf24;
+  }
+}
+
+:root[data-theme='dark'][data-palette='newyear'] {
+  --accent: #f87171;
+  --accent-hover: #fca5a5;
+  --accent-ink: #fca5a5;
+  --accent-soft: rgba(248, 113, 113, 0.16);
+  --on-accent: #2c0707;
+
+  --brand-tile: linear-gradient(145deg, #f87171 0%, #dc2626 54%, #d97706 100%);
+  --grad-a: #f87171;
+  --grad-b: #fbbf24;
+
+  --data-down: #f87171;
+  --data-up: #fbbf24;
+}
+
 /* The swatch samples both the interface and app icon gradients. */
 .palette-picker {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 8px;
   width: 100%;
 }
@@ -298,11 +346,11 @@
 }
 @media (max-width: 680px) {
   .palette-picker {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 @container main (max-width: 625px) {
   .palette-picker {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }

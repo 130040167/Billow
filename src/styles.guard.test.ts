@@ -297,12 +297,21 @@ describe('modern native elevation, atmosphere tokens & reduced motion (R1)', () 
     expect(cards).toBeGreaterThan(15)
   })
 
-  it('synchronizes --grad-a/--grad-b with PALETTE_META and keeps WCAG >= 4.5:1 on connection-state tints across all 6 palettes', () => {
+  it('synchronizes --grad-a/--grad-b with PALETTE_META and keeps WCAG >= 4.5:1 on connection-state tints across all 7 palettes (R1, R13)', () => {
     const tokensCss = read(join(__dirname, 'styles', 'tokens.css'))
     const palettesCss = read(join(__dirname, 'styles', 'palettes.css'))
+    const homeCss = read(join(__dirname, 'styles', 'views', 'home.css'))
     const rootLight = extractBlockTokens(tokensCss, ':root')
     const rootDark = extractBlockTokens(tokensCss, ":root[data-theme='dark']")
     const mediaDark = extractBlockTokens(tokensCss, ":root:not([data-theme='light'])")
+
+    expect(PALETTES).toContain('newyear')
+    expect(PALETTES).toHaveLength(7)
+    expect(palettesCss).toMatch(/\.palette-picker\s*\{[^}]*grid-template-columns:\s*repeat\(7,\s*minmax\(0,\s*1fr\)\);/)
+    expect(palettesCss).toMatch(/@media \(max-width:\s*680px\)\s*\{\s*\.palette-picker\s*\{\s*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/)
+    expect(palettesCss).toMatch(/@container main \(max-width:\s*625px\)\s*\{\s*\.palette-picker\s*\{\s*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/)
+    expect(homeCss).toMatch(/:root\[data-palette='newyear'\]\s*\.home-hero-card/)
+    expect(homeCss).toMatch(/:root\[data-palette='newyear'\]\s*\.home-hero-card:is\(\.state-idle,\s*\.state-proxy\)::before/)
 
     expect([rootLight['--grad-a'], rootLight['--grad-b']]).toEqual(PALETTE_META.sapphire.light.grad)
     expect([rootDark['--grad-a'], rootDark['--grad-b']]).toEqual(PALETTE_META.sapphire.dark.grad)

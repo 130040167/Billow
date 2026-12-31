@@ -562,6 +562,8 @@ fn palette_tile_stops(palette: &str, dark: bool) -> [[f32; 3]; 3] {
         ("berry", true) => [[251.0, 113.0, 133.0], [225.0, 29.0, 72.0], [159.0, 18.0, 57.0]],
         ("graphite", false) => [[71.0, 85.0, 105.0], [30.0, 41.0, 59.0], [15.0, 23.0, 42.0]],
         ("graphite", true) => [[100.0, 116.0, 139.0], [51.0, 65.0, 85.0], [30.0, 41.0, 59.0]],
+        ("newyear", false) => [[224.0, 36.0, 36.0], [200.0, 30.0, 30.0], [180.0, 83.0, 9.0]],
+        ("newyear", true) => [[248.0, 113.0, 113.0], [220.0, 38.0, 38.0], [217.0, 119.0, 6.0]],
         (_, false) => [[41.0, 151.0, 255.0], [0.0, 113.0, 227.0], [0.0, 91.0, 181.0]],
         (_, true) => [[90.0, 200.0, 250.0], [10.0, 132.0, 255.0], [0.0, 102.0, 204.0]],
     }
@@ -12856,7 +12858,7 @@ rules:
         set_px(&mut base, 2, 1, [255, 255, 255, 255]);
         set_px(&mut base, 3, 3, [20, 30, 40, 100]);
 
-        let palettes = ["teal", "sapphire", "indigo", "terracotta", "berry", "graphite"];
+        let palettes = ["teal", "sapphire", "indigo", "terracotta", "berry", "graphite", "newyear"];
         let mut light_tiles = Vec::new();
         for palette in palettes {
             let out = render_palette_icon_rgba(&base, w, h, palette, false);
@@ -12881,7 +12883,7 @@ rules:
             assert_ne!(tile, dark_tile, "{palette} light vs dark tile");
         }
 
-        // All 6 palettes produce mutually distinct tile colors.
+        // All 7 palettes produce mutually distinct tile colors.
         for i in 0..light_tiles.len() {
             for j in (i + 1)..light_tiles.len() {
                 assert_ne!(
@@ -12891,10 +12893,12 @@ rules:
                 );
             }
         }
-        // Terracotta tile has R > B; Sapphire tile has B > R.
+        // Terracotta and New Year tiles are warm (R > B); Sapphire tile is cool (B > R).
         let terracotta = light_tiles.iter().find(|(p, _)| *p == "terracotta").unwrap().1;
+        let newyear = light_tiles.iter().find(|(p, _)| *p == "newyear").unwrap().1;
         let sapphire = light_tiles.iter().find(|(p, _)| *p == "sapphire").unwrap().1;
         assert!(terracotta[0] > terracotta[2], "terracotta warm: {terracotta:?}");
+        assert!(newyear[0] > newyear[2], "newyear warm red-gold: {newyear:?}");
         assert!(sapphire[2] > sapphire[0], "sapphire cool: {sapphire:?}");
     }
 
