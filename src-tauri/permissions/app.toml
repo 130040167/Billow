@@ -234,6 +234,16 @@ description = "Enables the match_rule command without any pre-configured scope."
 commands.allow = ["match_rule"]
 
 [[permission]]
+identifier = "allow-group-usage"
+description = "Enables the group_usage command without any pre-configured scope."
+commands.allow = ["group_usage"]
+
+[[permission]]
+identifier = "allow-match-custom-rule"
+description = "Enables the match_custom_rule command without any pre-configured scope."
+commands.allow = ["match_custom_rule"]
+
+[[permission]]
 identifier = "allow-set-runtime-log-level"
 description = "Enables the set_runtime_log_level command without any pre-configured scope."
 commands.allow = ["set_runtime_log_level"]

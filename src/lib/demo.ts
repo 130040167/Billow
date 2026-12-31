@@ -188,6 +188,13 @@ const DEMO_TAGS: Record<string, string[]> = {
   vmess: ['TLS', 'gRPC'],
   tuic: ['UDP'],
 }
+/** Rule types as kernels spell them in `/connections`. */
+const DEMO_RULE_KINDS: Partial<Record<VisualRule['rule_type'], string>> = {
+  DOMAIN: 'Domain',
+  'DOMAIN-SUFFIX': 'DomainSuffix',
+  'DOMAIN-KEYWORD': 'DomainKeyword',
+}
+
 const HOSTS = [
   'www.google.com',
   'api.github.com',
@@ -285,6 +292,13 @@ interface DemoOptions {
   bandwidth?: 'slow' | 'upload-fail' | 'fail'
   /** The proxy answers nothing: DNS, exit IP, service and leak checks all fail (`?demo=diagnostics-fail`). */
   diagnostics?: 'fail'
+  /**
+   * Node tests: every third node only answers its retest (`?demo=test-flaky`),
+   * or nothing answers at all (`?demo=test-timeout`) (R8).
+   */
+  nodeTest?: 'flaky' | 'timeout'
+  /** Start with a custom rule for github.com that a connection matches (`?demo=custom-rule`) (R10). */
+  customRule?: boolean
 }
 
 const DEMO_HOURLY_DAYS = 7
@@ -1189,6 +1203,25 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     state.mixed_port = 7890
   }
 
+  if (options.customRule) {
+    state.visual_rules = {
+      next_id: 2,
+      rules: [
+        {
+          id: 'vr1',
+          enabled: true,
+          scope: { kind: 'global' },
+          rule_type: 'DOMAIN-SUFFIX',
+          value: 'github.com',
+          policy: '节点选择',
+          no_resolve: false,
+          note: '开发网站',
+          position: 'prepend',
+        },
+      ],
+    }
+  }
+
   if (state.platform === 'android') {
     state.installed = [
       { name: 'Chrome', package_name: 'com.android.chrome', system: false },
@@ -1506,7 +1539,8 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
 
   function makeConnection(pick?: string): ConnectionRow {
     const host = pick ?? HOSTS[Math.floor(Math.random() * HOSTS.length)]
-    const target = host.includes('bilibili') ? 'DIRECT' : options.longNames ? '漏网之鱼' : '节点选择'
+    const custom = customRuleForHost(host)
+    const target = custom?.policy ?? (host.includes('bilibili') ? 'DIRECT' : options.longNames ? '漏网之鱼' : '节点选择')
     const hops: string[] = []
     let smartDecision: ConnectionRow['smartDecision']
     for (let at: string | undefined = target; at && !hops.includes(at); ) {
@@ -1541,8 +1575,8 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       destination: `${Math.floor(Math.random() * 223) + 1}.${Math.floor(Math.random() * 255)}.0.${Math.floor(Math.random() * 255)}:443`,
       source: `127.0.0.1:${50000 + Math.floor(Math.random() * 9000)}`,
       process: PROCESSES[Math.floor(Math.random() * PROCESSES.length)],
-      rule: host.includes('bilibili') ? 'DomainSuffix' : 'Match',
-      rule_payload: host.includes('bilibili') ? 'bilibili.com' : '',
+      rule: custom ? DEMO_RULE_KINDS[custom.rule_type] ?? custom.rule_type : host.includes('bilibili') ? 'DomainSuffix' : 'Match',
+      rule_payload: custom?.value ?? (host.includes('bilibili') ? 'bilibili.com' : ''),
       chains: hops,
       ...(smartDecision ? { smartDecision } : {}),
       upload: Math.floor(Math.random() * 40_000),
@@ -1587,6 +1621,10 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     // Keep one DIRECT row alive so the route filter always has both sides to show.
     if (!connections.some((row) => row.chains[0] === 'DIRECT')) {
       connections[connections.length - 1] = makeConnection(HOSTS.find((host) => host.includes('bilibili')))
+    }
+    if (options.customRule && !connections.some((row) => row.host === 'api.github.com')) {
+      // Not the DIRECT row kept above.
+      connections[Math.max(0, connections.findIndex((row) => row.chains[0] !== 'DIRECT'))] = makeConnection('api.github.com')
     }
     if (Math.random() > 0.6) {
       const row = connections[Math.floor(Math.random() * connections.length)]
@@ -2110,6 +2148,16 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     profileId: string | null,
     rulesList: readonly VisualRule[],
   ): VisualRulesPreview {
+    const { applied, warnings } = applicableVisualRules(profileId, rulesList)
+    return {
+      lines: applied.map(formatVisualRuleLine),
+      before_match_lines: applied.filter((rule) => rule.position === 'before_match').map(formatVisualRuleLine),
+      warnings,
+    }
+  }
+
+  /** Enabled rules in injection order, without repeated lines and missing policies. */
+  function applicableVisualRules(profileId: string | null, rulesList: readonly VisualRule[]) {
     const targets = validVisualRuleTargets(profileId)
     const profileScoped: VisualRule[] = []
     const globalScoped: VisualRule[] = []
@@ -2121,8 +2169,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         profileScoped.push(rule)
       }
     }
-    const lines: string[] = []
-    const beforeMatchLines: string[] = []
+    const applied: VisualRule[] = []
     const warnings: VisualRuleWarning[] = []
     const emitted = new Set<string>()
     for (const rule of [...profileScoped, ...globalScoped]) {
@@ -2138,12 +2185,32 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       const line = formatVisualRuleLine(rule)
       if (emitted.has(line)) continue
       emitted.add(line)
-      lines.push(line)
-      if (rule.position === 'before_match') {
-        beforeMatchLines.push(line)
-      }
+      applied.push(rule)
     }
-    return { lines, before_match_lines: beforeMatchLines, warnings }
+    return { applied, warnings }
+  }
+
+  /** Running rules in evaluation order; `id` marks custom rules. */
+  function runningRules(): { kind: string; payload: string; proxy: string; id: string | null }[] {
+    const { applied } = applicableVisualRules(state.active_id, state.visual_rules.rules)
+    const custom = (late: boolean) =>
+      applied
+        .filter((rule) => (rule.position === 'before_match') === late)
+        .map((rule) => ({ kind: rule.rule_type, payload: rule.value, proxy: rule.policy, id: rule.id }))
+    const own = rules.filter((row) => row.key === null || !disabledRules.has(row.key)).map((row) => ({ ...row, id: null }))
+    const match = own.findIndex((row) => row.kind === 'Match')
+    const end = match < 0 ? own.length : match
+    return [...custom(false), ...own.slice(0, end), ...custom(true), ...own.slice(end)]
+  }
+
+  /** The custom domain rule that decides this host, if one does. */
+  function customRuleForHost(host: string): VisualRule | undefined {
+    return applicableVisualRules(state.active_id, state.visual_rules.rules).applied.find((rule) => {
+      const value = rule.value.toLowerCase()
+      if (rule.rule_type === 'DOMAIN') return host === value
+      if (rule.rule_type === 'DOMAIN-SUFFIX') return host === value || host.endsWith(`.${value}`)
+      return rule.rule_type === 'DOMAIN-KEYWORD' && host.includes(value)
+    })
   }
 
   function computeVisualRuleWarnings(
@@ -3467,13 +3534,14 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       finish: () => {},
     }
     activeNodeTest = session
+    // A scenario that fails the first answer also waits for the retest.
     await new Promise<void>((resolve) => {
       session.finish = resolve
       session.timer = setTimeout(() => {
         session.timer = null
         if (activeNodeTest === session) activeNodeTest = null
         resolve()
-      }, 700)
+      }, options.nodeTest ? 1400 : 700)
     })
     if (session.cancelled) return
     for (const name of list) {
@@ -3481,7 +3549,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       if (name === 'DIRECT') {
         delays.set(name, 2 + Math.floor(Math.random() * 6))
         delayKinds.set(name, mode === 'tcping' ? 'tcping' : 'http')
-      } else if (Math.random() < 0.08) {
+      } else if (options.nodeTest ? options.nodeTest === 'timeout' : Math.random() < 0.08) {
         if (mode === 'http_fallback_tcping') {
           delays.set(name, 35 + Math.floor(Math.random() * 140))
           delayKinds.set(name, 'tcping')
@@ -3522,15 +3590,22 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     }
   }
 
-  /** Emits one `node-test` event per node on a timer so progress is visible and cancellable. */
+  /**
+   * Emits one `node-test` event per node on a timer so progress is visible and
+   * cancellable. Like the kernel test, nodes that fail stay pending until every
+   * node had its first try, then get one more (R8).
+   */
   function simulateTestAll(members = groupsDef().flatMap((group) => group.proxies), interval = 70): Promise<void> {
     cancelActiveNodeTest()
     const list = [...new Set(members)]
     const total = list.length
     if (total === 0) return Promise.resolve()
     const runId = ++nodeTestSeq
+    const mode = state.settings.test_mode ?? 'http'
     return new Promise((resolve) => {
-      let index = 0
+      let queue = list.map((_, index) => index)
+      let held: number[] = []
+      let retesting = false
       let tested = 0
       const session = {
         runId,
@@ -3543,32 +3618,26 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         if (activeNodeTest === session) activeNodeTest = null
         resolve()
       }
-      const step = () => {
-        session.timer = null
-        if (session.cancelled) return
-        if (index >= list.length) {
-          complete()
-          return
-        }
+      const answers = (index: number) => {
+        if (options.nodeTest === 'timeout') return false
+        if (list[index] === 'DIRECT') return mode !== 'tcping'
+        if (mode === 'tcping') return true
+        if (options.nodeTest === 'flaky' && index % 3 === 1) return retesting
+        return index % 9 !== 8
+      }
+      const settle = (index: number, answered: boolean) => {
         const name = list[index]!
-        const mode = state.settings.test_mode ?? 'http'
-        const httpFailed = name !== 'DIRECT' && index % 9 === 8
-        let delay: number | null
-        let delayKind: DelayKind | null
-        if (mode === 'tcping') {
-          delay = name === 'DIRECT' ? null : 24 + ((index * 23) % 210)
-          delayKind = delay !== null ? 'tcping' : null
-        } else if (httpFailed) {
-          if (mode === 'http_fallback_tcping') {
-            delay = 30 + ((index * 29) % 180)
-            delayKind = 'tcping'
-          } else {
-            delay = null
-            delayKind = null
-          }
-        } else {
+        let delay: number | null = null
+        let delayKind: DelayKind | null = null
+        if (answered && mode === 'tcping') {
+          delay = 24 + ((index * 23) % 210)
+          delayKind = 'tcping'
+        } else if (answered) {
           delay = name === 'DIRECT' ? 2 + (index % 6) : 40 + ((index * 37) % 520)
           delayKind = 'http'
+        } else if (mode === 'http_fallback_tcping' && options.nodeTest !== 'timeout') {
+          delay = 30 + ((index * 29) % 180)
+          delayKind = 'tcping'
         }
         delays.set(name, delay)
         if (delayKind) delayKinds.set(name, delayKind)
@@ -3584,9 +3653,23 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           ...(delayKind ? { delay_kind: delayKind } : {}),
         }
         nodeTestListeners.forEach((handler) => handler(event))
-        index += 1
+      }
+      const step = () => {
+        session.timer = null
         if (session.cancelled) return
-        if (index < list.length) session.timer = setTimeout(step, interval)
+        const index = queue.shift()!
+        const answered = answers(index)
+        if (answered || retesting) settle(index, answered)
+        else held.push(index)
+        if (!queue.length && !retesting && held.length) {
+          // Without a single answer the network is at fault: report right away.
+          if (tested === 0 && total > 1) held.forEach((item) => !session.cancelled && settle(item, false))
+          else queue = held
+          held = []
+          retesting = true
+        }
+        if (session.cancelled) return
+        if (queue.length) session.timer = setTimeout(step, interval)
         else complete()
       }
       step()
@@ -6358,6 +6441,30 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       if (!state.kernel_running) throw new Error('内核没有运行')
       const result = evaluateDemoRuleMatch(rules, disabledRules, providerRows, input)
       return options.latin ? latinize(result) : result
+    },
+    async groupUsage(group) {
+      if (options.latin) group = delatinName(group)
+      if (!state.kernel_running || state.mode !== 'rule') return 'unknown'
+      const groups = new Map(catalog().map((item) => [item.name, item]))
+      if (!groups.has(group)) return 'unknown'
+      const pending = runningRules().map((rule) => rule.proxy)
+      const seen = new Set<string>()
+      for (let name = pending.pop(); name !== undefined; name = pending.pop()) {
+        if (name === group) return 'used'
+        const item = groups.get(name)
+        if (!item || seen.has(name)) continue
+        seen.add(name)
+        pending.push(...(item.group_type === 'select' ? [item.now] : item.nodes.map((node) => node.name)))
+      }
+      return 'unused'
+    },
+    async matchCustomRule(hit) {
+      const policy = options.latin && hit.policy ? delatinName(hit.policy) : hit.policy
+      const kind = (text: string) => text.replace(/[^a-z0-9]/gi, '').toLowerCase().replace(/^ipcidr6$/, 'ipcidr')
+      const found = runningRules().find(
+        (rule) => kind(rule.kind) === kind(hit.rule) && rule.payload.toLowerCase() === hit.rule_payload.toLowerCase(),
+      )
+      return found && (!policy || found.proxy === policy) ? found.id : null
     },
     async providers() {
       await wait(200)

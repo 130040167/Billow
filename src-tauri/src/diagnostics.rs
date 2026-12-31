@@ -16,6 +16,8 @@ pub mod geo_match;
 
 pub const LOG_LIMIT: usize = 1000;
 pub const MAX_ACTIVE_CONNECTIONS: usize = 10_000;
+/// Connection rows keep this many characters of the matched rule's value.
+pub(crate) const RULE_PAYLOAD_LIMIT: usize = 200;
 const MAX_CONNECTIONS_BODY_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -434,6 +436,262 @@ pub fn config_rule_modifiers(value: &serde_yaml::Value) -> HashMap<String, RuleM
         }
     }
     result
+}
+
+/// Whether traffic can currently leave through a proxy group (R9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupUsage {
+    Used,
+    Unused,
+    /// Not enough is known to tell; callers must stay silent.
+    Unknown,
+}
+
+fn config_field<'a>(value: &'a serde_yaml::Value, key: &str) -> Option<&'a serde_yaml::Value> {
+    value.as_mapping()?.get(serde_yaml::Value::String(key.to_string()))
+}
+
+fn config_text<'a>(value: &'a serde_yaml::Value, key: &str) -> Option<&'a str> {
+    config_field(value, key)?.as_str().map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn config_items<'a>(value: &'a serde_yaml::Value, key: &str) -> impl Iterator<Item = &'a serde_yaml::Value> {
+    config_field(value, key).and_then(serde_yaml::Value::as_sequence).into_iter().flatten()
+}
+
+fn config_entries<'a>(value: &'a serde_yaml::Value, key: &str) -> impl Iterator<Item = (&'a str, &'a serde_yaml::Value)> {
+    config_field(value, key)
+        .and_then(serde_yaml::Value::as_mapping)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, entry)| Some((name.as_str()?, entry)))
+}
+
+pub(crate) fn is_sub_rule_kind(kind: &str) -> bool {
+    matches!(normalize_rule_kind(kind).as_str(), "subrule" | "subrules")
+}
+
+/// Sub-rule lists that listeners route through instead of the main `rules:`.
+pub(crate) fn listener_sub_rules(config: &serde_yaml::Value) -> impl Iterator<Item = &str> {
+    config_items(config, "listeners")
+        .filter(|item| !config_text(item, "name").is_some_and(crate::nodes::is_probe_listener))
+        // A listener with its own proxy never evaluates rules.
+        .filter(|item| config_text(item, "proxy").is_none())
+        .filter_map(|item| config_text(item, "rule"))
+}
+
+/// Proxies named after `#` in DNS servers, such as `https://1.1.1.1/dns-query#Proxy`.
+fn dns_proxies(value: &serde_yaml::Value, out: &mut Vec<String>) {
+    match value {
+        serde_yaml::Value::String(server) => {
+            let Some((_, options)) = server.split_once('#') else { return };
+            for option in options.split('&').filter(|option| !option.is_empty() && !option.contains('=')) {
+                out.push(option.to_string());
+                if option.contains('%') {
+                    let query = format!("name={}", option.replace('+', "%2B"));
+                    out.extend(url::form_urlencoded::parse(query.as_bytes()).map(|(_, name)| name.into_owned()));
+                }
+            }
+        }
+        serde_yaml::Value::Sequence(items) => items.iter().for_each(|item| dns_proxies(item, out)),
+        serde_yaml::Value::Mapping(map) => map.iter().for_each(|(_, item)| dns_proxies(item, out)),
+        _ => {}
+    }
+}
+
+/// Entry points into the proxy graph of a running config.
+#[derive(Default)]
+struct RouteRoots {
+    /// Policies that carry traffic right now.
+    traffic: Vec<String>,
+    /// DNS and download proxies: they carry Billow's or the kernel's own
+    /// requests, so neither "used" nor "unused" would be right.
+    auxiliary: Vec<String>,
+    /// Some rule could not be read.
+    unclear: bool,
+}
+
+fn collect_rule_policies(
+    config: &serde_yaml::Value,
+    rules: &serde_yaml::Value,
+    visited: &mut BTreeSet<String>,
+    roots: &mut RouteRoots,
+) {
+    let Some(rules) = rules.as_sequence() else {
+        roots.unclear |= !rules.is_null();
+        return;
+    };
+    for rule in rules {
+        match rule.as_str().and_then(config_rule_parts) {
+            Some((kind, _, name)) if is_sub_rule_kind(&kind) => {
+                collect_sub_rule_policies(config, &name, visited, roots);
+            }
+            Some((_, _, policy)) => roots.traffic.push(policy),
+            None => roots.unclear = true,
+        }
+    }
+}
+
+fn collect_sub_rule_policies(
+    config: &serde_yaml::Value,
+    name: &str,
+    visited: &mut BTreeSet<String>,
+    roots: &mut RouteRoots,
+) {
+    if !visited.insert(name.to_string()) {
+        return;
+    }
+    match config_field(config, "sub-rules").and_then(|lists| config_field(lists, name)) {
+        Some(rules) => collect_rule_policies(config, rules, visited, roots),
+        None => roots.unclear = true,
+    }
+}
+
+fn route_roots(config: &serde_yaml::Value) -> RouteRoots {
+    let mut roots = RouteRoots::default();
+    let mut visited = BTreeSet::new();
+    if let Some(rules) = config_field(config, "rules") {
+        collect_rule_policies(config, rules, &mut visited, &mut roots);
+    }
+    for name in listener_sub_rules(config) {
+        collect_sub_rule_policies(config, name, &mut visited, &mut roots);
+    }
+    for listener in config_items(config, "listeners") {
+        // Billow's own probe listeners reach every group and prove nothing.
+        if !config_text(listener, "name").is_some_and(crate::nodes::is_probe_listener) {
+            roots.traffic.extend(config_text(listener, "proxy").map(str::to_string));
+        }
+    }
+    for tunnel in config_items(config, "tunnels") {
+        let proxy = match tunnel.as_str() {
+            Some(spec) => spec.split(',').nth(3).map(str::trim).filter(|name| !name.is_empty()),
+            None => config_text(tunnel, "proxy"),
+        };
+        roots.traffic.extend(proxy.map(str::to_string));
+    }
+    if let Some(dns) = config_field(config, "dns") {
+        dns_proxies(dns, &mut roots.auxiliary);
+    }
+    for key in ["proxy-providers", "rule-providers"] {
+        for (_, provider) in config_entries(config, key) {
+            roots.auxiliary.extend(config_text(provider, "proxy").map(str::to_string));
+        }
+    }
+    if let Some(ntp) = config_field(config, "ntp") {
+        roots.auxiliary.extend(config_text(ntp, "dialer-proxy").map(str::to_string));
+    }
+    roots
+}
+
+/// Follows policies through groups and `dialer-proxy` hops.
+struct RouteGraph<'a> {
+    catalog: &'a crate::nodes::RuntimeCatalog,
+    groups: HashMap<&'a str, &'a serde_yaml::Value>,
+    dialers: HashMap<&'a str, &'a str>,
+    provider_dialers: HashMap<&'a str, &'a str>,
+}
+
+impl<'a> RouteGraph<'a> {
+    fn new(config: &'a serde_yaml::Value, catalog: &'a crate::nodes::RuntimeCatalog) -> Self {
+        let named = |item: &'a serde_yaml::Value| Some((config_text(item, "name")?, item));
+        Self {
+            catalog,
+            groups: config_items(config, "proxy-groups").filter_map(named).collect(),
+            dialers: config_items(config, "proxies")
+                .filter_map(named)
+                .filter_map(|(name, proxy)| Some((name, config_text(proxy, "dialer-proxy")?)))
+                .collect(),
+            provider_dialers: config_entries(config, "proxy-providers")
+                .filter_map(|(name, provider)| {
+                    let dialer = config_field(provider, "override")
+                        .and_then(|item| config_text(item, "dialer-proxy"))
+                        .or_else(|| config_text(provider, "dialer-proxy"))?;
+                    Some((name, dialer))
+                })
+                .collect(),
+        }
+    }
+
+    fn is_group(&self, name: &str) -> bool {
+        self.groups.contains_key(name) || self.catalog.members.contains_key(name)
+    }
+
+    /// Where traffic goes after `name`. `None` when a select group's current
+    /// choice is not known.
+    fn next(&self, name: &str) -> Option<Vec<&str>> {
+        let runtime = self.catalog.proxy(name);
+        if !self.is_group(name) {
+            let provider = runtime.provider_name.and_then(|name| self.provider_dialers.get(name).copied());
+            return Some(self.dialers.get(name).copied().or(runtime.dialer).or(provider).into_iter().collect());
+        }
+        let config = self.groups.get(name).copied();
+        let kind = runtime.kind.or_else(|| config.and_then(|group| config_text(group, "type")));
+        if kind.is_some_and(|kind| matches!(kind.to_ascii_lowercase().as_str(), "select" | "selector")) {
+            return self.catalog.now.get(name).map(|now| vec![now.as_str()]);
+        }
+        // Automatic groups can move to any member on their own.
+        Some(self.members(name))
+    }
+
+    fn members(&self, name: &str) -> Vec<&str> {
+        match self.catalog.members.get(name) {
+            Some(members) => members.iter().map(String::as_str).collect(),
+            None => self
+                .groups
+                .get(name)
+                .into_iter()
+                .flat_map(|group| config_items(group, "proxies"))
+                .filter_map(serde_yaml::Value::as_str)
+                .collect(),
+        }
+    }
+
+    /// Whether `group` is reachable from `roots`. With `assume` set, select
+    /// groups with an unknown choice count as leading to every member.
+    fn reaches(&self, roots: &[String], group: &str, assume: bool) -> bool {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut pending: Vec<&str> = roots.iter().map(String::as_str).collect();
+        while let Some(name) = pending.pop() {
+            if name == group {
+                return true;
+            }
+            if !seen.insert(name) {
+                continue;
+            }
+            match self.next(name) {
+                Some(next) => pending.extend(next),
+                None if assume => pending.extend(self.members(name)),
+                None => {}
+            }
+        }
+        false
+    }
+}
+
+/// Decides whether switching `group` changes where current traffic leaves in
+/// rule mode. `config` is the running config without disabled rules, `catalog`
+/// the controller's live groups and selections.
+pub fn group_usage(
+    config: &serde_yaml::Value,
+    catalog: &crate::nodes::RuntimeCatalog,
+    group: &str,
+) -> GroupUsage {
+    let graph = RouteGraph::new(config, catalog);
+    if catalog.members.is_empty() || !graph.is_group(group) {
+        return GroupUsage::Unknown;
+    }
+    let roots = route_roots(config);
+    if graph.reaches(&roots.traffic, group, false) {
+        GroupUsage::Used
+    } else if roots.unclear
+        || graph.reaches(&roots.traffic, group, true)
+        || graph.reaches(&roots.auxiliary, group, true)
+    {
+        GroupUsage::Unknown
+    } else {
+        GroupUsage::Unused
+    }
 }
 
 /// Input for read-only rule match evaluation (`match_rule` IPC).
@@ -2453,7 +2711,7 @@ pub fn read_connections(text: &str) -> ConnectionsReading {
         row.rule = clean_token(item.get("rule").and_then(serde_json::Value::as_str).unwrap_or(""), 60);
         row.rule_payload = clean_token(
             item.get("rulePayload").and_then(serde_json::Value::as_str).unwrap_or(""),
-            200,
+            RULE_PAYLOAD_LIMIT,
         );
         row.chains = chains.iter().map(|item| clean_token(item, 200)).collect();
         let decision = item.get("smartDecision").or_else(|| metadata.and_then(|meta| meta.get("smartDecision")));
@@ -7670,5 +7928,124 @@ rules:
             Some("Fallback")
         );
         assert!(res_disabled.preceding_uncertain.is_empty());
+    }
+
+    /// Selections and members as a running controller reports them.
+    fn live_groups() -> crate::nodes::RuntimeCatalog {
+        let member = |kind: &str| serde_json::json!({ "type": kind });
+        crate::nodes::runtime_catalog(&serde_json::json!({ "proxies": {
+            "Main": { "type": "Selector", "all": ["Auto", "Spare", "HK"], "now": "Auto" },
+            "Auto": { "type": "URLTest", "all": ["HK", "Nested", "Relay"], "now": "HK" },
+            "Nested": { "type": "Selector", "all": ["JP", "Deep"], "now": "JP" },
+            "Deep": { "type": "Selector", "all": ["JP"], "now": "JP" },
+            "Spare": { "type": "Selector", "all": ["HK", "JP"], "now": "HK" },
+            "Transit": { "type": "Fallback", "all": ["JP"], "now": "JP" },
+            "Loop": { "type": "Selector", "all": ["Loop2"], "now": "Loop2" },
+            "Loop2": { "type": "Selector", "all": ["Loop"], "now": "Loop" },
+            "Pending": { "type": "Selector", "all": ["Spare", "HK"] },
+            "GLOBAL": { "type": "Selector", "all": ["Main", "Spare"], "now": "Main" },
+            "HK": member("Shadowsocks"),
+            "JP": member("Shadowsocks"),
+            "Relay": { "type": "Shadowsocks", "dialer-proxy": "Transit" }
+        }}))
+        .unwrap()
+    }
+
+    fn usage(config: &str, group: &str) -> GroupUsage {
+        group_usage(&serde_yaml::from_str(config).unwrap(), &live_groups(), group)
+    }
+
+    #[test]
+    fn group_usage_follows_rules_through_current_choices() {
+        use GroupUsage::*;
+        let config = "rules: ['DOMAIN,a.example,Main', 'MATCH,DIRECT']";
+        for (group, expected) in [
+            ("Main", Used),     // named by a rule
+            ("Auto", Used),     // the current choice of Main
+            ("Nested", Used),   // any member of an automatic group
+            ("Spare", Unused),  // listed in Main, not chosen
+            ("Deep", Unused),   // listed in Nested, not chosen
+            ("Loop", Unused),
+            ("GLOBAL", Unused),
+            ("Transit", Used),  // carries the Relay node inside Auto
+            ("Missing", Unknown),
+        ] {
+            assert_eq!(usage(config, group), expected, "{group}");
+        }
+        // Cycles end; logic rules, rule sets and modifiers all name a policy.
+        assert_eq!(usage("rules: ['MATCH,Loop']", "Spare"), Unused);
+        assert_eq!(usage("rules: ['MATCH,Loop']", "Loop2"), Used);
+        for rule in [
+            "AND,((NETWORK,UDP),(DST-PORT,443)),Spare",
+            "NOT,((DOMAIN,Main)),Spare",
+            "RULE-SET,Main,Spare,no-resolve",
+            "IP-CIDR,1.1.1.0/24,Spare,no-resolve",
+        ] {
+            let config = format!("rules: ['{rule}']");
+            assert_eq!(usage(&config, "Spare"), Used, "{rule}");
+            assert_eq!(usage(&config, "Main"), Unused, "{rule}");
+        }
+    }
+
+    #[test]
+    fn group_usage_covers_sub_rules_inbounds_and_dialers() {
+        use GroupUsage::*;
+        let sub = "
+rules: ['SUB-RULE,(NETWORK,tcp),first', 'MATCH,DIRECT']
+sub-rules:
+  first: ['SUB-RULE,(DOMAIN,b.example),second', 'SUB-RULE,(DOMAIN,c.example),first']
+  second: ['MATCH,Spare']
+  orphan: ['MATCH,Main']
+";
+        assert_eq!(usage(sub, "Spare"), Used);
+        assert_eq!(usage(sub, "Main"), Unused, "nothing enters the orphan list");
+        assert_eq!(usage(&sub.replace("  second: ['MATCH,Spare']\n", ""), "Spare"), Unknown);
+
+        let with = |extra: &str| format!("rules: ['MATCH,DIRECT']\nsub-rules: {{ inner: ['MATCH,Main'] }}\n{extra}");
+        for extra in [
+            "listeners: [{ name: in, type: mixed, port: 1, proxy: Spare }]",
+            "tunnels: ['tcp,127.0.0.1:1,a.example:80,Spare']",
+            "tunnels: [{ network: [tcp], address: '127.0.0.1:1', target: 'a.example:80', proxy: Spare }]",
+        ] {
+            assert_eq!(usage(&with(extra), "Spare"), Used, "{extra}");
+        }
+        assert_eq!(usage(&with("listeners: [{ name: in, type: mixed, port: 1, rule: inner }]"), "Main"), Used);
+        assert_eq!(
+            usage(&with("listeners: [{ name: in, type: mixed, port: 1, rule: inner, proxy: DIRECT }]"), "Main"),
+            Unused,
+            "a listener with a proxy skips its rules"
+        );
+        assert_eq!(
+            usage(&with("listeners: [{ name: billow-probe, type: mixed, port: 1, proxy: Spare }]"), "Spare"),
+            Unused,
+            "Billow's own probe does not count"
+        );
+
+        let dialer = "
+rules: ['MATCH,HK']
+proxies: [{ name: HK, type: ss, dialer-proxy: Spare }, { name: JP, type: ss, dialer-proxy: Main }]
+";
+        assert_eq!(usage(dialer, "Spare"), Used);
+        assert_eq!(usage(dialer, "Main"), Unused, "JP itself carries nothing");
+    }
+
+    #[test]
+    fn group_usage_stays_unknown_without_enough_evidence() {
+        use GroupUsage::*;
+        assert_eq!(usage("rules: ['MATCH,Pending']", "Spare"), Unknown, "current choice not reported");
+        assert_eq!(usage("rules: ['MATCH,Pending']", "Main"), Unused);
+        assert_eq!(usage("rules: [broken]", "Spare"), Unknown);
+        for extra in [
+            "dns: { nameserver: ['https://1.1.1.1/dns-query#h3=true&Spare'] }",
+            "dns: { nameserver-policy: { '+.example': ['tls://1.1.1.1#Sp%61re'] } }",
+            "rule-providers: { ads: { type: http, proxy: Spare } }",
+        ] {
+            let config = format!("rules: ['MATCH,DIRECT']\n{extra}");
+            assert_eq!(usage(&config, "Spare"), Unknown, "{extra}");
+            assert_eq!(usage(&config, "Main"), Unused, "{extra}");
+        }
+        let config = serde_yaml::from_str("rules: ['MATCH,DIRECT']\nproxy-groups: [{ name: Spare, type: select }]").unwrap();
+        let offline = crate::nodes::RuntimeCatalog::default();
+        assert_eq!(group_usage(&config, &offline, "Spare"), Unknown, "groups not loaded yet");
     }
 }

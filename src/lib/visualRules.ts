@@ -53,6 +53,8 @@ export interface VisualRuleInputSuggestion {
 export interface VisualRuleValidationError {
   message: string
   field: 'value' | 'policy' | 'note' | 'general'
+  /** The enabled rule in the same scope that this one repeats. */
+  duplicateId?: string
 }
 
 export interface PreparedVisualRuleResult {
@@ -385,11 +387,42 @@ export function visualRuleScopeKey(scope: VisualRuleScope): string {
   return scope.kind === 'global' ? 'global' : `profile:${scope.profile_id}`
 }
 
+/** `10.1.2.3/8` and `10.0.0.0/8`, or two spellings of one IPv6 network, share a key. */
+function cidrKey(raw: string): string {
+  const [address = '', suffix] = raw.split('/')
+  const v6 = address.includes(':')
+  const bits = v6 ? 128 : 32
+  const prefix = suffix === undefined ? bits : Number(suffix)
+  if (!(v6 ? isValidIpv6(address) : isValidIpv4(address)) || !Number.isInteger(prefix) || prefix < 0 || prefix > bits) {
+    return raw.toLowerCase()
+  }
+  let parts: number[]
+  if (v6) {
+    // The URL parser compresses zeros and rewrites a dotted tail as hex.
+    const [head = '', tail] = new URL(`http://[${address}]/`).hostname.slice(1, -1).split('::')
+    const words = (text: string | undefined) => (text ? text.split(':').map((word) => Number.parseInt(word, 16)) : [])
+    const start = words(head)
+    const end = words(tail)
+    parts = [...start, ...Array<number>(8 - start.length - end.length).fill(0), ...end]
+  } else {
+    parts = address.split('.').map(Number)
+  }
+  const width = v6 ? 16 : 8
+  const network = parts.map((part, index) => {
+    const kept = Math.min(width, Math.max(0, prefix - index * width))
+    return part - (part % 2 ** (width - kept))
+  })
+  return `${network.map((part) => part.toString(16)).join(v6 ? ':' : '.')}/${prefix}`
+}
+
+/** Values with equal keys match the same traffic, even when spelled differently; the save check in Rust compares spellings. */
 export function visualRuleDedupValueKey(type: VisualRuleType, value: string): string {
   const trimmed = value.trim()
   switch (type) {
     case 'DOMAIN':
+      return trimmed.replace(/\.+$/, '').toLowerCase()
     case 'DOMAIN-SUFFIX':
+      return trimmed.replace(/^(\*\.|\+\.|\.+)/, '').replace(/\.+$/, '').toLowerCase()
     case 'DOMAIN-KEYWORD':
     case 'DOMAIN-WILDCARD':
     case 'GEOIP':
@@ -400,18 +433,50 @@ export function visualRuleDedupValueKey(type: VisualRuleType, value: string): st
       return trimmed.toLowerCase()
     case 'PROCESS-PATH':
       return trimmed.replace(/\\/g, '/').toLowerCase()
-    case 'DOMAIN-REGEX':
     case 'IP-CIDR':
     case 'IP-CIDR6':
     case 'SRC-IP-CIDR':
+      return cidrKey(trimmed)
     case 'IP-ASN':
+      return normalizeAsnValue(trimmed) ?? trimmed
     case 'DST-PORT':
+      return normalizePortExpr(trimmed) ?? trimmed
+    case 'DOMAIN-REGEX':
       return trimmed
   }
 }
 
 export function visualRuleDedupKey(scope: VisualRuleScope, type: VisualRuleType, value: string): string {
   return `${visualRuleScopeKey(scope)}|${type}|${visualRuleDedupValueKey(type, value)}`
+}
+
+/**
+ * The enabled rule that already covers a new rule's type and value (R10). Looks
+ * in the candidate's own scope first, since saving would fail there, then in
+ * the current profile and the global rules, which apply to the same traffic.
+ */
+export function findDuplicateVisualRule(
+  rules: readonly VisualRule[],
+  candidate: Pick<VisualRule, 'scope' | 'rule_type' | 'value'>,
+  activeProfileId: string | null,
+  ignoreId: string | null = null,
+): VisualRule | null {
+  const value = visualRuleDedupValueKey(candidate.rule_type, candidate.value)
+  const same = rules.filter(
+    (rule) =>
+      rule.enabled &&
+      rule.id !== ignoreId &&
+      rule.rule_type === candidate.rule_type &&
+      visualRuleDedupValueKey(rule.rule_type, rule.value) === value,
+  )
+  const scopes = [visualRuleScopeKey(candidate.scope)]
+  if (candidate.scope.kind === 'global' && activeProfileId) scopes.push(`profile:${activeProfileId}`)
+  scopes.push('global')
+  for (const scope of scopes) {
+    const found = same.find((rule) => visualRuleScopeKey(rule.scope) === scope)
+    if (found) return found
+  }
+  return null
 }
 
 export function normalizePolicyValue(raw: string): string {
@@ -844,12 +909,12 @@ export function prepareVisualRuleCandidate(
 
   if (candidate.enabled) {
     const key = visualRuleDedupKey(candidate.scope, type, val)
-    const dup = existingRules.some((existing) => {
+    const duplicate = existingRules.find((existing) => {
       if ((ignoreId !== null && existing.id === ignoreId) || !existing.enabled) return false
       return visualRuleDedupKey(existing.scope, existing.rule_type, existing.value) === key
     })
-    if (dup) {
-      return { error: { message: tr('同作用域内已存在相同的启用规则'), field: 'value' } }
+    if (duplicate) {
+      return { error: { message: tr('同作用域内已存在相同的启用规则'), field: 'value', duplicateId: duplicate.id } }
     }
   }
 

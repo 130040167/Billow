@@ -1796,9 +1796,60 @@ pub fn fetch_provider_delays_cancellable(
     )
 }
 
+/// Policies that never answer a delay test, so a second try cannot help and
+/// their failure says nothing about the network.
+fn never_answers(name: &str) -> bool {
+    matches!(name, "REJECT" | "REJECT-DROP" | "PASS")
+}
+
+/// Runs `probe` for every job on a fixed pool and hands each outcome to
+/// `on_done` on the calling thread. A worker takes the next job as soon as it
+/// finishes one, so a slow node never holds up idle workers. After `cancel` is
+/// set no further job starts and no further outcome is delivered.
+fn run_probe_round<T: Send>(
+    jobs: &[usize],
+    concurrency: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    probe: impl Fn(usize) -> T + Sync,
+    mut on_done: impl FnMut(usize, T),
+) {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.len().min(concurrency) {
+            let sender = sender.clone();
+            let (next, probe) = (&next, &probe);
+            scope.spawn(move || loop {
+                if cancelled() {
+                    break;
+                }
+                let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&index) = jobs.get(slot) else { break };
+                let outcome = probe(index);
+                if cancelled() || sender.send((index, outcome)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(sender);
+        for (index, outcome) in receiver {
+            if !cancelled() {
+                on_done(index, outcome);
+            }
+        }
+    });
+}
+
 /// Probing engine supporting HTTP delay, TCPing handshake RTT, and HTTP with
 /// automatic TCPing fallback, honoring per-run concurrency and per-group URL
 /// overrides (R10). Works for both live controllers and offline TCPing.
+///
+/// A node that fails is held back and tested once more after the first round;
+/// `on_result` hears about every node exactly once, with its final outcome.
+/// When a batch of two or more nodes fails completely the network or the kernel
+/// is the likely cause, so nothing is retested. Missing nodes and an
+/// unreachable controller are not retested either.
 pub fn fetch_provider_delays_with_options(
     endpoint: Option<&ControllerEndpoint>,
     nodes: &[String],
@@ -1811,12 +1862,9 @@ pub fn fetch_provider_delays_with_options(
     if options.mode == NodeTestMode::Http && valid_endpoint.is_none() {
         return Err(KERNEL_DOWN.to_string());
     }
-    if nodes.is_empty() {
-        return Ok(Vec::new());
-    }
     let is_cancelled =
         || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
-    if is_cancelled() {
+    if nodes.is_empty() || is_cancelled() {
         return Ok(Vec::new());
     }
     let concurrency = if options.concurrency == 0 {
@@ -1837,111 +1885,97 @@ pub fn fetch_provider_delays_with_options(
         .map(str::to_string)
         .unwrap_or_else(probe_url);
 
-    // A fixed pool starts another probe as soon as one completes. A slow node
-    // must not hold up the next batch of otherwise idle workers.
-    let mut results: Vec<Option<Result<(u64, DelayKind), ProbeFail>>> =
-        (0..nodes.len()).map(|_| None).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::scope(|scope| {
-        for _ in 0..nodes.len().min(concurrency) {
-            let sender = sender.clone();
-            let next = &next;
-            let default_url = &default_url;
-            scope.spawn(move || loop {
-                if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
-                    break;
-                }
-                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(name) = nodes.get(index) else { break };
-                if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
-                    break;
-                }
-                let target_url = options
-                    .node_urls
-                    .get(name)
-                    .map(String::as_str)
-                    .filter(|u| !u.trim().is_empty())
-                    .unwrap_or(default_url.as_str());
-                let outcome = match options.mode {
-                    NodeTestMode::Http => {
-                        let ep = valid_endpoint.expect("checked above");
-                        delay_one_with_params(ep, name, catalog.provider_for(name), target_url, timeout_ms)
-                            .map(|ms| (ms, DelayKind::Http))
-                    }
-                    NodeTestMode::Tcping => tcping_target(options, name, timeout_ms, cancel)
-                        .map(|ms| (ms, DelayKind::Tcping))
-                        .ok_or(ProbeFail::Node),
-                    NodeTestMode::HttpFallbackTcping => match valid_endpoint {
-                        Some(ep) => match delay_one_with_params(
-                            ep,
-                            name,
-                            catalog.provider_for(name),
-                            target_url,
-                            timeout_ms,
-                        ) {
-                            Ok(ms) => Ok((ms, DelayKind::Http)),
-                            Err(ProbeFail::Node) => tcping_target(options, name, timeout_ms, cancel)
-                                .map(|ms| (ms, DelayKind::Tcping))
-                                .ok_or(ProbeFail::Node),
-                            Err(ProbeFail::Unavailable) => Err(ProbeFail::Unavailable),
-                        },
-                        None => tcping_target(options, name, timeout_ms, cancel)
-                            .map(|ms| (ms, DelayKind::Tcping))
-                            .ok_or(ProbeFail::Node),
-                    },
-                };
-                if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
-                    break;
-                }
-                if sender.send((index, outcome)).is_err() {
-                    break;
-                }
-            });
+    // `None` means the run measures TCP handshakes from the start.
+    let http_endpoint = valid_endpoint.filter(|_| options.mode != NodeTestMode::Tcping);
+    let tcp_fallback = http_endpoint.is_some() && options.mode == NodeTestMode::HttpFallbackTcping;
+    let probe_tcp = |name: &str| {
+        if !options.tcp_targets.contains_key(name) {
+            return Err(ProbeFail::Missing);
         }
-        drop(sender);
-        for (index, outcome) in receiver {
-            if is_cancelled() {
-                continue;
+        tcping_target(options, name, timeout_ms, cancel)
+            .map(|ms| (ms, DelayKind::Tcping))
+            .ok_or(ProbeFail::Node)
+    };
+    let probe = |name: &str| {
+        let Some(endpoint) = http_endpoint else { return probe_tcp(name) };
+        let target_url = options
+            .node_urls
+            .get(name)
+            .map(String::as_str)
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or(default_url.as_str());
+        delay_one_with_params(endpoint, name, catalog.provider_for(name), target_url, timeout_ms)
+            .map(|ms| (ms, DelayKind::Http))
+    };
+
+    let mut results: Vec<Option<Result<(u64, DelayKind), ProbeFail>>> = vec![None; nodes.len()];
+    let mut settle = |index: usize, outcome: Result<(u64, DelayKind), ProbeFail>| {
+        let (delay, kind) = match outcome {
+            Ok((ms, kind)) => (Some(ms), Some(kind)),
+            Err(_) => (None, None),
+        };
+        on_result(&nodes[index], delay, delay.is_none(), kind);
+        results[index] = Some(outcome);
+    };
+
+    let mut failed: Vec<Option<ProbeFail>> = vec![None; nodes.len()];
+    let mut answered = false;
+    let all: Vec<usize> = (0..nodes.len()).collect();
+    run_probe_round(&all, concurrency, cancel, |index| probe(&nodes[index]), |index, outcome| {
+        match outcome {
+            Ok(_) => {
+                answered = true;
+                settle(index, outcome);
             }
-            let (delay, delay_kind) = match &outcome {
-                Ok((ms, kind)) => (Some(*ms), Some(*kind)),
-                Err(_) => (None, None),
-            };
-            on_result(&nodes[index], delay, delay.is_none(), delay_kind);
-            results[index] = Some(outcome);
+            Err(fail) => failed[index] = Some(fail),
         }
     });
-    if is_cancelled() {
-        return Ok(nodes
-            .iter()
-            .zip(results)
-            .filter_map(|(name, item)| {
-                item.map(|res| {
-                    let (delay_ms, delay_kind) = match res {
-                        Ok((ms, kind)) => (Some(ms), Some(kind)),
-                        Err(_) => (None, None),
-                    };
-                    NodeDelay {
-                        name: name.clone(),
-                        delay_ms,
-                        delay_kind,
-                    }
-                })
-            })
-            .collect());
-    }
-    if options.mode != NodeTestMode::Tcping && valid_endpoint.is_some() {
-        let saw_controller = results
-            .iter()
-            .any(|item| !matches!(item, Some(Err(ProbeFail::Unavailable)) | None));
-        if !saw_controller {
+
+    if !is_cancelled() {
+        if http_endpoint.is_some()
+            && !answered
+            && failed.iter().all(|fail| matches!(fail, Some(ProbeFail::Unavailable)))
+        {
             return Err(KERNEL_DOWN.to_string());
         }
+        let retest =
+            answered || nodes.iter().filter(|name| !never_answers(name)).count() < 2;
+        let retries = |index: usize| {
+            retest && failed[index] == Some(ProbeFail::Node) && !never_answers(&nodes[index])
+        };
+        let falls_back =
+            |index: usize| tcp_fallback && failed[index] != Some(ProbeFail::Unavailable);
+        let mut second = Vec::new();
+        for (index, fail) in failed.iter().enumerate() {
+            let Some(fail) = fail else { continue };
+            if retries(index) || falls_back(index) {
+                second.push(index);
+            } else {
+                settle(index, Err(*fail));
+            }
+        }
+        run_probe_round(
+            &second,
+            concurrency,
+            cancel,
+            |index| {
+                let name = &nodes[index];
+                let outcome = if retries(index) { probe(name) } else { Err(ProbeFail::Node) };
+                match outcome {
+                    Err(ProbeFail::Node | ProbeFail::Missing)
+                        if falls_back(index) && !is_cancelled() => probe_tcp(name),
+                    outcome => outcome,
+                }
+            },
+            &mut settle,
+        );
     }
+
+    let cancelled = is_cancelled();
     Ok(nodes
         .iter()
         .zip(results)
+        .filter(|(_, item)| !cancelled || item.is_some())
         .map(|(name, item)| {
             let (delay_ms, delay_kind) = match item {
                 Some(Ok((ms, kind))) => (Some(ms), Some(kind)),
@@ -2266,8 +2300,13 @@ pub fn fetch_now(endpoint: &ControllerEndpoint) -> Result<BTreeMap<String, Strin
     fetch_catalog(endpoint).map(|catalog| catalog.now)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProbeFail {
+    /// The controller did not answer at all.
     Unavailable,
+    /// The kernel does not have this node, or it has no address to dial.
+    Missing,
+    /// The node timed out or could not be reached.
     Node,
 }
 
@@ -2303,6 +2342,7 @@ fn delay_one_with_params(
     };
     let response = match request.call() {
         Ok(response) => response,
+        Err(ureq::Error::Status(404, _)) => return Err(ProbeFail::Missing),
         Err(ureq::Error::Status(_, _)) => return Err(ProbeFail::Node),
         Err(ureq::Error::Transport(_)) => return Err(ProbeFail::Unavailable),
     };
@@ -3887,6 +3927,8 @@ proxy-groups:
             http_response("204 No Content", ""),
             http_response("200 OK", "{\"delay\":12}"),
             http_response("503 Service Unavailable", ""),
+            // The node that failed gets one more try.
+            http_response("503 Service Unavailable", ""),
             http_response(
                 "200 OK",
                 "{\"proxies\":{\"auto\":{\"now\":\"beta\",\"type\":\"URLTest\"}}}",
@@ -4037,6 +4079,237 @@ proxy-groups:
         assert!(pipelined.load(Ordering::Relaxed), "the 17th probe must start before the first slow batch drains");
         assert_eq!(progress.len(), 17);
         assert_eq!(results.iter().map(|result| result.name.clone()).collect::<Vec<_>>(), names);
+    }
+
+    /// A controller whose reply depends on the node and on how often that node
+    /// was asked before. Records every probe in arrival order.
+    struct ScriptedController {
+        endpoint: ControllerEndpoint,
+        probes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        server: Option<thread::JoinHandle<()>>,
+    }
+
+    impl ScriptedController {
+        fn new(reply: impl Fn(&str, usize) -> (&'static str, u64) + Send + Sync + 'static) -> Self {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{Arc, Mutex};
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let probes = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (log, stopped) = (Arc::clone(&probes), Arc::clone(&stop));
+            let server = thread::spawn(move || {
+                thread::scope(|scope| {
+                    for stream in listener.incoming() {
+                        if stopped.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Ok(mut stream) = stream else { break };
+                        let (log, reply) = (&log, &reply);
+                        scope.spawn(move || {
+                            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                            let mut buf = Vec::new();
+                            let mut chunk = [0u8; 1024];
+                            while !request_complete(&buf) {
+                                match stream.read(&mut chunk) {
+                                    Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                                    _ => return,
+                                }
+                            }
+                            let head = String::from_utf8_lossy(&buf).into_owned();
+                            let node = head.split('/').nth(2).unwrap_or_default().to_string();
+                            let attempt = {
+                                let mut log = log.lock().unwrap();
+                                log.push(node.clone());
+                                log.iter().filter(|name| **name == node).count()
+                            };
+                            let (status, delay) = reply(&node, attempt);
+                            let body = format!("{{\"delay\":{delay}}}");
+                            let _ = stream.write_all(http_response(status, &body).as_bytes());
+                        });
+                    }
+                });
+            });
+            Self {
+                endpoint: ControllerEndpoint { host: "127.0.0.1".into(), port, secret: String::new() },
+                probes,
+                stop,
+                server: Some(server),
+            }
+        }
+
+        fn count(&self, node: &str) -> usize {
+            self.probes.lock().unwrap().iter().filter(|name| *name == node).count()
+        }
+
+        fn total(&self) -> usize {
+            self.probes.lock().unwrap().len()
+        }
+
+        fn run(
+            &self,
+            nodes: &[&str],
+            options: &DelayProbeOptions,
+            cancel: Option<&std::sync::atomic::AtomicBool>,
+            on_result: &mut dyn FnMut(&str, Option<u64>),
+        ) -> Result<Vec<(String, Option<u64>, Option<DelayKind>)>, String> {
+            let names: Vec<String> = nodes.iter().map(|name| name.to_string()).collect();
+            fetch_provider_delays_with_options(
+                Some(&self.endpoint),
+                &names,
+                &RuntimeCatalog::default(),
+                options,
+                cancel,
+                &mut |name, delay, failed, _| {
+                    assert_eq!(failed, delay.is_none());
+                    on_result(name, delay);
+                },
+            )
+            .map(|items| items.into_iter().map(|item| (item.name, item.delay_ms, item.delay_kind)).collect())
+        }
+    }
+
+    impl Drop for ScriptedController {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.endpoint.port));
+            if let Some(server) = self.server.take() {
+                let _ = server.join();
+            }
+        }
+    }
+
+    const TIMEOUT: (&str, u64) = ("504 Gateway Timeout", 0);
+    const ANSWER: (&str, u64) = ("200 OK", 40);
+
+    #[test]
+    fn failed_nodes_are_retested_once_and_reported_once() {
+        let controller = ScriptedController::new(|node, attempt| match (node, attempt) {
+            ("flaky", 1) | ("dead", _) => TIMEOUT,
+            ("gone", _) => ("404 Not Found", 0),
+            _ => ANSWER,
+        });
+        let mut events = Vec::new();
+        let results = controller
+            .run(&["ok", "flaky", "dead", "gone", "REJECT"], &DelayProbeOptions::default(), None, &mut |name, delay| {
+                if name == "flaky" || name == "dead" {
+                    assert_eq!(controller.count(name), 2, "{name} reported before its retest");
+                }
+                events.push((name.to_string(), delay));
+            })
+            .unwrap();
+        let delay = |name: &str| results.iter().find(|item| item.0 == name).unwrap().1;
+        assert_eq!(delay("ok"), Some(40));
+        assert_eq!(delay("flaky"), Some(40), "the second answer is the result");
+        assert_eq!(delay("dead"), None);
+        assert_eq!(delay("gone"), None);
+        assert_eq!(controller.count("ok"), 1);
+        assert_eq!(controller.count("dead"), 2, "at most one retest");
+        assert_eq!(controller.count("gone"), 1, "a missing node is not retested");
+        assert_eq!(events.len(), 5);
+        let mut names: Vec<_> = events.iter().map(|item| item.0.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 5, "each node is reported once: {events:?}");
+        assert!(events.contains(&("flaky".into(), Some(40))));
+    }
+
+    #[test]
+    fn a_batch_without_any_answer_is_not_retested_but_a_single_node_is() {
+        let controller = ScriptedController::new(|_, _| TIMEOUT);
+        let mut events = 0;
+        let results = controller
+            .run(&["a", "b", "c"], &DelayProbeOptions::default(), None, &mut |_, _| events += 1)
+            .unwrap();
+        assert!(results.iter().all(|item| item.1.is_none()));
+        assert_eq!((controller.total(), events), (3, 3));
+
+        let single = ScriptedController::new(|_, attempt| if attempt == 1 { TIMEOUT } else { ANSWER });
+        let results = single.run(&["a"], &DelayProbeOptions::default(), None, &mut |_, _| {}).unwrap();
+        assert_eq!((results[0].1, single.total()), (Some(40), 2));
+    }
+
+    #[test]
+    fn an_unreachable_controller_is_neither_retested_nor_reported_as_timeouts() {
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: String::new() };
+        for names in [vec!["a".to_string()], vec!["a".to_string(), "b".to_string()]] {
+            let mut events = 0;
+            let result = fetch_delays_with_progress(&endpoint, &names, &mut |_, _, _| events += 1);
+            assert_eq!(result.unwrap_err(), KERNEL_DOWN);
+            assert_eq!(events, 0);
+        }
+    }
+
+    #[test]
+    fn tcping_fallback_waits_for_the_http_retest() {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_port = tcp.local_addr().unwrap().port();
+        let options = DelayProbeOptions {
+            mode: NodeTestMode::HttpFallbackTcping,
+            timeout_ms: 1500,
+            tcp_targets: ["ok", "flaky", "dead"]
+                .map(|name| (name.to_string(), ("127.0.0.1".to_string(), tcp_port)))
+                .into(),
+            ..Default::default()
+        };
+        let controller = ScriptedController::new(|node, attempt| match (node, attempt) {
+            ("flaky", 1) | ("dead", _) => TIMEOUT,
+            _ => ANSWER,
+        });
+        let results = controller.run(&["ok", "flaky", "dead"], &options, None, &mut |_, _| {}).unwrap();
+        assert_eq!(results[1].1, Some(40));
+        assert_eq!(results[1].2, Some(DelayKind::Http), "the retest answers before TCPing is needed");
+        assert_eq!(results[2].2, Some(DelayKind::Tcping));
+        assert_eq!(controller.count("dead"), 2);
+
+        // The whole batch failed: straight to TCPing, no second HTTP round.
+        let controller = ScriptedController::new(|_, _| TIMEOUT);
+        let results = controller.run(&["ok", "dead"], &options, None, &mut |_, _| {}).unwrap();
+        assert!(results.iter().all(|item| item.2 == Some(DelayKind::Tcping)));
+        assert_eq!(controller.total(), 2);
+    }
+
+    #[test]
+    fn cancelling_before_or_during_the_retest_stops_dispatching() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let names: Vec<String> = (0..12).map(|index| format!("dead{index}")).collect();
+        let mut nodes: Vec<&str> = names.iter().map(String::as_str).collect();
+        nodes.push("ok");
+        let options = DelayProbeOptions { concurrency: 2, ..Default::default() };
+
+        // Between the rounds: the last node of the first round cancels.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let controller = ScriptedController::new(move |node, _| {
+            if node == "ok" {
+                flag.store(true, Ordering::Release);
+                return ANSWER;
+            }
+            TIMEOUT
+        });
+        let mut events = 0;
+        let results = controller.run(&nodes, &options, Some(&cancel), &mut |_, _| events += 1).unwrap();
+        assert_eq!((controller.total(), events), (13, 0));
+        assert!(results.is_empty());
+
+        // During the retest: only the probes already in flight finish.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let controller = ScriptedController::new(move |node, attempt| {
+            if attempt == 2 {
+                flag.store(true, Ordering::Release);
+            }
+            if node == "ok" { ANSWER } else { TIMEOUT }
+        });
+        let mut events = Vec::new();
+        controller.run(&nodes, &options, Some(&cancel), &mut |name, _| events.push(name.to_string())).unwrap();
+        assert!(controller.total() <= 13 + 2, "{} probes", controller.total());
+        assert_eq!(events, ["ok"]);
     }
 
     #[test]
@@ -5217,7 +5490,8 @@ proxy-providers:
         let http_thread = std::thread::spawn(move || {
             use std::io::{Read as _, Write as _};
             let mut handles = Vec::new();
-            for _ in 0..2 {
+            // NodeA once; NodeB twice, because TCPing waits for the retest.
+            for _ in 0..3 {
                 let (mut stream, _) = http_listener.accept().unwrap();
                 let active_c = Arc::clone(&active_c);
                 let max_active_c = Arc::clone(&max_active_c);

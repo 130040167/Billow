@@ -3393,3 +3393,96 @@ describe('diagnostics and protection data layer (R1–R7, R9)', () => {
     expect(store.toasts.value.some((item) => item.text.includes('已关闭 Tailscale'))).toBe(true)
   })
 })
+
+describe('node retest, unused group and custom rule hints (R8–R10)', () => {
+  const UNUSED = '当前规则没有用到这个代理组，网络出口不会改变'
+
+  async function open(options: Parameters<typeof createDemoBackend>[0] = {}) {
+    const backend = createDemoBackend(options)
+    const scope = effectScope()
+    const store = scope.run(() => createStore(backend))!
+    cleanup.push(() => { store.stop(); scope.stop() })
+    const settle = async <T>(action: Promise<T>, ms = 700) => {
+      await vi.advanceTimersByTimeAsync(ms)
+      const result = await action
+      await flushPromises()
+      return result
+    }
+    await settle(store.start())
+    await settle(store.connect(), 1100)
+    expect(store.snapshot.value.connected).toBe(true)
+    const toasts = () => store.toasts.value.map((item) => item.text)
+    const nodesOf = (group: string) => store.snapshot.value.node_catalog.find((item) => item.name === group)!
+    const pick = (group: string) => {
+      const item = nodesOf(group)
+      return settle(store.selectNode(group, item.nodes.find((node) => node.name !== item.now)!.name))
+    }
+    return { backend, store, toasts, nodesOf, pick, settle }
+  }
+
+  it('says once per group that a switch does not change the exit, and links to the rules', async () => {
+    const { backend, store, toasts, pick } = await open({ big: true })
+    const usage = vi.spyOn(backend, 'groupUsage')
+    await pick('策略组 1')
+    expect(toasts()).toContain(UNUSED)
+    const hint = store.toasts.value.find((item) => item.text === UNUSED)!
+    expect(hint.action?.label).toBe('查看规则')
+    hint.action!.onClick()
+    expect([store.page.value, store.tabs.rules]).toEqual(['rules', 'running'])
+
+    await pick('策略组 1')
+    expect(usage).toHaveBeenCalledTimes(1)
+  })
+
+  it('stays silent for used groups, unknown usage, failed queries and other modes', async () => {
+    const { backend, store, toasts, pick, settle } = await open({ big: true })
+    await pick('节点选择')
+    const usage = vi.spyOn(backend, 'groupUsage').mockResolvedValueOnce('unknown')
+    await pick('策略组 1')
+
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    usage.mockRejectedValueOnce(new Error('offline'))
+    expect(await pick('策略组 2')).toBeTruthy()
+    expect(log).toHaveBeenCalled()
+    log.mockRestore()
+
+    vi.spyOn(backend, 'selectNode').mockRejectedValueOnce(new Error('refused'))
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    await pick('策略组 3')
+    quiet.mockRestore()
+
+    usage.mockClear()
+    for (const mode of ['global', 'direct'] as const) {
+      await settle(store.setMode(mode))
+      await pick('策略组 4')
+    }
+    expect(usage).not.toHaveBeenCalled()
+    expect(toasts()).not.toContain(UNUSED)
+  })
+
+  it('points at the network when a whole batch fails, not for a single node', async () => {
+    const { store, toasts, nodesOf, settle } = await open({ nodeTest: 'timeout' })
+    const network = () => toasts().filter((message) => message.includes('请检查网络连接'))
+    await settle(store.testNode(nodesOf('自动选择').nodes[0]!.name), 5000)
+    expect(nodesOf('自动选择').nodes[0]!.failed).toBe(true)
+    expect(network()).toEqual([])
+    await settle(store.testGroup('自动选择'), 5000)
+    expect(network()).toEqual([`全部 ${nodesOf('自动选择').nodes.length} 个节点都没有响应，请检查网络连接`])
+  })
+
+  it('finds the custom rule of a connection and opens it for editing', async () => {
+    const { store } = await open({ customRule: true })
+    const hit = store.snapshot.value.connections.find((row) => row.host === 'api.github.com')!
+    const rule = await store.customRuleOf(hit)
+    expect(rule?.id).toBe('vr1')
+    expect(await store.customRuleOf({ rule: 'Match', rule_payload: '', chains: ['DIRECT'] })).toBeNull()
+
+    expect(store.duplicateRuleOf({ scope: { kind: 'global' }, rule_type: 'DOMAIN-SUFFIX', value: 'GitHub.com' })?.id).toBe('vr1')
+    expect(store.duplicateRuleOf({ scope: { kind: 'global' }, rule_type: 'DOMAIN-SUFFIX', value: 'GitHub.com' }, 'vr1')).toBeNull()
+
+    store.openRulesAction('custom', { editRuleId: rule!.id })
+    expect(store.rulesActionRequest.value).toMatchObject({ tab: 'custom', editRuleId: 'vr1', prefill: null })
+    store.openRulesAction('custom')
+    expect(store.rulesActionRequest.value?.editRuleId).toBeNull()
+  })
+})

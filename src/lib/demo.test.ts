@@ -284,3 +284,84 @@ describe('T1 demo & store contracts (R6, R8, R9, R12)', () => {
     store.stop()
   })
 })
+
+describe('demo scenarios for node retests, unused groups and custom rule hits (R8–R10)', () => {
+  const connected = async (options?: Parameters<typeof createDemoBackend>[0]) => {
+    vi.useFakeTimers()
+    const backend = createDemoBackend(options)
+    const connecting = backend.connect()
+    await vi.advanceTimersByTimeAsync(700)
+    await connecting
+    return backend
+  }
+  const groupNodes = async (backend: ReturnType<typeof createDemoBackend>, group: string) =>
+    (await backend.state()).node_catalog.find((item) => item.name === group)!.nodes
+
+  it('reads the scenarios from the URL', () => {
+    expect(demoOptionsFromUrl('?demo=test-flaky,custom-rule')).toMatchObject({ nodeTest: 'flaky', customRule: true })
+    expect(demoOptionsFromUrl('?demo=test-timeout')).toMatchObject({ nodeTest: 'timeout', customRule: false })
+    expect(demoOptionsFromUrl('?demo=1').nodeTest).toBeUndefined()
+  })
+
+  it('keeps first failures pending and reports every node once', async () => {
+    const backend = await connected({ nodeTest: 'flaky' })
+    const events: { node: string; failed: boolean; tested: number; total: number }[] = []
+    await backend.onNodeTest((event) => events.push(event))
+    const running = backend.testAll()
+    await vi.runAllTimersAsync()
+    await running
+
+    expect(new Set(events.map((event) => event.node)).size).toBe(events.length)
+    expect(events.map((event) => event.tested)).toEqual(events.map((_, index) => index + 1))
+    expect(events.at(-1)!.tested).toBe(events[0]!.total)
+    // Whatever fails for good is only known after the retest.
+    const firstFailure = events.findIndex((event) => event.failed)
+    expect(firstFailure).toBeGreaterThan(events.length / 2)
+    expect(events.filter((event) => !event.failed).length).toBeGreaterThan(events.length / 2)
+  })
+
+  it('stops during the retest without another event', async () => {
+    const backend = await connected({ nodeTest: 'flaky' })
+    const events: { tested: number; total: number }[] = []
+    await backend.onNodeTest((event) => events.push(event))
+    const running = backend.testAll()
+    await vi.advanceTimersByTimeAsync(70 * (await groupNodes(backend, '自动选择')).length)
+    const seen = events.length
+    expect(await backend.cancelNodeTest()).toBe(true)
+    await vi.runAllTimersAsync()
+    await running
+    expect(events).toHaveLength(seen)
+    expect(seen).toBeLessThan(events[0]!.total)
+  })
+
+  it('fails every node in the timeout scenario', async () => {
+    const backend = await connected({ nodeTest: 'timeout' })
+    const running = backend.testAll()
+    await vi.runAllTimersAsync()
+    await running
+    expect((await groupNodes(backend, '自动选择')).every((node) => node.failed)).toBe(true)
+  })
+
+  it('knows the groups that no rule leads to', async () => {
+    const backend = await connected()
+    expect(await backend.groupUsage('节点选择')).toBe('used')
+    expect(await backend.groupUsage('故障转移')).toBe('unused')
+    expect(await backend.groupUsage('没有这个组')).toBe('unknown')
+    const switching = backend.setMode('global')
+    await vi.advanceTimersByTimeAsync(700)
+    await switching
+    expect(await backend.groupUsage('故障转移')).toBe('unknown')
+  })
+
+  it('offers a connection that a custom rule decided', async () => {
+    const backend = await connected({ customRule: true })
+    const rows = (await backend.state()).connections
+    const hit = rows.find((row) => row.host === 'api.github.com')!
+    expect(hit).toMatchObject({ rule: 'DomainSuffix', rule_payload: 'github.com' })
+    const trace = (row: typeof hit) =>
+      backend.matchCustomRule({ rule: row.rule, rule_payload: row.rule_payload, policy: row.chains.at(-1) })
+    expect(await trace(hit)).toBe('vr1')
+    expect(await backend.matchCustomRule({ rule: 'DomainSuffix', rule_payload: 'github.com', policy: 'DIRECT' })).toBeNull()
+    expect(await backend.matchCustomRule({ rule: 'Match', rule_payload: '' })).toBeNull()
+  })
+})

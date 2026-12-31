@@ -132,6 +132,8 @@
     "allow-exit-ip",
     "allow-kernel-rules",
     "allow-match-rule",
+    "allow-group-usage",
+    "allow-match-custom-rule",
     "allow-set-rule-disabled",
     "allow-restore-all-disabled-rules",
     "allow-save-visual-rules",

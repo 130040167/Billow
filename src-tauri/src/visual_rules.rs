@@ -9,7 +9,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
@@ -245,6 +245,8 @@ pub struct VisualRuleInjectionResult {
     pub injected_lines: Vec<String>,
     pub prepended_lines: Vec<String>,
     pub before_match_lines: Vec<String>,
+    /// Rule id and position behind each entry of `injected_lines`.
+    pub sources: Vec<(String, VisualRulePosition)>,
     pub warnings: Vec<VisualRuleWarning>,
 }
 
@@ -738,6 +740,7 @@ pub fn evaluate_applicable_rules(
                 VisualRulePosition::BeforeMatch => result.before_match_lines.push(line.clone()),
             }
             result.injected_lines.push(line);
+            result.sources.push((rule.id.clone(), rule.position));
         }
     }
 
@@ -805,6 +808,214 @@ pub fn inject_visual_rules(
     }
 
     outcome
+}
+
+/// The rule a connection reports: kernel spelling of the type, its value, and
+/// the policy the rule sent the connection to (the last hop of its chain).
+#[derive(Debug, Clone, Default)]
+pub struct RuleHit {
+    pub kind: String,
+    pub payload: String,
+    pub policy: String,
+}
+
+/// The running rule list and everything needed to tell which of its lines came
+/// from custom rules.
+#[derive(Debug, Clone, Default)]
+pub struct RunningRules {
+    /// Running config as YAML.
+    pub config: String,
+    /// `config` no longer contains the temporarily disabled rules.
+    pub filtered: bool,
+    pub disabled: BTreeSet<String>,
+    pub rules: Vec<VisualRule>,
+    pub profile_id: Option<String>,
+    pub extra_targets: Vec<String>,
+}
+
+/// Type and value of a rule in the form shared by config text and kernels.
+fn rule_identity(kind: &str, payload: &str, src: bool) -> String {
+    let kind = match (diagnostics::normalize_rule_kind(kind).as_str(), src) {
+        // Letter case is significant inside a regular expression.
+        ("domainregex", _) => return format!("domainregex|{}", payload.trim()),
+        ("ipcidr" | "ipcidr6", true) => "SRC-IP-CIDR",
+        ("ipsuffix", true) => "SRC-IP-SUFFIX",
+        ("geoip", true) => "SRC-GEOIP",
+        ("ipasn", true) => "SRC-IP-ASN",
+        _ => kind,
+    };
+    diagnostics::rule_match_base(kind, payload, "")
+}
+
+/// One rule in evaluation order that has the same type and value as the hit.
+struct SameRule {
+    policy: String,
+    modifiers: diagnostics::RuleModifiers,
+    /// Inside a sub-rule list, which only some connections enter.
+    nested: bool,
+    /// Set for custom rules.
+    id: Option<String>,
+}
+
+fn collect_nested(
+    doc: &Value,
+    name: &str,
+    wanted: &str,
+    visited: &mut HashSet<String>,
+    out: &mut Vec<SameRule>,
+) {
+    if !visited.insert(name.to_string()) {
+        return;
+    }
+    let lines = doc.get("sub-rules").and_then(|lists| lists.get(name)).and_then(Value::as_sequence);
+    for line in lines.into_iter().flatten().filter_map(Value::as_str) {
+        let Some((kind, payload, policy, modifiers)) =
+            diagnostics::config_rule_parts_with_modifiers(line)
+        else {
+            continue;
+        };
+        if diagnostics::is_sub_rule_kind(&kind) {
+            collect_nested(doc, &policy, wanted, visited, out);
+        } else if rule_identity(&kind, &payload, modifiers.src) == wanted {
+            out.push(SameRule { policy, modifiers, nested: true, id: None });
+        }
+    }
+}
+
+/// Id of the custom rule behind a connection's rule hit, or `None` when the hit
+/// belongs to the subscription, to a rule Billow generated, or cannot be told
+/// apart from one (R10).
+///
+/// The kernel evaluates rules top down, so the first rule with the reported
+/// type and value decides. `generated` returns the lines Billow itself puts
+/// ahead of all other rules for the running config.
+pub fn custom_rule_for_hit(
+    running: &RunningRules,
+    hit: &RuleHit,
+    generated: impl FnOnce(&Value) -> Vec<String>,
+) -> Option<String> {
+    let payload = hit.payload.trim();
+    // A longer value was cut off when the connection was read.
+    if payload.is_empty() || payload.chars().count() >= diagnostics::RULE_PAYLOAD_LIMIT {
+        return None;
+    }
+    let doc: Value = serde_yaml::from_str(&running.config).ok()?;
+    let wanted = rule_identity(&hit.kind, payload, false);
+    let same = same_rules_in_order(&doc, running, &wanted, generated);
+
+    let mut found: Option<&SameRule> = None;
+    for rule in &same {
+        // Without a resolved address the kernel passes over `no-resolve` rules.
+        let conditional = rule.modifiers.no_resolve || rule.modifiers.src;
+        if !hit.policy.is_empty() && rule.policy != hit.policy {
+            if conditional || rule.nested {
+                continue;
+            }
+            // This rule always matches first now, so the connection was routed
+            // by an earlier version of the rules.
+            return found.and_then(|rule| rule.id.clone());
+        }
+        match found {
+            None if rule.id.is_none() => return None,
+            None if !conditional => return rule.id.clone(),
+            None => found = Some(rule),
+            // Never reached when the first rule did not match.
+            Some(first) if first.modifiers == rule.modifiers => {}
+            Some(_) => return None,
+        }
+    }
+    found.and_then(|rule| rule.id.clone())
+}
+
+fn same_rules_in_order(
+    doc: &Value,
+    running: &RunningRules,
+    wanted: &str,
+    generated: impl FnOnce(&Value) -> Vec<String>,
+) -> Vec<SameRule> {
+    let mut same = Vec::new();
+    let mut visited = HashSet::new();
+    for name in diagnostics::listener_sub_rules(doc) {
+        collect_nested(doc, name, wanted, &mut visited, &mut same);
+    }
+
+    let empty = Vec::new();
+    let lines = doc.get("rules").and_then(Value::as_sequence).unwrap_or(&empty);
+    let positions = custom_rule_positions(doc, running, lines, generated);
+    let mut occurrences: HashMap<String, usize> = HashMap::new();
+    for (index, line) in lines.iter().enumerate() {
+        let Some((kind, payload, policy, modifiers)) =
+            line.as_str().and_then(diagnostics::config_rule_parts_with_modifiers)
+        else {
+            continue;
+        };
+        if diagnostics::is_sub_rule_kind(&kind) {
+            collect_nested(doc, &policy, wanted, &mut visited, &mut same);
+            continue;
+        }
+        if rule_identity(&kind, &payload, modifiers.src) != wanted {
+            continue;
+        }
+        let first = diagnostics::rule_key(&kind, &payload, &policy, 0);
+        let occurrence = occurrences.entry(first).or_insert(0);
+        let key = diagnostics::rule_key(&kind, &payload, &policy, *occurrence);
+        *occurrence += 1;
+        if !running.filtered && running.disabled.contains(&key) {
+            continue;
+        }
+        same.push(SameRule {
+            policy,
+            modifiers,
+            nested: false,
+            id: positions.get(&index).cloned(),
+        });
+    }
+    same
+}
+
+/// Index in the running `rules:` list of every injected custom rule. Identical
+/// lines from other sources are told apart by where Billow injects: `Prepend`
+/// rules are the first copy, `BeforeMatch` rules the last.
+fn custom_rule_positions(
+    doc: &Value,
+    running: &RunningRules,
+    lines: &[Value],
+    generated: impl FnOnce(&Value) -> Vec<String>,
+) -> HashMap<usize, String> {
+    let targets = extract_valid_targets(doc, &running.extra_targets);
+    let injected =
+        evaluate_applicable_rules(&running.rules, running.profile_id.as_deref(), &targets);
+    if injected.injected_lines.is_empty() {
+        return HashMap::new();
+    }
+    let mut copies: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, line) in lines.iter().enumerate() {
+        if let Some(line) = line.as_str() {
+            copies.entry(line).or_default().push(index);
+        }
+    }
+    let generated = generated(doc);
+    let mut positions = HashMap::new();
+    for (line, (id, position)) in injected.injected_lines.iter().zip(injected.sources) {
+        let Some(found) = copies.get(line.as_str()) else { continue };
+        // With disabled rules already removed, which copy went is unknown.
+        if running.filtered
+            && diagnostics::config_rule_parts(line).is_some_and(|(kind, payload, policy)| {
+                let key = diagnostics::rule_key(&kind, &payload, &policy, 0);
+                let base = &key[..key.len() - 1];
+                running.disabled.iter().any(|disabled| disabled.starts_with(base))
+            })
+        {
+            continue;
+        }
+        let index = match position {
+            VisualRulePosition::Prepend if found.len() > 1 && generated.contains(line) => continue,
+            VisualRulePosition::Prepend => found[0],
+            VisualRulePosition::BeforeMatch => found[found.len() - 1],
+        };
+        positions.insert(index, id);
+    }
+    positions
 }
 
 pub fn preview_visual_rules(
@@ -1125,5 +1336,164 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy.position, VisualRulePosition::Prepend);
+    }
+
+    const HIT_CONFIG: &str = "
+proxies: [{ name: HK, type: ss }]
+proxy-groups: [{ name: Proxy, type: select, proxies: [HK] }]
+";
+
+    /// Injects `rules` into a subscription with `subscription` rules, exactly as
+    /// a launch does, and traces `hit` back.
+    fn trace(rules: &[VisualRule], subscription: &[&str], extra: &str, hit: (&str, &str, &str)) -> Option<String> {
+        let mut doc: Value = serde_yaml::from_str(&format!("{HIT_CONFIG}{extra}")).unwrap();
+        doc["rules"] = subscription.iter().map(|line| Value::String(line.to_string())).collect();
+        let state = VisualRulesState { next_id: 100, rules: rules.to_vec() };
+        inject_visual_rules(&mut doc, &state, Some("p1"), &[]);
+        let running = RunningRules {
+            config: serde_yaml::to_string(&doc).unwrap(),
+            rules: rules.to_vec(),
+            profile_id: Some("p1".into()),
+            ..Default::default()
+        };
+        trace_in(&running, hit)
+    }
+
+    fn trace_in(running: &RunningRules, (kind, payload, policy): (&str, &str, &str)) -> Option<String> {
+        let hit = RuleHit { kind: kind.into(), payload: payload.into(), policy: policy.into() };
+        custom_rule_for_hit(running, &hit, |_| Vec::new())
+    }
+
+    fn custom(id: &str, rule_type: VisualRuleType, value: &str, policy: &str) -> VisualRule {
+        VisualRule { id: id.into(), ..rule(rule_type, value, policy, false, VisualRuleScope::Global) }
+    }
+
+    fn late(rule: VisualRule) -> VisualRule {
+        VisualRule { position: VisualRulePosition::BeforeMatch, ..rule }
+    }
+
+    #[test]
+    fn a_hit_is_traced_to_the_custom_rule_that_matches_first() {
+        use VisualRuleType::*;
+        let hit = ("DomainSuffix", "a.example", "Proxy");
+        let front = [custom("vr1", DomainSuffix, "a.example", "Proxy")];
+        let same = "DOMAIN-SUFFIX,a.example,Proxy";
+        assert_eq!(trace(&front, &[same, "MATCH,DIRECT"], "", hit).as_deref(), Some("vr1"));
+
+        // An equal subscription rule ahead of a late custom rule wins, whether
+        // or not it names the same policy.
+        let back = [late(front[0].clone())];
+        assert_eq!(trace(&back, &["MATCH,DIRECT"], "", hit).as_deref(), Some("vr1"));
+        assert_eq!(trace(&back, &[same, "MATCH,DIRECT"], "", hit), None);
+        let other = "DOMAIN-SUFFIX,a.example,DIRECT";
+        assert_eq!(trace(&back, &[other, "MATCH,DIRECT"], "", hit), None);
+        assert_eq!(trace(&back, &[other, "MATCH,DIRECT"], "", ("DomainSuffix", "a.example", "DIRECT")), None);
+
+        // Skipped for a missing policy or switched off: the subscription decides.
+        let skipped = [custom("vr1", DomainSuffix, "a.example", "Gone")];
+        assert_eq!(trace(&skipped, &[same], "", hit), None);
+        let off = [VisualRule { enabled: false, ..front[0].clone() }];
+        assert_eq!(trace(&off, &[same], "", hit), None);
+
+        // The connection predates the rule or a change of its policy.
+        assert_eq!(trace(&front, &[other], "", ("DomainSuffix", "a.example", "DIRECT")), None);
+
+        // Profile rules run before global ones.
+        let layered = [
+            front[0].clone(),
+            VisualRule { scope: VisualRuleScope::Profile { profile_id: "p1".into() }, ..custom("vr2", DomainSuffix, "a.example", "Proxy") },
+        ];
+        assert_eq!(trace(&layered, &[], "", hit).as_deref(), Some("vr2"));
+    }
+
+    #[test]
+    fn hits_compare_values_the_way_kernels_report_them() {
+        use VisualRuleType::*;
+        for (rule, hit) in [
+            (custom("vr1", IpCidr6, "2604:f20::/32", "Proxy"), ("IPCIDR", "2604:0F20::/32", "Proxy")),
+            (custom("vr1", IpCidr, "10.0.0.0/8", "Proxy"), ("IPCIDR", "10.0.0.0/8", "Proxy")),
+            (custom("vr1", SrcIpCidr, "10.0.0.0/8", "Proxy"), ("SrcIPCIDR", "10.0.0.0/8", "Proxy")),
+            (custom("vr1", Geoip, "CN", "Proxy"), ("GeoIP", "cn", "Proxy")),
+            (custom("vr1", Geosite, "geolocation-!cn", "Proxy"), ("GeoSite", "geolocation-!cn", "Proxy")),
+            (custom("vr1", IpAsn, "13335", "Proxy"), ("IPASN", "13335", "Proxy")),
+            (custom("vr1", ProcessName, "Chrome.exe", "Proxy"), ("ProcessName", "Chrome.exe", "Proxy")),
+            (custom("vr1", DomainRegex, "^A.*$", "Proxy"), ("DomainRegex", "^A.*$", "")),
+        ] {
+            assert_eq!(trace(&[rule.clone()], &["MATCH,DIRECT"], "", hit).as_deref(), Some("vr1"), "{hit:?}");
+        }
+        // `src` turns an IP rule into a source rule, a different match.
+        let source = [late(custom("vr1", SrcIpCidr, "10.0.0.0/8", "Proxy"))];
+        assert_eq!(trace(&source, &["IP-CIDR,10.0.0.0/8,Proxy,src"], "", ("SrcIPCIDR", "10.0.0.0/8", "Proxy")), None);
+        let regex = [custom("vr1", DomainRegex, "^A.*$", "Proxy")];
+        assert_eq!(trace(&regex, &["DOMAIN-REGEX,^a.*$,Proxy"], "", ("DomainRegex", "^a.*$", "Proxy")), None);
+
+        let long = format!("^{}$", "a".repeat(300));
+        let cut: String = long.chars().take(200).collect();
+        let rules = [custom("vr1", DomainRegex, &long, "Proxy")];
+        assert_eq!(trace(&rules, &[], "", ("DomainRegex", &cut, "Proxy")), None, "cut-off value");
+
+        let logic = "AND,((DOMAIN,a.example),(NETWORK,tcp)),Proxy";
+        let rules = [custom("vr1", Domain, "a.example", "Proxy")];
+        assert_eq!(trace(&rules, &[logic], "", ("AND", "((Domain,a.example) && (Network,tcp))", "Proxy")), None);
+        assert_eq!(trace(&rules, &["MATCH,Proxy"], "", ("Match", "", "Proxy")), None);
+    }
+
+    #[test]
+    fn no_resolve_differences_never_name_the_wrong_rule() {
+        use VisualRuleType::*;
+        let hit = ("IPCIDR", "10.0.0.0/8", "Proxy");
+        let plain = custom("vr1", IpCidr, "10.0.0.0/8", "Proxy");
+        let lazy = VisualRule { no_resolve: true, ..plain.clone() };
+        // Without a resolved address `lazy` is passed over and the subscription wins.
+        assert_eq!(trace(&[lazy.clone()], &["IP-CIDR,10.0.0.0/8,Proxy"], "", hit), None);
+        assert_eq!(trace(&[lazy.clone()], &["IP-CIDR,10.0.0.0/8,Proxy,no-resolve"], "", hit).as_deref(), Some("vr1"));
+        assert_eq!(trace(&[lazy.clone()], &["IP-CIDR,10.0.0.0/8,DIRECT"], "", hit).as_deref(), Some("vr1"));
+        assert_eq!(trace(&[lazy.clone()], &["IP-CIDR,10.0.0.0/8,DIRECT"], "", ("IPCIDR", "10.0.0.0/8", "DIRECT")), None);
+        assert_eq!(trace(&[plain.clone()], &["IP-CIDR,10.0.0.0/8,Proxy"], "", hit).as_deref(), Some("vr1"));
+        // A passed-over subscription rule leaves the late custom rule as the match.
+        let late_plain = [late(plain)];
+        assert_eq!(trace(&late_plain, &["IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"], "", hit).as_deref(), Some("vr1"));
+        assert_eq!(trace(&late_plain, &["IP-CIDR,10.0.0.0/8,Proxy,no-resolve"], "", hit), None);
+    }
+
+    #[test]
+    fn generated_nested_and_disabled_rules_are_not_custom_rules() {
+        use VisualRuleType::*;
+        // A rule set's own rule is ahead of late custom rules, behind the rest.
+        let hit = ("RuleSet", "ads", "Proxy");
+        let set = custom("vr1", RuleSet, "ads", "Proxy");
+        assert_eq!(trace(&[], &["RULE-SET,ads,Proxy"], "", hit), None);
+        assert_eq!(trace(&[late(set.clone())], &["RULE-SET,ads,Proxy", "MATCH,DIRECT"], "", hit), None);
+        assert_eq!(trace(&[set], &["RULE-SET,ads,Proxy"], "", hit).as_deref(), Some("vr1"));
+
+        let hit = ("Domain", "a.example", "Proxy");
+        let rules = [late(custom("vr1", Domain, "a.example", "Proxy"))];
+        let nested = "sub-rules: { inner: ['DOMAIN,a.example,Proxy'] }\n";
+        assert_eq!(trace(&rules, &["SUB-RULE,(NETWORK,tcp),inner", "MATCH,DIRECT"], nested, hit), None);
+        let listener = format!("{nested}listeners: [{{ name: in, type: mixed, port: 1, rule: inner }}]\n");
+        assert_eq!(trace(&rules, &["MATCH,DIRECT"], &listener, hit), None);
+        assert_eq!(trace(&rules, &["MATCH,DIRECT"], nested, hit).as_deref(), Some("vr1"), "list never entered");
+
+        // Temporarily disabling the custom rule leaves the equal subscription rule.
+        let line = "DOMAIN,a.example,Proxy";
+        let mut running = RunningRules {
+            config: format!("{HIT_CONFIG}rules: ['{line}', '{line}', 'MATCH,DIRECT']"),
+            rules: vec![custom("vr1", Domain, "a.example", "Proxy")],
+            profile_id: Some("p1".into()),
+            ..Default::default()
+        };
+        assert_eq!(trace_in(&running, hit).as_deref(), Some("vr1"));
+        running.disabled = [diagnostics::rule_key("DOMAIN", "a.example", "Proxy", 0)].into();
+        assert_eq!(trace_in(&running, hit), None);
+        running.config = format!("{HIT_CONFIG}rules: ['{line}', 'MATCH,DIRECT']");
+        running.filtered = true;
+        assert_eq!(trace_in(&running, hit), None);
+        running.disabled.clear();
+        assert_eq!(trace_in(&running, hit).as_deref(), Some("vr1"));
+
+        // Billow's per-app rules sit ahead of an equal custom rule.
+        running.config = format!("{HIT_CONFIG}rules: ['{line}', '{line}']");
+        let hit = RuleHit { kind: "Domain".into(), payload: "a.example".into(), policy: "Proxy".into() };
+        assert_eq!(custom_rule_for_hit(&running, &hit, |_| vec![line.into()]), None);
     }
 }

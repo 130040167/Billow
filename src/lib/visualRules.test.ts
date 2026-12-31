@@ -6,6 +6,7 @@ import {
   analyzeVisualRuleInput,
   buildRulePrefill,
   buildLocalVisualRulesPreview,
+  findDuplicateVisualRule,
   getVisualRuleGroups,
   getVisualRulePolicyTone,
   getVisualRuleTypeMeta,
@@ -464,5 +465,57 @@ describe('buildRulePrefill', () => {
     expect(policy('流媒体')).toBe('DIRECT')
     for (const blocked of ['REJECT', 'REJECT-DROP', null]) expect(policy(blocked), String(blocked)).toBe('节点选择')
     expect(policy('DIRECT', null)).toBe('DIRECT')
+  })
+})
+
+describe('findDuplicateVisualRule (R10)', () => {
+  const rule = (id: string, patch: Partial<VisualRule> = {}): VisualRule => ({
+    id,
+    enabled: true,
+    scope: { kind: 'global' },
+    rule_type: 'DOMAIN-SUFFIX',
+    value: 'example.com',
+    policy: 'DIRECT',
+    no_resolve: false,
+    note: '',
+    ...patch,
+  })
+  const inProfile = (profile_id: string) => ({ scope: { kind: 'profile', profile_id } }) as Partial<VisualRule>
+
+  it('checks the global rules and the current profile, own scope first', () => {
+    const rules = [rule('g'), rule('p', inProfile('p1')), rule('other', inProfile('p2'))]
+    expect(findDuplicateVisualRule(rules, rule(''), 'p1')?.id).toBe('g')
+    expect(findDuplicateVisualRule(rules, rule('', inProfile('p1')), 'p1')?.id).toBe('p')
+    expect(findDuplicateVisualRule(rules.slice(1), rule(''), 'p1')?.id).toBe('p')
+    expect(findDuplicateVisualRule(rules.slice(0, 1), rule('', inProfile('p1')), 'p1')?.id).toBe('g')
+    // Rules of a profile that is not in use do not touch this traffic.
+    expect(findDuplicateVisualRule(rules.slice(2), rule(''), 'p1')).toBeNull()
+  })
+
+  it('ignores disabled rules, the edited rule and other types', () => {
+    expect(findDuplicateVisualRule([rule('g', { enabled: false })], rule(''), 'p1')).toBeNull()
+    expect(findDuplicateVisualRule([rule('g')], rule('g'), 'p1', 'g')).toBeNull()
+    expect(findDuplicateVisualRule([rule('g', { rule_type: 'DOMAIN' })], rule(''), 'p1')).toBeNull()
+  })
+
+  it.each([
+    ['DOMAIN-SUFFIX', '+.Example.com', 'example.com.'],
+    ['IP-CIDR', '10.1.2.3/8', '10.0.0.0/8'],
+    ['IP-CIDR', '1.1.1.1', '1.1.1.1/32'],
+    ['IP-CIDR6', '2001:DB8:0:0::1/32', '2001:db8::/32'],
+    ['IP-ASN', 'AS13335', '13335'],
+  ] as const)('sees %s %s and %s as the same value', (rule_type, stored, typed) => {
+    expect(findDuplicateVisualRule([rule('g', { rule_type, value: stored })], rule('', { rule_type, value: typed }), null)?.id).toBe('g')
+  })
+
+  it('keeps different networks apart', () => {
+    const stored = [rule('g', { rule_type: 'IP-CIDR', value: '10.0.0.0/8' })]
+    expect(findDuplicateVisualRule(stored, rule('', { rule_type: 'IP-CIDR', value: '10.0.0.0/9' }), null)).toBeNull()
+    expect(findDuplicateVisualRule(stored, rule('', { rule_type: 'IP-CIDR', value: '11.0.0.0/8' }), null)).toBeNull()
+  })
+
+  it('names the existing rule when saving would repeat it', () => {
+    const result = prepareVisualRuleCandidate(rule(''), [rule('g')])
+    expect(result).toMatchObject({ error: { field: 'value', duplicateId: 'g' } })
   })
 })

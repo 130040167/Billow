@@ -14,11 +14,12 @@ use crate::diagnostics::{self, RuleMatchInput};
 use crate::engine::{Engine, EngineInfo, EnginesState};
 use crate::i18n::{self, Locale};
 use crate::kernel::{GithubReleaseClient, KernelManager, PlatformTarget, parse_channel};
+use crate::nodes;
 use crate::override_library::SaveOverrideItemInput;
 use crate::probe;
 use crate::profile::{
-    DesktopAppSplit, HttpSubscriptionClient, KernelLaunch, KernelSettings, ProcessRuntime, ProfileBook,
-    ProfileSnapshot, RuleToggle, SaveCompositeProfileInput, SaveCustomNodeInput,
+    DesktopAppSplit, HttpSubscriptionClient, KernelLaunch, KernelSettings, NodeTestPrep, NodeTestScope,
+    ProcessRuntime, ProfileBook, ProfileSnapshot, RuleToggle, SaveCompositeProfileInput, SaveCustomNodeInput,
 };
 use crate::resources;
 use crate::secret_store::{
@@ -32,7 +33,7 @@ use crate::sync::{self, SyncContext, SyncTransport, WebDavSyncTransport};
 use crate::takeover::{self, HostTun, HostVpn, MemoryProxy};
 use crate::traffic_history::TrafficHistory;
 use crate::visual_providers::VisualProvidersState;
-use crate::visual_rules::VisualRule;
+use crate::visual_rules::{RuleHit, VisualRule};
 
 #[derive(Debug, Clone)]
 pub struct ServerEvent {
@@ -211,7 +212,9 @@ impl ServerState {
             probe_cancel: Mutex::new(None),
             node_test_cancel: Mutex::new(None),
             exit_ip_cancel: Mutex::new(None),
-            run_seq: AtomicU64::new(1),
+            // Browsers drop events of runs older than the last one they saw, so
+            // ids must keep growing across server restarts.
+            run_seq: AtomicU64::new(diagnostics::now_ms()),
             events,
         }
     }
@@ -242,6 +245,83 @@ impl ServerState {
         if let Ok(val) = serde_json::to_value(snap) {
             self.emit("profile-changed", val);
         }
+    }
+
+    /// Tests node latency without holding the session during the probes, so the
+    /// panel stays responsive and `cancel_node_test` takes effect at once. A
+    /// newer run replaces the one in progress.
+    fn run_node_test(&self, scope: NodeTestScope<'_>) -> ProfileSnapshot {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let slot = || self.node_test_cancel.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(previous) = slot().replace(Arc::clone(&cancel)) {
+            previous.store(true, Ordering::Release);
+        }
+        let run_id = self.run_seq.fetch_add(1, Ordering::Relaxed);
+        let snapshot = self.probe_nodes(scope, run_id, &cancel);
+        let mut active = slot();
+        if active.as_ref().is_some_and(|flag| Arc::ptr_eq(flag, &cancel)) {
+            *active = None;
+        }
+        drop(active);
+        self.emit_snapshot(&snapshot);
+        snapshot
+    }
+
+    fn probe_nodes(&self, scope: NodeTestScope<'_>, run_id: u64, cancel: &AtomicBool) -> ProfileSnapshot {
+        let plan = {
+            let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+            let Session { book, runtime, .. } = &mut *s;
+            if cancel.load(Ordering::Acquire) {
+                return book.snapshot();
+            }
+            let kernel = runtime.kernel_session();
+            // Without a kernel, TCPing can still reach the servers directly.
+            let offline = if runtime.running() {
+                None
+            } else {
+                book.prepare_offline_tcping_test(scope, runtime.provider_home().as_deref(), true)
+            };
+            match offline.unwrap_or_else(|| book.prepare_node_test(scope, runtime, kernel)) {
+                NodeTestPrep::Immediate(snapshot) => return snapshot,
+                NodeTestPrep::Plan(plan) => plan,
+            }
+        };
+        let total = plan.nodes.len();
+        let mut tested = 0;
+        let outcome = nodes::fetch_provider_delays_with_options(
+            plan.endpoint.as_ref(),
+            &plan.nodes,
+            &plan.catalog,
+            &plan.probe_options,
+            Some(cancel),
+            &mut |node, delay, failed, delay_kind| {
+                if !plan.emit_progress {
+                    return;
+                }
+                tested += 1;
+                let event = nodes::NodeTestEvent {
+                    node: node.to_string(),
+                    delay,
+                    failed,
+                    tested,
+                    total,
+                    run_id: Some(run_id),
+                    delay_kind,
+                };
+                if let Ok(payload) = serde_json::to_value(event) {
+                    self.emit("node-test", payload);
+                }
+            },
+        );
+        let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+        let Session { book, runtime, .. } = &mut *s;
+        if !cancel.load(Ordering::Acquire) {
+            let kernel = runtime.kernel_session();
+            if book.finish_node_test(&plan, outcome, runtime, kernel) {
+                runtime.invalidate_node_catalog();
+            }
+        }
+        book.snapshot()
     }
 
     fn monitor_kernel(&self, session: &mut Session) {
@@ -1225,57 +1305,23 @@ impl ServerState {
             }
             "test_profile_group" => {
                 let group = req_str(&args, &["group"])?;
-                let snap = {
-                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
-                    let Session { book, runtime, .. } = &mut *s;
-                    book.test_group(group, runtime)
-                };
-                self.emit_snapshot(&snap);
-                to_json(snap)
+                to_json(self.run_node_test(NodeTestScope::Group(group)))
             }
-            "test_all_nodes" => {
-                let snap = {
-                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
-                    let Session { book, runtime, .. } = &mut *s;
-                    book.test_all_with_progress(runtime, &mut |_, _, _, _, _| {})
-                };
-                self.emit_snapshot(&snap);
-                to_json(snap)
-            }
+            "test_all_nodes" => to_json(self.run_node_test(NodeTestScope::All)),
             "test_failed_nodes" => {
                 let group = opt_str(&args, &["group"]);
-                let snap = {
-                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
-                    let Session { book, runtime, .. } = &mut *s;
-                    if let Some(g) = group {
-                        book.test_group(g, runtime)
-                    } else {
-                        book.test_all_with_progress(runtime, &mut |_, _, _, _, _| {})
-                    }
-                };
-                self.emit_snapshot(&snap);
-                to_json(snap)
+                to_json(self.run_node_test(NodeTestScope::Failed(group)))
             }
             "test_node" => {
                 let node = req_str(&args, &["node"])?;
-                let snap = {
-                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
-                    let Session { book, runtime, .. } = &mut *s;
-                    book.test_node(node, runtime)
-                };
-                self.emit_snapshot(&snap);
-                to_json(snap)
+                to_json(self.run_node_test(NodeTestScope::Single(node)))
             }
             "cancel_node_test" => {
-                if let Some(flag) = self
-                    .node_test_cancel
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .take()
-                {
+                let active = self.node_test_cancel.lock().unwrap_or_else(|p| p.into_inner()).take();
+                if let Some(flag) = &active {
                     flag.store(true, Ordering::Release);
                 }
-                Ok(json!(true))
+                Ok(json!(active.is_some()))
             }
             "node_detail" => {
                 let name = req_str(&args, &["name"])?;
@@ -1744,6 +1790,29 @@ impl ServerState {
                     engine,
                 )?;
                 to_json(result)
+            }
+            "group_usage" => {
+                let group = req_str(&args, &["group"])?;
+                let context = {
+                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                    let Session { book, runtime, .. } = &mut *s;
+                    book.group_usage_context(runtime)
+                };
+                to_json(context.map_or(diagnostics::GroupUsage::Unknown, |context| context.evaluate(group)))
+            }
+            "match_custom_rule" => {
+                let hit = RuleHit {
+                    kind: req_str(&args, &["rule"])?.to_string(),
+                    payload: req_str(&args, &["rulePayload", "rule_payload"])?.to_string(),
+                    policy: opt_str(&args, &["policy"]).unwrap_or_default().to_string(),
+                };
+                let context = self
+                    .session
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .book
+                    .custom_rule_context();
+                to_json(context.find(&hit))
             }
             "kernel_providers" => {
                 let providers = {

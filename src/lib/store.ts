@@ -55,6 +55,7 @@ import {
 import { entryById, SETTINGS_CATEGORIES, SETTINGS_TAB_ALIASES } from './settings/catalog'
 import { isCancellation } from './toolResults'
 import { haptic } from './ui/haptics'
+import { findDuplicateVisualRule } from './visualRules'
 import {
   dnsHostOf,
   defaultSyncStatus,
@@ -241,6 +242,8 @@ export interface RulesActionRequest {
   tab: RulesTab
   profileId?: string | null
   prefill?: RulesVisualPrefill | null
+  /** Open this existing custom rule for editing instead of a new one (R10). */
+  editRuleId?: string | null
 }
 
 /** Asked before the current page or tab is left; return false to hold navigation until `proceed()` runs. */
@@ -1428,7 +1431,7 @@ export function createStore(backend: Backend) {
   /** Open RulesView directly on a specific tab (`running`, `custom` or `sets`) with optional prefill (R4). */
   function openRulesAction(
     tab: RulesTab,
-    options?: { profileId?: string | null; prefill?: RulesVisualPrefill | null },
+    options?: { profileId?: string | null; prefill?: RulesVisualPrefill | null; editRuleId?: string | null },
   ) {
     const commit = () => {
       rulesActionRequest.value = {
@@ -1436,6 +1439,7 @@ export function createStore(backend: Backend) {
         tab,
         profileId: options?.profileId ?? null,
         prefill: options?.prefill ?? null,
+        editRuleId: options?.editRuleId ?? null,
       }
     }
     go({ page: 'rules', tab }, undefined, { onCommit: commit })
@@ -2286,40 +2290,35 @@ export function createStore(backend: Backend) {
     testProgress.value = { tested: event.tested, total: event.total }
   }
 
-  /** One line after 全部测速: how many real nodes answered; nested group entries are skipped. */
-  function testSummary(result: Snapshot): string | null {
-    const groups = new Set(result.node_catalog.map((group) => group.name))
+  /**
+   * Announces a finished batch: how many real nodes answered, nested groups and
+   * blocking policies aside. A batch without a single answer points at the
+   * network instead of at its nodes (R8). `quiet` keeps only that hint.
+   */
+  function announceNodeTest(result: Snapshot, targetNames?: readonly string[], quiet = false) {
+    const targets = targetNames ? new Set(targetNames) : null
+    const skipped = new Set(['REJECT', 'REJECT-DROP', 'PASS', ...result.node_catalog.map((group) => group.name)])
     const seen = new Map<string, boolean>()
     result.node_catalog.forEach((group) =>
       group.nodes.forEach((node) => {
-        if (groups.has(node.name) || seen.has(node.name)) return
+        if (skipped.has(node.name) || seen.has(node.name) || (targets && !targets.has(node.name))) return
         if (node.failed) seen.set(node.name, false)
         else if (node.delay_ms != null) seen.set(node.name, true)
       }),
     )
-    if (!seen.size) return null
     const ok = [...seen.values()].filter(Boolean).length
-    const failed = seen.size - ok
-    return failed ? tr('测速完成：{0} 个可用，{1} 个超时', { 0: ok, 1: failed }) : tr('测速完成：{0} 个节点全部可用', { 0: ok })
+    announceTestCounts(ok, seen.size - ok, quiet)
   }
 
-  /** Summary scoped to a specific subset of retested nodes (e.g. `retestFailedNodes`). */
-  function testSummaryForNodes(result: Snapshot, targetNames: readonly string[]): string | null {
-    const targets = new Set(targetNames)
-    if (!targets.size) return null
-    const groups = new Set(result.node_catalog.map((group) => group.name))
-    const seen = new Map<string, boolean>()
-    result.node_catalog.forEach((group) =>
-      group.nodes.forEach((node) => {
-        if (groups.has(node.name) || !targets.has(node.name) || seen.has(node.name)) return
-        if (node.failed) seen.set(node.name, false)
-        else if (node.delay_ms != null) seen.set(node.name, true)
-      }),
-    )
-    if (!seen.size) return null
-    const ok = [...seen.values()].filter(Boolean).length
-    const failed = seen.size - ok
-    return failed ? tr('测速完成：{0} 个可用，{1} 个超时', { 0: ok, 1: failed }) : tr('测速完成：{0} 个节点全部可用', { 0: ok })
+  function announceTestCounts(ok: number, failed: number, quiet = false) {
+    if (!ok && failed > 1) {
+      toast(tr('全部 {0} 个节点都没有响应，请检查网络连接', { 0: failed }), 'error')
+    } else if (!quiet && ok + failed) {
+      toast(
+        failed ? tr('测速完成：{0} 个可用，{1} 个超时', { 0: ok, 1: failed }) : tr('测速完成：{0} 个节点全部可用', { 0: ok }),
+        'success',
+      )
+    }
   }
 
   function clearTestProgress() {
@@ -2406,6 +2405,38 @@ export function createStore(backend: Backend) {
     const at = Date.now()
     names.forEach((name) => {
       testTimes.value[name] = at
+    })
+  }
+
+  function selectedNode(from: Snapshot, group: string): string | undefined {
+    return from.node_catalog.find((item) => item.name === group)?.now
+  }
+
+  /** Groups already hinted in this app run, by profile. */
+  const hintedGroups = new Set<string>()
+
+  /** After a switch in a group no rule leads to, says once that the exit stays the same (R9). */
+  async function hintUnusedGroup(group: string) {
+    const profile = snapshot.value.active_id
+    const key = JSON.stringify([profile, group])
+    const applies = () =>
+      !stopped &&
+      snapshot.value.connected &&
+      snapshot.value.mode === 'rule' &&
+      snapshot.value.active_id === profile &&
+      !hintedGroups.has(key)
+    if (!applies()) return
+    try {
+      if ((await backend.groupUsage(group)) !== 'unused' || !applies()) return
+    } catch (error) {
+      // The switch itself worked; the hint is optional.
+      console.error(error)
+      return
+    }
+    hintedGroups.add(key)
+    toast(tr('当前规则没有用到这个代理组，网络出口不会改变'), 'info', {
+      label: tr('查看规则'),
+      onClick: () => go({ page: 'rules', tab: 'running' }),
     })
   }
 
@@ -4156,12 +4187,7 @@ export function createStore(backend: Backend) {
           if (explicitError) {
             toast(explicitError, 'info')
           } else {
-            toast(
-              failed
-                ? tr('测速完成：{0} 个可用，{1} 个超时', { 0: ok, 1: failed })
-                : tr('测速完成：{0} 个节点全部可用', { 0: ok }),
-              'success',
-            )
+            announceTestCounts(ok, failed)
           }
         }
         return results
@@ -4266,9 +4292,14 @@ export function createStore(backend: Backend) {
       return true
     },
 
-    selectNode: (group: string, node: string) => {
+    async selectNode(group: string, node: string) {
       if (isIos.value) haptic('selection')
-      return act(`select:${group}`, () => backend.selectNode(group, node))
+      const before = selectedNode(snapshot.value, group)
+      const result = await act(`select:${group}`, () => backend.selectNode(group, node))
+      if (result && !result.nodes_error && before !== node && selectedNode(result, group) === node) {
+        void hintUnusedGroup(group)
+      }
+      return result
     },
     /** 恢复自动: a fixed url-test / fallback group picks by its own strategy again (R28). */
     unfixGroup: (group: string) => act(`select:${group}`, () => backend.unfixGroup(group), tr('已恢复自动选择')),
@@ -4282,6 +4313,7 @@ export function createStore(backend: Backend) {
       if (result && !result.nodes_error) {
         const names = snapshot.value.node_catalog.find((item) => item.name === group)?.nodes.map((item) => item.name) ?? []
         stampTestTimes(names)
+        announceNodeTest(result, names, true)
       }
       return result
     },
@@ -4295,8 +4327,7 @@ export function createStore(backend: Backend) {
       const names = [...new Set(snapshot.value.node_catalog.flatMap((group) => group.nodes.map((node) => node.name)))]
       const result = await runNodeTest({ kind: 'all' }, 'testAll', names, () => backend.testAll())
       if (result && !result.nodes_error) {
-        const summary = testSummary(result)
-        if (summary) toast(summary, 'success')
+        announceNodeTest(result)
       } else if (result?.nodes_error) {
         clearTestProgress()
       }
@@ -4318,8 +4349,7 @@ export function createStore(backend: Backend) {
       const result = await runNodeTest(scope, key, failedNames, () => backend.testFailedNodes(group ?? null))
       if (result && !result.nodes_error) {
         stampTestTimes(failedNames)
-        const summary = testSummaryForNodes(result, failedNames)
-        if (summary) toast(summary, 'success')
+        announceNodeTest(result, failedNames)
       } else if (result?.nodes_error) {
         clearTestProgress()
       }
@@ -4375,6 +4405,26 @@ export function createStore(backend: Backend) {
       backend.dnsCompareQuery(name, qtype, directServer ?? null),
     /** Read-only static rule match evaluation outside the mutating action queue (R2, R4). */
     matchRule: (input: RuleMatchInput) => backend.matchRule(input),
+    /**
+     * The custom rule a connection matched, ready to edit (R10). Null when the
+     * hit belongs to the subscription, cannot be attributed, or the rule is gone.
+     */
+    async customRuleOf(row: Pick<ConnectionRow, 'rule' | 'rule_payload' | 'chains'>): Promise<VisualRule | null> {
+      try {
+        const id = await backend.matchCustomRule({
+          rule: row.rule,
+          rule_payload: row.rule_payload,
+          policy: row.chains.at(-1) ?? null,
+        })
+        return snapshot.value.visual_rules.rules.find((rule) => rule.id === id) ?? null
+      } catch (error) {
+        console.error(error)
+        return null
+      }
+    },
+    /** The enabled custom rule a new one would repeat, in the global or current profile's rules (R10). */
+    duplicateRuleOf: (candidate: Pick<VisualRule, 'scope' | 'rule_type' | 'value'>, ignoreId: string | null = null) =>
+      findDuplicateVisualRule(snapshot.value.visual_rules.rules, candidate, snapshot.value.active_id, ignoreId),
     /** Exit IP lookup, its stale mark, manual flag, signature and last failure (R40, R4, R7). */
     exitIp,
     exitIpStale,

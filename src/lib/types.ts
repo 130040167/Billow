@@ -2720,6 +2720,21 @@ export interface RulesResult {
   error: string | null
 }
 
+/** Whether current traffic can pass through a proxy group; `unknown` must stay silent (R9). */
+export type GroupUsage = 'used' | 'unused' | 'unknown'
+
+export function normalizeGroupUsage(raw: unknown): GroupUsage {
+  return raw === 'used' || raw === 'unused' ? raw : 'unknown'
+}
+
+/** What a connection reports about the rule it matched (R10). */
+export interface ConnectionRuleHit {
+  rule: string
+  rule_payload: string
+  /** Policy the rule chose: the last entry of the connection's `chains`. */
+  policy?: string | null
+}
+
 /** Input for read-only static rule match evaluation (`match_rule` IPC). */
 export interface RuleMatchInput {
   target: string

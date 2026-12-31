@@ -18,6 +18,7 @@ import {
   normalizeEngines,
   normalizeExitIp,
   normalizeFullOverridePreview,
+  normalizeGroupUsage,
   normalizeKernel,
   normalizeIosEngines,
   normalizeLinuxTunStatus,
@@ -59,6 +60,7 @@ import {
   type BandwidthTestProgress,
   type BandwidthTestResult,
   type ConfigOverview,
+  type ConnectionRuleHit,
   type CuratedRulePack,
   type CustomNodeDelayResult,
   type CustomNodeShare,
@@ -73,6 +75,7 @@ import {
   type DnsQueryType,
   type EnginesState,
   type FullOverridePreview,
+  type GroupUsage,
   type IosEngineState,
   type IosPrepareResult,
   type IosVpnStatus,
@@ -479,6 +482,10 @@ export interface Backend {
   restoreAllDisabledRules(): Promise<RulesSnapshot>
   /** Read-only static rule match evaluation against live rules and cached rule-sets. */
   matchRule(input: RuleMatchInput): Promise<RuleMatchResult>
+  /** Whether current traffic can pass through this proxy group in rule mode (R9). */
+  groupUsage(group: string): Promise<GroupUsage>
+  /** Id of the custom rule a connection matched; null when it cannot be attributed to one (R10). */
+  matchCustomRule(hit: ConnectionRuleHit): Promise<string | null>
   providers(): Promise<ProvidersResult>
   providerAction(kind: 'proxy' | 'rule', name: string, action: 'update' | 'healthcheck'): Promise<void>
   upgradeGeo(keys: GeoKey[], jsdelivrOnce: boolean, progress: (item: GeoUpdate) => void): Promise<GeoBatch>
@@ -1280,6 +1287,15 @@ function createRpcBackend(transport: RpcTransport): Backend {
           },
         }),
       ),
+    groupUsage: async (group) => normalizeGroupUsage(await call<unknown>('group_usage', { group })),
+    matchCustomRule: async (hit) => {
+      const id = await call<unknown>('match_custom_rule', {
+        rule: hit.rule,
+        rulePayload: hit.rule_payload,
+        policy: hit.policy ?? null,
+      })
+      return typeof id === 'string' && id ? id : null
+    },
     providers: async () => {
       const raw = await call<ProvidersResult>('kernel_providers')
       return { providers: Array.isArray(raw.providers) ? raw.providers : [], error: raw.error ?? null }
@@ -1593,6 +1609,8 @@ export function demoOptionsFromUrl(search?: string) {
       ?? (flags.includes('traffic') ? ('history' as const) : undefined),
     bandwidth: (['slow', 'upload-fail', 'fail'] as const).find((name) => flags.includes(`bandwidth-${name}`)),
     diagnostics: flags.includes('diagnostics-fail') ? ('fail' as const) : undefined,
+    nodeTest: (['flaky', 'timeout'] as const).find((name) => flags.includes(`test-${name}`)),
+    customRule: flags.includes('custom-rule'),
   }
 }
 

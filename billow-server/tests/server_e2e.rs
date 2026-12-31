@@ -634,13 +634,20 @@ fn resolving_a_sync_conflict_applies_the_traffic_switches_at_once() {
 /// nothing to the internet and lasts until it is cancelled.
 #[cfg(unix)]
 fn start_connected_panel(dir: &std::path::Path) -> (ServerChild, SocketAddr, TcpListener) {
+    start_connected_panel_with(dir, "proxies: []\nrules: [\"MATCH,DIRECT\"]\n")
+}
+
+/// Like [`start_connected_panel`] with a profile of its own. The stub leaves
+/// the config it was started with in `kernel.yaml`.
+#[cfg(unix)]
+fn start_connected_panel_with(dir: &std::path::Path, profile: &str) -> (ServerChild, SocketAddr, TcpListener) {
     use std::os::unix::fs::PermissionsExt;
 
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = proxy.local_addr().unwrap().port();
     // Reports the port like the native kernel, and ends with the server, also when that is killed.
     let kernel = dir.join("stub-kernel.sh");
-    let script = format!("#!/bin/sh\ncase \"$*\" in *--check*) exit 0;; esac\necho 'instance=stub listen=127.0.0.1:{port}'\nwhile kill -0 $PPID 2>/dev/null; do sleep 0.2; done\n");
+    let script = format!("#!/bin/sh\ncase \"$*\" in *--check*) exit 0;; esac\ncp \"$1\" '{}'\necho 'instance=stub listen=127.0.0.1:{port}'\nwhile kill -0 $PPID 2>/dev/null; do sleep 0.2; done\n", dir.join("kernel.yaml").display());
     std::fs::write(&kernel, script).unwrap();
     std::fs::set_permissions(&kernel, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -651,7 +658,7 @@ fn start_connected_panel(dir: &std::path::Path) -> (ServerChild, SocketAddr, Tcp
     let (guard, addr) = start_panel_with_binary(
         &binary, dir, &["--engine", "rust", "--rust-kernel-path", kernel.to_str().unwrap()],
     );
-    let content = format!("mixed-port: {port}\nproxies: []\nrules: [\"MATCH,DIRECT\"]\n");
+    let content = format!("mixed-port: {port}\n{profile}");
     let added = rpc(addr, "add_local_profile", serde_json::json!({"name":"stub","content":content}));
     let mut settings = added["settings"].clone();
     settings["mixed_port"] = port.into();
@@ -752,4 +759,175 @@ fn cancelling_a_leak_test_stops_it_during_the_exit_lookup() {
         }
     }
     assert_eq!(phases, ["dns", "ipv6", "webrtc"]);
+}
+
+/// Answers a kernel's `/proxies` and delay probes. `reply` gets the node and
+/// how often it was asked; the names of all probed nodes are kept.
+#[cfg(unix)]
+fn start_controller(
+    dir: &std::path::Path,
+    groups: Value,
+    reply: impl Fn(&str, usize) -> bool + Send + Sync + 'static,
+) -> Arc<Mutex<Vec<String>>> {
+    let config = std::fs::read_to_string(dir.join("kernel.yaml")).unwrap();
+    let address = config
+        .lines()
+        .find_map(|line| line.strip_prefix("external-controller:"))
+        .expect("controller address")
+        .trim()
+        .trim_matches(['\'', '"'])
+        .to_string();
+    let listener = TcpListener::bind(&address).unwrap();
+    let probes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (log, reply) = (Arc::clone(&probes), Arc::new(reply));
+    let groups = serde_json::json!({ "proxies": groups }).to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let (log, reply, groups) = (Arc::clone(&log), Arc::clone(&reply), groups.clone());
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                let read = stream.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..read]).into_owned();
+                let path = head.split_whitespace().nth(1).unwrap_or_default();
+                let (status, body) = if path.contains("/delay?") {
+                    let node = path.split('/').nth(2).unwrap_or_default().to_string();
+                    let attempt = {
+                        let mut log = log.lock().unwrap();
+                        log.push(node.clone());
+                        log.iter().filter(|name| **name == node).count()
+                    };
+                    if reply(&node, attempt) {
+                        ("200 OK", r#"{"delay":42}"#)
+                    } else {
+                        ("504 Gateway Timeout", "{}")
+                    }
+                } else if path == "/proxies" {
+                    ("200 OK", groups.as_str())
+                } else {
+                    ("404 Not Found", "{}")
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    probes
+}
+
+/// A profile whose controller port is free and not shared between tests.
+#[cfg(unix)]
+fn profile_with_nodes(names: &[String], rest: &str) -> String {
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let proxies: String = names
+        .iter()
+        .map(|name| format!("  - {{ name: {name}, type: ss, server: 192.0.2.1, port: 443, cipher: aes-128-gcm, password: p }}\n"))
+        .collect();
+    format!("external-controller: 127.0.0.1:{port}\nproxies:\n{proxies}{rest}")
+}
+
+#[cfg(unix)]
+fn delays(snapshot: &Value, group: &str) -> Vec<Option<u64>> {
+    let groups = snapshot["node_catalog"].as_array().unwrap();
+    let group = groups.iter().find(|item| item["name"] == group).unwrap_or_else(|| panic!("{groups:?}"));
+    group["nodes"].as_array().unwrap().iter().map(|node| node["delay_ms"].as_u64()).collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn node_tests_retest_failures_once_and_stream_every_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let names = ["ok", "flaky", "dead"].map(String::from);
+    let rest = "proxy-groups:\n  - { name: Proxy, type: select, proxies: [ok, flaky, dead] }\n  - { name: Idle, type: select, proxies: [ok] }\nrules: ['MATCH,Proxy']\n";
+    let (_guard, addr, _proxy) = start_connected_panel_with(dir.path(), &profile_with_nodes(&names, rest));
+    let groups = serde_json::json!({
+        "Proxy": { "type": "Selector", "all": names, "now": "ok" },
+        "Idle": { "type": "Selector", "all": ["ok"], "now": "ok" },
+    });
+    let probes = start_controller(dir.path(), groups, |node, attempt| node == "ok" || (node == "flaky" && attempt == 2));
+
+    let mut events = TcpStream::connect(addr).unwrap();
+    events.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    events.write_all(b"GET /api/events HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let mut lines = BufReader::new(events).lines();
+    assert!(lines.next().unwrap().unwrap().starts_with("HTTP/1.1 200"));
+
+    let snapshot = rpc(addr, "test_profile_group", serde_json::json!({"group":"Proxy"}));
+    assert_eq!(delays(&snapshot, "Proxy"), [Some(42), Some(42), None]);
+    let count = |name: &str| probes.lock().unwrap().iter().filter(|probe| *probe == name).count();
+    assert_eq!(["ok", "flaky", "dead"].map(count), [1, 2, 2]);
+
+    let mut seen = Vec::new();
+    while seen.len() < 3 {
+        let line = lines.next().expect("event stream open").expect("node test event");
+        let Some(data) = line.strip_prefix("data:") else { continue };
+        match serde_json::from_str::<Value>(data.trim()) {
+            Ok(event) if event["tested"].is_u64() => {
+                assert_eq!(event["total"], 3, "{event}");
+                seen.push((event["node"].as_str().unwrap().to_string(), event["tested"].as_u64().unwrap()));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(seen[0], ("ok".to_string(), 1), "failures wait for their retest");
+    assert_eq!(seen.iter().map(|event| event.1).collect::<Vec<_>>(), [1, 2, 3]);
+
+    // Only the node that failed is tested again.
+    probes.lock().unwrap().clear();
+    rpc(addr, "test_failed_nodes", serde_json::json!({"group":null}));
+    assert_eq!((count("ok"), count("flaky"), count("dead")), (0, 0, 2));
+
+    let usage = |group: &str| rpc(addr, "group_usage", serde_json::json!({"group":group}));
+    assert_eq!((usage("Proxy"), usage("Idle"), usage("Gone")), ("used".into(), "unused".into(), "unknown".into()));
+
+    let rule = serde_json::json!({
+        "id": "", "enabled": true, "scope": {"kind":"global"}, "rule_type": "DOMAIN-SUFFIX",
+        "value": "a.example", "policy": "Proxy", "no_resolve": false, "note": "",
+    });
+    let id = rpc(addr, "add_visual_rule", serde_json::json!({"rule":rule,"prepend":true}))["visual_rules"]["rules"][0]["id"].clone();
+    let trace = |payload: &str, policy: &str| {
+        rpc(addr, "match_custom_rule", serde_json::json!({"rule":"DomainSuffix","rulePayload":payload,"policy":policy}))
+    };
+    assert_eq!(trace("a.example", "Proxy"), id);
+    assert_eq!((trace("b.example", "Proxy"), trace("a.example", "DIRECT")), (Value::Null, Value::Null));
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_a_node_test_answers_at_once_and_stops_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let names: Vec<String> = (0..60).map(|index| format!("n{index}")).collect();
+    let rest = format!("proxy-groups:\n  - {{ name: Proxy, type: select, proxies: [{}] }}\nrules: ['MATCH,Proxy']\n", names.join(", "));
+    let (_guard, addr, _proxy) = start_connected_panel_with(dir.path(), &profile_with_nodes(&names, &rest));
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let hold = Arc::clone(&gate);
+    let groups = serde_json::json!({ "Proxy": { "type": "Selector", "all": names, "now": "n0" } });
+    let probes = start_controller(dir.path(), groups, move |_, _| {
+        let open = hold.0.lock().unwrap();
+        drop(hold.1.wait_timeout_while(open, Duration::from_secs(4), |open| !*open).unwrap());
+        true
+    });
+    assert_eq!(rpc(addr, "cancel_node_test", Value::Null), false);
+
+    let running = std::thread::spawn(move || rpc(addr, "test_all_nodes", Value::Null));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probes.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "no probe arrived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The panel stays usable during the test, and the cancel does not wait for it.
+    let started = Instant::now();
+    assert_eq!(rpc(addr, "profile_state", Value::Null)["connected"], true);
+    assert_eq!(rpc(addr, "cancel_node_test", Value::Null), true);
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+
+    let snapshot = running.join().unwrap();
+    assert!(delays(&snapshot, "Proxy").iter().all(Option::is_none), "a cancelled test commits nothing");
+    assert!(probes.lock().unwrap().len() < 60, "queued nodes are not probed");
+    assert_eq!(rpc(addr, "cancel_node_test", Value::Null), false);
 }

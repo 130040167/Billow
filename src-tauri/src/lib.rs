@@ -4549,6 +4549,53 @@ async fn match_rule(
     .map_err(|err| err.to_string())?
 }
 
+/// Whether current traffic can pass through `group` in rule mode (R9).
+/// Captures state under a short lock and evaluates off-lock.
+#[tauri::command]
+async fn group_usage(app: AppHandle, group: String) -> diagnostics::GroupUsage {
+    let context = with_session_raw(&app, |session| {
+        let ProfileSession { book, runtime, .. } = session;
+        let context = book.group_usage_context(runtime)?;
+        Some((context, runtime.rule_provider_home()))
+    });
+    let Some((context, (engine, home))) = context else {
+        return diagnostics::GroupUsage::Unknown;
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        context.or_applied_config(|| ios_provider_yaml(&home, engine)).evaluate(&group)
+    })
+    .await
+    .unwrap_or(diagnostics::GroupUsage::Unknown)
+}
+
+/// Id of the custom rule a connection matched, or `None` when the hit cannot be
+/// attributed to one (R10). `policy` is the last entry of the connection's chain.
+#[tauri::command]
+async fn match_custom_rule(
+    app: AppHandle,
+    rule: String,
+    rule_payload: String,
+    policy: Option<String>,
+) -> Option<String> {
+    let (mut context, (engine, home)) = with_session_raw(&app, |session| {
+        (session.book.custom_rule_context(), session.runtime.rule_provider_home())
+    });
+    tauri::async_runtime::spawn_blocking(move || {
+        if context.running.config.is_empty() {
+            context.running.config = ios_provider_yaml(&home, engine)?;
+            context.running.filtered = true;
+        }
+        context.find(&visual_rules::RuleHit {
+            kind: rule,
+            payload: rule_payload,
+            policy: policy.unwrap_or_default(),
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 #[tauri::command(async)]
 fn kernel_providers(app: AppHandle) -> ProvidersSnapshot {
     with_session_raw(&app, |session| {
@@ -9961,6 +10008,8 @@ pub fn run() {
             exit_ip,
             kernel_rules,
             match_rule,
+            group_usage,
+            match_custom_rule,
             set_rule_disabled,
             restore_all_disabled_rules,
             clear_logs,

@@ -1771,6 +1771,58 @@ pub struct RuleMatchContext {
     pub config_yaml: String,
 }
 
+/// Snapshot of state needed to evaluate [`Self::evaluate`] off the session lock.
+#[derive(Debug, Clone)]
+pub struct GroupUsageContext {
+    config_yaml: Option<String>,
+    disabled_rules: BTreeSet<String>,
+    catalog: Arc<nodes::RuntimeCatalog>,
+}
+
+impl GroupUsageContext {
+    /// Fills in the config a Packet Tunnel runs when another process launched
+    /// it. Disabled rules are already missing there.
+    pub fn or_applied_config(mut self, read: impl FnOnce() -> Option<String>) -> Self {
+        if self.config_yaml.is_none() {
+            self.config_yaml = read();
+            self.disabled_rules.clear();
+        }
+        self
+    }
+
+    pub fn evaluate(&self, group: &str) -> diagnostics::GroupUsage {
+        self.config_yaml
+            .as_deref()
+            .and_then(|yaml| diagnostics::filter_disabled_rules(yaml, &self.disabled_rules).ok())
+            .and_then(|yaml| parse_config(&yaml).ok())
+            .map_or(diagnostics::GroupUsage::Unknown, |config| {
+                diagnostics::group_usage(&config, &self.catalog, group)
+            })
+    }
+}
+
+/// Snapshot of state needed to trace a rule hit back to a custom rule.
+#[derive(Debug, Clone)]
+pub struct CustomRuleContext {
+    pub running: visual_rules::RunningRules,
+    desktop_app_split: DesktopAppSplit,
+    tailscale_routing: TailscaleRoutingSettings,
+}
+
+impl CustomRuleContext {
+    pub fn find(&self, hit: &visual_rules::RuleHit) -> Option<String> {
+        visual_rules::custom_rule_for_hit(&self.running, hit, |config| {
+            let mut lines = desktop_app_split_rules(&self.desktop_app_split);
+            if let Some(node) = config.as_mapping().and_then(|root| {
+                resolve_tailscale_runtime_proxy_name(root, &self.tailscale_routing.node_name)
+            }) {
+                lines.extend(tailscale_managed_rules(&self.tailscale_routing, &node));
+            }
+            lines
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Takeover {
     system_proxy: bool,
@@ -13909,6 +13961,41 @@ impl ProfileBook {
         })
     }
 
+    /// State for telling whether rules use a proxy group (R9). `None` unless a
+    /// kernel runs in rule mode.
+    pub fn group_usage_context(&mut self, kernel: &mut dyn KernelLaunch) -> Option<GroupUsageContext> {
+        self.sync_nodes(kernel);
+        if !self.kernel_running
+            || matches!(self.mode.as_deref().and_then(normalize_outbound), Some("global" | "direct"))
+        {
+            return None;
+        }
+        Some(GroupUsageContext {
+            config_yaml: self.runtime_base.clone(),
+            disabled_rules: self.disabled_rules.clone(),
+            catalog: Arc::clone(&self.runtime_catalog),
+        })
+    }
+
+    /// State for tracing a connection's rule back to the custom rule it came
+    /// from (R10). `running.config` is empty when this process did not launch
+    /// the running config itself.
+    pub fn custom_rule_context(&self) -> CustomRuleContext {
+        let profile_id = self.active_id.clone().filter(|id| id != CUSTOM_PROFILE_ID);
+        CustomRuleContext {
+            running: visual_rules::RunningRules {
+                config: self.runtime_base.clone().unwrap_or_default(),
+                filtered: false,
+                disabled: self.disabled_rules.clone(),
+                rules: self.visual_rules.rules.clone(),
+                extra_targets: if profile_id.is_some() { self.custom_extra_targets() } else { Vec::new() },
+                profile_id,
+            },
+            desktop_app_split: self.settings.desktop_app_split.clone(),
+            tailscale_routing: self.settings.tailscale_routing.clone(),
+        }
+    }
+
     /// Temporarily disables or re-enables one rule. The filtered runtime config is
     /// hot-reloaded; unknown keys and failed reloads leave the previous key set.
     pub fn set_rule_disabled(
@@ -20991,6 +21078,64 @@ rules:\n  - MATCH,pick\n",
         assert_ne!(second, first, "a forced launch must stop and respawn");
         assert!(runtime.running());
         runtime.stop();
+    }
+
+    #[test]
+    fn running_config_answers_group_usage_and_custom_rule_hits() {
+        use diagnostics::GroupUsage;
+        let dir = temp_dir("routing-context");
+        let mut book = ProfileBook::open(&dir.0);
+        let mut kernel = node_kernel();
+        let content = "
+mixed-port: 7890
+proxies: [{ name: HK, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p }]
+proxy-groups:
+  - { name: Main, type: select, proxies: [HK, Media] }
+  - { name: Media, type: select, proxies: [HK] }
+  - { name: Idle, type: select, proxies: [HK] }
+rules: ['DOMAIN,media.example,Media', 'MATCH,Main']
+";
+        let id = book.add_local("Test", content).profiles[0].id.clone();
+        assert!(book.group_usage_context(&mut kernel).is_none(), "nothing runs yet");
+        let hit = visual_rules::RuleHit {
+            kind: "DomainSuffix".into(), payload: "a.example".into(), policy: "Main".into(),
+        };
+        assert_eq!(book.custom_rule_context().find(&hit), None);
+
+        book.enable(&id, &RejectSource, &mut kernel);
+        kernel.report_running = true;
+        for group in ["Main", "Media", "Idle"] {
+            kernel.catalog.members.insert(group.into(), vec!["HK".into()]);
+            kernel.auto.insert(group.into(), "HK".into());
+        }
+        let usage = |book: &mut ProfileBook, kernel: &mut NodeKernel, group: &str| {
+            book.group_usage_context(kernel).map(|context| context.evaluate(group))
+        };
+        // Main names its type in the config only; the controller reports `now`.
+        assert_eq!(usage(&mut book, &mut kernel, "Main"), Some(GroupUsage::Used));
+        assert_eq!(usage(&mut book, &mut kernel, "Media"), Some(GroupUsage::Used));
+        assert_eq!(usage(&mut book, &mut kernel, "Idle"), Some(GroupUsage::Unused));
+
+        // A temporarily disabled rule no longer carries traffic.
+        let key = diagnostics::rule_key("DOMAIN", "media.example", "Media", 0);
+        book.set_rule_disabled(RuleToggle { key, disabled: true }, &mut kernel).unwrap();
+        assert_eq!(usage(&mut book, &mut kernel, "Media"), Some(GroupUsage::Unused));
+        book.mode = Some("global".into());
+        assert_eq!(usage(&mut book, &mut kernel, "Idle"), None);
+        book.mode = Some("rule".into());
+
+        book.save_visual_rules(
+            vec![VisualRule {
+                rule_type: visual_rules::VisualRuleType::DomainSuffix,
+                value: "a.example".into(),
+                policy: "Main".into(),
+                ..Default::default()
+            }],
+            &mut kernel,
+        )
+        .unwrap();
+        let saved = book.visual_rules.rules[0].id.clone();
+        assert_eq!(book.custom_rule_context().find(&hit), Some(saved));
     }
 
     #[test]

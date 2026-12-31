@@ -19,4 +19,6 @@ export default {
   '未开启': 'Off',
   '当前出口': 'Current exit',
   '返回列表': 'Back to list',
+  '全部 {0} 个节点都没有响应，请检查网络连接': 'None of the {0} nodes responded. Check your network connection',
+  '当前规则没有用到这个代理组，网络出口不会改变': 'The current rules do not use this proxy group, so your exit will not change',
 } as Record<string, string>

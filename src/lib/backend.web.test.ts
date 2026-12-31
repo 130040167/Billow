@@ -591,3 +591,32 @@ describe('traffic RPCs on billow-server', () => {
     expect(normalizeNodeTest({ node: 'HK-01', delay: null, failed: true, tested: 2, total: 2, delay_kind: 'tcping' }).delay_kind).toBeUndefined()
   })
 })
+
+describe('group usage and custom rule RPCs on billow-server (R9, R10)', () => {
+  beforeEach(() => vi.stubGlobal('EventSource', FakeEventSource))
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    globalThis.fetch = originalFetch
+  })
+
+  it('sends the argument names of the server and normalizes the answers', async () => {
+    const answers: unknown[] = ['unused', 'surprise', 'vr1', null]
+    const calls: [string, unknown][] = []
+    globalThis.fetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      calls.push([String(url), JSON.parse(String(init?.body))])
+      return jsonResponse(answers.shift())
+    }) as typeof fetch
+    const backend = createWebBackend()
+
+    expect(await backend.groupUsage('Proxy')).toBe('unused')
+    expect(await backend.groupUsage('Proxy')).toBe('unknown')
+    expect(await backend.matchCustomRule({ rule: 'DomainSuffix', rule_payload: 'a.com', policy: 'Proxy' })).toBe('vr1')
+    expect(await backend.matchCustomRule({ rule: 'Match', rule_payload: '' })).toBeNull()
+    expect(calls).toEqual([
+      ['/api/rpc/group_usage', { group: 'Proxy' }],
+      ['/api/rpc/group_usage', { group: 'Proxy' }],
+      ['/api/rpc/match_custom_rule', { rule: 'DomainSuffix', rulePayload: 'a.com', policy: 'Proxy' }],
+      ['/api/rpc/match_custom_rule', { rule: 'Match', rulePayload: '', policy: null }],
+    ])
+  })
+})

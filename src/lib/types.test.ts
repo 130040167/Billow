@@ -50,6 +50,7 @@ import {
   type BandwidthTestProgress,
   type LeakTestItemEvent,
   type ServiceProbeItemEvent,
+  normalizeGroupUsage,
 } from './types'
 import { createDemoBackend } from './demo'
 import { applyLocale } from './i18n'
@@ -1397,5 +1398,13 @@ describe('T7 competitive parity contracts (R1–R9)', () => {
     })
     expect(clearedWifi.rules).toEqual([])
     expect(clearedWifi.trusted_ssids).toEqual([])
+  })
+})
+
+describe('normalizeGroupUsage (R9)', () => {
+  it('treats anything unexpected as unknown', () => {
+    expect(['used', 'unused', 'unknown', 'other', null, undefined, 1].map(normalizeGroupUsage)).toEqual([
+      'used', 'unused', 'unknown', 'unknown', 'unknown', 'unknown', 'unknown',
+    ])
   })
 })
