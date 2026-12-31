@@ -87,6 +87,7 @@ async function runAction(task: () => Promise<Snapshot | void>) {
   try {
     const next = await task()
     if (!unmounted && next) snap.value = next
+    if (backend.live) void backend.syncTray().catch(() => undefined)
   } catch {
     /* errors surface in main window / tray */
   } finally {
@@ -120,26 +121,89 @@ function closeFloatingWindow() {
   void backend.setFloatingWindow?.(false).catch(() => undefined)
 }
 
+let tauriWindowModule: typeof import('@tauri-apps/api/window') | null = null
+
 async function startDragging() {
   if (!inTauri()) return
   try {
-    const { getCurrentWindow } = await import('@tauri-apps/api/window')
-    await getCurrentWindow().startDragging()
+    const mod = tauriWindowModule ?? (await import('@tauri-apps/api/window'))
+    tauriWindowModule = mod
+    await mod.getCurrentWindow().startDragging()
   } catch {
     /* compositor may refuse drag initiation */
   }
 }
 
-function onMouseDown(event: MouseEvent) {
-  if (menuOpen.value) closeDomMenu()
-  // Only initiate OS window drag on single primary-button press so double-click opens main window.
-  if (event.button === 0 && event.detail === 1) {
-    void startDragging()
+const DRAG_THRESHOLD_PX = 4
+let dragOrigin: { x: number; y: number } | null = null
+let suppressNextDblClick = false
+let suppressDblClickTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearDragOrigin() {
+  dragOrigin = null
+}
+
+function clearSuppressDblClick() {
+  suppressNextDblClick = false
+  if (suppressDblClickTimer !== null) {
+    clearTimeout(suppressDblClickTimer)
+    suppressDblClickTimer = null
   }
 }
 
+function onMouseDown(event: MouseEvent) {
+  if (menuOpen.value) closeDomMenu()
+  if (event.button !== 0) {
+    clearDragOrigin()
+    return
+  }
+  if (event.detail === 2) {
+    clearDragOrigin()
+    suppressNextDblClick = true
+    if (suppressDblClickTimer !== null) clearTimeout(suppressDblClickTimer)
+    suppressDblClickTimer = setTimeout(() => {
+      suppressDblClickTimer = null
+      suppressNextDblClick = false
+    }, 500)
+    openMainWindow()
+    return
+  }
+  if (event.detail === 1) {
+    clearSuppressDblClick()
+    dragOrigin = { x: event.clientX, y: event.clientY }
+    return
+  }
+  clearDragOrigin()
+}
+
+function onWindowMouseMove(event: MouseEvent) {
+  if (!dragOrigin) return
+  if ((event.buttons & 1) === 0) {
+    clearDragOrigin()
+    return
+  }
+  const dx = event.clientX - dragOrigin.x
+  const dy = event.clientY - dragOrigin.y
+  if (dx * dx + dy * dy < DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX) return
+  clearDragOrigin()
+  void startDragging()
+}
+
+function onWindowMouseUp() {
+  clearDragOrigin()
+}
+
+function onWindowBlur() {
+  clearDragOrigin()
+}
+
 function onDoubleClick() {
+  clearDragOrigin()
   closeDomMenu()
+  if (suppressNextDblClick) {
+    clearSuppressDblClick()
+    return
+  }
   openMainWindow()
 }
 
@@ -249,6 +313,16 @@ onMounted(async () => {
   document.documentElement.classList.add('floating-window-root')
   document.addEventListener('pointerdown', onDocPointerDown, true)
   document.addEventListener('keydown', onDocKeydown)
+  window.addEventListener('mousemove', onWindowMouseMove)
+  window.addEventListener('mouseup', onWindowMouseUp)
+  window.addEventListener('blur', onWindowBlur)
+  if (inTauri()) {
+    void import('@tauri-apps/api/window')
+      .then((mod) => {
+        if (!unmounted) tauriWindowModule = mod
+      })
+      .catch(() => undefined)
+  }
   try {
     const shell = await backend.shell()
     if (!unmounted) applyShell(shell)
@@ -282,6 +356,12 @@ onBeforeUnmount(() => {
     void activeNativeMenu.close().catch(() => undefined)
     activeNativeMenu = null
   }
+  clearDragOrigin()
+  clearSuppressDblClick()
+  tauriWindowModule = null
+  window.removeEventListener('mousemove', onWindowMouseMove)
+  window.removeEventListener('mouseup', onWindowMouseUp)
+  window.removeEventListener('blur', onWindowBlur)
   document.removeEventListener('pointerdown', onDocPointerDown, true)
   document.removeEventListener('keydown', onDocKeydown)
   document.documentElement.classList.remove('floating-window-root')

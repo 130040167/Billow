@@ -1433,4 +1433,131 @@ describe('App', () => {
     await settle(200)
     expect(setFloatingSpy).toHaveBeenCalledWith(false)
   })
+
+  it('R10: FloatingWindow defers OS drag until movement threshold so double-click opens main window once', async () => {
+    await import('@tauri-apps/api/window')
+    vi.useFakeTimers()
+    const invoke = vi.fn(async () => undefined)
+    const hadTauri = '__TAURI_INTERNALS__' in window
+    const prevTauri = (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: 'floating' } },
+      invoke,
+    }
+
+    try {
+      const backend = createDemoBackend({ os: 'windows' })
+      const showMainSpy = vi.spyOn(backend, 'showMainWindow')
+      const wrapper = mount(FloatingWindow, { props: { backend }, attachTo: document.body })
+      mounted.push(wrapper)
+      await settle(100)
+
+      const pill = wrapper.get('[data-testid="floating-pill"]')
+
+      // Plain single click (even with tiny < 4px jitter) must not start OS window dragging.
+      await pill.trigger('mousedown', { button: 0, detail: 1, clientX: 20, clientY: 20 })
+      window.dispatchEvent(new MouseEvent('mousemove', { clientX: 22, clientY: 21, buttons: 1 }))
+      window.dispatchEvent(new MouseEvent('mouseup', { button: 0 }))
+      await flushPromises()
+      expect(invoke).not.toHaveBeenCalled()
+      expect(showMainSpy).not.toHaveBeenCalled()
+
+      // Full native double-click sequence: first press never enters OS drag, second press + dblclick opens main window once.
+      await pill.trigger('mousedown', { button: 0, detail: 1, clientX: 20, clientY: 20 })
+      window.dispatchEvent(new MouseEvent('mouseup', { button: 0 }))
+      await pill.trigger('mousedown', { button: 0, detail: 2, clientX: 20, clientY: 20 })
+      window.dispatchEvent(new MouseEvent('mousemove', { clientX: 30, clientY: 20, buttons: 1 }))
+      window.dispatchEvent(new MouseEvent('mouseup', { button: 0 }))
+      await pill.trigger('dblclick')
+      await flushPromises()
+      expect(invoke).not.toHaveBeenCalled()
+      expect(showMainSpy).toHaveBeenCalledTimes(1)
+
+      // Window blur or released button clears pending drag state without starting a drag.
+      await pill.trigger('mousedown', { button: 0, detail: 1, clientX: 20, clientY: 20 })
+      window.dispatchEvent(new Event('blur'))
+      window.dispatchEvent(new MouseEvent('mousemove', { clientX: 40, clientY: 20, buttons: 1 }))
+      await flushPromises()
+      expect(invoke).not.toHaveBeenCalled()
+
+      await pill.trigger('mousedown', { button: 0, detail: 1, clientX: 20, clientY: 20 })
+      window.dispatchEvent(new MouseEvent('mousemove', { clientX: 40, clientY: 20, buttons: 0 }))
+      await flushPromises()
+      expect(invoke).not.toHaveBeenCalled()
+
+      // Holding primary button and moving >= 4px initiates OS window dragging once.
+      await pill.trigger('mousedown', { button: 0, detail: 1, clientX: 20, clientY: 20 })
+      window.dispatchEvent(new MouseEvent('mousemove', { clientX: 25, clientY: 20, buttons: 1 }))
+      window.dispatchEvent(new MouseEvent('mousemove', { clientX: 45, clientY: 25, buttons: 1 }))
+      await flushPromises()
+      expect(invoke).toHaveBeenCalledTimes(1)
+      expect(invoke).toHaveBeenCalledWith(
+        'plugin:window|start_dragging',
+        { label: 'floating' },
+        undefined,
+      )
+    } finally {
+      if (hadTauri) {
+        ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = prevTauri
+      } else {
+        delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      }
+    }
+  })
+
+  it('R10: FloatingWindow calls syncTray after live right-click control mutations', async () => {
+    vi.useFakeTimers()
+    const base = createDemoBackend({ os: 'windows' })
+    const liveBackend = { ...base, live: true }
+    const syncTraySpy = vi.spyOn(liveBackend, 'syncTray')
+
+    const wrapper = mount(FloatingWindow, { props: { backend: liveBackend }, attachTo: document.body })
+    mounted.push(wrapper)
+    await settle(100)
+
+    // Connect
+    await wrapper.get('[data-testid="floating-pill"]').trigger('contextmenu')
+    await flushPromises()
+    await wrapper.get('[data-testid="floating-menu-power"]').trigger('click')
+    await settle(1500)
+    expect(syncTraySpy).toHaveBeenCalledTimes(1)
+
+    // Switch outbound mode
+    await wrapper.get('[data-testid="floating-pill"]').trigger('contextmenu')
+    await flushPromises()
+    await wrapper.get('[data-testid="floating-menu-mode-global"]').trigger('click')
+    await settle(300)
+    expect(syncTraySpy).toHaveBeenCalledTimes(2)
+
+    // Toggle TUN
+    await wrapper.get('[data-testid="floating-pill"]').trigger('contextmenu')
+    await flushPromises()
+    await wrapper.get('[data-testid="floating-menu-tun"]').trigger('click')
+    await settle(400)
+    expect(syncTraySpy).toHaveBeenCalledTimes(3)
+
+    // Toggle system proxy
+    await wrapper.get('[data-testid="floating-pill"]').trigger('contextmenu')
+    await flushPromises()
+    await wrapper.get('[data-testid="floating-menu-proxy"]').trigger('click')
+    await settle(400)
+    expect(syncTraySpy).toHaveBeenCalledTimes(4)
+
+    // Disconnect
+    await wrapper.get('[data-testid="floating-pill"]').trigger('contextmenu')
+    await flushPromises()
+    await wrapper.get('[data-testid="floating-menu-power"]').trigger('click')
+    await settle(1500)
+    expect(syncTraySpy).toHaveBeenCalledTimes(5)
+
+    // Rejected action should not spuriously sync tray
+    liveBackend.setMode = vi.fn(async () => {
+      throw new Error('mode failed')
+    })
+    await wrapper.get('[data-testid="floating-pill"]').trigger('contextmenu')
+    await flushPromises()
+    await wrapper.get('[data-testid="floating-menu-mode-direct"]').trigger('click')
+    await settle(200)
+    expect(syncTraySpy).toHaveBeenCalledTimes(5)
+  })
 })
