@@ -213,6 +213,10 @@ describe('a profile without sets', () => {
     await vi.waitFor(() => {
       expect(rules.get('[data-testid="rules-tab-sets"]').attributes('aria-selected')).toBe('true')
     })
+
+    // Without its last set the tab goes, and coming back later does not pull the page along.
+    await store.saveVisualProviders({ ...store.snapshot.value.visual_providers, rule_providers: [] })
+    await vi.waitFor(() => expect(store.tabs.rules).toBe('running'))
   })
 })
 

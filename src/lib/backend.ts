@@ -241,7 +241,6 @@ export interface Backend {
   remove(id: string): Promise<Snapshot>
   /** Deep-copy a profile into an independent editable local copy without switching active state (R3). */
   duplicateProfile(id: string): Promise<Snapshot>
-  /** Export a profile's YAML content to Downloads/Documents and return its saved path (R3). */
   /**
    * The exports below ask where to save. They return where the file went, `''` when the user
    * closed the save window, and `null` when the page has to download the file itself.

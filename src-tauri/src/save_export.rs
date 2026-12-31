@@ -1,7 +1,7 @@
 //! Exports go where the user says, through the save window of the system.
 //!
 //! The commands write the finished file into a private folder first. Its name is what the
-//! window suggests, and a failed or cancelled export leaves nothing behind.
+//! window suggests, and the folder goes away with every outcome.
 
 use std::path::Path;
 
@@ -18,10 +18,34 @@ pub(crate) fn save(
     failed: &str,
 ) -> Result<Option<String>, String> {
     let refused = |error: std::io::Error| format!("{failed}：{error}");
-    let folder = tempfile::tempdir().map_err(refused)?;
+    let folder = staging(app).map_err(refused)?;
     let file = write(folder.path())?;
     let name = file.file_name().and_then(|name| name.to_str()).ok_or_else(|| failed.to_string())?;
     deliver(app, &file, name).map_err(refused)
+}
+
+/// Before Android 13 the usual temporary folder is one that apps cannot write to.
+#[cfg(target_os = "android")]
+fn staging(app: &AppHandle) -> std::io::Result<tempfile::TempDir> {
+    let cache = app.path().app_cache_dir().map_err(std::io::Error::other)?;
+    std::fs::create_dir_all(&cache)?;
+    tempfile::tempdir_in(cache)
+}
+
+#[cfg(not(target_os = "android"))]
+fn staging(_app: &AppHandle) -> std::io::Result<tempfile::TempDir> {
+    tempfile::tempdir()
+}
+
+/// Leaves no half-written file where there was none before.
+#[cfg(desktop)]
+fn copy_to(file: &Path, target: &Path) -> std::io::Result<()> {
+    let existed = target.exists();
+    std::fs::copy(file, target).map(drop).inspect_err(|_| {
+        if !existed {
+            let _ = std::fs::remove_file(target);
+        }
+    })
 }
 
 #[cfg(desktop)]
@@ -39,7 +63,7 @@ fn deliver(app: &AppHandle, file: &Path, name: &str) -> std::io::Result<Option<S
     }
     let Some(target) = dialog.blocking_save_file() else { return Ok(None) };
     let target = target.into_path().map_err(std::io::Error::other)?;
-    std::fs::copy(file, &target)?;
+    copy_to(file, &target)?;
     Ok(Some(target.display().to_string()))
 }
 
@@ -52,8 +76,14 @@ fn deliver(app: &AppHandle, file: &Path, name: &str) -> std::io::Result<Option<S
     let offered = documents.join(name);
     std::fs::copy(file, &offered)?;
     let saved = app.dialog().file().set_file_name(name).blocking_save_file();
-    // The system has made its own copy by now.
-    let _ = std::fs::remove_file(&offered);
+    // The system has made its own copy by now, unless the user picked this very file:
+    // the Files app shows the Documents folder of Billow too.
+    let kept = saved.clone().and_then(|target| target.into_path().ok()).is_some_and(|target| {
+        matches!((target.canonicalize(), offered.canonicalize()), (Ok(target), Ok(offered)) if target == offered)
+    });
+    if !kept {
+        let _ = std::fs::remove_file(&offered);
+    }
     Ok(saved.map(|_| name.to_string()))
 }
 
@@ -73,8 +103,8 @@ fn deliver(app: &AppHandle, file: &Path, name: &str) -> std::io::Result<Option<S
     let mut options = OpenOptions::new();
     options.write(true).truncate(true);
     let mut out = app.fs().open(target, options)?;
+    // Not synced: some providers hand out a pipe, which refuses that after a complete write.
     std::io::copy(&mut std::fs::File::open(file)?, &mut out)?;
-    out.sync_all()?;
     Ok(Some(name.to_string()))
 }
 
@@ -135,5 +165,24 @@ mod sandbox {
         let url = NSURL::fileURLWithPath(&NSString::from_str(&path));
         NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
         Ok(path)
+    }
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+    use super::copy_to;
+
+    #[test]
+    fn a_failed_copy_removes_only_what_it_created() {
+        let folder = tempfile::tempdir().unwrap();
+        let (source, target) = (folder.path().join("a.json"), folder.path().join("b.json"));
+        assert!(copy_to(&source, &target).is_err());
+        assert!(!target.exists());
+        std::fs::write(&target, "old").unwrap();
+        assert!(copy_to(&source, &target).is_err());
+        assert!(target.exists(), "a file that was there stays");
+        std::fs::write(&source, "new").unwrap();
+        copy_to(&source, &target).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
     }
 }

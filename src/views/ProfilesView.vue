@@ -767,12 +767,7 @@ async function confirmShowSubQr() {
 async function exportProfileYaml(profile: ProfileItem) {
   menuFor.value = null
   const savedPath = await store.exportProfileYaml(profile.id)
-  if (savedPath === '') return
-  if (savedPath) {
-    store.toast(exportedText(savedPath), 'success')
-  } else if (!store.lastRunError.value) {
-    store.toast(tr('导出配置 YAML 失败'), 'error')
-  }
+  if (savedPath) store.toast(exportedText(savedPath), 'success')
 }
 
 // Composite profile create/edit modal (R8)
@@ -1085,7 +1080,6 @@ function menuItems(profile: ProfileItem): MenuItem[] {
       id: 'export-yaml',
       get label() { return tr('导出 YAML') },
       icon: 'download',
-      disabled: Boolean(store.busy[`exportProfile:${profile.id}`]),
       testId: `export-yaml-${profile.id}`,
     },
     {

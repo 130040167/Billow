@@ -4958,8 +4958,7 @@ fn clear_logs(app: AppHandle) -> ProfileSnapshot {
     with_profile(&app, |session| session.book.clear_logs())
 }
 
-/// Writes the visible log text to Downloads (desktop) or the app's external
-/// documents directory (Android). A write failure leaves the log buffer alone.
+/// Saves the visible log text. A write failure leaves the log buffer alone.
 #[tauri::command(async)]
 fn export_logs(app: AppHandle, content: String) -> Result<Option<String>, String> {
     save_export::save(

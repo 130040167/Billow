@@ -807,6 +807,12 @@ export function createStore(backend: Backend) {
   /** 代理集 and 规则集 are tabs only while the profile, or the user, has any. */
   const proxySetsVisible = computed(() => snapshot.value.has_proxy_sets || snapshot.value.visual_providers.proxy_providers.length > 0)
   const ruleSetsVisible = computed(() => snapshot.value.has_rule_sets || snapshot.value.visual_providers.rule_providers.length > 0)
+  // A tab that went away is left for good, or the page would jump to it when it comes back.
+  watch([loaded, proxySetsVisible, ruleSetsVisible], ([known, proxySets, ruleSets]) => {
+    if (!known) return
+    if (!proxySets && tabs.profiles === 'providers') tabs.profiles = PAGE_TABS.profiles[0]
+    if (!ruleSets && tabs.rules === 'sets') tabs.rules = PAGE_TABS.rules[0]
+  })
   let tailscalePreferenceExplicit = readTailscaleEnabledPreference() !== null
   const tailscaleFeatureEnabled = ref<boolean>(readTailscaleEnabled())
   const hasActiveTailscale = computed(() => hasActiveTailscaleConfig(snapshot.value))
@@ -2223,6 +2229,20 @@ export function createStore(backend: Backend) {
     return task
   }
 
+  /**
+   * Exports wait for pending changes but do not hold up the next ones: the save window stays
+   * open for as long as the user likes, and disconnecting has to work meanwhile.
+   */
+  async function runExport(action: () => Promise<string>): Promise<string | undefined> {
+    await queue
+    try {
+      return await action()
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), 'error')
+      return undefined
+    }
+  }
+
   /** Failure text this call newly introduced, compared with the snapshot it started from. */
   function newFailure(before: Snapshot, result: Snapshot): string | null {
     if (result.failure && result.failure !== before.failure) return result.failure
@@ -3301,7 +3321,7 @@ export function createStore(backend: Backend) {
 
   /** Write a backup file (optionally encrypted); the returned path is shown to the user (R38, R9). */
   function exportBackup(passphrase?: string | null) {
-    return run('backup', () => backend.exportBackup(passphrase))
+    return runExport(() => backend.exportBackup(passphrase))
   }
 
   /** Inspect a local backup text without mutating state (R9). */
@@ -3809,7 +3829,7 @@ export function createStore(backend: Backend) {
     remove: (id: string) => act(`remove:${id}`, () => backend.remove(id)),
     duplicateProfile: (id: string) =>
       act(`duplicate:${id}`, () => backend.duplicateProfile(id), tr('已创建配置副本')),
-    exportProfileYaml: (id: string) => run(`exportProfile:${id}`, () => backend.exportProfileYaml(id)),
+    exportProfileYaml: (id: string) => runExport(() => backend.exportProfileYaml(id)),
     saveCompositeProfile: (input: SaveCompositeProfileInput) =>
       act('composite:save', () => backend.compositeProfileSave(input), tr('已保存组合配置')),
     resyncCompositeProfile: (id: string) =>

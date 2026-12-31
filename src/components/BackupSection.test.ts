@@ -190,7 +190,7 @@ describe('BackupSection', () => {
 
   it('validates encryption passphrase and supports encrypted local export without persisting the passphrase', async () => {
     localStorage.clear()
-    const { backend } = await setup()
+    const { backend, store } = await setup()
     const exportSpy = vi.spyOn(backend, 'exportBackup')
 
     await click('backup-encrypt-toggle')
@@ -214,6 +214,12 @@ describe('BackupSection', () => {
     await vi.waitFor(() => {
       expect(exportSpy).toHaveBeenCalledWith('my-secret-pass')
     })
+    // Nothing else waits for the save window.
+    exportSpy.mockReturnValueOnce(new Promise(() => undefined))
+    void store.exportBackup(null)
+    const save = vi.spyOn(backend, 'saveSettings')
+    void store.saveSettings({ unified_delay: true })
+    await vi.waitFor(() => expect(save).toHaveBeenCalled())
     expect(JSON.stringify(localStorage)).not.toContain('my-secret-pass')
   })
 
