@@ -18,8 +18,16 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use bytes::Bytes;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use std::{
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio_util::task::AbortOnDropHandle;
 const PROTOCOL: &str = "Sudoku v2 httpmask";
 const MAX_PUSH: usize = 256 << 10;
 
@@ -229,10 +237,48 @@ pub(super) async fn connect(
     tls: &ClientTls,
 ) -> Result<(BoxStream, SocketAddr), DialError> {
     let session = Session::new(option, mask);
-    let (mut push, mut pull, peer) = links(option, &session, via, limit, tls).await?;
+    let (push, pull, peer) = links(option, &session, via, limit, tls).await?;
+    Ok((bridge(session, push, pull), peer))
+}
+
+// A peer may leave both POSTs waiting for response headers. Neither
+// direction then polls the duplex pipe, so closure alone cannot wake the
+// bridge. Cancel its task when the mux releases the last stream half.
+struct Bridge {
+    stream: DuplexStream,
+    _task: AbortOnDropHandle<()>,
+}
+
+impl AsyncRead for Bridge {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Bridge {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+fn bridge(session: Session, mut push: Link, mut pull: Link) -> BoxStream {
     let (stream, bridge) = tokio::io::duplex(MAX_PUSH);
     let (mut input, mut output) = tokio::io::split(bridge);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let upload = async {
             let mut buf = vec![0; MAX_PUSH];
             for seq in 0..=u32::MAX {
@@ -251,10 +297,133 @@ pub(super) async fn connect(
             }
             Ok::<(), io::Error>(())
         };
-        let result = tokio::select! {r=upload=>r,r=download=>r};
+        let result = tokio::select! {
+            result = upload => result,
+            result = download => result,
+        };
         if let Err(e) = result {
             tracing::debug!(error=%e,"Sudoku v2 HTTP mask ended")
         }
     });
-    Ok((Box::new(stream), peer))
+    Box::new(Bridge {
+        stream,
+        _task: AbortOnDropHandle::new(task),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        outbound::tsudoku::mux,
+        proxies::{parse_proxies, Protocol},
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
+
+    async fn stalled_post(listener: &TcpListener) -> (BufReader<TcpStream>, usize) {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut peer = BufReader::new(socket);
+        let mut line = String::new();
+        peer.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("POST /"));
+        let mut size = None;
+        loop {
+            line.clear();
+            assert!(peer.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    size = Some(value.trim().parse::<usize>().unwrap())
+                }
+            }
+        }
+        let n = size.unwrap();
+        peer.read_exact(&mut vec![0; n]).await.unwrap();
+        (peer, n)
+    }
+
+    #[tokio::test]
+    async fn stalled_http_posts_close_when_the_mux_is_dropped() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let key = B64.encode([1; 32]);
+        let server = B64.encode([2; 32]);
+        let yaml = format!(
+            "- {{name: test, type: sudoku, server: 127.0.0.1, port: {port}, key: '{key}', server-key: '{server}', httpmask: {{}}}}"
+        );
+        let proxies = parse_proxies(&serde_yaml::from_str(&yaml).unwrap()).unwrap();
+        let Protocol::Tsudoku(option) = &proxies[0].protocol else {
+            panic!()
+        };
+        let (link, _) = connect(
+            option,
+            option.httpmask.as_ref().unwrap(),
+            &[],
+            Duration::from_secs(3),
+            &ClientTls::new(&[]),
+        )
+        .await
+        .unwrap();
+        let session = mux::Session::start(link, option).unwrap();
+        let stream = session.open(&[0, 1, 127, 0, 0, 1, 0, 80]).await.unwrap();
+        // Read both bodies, then deliberately leave both POSTs unanswered.
+        let ((mut pull, pull_bytes), (mut push, push_bytes)) =
+            timeout(Duration::from_secs(3), async {
+                (stalled_post(&listener).await, stalled_post(&listener).await)
+            })
+            .await
+            .expect("expected two complete requests");
+        assert_ne!(pull_bytes == 0, push_bytes == 0, "one push and one pull");
+        drop(stream);
+        drop(session);
+        timeout(Duration::from_secs(1), async {
+            assert_eq!(pull.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(push.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .expect("both stalled POST connections must close");
+    }
+
+    #[tokio::test]
+    async fn stalled_http2_posts_release_the_shared_driver() {
+        let (client, server) = tokio::io::duplex(65536);
+        let (client, server) = tokio::join!(h2_stream::open(client), h2::server::handshake(server));
+        let (sender, driver) = client.unwrap();
+        let driver = Arc::new(driver);
+        let weak = Arc::downgrade(&driver);
+        let mut server = server.unwrap();
+        let session = Session {
+            key: [2; 32],
+            id: [1; 16],
+            host: "localhost".into(),
+            tls: true,
+        };
+        let mut stream = bridge(
+            session,
+            Link::Http2(sender.clone(), driver.clone()),
+            Link::Http2(sender, driver),
+        );
+        stream.write_all(b"outgoing").await.unwrap();
+        // Keep both response handles open without sending headers.
+        let _pending = timeout(Duration::from_secs(3), async {
+            let first = server.accept().await.unwrap().unwrap();
+            let second = server.accept().await.unwrap().unwrap();
+            [first, second]
+        })
+        .await
+        .expect("expected two HTTP/2 requests");
+        assert!(weak.upgrade().is_some());
+        drop(stream);
+        let next = timeout(Duration::from_secs(1), server.accept())
+            .await
+            .expect("the stalled HTTP/2 connection must close");
+        assert!(!matches!(next, Some(Ok(_))));
+        assert!(weak.upgrade().is_none());
+    }
 }

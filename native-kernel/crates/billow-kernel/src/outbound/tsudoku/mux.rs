@@ -23,6 +23,7 @@ use tokio_util::sync::PollSender;
 const WINDOW: usize = 256 * 1024;
 const MAX_CREDIT: usize = 16 << 20;
 const IDLE: Duration = Duration::from_secs(60);
+const CONTROL_QUEUE: usize = 32;
 
 const DATA: u8 = 0;
 const OPEN: u8 = 1;
@@ -130,17 +131,37 @@ struct State {
     closed: bool,
 }
 
+struct Queues {
+    data: mpsc::Receiver<Frame>,
+    control: mpsc::Receiver<Frame>,
+}
+
+impl Queues {
+    async fn recv(&mut self) -> Option<Frame> {
+        // Pick one control frame before each data batch. Even continuous
+        // pings leave room for normal writes in the rest of the batch.
+        tokio::select! {
+            biased;
+            Some(frame) = self.control.recv() => Some(frame),
+            Some(frame) = self.data.recv() => Some(frame),
+            else => None,
+        }
+    }
+}
+
 pub(super) struct Session {
     tx: mpsc::Sender<Frame>,
+    control: mpsc::Sender<Frame>,
     state: Mutex<State>,
 }
 
 impl Session {
-    pub fn start(stream: BoxStream, option: &TsudokuOutbound) -> io::Result<Arc<Self>> {
-        let (hello, wire) = Hello::start(option, false)?;
-        let (tx, rx) = mpsc::channel(128);
+    fn new(capacity: usize) -> (Arc<Self>, Queues) {
+        let (tx, data) = mpsc::channel(capacity);
+        let (control, controls) = mpsc::channel(CONTROL_QUEUE);
         let session = Arc::new(Self {
             tx,
+            control,
             state: Mutex::new(State {
                 next: 1,
                 streams: HashMap::new(),
@@ -149,6 +170,18 @@ impl Session {
                 closed: false,
             }),
         });
+        (
+            session,
+            Queues {
+                data,
+                control: controls,
+            },
+        )
+    }
+
+    pub fn start(stream: BoxStream, option: &TsudokuOutbound) -> io::Result<Arc<Self>> {
+        let (hello, wire) = Hello::start(option, false)?;
+        let (session, rx) = Self::new(128);
         let weak = Arc::downgrade(&session);
         let entropy = option.entropy;
         let encoder = Packed::new(&hello.up, None, entropy, option.rate);
@@ -157,9 +190,9 @@ impl Session {
             // Keep only a weak handle. Dropping the pool and the last
             // stream closes the outbound queue, including on config reload.
             tokio::select! {
-                _=read_loop(&weak,input,hello,entropy)=>{},
-                _=write_loop(output,encoder,rx,wire)=>{},
-                _=monitor(&weak)=>{},
+                _ = read_loop(&weak, input, hello, entropy) => {},
+                _ = write_loop(output, encoder, rx, wire) => {},
+                _ = monitor(&weak) => {},
             }
             if let Some(session) = weak.upgrade() {
                 let mut st = session.state.lock().unwrap();
@@ -198,10 +231,13 @@ impl Session {
         let mut st = self.state.lock().unwrap();
         st.last_recv = Instant::now();
         match kind {
-            PING => self
-                .tx
-                .try_send(Frame(PONG, 0, body.to_vec()))
-                .map_err(|_| closed()),
+            // A saturated data queue must never block the reader. Bound
+            // ping floods separately and discard excess probes until the
+            // writer drains the pending replies.
+            PING => match self.control.try_send(Frame(PONG, 0, body.to_vec())) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+                Err(mpsc::error::TrySendError::Closed(_)) => Err(closed()),
+            },
             PONG | 128..=255 => Ok(()),
             OPEN | 8..=127 => Err(invalid("unexpected Sudoku v2 frame")),
             _ => match st.streams.get_mut(&id) {
@@ -227,7 +263,7 @@ async fn monitor(weak: &Weak<Session>) {
             return;
         } else if st.last_recv.elapsed() >= Duration::from_secs(15) {
             let _ = session
-                .tx
+                .control
                 .try_send(Frame(PING, 0, rand::random::<[u8; 8]>().to_vec()));
         }
     }
@@ -236,7 +272,7 @@ async fn monitor(weak: &Weak<Session>) {
 async fn write_loop(
     mut out: impl AsyncWrite + Unpin,
     mut encoder: Packed,
-    mut rx: mpsc::Receiver<Frame>,
+    mut rx: Queues,
     mut wire: Vec<u8>,
 ) -> io::Result<()> {
     let mut plain = Vec::new();
@@ -244,7 +280,7 @@ async fn write_loop(
         plain.clear();
         first.append(&mut plain);
         while plain.len() < 65536 {
-            let Ok(frame) = rx.try_recv() else { break };
+            let Ok(frame) = rx.data.try_recv() else { break };
             frame.append(&mut plain)
         }
         encoder.append(&mut wire, &plain);
@@ -432,17 +468,7 @@ mod tests {
 
     #[tokio::test]
     async fn credit_tracks_consumption_and_fin_closes_one_direction() {
-        let (tx, mut rx) = mpsc::channel(8);
-        let session = Arc::new(Session {
-            tx,
-            state: Mutex::new(State {
-                next: 1,
-                streams: HashMap::new(),
-                empty_since: Instant::now(),
-                last_recv: Instant::now(),
-                closed: false,
-            }),
-        });
+        let (session, mut rx) = Session::new(8);
         let mut stream = session.open(&[0, 1, 127, 0, 0, 1, 3, 80]).await.unwrap();
         assert!(matches!(rx.recv().await, Some(Frame(OPEN, 1, _))));
         for _ in 0..WINDOW / MAX_PAYLOAD {
@@ -467,6 +493,47 @@ mod tests {
         assert!(matches!(rx.recv().await, Some(Frame(FIN, 1, _))));
         drop(stream);
         assert!(session.state.lock().unwrap().streams.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stalled_uplink_allows_ping_and_other_streams() {
+        let (session, mut rx) = Session::new(2);
+        let mut first = session.open(&[0, 1, 127, 0, 0, 1, 0, 80]).await.unwrap();
+        let mut second = session.open(&[0, 1, 127, 0, 0, 1, 0, 81]).await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Frame(OPEN, 1, _))));
+        assert!(matches!(rx.recv().await, Some(Frame(OPEN, 3, _))));
+        first.write_all(b"frame one").await.unwrap();
+        first.write_all(b"frame two").await.unwrap();
+        assert_eq!(session.tx.capacity(), 0);
+        session
+            .handle(PING, 0, b"12345678")
+            .expect("an active peer may ping a full queue");
+        session.handle(DATA, 3, b"other stream").unwrap();
+        let mut bytes = [0; 12];
+        second.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"other stream");
+        assert!(matches!(rx.recv().await, Some(Frame(PONG, 0, b)) if b == b"12345678"));
+        assert!(matches!(rx.recv().await, Some(Frame(DATA, 1, b)) if b == b"frame one"));
+        assert!(matches!(rx.recv().await, Some(Frame(DATA, 1, b)) if b == b"frame two"));
+        first.write_all(b"resumed").await.unwrap();
+        second.write_all(b"still open").await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Frame(DATA, 1, b)) if b == b"resumed"));
+        assert!(matches!(rx.recv().await, Some(Frame(DATA, 3, b)) if b == b"still open"));
+    }
+
+    #[tokio::test]
+    async fn control_backlog_is_bounded_and_drains_on_close() {
+        let (session, mut rx) = Session::new(1);
+        for _ in 0..CONTROL_QUEUE * 2 {
+            session.handle(PING, 0, b"probe").unwrap();
+        }
+        assert_eq!(rx.control.len(), CONTROL_QUEUE);
+        assert_eq!(session.tx.capacity(), 1);
+        drop(session);
+        for _ in 0..CONTROL_QUEUE {
+            assert!(matches!(rx.recv().await, Some(Frame(PONG, 0, _))));
+        }
+        assert!(rx.recv().await.is_none());
     }
 
     #[test]
