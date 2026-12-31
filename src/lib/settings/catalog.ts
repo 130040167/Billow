@@ -284,6 +284,14 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     requires: { setting: 'close-to-tray', hint: () => tr('请先开启「关闭时最小化到托盘」') },
   },
   { id: 'tray-speed', tab: 'general', title: () => tr('状态栏显示实时速率'), description: () => t('settings.behavior.traySpeedDetail'), keywords: 'tray menu bar speed traffic macos 状态栏 菜单栏 速率 网速', when: mac },
+  {
+    id: 'floating-window',
+    tab: 'general',
+    title: () => tr('桌面悬浮状态窗'),
+    description: () => tr('在桌面显示紧凑置顶网速小窗，主窗口最小化或释放界面内存后仍可独立运行'),
+    keywords: 'floating window status speed overlay widget always on top windows linux wayland 悬浮 悬浮窗 网速 小窗 置顶 状态窗 桌面',
+    when: (ctx) => !ctx.server && desktop(ctx) && (ctx.windows || ctx.linux),
+  },
   { id: 'custom-nodes', tab: 'general', title: () => tr('自建节点与落地'), description: () => tr('在配置页管理独立自建节点、链式代理与落地分流规则；关闭后隐藏入口并停止注入'), keywords: 'custom node chain landing 自建 节点 链式 落地 分流 停用 隐藏 disable hide' },
   {
     id: 'tailscale-feature',

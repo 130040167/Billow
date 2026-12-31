@@ -223,5 +223,58 @@ describe('phone layout', () => {
     expect(scrollToSpy).toHaveBeenCalledWith({ top: 0, behavior: 'smooth' })
     expect(main.scrollTop).toBe(0)
   })
+
+  it('reaches connections, rules, logs and diagnostics in one tap from Home shortcuts and returns directly to Home (R7)', async () => {
+    const { wrapper } = await mountPhone({ os: 'ios' })
+    const store = storeOf(wrapper)
+
+    // Shortcuts bar renders on mobile Home and keeps Settings tool entries intact.
+    expect(wrapper.find('[data-testid="home-mobile-shortcuts"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="mobile-shortcut-conn-badge"]').exists()).toBe(false)
+
+    const shortcuts = [
+      { testid: 'mobile-shortcut-connections', page: 'activity', tab: 'connections', swipeBack: false },
+      { testid: 'mobile-shortcut-rules', page: 'rules', tab: 'running', swipeBack: false },
+      { testid: 'mobile-shortcut-logs', page: 'activity', tab: 'logs', swipeBack: false },
+      { testid: 'mobile-shortcut-diagnostics', page: 'diagnostics', tab: 'troubleshooting', swipeBack: true },
+    ] as const
+
+    for (const item of shortcuts) {
+      expect(store.page.value).toBe('home')
+      await wrapper.get(`[data-testid="${item.testid}"]`).trigger('click')
+      await vi.dynamicImportSettled()
+      await settle(50)
+      expect(store.place.value).toEqual({ page: item.page, tab: item.tab })
+      const backBtn = wrapper.get('[data-testid="page-back"]')
+      expect(backBtn.text()).toContain('首页')
+
+      if (item.swipeBack) {
+        window.dispatchEvent(new Event('billow-ios-back'))
+        await flushPromises()
+      } else {
+        await backBtn.trigger('click')
+        await flushPromises()
+      }
+      expect(store.page.value).toBe('home')
+    }
+
+    // Android compact layout shows the live connection count badge once connected and returns cleanly to Home.
+    const android = await mountPhone({ os: 'android' })
+    const androidStore = storeOf(android.wrapper)
+    expect(android.wrapper.find('[data-testid="home-mobile-shortcuts"]').exists()).toBe(true)
+    expect(android.wrapper.find('[data-testid="mobile-shortcut-conn-badge"]').exists()).toBe(false)
+    await connect(android.wrapper)
+    expect(androidStore.connected.value).toBe(true)
+    expect(Number(android.wrapper.get('[data-testid="mobile-shortcut-conn-badge"]').text())).toBeGreaterThan(0)
+
+    await android.wrapper.get('[data-testid="mobile-shortcut-rules"]').trigger('click')
+    await vi.dynamicImportSettled()
+    await settle(50)
+    expect(androidStore.place.value).toEqual({ page: 'rules', tab: 'running' })
+    expect(android.wrapper.get('[data-testid="page-back"]').text()).toContain('首页')
+    await android.wrapper.get('[data-testid="page-back"]').trigger('click')
+    await settle(50)
+    expect(androidStore.page.value).toBe('home')
+  })
 })
 

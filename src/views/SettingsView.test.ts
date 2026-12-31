@@ -12,8 +12,8 @@ afterEach(() => {
 
 describe('settings after the site-wide reduction (2026-12-28, R7)', () => {
 
-  it('finds, opens and highlights every one of the 109 indexed settings from search on some platform', async () => {
-    expect(SETTINGS_INDEX).toHaveLength(109)
+  it('finds, opens and highlights every one of the 110 indexed settings from search on some platform', async () => {
+    expect(SETTINGS_INDEX).toHaveLength(110)
     const reached = new Set<string>()
     for (const [name, options, compact] of [
       ['Windows', { os: 'windows' }, false],

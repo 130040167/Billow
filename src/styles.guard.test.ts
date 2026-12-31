@@ -101,7 +101,7 @@ describe('design system & stylesheet guards', () => {
     // Some Android webviews support backdrop-filter on paper only, so nothing uses it.
     const sheets = [...sourceFiles(join(__dirname, 'styles'), ['.css']), ...vueFiles(__dirname)].map((file) => read(file)).join('\n').replace(/\/\*[\s\S]*?\*\//g, '')
     expect(sheets).not.toMatch(/backdrop-filter|var\(--(glass|overlay-glass|surface-solid)/)
-    for (const selector of ['.modal', '.palette', '.menu-sheet-cancel', '.menu.sheet', '.select-popover', '.chain-detail']) {
+    for (const selector of ['.modal', '.palette', '.menu-sheet-cancel', '.menu.sheet', '.select-popover', '.chain-detail', '.quick-picker', '.side-quick-popover', '.floating-menu']) {
       expect(sheets, selector).toMatch(new RegExp(`\\n${selector.replaceAll('.', '\\.')} \\{[^}]*background: var\\(--overlay-surface\\);`))
     }
     for (const selector of ['.mobile-nav-bar', '.compact .back-bar', '.page.proxies .proxies-toolbar']) {
