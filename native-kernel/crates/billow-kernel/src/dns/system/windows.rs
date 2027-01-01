@@ -33,7 +33,7 @@ pub(super) fn discover() -> Vec<SocketAddr> {
     result
 }
 
-pub(in crate::dns) fn visit_adapters(
+pub(crate) fn visit_adapters(
     family: u32,
     flags: u32,
     mut visit: impl FnMut(&IP_ADAPTER_ADDRESSES_LH),
@@ -69,7 +69,7 @@ pub(in crate::dns) fn visit_adapters(
 }
 
 // The supplied address is a live node in a successful GetAdaptersAddresses snapshot.
-pub(in crate::dns) unsafe fn socket_address(address: &SOCKET_ADDRESS) -> Option<SocketAddr> {
+pub(crate) unsafe fn socket_address(address: &SOCKET_ADDRESS) -> Option<SocketAddr> {
     let ptr = address.lpSockaddr;
     if ptr.is_null() || address.iSockaddrLength < size_of::<u16>() as i32 {
         return None;

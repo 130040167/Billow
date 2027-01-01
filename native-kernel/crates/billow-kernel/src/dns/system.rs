@@ -214,7 +214,7 @@ fn parse_resolv_conf(text: &str) -> Vec<SocketAddr> {
 }
 
 #[cfg(windows)]
-pub(in crate::dns) mod windows;
+pub(crate) mod windows;
 #[cfg(windows)]
 use windows::discover;
 

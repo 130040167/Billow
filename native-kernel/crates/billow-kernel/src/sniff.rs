@@ -143,6 +143,11 @@ impl TcpInspector {
         if matches!(self.protocol, Some(TcpProtocolInspector::Http(_))) { HTTP_PREFIX_LIMIT } else { TLS_PREFIX_LIMIT }
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn ech_detected(&self) -> bool {
+        matches!(&self.protocol, Some(TcpProtocolInspector::Tls(tls)) if tls.ech_detected)
+    }
+
     fn inspect(&mut self, data: &[u8], tls: bool) -> Inspection {
         let inspector = self.protocol.get_or_insert_with(|| {
             if tls {
@@ -155,6 +160,44 @@ impl TcpInspector {
             TcpProtocolInspector::Http(http) => http.inspect(data),
             TcpProtocolInspector::Tls(tls) => tls.inspect(data),
         }
+    }
+}
+
+/// Per-rule / global policy outcome for UDP/443 QUIC traffic (R2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuicDecision {
+    Allow,
+    /// Dropped so the client cleanly falls back to proxied TCP (`quic_fallback`).
+    DropFallback,
+    /// Rule explicitly permitted QUIC, but the selected upstream lacks UDP (`udp_unsupported`).
+    DropUdpUnsupported,
+}
+
+/// Evaluate whether a UDP/443 flow should be dropped or allowed.
+///
+/// Proxied application rules default to dropping UDP/443 QUIC when
+/// `default_drop_quic` is true, unless the matching rule explicitly opts in
+/// (`rule_allow_quic == Some(true)`) and the selected upstream supports UDP.
+pub fn decide_quic_443(
+    dst_port: u16,
+    is_proxied: bool,
+    default_drop_quic: bool,
+    rule_allow_quic: Option<bool>,
+    upstream_supports_udp: bool,
+) -> QuicDecision {
+    if dst_port != 443 || !is_proxied {
+        return QuicDecision::Allow;
+    }
+    let allowed = match rule_allow_quic {
+        Some(allow) => allow,
+        None => !default_drop_quic,
+    };
+    if !allowed {
+        QuicDecision::DropFallback
+    } else if !upstream_supports_udp {
+        QuicDecision::DropUdpUnsupported
+    } else {
+        QuicDecision::Allow
     }
 }
 
@@ -356,6 +399,43 @@ impl Sniffer {
         self.inspect_tcp_prefix(data, port, rules, &mut TcpInspector::default())
     }
 
+    /// Inspect a TCP prefix while preserving an existing Fake-IP / Redir-Host
+    /// mapped domain when TLS Encrypted ClientHello (`0xfe0d`) is present.
+    #[allow(dead_code)]
+    pub(crate) fn inspect_tcp_for_mapped(
+        &self,
+        data: &[u8],
+        port: u16,
+        mapped_host: &str,
+        rules: &RuleSet,
+    ) -> Inspection {
+        self.inspect_tcp_prefix_for_mapped(
+            data,
+            port,
+            mapped_host,
+            rules,
+            &mut TcpInspector::default(),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn inspect_tcp_prefix_for_mapped(
+        &self,
+        data: &[u8],
+        port: u16,
+        mapped_host: &str,
+        rules: &RuleSet,
+        inspector: &mut TcpInspector,
+    ) -> Inspection {
+        let inspection = self.inspect_tcp_prefix(data, port, rules, inspector);
+        if inspector.ech_detected() && !mapped_host.is_empty() {
+            if matches!(inspection, Inspection::Host(_, _)) {
+                return Inspection::Skipped;
+            }
+        }
+        inspection
+    }
+
     pub(crate) fn inspect_tcp_prefix(
         &self, data: &[u8], port: u16, rules: &RuleSet, inspector: &mut TcpInspector,
     ) -> Inspection {
@@ -433,11 +513,32 @@ fn matches_port(protocol: &Option<Protocol>, port: u16) -> bool {
     protocol.as_ref().is_some_and(|entry| entry.ports.iter().any(|range| range.contains(&port)))
 }
 
-fn validated_host(host: &str) -> Option<String> {
+pub(crate) fn validated_host(host: &str) -> Option<String> {
     let host = host.trim().trim_end_matches('.');
-    (!host.is_empty() && host.len() <= 253 && host.parse::<IpAddr>().is_err() &&
-        host.split('.').all(|label| !label.is_empty() && label.len() <= 63 && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')))
-        .then(|| host.to_ascii_lowercase())
+    if host.is_empty() || host.len() > 253 || host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    if !host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }) {
+        return None;
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return None;
+    }
+    Some(lower)
+}
+
+const TLS_EXT_SERVER_NAME: usize = 0x0000;
+pub(crate) const TLS_EXT_ECH: usize = 0xfe0d;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClientHelloInfo {
+    pub sni: Option<String>,
+    pub ech: bool,
 }
 
 fn take<'a>(data: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
@@ -454,6 +555,7 @@ fn read_length(data: &mut &[u8], bytes: usize) -> Option<usize> {
 struct TlsInspector {
     offset: usize,
     fragments: Vec<u8>,
+    ech_detected: bool,
 }
 
 impl TlsInspector {
@@ -466,16 +568,19 @@ impl TlsInspector {
             if record[0] != 22 || record[1] != 3 { return Inspection::NoHost; }
             let length = usize::from(u16::from_be_bytes([record[3], record[4]]));
             let Some(bytes) = take(&mut input, length) else { return Inspection::NeedMore };
-            let result = if self.fragments.is_empty() {
-                let result = inspect_client_hello(bytes);
+            let (result, ech) = if self.fragments.is_empty() {
+                let (result, ech) = inspect_client_hello(bytes);
                 if result == Inspection::NeedMore {
                     self.fragments.extend_from_slice(bytes);
                 }
-                result
+                (result, ech)
             } else {
                 self.fragments.extend_from_slice(bytes);
                 inspect_client_hello(&self.fragments)
             };
+            if ech {
+                self.ech_detected = true;
+            }
             if result != Inspection::NeedMore {
                 return result;
             }
@@ -484,20 +589,26 @@ impl TlsInspector {
     }
 }
 
-fn inspect_client_hello(handshake: &[u8]) -> Inspection {
+fn inspect_client_hello(handshake: &[u8]) -> (Inspection, bool) {
     if handshake.first().is_some_and(|kind| *kind != 1) {
-        return Inspection::NoHost;
+        return (Inspection::NoHost, false);
     }
-    let Some(header) = handshake.get(..4) else { return Inspection::NeedMore };
+    let Some(header) = handshake.get(..4) else { return (Inspection::NeedMore, false) };
     let length = header[1..].iter().fold(0, |n, b| n * 256 + usize::from(*b));
     if length > TLS_PREFIX_LIMIT - 4 {
-        return Inspection::NoHost;
+        return (Inspection::NoHost, false);
     }
-    let Some(body) = handshake.get(4..4 + length) else { return Inspection::NeedMore };
-    client_hello_host(body).map_or(Inspection::NoHost, |host| Inspection::Host(host, false))
+    let Some(body) = handshake.get(4..4 + length) else { return (Inspection::NeedMore, false) };
+    match client_hello_info(body) {
+        Some(info) => (
+            info.sni.map_or(Inspection::NoHost, |host| Inspection::Host(host, false)),
+            info.ech,
+        ),
+        None => (Inspection::NoHost, false),
+    }
 }
 
-fn client_hello_host(mut body: &[u8]) -> Option<String> {
+pub(crate) fn client_hello_info(mut body: &[u8]) -> Option<ClientHelloInfo> {
     take(&mut body, 34)?;
     for size in [1, 2, 1] {
         let length = read_length(&mut body, size)?;
@@ -505,21 +616,34 @@ fn client_hello_host(mut body: &[u8]) -> Option<String> {
     }
     let length = read_length(&mut body, 2)?;
     let mut extensions = take(&mut body, length)?;
+    let mut sni: Option<String> = None;
+    let mut ech = false;
     while !extensions.is_empty() {
         let kind = read_length(&mut extensions, 2)?;
         let length = read_length(&mut extensions, 2)?;
         let mut extension = take(&mut extensions, length)?;
-        if kind != 0 { continue; }
+        if kind == TLS_EXT_ECH {
+            ech = true;
+            continue;
+        }
+        if kind != TLS_EXT_SERVER_NAME || sni.is_some() {
+            continue;
+        }
         let length = read_length(&mut extension, 2)?;
         let mut names = take(&mut extension, length)?;
         while !names.is_empty() {
             let kind = read_length(&mut names, 1)?;
             let length = read_length(&mut names, 2)?;
             let name = take(&mut names, length)?;
-            if kind == 0 { return validated_host(std::str::from_utf8(name).ok()?); }
+            if kind == 0 {
+                if let Ok(text) = std::str::from_utf8(name) {
+                    sni = validated_host(text);
+                }
+                break;
+            }
         }
     }
-    None
+    Some(ClientHelloInfo { sni, ech })
 }
 
 #[cfg(test)]
@@ -606,5 +730,126 @@ mod tests {
             assert_eq!(inspector.inspect(&wire), Inspection::Host("example.test".into(), false));
             assert_eq!(TlsInspector::default().inspect(&wire), Inspection::Host("example.test".into(), false));
         }
+    }
+
+    #[test]
+    fn validated_host_rejects_localhost_subdomains_and_ip_literals() {
+        for rejected in [
+            "",
+            "localhost",
+            "LOCALHOST",
+            "localhost.",
+            "api.localhost",
+            "a.b.LOCALHOST.",
+            "127.0.0.1",
+            "::1",
+            "bad host",
+        ] {
+            assert_eq!(validated_host(rejected), None, "expected rejection for {rejected:?}");
+        }
+        assert_eq!(validated_host("Example.COM."), Some("example.com".into()));
+        assert_eq!(validated_host("notlocalhost.com"), Some("notlocalhost.com".into()));
+        assert_eq!(validated_host("localhost.example.com"), Some("localhost.example.com".into()));
+    }
+
+    fn build_tls_client_hello(sni: &str, with_ech: bool, ech_before_sni: bool) -> Vec<u8> {
+        let mut sni_ext = Vec::new();
+        let name = sni.as_bytes();
+        sni_ext.extend([0u8, 0]); // server_name (0x0000)
+        sni_ext.extend((name.len() as u16 + 5).to_be_bytes());
+        sni_ext.extend((name.len() as u16 + 3).to_be_bytes());
+        sni_ext.push(0);
+        sni_ext.extend((name.len() as u16).to_be_bytes());
+        sni_ext.extend(name);
+
+        let mut ech_ext = Vec::new();
+        if with_ech {
+            ech_ext.extend((TLS_EXT_ECH as u16).to_be_bytes());
+            ech_ext.extend(4u16.to_be_bytes());
+            ech_ext.extend([0u8, 1, 2, 3]);
+        }
+
+        let mut exts: Vec<u8> = Vec::new();
+        if ech_before_sni {
+            exts.extend(&ech_ext);
+            exts.extend(&sni_ext);
+        } else {
+            exts.extend(&sni_ext);
+            exts.extend(&ech_ext);
+        }
+
+        let mut body = vec![0; 34];
+        body.extend([0, 0, 2, 0x13, 1, 1, 0]);
+        body.extend((exts.len() as u16).to_be_bytes());
+        body.extend(exts);
+
+        let mut handshake = vec![1, 0];
+        handshake.extend((body.len() as u16).to_be_bytes());
+        handshake.extend(body);
+
+        let mut record = vec![22, 3, 3];
+        record.extend((handshake.len() as u16).to_be_bytes());
+        record.extend(handshake);
+        record
+    }
+
+    #[test]
+    fn ech_preserves_mapped_real_domain_and_allows_unmapped_sni() {
+        let yaml: serde_yaml::Value =
+            serde_yaml::from_str("enable: true\noverride-destination: true\nsniff:\n  TLS:\n    ports: [443]\n")
+                .unwrap();
+        let sniffer = Sniffer::parse(&yaml).unwrap();
+        let loaded = crate::config::load_config("mixed-port: 0\nrules: []\n", "<test>").unwrap();
+        let dir = std::env::temp_dir();
+        let tls = std::sync::Arc::new(crate::outbound::tls::ClientTls::new(&[]));
+        let prepared = crate::provider::prepare(&loaded.config, &dir, &tls).unwrap();
+        let providers = crate::provider::finish(
+            &loaded.config,
+            prepared,
+            std::sync::Arc::new(crate::geodata::Geodata::default()),
+            &dir,
+            tls,
+        )
+        .unwrap();
+        let rules = RuleSet::compile(&loaded.config, providers).unwrap();
+
+        for ech_before_sni in [false, true] {
+            let ech_wire = build_tls_client_hello("cloudflare-ech.com", true, ech_before_sni);
+            // With an existing Fake-IP / Redir-Host mapped domain, ECH must NOT overwrite it.
+            assert_eq!(
+                sniffer.inspect_tcp_for_mapped(&ech_wire, 443, "real.secret.example", &rules),
+                Inspection::Skipped
+            );
+            // Without a mapped domain, outer SNI is still returned.
+            assert_eq!(
+                sniffer.inspect_tcp_for_mapped(&ech_wire, 443, "", &rules),
+                Inspection::Host("cloudflare-ech.com".into(), true)
+            );
+        }
+
+        // Plain TLS without ECH behaves normally even when mapped.
+        let plain_wire = build_tls_client_hello("real.example", false, false);
+        assert_eq!(
+            sniffer.inspect_tcp_for_mapped(&plain_wire, 443, "mapped.example", &rules),
+            Inspection::Host("real.example".into(), true)
+        );
+    }
+
+    #[test]
+    fn quic_443_policy_controls_drop_allow_and_udp_capability() {
+        // Default drop for proxied UDP/443 -> fallback to TCP.
+        assert_eq!(decide_quic_443(443, true, true, None, true), QuicDecision::DropFallback);
+        // Rule explicitly allows QUIC and upstream supports UDP -> allow.
+        assert_eq!(decide_quic_443(443, true, true, Some(true), true), QuicDecision::Allow);
+        // Rule allows QUIC, but upstream does not support UDP -> udp_unsupported.
+        assert_eq!(
+            decide_quic_443(443, true, true, Some(true), false),
+            QuicDecision::DropUdpUnsupported
+        );
+        // Rule explicitly drops QUIC even when global default allows -> drop.
+        assert_eq!(decide_quic_443(443, true, false, Some(false), true), QuicDecision::DropFallback);
+        // DIRECT or non-443 UDP is never dropped by QUIC/443 policy.
+        assert_eq!(decide_quic_443(443, false, true, None, false), QuicDecision::Allow);
+        assert_eq!(decide_quic_443(53, true, true, None, true), QuicDecision::Allow);
     }
 }

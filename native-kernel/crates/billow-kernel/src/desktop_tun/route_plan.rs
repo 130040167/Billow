@@ -26,6 +26,111 @@ pub struct DefaultRoute {
     pub gateway: Option<IpAddr>,
 }
 
+/// Active network adapter summary used to automatically exclude coexisting VPN
+/// virtual adapters and their subnets from desktop TUN routing (R2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VpnAdapterInfo {
+    pub name: String,
+    pub description: String,
+    pub is_virtual_tunnel: bool,
+    pub prefixes: Vec<String>,
+}
+
+fn is_own_or_loopback(name: &str, own_device: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if !own_device.is_empty() && trimmed.eq_ignore_ascii_case(own_device.trim()) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "lo" || lower == "lo0" || lower.starts_with("loopback")
+}
+
+/// Heuristic classifier for active VPN virtual interfaces (excluding Billow's
+/// own TUN device and loopback).
+pub fn is_vpn_interface_name(name: &str, description: &str, own_device: &str) -> bool {
+    if is_own_or_loopback(name, own_device) {
+        return false;
+    }
+    let name_l = name.trim().to_ascii_lowercase();
+    let desc_l = description.trim().to_ascii_lowercase();
+    const KEYWORDS: [&str; 25] = [
+        "tailscale",
+        "wireguard",
+        "wintun",
+        "openvpn",
+        "tap-windows",
+        "anyconnect",
+        "cisco",
+        "globalprotect",
+        "palo alto",
+        "pangp",
+        "fortinet",
+        "fortissl",
+        "pulse secure",
+        "ivanti",
+        "juniper",
+        "zerotier",
+        "cloudflare",
+        "warp",
+        "nordlynx",
+        "mullvad",
+        "protonvpn",
+        "expressvpn",
+        "netbird",
+        "nebula",
+        "softether",
+    ];
+    if KEYWORDS
+        .iter()
+        .any(|kw| name_l.contains(kw) || desc_l.contains(kw))
+    {
+        return true;
+    }
+    const PREFIXES: [&str; 6] = ["wg", "utun", "tun", "ppp", "ipsec", "zt"];
+    PREFIXES.iter().any(|prefix| {
+        name_l.strip_prefix(prefix).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '_' | ' '))
+        })
+    })
+}
+
+/// Collect validated, deduplicated CIDR prefixes from active VPN adapters
+/// (excluding `/0` default routes, loopback, unspecified, and multicast ranges).
+pub fn collect_vpn_exclude_prefixes(
+    adapters: &[VpnAdapterInfo],
+    own_device: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for adapter in adapters {
+        if is_own_or_loopback(&adapter.name, own_device) {
+            continue;
+        }
+        if !adapter.is_virtual_tunnel
+            && !is_vpn_interface_name(&adapter.name, &adapter.description, own_device)
+        {
+            continue;
+        }
+        for raw in &adapter.prefixes {
+            let Ok(net) = raw.trim().parse::<IpNet>() else {
+                continue;
+            };
+            if net.prefix() == 0 {
+                continue;
+            }
+            let ip = net.network();
+            if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+                continue;
+            }
+            push_unique(&mut out, net.masked().to_string());
+        }
+    }
+    out
+}
+
 /// Device addresses assigned to the TUN.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceAddresses {
@@ -170,6 +275,20 @@ pub fn plan(
     default: Option<&DefaultRoute>,
     mtu: usize,
 ) -> Result<RoutePlan, String> {
+    plan_with_extra_excludes(platform, device, tun, addresses, default, mtu, &[])
+}
+
+/// Plan TUN addresses and routes while also subtracting dynamically detected
+/// VPN virtual adapter subnets and custom extra exclusion prefixes (R2).
+pub fn plan_with_extra_excludes(
+    platform: Platform,
+    device: &str,
+    tun: &TunConfig,
+    addresses: &DeviceAddresses,
+    default: Option<&DefaultRoute>,
+    mtu: usize,
+    extra_excludes: &[String],
+) -> Result<RoutePlan, String> {
     if device.trim().is_empty() {
         return Err("desktop-tun: the device has no interface name".to_string());
     }
@@ -216,8 +335,19 @@ pub fn plan(
         let excludes: [&[String]; 3] = [
             &tun.route_exclude_address, &tun.inet4_route_exclude_address, &tun.inet6_route_exclude_address,
         ];
-        let v4_excludes = route_ranges(excludes, false);
-        let v6_excludes = route_ranges(excludes, true);
+        let mut v4_excludes = route_ranges(excludes, false);
+        let mut v6_excludes = route_ranges(excludes, true);
+        for extra in extra_excludes {
+            let trimmed = extra.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains(':') {
+                push_unique(&mut v6_excludes, trimmed.to_string());
+            } else {
+                push_unique(&mut v4_excludes, trimmed.to_string());
+            }
+        }
         v4 = subtract_prefixes(&v4, &v4_excludes);
         v6 = subtract_prefixes(&v6, &v6_excludes);
         match platform {
@@ -1961,5 +2091,105 @@ mod tests {
             ran[ran.len() - 2..],
             ["ip rule del priority 9011 iif billow0 lookup main", "ip rule del priority 9011 oif eth0 lookup main"]
         );
+    }
+
+    #[test]
+    fn vpn_coexistence_excludes_active_vpn_adapters_and_custom_subnets() {
+        let adapters = vec![
+            VpnAdapterInfo {
+                name: "Tailscale".into(),
+                description: "Tailscale Tunnel".into(),
+                is_virtual_tunnel: true,
+                prefixes: vec![
+                    "100.64.0.1/10".into(),
+                    "fd7a:115c:a1e0::1/48".into(),
+                    "0.0.0.0/0".into(), // Default route must never be excluded!
+                ],
+            },
+            VpnAdapterInfo {
+                name: "Cisco AnyConnect".into(),
+                description: "Cisco AnyConnect Virtual Miniport Adapter".into(),
+                is_virtual_tunnel: false,
+                prefixes: vec!["10.240.0.5/16".into()],
+            },
+            VpnAdapterInfo {
+                name: "Billow".into(), // Our own TUN device must be ignored!
+                description: "Wintun Userspace Tunnel".into(),
+                is_virtual_tunnel: true,
+                prefixes: vec!["198.18.0.1/30".into()],
+            },
+            VpnAdapterInfo {
+                name: "Ethernet".into(), // Regular physical NIC is not a VPN!
+                description: "Intel I225-V".into(),
+                is_virtual_tunnel: false,
+                prefixes: vec!["192.168.1.50/24".into()],
+            },
+        ];
+
+        let vpn_excludes = collect_vpn_exclude_prefixes(&adapters, "Billow");
+        assert_eq!(
+            vpn_excludes,
+            vec!["100.64.0.0/10", "fd7a:115c:a1e0::/48", "10.240.0.0/16"]
+        );
+
+        let mut tun = TunConfig::default();
+        tun.enable = true;
+        tun.auto_route = true;
+        tun.route_exclude_address = vec!["172.20.0.0/16".into()];
+        let addresses = DeviceAddresses {
+            v4: "198.18.0.1/30".parse().unwrap(),
+            v6: vec!["fdfe:dcba:9876::1/126".parse().unwrap()],
+        };
+        let default = DefaultRoute {
+            interface: "Ethernet".into(),
+            gateway: Some("192.168.1.1".parse().unwrap()),
+        };
+
+        let route_plan = plan_with_extra_excludes(
+            Platform::Windows,
+            "Billow",
+            &tun,
+            &addresses,
+            Some(&default),
+            1500,
+            &vpn_excludes,
+        )
+        .unwrap();
+
+        let v4_routes: Vec<IpNet> = route_plan
+            .up
+            .iter()
+            .filter(|cmd| cmd.args.get(1).map(String::as_str) == Some("ipv4"))
+            .filter_map(|cmd| {
+                cmd.args
+                    .iter()
+                    .find_map(|a| a.strip_prefix("prefix="))
+                    .and_then(|p| p.parse().ok())
+            })
+            .collect();
+        let v6_routes: Vec<IpNet> = route_plan
+            .up
+            .iter()
+            .filter(|cmd| cmd.args.get(1).map(String::as_str) == Some("ipv6"))
+            .filter_map(|cmd| {
+                cmd.args
+                    .iter()
+                    .find_map(|a| a.strip_prefix("prefix="))
+                    .and_then(|p| p.parse().ok())
+            })
+            .collect();
+
+        // Excluded VPN & custom prefixes must NOT be covered by the TUN routes.
+        assert!(!v4_routes.iter().any(|r| r.contains("100.64.12.34".parse().unwrap())));
+        assert!(!v4_routes.iter().any(|r| r.contains("10.240.5.5".parse().unwrap())));
+        assert!(!v4_routes.iter().any(|r| r.contains("172.20.9.9".parse().unwrap())));
+        assert!(!v6_routes
+            .iter()
+            .any(|r| r.contains("fd7a:115c:a1e0::42".parse().unwrap())));
+        // Public Internet traffic is still routed into TUN.
+        assert!(v4_routes.iter().any(|r| r.contains("1.1.1.1".parse().unwrap())));
+        assert!(v6_routes
+            .iter()
+            .any(|r| r.contains("2606:4700:4700::1111".parse().unwrap())));
     }
 }

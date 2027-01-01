@@ -4,17 +4,20 @@
 //! module within three seconds. A cold or busy host missed that deadline and
 //! TUN start-up reported that no outbound interface exists.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToAlias, FreeMibTable, GetIpForwardTable2, GetIpInterfaceEntry,
-    InitializeIpInterfaceEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
+    InitializeIpInterfaceEntry, GAA_FLAG_INCLUDE_PREFIX, IF_TYPE_PPP, IF_TYPE_TUNNEL,
+    MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
 };
-use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
+use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_INET};
 
-use super::route_plan::DefaultRoute;
+use super::route_plan::{DefaultRoute, VpnAdapterInfo};
 
 /// Default routes of connected interfaces: IPv4 first, then by effective metric.
 pub(super) fn default_routes() -> io::Result<Vec<DefaultRoute>> {
@@ -87,6 +90,101 @@ fn address(value: &SOCKADDR_INET) -> Option<IpAddr> {
             _ => None,
         }
     }
+}
+
+/// Detect active VPN virtual adapters and their unicast/split-tunnel route
+/// prefixes so Billow's desktop TUN automatically excludes them (R2).
+pub(super) fn active_vpn_adapters(own_device: &str) -> Vec<VpnAdapterInfo> {
+    let mut by_luid: HashMap<u64, VpnAdapterInfo> = HashMap::new();
+    let _ = crate::dns::system::windows::visit_adapters(
+        AF_UNSPEC.into(),
+        GAA_FLAG_INCLUDE_PREFIX,
+        |adapter| {
+            if adapter.OperStatus != IfOperStatusUp {
+                return;
+            }
+            let name = unsafe { wide_ptr_to_string(adapter.FriendlyName) };
+            let description = unsafe { wide_ptr_to_string(adapter.Description) };
+            let is_virtual_tunnel = matches!(adapter.IfType, IF_TYPE_TUNNEL | IF_TYPE_PPP);
+            if !is_virtual_tunnel
+                && !super::route_plan::is_vpn_interface_name(&name, &description, own_device)
+            {
+                return;
+            }
+            let mut prefixes = Vec::new();
+            let mut unicast = adapter.FirstUnicastAddress;
+            unsafe {
+                while let Some(u) = unicast.as_ref() {
+                    if let Some(sa) = crate::dns::system::windows::socket_address(&u.Address) {
+                        let plen = u.OnLinkPrefixLength;
+                        let max = if sa.is_ipv4() { 32 } else { 128 };
+                        if plen > 0 && plen <= max {
+                            prefixes.push(format!("{}/{}", sa.ip(), plen));
+                        }
+                    }
+                    unicast = u.Next;
+                }
+            }
+            let luid = unsafe { adapter.Luid.Value };
+            by_luid.insert(
+                luid,
+                VpnAdapterInfo {
+                    name,
+                    description,
+                    is_virtual_tunnel,
+                    prefixes,
+                },
+            );
+        },
+    );
+
+    if by_luid.is_empty() {
+        return Vec::new();
+    }
+
+    // Also include non-default routes routed directly through those VPN interfaces.
+    for family in [AF_INET, AF_INET6] {
+        let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+        let status = unsafe { GetIpForwardTable2(family, &mut table) };
+        if status != NO_ERROR || table.is_null() {
+            continue;
+        }
+        let rows = unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>(),
+                (*table).NumEntries as usize,
+            )
+        };
+        for row in rows {
+            let plen = row.DestinationPrefix.PrefixLength;
+            if plen == 0 || row.Loopback {
+                continue;
+            }
+            let luid = unsafe { row.InterfaceLuid.Value };
+            if let Some(info) = by_luid.get_mut(&luid) {
+                if let Some(ip) = address(&row.DestinationPrefix.Prefix) {
+                    let prefix = format!("{ip}/{plen}");
+                    if !info.prefixes.contains(&prefix) {
+                        info.prefixes.push(prefix);
+                    }
+                }
+            }
+        }
+        unsafe { FreeMibTable(table.cast()) };
+    }
+
+    by_luid.into_values().collect()
+}
+
+unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while len < 1024 && unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
 #[cfg(test)]

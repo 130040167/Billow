@@ -36,7 +36,7 @@
 mod age_config;
 mod calendar;
 pub mod config;
-mod process;
+pub mod process;
 pub(crate) mod controller;
 pub mod dns;
 mod domain_index;
@@ -55,7 +55,7 @@ mod provider_cache;
 mod relay_io;
 mod share_links;
 pub mod rules;
-mod sniff;
+pub mod sniff;
 pub(crate) mod smart_tcp;
 pub(crate) mod smart_udp;
 mod udp_queue;

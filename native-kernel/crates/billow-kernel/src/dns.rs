@@ -58,8 +58,9 @@ mod dhcp;
 mod doh;
 pub(crate) use doh::read_http1_body;
 mod fake_ip_store;
-mod interface_addresses;
+pub(crate) mod interface_addresses;
 pub(crate) use interface_addresses::private_networks;
+pub mod nrpt;
 mod query_json;
 pub(crate) mod relay;
 mod stream_pool;
@@ -362,6 +363,10 @@ pub struct DnsConfig {
     pub proxy_server_nameserver_policy: Vec<NameServerPolicy>,
     pub direct_nameserver: Vec<NameServer>,
     pub direct_nameserver_follow_policy: bool,
+    /// Sync Windows NRPT split-DNS rules (`Custom > NRPT > Built-in`).
+    pub sync_nrpt: bool,
+    /// Strict DNS Fail-Closed mode: never fall back to unconfigured direct resolution.
+    pub fail_closed: bool,
 }
 
 impl Default for DnsConfig {
@@ -402,6 +407,8 @@ impl Default for DnsConfig {
             proxy_server_nameserver_policy: Vec::new(),
             direct_nameserver: Vec::new(),
             direct_nameserver_follow_policy: false,
+            sync_nrpt: false,
+            fail_closed: false,
         }
     }
 }
@@ -565,6 +572,12 @@ impl DnsConfig {
                 }
                 "direct-nameserver-follow-policy" => {
                     cfg.direct_nameserver_follow_policy = yaml_bool(item, &at)?
+                }
+                "sync-nrpt" => {
+                    cfg.sync_nrpt = yaml_bool(item, &at)?
+                }
+                "fail-closed" => {
+                    cfg.fail_closed = yaml_bool(item, &at)?
                 }
                 "listen-routing-mark" => {
                     let mark = item.as_i64().filter(|mark| {
@@ -3002,6 +3015,8 @@ struct ResolverState {
     domain_rules: Arc<RuleSet>,
     fallback_lazy: bool,
     policies: Vec<PolicyGroup>,
+    nrpt: RwLock<Arc<nrpt::NrptTable>>,
+    fail_closed: bool,
     proxy_policies: Vec<PolicyGroup>,
     system_uplinks: system::Uplinks,
     dhcp_uplinks: dhcp::Cache,
@@ -3149,6 +3164,11 @@ impl DnsService {
         // A query can arrive before the desktop monitor has finished its first
         // route check. Record the initial links before exposing the listeners.
         dhcp_uplinks.links_changed(config.dhcp_interfaces());
+        let initial_nrpt = if config.sync_nrpt {
+            Arc::new(nrpt::NrptTable::from_rules(nrpt::read_windows_nrpt_rules()))
+        } else {
+            Arc::new(nrpt::NrptTable::default())
+        };
         Ok(DnsService {
             enhancer: Mutex::new(enhancer),
             resolver: Arc::new(ResolverState {
@@ -3169,6 +3189,8 @@ impl DnsService {
                 domain_rules,
                 fallback_lazy: config.fallback_lazy_query,
                 policies,
+                nrpt: RwLock::new(initial_nrpt),
+                fail_closed: config.fail_closed,
                 proxy_policies,
                 system_uplinks: system::Uplinks::default(),
                 dhcp_uplinks,
@@ -3206,6 +3228,47 @@ impl DnsService {
 
     pub fn ipv6_enabled(&self) -> bool {
         self.resolver.ipv6
+    }
+
+    pub fn fail_closed(&self) -> bool {
+        self.resolver.fail_closed
+    }
+
+    /// Replace the active Windows NRPT split-DNS table, clear cached DNS
+    /// answers, and flush the OS resolver cache.
+    pub fn set_nrpt_rules(&self, rules: Vec<nrpt::NrptRule>) {
+        let table = Arc::new(nrpt::NrptTable::from_rules(rules));
+        *self
+            .resolver
+            .nrpt
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = table;
+        self.clear_cache();
+        nrpt::flush_system_dns_cache();
+    }
+
+    /// Re-read Windows NRPT registry rules, apply them under
+    /// `Custom > NRPT > Built-in` precedence, and flush caches.
+    pub fn sync_windows_nrpt(&self) -> usize {
+        let rules = nrpt::read_windows_nrpt_rules();
+        let count = rules.len();
+        self.set_nrpt_rules(rules);
+        count
+    }
+
+    /// Return a snapshot of currently loaded NRPT rules.
+    pub fn nrpt_rules(&self) -> Vec<nrpt::NrptRule> {
+        self.resolver
+            .nrpt
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .rules()
+            .to_vec()
+    }
+
+    /// Flush the host OS DNS resolver cache (`DnsFlushResolverCache` on Windows).
+    pub fn flush_system_dns_cache() -> bool {
+        nrpt::flush_system_dns_cache()
     }
 
     pub fn enhanced_mode(&self) -> EnhancedMode {
@@ -3890,13 +3953,18 @@ impl ResolverState {
         Ok(cache::Answer { message, ttl: cache::AnswerTtl::Original })
     }
 
-    /// Pinned resolver order: policy, IP fallback, then main.
+    /// Pinned resolver order extended with Windows NRPT:
+    /// 1) User custom `nameserver-policy`
+    /// 2) Windows NRPT split-DNS rules
+    /// 3) Built-in IP fallback / main nameservers
     async fn exchange_uncached(
         self: &Arc<Self>, name: &str, qtype: u16, edns: Option<&EdnsQuery>,
     ) -> Result<(Message, bool), DnsError> {
         let is_ip_request = matches!(qtype, TYPE_A | TYPE_AAAA | TYPE_CNAME);
         if let Some(servers) = self.policy_for(&self.policies, name) {
             self.query_servers(servers, name, qtype, edns).await
+        } else if let Some(servers) = self.nrpt_servers_for(name) {
+            self.query_servers(&servers, name, qtype, edns).await
         } else if is_ip_request && !self.fallback.is_empty() {
             self.ip_exchange(name, qtype, edns).await
         } else {
@@ -3906,6 +3974,11 @@ impl ResolverState {
 
     fn policy_for<'a>(&self, groups: &'a [PolicyGroup], host: &str) -> Option<&'a [NameServer]> {
         groups.iter().find_map(|group| group.match_servers(host, &self.domain_rules))
+    }
+
+    fn nrpt_servers_for(&self, host: &str) -> Option<Vec<NameServer>> {
+        let table = self.nrpt.read().unwrap_or_else(|e| e.into_inner());
+        table.match_servers(host).map(|servers| servers.to_vec())
     }
 
     /// A domain filter sends the query directly to the fallback. Otherwise
@@ -4167,6 +4240,10 @@ impl DnsService {
                         .enhancer
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if q.qtype == TYPE_AAAA && !self.resolver.ipv6 {
+                        drop(enhancer);
+                        message = Some(Message::empty_answer(query.id));
+                    } else {
                     for ip in value.ips() {
                         match (ip, q.qtype) {
                             (IpAddr::V4(v4), TYPE_A) => answers.push(Record {
@@ -4203,6 +4280,7 @@ impl DnsService {
                     }
                     drop(enhancer);
                     message = Some(Message { answers, ..Message::empty_answer(query.id) });
+                    }
                 }
                 Some((HostValue::Domain(domain), false)) => {
                     // Pinned `withHosts` replaces `Question[0].Name` with the
@@ -4269,6 +4347,11 @@ impl DnsService {
     async fn resolve_question_pipeline_once(
         &self, q: &Question, edns: Option<&EdnsQuery>,
     ) -> Result<ListenerAnswer, DnsError> {
+        if q.qtype == TYPE_AAAA && !self.resolver.ipv6 {
+            // Suppress AAAA before Fake-IP allocation or upstream queries when
+            // IPv6 is disabled (R2 three-layer IPv6 leak prevention).
+            return Ok(ListenerAnswer::Local(Message::empty_answer(0)));
+        }
         let host = lowercase_name(q.name.trim_end_matches('.'));
         let mut message: Option<Message> = None;
         let mapping_generation = {
@@ -4299,11 +4382,15 @@ impl DnsService {
         }
     }
 
-    /// `servers` for a policy key; exposed for diagnostics/tests.
+    /// `servers` for a policy key (`Custom > NRPT`); exposed for diagnostics/tests.
     pub fn policy_servers_for(&self, host: &str) -> Vec<String> {
-        self.resolver.policy_for(&self.resolver.policies, host)
-            .map(|servers| servers.iter().map(NameServer::address).collect())
-            .unwrap_or_default()
+        if let Some(servers) = self.resolver.policy_for(&self.resolver.policies, host) {
+            return servers.iter().map(NameServer::address).collect();
+        }
+        if let Some(servers) = self.resolver.nrpt_servers_for(host) {
+            return servers.iter().map(NameServer::address).collect();
+        }
+        Vec::new()
     }
 }
 
@@ -5483,5 +5570,167 @@ async fn dns_tcp_loop(provider: DnsProvider, listener: Arc<tokio::net::TcpListen
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod r2_dns_tests {
+    use super::*;
+
+    async fn spawn_mock_udp_dns(fixed_ip: Ipv4Addr) -> SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                if let Ok(q) = parse_query(&buf[..n]) {
+                    if let Some(question) = q.question {
+                        let answer = fake_answer(q.id, &question, IpAddr::V4(fixed_ip), 60);
+                        let wire = encode_message(&answer, &question, 0, DNS_MAX_MESSAGE);
+                        let _ = sock.send_to(&wire, peer).await;
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn dns_priority_custom_beats_nrpt_beats_builtin() {
+        let main_addr = spawn_mock_udp_dns(Ipv4Addr::new(192, 0, 2, 1)).await;
+        let nrpt_addr = spawn_mock_udp_dns(Ipv4Addr::new(192, 0, 2, 2)).await;
+        let custom_addr = spawn_mock_udp_dns(Ipv4Addr::new(192, 0, 2, 3)).await;
+
+        let yaml = format!(
+            "mixed-port: 0\nipv6: false\ndns:\n  enable: true\n  fail-closed: true\n  nameserver: ['udp://{main_addr}']\n  nameserver-policy:\n    'override.corp.internal': 'udp://{custom_addr}'\n"
+        );
+        let (mut kernel, _) =
+            crate::Kernel::start_from_yaml(&yaml, None, crate::Limits::default()).unwrap();
+        let dns = kernel.dns().unwrap();
+        assert!(dns.fail_closed());
+
+        dns.set_nrpt_rules(vec![nrpt::NrptRule {
+            rule_id: "corp-nrpt".into(),
+            namespaces: vec![".corp.internal".into()],
+            servers: vec![nrpt_addr],
+        }]);
+
+        // 1) Custom nameserver-policy overrides NRPT.
+        let q_custom = build_query(
+            1,
+            &Question {
+                name: "override.corp.internal".into(),
+                qtype: TYPE_A,
+            },
+            0,
+        )
+        .unwrap();
+        let r_custom = dns.answer_query(&q_custom).await;
+        assert_eq!(
+            parse_message(&r_custom, &q_custom).unwrap().ips(),
+            [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3))]
+        );
+
+        // 2) NRPT beats built-in main nameserver.
+        let q_nrpt = build_query(
+            2,
+            &Question {
+                name: "app.corp.internal".into(),
+                qtype: TYPE_A,
+            },
+            0,
+        )
+        .unwrap();
+        let r_nrpt = dns.answer_query(&q_nrpt).await;
+        assert_eq!(
+            parse_message(&r_nrpt, &q_nrpt).unwrap().ips(),
+            [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))]
+        );
+
+        // 3) Unmatched falls through to built-in main nameserver.
+        let q_main = build_query(
+            3,
+            &Question {
+                name: "public.example".into(),
+                qtype: TYPE_A,
+            },
+            0,
+        )
+        .unwrap();
+        let r_main = dns.answer_query(&q_main).await;
+        assert_eq!(
+            parse_message(&r_main, &q_main).unwrap().ips(),
+            [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]
+        );
+
+        kernel.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn ipv6_disabled_suppresses_aaaa_in_fake_ip_and_hosts() {
+        let yaml = concat!(
+            "mixed-port: 0\n",
+            "ipv6: false\n",
+            "hosts:\n",
+            "  'host6.test': ['192.0.2.10', '2001:db8::10']\n",
+            "dns:\n",
+            "  enable: true\n",
+            "  ipv6: false\n",
+            "  use-hosts: true\n",
+            "  enhanced-mode: fake-ip\n",
+            "  fake-ip-range: 198.18.0.1/16\n",
+            "  fake-ip-range6: fc00::/18\n",
+            "  nameserver: ['rcode://name_error']\n",
+        );
+        let (mut kernel, _) =
+            crate::Kernel::start_from_yaml(yaml, None, crate::Limits::default()).unwrap();
+        let dns = kernel.dns().unwrap();
+
+        // Hosts AAAA must be suppressed when IPv6 is disabled.
+        let q_host_aaaa = build_query(
+            10,
+            &Question {
+                name: "host6.test".into(),
+                qtype: TYPE_AAAA,
+            },
+            0,
+        )
+        .unwrap();
+        let r_host_aaaa = dns.answer_query(&q_host_aaaa).await;
+        let msg = parse_message(&r_host_aaaa, &q_host_aaaa).unwrap();
+        assert_eq!(msg.rcode, 0);
+        assert!(msg.ips().is_empty(), "AAAA from hosts must be suppressed");
+
+        // Fake-IP AAAA must be suppressed even when fake-ip-range6 is configured.
+        let q_fake_aaaa = build_query(
+            11,
+            &Question {
+                name: "fake6.example".into(),
+                qtype: TYPE_AAAA,
+            },
+            0,
+        )
+        .unwrap();
+        let r_fake_aaaa = dns.answer_query(&q_fake_aaaa).await;
+        let msg = parse_message(&r_fake_aaaa, &q_fake_aaaa).unwrap();
+        assert_eq!(msg.rcode, 0);
+        assert!(msg.ips().is_empty(), "Fake-IP AAAA must be suppressed");
+
+        // Fake-IP A still succeeds normally.
+        let q_fake_a = build_query(
+            12,
+            &Question {
+                name: "fake6.example".into(),
+                qtype: TYPE_A,
+            },
+            0,
+        )
+        .unwrap();
+        let r_fake_a = dns.answer_query(&q_fake_a).await;
+        let msg = parse_message(&r_fake_a, &q_fake_a).unwrap();
+        assert_eq!(msg.ips().len(), 1);
+        assert!(msg.ips()[0].is_ipv4());
+
+        kernel.stop().unwrap();
     }
 }

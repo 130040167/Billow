@@ -199,7 +199,9 @@ impl UdpSniffs {
             InitialInspection::Stop
         };
         let need_more = matches!(inspection, InitialInspection::Pending);
+        let preserve_ech_mapped = pending.decoder.ech_detected() && !target.host.is_empty();
         let sniffed = match inspection {
+            InitialInspection::Host(_) if preserve_ech_mapped => None,
             InitialInspection::Host(host) => sniffer
                 .quic_rewrite(&host, &session.runtime.rules)
                 .map(|rewrite| SniffedName { host, rewrite }),

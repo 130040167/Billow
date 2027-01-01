@@ -671,7 +671,7 @@ async fn replacing_a_udp_transport_retires_its_reply_path_and_close_signal() {
     let session = inner.session().unwrap();
     let key: UdpFlowKey = ("198.18.0.2:51000".parse().unwrap(), "127.0.0.1:53000".parse().unwrap());
     let mut target = route::device_target(&session, key.1, key.0, NetworkKind::Udp, 0, "", Some(key.1.ip()));
-    let (plan, rule) = route::decide_udp(session.rule_policy(), &mut target, None).await
+    let (plan, rule) = route::decide_udp(session.rule_policy(), &mut target, None, false).await
         .unwrap_or_else(|err| panic!("{}", err.reason));
     let mut state = UdpState::new(inner, mpsc::channel(1).0);
     let (_, id) = state.touch(inner, key, &target, tokio::time::Instant::now()).unwrap();
@@ -1005,4 +1005,180 @@ fn device_source_addresses_are_kept() {
     assert_eq!(segment.dst_port, 12_345);
     let _ = SocketAddr::from(([198, 18, 0, 9], 12_345));
     tunnel.stop();
+}
+
+#[test]
+fn blocks_dot_tcp_853_doq_udp_853_and_strict_dns_fail_closed() {
+    let tunnel = test_tunnel(TunnelOptions {
+        block_dot_doq_853: true,
+        dns_fail_closed: true,
+        never_direct_dns_ports: true,
+        ..TunnelOptions::default()
+    });
+
+    // 1) TCP/853 (DoT) is intercepted immediately with RST.
+    let syn_853 = build_segment(
+        IpAddr::from([198, 18, 0, 2]),
+        IpAddr::from([1, 1, 1, 1]),
+        40_001,
+        853,
+        100,
+        0,
+        FLAG_SYN,
+        65_535,
+        None,
+        b"",
+    );
+    let tcp_pkt = ipv4([198, 18, 0, 2], [1, 1, 1, 1], ipstack::IPPROTO_TCP, &syn_853);
+    assert_eq!(tunnel.ingest(&tcp_pkt), Ingest::Dropped("DoT 853 blocked"));
+    let mut out = vec![0u8; 4096];
+    assert_eq!(tunnel.drain_into(&mut out, 8), 1);
+    let len = u32::from_be_bytes([out[0], out[1], out[2], out[3]]) as usize;
+    let rst = crate::outbound::tcp::parse_segment(&out[4..4 + len]).expect("RST for DoT 853");
+    assert_ne!(rst.flags & FLAG_RST, 0);
+
+    // 2) UDP/853 (DoQ) is dropped immediately.
+    let udp_853 = ipstack::build_udp_packet(
+        IpAddr::from([198, 18, 0, 2]),
+        IpAddr::from([8, 8, 8, 8]),
+        40_002,
+        853,
+        b"quic-doq",
+        64,
+    )
+    .unwrap();
+    assert_eq!(tunnel.ingest(&udp_853), Ingest::Dropped("DoQ 853 blocked"));
+    assert_eq!(tunnel.stats().dns_bypass_blocked, 2);
+
+    // 3) UDP/53 with internal DNS disabled (CONFIG has no `dns.enable: true`)
+    // must fail closed instead of falling through to direct UDP forwarding.
+    let udp_53 = ipstack::build_udp_packet(
+        IpAddr::from([198, 18, 0, 2]),
+        IpAddr::from([8, 8, 8, 8]),
+        40_003,
+        53,
+        b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00",
+        64,
+    )
+    .unwrap();
+    assert_eq!(tunnel.ingest(&udp_53), Ingest::Dropped("DNS fail-closed"));
+    assert_eq!(tunnel.stats().dns_failures, 1);
+
+    tunnel.stop();
+}
+
+#[test]
+fn desktop_ipv6_blocking_drops_v6_and_emits_icmpv6_no_route() {
+    let tunnel = test_tunnel(TunnelOptions {
+        block_ipv6: true,
+        ..TunnelOptions::default()
+    });
+    let udp_v6 = ipstack::build_udp_packet(
+        IpAddr::V6("fd00::2".parse().unwrap()),
+        IpAddr::V6("2606:4700:4700::1111".parse().unwrap()),
+        50_000,
+        443,
+        b"hello-v6",
+        64,
+    )
+    .unwrap();
+    assert_eq!(tunnel.ingest(&udp_v6), Ingest::Dropped("IPv6 disabled"));
+    assert_eq!(tunnel.stats().ipv6_blocked, 1);
+
+    let mut out = vec![0u8; 4096];
+    assert_eq!(tunnel.drain_into(&mut out, 8), 1);
+    let len = u32::from_be_bytes([out[0], out[1], out[2], out[3]]) as usize;
+    let reply = ipstack::parse_ip_packet(&out[4..4 + len]).expect("ICMPv6 reply");
+    assert_eq!(reply.protocol, ipstack::IPPROTO_ICMPV6);
+    assert_eq!(reply.payload[0], 1); // Destination Unreachable
+    assert_eq!(reply.payload[1], 0); // No route to destination
+
+    tunnel.stop();
+}
+
+#[tokio::test]
+async fn never_direct_dns_ports_refuses_direct_53_and_853() {
+    let tunnel = test_tunnel(TunnelOptions {
+        never_direct_dns_ports: true,
+        ..TunnelOptions::default()
+    });
+    let session = tunnel.inner.session().unwrap();
+    for port in [53u16, 853u16] {
+        let mut target = route::device_target(
+            &session,
+            SocketAddr::from(([8, 8, 8, 8], port)),
+            SocketAddr::from(([198, 18, 0, 2], 51_000)),
+            NetworkKind::Udp,
+            0,
+            "",
+            Some(IpAddr::from([8, 8, 8, 8])),
+        );
+        let err = route::decide_udp(session.rule_policy(), &mut target, None, true)
+            .await
+            .err()
+            .expect("DIRECT on 53/853 must be refused");
+        assert!(err.reason.contains("direct bypass forbidden"), "{}", err.reason);
+    }
+    tunnel.stop();
+}
+
+#[tokio::test]
+async fn quic_443_default_drop_and_per_rule_allow_hook() {
+    let dir = std::env::temp_dir().join(format!("billow-quic-policy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let yaml = concat!(
+        "mixed-port: 0\n",
+        "proxies:\n",
+        "  - {name: p, type: socks5, server: 127.0.0.1, port: 1, udp: true}\n",
+        "rules:\n",
+        "  - MATCH,p\n",
+    );
+    let tunnel = Tunnel::start(
+        yaml,
+        dir.clone(),
+        TunnelOptions {
+            drop_quic_by_default: true,
+            ..TunnelOptions::default()
+        },
+        None,
+    )
+    .expect("tunnel starts");
+
+    // Proxied UDP/443 is dropped by default -> quic_dropped increments.
+    let quic_pkt = ipstack::build_udp_packet(
+        IpAddr::from([198, 18, 0, 2]),
+        IpAddr::from([93, 184, 216, 34]),
+        52_000,
+        443,
+        b"quic-datagram",
+        64,
+    )
+    .unwrap();
+    assert_eq!(tunnel.ingest(&quic_pkt), Ingest::Accepted);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tunnel.stats().quic_dropped == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(tunnel.stats().quic_dropped, 1);
+
+    // Per-rule hook explicitly allowing QUIC overrides default drop.
+    tunnel.set_quic_policy_hook(Some(Arc::new(|target, is_proxied| {
+        (is_proxied && target.port == 443).then_some(true)
+    })));
+    let quic_pkt2 = ipstack::build_udp_packet(
+        IpAddr::from([198, 18, 0, 2]),
+        IpAddr::from([93, 184, 216, 35]),
+        52_001,
+        443,
+        b"quic-allowed",
+        64,
+    )
+    .unwrap();
+    assert_eq!(tunnel.ingest(&quic_pkt2), Ingest::Accepted);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(tunnel.stats().quic_dropped, 1, "allowed QUIC flow must not be dropped");
+
+    tunnel.stop();
+    let _ = std::fs::remove_dir_all(&dir);
 }

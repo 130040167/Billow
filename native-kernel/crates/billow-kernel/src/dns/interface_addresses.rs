@@ -76,7 +76,7 @@ pub(super) fn visit_ip_addresses(mut visit: impl FnMut(IpAddr)) -> io::Result<()
 }
 
 #[cfg(windows)]
-pub(super) fn visit_ip_addresses(mut visit: impl FnMut(IpAddr)) -> io::Result<()> {
+pub(crate) fn visit_ip_addresses(mut visit: impl FnMut(IpAddr)) -> io::Result<()> {
     use super::system::windows::{socket_address, visit_adapters};
     use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 

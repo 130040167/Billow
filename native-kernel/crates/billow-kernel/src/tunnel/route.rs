@@ -82,11 +82,18 @@ pub(crate) fn device_target(
     target
 }
 
+/// DNS ports (53 plain DNS, 853 DoT/DoQ) that must never bypass via DIRECT when
+/// DNS leak protection is enforced (R2).
+pub(crate) fn is_protected_dns_port(port: u16) -> bool {
+    port == 53 || port == 853
+}
+
 /// Rule decision plus group resolution for `target`.
 pub(super) async fn decide_udp(
     policy: RuleDialPolicy<'_>,
     target: &mut Target,
     cached_owner: Option<&crate::process::Owner>,
+    never_direct_dns_ports: bool,
 ) -> Result<(DialPlan, RuleChoice), RouteFailure> {
     let (rule, plan) = policy.evaluate(target, cached_owner).await;
     if matches!(rule.action, Action::Reject | Action::RejectDrop) {
@@ -96,6 +103,19 @@ pub(super) async fn decide_udp(
         reason: format!("group resolution for {rule}: {error}"),
     })?;
     let candidate = &plan.primary;
+    let is_direct = match &candidate.selected {
+        Selected::Direct => true,
+        Selected::Proxy { proxy, .. } => matches!(proxy.protocol, Protocol::Direct),
+        _ => false,
+    };
+    if never_direct_dns_ports && is_direct && is_protected_dns_port(target.port) {
+        return Err(RouteFailure {
+            reason: format!(
+                "{rule} (DNS port {} direct bypass forbidden)",
+                target.port
+            ),
+        });
+    }
     let refusal = match &candidate.selected {
         Selected::Reject => Some("group member: REJECT".to_owned()),
         Selected::RejectDrop => Some("group member: REJECT-DROP".to_owned()),
@@ -125,6 +145,7 @@ pub(crate) async fn dial_tcp(
     session: &SessionContext,
     target: &mut Target,
     deadline: tokio::time::Instant,
+    never_direct_dns_ports: bool,
 ) -> Result<RoutedTcp, TcpRouteFailure> {
     let ip = target.ip;
     let (decision, plan) = tokio::time::timeout_at(deadline, rule_dial_plan(session, target, None))
@@ -136,6 +157,17 @@ pub(crate) async fn dial_tcp(
     let plan = plan.map_err(|error| {
         TcpRouteFailure::Refused(format!("group resolution for {decision}: {error}"))
     })?;
+    let is_direct = match &plan.primary.selected {
+        Selected::Direct => true,
+        Selected::Proxy { proxy, .. } => matches!(proxy.protocol, Protocol::Direct),
+        _ => false,
+    };
+    if never_direct_dns_ports && is_direct && is_protected_dns_port(target.port) {
+        return Err(TcpRouteFailure::Refused(format!(
+            "{decision} (DNS port {} direct bypass forbidden)",
+            target.port
+        )));
+    }
     match plan.primary.selected {
         Selected::Reject => {
             return Err(TcpRouteFailure::Refused(format!(

@@ -72,6 +72,7 @@ pub(crate) struct InitialSniffer {
     version: Option<u32>,
     keys: [Option<Box<InitialKeys>>; 2],
     crypto: CryptoStream,
+    ech_detected: bool,
 }
 
 impl Default for InitialSniffer {
@@ -82,11 +83,17 @@ impl Default for InitialSniffer {
             version: None,
             keys: [None, None],
             crypto: CryptoStream::default(),
+            ech_detected: false,
         }
     }
 }
 
 impl InitialSniffer {
+    #[allow(dead_code)]
+    pub(crate) fn ech_detected(&self) -> bool {
+        self.ech_detected
+    }
+
     pub(crate) fn inspect(&mut self, datagram: &[u8]) -> InitialInspection {
         if datagram.is_empty()
             || datagram.len() > MAX_DATAGRAM_BYTES
@@ -95,7 +102,11 @@ impl InitialSniffer {
             return InitialInspection::Stop;
         }
 
-        match self.crypto.inspect() {
+        let (result, ech) = self.crypto.inspect_with_ech();
+        if ech {
+            self.ech_detected = true;
+        }
+        match result {
             InitialInspection::Pending if self.bytes_left == 0 || self.packets_left == 0 => {
                 InitialInspection::Stop
             }
@@ -352,8 +363,13 @@ impl CryptoStream {
         Some(())
     }
 
+    #[cfg(test)]
     fn inspect(&self) -> InitialInspection {
-        hello::inspect_prefix(&self.data[..self.contiguous])
+        self.inspect_with_ech().0
+    }
+
+    fn inspect_with_ech(&self) -> (InitialInspection, bool) {
+        hello::inspect_prefix_with_ech(&self.data[..self.contiguous])
     }
 }
 

@@ -84,6 +84,11 @@ thread_local! {
     static TCP_READ_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Optional per-flow override for UDP/443 QUIC handling.
+/// Returns `Some(true)` to allow QUIC, `Some(false)` to drop QUIC for TCP
+/// fallback, or `None` to follow the tunnel's global `drop_quic_by_default`.
+pub type QuicPolicyHook = Arc<dyn Fn(&Target, bool) -> Option<bool> + Send + Sync>;
+
 /// Tunables shared by the device tunnel hosts.
 #[derive(Debug, Clone)]
 pub struct TunnelOptions {
@@ -110,6 +115,19 @@ pub struct TunnelOptions {
     /// Pinned `ShouldHijackDns`: exact targets, or an unspecified entry that
     /// matches any target on port 53.
     pub dns_hijack: Vec<SocketAddr>,
+    /// Intercept TCP/853 (DoT) and UDP/853 (DoQ) encrypted DNS bypass attempts.
+    pub block_dot_doq_853: bool,
+    /// Strict DNS Fail-Closed: drop/RST hijacked DNS when internal DNS is
+    /// unavailable rather than falling back to direct forwarding.
+    pub dns_fail_closed: bool,
+    /// Enforce data-plane IPv6 blocking (drops IPv6 packets with ICMPv6 No-Route
+    /// before any IPv6 direct whitelist).
+    pub block_ipv6: bool,
+    /// Default to dropping proxied UDP/443 QUIC so clients fall back to TCP,
+    /// unless overridden per rule or session.
+    pub drop_quic_by_default: bool,
+    /// Enforce the security invariant that ports 53 and 853 can never bypass via DIRECT.
+    pub never_direct_dns_ports: bool,
     /// Directed broadcast address of the IPv4 subnet assigned to the device.
     pub ipv4_broadcast: Option<std::net::Ipv4Addr>,
     /// Maximum size of each upstream TCP read.
@@ -141,6 +159,11 @@ impl Default for TunnelOptions {
             udp_idle: Duration::from_secs(60),
             tcp_idle: Duration::from_secs(300),
             dns_hijack: vec![SocketAddr::from(([0, 0, 0, 0], 53))],
+            block_dot_doq_853: false,
+            dns_fail_closed: false,
+            block_ipv6: false,
+            drop_quic_by_default: false,
+            never_direct_dns_ports: false,
             ipv4_broadcast: None,
             buffer_size: 16 * 1024,
             tcp_buffer_limit: None,
@@ -767,6 +790,9 @@ pub(crate) struct Stats {
     udp_flow_high: AtomicUsize,
     dns_queries: AtomicU64,
     dns_failures: AtomicU64,
+    dns_bypass_blocked: AtomicU64,
+    ipv6_blocked: AtomicU64,
+    quic_dropped: AtomicU64,
     invalid_packets: AtomicU64,
     fragments: AtomicU64,
     unsupported_protocols: AtomicU64,
@@ -793,6 +819,9 @@ pub struct TunnelStats {
     pub udp_replies: u64,
     pub dns_queries: u64,
     pub dns_failures: u64,
+    pub dns_bypass_blocked: u64,
+    pub ipv6_blocked: u64,
+    pub quic_dropped: u64,
     pub invalid_packets: u64,
     pub fragments: u64,
     pub unsupported_protocols: u64,
@@ -817,6 +846,12 @@ pub(crate) struct Inner {
     options: TunnelOptions,
     mtu: AtomicUsize,
     dns_hijack: RwLock<Vec<SocketAddr>>,
+    block_dot_doq_853: AtomicBool,
+    dns_fail_closed: AtomicBool,
+    block_ipv6: AtomicBool,
+    drop_quic_by_default: AtomicBool,
+    never_direct_dns_ports: AtomicBool,
+    quic_policy: RwLock<Option<QuicPolicyHook>>,
     /// Egress callback. A TUN pump installs the device sink after the engine
     /// has started; polling hosts leave it unset and drain the queue.
     sink: RwLock<Option<Arc<dyn PacketSink>>>,
@@ -852,6 +887,39 @@ impl Inner {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         should_hijack_dns_in(&entries, target)
+    }
+
+    pub(crate) fn should_block_dns_bypass_853(&self, target: SocketAddr) -> bool {
+        target.port() == 853 && self.block_dot_doq_853.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_dns_fail_closed(&self) -> bool {
+        self.dns_fail_closed.load(Ordering::Relaxed)
+            || self
+                .session()
+                .and_then(|s| s.runtime.dns.as_ref().map(|d| d.fail_closed()))
+                .unwrap_or(false)
+    }
+
+    pub(crate) fn ipv6_blocked(&self) -> bool {
+        self.block_ipv6.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn drop_quic_by_default(&self) -> bool {
+        self.drop_quic_by_default.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn never_direct_dns_ports(&self) -> bool {
+        self.never_direct_dns_ports.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn quic_allow_override(&self, target: &Target, is_proxied: bool) -> Option<bool> {
+        let hook = self
+            .quic_policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        hook.and_then(|f| f(target, is_proxied))
     }
 
     fn udp_epoch(&self) -> Option<UdpEpoch> {
@@ -1059,6 +1127,11 @@ impl Tunnel {
             .map_err(|error| format!("tunnel runtime: {error}"))?;
         let mtu = options.mtu;
         let dns_hijack = options.dns_hijack.clone();
+        let block_dot_doq_853 = options.block_dot_doq_853;
+        let dns_fail_closed = options.dns_fail_closed;
+        let block_ipv6 = options.block_ipv6;
+        let drop_quic_by_default = options.drop_quic_by_default;
+        let never_direct_dns_ports = options.never_direct_dns_ports;
         let datagram_queue = options.datagram_queue;
         let inner = Arc::new(Inner {
             kernel: Mutex::new(kernel),
@@ -1067,6 +1140,12 @@ impl Tunnel {
             options,
             mtu: AtomicUsize::new(mtu),
             dns_hijack: RwLock::new(dns_hijack),
+            block_dot_doq_853: AtomicBool::new(block_dot_doq_853),
+            dns_fail_closed: AtomicBool::new(dns_fail_closed),
+            block_ipv6: AtomicBool::new(block_ipv6),
+            drop_quic_by_default: AtomicBool::new(drop_quic_by_default),
+            never_direct_dns_ports: AtomicBool::new(never_direct_dns_ports),
+            quic_policy: RwLock::new(None),
             sink: RwLock::new(sink),
             queue: Mutex::new(VecDeque::new()),
             tcp: Mutex::new(HashMap::new()),
@@ -1112,7 +1191,14 @@ impl Tunnel {
 
     #[cfg(any(feature = "desktop-tun", feature = "ios-vpn"))]
     pub(crate) fn ingest_ready(&self, packet: &[u8], batch: &mut IngressBatch) -> Ingest {
-        self.ingest_batch_packet(packet, None, batch)
+        const DESKTOP_IPV6_ROUTER: std::net::Ipv6Addr =
+            std::net::Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 2);
+        let router = if cfg!(feature = "desktop-tun") {
+            Some(DESKTOP_IPV6_ROUTER)
+        } else {
+            None
+        };
+        self.ingest_batch_packet(packet, router, batch)
     }
 
     fn ingest_batch_packet(
@@ -1169,8 +1255,15 @@ impl Tunnel {
                 return Ingest::Dropped("unsupported or malformed IP packet");
             }
         };
-        if let Some(router) = ipv6_router.filter(|_| parsed.src.is_ipv6() && !self.ipv6_enabled()) {
+        let is_v6 = parsed.src.is_ipv6() || parsed.dst.is_ipv6();
+        let should_block_v6 = is_v6
+            && (self.inner.ipv6_blocked() || (ipv6_router.is_some() && !self.ipv6_enabled()));
+        if should_block_v6 {
+            const DEFAULT_V6_ROUTER: std::net::Ipv6Addr =
+                std::net::Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 2);
             stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+            stats.ipv6_blocked.fetch_add(1, Ordering::Relaxed);
+            let router = ipv6_router.unwrap_or(DEFAULT_V6_ROUTER);
             if let Some(reply) = build_icmpv6_no_route(packet, &parsed, router) {
                 self.inner.emit(reply);
             }
@@ -1218,6 +1311,20 @@ impl Tunnel {
             src: SocketAddr::new(parsed.src, segment.src_port),
             dst: SocketAddr::new(parsed.dst, segment.dst_port),
         };
+        if self.inner.should_block_dns_bypass_853(key.dst) {
+            if let Some(reply) = reset_for(&segment) {
+                self.inner.emit(reply);
+            }
+            self.inner
+                .stats
+                .tcp_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .stats
+                .dns_bypass_blocked
+                .fetch_add(1, Ordering::Relaxed);
+            return Ingest::Dropped("DoT 853 blocked");
+        }
         if let Some(batch) = batch.as_deref_mut() {
             if let Some((pending_key, _, pending)) = &mut batch.pending {
                 if *pending_key == key && pending.append_with_hint(&segment, batch.remaining) {
@@ -1345,6 +1452,17 @@ impl Tunnel {
                 .fetch_add(1, Ordering::Relaxed);
             return Ingest::Dropped("UDP multicast");
         }
+        if self.inner.should_block_dns_bypass_853(dst) {
+            self.inner
+                .stats
+                .dropped_inbound
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .stats
+                .dns_bypass_blocked
+                .fetch_add(1, Ordering::Relaxed);
+            return Ingest::Dropped("DoQ 853 blocked");
+        }
         if self.inner.should_hijack_dns(dst) {
             let generation = self.inner.udp_generation.load(Ordering::Acquire);
             if let Some(session) = self.inner.session() {
@@ -1387,6 +1505,17 @@ impl Tunnel {
                     });
                     return Ingest::Accepted;
                 }
+            }
+            if self.inner.is_dns_fail_closed() || self.inner.never_direct_dns_ports() {
+                self.inner
+                    .stats
+                    .dns_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                self.inner
+                    .stats
+                    .dropped_inbound
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ingest::Dropped("DNS fail-closed");
             }
         }
         self.inner
@@ -1527,6 +1656,39 @@ impl Tunnel {
             .clone()
     }
 
+    /// Install or replace a per-flow UDP/443 QUIC policy hook (used by per-app rules).
+    pub fn set_quic_policy_hook(&self, hook: Option<QuicPolicyHook>) {
+        *self
+            .inner
+            .quic_policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    /// Update runtime DoT/DoQ 853 blocking toggle.
+    pub fn set_block_dot_doq_853(&self, block: bool) {
+        self.inner.block_dot_doq_853.store(block, Ordering::Relaxed);
+    }
+
+    /// Update runtime strict DNS Fail-Closed toggle.
+    pub fn set_dns_fail_closed(&self, fail_closed: bool) {
+        self.inner
+            .dns_fail_closed
+            .store(fail_closed, Ordering::Relaxed);
+    }
+
+    /// Update runtime data-plane IPv6 blocking toggle.
+    pub fn set_block_ipv6(&self, block: bool) {
+        self.inner.block_ipv6.store(block, Ordering::Relaxed);
+    }
+
+    /// Update runtime default UDP/443 QUIC drop toggle.
+    pub fn set_drop_quic_by_default(&self, drop_quic: bool) {
+        self.inner
+            .drop_quic_by_default
+            .store(drop_quic, Ordering::Relaxed);
+    }
+
     /// Close every flow and association (a reload, or a host request).
     pub fn reset_flows(&self) {
         self.inner.reset_flows();
@@ -1592,6 +1754,9 @@ impl Tunnel {
             udp_replies: load(&stats.udp_replies),
             dns_queries: load(&stats.dns_queries),
             dns_failures: load(&stats.dns_failures),
+            dns_bypass_blocked: load(&stats.dns_bypass_blocked),
+            ipv6_blocked: load(&stats.ipv6_blocked),
+            quic_dropped: load(&stats.quic_dropped),
             invalid_packets: load(&stats.invalid_packets),
             fragments: load(&stats.fragments),
             unsupported_protocols: load(&stats.unsupported_protocols),
@@ -1947,6 +2112,13 @@ async fn tcp_flow(
             Box::pin(dns_tcp_flow(inner, tcp, rx, dns, idle_limit)).await;
             return;
         }
+        if inner.is_dns_fail_closed() || inner.never_direct_dns_ports() {
+            inner.stats.dns_failures.fetch_add(1, Ordering::Relaxed);
+            inner.stats.tcp_rejected.fetch_add(1, Ordering::Relaxed);
+            tcp.reset();
+            flush(inner, &mut tcp);
+            return;
+        }
     }
 
     // A missing Fake-IP mapping has no hostname. Apply the same sniffing
@@ -1965,7 +2137,7 @@ async fn tcp_flow(
             let limit = inspector.limit();
             let waiting_for_first_data = prefix.is_empty();
             tcp.append_received_prefix(&mut prefix, limit);
-            let inspection = sniffer.inspect_tcp_prefix(&prefix, key.dst.port(), rules, &mut inspector);
+            let inspection = sniffer.inspect_tcp_prefix_for_mapped(&prefix, key.dst.port(), host, rules, &mut inspector);
             if inspection != Inspection::NeedMore {
                 break inspection;
             }
@@ -2047,7 +2219,7 @@ async fn tcp_flow(
                 session.runtime.groups.ipv6.clone(),
                 crate::outbound::with_direct_hosts(
                     session.runtime.hosts.clone(),
-                    route::dial_tcp(&session, &mut target, dial_deadline),
+                    route::dial_tcp(&session, &mut target, dial_deadline, inner.never_direct_dns_ports()),
                 ),
             ),
         )));
@@ -3129,13 +3301,16 @@ async fn select_udp_plan(
     dst: SocketAddr,
 ) -> Option<(DialPlan, RuleChoice)> {
     let cached = relay.owner.as_deref().and_then(crate::process::OwnerObservation::recent);
-    let decision = route::decide_udp(policy, target, cached).await;
+    let decision = route::decide_udp(policy, target, cached, inner.never_direct_dns_ports()).await;
     if cached.is_none() {
         relay.owner = crate::process::OwnerObservation::from_target(target).map(Box::new);
     }
     match decision {
         Ok(pair) => Some(pair),
         Err(failure) => {
+            if route::is_protected_dns_port(dst.port()) && inner.never_direct_dns_ports() {
+                inner.stats.dns_bypass_blocked.fetch_add(1, Ordering::Relaxed);
+            }
             tracing::info!(%dst, reason = %failure.reason, "tunnel UDP refused");
             inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
             None
@@ -3444,6 +3619,29 @@ async fn forward_routed_udp(
             }
         }
         Some(proxy) => {
+            if datagram.dst.port() == 443 {
+                let rule_allow = inner.quic_allow_override(&target, true);
+                match crate::sniff::decide_quic_443(
+                    443,
+                    true,
+                    inner.drop_quic_by_default(),
+                    rule_allow,
+                    true,
+                ) {
+                    crate::sniff::QuicDecision::Allow => {}
+                    crate::sniff::QuicDecision::DropFallback
+                    | crate::sniff::QuicDecision::DropUdpUnsupported => {
+                        inner.stats.quic_dropped.fetch_add(1, Ordering::Relaxed);
+                        inner.stats.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(
+                            dst = %datagram.dst,
+                            proxy = %proxy.name,
+                            "tunnel UDP/443 QUIC dropped for TCP fallback"
+                        );
+                        return false;
+                    }
+                }
+            }
             relay.direct = None;
             if let Some(active) = relay.proxy.as_ref().filter(|active| {
                 active.proxy == proxy && active.fake_host.as_deref() == fake_host

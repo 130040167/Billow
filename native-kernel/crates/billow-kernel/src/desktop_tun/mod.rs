@@ -43,6 +43,11 @@ pub struct DesktopTunOptions {
     pub tunnel: TunnelOptions,
     /// Emitted packets held before the device writer drops them.
     pub egress_queue: usize,
+    /// Automatically detect and exclude active VPN virtual adapters and their
+    /// subnets from desktop TUN routes (R2).
+    pub auto_exclude_vpns: bool,
+    /// Additional custom CIDR prefixes to exclude from desktop TUN routes.
+    pub extra_route_excludes: Vec<String>,
 }
 
 impl Default for DesktopTunOptions {
@@ -61,11 +66,17 @@ impl Default for DesktopTunOptions {
                 // flight; the buffers only grow while data is queued.
                 tcp_window: 1024 * 1024,
                 buffer_size: 64 * 1024,
+                // Desktop TUN intercepts 853 (DoT/DoQ) bypass and enforces
+                // never-direct on DNS ports 53/853 (R2).
+                block_dot_doq_853: true,
+                never_direct_dns_ports: true,
                 ..TunnelOptions::default()
             },
             // Absorbs a burst of full-size replies while the writer thread
             // is inside a device write.
             egress_queue: 4096,
+            auto_exclude_vpns: true,
+            extra_route_excludes: Vec::new(),
         }
     }
 }
@@ -191,13 +202,18 @@ impl DesktopTun {
             }
         }
         let device = device::create(tun)?;
-        let routes = route_plan::plan(
+        let mut extra_excludes = options.extra_route_excludes.clone();
+        if options.auto_exclude_vpns && tun.auto_route {
+            extra_excludes.extend(detect_active_vpn_exclusions(platform, device.name()));
+        }
+        let routes = route_plan::plan_with_extra_excludes(
             platform,
             device.name(),
             tun,
             &addresses,
             physical.as_ref(),
             tun.effective_mtu(),
+            &extra_excludes,
         )?;
         let dns = plan_dns(platform, device.name(), config, &addresses)?;
         let mut plan = routes;
@@ -216,6 +232,8 @@ impl DesktopTun {
         let tunnel_options = TunnelOptions {
             mtu: tun.effective_mtu(),
             dns_hijack: effective_dns_hijack(tun, &addresses),
+            block_ipv6: !config.ipv6 || options.tunnel.block_ipv6,
+            dns_fail_closed: config.dns.fail_closed || options.tunnel.dns_fail_closed,
             ipv4_broadcast: addresses.ipv4_broadcast(),
             ..options.tunnel
         };
@@ -262,6 +280,9 @@ impl DesktopTun {
             tunnel.stop();
             crate::outbound::set_default_interface(None);
             return Err(error);
+        }
+        if platform == Platform::Windows {
+            let _ = crate::dns::nrpt::flush_system_dns_cache();
         }
         if let Some(previous) = retained_kill_switch.take() {
             previous.release(kill_switch.as_ref(), &mut |command| run_capture(command), &LinuxStrictIpv6Rule::family_unavailable);
@@ -391,6 +412,9 @@ impl DesktopTun {
             if let Err(error) = run_command(command) {
                 tracing::debug!(command = %command.render(), %error, "desktop TUN teardown command failed");
             }
+        }
+        if Platform::current() == Some(Platform::Windows) {
+            let _ = crate::dns::nrpt::flush_system_dns_cache();
         }
         if let Some(pump) = self
             .pump
@@ -998,6 +1022,120 @@ fn plan_dns(
             Ok(route_plan::plan_dns_windows(device, &saved4, &saved6, v4, v6))
         }
     }
+}
+
+/// Detect active VPN virtual adapters and return CIDR prefixes to exclude
+/// from desktop TUN routing (R2).
+pub fn detect_active_vpn_exclusions(platform: Platform, own_device: &str) -> Vec<String> {
+    match platform {
+        Platform::Windows => {
+            #[cfg(windows)]
+            {
+                let adapters = windows_route::active_vpn_adapters(own_device);
+                route_plan::collect_vpn_exclude_prefixes(&adapters, own_device)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = own_device;
+                Vec::new()
+            }
+        }
+        Platform::Linux => {
+            let mut prefixes = Vec::new();
+            if let Some(text) = route_output("ip", ["-o", "addr", "show", "up"].as_slice()) {
+                let adapters = parse_linux_vpn_addrs(&text);
+                prefixes.extend(route_plan::collect_vpn_exclude_prefixes(&adapters, own_device));
+            }
+            prefixes
+        }
+        Platform::Macos => {
+            let mut prefixes = Vec::new();
+            if let Some(text) = route_output("/sbin/ifconfig", &["-a"]) {
+                let adapters = parse_macos_vpn_addrs(&text);
+                prefixes.extend(route_plan::collect_vpn_exclude_prefixes(&adapters, own_device));
+            }
+            prefixes
+        }
+    }
+}
+
+fn parse_linux_vpn_addrs(text: &str) -> Vec<route_plan::VpnAdapterInfo> {
+    let mut by_iface: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 4 {
+            continue;
+        }
+        let iface = fields[1].trim_end_matches(':');
+        if fields[2] == "inet" || fields[2] == "inet6" {
+            by_iface
+                .entry(iface.to_string())
+                .or_default()
+                .push(fields[3].to_string());
+        }
+    }
+    by_iface
+        .into_iter()
+        .map(|(name, prefixes)| route_plan::VpnAdapterInfo {
+            name,
+            description: String::new(),
+            is_virtual_tunnel: false,
+            prefixes,
+        })
+        .collect()
+}
+
+fn parse_macos_vpn_addrs(text: &str) -> Vec<route_plan::VpnAdapterInfo> {
+    let mut by_iface: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut current: Option<String> = None;
+    let mut is_up = false;
+    for line in text.lines() {
+        if !line.starts_with([' ', '\t']) {
+            current = line.split(':').next().map(|s| s.trim().to_string());
+            is_up = line.contains("<UP,") || line.contains(",UP,") || line.contains(",UP>");
+            continue;
+        }
+        if !is_up {
+            continue;
+        }
+        let Some(iface) = current.as_ref() else { continue };
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.first() == Some(&"inet") && parts.len() >= 2 {
+            let ip = parts[1];
+            let prefix_len = parts
+                .windows(2)
+                .find(|w| w[0] == "netmask")
+                .and_then(|w| u32::from_str_radix(w[1].trim_start_matches("0x"), 16).ok())
+                .map(|mask| mask.count_ones())
+                .unwrap_or(32);
+            by_iface
+                .entry(iface.clone())
+                .or_default()
+                .push(format!("{ip}/{prefix_len}"));
+        } else if parts.first() == Some(&"inet6") && parts.len() >= 2 {
+            let ip = parts[1].split('%').next().unwrap_or(parts[1]);
+            let prefix_len = parts
+                .windows(2)
+                .find(|w| w[0] == "prefixlen")
+                .and_then(|w| w[1].parse::<u8>().ok())
+                .unwrap_or(128);
+            by_iface
+                .entry(iface.clone())
+                .or_default()
+                .push(format!("{ip}/{prefix_len}"));
+        }
+    }
+    by_iface
+        .into_iter()
+        .map(|(name, prefixes)| route_plan::VpnAdapterInfo {
+            name,
+            description: String::new(),
+            is_virtual_tunnel: false,
+            prefixes,
+        })
+        .collect()
 }
 
 /// Detect the physical default interface/gateway for `auto-detect-interface`.

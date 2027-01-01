@@ -299,4 +299,44 @@ fn caps_decryption_work_with_datagram_bytes_and_packet_count() {
     sniffer.bytes_left = initial.len();
     sniffer.packets_left = 1;
     assert_eq!(sniffer.inspect(&initial), host());
+    assert!(!sniffer.ech_detected());
+}
+
+#[test]
+fn detects_ech_extension_and_rejects_localhost_in_quic_client_hello() {
+    let build_ch = |sni: &str, with_ech: bool| {
+        let mut exts: Vec<u8> = Vec::new();
+        let name = sni.as_bytes();
+        exts.extend([0u8, 0]); // server_name
+        exts.extend((name.len() as u16 + 5).to_be_bytes());
+        exts.extend((name.len() as u16 + 3).to_be_bytes());
+        exts.push(0);
+        exts.extend((name.len() as u16).to_be_bytes());
+        exts.extend(name);
+        if with_ech {
+            exts.extend(0xfe0du16.to_be_bytes());
+            exts.extend(2u16.to_be_bytes());
+            exts.extend([0u8, 0]);
+        }
+        let mut body = vec![0u8; 34];
+        body.extend([0, 0, 2, 0x13, 1, 1, 0]);
+        body.extend((exts.len() as u16).to_be_bytes());
+        body.extend(exts);
+        let mut hs = vec![1, 0];
+        hs.extend((body.len() as u16).to_be_bytes());
+        hs.extend(body);
+        hs
+    };
+
+    let ch_ech = build_ch("outer-ech.example", true);
+    assert_eq!(
+        hello::inspect_prefix_with_ech(&ch_ech),
+        (InitialInspection::Host("outer-ech.example".into()), true)
+    );
+
+    let ch_local = build_ch("sub.localhost", false);
+    assert_eq!(
+        hello::inspect_prefix_with_ech(&ch_local),
+        (InitialInspection::Stop, false)
+    );
 }

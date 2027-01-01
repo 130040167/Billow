@@ -163,10 +163,62 @@ pub(super) fn find(
     let path = Path::new(OsStr::from_bytes(
         CStr::from_bytes_until_nul(&buf).ok()?.to_bytes(),
     ));
+    let pid_u32 = u32::try_from(pid).ok();
+    let meta = pid_u32.and_then(collect_metadata).map(Arc::new);
+    if let Some(meta) = &meta {
+        super::lineage::global_tracker().observe_live((**meta).clone());
+    }
     Some(Owner {
         name: Some(path.file_name()?.to_string_lossy().into_owned()),
         path: Some(path.to_string_lossy().into_owned()),
         uid: None,
+        pid: pid_u32,
+        metadata: meta,
+    })
+}
+
+pub(crate) fn collect_metadata(pid: u32) -> Option<super::lineage::ProcessMetadata> {
+    let pid_i32 = i32::try_from(pid).ok()?;
+    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let len = unsafe { libc::proc_pidpath(pid_i32, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if len <= 0 {
+        return None;
+    }
+    let path = Path::new(OsStr::from_bytes(
+        CStr::from_bytes_until_nul(&buf).ok()?.to_bytes(),
+    ));
+    let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let bsd_len = unsafe {
+        libc::proc_pidinfo(
+            pid_i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut bsd as *mut libc::proc_bsdinfo).cast(),
+            std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int,
+        )
+    };
+    let (ppid, creation_time, uid) = if bsd_len == std::mem::size_of::<libc::proc_bsdinfo>() as i32 {
+        (
+            (bsd.pbi_ppid != 0).then_some(bsd.pbi_ppid),
+            bsd.pbi_start_tvsec
+                .saturating_mul(1_000_000)
+                .saturating_add(bsd.pbi_start_tvusec),
+            Some(bsd.pbi_uid),
+        )
+    } else {
+        (None, 0, None)
+    };
+    Some(super::lineage::ProcessMetadata {
+        pid,
+        creation_time,
+        ppid,
+        name: path.file_name().map(|s| s.to_string_lossy().into_owned()),
+        image_path: Some(path.to_string_lossy().into_owned()),
+        cmdline: None,
+        redacted_cmdline: None,
+        cwd: None,
+        msix_package_family: None,
+        uid,
     })
 }
 

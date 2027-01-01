@@ -135,11 +135,17 @@ pub(super) fn find(
         return None;
     }
     let (uid, inode) = best.socket?;
-    let path = executable(uid, inode)?;
+    let (pid, path) = executable_with_pid(uid, inode)?;
+    let meta = collect_metadata(pid).map(std::sync::Arc::new);
+    if let Some(meta) = &meta {
+        super::lineage::global_tracker().observe_live((**meta).clone());
+    }
     Some(Owner {
         name: path.file_name().map(|s| s.to_string_lossy().into_owned()),
         path: Some(path.to_string_lossy().into_owned()),
         uid: Some(uid),
+        pid: Some(pid),
+        metadata: meta,
     })
 }
 
@@ -155,11 +161,11 @@ fn is_local(ip: IpAddr) -> bool {
     }
 }
 
-fn executable(uid: u32, inode: u32) -> Option<PathBuf> {
+fn executable_with_pid(uid: u32, inode: u32) -> Option<(u32, PathBuf)> {
     let socket = PathBuf::from(format!("socket:[{inode}]"));
     for process in fs::read_dir("/proc").ok()?.flatten() {
-        if !process
-            .file_name()
+        let name = process.file_name();
+        if !name
             .as_encoded_bytes()
             .iter()
             .all(u8::is_ascii_digit)
@@ -167,6 +173,9 @@ fn executable(uid: u32, inode: u32) -> Option<PathBuf> {
         {
             continue;
         }
+        let Ok(pid_num) = name.to_string_lossy().parse::<u32>() else {
+            continue;
+        };
         let pid = process.path();
         let Ok(fds) = fs::read_dir(pid.join("fd")) else {
             continue;
@@ -175,13 +184,60 @@ fn executable(uid: u32, inode: u32) -> Option<PathBuf> {
             let fd = fd.path();
             if fs::read_link(&fd).ok().as_ref() == Some(&socket) {
                 let path = fs::read_link(pid.join("exe")).ok();
-                if path.is_some() && fs::read_link(fd).ok().as_ref() == Some(&socket) {
-                    return path;
+                if let Some(path) = path {
+                    if fs::read_link(fd).ok().as_ref() == Some(&socket) {
+                        return Some((pid_num, path));
+                    }
                 }
             }
         }
     }
     None
+}
+
+pub(crate) fn collect_metadata(pid: u32) -> Option<super::lineage::ProcessMetadata> {
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let image = fs::read_link(proc_dir.join("exe")).ok()?;
+    let image_path = image.to_string_lossy().into_owned();
+    let name = image.file_name().map(|s| s.to_string_lossy().into_owned());
+    let uid = fs::metadata(&proc_dir).ok().map(|m| m.uid());
+    let (ppid, creation_time) = fs::read_to_string(proc_dir.join("stat"))
+        .ok()
+        .and_then(|stat| {
+            let after_comm = stat.rsplit_once(") ")?.1;
+            let mut fields = after_comm.split_whitespace();
+            let _state = fields.next()?;
+            let ppid = fields.next()?.parse::<u32>().ok().filter(|&p| p != 0);
+            // starttime is field 22 in /proc/[pid]/stat -> index 19 after ') '.
+            let starttime = fields.nth(17)?.parse::<u64>().unwrap_or(0);
+            Some((ppid, starttime))
+        })
+        .unwrap_or((None, 0));
+    let cmdline = fs::read(proc_dir.join("cmdline")).ok().and_then(|raw| {
+        let joined = raw
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!joined.is_empty()).then_some(joined)
+    });
+    let redacted_cmdline = cmdline.as_deref().map(super::lineage::redact_cmdline);
+    let cwd = fs::read_link(proc_dir.join("cwd"))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    Some(super::lineage::ProcessMetadata {
+        pid,
+        creation_time,
+        ppid,
+        name,
+        image_path: Some(image_path),
+        cmdline,
+        redacted_cmdline,
+        cwd,
+        msix_package_family: None,
+        uid,
+    })
 }
 
 #[cfg(test)]
