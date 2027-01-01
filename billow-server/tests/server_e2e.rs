@@ -652,7 +652,7 @@ fn start_connected_panel_with(dir: &std::path::Path, profile: &str) -> (ServerCh
     let port = proxy.local_addr().unwrap().port();
     // Reports the port like the native kernel, and ends with the server, also when that is killed.
     let kernel = dir.join("stub-kernel.sh");
-    let script = format!("#!/bin/sh\ncase \"$*\" in *--check*) exit 0;; esac\ncp \"$1\" '{}'\necho 'instance=stub listen=127.0.0.1:{port}'\nwhile kill -0 $PPID 2>/dev/null; do sleep 0.2; done\n", dir.join("kernel.yaml").display());
+    let script = format!("#!/bin/sh\ncase \"$*\" in *--check*) exit 0;; esac\necho $$ >> '{0}/launches'\ncp \"$1\" '{0}/kernel.yaml'\necho 'instance=stub listen=127.0.0.1:{port}'\nwhile kill -0 $PPID 2>/dev/null; do sleep 0.2; done\n", dir.display());
     std::fs::write(&kernel, script).unwrap();
     std::fs::set_permissions(&kernel, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -766,7 +766,7 @@ fn cancelling_a_leak_test_stops_it_during_the_exit_lookup() {
     assert_eq!(phases, ["dns", "ipv6", "webrtc"]);
 }
 
-/// Answers a kernel's `/proxies` and delay probes. `reply` gets the node and
+/// Handles config reloads, `/proxies` and delay probes. `reply` gets the node and
 /// how often it was asked; the names of all probed nodes are kept.
 #[cfg(unix)]
 fn start_controller(
@@ -809,8 +809,13 @@ fn start_controller(
                     }
                 } else if head.starts_with("PUT /configs?force=true ") {
                     let config: Value = serde_json::from_slice(&payload).unwrap();
-                    std::fs::write(reload_path, config["payload"].as_str().unwrap()).unwrap();
-                    ("204 No Content", "")
+                    let yaml = config["payload"].as_str().unwrap();
+                    if yaml.contains("DOMAIN-SUFFIX,rejected.example,") {
+                        ("400 Bad Request", r#"{"message":"rule rejected"}"#)
+                    } else {
+                        std::fs::write(reload_path, yaml).unwrap();
+                        ("204 No Content", "")
+                    }
                 } else if path == "/proxies" {
                     ("200 OK", groups.as_str())
                 } else {
@@ -843,6 +848,34 @@ fn delays(snapshot: &Value, group: &str) -> Vec<Option<u64>> {
     let groups = snapshot["node_catalog"].as_array().unwrap();
     let group = groups.iter().find(|item| item["name"] == group).unwrap_or_else(|| panic!("{groups:?}"));
     group["nodes"].as_array().unwrap().iter().map(|node| node["delay_ms"].as_u64()).collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn rejected_rule_keeps_the_kernel_and_accepts_the_next_edit_without_reconnecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = profile_with_nodes(&["edge".into()], "rules: ['MATCH,DIRECT']\n");
+    let (_guard, addr, _proxy) = start_connected_panel_with(dir.path(), &profile);
+    start_controller(dir.path(), serde_json::json!({}), |_, _| true);
+    let edit = |domain: &str| serde_json::json!({"prepend":true, "rule":{
+        "id":"", "enabled":true, "scope":{"kind":"global"}, "rule_type":"DOMAIN-SUFFIX",
+        "value":domain, "policy":"edge", "no_resolve":false, "note":""
+    }});
+    let (status, _, _) = http_request(
+        addr, "POST", "/api/rpc/add_visual_rule", &[], &edit("rejected.example").to_string(),
+    );
+    assert_eq!(status, 400);
+    let state = rpc(addr, "profile_state", Value::Null);
+    assert_eq!(state["connected"], true);
+    assert_eq!(state["visual_rules"]["rules"], serde_json::json!([]));
+
+    let saved = rpc(addr, "add_visual_rule", edit("accepted.example"));
+    assert_eq!(saved["connected"], true);
+    let yaml = std::fs::read_to_string(dir.path().join("reloaded.yaml")).unwrap();
+    assert!(yaml.contains("DOMAIN-SUFFIX,accepted.example,edge"));
+    assert!(!yaml.contains("rejected.example"));
+    let launches = std::fs::read_to_string(dir.path().join("launches")).unwrap();
+    assert_eq!(launches.lines().count(), 1);
 }
 
 #[cfg(unix)]
