@@ -705,19 +705,16 @@ impl<'a> ProviderInput<'a> {
         let Some(prev) = reader.previous else {
             return false;
         };
+        let is_http = match self {
+            Self::Rule(cfg) => matches!(cfg.vehicle, ProviderVehicle::Http { .. }),
+            Self::Proxy(cfg) => matches!(cfg.vehicle, ProviderVehicle::Http { .. }),
+        };
+        if is_http && prev.http != *reader.http {
+            return false;
+        }
         match self {
             Self::Rule(cfg) => prev.slots.get(&cfg.name).is_some_and(|slot| slot.config == *cfg),
             Self::Proxy(cfg) => prev.proxy_slots.get(&cfg.name).is_some_and(|slot| slot.config == *cfg),
-        }
-    }
-
-    fn definition_changed_from_previous(self, reader: ProviderReader<'_, '_>) -> bool {
-        let Some(prev) = reader.previous else {
-            return false;
-        };
-        match self {
-            Self::Rule(cfg) => prev.slots.get(&cfg.name).is_some_and(|slot| slot.config != *cfg),
-            Self::Proxy(cfg) => prev.proxy_slots.get(&cfg.name).is_some_and(|slot| slot.config != *cfg),
         }
     }
 
@@ -955,7 +952,7 @@ impl<'a> ProviderInput<'a> {
                 || mode == Preparation::Start
                 || interval.is_some()
                 || bundle_entry.is_some()
-                || (mode == Preparation::Reload && !self.definition_changed_from_previous(reader));
+                || self.has_unchanged_previous(reader, mode);
             let cached = if reuse_local_cache {
                 read_cached(&cache, limit).map(|bytes| read(&mut warnings, Some(Source::Body(VehiclePayload::cached(bytes, cache.clone()))), false))
             } else {
@@ -3113,6 +3110,134 @@ rules:
             prov3.rule_provider("http_dom").unwrap().snapshot().payload.entries,
             vec!["+.v2.example".to_string()]
         );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_fetches_new_or_renamed_http_provider_without_interval_even_when_path_exists_on_disk() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn({
+            let hits = hits.clone();
+            let stop = stop.clone();
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mut buf = [0u8; 2048];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let body = if req.starts_with("GET /rules-v2 ") {
+                                "payload:\n  - '+.renamed-v2.example'\n"
+                            } else if req.starts_with("GET /rules-v1 ") {
+                                "payload:\n  - '+.old-v1.example'\n"
+                            } else if req.starts_with("GET /proxies-v2 ") {
+                                "proxies:\n  - {name: hp-v2, type: socks5, server: 127.0.0.1, port: 22}\n"
+                            } else {
+                                "proxies:\n  - {name: hp-v1, type: socks5, server: 127.0.0.1, port: 11}\n"
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("billow-provider-rename-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tls = Arc::new(ClientTls::new(&[]));
+
+        let yaml_v1 = format!(
+            r#"mixed-port: 0
+rule-providers:
+  old_rp:
+    type: http
+    behavior: domain
+    format: yaml
+    url: http://{addr}/rules-v1
+    path: cache/shared-rules.yaml
+proxy-providers:
+  old_pp:
+    type: http
+    url: http://{addr}/proxies-v1
+    path: cache/shared-proxies.yaml
+rules:
+  - RULE-SET,old_rp,DIRECT
+  - MATCH,DIRECT
+"#
+        );
+        let cfg1 = crate::config::load_profile_config_in(&yaml_v1, "v1.yaml", &dir)
+            .unwrap()
+            .config;
+        let (prep1, caches1) = prepare_for(&cfg1, &dir, &tls, Preparation::Start, None, None).unwrap();
+        caches1.install().unwrap().commit();
+        let prov1 = finish(&cfg1, prep1, Arc::new(Geodata::default()), &dir, tls.clone()).unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(dir.join("cache/shared-rules.yaml").is_file());
+        assert!(dir.join("cache/shared-proxies.yaml").is_file());
+
+        // Rename both providers and point them to new URLs while keeping the
+        // exact same on-disk cache paths (without `interval`). Neither exists
+        // in `prov1`, so reload MUST fetch from remote rather than reusing
+        // stale local files.
+        let yaml_v2 = format!(
+            r#"mixed-port: 0
+rule-providers:
+  renamed_rp:
+    type: http
+    behavior: domain
+    format: yaml
+    url: http://{addr}/rules-v2
+    path: cache/shared-rules.yaml
+proxy-providers:
+  renamed_pp:
+    type: http
+    url: http://{addr}/proxies-v2
+    path: cache/shared-proxies.yaml
+rules:
+  - RULE-SET,renamed_rp,DIRECT
+  - MATCH,DIRECT
+"#
+        );
+        let cfg2 = crate::config::load_profile_config_in(&yaml_v2, "v2.yaml", &dir)
+            .unwrap()
+            .config;
+        let (prep2, caches2) = prepare_for(&cfg2, &dir, &tls, Preparation::Reload, None, Some(&prov1)).unwrap();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            4,
+            "new/renamed HTTP providers without interval must fetch remote URLs instead of reusing stale files at same path"
+        );
+        caches2.install().unwrap().commit();
+        let prov2 = finish(&cfg2, prep2, Arc::new(Geodata::default()), &dir, tls.clone()).unwrap();
+        assert_eq!(
+            prov2.rule_provider("renamed_rp").unwrap().snapshot().payload.entries,
+            vec!["+.renamed-v2.example".to_string()]
+        );
+        let proxy_names: Vec<_> = prov2
+            .proxy_provider("renamed_pp")
+            .unwrap()
+            .snapshot()
+            .proxies
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        assert_eq!(proxy_names, vec!["hp-v2".to_string()]);
 
         stop.store(true, Ordering::Relaxed);
         let _ = server.join();

@@ -14294,6 +14294,7 @@ impl ProfileBook {
                     .and_then(|probe| probe.rendered_yaml.clone())
                     .or_else(|| {
                         self.node_metadata_for_index(index)
+                            .filter(|meta| meta.visual_rules_gen == self.visual_rules_gen)
                             .and_then(|meta| meta.rendered_yaml.clone())
                     })
             } else {
@@ -34446,5 +34447,119 @@ rules:
         );
         assert_eq!(runtime.last_requested_yaml.as_deref(), Some(next.as_str()));
         runtime.stop();
+    }
+
+    #[test]
+    fn disconnected_visual_rule_save_then_offline_probe_then_connect_delivers_new_rule() {
+        #[derive(Default)]
+        struct CaptureYamlKernel {
+            running: bool,
+            launched_yamls: Vec<String>,
+        }
+        impl KernelLaunch for CaptureYamlKernel {
+            fn start_or_reload(&mut self, yaml: &str) -> Result<(), String> {
+                self.running = true;
+                self.launched_yamls.push(yaml.to_string());
+                Ok(())
+            }
+            fn stop_kernel(&mut self) {
+                self.running = false;
+            }
+            fn running(&mut self) -> bool {
+                self.running
+            }
+        }
+
+        let dir = temp_dir("visual-rule-offline-probe-connect");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        let yaml = r#"mixed-port: 7890
+mode: rule
+proxies:
+  - { name: HK-1, type: ss, server: 1.1.1.1, port: 443 }
+proxy-groups:
+  - name: Main
+    type: select
+    proxies: [HK-1]
+rules:
+  - MATCH,Main
+"#;
+        let snap = book.add_local("A", yaml);
+        let id = snap.profiles[0].id.clone();
+        let mut stopped = FakeKernel {
+            running: None,
+            fail: false,
+            calls: 0,
+        };
+        book.enable(&id, &RejectSource, &mut stopped);
+
+        // 1) Warm node_metadata while disconnected (visual_rules_gen == 0).
+        let warmed = book.node_metadata_for_index(0).expect("node_metadata warmed");
+        assert!(
+            warmed.rendered_yaml.as_deref().is_some_and(|y| !y.contains("fresh-rule.example")),
+            "initial warmed rendered_yaml must not contain the new visual rule"
+        );
+
+        // 2) Save a new visual rule while disconnected; node_metadata stays cached
+        //    with the old visual_rules_gen while book.visual_rules_gen advances.
+        let new_rule = VisualRule {
+            id: String::new(),
+            enabled: true,
+            rule_type: visual_rules::VisualRuleType::DomainSuffix,
+            value: "fresh-rule.example".into(),
+            policy: "Main".into(),
+            no_resolve: false,
+            note: String::new(),
+            scope: visual_rules::VisualRuleScope::Global,
+            position: visual_rules::VisualRulePosition::Prepend,
+        };
+        book.save_visual_rules(vec![new_rule], &mut stopped).unwrap();
+        assert!(
+            book.profiles[0].node_metadata.get().is_some(),
+            "save_visual_rules preserves node_metadata cache"
+        );
+
+        // 3) Run an offline node probe while disconnected and retain its catalog.
+        let probe_yaml = book.probe_kernel_yaml().unwrap();
+        assert!(
+            probe_yaml.contains("DOMAIN-SUFFIX,fresh-rule.example,Main"),
+            "probe YAML must already include the newly saved visual rule: {probe_yaml}"
+        );
+        let server = ProbeController::start();
+        let mut probe_runtime = ProcessRuntime::new(&dir.0);
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog.members.insert("Main".into(), vec!["HK-1".into()]);
+        probe_runtime.attach_test_controller(server.endpoint("probe"), catalog, 70);
+        let NodeTestPrep::Plan(plan) =
+            book.prepare_probe_node_test(NodeTestScope::All, &mut probe_runtime, &probe_yaml)
+        else {
+            panic!("offline probe must plan: {:?}", book.nodes_error);
+        };
+        assert!(book.finish_node_test(
+            &plan,
+            Ok(vec![NodeDelay::http("HK-1", Some(42))]),
+            &mut probe_runtime,
+            None,
+        ));
+        book.retain_offline_probe_catalog(&plan);
+        assert!(book.has_offline_probe_catalog());
+        let _ = server.finish();
+
+        // 4) Connect: kernel_yaml_for_id must NOT reuse stale rendered_yaml from
+        //    warmed node_metadata via offline_probe_catalog; the delivered launch
+        //    YAML must contain the newly saved visual rule.
+        let mut capture = CaptureYamlKernel::default();
+        let mut proxy = MemoryProxy::default();
+        let mut tun = MemoryTun::default();
+        let mut vpn = MemoryVpn::default();
+        book.connect(&mut capture, &mut proxy, &mut tun, &mut vpn);
+        let launched = capture
+            .launched_yamls
+            .last()
+            .expect("connect must launch kernel with rendered YAML");
+        assert!(
+            launched.contains("DOMAIN-SUFFIX,fresh-rule.example,Main"),
+            "connect after offline probe must deliver the newly saved visual rule, got:\n{launched}"
+        );
     }
 }

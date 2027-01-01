@@ -580,6 +580,19 @@ fn live_runtime_matches_config(current: &RuntimeSnapshot, next: &Config) -> bool
         && policy.auth.users == next.inbound_users
 }
 
+fn rules_geodata_requirements(config: &Config) -> crate::config::GeodataRequirements {
+    let mut requirements = crate::config::GeodataRequirements::default();
+    for rule in &config.rules {
+        requirements.collect_rule(rule);
+    }
+    for rules in config.sub_rules.values() {
+        for rule in rules {
+            requirements.collect_rule(rule);
+        }
+    }
+    requirements
+}
+
 fn geodata_requirements_covered(
     available: &crate::config::GeodataRequirements,
     needed: &crate::config::GeodataRequirements,
@@ -1061,9 +1074,13 @@ impl ControlCore {
         {
             return false;
         }
-        let mut available_geo = current.config.geodata_requirements();
-        available_geo.merge(current.providers.geodata.requirements());
-        let needed_geo = next.geodata_requirements();
+        // Only active LiveGeodata bindings are guaranteed to survive
+        // `GeoUpdater::update_geo`, which rebuilds the database strictly from
+        // `live.requirements()` and omits unused rule-provider fallback
+        // selectors. Compare against the geodata selectors actually needed by
+        // the recompiled `rules` and `sub-rules`.
+        let available_geo = current.providers.geodata.requirements();
+        let needed_geo = rules_geodata_requirements(next);
         geodata_requirements_covered(&available_geo, &needed_geo, next.geodata_mode)
     }
 
@@ -9653,6 +9670,139 @@ rules:
             "unchanged HTTP providers without interval must reuse cache on full reload too"
         );
         assert_eq!(after_v4.groups.group_status("Main").unwrap().now, "node-b");
+
+        stop_server.store(true, Ordering::Relaxed);
+        kernel.stop().unwrap();
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fast_reload_falls_back_to_full_when_rule_adds_unused_fallback_geosite_after_geo_update() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // Minimal protobuf GeoSite.dat with two lists: CN (one.test) and US (two.test).
+        let geosite_bytes = [
+            &b"\x18\x85\x01\x21\x00\x00\x00\x00\x00\x00\x00\x00\x2a\x03tag\x35\x00\x00\x00\x00"[..],
+            &b"\x0a\x12\x0a\x02CN\x12\x0c\x08\x03\x12\x08one.test"[..],
+            &b"\x0a\x12\x0a\x02US\x12\x0c\x08\x03\x12\x08two.test"[..],
+        ]
+        .concat();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let server_stop = stop_server.clone();
+        let served_bytes = geosite_bytes.clone();
+        let server = std::thread::spawn(move || {
+            while !server_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf);
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            served_bytes.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&served_bytes);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("billow-geo-fast-reload-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("GeoSite.dat"), &geosite_bytes).unwrap();
+        // Rule-provider file loads cleanly, so its inline fallback payload
+        // (`GEOSITE,us`) is never bound into `LiveGeodata`.
+        std::fs::write(dir.join("rp.yaml"), "payload:\n  - 'DOMAIN,active.example'\n").unwrap();
+
+        let make_yaml = |extra_rule: &str| {
+            format!(
+                r#"mixed-port: 0
+mode: rule
+geox-url:
+  geosite: http://{server_addr}/GeoSite.dat
+proxies:
+  - {{name: node-a, type: socks5, server: 127.0.0.1, port: 1}}
+proxy-groups:
+  - name: Main
+    type: select
+    proxies: [node-a]
+rule-providers:
+  rp:
+    type: file
+    behavior: classical
+    format: yaml
+    path: rp.yaml
+    payload:
+      - GEOSITE,us
+rules:
+  - {extra_rule}
+  - GEOSITE,cn,DIRECT
+  - RULE-SET,rp,Main
+  - MATCH,DIRECT
+"#
+            )
+        };
+
+        let yaml_v1 = make_yaml("DOMAIN,first.example,DIRECT");
+        let loaded_v1 = crate::config::load_profile_config_in(&yaml_v1, "v1.yaml", &dir).unwrap();
+        let (mut kernel, _) = Kernel::start_loaded(
+            loaded_v1,
+            Some(dir.clone()),
+            dir.clone(),
+            Limits::default(),
+            &KernelOptions {
+                cache_dir: Some(dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Trigger GeoUpdater::update_geo, which rebuilds LiveGeodata strictly
+        // from active `live.requirements()` (`cn` only, dropping unused `us`).
+        let live_before = kernel.control.runtime.snapshot();
+        live_before.update_geo().await.unwrap();
+        assert!(
+            live_before.providers.geodata.requirements().geosite_keys.contains("cn")
+                && !live_before.providers.geodata.requirements().geosite_keys.contains("us"),
+            "active LiveGeodata requirements should only contain bound `cn` selector"
+        );
+
+        // 1) Adding an unrelated domain rule still takes the pure-rules fast path.
+        let yaml_v2 = make_yaml("DOMAIN,second.example,Main");
+        kernel.reload(&yaml_v2).unwrap();
+        let after_v2 = kernel.control.runtime.snapshot();
+        assert!(
+            Arc::ptr_eq(&live_before.providers, &after_v2.providers),
+            "unrelated rule edit must still reuse providers via RulesOnly fast path"
+        );
+
+        // 2) Adding `GEOSITE,us,Main` (which was only in the unused provider
+        //    fallback payload and pruned by update_geo) must fall back to Full
+        //    reload and succeed rather than failing in RulesOnly compilation.
+        let yaml_v3 = make_yaml("GEOSITE,us,Main");
+        kernel.reload(&yaml_v3).unwrap();
+        let after_v3 = kernel.control.runtime.snapshot();
+        assert!(
+            !Arc::ptr_eq(&after_v2.providers, &after_v3.providers),
+            "adding unloaded GEOSITE selector must fall back to Full reload"
+        );
+        let session = kernel.control.test_session();
+        let mut t = Target::new("two.test", None).with_port(443);
+        let (decision, plan) = rule_dial_plan(&session, &mut t, None).await;
+        assert!(matches!(
+            decision.rule.matcher,
+            crate::config::Matcher::GeoSite(ref s) if s.eq_ignore_ascii_case("us")
+        ));
+        assert_eq!(plan.unwrap().primary.leaf, "node-a");
 
         stop_server.store(true, Ordering::Relaxed);
         kernel.stop().unwrap();
