@@ -1960,11 +1960,11 @@ pub fn list_desktop_processes(
 
     #[cfg(target_os = "macos")]
     {
-        match macos::enumerate_processes() {
+        match macos::enumerate_processes_detailed() {
             Some(raw) => DesktopProcessList {
                 supported: true,
                 reason: None,
-                processes: normalize_and_dedup_processes(raw, extra_kernel_paths),
+                processes: normalize_and_dedup_processes_detailed(raw, extra_kernel_paths),
             },
             None => DesktopProcessList {
                 supported: false,
@@ -2108,16 +2108,126 @@ pub fn read_linux_proc_dir(proc_root: &Path) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
+/// Parses a macOS `sysctl(KERN_PROCARGS2)` raw buffer into a space-joined
+/// command-line string, stopping strictly after `argc` arguments so environment
+/// variables (`envp`) are never read.
+pub(crate) fn parse_macos_procargs2(buf: &[u8]) -> Option<String> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if argc <= 0 {
+        return None;
+    }
+    let argc = (argc as usize).min(1024);
+    let mut pos = 4usize;
+
+    // 1) Skip `exec_path` up to its terminating NUL.
+    while pos < buf.len() && buf[pos] != 0 {
+        pos += 1;
+    }
+    // 2) Skip NUL alignment padding between `exec_path` and `argv[0]`.
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+
+    // 3) Read exactly `argc` NUL-terminated argument strings (never read `envp`).
+    let mut args = Vec::with_capacity(argc.min(32));
+    for _ in 0..argc {
+        if pos >= buf.len() {
+            break;
+        }
+        let start = pos;
+        while pos < buf.len() && buf[pos] != 0 {
+            pos += 1;
+        }
+        if pos > start {
+            args.push(String::from_utf8_lossy(&buf[start..pos]).into_owned());
+        }
+        if pos < buf.len() {
+            pos += 1;
+        }
+    }
+    if args.is_empty() {
+        None
+    } else {
+        Some(args.join(" "))
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::{CStr, OsStr};
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
+    use super::{RawProcessRecord, is_shared_runtime, parse_macos_procargs2};
+
     const MAX_PIDS: usize = 65_536;
+    const MAX_PROCARGS_BYTES: usize = 256 * 1024;
+
+    fn read_process_cmdline(pid: libc::pid_t) -> Option<String> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        let mut size: libc::size_t = 0;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || size == 0 {
+            return None;
+        }
+        let cap = size.saturating_add(1024).min(MAX_PROCARGS_BYTES);
+        let mut buf = vec![0u8; cap];
+        let mut out_len = cap;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut out_len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || out_len < std::mem::size_of::<libc::c_int>() {
+            return None;
+        }
+        parse_macos_procargs2(&buf[..out_len.min(buf.len())])
+    }
+
+    fn read_process_cwd(pid: libc::pid_t) -> Option<String> {
+        let mut vpi: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+        let expected = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                (&mut vpi as *mut libc::proc_vnodepathinfo).cast(),
+                expected,
+            )
+        };
+        if written != expected {
+            return None;
+        }
+        let ptr = vpi.pvi_cdir.vip_path.as_ptr().cast::<u8>();
+        let len = std::mem::size_of_val(&vpi.pvi_cdir.vip_path);
+        let raw_bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let bytes = CStr::from_bytes_until_nul(raw_bytes).ok()?.to_bytes();
+        if bytes.is_empty() {
+            return None;
+        }
+        Some(OsStr::from_bytes(bytes).to_string_lossy().into_owned())
+    }
 
     /// Returns `None` if `proc_listallpids` fails (for instance inside an App Sandbox).
-    pub(super) fn enumerate_processes() -> Option<Vec<(String, Option<String>)>> {
+    pub(super) fn enumerate_processes_detailed() -> Option<Vec<RawProcessRecord>> {
         let estimated = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
         if estimated <= 0 {
             return None;
@@ -2155,7 +2265,19 @@ mod macos {
                 continue;
             };
             let full_path = path.to_string_lossy().into_owned();
-            rows.push((name, Some(full_path)));
+            let (cmdline, cwd) = if is_shared_runtime(&name) {
+                (read_process_cmdline(pid), read_process_cwd(pid))
+            } else {
+                (None, None)
+            };
+            rows.push(RawProcessRecord {
+                pid: pid as u32,
+                name,
+                path: Some(full_path),
+                cmdline,
+                cwd,
+                msix_package_family: None,
+            });
         }
 
         Some(rows)
@@ -3097,5 +3219,47 @@ mod tests {
             "Microsoft.WindowsTerminal_8wekyb3d8bbwe"
         );
         assert!(exec_link.target_exe.ends_with("wt.exe"));
+    }
+
+    #[test]
+    fn parses_macos_procargs2_stopping_before_envp_and_redacts_secrets() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&3i32.to_ne_bytes()); // argc = 3
+        buf.extend_from_slice(b"/usr/local/bin/node\0\0\0"); // exec_path + NUL padding
+        buf.extend_from_slice(b"node\0server.js\0--token=super-secret-xyz\0");
+        buf.extend_from_slice(b"ENV_SECRET=must-never-appear\0HOME=/Users/dev\0");
+
+        let cmd = parse_macos_procargs2(&buf).expect("procargs2 parsed");
+        assert_eq!(cmd, "node server.js --token=super-secret-xyz");
+        assert!(!cmd.contains("ENV_SECRET"));
+        assert!(!cmd.contains("must-never-appear"));
+
+        // Feeding into normalize_and_dedup_processes_detailed produces an ActiveRuntimeInstance
+        // with redacted cmdline and preserved CWD.
+        let entries = normalize_and_dedup_processes_detailed(
+            vec![RawProcessRecord {
+                pid: 4242,
+                name: "node".into(),
+                path: Some("/usr/local/bin/node".into()),
+                cmdline: Some(cmd),
+                cwd: Some("/Users/dev/ai-agent".into()),
+                msix_package_family: None,
+            }],
+            &[],
+        );
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].is_shared_runtime);
+        assert_eq!(entries[0].active_instances.len(), 1);
+        let inst = &entries[0].active_instances[0];
+        assert_eq!(inst.pid, 4242);
+        assert_eq!(inst.cwd.as_deref(), Some("/Users/dev/ai-agent"));
+        assert!(
+            !inst
+                .cmdline_sanitized
+                .as_deref()
+                .unwrap_or("")
+                .contains("super-secret-xyz"),
+            "shared runtime cmdline must be sanitized"
+        );
     }
 }

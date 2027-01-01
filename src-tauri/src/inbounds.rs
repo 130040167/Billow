@@ -497,7 +497,7 @@ pub fn compile_inbounds_to_yaml(
     lan_narrowed: bool,
     ipv6_blocked: bool,
     engine: Engine,
-    available_targets: &BTreeSet<String>,
+    available_targets: Option<&BTreeSet<String>>,
 ) -> CompiledInbounds {
     let key = |s: &str| Value::String(s.to_string());
     let mut listeners = Vec::new();
@@ -528,7 +528,19 @@ pub fn compile_inbounds_to_yaml(
             }
         }
 
-        let sub_rule_name = format!("billow-in-{}", sanitize_token(&inbound.id));
+        let base_sub_rule_name = format!("billow-in-{}", sanitize_token(&inbound.id));
+        let mut sub_rule_name = base_sub_rule_name.clone();
+        if sub_rules.contains_key(&sub_rule_name) {
+            let mut seq = 2usize;
+            loop {
+                let candidate = format!("{base_sub_rule_name}-{seq}");
+                if !sub_rules.contains_key(&candidate) {
+                    sub_rule_name = candidate;
+                    break;
+                }
+                seq += 1;
+            }
+        }
         attach_inbound_routing(
             &mut entry,
             &mut sub_rules,
@@ -619,7 +631,7 @@ fn attach_inbound_routing(
     fail_closed: bool,
     ipv6_blocked: bool,
     engine: Engine,
-    available_targets: &BTreeSet<String>,
+    available_targets: Option<&BTreeSet<String>>,
 ) {
     let key = |s: &str| Value::String(s.to_string());
     match target_type {
@@ -633,8 +645,10 @@ fn attach_inbound_routing(
             let Some(target_name) = target.map(str::trim).filter(|t| !t.is_empty()) else {
                 return;
             };
-            let target_missing =
-                !available_targets.is_empty() && !available_targets.contains(target_name);
+            let target_missing = match available_targets {
+                Some(set) => !set.contains(target_name),
+                None => false,
+            };
             let effective_target = if target_missing && fail_closed {
                 "REJECT"
             } else {
@@ -812,7 +826,7 @@ mod tests {
             true,
             true,
             Engine::Rust,
-            &targets,
+            Some(&targets),
         );
         assert!(inbounds[0].allow_lan, "saved allow_lan must never be mutated");
         // 2 custom inbounds + 2 WSL listen addresses (unique names)
@@ -855,10 +869,164 @@ mod tests {
             false,
             false,
             Engine::Mihomo,
-            &targets,
+            Some(&targets),
         );
         assert_eq!(mihomo.listeners[0].get("listen").and_then(Value::as_str), Some("0.0.0.0"));
         assert!(mihomo.listeners[0].get("fail-closed").is_none());
         assert_eq!(mihomo.listeners[1].get("proxy").and_then(Value::as_str), Some("REJECT"));
+    }
+
+    #[test]
+    fn empty_available_targets_fails_closed_for_custom_and_wsl_inbounds() {
+        let inbounds = vec![CustomInbound {
+            id: "jp".into(),
+            name: "日本入口".into(),
+            enabled: true,
+            protocol: CustomInboundProtocol::Mixed,
+            port: 7891,
+            bypass_lan: true,
+            target_type: CustomInboundTargetType::Group,
+            target: Some("JP-Group".into()),
+            fail_closed: true,
+            ..Default::default()
+        }];
+        let wsl = WslInboundConfig {
+            enabled: true,
+            port: 7898,
+            target_type: "group".into(),
+            target: Some("US-Group".into()),
+            bypass_lan: false,
+            udp: true,
+            fail_closed: true,
+        };
+        let empty = BTreeSet::new();
+        let compiled = compile_inbounds_to_yaml(
+            &inbounds,
+            &wsl,
+            &["127.0.0.1".into()],
+            false,
+            false,
+            Engine::Rust,
+            Some(&empty),
+        );
+
+        let jp_sub = compiled.sub_rules.get("billow-in-jp").expect("jp sub-rule");
+        assert_eq!(jp_sub[0], "DST-PORT,53,REJECT");
+        assert_eq!(jp_sub.last().map(String::as_str), Some("MATCH,REJECT"));
+        assert_eq!(
+            compiled.listeners[1].get("proxy").and_then(Value::as_str),
+            Some("REJECT")
+        );
+
+        // None means target catalog unknown -> keeps configured targets.
+        let unknown = compile_inbounds_to_yaml(
+            &inbounds,
+            &wsl,
+            &["127.0.0.1".into()],
+            false,
+            false,
+            Engine::Rust,
+            None,
+        );
+        let jp_sub_unknown = unknown.sub_rules.get("billow-in-jp").expect("jp sub-rule");
+        assert_eq!(jp_sub_unknown.last().map(String::as_str), Some("MATCH,JP-Group"));
+        assert_eq!(
+            unknown.listeners[1].get("proxy").and_then(Value::as_str),
+            Some("US-Group")
+        );
+    }
+
+    #[test]
+    fn deduplicates_colliding_sub_rule_names_across_custom_inbounds() {
+        let inbounds = vec![
+            CustomInbound {
+                id: "jp.1".into(),
+                name: "JP Dot".into(),
+                enabled: true,
+                protocol: CustomInboundProtocol::Mixed,
+                port: 7891,
+                bypass_lan: true,
+                target_type: CustomInboundTargetType::Group,
+                target: Some("JP-Group".into()),
+                ..Default::default()
+            },
+            CustomInbound {
+                id: "jp-1".into(),
+                name: "JP Dash".into(),
+                enabled: true,
+                protocol: CustomInboundProtocol::Mixed,
+                port: 7892,
+                bypass_lan: true,
+                target_type: CustomInboundTargetType::Group,
+                target: Some("US-Group".into()),
+                ..Default::default()
+            },
+            CustomInbound {
+                id: "日本".into(),
+                name: "NonAscii1".into(),
+                enabled: true,
+                protocol: CustomInboundProtocol::Mixed,
+                port: 7893,
+                bypass_lan: true,
+                target_type: CustomInboundTargetType::Group,
+                target: Some("JP-Group".into()),
+                ..Default::default()
+            },
+            CustomInbound {
+                id: "美国".into(),
+                name: "NonAscii2".into(),
+                enabled: true,
+                protocol: CustomInboundProtocol::Mixed,
+                port: 7894,
+                bypass_lan: true,
+                target_type: CustomInboundTargetType::Group,
+                target: Some("US-Group".into()),
+                ..Default::default()
+            },
+        ];
+        let mut targets = BTreeSet::new();
+        targets.insert("JP-Group".to_string());
+        targets.insert("US-Group".to_string());
+
+        let compiled = compile_inbounds_to_yaml(
+            &inbounds,
+            &WslInboundConfig::default(),
+            &[],
+            false,
+            false,
+            Engine::Rust,
+            Some(&targets),
+        );
+
+        let rule_names: Vec<&str> = compiled
+            .listeners
+            .iter()
+            .map(|l| l.get("rule").and_then(Value::as_str).unwrap())
+            .collect();
+        assert_eq!(
+            rule_names,
+            vec![
+                "billow-in-jp-1",
+                "billow-in-jp-1-2",
+                "billow-in-custom",
+                "billow-in-custom-2"
+            ]
+        );
+        assert_eq!(
+            compiled.sub_rules["billow-in-jp-1"].last().map(String::as_str),
+            Some("MATCH,JP-Group")
+        );
+        assert_eq!(
+            compiled.sub_rules["billow-in-jp-1-2"].last().map(String::as_str),
+            Some("MATCH,US-Group")
+        );
+        assert_eq!(
+            compiled.sub_rules["billow-in-custom"].last().map(String::as_str),
+            Some("MATCH,JP-Group")
+        );
+        assert_eq!(
+            compiled.sub_rules["billow-in-custom-2"].last().map(String::as_str),
+            Some("MATCH,US-Group")
+        );
     }
 }

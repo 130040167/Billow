@@ -582,13 +582,13 @@ impl AppRoutingConfig {
             rule.name = clean_single_line(&rule.name, 128);
             rule.note = clean_single_line(&rule.note, 256);
             rule.target = clean_optional_text(rule.target, 128);
-            if rule.action != AppRuleAction::Proxy || rule.target_type == AppRuleTargetType::Default {
-                if rule.action != AppRuleAction::Proxy {
-                    rule.target = None;
-                    rule.target_type = AppRuleTargetType::Default;
-                } else if rule.target.is_none() {
-                    rule.target_type = AppRuleTargetType::Default;
-                }
+            if rule.action != AppRuleAction::Proxy
+                || rule.target_type == AppRuleTargetType::Default
+            {
+                rule.target = None;
+            }
+            if rule.action != AppRuleAction::Proxy || rule.target.is_none() {
+                rule.target_type = AppRuleTargetType::Default;
             }
             rule.process_names = clean_string_list(rule.process_names, 64, 260);
             rule.process_paths = clean_string_list(rule.process_paths, 64, 512);
@@ -650,7 +650,10 @@ impl AppRoutingConfig {
         self
     }
 
-    pub fn validate(&self) -> Result<(), String> {
+    /// Validates hard collection size limits BEFORE any `.take(...)` truncation in
+    /// [`Self::normalized`] so over-limit API/UI inputs fail explicitly instead of
+    /// silently dropping user entries (R3).
+    pub fn validate_limits(&self) -> Result<(), String> {
         if self.rules.len() > MAX_APP_RULES {
             return Err(format!("应用规则数量不能超过 {MAX_APP_RULES} 条"));
         }
@@ -659,6 +662,28 @@ impl AppRoutingConfig {
                 "全局内网/NAS 直连白名单最多支持 {MAX_LAN_BYPASS_ENTRIES} 条"
             ));
         }
+        if self.static_proxies.len() > MAX_STATIC_APP_PROXIES {
+            return Err(format!(
+                "跨订阅静态节点数量不能超过 {MAX_STATIC_APP_PROXIES} 个"
+            ));
+        }
+        for rule in &self.rules {
+            if rule.split_lanes.len() > MAX_SPLIT_LANES_PER_RULE {
+                let label = if rule.name.trim().is_empty() {
+                    rule.id.as_str()
+                } else {
+                    rule.name.as_str()
+                };
+                return Err(format!(
+                    "应用规则「{label}」的副通道数量不能超过 {MAX_SPLIT_LANES_PER_RULE} 条"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_limits()?;
 
         // Validate global LAN bypass whitelist: private IPs/CIDRs only, ports 53/853 strictly forbidden.
         for entry in &self.lan_bypass_whitelist {
@@ -882,8 +907,11 @@ pub struct AppRoutingCompileOptions {
     pub default_gateways: Vec<String>,
     /// Extra protected executable names (Billow + managed kernels) exempt from loops.
     pub extra_protected_processes: Vec<String>,
-    /// Known proxy/group names in the active profile (for static/missing checks).
-    pub available_targets: BTreeSet<String>,
+    /// Known proxy/group names in the active profile (for Fail-Closed missing-target checks).
+    /// - `Some(set)`: strict membership check; an empty set means no named targets exist
+    ///   (triggers Fail-Closed).
+    /// - `None`: target catalog is unavailable/unknown (skip missing-target checks).
+    pub available_targets: Option<BTreeSet<String>>,
 }
 
 /// Dual-engine compilation output for [`AppRoutingConfig`].
@@ -914,6 +942,7 @@ pub fn compile_app_routing_for_engine(
     engine: Engine,
     options: &AppRoutingCompileOptions,
 ) -> Result<CompiledAppRouting, String> {
+    config.validate_limits()?;
     let normalized = config.clone().normalized();
     normalized.validate()?;
     if !normalized.enabled {
@@ -1257,6 +1286,8 @@ fn compile_for_mihomo(
             }
 
             if rule.bypass_lan_whitelist && !cfg.lan_bypass_whitelist.is_empty() {
+                let (gw_v4_exclusions, gw_v6_exclusions) =
+                    gateway_exclusion_clauses(&options.default_gateways);
                 for entry in &cfg.lan_bypass_whitelist {
                     let cidr = entry.cidr.trim();
                     if cidr.is_empty() {
@@ -1268,19 +1299,33 @@ fn compile_for_mihomo(
                     }
                     let normalized_cidr = canonical_cidr(cidr).unwrap_or_else(|| cidr.to_string());
                     let kind = if is_v6 { "IP-CIDR6" } else { "IP-CIDR" };
+                    let gw_clauses = if is_v6 {
+                        &gw_v6_exclusions
+                    } else {
+                        &gw_v4_exclusions
+                    };
                     for pm in &proc_matchers {
                         if entry.ports.is_empty() {
-                            prepend_rules.push(format!(
-                                "AND,(({pm}),({kind},{normalized_cidr},no-resolve),(NOT,((DST-PORT,53))),(NOT,((DST-PORT,853)))),DIRECT"
-                            ));
+                            let mut parts = vec![
+                                format!("({pm})"),
+                                format!("({kind},{normalized_cidr},no-resolve)"),
+                            ];
+                            parts.extend(gw_clauses.iter().cloned());
+                            parts.push("(NOT,((DST-PORT,53)))".to_string());
+                            parts.push("(NOT,((DST-PORT,853)))".to_string());
+                            prepend_rules.push(format!("AND,({}),DIRECT", parts.join(",")));
                         } else {
                             for &port in &entry.ports {
                                 if FORBIDDEN_BYPASS_PORTS.contains(&port) {
                                     continue;
                                 }
-                                prepend_rules.push(format!(
-                                    "AND,(({pm}),({kind},{normalized_cidr},no-resolve),(DST-PORT,{port})),DIRECT"
-                                ));
+                                let mut parts = vec![
+                                    format!("({pm})"),
+                                    format!("({kind},{normalized_cidr},no-resolve)"),
+                                    format!("(DST-PORT,{port})"),
+                                ];
+                                parts.extend(gw_clauses.iter().cloned());
+                                prepend_rules.push(format!("AND,({}),DIRECT", parts.join(",")));
                             }
                         }
                     }
@@ -1306,13 +1351,37 @@ fn compile_for_mihomo(
                 for preset in &lane.presets {
                     lane_domains.extend(preset.domains().iter().map(|d| (*d).to_string()));
                 }
+                if lane.action == SplitLaneAction::DefaultRules {
+                    if rule.target.is_some() {
+                        degradations.push(AppRuleDegradation {
+                            rule_id: Some(rule.id.clone()),
+                            feature: "split_lane_default_rules".to_string(),
+                            message: format!(
+                                "规则「{}」的副通道「{}」动作「跟随默认分流」在主规则绑定固定目标时仅 Billow Rust 版支持，Mihomo 版已跳过",
+                                rule.name, lane.name
+                            ),
+                        });
+                    }
+                    continue;
+                }
                 if lane_domains.is_empty() {
                     continue;
                 }
                 let lane_target = match lane.action {
                     SplitLaneAction::Direct => Some("DIRECT".to_string()),
                     SplitLaneAction::Block => Some("REJECT".to_string()),
-                    SplitLaneAction::Target => lane.target.clone(),
+                    SplitLaneAction::Target => lane.target.as_deref().map(|t| {
+                        let missing = is_named_target_missing(
+                            t,
+                            options.available_targets.as_ref(),
+                            &cfg.static_proxies,
+                        );
+                        if missing && (rule.fail_closed || rule.kill_switch) {
+                            "REJECT".to_string()
+                        } else {
+                            t.to_string()
+                        }
+                    }),
                     SplitLaneAction::DefaultRules => None,
                 };
                 if let Some(target) = lane_target {
@@ -1347,9 +1416,11 @@ fn compile_for_mihomo(
             }
             AppRuleAction::Proxy => {
                 if let Some(ref target) = rule.target {
-                    let missing = !options.available_targets.is_empty()
-                        && !options.available_targets.contains(target)
-                        && !cfg.static_proxies.iter().any(|sp| sp.name == *target);
+                    let missing = is_named_target_missing(
+                        target,
+                        options.available_targets.as_ref(),
+                        &cfg.static_proxies,
+                    );
                     let effective_target = if missing && (rule.fail_closed || rule.kill_switch) {
                         "REJECT"
                     } else {
@@ -1365,16 +1436,41 @@ fn compile_for_mihomo(
         }
     }
 
-    if cfg.default_policy == DefaultAppPolicy::Direct && !default_proxy_matchers.is_empty() {
-        if default_proxy_matchers.len() == 1 {
-            prepend_rules.push(format!("NOT,(({})),DIRECT", default_proxy_matchers[0]));
+    if cfg.default_policy == DefaultAppPolicy::Direct {
+        if default_proxy_matchers.is_empty() {
+            // Explicit Direct / Block / fixed-target Proxy rules have already been
+            // emitted above. Route all remaining unmatched application traffic directly
+            // while upholding the R2/R3 redline (DNS 53/853 never bypass directly).
+            prepend_rules.push(
+                "AND,((OR,((NETWORK,TCP),(NETWORK,UDP))),(NOT,((DST-PORT,53))),(NOT,((DST-PORT,853)))),DIRECT"
+                    .to_string(),
+            );
+        } else if default_proxy_matchers.len() == 1 {
+            prepend_rules.push(format!(
+                "AND,((NOT,(({}))),(NOT,((DST-PORT,53))),(NOT,((DST-PORT,853)))),DIRECT",
+                default_proxy_matchers[0]
+            ));
         } else {
             let inner = default_proxy_matchers
                 .iter()
                 .map(|m| format!("({m})"))
                 .collect::<Vec<_>>()
                 .join(",");
-            prepend_rules.push(format!("NOT,((OR,({inner}))),DIRECT"));
+            prepend_rules.push(format!(
+                "AND,((NOT,((OR,({inner})))),(NOT,((DST-PORT,53))),(NOT,((DST-PORT,853)))),DIRECT"
+            ));
+        }
+    }
+
+    if cfg.default_policy == DefaultAppPolicy::Proxy {
+        if let Some(ref target) = cfg.default_target {
+            degradations.push(AppRuleDegradation {
+                rule_id: None,
+                feature: "default_policy_target".to_string(),
+                message: format!(
+                    "默认应用策略指定固定目标「{target}」（含系统组件自动豁免）仅 Billow Rust 版支持，Mihomo 版已按配置默认规则分流"
+                ),
+            });
         }
     }
 
@@ -1423,11 +1519,13 @@ pub struct PersistentWfpAppRuleSpec {
 /// - Shared-runtime rules with `cmdline_patterns` or `cwd_prefixes` are marked
 ///   `has_cmdline_or_cwd_filter = true` (and skipped by WFP planner);
 /// - Rules targeting `DIRECT` are marked `targets_direct = true`;
-/// - Rules whose bound target is missing in `available_targets` get `target_available = false`
-///   so the WFP dynamic permit is withheld and persistent Fail-Closed blocking activates.
+/// - When `available_targets` is `Some(set)`, rules whose bound target is absent from
+///   `set` (including when `set` is empty!) and not in `static_proxies` get
+///   `target_available = false` so the WFP dynamic permit is withheld and persistent
+///   Fail-Closed blocking activates. Only pass `None` when the target catalog is unknown.
 pub fn to_persistent_wfp_app_rules(
     config: &AppRoutingConfig,
-    available_targets: &BTreeSet<String>,
+    available_targets: Option<&BTreeSet<String>>,
 ) -> Vec<PersistentWfpAppRuleSpec> {
     if !config.enabled {
         return Vec::new();
@@ -1448,14 +1546,13 @@ pub fn to_persistent_wfp_app_rules(
         }
         let has_filter = rule.has_runtime_filters();
         let targets_direct = rule.targets_direct();
-        let target_available = if is_block {
-            false
-        } else if targets_direct {
+        let target_available = if is_block || targets_direct {
             false
         } else if let Some(ref target) = rule.target {
-            available_targets.is_empty()
-                || available_targets.contains(target)
-                || static_names.contains(target.as_str())
+            match available_targets {
+                Some(set) => set.contains(target) || static_names.contains(target.as_str()),
+                None => true,
+            }
         } else {
             true
         };
@@ -1514,6 +1611,45 @@ pub fn to_persistent_wfp_app_rules(
 // ---------------------------------------------------------------------------
 // Helpers & validation utilities
 // ---------------------------------------------------------------------------
+
+fn is_named_target_missing(
+    target: &str,
+    available_targets: Option<&BTreeSet<String>>,
+    static_proxies: &[StaticAppProxy],
+) -> bool {
+    let Some(set) = available_targets else {
+        return false;
+    };
+    !set.contains(target) && !static_proxies.iter().any(|sp| sp.name == target)
+}
+
+fn gateway_exclusion_clauses(default_gateways: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut v4_seen = BTreeSet::new();
+    let mut v6_seen = BTreeSet::new();
+    let mut v4_clauses = Vec::new();
+    let mut v6_clauses = Vec::new();
+    for raw in default_gateways {
+        let trimmed = raw.trim();
+        let ip_part = trimmed.split('/').next().unwrap_or("").trim();
+        if let Ok(ip) = ip_part.parse::<IpAddr>() {
+            match ip {
+                IpAddr::V4(v4) => {
+                    let s = v4.to_string();
+                    if v4_seen.insert(s.clone()) {
+                        v4_clauses.push(format!("(NOT,((IP-CIDR,{s}/32,no-resolve)))"));
+                    }
+                }
+                IpAddr::V6(v6) => {
+                    let s = v6.to_string();
+                    if v6_seen.insert(s.clone()) {
+                        v6_clauses.push(format!("(NOT,((IP-CIDR6,{s}/128,no-resolve)))"));
+                    }
+                }
+            }
+        }
+    }
+    (v4_clauses, v6_clauses)
+}
 
 fn clean_single_line(raw: &str, max_chars: usize) -> String {
     raw.trim()
@@ -1903,7 +2039,7 @@ mod tests {
             ipv6_blocked: true,
             default_gateways: vec!["192.168.50.1".into()],
             extra_protected_processes: Vec::new(),
-            available_targets: available.clone(),
+            available_targets: Some(available.clone()),
         };
 
         // Rust compiles full x-billow-app-rules block.
@@ -1966,8 +2102,281 @@ mod tests {
         let mut cfg_ks = cfg.clone();
         cfg_ks.rules[0].process_paths = vec![r"C:\Apps\Cursor\Cursor.exe".into()];
         cfg_ks.rules[0].kill_switch = true;
-        let specs = to_persistent_wfp_app_rules(&cfg_ks, &available);
+        let specs = to_persistent_wfp_app_rules(&cfg_ks, Some(&available));
         assert_eq!(specs.len(), 2); // 1 path + 1 msix
         assert!(specs.iter().all(|s| !s.has_cmdline_or_cwd_filter && s.target_available));
+    }
+
+    #[test]
+    fn empty_available_targets_triggers_fail_closed_for_mihomo_and_wfp() {
+        let cfg = AppRoutingConfig {
+            enabled: true,
+            default_policy: DefaultAppPolicy::Direct,
+            rules: vec![AppRule {
+                id: "cursor".into(),
+                name: "Cursor".into(),
+                action: AppRuleAction::Proxy,
+                target_type: AppRuleTargetType::Group,
+                target: Some("AI".into()),
+                fail_closed: true,
+                kill_switch: true,
+                process_names: vec!["Cursor.exe".into()],
+                process_paths: vec![r"C:\Apps\Cursor\Cursor.exe".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let empty = BTreeSet::new();
+
+        // Persistent WFP: Some(&empty) must mark target_available = false (Fail-Closed).
+        let specs = to_persistent_wfp_app_rules(&cfg, Some(&empty));
+        assert_eq!(specs.len(), 1);
+        assert!(
+            !specs[0].target_available,
+            "empty available_targets set must Fail-Closed instead of Fail-Open"
+        );
+        // None means catalog unknown -> allowed.
+        let unknown_specs = to_persistent_wfp_app_rules(&cfg, None);
+        assert!(unknown_specs[0].target_available);
+
+        // Mihomo compile: Some(empty) must degrade fail_closed rule to REJECT.
+        let opts = AppRoutingCompileOptions {
+            available_targets: Some(empty),
+            ..Default::default()
+        };
+        let compiled = compile_app_routing_for_engine(&cfg, Engine::Mihomo, &opts).unwrap();
+        assert!(
+            compiled
+                .mihomo_prepend_rules
+                .iter()
+                .any(|r| r == "PROCESS-NAME,Cursor.exe,REJECT"),
+            "empty available_targets must degrade fail_closed rule to REJECT: {:?}",
+            compiled.mihomo_prepend_rules
+        );
+    }
+
+    #[test]
+    fn normalized_clears_stale_target_when_switched_back_to_default() {
+        let cfg = AppRoutingConfig {
+            enabled: true,
+            rules: vec![AppRule {
+                id: "cursor".into(),
+                name: "Cursor".into(),
+                action: AppRuleAction::Proxy,
+                target_type: AppRuleTargetType::Default,
+                target: Some("DIRECT".into()), // stale target left over from previous edit
+                kill_switch: true,
+                process_names: vec!["Cursor.exe".into()],
+                process_paths: vec![r"C:\Apps\Cursor\Cursor.exe".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .normalized();
+
+        assert_eq!(cfg.rules[0].target, None);
+        assert_eq!(cfg.rules[0].target_type, AppRuleTargetType::Default);
+        assert!(cfg.validate().is_ok());
+
+        let rust_compiled =
+            compile_app_routing_for_engine(&cfg, Engine::Rust, &AppRoutingCompileOptions::default())
+                .unwrap();
+        let rules = rust_compiled
+            .rust_block
+            .unwrap()
+            .get("rules")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .clone();
+        assert!(rules[0].get("target").is_none());
+
+        let mihomo_compiled = compile_app_routing_for_engine(
+            &cfg,
+            Engine::Mihomo,
+            &AppRoutingCompileOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            !mihomo_compiled
+                .mihomo_prepend_rules
+                .iter()
+                .any(|r| r == "PROCESS-NAME,Cursor.exe,DIRECT")
+        );
+    }
+
+    #[test]
+    fn mihomo_emits_direct_fallback_excludes_default_gateways_and_reports_degradations() {
+        let cfg = AppRoutingConfig {
+            enabled: true,
+            default_policy: DefaultAppPolicy::Direct,
+            lan_bypass_whitelist: vec![LanBypassWhitelistEntry {
+                cidr: "192.168.50.0/24".into(),
+                ports: vec![],
+                note: "LAN".into(),
+            }],
+            rules: vec![
+                AppRule {
+                    id: "app-a".into(),
+                    name: "AppA".into(),
+                    action: AppRuleAction::Proxy,
+                    target_type: AppRuleTargetType::Group,
+                    target: Some("GroupX".into()),
+                    process_names: vec!["appa.exe".into()],
+                    bypass_lan_whitelist: true,
+                    split_lanes: vec![SplitLaneRule {
+                        id: "lane-default".into(),
+                        name: "BackToDefault".into(),
+                        enabled: true,
+                        priority: 1,
+                        child_processes: Vec::new(),
+                        domains: vec!["+.example.com".into()],
+                        presets: Vec::new(),
+                        action: SplitLaneAction::DefaultRules,
+                        target: None,
+                        allow_quic: None,
+                    }],
+                    ..Default::default()
+                },
+                AppRule {
+                    id: "app-b".into(),
+                    name: "AppB".into(),
+                    action: AppRuleAction::Direct,
+                    process_names: vec!["appb.exe".into()],
+                    ..Default::default()
+                },
+                AppRule {
+                    id: "app-c".into(),
+                    name: "AppC".into(),
+                    action: AppRuleAction::Block,
+                    process_names: vec!["appc.exe".into()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut avail = BTreeSet::new();
+        avail.insert("GroupX".to_string());
+        let opts = AppRoutingCompileOptions {
+            ipv6_blocked: false,
+            default_gateways: vec!["192.168.50.1".into()],
+            extra_protected_processes: Vec::new(),
+            available_targets: Some(avail.clone()),
+        };
+
+        let compiled = compile_app_routing_for_engine(&cfg, Engine::Mihomo, &opts).unwrap();
+
+        // 1) Fallback DIRECT rule emitted after explicit app rules even when default_proxy_matchers is empty.
+        let last_rule = compiled.mihomo_prepend_rules.last().unwrap();
+        assert!(
+            last_rule.contains("NETWORK,TCP")
+                && last_rule.contains("NETWORK,UDP")
+                && last_rule.ends_with(",DIRECT"),
+            "expected fallback DIRECT rule at end of prepended rules, got: {:?}",
+            compiled.mihomo_prepend_rules
+        );
+
+        // 2) LAN bypass whitelist rule excludes default gateway 192.168.50.1/32.
+        assert!(
+            compiled.mihomo_prepend_rules.iter().any(|r| {
+                r.contains("192.168.50.0/24")
+                    && r.contains("(NOT,((IP-CIDR,192.168.50.1/32,no-resolve)))")
+                    && r.contains("(NOT,((DST-PORT,53)))")
+            }),
+            "LAN whitelist rule must exclude default gateway: {:?}",
+            compiled.mihomo_prepend_rules
+        );
+
+        // 3) SplitLaneAction::DefaultRules under fixed-target parent emits degradation.
+        assert!(
+            compiled
+                .degradations
+                .iter()
+                .any(|d| d.feature == "split_lane_default_rules"),
+            "expected split_lane_default_rules degradation: {:?}",
+            compiled.degradations
+        );
+
+        // 4) default_policy == Proxy with default_target emits degradation on Mihomo.
+        let cfg_proxy_target = AppRoutingConfig {
+            enabled: true,
+            default_policy: DefaultAppPolicy::Proxy,
+            default_target: Some("GroupX".into()),
+            rules: Vec::new(),
+            ..Default::default()
+        };
+        let compiled_proxy =
+            compile_app_routing_for_engine(&cfg_proxy_target, Engine::Mihomo, &opts).unwrap();
+        assert!(
+            compiled_proxy
+                .degradations
+                .iter()
+                .any(|d| d.feature == "default_policy_target"),
+            "expected default_policy_target degradation: {:?}",
+            compiled_proxy.degradations
+        );
+    }
+
+    #[test]
+    fn validate_limits_rejects_over_cap_before_truncation() {
+        let too_many_rules = AppRoutingConfig {
+            enabled: true,
+            rules: (0..=MAX_APP_RULES)
+                .map(|i| AppRule {
+                    id: format!("r{i}"),
+                    name: format!("App {i}"),
+                    process_names: vec![format!("app{i}.exe")],
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert!(too_many_rules.validate_limits().is_err());
+        assert!(compile_app_routing_for_engine(
+            &too_many_rules,
+            Engine::Rust,
+            &AppRoutingCompileOptions::default()
+        )
+        .is_err());
+
+        let too_many_lan = AppRoutingConfig {
+            enabled: true,
+            lan_bypass_whitelist: (0..=MAX_LAN_BYPASS_ENTRIES)
+                .map(|i| LanBypassWhitelistEntry {
+                    cidr: format!("192.168.{i}.0/24"),
+                    ports: Vec::new(),
+                    note: String::new(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert!(too_many_lan.validate_limits().is_err());
+
+        let too_many_lanes = AppRoutingConfig {
+            enabled: true,
+            rules: vec![AppRule {
+                id: "r1".into(),
+                name: "IDE".into(),
+                process_names: vec!["code.exe".into()],
+                split_lanes: (0..=MAX_SPLIT_LANES_PER_RULE)
+                    .map(|i| SplitLaneRule {
+                        id: format!("l{i}"),
+                        name: format!("Lane {i}"),
+                        enabled: true,
+                        priority: i as i32,
+                        child_processes: Vec::new(),
+                        domains: vec![format!("+.d{i}.example")],
+                        presets: Vec::new(),
+                        action: SplitLaneAction::Direct,
+                        target: None,
+                        allow_quic: None,
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(too_many_lanes.validate_limits().is_err());
     }
 }

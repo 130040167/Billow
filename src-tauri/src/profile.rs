@@ -10165,6 +10165,10 @@ impl KernelSettings {
             copy.kill_switch = false;
             copy.kill_switch_allow_lan = false;
         }
+        // Windows persistent WFP Kill Switch flags live purely in the takeover
+        // layer and never enter kernel YAML on any platform (R8).
+        copy.persistent_kill_switch = false;
+        copy.kill_switch_offline_lan_whitelist = false;
         copy
     }
 
@@ -10828,7 +10832,7 @@ pub fn apply_settings_for_platform_with_context(
                 ipv6_blocked: settings.dns.block_ipv6,
                 default_gateways: ctx.default_gateways.clone(),
                 extra_protected_processes: Vec::new(),
-                available_targets: available_targets.clone(),
+                available_targets: Some(available_targets.clone()),
             };
             if let Ok(compiled_app) =
                 app_rules::compile_app_routing_for_engine(&settings.app_routing, ctx.engine, &app_opts)
@@ -10899,7 +10903,7 @@ pub fn apply_settings_for_platform_with_context(
                 ctx.lan_narrowed,
                 settings.dns.block_ipv6,
                 ctx.engine,
-                &available_targets,
+                Some(&available_targets),
             );
             inject_compiled_inbounds(map, compiled_inbounds);
         }
@@ -10913,7 +10917,7 @@ pub fn apply_settings_for_platform_with_context(
             ctx.lan_narrowed,
             settings.dns.block_ipv6,
             ctx.engine,
-            &available_targets,
+            Some(&available_targets),
         );
         inject_compiled_inbounds(map, compiled_inbounds);
     }
@@ -11973,6 +11977,17 @@ impl ProfileBook {
         Ok(snap)
     }
 
+    fn resolve_effective_mixed_port(&self, settings: &KernelSettings) -> i64 {
+        let config = self.config_values();
+        settings
+            .mixed_port
+            .filter(|port| *port > 0)
+            .map(i64::from)
+            .or(config.mixed_port)
+            .or(self.mixed_port)
+            .unwrap_or(FALLBACK_MIXED_PORT)
+    }
+
     /// Updates per-application fine-grained routing configuration (R3).
     pub fn set_app_routing(
         &mut self,
@@ -11999,6 +12014,7 @@ impl ProfileBook {
                 ClientPlatform::Desktop => {}
             }
         }
+        config.validate_limits()?;
         let mut normalized = config.normalized();
         normalized.migrated_from_legacy = true;
         normalized.validate()?;
@@ -12022,14 +12038,16 @@ impl ProfileBook {
         tun: &mut dyn TunGrant,
         vpn: &mut dyn VpnGrant,
     ) -> Result<ProfileSnapshot, String> {
+        if custom_inbounds.len() > inbounds::MAX_CUSTOM_INBOUNDS {
+            return Err(format!(
+                "自定义本地入口数量不能超过 {} 个",
+                inbounds::MAX_CUSTOM_INBOUNDS
+            ));
+        }
         let normalized = inbounds::normalize_custom_inbounds(custom_inbounds);
         let mut candidate = self.settings.clone();
         candidate.custom_inbounds = normalized;
-        let mixed = candidate
-            .mixed_port
-            .map(i64::from)
-            .or(self.mixed_port)
-            .or(Some(FALLBACK_MIXED_PORT));
+        let mixed = Some(self.resolve_effective_mixed_port(&candidate));
         candidate.validate(mixed)?;
         let snap = self.save_device_settings(candidate, kernel, proxy, tun, vpn);
         if let Some(err) = snap.input_error.clone() {
@@ -12050,11 +12068,7 @@ impl ProfileBook {
     ) -> Result<ProfileSnapshot, String> {
         let mut candidate = self.settings.clone();
         candidate.wsl_proxy = wsl_proxy.normalized();
-        let mixed = candidate
-            .mixed_port
-            .map(i64::from)
-            .or(self.mixed_port)
-            .or(Some(FALLBACK_MIXED_PORT));
+        let mixed = Some(self.resolve_effective_mixed_port(&candidate));
         candidate.validate(mixed)?;
         if let Some(addrs) = listen_addresses {
             let cleaned: Vec<String> = addrs
@@ -13456,17 +13470,11 @@ impl ProfileBook {
         // The mixed-port clash is only checked when a listener port changes, so a port that
         // collides after a profile switch never blocks unrelated saves (the kernel still reports the bind).
         let ports_changed = settings.listener_ports() != self.settings.listener_ports()
-            || settings.external_controller != self.settings.external_controller;
+            || settings.external_controller != self.settings.external_controller
+            || settings.custom_inbounds != self.settings.custom_inbounds
+            || settings.wsl_proxy != self.settings.wsl_proxy;
         let mixed = if ports_changed {
-            let config = self.config_values();
-            Some(
-                settings
-                    .mixed_port
-                    .filter(|port| *port > 0)
-                    .map(i64::from)
-                    .or(config.mixed_port)
-                    .unwrap_or(FALLBACK_MIXED_PORT),
-            )
+            Some(self.resolve_effective_mixed_port(&settings))
         } else {
             None
         };
@@ -33808,5 +33816,190 @@ rules:
         assert!(snap.custom_inbound_summaries[0].lan_narrowed);
         assert_eq!(snap.custom_inbound_summaries[0].effective_listen, "127.0.0.1");
         assert!(!snap.app_rule_degradations.is_empty(), "Mihomo engine must surface Rust-only degradations");
+    }
+
+    #[test]
+    fn validates_custom_inbounds_and_wsl_against_profile_mixed_port_and_caps_and_kernel_part() {
+        let dir = temp_dir("t4-port-validation");
+        let yaml_9999 = "mixed-port: 9999\nproxies:\n  - { name: p1, type: socks5, server: 1.1.1.1, port: 1080 }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: [p1] }\nrules:\n  - MATCH,Proxy\n";
+        let state_json = serde_json::json!({
+            "next_id": 2,
+            "active_id": "p1",
+            "profiles": [{
+                "id": "p1",
+                "name": "Custom9999",
+                "kind": "local",
+                "source": "",
+                "content": yaml_9999
+            }]
+        });
+        fs::write(
+            dir.0.join("profiles.json"),
+            serde_json::to_string(&state_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        // Simulate disconnected state where runtime `mixed_port` is None while the
+        // active profile's YAML configures `mixed-port: 9999`.
+        book.mixed_port = None;
+        let mut kernel = ProcessRuntime::new(&dir.0);
+        let mut proxy = takeover::MemoryProxy::default();
+        let mut tun = takeover::MemoryTun::default();
+        let mut vpn = takeover::MemoryVpn::default();
+        assert!(book.mixed_port.is_none());
+
+        // 1) save_device_settings (generic settings save) catches custom_inbounds collision with 9999!
+        let mut s_custom_clash = book.settings.clone();
+        s_custom_clash.custom_inbounds = vec![inbounds::CustomInbound {
+            id: "clash".into(),
+            name: "Clash9999".into(),
+            enabled: true,
+            port: 9999,
+            ..Default::default()
+        }];
+        let snap = book.save_device_settings(s_custom_clash, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(
+            snap.input_error.is_some(),
+            "save_device_settings must reject custom_inbounds port colliding with profile mixed-port 9999"
+        );
+
+        // 2) save_device_settings catches wsl_proxy collision with 9999!
+        let mut s_wsl_clash = book.settings.clone();
+        s_wsl_clash.wsl_proxy = inbounds::WslInboundConfig {
+            enabled: true,
+            port: 9999,
+            ..Default::default()
+        };
+        let snap = book.save_device_settings(s_wsl_clash, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(
+            snap.input_error.is_some(),
+            "save_device_settings must reject wsl_proxy port colliding with profile mixed-port 9999"
+        );
+
+        // 3) set_custom_inbounds / set_wsl_proxy while disconnected check profile mixed-port 9999 (not fallback 7890).
+        let clash_in = vec![inbounds::CustomInbound {
+            id: "c9999".into(),
+            name: "Clash9999".into(),
+            enabled: true,
+            port: 9999,
+            ..Default::default()
+        }];
+        assert!(book
+            .set_custom_inbounds(clash_in, &mut kernel, &mut proxy, &mut tun, &mut vpn)
+            .is_err());
+        assert!(book
+            .set_wsl_proxy(
+                inbounds::WslInboundConfig {
+                    enabled: true,
+                    port: 9999,
+                    ..Default::default()
+                },
+                None,
+                &mut kernel,
+                &mut proxy,
+                &mut tun,
+                &mut vpn,
+            )
+            .is_err());
+
+        // 4) Over-cap arrays fail explicitly instead of silently truncating.
+        let too_many_inbounds: Vec<inbounds::CustomInbound> = (0..17)
+            .map(|i| inbounds::CustomInbound {
+                id: format!("in-{i}"),
+                name: format!("In {i}"),
+                enabled: true,
+                port: 18000 + i as u16,
+                ..Default::default()
+            })
+            .collect();
+        assert!(book
+            .set_custom_inbounds(too_many_inbounds, &mut kernel, &mut proxy, &mut tun, &mut vpn)
+            .is_err());
+
+        let too_many_rules = app_rules::AppRoutingConfig {
+            enabled: true,
+            rules: (0..=app_rules::MAX_APP_RULES)
+                .map(|i| app_rules::AppRule {
+                    id: format!("r{i}"),
+                    name: format!("App{i}"),
+                    process_names: vec![format!("app{i}.exe")],
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert!(book
+            .set_app_routing(too_many_rules, &mut kernel, &mut proxy, &mut tun, &mut vpn)
+            .is_err());
+
+        // 5) KernelSettings::kernel_part ignores Windows persistent WFP fields so toggling them never reloads the kernel.
+        let base_settings = KernelSettings::default();
+        let mut toggled = base_settings.clone();
+        toggled.persistent_kill_switch = true;
+        toggled.kill_switch_offline_lan_whitelist = true;
+        assert_eq!(base_settings.kernel_part(), toggled.kernel_part());
+
+        // 6) Empty profile (zero proxies/proxy-groups) triggers strict Fail-Closed (REJECT) for fail_closed inbounds & Mihomo app rules.
+        let empty_yaml = "mixed-port: 7890\nrules:\n  - MATCH,DIRECT\n";
+        let mut fc_settings = KernelSettings::default();
+        fc_settings.app_routing = app_rules::AppRoutingConfig {
+            enabled: true,
+            default_policy: app_rules::DefaultAppPolicy::Direct,
+            rules: vec![app_rules::AppRule {
+                id: "cursor".into(),
+                name: "Cursor".into(),
+                action: app_rules::AppRuleAction::Proxy,
+                target_type: app_rules::AppRuleTargetType::Group,
+                target: Some("MissingGroup".into()),
+                fail_closed: true,
+                process_names: vec!["Cursor.exe".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        fc_settings.custom_inbounds = vec![inbounds::CustomInbound {
+            id: "jp".into(),
+            name: "JP".into(),
+            enabled: true,
+            port: 7891,
+            target_type: inbounds::CustomInboundTargetType::Group,
+            target: Some("MissingGroup".into()),
+            fail_closed: true,
+            bypass_lan: false,
+            ..Default::default()
+        }];
+        let fc_ctx = RuntimeCompileContext {
+            engine: Engine::Mihomo,
+            lan_narrowed: false,
+            wsl_listen_addresses: vec!["127.0.0.1".into()],
+            default_gateways: Vec::new(),
+        };
+        let (fc_yaml, _) = apply_settings_for_platform_with_context(
+            empty_yaml,
+            &fc_settings,
+            true,
+            false,
+            0,
+            &fc_ctx,
+        )
+        .unwrap();
+        let fc_doc: Value = serde_yaml::from_str(&fc_yaml).unwrap();
+        let rules_vec: Vec<&str> = fc_doc["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            rules_vec.contains(&"PROCESS-NAME,Cursor.exe,REJECT"),
+            "empty profile must Fail-Closed fail_closed app rule to REJECT: {rules_vec:?}"
+        );
+        assert_eq!(
+            fc_doc["listeners"][0]["proxy"].as_str(),
+            Some("REJECT"),
+            "empty profile must Fail-Closed fail_closed custom inbound to REJECT"
+        );
     }
 }

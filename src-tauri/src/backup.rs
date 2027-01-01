@@ -166,7 +166,19 @@ pub fn sanitize_for_plaintext_export(file: &BackupFile) -> BackupFile {
         node.raw_yaml = sanitize_yaml_credentials(&node.raw_yaml);
     }
 
-    // 4) Sanitize profile age keys, subscription URLs (userinfo + query tokens), and YAML secrets.
+    // 4) Sanitize visual providers URLs & override library URLs/content.
+    for provider in &mut out.profiles.visual_providers.proxy_providers {
+        provider.url = sanitize_subscription_url(&provider.url);
+    }
+    for provider in &mut out.profiles.visual_providers.rule_providers {
+        provider.url = sanitize_subscription_url(&provider.url);
+    }
+    for item in &mut out.profiles.override_library.items {
+        item.url = sanitize_subscription_url(&item.url);
+        item.content = sanitize_yaml_credentials(&item.content);
+    }
+
+    // 5) Sanitize profile age keys, subscription URLs (userinfo + query tokens), and YAML secrets.
     for profile in &mut out.profiles.profiles {
         profile.age_key.clear();
         profile.source = sanitize_subscription_url(&profile.source);
@@ -175,7 +187,7 @@ pub fn sanitize_for_plaintext_export(file: &BackupFile) -> BackupFile {
         profile.applied_override = sanitize_yaml_credentials(&profile.applied_override);
     }
 
-    // 5) Recursively strip any sensitive keys from R6/R9/R11 extensions.
+    // 6) Recursively strip any sensitive keys from R6/R9/R11 extensions.
     out.cli_shims = out.cli_shims.map(strip_sensitive_json_fields);
     out.exit_guard = out.exit_guard.map(strip_sensitive_json_fields);
     out.mcp_preferences = out.mcp_preferences.map(strip_sensitive_json_fields);
@@ -210,6 +222,7 @@ fn is_sensitive_key_name(key: &str) -> bool {
         "credential",
         "obfs-password",
         "authentication",
+        "authorization",
         "uuid",
         "age_key",
         "age-key",
@@ -259,6 +272,18 @@ fn sanitize_yaml_value(value: &mut serde_yaml::Value) {
                 sanitize_yaml_value(item);
             }
         }
+        serde_yaml::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                || trimmed
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            {
+                *s = sanitize_subscription_url(trimmed);
+            }
+        }
         _ => {}
     }
 }
@@ -268,9 +293,14 @@ fn sanitize_yaml_credentials(raw: &str) -> String {
         return String::new();
     }
     if let Ok(mut val) = serde_yaml::from_str::<serde_yaml::Value>(raw) {
-        sanitize_yaml_value(&mut val);
-        if let Ok(text) = serde_yaml::to_string(&val) {
-            return text;
+        if matches!(
+            val,
+            serde_yaml::Value::Mapping(_) | serde_yaml::Value::Sequence(_)
+        ) {
+            sanitize_yaml_value(&mut val);
+            if let Ok(text) = serde_yaml::to_string(&val) {
+                return text;
+            }
         }
     }
     // Line-based fallback for non-YAML / script overrides.
@@ -278,6 +308,7 @@ fn sanitize_yaml_credentials(raw: &str) -> String {
         .map(|line| {
             let lower = line.to_ascii_lowercase();
             if is_sensitive_key_name(line.split(':').next().unwrap_or(""))
+                || lower.contains("authorization")
                 || lower.contains("bearer ")
                 || lower.contains("password=")
                 || lower.contains("token=")
@@ -1868,22 +1899,30 @@ where
                        rollback: &mut FRollback|
      -> (String, ThreePhaseRestoreReport) {
         let loaded = store.load_payload(&journal.protection_snapshot_id);
-        let rollback_ok = match loaded {
+        let rollback_res = match loaded {
             Ok((_, SnapshotPayload::WorkspaceBackup { backup })) => {
-                rollback(backup, journal.pre_restore_shell.clone()).is_ok()
+                rollback(backup, journal.pre_restore_shell.clone())
             }
-            _ => rollback(current_profiles.clone(), Some(pre_shell.clone())).is_ok(),
+            _ => rollback(current_profiles.clone(), Some(pre_shell.clone())),
         };
-        journal.phase = RestorePhase::RolledBack;
+        let (phase, rollback_ok, error_msg) = match rollback_res {
+            Ok(()) => (RestorePhase::RolledBack, true, reason.clone()),
+            Err(rb_err) => (
+                RestorePhase::StagedWrite,
+                false,
+                format!("{reason}（自动回滚失败，下次启动将继续重试: {rb_err}）"),
+            ),
+        };
+        journal.phase = phase;
         journal.updated_ms = now_ms.saturating_add(2);
-        journal.error = Some(reason.clone());
+        journal.error = Some(error_msg.clone());
         let _ = store.write_restore_journal(journal);
         let report = ThreePhaseRestoreReport {
             restore_id: journal.restore_id.clone(),
             protection_snapshot_id: journal.protection_snapshot_id.clone(),
-            phase: RestorePhase::RolledBack,
+            phase,
             rolled_back: rollback_ok,
-            error: Some(reason.clone()),
+            error: Some(error_msg),
         };
         (reason, report)
     };
@@ -4178,5 +4217,112 @@ mod tests {
         assert!(recovered.rolled_back);
         assert_eq!(*live_profiles.borrow(), original_profiles);
         assert!(store.has_incomplete_restore().is_none());
+
+        // 4) When immediate rollback fails transiently, journal MUST stay in StagedWrite
+        // so next startup's `has_incomplete_restore()` / `recover_interrupted_restore()` retries!
+        let (err_rb_fail, report_rb_fail) = execute_three_phase_restore(
+            &store,
+            "rb-fail.json",
+            &original_profiles,
+            &original_shell,
+            40_000,
+            || {
+                live_profiles.borrow_mut().chosen_mode = Some("broken".into());
+                Ok(())
+            },
+            || Err("verify failed".into()),
+            |_, _| Err("disk temporarily busy".into()),
+        )
+        .unwrap_err();
+        assert!(err_rb_fail.contains("verify failed"));
+        assert_eq!(report_rb_fail.phase, RestorePhase::StagedWrite);
+        assert!(!report_rb_fail.rolled_back);
+        let pending = store
+            .has_incomplete_restore()
+            .expect("failed rollback must remain incomplete for next-startup retry");
+        assert_eq!(pending.phase, RestorePhase::StagedWrite);
+        assert!(pending
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("disk temporarily busy"));
+
+        // Next startup retries recovery and succeeds.
+        let retried = recover_interrupted_restore(&store, 50_000, |rb_profiles, _| {
+            *live_profiles.borrow_mut() = rb_profiles;
+            Ok(())
+        })
+        .unwrap()
+        .expect("startup must retry incomplete rollback");
+        assert_eq!(retried.phase, RestorePhase::RolledBack);
+        assert!(retried.rolled_back);
+        assert_eq!(*live_profiles.borrow(), original_profiles);
+        assert!(store.has_incomplete_restore().is_none());
+    }
+
+    #[test]
+    fn sanitized_plaintext_redacts_visual_providers_override_library_and_yaml_auth_headers() {
+        let mut doc = sample_file();
+        doc.profiles.visual_providers.proxy_providers.push(
+            crate::visual_providers::VisualProxyProvider {
+                id: "vpp1".into(),
+                name: "Airport".into(),
+                url: "https://alice:vp-pass@airport.example.com/sub?token=vp-secret-123".into(),
+                ..Default::default()
+            },
+        );
+        doc.profiles.visual_providers.rule_providers.push(
+            crate::visual_providers::VisualRuleProvider {
+                id: "vrp1".into(),
+                name: "PrivateRules".into(),
+                url: "https://rules.example.com/list.yaml?token=rp-secret-456".into(),
+                ..Default::default()
+            },
+        );
+        doc.profiles.override_library.items.push(
+            crate::override_library::OverrideItem {
+                id: "ov1".into(),
+                name: "RemoteOverride".into(),
+                url: "https://user:ov-pass@ov.example.com/rule.yaml?token=ov-url-secret".into(),
+                content: "proxy-providers:\n  p1:\n    type: http\n    url: https://sub.example.com/p1?token=ov-yaml-tok\n    header:\n      Authorization:\n        - Bearer ov-bearer-xyz\n"
+                    .into(),
+                ..Default::default()
+            },
+        );
+        doc.profiles.override_library.items.push(
+            crate::override_library::OverrideItem {
+                id: "ov2".into(),
+                name: "ScriptOverride".into(),
+                content: "function main(cfg) {\n  cfg.headers = { Authorization: 'Bearer js-bearer-999' };\n  return cfg;\n}\n".into(),
+                ..Default::default()
+            },
+        );
+        doc.profiles.profiles[0].content = "mixed-port: 7890\nproxy-providers:\n  airport:\n    type: http\n    url: https://u:inline-pw@sub.example.com/nodes?token=inline-prov-tok\n    header:\n      Authorization:\n        - Bearer inline-auth-tok\nrule-providers:\n  corp:\n    type: http\n    url: https://corp.example.com/rules.yaml?token=inline-rule-tok\n".into();
+
+        let plain = to_sanitized_plaintext(&doc).unwrap();
+        for secret in [
+            "vp-pass",
+            "vp-secret-123",
+            "rp-secret-456",
+            "ov-pass",
+            "ov-url-secret",
+            "ov-yaml-tok",
+            "ov-bearer-xyz",
+            "js-bearer-999",
+            "inline-pw",
+            "inline-prov-tok",
+            "inline-auth-tok",
+            "inline-rule-tok",
+        ] {
+            assert!(
+                !plain.contains(secret),
+                "sanitized plaintext export leaked '{secret}':\n{plain}"
+            );
+        }
+        // Host/path structure remains preserved after stripping tokens/userinfo.
+        assert!(plain.contains("https://airport.example.com/sub"));
+        assert!(plain.contains("https://rules.example.com/list.yaml"));
+        assert!(plain.contains("https://ov.example.com/rule.yaml"));
+        assert!(plain.contains("https://sub.example.com/nodes"));
     }
 }

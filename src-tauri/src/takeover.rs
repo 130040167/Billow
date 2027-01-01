@@ -2836,7 +2836,7 @@ pub mod windows_runtime {
     #[allow(clippy::too_many_arguments)]
     pub fn build_persistent_wfp_config(
         settings: &KernelSettings,
-        available_targets: &BTreeSet<String>,
+        available_targets: Option<&BTreeSet<String>>,
         online_kernel_running: bool,
         kernel_exe: Option<PathBuf>,
         service_exe: Option<PathBuf>,
@@ -2907,7 +2907,7 @@ pub mod windows_runtime {
     #[allow(clippy::too_many_arguments)]
     pub fn sync_persistent_kill_switch(
         settings: &KernelSettings,
-        available_targets: &BTreeSet<String>,
+        available_targets: Option<&BTreeSet<String>>,
         online_kernel_running: bool,
         kernel_exe: Option<PathBuf>,
         service_exe: Option<PathBuf>,
@@ -8341,7 +8341,7 @@ mod tests {
         avail.insert("AI".to_string());
         let wfp_cfg = windows_runtime::build_persistent_wfp_config(
             &settings,
-            &avail,
+            Some(&avail),
             true,
             Some(PathBuf::from(r"C:\Billow\billow-kernel.exe")),
             Some(PathBuf::from(r"C:\Billow\billow-service.exe")),
@@ -8356,6 +8356,29 @@ mod tests {
                 .iter()
                 .any(|s| s.rule_id == "node-filtered"),
             "shared runtime cmdline/CWD rule must never get image-level WFP lock"
+        );
+
+        // Empty available_targets set (e.g. empty/failed profile) must Fail-Closed and emit
+        // weight-13 target-unavailable dynamic block instead of Fail-Open Wintun permit!
+        let empty_avail = BTreeSet::new();
+        let empty_wfp_cfg = windows_runtime::build_persistent_wfp_config(
+            &settings,
+            Some(&empty_avail),
+            true,
+            Some(PathBuf::from(r"C:\Billow\billow-kernel.exe")),
+            Some(PathBuf::from(r"C:\Billow\billow-service.exe")),
+            Some("Billow".into()),
+            Some("192.168.1.1".into()),
+        );
+        let empty_plan =
+            crate::win_service::plan_persistent_kill_switch_filters(&empty_wfp_cfg).unwrap();
+        assert!(
+            empty_plan
+                .dynamic_filters
+                .iter()
+                .any(|f| f.name.contains("billow-dks-app-target-unavailable") && f.weight == 13),
+            "empty available_targets must trigger weight-13 target-unavailable block: {:?}",
+            empty_plan.dynamic_filters
         );
     }
 }
