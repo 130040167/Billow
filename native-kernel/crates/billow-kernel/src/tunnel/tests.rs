@@ -112,6 +112,46 @@ fn test_tunnel(options: TunnelOptions) -> Tunnel {
     Tunnel::start(CONFIG, dir, options, None).expect("tunnel starts")
 }
 
+#[test]
+fn ready_uploads_validate_each_packet_and_flush_before_control_segments() {
+    let tunnel = test_tunnel(TunnelOptions::default());
+    let key = FlowKey {
+        proto: ipstack::IPPROTO_TCP,
+        src: "198.18.0.2:51000".parse().unwrap(),
+        dst: "192.0.2.42:443".parse().unwrap(),
+    };
+    let (sender, mut rx) = mpsc::channel(32);
+    tunnel.inner.tcp.lock().unwrap().insert(key, TcpFlowEntry { id: 0, sender });
+    let packet = |seq, flags| build_tcp_packet(
+        key.src.ip(), key.dst.ip(), key.src.port(), key.dst.port(),
+        seq, 10, flags, 4096, None, &[42; 1024], HOP_LIMIT,
+    ).unwrap();
+    let mut batch = IngressBatch::default();
+    for seq in [1, 1025] {
+        assert_eq!(tunnel.ingest_batch_packet(&packet(seq, FLAG_ACK), None, &mut batch), Ingest::Accepted);
+        assert!(rx.is_empty());
+    }
+    let mut corrupt = packet(2049, FLAG_ACK);
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        tunnel.ingest_batch_packet(&corrupt, None, &mut batch),
+        Ingest::Dropped("malformed TCP segment")
+    );
+    assert_eq!(rx.len(), 1);
+    rx.try_recv().unwrap();
+    tunnel.ingest_batch_packet(&packet(2049, FLAG_ACK), None, &mut batch);
+    tunnel.ingest_batch_packet(&packet(3073, FLAG_FIN | FLAG_ACK), None, &mut batch);
+    assert_eq!(rx.len(), 2);
+    rx.try_recv().unwrap();
+    rx.try_recv().unwrap();
+    tunnel.ingest_batch_packet(&packet(4097, FLAG_ACK), None, &mut batch);
+    assert!(rx.is_empty());
+    batch.flush();
+    assert_eq!(rx.len(), 1);
+    assert_eq!(tunnel.stats().invalid_packets, 1);
+    tunnel.stop();
+}
+
 fn ipv4(src: [u8; 4], dst: [u8; 4], protocol: u8, payload: &[u8]) -> Vec<u8> {
     ipstack::build_packet(IpAddr::from(src), IpAddr::from(dst), protocol, payload, 64)
         .expect("packet builds")

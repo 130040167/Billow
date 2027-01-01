@@ -1,7 +1,8 @@
 //! Bidirectional IP packet pump between a TUN device and the userspace stack.
 //!
 //! A reader thread polls the device, hands each IP packet to
-//! [`Tunnel::ingest`] and counts what it dropped. A writer thread drains a
+//! [`Tunnel::ingest`] and counts what it dropped. Single replies can go
+//! directly to an idle device. A writer thread drains a
 //! **bounded** queue fed by [`PacketSink::emit`], so a slow device drops
 //! packets (counted) instead of growing memory (R3/R4). This is the same shape
 //! Android's inherited-fd pump uses; both entries share it.
@@ -39,6 +40,7 @@ pub struct PumpStats {
 }
 
 struct DeviceSink {
+    stop: std::sync::Weak<Shutdown>,
     tx: SyncSender<Vec<u8>>,
     counters: Arc<PumpCounters>,
     queued: Arc<AtomicUsize>,
@@ -58,26 +60,26 @@ fn egress_watermarks(capacity: usize) -> (usize, usize) {
 }
 
 impl PacketSink for DeviceSink {
+    fn emit_batch(&self, packets: &mut [Vec<u8>]) -> (usize, usize) {
+        // Keep bulk writes on the writer thread, parallel with packet assembly.
+        let single = packets.len() == 1;
+        let mut accepted = (0, 0);
+        for packet in packets {
+            let len = packet.len();
+            if self.send(std::mem::take(packet), single) {
+                accepted.0 += 1;
+                accepted.1 += len;
+            }
+        }
+        accepted
+    }
+
     fn emit(&self, packet: &[u8]) -> bool {
         self.emit_owned(packet.to_vec())
     }
 
     fn emit_owned(&self, packet: Vec<u8>) -> bool {
-        if packet.is_empty() {
-            return false;
-        }
-        self.queued.fetch_add(1, Ordering::AcqRel);
-        match self.tx.try_send(packet) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                let prev = self.queued.fetch_sub(1, Ordering::AcqRel);
-                if prev == self.data_limit {
-                    self.space_available.notify_waiters();
-                }
-                self.counters.dropped.fetch_add(1, Ordering::Relaxed);
-                false
-            }
-        }
+        self.send(packet, true)
     }
 
     fn available_data_slots(&self) -> usize {
@@ -86,6 +88,48 @@ impl PacketSink for DeviceSink {
 
     fn capacity_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
         Some(self.space_available.clone())
+    }
+}
+
+impl DeviceSink {
+    fn send(&self, packet: Vec<u8>, single: bool) -> bool {
+        if packet.is_empty() {
+            return false;
+        }
+        let previous = self.queued.fetch_add(1, Ordering::AcqRel);
+        if single && previous == 0 {
+            if let Some(stop) = self.stop.upgrade().filter(|stop| !stop.requested()) {
+                match stop.device.try_write_packet(&packet) {
+                    Ok(true) => {
+                        self.counters.written.fetch_add(1, Ordering::Relaxed);
+                        self.release_slot();
+                        return true;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.counters.write_errors.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(%error, "desktop TUN write failed; stopping the pump");
+                        stop.signal(true);
+                        self.release_slot();
+                        return false;
+                    }
+                }
+            }
+        }
+        match self.tx.try_send(packet) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.release_slot();
+                self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    fn release_slot(&self) {
+        if self.queued.fetch_sub(1, Ordering::AcqRel) == self.data_limit {
+            self.space_available.notify_waiters();
+        }
     }
 }
 
@@ -198,6 +242,7 @@ impl Pump {
             }
         };
         tunnel.set_sink(Arc::new(DeviceSink {
+            stop: Arc::downgrade(&stop),
             tx,
             counters: counters.clone(),
             queued,
@@ -256,11 +301,16 @@ fn reader_loop(
 ) {
     // Room for the utun header even on raw devices.
     let mut buffer = vec![0u8; MAX_PACKET + super::framing::UTUN_HEADER];
+    let mut batch = crate::tunnel::IngressBatch::default();
     while !stop.requested() {
-        let ready = match stop.device.read_packet(&mut buffer) {
+        let packet = stop.device.read_packet(&mut buffer);
+        if !matches!(packet, Ok(Some(_))) {
+            batch.flush();
+        }
+        let ready = match packet {
             Ok(Some(read)) => {
                 counters.reads.fetch_add(1, Ordering::Relaxed);
-                let _ = tunnel.ingest(&buffer[..read]);
+                let _ = tunnel.ingest_ready(&buffer[..read], &mut batch);
                 continue;
             }
             Ok(None) => stop.device.wait_readable(POLL_TIMEOUT),
@@ -296,16 +346,17 @@ fn writer_loop(
     space_available: Arc<tokio::sync::Notify>,
 ) {
     while let Ok(packet) = rx.recv() {
-        if !packet.is_empty() {
-            let prev = queued.fetch_sub(1, Ordering::AcqRel);
-            if prev == data_limit || prev == low_water + 1 {
-                space_available.notify_waiters();
-            }
-        }
         if stop.requested() {
             break;
         }
-        match stop.device.write_packet(&packet) {
+        // Keep the slot until the write completes so an immediate reply
+        // cannot overtake the last queued packet.
+        let result = stop.device.write_packet(&packet);
+        let prev = queued.fetch_sub(1, Ordering::AcqRel);
+        if prev == data_limit || prev == low_water + 1 {
+            space_available.notify_waiters();
+        }
+        match result {
             Ok(()) => {
                 counters.written.fetch_add(1, Ordering::Relaxed);
             }
@@ -323,5 +374,71 @@ fn writer_loop(
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestDevice;
+
+    impl TunDevice for TestDevice {
+        fn name(&self) -> &str {
+            "test"
+        }
+
+        fn read_packet(&self, _: &mut [u8]) -> io::Result<Option<usize>> {
+            Ok(None)
+        }
+
+        fn try_write_packet(&self, packet: &[u8]) -> io::Result<bool> {
+            match packet[0] {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(io::ErrorKind::BrokenPipe.into()),
+            }
+        }
+
+        fn write_packet(&self, _: &[u8]) -> io::Result<()> {
+            panic!("only the writer thread may wait for space")
+        }
+    }
+
+    #[test]
+    fn immediate_writes_respect_backlog_capacity_and_device_failure() {
+        let (tx, rx) = sync_channel(2);
+        let stop = Arc::new(Shutdown {
+            requested: AtomicBool::new(false),
+            wake_writer: tx.clone(),
+            space_available: Arc::default(),
+            device: Arc::new(TestDevice),
+            on_failure: None,
+        });
+        let sink = DeviceSink {
+            stop: Arc::downgrade(&stop),
+            tx,
+            counters: Arc::default(),
+            queued: Arc::default(),
+            data_limit: 1,
+            space_available: stop.space_available.clone(),
+        };
+        assert!(sink.emit(&[1]));
+        assert_eq!(sink.counters.written.load(Ordering::Relaxed), 1);
+        assert_eq!(sink.available_data_slots(), 1);
+        assert!(rx.try_recv().is_err());
+        assert!(sink.emit(&[0]));
+        assert_eq!(sink.available_data_slots(), 0);
+        assert!(sink.emit(&[1]));
+        assert!(!sink.emit(&[1]));
+        assert_eq!(sink.counters.dropped.load(Ordering::Relaxed), 1);
+        for value in [0, 1] {
+            assert_eq!(rx.try_recv().unwrap(), [value]);
+            sink.release_slot();
+        }
+        assert!(!sink.emit(&[2]));
+        assert_eq!(sink.counters.write_errors.load(Ordering::Relaxed), 1);
+        assert!(stop.requested());
+        assert_eq!(sink.available_data_slots(), 1);
     }
 }

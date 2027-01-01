@@ -30,6 +30,11 @@ pub trait TunDevice: Send + Sync {
         Ok(())
     }
     fn interrupt_read(&self) {}
+    /// Attempt immediate delivery without waiting for device space. Return
+    /// false to hand the unchanged packet to the dedicated writer.
+    fn try_write_packet(&self, _packet: &[u8]) -> io::Result<bool> {
+        Ok(false)
+    }
     /// Write one whole packet, adding device framing as needed.
     fn write_packet(&self, packet: &[u8]) -> io::Result<()>;
 }
@@ -229,6 +234,13 @@ impl TunDevice for FdDevice {
     }
 
     fn write_packet(&self, packet: &[u8]) -> io::Result<()> {
+        while !self.try_write_packet(packet)? {
+            wait_writable(self.fd)?;
+        }
+        Ok(())
+    }
+
+    fn try_write_packet(&self, packet: &[u8]) -> io::Result<bool> {
         // utun: gather the family header and the packet instead of copying
         // every packet into a new framed buffer.
         let header = match self.framing {
@@ -253,7 +265,7 @@ impl TunDevice for FdDevice {
                 }
             };
             if written == total as isize {
-                return Ok(());
+                return Ok(true);
             }
             if written >= 0 {
                 return Err(io::Error::new(
@@ -264,10 +276,7 @@ impl TunDevice for FdDevice {
             let error = io::Error::last_os_error();
             match error.kind() {
                 io::ErrorKind::Interrupted => continue,
-                io::ErrorKind::WouldBlock => {
-                    wait_writable(self.fd)?;
-                    continue;
-                }
+                io::ErrorKind::WouldBlock => return Ok(false),
                 _ => return Err(error),
             }
         }
@@ -697,6 +706,13 @@ mod platform {
             };
             unsafe { (self.api.release)(self.session, packet) };
             result
+        }
+
+        fn try_write_packet(&self, packet: &[u8]) -> io::Result<bool> {
+            match self.write_packet(packet) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+                result => result.map(|()| true),
+            }
         }
 
         fn write_packet(&self, packet: &[u8]) -> io::Result<()> {

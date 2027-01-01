@@ -433,16 +433,23 @@ pub unsafe extern "C" fn billow_ios_vpn_write_batch(
     visit: Option<VisitBatch>,
 ) -> i32 {
     let (Some(visit), Some(tunnel)) = (visit, lock().tunnel.clone()) else { return -1 };
-    visit(batch, Arc::as_ptr(&tunnel).cast(), ingest_packet)
+    let reader = BatchReader { tunnel, batch: Mutex::default() };
+    visit(batch, std::ptr::from_ref(&reader).cast(), ingest_packet)
+}
+
+struct BatchReader {
+    tunnel: Arc<Tunnel>,
+    batch: Mutex<crate::tunnel::IngressBatch>,
 }
 
 unsafe extern "C" fn ingest_packet(sink: *const c_void, packet: *const c_void, length: u32) -> i32 {
     if packet.is_null() || length == 0 {
         return -2;
     }
-    let tunnel = &*sink.cast::<Tunnel>();
+    let reader = &*sink.cast::<BatchReader>();
     let bytes = std::slice::from_raw_parts(packet.cast::<u8>(), length as usize);
-    let _ = tunnel.ingest(bytes);
+    let mut batch = reader.batch.lock().unwrap_or_else(|error| error.into_inner());
+    let _ = reader.tunnel.ingest_ready(bytes, &mut batch);
     0
 }
 

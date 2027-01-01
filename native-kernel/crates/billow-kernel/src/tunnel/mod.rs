@@ -116,8 +116,8 @@ pub struct TunnelOptions {
     pub buffer_size: usize,
     /// Optional cap for device-side TCP send (queued + in-flight) and receive bytes.
     pub tcp_buffer_limit: Option<usize>,
-    /// Per-flow device-side TCP window (send and receive buffer). Above
-    /// 64 KiB it needs the device to negotiate window scaling.
+    /// Per-flow TCP buffer ceiling. The receive window is also limited to
+    /// 96 full segments. Above 64 KiB the device needs window scaling.
     pub tcp_window: usize,
     /// GEO data directory, falling back to the tunnel home.
     pub geodata_dir: Option<PathBuf>,
@@ -615,6 +615,53 @@ struct TcpFlowEntry {
     sender: mpsc::Sender<IncomingSegment>,
 }
 
+/// A device reader can combine a short burst before waking the flow. Only
+/// batch the first 1/16 of the queue, bounding extra memory to at most
+/// one more queue of ordinary packets. Flush before waiting on the device.
+#[derive(Default)]
+pub(crate) struct IngressBatch {
+    pending: Option<(FlowKey, mpsc::OwnedPermit<IncomingSegment>, IncomingSegment)>,
+    remaining: usize,
+}
+
+impl IngressBatch {
+    fn start(
+        &mut self,
+        entry: &TcpFlowEntry,
+        key: FlowKey,
+        segment: &crate::outbound::tcp::TcpSegment<'_>,
+        limit: usize,
+    ) -> bool {
+        let size = segment.payload.len();
+        if segment.flags != FLAG_ACK || size < 512 {
+            return false;
+        }
+        let count = (limit.min(tcp_server::SEND_BUFFER) / size).min(16);
+        let capacity = entry.sender.max_capacity();
+        if count < 2 || capacity - entry.sender.capacity() >= capacity / 16 {
+            return false;
+        }
+        let Ok(permit) = entry.sender.clone().try_reserve_owned() else {
+            return false;
+        };
+        self.pending = Some((key, permit, IncomingSegment::from_packet(segment)));
+        self.remaining = count - 1;
+        true
+    }
+
+    pub(crate) fn flush(&mut self) {
+        if let Some((_, permit, segment)) = self.pending.take() {
+            permit.send(segment);
+        }
+    }
+}
+
+impl Drop for IngressBatch {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 struct TcpFlowRegistration {
     inner: Arc<Inner>,
     key: FlowKey,
@@ -1053,18 +1100,41 @@ impl Tunnel {
     /// Feed one IP packet from the device. Never blocks: work is queued to the
     /// flow tasks and a full queue is a counted drop.
     pub fn ingest(&self, packet: &[u8]) -> Ingest {
-        self.ingest_packet(packet, None)
+        self.ingest_packet(packet, None, None)
+    }
+
+    #[cfg(any(feature = "desktop-tun", feature = "ios-vpn"))]
+    pub(crate) fn ingest_ready(&self, packet: &[u8], batch: &mut IngressBatch) -> Ingest {
+        self.ingest_batch_packet(packet, None, batch)
+    }
+
+    fn ingest_batch_packet(
+        &self,
+        packet: &[u8],
+        router: Option<std::net::Ipv6Addr>,
+        batch: &mut IngressBatch,
+    ) -> Ingest {
+        let result = self.ingest_packet(packet, router, Some(batch));
+        if result != Ingest::Accepted {
+            batch.flush();
+        }
+        result
     }
 
     #[cfg(all(feature = "android-vpn", unix))]
-    pub(crate) fn ingest_android(&self, packet: &[u8]) -> Ingest {
+    pub(crate) fn ingest_android(&self, packet: &[u8], batch: &mut IngressBatch) -> Ingest {
         // The VpnService keeps both default routes until the fd is replaced.
         // Apply the active profile's policy even during a controller reload.
         const ROUTER: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 2);
-        self.ingest_packet(packet, Some(ROUTER))
+        self.ingest_batch_packet(packet, Some(ROUTER), batch)
     }
 
-    fn ingest_packet(&self, packet: &[u8], ipv6_router: Option<std::net::Ipv6Addr>) -> Ingest {
+    fn ingest_packet(
+        &self,
+        packet: &[u8],
+        ipv6_router: Option<std::net::Ipv6Addr>,
+        mut batch: Option<&mut IngressBatch>,
+    ) -> Ingest {
         let stats = &self.inner.stats;
         stats.in_packets.fetch_add(1, Ordering::Relaxed);
         stats
@@ -1099,8 +1169,13 @@ impl Tunnel {
             }
             return Ingest::Dropped("IPv6 disabled");
         }
+        if parsed.protocol != ipstack::IPPROTO_TCP {
+            if let Some(batch) = batch.as_deref_mut() {
+                batch.flush();
+            }
+        }
         match parsed.protocol {
-            ipstack::IPPROTO_TCP => self.ingest_tcp(&parsed),
+            ipstack::IPPROTO_TCP => self.ingest_tcp(&parsed, batch),
             ipstack::IPPROTO_UDP => self.ingest_udp(&parsed),
             // ICMP is not answered by this stack (the pinned adapter answers
             // ping through gVisor); it is counted and dropped by name.
@@ -1119,7 +1194,7 @@ impl Tunnel {
         }
     }
 
-    fn ingest_tcp(&self, parsed: &ipstack::IpPacket<'_>) -> Ingest {
+    fn ingest_tcp(&self, parsed: &ipstack::IpPacket<'_>, mut batch: Option<&mut IngressBatch>) -> Ingest {
         let segment = match parse_segment_from_ip(parsed) {
             Ok(segment) => segment,
             Err(error) => {
@@ -1136,12 +1211,27 @@ impl Tunnel {
             src: SocketAddr::new(parsed.src, segment.src_port),
             dst: SocketAddr::new(parsed.dst, segment.dst_port),
         };
+        if let Some(batch) = batch.as_deref_mut() {
+            if let Some((pending_key, _, pending)) = &mut batch.pending {
+                if *pending_key == key && pending.append(&segment) {
+                    batch.remaining -= 1;
+                    if batch.remaining == 0 || segment.flags != FLAG_ACK {
+                        batch.flush();
+                    }
+                    return Ingest::Accepted;
+                }
+                batch.flush();
+            }
+        }
         let mut map = self
             .inner
             .tcp
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = map.get(&key) {
+            if batch.is_some_and(|batch| batch.start(entry, key, &segment, self.inner.options.buffer_size)) {
+                return Ingest::Accepted;
+            }
             let Ok(permit) = entry.sender.try_reserve() else {
                 self.inner
                     .stats
@@ -1752,22 +1842,32 @@ fn flush(inner: &Inner, tcp: &mut ServerTcp) {
 /// Flushes control and data packets while respecting sink egress backpressure.
 /// Returns `true` when stream data remains queued waiting for egress space.
 fn flush_tcp(inner: &Inner, tcp: &mut ServerTcp) -> bool {
-    let mut batch = Vec::with_capacity(EGRESS_BATCH);
+    // Empty polls and standalone ACKs need no heap-allocated packet list.
+    let mut batch = Vec::new();
     loop {
         let data_budget = inner.available_data_slots().min(EGRESS_BATCH);
-        let mut data_emitted = 0;
+        let Some(first) = tcp.poll_transmit_with_data(Instant::now(), data_budget > 0) else {
+            break;
+        };
+        let Some(second) = tcp.poll_transmit_with_data(Instant::now(), data_budget > 1) else {
+            let dropped = inner.emit_batch(&mut [first]);
+            // A control packet may have used the only slot. If it was
+            // delivered immediately we must still drive the queued data.
+            if dropped == 0 && data_budget <= 1
+                && tcp.has_pending_data() && inner.available_data_slots() > 0
+            {
+                continue;
+            }
+            break;
+        };
+        batch.reserve(EGRESS_BATCH);
+        batch.extend([first, second]);
         while batch.len() < EGRESS_BATCH {
-            let allow_data = data_emitted < data_budget;
+            let allow_data = batch.len() < data_budget;
             let Some(packet) = tcp.poll_transmit_with_data(Instant::now(), allow_data) else {
                 break;
             };
-            if allow_data {
-                data_emitted += 1;
-            }
             batch.push(packet);
-        }
-        if batch.is_empty() {
-            break;
         }
         let dropped = inner.emit_batch(&mut batch);
         batch.clear();
@@ -1775,7 +1875,7 @@ fn flush_tcp(inner: &Inner, tcp: &mut ServerTcp) -> bool {
             break;
         }
     }
-    inner.available_data_slots() == 0 && tcp.has_pending_data()
+    tcp.has_pending_data() && inner.available_data_slots() == 0
 }
 
 fn emit_ready(mut ready: impl Iterator<Item = Vec<u8>>, mut emit: impl FnMut(&mut [Vec<u8>])) {

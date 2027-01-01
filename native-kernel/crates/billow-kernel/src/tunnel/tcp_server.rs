@@ -124,18 +124,41 @@ pub(super) struct IncomingSegment {
     ack: u32,
     flags: u8,
     window: u16,
+    // Original payload length when consecutive equal-sized packets share
+    // one allocation. Keep wire boundaries for partial receive windows.
+    stride: usize,
     payload: Vec<u8>,
 }
 
 impl From<TcpSegment<'_>> for IncomingSegment {
     fn from(segment: TcpSegment<'_>) -> Self {
+        Self::from_packet(&segment)
+    }
+}
+
+impl IncomingSegment {
+    pub(super) fn from_packet(segment: &TcpSegment<'_>) -> Self {
         Self {
             seq: segment.seq,
             ack: segment.ack,
             flags: segment.flags,
             window: segment.window,
+            stride: segment.payload.len(),
             payload: segment.payload.to_vec(),
         }
+    }
+
+    pub(super) fn append(&mut self, next: &TcpSegment<'_>) -> bool {
+        if self.flags != FLAG_ACK || next.flags & !FLAG_PSH != FLAG_ACK
+            || self.stride == 0 || self.stride != next.payload.len()
+            || self.seq.wrapping_add(self.payload.len() as u32) != next.seq
+            || self.ack != next.ack || self.window != next.window
+        {
+            return false;
+        }
+        self.flags = next.flags;
+        self.payload.extend_from_slice(next.payload);
+        true
     }
 }
 
@@ -143,8 +166,9 @@ impl From<TcpSegment<'_>> for IncomingSegment {
 pub struct ServerTcp {
     cfg: ServerConfig,
     buffer_limit: Option<usize>,
-    /// Send and receive buffer size without a `buffer_limit`.
+    /// Send buffer size without a `buffer_limit`.
     window: usize,
+    receive_window: usize,
     /// Negotiated window scaling: the device's shift for its windows and
     /// ours for the windows we advertise. `None` without RFC 7323.
     scale: Option<(u8, u8)>,
@@ -207,7 +231,13 @@ impl ServerTcp {
     ) -> ServerTcp {
         let window = window.clamp(1, MAX_WINDOW);
         let buffer_limit = buffer_limit.map(|limit| limit.clamp(1, window));
-        let receive = buffer_limit.unwrap_or(window);
+        // The device can enqueue a full advertised window before the reader
+        // gets scheduled. Budget 96 segments per flow so four concurrent
+        // uploads still leave space in a 500-packet ring for ACKs. The
+        // download buffer is independent of this device-side limit.
+        const RECEIVE_SEGMENTS: usize = 96;
+        let receive = buffer_limit.unwrap_or(window)
+            .min(RECEIVE_SEGMENTS * usize::from(cfg.mss.max(1)));
         // A device that offers scaling gets ours even at shift 0: that lets
         // it advertise its own window beyond 64 KiB.
         let scale = syn.ws.map(|shift| (shift.min(MAX_WINDOW_SHIFT), window_shift(receive)));
@@ -215,6 +245,7 @@ impl ServerTcp {
             cfg,
             buffer_limit,
             window,
+            receive_window: receive,
             scale,
             state: ServerState::SynReceived,
             snd_una: cfg.initial_seq,
@@ -430,6 +461,21 @@ impl ServerTcp {
         if self.state == ServerState::Closed {
             return;
         }
+        if segment.payload.len() > segment.stride
+            && (self.state == ServerState::SynReceived || segment.seq != self.rcv_nxt
+                || self.buffered + segment.payload.len() > self.receive_window)
+        {
+            // A retransmission or a shrinking window may admit only some
+            // of the packets. Apply exactly the ordinary per-segment rules.
+            for (index, data) in segment.payload.chunks(segment.stride).enumerate() {
+                self.on_segment(IncomingSegment {
+                    seq: segment.seq.wrapping_add((index * segment.stride) as u32),
+                    payload: data.to_vec(),
+                    ..segment
+                }, now);
+            }
+            return;
+        }
         if segment.flags & FLAG_RST != 0 {
             self.fail(io::ErrorKind::ConnectionReset, "connection reset by device");
             return;
@@ -542,12 +588,13 @@ impl ServerTcp {
             }
         }
         // RFC 9293 allows a pure window update with unchanged SEQ and ACK.
+        let last_seq = segment.seq.wrapping_add((segment.payload.len() - segment.stride) as u32);
         if !seq_before(segment.ack, self.snd_una)
-            && (seq_after(segment.seq, self.snd_wl1)
-                || (segment.seq == self.snd_wl1 && !seq_before(segment.ack, self.snd_wl2)))
+            && (seq_after(last_seq, self.snd_wl1)
+                || (last_seq == self.snd_wl1 && !seq_before(segment.ack, self.snd_wl2)))
         {
             self.snd_wnd = self.peer_window(segment.window);
-            self.snd_wl1 = segment.seq;
+            self.snd_wl1 = last_seq;
             self.snd_wl2 = segment.ack;
             if self.snd_wnd != 0 {
                 self.window_probe = None;
@@ -592,7 +639,7 @@ impl ServerTcp {
             self.ack_pending = true;
             return;
         }
-        if self.buffered + payload.len() > self.buffer_limit.unwrap_or(self.window) {
+        if self.buffered + payload.len() > self.receive_window {
             self.ack_pending = true;
             return;
         }
@@ -858,7 +905,7 @@ impl ServerTcp {
     /// Window field for an outgoing segment. A SYN-ACK's window is never
     /// scaled (RFC 7323 §2.2).
     fn advertised_window(&self, syn: bool) -> u16 {
-        let free = self.buffer_limit.unwrap_or(self.window).saturating_sub(self.buffered);
+        let free = self.receive_window.saturating_sub(self.buffered);
         let shift = match self.scale {
             Some((_, ours)) if !syn => ours,
             _ => 0,
@@ -1126,8 +1173,9 @@ mod tests {
         let mut connection = ServerTcp::accept_with_window(config(), &syn, None, 1024 * 1024);
         let syn_ack = connection.poll_transmit(Instant::now()).unwrap();
         let parsed = parse_segment(&syn_ack).unwrap();
-        // 1 MiB needs shift 5; the SYN-ACK window itself is never scaled.
-        assert_eq!(parsed.ws, Some(5));
+        // At MTU 1500, 96 full upload segments need shift 2. The
+        // SYN-ACK window itself is never scaled.
+        assert_eq!(parsed.ws, Some(2));
         assert_eq!(parsed.window, 65_535);
         assert_eq!(parsed.mss, Some(1460));
 
@@ -1136,7 +1184,8 @@ mod tests {
         assert_eq!(connection.state(), ServerState::Established);
         assert_eq!(connection.snd_wnd, 16_384 << 6);
 
-        // Our later windows describe the full 1 MiB buffer.
+        // Limiting the upload burst must leave the full download window.
+        assert_eq!(connection.send_capacity(), 1024 * 1024);
         let accepted = connection.enqueue(&vec![7; 512 * 1024]);
         assert_eq!(accepted, 512 * 1024);
         let mut sent = 0;
@@ -1148,7 +1197,51 @@ mod tests {
         }
         // More than 64 KiB went out without waiting for an ACK.
         assert_eq!(sent, 512 * 1024);
-        assert_eq!(window, Some((1024 * 1024 >> 5) as u16));
+        assert_eq!(window, Some((96 * 1460 / 4) as u16));
+    }
+
+    #[test]
+    fn jumbo_mss_keeps_the_full_scaled_receive_window() {
+        let syn_bytes = syn_with_ws(65_535, Some(6));
+        let syn = parse_segment(&syn_bytes).unwrap();
+        let jumbo = ServerConfig { mss: 8960, ..config() };
+        let mut tcp = ServerTcp::accept_with_window(jumbo, &syn, None, 512 * 1024);
+        let packet = tcp.poll_transmit(Instant::now()).unwrap();
+        assert_eq!(parse_segment(&packet).unwrap().ws, Some(4));
+        assert_eq!(tcp.advertised_window(false), 32_768);
+    }
+
+    #[test]
+    fn upload_burst_preserves_window_updates_and_packet_boundaries() {
+        let syn_bytes = syn_packet(1, None);
+        let syn = parse_segment(&syn_bytes).unwrap();
+        for limit in [4, 8] {
+            let mut tcp = ServerTcp::accept_with_buffer_limit(config(), &syn, Some(limit));
+            let seq = permissive_peer(&mut tcp);
+            let packet = |offset, flags| build_tcp_packet(
+                config().remote, config().local, config().remote_port, config().local_port,
+                seq + offset, 7001, flags, 500, None, b"abcd", 64,
+            ).unwrap();
+            let mut group = IncomingSegment::from(parse_segment(&packet(0, FLAG_ACK)).unwrap());
+            for (offset, flags) in [(5, FLAG_ACK), (4, FLAG_ACK | FLAG_FIN), (4, FLAG_RST)] {
+                assert!(!group.append(&parse_segment(&packet(offset, flags)).unwrap()));
+            }
+            let next = packet(4, FLAG_ACK | FLAG_PSH);
+            let mut segment = parse_segment(&next).unwrap();
+            segment.window += 1;
+            assert!(!group.append(&segment));
+            segment.window -= 1;
+            segment.ack += 1;
+            assert!(!group.append(&segment));
+            segment.ack -= 1;
+            assert!(group.append(&segment));
+            tcp.on_segment(group, Instant::now());
+            assert_eq!(tcp.snd_wl1, seq + 4);
+            assert_eq!(tcp.rcv_nxt, seq + limit as u32);
+            assert_eq!(tcp.advertised_window(false), 0);
+            assert_eq!(tcp.take_received().unwrap(), b"abcdabcd"[..limit]);
+            assert!(tcp.received_empty());
+        }
     }
 
     #[test]
@@ -1261,6 +1354,7 @@ mod tests {
             ack: sent.seq + sent.payload.len() as u32,
             flags: FLAG_ACK,
             window: 65_535,
+            stride: 0,
             payload: Vec::new(),
         }, Instant::now());
         assert_eq!(connection.send_capacity(), sent.payload.len());
@@ -1290,7 +1384,7 @@ mod tests {
 
         let now = Instant::now();
         let ack = |ack| IncomingSegment {
-            seq, ack, flags: FLAG_ACK, window: u16::MAX, payload: Vec::new(),
+            seq, ack, flags: FLAG_ACK, window: u16::MAX, stride: 0, payload: Vec::new(),
         };
         let first_end = connection.snd_nxt;
         connection.on_segment(ack(first_end), now);

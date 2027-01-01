@@ -430,14 +430,16 @@ fn validate_fd(fd: RawFd) -> Result<(), String> {
 
 fn reader_loop(fd: RawFd, control: Arc<PumpControl>, counters: Arc<FdCounters>, tunnel: Arc<Tunnel>) {
     let mut buffer = vec![0u8; MAX_PACKET];
+    let mut batch = crate::tunnel::IngressBatch::default();
     while !control.is_stopped() {
         let read = unsafe { libc::read(fd, buffer.as_mut_ptr() as *mut c_void, buffer.len()) };
         if read > 0 {
             counters.reads.fetch_add(1, Ordering::Relaxed);
-            let _ = tunnel.ingest_android(&buffer[..read as usize]);
+            let _ = tunnel.ingest_android(&buffer[..read as usize], &mut batch);
         } else if read == 0 {
             break;
         } else if would_block() {
+            batch.flush();
             match control.wait_for(fd, libc::POLLIN) {
                 Ok(true) => {}
                 Ok(false) => break,
