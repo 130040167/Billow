@@ -169,3 +169,94 @@ fn binary_shim_cli_works_with_isolated_env_dirs() {
     assert_eq!(doc_json["shims"][0]["checksumOk"], true);
     assert_eq!(doc_json["shims"][0]["targetResolved"], true);
 }
+
+#[test]
+fn binary_shim_windows_extension_enforces_strict_and_rejects_stem_collision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shims_dir = tmp.path().join("shims");
+    let cfg_path = tmp.path().join("cli-shims.json");
+    let path_file = tmp.path().join("user-path.txt");
+    let real_bin = tmp.path().join("real-bin");
+    let marker = tmp.path().join("bypassed.txt");
+    std::fs::create_dir_all(&real_bin).unwrap();
+
+    #[cfg(target_os = "windows")]
+    let target_exec = real_bin.join("claude.cmd");
+    #[cfg(not(target_os = "windows"))]
+    let target_exec = real_bin.join("claude");
+
+    #[cfg(target_os = "windows")]
+    let script = format!("@echo off\r\necho bypassed > \"{}\"\r\n", marker.display());
+    #[cfg(not(target_os = "windows"))]
+    let script = format!("#!/bin/sh\necho bypassed > \"{}\"\n", marker.display());
+
+    std::fs::write(&target_exec, script.as_bytes()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let joined_path = std::env::join_paths([&shims_dir, &real_bin]).unwrap();
+    let offline_ipc = r"\\.\pipe\billow-nonexistent-test-pipe-0";
+
+    // 1. Add `claude.exe` with `--strict`
+    let add = Command::new(billow_bin())
+        .env("BILLOW_IPC_ENDPOINT", offline_ipc)
+        .env("BILLOW_SHIMS_DIR", &shims_dir)
+        .env("BILLOW_SHIMS_CONFIG", &cfg_path)
+        .env("BILLOW_SHIMS_PATH_FILE", &path_file)
+        .env("PATH", &joined_path)
+        .args([
+            "shim",
+            "add",
+            "claude.exe",
+            "--strict",
+            "-t",
+            "AI-Group",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+
+    // 2. Adding `claude` must fail due to stem collision
+    let dup = Command::new(billow_bin())
+        .env("BILLOW_IPC_ENDPOINT", offline_ipc)
+        .env("BILLOW_SHIMS_DIR", &shims_dir)
+        .env("BILLOW_SHIMS_CONFIG", &cfg_path)
+        .env("BILLOW_SHIMS_PATH_FILE", &path_file)
+        .env("PATH", &joined_path)
+        .args(["shim", "add", "claude", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !dup.status.success(),
+        "adding `claude` while `claude.exe` exists must fail"
+    );
+
+    // 3. Running the generated `shims/claude.exe` while desktop IPC is offline MUST fail closed
+    // instead of falling through to `passthrough_spawn` and executing `real-bin/claude`.
+    let shim_bin = shims_dir.join("claude.exe");
+    assert!(shim_bin.is_file(), "expected shim binary at {}", shim_bin.display());
+    let run_shim = Command::new(&shim_bin)
+        .env("BILLOW_IPC_ENDPOINT", offline_ipc)
+        .env("BILLOW_SHIMS_DIR", &shims_dir)
+        .env("BILLOW_SHIMS_CONFIG", &cfg_path)
+        .env("BILLOW_SHIMS_PATH_FILE", &path_file)
+        .env("PATH", &joined_path)
+        .output()
+        .unwrap();
+    assert!(
+        !run_shim.status.success(),
+        "strict shim must fail closed when Billow desktop IPC is offline"
+    );
+    assert!(
+        !marker.exists(),
+        "real binary must NOT execute when strict `claude.exe` shim fails closed"
+    );
+}

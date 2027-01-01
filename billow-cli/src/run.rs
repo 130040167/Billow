@@ -17,7 +17,9 @@ use serde_json::{Value, json};
 use crate::cli::RunArgs;
 use crate::control::write_json;
 use crate::ipc::IpcClient;
-use crate::process::{ChildWaitJob, now_unix_ms, process_creation_time, resolve_command};
+use crate::process::{
+    ChildWaitJob, SuspendedChild, now_unix_ms, process_creation_time, resolve_command,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunOrigin {
@@ -128,26 +130,36 @@ pub fn execute_run<C: IpcClient, WOut: Write, WErr: Write>(
         return spawn_and_wait(&resolved_cmd, opts, &reg_resp, err);
     }
 
-    // Rust + TUN with `--no-children` or `--detach`: spawn child and bind session directly
-    // to `child.id()` so `--no-children` matches the child itself rather than `billow-cli`,
-    // and `--detach` stays attached to the surviving child PID after `billow-cli` exits.
+    // Rust + TUN with `--no-children` or `--detach`: spawn the child suspended / behind a
+    // pre-exec barrier so `billow.session.register` (including Windows `KILL_ON_JOB_CLOSE` Job
+    // binding and conflicting persistent rule checks) completes BEFORE the target executes any
+    // instruction. If registration fails, abort/terminate immediately with zero leak window.
     let mut cmd = build_base_command(&resolved_cmd, opts)?;
     if opts.detach {
         cmd.stdin(Stdio::null());
     }
-    let mut child = cmd
-        .spawn()
+    let pending = SuspendedChild::spawn(cmd, opts.wait_children && !opts.detach)
         .map_err(|e| format!("无法启动命令「{}」: {e}", opts.command))?;
-    let child_pid = child.id();
-    let child_ct = process_creation_time(child_pid);
+    let child_pid = pending.pid();
+    let child_ct = pending.creation_time();
 
     let reg_params = build_session_register_params(&session_id, child_pid, child_ct, origin, opts);
     let reg_resp = match ipc.call_rpc("billow.session.register", reg_params) {
         Ok(resp) => resp,
         Err(reg_err) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            pending.abort();
             return Err(reg_err);
+        }
+    };
+
+    let (mut child, wait_job) = match pending.resume() {
+        Ok(pair) => pair,
+        Err(resume_err) => {
+            let _ = ipc.call_rpc(
+                "billow.session.unregister",
+                json!({ "session_id": session_id }),
+            );
+            return Err(format!("无法启动挂起的命令「{}」: {resume_err}", opts.command));
         }
     };
 
@@ -178,6 +190,9 @@ pub fn execute_run<C: IpcClient, WOut: Write, WErr: Write>(
     let exit_status = child
         .wait()
         .map_err(|e| format!("等待子进程退出失败: {e}"))?;
+    if opts.wait_children {
+        wait_job.wait_until_empty();
+    }
     Ok(exit_code_from_status(exit_status))
 }
 
@@ -443,13 +458,23 @@ fn spawn_and_wait<WErr: Write>(
         );
     }
 
-    let wait_job = ChildWaitJob::create(opts.wait_children);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("无法启动命令「{}」: {e}", opts.command))?;
-    if opts.wait_children {
-        wait_job.assign_pid(child.id());
-    }
+    let (mut child, wait_job) = if opts.wait_children && cfg!(target_os = "windows") {
+        let pending = SuspendedChild::spawn(cmd, true)
+            .map_err(|e| format!("无法启动命令「{}」: {e}", opts.command))?;
+        pending
+            .resume()
+            .map_err(|e| format!("无法恢复启动命令「{}」: {e}", opts.command))?
+    } else {
+        let wait_job = ChildWaitJob::create(opts.wait_children);
+        wait_job.configure_command(&mut cmd);
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("无法启动命令「{}」: {e}", opts.command))?;
+        if opts.wait_children {
+            wait_job.assign_pid(child.id());
+        }
+        (child, wait_job)
+    };
     let status = child
         .wait()
         .map_err(|e| format!("等待子进程退出失败: {e}"))?;
@@ -738,5 +763,178 @@ mod tests {
         assert!(normal_val.contains("192.168.0.0/16"));
         assert!(normal_val.contains("100.64.0.0/10"));
         assert!(normal_val.contains("corp.internal"));
+    }
+
+    struct CallbackRegisterIpc<F> {
+        status_resp: Value,
+        on_register: F,
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl<F: Fn(&Value) -> Result<Value, String>> IpcClient for CallbackRegisterIpc<F> {
+        fn call_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+            self.calls.borrow_mut().push(method.to_string());
+            match method {
+                "billow.status" => Ok(self.status_resp.clone()),
+                "billow.session.register" => (self.on_register)(&params),
+                "billow.session.unregister" => Ok(json!({ "ok": true })),
+                other => Err(format!("unexpected {other}")),
+            }
+        }
+
+        fn open_stream(&self, _timeout: Duration) -> Result<IpcStream, String> {
+            Err("unused".to_string())
+        }
+    }
+
+    #[test]
+    fn rust_tun_strict_no_children_and_detach_never_execute_target_on_register_rejection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let status_resp = json!({
+            "connected": true,
+            "kernelRunning": true,
+            "runningEngine": "rust",
+            "tun": true,
+        });
+
+        for (label, inherit_children, detach) in [
+            ("no-children", false, false),
+            ("detach", true, true),
+            ("no-children+detach", false, true),
+        ] {
+            let marker = tmp.path().join(format!("leaked-{label}.txt"));
+            #[cfg(target_os = "windows")]
+            let (cmd, args) = {
+                let script = tmp.path().join(format!("leak-{label}.cmd"));
+                std::fs::write(
+                    &script,
+                    format!("@echo off\r\necho leaked > \"{}\"\r\n", marker.display()),
+                )
+                .unwrap();
+                (
+                    "cmd".to_string(),
+                    vec!["/C".to_string(), script.to_string_lossy().into_owned()],
+                )
+            };
+            #[cfg(not(target_os = "windows"))]
+            let (cmd, args) = (
+                "sh".to_string(),
+                vec![
+                    "-c".to_string(),
+                    format!("echo leaked > \"{}\"", marker.display()),
+                ],
+            );
+
+            let ipc = CallbackRegisterIpc {
+                status_resp: status_resp.clone(),
+                on_register: |_: &Value| {
+                    std::thread::sleep(Duration::from_millis(80));
+                    Err("存在冲突的持久化应用规则，严格模式已拒绝启动".to_string())
+                },
+                calls: RefCell::new(Vec::new()),
+            };
+
+            let opts = RunArgs {
+                target: Some("US-AI".to_string()),
+                strict: true,
+                inherit_children,
+                detach,
+                command: cmd,
+                args,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let res = execute_run(&ipc, &opts, RunOrigin::Cli, None, &mut out, &mut err);
+            assert!(res.is_err(), "{label}: register rejection must fail execute_run");
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                !marker.exists(),
+                "{label}: target process MUST NOT execute any instruction when register rejects"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_tun_no_children_holds_child_paused_until_session_registered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("after-register.txt");
+        let marker_for_cb = marker.clone();
+
+        #[cfg(target_os = "windows")]
+        let (cmd, args) = {
+            let script = tmp.path().join("after-register.cmd");
+            std::fs::write(
+                &script,
+                format!("@echo off\r\necho ok > \"{}\"\r\n", marker.display()),
+            )
+            .unwrap();
+            (
+                "cmd".to_string(),
+                vec!["/C".to_string(), script.to_string_lossy().into_owned()],
+            )
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (cmd, args) = (
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                format!("echo ok > \"{}\"", marker.display()),
+            ],
+        );
+
+        let saw_marker_during_register = std::cell::Cell::new(false);
+        let ipc = CallbackRegisterIpc {
+            status_resp: json!({
+                "connected": true,
+                "kernelRunning": true,
+                "runningEngine": "rust",
+                "tun": true,
+            }),
+            on_register: |params: &Value| {
+                assert!(params["root_pid"].as_u64().unwrap_or(0) > 0);
+                // Sleep while registration is in flight: suspended/barrier child must NOT run yet.
+                std::thread::sleep(Duration::from_millis(120));
+                if marker_for_cb.exists() {
+                    saw_marker_during_register.set(true);
+                }
+                Ok(json!({
+                    "mode": "tun_session",
+                    "session_id": params["session_id"],
+                    "job_bound": true,
+                }))
+            },
+            calls: RefCell::new(Vec::new()),
+        };
+
+        let opts = RunArgs {
+            target: Some("US-AI".to_string()),
+            strict: true,
+            inherit_children: false,
+            command: cmd,
+            args,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_run(&ipc, &opts, RunOrigin::Cli, None, &mut out, &mut err).unwrap();
+        assert_eq!(code, 0);
+        assert!(
+            !saw_marker_during_register.get(),
+            "target process ran BEFORE billow.session.register completed"
+        );
+        assert!(
+            marker.is_file(),
+            "target process must run AFTER billow.session.register succeeds"
+        );
+        let calls = ipc.calls.borrow();
+        assert_eq!(
+            calls.as_slice(),
+            &[
+                "billow.status",
+                "billow.session.register",
+                "billow.session.unregister"
+            ]
+        );
     }
 }

@@ -156,6 +156,20 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// Strips a single trailing Windows executable extension (`.exe`, `.com`, `.cmd`, `.bat`)
+/// case-insensitively while preserving the original casing of the stem.
+pub fn strip_windows_exec_ext(name: &str) -> &str {
+    for ext in [".exe", ".com", ".cmd", ".bat"] {
+        if name.len() >= ext.len()
+            && name.is_char_boundary(name.len() - ext.len())
+            && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext)
+        {
+            return &name[..name.len() - ext.len()];
+        }
+    }
+    name
+}
+
 /// Returns the detected shim name if `argv[0]` is a managed shim invocation rather than `billow`.
 pub fn detect_shim_invocation(argv0: &str) -> Option<String> {
     if let Ok(explicit) = std::env::var("BILLOW_SHIM_NAME") {
@@ -171,31 +185,18 @@ pub fn detect_shim_invocation(argv0: &str) -> Option<String> {
     if filename.is_empty() {
         return None;
     }
-    let lower = filename.to_ascii_lowercase();
-    let stem = lower
-        .strip_suffix(".exe")
-        .or_else(|| lower.strip_suffix(".com"))
-        .or_else(|| lower.strip_suffix(".cmd"))
-        .or_else(|| lower.strip_suffix(".bat"))
-        .unwrap_or(&lower);
+    let orig_stem = strip_windows_exec_ext(filename);
+    if orig_stem.is_empty() {
+        return None;
+    }
+    let stem = orig_stem.to_ascii_lowercase();
     // Test runner binaries or direct `billow` invocations are never shims.
-    if matches!(stem, "billow" | "billow-cli" | "billow_cli")
+    if matches!(stem.as_str(), "billow" | "billow-cli" | "billow_cli")
         || stem.starts_with("billow-")
         || stem.starts_with("billow_cli-")
     {
         return None;
     }
-    // Preserve original casing without extension for display/lookup.
-    let orig_stem = filename
-        .strip_suffix(".exe")
-        .or_else(|| filename.strip_suffix(".EXE"))
-        .or_else(|| filename.strip_suffix(".com"))
-        .or_else(|| filename.strip_suffix(".COM"))
-        .or_else(|| filename.strip_suffix(".cmd"))
-        .or_else(|| filename.strip_suffix(".CMD"))
-        .or_else(|| filename.strip_suffix(".bat"))
-        .or_else(|| filename.strip_suffix(".BAT"))
-        .unwrap_or(filename);
     Some(orig_stem.to_string())
 }
 
@@ -883,6 +884,11 @@ mod tests {
             detect_shim_invocation(r"C:\Users\dev\AppData\Local\Billow\shims\claude.exe"),
             Some("claude".to_string())
         );
+        assert_eq!(
+            detect_shim_invocation(r"C:\Users\dev\AppData\Local\Billow\shims\Claude.Exe"),
+            Some("Claude".to_string())
+        );
+        assert_eq!(detect_shim_invocation(".exe"), None);
         assert_eq!(
             detect_shim_invocation("/home/dev/.local/share/billow/shims/codex"),
             Some("codex".to_string())

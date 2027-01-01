@@ -5,6 +5,7 @@
 //! `billow.shim.save` (with local `cli-shims.json` fallback when desktop is offline).
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,9 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::cli::{PathAction, RunArgs, ShimAddArgs, ShimCommand, ShimEditArgs};
+use crate::cli::{
+    PathAction, RunArgs, ShimAddArgs, ShimCommand, ShimEditArgs, strip_windows_exec_ext,
+};
 use crate::control::write_json;
 use crate::ipc::IpcClient;
 use crate::process::{
@@ -42,6 +45,27 @@ const RESERVED_SHIM_NAMES: &[&str] = &[
     "powershell",
     "pwsh",
 ];
+
+/// Canonical lookup/deduplication key for a shim name: trims whitespace, strips a single
+/// trailing Windows executable extension (`.exe`/`.com`/`.cmd`/`.bat`), and lowercases.
+pub fn canonical_shim_key(name: &str) -> String {
+    strip_windows_exec_ext(name.trim()).to_ascii_lowercase()
+}
+
+/// Returns true when two shim names refer to the same canonical command stem
+/// (e.g. `claude` and `claude.exe` on Windows).
+pub fn shim_names_match(a: &str, b: &str) -> bool {
+    let ka = canonical_shim_key(a);
+    !ka.is_empty() && ka == canonical_shim_key(b)
+}
+
+fn find_shim_index(shims: &[CliShimEntry], query: &str) -> Option<usize> {
+    let trimmed = query.trim();
+    shims
+        .iter()
+        .position(|s| s.name.eq_ignore_ascii_case(trimmed))
+        .or_else(|| shims.iter().position(|s| shim_names_match(&s.name, trimmed)))
+}
 
 // ---------------------------------------------------------------------------
 // Shared Persistence Schema (matches `src-tauri/src/local_ipc.rs`)
@@ -155,12 +179,10 @@ impl CliShimEntry {
             return Err(format!("命令托管名称「{name}」仅支持字母、数字及 - _ ."));
         }
         let lower = name.to_ascii_lowercase();
-        let stem = lower
-            .strip_suffix(".exe")
-            .or_else(|| lower.strip_suffix(".cmd"))
-            .or_else(|| lower.strip_suffix(".bat"))
-            .or_else(|| lower.strip_suffix(".com"))
-            .unwrap_or(&lower);
+        let stem = strip_windows_exec_ext(&lower);
+        if stem.is_empty() {
+            return Err(format!("命令托管名称「{name}」缺少有效命令名"));
+        }
         if RESERVED_SHIM_NAMES.iter().any(|r| *r == lower || *r == stem) {
             return Err(format!("「{name}」为系统或 Billow 保留命令，禁止托管"));
         }
@@ -210,7 +232,7 @@ impl CliShimsConfig {
             .into_iter()
             .map(CliShimEntry::normalized)
             .filter(|entry| {
-                let key = entry.name.to_ascii_lowercase();
+                let key = canonical_shim_key(&entry.name);
                 !key.is_empty() && seen.insert(key)
             })
             .take(MAX_CLI_SHIMS)
@@ -225,9 +247,9 @@ impl CliShimsConfig {
         let mut seen = BTreeSet::new();
         for entry in &self.shims {
             entry.validate()?;
-            let key = entry.name.to_ascii_lowercase();
+            let key = canonical_shim_key(&entry.name);
             if !seen.insert(key) {
-                return Err(format!("存在重复的命令托管名称「{}」", entry.name));
+                return Err(format!("存在重复或冲突的命令托管名称「{}」", entry.name));
             }
         }
         Ok(())
@@ -322,14 +344,41 @@ pub fn default_shims_dir() -> Result<PathBuf, String> {
     }
 }
 
-pub fn default_shims_config_path(preferred_edition: Option<&str>) -> Result<PathBuf, String> {
-    if let Some(path) = std::env::var_os("BILLOW_SHIMS_CONFIG").filter(|s| !s.is_empty()) {
-        return Ok(PathBuf::from(path));
-    }
+/// Resolves the Linux config base directory matching Tauri's `app_config_dir()`
+/// (`$XDG_CONFIG_HOME` when non-empty, otherwise `$HOME/.config`).
+pub fn linux_shims_config_base(
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    xdg_config_home
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            home.filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })
+        .ok_or_else(|| "HOME 环境变量未设置".to_string())
+}
+
+/// Resolves `<base>/<edition-id>/cli-shims.json`, preferring an existing file in edition order.
+pub fn resolve_shims_config_path_in_base(base: &Path, preferred_edition: Option<&str>) -> PathBuf {
     let editions = match preferred_edition {
         Some(e) if e.eq_ignore_ascii_case("mihomo") => ["app.billow.client", "app.billow.client.rust"],
         _ => ["app.billow.client.rust", "app.billow.client"],
     };
+    for id in &editions {
+        let candidate = base.join(id).join("cli-shims.json");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    base.join(editions[0]).join("cli-shims.json")
+}
+
+pub fn default_shims_config_path(preferred_edition: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("BILLOW_SHIMS_CONFIG").filter(|s| !s.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
 
     #[cfg(target_os = "windows")]
     let base = std::env::var_os("APPDATA")
@@ -344,23 +393,12 @@ pub fn default_shims_config_path(preferred_edition: Option<&str>) -> Result<Path
         .ok_or_else(|| "HOME 环境变量未设置".to_string())?;
 
     #[cfg(all(unix, not(target_os = "macos")))]
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|s| !s.is_empty())
-                .map(|h| PathBuf::from(h).join(".local").join("share"))
-        })
-        .ok_or_else(|| "HOME 环境变量未设置".to_string())?;
+    let base = linux_shims_config_base(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )?;
 
-    for id in &editions {
-        let candidate = base.join(id).join("cli-shims.json");
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    Ok(base.join(editions[0]).join("cli-shims.json"))
+    Ok(resolve_shims_config_path_in_base(&base, preferred_edition))
 }
 
 pub fn shim_filename(name: &str) -> String {
@@ -369,6 +407,8 @@ pub fn shim_filename(name: &str) -> String {
         let lower = name.to_ascii_lowercase();
         if lower.ends_with(".exe") || lower.ends_with(".com") {
             name.to_string()
+        } else if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            format!("{}.exe", strip_windows_exec_ext(name))
         } else {
             format!("{name}.exe")
         }
@@ -617,14 +657,17 @@ fn cmd_shim_add<C: IpcClient, W: Write>(
     out: &mut W,
 ) -> Result<(), String> {
     let (mut cfg, _) = load_config(ipc, env);
-    if cfg
-        .shims
-        .iter()
-        .any(|s| s.name.eq_ignore_ascii_case(args.name.trim()))
-    {
+    if let Some(existing_idx) = find_shim_index(&cfg.shims, &args.name) {
+        let existing_name = &cfg.shims[existing_idx].name;
+        if existing_name.eq_ignore_ascii_case(args.name.trim()) {
+            return Err(format!(
+                "命令托管「{}」已存在，请使用 `billow shim edit` 修改",
+                args.name
+            ));
+        }
         return Err(format!(
-            "命令托管「{}」已存在，请使用 `billow shim edit` 修改",
-            args.name
+            "命令托管「{}」与已存在的「{}」同属同一可执行文件名，存在冲突；请使用 `billow shim edit {}` 修改",
+            args.name, existing_name, existing_name
         ));
     }
     let entry = CliShimEntry {
@@ -679,10 +722,7 @@ fn cmd_shim_edit<C: IpcClient, W: Write>(
     out: &mut W,
 ) -> Result<(), String> {
     let (mut cfg, _) = load_config(ipc, env);
-    let idx = cfg
-        .shims
-        .iter()
-        .position(|s| s.name.eq_ignore_ascii_case(args.name.trim()))
+    let idx = find_shim_index(&cfg.shims, &args.name)
         .ok_or_else(|| format!("未找到命令托管「{}」", args.name))?;
 
     let mut entry = cfg.shims[idx].clone();
@@ -759,11 +799,9 @@ fn cmd_shim_toggle<C: IpcClient, W: Write>(
     out: &mut W,
 ) -> Result<(), String> {
     let (mut cfg, _) = load_config(ipc, env);
-    let entry = cfg
-        .shims
-        .iter_mut()
-        .find(|s| s.name.eq_ignore_ascii_case(name.trim()))
+    let idx = find_shim_index(&cfg.shims, name)
         .ok_or_else(|| format!("未找到命令托管「{name}」"))?;
+    let entry = &mut cfg.shims[idx];
     entry.enabled = enabled;
     let updated = entry.clone();
     let (saved, synced_ipc) = save_config(ipc, env, &cfg)?;
@@ -798,17 +836,9 @@ fn cmd_shim_remove<C: IpcClient, W: Write>(
     out: &mut W,
 ) -> Result<(), String> {
     let (mut cfg, _) = load_config(ipc, env);
-    let before = cfg.shims.len();
-    let removed_name = cfg
-        .shims
-        .iter()
-        .find(|s| s.name.eq_ignore_ascii_case(name.trim()))
-        .map(|s| s.name.clone())
+    let idx = find_shim_index(&cfg.shims, name)
         .ok_or_else(|| format!("未找到命令托管「{name}」"))?;
-    cfg.shims.retain(|s| !s.name.eq_ignore_ascii_case(name.trim()));
-    if cfg.shims.len() == before {
-        return Err(format!("未找到命令托管「{name}」"));
-    }
+    let removed_name = cfg.shims.remove(idx).name;
     let (saved, synced_ipc) = save_config(ipc, env, &cfg)?;
     let shim_file = env.shims_dir.join(shim_filename(&removed_name));
     if shim_file.exists() {
@@ -1093,7 +1123,7 @@ fn cmd_shim_doctor<C: IpcClient, W: Write>(
         }
 
         // System PATH shadowing (Windows searches HKLM System PATH before HKCU User PATH).
-        let system_shadow = resolve_command_in_dirs(&entry.name, &env.system_path, Some(&env.shims_dir));
+        let system_shadow = resolve_command_in_dirs_for_shim(&entry.name, &env.system_path, Some(&env.shims_dir));
         if let Some(ref shadowed_by) = system_shadow {
             issues.push(json!({
                 "severity": "error",
@@ -1106,7 +1136,7 @@ fn cmd_shim_doctor<C: IpcClient, W: Write>(
 
         // Current process PATH shadowing (any directory before shims_dir containing `<name>`).
         let process_shadow = if let Some(idx) = shims_dir_index {
-            resolve_command_in_dirs(&entry.name, &env.process_path[..idx], Some(&env.shims_dir))
+            resolve_command_in_dirs_for_shim(&entry.name, &env.process_path[..idx], Some(&env.shims_dir))
         } else {
             None
         };
@@ -1207,10 +1237,7 @@ pub fn dispatch_shim_invocation<C: IpcClient, WOut: Write, WErr: Write>(
     err: &mut WErr,
 ) -> Result<i32, String> {
     let (cfg, _) = load_config(ipc, env);
-    let entry = cfg
-        .shims
-        .iter()
-        .find(|s| s.name.eq_ignore_ascii_case(shim_name.trim()));
+    let entry = find_shim_index(&cfg.shims, shim_name).map(|idx| &cfg.shims[idx]);
 
     let Some(entry) = entry else {
         // Fallback passthrough if a shim file exists without a config entry.
@@ -1276,6 +1303,21 @@ fn passthrough_spawn(
     Ok(status.code().unwrap_or(1))
 }
 
+fn resolve_command_in_dirs_for_shim(
+    name: &str,
+    dirs: &[PathBuf],
+    skip_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    resolve_command_in_dirs(name, dirs, skip_dir).or_else(|| {
+        let stem = strip_windows_exec_ext(name.trim());
+        if !stem.is_empty() && !stem.eq_ignore_ascii_case(name.trim()) {
+            resolve_command_in_dirs(stem, dirs, skip_dir)
+        } else {
+            None
+        }
+    })
+}
+
 fn resolve_shim_target(entry: &CliShimEntry, env: &ShimEnv) -> Option<PathBuf> {
     if let Some(ref explicit) = entry.target_binary {
         let p = PathBuf::from(explicit);
@@ -1283,7 +1325,7 @@ fn resolve_shim_target(entry: &CliShimEntry, env: &ShimEnv) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    resolve_command_in_dirs(&entry.name, &env.process_path, Some(&env.shims_dir))
+    resolve_command_in_dirs_for_shim(&entry.name, &env.process_path, Some(&env.shims_dir))
 }
 
 // ---------------------------------------------------------------------------
@@ -1400,7 +1442,6 @@ mod platform_path {
     const KEY_SET_VALUE: Dword = 0x0002;
     const REG_EXPAND_SZ: Dword = 2;
     const ERROR_SUCCESS: Long = 0;
-    const ERROR_FILE_NOT_FOUND: Long = 2;
     const HWND_BROADCAST: *mut c_void = 0xffffusize as *mut c_void;
     const WM_SETTINGCHANGE: Dword = 0x001A;
     const SMTO_ABORTIFHUNG: Dword = 0x0002;
@@ -1413,6 +1454,17 @@ mod platform_path {
             options: Dword,
             sam_desired: Dword,
             result: *mut Hkey,
+        ) -> Long;
+        fn RegCreateKeyExW(
+            hkey: Hkey,
+            sub_key: *const u16,
+            reserved: Dword,
+            class: *mut u16,
+            options: Dword,
+            sam_desired: Dword,
+            security_attributes: *mut c_void,
+            result: *mut Hkey,
+            disposition: *mut Dword,
         ) -> Long;
         fn RegQueryValueExW(
             hkey: Hkey,
@@ -1524,15 +1576,20 @@ mod platform_path {
         let byte_len = (wide_next.len() * 2) as Dword;
         unsafe {
             let mut key: Hkey = ptr::null_mut();
-            let open_rc = RegOpenKeyExW(
+            let mut disposition: Dword = 0;
+            let create_rc = RegCreateKeyExW(
                 HKEY_CURRENT_USER,
                 wide_sub.as_ptr(),
                 0,
+                ptr::null_mut(),
+                0,
                 KEY_READ | KEY_SET_VALUE,
+                ptr::null_mut(),
                 &mut key,
+                &mut disposition,
             );
-            if open_rc != ERROR_SUCCESS && open_rc != ERROR_FILE_NOT_FOUND {
-                return Err(format!("无法打开用户环境变量注册表键: {open_rc}"));
+            if create_rc != ERROR_SUCCESS || key.is_null() {
+                return Err(format!("无法打开或创建用户环境变量注册表键: {create_rc}"));
             }
             let set_rc = RegSetValueExW(
                 key,
@@ -2016,5 +2073,206 @@ mod tests {
             ..Default::default()
         };
         assert!(traversal.validate().is_err());
+
+        let bare_ext = CliShimEntry {
+            name: ".exe".to_string(),
+            ..Default::default()
+        };
+        assert!(bare_ext.validate().is_err());
+    }
+
+    #[test]
+    fn linux_config_path_uses_xdg_config_home_or_home_dot_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xdg_cfg = tmp.path().join("custom-xdg-config");
+        let fake_home = tmp.path().join("fake-home");
+
+        // 1. XDG_CONFIG_HOME takes precedence over HOME/.config (matching Tauri app_config_dir()).
+        let base_xdg = linux_shims_config_base(
+            Some(xdg_cfg.as_os_str()),
+            Some(fake_home.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(base_xdg, xdg_cfg);
+        assert_eq!(
+            resolve_shims_config_path_in_base(&base_xdg, None),
+            xdg_cfg.join("app.billow.client.rust").join("cli-shims.json")
+        );
+
+        // 2. Empty or unset XDG_CONFIG_HOME falls back to $HOME/.config (never ~/.local/share).
+        let base_empty = linux_shims_config_base(
+            Some(OsStr::new("")),
+            Some(fake_home.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(base_empty, fake_home.join(".config"));
+        let base_unset = linux_shims_config_base(None, Some(fake_home.as_os_str())).unwrap();
+        assert_eq!(base_unset, fake_home.join(".config"));
+
+        // 3. Prefers an existing edition config file under the config base.
+        let mihomo_cfg = base_unset.join("app.billow.client").join("cli-shims.json");
+        fs::create_dir_all(mihomo_cfg.parent().unwrap()).unwrap();
+        fs::write(&mihomo_cfg, "{}").unwrap();
+        assert_eq!(resolve_shims_config_path_in_base(&base_unset, None), mihomo_cfg);
+
+        // 4. Missing both XDG_CONFIG_HOME and HOME returns an error.
+        assert!(linux_shims_config_base(None, None).is_err());
+    }
+
+    #[test]
+    fn windows_extension_shim_matches_stripped_invocation_and_blocks_collision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shims_dir = tmp.path().join("shims");
+        let real_dir = tmp.path().join("real");
+        fs::create_dir_all(&shims_dir).unwrap();
+        fs::create_dir_all(&real_dir).unwrap();
+
+        let fake_billow = tmp.path().join("billow-bin");
+        fs::write(&fake_billow, b"billow-cli-v1").unwrap();
+
+        let marker = tmp.path().join("ran.txt");
+        #[cfg(target_os = "windows")]
+        let script = format!("@echo off\r\necho ran > \"{}\"\r\n", marker.display());
+        #[cfg(not(target_os = "windows"))]
+        let script = format!("#!/bin/sh\necho ran > \"{}\"\n", marker.display());
+        make_fake_exec(&real_dir, "claude", script.as_bytes());
+
+        let env = ShimEnv {
+            shims_dir: shims_dir.clone(),
+            config_path: tmp.path().join("cli-shims.json"),
+            billow_exe: fake_billow,
+            process_path: vec![shims_dir.clone(), real_dir],
+            system_path: Vec::new(),
+            mock_user_path_file: None,
+        };
+
+        let ipc = MockShimIpc::online();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        // 1. Add `claude.exe` with `--strict`
+        execute_shim(
+            &ipc,
+            &env,
+            &ShimCommand::Add(ShimAddArgs {
+                name: "claude.exe".to_string(),
+                target: Some("AI-Group".to_string()),
+                strict: true,
+                inherit_children: true,
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan: false,
+                cwd: None,
+                prepend_args: Vec::new(),
+                target_binary: None,
+                notes: String::new(),
+                enabled: true,
+                json: true,
+            }),
+            &mut out,
+        )
+        .unwrap();
+
+        // 2. Adding `claude` must be rejected due to executable stem collision!
+        let dup_err = execute_shim(
+            &ipc,
+            &env,
+            &ShimCommand::Add(ShimAddArgs {
+                name: "claude".to_string(),
+                target: Some("AI-Group".to_string()),
+                strict: false,
+                inherit_children: true,
+                allow_quic: false,
+                bypass_tailscale: false,
+                bypass_lan: false,
+                cwd: None,
+                prepend_args: Vec::new(),
+                target_binary: None,
+                notes: String::new(),
+                enabled: true,
+                json: false,
+            }),
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(dup_err.contains("冲突"), "unexpected error: {dup_err}");
+
+        // Config validation also rejects both `claude` and `claude.exe` coexisting.
+        let bad_cfg = CliShimsConfig {
+            version: 1,
+            path_enabled: false,
+            shims: vec![
+                CliShimEntry {
+                    name: "claude".to_string(),
+                    ..Default::default()
+                },
+                CliShimEntry {
+                    name: "claude.exe".to_string(),
+                    ..Default::default()
+                },
+            ],
+        };
+        assert!(bad_cfg.validate().is_err());
+
+        // 3. Running `shims/claude.exe`: detect_shim_invocation strips `.exe` -> "claude".
+        // dispatch_shim_invocation MUST match `claude.exe` and register strict session (NOT passthrough).
+        let detected =
+            crate::cli::detect_shim_invocation(r"C:\Users\dev\AppData\Local\Billow\shims\claude.exe")
+                .unwrap();
+        assert_eq!(detected, "claude");
+        let code =
+            dispatch_shim_invocation(&ipc, &env, &detected, &[], &mut out, &mut err).unwrap();
+        assert_eq!(code, 0);
+        let sessions = ipc.registered_sessions.borrow();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["strict"], true);
+        assert_eq!(sessions[0]["target"], "AI-Group");
+        assert!(marker.is_file());
+        let _ = fs::remove_file(&marker);
+
+        // 4. Offline desktop IPC + strict `claude.exe`: MUST fail closed and MUST NOT run real binary!
+        let offline_ipc = MockShimIpc {
+            online: false,
+            stored: RefCell::new(CliShimsConfig::default()),
+            registered_sessions: RefCell::new(Vec::new()),
+        };
+        let offline_res =
+            dispatch_shim_invocation(&offline_ipc, &env, &detected, &[], &mut out, &mut err);
+        assert!(
+            offline_res.is_err(),
+            "offline strict shim must fail closed instead of falling back to passthrough"
+        );
+        assert!(
+            !marker.exists(),
+            "real binary must NOT execute when strict shim fails closed offline"
+        );
+
+        // 5. Managing the `claude.exe` entry using stem `claude` (disable & remove) works consistently.
+        out.clear();
+        execute_shim(
+            &ipc,
+            &env,
+            &ShimCommand::Disable {
+                name: "claude".to_string(),
+                json: true,
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert!(!ipc.stored.borrow().shims[0].enabled);
+
+        out.clear();
+        execute_shim(
+            &ipc,
+            &env,
+            &ShimCommand::Remove {
+                name: "claude".to_string(),
+                json: true,
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert!(ipc.stored.borrow().shims.is_empty());
+        assert!(!shims_dir.join(shim_filename("claude.exe")).exists());
     }
 }
