@@ -5123,37 +5123,46 @@ async fn upgrade_geo(
         // Also prevent overlapping requests across view remounts.
         let _guard = GEO_UPDATE.try_lock().map_err(|_| "GEO 更新正在进行")?;
         let home = kernel_home(&app).ok_or("GEO 数据目录不可用")?;
-        let (urls, local_proxy, _, _) = with_profile(&app, |session| {
+        let (urls, local_proxy) = with_profile(&app, |session| {
             session.book.geo_download_context(&mut session.runtime)
         });
+        std::fs::create_dir_all(&home).map_err(|_| "无法创建 GEO 目录")?;
+        let staged = tempfile::tempdir_in(&home).map_err(|_| "无法暂存 GEO 数据")?;
+        let packet = cfg!(target_os = "ios") || ios_vpn::mac_packet_tunnel();
+        let effective_files = geo_files(app.clone());
         let mut batch = resources::download_geo_files(
-            &home,
+            if packet { &home } else { staged.path() },
             &urls,
             &keys,
             jsdelivr_once,
             local_proxy.as_deref(),
             |mut update| {
-                if cfg!(target_os = "ios") || ios_vpn::mac_packet_tunnel() {
-                    update.show_packet_file(&geo_files(app.clone()), resources::GeoSync::Pending);
-                }
+                update.show_packet_file(&effective_files, resources::GeoSync::Pending);
                 let _ = progress.send(update);
             },
         )?;
         #[cfg(any(target_os = "ios", target_os = "macos"))]
-        if cfg!(target_os = "ios") || ios_vpn::mac_packet_tunnel() {
+        if packet {
             batch.finish_packet(|updates| activate_packet_geo(&app, updates), || geo_files(app.clone()));
+            diagnostics::geo_match::invalidate();
             return Ok(batch);
         }
         if batch.results.iter().all(|item| item.error.is_some()) {
+            batch.files = effective_files;
+            for update in &mut batch.results {
+                update.show_packet_file(&batch.files, resources::GeoSync::Pending);
+            }
             return Ok(batch);
         }
-        let (_, _, controller, effective_yaml) = with_profile(&app, |session| {
-            session.book.geo_download_context(&mut session.runtime)
-        });
-        if let (Some(endpoint), Some(yaml)) = (controller, effective_yaml) {
-            let rewritten = profile::preserve_controller_endpoint(&yaml, &endpoint);
-            batch.activation_failed = nodes::put_config(&endpoint, &rewritten).is_err();
-        }
+        let change = with_profile(&app, |session| {
+            let ProfileSession { book, runtime, proxy, tun, vpn } = session;
+            book.install_geo(runtime, &home, staged.path(), &mut batch)?;
+            book.apply_release(proxy, tun, vpn);
+            book.rearm_kill_switch_if_due(tun);
+            book.reconcile_system_proxy(proxy);
+            Ok::<_, String>(take_kill_switch_change(book))
+        })?;
+        emit_kill_switch_change(&app, change);
         Ok(batch)
     })
     .await

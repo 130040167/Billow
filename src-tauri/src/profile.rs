@@ -4,7 +4,7 @@ use std::fs;
 use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -13289,16 +13289,10 @@ impl ProfileBook {
     pub fn geo_download_context(
         &mut self,
         kernel: &mut dyn KernelLaunch,
-    ) -> (
-        Vec<(String, Vec<String>)>,
-        Option<String>,
-        Option<ControllerEndpoint>,
-        Option<String>,
-    ) {
+    ) -> (Vec<(String, Vec<String>)>, Option<String>) {
         let effective = self.effective_config().ok();
         let urls = self.settings.resolve_geo_download_urls(effective.as_deref());
         let running = kernel.running();
-        let controller = if running { kernel.controller() } else { None };
         let local_proxy = if running && self.connected {
             self.mixed_port
                 .and_then(|port| u16::try_from(port).ok())
@@ -13307,7 +13301,48 @@ impl ProfileBook {
         } else {
             None
         };
-        (urls, local_proxy, controller, effective)
+        (urls, local_proxy)
+    }
+
+    pub fn install_geo(
+        &mut self,
+        runtime: &mut ProcessRuntime,
+        home: &Path,
+        staged: &Path,
+        batch: &mut crate::resources::GeoBatch,
+    ) -> Result<(), String> {
+        if !runtime.running() {
+            batch.install(home, staged, None, |_| unreachable!());
+            return Ok(());
+        }
+        let endpoint = runtime.controller().ok_or("内核控制器不可用")?;
+        let yaml = preserve_controller_endpoint(&self.effective_config()?, &endpoint);
+        let verify = self.platform == ClientPlatform::Desktop;
+        batch.install(home, staged, Some(&endpoint), |urls| {
+            // Force a real reload even though the user's YAML hasn't changed.
+            // Do not remember the short-lived URLs as the last good config.
+            let temporary;
+            let config = if let Some(urls) = urls {
+                let mut doc: Value = serde_yaml::from_str(&yaml).map_err(|_| content_error())?;
+                doc["geox-url"] = urls;
+                doc["geo-auto-update"] = false.into();
+                doc.as_mapping_mut().unwrap().remove("geo-update-interval");
+                temporary = serde_yaml::to_string(&doc).map_err(|_| content_error())?;
+                &temporary
+            } else {
+                &yaml
+            };
+            runtime.put_live_config(&endpoint, config, verify).map_err(nodes::ConfigRequestError::into_message)
+        });
+        if batch.activation_failed {
+            // Last attempt to restore the profile's real sources and listener.
+            if runtime.reload_in_place(&endpoint, &yaml, verify).is_err() {
+                self.fail_activation_standalone("GEO 更新后恢复运行配置失败".into(), runtime);
+            }
+        }
+        runtime.invalidate_node_catalog();
+        self.apply_live_selections(runtime);
+        Ok(())
     }
 
     /// A system-initiated iOS connection starts from the App Group even when a
@@ -18129,6 +18164,21 @@ mod tests {
         let started = runtime.process_started();
         assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
         runtime.start_or_reload(&mmdb_yaml).unwrap();
+        // Exercise concurrent MMDB/ASN/GeoSite requests with the full-size
+        // packaged files. GeoIP.dat is not loaded in MMDB mode.
+        let staged = tempfile::tempdir_in(&runtime.home_dir).unwrap();
+        let files = crate::resources::geo_files(Some(&runtime.home_dir));
+        let results = files.iter().map(|file| {
+            fs::copy(runtime.home_dir.join(&file.file), staged.path().join(&file.file)).unwrap();
+            crate::resources::GeoUpdate { file: file.clone(), mirror: None, error: None, sync: None }
+        }).collect();
+        let mut batch = crate::resources::GeoBatch { files, results, activation_failed: false };
+        let mut book = ProfileBook::open(dir.0.join("book"));
+        book.runtime_base = Some(mmdb_yaml.clone());
+        let home = runtime.home_dir.clone();
+        book.install_geo(&mut runtime, &home, staged.path(), &mut batch).unwrap();
+        assert!(batch.results.iter().all(|r| r.sync == Some(crate::resources::GeoSync::Synced)));
+        assert_eq!(runtime.process_started(), started);
         let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let conflict = mmdb_yaml.replace(
             &format!("mixed-port: {port}"),
@@ -18400,6 +18450,104 @@ mod tests {
         runtime.shutdown();
         let markers = server.join().unwrap();
         assert_eq!(markers, ["mihomo-1", "rust-1", "mihomo-2", "mihomo-3"]);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    #[ignore = "requires BILLOW_TEST_KERNEL and BILLOW_TEST_RESOURCES, loopback only"]
+    fn packaged_engines_apply_geosite_without_dropping_streams() {
+        use crate::diagnostics::geo_match::test_fixtures::build_geosite_dat;
+        use crate::resources::{GeoBatch, GeoSync, GeoUpdate, geo_files};
+        use std::net::{TcpListener, TcpStream};
+        fn open(port: u16, dest: u16) -> TcpStream {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            write!(stream, "CONNECT localhost:{dest} HTTP/1.1\r\nHost: localhost:{dest}\r\n\r\n").unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" { line.clear(); }
+            stream
+        }
+        for engine in [Engine::Mihomo, Engine::Rust] {
+            let dir = temp_dir("geo-live");
+            let home = dir.0.join("home");
+            fs::create_dir_all(&home).unwrap();
+            let original = build_geosite_dat(&[("CN", &[(2, "other.test", &[])]), ("KEEP", &[(2, "keep.test", &[])])]);
+            let changed = build_geosite_dat(&[("CN", &[(2, "localhost", &[])]), ("KEEP", &[(2, "keep.test", &[])])]);
+            let missing = build_geosite_dat(&[("CN", &[(2, "other.test", &[])])]);
+            fs::write(home.join("GeoSite.dat"), &original).unwrap();
+            let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+            let target = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            target.set_nonblocking(true).unwrap();
+            let dest = target.local_addr().unwrap().port();
+            let yaml = format!("mixed-port: {port}\nmode: rule\nhosts: {{localhost: 127.0.0.1}}\ngeox-url:\n  geosite: http://127.0.0.1:9/unavailable\nrules:\n  - GEOSITE,cn,REJECT\n  - GEOSITE,keep,DIRECT\n  - MATCH,DIRECT\n");
+            let mut runtime = ProcessRuntime::new(dir.0.join("profiles"));
+            runtime.home_dir = home.clone();
+            runtime.set_kernel_path(Some(PathBuf::from(std::env::var_os("BILLOW_TEST_KERNEL").unwrap())));
+            let resources = PathBuf::from(std::env::var_os("BILLOW_TEST_RESOURCES").unwrap());
+            runtime.set_rust_kernel_path(Some(resources.join(format!("billow-kernel{}", std::env::consts::EXE_SUFFIX))));
+            let mut book = ProfileBook::open(dir.0.join("book"));
+            book.set_platform(ClientPlatform::Desktop);
+            book.engine = engine;
+            book.add_local("geo.yaml", &yaml);
+            let start = book.enable("p1", &RejectSource, &mut runtime);
+            assert!(start.kernel_running, "{engine:?}: {:?}", start.failure);
+            assert_eq!(start.running_engine.as_deref(), Some(engine.as_str()));
+            let started = runtime.process_started().unwrap();
+            let mut stream = open(port, dest);
+            stream.write_all(b"A").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut peer = loop {
+                if let Ok((s, _)) = target.accept() { break s; }
+                assert!(Instant::now() < deadline, "{engine:?}: initial traffic should pass");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            peer.set_nonblocking(false).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut byte = [0];
+            peer.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, *b"A");
+            for (data, reject) in [(&changed, false), (&missing, true), (&original, false)] {
+                let staged = tempfile::tempdir_in(&home).unwrap();
+                fs::write(staged.path().join("GeoSite.dat"), data).unwrap();
+                let files = geo_files(Some(staged.path()));
+                let mut batch = GeoBatch { results: vec![GeoUpdate {
+                    file: files[1].clone(), mirror: None, error: None, sync: None,
+                }], files, activation_failed: false };
+                book.install_geo(&mut runtime, &home, staged.path(), &mut batch).unwrap();
+                assert!(!batch.activation_failed, "{engine:?}: recovery failed");
+                if reject {
+                    assert_eq!(batch.results[0].error.as_deref(), Some("rollback"), "{engine:?}");
+                } else {
+                    assert_eq!(batch.results[0].sync, Some(GeoSync::Synced), "{engine:?}");
+                }
+                assert_eq!(runtime.process_started(), Some(started));
+                assert_eq!(fs::read(home.join("GeoSite.dat")).unwrap(), if reject { &changed } else { data }.as_slice());
+                stream.write_all(b"B").unwrap();
+                peer.read_exact(&mut byte).unwrap();
+                assert_eq!(byte, *b"B");
+                let mut fresh = open(port, dest);
+                let sent = fresh.write_all(b"C");
+                if data == &original {
+                    sent.unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while target.accept().is_err() {
+                        assert!(Instant::now() < deadline, "{engine:?}: DIRECT did not recover");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                } else {
+                    if sent.is_ok() {
+                        match fresh.read(&mut byte) {
+                            Ok(0) => {}
+                            Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) => {}
+                            other => panic!("{engine:?}: GEO did not reject the new stream: {other:?}"),
+                        }
+                    }
+                    assert!(target.accept().is_err());
+                }
+            }
+            runtime.shutdown();
+        }
     }
 
     /// Use a private local fixture to compare the downloaded YAML with the exact
