@@ -464,3 +464,126 @@ fn billow_server_mcp_default_off_and_headless_security_boundaries() {
     );
     assert_eq!(st, 200);
 }
+
+#[test]
+fn billow_server_backup_omits_default_mcp_and_restores_non_default_mcp_preferences() {
+    let dir = std::env::temp_dir().join(format!(
+        "billow-server-mcp-backup-e2e-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (_guard, web_addr, _mcp_addr) = spawn_server_with_mcp(&[
+        "--data-dir",
+        dir.to_str().unwrap(),
+        "--secret",
+        "panel-secret-backup",
+    ]);
+    let auth = [
+        ("Authorization", "Bearer panel-secret-backup"),
+        ("Content-Type", "application/json"),
+    ];
+
+    // 1. Default MCP config MUST omit `mcp_preferences` from backup export (parity with desktop).
+    let (st, _, body) = http_request(web_addr, "POST", "/api/rpc/export_backup", &auth, "{}");
+    assert_eq!(st, 200);
+    let default_path: String = serde_json::from_str(&body).unwrap();
+    let default_text = std::fs::read_to_string(&default_path).unwrap();
+    let default_doc: Value = serde_json::from_str(&default_text).unwrap();
+    assert!(
+        default_doc.get("mcp_preferences").is_none() || default_doc["mcp_preferences"].is_null(),
+        "default MCP config must omit mcp_preferences: {default_doc}"
+    );
+
+    // Capture current token via reset so we can verify restore preserves it.
+    let (st, _, body) = http_request(web_addr, "POST", "/api/rpc/mcp_reset_token", &auth, "{}");
+    assert_eq!(st, 200);
+    let token_before = serde_json::from_str::<Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Customize MCP preferences and export backup.
+    let (st, _, _) = http_request(
+        web_addr,
+        "POST",
+        "/api/rpc/set_mcp_config",
+        &auth,
+        &json!({
+            "config": {
+                "permissionTier": "controlled_write",
+                "confirmTimeoutSecs": 45
+            }
+        })
+        .to_string(),
+    );
+    assert_eq!(st, 200);
+
+    let (st, _, body) = http_request(web_addr, "POST", "/api/rpc/export_backup", &auth, "{}");
+    assert_eq!(st, 200);
+    let custom_path: String = serde_json::from_str(&body).unwrap();
+    let custom_text = std::fs::read_to_string(&custom_path).unwrap();
+    assert!(
+        !custom_text.contains(&token_before),
+        "exported backup must never contain plaintext MCP Bearer token"
+    );
+    let custom_doc: Value = serde_json::from_str(&custom_text).unwrap();
+    assert_eq!(
+        custom_doc["mcp_preferences"]["permissionTier"],
+        "controlled_write"
+    );
+    assert_eq!(custom_doc["mcp_preferences"]["confirmTimeoutSecs"], 45);
+
+    // 3. Reset MCP preferences back to defaults, then restore the custom backup.
+    let (st, _, _) = http_request(
+        web_addr,
+        "POST",
+        "/api/rpc/set_mcp_config",
+        &auth,
+        &json!({
+            "config": {
+                "permissionTier": "readonly",
+                "confirmTimeoutSecs": 60
+            }
+        })
+        .to_string(),
+    );
+    assert_eq!(st, 200);
+
+    let (st, _, body) = http_request(
+        web_addr,
+        "POST",
+        "/api/rpc/restore_backup_text",
+        &auth,
+        &json!({ "text": custom_text }).to_string(),
+    );
+    assert_eq!(st, 200, "restore_backup_text failed: {body}");
+
+    let (st, _, body) = http_request(web_addr, "POST", "/api/rpc/mcp_status", &auth, "{}");
+    assert_eq!(st, 200);
+    let restored: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(restored["permissionTier"], "controlled_write");
+    assert_eq!(restored["confirmTimeoutSecs"], 45);
+
+    // 4. Restoring the default backup (mcp_preferences = None) resets MCP preferences back to defaults.
+    let (st, _, body) = http_request(
+        web_addr,
+        "POST",
+        "/api/rpc/restore_backup_text",
+        &auth,
+        &json!({ "text": default_text }).to_string(),
+    );
+    assert_eq!(st, 200, "restore default backup failed: {body}");
+
+    let (st, _, body) = http_request(web_addr, "POST", "/api/rpc/mcp_status", &auth, "{}");
+    assert_eq!(st, 200);
+    let reset_status: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reset_status["permissionTier"], "readonly");
+    assert_eq!(reset_status["confirmTimeoutSecs"], 60);
+    // Token persisted on disk must remain the local token (never wiped by backup restore).
+    let persisted_cfg = std::fs::read_to_string(dir.join("mcp-config.json")).unwrap();
+    assert!(persisted_cfg.contains(&token_before));
+}

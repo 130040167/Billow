@@ -325,6 +325,19 @@ impl ServerMcpHost {
         Ok(self.status_view())
     }
 
+    pub fn to_backup_value(&self) -> Option<Value> {
+        self.server.config().to_backup_value()
+    }
+
+    pub fn replace_config_from_backup(
+        &self,
+        backup_value: Option<&Value>,
+    ) -> Result<McpStatusView, String> {
+        let _ = self.server.replace_config_from_backup(backup_value)?;
+        self.sync_http_listener();
+        Ok(self.status_view())
+    }
+
     pub fn reset_token(&self) -> Result<McpTokenResetView, String> {
         let cfg = self.server.reset_token()?;
         let status = self.status_view();

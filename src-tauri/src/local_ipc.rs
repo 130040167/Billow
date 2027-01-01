@@ -421,7 +421,7 @@ pub fn start_server(
         IpcEndpoint::WindowsPipe { name } => {
             let sid = windows_impl::current_user_sid()?;
             let sddl = build_current_user_only_sddl(&sid)?;
-            let first_pipe = windows_impl::create_pipe_instance(name, &sddl)?;
+            let first_pipe = windows_impl::create_pipe_instance(name, &sddl, true)?;
             let pipe_name = name.clone();
             let stop_flag = Arc::clone(&stop);
             let join = std::thread::Builder::new()
@@ -430,6 +430,7 @@ pub fn start_server(
                     windows_impl::serve_loop(
                         pipe_name,
                         sddl,
+                        sid,
                         first_pipe,
                         stop_flag,
                         active_clients,
@@ -644,10 +645,12 @@ mod windows_impl {
     type Dword = u32;
 
     const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+    const PROCESS_QUERY_LIMITED_INFORMATION: Dword = 0x1000;
     const TOKEN_QUERY: Dword = 0x0008;
     const TOKEN_USER_CLASS: Dword = 1;
     const SDDL_REVISION_1: Dword = 1;
     const PIPE_ACCESS_DUPLEX: Dword = 0x0000_0003;
+    const FILE_FLAG_FIRST_PIPE_INSTANCE: Dword = 0x0008_0000;
     const PIPE_TYPE_BYTE: Dword = 0x0000_0000;
     const PIPE_READMODE_BYTE: Dword = 0x0000_0000;
     const PIPE_WAIT: Dword = 0x0000_0000;
@@ -677,6 +680,13 @@ mod windows_impl {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcess() -> Handle;
+        fn GetCurrentThread() -> Handle;
+        fn OpenProcess(
+            desired_access: Dword,
+            inherit_handle: Bool,
+            process_id: Dword,
+        ) -> Handle;
+        fn GetNamedPipeClientProcessId(pipe: Handle, client_process_id: *mut Dword) -> Bool;
         fn CloseHandle(h: Handle) -> Bool;
         fn GetLastError() -> Dword;
         fn LocalFree(hmem: *mut c_void) -> *mut c_void;
@@ -702,6 +712,14 @@ mod windows_impl {
             desired_access: Dword,
             token_handle: *mut Handle,
         ) -> Bool;
+        fn OpenThreadToken(
+            thread_handle: Handle,
+            desired_access: Dword,
+            open_as_self: Bool,
+            token_handle: *mut Handle,
+        ) -> Bool;
+        fn ImpersonateNamedPipeClient(h_named_pipe: Handle) -> Bool;
+        fn RevertToSelf() -> Bool;
         fn GetTokenInformation(
             token_handle: Handle,
             token_information_class: Dword,
@@ -741,12 +759,8 @@ mod windows_impl {
             .collect()
     }
 
-    pub(super) fn current_user_sid() -> Result<String, String> {
+    unsafe fn token_user_sid(token: Handle) -> Result<String, String> {
         unsafe {
-            let mut token: Handle = ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-                return Err(format!("OpenProcessToken failed: {}", GetLastError()));
-            }
             let mut needed: Dword = 0;
             let _ = GetTokenInformation(
                 token,
@@ -757,7 +771,6 @@ mod windows_impl {
             );
             let err = GetLastError();
             if err != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
-                let _ = CloseHandle(token);
                 return Err(format!("GetTokenInformation(size) failed: {err}"));
             }
             let mut buffer = vec![0u8; needed as usize];
@@ -768,7 +781,6 @@ mod windows_impl {
                 needed,
                 &mut needed,
             );
-            let _ = CloseHandle(token);
             if ok == 0 {
                 return Err(format!("GetTokenInformation failed: {}", GetLastError()));
             }
@@ -788,9 +800,111 @@ mod windows_impl {
         }
     }
 
-    pub(super) fn create_pipe_instance(name: &str, sddl: &str) -> Result<PipeHandle, String> {
+    pub(super) fn current_user_sid() -> Result<String, String> {
+        unsafe {
+            let mut token: Handle = ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return Err(format!("OpenProcessToken failed: {}", GetLastError()));
+            }
+            let res = token_user_sid(token);
+            let _ = CloseHandle(token);
+            res
+        }
+    }
+
+    /// Verifies the connected client's user SID via its process token (works before
+    /// reading any bytes). Returns `Some(true)` on match, `Some(false)` on definite
+    /// SID mismatch, or `None` if opening the client process was denied (e.g. elevated
+    /// client talking to a medium-integrity server), in which case we fall back to
+    /// `ImpersonateNamedPipeClient` after the first byte is read.
+    fn verify_client_pid_sid(pipe: Handle, expected_sid: &str) -> Option<bool> {
+        unsafe {
+            let mut pid: Dword = 0;
+            if GetNamedPipeClientProcessId(pipe, &mut pid) == 0 || pid == 0 {
+                return None;
+            }
+            let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if proc_handle.is_null() {
+                return None;
+            }
+            let mut token: Handle = ptr::null_mut();
+            let opened = OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token);
+            let _ = CloseHandle(proc_handle);
+            if opened == 0 {
+                return None;
+            }
+            let res = token_user_sid(token);
+            let _ = CloseHandle(token);
+            res.ok().map(|sid| sid.eq_ignore_ascii_case(expected_sid))
+        }
+    }
+
+    /// Fallback SID verification using `ImpersonateNamedPipeClient` (requires at least
+    /// one byte to have been read from the pipe on Windows).
+    fn verify_client_impersonated_sid(pipe: Handle, expected_sid: &str) -> bool {
+        unsafe {
+            if ImpersonateNamedPipeClient(pipe) == 0 {
+                return false;
+            }
+            let matched = (|| {
+                let mut token: Handle = ptr::null_mut();
+                if OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) == 0 {
+                    return false;
+                }
+                let res = token_user_sid(token);
+                let _ = CloseHandle(token);
+                res.is_ok_and(|sid| sid.eq_ignore_ascii_case(expected_sid))
+            })();
+            let _ = RevertToSelf();
+            matched
+        }
+    }
+
+    struct VerifiedPipeStream {
+        file: fs::File,
+        raw_handle: Handle,
+        expected_sid: String,
+        verified: bool,
+    }
+
+    impl Read for VerifiedPipeStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.file.read(buf)?;
+            if n > 0 && !self.verified {
+                if !verify_client_impersonated_sid(self.raw_handle, &self.expected_sid) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "IPC client user SID mismatch",
+                    ));
+                }
+                self.verified = true;
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for VerifiedPipeStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.file.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    pub(super) fn create_pipe_instance(
+        name: &str,
+        sddl: &str,
+        first_instance: bool,
+    ) -> Result<PipeHandle, String> {
         let wide_name = to_wide_null(name);
         let wide_sddl = to_wide_null(sddl);
+        let open_mode = if first_instance {
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+        } else {
+            PIPE_ACCESS_DUPLEX
+        };
         unsafe {
             let mut sd: *mut c_void = ptr::null_mut();
             let mut sd_size: Dword = 0;
@@ -814,7 +928,7 @@ mod windows_impl {
             };
             let handle = CreateNamedPipeW(
                 wide_name.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
+                open_mode,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 64 * 1024,
@@ -834,6 +948,7 @@ mod windows_impl {
     pub(super) fn serve_loop(
         pipe_name: String,
         sddl: String,
+        expected_sid: String,
         mut pending: PipeHandle,
         stop: Arc<AtomicBool>,
         active_clients: Arc<AtomicUsize>,
@@ -850,7 +965,7 @@ mod windows_impl {
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            let next_pipe = match create_pipe_instance(&pipe_name, &sddl) {
+            let next_pipe = match create_pipe_instance(&pipe_name, &sddl, false) {
                 Ok(h) => h,
                 Err(_) => {
                     std::thread::sleep(Duration::from_millis(50));
@@ -861,6 +976,14 @@ mod windows_impl {
             if !connected {
                 continue;
             }
+            let pre_verified = match verify_client_pid_sid(current.0, &expected_sid) {
+                Some(true) => true,
+                Some(false) => {
+                    drop(current);
+                    continue;
+                }
+                None => false,
+            };
             if active_clients.load(Ordering::Acquire) >= MAX_CONCURRENT_CLIENTS {
                 drop(current);
                 continue;
@@ -868,6 +991,7 @@ mod windows_impl {
             let stop_c = Arc::clone(&stop);
             let handler_c = Arc::clone(&handler);
             let active_c = Arc::clone(&active_clients);
+            let expected_sid_c = expected_sid.clone();
             active_c.fetch_add(1, Ordering::AcqRel);
             let _ = std::thread::Builder::new()
                 .name("billow-ipc-client".to_string())
@@ -876,7 +1000,13 @@ mod windows_impl {
                     std::mem::forget(current);
                     // SAFETY: `raw` is a connected named pipe handle exclusively owned here.
                     let file = unsafe { fs::File::from_raw_handle(raw as RawHandle) };
-                    serve_stream(file, &stop_c, &handler_c);
+                    let stream = VerifiedPipeStream {
+                        file,
+                        raw_handle: raw,
+                        expected_sid: expected_sid_c,
+                        verified: pre_verified,
+                    };
+                    serve_stream(stream, &stop_c, &handler_c);
                     active_c.fetch_sub(1, Ordering::AcqRel);
                 });
         }
@@ -1156,5 +1286,39 @@ mod tests {
         assert_eq!(res["echo"], "billow.ping");
         assert_eq!(res["ok"], true);
         server.stop();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_first_pipe_instance_rejects_duplicate_squatter() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let endpoint = IpcEndpoint::WindowsPipe {
+            name: format!(r"\\.\pipe\billow-test-first-{}-{}", std::process::id(), nonce),
+        };
+        let handler: IpcRequestHandler = Arc::new(|line: &str| {
+            let v: Value = serde_json::from_str(line).ok()?;
+            let id = v.get("id").cloned().unwrap_or(Value::Null);
+            Some(json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": true } }).to_string())
+        });
+
+        let mut first = start_server(endpoint.clone(), Arc::clone(&handler)).unwrap();
+        // A second bind on the same pipe name must fail because FILE_FLAG_FIRST_PIPE_INSTANCE is set.
+        let dup = start_server(endpoint.clone(), Arc::clone(&handler));
+        assert!(
+            dup.is_err(),
+            "second server must be rejected when pipe already exists (CWE-421 protection)"
+        );
+
+        // Existing server still accepts authenticated current-user clients.
+        let res = call_rpc(&endpoint, "billow.ping", json!({}), Duration::from_secs(3)).unwrap();
+        assert_eq!(res["ok"], true);
+
+        first.stop();
+        // Once released, a fresh server can cleanly bind again.
+        let mut rebound = start_server(endpoint, handler).unwrap();
+        rebound.stop();
     }
 }

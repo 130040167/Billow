@@ -2015,6 +2015,8 @@ async fn set_kernel_engine(app: AppHandle, engine: String) -> Result<ProfileSnap
         let result = switch_engine_now(&app, target);
         // A failed switch can roll back or release takeover; publish the final state either way.
         let snapshot = result.as_ref().cloned().unwrap_or_else(|_| profile_snapshot(&app, true));
+        let _ = sync_windows_persistent_kill_switch_best_effort(&app);
+        let _ = sync_windows_inbound_firewall_best_effort(&app);
         publish_android(&app);
         refresh_tray(&app, &snapshot);
         let _ = app.emit("profile-changed", &snapshot);
@@ -2188,6 +2190,8 @@ fn activate_profile(app: &AppHandle, id: &str, update: bool) -> ProfileSnapshot 
         (book.snapshot(), take_kill_switch_change(book))
     };
     emit_kill_switch_change(app, change);
+    let _ = sync_windows_persistent_kill_switch_best_effort(app);
+    let _ = sync_windows_inbound_firewall_best_effort(app);
     // Switching profiles can release or re-establish the VPN (R41).
     sync_ios_shortcuts_index(&snapshot);
     publish_android(app);
@@ -2617,6 +2621,8 @@ async fn rollback_snapshot(app: AppHandle, id: String) -> Result<ProfileSnapshot
             book.reconcile_system_proxy(proxy);
             Ok(snapshot)
         })?;
+        let _ = sync_windows_persistent_kill_switch_best_effort(&app);
+        let _ = sync_windows_inbound_firewall_best_effort(&app);
         refresh_tray(&app, &snapshot);
         sync_ios_shortcuts_index(&snapshot);
         publish_android(&app);
@@ -2754,6 +2760,7 @@ fn use_custom_profile(app: AppHandle) -> Result<ProfileSnapshot, String> {
         app.state::<ProfileStore>()
             .change_node_test_target(book, |book| book.use_custom_profile(runtime))
     })?;
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     refresh_tray(&app, &snapshot);
     sync_ios_shortcuts_index(&snapshot);
     publish_android(&app);
@@ -2795,6 +2802,8 @@ fn connect_session(app: AppHandle) -> Result<ProfileSnapshot, String> {
         } = session;
         book.connect(runtime, proxy, tun, vpn)
     });
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
+    let _ = sync_windows_inbound_firewall_best_effort(&app);
     #[cfg(target_os = "ios")]
     sync_ios_on_demand_from_store(&app);
     sync_ios_shortcuts_index(&snapshot);
@@ -2807,6 +2816,7 @@ fn disconnect_session(app: AppHandle) -> ProfileSnapshot {
     note_wifi_scene_manual_override(&app);
     cancel_active_node_test(&app);
     let snapshot = with_session(&app, |session| disconnect_profile_session(&app, session));
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     sync_ios_shortcuts_index(&snapshot);
     publish_android(&app);
     snapshot
@@ -2884,7 +2894,7 @@ fn set_system_proxy(app: AppHandle, enabled: bool) -> ProfileSnapshot {
 
 #[tauri::command(async)]
 fn set_tun_enabled(app: AppHandle, enabled: bool) -> Result<ProfileSnapshot, String> {
-    Ok(with_session(&app, |session| {
+    let snapshot = with_session(&app, |session| {
         let ProfileSession {
             book,
             runtime,
@@ -2893,7 +2903,9 @@ fn set_tun_enabled(app: AppHandle, enabled: bool) -> Result<ProfileSnapshot, Str
             vpn,
         } = session;
         book.set_tun(enabled, runtime, proxy, tun, vpn)
-    }))
+    });
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
+    Ok(snapshot)
 }
 
 #[tauri::command(async)]
@@ -3805,6 +3817,8 @@ fn save_kernel_settings(app: AppHandle, settings: KernelSettings) -> ProfileSnap
         }
         book.save_settings(settings, runtime, proxy, tun, vpn)
     });
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
+    let _ = sync_windows_inbound_firewall_best_effort(&app);
     publish_android(&app);
     notify_sync_local_change(&app);
     snapshot
@@ -4715,6 +4729,7 @@ fn set_kill_switch(app: AppHandle, enabled: bool, allow_lan: Option<bool>) -> Re
             let _ = ios_vpn::stop_tunnel();
         }
     }
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     publish_android(&app);
     Ok(snapshot)
 }
@@ -4728,6 +4743,7 @@ fn restore_network(app: AppHandle) -> ProfileSnapshot {
         let ProfileSession { book, runtime, proxy, tun, vpn } = session;
         book.restore_network(runtime, proxy, tun, vpn)
     });
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     if cfg!(any(target_os = "ios", target_os = "macos"))
         && matches!(kill_switch_host(Engine::Rust), takeover::KillSwitchHost::Ios | takeover::KillSwitchHost::MacPacketTunnel)
     {
@@ -5173,6 +5189,7 @@ fn restart_kernel(app: AppHandle) -> Result<ProfileSnapshot, String> {
         } = session;
         book.restart_kernel(runtime, proxy, tun, vpn)
     });
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     publish_android(&app);
     result
 }
@@ -5231,7 +5248,12 @@ fn backup_platform() -> String {
 /// Build the live state as a backup document (R12: includes R2–R11 extensions,
 /// strips MCP Bearer token, and excludes traffic history).
 fn current_backup(app: &AppHandle) -> Result<backup::BackupFile, String> {
-    let profiles = with_profile(app, |session| session.book.backup_state());
+    let mut profiles = with_profile(app, |session| session.book.backup_state());
+    // Transient CLI session inbounds (`cli-tmp-*`) must never leak into backups or WebDAV sync.
+    profiles
+        .settings
+        .custom_inbounds
+        .retain(|inbound| !inbound.id.starts_with(CLI_TEMP_INBOUND_PREFIX));
     let shell = {
         let store = app.state::<Store>();
         lock(&store.state).clone()
@@ -5355,7 +5377,22 @@ fn apply_manual_backup(
             full
         }
     };
-    let shell_after = file.shell.apply(&shell_before);
+    let (restored, _) =
+        apply_backup_file_internal(&app, file, "manual-backup", &shell_before, &profiles_before)?;
+    Ok(restored)
+}
+
+/// Shared three-phase atomic restore path for both manual backup import and
+/// remote WebDAV sync pull (R8, R12). Restores profiles, shell, CLI shims,
+/// Exit Guard, MCP preferences, LAN Exposure Guard, and Windows WFP/Firewall.
+fn apply_backup_file_internal(
+    app: &AppHandle,
+    file: backup::BackupFile,
+    backup_label: &str,
+    shell_before: &ShellState,
+    profiles_before: &profile::ProfileBackup,
+) -> Result<(ProfileSnapshot, ShellState), String> {
+    let shell_after = file.shell.apply(shell_before);
     let cli_shims_after = file.cli_shims.clone();
     let exit_guard_after = file.exit_guard.clone();
     let mcp_prefs_after = file.mcp_preferences.clone();
@@ -5369,19 +5406,19 @@ fn apply_manual_backup(
         .try_state::<McpStore>()
         .and_then(|s| s.server.config().to_backup_value());
 
-    let snapshots_store = with_profile(&app, |session| session.book.snapshots_store().clone());
-    let (mihomo, rust) = engine_paths(&app);
-    let client = subscription_client(&app);
-    let path = shell_path(&app)?;
-    cancel_active_node_test(&app);
+    let snapshots_store = with_profile(app, |session| session.book.snapshots_store().clone());
+    let (mihomo, rust) = engine_paths(app);
+    let client = subscription_client(app);
+    let path = shell_path(app)?;
+    cancel_active_node_test(app);
 
     let mut restored_snap: Option<ProfileSnapshot> = None;
     let profiles_after = file.profiles;
     let three_phase = backup::execute_three_phase_restore(
         &snapshots_store,
-        "manual-backup",
-        &profiles_before,
-        &shell_before,
+        backup_label,
+        profiles_before,
+        shell_before,
         diagnostics::now_ms(),
         || {
             // Phase 2: staged write of profiles, shell, and R6/R9/R11 extensions.
@@ -5410,8 +5447,13 @@ fn apply_manual_backup(
             if let Some(eg_store) = app.try_state::<ExitGuardStore>() {
                 let next_eg = exit_guard::ExitGuardConfig::from_backup_value(exit_guard_after.as_ref());
                 exit_guard::save_config(&eg_store.path, &next_eg)?;
+                let backend = build_exit_guard_backend(app);
+                eg_store.set_enabled(next_eg.enabled);
                 let mut eng = lock_mutex(&eg_store.engine);
-                eng.update_config(next_eg, None);
+                eng.update_config(
+                    next_eg,
+                    backend.as_ref().map(|b| b as &dyn exit_guard::ExitGuardBackend),
+                );
             }
             if let Some(mcp_store) = app.try_state::<McpStore>() {
                 let _ = mcp_store.server.replace_config_from_backup(mcp_prefs_after.as_ref())?;
@@ -5427,7 +5469,7 @@ fn apply_manual_backup(
             Ok(())
         },
         |prev_profiles, prev_shell| {
-            let _ = with_profile(&app, |session| {
+            let _ = with_profile(app, |session| {
                 let ProfileSession {
                     book,
                     runtime,
@@ -5441,7 +5483,7 @@ fn apply_manual_backup(
                 res
             });
             if let Some(sb) = prev_shell {
-                let rolled_shell = sb.apply(&shell_before);
+                let rolled_shell = sb.apply(shell_before);
                 let _ = write_shell_state(&path, &rolled_shell);
             }
             if let (Some(shims_store), Some(prev)) = (app.try_state::<CliShimsStore>(), cli_shims_before.as_ref()) {
@@ -5450,7 +5492,12 @@ fn apply_manual_backup(
             }
             if let (Some(eg_store), Some(prev)) = (app.try_state::<ExitGuardStore>(), exit_guard_before.as_ref()) {
                 let _ = exit_guard::save_config(&eg_store.path, prev);
-                lock_mutex(&eg_store.engine).update_config(prev.clone(), None);
+                let backend = build_exit_guard_backend(app);
+                eg_store.set_enabled(prev.enabled);
+                lock_mutex(&eg_store.engine).update_config(
+                    prev.clone(),
+                    backend.as_ref().map(|b| b as &dyn exit_guard::ExitGuardBackend),
+                );
             }
             if let Some(mcp_store) = app.try_state::<McpStore>() {
                 let _ = mcp_store.server.replace_config_from_backup(mcp_prefs_before.as_ref());
@@ -5465,20 +5512,20 @@ fn apply_manual_backup(
             &[("reason", &reason)],
         ));
     }
-    let restored = restored_snap.unwrap_or_else(|| with_profile(&app, |s| s.book.snapshot()));
+    let restored = restored_snap.unwrap_or_else(|| with_profile(app, |s| s.book.snapshot()));
     if let Some(lan_store) = app.try_state::<LanGuardStore>() {
         let transition = lock_mutex(&lan_store.machine).update_settings(shell_after.lan_guard.clone());
         if transition.changed {
-            apply_lan_guard_narrowed(&app, transition.now_narrowed);
+            apply_lan_guard_narrowed(app, transition.now_narrowed);
         }
-        let _ = app.emit("lan-guard-changed", lan_guard_view(&app));
+        let _ = app.emit("lan-guard-changed", lan_guard_view(app));
     }
     if let Some(eg_store) = app.try_state::<ExitGuardStore>() {
         eg_store.wake_worker();
-        let _ = app.emit("exit-guard-changed", exit_guard_view(&app));
+        let _ = app.emit("exit-guard-changed", exit_guard_view(app));
     }
     if let Some(mcp_store) = app.try_state::<McpStore>() {
-        let _ = app.emit("mcp-status-changed", mcp_store.status_view(&app));
+        let _ = app.emit("mcp-status-changed", mcp_store.status_view(app));
     }
     {
         let store = app.state::<Store>();
@@ -5493,9 +5540,9 @@ fn apply_manual_backup(
             SHOW_TRAY_SPEED.store(state.show_tray_speed, Ordering::Relaxed);
         }
     }
-    apply_feature_flags(&app);
+    apply_feature_flags(app);
     #[cfg(desktop)]
-    sync_desktop_controller_metrics(&app);
+    sync_desktop_controller_metrics(app);
     // Restored bindings have to work at once instead of waiting for the next
     // launch, and the recorder mirrors the restored switch immediately. The file
     // carries the switch only, never traffic history rows (R39, R43).
@@ -5512,11 +5559,11 @@ fn apply_manual_backup(
             }
         }
     }
-    hotkeys::prepare(&app);
+    hotkeys::prepare(app);
     i18n::apply_preference(&shell_after.language);
-    apply_native_theme(&app, &shell_after.theme);
-    apply_native_palette(&app, &shell_after.palette, &shell_after.theme);
-    sync_floating_window(&app, floating_window_supported() && shell_after.floating_window);
+    apply_native_theme(app, &shell_after.theme);
+    apply_native_palette(app, &shell_after.palette, &shell_after.theme);
+    sync_floating_window(app, floating_window_supported() && shell_after.floating_window);
     #[cfg(target_os = "android")]
     if shell_after.wifi_scene.enabled != shell_before.wifi_scene.enabled {
         if shell_after.wifi_scene.enabled {
@@ -5526,7 +5573,7 @@ fn apply_manual_backup(
         }
     }
     if let Some(wifi_store) = app.try_state::<WifiSceneStore>() {
-        let scene_state = current_scene_state(&app);
+        let scene_state = current_scene_state(app);
         let (effect, status) = {
             let mut rt = lock_mutex(&wifi_store.runtime);
             let effect = rt
@@ -5534,7 +5581,7 @@ fn apply_manual_backup(
                 .update_settings_state(shell_after.wifi_scene.clone(), &scene_state);
             (effect, rt.machine.status())
         };
-        apply_wifi_scene_effect(&app, effect);
+        apply_wifi_scene_effect(app, effect);
         let _ = app.emit("wifi-scene-changed", status);
     }
     #[cfg(target_os = "ios")]
@@ -5546,10 +5593,12 @@ fn apply_manual_backup(
     {
         let _ = wifi_scene::sync_ios_on_demand(&shell_after.wifi_scene, None);
     }
-    refresh_tray(&app, &restored);
+    let _ = sync_windows_persistent_kill_switch_best_effort(app);
+    let _ = sync_windows_inbound_firewall_best_effort(app);
+    refresh_tray(app, &restored);
     sync_ios_shortcuts_index(&restored);
     let _ = app.emit("shell-changed", ShellInfo::of(&shell_after));
-    Ok(restored)
+    Ok((restored, shell_after))
 }
 
 #[derive(serde::Serialize)]
@@ -6786,6 +6835,10 @@ fn spawn_kernel_guardian(
         });
         if let Some(snapshot) = auto {
             if !shutdown::suppress_background_work() {
+                if let Some(ui) = handle.ui() {
+                    let _ = sync_windows_persistent_kill_switch_best_effort(&ui);
+                    let _ = sync_windows_inbound_firewall_best_effort(&ui);
+                }
                 handle.changed(snapshot);
             }
         }
@@ -6875,6 +6928,7 @@ fn spawn_kernel_guardian(
                 if !shutdown::suppress_background_work() {
                     if let Some(ui) = handle.ui() {
                         emit_kill_switch_change(&ui, change);
+                        let _ = sync_windows_persistent_kill_switch_best_effort(&ui);
                     }
                     handle.changed(snapshot);
                 }
@@ -6999,6 +7053,9 @@ fn spawn_kernel_guardian(
             });
             if let Some(snapshot) = recovered {
                 if !shutdown::suppress_background_work() {
+                    if let Some(ui) = handle.ui() {
+                        let _ = sync_windows_persistent_kill_switch_best_effort(&ui);
+                    }
                     handle.changed(snapshot);
                 }
             }
@@ -8226,6 +8283,7 @@ pub(crate) fn cleanup_for_exit(app: &AppHandle) {
         if let Some(ipc_store) = app.try_state::<LocalIpcStore>() {
             ipc_store.stop();
         }
+        cleanup_cli_temp_inbounds(app);
         release_proxy_on_exit(app);
         flush_traffic_history(app);
     });
@@ -9962,6 +10020,7 @@ fn apply_wifi_scene_effect(app: &AppHandle, effect: wifi_scene::WifiSceneEffect)
                 disconnect_profile_session(app, session)
             });
             wifi_trace!("Disconnect done");
+            let _ = sync_windows_persistent_kill_switch_best_effort(app);
             refresh_tray(app, &snapshot);
             publish_android(app);
             let _ = app.emit("profile-changed", snapshot);
@@ -9982,6 +10041,7 @@ fn apply_wifi_scene_effect(app: &AppHandle, effect: wifi_scene::WifiSceneEffect)
                 }
                 snap
             });
+            let _ = sync_windows_persistent_kill_switch_best_effort(app);
             refresh_tray(app, &snapshot);
             publish_android(app);
             let _ = app.emit("profile-changed", snapshot);
@@ -10029,6 +10089,7 @@ fn apply_wifi_scene_effect(app: &AppHandle, effect: wifi_scene::WifiSceneEffect)
                 }
                 book.snapshot()
             });
+            let _ = sync_windows_persistent_kill_switch_best_effort(app);
             refresh_tray(app, &snapshot);
             sync_ios_shortcuts_index(&snapshot);
             publish_android(app);
@@ -10104,133 +10165,16 @@ fn apply_remote_sync_backup(
         SyncSuppressGuard { store: s }
     });
 
-    // R3/R6: always capture an automatic local protection snapshot before applying remote state.
-    with_profile(app, |session| {
-        let _ = session.book.capture_auto_sync_snapshot();
-    });
-
     let shell_before = {
         let store = app.state::<Store>();
         lock(&store.state).clone()
     };
     let profiles_before = with_profile(app, |session| session.book.backup_state());
     backup::merge_platform(&mut file, &backup_platform(), &profiles_before, &shell_before);
-    let shell_after = file.shell.apply(&shell_before);
 
-    let (mihomo, rust) = engine_paths(app);
-    let client = subscription_client(app);
-    cancel_active_node_test(app);
-    let outcome = {
-        let store = app.state::<ProfileStore>();
-        let mut session = lock_profiles(&store.session);
-        prepare_runtime_paths(&mut session, mihomo, rust);
-        let ProfileSession {
-            book,
-            runtime,
-            proxy,
-            tun,
-            vpn,
-        } = &mut *session;
-        match book.restore_backup(file.profiles, &client, runtime) {
-            Ok(snapshot) => {
-                book.apply_release(proxy, tun, vpn);
-                book.reconcile_system_proxy(proxy);
-                Ok(snapshot)
-            }
-            Err(reason) => Err(reason),
-        }
-    };
-    let restored = match outcome {
-        Ok(snapshot) => snapshot,
-        Err(reason) => {
-            return Err(i18n::tr_args(
-                i18n::Key::BackupRestoreFailed,
-                &[("reason", &reason)],
-            ));
-        }
-    };
-
-    let path = shell_path(app)?;
-    if let Err(error) = write_shell_state(&path, &shell_after) {
-        let _ = with_profile(app, |session| {
-            let ProfileSession {
-                book,
-                runtime,
-                proxy,
-                ..
-            } = session;
-            let undone = book.restore_backup(profiles_before, &client, runtime);
-            book.reconcile_system_proxy(proxy);
-            undone
-        });
-        return Err(i18n::tr_args(
-            i18n::Key::BackupRestoreFailed,
-            &[("reason", &error)],
-        ));
-    }
-    {
-        let store = app.state::<Store>();
-        let mut state = lock(&store.state);
-        *state = shell_after.clone();
-        if let Some(traffic) = app.try_state::<TrafficStore>() {
-            traffic.set_enabled(state.traffic_history);
-        }
-        #[cfg(desktop)]
-        {
-            TRAFFIC_HISTORY_ENABLED.store(state.traffic_history, Ordering::Relaxed);
-            SHOW_TRAY_SPEED.store(state.show_tray_speed, Ordering::Relaxed);
-        }
-    }
-    apply_feature_flags(app);
-    #[cfg(target_os = "android")]
-    if shell_after.wifi_scene.enabled != shell_before.wifi_scene.enabled {
-        if shell_after.wifi_scene.enabled {
-            wifi_scene::start_android_monitor();
-        } else {
-            wifi_scene::stop_android_monitor();
-        }
-    }
-    if let Some(wifi_store) = app.try_state::<WifiSceneStore>() {
-        let scene_state = current_scene_state(app);
-        let (effect, status) = {
-            let mut rt = lock_mutex(&wifi_store.runtime);
-            let effect = rt
-                .machine
-                .update_settings_state(shell_after.wifi_scene.clone(), &scene_state);
-            (effect, rt.machine.status())
-        };
-        apply_wifi_scene_effect(app, effect);
-        let _ = app.emit("wifi-scene-changed", status);
-    }
-    #[cfg(target_os = "ios")]
-    if !shell_after.wifi_scene.enabled
-        || ios_vpn::ios_on_demand_ssids(&shell_after.wifi_scene).is_empty()
-        || ios_vpn::engine_states()
-            .ok()
-            .is_some_and(|rows| rows.iter().any(|row| row.connected))
-    {
-        let _ = wifi_scene::sync_ios_on_demand(&shell_after.wifi_scene, None);
-    }
-    #[cfg(desktop)]
-    sync_desktop_controller_metrics(app);
-    #[cfg(desktop)]
-    {
-        use tauri_plugin_global_shortcut::GlobalShortcutExt;
-        for (action, combo) in &shell_before.hotkeys {
-            if shell_after.hotkeys.get(action) != Some(combo) {
-                let _ = app.global_shortcut().unregister(combo.as_str());
-            }
-        }
-    }
-    hotkeys::prepare(app);
-    i18n::apply_preference(&shell_after.language);
-    apply_native_theme(app, &shell_after.theme);
-    apply_native_palette(app, &shell_after.palette, &shell_after.theme);
-    sync_floating_window(app, floating_window_supported() && shell_after.floating_window);
-    refresh_tray(app, &restored);
-    sync_ios_shortcuts_index(&restored);
+    let (restored, _) =
+        apply_backup_file_internal(app, file, "remote-sync", &shell_before, &profiles_before)?;
     let _ = app.emit("profile-changed", &restored);
-    let _ = app.emit("shell-changed", ShellInfo::of(&shell_after));
 
     let post_backup = current_backup(app)?;
     Ok(backup::canonical_content_hash(&post_backup))
@@ -10736,6 +10680,7 @@ struct CliShimsStore {
 
 struct ExitGuardStore {
     path: std::path::PathBuf,
+    enabled: AtomicBool,
     engine: Mutex<exit_guard::ExitGuardEngine>,
     pending_node_changes: Mutex<Vec<(String, String)>>,
     stop: AtomicBool,
@@ -10743,6 +10688,14 @@ struct ExitGuardStore {
 }
 
 impl ExitGuardStore {
+    fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+    }
+
     fn wake_worker(&self) {
         let mut seq = lock_mutex(&self.wake.0);
         *seq = seq.wrapping_add(1);
@@ -10817,8 +10770,12 @@ impl McpStore {
     }
 }
 
+const CLI_TEMP_INBOUND_PREFIX: &str = "cli-tmp-";
+
 struct LocalIpcStore {
     handle: Mutex<Option<local_ipc::IpcServerHandle>>,
+    /// Active CLI `env_fallback` session_id -> temporary custom inbound id (`cli-tmp-*`).
+    temp_inbounds: Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl LocalIpcStore {
@@ -10915,8 +10872,10 @@ fn prepare_cli_shims(app: &tauri::App) {
 fn prepare_exit_guard(app: &tauri::App) {
     let path = config_file_path(app.handle(), "exit-guard.json");
     let config = exit_guard::load_config(&path);
+    let enabled = config.enabled;
     app.manage(ExitGuardStore {
         path,
+        enabled: AtomicBool::new(enabled),
         engine: Mutex::new(exit_guard::ExitGuardEngine::new(config)),
         pending_node_changes: Mutex::new(Vec::new()),
         stop: AtomicBool::new(false),
@@ -10945,12 +10904,274 @@ fn notify_exit_guard_node_changed(app: &AppHandle, group: &str, node: &str) {
     let Some(store) = app.try_state::<ExitGuardStore>() else {
         return;
     };
-    let enabled = lock_mutex(&store.engine).config().enabled;
-    if !enabled {
+    if !store.is_enabled() {
         return;
     }
     lock_mutex(&store.pending_node_changes).push((group.to_string(), node.to_string()));
     store.wake_worker();
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ExitGuardPrefetchKey {
+    node: Option<String>,
+    services: Vec<exit_guard::AiServiceId>,
+    need_ip_details: bool,
+}
+
+/// Decouples synchronous exit-IP / AI service network probes from the
+/// `ExitGuardStore.engine` mutex by pre-fetching probe & catalog data unlocked
+/// and serving cached results during the brief state-machine commit lock.
+struct PrefetchedExitGuardBackend<'a> {
+    inner: &'a dyn exit_guard::ExitGuardBackend,
+    probes: std::collections::HashMap<
+        ExitGuardPrefetchKey,
+        Result<exit_guard::ExitObservation, String>,
+    >,
+    group_now: std::collections::HashMap<String, Option<String>>,
+    group_members: std::collections::HashMap<String, Vec<String>>,
+}
+
+impl<'a> PrefetchedExitGuardBackend<'a> {
+    fn prefetch_for_rules(
+        inner: &'a dyn exit_guard::ExitGuardBackend,
+        targets: &[(exit_guard::ExitGuardRule, Option<String>)],
+        now_ms: u64,
+        cancel: &AtomicBool,
+    ) -> Self {
+        let mut backend = Self {
+            inner,
+            probes: std::collections::HashMap::new(),
+            group_now: std::collections::HashMap::new(),
+            group_members: std::collections::HashMap::new(),
+        };
+        for (rule, explicit_node) in targets {
+            if cancel.load(Ordering::SeqCst) {
+                break;
+            }
+            let target_node = explicit_node
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    rule.scope
+                        .group_name()
+                        .and_then(|g| backend.cached_group_now(g))
+                });
+            if rule.scope.group_name().is_some() && target_node.is_none() {
+                continue;
+            }
+            let mut services = rule.required_ai_services.clone();
+            services.sort();
+            services.dedup();
+            let need_ip_details = rule.needs_ip_details();
+            let primary_res = backend.prefetch_probe(
+                target_node.as_deref(),
+                &services,
+                need_ip_details,
+                now_ms,
+                cancel,
+            );
+
+            if rule.action != exit_guard::ExitGuardAction::AutoFailover {
+                continue;
+            }
+            let primary_passed = primary_res
+                .as_ref()
+                .is_ok_and(|obs| exit_guard::evaluate_policy(rule, obs, false).passed);
+            if primary_passed {
+                continue;
+            }
+            let Some(group) = rule.scope.group_name() else {
+                continue;
+            };
+            let group_members = backend.cached_group_members(group);
+            let group_member_set: std::collections::BTreeSet<&str> =
+                group_members.iter().map(String::as_str).collect();
+            let has_member_catalog = !group_member_set.is_empty();
+            let fb_group = rule.fallback_group.as_deref();
+            let fb_is_direct = fb_group
+                .is_some_and(|fb| has_member_catalog && group_member_set.contains(fb));
+            let fb_members: Vec<String> = fb_group
+                .map(|fb| backend.cached_group_members(fb))
+                .unwrap_or_default();
+            let fb_member_set: std::collections::BTreeSet<&str> =
+                fb_members.iter().map(String::as_str).collect();
+            let fb_current = fb_group
+                .filter(|fb| target_node.as_deref() == Some(*fb))
+                .and_then(|fb| backend.cached_group_now(fb));
+
+            let mut seen = std::collections::BTreeSet::new();
+            if let Some(cur) = target_node.as_deref() {
+                seen.insert(cur.to_string());
+            }
+            if let Some(cur_fb) = fb_current.as_deref() {
+                seen.insert(cur_fb.to_string());
+            }
+            let mut candidates: Vec<String> = Vec::new();
+            for node in &rule.fallback_nodes {
+                if node.is_empty()
+                    || node.eq_ignore_ascii_case("DIRECT")
+                    || node.eq_ignore_ascii_case("REJECT")
+                {
+                    continue;
+                }
+                let allowed = !has_member_catalog
+                    || group_member_set.contains(node.as_str())
+                    || (fb_is_direct && fb_member_set.contains(node.as_str()));
+                if allowed && seen.insert(node.clone()) {
+                    candidates.push(node.clone());
+                }
+            }
+            if fb_group.is_some() {
+                for member in &fb_members {
+                    if member.is_empty()
+                        || member.eq_ignore_ascii_case("DIRECT")
+                        || member.eq_ignore_ascii_case("REJECT")
+                    {
+                        continue;
+                    }
+                    let allowed = !has_member_catalog
+                        || group_member_set.contains(member.as_str())
+                        || fb_is_direct;
+                    if allowed && seen.insert(member.clone()) {
+                        candidates.push(member.clone());
+                    }
+                }
+            }
+            for candidate in candidates
+                .into_iter()
+                .take(exit_guard::MAX_FAILOVER_CANDIDATES)
+            {
+                if cancel.load(Ordering::SeqCst) {
+                    break;
+                }
+                let res = backend.prefetch_probe(
+                    Some(candidate.as_str()),
+                    &services,
+                    need_ip_details,
+                    now_ms,
+                    cancel,
+                );
+                if res
+                    .as_ref()
+                    .is_ok_and(|obs| exit_guard::evaluate_policy(rule, obs, true).passed)
+                {
+                    break;
+                }
+            }
+        }
+        backend
+    }
+
+    fn cached_group_now(&mut self, group: &str) -> Option<String> {
+        if let Some(existing) = self.group_now.get(group) {
+            return existing.clone();
+        }
+        let val = self.inner.resolve_group_now(group);
+        self.group_now.insert(group.to_string(), val.clone());
+        val
+    }
+
+    fn cached_group_members(&mut self, group: &str) -> Vec<String> {
+        if let Some(existing) = self.group_members.get(group) {
+            return existing.clone();
+        }
+        let val = self.inner.resolve_group_members(group);
+        self.group_members.insert(group.to_string(), val.clone());
+        val
+    }
+
+    fn prefetch_probe(
+        &mut self,
+        node: Option<&str>,
+        services: &[exit_guard::AiServiceId],
+        need_ip_details: bool,
+        now_ms: u64,
+        cancel: &AtomicBool,
+    ) -> Result<exit_guard::ExitObservation, String> {
+        let key = ExitGuardPrefetchKey {
+            node: node
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            services: services.to_vec(),
+            need_ip_details,
+        };
+        if let Some(existing) = self.probes.get(&key) {
+            return existing.clone();
+        }
+        let res = self.inner.probe_target(
+            key.node.as_deref(),
+            &key.services,
+            need_ip_details,
+            now_ms,
+            cancel,
+        );
+        self.probes.insert(key, res.clone());
+        res
+    }
+}
+
+impl exit_guard::ExitGuardBackend for PrefetchedExitGuardBackend<'_> {
+    fn probe_target(
+        &self,
+        node: Option<&str>,
+        ai_services: &[exit_guard::AiServiceId],
+        need_ip_details: bool,
+        now_ms: u64,
+        cancel: &AtomicBool,
+    ) -> Result<exit_guard::ExitObservation, String> {
+        let mut services = ai_services.to_vec();
+        services.sort();
+        services.dedup();
+        let key = ExitGuardPrefetchKey {
+            node: node
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            services,
+            need_ip_details,
+        };
+        if let Some(cached) = self.probes.get(&key) {
+            return cached.clone();
+        }
+        self.inner
+            .probe_target(node, ai_services, need_ip_details, now_ms, cancel)
+    }
+
+    fn select_group_node(&self, group: &str, node: &str) -> Result<(), String> {
+        self.inner.select_group_node(group, node)
+    }
+
+    fn close_stale_group_connections(&self, group: &str, selected: &str) -> Result<usize, String> {
+        self.inner.close_stale_group_connections(group, selected)
+    }
+
+    fn trip_circuit_breaker(
+        &self,
+        req: &nodes::CircuitBreakRequest,
+    ) -> Result<nodes::CircuitBreakStatus, String> {
+        self.inner.trip_circuit_breaker(req)
+    }
+
+    fn clear_circuit_breaker(&self, id: &str) -> Result<nodes::CircuitBreakStatus, String> {
+        self.inner.clear_circuit_breaker(id)
+    }
+
+    fn resolve_group_now(&self, group: &str) -> Option<String> {
+        if let Some(val) = self.group_now.get(group) {
+            return val.clone();
+        }
+        self.inner.resolve_group_now(group)
+    }
+
+    fn resolve_group_members(&self, group: &str) -> Vec<String> {
+        if let Some(val) = self.group_members.get(group) {
+            return val.clone();
+        }
+        self.inner.resolve_group_members(group)
+    }
 }
 
 #[cfg(desktop)]
@@ -11022,14 +11243,9 @@ fn spawn_exit_guard_worker(app: AppHandle) {
                     break;
                 }
                 let observed = *lock_mutex(&store.wake.0);
-                let (enabled, desktop_notifs, has_pending_change) = {
-                    let eng = lock_mutex(&store.engine);
-                    let pending = !lock_mutex(&store.pending_node_changes).is_empty();
-                    (eng.config().enabled, eng.config().desktop_notifications, pending)
-                };
-
-                // Default-OFF guarantee (R1, R9, R13): park indefinitely with ZERO probes when disabled.
-                if !enabled {
+                // Default-OFF guarantee (R1, R9, R13): park indefinitely with ZERO probes when disabled,
+                // without contending on `store.engine`.
+                if !store.is_enabled() {
                     startup_done = false;
                     let guard = lock_mutex(&store.wake.0);
                     let _guard = store.wake.1.wait_while(guard, |seq| {
@@ -11042,27 +11258,140 @@ fn spawn_exit_guard_worker(app: AppHandle) {
 
                 if let Some(backend) = build_exit_guard_backend(&app) {
                     let now = diagnostics::now_ms();
-                    let mut events = Vec::new();
-                    if !startup_done {
-                        startup_done = true;
-                        let mut eng = lock_mutex(&store.engine);
-                        events.extend(eng.on_startup(&backend, now, &cancel));
-                    }
                     let changes: Vec<(String, String)> = {
                         let mut q = lock_mutex(&store.pending_node_changes);
                         std::mem::take(&mut *q)
                     };
-                    for (group, node) in changes {
-                        let mut eng = lock_mutex(&store.engine);
-                        events.extend(eng.on_node_changed(&group, &node, &backend, diagnostics::now_ms(), &cancel));
-                    }
-                    if !has_pending_change {
-                        let mut eng = lock_mutex(&store.engine);
-                        events.extend(eng.run_due_checks(&backend, diagnostics::now_ms(), &cancel));
-                    }
-                    if !events.is_empty() {
-                        dispatch_exit_guard_notifications(&app, desktop_notifs, &events);
-                        let _ = app.emit("exit-guard-changed", exit_guard_view(&app));
+                    let has_pending_change = !changes.is_empty();
+
+                    // Phase 1 (brief lock): snapshot rules due for checking & pre-check gates.
+                    let (still_enabled, desktop_notifs, run_startup, prefetch_targets, pre_gated) = {
+                        let eng = lock_mutex(&store.engine);
+                        let cfg = eng.config();
+                        let notifs = cfg.desktop_notifications;
+                        if !cfg.enabled || eng.is_globally_paused(now) {
+                            (cfg.enabled, notifs, false, Vec::new(), Vec::new())
+                        } else {
+                            let mut targets: Vec<(exit_guard::ExitGuardRule, Option<String>)> =
+                                Vec::new();
+                            let mut pre_gated: Vec<(String, exit_guard::ExitGuardRule)> =
+                                Vec::new();
+                            let do_startup = !startup_done;
+                            if do_startup {
+                                for r in &cfg.rules {
+                                    if r.enabled
+                                        && r.pre_check_gate
+                                        && !eng.is_rule_paused(&r.id, now)
+                                    {
+                                        pre_gated.push((r.id.clone(), r.clone()));
+                                        targets.push((r.clone(), None));
+                                    }
+                                }
+                            }
+                            for (group, node) in &changes {
+                                for r in &cfg.rules {
+                                    if r.enabled
+                                        && (r.check_on_node_change || r.pre_check_gate)
+                                        && r.scope.group_name() == Some(group.as_str())
+                                        && !eng.is_rule_paused(&r.id, now)
+                                    {
+                                        if r.pre_check_gate {
+                                            pre_gated.push((r.id.clone(), r.clone()));
+                                        }
+                                        targets.push((r.clone(), Some(node.clone())));
+                                    }
+                                }
+                            }
+                            if !has_pending_change {
+                                for id in eng.due_rules(now) {
+                                    if let Some(r) = cfg.rules.iter().find(|r| r.id == id) {
+                                        targets.push((r.clone(), None));
+                                    }
+                                }
+                            }
+                            (true, notifs, do_startup, targets, pre_gated)
+                        }
+                    };
+
+                    if still_enabled && (run_startup || !prefetch_targets.is_empty() || has_pending_change) {
+                        // Engage pre-check gate circuit breakers BEFORE unlocked network probing (R9).
+                        let mut tripped_pre_gates: Vec<(String, String)> = Vec::new();
+                        for (rule_id, rule) in &pre_gated {
+                            let req = rule
+                                .scope
+                                .circuit_break_request(rule_id, "exit_guard_pre_check");
+                            if let Ok(st) =
+                                exit_guard::ExitGuardBackend::trip_circuit_breaker(&backend, &req)
+                            {
+                                if st.supported {
+                                    tripped_pre_gates
+                                        .push((rule_id.clone(), rule.scope.breaker_id(rule_id)));
+                                }
+                            }
+                        }
+
+                        // Phase 2 (UNLOCKED): execute synchronous exit-IP & AI service probes without
+                        // holding `ExitGuardStore.engine`, keeping UI & node switching non-blocking.
+                        let prefetched = PrefetchedExitGuardBackend::prefetch_for_rules(
+                            &backend,
+                            &prefetch_targets,
+                            now,
+                            &cancel,
+                        );
+
+                        // Phase 3 (brief lock): commit state transitions using pre-fetched observations.
+                        let (events, stale_breakers) = {
+                            let mut eng = lock_mutex(&store.engine);
+                            let mut events = Vec::new();
+                            if run_startup {
+                                startup_done = true;
+                                events.extend(eng.on_startup(
+                                    &prefetched,
+                                    diagnostics::now_ms(),
+                                    &cancel,
+                                ));
+                            }
+                            for (group, node) in changes {
+                                events.extend(eng.on_node_changed(
+                                    &group,
+                                    &node,
+                                    &prefetched,
+                                    diagnostics::now_ms(),
+                                    &cancel,
+                                ));
+                            }
+                            if !has_pending_change {
+                                events.extend(eng.run_due_checks(
+                                    &prefetched,
+                                    diagnostics::now_ms(),
+                                    &cancel,
+                                ));
+                            }
+                            let snap = eng.status_snapshot(diagnostics::now_ms());
+                            let stale: Vec<String> = tripped_pre_gates
+                                .into_iter()
+                                .filter(|(rid, _)| {
+                                    !snap.enabled
+                                        || !snap
+                                            .rules
+                                            .iter()
+                                            .any(|st| st.rule_id == *rid && st.circuit_broken)
+                                })
+                                .map(|(_, bid)| bid)
+                                .collect();
+                            (events, stale)
+                        };
+
+                        for bid in stale_breakers {
+                            let _ = exit_guard::ExitGuardBackend::clear_circuit_breaker(
+                                &backend,
+                                &bid,
+                            );
+                        }
+                        if !events.is_empty() {
+                            dispatch_exit_guard_notifications(&app, desktop_notifs, &events);
+                            let _ = app.emit("exit-guard-changed", exit_guard_view(&app));
+                        }
                     }
                 }
 
@@ -11148,13 +11477,25 @@ fn sync_windows_persistent_kill_switch_best_effort(
                 (
                     snap.settings,
                     targets,
-                    session.runtime.running(),
+                    session.runtime.running() && session.book.is_connected(),
                     kernel_exe,
                     session.book.tun_device(),
                 )
             });
-        let ctx = wifi_scene::probe_network_context();
-        let default_gw = ctx.ipv4_gateways.into_iter().next();
+        let has_persistent_rules = settings.persistent_kill_switch
+            || settings
+                .app_routing
+                .rules
+                .iter()
+                .any(|r| r.enabled && (r.kill_switch || r.action == app_rules::AppRuleAction::Block));
+        let default_gw = if has_persistent_rules {
+            wifi_scene::probe_network_context()
+                .ipv4_gateways
+                .into_iter()
+                .next()
+        } else {
+            None
+        };
         let targets_opt = (!available_targets.is_empty()).then_some(&available_targets);
         takeover::windows_runtime::sync_persistent_kill_switch(
             &settings,
@@ -11517,6 +11858,7 @@ fn set_exit_guard_config(
     let normalized = config.normalized();
     exit_guard::save_config(&store.path, &normalized)?;
     let backend = build_exit_guard_backend(&app);
+    store.set_enabled(normalized.enabled);
     {
         let mut eng = lock_mutex(&store.engine);
         eng.update_config(
@@ -11543,32 +11885,64 @@ fn exit_guard_check_now(
         .ok_or_else(|| "代理内核未运行，无法执行出口风控检查".to_string())?;
     let cancel = AtomicBool::new(false);
     let now = diagnostics::now_ms();
-    let (desktop_notifs, events) = {
+    let requested_id = rule_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    // Snapshot target rules under a brief lock, then probe completely unlocked.
+    let (desktop_notifs, targets) = {
+        let eng = lock_mutex(&store.engine);
+        let cfg = eng.config();
+        if !cfg.enabled {
+            return Err("exit_guard_disabled".to_string());
+        }
+        let targets: Vec<(exit_guard::ExitGuardRule, Option<String>)> =
+            if let Some(ref id) = requested_id {
+                let rule = cfg
+                    .rules
+                    .iter()
+                    .find(|r| r.id == *id)
+                    .cloned()
+                    .ok_or_else(|| format!("exit_guard_rule_not_found:{id}"))?;
+                if !rule.enabled {
+                    return Err("exit_guard_rule_disabled".to_string());
+                }
+                vec![(rule, None)]
+            } else {
+                cfg.rules
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .cloned()
+                    .map(|r| (r, None))
+                    .collect()
+            };
+        (cfg.desktop_notifications, targets)
+    };
+    let prefetched =
+        PrefetchedExitGuardBackend::prefetch_for_rules(&backend, &targets, now, &cancel);
+
+    let events = {
         let mut eng = lock_mutex(&store.engine);
-        let notifs = eng.config().desktop_notifications;
         let mut events = Vec::new();
-        if let Some(id) = rule_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let outcome = eng.check_rule(id, &backend, now, true, &cancel)?;
+        if let Some(id) = requested_id.as_deref() {
+            let outcome = eng.check_rule(id, &prefetched, diagnostics::now_ms(), true, &cancel)?;
             if let Some(ev) = outcome.event {
                 events.push(ev);
             }
         } else {
-            let ids: Vec<String> = eng
-                .config()
-                .rules
-                .iter()
-                .filter(|r| r.enabled)
-                .map(|r| r.id.clone())
-                .collect();
-            for id in ids {
-                if let Ok(outcome) = eng.check_rule(&id, &backend, diagnostics::now_ms(), true, &cancel) {
+            for (rule, _) in &targets {
+                if let Ok(outcome) =
+                    eng.check_rule(&rule.id, &prefetched, diagnostics::now_ms(), true, &cancel)
+                {
                     if let Some(ev) = outcome.event {
                         events.push(ev);
                     }
                 }
             }
         }
-        (notifs, events)
+        events
     };
     dispatch_exit_guard_notifications(&app, desktop_notifs, &events);
     let view = exit_guard_view(&app);
@@ -12324,14 +12698,9 @@ impl mcp::McpBackend for DesktopMcpBackend {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "missing required parameter `target`".to_string())?;
                 let resolved_id = resolve_profile_id_by_name_or_id(app, target)?;
-                let client = subscription_client(app);
-                let snap = with_session(app, |s| {
-                    let ProfileSession { book, runtime, .. } = s;
-                    book.enable(&resolved_id, &client, runtime)
-                });
+                let snap = activate_profile(app, &resolved_id, false);
                 refresh_tray(app, &snap);
                 let _ = app.emit("profile-changed", &snap);
-                notify_sync_local_change(app);
                 Ok(json!({ "ok": snap.failure.is_none(), "activeId": snap.active_id, "failure": snap.failure }))
             }
             "billow_set_system_proxy" => {
@@ -12549,14 +12918,9 @@ fn dispatch_local_ipc_request(app: &AppHandle, raw: &str) -> Option<String> {
                 .ok_or_else(|| "missing `target`".to_string());
             target.and_then(|t| {
                 let resolved_id = resolve_profile_id_by_name_or_id(app, t)?;
-                let client = subscription_client(app);
-                let snap = with_session(app, |s| {
-                    let ProfileSession { book, runtime, .. } = s;
-                    book.enable(&resolved_id, &client, runtime)
-                });
+                let snap = activate_profile(app, &resolved_id, false);
                 refresh_tray(app, &snap);
                 let _ = app.emit("profile-changed", &snap);
-                notify_sync_local_change(app);
                 Ok(json!({ "ok": snap.failure.is_none(), "activeId": snap.active_id, "failure": snap.failure }))
             })
         }
@@ -12613,7 +12977,23 @@ fn dispatch_local_ipc_request(app: &AppHandle, raw: &str) -> Option<String> {
             }
         }
         "billow.session.register" => {
-            let strict = params.get("strict").and_then(Value::as_bool).unwrap_or(false);
+            let strict = params.get("strict").and_then(Value::as_bool).unwrap_or(false)
+                || params
+                    .get("fail_closed")
+                    .or_else(|| params.get("failClosed"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            let bypass_lan = params
+                .get("bypass_lan")
+                .or_else(|| params.get("bypassLan"))
+                .and_then(Value::as_bool)
+                .unwrap_or(!strict);
+            let target = params
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let root_pid = params
                 .get("root_pid")
                 .or_else(|| params.get("rootPid"))
@@ -12626,19 +13006,26 @@ fn dispatch_local_ipc_request(app: &AppHandle, raw: &str) -> Option<String> {
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("cli-{}-{}", root_pid, diagnostics::now_ms()));
-            let (endpoint, kernel_running, is_rust, tun_active, mixed_port) =
+            let (endpoint, kernel_running, is_rust, tun_active, mixed_port, snap) =
                 with_profile(app, |s| {
                     let snap = s.book.snapshot();
+                    let mixed = snap
+                        .mixed_port
+                        .and_then(|p| u16::try_from(p).ok())
+                        .unwrap_or(7890);
                     (
                         ProfileBook::controller_of(&mut s.runtime),
                         snap.kernel_running && snap.connected,
                         s.book.engine() == Engine::Rust && snap.kernel_running,
                         snap.tun && snap.connected,
-                        snap.mixed_port.unwrap_or(7890),
+                        mixed,
+                        snap,
                     )
                 });
-            if !kernel_running && strict {
-                Err("严格模式（--strict）要求代理内核在线，当前内核未运行，已拒绝启动".to_string())
+            if let Err(err) =
+                validate_cli_session_request(strict, target.as_deref(), kernel_running)
+            {
+                Err(err)
             } else if is_rust && tun_active {
                 if let Some(ep) = endpoint {
                     let mut body = params.clone();
@@ -12647,48 +13034,158 @@ fn dispatch_local_ipc_request(app: &AppHandle, raw: &str) -> Option<String> {
                     }
                     let mut job_created = false;
                     #[cfg(target_os = "windows")]
-                    if strict && root_pid > 0 {
-                        if let Ok(job_status) =
-                            win_service::create_session_job(&session_id, root_pid, true)
+                    let job_err: Option<String> = if strict && root_pid > 0 {
+                        match win_service::create_session_job(&session_id, root_pid, true) {
+                            Ok(job_status) => {
+                                job_created = true;
+                                if let Some(obj) = body.as_object_mut() {
+                                    obj.insert("job_id".to_string(), json!(job_status.session_id));
+                                }
+                                None
+                            }
+                            Err(err) => Some(format!(
+                                "严格模式（--strict）绑定 Windows KILL_ON_JOB_CLOSE 作业失败，已拒绝启动：{err}"
+                            )),
+                        }
+                    } else {
+                        None
+                    };
+                    #[cfg(not(target_os = "windows"))]
+                    let job_err: Option<String> = None;
+
+                    if let Some(err) = job_err {
+                        Err(err)
+                    } else {
+                        match post_kernel_session_json(&ep, "POST", "/billow/sessions", Some(&body))
                         {
-                            job_created = true;
-                            if let Some(obj) = body.as_object_mut() {
-                                obj.insert("job_id".to_string(), json!(job_status.session_id));
+                            Ok(mut v) => {
+                                if let Some(obj) = v.as_object_mut() {
+                                    obj.insert("mode".to_string(), json!("tun_session"));
+                                    obj.insert("session_id".to_string(), json!(session_id));
+                                    obj.insert("job_bound".to_string(), json!(job_created));
+                                }
+                                Ok(v)
                             }
-                        }
-                    }
-                    match post_kernel_session_json(&ep, "POST", "/billow/sessions", Some(&body)) {
-                        Ok(mut v) => {
-                            if let Some(obj) = v.as_object_mut() {
-                                obj.insert("mode".to_string(), json!("tun_session"));
-                                obj.insert("session_id".to_string(), json!(session_id));
-                                obj.insert("job_bound".to_string(), json!(job_created));
+                            Err(err) => {
+                                #[cfg(target_os = "windows")]
+                                if job_created {
+                                    let _ = win_service::release_session_job(&session_id, false);
+                                }
+                                Err(err)
                             }
-                            Ok(v)
-                        }
-                        Err(err) => {
-                            #[cfg(target_os = "windows")]
-                            if job_created {
-                                let _ = win_service::release_session_job(&session_id, false);
-                            }
-                            Err(err)
                         }
                     }
                 } else {
                     Err("内核控制器未就绪".to_string())
                 }
             } else {
-                Ok(json!({
-                    "mode": "env_fallback",
-                    "session_id": session_id,
-                    "proxy_url": format!("http://127.0.0.1:{mixed_port}"),
-                    "socks_url": format!("socks5h://127.0.0.1:{mixed_port}"),
-                    "strict_warning": if strict {
-                        Some("当前未开启 Billow Rust 桌面 TUN，已回落至环境变量代理模式（忽略环境变量的程序无法强制接管）")
+                // Non-TUN or Mihomo env_fallback: bind target to a matching existing inbound
+                // or allocate a controlled temporary 127.0.0.1 Mixed inbound (R6).
+                let strict_warning = if strict {
+                    Some("当前未开启 Billow Rust 桌面 TUN，已回落至环境变量代理模式（忽略环境变量的程序无法强制接管）")
+                } else {
+                    None
+                };
+                if let Some(ref target_name) = target {
+                    let catalog_groups: Vec<String>;
+                    let catalog_nodes: Vec<String>;
+                    if !snap.node_catalog.is_empty() {
+                        catalog_groups = snap.node_catalog.iter().map(|g| g.name.clone()).collect();
+                        catalog_nodes = snap
+                            .node_catalog
+                            .iter()
+                            .flat_map(|g| g.nodes.iter().map(|n| n.name.clone()))
+                            .collect();
+                    } else if let Some(ref ep) = endpoint {
+                        if let Ok(live) = nodes::fetch_catalog(ep) {
+                            catalog_groups = live.members.keys().cloned().collect();
+                            catalog_nodes = live.members.into_values().flatten().collect();
+                        } else {
+                            catalog_groups = Vec::new();
+                            catalog_nodes = Vec::new();
+                        }
                     } else {
-                        None
+                        catalog_groups = Vec::new();
+                        catalog_nodes = Vec::new();
                     }
-                }))
+
+                    match resolve_env_fallback_target_spec(
+                        target_name,
+                        &catalog_groups,
+                        &catalog_nodes,
+                    ) {
+                        Err(err) => Err(err),
+                        Ok((target_type, resolved_target)) => {
+                            if let Some(reused) = find_reusable_inbound_for_target(
+                                &snap.settings.custom_inbounds,
+                                target_type,
+                                resolved_target.as_deref(),
+                                strict,
+                            ) {
+                                let port = reused.port;
+                                let inbound_id = reused.id.clone();
+                                let is_temp = inbound_id.starts_with(CLI_TEMP_INBOUND_PREFIX);
+                                if is_temp {
+                                    if let Some(ipc_store) = app.try_state::<LocalIpcStore>() {
+                                        lock_mutex(&ipc_store.temp_inbounds)
+                                            .insert(session_id.clone(), inbound_id.clone());
+                                    }
+                                }
+                                Ok(json!({
+                                    "mode": "env_fallback",
+                                    "session_id": session_id,
+                                    "proxy_url": format!("http://127.0.0.1:{port}"),
+                                    "socks_url": format!("socks5h://127.0.0.1:{port}"),
+                                    "target": target_name,
+                                    "target_bound": true,
+                                    "inbound_id": inbound_id,
+                                    "temporary_inbound": is_temp,
+                                    "strict_warning": strict_warning,
+                                }))
+                            } else {
+                                let alloc_res = register_cli_temp_inbound(
+                                    app,
+                                    &session_id,
+                                    target_type,
+                                    resolved_target,
+                                    mixed_port,
+                                    bypass_lan,
+                                );
+                                match alloc_res {
+                                    Ok((inbound_id, port)) => Ok(json!({
+                                        "mode": "env_fallback",
+                                        "session_id": session_id,
+                                        "proxy_url": format!("http://127.0.0.1:{port}"),
+                                        "socks_url": format!("socks5h://127.0.0.1:{port}"),
+                                        "target": target_name,
+                                        "target_bound": true,
+                                        "inbound_id": inbound_id,
+                                        "temporary_inbound": true,
+                                        "strict_warning": strict_warning,
+                                    })),
+                                    Err(err) if strict => Err(format!(
+                                        "严格模式（--strict）无法为目标「{target_name}」分配受控临时本地入口，已拒绝启动：{err}"
+                                    )),
+                                    Err(err) => Err(format!(
+                                        "无法为目标「{target_name}」分配受控临时本地入口：{err}"
+                                    )),
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Ok(json!({
+                        "mode": "env_fallback",
+                        "session_id": session_id,
+                        "proxy_url": format!("http://127.0.0.1:{mixed_port}"),
+                        "socks_url": format!("socks5h://127.0.0.1:{mixed_port}"),
+                        "target": Value::Null,
+                        "target_bound": true,
+                        "inbound_id": Value::Null,
+                        "temporary_inbound": false,
+                        "strict_warning": strict_warning,
+                    }))
+                }
             }
         }
         "billow.session.unregister" => {
@@ -12710,6 +13207,7 @@ fn dispatch_local_ipc_request(app: &AppHandle, raw: &str) -> Option<String> {
                     let path = format!("/billow/sessions/{}", diagnostics::encode_path(session_id));
                     let _ = post_kernel_session_json(&ep, "DELETE", &path, None);
                 }
+                release_cli_temp_inbound(app, session_id);
                 Ok(json!({ "ok": true, "session_id": session_id }))
             }
         }
@@ -12728,7 +13226,258 @@ fn dispatch_local_ipc_request(app: &AppHandle, raw: &str) -> Option<String> {
     Some(response.to_string())
 }
 
+fn validate_cli_session_request(
+    strict: bool,
+    target: Option<&str>,
+    kernel_running: bool,
+) -> Result<(), String> {
+    if strict
+        && target
+            .map(str::trim)
+            .is_some_and(|t| t.eq_ignore_ascii_case("DIRECT"))
+    {
+        return Err("严格模式（--strict）禁止绑定至 DIRECT 出站目标".to_string());
+    }
+    if strict && !kernel_running {
+        return Err("严格模式（--strict）要求代理内核在线，当前内核未运行，已拒绝启动".to_string());
+    }
+    Ok(())
+}
+
+fn resolve_env_fallback_target_spec(
+    target: &str,
+    catalog_groups: &[String],
+    catalog_nodes: &[String],
+) -> Result<(inbounds::CustomInboundTargetType, Option<String>), String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Ok((inbounds::CustomInboundTargetType::Default, None));
+    }
+    if trimmed.eq_ignore_ascii_case("DIRECT") {
+        return Ok((inbounds::CustomInboundTargetType::Direct, None));
+    }
+    if catalog_groups.iter().any(|g| g == trimmed) {
+        return Ok((
+            inbounds::CustomInboundTargetType::Group,
+            Some(trimmed.to_string()),
+        ));
+    }
+    if catalog_nodes.iter().any(|n| n == trimmed) {
+        return Ok((
+            inbounds::CustomInboundTargetType::Node,
+            Some(trimmed.to_string()),
+        ));
+    }
+    if !catalog_groups.is_empty() || !catalog_nodes.is_empty() {
+        return Err(format!("未找到出站目标「{trimmed}」"));
+    }
+    Ok((
+        inbounds::CustomInboundTargetType::Group,
+        Some(trimmed.to_string()),
+    ))
+}
+
+fn find_reusable_inbound_for_target<'a>(
+    existing: &'a [inbounds::CustomInbound],
+    target_type: inbounds::CustomInboundTargetType,
+    target: Option<&str>,
+    strict: bool,
+) -> Option<&'a inbounds::CustomInbound> {
+    existing.iter().find(|item| {
+        if !item.enabled
+            || item.protocol != inbounds::CustomInboundProtocol::Mixed
+            || item.has_auth()
+            || item.port == 0
+        {
+            return false;
+        }
+        if strict && !item.fail_closed {
+            return false;
+        }
+        match target_type {
+            inbounds::CustomInboundTargetType::Direct => {
+                item.target_type == inbounds::CustomInboundTargetType::Direct
+            }
+            inbounds::CustomInboundTargetType::Group | inbounds::CustomInboundTargetType::Node => {
+                matches!(
+                    item.target_type,
+                    inbounds::CustomInboundTargetType::Group
+                        | inbounds::CustomInboundTargetType::Node
+                ) && item.target.as_deref() == target
+            }
+            inbounds::CustomInboundTargetType::Default => {
+                item.target_type == inbounds::CustomInboundTargetType::Default
+            }
+        }
+    })
+}
+
+fn allocate_ephemeral_loopback_port(
+    used_ports: &std::collections::BTreeSet<u16>,
+) -> Result<u16, String> {
+    for _ in 0..16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("无法分配本机临时监听端口：{e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("无法读取本机临时监听端口：{e}"))?
+            .port();
+        drop(listener);
+        if port > 0 && !used_ports.contains(&port) {
+            return Ok(port);
+        }
+    }
+    Err("未能找到可用的本机临时监听端口".to_string())
+}
+
+fn build_cli_temp_inbound(
+    session_id: &str,
+    target_type: inbounds::CustomInboundTargetType,
+    target: Option<String>,
+    port: u16,
+    bypass_lan: bool,
+) -> inbounds::CustomInbound {
+    let clean_sid: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64 - CLI_TEMP_INBOUND_PREFIX.len())
+        .collect();
+    let suffix = if clean_sid.is_empty() {
+        format!("{}", diagnostics::now_ms())
+    } else {
+        clean_sid
+    };
+    let id = format!("{CLI_TEMP_INBOUND_PREFIX}{suffix}");
+    let target_label = target.as_deref().unwrap_or("DIRECT");
+    let short_label: String = target_label.chars().take(48).collect();
+    inbounds::CustomInbound {
+        id,
+        name: format!("CLI:{short_label}"),
+        enabled: true,
+        protocol: inbounds::CustomInboundProtocol::Mixed,
+        port,
+        allow_lan: false,
+        listen: String::new(),
+        username: None,
+        password: None,
+        udp: true,
+        bypass_lan,
+        target_type,
+        target,
+        fail_closed: true,
+    }
+}
+
+fn register_cli_temp_inbound(
+    app: &AppHandle,
+    session_id: &str,
+    target_type: inbounds::CustomInboundTargetType,
+    target: Option<String>,
+    mixed_port: u16,
+    bypass_lan: bool,
+) -> Result<(String, u16), String> {
+    let (mut list, used_ports) = with_profile(app, |s| {
+        let settings = s.book.snapshot().settings;
+        let mut used = std::collections::BTreeSet::new();
+        used.insert(mixed_port);
+        if settings.wsl_proxy.enabled && settings.wsl_proxy.port > 0 {
+            used.insert(settings.wsl_proxy.port);
+        }
+        for item in &settings.custom_inbounds {
+            if item.enabled && item.port > 0 {
+                used.insert(item.port);
+            }
+        }
+        (settings.custom_inbounds, used)
+    });
+    if list.len() >= inbounds::MAX_CUSTOM_INBOUNDS {
+        return Err(format!(
+            "自定义本地入口已达上限（{} 个）",
+            inbounds::MAX_CUSTOM_INBOUNDS
+        ));
+    }
+    let port = allocate_ephemeral_loopback_port(&used_ports)?;
+    let inbound = build_cli_temp_inbound(session_id, target_type, target, port, bypass_lan);
+    let inbound_id = inbound.id.clone();
+    list.push(inbound);
+
+    let _snap = with_session_result(app, |session| {
+        let ProfileSession {
+            book,
+            runtime,
+            proxy,
+            tun,
+            vpn,
+        } = session;
+        book.set_custom_inbounds(list, runtime, proxy, tun, vpn)
+    })?;
+    if let Some(ipc_store) = app.try_state::<LocalIpcStore>() {
+        lock_mutex(&ipc_store.temp_inbounds).insert(session_id.to_string(), inbound_id.clone());
+    }
+    Ok((inbound_id, port))
+}
+
+fn release_cli_temp_inbound(app: &AppHandle, session_id: &str) {
+    let Some(ipc_store) = app.try_state::<LocalIpcStore>() else {
+        return;
+    };
+    let remove_id = {
+        let mut map = lock_mutex(&ipc_store.temp_inbounds);
+        let Some(inbound_id) = map.remove(session_id) else {
+            return;
+        };
+        if map.values().any(|v| v == &inbound_id) {
+            None
+        } else {
+            Some(inbound_id)
+        }
+    };
+    let Some(inbound_id) = remove_id else {
+        return;
+    };
+    let _ = with_session_result(app, |session| {
+        let mut list = session.book.snapshot().settings.custom_inbounds;
+        let before = list.len();
+        list.retain(|item| item.id != inbound_id);
+        if list.len() == before {
+            return Ok(session.book.snapshot());
+        }
+        let ProfileSession {
+            book,
+            runtime,
+            proxy,
+            tun,
+            vpn,
+        } = session;
+        book.set_custom_inbounds(list, runtime, proxy, tun, vpn)
+    });
+}
+
+fn cleanup_cli_temp_inbounds(app: &AppHandle) {
+    if let Some(ipc_store) = app.try_state::<LocalIpcStore>() {
+        lock_mutex(&ipc_store.temp_inbounds).clear();
+    }
+    let _ = with_session_result(app, |session| {
+        let mut list = session.book.snapshot().settings.custom_inbounds;
+        let before = list.len();
+        list.retain(|item| !item.id.starts_with(CLI_TEMP_INBOUND_PREFIX));
+        if list.len() == before {
+            return Ok(session.book.snapshot());
+        }
+        let ProfileSession {
+            book,
+            runtime,
+            proxy,
+            tun,
+            vpn,
+        } = session;
+        book.set_custom_inbounds(list, runtime, proxy, tun, vpn)
+    });
+}
+
 fn prepare_mcp_and_local_ipc(app: &tauri::App) {
+    // Clean up any orphaned temporary CLI inbounds left over from an abrupt previous exit.
+    cleanup_cli_temp_inbounds(app.handle());
     let config_path = config_file_path(app.handle(), "mcp-config.json");
     let audit_path = app
         .path()
@@ -12778,12 +13527,14 @@ fn prepare_mcp_and_local_ipc(app: &tauri::App) {
             .ok();
         app.manage(LocalIpcStore {
             handle: Mutex::new(ipc_handle),
+            temp_inbounds: Mutex::new(std::collections::HashMap::new()),
         });
     }
     #[cfg(not(desktop))]
     {
         app.manage(LocalIpcStore {
             handle: Mutex::new(None),
+            temp_inbounds: Mutex::new(std::collections::HashMap::new()),
         });
     }
 }
@@ -15402,6 +16153,293 @@ rules:
             assert!(
                 source.contains(signature),
                 "expected `{signature}` so WebviewWindowBuilder::build / with_webview never deadlock Windows WebView2"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_session_validation_and_env_fallback_inbound_selection() {
+        // Strict mode rejects DIRECT target regardless of kernel online state (R6).
+        assert!(validate_cli_session_request(true, Some("DIRECT"), true).is_err());
+        assert!(validate_cli_session_request(true, Some("direct"), true).is_err());
+        // Strict mode rejects offline kernel.
+        assert!(validate_cli_session_request(true, Some("JP-Group"), false).is_err());
+        // Non-strict permits DIRECT and offline; strict permits valid proxy target when online.
+        assert!(validate_cli_session_request(false, Some("DIRECT"), true).is_ok());
+        assert!(validate_cli_session_request(true, Some("JP-Group"), true).is_ok());
+        assert!(validate_cli_session_request(true, None, true).is_ok());
+
+        let groups = vec!["JP-Group".to_string(), "US-Group".to_string()];
+        let nodes = vec!["Tokyo-01".to_string(), "LA-02".to_string()];
+        assert_eq!(
+            resolve_env_fallback_target_spec("JP-Group", &groups, &nodes).unwrap(),
+            (
+                inbounds::CustomInboundTargetType::Group,
+                Some("JP-Group".to_string())
+            )
+        );
+        assert_eq!(
+            resolve_env_fallback_target_spec("Tokyo-01", &groups, &nodes).unwrap(),
+            (
+                inbounds::CustomInboundTargetType::Node,
+                Some("Tokyo-01".to_string())
+            )
+        );
+        assert_eq!(
+            resolve_env_fallback_target_spec("DIRECT", &groups, &nodes).unwrap(),
+            (inbounds::CustomInboundTargetType::Direct, None)
+        );
+        assert!(resolve_env_fallback_target_spec("Missing-Group", &groups, &nodes).is_err());
+
+        // Reusable inbound selection prefers enabled, unauthenticated Mixed inbound matching target
+        // and requires fail_closed in strict mode.
+        let existing = vec![
+            inbounds::CustomInbound {
+                id: "auth-jp".into(),
+                name: "Auth JP".into(),
+                enabled: true,
+                protocol: inbounds::CustomInboundProtocol::Mixed,
+                port: 10801,
+                username: Some("u".into()),
+                password: Some("p".into()),
+                target_type: inbounds::CustomInboundTargetType::Group,
+                target: Some("JP-Group".into()),
+                fail_closed: true,
+                ..Default::default()
+            },
+            inbounds::CustomInbound {
+                id: "open-jp".into(),
+                name: "Open JP".into(),
+                enabled: true,
+                protocol: inbounds::CustomInboundProtocol::Mixed,
+                port: 10802,
+                target_type: inbounds::CustomInboundTargetType::Group,
+                target: Some("JP-Group".into()),
+                fail_closed: false,
+                ..Default::default()
+            },
+            inbounds::CustomInbound {
+                id: "strict-jp".into(),
+                name: "Strict JP".into(),
+                enabled: true,
+                protocol: inbounds::CustomInboundProtocol::Mixed,
+                port: 10803,
+                target_type: inbounds::CustomInboundTargetType::Group,
+                target: Some("JP-Group".into()),
+                fail_closed: true,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            find_reusable_inbound_for_target(
+                &existing,
+                inbounds::CustomInboundTargetType::Group,
+                Some("JP-Group"),
+                false,
+            )
+            .map(|i| i.id.as_str()),
+            Some("open-jp")
+        );
+        assert_eq!(
+            find_reusable_inbound_for_target(
+                &existing,
+                inbounds::CustomInboundTargetType::Group,
+                Some("JP-Group"),
+                true,
+            )
+            .map(|i| i.id.as_str()),
+            Some("strict-jp")
+        );
+
+        let used = std::collections::BTreeSet::from([7890u16, 10802, 10803]);
+        let port = allocate_ephemeral_loopback_port(&used).unwrap();
+        assert!(!used.contains(&port));
+        let temp = build_cli_temp_inbound(
+            "cli-1234",
+            inbounds::CustomInboundTargetType::Group,
+            Some("US-Group".into()),
+            port,
+            false,
+        );
+        assert!(temp.id.starts_with(CLI_TEMP_INBOUND_PREFIX));
+        assert!(!temp.allow_lan);
+        assert!(temp.fail_closed);
+        assert_eq!(temp.effective_listen(false), "127.0.0.1");
+        assert_eq!(temp.port, port);
+    }
+
+    #[test]
+    fn exit_guard_prefetched_backend_decouples_slow_probes_from_engine_lock() {
+        struct CountingSlowBackend {
+            probe_calls: std::sync::atomic::AtomicUsize,
+            select_calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl exit_guard::ExitGuardBackend for CountingSlowBackend {
+            fn probe_target(
+                &self,
+                node: Option<&str>,
+                _ai_services: &[exit_guard::AiServiceId],
+                _need_ip_details: bool,
+                now_ms: u64,
+                _cancel: &AtomicBool,
+            ) -> Result<exit_guard::ExitObservation, String> {
+                self.probe_calls.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                Ok(exit_guard::ExitObservation {
+                    node: node.map(str::to_string),
+                    ip: Some("203.0.113.10".to_string()),
+                    country_code: Some("JP".to_string()),
+                    observed_at_ms: now_ms,
+                    ..Default::default()
+                })
+            }
+
+            fn select_group_node(&self, _group: &str, _node: &str) -> Result<(), String> {
+                self.select_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn close_stale_group_connections(
+                &self,
+                _group: &str,
+                _selected: &str,
+            ) -> Result<usize, String> {
+                Ok(0)
+            }
+
+            fn trip_circuit_breaker(
+                &self,
+                _req: &nodes::CircuitBreakRequest,
+            ) -> Result<nodes::CircuitBreakStatus, String> {
+                Ok(nodes::CircuitBreakStatus {
+                    supported: true,
+                    unsupported_reason: None,
+                    circuit_breaker: None,
+                    closed_connections: 0,
+                    removed: 0,
+                    circuit_breakers: Vec::new(),
+                })
+            }
+
+            fn clear_circuit_breaker(&self, _id: &str) -> Result<nodes::CircuitBreakStatus, String> {
+                Ok(nodes::CircuitBreakStatus {
+                    supported: true,
+                    unsupported_reason: None,
+                    circuit_breaker: None,
+                    closed_connections: 0,
+                    removed: 0,
+                    circuit_breakers: Vec::new(),
+                })
+            }
+
+            fn resolve_group_now(&self, _group: &str) -> Option<String> {
+                Some("JP-01".to_string())
+            }
+
+            fn resolve_group_members(&self, _group: &str) -> Vec<String> {
+                vec!["JP-01".to_string(), "JP-02".to_string()]
+            }
+        }
+
+        let rule = exit_guard::ExitGuardRule {
+            id: "r-jp".to_string(),
+            name: "JP Guard".to_string(),
+            enabled: true,
+            scope: exit_guard::ExitGuardScope::Group {
+                group: "AI".to_string(),
+            },
+            allowed_countries: vec!["JP".to_string()],
+            required_ai_services: Vec::new(),
+            max_risk: None,
+            reject_datacenter: false,
+            drift_lock: exit_guard::DriftLockMode::Country,
+            baseline: None,
+            pre_check_gate: false,
+            action: exit_guard::ExitGuardAction::AlertOnly,
+            fallback_group: None,
+            fallback_nodes: Vec::new(),
+            circuit_break_on_failover_exhausted: true,
+            interval_secs: Some(60),
+            check_on_node_change: true,
+        };
+        let cfg = exit_guard::ExitGuardConfig {
+            enabled: true,
+            rules: vec![rule.clone()],
+            ..Default::default()
+        };
+        let mut engine = exit_guard::ExitGuardEngine::new(cfg);
+        let slow = CountingSlowBackend {
+            probe_calls: std::sync::atomic::AtomicUsize::new(0),
+            select_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let cancel = AtomicBool::new(false);
+
+        // Phase 2 (unlocked): slow probe runs once outside engine lock.
+        let prefetched = PrefetchedExitGuardBackend::prefetch_for_rules(
+            &slow,
+            &[(rule, None)],
+            10_000,
+            &cancel,
+        );
+        assert_eq!(slow.probe_calls.load(Ordering::SeqCst), 1);
+
+        // Phase 3 (under engine lock): hits pre-fetched cache with ZERO slow probe calls!
+        let start = std::time::Instant::now();
+        let outcome = engine
+            .check_rule("r-jp", &prefetched, 10_000, true, &cancel)
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(outcome.passed);
+        assert_eq!(
+            slow.probe_calls.load(Ordering::SeqCst),
+            1,
+            "engine commit phase must not re-run network probes under lock"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(40),
+            "engine commit phase should be non-blocking, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn windows_persistent_kill_switch_and_firewall_sync_wired_across_lifecycle() {
+        let source = include_str!("lib.rs");
+        // Verify apply_remote_sync_backup delegates to shared three-phase restore helper.
+        let remote_idx = source
+            .find("fn apply_remote_sync_backup(")
+            .expect("apply_remote_sync_backup present");
+        let remote_body = &source[remote_idx..(remote_idx + 900).min(source.len())];
+        assert!(
+            remote_body.contains("apply_backup_file_internal("),
+            "apply_remote_sync_backup must reuse shared three-phase restore helper"
+        );
+
+        // Verify critical lifecycle functions invoke Windows persistent KS sync.
+        for fn_sig in [
+            "fn connect_session(",
+            "fn disconnect_session(",
+            "fn activate_profile(",
+            "fn save_kernel_settings(",
+            "fn set_kill_switch(",
+            "fn restart_kernel(",
+            "fn apply_backup_file_internal(",
+        ] {
+            let idx = source.find(fn_sig).unwrap_or_else(|| panic!("missing {fn_sig}"));
+            let window_end = (idx + 12_000).min(source.len());
+            let snippet = &source[idx..window_end];
+            assert!(
+                snippet.contains("sync_windows_persistent_kill_switch_best_effort("),
+                "{fn_sig} must synchronize Windows persistent WFP Kill Switch"
+            );
+        }
+        for fn_sig in ["fn save_kernel_settings(", "fn apply_backup_file_internal("] {
+            let idx = source.find(fn_sig).unwrap_or_else(|| panic!("missing {fn_sig}"));
+            let window_end = (idx + 12_000).min(source.len());
+            let snippet = &source[idx..window_end];
+            assert!(
+                snippet.contains("sync_windows_inbound_firewall_best_effort("),
+                "{fn_sig} must synchronize Windows inbound firewall rules"
             );
         }
     }

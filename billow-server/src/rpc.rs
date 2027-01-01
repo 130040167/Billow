@@ -469,6 +469,23 @@ impl ServerState {
         self.emit("shell-changed", self.shell_payload());
     }
 
+    /// Restore non-sensitive MCP preferences from a backup or WebDAV sync payload
+    /// while preserving the server's local Bearer token (R12).
+    fn apply_restored_mcp_preferences(&self, mcp_prefs: Option<&Value>) -> Result<(), String> {
+        let host = self
+            .mcp
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(host) = host {
+            let view = host.replace_config_from_backup(mcp_prefs)?;
+            if let Ok(v) = serde_json::to_value(&view) {
+                self.emit("mcp-status-changed", v);
+            }
+        }
+        Ok(())
+    }
+
     fn kernel_home_path(&self) -> PathBuf {
         self.data_dir.join("runtime")
     }
@@ -516,16 +533,7 @@ impl ServerState {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .and_then(|h| {
-                let st = h.status_view();
-                Some(json!({
-                    "stdioEnabled": st.stdio_enabled,
-                    "httpEnabled": st.http_enabled,
-                    "httpPort": st.http_port,
-                    "permissionTier": st.permission_tier,
-                    "confirmTimeoutSecs": st.confirm_timeout_secs,
-                }))
-            });
+            .and_then(|h| h.to_backup_value());
         backup::compose_with_extensions(
             profiles,
             &shell,
@@ -2583,6 +2591,7 @@ impl ServerState {
                     full
                 };
                 let shell_after = merged.shell.apply(&shell_before);
+                let mcp_prefs_after = merged.mcp_preferences.clone();
                 let client = HttpSubscriptionClient::new();
                 let snap = {
                     let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
@@ -2591,6 +2600,7 @@ impl ServerState {
                     book.restore_backup(merged.profiles, &client, runtime)?
                 };
                 self.apply_restored_shell(shell_after);
+                self.apply_restored_mcp_preferences(mcp_prefs_after.as_ref())?;
                 self.emit_snapshot(&snap);
                 to_json(snap)
             }
@@ -2775,6 +2785,7 @@ impl ServerState {
                     let mut merged = incoming;
                     backup::merge_platform(&mut merged, "linux", &profiles_before, &shell_before);
                     let shell_after = merged.shell.apply(&shell_before);
+                    let mcp_prefs_after = merged.mcp_preferences.clone();
                     let client = HttpSubscriptionClient::new();
                     let snap = {
                         let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
@@ -2783,6 +2794,7 @@ impl ServerState {
                         book.restore_backup(merged.profiles, &client, runtime)?
                     };
                     self.apply_restored_shell(shell_after);
+                    self.apply_restored_mcp_preferences(mcp_prefs_after.as_ref())?;
                     self.emit_snapshot(&snap);
                     Ok(backup::canonical_content_hash(&self.current_backup_file()))
                 };
@@ -2831,6 +2843,7 @@ impl ServerState {
                     let mut merged = incoming;
                     backup::merge_platform(&mut merged, "linux", &profiles_before, &shell_before);
                     let shell_after = merged.shell.apply(&shell_before);
+                    let mcp_prefs_after = merged.mcp_preferences.clone();
                     let client = HttpSubscriptionClient::new();
                     let snap = {
                         let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
@@ -2839,6 +2852,7 @@ impl ServerState {
                         book.restore_backup(merged.profiles, &client, runtime)?
                     };
                     self.apply_restored_shell(shell_after);
+                    self.apply_restored_mcp_preferences(mcp_prefs_after.as_ref())?;
                     self.emit_snapshot(&snap);
                     Ok(backup::canonical_content_hash(&self.current_backup_file()))
                 };
