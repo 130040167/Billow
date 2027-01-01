@@ -2130,6 +2130,7 @@ fn profile_snapshot(app: &AppHandle, connection_details: bool) -> ProfileSnapsho
             let change = take_kill_switch_change(book);
             drop(session);
             emit_kill_switch_change(app, change);
+            let _ = sync_windows_persistent_kill_switch_best_effort(app);
             publish_android(app);
             return recovered;
         }
@@ -2561,6 +2562,7 @@ fn save_visual_providers(
         let ProfileSession { book, runtime, .. } = session;
         book.save_visual_providers(state, runtime)
     })?;
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
     refresh_tray(&app, &snapshot);
     publish_android(&app);
     notify_sync_local_change(&app);
@@ -16491,6 +16493,8 @@ rules:
             "fn set_custom_node_enabled(",
             "fn set_custom_nodes_overlay(",
             "fn save_landing_rules(",
+            "fn save_visual_providers(",
+            "fn profile_snapshot(",
         ] {
             let idx = source.find(fn_sig).unwrap_or_else(|| panic!("missing {fn_sig}"));
             let window_end = (idx + 2_500).min(source.len());
@@ -16531,49 +16535,89 @@ rules:
             kill_switch: true,
             ..Default::default()
         });
-        let wfp_cfg_missing = takeover::windows_runtime::build_persistent_wfp_config(
-            &settings,
-            resolved_empty,
-            true,
-            Some(std::path::PathBuf::from(r"C:\ProgramData\Billow-Rust\service\runtime\billow-kernel.exe")),
-            Some(std::path::PathBuf::from(r"C:\ProgramData\Billow-Rust\service\billow-service.exe")),
-            Some("Billow".into()),
-            None,
-        );
-        let plan_missing = win_service::plan_persistent_kill_switch_filters(&wfp_cfg_missing).unwrap();
-        assert!(
-            plan_missing
-                .dynamic_filters
-                .iter()
-                .any(|f| f.name == "billow-dks-app-target-unavailable" && !f.permit),
-            "empty active-profile catalog must emit weight-13 target-unavailable block"
-        );
-        assert!(
-            !plan_missing.dynamic_filters.iter().any(|f| f.name == "billow-dks-tun"),
-            "empty active-profile catalog must NOT emit billow-dks-tun permit for missing-target KS app"
-        );
-
-        // Once the target returns in node_catalog, WFP restores billow-dks-tun and drops the block.
         let mut restored_targets = std::collections::BTreeSet::new();
         restored_targets.insert("US-Auto".into());
-        let wfp_cfg_restored = takeover::windows_runtime::build_persistent_wfp_config(
-            &settings,
-            resolve_persistent_ks_available_targets(true, true, &restored_targets),
-            true,
-            Some(std::path::PathBuf::from(r"C:\ProgramData\Billow-Rust\service\runtime\billow-kernel.exe")),
-            Some(std::path::PathBuf::from(r"C:\ProgramData\Billow-Rust\service\billow-service.exe")),
-            Some("Billow".into()),
-            None,
-        );
-        let plan_restored = win_service::plan_persistent_kill_switch_filters(&wfp_cfg_restored).unwrap();
+        let resolved_restored =
+            resolve_persistent_ks_available_targets(true, true, &restored_targets);
+
+        // Cross-platform behavioral check via app_rules::to_persistent_wfp_app_rules.
+        let specs_missing =
+            app_rules::to_persistent_wfp_app_rules(&settings.app_routing, resolved_empty);
+        assert_eq!(specs_missing.len(), 1);
         assert!(
-            !plan_restored
-                .dynamic_filters
-                .iter()
-                .any(|f| f.name == "billow-dks-app-target-unavailable"),
-            "restored target must clear target-unavailable block"
+            !specs_missing[0].target_available,
+            "empty active-profile catalog must mark bound Kill Switch rule target_available=false"
         );
-        assert!(plan_restored.dynamic_filters.iter().any(|f| f.name == "billow-dks-tun" && f.permit));
+        let specs_restored =
+            app_rules::to_persistent_wfp_app_rules(&settings.app_routing, resolved_restored);
+        assert_eq!(specs_restored.len(), 1);
+        assert!(
+            specs_restored[0].target_available,
+            "restored target in active-profile catalog must mark target_available=true"
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            let wfp_cfg_missing = takeover::windows_runtime::build_persistent_wfp_config(
+                &settings,
+                resolved_empty,
+                true,
+                Some(std::path::PathBuf::from(
+                    r"C:\ProgramData\Billow-Rust\service\runtime\billow-kernel.exe",
+                )),
+                Some(std::path::PathBuf::from(
+                    r"C:\ProgramData\Billow-Rust\service\billow-service.exe",
+                )),
+                Some("Billow".into()),
+                None,
+            );
+            let plan_missing =
+                win_service::plan_persistent_kill_switch_filters(&wfp_cfg_missing).unwrap();
+            assert!(
+                plan_missing
+                    .dynamic_filters
+                    .iter()
+                    .any(|f| f.name == "billow-dks-app-target-unavailable" && !f.permit),
+                "empty active-profile catalog must emit weight-13 target-unavailable block"
+            );
+            assert!(
+                !plan_missing
+                    .dynamic_filters
+                    .iter()
+                    .any(|f| f.name == "billow-dks-tun"),
+                "empty active-profile catalog must NOT emit billow-dks-tun permit for missing-target KS app"
+            );
+
+            // Once the target returns in node_catalog, WFP restores billow-dks-tun and drops the block.
+            let wfp_cfg_restored = takeover::windows_runtime::build_persistent_wfp_config(
+                &settings,
+                resolved_restored,
+                true,
+                Some(std::path::PathBuf::from(
+                    r"C:\ProgramData\Billow-Rust\service\runtime\billow-kernel.exe",
+                )),
+                Some(std::path::PathBuf::from(
+                    r"C:\ProgramData\Billow-Rust\service\billow-service.exe",
+                )),
+                Some("Billow".into()),
+                None,
+            );
+            let plan_restored =
+                win_service::plan_persistent_kill_switch_filters(&wfp_cfg_restored).unwrap();
+            assert!(
+                !plan_restored
+                    .dynamic_filters
+                    .iter()
+                    .any(|f| f.name == "billow-dks-app-target-unavailable"),
+                "restored target must clear target-unavailable block"
+            );
+            assert!(
+                plan_restored
+                    .dynamic_filters
+                    .iter()
+                    .any(|f| f.name == "billow-dks-tun" && f.permit)
+            );
+        }
 
         // Behavioral verification 2: emergency_unlock_all in-memory settings reset clears
         // persistent_kill_switch, kill_switch, kill_switch_offline_lan_whitelist, Block rules,
