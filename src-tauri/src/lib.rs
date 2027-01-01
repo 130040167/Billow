@@ -11460,7 +11460,7 @@ fn sync_windows_persistent_kill_switch_best_effort(
 ) -> Result<win_service::PersistentKillSwitchStatus, String> {
     #[cfg(target_os = "windows")]
     {
-        let (settings, available_targets, running, kernel_exe, tun_iface) =
+        let (settings, available_targets, has_active_profile, running, kernel_exe, tun_iface) =
             with_profile(app, |session| {
                 let snap = session.book.snapshot();
                 let mut targets = std::collections::BTreeSet::new();
@@ -11477,6 +11477,7 @@ fn sync_windows_persistent_kill_switch_best_effort(
                 (
                     snap.settings,
                     targets,
+                    snap.active_id.is_some(),
                     session.runtime.running() && session.book.is_connected(),
                     kernel_exe,
                     session.book.tun_device(),
@@ -11496,7 +11497,8 @@ fn sync_windows_persistent_kill_switch_best_effort(
         } else {
             None
         };
-        let targets_opt = (!available_targets.is_empty()).then_some(&available_targets);
+        let targets_opt = (has_active_profile || running || !available_targets.is_empty())
+            .then_some(&available_targets);
         takeover::windows_runtime::sync_persistent_kill_switch(
             &settings,
             targets_opt,
@@ -11802,6 +11804,7 @@ fn emergency_unlock_all(app: AppHandle) -> Result<win_service::UnlockAllReport, 
         let mut settings = book.snapshot().settings;
         settings.persistent_kill_switch = false;
         settings.kill_switch = false;
+        settings.kill_switch_offline_lan_whitelist = false;
         for rule in &mut settings.app_routing.rules {
             if rule.action == app_rules::AppRuleAction::Block {
                 rule.enabled = false;
@@ -16442,5 +16445,24 @@ rules:
                 "{fn_sig} must synchronize Windows inbound firewall rules"
             );
         }
+
+        // Verify empty catalog with active profile/running kernel stays Fail-Closed (passes Some(&available_targets))
+        // and emergency_unlock_all resets kill_switch_offline_lan_whitelist in memory.
+        let sync_idx = source
+            .find("fn sync_windows_persistent_kill_switch_best_effort(")
+            .expect("sync_windows_persistent_kill_switch_best_effort present");
+        let sync_snippet = &source[sync_idx..(sync_idx + 2_500).min(source.len())];
+        assert!(
+            sync_snippet.contains("has_active_profile || running || !available_targets.is_empty()"),
+            "active profile with empty catalog must pass Some(&available_targets) to preserve Fail-Closed"
+        );
+        let unlock_idx = source
+            .find("fn emergency_unlock_all(")
+            .expect("emergency_unlock_all present");
+        let unlock_snippet = &source[unlock_idx..(unlock_idx + 3_000).min(source.len())];
+        assert!(
+            unlock_snippet.contains("settings.kill_switch_offline_lan_whitelist = false;"),
+            "emergency_unlock_all must also reset kill_switch_offline_lan_whitelist in memory"
+        );
     }
 }
