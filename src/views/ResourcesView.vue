@@ -335,7 +335,7 @@ onBeforeUnmount(() => {
         @click="openForm(item)"
       >
         <template #subtitle>
-          <span v-if="warnings.has(item.id)" class="text-warn" data-testid="visual-provider-warnings">{{ tr('已跳过：{0}', { 0: tr(warnings.get(item.id)!) }) }}</span>
+          <span v-if="warnings.has(item.id)" class="text-warn" data-testid="visual-provider-warnings">{{ tr(warnings.get(item.id)!) }}</span>
           <template v-else-if="isRule && compact">{{ asRule(item).policy }} · {{ customText(item) }}</template>
           <template v-else>{{ customText(item) }}</template>
         </template>

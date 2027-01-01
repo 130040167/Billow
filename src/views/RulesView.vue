@@ -1350,7 +1350,7 @@ function onMore(item: MenuItem) {
     >
       <Icon name="alert" :size="15" />
       <span class="grow">
-        {{ tr('有 {0} 条可视化分流规则指向当前配置中不存在的策略组，已被安全跳过。', { 0: warningCount }) }}
+        {{ tr('有 {0} 条可视化分流规则的目标在当前配置中不存在，已改用 DIRECT。', { 0: warningCount }) }}
       </span>
       <button type="button" class="btn ghost sm" @click="openVisualRules()">
         {{ tr('修改规则') }}
