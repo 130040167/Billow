@@ -32,11 +32,13 @@ const MAX_PAYLOAD: usize = 0x3FFF;
 const SEALED_LENGTH: usize = 2 + TAG_LEN;
 const READ_LIMIT: usize = MAX_PAYLOAD + TAG_LEN + SEALED_LENGTH;
 
-// Keep at most one complete record per direction per worker. A stream
+// Keep at most one reusable buffer per direction per worker. A stream
 // owns any partial record across Pending, task migration or cancellation.
 // No borrow of the slot survives a call into the underlying transport.
 const SHARED_RECORD_MIN: usize = 2048;
-const WRITE_LIMIT: usize = MAX_PAYLOAD + 1 + 2 * (SEALED_LENGTH + TAG_LEN);
+// A 16/32/48/64 KiB relay read leaves 1/2/3/4 bytes after full SIP004 chunks.
+const MAX_COALESCED_WRITE: usize = MAX_PAYLOAD + 4;
+const WRITE_LIMIT: usize = MAX_COALESCED_WRITE + 2 * (SEALED_LENGTH + TAG_LEN);
 thread_local! {
     static READ_RECORD: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
     static WRITE_RECORD: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
@@ -332,13 +334,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SsStream<S> {
         if !matches!(this.write_state, WriteState::Ready) {
             ready!(this.poll_write_queue(cx))?;
         }
-        // The default 16 KiB relay read exceeds the SIP004 chunk limit
-        // by a single byte. Seal the tail as its own authenticated chunk
-        // in the same write, avoiding a second transport call.
-        let len = if buf.len() == MAX_PAYLOAD + 1 {
+        // Send a tiny tail with the last full chunk. Each chunk is still
+        // authenticated separately, and we never wait for more input.
+        let len = if buf.len() <= MAX_COALESCED_WRITE {
             buf.len()
         } else {
-            buf.len().min(MAX_PAYLOAD)
+            MAX_PAYLOAD
         };
         let needed = len + len.div_ceil(MAX_PAYLOAD) * (SEALED_LENGTH + TAG_LEN);
         if needed >= SHARED_RECORD_MIN {
@@ -780,6 +781,56 @@ mod tests {
     use futures_util::FutureExt;
 
     #[tokio::test]
+    async fn relay_sizes_send_the_tiny_tail_without_an_extra_transport_write() {
+        #[derive(Default)]
+        struct Transport {
+            wire: Vec<u8>,
+            writes: usize,
+        }
+
+        impl AsyncWrite for Transport {
+            fn poll_write(
+                mut self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.writes += 1;
+                self.wire.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        for units in 1..=4 {
+            let data: Vec<_> = (0..units * 16 * 1024).map(|i| i as u8).collect();
+            let salt = [units as u8; 32];
+            let cipher = SsCipher::Aes256Gcm;
+            let mut reference = layer_with_salt((), cipher, "fixture", &salt);
+            for chunk in data.chunks(MAX_PAYLOAD) {
+                reference.queue_chunk(chunk);
+            }
+            let mut writer = layer_with_salt(Transport::default(), cipher, "fixture", &salt);
+            writer.write_all(&data).await.unwrap();
+            assert_eq!(writer.inner.writes, units);
+            assert_eq!(writer.inner.wire, reference.write_buf);
+            assert_eq!(writer.write_nonce, reference.write_nonce);
+            assert!(writer.write_buf.capacity() < SHARED_RECORD_MIN);
+        }
+    }
+
+    #[tokio::test]
+    async fn larger_tails_still_accept_only_one_full_chunk() {
+        let mut writer = layer_with_salt(tokio::io::sink(), SsCipher::Aes128Gcm, "fixture", &[0; 16]);
+        let data = vec![7; MAX_COALESCED_WRITE + 1];
+        assert_eq!(writer.write(&data).await.unwrap(), MAX_PAYLOAD);
+    }
+
+    #[tokio::test]
     async fn coalesced_length_survives_every_split_and_partial_plaintext_read() {
         let cipher = SsCipher::Aes128Gcm;
         let salt = [7; 16];
@@ -867,13 +918,19 @@ mod tests {
 
     #[tokio::test]
     async fn large_backpressured_records_preserve_accepted_bytes() {
+        for len in MAX_PAYLOAD + 1..=MAX_COALESCED_WRITE {
+            check_backpressured_record(len).await;
+        }
+    }
+
+    async fn check_backpressured_record(len: usize) {
         let cipher = SsCipher::Aes128Gcm;
         let salt = [0xab; 16];
         let (writer, reader) = tokio::io::duplex(127);
         let mut writer = layer_with_salt(writer, cipher, "fixture", &salt);
         let mut reader = layer_with_salt(reader, cipher, "fixture", &[0; 16]);
         writer.inner.write_all(&salt).await.unwrap();
-        let mut expected = vec![0x77; MAX_PAYLOAD + 1];
+        let mut expected = vec![0x77; len];
         let accepted = writer.write(&expected).now_or_never().expect("queued one relay buffer");
         assert_eq!(accepted.unwrap(), expected.len());
         assert!(writer.write(b"cancel").now_or_never().is_none());
