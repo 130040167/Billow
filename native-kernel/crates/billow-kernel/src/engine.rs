@@ -9456,7 +9456,7 @@ x-billow-app-rules:
 
     #[tokio::test]
     async fn pure_rules_hot_reload_reuses_providers_groups_dns_with_zero_http_fetches() {
-        use std::io::{Read, Write};
+        use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
         use std::sync::atomic::AtomicUsize;
 
@@ -9472,9 +9472,18 @@ x-billow-app-rules:
                 while !stop_server.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let mut buf = [0u8; 2048];
-                            let n = stream.read(&mut buf).unwrap_or(0);
-                            let req = String::from_utf8_lossy(&buf[..n]);
+                            stream.set_nonblocking(false).unwrap();
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut req = String::new();
+                            {
+                                let mut reader = BufReader::new(&mut stream);
+                                while !req.ends_with("\r\n\r\n") {
+                                    match reader.read_line(&mut req) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(_) => {}
+                                    }
+                                }
+                            }
                             hits.fetch_add(1, Ordering::SeqCst);
                             let body = if req.starts_with("GET /rules ") {
                                 "payload:\n  - DOMAIN,from-provider.example\n"
@@ -9486,6 +9495,7 @@ x-billow-app-rules:
                                 body.len()
                             );
                             let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
                         }
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(5));
@@ -9679,7 +9689,7 @@ rules:
 
     #[tokio::test]
     async fn fast_reload_falls_back_to_full_when_rule_adds_unused_fallback_geosite_after_geo_update() {
-        use std::io::{Read, Write};
+        use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
 
         // Minimal protobuf GeoSite.dat with two lists: CN (one.test) and US (two.test).
@@ -9699,14 +9709,25 @@ rules:
             while !server_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let mut buf = [0u8; 2048];
-                        let _ = stream.read(&mut buf);
+                        stream.set_nonblocking(false).unwrap();
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut req = String::new();
+                        {
+                            let mut reader = BufReader::new(&mut stream);
+                            while !req.ends_with("\r\n\r\n") {
+                                match reader.read_line(&mut req) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {}
+                                }
+                            }
+                        }
                         let header = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             served_bytes.len()
                         );
                         let _ = stream.write_all(header.as_bytes());
                         let _ = stream.write_all(&served_bytes);
+                        let _ = stream.flush();
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));

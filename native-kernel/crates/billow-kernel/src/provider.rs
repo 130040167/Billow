@@ -2984,6 +2984,7 @@ mod cache_io {
 #[cfg(test)]
 mod reload_reuse_tests {
     use super::*;
+    use std::io::BufRead;
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
 
@@ -3001,9 +3002,18 @@ mod reload_reuse_tests {
                 while !stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let mut buf = [0u8; 2048];
-                            let n = stream.read(&mut buf).unwrap_or(0);
-                            let req = String::from_utf8_lossy(&buf[..n]);
+                            stream.set_nonblocking(false).unwrap();
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut req = String::new();
+                            {
+                                let mut reader = BufReader::new(&mut stream);
+                                while !req.ends_with("\r\n\r\n") {
+                                    match reader.read_line(&mut req) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(_) => {}
+                                    }
+                                }
+                            }
                             hits.fetch_add(1, Ordering::SeqCst);
                             let body = if req.starts_with("GET /rules-v2 ") {
                                 "payload:\n  - '+.v2.example'\n"
@@ -3017,6 +3027,7 @@ mod reload_reuse_tests {
                                 body.len()
                             );
                             let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(5));
@@ -3130,9 +3141,18 @@ rules:
                 while !stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let mut buf = [0u8; 2048];
-                            let n = stream.read(&mut buf).unwrap_or(0);
-                            let req = String::from_utf8_lossy(&buf[..n]);
+                            stream.set_nonblocking(false).unwrap();
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut req = String::new();
+                            {
+                                let mut reader = BufReader::new(&mut stream);
+                                while !req.ends_with("\r\n\r\n") {
+                                    match reader.read_line(&mut req) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(_) => {}
+                                    }
+                                }
+                            }
                             hits.fetch_add(1, Ordering::SeqCst);
                             let body = if req.starts_with("GET /rules-v2 ") {
                                 "payload:\n  - '+.renamed-v2.example'\n"
@@ -3148,6 +3168,7 @@ rules:
                                 body.len()
                             );
                             let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(5));

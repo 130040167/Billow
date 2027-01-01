@@ -34357,6 +34357,7 @@ rules:
             while !stop_server.load(Ordering::Relaxed) && Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut reader = BufReader::new(stream.try_clone().unwrap());
                         let mut first = String::new();
@@ -34382,6 +34383,7 @@ rules:
                             stream,
                             "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         );
+                        let _ = stream.flush();
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
