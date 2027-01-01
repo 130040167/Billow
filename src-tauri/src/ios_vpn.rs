@@ -2404,6 +2404,7 @@ mod tests {
                         mode: Some("direct".into()),
                         ..Default::default()
                     },
+                    ..Default::default()
                 },
                 SceneRule {
                     id: "office".into(),
@@ -2416,6 +2417,7 @@ mod tests {
                         mode: Some("rule".into()),
                         ..Default::default()
                     },
+                    ..Default::default()
                 },
                 SceneRule {
                     id: "dorm".into(),
@@ -2427,6 +2429,7 @@ mod tests {
                         disconnect: true,
                         ..Default::default()
                     },
+                    ..Default::default()
                 },
                 SceneRule {
                     id: "disabled".into(),
@@ -2438,6 +2441,7 @@ mod tests {
                         disconnect: true,
                         ..Default::default()
                     },
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -2469,6 +2473,7 @@ mod tests {
                     mode: Some("rule".into()),
                     ..Default::default()
                 },
+                ..Default::default()
             }],
             ..Default::default()
         }

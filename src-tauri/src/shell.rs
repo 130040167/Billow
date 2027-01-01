@@ -309,7 +309,100 @@ pub enum SceneNetworkKind {
     None,
 }
 
-/// Trigger condition of a scene rule (R11).
+/// Windows NLA network category reported by `INetworkListManager` (R7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowsNetworkCategory {
+    Public,
+    Private,
+    Domain,
+}
+
+impl WindowsNetworkCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Private => "private",
+            Self::Domain => "domain",
+        }
+    }
+
+    pub fn parse_lossy(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "public" => Some(Self::Public),
+            "private" => Some(Self::Private),
+            "domain" | "domain_authenticated" => Some(Self::Domain),
+            _ => None,
+        }
+    }
+}
+
+/// Match mode for `SceneConditionKind::InterfaceName` (R7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InterfaceMatchMode {
+    #[default]
+    Contains,
+    Exact,
+}
+
+fn is_default_interface_match_mode(mode: &InterfaceMatchMode) -> bool {
+    *mode == InterfaceMatchMode::Contains
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+/// Policy for standalone LAN Exposure Guard (R7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LanGuardPolicy {
+    /// Narrow LAN listeners on Windows Public networks (and startup unconfirmed state).
+    #[default]
+    PublicOnly,
+    /// Narrow LAN listeners unless the current network matches an explicit trusted network.
+    TrustedOnly,
+}
+
+/// Standalone LAN Exposure Guard settings (R7). Independent from ordinary
+/// network scene rules and preserved across `unlock-all` (R8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LanGuardSettings {
+    pub enabled: bool,
+    pub policy: LanGuardPolicy,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_ssids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_gateways: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_cidrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_interfaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_dns_suffixes: Vec<String>,
+    /// Optional opt-in for `TrustedOnly`: treat Windows Private/Domain networks as trusted.
+    #[serde(default)]
+    pub allow_private_and_domain: bool,
+}
+
+impl LanGuardSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.trusted_ssids = clean_ssid_list(self.trusted_ssids);
+        self.trusted_gateways = clean_ipv4_gateway_list(self.trusted_gateways);
+        self.trusted_cidrs = clean_cidr_list(self.trusted_cidrs);
+        self.trusted_interfaces = clean_interface_name_list(self.trusted_interfaces);
+        self.trusted_dns_suffixes = clean_dns_suffix_list(self.trusted_dns_suffixes);
+        self
+    }
+}
+
+/// Trigger condition of a scene rule (R11 / R7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SceneConditionKind {
@@ -318,6 +411,55 @@ pub enum SceneConditionKind {
     Cellular,
     Wired,
     DefaultFallback,
+    /// Match active IPv4 default gateway(s), e.g. `192.168.1.1`.
+    Ipv4Gateway,
+    /// Match local interface IP/subnet against CIDR(s), e.g. `10.20.0.0/16`.
+    LocalCidr,
+    /// Match active adapter or VPN interface name (contains or exact).
+    InterfaceName,
+    /// Match connection DNS suffix(es), e.g. `corp.example.com`.
+    DnsSuffix,
+    /// Match Windows NLA network category (`public`, `private`, `domain`).
+    WindowsNetworkCategory,
+    /// Combine multiple sub-conditions with `match_all` (AND / OR).
+    Composite,
+}
+
+/// One atomic matcher inside a composite / multi-condition scene rule (R7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SceneMatchCondition {
+    pub kind: SceneConditionKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_default_interface_match_mode")]
+    pub interface_match_mode: InterfaceMatchMode,
+}
+
+impl Default for SceneMatchCondition {
+    fn default() -> Self {
+        Self {
+            kind: SceneConditionKind::WifiSsid,
+            values: Vec::new(),
+            interface_match_mode: InterfaceMatchMode::Contains,
+        }
+    }
+}
+
+impl SceneMatchCondition {
+    pub fn normalized(mut self) -> Option<Self> {
+        if self.kind == SceneConditionKind::Composite {
+            return None;
+        }
+        self.values = normalize_condition_values(self.kind, self.values);
+        if self.kind != SceneConditionKind::InterfaceName {
+            self.interface_match_mode = InterfaceMatchMode::Contains;
+        }
+        if condition_requires_values(self.kind) && self.values.is_empty() {
+            return None;
+        }
+        Some(self)
+    }
 }
 
 /// Group -> node selection action within a scene rule (R11).
@@ -379,7 +521,7 @@ impl SceneRuleActions {
     }
 }
 
-/// One ordered network-scene automation rule (R11).
+/// One ordered network-scene automation rule (R11 / R7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SceneRule {
@@ -389,6 +531,19 @@ pub struct SceneRule {
     pub condition: SceneConditionKind,
     #[serde(default)]
     pub ssids: Vec<String>,
+    /// Condition match values for R7 conditions (`Ipv4Gateway`, `LocalCidr`,
+    /// `InterfaceName`, `DnsSuffix`, `WindowsNetworkCategory`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+    /// Match mode for `InterfaceName` (`contains` or `exact`).
+    #[serde(default, skip_serializing_if = "is_default_interface_match_mode")]
+    pub interface_match_mode: InterfaceMatchMode,
+    /// Optional sub-conditions combined via `match_all` (AND / OR).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<SceneMatchCondition>,
+    /// `true` = all conditions must match (AND); `false` = any matches (OR).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub match_all: bool,
     pub actions: SceneRuleActions,
 }
 
@@ -400,6 +555,10 @@ impl Default for SceneRule {
             enabled: true,
             condition: SceneConditionKind::WifiSsid,
             ssids: Vec::new(),
+            values: Vec::new(),
+            interface_match_mode: InterfaceMatchMode::Contains,
+            conditions: Vec::new(),
+            match_all: true,
             actions: SceneRuleActions::default(),
         }
     }
@@ -456,6 +615,9 @@ impl<'de> Deserialize<'de> for WifiSceneSettings {
     }
 }
 
+const MAX_SCENE_VALUES: usize = 32;
+const MAX_SCENE_COMPOSITE_CONDITIONS: usize = 8;
+
 fn clean_ssid_list(items: Vec<String>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     items
@@ -464,6 +626,144 @@ fn clean_ssid_list(items: Vec<String>) -> Vec<String> {
         .filter(|ssid| !ssid.is_empty() && seen.insert(ssid.clone()))
         .take(MAX_TRUSTED_SSIDS)
         .collect()
+}
+
+pub fn clean_ipv4_gateway_list(items: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    items
+        .into_iter()
+        .filter_map(|raw| {
+            let trimmed = clean_field(&raw, 64, true);
+            let ip: std::net::Ipv4Addr = trimmed.parse().ok()?;
+            if ip.is_unspecified() {
+                return None;
+            }
+            let text = ip.to_string();
+            seen.insert(text.clone()).then_some(text)
+        })
+        .take(MAX_SCENE_VALUES)
+        .collect()
+}
+
+pub fn parse_cidr_canonical(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (ip_str, prefix_str) = trimmed.split_once('/')?;
+    let ip: std::net::IpAddr = ip_str.trim().parse().ok()?;
+    let prefix: u8 = prefix_str.trim().parse().ok()?;
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if prefix > 32 {
+                return None;
+            }
+            let mask = if prefix == 0 {
+                0u32
+            } else {
+                u32::MAX << (32 - u32::from(prefix))
+            };
+            let net = std::net::Ipv4Addr::from(u32::from(v4) & mask);
+            Some(format!("{net}/{prefix}"))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if prefix > 128 {
+                return None;
+            }
+            let mask = if prefix == 0 {
+                0u128
+            } else {
+                u128::MAX << (128 - u32::from(prefix))
+            };
+            let net = std::net::Ipv6Addr::from(u128::from(v6) & mask);
+            Some(format!("{net}/{prefix}"))
+        }
+    }
+}
+
+pub fn clean_cidr_list(items: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    items
+        .into_iter()
+        .filter_map(|raw| {
+            let canonical = parse_cidr_canonical(&clean_field(&raw, 64, true))?;
+            seen.insert(canonical.clone()).then_some(canonical)
+        })
+        .take(MAX_SCENE_VALUES)
+        .collect()
+}
+
+pub fn clean_interface_name_list(items: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    items
+        .into_iter()
+        .filter_map(|raw| {
+            let cleaned = clean_field(&raw, 128, true);
+            if cleaned.is_empty() {
+                return None;
+            }
+            let key = cleaned.to_ascii_lowercase();
+            seen.insert(key).then_some(cleaned)
+        })
+        .take(MAX_SCENE_VALUES)
+        .collect()
+}
+
+pub fn clean_dns_suffix_list(items: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    items
+        .into_iter()
+        .filter_map(|raw| {
+            let cleaned = clean_field(&raw, 253, true)
+                .trim_matches('.')
+                .to_ascii_lowercase();
+            if cleaned.is_empty()
+                || cleaned.contains(char::is_whitespace)
+                || cleaned.contains("..")
+            {
+                return None;
+            }
+            seen.insert(cleaned.clone()).then_some(cleaned)
+        })
+        .take(MAX_SCENE_VALUES)
+        .collect()
+}
+
+pub fn clean_windows_category_list(items: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    items
+        .into_iter()
+        .filter_map(|raw| {
+            let cat = WindowsNetworkCategory::parse_lossy(&raw)?;
+            let text = cat.as_str().to_string();
+            seen.insert(text.clone()).then_some(text)
+        })
+        .take(3)
+        .collect()
+}
+
+fn condition_requires_values(kind: SceneConditionKind) -> bool {
+    matches!(
+        kind,
+        SceneConditionKind::WifiSsid
+            | SceneConditionKind::Ipv4Gateway
+            | SceneConditionKind::LocalCidr
+            | SceneConditionKind::InterfaceName
+            | SceneConditionKind::DnsSuffix
+            | SceneConditionKind::WindowsNetworkCategory
+    )
+}
+
+fn normalize_condition_values(kind: SceneConditionKind, values: Vec<String>) -> Vec<String> {
+    match kind {
+        SceneConditionKind::WifiSsid => clean_ssid_list(values),
+        SceneConditionKind::Ipv4Gateway => clean_ipv4_gateway_list(values),
+        SceneConditionKind::LocalCidr => clean_cidr_list(values),
+        SceneConditionKind::InterfaceName => clean_interface_name_list(values),
+        SceneConditionKind::DnsSuffix => clean_dns_suffix_list(values),
+        SceneConditionKind::WindowsNetworkCategory => clean_windows_category_list(values),
+        SceneConditionKind::Cellular
+        | SceneConditionKind::Wired
+        | SceneConditionKind::DefaultFallback
+        | SceneConditionKind::Composite => Vec::new(),
+    }
 }
 
 impl WifiSceneSettings {
@@ -493,6 +793,7 @@ impl WifiSceneSettings {
                 condition: SceneConditionKind::WifiSsid,
                 ssids: self.trusted_ssids.clone(),
                 actions,
+                ..Default::default()
             });
         }
 
@@ -513,11 +814,24 @@ impl WifiSceneSettings {
             }
             rule.id = id;
             rule.name = clean_field(&rule.name, 64, true);
-            rule.ssids = if rule.condition == SceneConditionKind::WifiSsid {
-                clean_ssid_list(rule.ssids)
+            if rule.condition == SceneConditionKind::WifiSsid {
+                let mut merged = rule.ssids;
+                merged.extend(rule.values);
+                rule.ssids = clean_ssid_list(merged);
+                rule.values = Vec::new();
             } else {
-                Vec::new()
-            };
+                rule.ssids = Vec::new();
+                rule.values = normalize_condition_values(rule.condition, rule.values);
+            }
+            if rule.condition != SceneConditionKind::InterfaceName {
+                rule.interface_match_mode = InterfaceMatchMode::Contains;
+            }
+            rule.conditions = rule
+                .conditions
+                .into_iter()
+                .filter_map(SceneMatchCondition::normalized)
+                .take(MAX_SCENE_COMPOSITE_CONDITIONS)
+                .collect();
             rule.actions = rule.actions.normalized();
             clean_rules.push(rule);
         }
@@ -551,9 +865,21 @@ impl WifiSceneSettings {
     #[allow(dead_code)]
     pub fn has_any_enabled_rule(&self) -> bool {
         self.rules.iter().any(|rule| {
-            rule.enabled
-                && !rule.actions.is_empty()
-                && (rule.condition != SceneConditionKind::WifiSsid || !rule.ssids.is_empty())
+            if !rule.enabled || rule.actions.is_empty() {
+                return false;
+            }
+            match rule.condition {
+                SceneConditionKind::WifiSsid => !rule.ssids.is_empty(),
+                SceneConditionKind::Ipv4Gateway
+                | SceneConditionKind::LocalCidr
+                | SceneConditionKind::InterfaceName
+                | SceneConditionKind::DnsSuffix
+                | SceneConditionKind::WindowsNetworkCategory => !rule.values.is_empty(),
+                SceneConditionKind::Composite => !rule.conditions.is_empty(),
+                SceneConditionKind::Cellular
+                | SceneConditionKind::Wired
+                | SceneConditionKind::DefaultFallback => true,
+            }
         })
     }
 }
@@ -616,6 +942,9 @@ pub struct ShellState {
     /// Cross-platform Wi-Fi / SSID automation settings (R5), synced via `ShellBackup`.
     #[serde(default)]
     pub wifi_scene: WifiSceneSettings,
+    /// Standalone LAN Exposure Guard settings (R7), synced via `ShellBackup` and preserved across `unlock-all`.
+    #[serde(default, skip_serializing_if = "LanGuardSettings::is_default")]
+    pub lan_guard: LanGuardSettings,
     /// Machine-local WebDAV bidirectional auto-sync switch (R6). Never in `ShellBackup`.
     #[serde(default)]
     pub webdav_auto_sync: bool,
@@ -739,6 +1068,7 @@ impl Default for ShellState {
             favorite_nodes: BTreeMap::new(),
             home_pinned_groups: Vec::new(),
             wifi_scene: WifiSceneSettings::default(),
+            lan_guard: LanGuardSettings::default(),
             webdav_auto_sync: false,
             webdav_sync_interval_mins: DEFAULT_SYNC_INTERVAL_MINS,
             webdav_sync_max_remote: DEFAULT_SYNC_MAX_REMOTE,
@@ -788,6 +1118,9 @@ pub struct ShellBackup {
     pub home_pinned_groups: Vec<String>,
     /// Wi-Fi / SSID automation preferences (R5).
     pub wifi_scene: WifiSceneSettings,
+    /// Standalone LAN Exposure Guard settings (R7).
+    #[serde(default, skip_serializing_if = "LanGuardSettings::is_default")]
+    pub lan_guard: LanGuardSettings,
     /// Exit IP details opt-in (R3).
     pub exit_ip_details: bool,
     /// Insecure node marks opt-in (R4).
@@ -823,6 +1156,7 @@ impl Default for ShellBackup {
             favorite_nodes: BTreeMap::new(),
             home_pinned_groups: Vec::new(),
             wifi_scene: WifiSceneSettings::default(),
+            lan_guard: LanGuardSettings::default(),
             exit_ip_details: false,
             insecure_node_marks: false,
             traffic_insights: false,
@@ -850,6 +1184,7 @@ impl ShellBackup {
             favorite_nodes: clean_favorite_nodes(&state.favorite_nodes),
             home_pinned_groups: clean_home_pinned_groups(&state.home_pinned_groups),
             wifi_scene: state.wifi_scene.clone().normalized(),
+            lan_guard: state.lan_guard.clone().normalized(),
             exit_ip_details: state.exit_ip_details,
             insecure_node_marks: state.insecure_node_marks,
             traffic_insights: state.traffic_insights,
@@ -886,6 +1221,7 @@ impl ShellBackup {
             favorite_nodes: clean_favorite_nodes(&self.favorite_nodes),
             home_pinned_groups: clean_home_pinned_groups(&self.home_pinned_groups),
             wifi_scene: self.wifi_scene.clone().normalized(),
+            lan_guard: self.lan_guard.clone().normalized(),
             exit_ip_details: self.exit_ip_details,
             insecure_node_marks: self.insecure_node_marks,
             traffic_insights: self.traffic_insights,
@@ -1008,6 +1344,7 @@ pub fn normalize(mut state: ShellState) -> ShellState {
         state.floating_window_y = None;
     }
     state.wifi_scene = state.wifi_scene.normalized();
+    state.lan_guard = state.lan_guard.normalized();
     state.webdav_sync_interval_mins = resolve_sync_interval_mins(state.webdav_sync_interval_mins);
     state.webdav_sync_max_remote = resolve_sync_max_remote(state.webdav_sync_max_remote);
     if usable_window_size(state.width, state.height).is_none() {
@@ -1230,6 +1567,7 @@ mod tests {
                 action: WifiSceneAction::Disconnect,
                 ..Default::default()
             },
+            lan_guard: LanGuardSettings::default(),
             webdav_auto_sync: true,
             webdav_sync_interval_mins: 30,
             webdav_sync_max_remote: 15,
@@ -1633,6 +1971,7 @@ mod tests {
                         ],
                         disconnect: false,
                     },
+                    ..Default::default()
                 },
                 SceneRule {
                     id: "rule-1".into(),
@@ -1645,6 +1984,7 @@ mod tests {
                         disconnect: true,
                         ..Default::default()
                     },
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -1871,5 +2211,124 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn r7_multi_condition_scene_rules_and_lan_guard_normalize_and_round_trip() {
+        let settings = WifiSceneSettings {
+            enabled: true,
+            rules: vec![
+                SceneRule {
+                    id: "gw".into(),
+                    name: "Corp GW".into(),
+                    enabled: true,
+                    condition: SceneConditionKind::Ipv4Gateway,
+                    values: vec!["10.0.0.1".into(), "0.0.0.0".into(), "bad".into(), "10.0.0.1".into()],
+                    actions: SceneRuleActions { mode: Some("direct".into()), ..Default::default() },
+                    ..Default::default()
+                },
+                SceneRule {
+                    id: "cidr".into(),
+                    name: "Office Subnet".into(),
+                    enabled: true,
+                    condition: SceneConditionKind::LocalCidr,
+                    values: vec!["192.168.10.55/24".into(), "192.168.10.1/24".into(), "bad/99".into()],
+                    actions: SceneRuleActions { mode: Some("rule".into()), ..Default::default() },
+                    ..Default::default()
+                },
+                SceneRule {
+                    id: "iface".into(),
+                    name: "Corp VPN".into(),
+                    enabled: true,
+                    condition: SceneConditionKind::InterfaceName,
+                    values: vec![" WireGuard ".into(), "wireguard".into(), "".into()],
+                    interface_match_mode: InterfaceMatchMode::Exact,
+                    actions: SceneRuleActions { mode: Some("direct".into()), ..Default::default() },
+                    ..Default::default()
+                },
+                SceneRule {
+                    id: "dns".into(),
+                    name: "Corp DNS".into(),
+                    enabled: true,
+                    condition: SceneConditionKind::DnsSuffix,
+                    values: vec![".Corp.Example.COM.".into(), "corp.example.com".into(), "bad..host".into()],
+                    actions: SceneRuleActions { mode: Some("rule".into()), ..Default::default() },
+                    ..Default::default()
+                },
+                SceneRule {
+                    id: "win-cat".into(),
+                    name: "Domain Net".into(),
+                    enabled: true,
+                    condition: SceneConditionKind::WindowsNetworkCategory,
+                    values: vec!["DOMAIN".into(), "domain_authenticated".into(), "bogus".into()],
+                    actions: SceneRuleActions { mode: Some("direct".into()), ..Default::default() },
+                    ..Default::default()
+                },
+                SceneRule {
+                    id: "combo".into(),
+                    name: "Combo".into(),
+                    enabled: true,
+                    condition: SceneConditionKind::Composite,
+                    conditions: vec![
+                        SceneMatchCondition {
+                            kind: SceneConditionKind::Ipv4Gateway,
+                            values: vec!["10.10.0.1".into()],
+                            ..Default::default()
+                        },
+                        SceneMatchCondition {
+                            kind: SceneConditionKind::Composite, // nested composite dropped
+                            values: vec![],
+                            ..Default::default()
+                        },
+                        SceneMatchCondition {
+                            kind: SceneConditionKind::DnsSuffix,
+                            values: vec!["internal.lan".into()],
+                            ..Default::default()
+                        },
+                    ],
+                    match_all: false,
+                    actions: SceneRuleActions { disconnect: true, ..Default::default() },
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+        .normalized();
+
+        assert_eq!(settings.rules[0].values, vec!["10.0.0.1"]);
+        assert_eq!(settings.rules[1].values, vec!["192.168.10.0/24"]);
+        assert_eq!(settings.rules[2].values, vec!["WireGuard"]);
+        assert_eq!(settings.rules[2].interface_match_mode, InterfaceMatchMode::Exact);
+        assert_eq!(settings.rules[3].values, vec!["corp.example.com"]);
+        assert_eq!(settings.rules[4].values, vec!["domain"]);
+        assert_eq!(settings.rules[5].conditions.len(), 2);
+        assert!(!settings.rules[5].match_all);
+        assert!(settings.has_any_enabled_rule());
+
+        // LanGuardSettings defaults off, normalizes, and round-trips through ShellBackup.
+        let mut state = ShellState::default();
+        assert!(!state.lan_guard.enabled);
+        assert_eq!(state.lan_guard.policy, LanGuardPolicy::PublicOnly);
+        state.lan_guard = LanGuardSettings {
+            enabled: true,
+            policy: LanGuardPolicy::TrustedOnly,
+            trusted_ssids: vec![" Home ".into(), "Home".into()],
+            trusted_gateways: vec!["192.168.1.1".into(), "0.0.0.0".into()],
+            trusted_cidrs: vec!["192.168.1.99/24".into()],
+            trusted_interfaces: vec!["Ethernet".into()],
+            trusted_dns_suffixes: vec![".Home.LAN.".into()],
+            allow_private_and_domain: true,
+        };
+        let norm = normalize(state);
+        assert_eq!(norm.lan_guard.trusted_ssids, vec!["Home"]);
+        assert_eq!(norm.lan_guard.trusted_gateways, vec!["192.168.1.1"]);
+        assert_eq!(norm.lan_guard.trusted_cidrs, vec!["192.168.1.0/24"]);
+        assert_eq!(norm.lan_guard.trusted_dns_suffixes, vec!["home.lan"]);
+
+        let encoded = serde_json::to_string(&ShellBackup::of(&norm)).unwrap();
+        let restored = serde_json::from_str::<ShellBackup>(&encoded)
+            .unwrap()
+            .apply(&ShellState::default());
+        assert_eq!(restored.lan_guard, norm.lan_guard);
     }
 }

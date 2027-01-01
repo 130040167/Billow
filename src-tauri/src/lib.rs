@@ -27,6 +27,7 @@ mod http_url;
 mod i18n;
 mod ios_vpn;
 mod kernel;
+mod lan_guard;
 mod mrs;
 mod nodes;
 mod override_engine;
@@ -50,9 +51,11 @@ mod resources;
 mod visual_providers;
 mod visual_rules;
 mod wifi_scene;
+mod win_firewall;
 #[cfg(target_os = "windows")]
 mod win_process;
 mod win_service;
+mod wsl;
 
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};

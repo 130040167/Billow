@@ -21,8 +21,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::{self, Key};
 use crate::shell::{
-    SceneConditionKind, SceneNetworkKind, SceneNodeSelection, SceneRule, SceneRuleActions,
-    WifiSceneAction, WifiSceneSettings,
+    InterfaceMatchMode, SceneConditionKind, SceneMatchCondition, SceneNetworkKind,
+    SceneNodeSelection, SceneRule, SceneRuleActions, WifiSceneAction, WifiSceneSettings,
+    WindowsNetworkCategory,
 };
 
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_secs(3);
@@ -64,11 +65,110 @@ impl PermissionState {
     }
 }
 
+/// Live network environment context probed from the host OS for R7 multi-condition
+/// scene matching, LAN Exposure Guard, and one-click UI prefill.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssid: Option<String>,
+    #[serde(default)]
+    pub network_kind: SceneNetworkKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipv4_gateways: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_cidrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interface_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_suffixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_network_category: Option<WindowsNetworkCategory>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows_network_categories: Vec<WindowsNetworkCategory>,
+}
+
+impl NetworkContext {
+    pub fn from_basic(ssid: Option<String>, network_kind: SceneNetworkKind) -> Self {
+        let effective_kind = if ssid.is_some() {
+            SceneNetworkKind::Wifi
+        } else {
+            network_kind
+        };
+        Self {
+            ssid,
+            network_kind: effective_kind,
+            ..Default::default()
+        }
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.ssid = sanitize_ssid(self.ssid.as_deref());
+        if self.ssid.is_some() {
+            self.network_kind = SceneNetworkKind::Wifi;
+        }
+        self.ipv4_gateways = crate::shell::clean_ipv4_gateway_list(self.ipv4_gateways);
+        self.local_cidrs = crate::shell::clean_cidr_list(self.local_cidrs);
+        self.local_ips = {
+            let mut seen = BTreeSet::new();
+            self.local_ips
+                .into_iter()
+                .filter_map(|raw| raw.trim().parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string()))
+                .filter(|ip| seen.insert(ip.clone()))
+                .collect()
+        };
+        self.interface_names = crate::shell::clean_interface_name_list(self.interface_names);
+        self.dns_suffixes = crate::shell::clean_dns_suffix_list(self.dns_suffixes);
+        let mut cats = BTreeSet::new();
+        for cat in self.windows_network_categories {
+            cats.insert(cat);
+        }
+        if let Some(cat) = self.windows_network_category {
+            cats.insert(cat);
+        }
+        self.windows_network_categories = cats.into_iter().collect();
+        if self.windows_network_category.is_none() {
+            self.windows_network_category = primary_windows_category(&self.windows_network_categories);
+        }
+        self
+    }
+
+    pub fn has_any_signal(&self) -> bool {
+        self.ssid.is_some()
+            || self.network_kind != SceneNetworkKind::Unknown
+            || !self.ipv4_gateways.is_empty()
+            || !self.local_cidrs.is_empty()
+            || !self.local_ips.is_empty()
+            || !self.interface_names.is_empty()
+            || !self.dns_suffixes.is_empty()
+            || self.windows_network_category.is_some()
+    }
+}
+
+/// Security-first primary Windows category selection: if ANY connected network is
+/// Public, report Public so LAN Exposure Guard defaults safe; else Private; else Domain.
+pub fn primary_windows_category(
+    categories: &[WindowsNetworkCategory],
+) -> Option<WindowsNetworkCategory> {
+    if categories.contains(&WindowsNetworkCategory::Public) {
+        Some(WindowsNetworkCategory::Public)
+    } else if categories.contains(&WindowsNetworkCategory::Private) {
+        Some(WindowsNetworkCategory::Private)
+    } else if categories.contains(&WindowsNetworkCategory::Domain) {
+        Some(WindowsNetworkCategory::Domain)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiProbe {
     pub ssid: Option<String>,
     pub network_kind: SceneNetworkKind,
     pub permission: PermissionState,
+    pub context: NetworkContext,
 }
 
 /// Live profile/proxy state passed into the scene engine so rules can switch
@@ -140,6 +240,10 @@ impl Default for WifiSceneCapabilities {
 
 impl WifiSceneCapabilities {
     pub fn for_platform(platform_mode: &str) -> Self {
+        Self::for_platform_os(platform_mode, cfg!(target_os = "windows"))
+    }
+
+    pub fn for_platform_os(platform_mode: &str, is_windows: bool) -> Self {
         match platform_mode {
             "ios_on_demand" => Self {
                 conditions: vec![SceneConditionKind::WifiSsid],
@@ -162,21 +266,32 @@ impl WifiSceneCapabilities {
                 ],
                 limitation_note: None,
             },
-            _ => Self {
-                conditions: vec![
+            _ => {
+                let mut conditions = vec![
                     SceneConditionKind::WifiSsid,
                     SceneConditionKind::Wired,
-                    SceneConditionKind::DefaultFallback,
-                ],
-                background_full_actions: true,
-                background_actions: vec![
-                    "profile".to_string(),
-                    "mode".to_string(),
-                    "node".to_string(),
-                    "disconnect".to_string(),
-                ],
-                limitation_note: None,
-            },
+                    SceneConditionKind::Ipv4Gateway,
+                    SceneConditionKind::LocalCidr,
+                    SceneConditionKind::InterfaceName,
+                    SceneConditionKind::DnsSuffix,
+                ];
+                if is_windows {
+                    conditions.push(SceneConditionKind::WindowsNetworkCategory);
+                }
+                conditions.push(SceneConditionKind::Composite);
+                conditions.push(SceneConditionKind::DefaultFallback);
+                Self {
+                    conditions,
+                    background_full_actions: true,
+                    background_actions: vec![
+                        "profile".to_string(),
+                        "mode".to_string(),
+                        "node".to_string(),
+                        "disconnect".to_string(),
+                    ],
+                    limitation_note: None,
+                }
+            }
         }
     }
 }
@@ -204,12 +319,14 @@ pub struct WifiSceneStatus {
     pub platform_mode: String,
     #[serde(default)]
     pub capabilities: WifiSceneCapabilities,
+    /// Real-time host network context for one-click prefill in the scene editor (R7).
+    #[serde(default)]
+    pub network_context: NetworkContext,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NetworkSample {
-    ssid: Option<String>,
-    network_kind: SceneNetworkKind,
+    context: NetworkContext,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,10 +381,12 @@ pub struct WifiSceneMachine {
     permission: PermissionState,
     raw_ssid: Option<String>,
     raw_network_kind: SceneNetworkKind,
+    raw_context: NetworkContext,
     pending_sample: Option<NetworkSample>,
     pending_since: Option<Instant>,
     stable_ssid: Option<String>,
     stable_network_kind: SceneNetworkKind,
+    stable_context: NetworkContext,
     engaged: Option<EngagedScene>,
     pre_trust: Option<PreTrustState>,
     manually_overridden_key: Option<String>,
@@ -308,10 +427,12 @@ impl WifiSceneMachine {
             },
             raw_ssid: None,
             raw_network_kind: SceneNetworkKind::Unknown,
+            raw_context: NetworkContext::default(),
             pending_sample: None,
             pending_since: None,
             stable_ssid: None,
             stable_network_kind: SceneNetworkKind::Unknown,
+            stable_context: NetworkContext::default(),
             engaged: None,
             pre_trust: None,
             manually_overridden_key: None,
@@ -361,17 +482,27 @@ impl WifiSceneMachine {
         permission: PermissionState,
     ) {
         let clean = sanitize_ssid(ssid);
+        let ctx = NetworkContext::from_basic(clean, network_kind);
+        self.record_context_for_display(ctx, permission);
+    }
+
+    /// Updates displayed `network_context`, `current_ssid`, and `permission` for
+    /// read-only status queries without advancing debounce timers.
+    pub fn record_context_for_display(
+        &mut self,
+        context: NetworkContext,
+        permission: PermissionState,
+    ) {
+        let normalized = context.normalized();
         self.permission = permission;
-        if permission != PermissionState::Granted && clean.is_none() {
+        if permission != PermissionState::Granted && !normalized.has_any_signal() {
             self.raw_ssid = None;
             self.raw_network_kind = SceneNetworkKind::Unknown;
+            self.raw_context = NetworkContext::default();
         } else {
-            self.raw_network_kind = if clean.is_some() {
-                SceneNetworkKind::Wifi
-            } else {
-                network_kind
-            };
-            self.raw_ssid = clean;
+            self.raw_ssid = normalized.ssid.clone();
+            self.raw_network_kind = normalized.network_kind;
+            self.raw_context = normalized;
         }
     }
 
@@ -383,6 +514,13 @@ impl WifiSceneMachine {
             self.stable_network_kind
         } else {
             self.raw_network_kind
+        };
+        let network_context = if self.raw_context.has_any_signal() {
+            self.raw_context.clone()
+        } else if self.stable_context.has_any_signal() {
+            self.stable_context.clone()
+        } else {
+            NetworkContext::from_basic(current_ssid.clone(), current_network_kind)
         };
         let engaged = self.engaged.as_ref();
         let overridden = self.settings.enabled
@@ -408,6 +546,7 @@ impl WifiSceneMachine {
             overridden,
             capabilities: WifiSceneCapabilities::for_platform(&platform_mode),
             platform_mode,
+            network_context,
         }
     }
 
@@ -439,17 +578,17 @@ impl WifiSceneMachine {
             return WifiSceneEffect::None;
         }
         #[cfg(any(target_os = "android", test))]
-        if self.wifi_handle != 0 && self.raw_ssid.is_none() && self.stable_network_kind == SceneNetworkKind::Unknown {
+        if self.wifi_handle != 0
+            && self.raw_ssid.is_none()
+            && !self.stable_context.has_any_signal()
+        {
             return WifiSceneEffect::None;
         }
         if prev_rules != self.settings.rules && self.engaged.is_some() {
             // Re-evaluate under the newly saved rules on the current network.
             self.manually_overridden_key = None;
         }
-        if self.permission != PermissionState::Granted
-            && self.stable_ssid.is_none()
-            && self.stable_network_kind == SceneNetworkKind::Unknown
-        {
+        if self.permission != PermissionState::Granted && !self.stable_context.has_any_signal() {
             return WifiSceneEffect::None;
         }
         self.reconcile(state)
@@ -489,33 +628,50 @@ impl WifiSceneMachine {
         state: &SceneCurrentState,
     ) -> WifiSceneEffect {
         let clean = sanitize_ssid(ssid);
+        let ctx = NetworkContext::from_basic(clean, network_kind);
+        self.observe_context(ctx, permission, now, state)
+    }
+
+    /// Feeds a full R7 [`NetworkContext`] sample into the debouncer and state machine.
+    pub fn observe_context(
+        &mut self,
+        context: NetworkContext,
+        permission: PermissionState,
+        now: Instant,
+        state: &SceneCurrentState,
+    ) -> WifiSceneEffect {
+        let normalized = context.normalized();
         self.permission = permission;
 
-        // If the OS denied or restricted SSID reading and returned no SSID,
+        // If the OS denied or restricted SSID reading and returned no network signals,
         // keep the current proxy state completely untouched (R5/R11 safety rule).
-        if permission != PermissionState::Granted && clean.is_none() {
+        let has_non_ssid_signal = !normalized.ipv4_gateways.is_empty()
+            || !normalized.local_cidrs.is_empty()
+            || !normalized.local_ips.is_empty()
+            || !normalized.interface_names.is_empty()
+            || !normalized.dns_suffixes.is_empty()
+            || normalized.windows_network_category.is_some();
+        if permission != PermissionState::Granted
+            && normalized.ssid.is_none()
+            && !has_non_ssid_signal
+        {
             self.raw_ssid = None;
             self.raw_network_kind = SceneNetworkKind::Unknown;
+            self.raw_context = NetworkContext::default();
             self.pending_sample = None;
             self.pending_since = None;
             return WifiSceneEffect::None;
         }
 
-        let effective_kind = if clean.is_some() {
-            SceneNetworkKind::Wifi
-        } else {
-            network_kind
-        };
-        self.raw_ssid = clean.clone();
-        self.raw_network_kind = effective_kind;
+        self.raw_ssid = normalized.ssid.clone();
+        self.raw_network_kind = normalized.network_kind;
+        self.raw_context = normalized.clone();
 
         let sample = NetworkSample {
-            ssid: clean,
-            network_kind: effective_kind,
+            context: normalized,
         };
         let stable = NetworkSample {
-            ssid: self.stable_ssid.clone(),
-            network_kind: self.stable_network_kind,
+            context: self.stable_context.clone(),
         };
 
         if sample == stable {
@@ -648,6 +804,7 @@ impl WifiSceneMachine {
                 self.engaged = None;
                 self.stable_ssid = None;
                 self.stable_network_kind = SceneNetworkKind::Unknown;
+                self.stable_context = NetworkContext::default();
             }
         }
         let clean = sanitize_ssid(ssid);
@@ -687,8 +844,9 @@ impl WifiSceneMachine {
     fn commit_pending(&mut self, state: &SceneCurrentState) -> WifiSceneEffect {
         if let Some(next_sample) = self.pending_sample.take() {
             self.pending_since = None;
-            self.stable_ssid = next_sample.ssid;
-            self.stable_network_kind = next_sample.network_kind;
+            self.stable_ssid = next_sample.context.ssid.clone();
+            self.stable_network_kind = next_sample.context.network_kind;
+            self.stable_context = next_sample.context;
 
             let matched = self.match_rule();
             let current_key = matched.as_ref().map(|(_, key)| key.as_str());
@@ -716,67 +874,49 @@ impl WifiSceneMachine {
     /// Evaluates enabled scene rules in list order and returns the first match
     /// together with its session identity key (for manual-override scoping).
     fn match_rule(&self) -> Option<(SceneRule, String)> {
-        let ssid = self.stable_ssid.as_deref();
-        let kind = self.stable_network_kind;
         for rule in &self.settings.rules {
             if !rule.enabled || rule.actions.is_empty() {
                 continue;
             }
-            match rule.condition {
-                SceneConditionKind::WifiSsid => {
-                    if let Some(current) = ssid {
-                        if rule.ssids.iter().any(|candidate| candidate == current) {
-                            return Some((rule.clone(), format!("wifi:{current}")));
-                        }
-                    }
-                }
-                SceneConditionKind::Cellular => {
-                    if ssid.is_none() && kind == SceneNetworkKind::Cellular {
-                        return Some((rule.clone(), "cellular".to_string()));
-                    }
-                }
-                SceneConditionKind::Wired => {
-                    if ssid.is_none() && kind == SceneNetworkKind::Wired {
-                        return Some((rule.clone(), "wired".to_string()));
-                    }
-                }
-                SceneConditionKind::DefaultFallback => {
-                    if self.permission == PermissionState::Granted
-                        || ssid.is_some()
-                        || kind != SceneNetworkKind::Unknown
-                    {
-                        let key = match ssid {
-                            Some(s) => format!("fallback:wifi:{s}"),
-                            None => format!("fallback:{kind:?}"),
-                        };
-                        return Some((rule.clone(), key));
-                    }
-                }
+            if let Some(key) = rule_matches_context(rule, &self.stable_context, self.permission) {
+                return Some((rule.clone(), key));
             }
         }
         None
     }
 
     fn rule_reason(rule: &SceneRule, ssid: Option<&str>) -> String {
-        let target = ssid
-            .filter(|s| !s.is_empty())
-            .or_else(|| (!rule.name.is_empty()).then_some(rule.name.as_str()))
+        let target = (!rule.name.is_empty())
+            .then_some(rule.name.as_str())
+            .or_else(|| ssid.filter(|s| !s.is_empty()))
             .unwrap_or_else(|| match rule.condition {
                 SceneConditionKind::WifiSsid => "Wi-Fi",
                 SceneConditionKind::Cellular => "蜂窝网络",
                 SceneConditionKind::Wired => "有线网络",
+                SceneConditionKind::Ipv4Gateway => "IPv4 网关",
+                SceneConditionKind::LocalCidr => "本地网段",
+                SceneConditionKind::InterfaceName => "网卡 / VPN",
+                SceneConditionKind::DnsSuffix => "DNS 后缀",
+                SceneConditionKind::WindowsNetworkCategory => "Windows 网络类别",
+                SceneConditionKind::Composite => "组合网络条件",
                 SceneConditionKind::DefaultFallback => "默认场景",
             });
+        // Preserve legacy SSID display when rule is a WifiSsid rule with live SSID.
+        let display_target = if rule.condition == SceneConditionKind::WifiSsid {
+            ssid.filter(|s| !s.is_empty()).unwrap_or(target)
+        } else {
+            target
+        };
         if rule.actions.disconnect {
-            return i18n::tr_args(Key::WifiSceneEnteredDisconnect, &[("ssid", target)]);
+            return i18n::tr_args(Key::WifiSceneEnteredDisconnect, &[("ssid", display_target)]);
         }
         if rule.actions.profile_id.is_none()
             && rule.actions.node_selections.is_empty()
             && rule.actions.mode.as_deref() == Some("direct")
         {
-            return i18n::tr_args(Key::WifiSceneEnteredDirect, &[("ssid", target)]);
+            return i18n::tr_args(Key::WifiSceneEnteredDirect, &[("ssid", display_target)]);
         }
-        format!("已应用网络场景「{target}」")
+        format!("已应用网络场景「{display_target}」")
     }
 
     fn reconcile(&mut self, state: &SceneCurrentState) -> WifiSceneEffect {
@@ -993,7 +1133,267 @@ pub(crate) fn non_wifi_network_kind() -> SceneNetworkKind {
     }
 }
 
-// ─────────────────────────── Linux Output Parsers ───────────────────────────
+// ─────────────────────────── R7 Multi-Condition Matching ───────────────────────────
+
+pub fn ip_in_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
+    let Some((net_str, prefix_str)) = cidr.trim().split_once('/') else {
+        return false;
+    };
+    let Ok(net_ip) = net_str.trim().parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let Ok(prefix) = prefix_str.trim().parse::<u8>() else {
+        return false;
+    };
+    match (ip, net_ip) {
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) if prefix <= 32 => {
+            let mask = if prefix == 0 {
+                0u32
+            } else {
+                u32::MAX << (32 - u32::from(prefix))
+            };
+            (u32::from(a) & mask) == (u32::from(b) & mask)
+        }
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) if prefix <= 128 => {
+            let mask = if prefix == 0 {
+                0u128
+            } else {
+                u128::MAX << (128 - u32::from(prefix))
+            };
+            (u128::from(a) & mask) == (u128::from(b) & mask)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if `candidate_cidr` is identical to or a subnet of `rule_cidr`.
+pub fn cidr_contained_in(candidate_cidr: &str, rule_cidr: &str) -> bool {
+    let Some((cand_ip_s, cand_p_s)) = candidate_cidr.trim().split_once('/') else {
+        return false;
+    };
+    let Some((_, rule_p_s)) = rule_cidr.trim().split_once('/') else {
+        return false;
+    };
+    let (Ok(cand_ip), Ok(cand_p), Ok(rule_p)) = (
+        cand_ip_s.trim().parse::<std::net::IpAddr>(),
+        cand_p_s.trim().parse::<u8>(),
+        rule_p_s.trim().parse::<u8>(),
+    ) else {
+        return false;
+    };
+    cand_p >= rule_p && ip_in_cidr(cand_ip, rule_cidr)
+}
+
+pub fn interface_name_matches(
+    actual: &str,
+    pattern: &str,
+    mode: InterfaceMatchMode,
+) -> bool {
+    let actual_l = actual.trim().to_ascii_lowercase();
+    let pat_l = pattern.trim().to_ascii_lowercase();
+    if actual_l.is_empty() || pat_l.is_empty() {
+        return false;
+    }
+    match mode {
+        InterfaceMatchMode::Exact => actual_l == pat_l,
+        InterfaceMatchMode::Contains => actual_l.contains(&pat_l),
+    }
+}
+
+pub fn dns_suffix_matches(actual: &str, rule_suffix: &str) -> bool {
+    let a = actual.trim().trim_matches('.').to_ascii_lowercase();
+    let r = rule_suffix.trim().trim_matches('.').to_ascii_lowercase();
+    if a.is_empty() || r.is_empty() {
+        return false;
+    }
+    if a == r {
+        return true;
+    }
+    a.len() > r.len()
+        && a.ends_with(&r)
+        && a.as_bytes().get(a.len() - r.len() - 1) == Some(&b'.')
+}
+
+fn match_atomic_condition(
+    kind: SceneConditionKind,
+    values: &[String],
+    interface_match_mode: InterfaceMatchMode,
+    ctx: &NetworkContext,
+    permission: PermissionState,
+) -> Option<String> {
+    let ssid = ctx.ssid.as_deref();
+    let net_kind = ctx.network_kind;
+    match kind {
+        SceneConditionKind::WifiSsid => {
+            let current = ssid?;
+            values
+                .iter()
+                .any(|candidate| candidate == current)
+                .then(|| format!("wifi:{current}"))
+        }
+        SceneConditionKind::Cellular => {
+            (ssid.is_none() && net_kind == SceneNetworkKind::Cellular)
+                .then(|| "cellular".to_string())
+        }
+        SceneConditionKind::Wired => {
+            (ssid.is_none() && net_kind == SceneNetworkKind::Wired).then(|| "wired".to_string())
+        }
+        SceneConditionKind::Ipv4Gateway => {
+            for gw in &ctx.ipv4_gateways {
+                if values.iter().any(|v| v == gw) {
+                    return Some(format!("gw:{gw}"));
+                }
+            }
+            None
+        }
+        SceneConditionKind::LocalCidr => {
+            for rule_cidr in values {
+                for local_ip in &ctx.local_ips {
+                    if let Ok(ip) = local_ip.parse::<std::net::IpAddr>() {
+                        if ip_in_cidr(ip, rule_cidr) {
+                            return Some(format!("cidr:{rule_cidr}"));
+                        }
+                    }
+                }
+                for local_cidr in &ctx.local_cidrs {
+                    if cidr_contained_in(local_cidr, rule_cidr) {
+                        return Some(format!("cidr:{rule_cidr}"));
+                    }
+                }
+            }
+            None
+        }
+        SceneConditionKind::InterfaceName => {
+            for actual in &ctx.interface_names {
+                if values
+                    .iter()
+                    .any(|pat| interface_name_matches(actual, pat, interface_match_mode))
+                {
+                    return Some(format!("iface:{}", actual.to_ascii_lowercase()));
+                }
+            }
+            None
+        }
+        SceneConditionKind::DnsSuffix => {
+            for actual in &ctx.dns_suffixes {
+                if values.iter().any(|pat| dns_suffix_matches(actual, pat)) {
+                    return Some(format!("dns:{}", actual.to_ascii_lowercase()));
+                }
+            }
+            None
+        }
+        SceneConditionKind::WindowsNetworkCategory => {
+            for cat in &ctx.windows_network_categories {
+                let s = cat.as_str();
+                if values.iter().any(|v| v.eq_ignore_ascii_case(s)) {
+                    return Some(format!("wincat:{s}"));
+                }
+            }
+            if let Some(cat) = ctx.windows_network_category {
+                let s = cat.as_str();
+                if values.iter().any(|v| v.eq_ignore_ascii_case(s)) {
+                    return Some(format!("wincat:{s}"));
+                }
+            }
+            None
+        }
+        SceneConditionKind::DefaultFallback => {
+            if permission == PermissionState::Granted || ctx.has_any_signal() {
+                let key = match ssid {
+                    Some(s) => format!("fallback:wifi:{s}"),
+                    None => format!("fallback:{net_kind:?}"),
+                };
+                Some(key)
+            } else {
+                None
+            }
+        }
+        SceneConditionKind::Composite => None,
+    }
+}
+
+/// Evaluates whether `rule` matches `ctx`, returning a stable session identity key
+/// (used to scope manual overrides to the matched network context).
+pub fn rule_matches_context(
+    rule: &SceneRule,
+    ctx: &NetworkContext,
+    permission: PermissionState,
+) -> Option<String> {
+    if rule.condition == SceneConditionKind::Composite {
+        if rule.conditions.is_empty() {
+            return None;
+        }
+        let mut keys = Vec::new();
+        for cond in &rule.conditions {
+            let matched = match_atomic_condition(
+                cond.kind,
+                &cond.values,
+                cond.interface_match_mode,
+                ctx,
+                permission,
+            );
+            match (rule.match_all, matched) {
+                (true, Some(k)) => keys.push(k),
+                (true, None) => return None,
+                (false, Some(k)) => return Some(format!("composite:{}:{k}", rule.id)),
+                (false, None) => {}
+            }
+        }
+        if rule.match_all && !keys.is_empty() {
+            return Some(format!("composite:{}:{}", rule.id, keys.join("+")));
+        }
+        return None;
+    }
+
+    let primary_values = if rule.condition == SceneConditionKind::WifiSsid {
+        &rule.ssids
+    } else {
+        &rule.values
+    };
+    let primary_match = match_atomic_condition(
+        rule.condition,
+        primary_values,
+        rule.interface_match_mode,
+        ctx,
+        permission,
+    );
+    if rule.conditions.is_empty() {
+        return primary_match;
+    }
+
+    if rule.match_all {
+        let mut keys = vec![primary_match?];
+        for extra in &rule.conditions {
+            let k = match_atomic_condition(
+                extra.kind,
+                &extra.values,
+                extra.interface_match_mode,
+                ctx,
+                permission,
+            )?;
+            keys.push(k);
+        }
+        Some(keys.join("+"))
+    } else {
+        if let Some(k) = primary_match {
+            return Some(k);
+        }
+        for extra in &rule.conditions {
+            if let Some(k) = match_atomic_condition(
+                extra.kind,
+                &extra.values,
+                extra.interface_match_mode,
+                ctx,
+                permission,
+            ) {
+                return Some(k);
+            }
+        }
+        None
+    }
+}
+
+// ─────────────────────────── Unix / Linux Output Parsers ───────────────────────────
 
 /// Parses `nmcli -t -f active,ssid dev wifi` output (each line is `yes:<ssid>`
 /// or `no:<ssid>`, with literal colons escaped as `\:`).
@@ -1017,10 +1417,89 @@ pub fn parse_iwgetid_output(stdout: &str) -> Option<String> {
         .find_map(|line| sanitize_ssid(Some(line)))
 }
 
+/// Parses `ip -4 route show default` output (Linux) for IPv4 gateways and device names.
+pub fn parse_ip_route_default_output(stdout: &str) -> (Vec<String>, Vec<String>) {
+    let mut gateways = Vec::new();
+    let mut devs = Vec::new();
+    for line in stdout.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        for pair in tokens.windows(2) {
+            if pair[0] == "via" && pair[1].parse::<std::net::Ipv4Addr>().is_ok() {
+                gateways.push(pair[1].to_string());
+            } else if pair[0] == "dev" && !pair[1].is_empty() && pair[1] != "lo" {
+                devs.push(pair[1].to_string());
+            }
+        }
+    }
+    (
+        crate::shell::clean_ipv4_gateway_list(gateways),
+        crate::shell::clean_interface_name_list(devs),
+    )
+}
+
+/// Parses `ip -o -4 addr show up scope global` output (Linux) for interface names,
+/// local IPv4 addresses, and canonical CIDRs.
+pub fn parse_ip_addr_output(stdout: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut ifaces = Vec::new();
+    let mut ips = Vec::new();
+    let mut cidrs = Vec::new();
+    for line in stdout.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 4 {
+            continue;
+        }
+        let dev = tokens[1].trim_end_matches(':');
+        if !dev.is_empty() && dev != "lo" {
+            ifaces.push(dev.to_string());
+        }
+        for pair in tokens.windows(2) {
+            if pair[0] == "inet" {
+                if let Some((ip_str, _)) = pair[1].split_once('/') {
+                    if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+                        if !ip.is_loopback() {
+                            ips.push(ip.to_string());
+                            if let Some(canon) = crate::shell::parse_cidr_canonical(pair[1]) {
+                                cidrs.push(canon);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (
+        crate::shell::clean_interface_name_list(ifaces),
+        ips,
+        crate::shell::clean_cidr_list(cidrs),
+    )
+}
+
+/// Parses `/etc/resolv.conf` `search` / `domain` directives for DNS suffixes.
+pub fn parse_resolv_conf_suffixes(content: &str) -> Vec<String> {
+    let mut raw = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.split('#').next().unwrap_or_default().trim();
+        let mut parts = trimmed.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if matches!(first, "search" | "domain") {
+            for suffix in parts {
+                raw.push(suffix.to_string());
+            }
+        }
+    }
+    crate::shell::clean_dns_suffix_list(raw)
+}
+
 // ─────────────────────────── Platform Probing ───────────────────────────
 
 pub fn probe_wifi() -> WifiProbe {
     platform::probe_wifi()
+}
+
+pub fn probe_network_context() -> NetworkContext {
+    platform::probe_wifi().context
 }
 
 pub fn sync_ios_on_demand(
@@ -1055,7 +1534,18 @@ mod platform {
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2_foundation::NSString;
 
-    use super::{PermissionState, SceneNetworkKind, WifiProbe, non_wifi_network_kind, sanitize_ssid};
+    use super::{
+        NetworkContext, PermissionState, SceneNetworkKind, WifiProbe, non_wifi_network_kind,
+        parse_resolv_conf_suffixes, sanitize_ssid,
+    };
+
+    fn enrich_macos_context(ssid: Option<String>, network_kind: SceneNetworkKind) -> NetworkContext {
+        let mut ctx = NetworkContext::from_basic(ssid, network_kind);
+        if let Ok(resolv) = std::fs::read_to_string("/etc/resolv.conf") {
+            ctx.dns_suffixes = parse_resolv_conf_suffixes(&resolv);
+        }
+        ctx.normalized()
+    }
 
     fn ensure_core_wlan_loaded() -> bool {
         static LIB: OnceLock<Option<libloading::Library>> = OnceLock::new();
@@ -1070,44 +1560,55 @@ mod platform {
 
     pub fn probe_wifi() -> WifiProbe {
         if !ensure_core_wlan_loaded() {
+            let context = enrich_macos_context(None, SceneNetworkKind::Unknown);
             return WifiProbe {
                 ssid: None,
                 network_kind: SceneNetworkKind::Unknown,
                 permission: PermissionState::Restricted,
+                context,
             };
         }
         unsafe {
             let Some(client_cls) = AnyClass::get(c"CWWiFiClient") else {
+                let context = enrich_macos_context(None, SceneNetworkKind::Unknown);
                 return WifiProbe {
                     ssid: None,
                     network_kind: SceneNetworkKind::Unknown,
                     permission: PermissionState::Restricted,
+                    context,
                 };
             };
             let client: *mut AnyObject = msg_send![client_cls, sharedWiFiClient];
             if client.is_null() {
+                let context = enrich_macos_context(None, SceneNetworkKind::Unknown);
                 return WifiProbe {
                     ssid: None,
                     network_kind: SceneNetworkKind::Unknown,
                     permission: PermissionState::Unknown,
+                    context,
                 };
             }
             let iface: *mut AnyObject = msg_send![client, interface];
             if iface.is_null() {
+                let kind = non_wifi_network_kind();
+                let context = enrich_macos_context(None, kind);
                 return WifiProbe {
                     ssid: None,
-                    network_kind: non_wifi_network_kind(),
+                    network_kind: kind,
                     permission: PermissionState::Restricted,
+                    context,
                 };
             }
             let ssid_ptr: *mut NSString = msg_send![iface, ssid];
             if !ssid_ptr.is_null() {
                 let text = (&*ssid_ptr).to_string();
                 if let Some(clean) = sanitize_ssid(Some(&text)) {
+                    let context = enrich_macos_context(Some(clean.clone()), SceneNetworkKind::Wifi);
                     return WifiProbe {
                         ssid: Some(clean),
                         network_kind: SceneNetworkKind::Wifi,
                         permission: PermissionState::Granted,
+                        context,
                     };
                 }
             }
@@ -1120,16 +1621,21 @@ mod platform {
             let rssi: isize = msg_send![iface, rssiValue];
             let associated = power_on && (!channel.is_null() || rssi != 0);
             if associated {
+                let context = enrich_macos_context(None, SceneNetworkKind::Wifi);
                 WifiProbe {
                     ssid: None,
                     network_kind: SceneNetworkKind::Wifi,
                     permission: PermissionState::Denied,
+                    context,
                 }
             } else {
+                let kind = non_wifi_network_kind();
+                let context = enrich_macos_context(None, kind);
                 WifiProbe {
                     ssid: None,
-                    network_kind: non_wifi_network_kind(),
+                    network_kind: kind,
                     permission: PermissionState::Granted,
+                    context,
                 }
             }
         }
@@ -1141,7 +1647,384 @@ mod platform {
     use std::ffi::c_void;
     use std::sync::OnceLock;
 
-    use super::{PermissionState, SceneNetworkKind, WifiProbe, non_wifi_network_kind, sanitize_ssid};
+    use super::{
+        NetworkContext, PermissionState, SceneNetworkKind, WifiProbe, WindowsNetworkCategory,
+        non_wifi_network_kind, primary_windows_category, sanitize_ssid,
+    };
+
+    const AF_INET: u32 = 2;
+    const GAA_FLAG_INCLUDE_PREFIX: u32 = 0x0010;
+    const GAA_FLAG_INCLUDE_GATEWAYS: u32 = 0x0080;
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    const IF_OPER_STATUS_UP: u32 = 1;
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+
+    const COINIT_MULTITHREADED: u32 = 0x0;
+    const CLSCTX_ALL: u32 = 0x17;
+    const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+    const NLM_ENUM_NETWORK_CONNECTED: u32 = 1;
+
+    const CLSID_NETWORK_LIST_MANAGER: Guid = Guid {
+        data1: 0xDCB0_0C01,
+        data2: 0x570F,
+        data3: 0x4A9B,
+        data4: [0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B],
+    };
+    const IID_INETWORK_LIST_MANAGER: Guid = Guid {
+        data1: 0xDCB0_0000,
+        data2: 0x570F,
+        data3: 0x4A9B,
+        data4: [0x8D, 0x69, 0x19, 0x9F, 0xDB, 0xA5, 0x72, 0x3B],
+    };
+
+    #[repr(C)]
+    struct SocketAddress {
+        sockaddr: *const c_void,
+        sockaddr_len: i32,
+    }
+
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: [u8; 4],
+        sin_zero: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct IpAdapterUnicastAddressLh {
+        length: u32,
+        flags: u32,
+        next: *const IpAdapterUnicastAddressLh,
+        address: SocketAddress,
+        prefix_origin: i32,
+        suffix_origin: i32,
+        dad_state: i32,
+        valid_lifetime: u32,
+        preferred_lifetime: u32,
+        lease_lifetime: u32,
+        on_link_prefix_length: u8,
+    }
+
+    #[repr(C)]
+    struct IpAdapterGatewayAddressLh {
+        length: u32,
+        reserved: u32,
+        next: *const IpAdapterGatewayAddressLh,
+        address: SocketAddress,
+    }
+
+    #[repr(C)]
+    struct IpAdapterDnsSuffix {
+        next: *const IpAdapterDnsSuffix,
+        string: [u16; 256],
+    }
+
+    #[repr(C)]
+    struct IpAdapterAddressesLh {
+        length: u32,
+        if_index: u32,
+        next: *const IpAdapterAddressesLh,
+        adapter_name: *const u8,
+        first_unicast_address: *const IpAdapterUnicastAddressLh,
+        first_anycast_address: *const c_void,
+        first_multicast_address: *const c_void,
+        first_dns_server_address: *const c_void,
+        dns_suffix: *const u16,
+        description: *const u16,
+        friendly_name: *const u16,
+        physical_address: [u8; 8],
+        physical_address_length: u32,
+        flags: u32,
+        mtu: u32,
+        if_type: u32,
+        oper_status: u32,
+        ipv6_if_index: u32,
+        zone_indices: [u32; 16],
+        first_prefix: *const c_void,
+        transmit_link_speed: u64,
+        receive_link_speed: u64,
+        first_wins_server_address: *const c_void,
+        first_gateway_address: *const IpAdapterGatewayAddressLh,
+        ipv4_metric: u32,
+        ipv6_metric: u32,
+        luid: u64,
+        dhcpv4_server: SocketAddress,
+        compartment_id: u32,
+        network_guid: Guid,
+        connection_type: u32,
+        tunnel_type: u32,
+        dhcpv6_server: SocketAddress,
+        dhcpv6_client_duid: [u8; 130],
+        dhcpv6_client_duid_length: u32,
+        dhcpv6_iaid: u32,
+        first_dns_suffix: *const IpAdapterDnsSuffix,
+    }
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetAdaptersAddresses(
+            family: u32,
+            flags: u32,
+            reserved: *mut c_void,
+            adapter_addresses: *mut c_void,
+            size_pointer: *mut u32,
+        ) -> u32;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, co_init: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            outer: *mut c_void,
+            cls_context: u32,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    struct ComPtr(*mut c_void);
+    impl ComPtr {
+        fn as_ptr(&self) -> *mut c_void {
+            self.0
+        }
+        unsafe fn vtable_slot(&self, index: usize) -> *const c_void {
+            unsafe {
+                let vtbl = *(self.0 as *const *const *const c_void);
+                *vtbl.add(index)
+            }
+        }
+    }
+    impl Drop for ComPtr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                        std::mem::transmute(self.vtable_slot(2));
+                    release(self.0);
+                }
+            }
+        }
+    }
+
+    struct ComUninit(bool);
+    impl Drop for ComUninit {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    unsafe fn read_wide_z(ptr: *const u16, limit: usize) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        unsafe {
+            let mut len = 0usize;
+            while len < limit && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+        }
+    }
+
+    fn probe_windows_network_categories() -> Vec<WindowsNetworkCategory> {
+        let mut out = Vec::new();
+        let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED) };
+        let should_uninit = hr >= 0;
+        if hr < 0 && hr != RPC_E_CHANGED_MODE {
+            return out;
+        }
+        let _guard = ComUninit(should_uninit);
+
+        let mut mgr_raw: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            CoCreateInstance(
+                &CLSID_NETWORK_LIST_MANAGER,
+                std::ptr::null_mut(),
+                CLSCTX_ALL,
+                &IID_INETWORK_LIST_MANAGER,
+                &mut mgr_raw,
+            )
+        };
+        if hr < 0 || mgr_raw.is_null() {
+            return out;
+        }
+        let mgr = ComPtr(mgr_raw);
+
+        // INetworkListManager::GetNetworks is vtable slot 7.
+        let mut enum_raw: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            let get_nets: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                std::mem::transmute(mgr.vtable_slot(7));
+            get_nets(mgr.as_ptr(), NLM_ENUM_NETWORK_CONNECTED, &mut enum_raw)
+        };
+        if hr < 0 || enum_raw.is_null() {
+            return out;
+        }
+        let enum_nets = ComPtr(enum_raw);
+
+        // IEnumNetworks::Next is vtable slot 8.
+        loop {
+            let mut net_raw: *mut c_void = std::ptr::null_mut();
+            let mut fetched: u32 = 0;
+            let hr = unsafe {
+                let next: unsafe extern "system" fn(
+                    *mut c_void,
+                    u32,
+                    *mut *mut c_void,
+                    *mut u32,
+                ) -> i32 = std::mem::transmute(enum_nets.vtable_slot(8));
+                next(enum_nets.as_ptr(), 1, &mut net_raw, &mut fetched)
+            };
+            if hr != 0 || fetched == 0 || net_raw.is_null() {
+                break;
+            }
+            let net = ComPtr(net_raw);
+            // INetwork::GetCategory is vtable slot 18.
+            let mut category: u32 = u32::MAX;
+            let cat_hr = unsafe {
+                let get_cat: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
+                    std::mem::transmute(net.vtable_slot(18));
+                get_cat(net.as_ptr(), &mut category)
+            };
+            if cat_hr >= 0 {
+                match category {
+                    0 => out.push(WindowsNetworkCategory::Public),
+                    1 => out.push(WindowsNetworkCategory::Private),
+                    2 => out.push(WindowsNetworkCategory::Domain),
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    fn enrich_windows_context(ssid: Option<String>, network_kind: SceneNetworkKind) -> NetworkContext {
+        let mut ctx = NetworkContext::from_basic(ssid, network_kind);
+
+        let mut size: u32 = 64 * 1024;
+        let mut buf = vec![0u8; size as usize];
+        for _ in 0..3 {
+            let ret = unsafe {
+                GetAdaptersAddresses(
+                    AF_INET,
+                    GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS,
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr().cast(),
+                    &mut size,
+                )
+            };
+            if ret == ERROR_BUFFER_OVERFLOW {
+                buf.resize(size as usize, 0);
+                continue;
+            }
+            if ret == 0 {
+                let mut cur = buf.as_ptr() as *const IpAdapterAddressesLh;
+                while !cur.is_null() {
+                    let adapter = unsafe { &*cur };
+                    if adapter.oper_status == IF_OPER_STATUS_UP
+                        && adapter.if_type != IF_TYPE_SOFTWARE_LOOPBACK
+                    {
+                        let friendly = unsafe { read_wide_z(adapter.friendly_name, 256) };
+                        let desc = unsafe { read_wide_z(adapter.description, 256) };
+                        if !friendly.is_empty() {
+                            ctx.interface_names.push(friendly);
+                        }
+                        if !desc.is_empty() {
+                            ctx.interface_names.push(desc);
+                        }
+                        let suffix = unsafe { read_wide_z(adapter.dns_suffix, 256) };
+                        if !suffix.is_empty() {
+                            ctx.dns_suffixes.push(suffix);
+                        }
+
+                        // Collect local IPv4 + canonical CIDR.
+                        let mut u = adapter.first_unicast_address;
+                        while !u.is_null() {
+                            let unicast = unsafe { &*u };
+                            if !unicast.address.sockaddr.is_null()
+                                && unicast.address.sockaddr_len as usize
+                                    >= std::mem::size_of::<SockAddrIn>()
+                            {
+                                let sin =
+                                    unsafe { &*(unicast.address.sockaddr as *const SockAddrIn) };
+                                if sin.sin_family as u32 == AF_INET {
+                                    let ip = std::net::Ipv4Addr::from(sin.sin_addr);
+                                    if !ip.is_loopback() && !ip.is_unspecified() {
+                                        ctx.local_ips.push(ip.to_string());
+                                        if unicast.on_link_prefix_length > 0
+                                            && unicast.on_link_prefix_length <= 32
+                                        {
+                                            let raw_cidr = format!(
+                                                "{}/{}",
+                                                ip, unicast.on_link_prefix_length
+                                            );
+                                            if let Some(canon) =
+                                                crate::shell::parse_cidr_canonical(&raw_cidr)
+                                            {
+                                                ctx.local_cidrs.push(canon);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            u = unicast.next;
+                        }
+
+                        // Collect IPv4 gateways if struct length covers FirstGatewayAddress.
+                        let gw_end = std::mem::offset_of!(IpAdapterAddressesLh, first_gateway_address)
+                            + std::mem::size_of::<*const IpAdapterGatewayAddressLh>();
+                        if (adapter.length as usize) >= gw_end {
+                            let mut gw = adapter.first_gateway_address;
+                            while !gw.is_null() {
+                                let g = unsafe { &*gw };
+                                if !g.address.sockaddr.is_null()
+                                    && g.address.sockaddr_len as usize
+                                        >= std::mem::size_of::<SockAddrIn>()
+                                {
+                                    let sin =
+                                        unsafe { &*(g.address.sockaddr as *const SockAddrIn) };
+                                    if sin.sin_family as u32 == AF_INET {
+                                        let ip = std::net::Ipv4Addr::from(sin.sin_addr);
+                                        if !ip.is_unspecified() {
+                                            ctx.ipv4_gateways.push(ip.to_string());
+                                        }
+                                    }
+                                }
+                                gw = g.next;
+                            }
+                        }
+
+                        // Collect extra DNS suffixes if struct length covers FirstDnsSuffix.
+                        let dns_end = std::mem::offset_of!(IpAdapterAddressesLh, first_dns_suffix)
+                            + std::mem::size_of::<*const IpAdapterDnsSuffix>();
+                        if (adapter.length as usize) >= dns_end {
+                            let mut ds = adapter.first_dns_suffix;
+                            while !ds.is_null() {
+                                let entry = unsafe { &*ds };
+                                let s = unsafe { read_wide_z(entry.string.as_ptr(), 256) };
+                                if !s.is_empty() {
+                                    ctx.dns_suffixes.push(s);
+                                }
+                                ds = entry.next;
+                            }
+                        }
+                    }
+                    cur = adapter.next;
+                }
+            }
+            break;
+        }
+
+        let cats = probe_windows_network_categories();
+        ctx.windows_network_category = primary_windows_category(&cats);
+        ctx.windows_network_categories = cats;
+        ctx.normalized()
+    }
 
     type Handle = *mut c_void;
     type HModule = *mut c_void;
@@ -1260,10 +2143,13 @@ mod platform {
 
     pub fn probe_wifi() -> WifiProbe {
         let Some(api) = wlan_api() else {
+            let kind = non_wifi_network_kind();
+            let context = enrich_windows_context(None, kind);
             return WifiProbe {
                 ssid: None,
-                network_kind: non_wifi_network_kind(),
+                network_kind: kind,
                 permission: PermissionState::Restricted,
+                context,
             };
         };
         unsafe {
@@ -1271,10 +2157,13 @@ mod platform {
             let mut handle: Handle = std::ptr::null_mut();
             let err = (api.open_handle)(2, std::ptr::null_mut(), &mut negotiated, &mut handle);
             if err != 0 || handle.is_null() {
+                let kind = non_wifi_network_kind();
+                let context = enrich_windows_context(None, kind);
                 return WifiProbe {
                     ssid: None,
-                    network_kind: non_wifi_network_kind(),
+                    network_kind: kind,
                     permission: PermissionState::Restricted,
+                    context,
                 };
             }
             let mut list: *mut WlanInterfaceInfoList = std::ptr::null_mut();
@@ -1323,10 +2212,12 @@ mod platform {
             } else {
                 non_wifi_network_kind()
             };
+            let context = enrich_windows_context(found_ssid.clone(), network_kind);
             WifiProbe {
                 ssid: found_ssid,
                 network_kind,
                 permission: PermissionState::Granted,
+                context,
             }
         }
     }
@@ -1339,9 +2230,35 @@ mod platform {
     use std::time::{Duration, Instant};
 
     use super::{
-        PermissionState, SceneNetworkKind, WifiProbe, non_wifi_network_kind, parse_iwgetid_output,
-        parse_nmcli_active_ssid,
+        NetworkContext, PermissionState, SceneNetworkKind, WifiProbe, non_wifi_network_kind,
+        parse_ip_addr_output, parse_ip_route_default_output, parse_iwgetid_output,
+        parse_nmcli_active_ssid, parse_resolv_conf_suffixes,
     };
+
+    fn enrich_linux_context(
+        ssid: Option<String>,
+        network_kind: SceneNetworkKind,
+        timeout: Duration,
+    ) -> NetworkContext {
+        let mut ctx = NetworkContext::from_basic(ssid, network_kind);
+        if let Some(out) = run_command_bounded("ip", &["-4", "route", "show", "default"], timeout) {
+            let (gws, devs) = parse_ip_route_default_output(&out);
+            ctx.ipv4_gateways.extend(gws);
+            ctx.interface_names.extend(devs);
+        }
+        if let Some(out) =
+            run_command_bounded("ip", &["-o", "-4", "addr", "show", "up", "scope", "global"], timeout)
+        {
+            let (ifaces, ips, cidrs) = parse_ip_addr_output(&out);
+            ctx.interface_names.extend(ifaces);
+            ctx.local_ips.extend(ips);
+            ctx.local_cidrs.extend(cidrs);
+        }
+        if let Ok(resolv) = std::fs::read_to_string("/etc/resolv.conf") {
+            ctx.dns_suffixes = parse_resolv_conf_suffixes(&resolv);
+        }
+        ctx.normalized()
+    }
 
     fn run_command_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
         let mut child = Command::new(program)
@@ -1386,10 +2303,12 @@ mod platform {
             } else {
                 non_wifi_network_kind()
             };
+            let context = enrich_linux_context(ssid.clone(), network_kind, timeout);
             return WifiProbe {
                 ssid,
                 network_kind,
                 permission: PermissionState::Granted,
+                context,
             };
         }
         if let Some(out) = run_command_bounded("iwgetid", &["-r"], timeout) {
@@ -1399,16 +2318,21 @@ mod platform {
             } else {
                 non_wifi_network_kind()
             };
+            let context = enrich_linux_context(ssid.clone(), network_kind, timeout);
             return WifiProbe {
                 ssid,
                 network_kind,
                 permission: PermissionState::Granted,
+                context,
             };
         }
+        let kind = non_wifi_network_kind();
+        let context = enrich_linux_context(None, kind, timeout);
         WifiProbe {
             ssid: None,
-            network_kind: non_wifi_network_kind(),
+            network_kind: kind,
             permission: PermissionState::Restricted,
+            context,
         }
     }
 }
@@ -1562,12 +2486,14 @@ mod platform {
             } else {
                 SceneNetworkKind::Unknown
             };
-            Ok(WifiProbe { ssid, network_kind, permission })
+            let context = super::NetworkContext::from_basic(ssid.clone(), network_kind);
+            Ok(WifiProbe { ssid, network_kind, permission, context })
         })
         .unwrap_or(WifiProbe {
             ssid: None,
             network_kind: SceneNetworkKind::Unknown,
             permission: PermissionState::Unknown,
+            context: super::NetworkContext::default(),
         })
     }
 }
@@ -1579,17 +2505,20 @@ mod platform {
     target_os = "android"
 )))]
 mod platform {
-    use super::{PermissionState, SceneNetworkKind, WifiProbe, non_wifi_network_kind};
+    use super::{NetworkContext, PermissionState, SceneNetworkKind, WifiProbe, non_wifi_network_kind};
 
     pub fn probe_wifi() -> WifiProbe {
+        let network_kind = non_wifi_network_kind();
+        let context = NetworkContext::from_basic(None, network_kind);
         WifiProbe {
             ssid: None,
-            network_kind: non_wifi_network_kind(),
+            network_kind,
             permission: if cfg!(target_os = "ios") {
                 PermissionState::Granted
             } else {
                 PermissionState::Unknown
             },
+            context,
         }
     }
 }
@@ -2004,6 +2933,7 @@ mod tests {
                     mode: Some("direct".into()),
                     ..Default::default()
                 },
+                ..Default::default()
             },
             SceneRule {
                 id: "office".into(),
@@ -2020,6 +2950,7 @@ mod tests {
                     }],
                     disconnect: false,
                 },
+                ..Default::default()
             },
             SceneRule {
                 id: "wired".into(),
@@ -2031,6 +2962,7 @@ mod tests {
                     mode: Some("global".into()),
                     ..Default::default()
                 },
+                ..Default::default()
             },
             SceneRule {
                 id: "cellular".into(),
@@ -2045,6 +2977,7 @@ mod tests {
                     }],
                     ..Default::default()
                 },
+                ..Default::default()
             },
         ];
         let mut machine = WifiSceneMachine::with_debounce(
@@ -2206,6 +3139,7 @@ mod tests {
                     ],
                     ..Default::default()
                 },
+                ..Default::default()
             },
             SceneRule {
                 id: "rule-b".into(),
@@ -2217,6 +3151,7 @@ mod tests {
                     disconnect: true,
                     ..Default::default()
                 },
+                ..Default::default()
             },
             SceneRule {
                 id: "rule-c".into(),
@@ -2228,6 +3163,7 @@ mod tests {
                     mode: Some("global".into()),
                     ..Default::default()
                 },
+                ..Default::default()
             },
         ];
 
@@ -2356,5 +3292,263 @@ mod tests {
                     SceneNodeSelection { group: "Proxy".into(), node: "JP-01".into() },
                 ]
         ));
+    }
+
+    #[test]
+    fn r7_multi_condition_rules_match_debounce_restore_and_expose_live_context() {
+        let rules = vec![
+            SceneRule {
+                id: "corp-combo".into(),
+                name: "公司内网组合".into(),
+                enabled: true,
+                condition: SceneConditionKind::Composite,
+                conditions: vec![
+                    SceneMatchCondition {
+                        kind: SceneConditionKind::Ipv4Gateway,
+                        values: vec!["10.20.0.1".into()],
+                        ..Default::default()
+                    },
+                    SceneMatchCondition {
+                        kind: SceneConditionKind::DnsSuffix,
+                        values: vec!["corp.example.com".into()],
+                        ..Default::default()
+                    },
+                ],
+                match_all: true,
+                actions: SceneRuleActions {
+                    profile_id: Some("p-corp".into()),
+                    mode: Some("direct".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            SceneRule {
+                id: "vpn-exact".into(),
+                name: "公司 VPN".into(),
+                enabled: true,
+                condition: SceneConditionKind::InterfaceName,
+                values: vec!["Tailscale".into()],
+                interface_match_mode: InterfaceMatchMode::Exact,
+                actions: SceneRuleActions {
+                    mode: Some("rule".into()),
+                    node_selections: vec![SceneNodeSelection {
+                        group: "Proxy".into(),
+                        node: "JP-01".into(),
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            SceneRule {
+                id: "cidr-lab".into(),
+                name: "实验室网段".into(),
+                enabled: true,
+                condition: SceneConditionKind::LocalCidr,
+                values: vec!["172.16.40.0/24".into()],
+                actions: SceneRuleActions {
+                    mode: Some("direct".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            SceneRule {
+                id: "win-public".into(),
+                name: "公用网络安全".into(),
+                enabled: true,
+                condition: SceneConditionKind::WindowsNetworkCategory,
+                values: vec!["public".into()],
+                actions: SceneRuleActions {
+                    mode: Some("global".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+
+        let mut machine = WifiSceneMachine::with_debounce(
+            WifiSceneSettings {
+                enabled: true,
+                rules,
+                ..Default::default()
+            },
+            Duration::from_secs(3),
+        );
+        let t0 = Instant::now();
+        let state = SceneCurrentState {
+            is_connected: true,
+            mode: "rule".into(),
+            active_profile_id: Some("p-main".into()),
+            selected_nodes: [("Proxy".into(), "HK-01".into())].into_iter().collect(),
+        };
+
+        // 1) Composite AND requires both gateway + DNS suffix; gateway alone does not match.
+        let partial_corp = NetworkContext {
+            ipv4_gateways: vec!["10.20.0.1".into()],
+            dns_suffixes: vec!["home.lan".into()],
+            network_kind: SceneNetworkKind::Wired,
+            ..Default::default()
+        };
+        assert_eq!(
+            machine.observe_context(partial_corp.clone(), PermissionState::Granted, t0, &state),
+            WifiSceneEffect::None
+        );
+        assert_eq!(
+            machine.observe_context(
+                partial_corp,
+                PermissionState::Granted,
+                t0 + Duration::from_secs(4),
+                &state
+            ),
+            WifiSceneEffect::None
+        );
+
+        // 2) Both gateway + subdomain DNS suffix match after 3s debounce.
+        let full_corp = NetworkContext {
+            ipv4_gateways: vec!["10.20.0.1".into()],
+            dns_suffixes: vec!["ad.corp.example.com".into()],
+            network_kind: SceneNetworkKind::Wired,
+            ..Default::default()
+        };
+        assert_eq!(
+            machine.observe_context(
+                full_corp.clone(),
+                PermissionState::Granted,
+                t0 + Duration::from_secs(5),
+                &state
+            ),
+            WifiSceneEffect::None
+        );
+        let eff = machine.observe_context(
+            full_corp,
+            PermissionState::Granted,
+            t0 + Duration::from_secs(8),
+            &state,
+        );
+        assert!(matches!(
+            eff,
+            WifiSceneEffect::ApplyScene {
+                profile_id: Some(ref p),
+                mode: Some(ref m),
+                ..
+            } if p == "p-corp" && m == "direct"
+        ));
+        assert_eq!(machine.status().active_rule_id.as_deref(), Some("corp-combo"));
+        assert_eq!(
+            machine.status().network_context.ipv4_gateways,
+            vec!["10.20.0.1"]
+        );
+
+        // 3) InterfaceName Exact rejects substring "Tailscale0" but matches "tailscale".
+        let mut instant_machine = WifiSceneMachine::with_debounce(
+            machine.settings().clone(),
+            Duration::ZERO,
+        );
+        let near_vpn = NetworkContext {
+            interface_names: vec!["Tailscale0".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            instant_machine.observe_context(near_vpn, PermissionState::Granted, t0, &state),
+            WifiSceneEffect::None
+        );
+        let exact_vpn = NetworkContext {
+            interface_names: vec!["tailscale".into()],
+            ..Default::default()
+        };
+        let eff_vpn = instant_machine.observe_context(
+            exact_vpn,
+            PermissionState::Granted,
+            t0 + Duration::from_secs(1),
+            &state,
+        );
+        assert!(matches!(eff_vpn, WifiSceneEffect::ApplyScene { .. }));
+        assert_eq!(instant_machine.status().active_rule_id.as_deref(), Some("vpn-exact"));
+
+        // 4) LocalCidr matches local IP inside 172.16.40.0/24.
+        let lab_ctx = NetworkContext {
+            local_ips: vec!["172.16.40.88".into()],
+            ..Default::default()
+        };
+        let after_vpn = SceneCurrentState {
+            selected_nodes: [("Proxy".into(), "JP-01".into())].into_iter().collect(),
+            ..state.clone()
+        };
+        let eff_lab = instant_machine.observe_context(
+            lab_ctx,
+            PermissionState::Granted,
+            t0 + Duration::from_secs(2),
+            &after_vpn,
+        );
+        assert!(matches!(eff_lab, WifiSceneEffect::ApplyScene { mode: Some(ref m), .. } if m == "direct"));
+        assert_eq!(instant_machine.status().active_rule_id.as_deref(), Some("cidr-lab"));
+
+        // 5) WindowsNetworkCategory matches Public and restores when leaving.
+        let pub_ctx = NetworkContext {
+            windows_network_category: Some(WindowsNetworkCategory::Public),
+            windows_network_categories: vec![WindowsNetworkCategory::Public],
+            ..Default::default()
+        };
+        let eff_pub = instant_machine.observe_context(
+            pub_ctx,
+            PermissionState::Granted,
+            t0 + Duration::from_secs(3),
+            &state,
+        );
+        assert!(matches!(eff_pub, WifiSceneEffect::SwitchMode { ref mode, .. } if mode == "global"));
+        assert_eq!(instant_machine.status().active_rule_id.as_deref(), Some("win-public"));
+
+        let priv_ctx = NetworkContext {
+            windows_network_category: Some(WindowsNetworkCategory::Private),
+            windows_network_categories: vec![WindowsNetworkCategory::Private],
+            ..Default::default()
+        };
+        let after_pub = SceneCurrentState { mode: "global".into(), ..state.clone() };
+        let eff_restore = instant_machine.observe_context(
+            priv_ctx,
+            PermissionState::Granted,
+            t0 + Duration::from_secs(4),
+            &after_pub,
+        );
+        assert!(matches!(eff_restore, WifiSceneEffect::SwitchMode { ref mode, .. } if mode == "rule"));
+        assert!(!instant_machine.status().active);
+
+        // 6) Platform capability gating hides WindowsNetworkCategory on non-Windows desktop.
+        let win_caps = WifiSceneCapabilities::for_platform_os("desktop", true);
+        let unix_caps = WifiSceneCapabilities::for_platform_os("desktop", false);
+        assert!(win_caps.conditions.contains(&SceneConditionKind::WindowsNetworkCategory));
+        assert!(!unix_caps.conditions.contains(&SceneConditionKind::WindowsNetworkCategory));
+        assert!(unix_caps.conditions.contains(&SceneConditionKind::Ipv4Gateway));
+        assert!(unix_caps.conditions.contains(&SceneConditionKind::LocalCidr));
+        assert!(unix_caps.conditions.contains(&SceneConditionKind::InterfaceName));
+        assert!(unix_caps.conditions.contains(&SceneConditionKind::DnsSuffix));
+    }
+
+    #[test]
+    fn unix_network_context_parsers_extract_gateways_cidrs_interfaces_and_dns_suffixes() {
+        let (gws, devs) = parse_ip_route_default_output(
+            "default via 192.168.50.1 dev wlan0 proto dhcp metric 600\n",
+        );
+        assert_eq!(gws, vec!["192.168.50.1"]);
+        assert_eq!(devs, vec!["wlan0"]);
+
+        let (ifaces, ips, cidrs) = parse_ip_addr_output(
+            "2: eth0    inet 10.0.1.42/24 brd 10.0.1.255 scope global eth0\n3: tailscale0    inet 100.64.1.2/32 scope global tailscale0\n",
+        );
+        assert_eq!(ifaces, vec!["eth0", "tailscale0"]);
+        assert_eq!(ips, vec!["10.0.1.42", "100.64.1.2"]);
+        assert_eq!(cidrs, vec!["10.0.1.0/24", "100.64.1.2/32"]);
+
+        let suffixes = parse_resolv_conf_suffixes(
+            "# Generated by NetworkManager\nsearch corp.example.com home.lan\ndomain lab.local\n",
+        );
+        assert_eq!(suffixes, vec!["corp.example.com", "home.lan", "lab.local"]);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_live_network_context_probe_runs_safely_via_iphlpapi_and_nlm() {
+        let ctx = probe_network_context();
+        // Read-only live FFI/COM smoke check: must not crash and must return normalized data.
+        assert_eq!(ctx, ctx.clone().normalized());
     }
 }
