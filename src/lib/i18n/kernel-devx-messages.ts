@@ -280,4 +280,52 @@ export default {
   '历史只读': 'History (read-only)',
   '墓碑': 'Tombstone',
   '入口': 'Inbound',
+  '按异常原因筛选': 'Filter by diagnostic reason',
+  '展开': 'Expand',
+  '收起部分': 'Show fewer',
+  '展开全部 ({0})': 'Show all ({0})',
+
+  // MCP confirmation & Exit Guard scope sync & Static Proxies / Per-app Kill Switch confirmation
+  '确认请求已超时或已处理': 'Confirmation request expired or already handled',
+  '应用规则：{0}（策略组：{1}）': 'App rule: {0} (Group: {1})',
+  '本地入口：{0}（策略组：{1}）': 'Local inbound: {0} (Group: {1})',
+  '关联策略组（用于探测、自动切备与熔断）':
+    'Associated proxy group (used for probing, failover & circuit break)',
+  '自动匹配所选规则/入口绑定的策略组，也可手动指定':
+    'Auto-filled from selected rule/inbound target, or specify manually',
+  '已保存 {0} / 64 个静态节点快照（切换订阅后仍可供应用规则固定出站）':
+    '{0} / 64 static proxy snapshots saved (persists across profile switches)',
+  '管理静态节点': 'Manage static nodes',
+  '静态节点目标': 'Static node target',
+  '请选择跨订阅静态节点': 'Select a cross-subscription static node',
+  '尚未配置跨订阅静态节点': 'No static nodes configured yet',
+  '未找到': 'Not found',
+  '所选跨订阅静态节点不存在，请先在「跨订阅静态节点」中添加':
+    'Selected static node does not exist; add it under Static Nodes first',
+  '最多 64 个单节点快照；切换订阅后仍可供应用规则固定出站':
+    'Up to 64 single-node snapshots that stay valid across subscription switches',
+  '静态节点名称': 'Static node name',
+  '例如：JP-Static-01': 'e.g. JP-Static-01',
+  '来源说明（可选）': 'Source note (optional)',
+  '例如：主订阅快照': 'e.g. Primary subscription snapshot',
+  '单节点 YAML（Clash proxies 条目对象）': 'Single-node YAML (Clash proxies entry object)',
+  '取消编辑': 'Cancel edit',
+  '更新静态节点': 'Update static node',
+  '添加到列表': 'Add to list',
+  '尚未添加跨订阅静态节点': 'No static proxy nodes added yet',
+  '保存静态节点': 'Save static nodes',
+  '静态节点名称不能为空': 'Static node name cannot be empty',
+  '请输入单节点 Clash YAML 定义': 'Enter a single-node Clash YAML definition',
+  '静态节点名称「{0}」已存在': 'Static node "{0}" already exists',
+  '跨订阅静态节点最多支持 64 个': 'Up to 64 cross-subscription static nodes are supported',
+  '按应用持久化 WFP Kill Switch 必须配置程序完整路径或 MSIX PackageFamily':
+    'Per-app persistent WFP Kill Switch requires an executable path or MSIX PackageFamily',
+  '确认开启按应用持久化 WFP Kill Switch': 'Confirm enabling per-app persistent WFP Kill Switch',
+  '开启后将通过 Windows 原生 WFP 注册持久化阻断规则（仅作用于当前规则配置的程序路径或 MSIX PackageFamily）。':
+    'Enabling this registers persistent Windows native WFP block filters for the configured executable paths or MSIX PackageFamily.',
+  '当 Billow 服务停止、意外崩溃、引擎离线、系统重启或绑定目标失效时，该应用将被持久化阻断联网以防止直连泄漏。':
+    'If the Billow service stops, crashes, goes offline, restarts, or the target becomes unavailable, this app stays blocked to prevent direct leaks.',
+  '如需紧急恢复联网，可在「设置 › TUN 与接管」点击「紧急解除网络锁」，或在管理员终端执行 billow-service unlock-all。':
+    'For emergency recovery, use "Emergency unlock" in Settings › TUN & Takeover or run "billow-service unlock-all" in an elevated terminal.',
+  '确认开启': 'Confirm enable',
 } satisfies Record<string, string>

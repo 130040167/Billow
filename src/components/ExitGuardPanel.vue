@@ -35,8 +35,9 @@ const groupNames = computed(() =>
 const appRuleOptions = computed(() =>
   store.appRouting.value.rules.map((r) => ({ id: r.id, name: r.name || r.id })),
 )
+const customInbounds = computed(() => store.snapshot.value.settings.custom_inbounds ?? [])
 const inboundNames = computed(() =>
-  (store.snapshot.value.settings.custom_inbounds ?? []).map((i) => i.name).filter(Boolean),
+  customInbounds.value.map((i) => i.name).filter(Boolean),
 )
 
 const runtimeByRule = computed(() => {
@@ -50,6 +51,9 @@ const globalPaused = computed(() =>
 
 onMounted(() => {
   void store.refreshExitGuard()
+  if (!store.appRouting.value.rules.length) {
+    void store.refreshAppRouting()
+  }
 })
 
 function cloneConfig(): ExitGuardConfig {
@@ -134,12 +138,57 @@ function scopeSummary(rule: ExitGuardRule): string {
   if (rule.scope.kind === 'app_rule') {
     const ruleId = rule.scope.rule_id
     const match = appRuleOptions.value.find((item) => item.id === ruleId)
-    return tr('应用规则：{0}', { 0: match?.name ?? ruleId })
+    const label = match?.name ?? ruleId
+    return rule.scope.group
+      ? tr('应用规则：{0}（策略组：{1}）', { 0: label, 1: rule.scope.group })
+      : tr('应用规则：{0}', { 0: label })
   }
   if (rule.scope.kind === 'inbound') {
-    return tr('本地入口：{0}', { 0: rule.scope.inbound_name })
+    return rule.scope.group
+      ? tr('本地入口：{0}（策略组：{1}）', { 0: rule.scope.inbound_name, 1: rule.scope.group })
+      : tr('本地入口：{0}', { 0: rule.scope.inbound_name })
   }
   return tr('策略组：{0}', { 0: rule.scope.group || tr('未选择') })
+}
+
+function inferGroupForAppRule(ruleId: string): string {
+  const trimmed = ruleId.trim()
+  if (!trimmed) return ''
+  const rule = store.appRouting.value.rules.find((r) => r.id === trimmed)
+  if (!rule || rule.action !== 'proxy') return ''
+  const target = rule.target?.trim() ?? ''
+  if (!target) return ''
+  if (rule.target_type === 'group' || groupNames.value.includes(target)) return target
+  return ''
+}
+
+function inferGroupForInbound(inboundName: string): string {
+  const trimmed = inboundName.trim()
+  if (!trimmed) return ''
+  const inbound = customInbounds.value.find((i) => i.name === trimmed)
+  if (!inbound) return ''
+  const target = inbound.target?.trim() ?? ''
+  if (!target) return ''
+  if (inbound.target_type === 'group' || groupNames.value.includes(target)) return target
+  return ''
+}
+
+function onScopeKindChange() {
+  if (form.scopeKind === 'group') {
+    if (!form.scopeGroup.trim()) form.scopeGroup = groupNames.value[0] ?? ''
+  } else if (form.scopeKind === 'app_rule') {
+    form.scopeGroup = inferGroupForAppRule(form.scopeRuleId)
+  } else {
+    form.scopeGroup = inferGroupForInbound(form.scopeInboundName)
+  }
+}
+
+function onScopeRuleChange() {
+  form.scopeGroup = inferGroupForAppRule(form.scopeRuleId)
+}
+
+function onScopeInboundChange() {
+  form.scopeGroup = inferGroupForInbound(form.scopeInboundName)
 }
 
 // ── Rule editor modal ──
@@ -315,7 +364,7 @@ async function saveRule() {
       :title="tr('启用 AI 与出口风控守护')"
       :subtitle="tr('默认关闭，开启后仅针对下方规则巡检出口国家、AI 可用性与风险漂移')"
     >
-      <template #control>
+      <template #actions>
         <Toggle
           :model-value="config.enabled"
           :disabled="busy"
@@ -331,7 +380,7 @@ async function saveRule() {
       :title="tr('桌面原生通知')"
       :subtitle="tr('触发告警、自动切备、熔断阻断或恢复时通过系统通知提醒')"
     >
-      <template #control>
+      <template #actions>
         <div class="eg-inline-actions">
           <button
             type="button"
@@ -359,7 +408,7 @@ async function saveRule() {
         ? tr('已配置 {0} 条规则，支持告警、熔断或自动切备', { 0: config.rules.length })
         : tr('尚未添加守护规则；开启后按规则监控指定策略组或应用出口')"
     >
-      <template #control>
+      <template #actions>
         <div class="eg-inline-actions">
           <button
             v-if="config.enabled && config.rules.length"
@@ -383,7 +432,7 @@ async function saveRule() {
           </button>
           <button
             type="button"
-            class="btn small primary"
+            class="btn small"
             :disabled="busy"
             data-testid="exit-guard-add-rule"
             @click="openCreate"
@@ -485,10 +534,14 @@ async function saveRule() {
           </label>
         </div>
 
+        <datalist id="eg-group-list">
+          <option v-for="g in groupNames" :key="g" :value="g" />
+        </datalist>
+
         <div class="eg-field-grid">
           <label class="eg-field">
             <span>{{ tr('保护对象类型') }}</span>
-            <select v-model="form.scopeKind" class="input">
+            <select v-model="form.scopeKind" class="input" data-testid="exit-guard-scope-kind" @change="onScopeKindChange">
               <option value="group">{{ tr('策略组') }}</option>
               <option value="app_rule">{{ tr('应用规则') }}</option>
               <option value="inbound">{{ tr('自定义入口') }}</option>
@@ -497,25 +550,40 @@ async function saveRule() {
           <label v-if="form.scopeKind === 'group'" class="eg-field">
             <span>{{ tr('目标策略组') }}</span>
             <input v-model="form.scopeGroup" class="input" list="eg-group-list" :placeholder="tr('输入或选择策略组')" />
-            <datalist id="eg-group-list">
-              <option v-for="g in groupNames" :key="g" :value="g" />
-            </datalist>
           </label>
           <label v-else-if="form.scopeKind === 'app_rule'" class="eg-field">
             <span>{{ tr('目标应用规则') }}</span>
-            <select v-model="form.scopeRuleId" class="input">
+            <select v-model="form.scopeRuleId" class="input" data-testid="exit-guard-scope-rule" @change="onScopeRuleChange">
               <option value="">{{ tr('请选择应用规则') }}</option>
               <option v-for="item in appRuleOptions" :key="item.id" :value="item.id">{{ item.name }}</option>
             </select>
           </label>
           <label v-else class="eg-field">
             <span>{{ tr('目标本地入口') }}</span>
-            <input v-model="form.scopeInboundName" class="input" list="eg-inbound-list" :placeholder="tr('输入或选择入口名称')" />
+            <input
+              v-model="form.scopeInboundName"
+              class="input"
+              list="eg-inbound-list"
+              data-testid="exit-guard-scope-inbound"
+              :placeholder="tr('输入或选择入口名称')"
+              @change="onScopeInboundChange"
+            />
             <datalist id="eg-inbound-list">
               <option v-for="name in inboundNames" :key="name" :value="name" />
             </datalist>
           </label>
         </div>
+
+        <label v-if="form.scopeKind !== 'group'" class="eg-field" data-testid="exit-guard-scope-group-field">
+          <span>{{ tr('关联策略组（用于探测、自动切备与熔断）') }}</span>
+          <input
+            v-model="form.scopeGroup"
+            class="input"
+            list="eg-group-list"
+            data-testid="exit-guard-scope-group-input"
+            :placeholder="tr('自动匹配所选规则/入口绑定的策略组，也可手动指定')"
+          />
+        </label>
 
         <div class="eg-field-grid">
           <label class="eg-field">

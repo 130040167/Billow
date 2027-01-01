@@ -5580,7 +5580,11 @@ export function createStore(backend: Backend) {
       if (!backend.mcpRespondConfirmation) return false
       try {
         const ok = await backend.mcpRespondConfirmation(requestId, approved)
-        toast(approved ? tr('已批准 MCP 高危操作') : tr('已拒绝 MCP 高危操作'), approved ? 'success' : 'info')
+        if (!ok) {
+          toast(tr('确认请求已超时或已处理'), 'info')
+        } else {
+          toast(approved ? tr('已批准 MCP 高危操作') : tr('已拒绝 MCP 高危操作'), approved ? 'success' : 'info')
+        }
         return ok
       } catch (error) {
         toast(error instanceof Error ? error.message : String(error), 'error')

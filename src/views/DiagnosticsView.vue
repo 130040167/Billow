@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { defineAsyncComponent } from 'vue'
+import { computed, defineAsyncComponent } from 'vue'
 import GroupedList from '../components/GroupedList.vue'
 import PageHeader from '../components/PageHeader.vue'
 import { tr } from '../lib/i18n'
+import { useStore } from '../lib/store'
+import { useServerMode } from '../lib/webSession'
 import ToolsView from './ToolsView.vue'
 
 const TroubleshootingPanel = defineAsyncComponent(() => import('../components/TroubleshootingPanel.vue'))
@@ -13,6 +15,12 @@ const ExitGuardPanel = defineAsyncComponent(() => import('../components/ExitGuar
  * (R8). Phones and wide windows share this page; every tool opens as a dialog.
  */
 defineProps<{ compact?: boolean }>()
+
+const store = useStore()
+const serverMode = useServerMode()
+const showExitGuard = computed(
+  () => !store.isAndroid.value && !store.isIos.value && !serverMode.value,
+)
 </script>
 
 <template>
@@ -21,7 +29,7 @@ defineProps<{ compact?: boolean }>()
     <GroupedList :title="tr('连接排障')" data-testid="diagnostics-troubleshooting">
       <TroubleshootingPanel />
     </GroupedList>
-    <GroupedList :title="tr('AI 与出口风控守护')" data-testid="diagnostics-exit-guard">
+    <GroupedList v-if="showExitGuard" :title="tr('AI 与出口风控守护')" data-testid="diagnostics-exit-guard">
       <ExitGuardPanel :compact="compact" />
     </GroupedList>
     <ToolsView :compact="compact" />

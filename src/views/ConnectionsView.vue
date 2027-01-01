@@ -491,13 +491,18 @@ const groupedByLabel = computed<Record<Exclude<ViewMode, 'details'>, string>>(()
 }))
 
 // ── R10: Process Tree & Connection Diagnostics Attribution ──
-type ProcessTreeFilterMode = 'all' | 'managed' | 'cli_shim'
+type ProcessTreeFilterMode = 'all' | 'controlled' | 'cli'
 const processTreeFilter = ref<ProcessTreeFilterMode>('all')
 const processTreeOnlyWithConns = ref(false)
 const processTreeLoading = ref(false)
 const processTreeData = shallowRef<ProcessTreeSnapshotView | null>(null)
 const diagData = shallowRef<ConnectionDiagnosticsSnapshotView | null>(null)
+const diagLoading = ref(false)
 const diagFixing = ref(false)
+const diagCodeFilter = ref<string | null>(null)
+const diagExpanded = ref(false)
+const diagCollapsed = ref(false)
+let diagPollTimer: ReturnType<typeof setInterval> | null = null
 
 interface FlatProcessTreeRow {
   node: ProcessTreeNodeView
@@ -523,6 +528,42 @@ function flattenProcessTree(
 
 const flatProcessTreeRows = computed(() => flattenProcessTree(processTreeData.value?.trees ?? []))
 
+const diagReadOnly = computed(() => tab.value === 'closed')
+const diagEvents = computed(() =>
+  (diagData.value?.events ?? []).filter((ev) => Boolean(ev.diagnosticCode)),
+)
+const diagCodeSummary = computed(() => {
+  const map = new Map<string, { code: string; title: string; severity: string; count: number }>()
+  for (const ev of diagEvents.value) {
+    const existing = map.get(ev.diagnosticCode)
+    if (existing) {
+      existing.count += 1
+    } else {
+      map.set(ev.diagnosticCode, {
+        code: ev.diagnosticCode,
+        title: diagText(ev.attribution.titleKey) || ev.diagnosticCode,
+        severity: ev.attribution.severity,
+        count: 1,
+      })
+    }
+  }
+  return Array.from(map.values())
+})
+const filteredDiagEvents = computed(() =>
+  diagCodeFilter.value
+    ? diagEvents.value.filter((ev) => ev.diagnosticCode === diagCodeFilter.value)
+    : diagEvents.value,
+)
+const visibleDiagEvents = computed(() =>
+  diagExpanded.value ? filteredDiagEvents.value : filteredDiagEvents.value.slice(0, 3),
+)
+
+watch(diagCodeSummary, (items) => {
+  if (diagCodeFilter.value && !items.some((item) => item.code === diagCodeFilter.value)) {
+    diagCodeFilter.value = null
+  }
+})
+
 async function refreshProcessTree() {
   if (!isDesktopPlatform.value) return
   processTreeLoading.value = true
@@ -536,12 +577,17 @@ async function refreshProcessTree() {
   }
 }
 
-async function refreshConnectionDiagnostics(readOnly = false) {
+async function refreshConnectionDiagnostics(readOnly = diagReadOnly.value) {
   if (!snap.value.kernel_running) {
     diagData.value = null
     return
   }
-  diagData.value = await store.fetchConnectionDiagnostics({ limit: 200, readOnly })
+  diagLoading.value = true
+  try {
+    diagData.value = await store.fetchConnectionDiagnostics({ limit: 200, readOnly })
+  } finally {
+    diagLoading.value = false
+  }
 }
 
 watch(
@@ -552,6 +598,34 @@ watch(
     }
   },
 )
+
+watch(
+  [() => snap.value.kernel_running, tab],
+  ([running, currentTab]) => {
+    if (running) {
+      void refreshConnectionDiagnostics(currentTab === 'closed')
+    } else {
+      diagData.value = null
+    }
+  },
+  { immediate: true },
+)
+
+function diagEventTarget(ev: {
+  sniffHost?: string | null
+  host: string
+  destinationIp?: string | null
+  destinationPort: number
+}): string {
+  const host = (ev.sniffHost || ev.host || '').trim()
+  if (host) return ev.destinationPort > 0 ? `${host}:${ev.destinationPort}` : host
+  const ip = (ev.destinationIp || '').trim()
+  if (!ip) return ''
+  if (ev.destinationPort > 0) {
+    return ip.includes(':') ? `[${ip}]:${ev.destinationPort}` : `${ip}:${ev.destinationPort}`
+  }
+  return ip
+}
 
 function matchOriginLabel(origin: string | null | undefined): string {
   switch ((origin ?? '').toLowerCase()) {
@@ -626,6 +700,7 @@ function inferClientAttribution(
                 primary: true,
                 params: {
                   ...(row.appRuleId ? { ruleId: row.appRuleId } : {}),
+                  ...(row.inboundName ? { inboundName: row.inboundName } : {}),
                   ...(row.chains.at(-1) ? { group: row.chains.at(-1)! } : {}),
                 },
               },
@@ -633,6 +708,11 @@ function inferClientAttribution(
                 action: 'pause_exit_guard_30m',
                 labelKey: 'connections.fix.pause_exit_guard_30m',
                 primary: false,
+                params: {
+                  ...(row.appRuleId ? { ruleId: row.appRuleId } : {}),
+                  ...(row.inboundName ? { inboundName: row.inboundName } : {}),
+                  ...(row.chains.at(-1) ? { group: row.chains.at(-1)! } : {}),
+                },
               },
             ],
       }
@@ -685,8 +765,31 @@ function inferClientAttribution(
   return null
 }
 
-async function runDiagnosticFix(action: DiagnosticFixAction) {
-  if (diagFixing.value || detailFromClosed.value) return
+function findMatchingExitGuardRule(params: Record<string, string>) {
+  return store.exitGuard.value.config.rules.find((r) => {
+    if (params.ruleId && r.scope.kind === 'app_rule' && r.scope.rule_id === params.ruleId) {
+      return true
+    }
+    if (
+      params.inboundName &&
+      ((r.scope.kind === 'inbound' && r.scope.inbound_name === params.inboundName) ||
+        (r.scope.kind === 'app_rule' && r.scope.inbound_name === params.inboundName))
+    ) {
+      return true
+    }
+    if (
+      params.group &&
+      ((r.scope.kind === 'group' && r.scope.group === params.group) ||
+        ((r.scope.kind === 'app_rule' || r.scope.kind === 'inbound') && r.scope.group === params.group))
+    ) {
+      return true
+    }
+    return false
+  })
+}
+
+async function runDiagnosticFix(action: DiagnosticFixAction, readOnly = false) {
+  if (diagFixing.value || readOnly) return
   diagFixing.value = true
   try {
     const params = action.params ?? {}
@@ -720,21 +823,13 @@ async function runDiagnosticFix(action: DiagnosticFixAction) {
       }
       case 'adopt_exit_guard_baseline': {
         const guardRule =
-          store.exitGuard.value.config.rules.find(
-            (r) =>
-              (params.ruleId && r.scope.kind === 'app_rule' && r.scope.rule_id === params.ruleId) ||
-              (params.group && r.scope.kind === 'group' && r.scope.group === params.group),
-          ) ?? store.exitGuard.value.config.rules[0]
+          findMatchingExitGuardRule(params) ?? store.exitGuard.value.config.rules[0]
         if (guardRule) await store.exitGuardAdoptBaseline(guardRule.id)
         else store.go({ page: 'diagnostics' })
         break
       }
       case 'pause_exit_guard_30m': {
-        const guardRule = store.exitGuard.value.config.rules.find(
-          (r) =>
-            (params.ruleId && r.scope.kind === 'app_rule' && r.scope.rule_id === params.ruleId) ||
-            (params.group && r.scope.kind === 'group' && r.scope.group === params.group),
-        )
+        const guardRule = findMatchingExitGuardRule(params)
         await store.exitGuardPause(guardRule?.id ?? null, 1800)
         break
       }
@@ -766,6 +861,8 @@ async function runDiagnosticFix(action: DiagnosticFixAction) {
       case 'rebind_target': {
         if (params.ruleId) {
           store.openAppRuleAction({ mode: 'edit', ruleId: params.ruleId })
+        } else if (params.inboundName) {
+          store.openSettings('network')
         } else if (params.group) {
           store.go('proxies', params.group)
         } else {
@@ -781,6 +878,9 @@ async function runDiagnosticFix(action: DiagnosticFixAction) {
         store.openSettings('tun')
         break
       }
+    }
+    if (snap.value.kernel_running) {
+      void refreshConnectionDiagnostics(diagReadOnly.value)
     }
   } finally {
     diagFixing.value = false
@@ -1962,6 +2062,11 @@ onMounted(() => {
   document.addEventListener('pointerdown', onColumnsOutside)
   void nextTick(() => restoreReturnContext())
   syncInspectorLayer()
+  diagPollTimer = setInterval(() => {
+    if (snap.value.kernel_running && tab.value === 'active' && !paused.value && viewMode.value !== 'process-tree') {
+      void refreshConnectionDiagnostics(false)
+    }
+  }, 5000)
 })
 
 const pendingRevokes = new Map<ReturnType<typeof setTimeout>, string>()
@@ -1978,6 +2083,10 @@ function flushPendingRevokes() {
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onWindowResize)
   document.removeEventListener('pointerdown', onColumnsOutside)
+  if (diagPollTimer !== null) {
+    clearInterval(diagPollTimer)
+    diagPollTimer = null
+  }
   releaseColumnsLayer?.()
   releaseColumnsLayer = null
   clearArmedClose()
@@ -2433,18 +2542,58 @@ watch(
   },
 )
 
+function extractEndpointPort(endpoint: string): number {
+  const trimmed = endpoint.trim()
+  if (!trimmed) return 0
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']:')
+    if (closeIdx > 0) {
+      const port = Number.parseInt(trimmed.slice(closeIdx + 2), 10)
+      return Number.isInteger(port) && port > 0 ? port : 0
+    }
+    return 0
+  }
+  const firstColon = trimmed.indexOf(':')
+  const lastColon = trimmed.lastIndexOf(':')
+  if (lastColon > 0 && firstColon === lastColon) {
+    const port = Number.parseInt(trimmed.slice(lastColon + 1), 10)
+    return Number.isInteger(port) && port > 0 ? port : 0
+  }
+  return 0
+}
+
 const detailMatchedEvent = computed(() => {
   const row = detailSource.value
   const events = diagData.value?.events ?? []
   if (!row || !events.length) return null
   const rowHost = row.host.trim().toLowerCase()
+  const rowDestIp = extractEndpointIp(row.destination)?.ip?.toLowerCase() ?? ''
+  const rowDestPort = extractEndpointPort(row.destination)
+  const rowNet = row.network.trim().toLowerCase()
   const rowProc = processBasename(row.process).trim().toLowerCase()
   return (
     events.find((ev) => {
-      const hostMatch = rowHost && (ev.host.toLowerCase() === rowHost || (ev.sniffHost ?? '').toLowerCase() === rowHost)
-      const pidMatch = row.processPid != null && ev.pid != null && ev.pid === row.processPid
-      const procMatch = rowProc && (ev.processName ?? '').toLowerCase() === rowProc
-      return (hostMatch && (pidMatch || procMatch || !rowProc)) || (pidMatch && Boolean(ev.diagnosticCode))
+      const evHost = ev.host.trim().toLowerCase()
+      const evSniff = (ev.sniffHost ?? '').trim().toLowerCase()
+      const evDestIp = (ev.destinationIp ?? '').trim().toLowerCase()
+      const hostMatch = Boolean(rowHost && (evHost === rowHost || (evSniff && evSniff === rowHost)))
+      const destIpMatch = Boolean(rowDestIp && evDestIp && evDestIp === rowDestIp)
+      if (!hostMatch && !destIpMatch) return false
+
+      const evNet = ev.network.trim().toLowerCase()
+      if (rowNet && evNet && rowNet !== evNet) return false
+      if (rowDestPort > 0 && ev.destinationPort > 0 && rowDestPort !== ev.destinationPort) {
+        return false
+      }
+
+      if (row.processPid != null && ev.pid != null) {
+        return row.processPid === ev.pid
+      }
+      const evProc = processBasename(ev.processName ?? '').trim().toLowerCase()
+      if (rowProc && evProc) {
+        return rowProc === evProc
+      }
+      return true
     }) ?? null
   )
 })
@@ -3818,6 +3967,105 @@ function onMore(item: MenuItem) {
       </div>
     </section>
 
+    <section
+      v-if="viewMode !== 'process-tree' && snap.kernel_running && diagEvents.length"
+      class="conn-diag-feed"
+      role="region"
+      :aria-label="tr('连接异常诊断')"
+      data-testid="conn-diagnostics-panel"
+    >
+      <header class="conn-diag-feed-head">
+        <div class="conn-diag-feed-title">
+          <Icon name="alert" :size="14" />
+          <strong>{{ tr('连接异常诊断') }}</strong>
+          <span class="plain-tag tabular">{{ diagEvents.length }}</span>
+          <span v-if="diagReadOnly" class="plain-tag">{{ tr('历史只读') }}</span>
+        </div>
+        <div class="conn-diag-feed-chips" role="group" :aria-label="tr('按异常原因筛选')">
+          <button
+            v-for="item in diagCodeSummary"
+            :key="item.code"
+            type="button"
+            class="chip-btn conn-diag-chip"
+            :class="[item.severity, { active: diagCodeFilter === item.code }]"
+            :aria-pressed="diagCodeFilter === item.code"
+            :data-testid="`conn-diag-code-${item.code}`"
+            @click="diagCodeFilter = diagCodeFilter === item.code ? null : item.code"
+          >
+            <span>{{ item.title }}</span>
+            <span class="proxy-quick-count tabular">{{ item.count }}</span>
+          </button>
+        </div>
+        <div class="conn-diag-feed-controls">
+          <button
+            type="button"
+            class="btn ghost sm"
+            :disabled="diagLoading"
+            data-testid="conn-diag-refresh"
+            @click="refreshConnectionDiagnostics(diagReadOnly)"
+          >
+            {{ diagLoading ? tr('刷新中…') : tr('刷新') }}
+          </button>
+          <button
+            type="button"
+            class="btn ghost sm"
+            data-testid="conn-diag-toggle"
+            @click="diagCollapsed = !diagCollapsed"
+          >
+            {{ diagCollapsed ? tr('展开') : tr('收起') }}
+          </button>
+        </div>
+      </header>
+
+      <div v-if="!diagCollapsed" class="conn-diag-feed-list">
+        <div
+          v-for="ev in visibleDiagEvents"
+          :key="`${ev.id}-${ev.timestampMs}`"
+          class="conn-diag-feed-row"
+          :class="ev.attribution.severity"
+          :data-testid="`conn-diag-event-${ev.id}`"
+        >
+          <div class="conn-diag-feed-main min0">
+            <div class="conn-diag-feed-meta">
+              <strong class="conn-diag-feed-label">{{ diagText(ev.attribution.titleKey) || ev.diagnosticCode }}</strong>
+              <span v-if="diagEventTarget(ev)" class="mono conn-diag-feed-target">{{ diagEventTarget(ev) }}</span>
+              <span v-if="ev.network" class="plain-tag mono">{{ ev.network.toUpperCase() }}</span>
+              <span v-if="ev.processName" class="plain-tag">{{ processBasename(ev.processName) }}</span>
+              <span v-if="ev.inboundName" class="plain-tag">{{ ev.inboundName }}</span>
+            </div>
+            <p class="conn-diag-desc">{{ ev.detail || diagText(ev.attribution.descriptionKey) }}</p>
+          </div>
+          <div
+            v-if="!diagReadOnly && !ev.attribution.readOnly && ev.attribution.fixActions.length"
+            class="conn-diag-feed-actions"
+          >
+            <button
+              v-for="fix in ev.attribution.fixActions"
+              :key="fix.action"
+              type="button"
+              class="btn sm"
+              :class="{ primary: fix.primary }"
+              :disabled="diagFixing"
+              :data-testid="`conn-diag-fix-${ev.id}-${fix.action}`"
+              @click="runDiagnosticFix(fix, diagReadOnly)"
+            >
+              {{ diagText(fix.labelKey) || fix.action }}
+            </button>
+          </div>
+        </div>
+        <div v-if="filteredDiagEvents.length > 3" class="conn-diag-feed-more">
+          <button
+            type="button"
+            class="link-btn"
+            data-testid="conn-diag-show-more"
+            @click="diagExpanded = !diagExpanded"
+          >
+            {{ diagExpanded ? tr('收起部分') : tr('展开全部 ({0})', { 0: filteredDiagEvents.length }) }}
+          </button>
+        </div>
+      </div>
+    </section>
+
     <div ref="workspace" class="conn-workspace detail-layout" :class="{ 'is-split': panelOpen }">
       <div class="conn-main-pane">
     <section
@@ -3830,16 +4078,16 @@ function onMore(item: MenuItem) {
           <button
             type="button"
             class="btn sm"
-            :class="{ primary: processTreeFilter === 'managed' }"
-            data-testid="pt-filter-managed"
-            @click="processTreeFilter = 'managed'"
+            :class="{ primary: processTreeFilter === 'controlled' }"
+            data-testid="pt-filter-controlled"
+            @click="processTreeFilter = 'controlled'"
           >{{ tr('受控进程') }}</button>
           <button
             type="button"
             class="btn sm"
-            :class="{ primary: processTreeFilter === 'cli_shim' }"
+            :class="{ primary: processTreeFilter === 'cli' }"
             data-testid="pt-filter-cli"
-            @click="processTreeFilter = 'cli_shim'"
+            @click="processTreeFilter = 'cli'"
           >{{ tr('CLI 与托管') }}</button>
           <button
             type="button"
@@ -4535,7 +4783,7 @@ function onMore(item: MenuItem) {
                   :class="{ primary: fix.primary }"
                   :disabled="diagFixing"
                   :data-testid="`detail-fix-${fix.action}`"
-                  @click="runDiagnosticFix(fix)"
+                  @click="runDiagnosticFix(fix, detailFromClosed)"
                 >
                   {{ diagText(fix.labelKey) || fix.action }}
                 </button>
@@ -5290,5 +5538,122 @@ function onMore(item: MenuItem) {
   flex-wrap: wrap;
   gap: 6px;
   margin-top: 8px;
+}
+
+.conn-diag-feed {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.conn-diag-feed-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--separator);
+}
+
+.conn-diag-feed-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text);
+  flex: none;
+}
+
+.conn-diag-feed-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.conn-diag-chip.error {
+  border-color: var(--poor-soft);
+}
+
+.conn-diag-chip.warning {
+  border-color: var(--fair-soft);
+}
+
+.conn-diag-feed-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  flex: none;
+}
+
+.conn-diag-feed-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.conn-diag-feed-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--separator);
+  min-width: 0;
+}
+
+.conn-diag-feed-row:last-child {
+  border-bottom: none;
+}
+
+.conn-diag-feed-row.error {
+  background: color-mix(in srgb, var(--poor-soft) 45%, transparent);
+}
+
+.conn-diag-feed-row.warning {
+  background: color-mix(in srgb, var(--fair-soft) 45%, transparent);
+}
+
+.conn-diag-feed-main {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.conn-diag-feed-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.conn-diag-feed-label {
+  color: var(--text);
+}
+
+.conn-diag-feed-target {
+  font-size: 12px;
+  color: var(--text-2);
+  word-break: break-all;
+}
+
+.conn-diag-feed-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: none;
+}
+
+.conn-diag-feed-more {
+  padding: 8px 14px;
+  text-align: center;
 }
 </style>

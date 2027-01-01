@@ -118,6 +118,7 @@ import {
   type McpAuditEntry,
   type McpConfigUpdate,
   type McpConfirmRequest,
+  type ProcessTreeNodeView,
   type McpStatusView,
   type McpTokenResetView,
   type NetworkContext,
@@ -7713,7 +7714,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           truncated: false,
         }
       }
-      const allTrees = [
+      const allTrees: ProcessTreeNodeView[] = [
         {
           pid: 4120,
           creation_time: Date.now() - 3600_000,
@@ -7776,24 +7777,39 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           children: [],
         },
       ]
-      const filtered = allTrees.filter((tree) => {
-        if (onlyWithConnections && tree.active_connections === 0 && tree.children.every((c) => c.active_connections === 0)) {
-          return false
+      const filterNorm = (filter ?? 'all').trim().toLowerCase()
+      const filterNode = (
+        node: ProcessTreeNodeView,
+      ): ProcessTreeNodeView | null => {
+        const children = node.children
+          .map(filterNode)
+          .filter((child): child is ProcessTreeNodeView => child !== null)
+        const selfFilterOk =
+          filterNorm === 'controlled'
+            ? Boolean(node.rule_id || node.session_id)
+            : filterNorm === 'cli'
+              ? Boolean(node.session_id) ||
+                node.origin === 'cli' ||
+                node.origin === 'shim' ||
+                node.origin === 'job'
+              : true
+        const selfConnOk = !onlyWithConnections || node.active_connections > 0
+        if ((selfFilterOk && selfConnOk) || children.length > 0) {
+          return { ...node, children }
         }
-        if (filter === 'cli_shim') {
-          return tree.origin === 'cli' || tree.origin === 'shim' || Boolean(tree.session_id)
-        }
-        if (filter === 'managed') {
-          return Boolean(tree.rule_id || tree.session_id)
-        }
-        return true
-      })
+        return null
+      }
+      const countNodes = (nodes: ProcessTreeNodeView[]): number =>
+        nodes.reduce((sum, node) => sum + 1 + countNodes(node.children), 0)
+      const filtered = allTrees
+        .map(filterNode)
+        .filter((tree): tree is ProcessTreeNodeView => tree !== null)
       return {
         supported: true,
         unsupportedReason: null,
         trees: filtered,
         totalTrees: filtered.length,
-        totalNodes: filtered.reduce((sum, t) => sum + 1 + t.children.length, 0),
+        totalNodes: countNodes(filtered),
         truncated: false,
       }
     },

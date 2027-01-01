@@ -18,6 +18,7 @@ import {
   type SplitLaneAction,
   type SplitLanePreset,
   type SplitLaneRule,
+  type StaticAppProxy,
 } from '../lib/types'
 import GroupedList from './GroupedList.vue'
 import Icon from './Icon.vue'
@@ -58,6 +59,9 @@ const allNodeNames = computed(() => {
 })
 const customNodeNames = computed(() =>
   store.customNodes.value.nodes.filter((n) => n.enabled).map((n) => n.name),
+)
+const staticProxyNames = computed(() =>
+  (config.value.static_proxies ?? []).map((sp) => sp.name).filter(Boolean),
 )
 
 const query = ref('')
@@ -231,6 +235,114 @@ async function saveLanWhitelist() {
   else lanError.value = store.lastRunError.value ?? tr('保存失败')
 }
 
+// ── Cross-Subscription Static Proxies Modal (R3) ──
+const staticModalOpen = ref(false)
+const staticDraft = ref<StaticAppProxy[]>([])
+const editingStaticIndex = ref<number | null>(null)
+const staticError = ref<string | null>(null)
+const staticForm = reactive({
+  id: '',
+  name: '',
+  source_profile: '',
+  raw_yaml: '',
+})
+
+function resetStaticForm() {
+  editingStaticIndex.value = null
+  staticForm.id = ''
+  staticForm.name = ''
+  staticForm.source_profile = store.current.value?.name ?? ''
+  staticForm.raw_yaml = ''
+}
+
+function openStaticProxies() {
+  staticError.value = null
+  staticDraft.value = (config.value.static_proxies ?? []).map((sp) => ({
+    id: sp.id,
+    name: sp.name,
+    source_profile: sp.source_profile ?? '',
+    raw_yaml: sp.raw_yaml,
+  }))
+  resetStaticForm()
+  staticModalOpen.value = true
+}
+
+function startEditStaticProxy(idx: number) {
+  const item = staticDraft.value[idx]
+  if (!item) return
+  staticError.value = null
+  editingStaticIndex.value = idx
+  staticForm.id = item.id
+  staticForm.name = item.name
+  staticForm.source_profile = item.source_profile ?? ''
+  staticForm.raw_yaml = item.raw_yaml
+}
+
+function commitStaticProxy() {
+  staticError.value = null
+  const name = staticForm.name.trim()
+  const rawYaml = staticForm.raw_yaml.trim()
+  if (!name) {
+    staticError.value = tr('静态节点名称不能为空')
+    return
+  }
+  if (!rawYaml) {
+    staticError.value = tr('请输入单节点 Clash YAML 定义')
+    return
+  }
+  const dupIdx = staticDraft.value.findIndex(
+    (item, idx) => item.name === name && idx !== editingStaticIndex.value,
+  )
+  if (dupIdx >= 0) {
+    staticError.value = tr('静态节点名称「{0}」已存在', { 0: name })
+    return
+  }
+  if (editingStaticIndex.value === null && staticDraft.value.length >= 64) {
+    staticError.value = tr('跨订阅静态节点最多支持 64 个')
+    return
+  }
+  const built: StaticAppProxy = {
+    id: staticForm.id || `static-${Date.now().toString(36)}`,
+    name,
+    ...(staticForm.source_profile.trim() ? { source_profile: staticForm.source_profile.trim() } : {}),
+    raw_yaml: rawYaml,
+  }
+  if (editingStaticIndex.value !== null && editingStaticIndex.value >= 0) {
+    staticDraft.value.splice(editingStaticIndex.value, 1, built)
+  } else {
+    staticDraft.value.push(built)
+  }
+  resetStaticForm()
+}
+
+function removeStaticProxy(idx: number) {
+  staticDraft.value.splice(idx, 1)
+  if (editingStaticIndex.value === idx) resetStaticForm()
+}
+
+async function saveStaticProxies() {
+  staticError.value = null
+  if (staticForm.name.trim() || staticForm.raw_yaml.trim()) {
+    commitStaticProxy()
+    if (staticError.value) return
+  }
+  const next = cloneConfig()
+  next.static_proxies = staticDraft.value.map((sp) => ({ ...sp }))
+  const ok = await saveConfig(next)
+  if (ok) {
+    if (
+      editorOpen.value &&
+      form.target_type === 'static_node' &&
+      !next.static_proxies.some((sp) => sp.name === form.target.trim())
+    ) {
+      form.target = next.static_proxies.at(-1)?.name ?? ''
+    }
+    staticModalOpen.value = false
+  } else {
+    staticError.value = store.lastRunError.value ?? tr('保存失败')
+  }
+}
+
 // ── Rule Editor Modal ──
 const editorOpen = ref(false)
 const editingRuleId = ref<string | null>(null)
@@ -291,15 +403,67 @@ const formHasRuntimeFilters = computed(
 const formTargetsDirect = computed(
   () => form.action === 'direct' || form.target.trim().toUpperCase() === 'DIRECT',
 )
+const formHasWfpIdentity = computed(
+  () => splitPathLines(form.processPathsText).length > 0 || splitPathLines(form.msixFamiliesText).length > 0,
+)
 const formKillSwitchDisabledReason = computed(() => {
   if (formHasRuntimeFilters.value) return tr('含共享运行时命令行/CWD 过滤的规则禁止安装映像级持久化 WFP 锁')
   if (formTargetsDirect.value) return tr('DIRECT 目标规则禁止开启持久化 Kill Switch')
+  if (!formHasWfpIdentity.value) {
+    return tr('按应用持久化 WFP Kill Switch 必须配置程序完整路径或 MSIX PackageFamily')
+  }
   return null
 })
 
-watch([formHasRuntimeFilters, formTargetsDirect], ([hasRuntime, isDirect]) => {
-  if (hasRuntime || isDirect) form.kill_switch = false
+const killSwitchConfirmOpen = ref(false)
+const killSwitchConfirmed = ref(false)
+const killSwitchConfirmPendingSave = ref(false)
+
+watch([formHasRuntimeFilters, formTargetsDirect, formHasWfpIdentity], ([hasRuntime, isDirect, hasIdentity]) => {
+  if (hasRuntime || isDirect || !hasIdentity) {
+    form.kill_switch = false
+    killSwitchConfirmed.value = false
+  }
 })
+
+function onKillSwitchToggle(event: Event) {
+  const input = event.target as HTMLInputElement
+  const next = input.checked
+  if (!next) {
+    form.kill_switch = false
+    killSwitchConfirmed.value = false
+    return
+  }
+  if (formKillSwitchDisabledReason.value) {
+    form.kill_switch = false
+    input.checked = false
+    return
+  }
+  if (killSwitchConfirmed.value) {
+    form.kill_switch = true
+    return
+  }
+  form.kill_switch = false
+  input.checked = false
+  killSwitchConfirmPendingSave.value = false
+  killSwitchConfirmOpen.value = true
+}
+
+function confirmEnableKillSwitch() {
+  killSwitchConfirmed.value = true
+  form.kill_switch = true
+  killSwitchConfirmOpen.value = false
+  if (killSwitchConfirmPendingSave.value) {
+    killSwitchConfirmPendingSave.value = false
+    void submitRule()
+  }
+}
+
+function cancelEnableKillSwitch() {
+  form.kill_switch = false
+  killSwitchConfirmOpen.value = false
+  killSwitchConfirmPendingSave.value = false
+}
 
 function openCreateRule(prefill?: {
   processName?: string | null
@@ -334,6 +498,9 @@ function loadRuleForm(rule: AppRule) {
   form.target = rule.target ?? ''
   form.fail_closed = rule.fail_closed
   form.kill_switch = rule.kill_switch
+  killSwitchConfirmed.value = Boolean(rule.kill_switch)
+  killSwitchConfirmOpen.value = false
+  killSwitchConfirmPendingSave.value = false
   form.processNamesText = rule.process_names.join('\n')
   form.processPathsText = rule.process_paths.join('\n')
   form.dirPrefixesText = rule.dir_prefixes.join('\n')
@@ -528,6 +695,19 @@ async function submitRule() {
     editorError.value = tr('请选择或填写出站目标')
     return
   }
+  if (
+    form.action === 'proxy' &&
+    form.target_type === 'static_node' &&
+    !(config.value.static_proxies ?? []).some((sp) => sp.name === form.target.trim())
+  ) {
+    editorError.value = tr('所选跨订阅静态节点不存在，请先在「跨订阅静态节点」中添加')
+    return
+  }
+  if (isWindows.value && form.kill_switch && !killSwitchConfirmed.value) {
+    killSwitchConfirmPendingSave.value = true
+    killSwitchConfirmOpen.value = true
+    return
+  }
 
   const built: AppRule = {
     id: editingRuleId.value ?? (form.id || `app-rule-${Date.now().toString(36)}`),
@@ -543,7 +723,12 @@ async function submitRule() {
     target_type: form.action === 'proxy' ? form.target_type : 'default',
     target: form.action === 'proxy' && form.target_type !== 'default' ? form.target.trim() : null,
     fail_closed: form.fail_closed,
-    kill_switch: isWindows.value && !formHasRuntimeFilters.value && !formTargetsDirect.value && form.kill_switch,
+    kill_switch:
+      isWindows.value &&
+      !formHasRuntimeFilters.value &&
+      !formTargetsDirect.value &&
+      formHasWfpIdentity.value &&
+      form.kill_switch,
     process_names,
     process_paths,
     dir_prefixes,
@@ -747,7 +932,7 @@ watch(
           :title="tr('启用分应用精细路由')"
           :subtitle="tr('按应用独立指定代理、直连或阻止，支持子进程血缘继承与大流量副通道')"
         >
-          <template #control>
+          <template #actions>
             <Toggle
               :model-value="config.enabled"
               :disabled="busy"
@@ -762,7 +947,7 @@ watch(
           :title="tr('未命中应用的默认策略')"
           :subtitle="tr('自动豁免系统核心组件、安全软件、Billow 与内核自身及回环/局域网；默认阻止仅在内核数据面生效，不锁死整机')"
         >
-          <template #control>
+          <template #actions>
             <div class="ar-inline-controls">
               <select
                 class="input ar-select"
@@ -793,7 +978,7 @@ watch(
           :title="tr('代理应用默认阻断 UDP/443 QUIC')"
           :subtitle="tr('促使浏览器与客户端稳定回退代理 TCP；可在单条规则中单独开启允许 QUIC')"
         >
-          <template #control>
+          <template #actions>
             <Toggle
               :model-value="config.drop_quic_by_default"
               :disabled="busy"
@@ -807,9 +992,20 @@ watch(
           :title="tr('全局内网 / NAS 直连白名单')"
           :subtitle="tr('已配置 {0} / 32 条私有网段（自动排除本机默认网关，严禁放行 53/853）', { 0: config.lan_bypass_whitelist.length })"
         >
-          <template #control>
+          <template #actions>
             <button type="button" class="btn small" data-testid="app-rules-lan-whitelist-btn" @click="openLanWhitelist">
               {{ tr('管理白名单') }}
+            </button>
+          </template>
+        </ListRow>
+
+        <ListRow
+          :title="tr('跨订阅静态节点')"
+          :subtitle="tr('已保存 {0} / 64 个静态节点快照（切换订阅后仍可供应用规则固定出站）', { 0: (config.static_proxies ?? []).length })"
+        >
+          <template #actions>
+            <button type="button" class="btn small" data-testid="app-rules-static-proxies-btn" @click="openStaticProxies">
+              {{ tr('管理静态节点') }}
             </button>
           </template>
         </ListRow>
@@ -930,7 +1126,30 @@ watch(
               <option value="static_node">{{ tr('跨订阅静态节点') }}</option>
             </select>
           </label>
-          <label v-if="form.target_type !== 'default'" class="ar-field">
+          <label v-if="form.target_type === 'static_node'" class="ar-field">
+            <span>{{ tr('静态节点目标') }}</span>
+            <div class="ar-resolve-box">
+              <select v-model="form.target" class="input" data-testid="app-rule-static-target">
+                <option value="">{{ staticProxyNames.length ? tr('请选择跨订阅静态节点') : tr('尚未配置跨订阅静态节点') }}</option>
+                <option v-for="n in staticProxyNames" :key="n" :value="n">{{ n }}</option>
+                <option
+                  v-if="form.target.trim() && !staticProxyNames.includes(form.target.trim())"
+                  :value="form.target.trim()"
+                >
+                  {{ form.target.trim() }} ({{ tr('未找到') }})
+                </option>
+              </select>
+              <button
+                type="button"
+                class="btn small"
+                data-testid="app-rule-manage-static-proxies"
+                @click="openStaticProxies"
+              >
+                {{ tr('管理静态节点') }}
+              </button>
+            </div>
+          </label>
+          <label v-else-if="form.target_type !== 'default'" class="ar-field">
             <span>{{ tr('目标名称') }}</span>
             <input
               v-model="form.target"
@@ -1027,7 +1246,13 @@ watch(
           <label v-if="form.action === 'proxy'" class="ar-check"><input v-model="form.bypass_tailscale" type="checkbox" /> {{ tr('放行 Tailscale 网段直连') }}</label>
           <label v-if="form.action === 'proxy'" class="ar-check"><input v-model="form.bypass_lan_whitelist" type="checkbox" /> {{ tr('放行全局内网/NAS 直连白名单') }}</label>
           <label v-if="isWindows" class="ar-check" :title="formKillSwitchDisabledReason ?? undefined">
-            <input v-model="form.kill_switch" type="checkbox" :disabled="Boolean(formKillSwitchDisabledReason)" />
+            <input
+              type="checkbox"
+              :checked="form.kill_switch"
+              :disabled="Boolean(formKillSwitchDisabledReason)"
+              data-testid="app-rule-kill-switch-toggle"
+              @change="onKillSwitchToggle($event)"
+            />
             {{ tr('按应用持久化 WFP Kill Switch') }}
           </label>
         </div>
@@ -1270,6 +1495,123 @@ watch(
       <template #footer>
         <button type="button" class="btn" @click="lanModalOpen = false">{{ tr('取消') }}</button>
         <button type="button" class="btn primary" :disabled="busy" @click="saveLanWhitelist">{{ tr('保存白名单') }}</button>
+      </template>
+    </Modal>
+
+    <!-- Cross-Subscription Static Proxies Modal (R3) -->
+    <Modal
+      v-if="staticModalOpen"
+      :open="staticModalOpen"
+      :title="tr('跨订阅静态节点')"
+      :subtitle="tr('最多 64 个单节点快照；切换订阅后仍可供应用规则固定出站')"
+      detent="tall"
+      wide
+      data-testid="static-proxies-modal"
+      @close="staticModalOpen = false"
+    >
+      <div class="ar-form">
+        <p v-if="staticError" class="ar-error" role="alert">{{ staticError }}</p>
+        <div class="ar-grid">
+          <label class="ar-field">
+            <span>{{ tr('静态节点名称') }}</span>
+            <input
+              v-model="staticForm.name"
+              class="input"
+              data-testid="static-proxy-name-input"
+              :placeholder="tr('例如：JP-Static-01')"
+            />
+          </label>
+          <label class="ar-field">
+            <span>{{ tr('来源说明（可选）') }}</span>
+            <input
+              v-model="staticForm.source_profile"
+              class="input"
+              data-testid="static-proxy-source-input"
+              :placeholder="tr('例如：主订阅快照')"
+            />
+          </label>
+        </div>
+        <label class="ar-field">
+          <span>{{ tr('单节点 YAML（Clash proxies 条目对象）') }}</span>
+          <textarea
+            v-model="staticForm.raw_yaml"
+            class="input ar-textarea mono"
+            rows="4"
+            data-testid="static-proxy-yaml-input"
+            placeholder="name: JP-Static-01&#10;type: vless&#10;server: example.com&#10;port: 443"
+          />
+        </label>
+        <div class="ar-rule-actions">
+          <button
+            v-if="editingStaticIndex !== null"
+            type="button"
+            class="btn small"
+            @click="resetStaticForm"
+          >
+            {{ tr('取消编辑') }}
+          </button>
+          <button
+            type="button"
+            class="btn small primary"
+            data-testid="static-proxy-commit-btn"
+            @click="commitStaticProxy"
+          >
+            {{ editingStaticIndex !== null ? tr('更新静态节点') : tr('添加到列表') }}
+          </button>
+        </div>
+
+        <div v-if="!staticDraft.length" class="ar-empty">
+          <span>{{ tr('尚未添加跨订阅静态节点') }}</span>
+        </div>
+        <div v-for="(sp, idx) in staticDraft" :key="`${sp.id}-${idx}`" class="ar-picker-row">
+          <div class="min0">
+            <div class="ar-rule-head">
+              <span class="ar-rule-name">{{ sp.name }}</span>
+              <span v-if="sp.source_profile" class="ar-chip">{{ sp.source_profile }}</span>
+            </div>
+            <div class="ar-rule-sub mono">{{ sp.raw_yaml.replace(/\s+/g, ' ').slice(0, 120) }}</div>
+          </div>
+          <div class="ar-rule-actions">
+            <button type="button" class="btn small" @click="startEditStaticProxy(idx)">{{ tr('编辑') }}</button>
+            <button type="button" class="btn small" @click="removeStaticProxy(idx)">{{ tr('移除') }}</button>
+          </div>
+        </div>
+      </div>
+
+      <template #footer>
+        <button type="button" class="btn" @click="staticModalOpen = false">{{ tr('取消') }}</button>
+        <button type="button" class="btn primary" :disabled="busy" data-testid="static-proxy-save-btn" @click="saveStaticProxies">
+          {{ tr('保存静态节点') }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- Per-App Persistent WFP Kill Switch Risk Confirmation Modal (R8) -->
+    <Modal
+      v-if="killSwitchConfirmOpen"
+      :open="killSwitchConfirmOpen"
+      :title="tr('确认开启按应用持久化 WFP Kill Switch')"
+      detent="auto"
+      @close="cancelEnableKillSwitch"
+    >
+      <div class="ar-form" data-testid="app-rule-kill-switch-confirm-modal">
+        <p class="ar-hint">
+          {{ tr('开启后将通过 Windows 原生 WFP 注册持久化阻断规则（仅作用于当前规则配置的程序路径或 MSIX PackageFamily）。') }}
+        </p>
+        <p class="ar-hint">
+          {{ tr('当 Billow 服务停止、意外崩溃、引擎离线、系统重启或绑定目标失效时，该应用将被持久化阻断联网以防止直连泄漏。') }}
+        </p>
+        <p class="ar-hint">
+          {{ tr('如需紧急恢复联网，可在「设置 › TUN 与接管」点击「紧急解除网络锁」，或在管理员终端执行 billow-service unlock-all。') }}
+        </p>
+      </div>
+      <template #footer>
+        <button type="button" class="btn" data-testid="app-rule-kill-switch-cancel" @click="cancelEnableKillSwitch">
+          {{ tr('取消') }}
+        </button>
+        <button type="button" class="btn primary" data-testid="app-rule-kill-switch-confirm" @click="confirmEnableKillSwitch">
+          {{ tr('确认开启') }}
+        </button>
       </template>
     </Modal>
   </div>

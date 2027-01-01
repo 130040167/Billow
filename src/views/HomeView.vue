@@ -950,7 +950,9 @@ const profileFailure = computed(() => {
   if (current.action === 'retry' && failureText.value && tr(failureText.value) === tr(current.reason)) return null
   return current
 })
-const exitGuardAlerts = computed(() => store.exitGuard.value.status.bannerAlerts)
+const exitGuardAlerts = computed(() =>
+  desktop.value && !serverMode.value ? store.exitGuard.value.status.bannerAlerts : [],
+)
 const topExitGuardAlert = computed(() => exitGuardAlerts.value[0] ?? null)
 
 type NoticeId = 'kill-switch' | 'exit-guard' | 'failure' | 'profile' | 'override' | 'sync'

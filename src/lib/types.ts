@@ -6678,9 +6678,9 @@ export function defaultMcpStatusView(): McpStatusView {
     stdioEnabled: true,
     httpEnabled: false,
     httpRunning: false,
-    httpListenAddr: '127.0.0.1:29754',
-    httpEndpointUrl: 'http://127.0.0.1:29754/mcp',
-    httpPort: 29754,
+    httpListenAddr: '127.0.0.1:17890',
+    httpEndpointUrl: 'http://127.0.0.1:17890/mcp',
+    httpPort: 17890,
     permissionTier: 'readonly',
     confirmTimeoutSecs: 60,
     headless: false,
@@ -6692,7 +6692,7 @@ export function defaultMcpStatusView(): McpStatusView {
     httpClientConfigMasked: {
       mcpServers: {
         billow: {
-          url: 'http://127.0.0.1:29754/mcp',
+          url: 'http://127.0.0.1:17890/mcp',
           headers: { Authorization: 'Bearer ****' },
         },
       },
