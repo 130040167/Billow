@@ -1328,6 +1328,81 @@ pub fn put_config(endpoint: &ControllerEndpoint, config_yaml: &str) -> Result<()
     )
 }
 
+const PRE_RELOAD_BASELINE_MAX_YAML_BYTES: usize = 16 * 1024;
+const PRE_RELOAD_BASELINE_MAX_RULES: usize = 128;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct YamlReloadHints {
+    has_providers: bool,
+    large_ruleset: bool,
+}
+
+/// Lightweight O(n) pre-scan of raw config YAML to decide whether capturing a
+/// pre-reload `/rules` + `/proxies` baseline is worthwhile. Avoids allocating a
+/// full `serde_yaml::Value` AST or fetching multi-megabyte `/rules` + `/proxies`
+/// snapshots before `PUT /configs?force=true` on provider or large-ruleset
+/// configs.
+fn scan_yaml_reload_hints(config_yaml: &str) -> YamlReloadHints {
+    let mut hints = YamlReloadHints {
+        has_providers: false,
+        large_ruleset: config_yaml.len() > PRE_RELOAD_BASELINE_MAX_YAML_BYTES,
+    };
+    let mut in_providers = false;
+    let mut in_rules = false;
+    let mut rule_count = 0usize;
+
+    for raw_line in config_yaml.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let is_top_level = !raw_line.starts_with([' ', '\t']);
+        if is_top_level {
+            in_providers = false;
+            in_rules = false;
+            let key_value = if let Some(rest) = raw_line
+                .strip_prefix("proxy-providers:")
+                .or_else(|| raw_line.strip_prefix("rule-providers:"))
+            {
+                Some((true, rest))
+            } else if let Some(rest) = raw_line.strip_prefix("rules:") {
+                Some((false, rest))
+            } else {
+                None
+            };
+            if let Some((is_provider_key, rest)) = key_value {
+                let value = rest.split('#').next().unwrap_or("").trim();
+                if is_provider_key {
+                    if value.is_empty() {
+                        in_providers = true;
+                    } else if !matches!(value, "{}" | "[]" | "null" | "~" | "Null" | "NULL") {
+                        hints.has_providers = true;
+                        break;
+                    }
+                } else if value.is_empty() {
+                    in_rules = true;
+                } else if value.starts_with('[') && !matches!(value, "[]") {
+                    let inline_count = value.bytes().filter(|&b| b == b',').count() + 1;
+                    rule_count = rule_count.saturating_add(inline_count);
+                    if rule_count > PRE_RELOAD_BASELINE_MAX_RULES {
+                        hints.large_ruleset = true;
+                    }
+                }
+            }
+        } else if in_providers {
+            hints.has_providers = true;
+            break;
+        } else if in_rules && trimmed.starts_with('-') {
+            rule_count += 1;
+            if rule_count > PRE_RELOAD_BASELINE_MAX_RULES {
+                hints.large_ruleset = true;
+                in_rules = false;
+            }
+        }
+    }
+    hints
+}
+
 fn put_config_with_timeouts(
     endpoint: &ControllerEndpoint,
     config_yaml: &str,
@@ -1335,8 +1410,12 @@ fn put_config_with_timeouts(
     apply_wait: Duration,
 ) -> Result<(), String> {
     let body = serde_json::json!({ "path": "", "payload": config_yaml });
-    let target = ReloadTarget::from_yaml(config_yaml);
-    let baseline = if !target.has_providers && loopback(&endpoint.host) && endpoint.port != 0 {
+    let hints = scan_yaml_reload_hints(config_yaml);
+    let baseline = if !hints.has_providers
+        && !hints.large_ruleset
+        && loopback(&endpoint.host)
+        && endpoint.port != 0
+    {
         ReloadSnapshot::capture(endpoint)
     } else {
         ReloadSnapshot::default()
@@ -1344,7 +1423,12 @@ fn put_config_with_timeouts(
     match request_config(endpoint, "PUT", "/configs?force=true", &body, request_timeout, None) {
         Ok(()) => Ok(()),
         Err(ConfigRequestError::TimedOut(_)) => {
-            wait_for_config_applied(endpoint, &target, &baseline, apply_wait).map_err(ConfigRequestError::into_message)
+            if hints.has_providers || (baseline.rules.is_none() && baseline.groups.is_none()) {
+                return Err("配置没有热重载".to_string());
+            }
+            let target = ReloadTarget::from_yaml(config_yaml);
+            wait_for_config_applied(endpoint, &target, &baseline, apply_wait)
+                .map_err(ConfigRequestError::into_message)
         }
         Err(error) => Err(error.into_message()),
     }
@@ -5211,6 +5295,42 @@ proxy-groups:
             .unwrap_err();
         assert_eq!(err, "配置没有热重载");
         finish_reload_server(stop, handle);
+    }
+
+    #[test]
+    fn config_reload_large_ruleset_skips_pre_put_rules_and_proxies_capture() {
+        let (port, handle) = serve(vec![http_response("204 No Content", "")]);
+        let endpoint = ControllerEndpoint {
+            host: "127.0.0.1".to_string(),
+            port,
+            secret: CONTROLLER_SECRET.to_string(),
+        };
+        let mut yaml = String::from("mixed-port: 7890\nmode: rule\nrules:\n");
+        for i in 0..=PRE_RELOAD_BASELINE_MAX_RULES {
+            yaml.push_str(&format!("  - DOMAIN,host-{i}.example,DIRECT\n"));
+        }
+        yaml.push_str("  - MATCH,DIRECT\n");
+        put_config_with_timeouts(&endpoint, &yaml, Duration::from_secs(2), Duration::from_millis(100))
+            .unwrap();
+        let seen = handle.join().unwrap();
+        assert_eq!(seen.len(), 1, "large ruleset must send PUT directly without pre-fetching /rules or /proxies");
+        assert!(seen[0].starts_with("PUT /configs?force=true "));
+    }
+
+    #[test]
+    fn scan_yaml_reload_hints_distinguishes_empty_providers_from_active_ones() {
+        let empty = "proxy-providers: {}\nrule-providers: []\nrules:\n  - MATCH,DIRECT\n";
+        assert_eq!(
+            scan_yaml_reload_hints(empty),
+            YamlReloadHints { has_providers: false, large_ruleset: false }
+        );
+        let null_block = "proxy-providers:\nrules:\n  - MATCH,DIRECT\n";
+        assert_eq!(
+            scan_yaml_reload_hints(null_block),
+            YamlReloadHints { has_providers: false, large_ruleset: false }
+        );
+        let active = "rule-providers:\n  cn:\n    type: http\nrules:\n  - MATCH,DIRECT\n";
+        assert!(scan_yaml_reload_hints(active).has_providers);
     }
 
     #[test]

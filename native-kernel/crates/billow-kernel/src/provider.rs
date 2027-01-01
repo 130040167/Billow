@@ -468,6 +468,7 @@ pub struct PreparedProviders {
     pub(crate) egress: Arc<crate::outbound::EgressDefaults>,
     refreshes: BTreeMap<(Kind, String), Refresh>,
     pub rule: BTreeMap<String, ProviderPayload>,
+    pub(crate) reused_compiled: BTreeMap<String, Arc<CompiledRuleSet>>,
     pub proxy: BTreeMap<String, Vec<Proxy>>,
     pub requirements: GeodataRequirements,
     pub warnings: Vec<String>,
@@ -480,7 +481,7 @@ pub fn prepare(
     base_dir: &Path,
     tls: &Arc<ClientTls>,
 ) -> Result<PreparedProviders, ConfigError> {
-    prepare_for(config, base_dir, tls, Preparation::Start, None).map(|(prepared, _)| prepared)
+    prepare_for(config, base_dir, tls, Preparation::Start, None, None).map(|(prepared, _)| prepared)
 }
 
 #[derive(Default)]
@@ -527,11 +528,12 @@ struct ProviderReader<'a, 'bundle> {
     http: &'a ResourceHttp,
     router: Option<&'a BootstrapRouter<'a>>,
     bundle: Option<&'bundle ProviderBundle<'a>>,
+    previous: Option<&'a RuleProviders>,
 }
 
 impl<'a> ProviderReader<'a, '_> {
     fn new(base_dir: &'a Path, tls: &'a Arc<ClientTls>, http: &'a ResourceHttp) -> Self {
-        Self { base_dir, tls, http, router: None, bundle: None }
+        Self { base_dir, tls, http, router: None, bundle: None, previous: None }
     }
 }
 
@@ -555,11 +557,13 @@ pub(crate) fn prepare_for<'a>(
     tls: &'a Arc<ClientTls>,
     mode: Preparation,
     router: Option<&'a BootstrapRouter<'a>>,
+    previous: Option<&'a RuleProviders>,
 ) -> Result<(PreparedProviders, ReloadCaches), ConfigError> {
     let mut prepared = PreparedProviders {
         egress: crate::outbound::EgressDefaults::new(config),
         refreshes: BTreeMap::new(),
         rule: BTreeMap::new(),
+        reused_compiled: BTreeMap::new(),
         proxy: BTreeMap::new(),
         requirements: config.geodata_requirements(),
         warnings: Vec::new(),
@@ -583,9 +587,6 @@ pub(crate) fn prepare_for<'a>(
             }
         }
     }
-    let parallel: Vec<_> = inputs.iter().enumerate()
-        .filter_map(|(index, input)| input.implicit_http().then_some(index))
-        .collect();
     let mut completed = BTreeMap::new();
     let mut caches = ReloadCaches::default();
     let egress = &prepared.egress;
@@ -593,7 +594,17 @@ pub(crate) fn prepare_for<'a>(
         names: config.rule_providers.iter().filter_map(|provider| provider.path_in_bundle.as_deref()).collect(),
         archive: OnceLock::new(),
     };
-    let reader = ProviderReader { router, bundle: Some(&bundle), ..ProviderReader::new(base_dir, tls, &config.resource_http) };
+    let reader = ProviderReader {
+        router,
+        bundle: Some(&bundle),
+        previous,
+        ..ProviderReader::new(base_dir, tls, &config.resource_http)
+    };
+    let parallel: Vec<_> = inputs.iter().enumerate()
+        .filter_map(|(index, input)| {
+            (input.implicit_http() && !input.has_unchanged_previous(reader, mode)).then_some(index)
+        })
+        .collect();
     // Packet Tunnel has a separate memory budget. Bound simultaneous MRS
     // decompression and YAML parsing buffers during extension startup.
     if matches!(mode, Preparation::Start | Preparation::Reload) && parallel.len() > 1 {
@@ -619,7 +630,7 @@ pub(crate) fn prepare_for<'a>(
         })?;
     }
     for (index, input) in inputs.into_iter().enumerate() {
-        let LoadedProvider { data: payload, warnings, cache, refresh } = completed.remove(&index)
+        let LoadedProvider { data: payload, warnings, cache, refresh, reused_compiled } = completed.remove(&index)
             .unwrap_or_else(|| egress.in_thread(|| input.read(reader, mode)))?;
         if let Some((key, refresh)) = refresh {
             prepared.refreshes.insert(key, refresh);
@@ -637,6 +648,9 @@ pub(crate) fn prepare_for<'a>(
                             prepared.requirements.merge(requirements_for_matcher(&rule.matcher));
                         }
                     }
+                }
+                if let Some(compiled) = reused_compiled {
+                    prepared.reused_compiled.insert(provider.name.clone(), compiled);
                 }
                 prepared.rule.insert(provider.name.clone(), payload);
             }
@@ -665,6 +679,7 @@ struct LoadedProvider {
     warnings: Vec<String>,
     cache: Option<StagedCache>,
     refresh: Option<((Kind, String), Refresh)>,
+    reused_compiled: Option<Arc<CompiledRuleSet>>,
 }
 
 impl<'a> ProviderInput<'a> {
@@ -683,11 +698,170 @@ impl<'a> ProviderInput<'a> {
         matches!(vehicle, ProviderVehicle::Http { path: None, .. })
     }
 
+    fn has_unchanged_previous(self, reader: ProviderReader<'_, '_>, mode: Preparation) -> bool {
+        if mode != Preparation::Reload {
+            return false;
+        }
+        let Some(prev) = reader.previous else {
+            return false;
+        };
+        match self {
+            Self::Rule(cfg) => prev.slots.get(&cfg.name).is_some_and(|slot| slot.config == *cfg),
+            Self::Proxy(cfg) => prev.proxy_slots.get(&cfg.name).is_some_and(|slot| slot.config == *cfg),
+        }
+    }
+
+    fn definition_changed_from_previous(self, reader: ProviderReader<'_, '_>) -> bool {
+        let Some(prev) = reader.previous else {
+            return false;
+        };
+        match self {
+            Self::Rule(cfg) => prev.slots.get(&cfg.name).is_some_and(|slot| slot.config != *cfg),
+            Self::Proxy(cfg) => prev.proxy_slots.get(&cfg.name).is_some_and(|slot| slot.config != *cfg),
+        }
+    }
+
+    fn try_reuse_from_previous(
+        self,
+        reader: ProviderReader<'_, '_>,
+        mode: Preparation,
+    ) -> Result<Option<LoadedProvider>, ConfigError> {
+        if mode != Preparation::Reload {
+            return Ok(None);
+        }
+        let Some(prev) = reader.previous else {
+            return Ok(None);
+        };
+        let base_dir = reader.base_dir;
+        let (kind, name, vehicle, interval, headers, limit) = match self {
+            Self::Rule(p) => (Kind::Rule, &p.name, &p.vehicle, p.interval, &p.header, p.size_limit),
+            Self::Proxy(p) => (Kind::Proxy, &p.name, &p.vehicle, p.interval, &p.header, p.size_limit),
+        };
+        let unchanged_def = match self {
+            Self::Rule(cfg) => prev.slots.get(name).is_some_and(|slot| slot.config == *cfg),
+            Self::Proxy(cfg) => prev.proxy_slots.get(name).is_some_and(|slot| slot.config == *cfg),
+        };
+        if !unchanged_def {
+            return Ok(None);
+        }
+        let clone_snapshot = || -> (ProviderData, Option<Arc<CompiledRuleSet>>) {
+            match self {
+                Self::Rule(cfg) => {
+                    let snap = prev.slots[name].snapshot();
+                    let reused_compiled = matches!(
+                        cfg.behavior,
+                        RuleBehavior::Domain | RuleBehavior::IpCidr
+                    )
+                    .then(|| snap.compiled.clone());
+                    (ProviderData::Rule(snap.payload.clone()), reused_compiled)
+                }
+                Self::Proxy(_) => {
+                    let snap = prev.proxy_slots[name].snapshot();
+                    let mut proxies = snap.proxies.clone();
+                    for proxy in &mut proxies {
+                        proxy.isolate_runtime_state();
+                    }
+                    (ProviderData::Proxy(proxies), None)
+                }
+            }
+        };
+        match vehicle {
+            ProviderVehicle::File { path } => {
+                let resolved = resolve_provider_path(base_dir, path).map_err(|e| {
+                    ConfigError::Unsupported(format!("{}-provider '{name}': {e}", kind.label()))
+                })?;
+                let Some(stamp) = prev.refreshes.get(&(kind, name.clone())).and_then(Refresh::stamp) else {
+                    return Ok(None);
+                };
+                let Some(expected_file) = stamp.file else {
+                    return Ok(None);
+                };
+                let Ok(meta) = std::fs::metadata(&resolved) else {
+                    return Ok(None);
+                };
+                if !meta.is_file() || files::FileIdentity::of(&meta) != expected_file {
+                    return Ok(None);
+                }
+                let (data, reused_compiled) = clone_snapshot();
+                let refresh = Some((
+                    (kind, name.clone()),
+                    Refresh::new(Trigger::File(resolved), Some(stamp), None),
+                ));
+                Ok(Some(LoadedProvider {
+                    data,
+                    warnings: Vec::new(),
+                    cache: None,
+                    refresh,
+                    reused_compiled,
+                }))
+            }
+            ProviderVehicle::Http { url, path } => {
+                if prev.http != *reader.http {
+                    return Ok(None);
+                }
+                let cache = http_cache_path(base_dir, url, path.as_deref(), headers)
+                    .map_err(ConfigError::Unsupported)?;
+                let Some(mut stamp) = prev.refreshes.get(&(kind, name.clone())).and_then(Refresh::stamp) else {
+                    return Ok(None);
+                };
+                let meta = std::fs::metadata(&cache).ok().filter(|m| m.is_file());
+                let staged_cache = if let Some(meta) = meta {
+                    let current_id = files::FileIdentity::of(&meta);
+                    let matches = match stamp.file {
+                        Some(expected) => expected == current_id,
+                        None => read_cached(&cache, limit).is_some_and(|bytes| {
+                            use sha2::{Digest, Sha256};
+                            <[u8; 32]>::from(Sha256::digest(&bytes)) == stamp.digest
+                        }),
+                    };
+                    if !matches {
+                        return Ok(None);
+                    }
+                    stamp.file = Some(current_id);
+                    Some(StagedCache::reused(cache.clone(), stamp.digest))
+                } else if path.is_none() {
+                    // Generated cache may not exist on a read-only filesystem;
+                    // still reuse the verified in-memory snapshot.
+                    None
+                } else {
+                    return Ok(None);
+                };
+                let interval = interval.filter(|ttl| !ttl.is_zero());
+                let deferred = self.route().is_some();
+                let interval = if deferred { Some(interval.unwrap_or_default()) } else { interval };
+                let info = if kind == Kind::Proxy {
+                    subscription::Cache::new(
+                        base_dir, &cache, url, headers,
+                        effective_user_agent(headers, &reader.http.user_agent), self.route(),
+                    ).read()
+                } else {
+                    None
+                };
+                let (data, reused_compiled) = clone_snapshot();
+                let refresh = Some((
+                    (kind, name.clone()),
+                    Refresh::new(Trigger::Http(interval), Some(stamp), info),
+                ));
+                Ok(Some(LoadedProvider {
+                    data,
+                    warnings: Vec::new(),
+                    cache: staged_cache,
+                    refresh,
+                    reused_compiled,
+                }))
+            }
+            ProviderVehicle::Inline => Ok(None),
+        }
+    }
+
     fn read(
         self,
         reader: ProviderReader<'_, '_>,
         mode: Preparation,
     ) -> Result<LoadedProvider, ConfigError> {
+        if let Some(reused) = self.try_reuse_from_previous(reader, mode)? {
+            return Ok(reused);
+        }
         let base_dir = reader.base_dir;
         let (kind, name, vehicle, interval, headers, limit) = match self {
             Self::Rule(p) => (Kind::Rule, &p.name, &p.vehicle, p.interval, &p.header, p.size_limit),
@@ -771,10 +945,18 @@ impl<'a> ProviderInput<'a> {
             // Named routes can depend on installed group members. The
             // temporary policy also reads only local data to avoid recursion.
             let deferred = matches!(mode, Preparation::Check | Preparation::Bootstrap) || self.route().is_some();
-            // A reload without a timer validates the remote replacement.
+            // On reload, reuse local cache for unchanged definitions even when
+            // `interval` is unset so saving rules or unrelated config never
+            // stalls on synchronous remote fetches. Changed definitions still
+            // validate the remote replacement unless a timer is configured.
             let cache = http_cache_path(base_dir, url, path.as_deref(), headers)
                 .map_err(ConfigError::Unsupported)?;
-            let cached = if deferred || mode == Preparation::Start || interval.is_some() || bundle_entry.is_some() {
+            let reuse_local_cache = deferred
+                || mode == Preparation::Start
+                || interval.is_some()
+                || bundle_entry.is_some()
+                || (mode == Preparation::Reload && !self.definition_changed_from_previous(reader));
+            let cached = if reuse_local_cache {
                 read_cached(&cache, limit).map(|bytes| read(&mut warnings, Some(Source::Body(VehiclePayload::cached(bytes, cache.clone()))), false))
             } else {
                 None
@@ -789,7 +971,16 @@ impl<'a> ProviderInput<'a> {
             };
             let (data, download) = with_payload(&mut warnings, loaded)?;
             let interval = if deferred { Some(interval.unwrap_or_default()) } else { interval };
-            let stamp = download.as_ref().map(Stamp::from_payload);
+            let stamp = download.as_ref().map(|payload| {
+                let mut stamp = Stamp::from_payload(payload);
+                if matches!(payload.cache, VehicleCache::Reused(_)) {
+                    stamp.file = std::fs::metadata(&cache)
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .map(|m| files::FileIdentity::of(&m));
+                }
+                stamp
+            });
             let info = if kind == Kind::Proxy {
                 download.as_ref().and_then(|payload| payload.subscription_info().or_else(|| {
                     subscription::Cache::new(
@@ -810,7 +1001,7 @@ impl<'a> ProviderInput<'a> {
             Some(download) => download.stage(GeneratedCachePolicy::BestEffort),
             None => Ok(None),
         }.map_err(|error| ConfigError::Unsupported(format!("{}-provider '{name}': {error}", kind.label())))?;
-        Ok(LoadedProvider { data, warnings, cache, refresh })
+        Ok(LoadedProvider { data, warnings, cache, refresh, reused_compiled: None })
     }
 }
 
@@ -895,13 +1086,22 @@ pub fn finish(
                 indexed: None,
                 mrs: None,
             });
-        let compiled =
-            compile_provider_payload(&provider.name, provider.behavior, &payload, |selector| geodata.bind(selector), &slots)?;
+        let compiled = if let Some(reused) = prepared.reused_compiled.remove(&provider.name) {
+            reused
+        } else {
+            Arc::new(compile_provider_payload(
+                &provider.name,
+                provider.behavior,
+                &payload,
+                |selector| geodata.bind(selector),
+                &slots,
+            )?)
+        };
         let slot = slots.get(&provider.name).expect("placed above");
         slot.replace(RuleProviderSnapshot {
             generation: 1,
             payload,
-            compiled: Arc::new(compiled),
+            compiled,
             updated_at: SystemTime::now(),
         });
     }
@@ -2781,5 +2981,141 @@ mod cache_io {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reload_reuse_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn reload_reuses_unchanged_file_and_http_providers_without_interval_and_reloads_when_changed() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn({
+            let hits = hits.clone();
+            let stop = stop.clone();
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mut buf = [0u8; 2048];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let body = if req.starts_with("GET /rules-v2 ") {
+                                "payload:\n  - '+.v2.example'\n"
+                            } else if req.starts_with("GET /rules ") {
+                                "payload:\n  - '+.v1.example'\n"
+                            } else {
+                                "proxies:\n  - {name: hp-1, type: socks5, server: 127.0.0.1, port: 1}\n"
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("billow-provider-reuse-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_rules = dir.join("local-rules.yaml");
+        std::fs::write(&file_rules, "payload:\n  - '+.local-a.example'\n").unwrap();
+        let file_proxies = dir.join("local-proxies.yaml");
+        std::fs::write(
+            &file_proxies,
+            "proxies:\n  - {name: fp-1, type: socks5, server: 127.0.0.1, port: 2}\n",
+        )
+        .unwrap();
+
+        let make_cfg = |http_rule_path: &str| {
+            let yaml = format!(
+                r#"mixed-port: 0
+rule-providers:
+  file_dom:
+    type: file
+    behavior: domain
+    format: yaml
+    path: local-rules.yaml
+  http_dom:
+    type: http
+    behavior: domain
+    format: yaml
+    url: http://{addr}{http_rule_path}
+    path: cache/http-rules.yaml
+proxy-providers:
+  file_pp:
+    type: file
+    path: local-proxies.yaml
+  http_pp:
+    type: http
+    url: http://{addr}/proxies
+    path: cache/http-proxies.yaml
+rules:
+  - RULE-SET,file_dom,DIRECT
+  - RULE-SET,http_dom,DIRECT
+  - MATCH,DIRECT
+"#
+            );
+            crate::config::load_profile_config_in(&yaml, "test.yaml", &dir)
+                .unwrap()
+                .config
+        };
+
+        let tls = Arc::new(ClientTls::new(&[]));
+        let cfg1 = make_cfg("/rules");
+        let (prep1, caches1) = prepare_for(&cfg1, &dir, &tls, Preparation::Start, None, None).unwrap();
+        let installed1 = caches1.install().unwrap();
+        installed1.commit();
+        let prov1 = finish(&cfg1, prep1, Arc::new(Geodata::default()), &dir, tls.clone()).unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "start fetches both HTTP providers");
+
+        // Reload with identical definitions and untouched file stamps: zero HTTP hits & reused compiled DomainSet!
+        let (prep2, caches2) = prepare_for(&cfg1, &dir, &tls, Preparation::Reload, None, Some(&prov1)).unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "reload with unchanged HTTP providers must not hit network");
+        assert!(caches2.uses_cache);
+        assert!(!caches2.changes_files(), "reused caches must not rewrite files");
+        let prev_file_compiled = prov1.rule_provider("file_dom").unwrap().snapshot().compiled.clone();
+        let prev_http_compiled = prov1.rule_provider("http_dom").unwrap().snapshot().compiled.clone();
+        let prov2 = finish(&cfg1, prep2, Arc::new(Geodata::default()), &dir, tls.clone()).unwrap();
+        assert!(
+            Arc::ptr_eq(&prev_file_compiled, &prov2.rule_provider("file_dom").unwrap().snapshot().compiled),
+            "unchanged file domain provider must reuse compiled matcher"
+        );
+        assert!(
+            Arc::ptr_eq(&prev_http_compiled, &prov2.rule_provider("http_dom").unwrap().snapshot().compiled),
+            "unchanged HTTP domain provider must reuse compiled matcher"
+        );
+
+        // Modify the local file (different length -> FileIdentity changes) and change http_dom URL -> both reload!
+        std::fs::write(&file_rules, "payload:\n  - '+.local-a.example'\n  - '+.local-b.example'\n").unwrap();
+        let cfg3 = make_cfg("/rules-v2");
+        let (prep3, caches3) = prepare_for(&cfg3, &dir, &tls, Preparation::Reload, None, Some(&prov2)).unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "only the changed http_dom provider should fetch");
+        let installed3 = caches3.install().unwrap();
+        installed3.commit();
+        let prov3 = finish(&cfg3, prep3, Arc::new(Geodata::default()), &dir, tls.clone()).unwrap();
+        assert_eq!(prov3.rule_provider("file_dom").unwrap().snapshot().compiled.count, 2);
+        assert_eq!(
+            prov3.rule_provider("http_dom").unwrap().snapshot().payload.entries,
+            vec!["+.v2.example".to_string()]
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

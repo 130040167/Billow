@@ -474,6 +474,14 @@ pub(crate) struct RuntimeSnapshot {
     /// even when DNS is disabled (pinned `updateHosts`).
     pub hosts: Arc<HostsTable>,
     inbound_policy: Arc<RwLock<InboundPolicy>>,
+    provider_route_state: Arc<RwLock<ProviderRouteState>>,
+}
+
+#[derive(Debug)]
+struct ProviderRouteState {
+    config: Arc<Config>,
+    mode: Arc<AtomicU8>,
+    rules: std::sync::Weak<RuleSet>,
 }
 
 #[derive(Clone)]
@@ -499,11 +507,89 @@ fn current_mode(mode: &AtomicU8) -> RoutingMode {
     }
 }
 
-struct PreparedReload {
-    next: Arc<RuntimeSnapshot>,
-    caches: crate::provider::ReloadCaches,
-    base_providers: Arc<crate::provider::RuleProviders>,
-    base_cache_revision: u64,
+enum PreparedReload {
+    RulesOnly {
+        next: Arc<RuntimeSnapshot>,
+        base_runtime: Arc<RuntimeSnapshot>,
+    },
+    Full {
+        next: Arc<RuntimeSnapshot>,
+        caches: crate::provider::ReloadCaches,
+        base_providers: Arc<crate::provider::RuleProviders>,
+        base_cache_revision: u64,
+    },
+}
+
+enum ReloadInstallOutcome {
+    Installed,
+    RetryFull,
+}
+
+fn config_non_rules_equal(old: &Config, next: &Config) -> bool {
+    old.listen == next.listen
+        && old.http_port == next.http_port
+        && old.socks_port == next.socks_port
+        && old.redir_port == next.redir_port
+        && old.tproxy_port == next.tproxy_port
+        && old.allow_lan == next.allow_lan
+        && old.bind_ip == next.bind_ip
+        && old.extra_inbounds == next.extra_inbounds
+        && old.inbound_admission == next.inbound_admission
+        && old.inbound_tcp == next.inbound_tcp
+        && old.experimental == next.experimental
+        && old.port_rebound_from == next.port_rebound_from
+        && old.unified_delay == next.unified_delay
+        && old.tcp_concurrent == next.tcp_concurrent
+        && old.interface_name == next.interface_name
+        && old.routing_mark == next.routing_mark
+        && old.resource_http == next.resource_http
+        && old.find_process_mode == next.find_process_mode
+        && old.sniffer == next.sniffer
+        && old.log_level == next.log_level
+        && old.tcp_keepalive == next.tcp_keepalive
+        && old.proxies == next.proxies
+        && old.rule_providers == next.rule_providers
+        && old.proxy_providers == next.proxy_providers
+        && old.proxy_groups == next.proxy_groups
+        && old.profile == next.profile
+        && old.geodata_mode == next.geodata_mode
+        && old.geodata_loader == next.geodata_loader
+        && old.geosite_matcher == next.geosite_matcher
+        && old.geo_auto_update == next.geo_auto_update
+        && old.geo_update_interval == next.geo_update_interval
+        && old.geox_url == next.geox_url
+        && old.inbound_users == next.inbound_users
+        && old.tls_roots == next.tls_roots
+        && old.dns == next.dns
+        && old.hosts == next.hosts
+        && old.ipv6 == next.ipv6
+        && old.tun == next.tun
+        && old.controller == next.controller
+        && old.standard_inbounds().collect::<Vec<_>>() == next.standard_inbounds().collect::<Vec<_>>()
+}
+
+fn live_runtime_matches_config(current: &RuntimeSnapshot, next: &Config) -> bool {
+    let policy = current.inbound_policy();
+    current.process_mode.get() == next.find_process_mode
+        && current.sniffing() == next.sniffer.enabled
+        && current.groups.ipv6.enabled() == next.ipv6
+        && current.groups.unified_delay() == next.unified_delay
+        && current.groups.egress.tcp_concurrent() == next.tcp_concurrent
+        && current.groups.egress.interface() == next.interface_name
+        && policy.admission == next.inbound_admission
+        && policy.auth.users == next.inbound_users
+}
+
+fn geodata_requirements_covered(
+    available: &crate::config::GeodataRequirements,
+    needed: &crate::config::GeodataRequirements,
+    geodata_mode_dat: bool,
+) -> bool {
+    needed.geosite_keys.is_subset(&available.geosite_keys)
+        && (!needed.geoip
+            || (available.geoip
+                && (!geodata_mode_dat || needed.geoip_keys.is_subset(&available.geoip_keys))))
+        && (!needed.asn || available.asn)
 }
 
 struct StartupDownloads<'a> {
@@ -601,6 +687,7 @@ impl RuntimeSnapshot {
             dns: self.dns.clone(),
             hosts: self.hosts.clone(),
             inbound_policy: self.inbound_policy.clone(),
+            provider_route_state: self.provider_route_state.clone(),
         }
     }
 
@@ -611,10 +698,9 @@ impl RuntimeSnapshot {
     pub(crate) fn provider_routing(&self) -> ProviderRouting {
         ProviderRouting {
             config: self.config.clone(),
-            mode: self.mode.clone(),
+            state: self.provider_route_state.clone(),
             hosts: Arc::downgrade(&self.hosts),
             groups: Arc::downgrade(&self.groups),
-            rules: Arc::downgrade(&self.rules),
             dns: self.dns.as_ref().map(Arc::downgrade),
         }
     }
@@ -625,10 +711,9 @@ impl RuntimeSnapshot {
 #[derive(Debug)]
 pub(crate) struct ProviderRouting {
     pub(crate) config: Arc<Config>,
-    mode: Arc<AtomicU8>,
+    state: Arc<RwLock<ProviderRouteState>>,
     hosts: std::sync::Weak<HostsTable>,
     groups: std::sync::Weak<GroupRegistry>,
-    rules: std::sync::Weak<RuleSet>,
     dns: Option<std::sync::Weak<DnsService>>,
 }
 
@@ -644,11 +729,15 @@ impl ProviderRouting {
         let plan = if let Some(action) = action {
             groups.resolve_dial_plan(action, &target, true, false)
         } else {
-            let rules = self.rules.upgrade().ok_or("provider route stopped")?;
+            let (config, mode, rules) = {
+                let state = self.state.read().unwrap_or_else(|error| error.into_inner());
+                let rules = state.rules.upgrade().ok_or("provider route stopped")?;
+                (state.config.clone(), current_mode(&state.mode), rules)
+            };
             let policy = RuleDialPolicy {
                 process_mode: FindProcessMode::Off,
-                mode: current_mode(&self.mode),
-                config: &self.config,
+                mode,
+                config: &config,
                 groups: &groups,
                 rules: &rules,
                 hosts: &hosts,
@@ -965,8 +1054,30 @@ impl ControlCore {
         Some((self.runtime.snapshot(), handle, stop))
     }
 
+    fn can_fast_reload_rules(&self, current: &RuntimeSnapshot, next: &Config) -> bool {
+        if self.tun_enabled() != next.tun.enable
+            || !config_non_rules_equal(&current.config, next)
+            || !live_runtime_matches_config(current, next)
+        {
+            return false;
+        }
+        let mut available_geo = current.config.geodata_requirements();
+        available_geo.merge(current.providers.geodata.requirements());
+        let needed_geo = next.geodata_requirements();
+        geodata_requirements_covered(&available_geo, &needed_geo, next.geodata_mode)
+    }
+
     /// Validate `yaml` against the live generation and build a replacement.
-    fn build_reload(&self, mut loaded: LoadedConfig) -> Result<PreparedReload, StartError> {
+    /// When only `rules` / `sub-rules` / `x-billow-app-rules` / `mode` changed
+    /// and all providers, geodata, proxies, groups, DNS, hosts, TUN, listeners,
+    /// TLS roots, controller and sniffer are unchanged, take the pure-rules
+    /// fast path: zero network I/O, zero disk I/O, zero `.mrs`/Geo
+    /// decompression, reusing live providers/groups/dns/listeners/tun directly.
+    fn prepare_reload(
+        &self,
+        mut loaded: LoadedConfig,
+        allow_fast_rules: bool,
+    ) -> Result<PreparedReload, StartError> {
         let (current, handle, stop) = self.runtime_resources()
             .ok_or_else(|| StartError::Limits("listener runtime has stopped".into()))?;
         if !loaded.config.controller.same_local_listeners(&current.config.controller) {
@@ -976,6 +1087,39 @@ impl ControlCore {
             )));
         }
         crate::config::extra_inbound::resolve_tunnel_hosts(&mut loaded.config.extra_inbounds)?;
+        if allow_fast_rules && self.can_fast_reload_rules(&current, &loaded.config) {
+            // Preserve the live proxy runtime carrier pools since `current.groups`
+            // is reused directly without retiring outbound carriers.
+            loaded.config.proxies = current.config.proxies.clone();
+            let next_config = Arc::new(loaded.config);
+            let rules = RuleSet::compile(&next_config, current.providers.clone())?;
+            let next_mode = next_config
+                .mode
+                .as_deref()
+                .and_then(RoutingMode::parse)
+                .unwrap_or(RoutingMode::Rule);
+            let next = Arc::new(RuntimeSnapshot {
+                geo_update: current.geo_update.clone(),
+                config: next_config,
+                traffic_profile: current.traffic_profile.clone(),
+                mode: Arc::new(AtomicU8::new(next_mode as u8)),
+                sniffing: current.sniffing.clone(),
+                tcp_sniff_failures: current.tcp_sniff_failures.clone(),
+                process_mode: current.process_mode.clone(),
+                rules,
+                providers: current.providers.clone(),
+                groups: current.groups.clone(),
+                tls: current.tls.clone(),
+                dns: current.dns.clone(),
+                hosts: current.hosts.clone(),
+                inbound_policy: current.inbound_policy.clone(),
+                provider_route_state: current.provider_route_state.clone(),
+            });
+            return Ok(PreparedReload::RulesOnly {
+                next,
+                base_runtime: current,
+            });
+        }
         // Reload takes its compatible Fake-IP state from the actual live
         // generation at install time. A disk snapshot is only for cold start.
         let base_providers = current.providers.clone();
@@ -990,12 +1134,11 @@ impl ControlCore {
             Preparation::Reload,
             Some(StartupDownloads { handle: &handle, stop, previous: Some(&current) }),
         )?;
-        Ok(PreparedReload { next, caches, base_providers, base_cache_revision })
+        Ok(PreparedReload::Full { next, caches, base_providers, base_cache_revision })
     }
 
     /// Swap the live generation; the old one is released by its last session.
-    fn install_reload(self: &Arc<Self>, prepared: PreparedReload) -> Result<(), StartError> {
-        let PreparedReload { next, caches, base_providers, base_cache_revision } = prepared;
+    fn install_reload(self: &Arc<Self>, prepared: PreparedReload) -> Result<ReloadInstallOutcome, StartError> {
         let _guard = self.reload_lock.lock().unwrap_or_else(|error| error.into_inner());
         let current = self.runtime.snapshot();
         let handle = self.runtime_handle.lock()
@@ -1004,104 +1147,168 @@ impl ControlCore {
         if self.listener_updates.is_closed() {
             return Err(StartError::Limits("listener runtime has stopped".into()));
         }
-        let _runtime = handle.enter();
-        let next_context = self.session_for(next.clone());
-        let next_listeners = StagedInboundUpdate::prepare(self, next_context, &handle)?;
-        let next_addr = next_listeners.listeners().listen_addr();
-        let controllers = crate::controller::TcpControllers::prepare(
-            &next.config, &self, &self.controller_updates.borrow(), false,
-        )?;
-        let dns_changed = dns_addr(&next) != dns_addr(&current);
-        let dns = if dns_changed { prepare_dns(&next)? } else { None };
-        drop(_runtime);
-        let mut provider_commit = current.providers.lock_commits();
-        if caches.uses_cache
-            && (!Arc::ptr_eq(&base_providers, &current.providers)
-                || base_cache_revision != provider_commit.revision)
-        {
-            return Err(StartError::Config(ConfigError::InvalidValue(
-                "provider caches changed while building the replacement configuration".into(),
-            )));
-        }
-        let installed_caches = caches.install()?;
-        let previous_listeners = self.listener_updates.borrow().clone();
-        let marks =
-            listener_marks::PendingMarks::stage(previous_listeners.as_deref(), next_listeners.listeners())?;
-        self.apply_tun(next.config.clone(), false)?;
-        marks.commit();
-        drop(previous_listeners);
-        if let Some(dns) = &next.dns {
-            dns.install_fake_ip(
-                current.dns.as_deref(),
-                self.options.fake_ip_cache_path(&next.config),
-            );
-        } else if let Some(dns) = &current.dns {
-            dns.retire_fake_ip();
-        }
-        current.groups.retire_health_probes();
-        if let Some(stop) = self
-            .runtime
-            .scheduler_stop
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            let _ = stop.send(true);
-        }
-        current.geo_update.retire();
-        provider_commit.retired = true;
-        next.groups.inherit_selections(&current.groups);
-        let same_profile = self.options.smart_profile(&current.config) == self.options.smart_profile(&next.config);
-        next.groups.inherit_smart_network(&current.groups);
-        if !next.groups.smart_network_online() {
-            if let Some(dns) = &next.dns {
-                dns.change_network_path(false);
+        match prepared {
+            PreparedReload::RulesOnly { next, base_runtime } => {
+                if !Arc::ptr_eq(&current, &base_runtime)
+                    || !live_runtime_matches_config(&current, &next.config)
+                    || self.tun_enabled() != next.config.tun.enable
+                {
+                    return Ok(ReloadInstallOutcome::RetryFull);
+                }
+                let previous_listeners = self
+                    .listener_updates
+                    .borrow()
+                    .clone()
+                    .ok_or_else(|| StartError::Limits("listener runtime has stopped".into()))?;
+                let next_listeners = InboundListeners {
+                    context: self.session_for(next.clone()),
+                    tcp: previous_listeners.tcp.clone(),
+                    udp: previous_listeners.udp.clone(),
+                    _tls_watch: previous_listeners._tls_watch.clone(),
+                };
+                let next_addr = next_listeners.listen_addr();
+                self.log_bus.set_output_level(crate::logging::LogLevel::from_config(&next.config));
+                if let Some(dns) = &next.dns {
+                    dns.set_route(Arc::new(EngineRoute {
+                        mode: next.mode.clone(),
+                        process_mode: next.process_mode.clone(),
+                        hosts: next.hosts.clone(),
+                        config: next.config.clone(),
+                        rules: next.rules.clone(),
+                        groups: Arc::downgrade(&next.groups),
+                        dns: Arc::downgrade(dns),
+                        tls: next.tls.clone(),
+                        timeout: self.limits.dial_timeout,
+                    }));
+                }
+                {
+                    let mut route_state = next
+                        .provider_route_state
+                        .write()
+                        .unwrap_or_else(|error| error.into_inner());
+                    *route_state = ProviderRouteState {
+                        config: next.config.clone(),
+                        mode: next.mode.clone(),
+                        rules: Arc::downgrade(&next.rules),
+                    };
+                }
+                let old = self.runtime.replace(next.clone());
+                self.listener_updates.send_replace(Some(Arc::new(next_listeners)));
+                #[cfg(feature = "device-vpn")]
+                self.sync_tunnel_app_policy(&next.config);
+                close_connections_for_config_reload(&self.connections, &old, &next);
+                self.set_identity({
+                    let mut identity = self.identity();
+                    identity.listen = next_addr;
+                    identity.config_digest = next.config.digest.clone();
+                    identity.rules = next.rules.rule_count();
+                    identity.features = next.config.feature_summary();
+                    identity
+                });
+                drop(old);
+                return Ok(ReloadInstallOutcome::Installed);
+            }
+            PreparedReload::Full { next, caches, base_providers, base_cache_revision } => {
+                let _runtime = handle.enter();
+                let next_context = self.session_for(next.clone());
+                let next_listeners = StagedInboundUpdate::prepare(self, next_context, &handle)?;
+                let next_addr = next_listeners.listeners().listen_addr();
+                let controllers = crate::controller::TcpControllers::prepare(
+                    &next.config, &self, &self.controller_updates.borrow(), false,
+                )?;
+                let dns_changed = dns_addr(&next) != dns_addr(&current);
+                let dns = if dns_changed { prepare_dns(&next)? } else { None };
+                drop(_runtime);
+                let mut provider_commit = current.providers.lock_commits();
+                if caches.uses_cache
+                    && (!Arc::ptr_eq(&base_providers, &current.providers)
+                        || base_cache_revision != provider_commit.revision)
+                {
+                    return Err(StartError::Config(ConfigError::InvalidValue(
+                        "provider caches changed while building the replacement configuration".into(),
+                    )));
+                }
+                let installed_caches = caches.install()?;
+                let previous_listeners = self.listener_updates.borrow().clone();
+                let marks =
+                    listener_marks::PendingMarks::stage(previous_listeners.as_deref(), next_listeners.listeners())?;
+                self.apply_tun(next.config.clone(), false)?;
+                marks.commit();
+                drop(previous_listeners);
+                if let Some(dns) = &next.dns {
+                    dns.install_fake_ip(
+                        current.dns.as_deref(),
+                        self.options.fake_ip_cache_path(&next.config),
+                    );
+                } else if let Some(dns) = &current.dns {
+                    dns.retire_fake_ip();
+                }
+                current.groups.retire_health_probes();
+                if let Some(stop) = self
+                    .runtime
+                    .scheduler_stop
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                {
+                    let _ = stop.send(true);
+                }
+                current.geo_update.retire();
+                provider_commit.retired = true;
+                next.groups.inherit_selections(&current.groups);
+                let same_profile = self.options.smart_profile(&current.config) == self.options.smart_profile(&next.config);
+                next.groups.inherit_smart_network(&current.groups);
+                if !next.groups.smart_network_online() {
+                    if let Some(dns) = &next.dns {
+                        dns.change_network_path(false);
+                    }
+                }
+                if same_profile && current.groups.has_smart() && next.groups.has_smart() {
+                    current.groups.transfer_smart_to(&next.groups);
+                } else {
+                    current.groups.retire_smart();
+                    self.options.attach_smart_history(&next);
+                }
+                self.log_bus.set_output_level(crate::logging::LogLevel::from_config(&next.config));
+                let (scheduler_stop, scheduler_rx) = watch::channel(false);
+                next.providers.attach_router(
+                    &next, handle.clone(), scheduler_rx.clone(),
+                );
+                let old = self.runtime.replace(next.clone());
+                old.groups.retire_outbound_carriers();
+                installed_caches.commit();
+                drop(provider_commit);
+                next_listeners.commit();
+                #[cfg(feature = "device-vpn")]
+                self.sync_tunnel_app_policy(&next.config);
+                close_connections_for_config_reload(&self.connections, &old, &next);
+                self.controller_updates.send_replace(controllers);
+                if dns_changed {
+                    self.dns_updates.send_replace(dns);
+                }
+                *self
+                    .runtime
+                    .scheduler_stop
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(scheduler_stop);
+                let active = next.clone();
+                handle.spawn(async move {
+                    active.spawn_geo_scheduler(scheduler_rx.clone());
+                    active.providers.spawn_refreshes(scheduler_rx.clone());
+                    active.groups.spawn_scheduler(scheduler_rx);
+                });
+                self.set_identity({
+                    let mut identity = self.identity();
+                    identity.listen = next_addr;
+                    identity.config_digest = next.config.digest.clone();
+                    identity.rules = next.rules.rule_count();
+                    identity.features = next.config.feature_summary();
+                    identity
+                });
+                drop(old);
+                Ok(ReloadInstallOutcome::Installed)
             }
         }
-        if same_profile && current.groups.has_smart() && next.groups.has_smart() {
-            current.groups.transfer_smart_to(&next.groups);
-        } else {
-            current.groups.retire_smart();
-            self.options.attach_smart_history(&next);
-        }
-        self.log_bus.set_output_level(crate::logging::LogLevel::from_config(&next.config));
-        let (scheduler_stop, scheduler_rx) = watch::channel(false);
-        next.providers.attach_router(
-            &next, handle.clone(), scheduler_rx.clone(),
-        );
-        let old = self.runtime.replace(next.clone());
-        old.groups.retire_outbound_carriers();
-        installed_caches.commit();
-        drop(provider_commit);
-        next_listeners.commit();
-        #[cfg(feature = "device-vpn")]
-        self.sync_tunnel_app_policy(&next.config);
-        close_connections_for_config_reload(&self.connections, &old, &next);
-        self.controller_updates.send_replace(controllers);
-        if dns_changed {
-            self.dns_updates.send_replace(dns);
-        }
-        *self
-            .runtime
-            .scheduler_stop
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(scheduler_stop);
-        let active = next.clone();
-        handle.spawn(async move {
-            active.spawn_geo_scheduler(scheduler_rx.clone());
-            active.providers.spawn_refreshes(scheduler_rx.clone());
-            active.groups.spawn_scheduler(scheduler_rx);
-        });
-        self.set_identity({
-            let mut identity = self.identity();
-            identity.listen = next_addr;
-            identity.config_digest = next.config.digest.clone();
-            identity.rules = next.rules.rule_count();
-            identity.features = next.config.feature_summary();
-            identity
-        });
-        drop(old);
-        Ok(())
     }
 
     pub(crate) fn checkpoint_smart_history(
@@ -1392,8 +1599,11 @@ impl ControlCore {
         loaded: LoadedConfig,
     ) -> Result<Vec<String>, StartError> {
         let warnings = loaded.warnings.clone();
-        let next = self.build_reload(loaded)?;
-        self.install_reload(next)?;
+        let next = self.prepare_reload(loaded.clone(), true)?;
+        if matches!(self.install_reload(next)?, ReloadInstallOutcome::RetryFull) {
+            let full = self.prepare_reload(loaded, false)?;
+            self.install_reload(full)?;
+        }
         Ok(warnings)
     }
 }
@@ -1937,7 +2147,18 @@ fn build_runtime(
         route.as_ref().map(|(router, ..)| router).map_err(Clone::clone)
     };
     let router = downloads.is_some().then_some(&router as &BootstrapRouter<'_>);
-    let (prepared, mut caches) = crate::provider::prepare_for(&config, base_dir, &tls, mode, router)?;
+    let previous_providers = downloads
+        .as_ref()
+        .and_then(|downloads| downloads.previous)
+        .map(|runtime| runtime.providers.as_ref());
+    let (prepared, mut caches) = crate::provider::prepare_for(
+        &config,
+        base_dir,
+        &tls,
+        mode,
+        router,
+        previous_providers,
+    )?;
     warnings.extend(prepared.warnings.iter().cloned());
     let requirements = prepared.requirements.clone();
     // Reuse the local GEO data if the downloaded rules require the same data.
@@ -2056,6 +2277,11 @@ fn build_runtime(
             timeout: limits.dial_timeout,
         }));
     }
+    let provider_route_state = Arc::new(RwLock::new(ProviderRouteState {
+        config: config.clone(),
+        mode: mode.clone(),
+        rules: Arc::downgrade(&rules),
+    }));
     let snapshot = Arc::new(RuntimeSnapshot {
         geo_update,
         traffic_profile: config.profile.smart_profile_id.as_ref().map(|id| Arc::new(TrafficProfile {
@@ -2066,6 +2292,7 @@ fn build_runtime(
             admission: config.inbound_admission.clone(),
             auth: Arc::new(InboundAuth { users: config.inbound_users.clone() }),
         })),
+        provider_route_state,
         sniffing: Arc::new(AtomicBool::new(config.sniffer.enabled)),
         tcp_sniff_failures: config.sniffer.tcp_enabled().then(Arc::default),
         config,
@@ -9208,5 +9435,228 @@ x-billow-app-rules:
         );
 
         kernel.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn pure_rules_hot_reload_reuses_providers_groups_dns_with_zero_http_fetches() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn({
+            let hits = hits.clone();
+            let stop_server = stop_server.clone();
+            move || {
+                while !stop_server.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mut buf = [0u8; 2048];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let body = if req.starts_with("GET /rules ") {
+                                "payload:\n  - DOMAIN,from-provider.example\n"
+                            } else {
+                                "proxies:\n  - {name: prov-node, type: socks5, server: 127.0.0.1, port: 1}\n"
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("billow-fast-rules-reload-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_yaml = |mode: &str, extra_rule: &str, app_enabled: bool, extra_proxy: &str| {
+            format!(
+                r#"mixed-port: 0
+mode: {mode}
+profile:
+  store-selected: true
+dns:
+  enable: true
+  nameserver:
+    - 127.0.0.1
+proxies:
+  - {{name: node-a, type: socks5, server: 127.0.0.1, port: 1}}
+  - {{name: node-b, type: socks5, server: 127.0.0.1, port: 2}}
+{extra_proxy}
+proxy-groups:
+  - name: Main
+    type: select
+    proxies: [node-a, node-b]
+rule-providers:
+  rp:
+    type: http
+    behavior: classical
+    format: yaml
+    url: http://{server_addr}/rules
+    path: cache/rp.yaml
+proxy-providers:
+  pp:
+    type: http
+    url: http://{server_addr}/proxies
+    path: cache/pp.yaml
+x-billow-app-rules:
+  enabled: {app_enabled}
+  rules:
+    - id: app-1
+      name: App1
+      action: direct
+      process-names: [app1.exe]
+rules:
+  - {extra_rule}
+  - RULE-SET,rp,Main
+  - MATCH,DIRECT
+"#
+            )
+        };
+
+        let yaml_v1 = make_yaml("rule", "DOMAIN,first.example,DIRECT", false, "");
+        let loaded_v1 = crate::config::load_profile_config_in(&yaml_v1, "v1.yaml", &dir).unwrap();
+        let (mut kernel, _) = Kernel::start_loaded(
+            loaded_v1,
+            None,
+            dir.clone(),
+            Limits::default(),
+            &KernelOptions {
+                cache_dir: Some(dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "cold start fetches both HTTP providers once");
+
+        // Select node-b in Main so we can verify manual selection survives fast reload.
+        let before = kernel.control.runtime.snapshot();
+        before.groups.select("Main", "node-b").unwrap();
+
+        // Register a live connection that should be closed on mode change.
+        let conn = kernel.control.connections.register(OpenConnection {
+            id: "fast-reload-conn".into(),
+            host: "keep.example".into(),
+            sniffed_host: None,
+            sniffed_dns_mode: None,
+            destination_ip: None,
+            destination_port: 443,
+            source_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            source_port: 50000,
+            kind: "HTTP",
+            network: "tcp",
+            process_name: None,
+            process_path: None,
+            process_pid: None,
+            process_lineage: None,
+            app_rule_id: None,
+            match_origin: None,
+            split_lane_id: None,
+            uid: None,
+            dscp: 0,
+            inbound_name: "HTTP".into(),
+            inbound_user: None,
+            special_rules: None,
+            rematch_name: None,
+            inbound_port: 0,
+            chains: vec!["Main".into(), "node-b".into()],
+            traffic_profile: None,
+            smart_decision: None,
+            rule: "DOMAIN",
+            rule_payload: "keep.example".into(),
+            start: std::time::SystemTime::now(),
+            upload: Arc::new(AtomicU64::new(0)),
+            download: Arc::new(AtomicU64::new(0)),
+            close: Arc::new(tokio::sync::Notify::new()),
+            close_requested: AtomicBool::new(false),
+        });
+
+        // 1) Pure rules change: fast path, zero HTTP requests, Arc-identical subsystems.
+        let yaml_v2 = make_yaml("rule", "DOMAIN,second.example,Main", false, "");
+        let started = std::time::Instant::now();
+        kernel.reload(&yaml_v2).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "pure rules reload must make zero HTTP requests");
+        let after_v2 = kernel.control.runtime.snapshot();
+        assert!(Arc::ptr_eq(&before.providers, &after_v2.providers), "providers must be reused in memory");
+        assert!(Arc::ptr_eq(&before.groups, &after_v2.groups), "groups must be reused in memory");
+        assert!(
+            Arc::ptr_eq(before.dns.as_ref().unwrap(), after_v2.dns.as_ref().unwrap()),
+            "dns must be reused in memory"
+        );
+        assert!(Arc::ptr_eq(&before.hosts, &after_v2.hosts), "hosts must be reused in memory");
+        assert!(!Arc::ptr_eq(&before.rules, &after_v2.rules), "RuleSet must be recompiled and swapped");
+        assert_eq!(after_v2.groups.group_status("Main").unwrap().now, "node-b");
+        assert_eq!(kernel.control.identity().config_digest, after_v2.config.digest);
+        assert!(elapsed < Duration::from_secs(1), "fast rules reload should complete quickly: {elapsed:?}");
+
+        let session = kernel.control.test_session();
+        let mut t = Target::new("second.example", None).with_port(443);
+        let (decision, plan) = rule_dial_plan(&session, &mut t, None).await;
+        assert!(matches!(
+            decision.rule.matcher,
+            crate::config::Matcher::Domain(ref d) if d == "second.example"
+        ));
+        assert_eq!(plan.unwrap().primary.leaf, "node-b");
+
+        // 1b) Pure x-billow-app-rules change also uses fast path with zero HTTP requests.
+        let yaml_v2b = make_yaml("rule", "DOMAIN,second.example,Main", true, "");
+        kernel.reload(&yaml_v2b).unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "pure app-rules reload must make zero HTTP requests");
+        let after_v2b = kernel.control.runtime.snapshot();
+        assert!(Arc::ptr_eq(&after_v2.providers, &after_v2b.providers));
+        assert!(Arc::ptr_eq(&after_v2.groups, &after_v2b.groups));
+        let app_session = kernel.control.test_session();
+        let mut app_target = Target::new("second.example", None)
+            .with_port(443)
+            .with_inbound(0, InType::Tun)
+            .with_process(Some("app1.exe"), None);
+        let (_, app_plan) = rule_dial_plan(&app_session, &mut app_target, None).await;
+        assert_eq!(app_plan.unwrap().primary.leaf, "DIRECT");
+
+        // 2) Pure mode change (rule -> direct) also uses fast path and precisely closes affected connection.
+        let yaml_v3 = make_yaml("direct", "DOMAIN,second.example,Main", false, "");
+        kernel.reload(&yaml_v3).unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "pure mode reload must make zero HTTP requests");
+        let after_v3 = kernel.control.runtime.snapshot();
+        assert!(Arc::ptr_eq(&after_v2b.providers, &after_v3.providers));
+        assert!(Arc::ptr_eq(&after_v2b.groups, &after_v3.groups));
+        assert!(conn.entry.close_requested.load(Ordering::Acquire), "proxied connection must close on switch to direct mode");
+        drop(conn);
+
+        // 3) Non-rule change (adding a proxy) takes full reload path, yet unchanged HTTP providers
+        //    WITHOUT `interval` still reuse their cached snapshots with zero extra network fetches!
+        let yaml_v4 = make_yaml(
+            "rule",
+            "DOMAIN,second.example,Main",
+            true,
+            "  - {name: node-c, type: socks5, server: 127.0.0.1, port: 3}",
+        );
+        kernel.reload(&yaml_v4).unwrap();
+        let after_v4 = kernel.control.runtime.snapshot();
+        assert!(!Arc::ptr_eq(&after_v3.groups, &after_v4.groups), "proxy addition must rebuild groups");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "unchanged HTTP providers without interval must reuse cache on full reload too"
+        );
+        assert_eq!(after_v4.groups.group_status("Main").unwrap().now, "node-b");
+
+        stop_server.store(true, Ordering::Relaxed);
+        kernel.stop().unwrap();
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

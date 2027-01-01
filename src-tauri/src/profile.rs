@@ -416,10 +416,16 @@ struct NodeMetadata {
     // Count exact key collisions with current global Hosts without retaining
     // subscription host names or exposing individual hashes over IPC.
     host_keys: BTreeSet<[u8; 32]>,
+    // Valid policy targets (built-ins, proxies, proxy-groups) cached alongside
+    // topology so `visual_rule_warnings` avoids re-parsing profile YAML on
+    // every snapshot.
+    valid_targets: std::collections::HashSet<String>,
     // The exact rendered config behind `topology` only when the full launch
     // pipeline succeeded; offline probes must not reuse display fallbacks.
     rendered_yaml: Option<String>,
     render_error: Option<String>,
+    // Tracks `ProfileBook::visual_rules_gen` when `rendered_yaml` was built.
+    visual_rules_gen: u64,
 }
 
 impl NodeMetadata {
@@ -439,15 +445,22 @@ impl NodeMetadata {
     }
 
     fn from_value(value: &Value) -> Self {
-        Self::from_render(value, None, None)
+        Self::from_render(value, None, None, 0)
     }
 
-    fn from_render(value: &Value, rendered_yaml: Option<String>, render_error: Option<String>) -> Self {
+    fn from_render(
+        value: &Value,
+        rendered_yaml: Option<String>,
+        render_error: Option<String>,
+        visual_rules_gen: u64,
+    ) -> Self {
         let flag = |name: &str| mapping_get(value, name).and_then(Value::as_bool);
         Self {
             topology: NodeTopology::from_value(value),
+            valid_targets: visual_rules::extract_valid_targets(value, &[]),
             rendered_yaml,
             render_error,
+            visual_rules_gen,
             host_keys: mapping_get(value, "hosts").and_then(Value::as_mapping)
                 .into_iter().flat_map(|map| map.keys()).filter_map(Value::as_str)
                 .map(Self::host_key).collect(),
@@ -3125,6 +3138,40 @@ enum PacketIntent {
     Restart,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListenerSignature {
+    mixed_port: Option<u16>,
+    allow_lan: bool,
+    bind_address: Option<String>,
+    tun_enable: bool,
+}
+
+fn listener_signature_from_value(config: &Value) -> ListenerSignature {
+    let mixed_port = read_i64(config, "mixed-port")
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0);
+    let allow_lan = mapping_get(config, "allow-lan")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let bind_address = read_string(config, "bind-address");
+    let tun_enable = config
+        .get("tun")
+        .and_then(|t| t.get("enable"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    ListenerSignature {
+        mixed_port,
+        allow_lan,
+        bind_address,
+        tun_enable,
+    }
+}
+
+fn yaml_listener_signature(yaml: &str) -> ListenerSignature {
+    let config: Value = serde_yaml::from_str(yaml).unwrap_or(Value::Null);
+    listener_signature_from_value(&config)
+}
+
 /// Spawns the already installed kernel. Tests inject [`KernelLaunch`] instead.
 pub struct ProcessRuntime {
     #[cfg(target_os = "macos")]
@@ -3159,6 +3206,7 @@ pub struct ProcessRuntime {
     service: Option<crate::win_service::WinServiceSession>,
     config_path: Option<PathBuf>,
     last_requested_yaml: Option<String>,
+    last_listener_sig: Option<ListenerSignature>,
     #[cfg(target_os = "android")]
     mihomo_reload_token: String,
     controller: Option<ControllerEndpoint>,
@@ -3279,6 +3327,7 @@ impl ProcessRuntime {
             service: None,
             config_path: None,
             last_requested_yaml: None,
+            last_listener_sig: None,
             #[cfg(target_os = "android")]
             mihomo_reload_token: String::new(),
             controller: None,
@@ -3597,6 +3646,7 @@ impl ProcessRuntime {
             let _ = fs::remove_file(path);
         }
         self.last_requested_yaml = None;
+        self.last_listener_sig = None;
         self.controller = None;
         self.launched_kernel = None;
         self.launched_engine = None;
@@ -3984,6 +4034,11 @@ impl ProcessRuntime {
                     .and_then(|t| t.get("enable")
                     .and_then(Value::as_bool))
                     == Some(true);
+                let next_sig = listener_signature_from_value(&config);
+                let prev_sig = self
+                    .last_listener_sig
+                    .clone()
+                    .or_else(|| self.last_requested_yaml.as_deref().map(yaml_listener_signature));
                 let nanos = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -3993,22 +4048,33 @@ impl ProcessRuntime {
                 let put = if self.engine == Engine::Rust { nodes::put_rust_config } else { nodes::put_config };
                 match put(&endpoint, &effective_yaml) {
                     Ok(()) => {
-                        let deadline = Instant::now() + Duration::from_secs(5);
-                        let mut ready = false;
-                        while Instant::now() < deadline {
-                            if !self.running() {
-                                break;
+                        // The Billow Rust kernel applies `PUT /configs` synchronously
+                        // before returning 204. When mixed-port, LAN bind settings
+                        // and TUN enablement did not change, skip the redundant
+                        // `GET /configs` + TCP dial readiness polling loop.
+                        let skip_ready_probe = self.engine == Engine::Rust
+                            && prev_sig.as_ref() == Some(&next_sig)
+                            && self.tun_active == tun
+                            && self.running();
+                        let mut ready = skip_ready_probe;
+                        if !ready {
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            while Instant::now() < deadline {
+                                if !self.running() {
+                                    break;
+                                }
+                                if nodes::listeners_ready(&endpoint, mixed, tun) {
+                                    ready = true;
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(20));
                             }
-                            if nodes::listeners_ready(&endpoint, mixed, tun) {
-                                ready = true;
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(20));
                         }
                         if ready {
                             remove_stale_runtime_configs(&self.work_dir, &next_path);
                             self.config_path = Some(next_path);
                             self.last_requested_yaml = Some(config_yaml.to_string());
+                            self.last_listener_sig = Some(next_sig);
                             self.tun_active = tun;
                             self.cached_catalog = Arc::default();
                             self.invalidate_node_catalog();
@@ -4317,6 +4383,7 @@ impl ProcessRuntime {
         self.tun_active = tun;
         self.config_path = Some(config_path);
         self.last_requested_yaml = Some(config_yaml.to_string());
+        self.last_listener_sig = Some(listener_signature_from_value(&config));
         self.controller = controller;
         self.cached_catalog = Arc::default();
         self.invalidate_node_catalog();
@@ -4630,6 +4697,7 @@ impl KernelLaunch for ProcessRuntime {
             }
             self.child = None;
             self.controller = None;
+            self.last_listener_sig = None;
             self.launched_kernel = None;
             self.launched_engine = None;
             self.launched_identity = None;
@@ -4749,6 +4817,7 @@ impl KernelLaunch for ProcessRuntime {
             Engine::Mihomo => nodes::put_config(&endpoint, &effective_yaml)?,
         }
         self.last_requested_yaml = Some(config_yaml.to_string());
+        self.last_listener_sig = Some(yaml_listener_signature(config_yaml));
         self.cached_catalog = Arc::default();
         self.invalidate_node_catalog();
         Ok(())
@@ -4764,6 +4833,7 @@ impl KernelLaunch for ProcessRuntime {
             .ok_or_else(|| nodes::ConfigRequestError::Rejected(KERNEL_DOWN.to_string()))?;
         nodes::patch_inbound_config(endpoint, fields)?;
         self.last_requested_yaml = config_yaml.map(str::to_string);
+        self.last_listener_sig = config_yaml.map(yaml_listener_signature);
         Ok(())
     }
 
@@ -5251,6 +5321,7 @@ pub struct ProfileBook {
     custom_fixed: BTreeMap<String, String>,
     override_library: OverrideLibraryState,
     visual_rules: VisualRulesState,
+    visual_rules_gen: u64,
     visual_providers: VisualProvidersState,
     snapshots: SnapshotStore,
     /// Mirrors the `insecure_node_marks` app preference (R4); node items carry
@@ -5413,6 +5484,7 @@ impl ProfileBook {
             custom_fixed: BTreeMap::new(),
             override_library: OverrideLibraryState::default(),
             visual_rules: VisualRulesState::default(),
+            visual_rules_gen: 0,
             visual_providers: VisualProvidersState::default(),
             snapshots: SnapshotStore::new(snapshots_dir),
             insecure_marks: false,
@@ -7719,8 +7791,14 @@ impl ProfileBook {
     }
 
     fn set_runtime_base(&mut self, yaml: String) {
+        self.set_runtime_base_with_topology(yaml, false);
+    }
+
+    fn set_runtime_base_with_topology(&mut self, yaml: String, preserve_topology: bool) {
         self.runtime_base = Some(yaml);
-        self.runtime_topology.take();
+        if !preserve_topology {
+            self.runtime_topology.take();
+        }
         self.clear_offline_probe_catalog();
     }
 
@@ -7729,6 +7807,16 @@ impl ProfileBook {
         kernel: &mut dyn KernelLaunch,
         tun_enable: bool,
         fd: Option<i32>,
+    ) -> Result<u16, StartError> {
+        self.reload_with_options(kernel, tun_enable, fd, false)
+    }
+
+    fn reload_with_options(
+        &mut self,
+        kernel: &mut dyn KernelLaunch,
+        tun_enable: bool,
+        fd: Option<i32>,
+        preserve_topology: bool,
     ) -> Result<u16, StartError> {
         let mut force = std::mem::take(&mut self.force_launch);
         let (base, port) = self.kernel_yaml(tun_enable, fd)?;
@@ -7794,7 +7882,7 @@ impl ProfileBook {
             self.home_failure = None;
             self.home_failure_hint = None;
         }
-        self.set_runtime_base(base);
+        self.set_runtime_base_with_topology(base, preserve_topology);
         self.mixed_port = Some(i64::from(port));
         // A respawned TUN kernel can recreate its adapter under a new LUID;
         // the Windows Kill Switch permit must follow it (R5).
@@ -7932,31 +8020,48 @@ impl ProfileBook {
                 .active_offline_probe()
                 .filter(|probe| probe.profile_id == active)
                 .and_then(|probe| probe.rendered_yaml.clone());
-            let rendered_yaml = match retained_yaml {
-                Some(yaml) => yaml,
+            let metadata_yaml = match retained_yaml {
+                Some(yaml) => Some(yaml),
                 None => {
                     let Some(meta) = self.node_metadata_for_index(profile_index) else {
                         return Err(StartError::Failed(content_error()));
                     };
-                    let Some(yaml) = meta.rendered_yaml.clone() else {
-                        return Err(StartError::Failed(
-                            meta.render_error.clone().unwrap_or_else(content_error),
-                        ));
-                    };
-                    yaml
+                    if let Some(err) = meta.render_error.as_ref() {
+                        return Err(StartError::Failed(err.clone()));
+                    }
+                    if meta.visual_rules_gen == self.visual_rules_gen {
+                        meta.rendered_yaml.clone()
+                    } else {
+                        None
+                    }
                 }
             };
-            let Ok(value) = serde_yaml::from_str::<Value>(&rendered_yaml) else {
-                return Err(StartError::Failed(content_error()));
-            };
-            PipelinePrepared {
-                mixed_port: read_i64(&value, "mixed-port"),
-                mode: read_string(&value, "mode"),
-                yaml: rendered_yaml,
-                value,
-                logs: Vec::new(),
-                steps: Vec::new(),
-                visual_rule_warnings: Vec::new(),
+            if let Some(rendered_yaml) = metadata_yaml {
+                let Ok(value) = serde_yaml::from_str::<Value>(&rendered_yaml) else {
+                    return Err(StartError::Failed(content_error()));
+                };
+                PipelinePrepared {
+                    mixed_port: read_i64(&value, "mixed-port"),
+                    mode: read_string(&value, "mode"),
+                    yaml: rendered_yaml,
+                    value,
+                    logs: Vec::new(),
+                    steps: Vec::new(),
+                    visual_rule_warnings: Vec::new(),
+                }
+            } else {
+                match self.prepare_profile_pipeline(
+                    &profile.content,
+                    &profile.id,
+                    &profile.name,
+                    &profile.override_ids,
+                    &profile.applied_override,
+                    ChainApplyOptions::default(),
+                ) {
+                    Ok(prepared) => prepared,
+                    Err(PrepareError::Override(reason)) => return Err(StartError::Failed(format!("{}: {reason}", crate::i18n::tr(crate::i18n::Key::OverrideError)))),
+                    Err(PrepareError::Content) => return Err(StartError::Failed(content_error())),
+                }
             }
         } else {
             match self.prepare_profile_pipeline(
@@ -9871,12 +9976,22 @@ impl ProfileBook {
         }
         self.runtime_catalog = kernel.node_catalog();
         self.auto_now = self.runtime_catalog.now.clone();
-        let Some(document) = self.nodes_document(target) else {
+        // Reuse the cached runtime topology instead of re-running the full
+        // profile pipeline (YAML parse + overrides + serialize) on every reload.
+        let resolved_groups = if let Some(base) = &self.runtime_base {
+            let topology = self.runtime_topology.get_or_init(|| {
+                let document = serde_yaml::from_str(base).unwrap_or(Value::Null);
+                NodeTopology::from_value(&document)
+            });
+            topology.resolved_groups_with_global(&self.runtime_catalog)
+        } else if let Some(document) = self.nodes_document(target) {
+            nodes::resolved_groups_with_global(&document, &self.runtime_catalog)
+        } else {
             return;
         };
         let mut pinned = Vec::new();
         let mut selected_applied = Vec::new();
-        for group in nodes::resolved_groups_with_global(&document, &self.runtime_catalog) {
+        for group in resolved_groups {
             let saved = if group.manual {
                 self.target_selected(target)
             } else if group.pinnable {
@@ -9887,6 +10002,15 @@ impl ProfileBook {
             let Some(node) = saved.get(&group.name) else {
                 continue;
             };
+            let already_applied = if group.manual {
+                self.runtime_catalog.now.get(&group.name) == Some(node)
+            } else {
+                self.runtime_catalog.fixed.get(&group.name) == Some(node)
+                    && self.runtime_catalog.now.get(&group.name) == Some(node)
+            };
+            if already_applied {
+                continue;
+            }
             if group.proxies.iter().any(|item| item == node)
                 && kernel.select_proxy(&group.name, node).is_ok()
             {
@@ -15485,12 +15609,13 @@ impl ProfileBook {
                         &prepared.value,
                         Some(prepared.yaml),
                         None,
+                        self.visual_rules_gen,
                     )),
                     Err(PrepareError::Content) => None,
                     Err(PrepareError::Override(reason)) => {
                         let message = format!("{}: {reason}", crate::i18n::tr(crate::i18n::Key::OverrideError));
                         parse_config(&profile.content).ok().map(|value| {
-                            NodeMetadata::from_render(&value, None, Some(message))
+                            NodeMetadata::from_render(&value, None, Some(message), self.visual_rules_gen)
                         })
                     }
                 }
@@ -15633,6 +15758,18 @@ impl ProfileBook {
     where
         F: FnOnce(&mut ProfileBook) -> Result<(), String>,
     {
+        self.mutate_pipeline_state_with(kernel, false, mutate)
+    }
+
+    fn mutate_pipeline_state_with<F>(
+        &mut self,
+        kernel: &mut dyn KernelLaunch,
+        visual_rules_only: bool,
+        mutate: F,
+    ) -> Result<ProfileSnapshot, String>
+    where
+        F: FnOnce(&mut ProfileBook) -> Result<(), String>,
+    {
         let cached_before = self.offline_probe_inputs();
         let active_before = self.active_node_test_inputs();
         let point = self.restore_point();
@@ -15660,16 +15797,26 @@ impl ProfileBook {
             return Err(reason);
         }
 
-        self.invalidate_all_node_metadata();
+        if visual_rules_only {
+            // Visual routing rules only prepend entries to `rules:`; they never
+            // alter `proxies`, `proxy-groups`, `hosts`, `dns`, `mixed-port`,
+            // `mode`, `sniffer` or `tun`, so cached `node_metadata` remains valid.
+            self.visual_rules_gen = self.visual_rules_gen.wrapping_add(1);
+        } else {
+            self.invalidate_all_node_metadata();
+        }
 
         let active_changed = active_before != self.active_node_test_inputs();
         if was_live && active_changed && self.active_id.is_some() {
             let (tun_enable, fd) =
                 self.live_reload_tun_params(kernel, self.takeover, self.runtime_base.as_deref());
-            if let Err(err) = self.reload(kernel, tun_enable, fd) {
+            if let Err(err) = self.reload_with_options(kernel, tun_enable, fd, visual_rules_only) {
                 let reason = match err {
                     StartError::Idle(message) | StartError::Failed(message) => message,
                 };
+                if visual_rules_only {
+                    self.visual_rules_gen = self.visual_rules_gen.wrapping_add(1);
+                }
                 self.rollback_custom_mutation(
                     point,
                     was_connected,
@@ -15689,6 +15836,9 @@ impl ProfileBook {
         }
 
         if let Err(reason) = self.persist_checked() {
+            if visual_rules_only {
+                self.visual_rules_gen = self.visual_rules_gen.wrapping_add(1);
+            }
             self.rollback_custom_mutation(
                 point,
                 was_connected,
@@ -15707,7 +15857,7 @@ impl ProfileBook {
         if cached_before != self.offline_probe_inputs() {
             self.clear_offline_probe_catalog();
         }
-        if active_changed {
+        if active_changed && !visual_rules_only {
             self.recompute_effective();
         }
         Ok(self.publish(kernel))
@@ -16199,7 +16349,7 @@ impl ProfileBook {
             self.capture_rules_and_overrides_snapshot(SnapshotTrigger::VisualRulesSave);
         }
         let next_id = allocator.next_id;
-        self.mutate_pipeline_state(kernel, |book| {
+        self.mutate_pipeline_state_with(kernel, true, |book| {
             book.visual_rules.next_id = next_id;
             book.visual_rules.rules = normalized;
             book.visual_rules.normalize();
@@ -16264,16 +16414,25 @@ impl ProfileBook {
                 .map(|(_, warnings)| warnings)
                 .unwrap_or_default(),
             Some(pid) => {
-                let Some(profile) = self.profiles.iter().find(|p| p.id == pid) else {
+                let Some(index) = self.profiles.iter().position(|p| p.id == pid) else {
                     return Vec::new();
                 };
+                let profile = &self.profiles[index];
                 if profile.content.trim().is_empty() {
                     return Vec::new();
                 }
-                let doc =
-                    document_value_with(profile, &self.override_library).unwrap_or(Value::Null);
-                let extra = self.custom_extra_targets();
-                let valid_targets = visual_rules::extract_valid_targets(&doc, &extra);
+                let mut valid_targets = if let Some(meta) = self.node_metadata_for_index(index) {
+                    meta.valid_targets.clone()
+                } else {
+                    let doc =
+                        document_value_with(profile, &self.override_library).unwrap_or(Value::Null);
+                    visual_rules::extract_valid_targets(&doc, &[])
+                };
+                for extra in self.custom_extra_targets() {
+                    if !extra.trim().is_empty() {
+                        valid_targets.insert(extra);
+                    }
+                }
                 visual_rules::evaluate_applicable_rules(
                     &self.visual_rules.rules,
                     Some(pid),
@@ -34001,5 +34160,291 @@ rules:
             Some("REJECT"),
             "empty profile must Fail-Closed fail_closed custom inbound to REJECT"
         );
+    }
+
+    #[test]
+    fn save_visual_rules_preserves_node_metadata_and_skips_unchanged_group_puts() {
+        struct RecordingKernel {
+            running: bool,
+            reloads: Vec<String>,
+            select_calls: Vec<(String, String)>,
+            catalog: nodes::RuntimeCatalog,
+        }
+
+        impl KernelLaunch for RecordingKernel {
+            fn start_or_reload(&mut self, yaml: &str) -> Result<(), String> {
+                self.running = true;
+                self.reloads.push(yaml.to_string());
+                Ok(())
+            }
+            fn stop_kernel(&mut self) {
+                self.running = false;
+            }
+            fn running(&mut self) -> bool {
+                self.running
+            }
+            fn node_catalog(&mut self) -> Arc<nodes::RuntimeCatalog> {
+                Arc::new(self.catalog.clone())
+            }
+            fn select_proxy(&mut self, group: &str, node: &str) -> Result<(), String> {
+                self.select_calls.push((group.to_string(), node.to_string()));
+                self.catalog.now.insert(group.to_string(), node.to_string());
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("visual-rules-fast-save");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        let yaml_a = r#"mixed-port: 7890
+mode: rule
+proxies:
+  - { name: HK, type: ss, server: 1.1.1.1, port: 443 }
+  - { name: JP, type: ss, server: 1.1.1.2, port: 443 }
+proxy-groups:
+  - name: Main
+    type: select
+    proxies: [HK, JP]
+  - name: Drifted
+    type: select
+    proxies: [HK, JP]
+  - name: Auto
+    type: url-test
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    proxies: [HK, JP]
+  - name: UnfixedAuto
+    type: url-test
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    proxies: [HK, JP]
+rules:
+  - MATCH,Main
+"#;
+        let yaml_b = r#"mixed-port: 7891
+mode: rule
+proxies:
+  - { name: US, type: ss, server: 2.2.2.2, port: 443 }
+proxy-groups:
+  - name: Other
+    type: select
+    proxies: [US]
+rules:
+  - MATCH,Other
+"#;
+        let snap_a = book.add_local("A", yaml_a);
+        let id_a = snap_a.profiles[0].id.clone();
+        book.add_local("B", yaml_b);
+
+        // Warm node_metadata on both profiles before saving visual rules.
+        assert!(book.node_metadata_for_index(0).is_some());
+        assert!(book.node_metadata_for_index(1).is_some());
+
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog.now.insert("Main".into(), "JP".into());
+        catalog.now.insert("Drifted".into(), "HK".into());
+        catalog.now.insert("Auto".into(), "HK".into());
+        catalog.fixed.insert("Auto".into(), "HK".into());
+        catalog.now.insert("UnfixedAuto".into(), "JP".into());
+        // Note: UnfixedAuto intentionally lacks `fixed`, so it must still be pinned.
+
+        let mut kernel = RecordingKernel {
+            running: false,
+            reloads: Vec::new(),
+            select_calls: Vec::new(),
+            catalog,
+        };
+        let mut proxy = MemoryProxy::default();
+        let mut tun = MemoryTun::default();
+        let mut vpn = MemoryVpn::default();
+
+        book.enable(&id_a, &RejectSource, &mut kernel);
+        book.profiles[0].selected.insert("Main".into(), "JP".into());
+        book.profiles[0].selected.insert("Drifted".into(), "JP".into());
+        book.profiles[0].fixed.insert("Auto".into(), "HK".into());
+        book.profiles[0].fixed.insert("UnfixedAuto".into(), "JP".into());
+
+        book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
+        // Reset recorded calls after initial connect so we isolate save_visual_rules.
+        kernel.select_calls.clear();
+        kernel.catalog.now.insert("Drifted".into(), "HK".into());
+        kernel.catalog.fixed.remove("UnfixedAuto");
+        // Ensure runtime_topology is populated before saving visual rules.
+        assert!(book.runtime_topology.get().is_some());
+
+        let new_rule = VisualRule {
+            id: String::new(),
+            enabled: true,
+            rule_type: visual_rules::VisualRuleType::DomainSuffix,
+            value: "example.com".into(),
+            policy: "Main".into(),
+            no_resolve: false,
+            note: String::new(),
+            scope: visual_rules::VisualRuleScope::Global,
+            position: visual_rules::VisualRulePosition::Prepend,
+        };
+        let snap = book.add_visual_rule(new_rule, true, &mut kernel).unwrap();
+
+        // 1) Neither active nor inactive profile's node_metadata cache was cleared.
+        assert!(
+            book.profiles[0].node_metadata.get().is_some(),
+            "active profile node_metadata must not be invalidated on visual rules save"
+        );
+        assert!(
+            book.profiles[1].node_metadata.get().is_some(),
+            "unrelated profile node_metadata must not be invalidated on visual rules save"
+        );
+        assert!(
+            book.runtime_topology.get().is_some(),
+            "runtime_topology must be preserved across visual rules hot reload"
+        );
+        assert!(snap.visual_rule_warnings.is_empty());
+
+        // 2) Groups already matching live state (Main, Auto) skipped redundant PUT /proxies/{group},
+        //    while drifted/unfixed groups (Drifted, UnfixedAuto) were still applied.
+        assert!(
+            !kernel.select_calls.iter().any(|(g, _)| g == "Main"),
+            "Main already has now=JP and must skip PUT: {:?}",
+            kernel.select_calls
+        );
+        assert!(
+            !kernel.select_calls.iter().any(|(g, _)| g == "Auto"),
+            "Auto already has fixed=HK and now=HK and must skip PUT: {:?}",
+            kernel.select_calls
+        );
+        assert!(
+            kernel.select_calls.iter().any(|(g, n)| g == "Drifted" && n == "JP"),
+            "Drifted (now=HK != JP) must still receive PUT: {:?}",
+            kernel.select_calls
+        );
+        assert!(
+            kernel.select_calls.iter().any(|(g, n)| g == "UnfixedAuto" && n == "JP"),
+            "UnfixedAuto (missing fixed pin) must still receive PUT: {:?}",
+            kernel.select_calls
+        );
+
+        // 3) Visual rule warnings still accurately flag missing targets via cached valid_targets.
+        let bad_rule = VisualRule {
+            id: String::new(),
+            enabled: true,
+            rule_type: visual_rules::VisualRuleType::Domain,
+            value: "bad.example".into(),
+            policy: "NonExistentGroup".into(),
+            no_resolve: false,
+            note: String::new(),
+            scope: visual_rules::VisualRuleScope::Global,
+            position: visual_rules::VisualRulePosition::Prepend,
+        };
+        let warn_snap = book.add_visual_rule(bad_rule, false, &mut kernel).unwrap();
+        assert_eq!(warn_snap.visual_rule_warnings.len(), 1);
+        assert_eq!(warn_snap.visual_rule_warnings[0].policy, "NonExistentGroup");
+    }
+
+    #[test]
+    fn rust_sync_put_hot_reload_skips_listeners_ready_when_port_and_tun_unchanged() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stop_server.load(Ordering::Relaxed) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut first = String::new();
+                        if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let mut content_length = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                                break;
+                            }
+                            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        if content_length > 0 {
+                            let mut body = vec![0u8; content_length];
+                            let _ = reader.read_exact(&mut body);
+                        }
+                        requests.push(first.trim().to_string());
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            requests
+        });
+
+        let dir = temp_dir("rust-skip-listeners-ready");
+        let fake_bin = dir.0.join("billow-kernel.bin");
+        fs::write(&fake_bin, b"stub").unwrap();
+        let original = format!(
+            "mixed-port: 7890\nallow-lan: false\nmode: rule\nexternal-controller: 127.0.0.1:{port}\nsecret: fixture\nrules:\n  - DOMAIN,old.example,DIRECT\n  - MATCH,DIRECT\n"
+        );
+        let next = format!(
+            "mixed-port: 7890\nallow-lan: false\nmode: rule\nexternal-controller: 127.0.0.1:{port}\nsecret: fixture\nrules:\n  - DOMAIN,new.example,DIRECT\n  - MATCH,DIRECT\n"
+        );
+
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.set_rust_kernel_path(Some(fake_bin.clone()));
+        runtime.set_engine(Engine::Rust);
+        runtime.launched_kernel = Some(fake_bin);
+        runtime.launched_engine = Some(Engine::Rust);
+        runtime.controller = Some(ControllerEndpoint {
+            host: "127.0.0.1".into(),
+            port,
+            secret: "fixture".into(),
+        });
+        runtime.last_requested_yaml = Some(original.clone());
+        runtime.last_listener_sig = Some(yaml_listener_signature(&original));
+        runtime.tun_active = false;
+        #[cfg(windows)]
+        let child = {
+            use std::os::windows::process::CommandExt;
+            Command::new("ping")
+                .args(["-n", "20", "127.0.0.1"])
+                .creation_flags(0x08000000)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        #[cfg(unix)]
+        let child = Command::new("/bin/sleep")
+            .arg("20")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        runtime.child = Some(child);
+
+        runtime.start_or_reload_with(&next, false).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests,
+            vec!["PUT /configs?force=true HTTP/1.1".to_string()],
+            "Rust sync PUT with unchanged port/TUN must skip redundant GET /configs listeners_ready polling"
+        );
+        assert_eq!(runtime.last_requested_yaml.as_deref(), Some(next.as_str()));
+        runtime.stop();
     }
 }
