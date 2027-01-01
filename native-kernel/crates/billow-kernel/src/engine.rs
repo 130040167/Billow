@@ -1396,6 +1396,8 @@ impl ControlCore {
         if let Some(tunnel) = tunnel {
             tunnel.set_drop_quic_by_default(config.app_rules.drop_quic_by_default());
             tunnel.set_quic_policy_hook(Some(self.quic_policy_hook()));
+            tunnel.set_block_ipv6_from_config(!config.ipv6);
+            tunnel.set_dns_fail_closed_from_config(config.dns.fail_closed);
         }
     }
 
@@ -1509,6 +1511,15 @@ impl ControlCore {
         }
         if let Some(enabled) = patch.ipv6 {
             runtime.groups.ipv6.set(enabled);
+            #[cfg(feature = "device-vpn")]
+            if let Some(tunnel) = self
+                .device_tunnel
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .upgrade()
+            {
+                tunnel.set_block_ipv6_from_config(!enabled);
+            }
         }
         if let Some(enabled) = patch.tcp_concurrent {
             runtime.groups.egress.set_tcp_concurrent(enabled);
@@ -9829,5 +9840,51 @@ rules:
         kernel.stop().unwrap();
         let _ = server.join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "device-vpn")]
+    #[test]
+    fn sync_tunnel_app_policy_and_patch_ipv6_update_live_tunnel_atomics() {
+        use crate::tunnel::{Tunnel, TunnelOptions};
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let yaml = format!(
+            "mixed-port: {port}\nipv6: false\ndns:\n  enable: true\n  fail-closed: true\n  nameserver: [1.1.1.1]\nrules: ['MATCH,DIRECT']\n"
+        );
+        let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, Limits::default()).unwrap();
+        let core = kernel.control();
+        let _tunnel = Tunnel::start_attached(&core, TunnelOptions::default()).unwrap();
+        let inner = core
+            .device_tunnel
+            .lock()
+            .unwrap()
+            .upgrade()
+            .expect("attached tunnel inner");
+
+        // Initial attach auto-syncs ipv6=false (block_ipv6=true) and dns.fail_closed=true.
+        assert!(inner.ipv6_blocked());
+        assert!(inner.is_dns_fail_closed());
+
+        // PATCH ipv6=true immediately clears live tunnel block_ipv6 without recreating TUN.
+        core.patch(ConfigPatch {
+            ipv6: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!inner.ipv6_blocked());
+
+        // Reload with ipv6=true & fail-closed=false updates both atomics.
+        let yaml_v2 = format!(
+            "mixed-port: {port}\nipv6: true\ndns:\n  enable: true\n  fail-closed: false\n  nameserver: [1.1.1.1]\nrules: ['MATCH,DIRECT']\n"
+        );
+        kernel.reload(&yaml_v2).unwrap();
+        assert!(!inner.ipv6_blocked());
+        assert!(!inner.is_dns_fail_closed());
+
+        // Reload back to ipv6=false & fail-closed=true re-enables both atomics immediately.
+        kernel.reload(&yaml).unwrap();
+        assert!(inner.ipv6_blocked());
+        assert!(inner.is_dns_fail_closed());
+
+        kernel.stop().unwrap();
     }
 }

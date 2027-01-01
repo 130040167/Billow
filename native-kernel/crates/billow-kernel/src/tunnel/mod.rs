@@ -905,6 +905,16 @@ impl Inner {
         self.block_ipv6.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn set_block_ipv6_from_config(&self, block: bool) {
+        self.block_ipv6
+            .store(block || self.options.block_ipv6, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_dns_fail_closed_from_config(&self, fail_closed: bool) {
+        self.dns_fail_closed
+            .store(fail_closed || self.options.dns_fail_closed, Ordering::Relaxed);
+    }
+
     pub(crate) fn drop_quic_by_default(&self) -> bool {
         self.drop_quic_by_default.load(Ordering::Relaxed)
     }
@@ -1188,9 +1198,12 @@ impl Tunnel {
         });
         if let Some(core) = inner.core.upgrade() {
             *core.device_tunnel.lock().unwrap_or_else(|error| error.into_inner()) = Arc::downgrade(&inner);
-            if core.runtime.snapshot().config.app_rules.drop_quic_by_default() {
+            let snapshot = core.runtime.snapshot();
+            if snapshot.config.app_rules.drop_quic_by_default() {
                 inner.set_drop_quic_by_default(true);
             }
+            inner.set_block_ipv6_from_config(!snapshot.config.ipv6);
+            inner.set_dns_fail_closed_from_config(snapshot.config.dns.fail_closed);
             inner.set_quic_policy_hook(Some(core.quic_policy_hook()));
         }
         let (udp_tx, udp_rx) = mpsc::channel::<UdpCommand>(datagram_queue.max(1));

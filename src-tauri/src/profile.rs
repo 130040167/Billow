@@ -7464,7 +7464,7 @@ impl ProfileBook {
                     Ok((yaml, port))
                 }
             })
-            .and_then(|(yaml, port)| ensure_tun_dns(&yaml, &self.settings).map(|yaml| (yaml, port)))
+            .and_then(|(yaml, port)| ensure_tun_dns(&yaml, &self.settings, self.engine).map(|yaml| (yaml, port)))
         {
             Ok(result) => result,
             Err(message) => {
@@ -7502,7 +7502,7 @@ impl ProfileBook {
                         Ok(retry)
                     }
                 })
-                .and_then(|retry| ensure_tun_dns(&retry, &self.settings));
+                .and_then(|retry| ensure_tun_dns(&retry, &self.settings, self.engine));
             match retry {
                 Ok(retry) => {
                     let retry = self.finish_yaml(&retry, &selected);
@@ -7613,7 +7613,7 @@ impl ProfileBook {
                     self.stage_tun(self.engine, &yaml, tun_enable, fd, CUSTOM_PROFILE_ID).map(|yaml| (yaml, port))
                 })
                 .and_then(|(yaml, port)| {
-                    ensure_tun_dns(&yaml, &self.settings).map(|yaml| (yaml, port))
+                    ensure_tun_dns(&yaml, &self.settings, self.engine).map(|yaml| (yaml, port))
                 })
             {
                 Ok(result) => result,
@@ -8003,7 +8003,7 @@ impl ProfileBook {
                 return Err(StartError::Failed("没有本地端口".to_string()));
             };
             let yaml = self.stage_tun(engine, &settled, tun_enable, fd, active).map_err(StartError::Failed)?;
-            let yaml = ensure_tun_dns(&yaml, &self.settings).map_err(StartError::Failed)?;
+            let yaml = ensure_tun_dns(&yaml, &self.settings, engine).map_err(StartError::Failed)?;
             let yaml = match self.mode.as_deref().and_then(normalize_outbound) {
                 Some(mode) => force_mode(&yaml, mode).map_err(StartError::Failed)?,
                 None => yaml,
@@ -8101,7 +8101,7 @@ impl ProfileBook {
         // VpnService fd as `--tun-fd` and has the block stripped. iOS uses the
         // Packet Tunnel and its own staging.
         let yaml = self.stage_tun(engine, &prepared.yaml, tun_enable, fd, active).map_err(StartError::Failed)?;
-        let yaml = ensure_tun_dns(&yaml, &self.settings).map_err(StartError::Failed)?;
+        let yaml = ensure_tun_dns(&yaml, &self.settings, engine).map_err(StartError::Failed)?;
         let yaml = match self.mode.as_deref().and_then(normalize_outbound) {
             Some(mode) => force_mode(&yaml, mode).map_err(StartError::Failed)?,
             None => yaml,
@@ -10745,17 +10745,7 @@ pub fn apply_settings_for_platform_with_context(
     if settings.dns_override {
         let mut dns_val = settings.dns.to_value();
         if let Some(dns_map) = dns_val.as_mapping_mut() {
-            if settings.dns.block_ipv6 {
-                dns_map.insert(key("ipv6"), Value::Bool(false));
-            }
-            if ctx.engine == Engine::Rust {
-                if settings.dns.sync_nrpt {
-                    dns_map.insert(key("sync-nrpt"), Value::Bool(true));
-                }
-                if settings.dns.fail_closed {
-                    dns_map.insert(key("fail-closed"), Value::Bool(true));
-                }
-            }
+            apply_r2_dns_flags(dns_map, &settings.dns, ctx.engine);
         }
         map.insert(key("dns"), dns_val);
         if settings.dns.use_hosts && !settings.dns.hosts.is_empty() {
@@ -10779,17 +10769,7 @@ pub fn apply_settings_for_platform_with_context(
     {
         // Even when full dns_override is off, honor explicit R2 leak-protection toggles on existing dns block.
         if let Some(dns_map) = map.get_mut(key("dns")).and_then(Value::as_mapping_mut) {
-            if settings.dns.block_ipv6 {
-                dns_map.insert(key("ipv6"), Value::Bool(false));
-            }
-            if ctx.engine == Engine::Rust {
-                if settings.dns.sync_nrpt {
-                    dns_map.insert(key("sync-nrpt"), Value::Bool(true));
-                }
-                if settings.dns.fail_closed {
-                    dns_map.insert(key("fail-closed"), Value::Bool(true));
-                }
-            }
+            apply_r2_dns_flags(dns_map, &settings.dns, ctx.engine);
         }
     }
     if let Some(flag) = settings.geodata_mode {
@@ -11768,7 +11748,22 @@ fn strip_launcher_tun(yaml: &str, user_had_tun: bool) -> Result<String, String> 
     serde_yaml::to_string(&value).map_err(|_| content_error())
 }
 
-fn ensure_tun_dns(yaml: &str, settings: &KernelSettings) -> Result<String, String> {
+fn apply_r2_dns_flags(dns_map: &mut serde_yaml::Mapping, dns: &DnsSettings, engine: Engine) {
+    let key = |name: &str| Value::String(name.to_string());
+    if dns.block_ipv6 {
+        dns_map.insert(key("ipv6"), Value::Bool(false));
+    }
+    if engine == Engine::Rust {
+        if dns.sync_nrpt {
+            dns_map.insert(key("sync-nrpt"), Value::Bool(true));
+        }
+        if dns.fail_closed {
+            dns_map.insert(key("fail-closed"), Value::Bool(true));
+        }
+    }
+}
+
+fn ensure_tun_dns(yaml: &str, settings: &KernelSettings, engine: Engine) -> Result<String, String> {
     let mut value: Value = serde_yaml::from_str(yaml).map_err(|_| content_error())?;
     let Some(map) = value.as_mapping_mut() else {
         return Err(content_error());
@@ -11790,7 +11785,11 @@ fn ensure_tun_dns(yaml: &str, settings: &KernelSettings) -> Result<String, Strin
     if dns_on {
         return Ok(yaml.to_string());
     }
-    map.insert(key("dns"), settings.dns.clone().normalized().to_value());
+    let mut dns_val = settings.dns.clone().normalized().to_value();
+    if let Some(dns_map) = dns_val.as_mapping_mut() {
+        apply_r2_dns_flags(dns_map, &settings.dns, engine);
+    }
+    map.insert(key("dns"), dns_val);
     inject_tailscale_magic_dns(map, &settings.tailscale_routing);
     serde_yaml::to_string(&value).map_err(|_| content_error())
 }
@@ -18337,7 +18336,7 @@ mod tests {
         let prepared = prepare(&content, "").unwrap_or_else(|_| panic!("fixture could not be prepared"));
         let settings = KernelSettings::default();
         let (yaml, _) = apply_settings(&prepared.yaml, &settings, true).unwrap();
-        let yaml = ensure_tun_dns(&yaml, &settings).unwrap();
+        let yaml = ensure_tun_dns(&yaml, &settings, Engine::Mihomo).unwrap();
         let yaml = nodes::ensure_controller(&nodes::prioritize_selections(&yaml, &BTreeMap::new()));
         let path = directory.join("prepared.yaml");
         fs::write(&path, &yaml).unwrap();
@@ -18573,7 +18572,7 @@ mod tests {
         for overlay in ["", "proxy-providers:\n  inherited:\n    url: 'https://example.net/override'\n"] {
             let prepared = prepare(content, overlay).unwrap_or_else(|_| panic!("valid provider YAML"));
             let (yaml, _) = apply_settings(&prepared.yaml, &KernelSettings::default(), true).unwrap();
-            let yaml = ensure_tun_dns(&yaml, &KernelSettings::default()).unwrap();
+            let yaml = ensure_tun_dns(&yaml, &KernelSettings::default(), Engine::Mihomo).unwrap();
             let yaml = nodes::ensure_controller(&nodes::prioritize_selections(&yaml, &BTreeMap::new()));
             let final_config: Value = serde_yaml::from_str(&yaml).unwrap();
             let expected = if overlay.is_empty() { "https://example.com/sub?token=test" } else { "https://example.net/override" };
@@ -20403,7 +20402,7 @@ rules:
   - MATCH,DIRECT
 ";
         let (staged, _) = apply_settings(tun_no_dns, &norm, true).unwrap();
-        let with_tun_dns = ensure_tun_dns(&staged, &norm).unwrap();
+        let with_tun_dns = ensure_tun_dns(&staged, &norm, Engine::Rust).unwrap();
         let tun_doc: Value = serde_yaml::from_str(&with_tun_dns).unwrap();
         assert_eq!(
             tun_doc["dns"]["nameserver-policy"]["+.ts.net"].as_str(),
@@ -34574,5 +34573,30 @@ rules:
             launched.contains("DOMAIN-SUFFIX,fresh-rule.example,Main"),
             "connect after offline probe must deliver the newly saved visual rule, got:\n{launched}"
         );
+    }
+
+    #[test]
+    fn ensure_tun_dns_applies_r2_flags_when_dns_override_is_off_and_profile_has_no_dns_block() {
+        let base_yaml = "mixed-port: 7890\ntun:\n  enable: true\nrules:\n  - MATCH,DIRECT\n";
+        let mut settings = KernelSettings::default();
+        settings.dns_override = false;
+        settings.dns.ipv6 = true;
+        settings.dns.block_ipv6 = true;
+        settings.dns.sync_nrpt = true;
+        settings.dns.fail_closed = true;
+
+        let rust_yaml = ensure_tun_dns(base_yaml, &settings, Engine::Rust).unwrap();
+        let rust_doc: Value = serde_yaml::from_str(&rust_yaml).unwrap();
+        assert_eq!(rust_doc["dns"]["enable"].as_bool(), Some(true));
+        assert_eq!(rust_doc["dns"]["ipv6"].as_bool(), Some(false));
+        assert_eq!(rust_doc["dns"]["sync-nrpt"].as_bool(), Some(true));
+        assert_eq!(rust_doc["dns"]["fail-closed"].as_bool(), Some(true));
+
+        let mihomo_yaml = ensure_tun_dns(base_yaml, &settings, Engine::Mihomo).unwrap();
+        let mihomo_doc: Value = serde_yaml::from_str(&mihomo_yaml).unwrap();
+        assert_eq!(mihomo_doc["dns"]["enable"].as_bool(), Some(true));
+        assert_eq!(mihomo_doc["dns"]["ipv6"].as_bool(), Some(false));
+        assert!(mihomo_doc["dns"].get("sync-nrpt").is_none());
+        assert!(mihomo_doc["dns"].get("fail-closed").is_none());
     }
 }

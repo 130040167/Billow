@@ -233,8 +233,6 @@ impl DesktopTun {
         let tunnel_options = TunnelOptions {
             mtu: tun.effective_mtu(),
             dns_hijack: effective_dns_hijack(tun, &addresses),
-            block_ipv6: !config.ipv6 || options.tunnel.block_ipv6,
-            dns_fail_closed: config.dns.fail_closed || options.tunnel.dns_fail_closed,
             ipv4_broadcast: addresses.ipv4_broadcast(),
             ..options.tunnel
         };
