@@ -3012,6 +3012,115 @@ impl<'a> RuleDialPolicy<'a> {
         self.groups.resolve_dial_plan(Action::Reject, &Target::new("", None), true, false)
     }
 
+    /// Enforce non-negotiable security redlines on every resolved [`DialPlan`]:
+    /// 1. IPv6 blocking (`!groups.ipv6.enabled()` or `--strict` CLI session)
+    ///    always takes priority over direct bypasses and transparent IPv6 flows;
+    /// 2. DNS ports 53/853 never bypass via DIRECT when `never_direct_dns_ports`
+    ///    is active (primary DIRECT -> Reject + `DnsFailClosed`; backup DIRECT stripped);
+    /// 3. `kill_switch` app rules and `--strict` CLI sessions forbid DIRECT
+    ///    fallback unless explicitly granted by a non-DNS, non-blocked-IPv6
+    ///    Tailscale/LAN whitelist bypass (primary DIRECT -> Reject +
+    ///    `KillSwitchBlocked`; backup DIRECT stripped).
+    fn enforce_plan_guard(
+        &self,
+        target: &Target,
+        plan: &mut DialPlan,
+        rule_label: &str,
+        app_meta: Option<&crate::rules::app_rules::AppMatchMeta>,
+        ipv6_blocked: bool,
+    ) -> Result<(), ()> {
+        if matches!(plan.primary.selected, Selected::Reject | Selected::RejectDrop) {
+            return Ok(());
+        }
+
+        let strict_session = app_meta.is_some_and(|m| m.strict_session);
+        let effective_ipv6_blocked = ipv6_blocked || strict_session;
+        if effective_ipv6_blocked && target_is_ipv6(target) {
+            if strict_session
+                || app_meta.is_some()
+                || is_transparent_inbound_for_app_rules(target)
+                || is_direct_selected(&plan.primary.selected)
+            {
+                if let Some(diag) = self.diagnostics {
+                    diag.record_target(
+                        DiagnosticCode::Ipv6Blocked,
+                        target,
+                        rule_label,
+                        app_meta
+                            .and_then(|m| m.target_name.clone())
+                            .or_else(|| Some(plan.primary.leaf.clone())),
+                        if strict_session {
+                            "strict CLI session independently blocks IPv6 destination".to_string()
+                        } else {
+                            "IPv6 destination blocked by IPv6 leak protection".to_string()
+                        },
+                    );
+                }
+                return Err(());
+            }
+            if plan
+                .backup
+                .as_ref()
+                .is_some_and(|b| is_direct_selected(&b.selected))
+            {
+                plan.backup = None;
+            }
+        }
+
+        if self.never_direct_dns_ports && crate::rules::app_rules::is_dns_port(target.port) {
+            if is_direct_selected(&plan.primary.selected) {
+                if let Some(diag) = self.diagnostics {
+                    diag.record_target(
+                        DiagnosticCode::DnsFailClosed,
+                        target,
+                        rule_label,
+                        Some(plan.primary.leaf.clone()),
+                        format!("DNS port {} direct bypass forbidden", target.port),
+                    );
+                }
+                return Err(());
+            }
+            if plan
+                .backup
+                .as_ref()
+                .is_some_and(|b| is_direct_selected(&b.selected))
+            {
+                plan.backup = None;
+            }
+        }
+
+        let forbid_direct = app_meta
+            .is_some_and(|m| (m.strict_session || m.kill_switch) && !m.explicit_direct_bypass);
+        if forbid_direct {
+            if is_direct_selected(&plan.primary.selected) {
+                if let Some(diag) = self.diagnostics {
+                    diag.record_target(
+                        DiagnosticCode::KillSwitchBlocked,
+                        target,
+                        rule_label,
+                        app_meta
+                            .and_then(|m| m.target_name.clone())
+                            .or_else(|| Some(plan.primary.leaf.clone())),
+                        format!(
+                            "{rule_label} forbids DIRECT fallback (resolved to {})",
+                            plan.primary.leaf
+                        ),
+                    );
+                }
+                return Err(());
+            }
+            if plan
+                .backup
+                .as_ref()
+                .is_some_and(|b| is_direct_selected(&b.selected))
+            {
+                plan.backup = None;
+            }
+        }
+
+        Ok(())
+    }
+
     pub(crate) async fn evaluate(&self, target: &mut Target, cached_owner: Option<&Owner>) -> (RuleRef<'a>, Result<DialPlan, GroupError>) {
         let process_mode = self.process_mode;
         let process_available = self.may_lookup_process() && crate::process::available();
@@ -3037,6 +3146,7 @@ impl<'a> RuleDialPolicy<'a> {
                 return (RuleRef::forced(Action::Reject), self.reject_plan());
             }
         }
+        let ipv6_blocked = !groups.ipv6.enabled();
         let action = match self.mode {
             RoutingMode::Rule => None,
             RoutingMode::Direct => Some(Action::Direct),
@@ -3045,8 +3155,14 @@ impl<'a> RuleDialPolicy<'a> {
         if let Some(action) = action {
             // Pinned global mode dials the selected adapter directly. Rule-mode
             // UDP group restrictions are applied when a rule picks the group.
-            let plan = groups.resolve_dial_plan(action, target, true, false);
-            if let Ok(resolved) = &plan {
+            let mut plan = groups.resolve_dial_plan(action, target, true, false);
+            if let Ok(resolved) = &mut plan {
+                if self
+                    .enforce_plan_guard(target, resolved, "Mode", None, ipv6_blocked)
+                    .is_err()
+                {
+                    return (RuleRef::forced(Action::Reject), self.reject_plan());
+                }
                 if self.check_circuit_breaker(target, resolved, "Mode").is_some() {
                     return (RuleRef::forced(Action::Reject), self.reject_plan());
                 }
@@ -3064,12 +3180,15 @@ impl<'a> RuleDialPolicy<'a> {
         }
 
         let udp = target.network == Some(NetworkKind::Udp);
-        let ipv6_blocked = !groups.ipv6.enabled();
 
-        // Native per-app routing & CLI/Job session adjudication (R2, R3).
+        // Native per-app routing & CLI/Job session adjudication (R2, R3):
+        // scoped strictly to transparent traffic without listener-specific sub-rules,
+        // so custom local proxy inbounds, WSL 2 proxy and mixed-port system proxy
+        // continue to execute their own sub-rules / standard rules unaffected.
         let app_rules = self.rules.app_rules.as_ref();
         let has_sessions = self.has_active_sessions();
-        if app_rules.is_some() || has_sessions {
+        let mut active_app_meta: Option<crate::rules::app_rules::AppMatchMeta> = None;
+        if is_transparent_inbound_for_app_rules(target) && (app_rules.is_some() || has_sessions) {
             if process_available && !target.process_checked {
                 lookup_process(target, cached_owner, self.lineage).await;
             } else if target.process_lineage.is_none() {
@@ -3125,6 +3244,7 @@ impl<'a> RuleDialPolicy<'a> {
                             return (RuleRef::forced(Action::Reject), self.reject_plan());
                         }
                     }
+                    active_app_meta = Some(meta);
                 }
                 crate::rules::app_rules::AppRuleDecision::Decided { action, meta } => {
                     apply_app_match_meta(target, &meta, self.lineage, self.diagnostics);
@@ -3177,7 +3297,19 @@ impl<'a> RuleDialPolicy<'a> {
                     }
                     let resolved = groups.resolve_rule_plan(action, target, udp);
                     match resolved {
-                        Ok(plan) => {
+                        Ok(mut plan) => {
+                            if self
+                                .enforce_plan_guard(
+                                    target,
+                                    &mut plan,
+                                    &meta.label,
+                                    Some(&meta),
+                                    ipv6_blocked,
+                                )
+                                .is_err()
+                            {
+                                return (RuleRef::forced(Action::Reject), self.reject_plan());
+                            }
                             if self.check_circuit_breaker(target, &plan, &meta.label).is_some() {
                                 return (RuleRef::forced(Action::Reject), self.reject_plan());
                             }
@@ -3185,11 +3317,25 @@ impl<'a> RuleDialPolicy<'a> {
                         }
                         Err(error) => {
                             if meta.default_proxy_fallback && !meta.fail_closed && !meta.kill_switch {
-                                // R2: Default proxy automatically falls back to DIRECT when proxy target is unavailable.
-                                return (
-                                    RuleRef::forced(Action::Direct),
-                                    groups.resolve_dial_plan(Action::Direct, target, true, udp),
-                                );
+                                // R2: Default proxy automatically falls back to DIRECT when proxy target
+                                // is unavailable, while still enforcing 53/853 & IPv6 redlines.
+                                let mut fallback =
+                                    groups.resolve_dial_plan(Action::Direct, target, true, udp);
+                                if let Ok(plan) = &mut fallback {
+                                    if self
+                                        .enforce_plan_guard(
+                                            target,
+                                            plan,
+                                            &meta.label,
+                                            Some(&meta),
+                                            ipv6_blocked,
+                                        )
+                                        .is_err()
+                                    {
+                                        return (RuleRef::forced(Action::Reject), self.reject_plan());
+                                    }
+                                }
+                                return (RuleRef::forced(Action::Direct), fallback);
                             }
                             if let Some(diag) = self.diagnostics {
                                 let code = match &error {
@@ -3252,8 +3398,21 @@ impl<'a> RuleDialPolicy<'a> {
                         Err(error @ crate::groups::GroupError::SmartUdpDisabled(_)) => {
                             skipped_smart = Some((found, Err(error)));
                         }
-                        Ok(plan) => {
-                            if self.check_circuit_breaker(target, &plan, &found.to_string()).is_some() {
+                        Ok(mut plan) => {
+                            let label = found.to_string();
+                            if self
+                                .enforce_plan_guard(
+                                    target,
+                                    &mut plan,
+                                    &label,
+                                    active_app_meta.as_ref(),
+                                    ipv6_blocked,
+                                )
+                                .is_err()
+                            {
+                                return (RuleRef::forced(Action::Reject), self.reject_plan());
+                            }
+                            if self.check_circuit_breaker(target, &plan, &label).is_some() {
                                 return (RuleRef::forced(Action::Reject), self.reject_plan());
                             }
                             record_top_level_hit(&found, target);
@@ -3271,10 +3430,25 @@ impl<'a> RuleDialPolicy<'a> {
                         record_top_level_hit(&found, target);
                         return (found, result);
                     }
-                    return (
-                        RuleRef::forced(Action::Direct),
-                        groups.resolve_dial_plan(Action::Direct, target, true, udp),
-                    );
+                    let mut plan = groups.resolve_dial_plan(Action::Direct, target, true, udp);
+                    if let Ok(resolved) = &mut plan {
+                        if self
+                            .enforce_plan_guard(
+                                target,
+                                resolved,
+                                "Fallthrough",
+                                active_app_meta.as_ref(),
+                                ipv6_blocked,
+                            )
+                            .is_err()
+                        {
+                            return (RuleRef::forced(Action::Reject), self.reject_plan());
+                        }
+                        if self.check_circuit_breaker(target, resolved, "Fallthrough").is_some() {
+                            return (RuleRef::forced(Action::Reject), self.reject_plan());
+                        }
+                    }
+                    return (RuleRef::forced(Action::Direct), plan);
                 }
                 RuleStep::NeedProcess => lookup_process(target, cached_owner, self.lineage).await,
                 RuleStep::NeedResolve => {
@@ -3284,6 +3458,36 @@ impl<'a> RuleDialPolicy<'a> {
             }
         }
     }
+}
+
+fn is_transparent_inbound_for_app_rules(target: &Target) -> bool {
+    target.special_rules.is_none()
+        && matches!(
+            target.in_type,
+            None | Some(InType::Tun | InType::Redir | InType::Tproxy)
+        )
+}
+
+fn is_direct_selected(selected: &Selected) -> bool {
+    match selected {
+        Selected::Direct => true,
+        Selected::Proxy { proxy, .. } => matches!(proxy.protocol, Protocol::Direct),
+        _ => false,
+    }
+}
+
+fn target_is_ipv6(target: &Target) -> bool {
+    target
+        .ip
+        .map(|ip| ip.to_canonical().is_ipv6())
+        .or_else(|| {
+            target
+                .host
+                .parse::<IpAddr>()
+                .ok()
+                .map(|ip| ip.to_canonical().is_ipv6())
+        })
+        .unwrap_or(false)
 }
 
 fn resolve_target_lineage(
@@ -3377,6 +3581,24 @@ async fn lookup_process(
     }
 }
 
+fn connection_affected_by_mode_change(
+    conn: &OpenConnection,
+    new_mode: RoutingMode,
+    global_selected: Option<&str>,
+) -> bool {
+    match new_mode {
+        RoutingMode::Direct => !conn
+            .chains
+            .first()
+            .is_some_and(|leaf| leaf.eq_ignore_ascii_case("DIRECT")),
+        RoutingMode::Global => match global_selected {
+            Some(selected) => !conn.chains.iter().any(|hop| hop == selected),
+            None => true,
+        },
+        RoutingMode::Rule => true,
+    }
+}
+
 /// Precisely close live connections affected by a routing mode change (R2).
 pub(crate) fn close_connections_for_mode_change(
     connections: &ConnectionRegistry,
@@ -3392,20 +3614,12 @@ pub(crate) fn close_connections_for_mode_change(
     } else {
         None
     };
-    connections.close_matching(|conn| match new_mode {
-        RoutingMode::Direct => !conn
-            .chains
-            .first()
-            .is_some_and(|leaf| leaf.eq_ignore_ascii_case("DIRECT")),
-        RoutingMode::Global => match global_selected.as_deref() {
-            Some(selected) => !conn.chains.iter().any(|hop| hop == selected),
-            None => true,
-        },
-        RoutingMode::Rule => true,
+    connections.close_matching(|conn| {
+        connection_affected_by_mode_change(conn, new_mode, global_selected.as_deref())
     })
 }
 
-/// Precisely close live connections affected by rule, app-rule, sub-rule or
+/// Precisely close live connections affected by mode, rule, app-rule, sub-rule or
 /// custom-inbound changes on `PUT /configs` reload (R2, R3).
 pub(crate) fn close_connections_for_config_reload(
     connections: &ConnectionRegistry,
@@ -3414,6 +3628,14 @@ pub(crate) fn close_connections_for_config_reload(
 ) -> usize {
     let old_cfg = &old.config;
     let next_cfg = &next.config;
+    let old_mode = old.mode();
+    let next_mode = next.mode();
+    let mode_changed = old_mode != next_mode;
+    let global_selected = if mode_changed && next_mode == RoutingMode::Global {
+        next.groups.group_status("GLOBAL").map(|status| status.now)
+    } else {
+        None
+    };
 
     let app_rules_changed = old_cfg.app_rules != next_cfg.app_rules;
     let mut changed_app_rule_ids = std::collections::HashSet::new();
@@ -3491,11 +3713,21 @@ pub(crate) fn close_connections_for_config_reload(
     }
 
     let app_rules_active = old_cfg.app_rules.is_active() || next_cfg.app_rules.is_active();
-    if !app_rules_changed && !(app_rules_active && rules_changed) && changed_sub_rules.is_empty() && changed_inbounds.is_empty() {
+    if !mode_changed
+        && !app_rules_changed
+        && !(app_rules_active && rules_changed)
+        && changed_sub_rules.is_empty()
+        && changed_inbounds.is_empty()
+    {
         return 0;
     }
 
     connections.close_matching(|conn| {
+        if mode_changed
+            && connection_affected_by_mode_change(conn, next_mode, global_selected.as_deref())
+        {
+            return true;
+        }
         if changed_inbounds.contains(conn.inbound_name.as_str()) {
             return true;
         }
@@ -8269,6 +8501,495 @@ x-billow-app-rules:
         assert!(!v6_events.is_empty(), "expected ipv6_blocked diagnostic event");
 
         tunnel.stop();
+        kernel.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn app_rules_do_not_hijack_custom_inbound_sub_rules_wsl_or_mixed_proxy() {
+        for default_policy in ["block", "direct"] {
+            let yaml = format!(
+                r#"
+mixed-port: 0
+proxies:
+  - name: jp-node
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+  - name: us-node
+    type: socks5
+    server: 127.0.0.1
+    port: 1081
+sub-rules:
+  custom-bypass-lan:
+    - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+    - MATCH,jp-node
+rules:
+  - DOMAIN,proxy.example,us-node
+  - MATCH,DIRECT
+x-billow-app-rules:
+  enabled: true
+  default-policy: {default_policy}
+  rules:
+    - id: ide
+      action: proxy
+      target: jp-node
+      process-name: cursor.exe
+"#
+            );
+            let mut kernel = start_test_kernel(&yaml);
+            let session = kernel.control.test_session();
+
+            // 1) Custom inbound with bypass_lan + fixed target sub-rules must execute sub-rules
+            //    even when x-billow-app-rules is enabled with default-policy=block/direct.
+            let mut custom_lan = Target::new("", Some(IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 50))))
+                .with_port(80)
+                .with_network(NetworkKind::Tcp)
+                .with_inbound(17891, InType::Socks5)
+                .with_process(Some("unknown.exe"), None);
+            custom_lan.in_name = Some("custom-jp".into());
+            custom_lan.special_rules = Some("custom-bypass-lan".into());
+            let (_r, plan) = rule_dial_plan(&session, &mut custom_lan, None).await;
+            assert_eq!(plan.unwrap().primary.leaf, "DIRECT", "policy={default_policy}");
+
+            let mut custom_ext = Target::new("api.example", None)
+                .with_port(443)
+                .with_network(NetworkKind::Tcp)
+                .with_inbound(17891, InType::Socks5)
+                .with_process(Some("unknown.exe"), None);
+            custom_ext.in_name = Some("custom-jp".into());
+            custom_ext.special_rules = Some("custom-bypass-lan".into());
+            let (_r, plan) = rule_dial_plan(&session, &mut custom_ext, None).await;
+            assert_eq!(plan.unwrap().primary.leaf, "jp-node", "policy={default_policy}");
+
+            // 2) WSL 2 proxy inbound using default split rules (no host process) must run `rules:`.
+            let mut wsl_target = Target::new("proxy.example", None)
+                .with_port(443)
+                .with_network(NetworkKind::Tcp)
+                .with_inbound(17892, InType::Http);
+            wsl_target.in_name = Some("WSL 代理".into());
+            let (_r, plan) = rule_dial_plan(&session, &mut wsl_target, None).await;
+            assert_eq!(plan.unwrap().primary.leaf, "us-node", "policy={default_policy}");
+
+            // 3) Mixed-port explicit system proxy without TUN must run `rules:` instead of app default-policy.
+            let mut mixed_target = Target::new("proxy.example", None)
+                .with_port(443)
+                .with_network(NetworkKind::Tcp)
+                .with_inbound(7890, InType::Https)
+                .with_process(Some("other-app.exe"), None);
+            let (_r, plan) = rule_dial_plan(&session, &mut mixed_target, None).await;
+            assert_eq!(plan.unwrap().primary.leaf, "us-node", "policy={default_policy}");
+
+            // 4) Counterexample: Transparent TUN traffic DOES evaluate x-billow-app-rules.
+            let mut tun_matched = Target::new("proxy.example", None)
+                .with_port(443)
+                .with_network(NetworkKind::Tcp)
+                .with_inbound(0, InType::Tun)
+                .with_process(Some("cursor.exe"), None);
+            let (_r, plan) = rule_dial_plan(&session, &mut tun_matched, None).await;
+            assert_eq!(plan.unwrap().primary.leaf, "jp-node", "policy={default_policy}");
+
+            let mut tun_unmatched = Target::new("proxy.example", None)
+                .with_port(443)
+                .with_network(NetworkKind::Tcp)
+                .with_inbound(0, InType::Tun)
+                .with_process(Some("other-app.exe"), None);
+            let (decision, plan) = rule_dial_plan(&session, &mut tun_unmatched, None).await;
+            if default_policy == "block" {
+                assert!(matches!(decision.action, Action::Reject));
+            } else {
+                assert_eq!(plan.unwrap().primary.leaf, "DIRECT");
+            }
+
+            kernel.stop().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn kill_switch_and_strict_session_forbid_resolved_direct_and_block_ipv6_independently() {
+        let yaml = r#"
+mixed-port: 0
+ipv6: true
+proxies:
+  - name: jp-node
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: SelectGroup
+    type: select
+    proxies: [DIRECT, jp-node]
+rules:
+  - DOMAIN,proxied.example,jp-node
+  - MATCH,DIRECT
+x-billow-app-rules:
+  enabled: true
+  default-policy: direct
+  rules:
+    - id: ks-app
+      action: proxy
+      target: SelectGroup
+      kill-switch: true
+      bypass-tailscale: true
+      process-name: ks.exe
+"#;
+        let mut kernel = start_test_kernel(yaml);
+        let core = kernel.control();
+        let session = core.test_session();
+
+        // 1) kill_switch app rule bound to SelectGroup currently selecting DIRECT -> Reject + KillSwitchBlocked.
+        let mut ks_target = Target::new("api.openai.com", Some(IpAddr::V4(std::net::Ipv4Addr::new(1, 2, 3, 4))))
+            .with_port(443)
+            .with_network(NetworkKind::Tcp)
+            .with_inbound(0, InType::Tun)
+            .with_process(Some("ks.exe"), None);
+        let (decision, _plan) = rule_dial_plan(&session, &mut ks_target, None).await;
+        assert!(matches!(decision.action, Action::Reject));
+        let ks_events = kernel.diagnostics_buffer().snapshot(
+            None,
+            Some(DiagnosticCode::KillSwitchBlocked),
+            Some("ks.exe"),
+            None,
+        );
+        assert_eq!(ks_events.len(), 1);
+        assert_eq!(ks_events[0].rule_id.as_deref(), Some("ks-app"));
+
+        // 2) Explicit Tailscale IPv4 bypass on kill_switch rule is still allowed.
+        let mut ks_ts = Target::new("", Some(IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 1, 5))))
+            .with_port(8080)
+            .with_network(NetworkKind::Tcp)
+            .with_inbound(0, InType::Tun)
+            .with_process(Some("ks.exe"), None);
+        let (_decision, plan) = rule_dial_plan(&session, &mut ks_ts, None).await;
+        assert_eq!(plan.unwrap().primary.leaf, "DIRECT");
+
+        // 3) --strict CLI session bound to SelectGroup (selecting DIRECT) -> Reject + KillSwitchBlocked.
+        let cli_meta = crate::process::ProcessMetadata {
+            pid: 901,
+            creation_time: 1001,
+            ppid: None,
+            name: Some("curl.exe".into()),
+            image_path: Some("C:\\tools\\curl.exe".into()),
+            cmdline: None,
+            redacted_cmdline: None,
+            cwd: None,
+            msix_package_family: None,
+            uid: None,
+        };
+        core.lineage.register_session(crate::process::CliSession {
+            session_id: "strict-group".into(),
+            root_pid: 901,
+            root_creation_time: 1001,
+            job_id: Some("job-1".into()),
+            origin: crate::process::MatchOrigin::Job,
+            target: Some("SelectGroup".into()),
+            strict: true,
+            fail_closed: true,
+            allow_quic: false,
+            inherit_children: true,
+            bypass_tailscale: true,
+            bypass_lan: false,
+            rule_id: None,
+            created_at_ms: 1,
+        });
+        let mut strict_group_target = Target::new("api.ip.sb", Some(IpAddr::V4(std::net::Ipv4Addr::new(1, 2, 3, 4))))
+            .with_port(443)
+            .with_network(NetworkKind::Tcp)
+            .with_inbound(0, InType::Tun)
+            .with_process_metadata(Arc::new(cli_meta.clone()));
+        let (decision, _plan) = rule_dial_plan(&session, &mut strict_group_target, None).await;
+        assert!(matches!(decision.action, Action::Reject));
+
+        // 4) --strict CLI session with global ipv6=true independently blocks IPv6 (including Tailscale IPv6).
+        let mut strict_v6 = Target::new("", Some("fd7a:115c:a1e0::1".parse().unwrap()))
+            .with_port(8080)
+            .with_network(NetworkKind::Tcp)
+            .with_inbound(0, InType::Tun)
+            .with_process_metadata(Arc::new(cli_meta));
+        let (decision, _plan) = rule_dial_plan(&session, &mut strict_v6, None).await;
+        assert!(matches!(decision.action, Action::Reject));
+        let v6_events = kernel.diagnostics_buffer().snapshot(
+            None,
+            Some(DiagnosticCode::Ipv6Blocked),
+            None,
+            None,
+        );
+        assert!(!v6_events.is_empty());
+
+        // 5) --strict CLI session without explicit target (DelegateToRules) blocks MATCH,DIRECT
+        //    but allows DOMAIN,proxied.example,jp-node.
+        let cli_meta2 = crate::process::ProcessMetadata {
+            pid: 902,
+            creation_time: 1002,
+            ppid: None,
+            name: Some("python.exe".into()),
+            image_path: Some("C:\\Python\\python.exe".into()),
+            cmdline: None,
+            redacted_cmdline: None,
+            cwd: None,
+            msix_package_family: None,
+            uid: None,
+        };
+        core.lineage.register_session(crate::process::CliSession {
+            session_id: "strict-delegate".into(),
+            root_pid: 902,
+            root_creation_time: 1002,
+            job_id: Some("job-2".into()),
+            origin: crate::process::MatchOrigin::Cli,
+            target: None,
+            strict: true,
+            fail_closed: true,
+            allow_quic: false,
+            inherit_children: true,
+            bypass_tailscale: false,
+            bypass_lan: false,
+            rule_id: None,
+            created_at_ms: 2,
+        });
+        let mut strict_match_direct = Target::new("direct-only.example", Some(IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))))
+            .with_port(443)
+            .with_network(NetworkKind::Tcp)
+            .with_inbound(0, InType::Tun)
+            .with_process_metadata(Arc::new(cli_meta2.clone()));
+        let (decision, _plan) = rule_dial_plan(&session, &mut strict_match_direct, None).await;
+        assert!(matches!(decision.action, Action::Reject));
+
+        let mut strict_match_proxy = Target::new("proxied.example", None)
+            .with_port(443)
+            .with_network(NetworkKind::Tcp)
+            .with_inbound(0, InType::Tun)
+            .with_process_metadata(Arc::new(cli_meta2));
+        let (_decision, plan) = rule_dial_plan(&session, &mut strict_match_proxy, None).await;
+        assert_eq!(plan.unwrap().primary.leaf, "jp-node");
+
+        // 6) Verify enforce_plan_guard strips DIRECT backup while keeping primary proxy for both
+        //    kill_switch/strict and DNS 53/853.
+        let policy = session.rule_policy();
+        let proxy_plan = session
+            .runtime
+            .groups
+            .resolve_dial_plan(Action::Proxy(0), &Target::new("example.com", None), true, false)
+            .unwrap();
+        let direct_plan = session
+            .runtime
+            .groups
+            .resolve_dial_plan(Action::Direct, &Target::new("example.com", None), true, false)
+            .unwrap();
+        let mut plan_with_direct_backup = DialPlan {
+            primary: proxy_plan.primary.clone(),
+            backup: Some(direct_plan.primary.clone()),
+        };
+        let ks_meta = crate::rules::app_rules::AppMatchMeta {
+            kill_switch: true,
+            ..Default::default()
+        };
+        assert!(policy
+            .enforce_plan_guard(
+                &Target::new("example.com", None).with_port(443),
+                &mut plan_with_direct_backup,
+                "app-rule:ks",
+                Some(&ks_meta),
+                false,
+            )
+            .is_ok());
+        assert!(
+            plan_with_direct_backup.backup.is_none(),
+            "DIRECT backup must be stripped under kill_switch"
+        );
+
+        let mut dns_plan_with_direct_backup = DialPlan {
+            primary: proxy_plan.primary,
+            backup: Some(direct_plan.primary),
+        };
+        assert!(policy
+            .enforce_plan_guard(
+                &Target::new("dns.example", None).with_port(53),
+                &mut dns_plan_with_direct_backup,
+                "app-rule:dns",
+                None,
+                false,
+            )
+            .is_ok());
+        assert!(
+            dns_plan_with_direct_backup.backup.is_none(),
+            "DIRECT backup must be stripped on DNS port 53"
+        );
+
+        kernel.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rule_dial_policy_enforces_53_853_and_ipv6_redlines_on_resolved_plans() {
+        let yaml = r#"
+mixed-port: 0
+ipv6: false
+proxies:
+  - name: jp-node
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+proxy-groups:
+  - name: DirectSelect
+    type: select
+    proxies: [DIRECT, jp-node]
+rules:
+  - MATCH,DIRECT
+x-billow-app-rules:
+  enabled: true
+  default-policy: direct
+  rules:
+    - id: app-direct-group
+      action: proxy
+      target: DirectSelect
+      process-name: app.exe
+"#;
+        let mut kernel = start_test_kernel(yaml);
+        let session = kernel.control.test_session();
+
+        // 1) App rule bound to a strategy group resolving to DIRECT on ports 53 & 853 -> Reject + DnsFailClosed.
+        for port in [53u16, 853u16] {
+            let mut t = Target::new("", Some(IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8))))
+                .with_port(port)
+                .with_network(NetworkKind::Udp)
+                .with_inbound(0, InType::Tun)
+                .with_process(Some("app.exe"), None);
+            let (decision, _plan) = rule_dial_plan(&session, &mut t, None).await;
+            assert!(
+                matches!(decision.action, Action::Reject),
+                "group selecting DIRECT must be rejected on port {port}"
+            );
+        }
+
+        // 2) DefaultAppPolicy::Direct delegating port 53/853 to MATCH,DIRECT -> Reject + DnsFailClosed.
+        for port in [53u16, 853u16] {
+            let mut t = Target::new("", Some(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))))
+                .with_port(port)
+                .with_network(NetworkKind::Udp)
+                .with_inbound(0, InType::Tun)
+                .with_process(Some("unmatched.exe"), None);
+            let (decision, _plan) = rule_dial_plan(&session, &mut t, None).await;
+            assert!(
+                matches!(decision.action, Action::Reject),
+                "DefaultAppPolicy::Direct delegated to MATCH,DIRECT must be rejected on port {port}"
+            );
+        }
+
+        let dns_events = kernel.diagnostics_buffer().snapshot(
+            None,
+            Some(DiagnosticCode::DnsFailClosed),
+            None,
+            None,
+        );
+        assert_eq!(dns_events.len(), 4);
+
+        // 3) Reload to DefaultAppPolicy::Block and verify system-exempt process still cannot bypass 53/853 or IPv6.
+        let block_yaml = yaml.replace("default-policy: direct", "default-policy: block");
+        kernel.reload(&block_yaml).unwrap();
+        let session2 = kernel.control.test_session();
+
+        let mut defender_dns = Target::new("", Some(IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8))))
+            .with_port(53)
+            .with_network(NetworkKind::Udp)
+            .with_inbound(0, InType::Tun)
+            .with_process(
+                Some("MsMpEng.exe"),
+                Some("C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\MsMpEng.exe"),
+            );
+        let (decision, _plan) = rule_dial_plan(&session2, &mut defender_dns, None).await;
+        assert!(matches!(decision.action, Action::Reject));
+
+        let mut defender_v6 = Target::new("", Some("2001:db8::99".parse().unwrap()))
+            .with_port(443)
+            .with_network(NetworkKind::Tcp)
+            .with_inbound(0, InType::Tun)
+            .with_process(
+                Some("MsMpEng.exe"),
+                Some("C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\MsMpEng.exe"),
+            );
+        let (decision, _plan) = rule_dial_plan(&session2, &mut defender_v6, None).await;
+        assert!(matches!(decision.action, Action::Reject));
+
+        kernel.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn put_configs_reload_mode_change_closes_affected_connections() {
+        let yaml_rule = r#"
+mixed-port: 0
+mode: rule
+proxies:
+  - name: jp-node
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+rules:
+  - MATCH,jp-node
+"#;
+        let mut kernel = start_test_kernel(yaml_rule);
+        let core = kernel.control();
+
+        let mk_conn = |id: &str, chains: Vec<String>| {
+            core.connections.register(OpenConnection {
+                id: id.into(),
+                host: "example.com".into(),
+                sniffed_host: None,
+                sniffed_dns_mode: None,
+                destination_ip: None,
+                destination_port: 443,
+                source_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                source_port: 40000,
+                kind: "Tun",
+                network: "tcp",
+                process_name: None,
+                process_path: None,
+                process_pid: None,
+                process_lineage: None,
+                app_rule_id: None,
+                match_origin: None,
+                split_lane_id: None,
+                uid: None,
+                dscp: 0,
+                inbound_name: "DEFAULT-TUN".into(),
+                inbound_user: None,
+                special_rules: None,
+                rematch_name: None,
+                inbound_port: 0,
+                chains,
+                traffic_profile: None,
+                smart_decision: None,
+                rule: "MATCH",
+                rule_payload: String::new(),
+                start: std::time::SystemTime::now(),
+                upload: Arc::default(),
+                download: Arc::default(),
+                close: Arc::default(),
+                close_requested: Default::default(),
+            })
+        };
+
+        let c_proxied = mk_conn("c-proxied", vec!["jp-node".into()]);
+        let c_direct = mk_conn("c-direct", vec!["DIRECT".into()]);
+
+        // PUT /configs full reload changing ONLY mode: rule -> direct must close proxied
+        // connection while keeping existing DIRECT connection open.
+        let yaml_direct = yaml_rule.replace("mode: rule", "mode: direct");
+        kernel.reload(&yaml_direct).unwrap();
+        assert!(
+            c_proxied.entry.close_requested.load(Ordering::Acquire),
+            "proxied connection must close when PUT /configs switches mode to direct"
+        );
+        assert!(
+            !c_direct.entry.close_requested.load(Ordering::Acquire),
+            "direct connection must stay open when PUT /configs switches mode to direct"
+        );
+
+        // Reloading back from direct -> rule closes existing direct connection too.
+        kernel.reload(yaml_rule).unwrap();
+        assert!(
+            c_direct.entry.close_requested.load(Ordering::Acquire),
+            "existing direct connection must close when PUT /configs switches mode back to rule"
+        );
+
+        drop((c_proxied, c_direct));
         kernel.stop().unwrap();
     }
 }

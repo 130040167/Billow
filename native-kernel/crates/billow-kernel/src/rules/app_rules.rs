@@ -43,6 +43,9 @@ pub struct AppMatchMeta {
     pub fail_closed: bool,
     pub kill_switch: bool,
     pub strict_session: bool,
+    /// True when `Action::Direct` was explicitly granted by a Tailscale or LAN
+    /// whitelist bypass (never DNS 53/853, never blocked IPv6).
+    pub explicit_direct_bypass: bool,
     pub default_proxy_fallback: bool,
     pub unmatched_direct: bool,
     pub ipv6_blocked: bool,
@@ -218,6 +221,7 @@ impl CompiledAppRules {
     ) -> AppRuleDecision {
         let is_dns_port = is_dns_port(target.port);
         let is_ipv6_dst = target.ip.is_some_and(|ip| ip.to_canonical().is_ipv6());
+        let effective_ipv6_blocked = ipv6_blocked || session.strict;
 
         let base_meta = || AppMatchMeta {
             rule_id: session.rule_id.clone(),
@@ -230,6 +234,7 @@ impl CompiledAppRules {
             fail_closed: session.fail_closed || session.strict,
             kill_switch: session.strict,
             strict_session: session.strict,
+            explicit_direct_bypass: false,
             default_proxy_fallback: false,
             unmatched_direct: false,
             ipv6_blocked: false,
@@ -237,8 +242,9 @@ impl CompiledAppRules {
             label: format!("session:{}", session.session_id),
         };
 
-        // Strict session + IPv6 blocking: IPv6 block always wins over any IPv6 direct bypass.
-        if session.strict && ipv6_blocked && is_ipv6_dst {
+        // IPv6 blocking (either global `ipv6: false` or `--strict` independent IPv6 block)
+        // always takes priority over any direct bypass or target (R2, R6).
+        if effective_ipv6_blocked && is_ipv6_dst {
             let mut meta = base_meta();
             meta.ipv6_blocked = true;
             return AppRuleDecision::Decided {
@@ -250,8 +256,9 @@ impl CompiledAppRules {
         // Session Tailscale / LAN direct bypasses (strictly forbidden on DNS ports 53/853
         // and never bypassing IPv6 when IPv6 blocking is active).
         if !is_dns_port {
-            if session.bypass_tailscale && matches_tailscale_ip(target.ip, ipv6_blocked) {
+            if session.bypass_tailscale && matches_tailscale_ip(target.ip, effective_ipv6_blocked) {
                 let mut meta = base_meta();
+                meta.explicit_direct_bypass = true;
                 meta.label = format!("session:{}:tailscale", session.session_id);
                 return AppRuleDecision::Decided {
                     action: Action::Direct,
@@ -260,8 +267,14 @@ impl CompiledAppRules {
             }
             if session.bypass_lan {
                 if let Some(compiled) = app_rules {
-                    if compiled.matches_lan_whitelist(target.ip, target.port, ipv6_blocked, &[]) {
+                    if compiled.matches_lan_whitelist(
+                        target.ip,
+                        target.port,
+                        effective_ipv6_blocked,
+                        &[],
+                    ) {
                         let mut meta = base_meta();
+                        meta.explicit_direct_bypass = true;
                         meta.label = format!("session:{}:lan-whitelist", session.session_id);
                         return AppRuleDecision::Decided {
                             action: Action::Direct,
@@ -269,9 +282,11 @@ impl CompiledAppRules {
                         };
                     }
                 } else if target.ip.is_some_and(|ip| {
-                    (!ipv6_blocked || ip.to_canonical().is_ipv4()) && is_loopback_or_lan_ip(ip)
+                    (!effective_ipv6_blocked || ip.to_canonical().is_ipv4())
+                        && is_loopback_or_lan_ip(ip)
                 }) {
                     let mut meta = base_meta();
+                    meta.explicit_direct_bypass = true;
                     meta.label = format!("session:{}:lan", session.session_id);
                     return AppRuleDecision::Decided {
                         action: Action::Direct,
@@ -366,12 +381,24 @@ impl CompiledAppRules {
             fail_closed: false,
             kill_switch: false,
             strict_session: false,
+            explicit_direct_bypass: false,
             default_proxy_fallback: false,
             unmatched_direct: false,
             ipv6_blocked: false,
             dns_bypass_blocked: false,
             label: label.to_string(),
         };
+
+        // Redline (R2): IPv6 block always takes priority over every default
+        // policy (Direct / Proxy / Block) and over any system/LAN exemption.
+        if ipv6_blocked && is_ipv6_dst {
+            let mut meta = default_meta("app-default:ipv6-blocked");
+            meta.ipv6_blocked = true;
+            return AppRuleDecision::Decided {
+                action: Action::Reject,
+                meta,
+            };
+        }
 
         let exempt = self.is_system_exempt(target, is_dns, ipv6_blocked);
         match self.config.default_policy {
@@ -380,14 +407,6 @@ impl CompiledAppRules {
                     let mut meta = default_meta("app-default:direct:dns-protected");
                     meta.dns_bypass_blocked = true;
                     return AppRuleDecision::DelegateToRules(meta);
-                }
-                if ipv6_blocked && is_ipv6_dst {
-                    let mut meta = default_meta("app-default:direct:ipv6-blocked");
-                    meta.ipv6_blocked = true;
-                    return AppRuleDecision::Decided {
-                        action: Action::Reject,
-                        meta,
-                    };
                 }
                 let mut meta = default_meta("app-default:direct");
                 meta.unmatched_direct = !exempt;
@@ -399,7 +418,9 @@ impl CompiledAppRules {
             DefaultAppPolicy::Proxy => {
                 if exempt {
                     if never_direct_dns_ports && is_dns {
-                        return AppRuleDecision::DelegateToRules(default_meta("app-default:exempt:dns"));
+                        let mut meta = default_meta("app-default:exempt:dns");
+                        meta.dns_bypass_blocked = true;
+                        return AppRuleDecision::DelegateToRules(meta);
                     }
                     return AppRuleDecision::Decided {
                         action: Action::Direct,
@@ -407,6 +428,14 @@ impl CompiledAppRules {
                     };
                 }
                 if let Some(action) = self.config.default_target_action {
+                    if matches!(action, Action::Direct) && never_direct_dns_ports && is_dns {
+                        let mut meta = default_meta("app-default:proxy:dns-protected");
+                        meta.dns_bypass_blocked = true;
+                        return AppRuleDecision::Decided {
+                            action: Action::Reject,
+                            meta,
+                        };
+                    }
                     let mut meta = default_meta("app-default:proxy");
                     meta.default_proxy_fallback = true;
                     AppRuleDecision::Decided { action, meta }
@@ -419,6 +448,11 @@ impl CompiledAppRules {
             }
             DefaultAppPolicy::Block => {
                 if exempt {
+                    if never_direct_dns_ports && is_dns {
+                        let mut meta = default_meta("app-default:exempt:dns");
+                        meta.dns_bypass_blocked = true;
+                        return AppRuleDecision::DelegateToRules(meta);
+                    }
                     return AppRuleDecision::Decided {
                         action: Action::Direct,
                         meta: default_meta("app-default:system-exempt"),
@@ -455,6 +489,7 @@ impl CompiledAppRules {
             fail_closed: rule.raw.fail_closed || rule.raw.kill_switch,
             kill_switch: rule.raw.kill_switch,
             strict_session: false,
+            explicit_direct_bypass: false,
             default_proxy_fallback: false,
             unmatched_direct: false,
             ipv6_blocked: false,
@@ -504,6 +539,7 @@ impl CompiledAppRules {
                 if !is_dns {
                     if rule.raw.bypass_tailscale && self.matches_tailscale(target.ip, ipv6_blocked) {
                         let mut meta = base_meta();
+                        meta.explicit_direct_bypass = true;
                         meta.label = format!("app-rule:{}:tailscale", rule.raw.id);
                         return AppRuleDecision::Decided {
                             action: Action::Direct,
@@ -519,6 +555,7 @@ impl CompiledAppRules {
                         )
                     {
                         let mut meta = base_meta();
+                        meta.explicit_direct_bypass = true;
                         meta.label = format!("app-rule:{}:lan-whitelist", rule.raw.id);
                         return AppRuleDecision::Decided {
                             action: Action::Direct,
@@ -1560,6 +1597,200 @@ x-billow-app-rules:
                 assert!(meta.ipv6_blocked);
             }
             other => panic!("expected strict IPv6 block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_session_strict_independently_blocks_ipv6_and_non_strict_honors_global_ipv6_block() {
+        let yaml = r#"
+mixed-port: 0
+proxies:
+  - name: jp-node
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+x-billow-app-rules:
+  enabled: true
+  default-policy: direct
+  lan-bypass-whitelist:
+    - "192.168.1.0/24"
+    - "fd00:1234::/64"
+"#;
+        let (cfg, compiled) = compile_app_rules(yaml);
+        let strict_session = CliSession {
+            session_id: "cli-strict".into(),
+            root_pid: 600,
+            root_creation_time: 2000,
+            job_id: Some("job-strict".into()),
+            origin: MatchOrigin::Job,
+            target: Some("jp-node".into()),
+            strict: true,
+            fail_closed: true,
+            allow_quic: false,
+            inherit_children: true,
+            bypass_tailscale: true,
+            bypass_lan: true,
+            rule_id: None,
+            created_at_ms: 1,
+        };
+        let lineage = ProcessLineage {
+            chain: vec![],
+            origin: MatchOrigin::Job,
+            matched_rule_id: None,
+            session_id: Some("cli-strict".into()),
+            job_id: Some("job-strict".into()),
+            target: Some("jp-node".into()),
+            strict: true,
+            allow_quic: Some(false),
+        };
+
+        // Even with global ipv6_blocked=false (config.ipv6=true), --strict independently
+        // blocks regular IPv6, Tailscale IPv6, and LAN IPv6 destinations.
+        for ip in ["2001:db8::1", "fd7a:115c:a1e0::1", "fd00:1234::5"] {
+            let t_v6 = Target::new("", Some(ip.parse().unwrap())).with_port(443);
+            match CompiledAppRules::evaluate_session(
+                &strict_session,
+                &lineage,
+                &t_v6,
+                &cfg,
+                Some(&compiled),
+                false,
+                true,
+            ) {
+                AppRuleDecision::Decided { action, meta } => {
+                    assert_eq!(action, Action::Reject, "strict session must block IPv6 {ip}");
+                    assert!(meta.ipv6_blocked);
+                }
+                other => panic!("expected strict independent IPv6 block for {ip}, got {other:?}"),
+            }
+        }
+
+        // Strict session explicit IPv4 Tailscale bypass marks explicit_direct_bypass=true.
+        let ts_v4 = Target::new("", Some(IpAddr::V4(Ipv4Addr::new(100, 64, 1, 9)))).with_port(8080);
+        match CompiledAppRules::evaluate_session(
+            &strict_session,
+            &lineage,
+            &ts_v4,
+            &cfg,
+            Some(&compiled),
+            false,
+            true,
+        ) {
+            AppRuleDecision::Decided { action, meta } => {
+                assert_eq!(action, Action::Direct);
+                assert!(meta.explicit_direct_bypass);
+            }
+            other => panic!("expected IPv4 Tailscale bypass, got {other:?}"),
+        }
+
+        // Non-strict session with target=DIRECT MUST still obey global ipv6_blocked=true.
+        let direct_session = CliSession {
+            session_id: "cli-direct".into(),
+            strict: false,
+            fail_closed: false,
+            target: Some("DIRECT".into()),
+            ..strict_session.clone()
+        };
+        let t_v6 = Target::new("", Some("2001:db8::2".parse().unwrap())).with_port(443);
+        match CompiledAppRules::evaluate_session(
+            &direct_session,
+            &lineage,
+            &t_v6,
+            &cfg,
+            Some(&compiled),
+            true,
+            true,
+        ) {
+            AppRuleDecision::Decided { action, meta } => {
+                assert_eq!(action, Action::Reject);
+                assert!(meta.ipv6_blocked);
+            }
+            other => panic!("expected global ipv6_blocked to override DIRECT session, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn default_policy_enforces_ipv6_and_dns_redlines_for_block_and_proxy_exemptions() {
+        // 1. DefaultAppPolicy::Block with exempt process (Windows Defender).
+        let block_yaml = r#"
+mixed-port: 0
+x-billow-app-rules:
+  enabled: true
+  default-policy: block
+"#;
+        let (_cfg, block_compiled) = compile_app_rules(block_yaml);
+        let defender_v6 = Target::new("", Some("2001:db8::10".parse().unwrap()))
+            .with_port(443)
+            .with_process(
+                Some("MsMpEng.exe"),
+                Some("C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\MsMpEng.exe"),
+            );
+        match block_compiled.evaluate(&defender_v6, true, true, &[]) {
+            AppRuleDecision::Decided { action, meta } => {
+                assert_eq!(action, Action::Reject);
+                assert!(meta.ipv6_blocked);
+            }
+            other => panic!("expected DefaultAppPolicy::Block exempt IPv6 to reject, got {other:?}"),
+        }
+        for dns_port in [53u16, 853u16] {
+            let defender_dns = Target::new("", Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))))
+                .with_port(dns_port)
+                .with_process(
+                    Some("MsMpEng.exe"),
+                    Some("C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\MsMpEng.exe"),
+                );
+            match block_compiled.evaluate(&defender_dns, false, true, &[]) {
+                AppRuleDecision::DelegateToRules(meta) => {
+                    assert!(meta.dns_bypass_blocked);
+                }
+                other => panic!(
+                    "DefaultAppPolicy::Block exempt port {dns_port} must not return Direct, got {other:?}"
+                ),
+            }
+        }
+
+        // 2. DefaultAppPolicy::Proxy with default-target: DIRECT.
+        let proxy_direct_yaml = r#"
+mixed-port: 0
+x-billow-app-rules:
+  enabled: true
+  default-policy: proxy
+  default-target: DIRECT
+"#;
+        let (_cfg, proxy_compiled) = compile_app_rules(proxy_direct_yaml);
+        let normal_v6 = Target::new("", Some("2001:db8::20".parse().unwrap()))
+            .with_port(443)
+            .with_process(Some("curl.exe"), Some("C:\\tools\\curl.exe"));
+        match proxy_compiled.evaluate(&normal_v6, true, true, &[]) {
+            AppRuleDecision::Decided { action, meta } => {
+                assert_eq!(action, Action::Reject);
+                assert!(meta.ipv6_blocked);
+            }
+            other => panic!("expected DefaultAppPolicy::Proxy IPv6 to reject, got {other:?}"),
+        }
+        let exempt_v6 = Target::new("", Some("2001:db8::21".parse().unwrap()))
+            .with_port(443)
+            .with_process(Some("billow-kernel.exe"), Some("C:\\Program Files\\Billow\\billow-kernel.exe"));
+        match proxy_compiled.evaluate(&exempt_v6, true, true, &[]) {
+            AppRuleDecision::Decided { action, meta } => {
+                assert_eq!(action, Action::Reject);
+                assert!(meta.ipv6_blocked);
+            }
+            other => panic!("expected DefaultAppPolicy::Proxy exempt IPv6 to reject, got {other:?}"),
+        }
+        for dns_port in [53u16, 853u16] {
+            let normal_dns = Target::new("", Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))))
+                .with_port(dns_port)
+                .with_process(Some("curl.exe"), Some("C:\\tools\\curl.exe"));
+            match proxy_compiled.evaluate(&normal_dns, false, true, &[]) {
+                AppRuleDecision::Decided { action, meta } => {
+                    assert_eq!(action, Action::Reject);
+                    assert!(meta.dns_bypass_blocked);
+                }
+                other => panic!(
+                    "DefaultAppPolicy::Proxy default-target=DIRECT on port {dns_port} must reject, got {other:?}"
+                ),
+            }
         }
     }
 }
