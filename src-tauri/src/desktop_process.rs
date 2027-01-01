@@ -1674,9 +1674,17 @@ pub fn resolve_app_file(
             std::fs::read(path).map_err(|err| format!("读取 .lnk 快捷方式失败: {err}"))?;
         let raw_target = parse_lnk_bytes(&bytes)
             .ok_or_else(|| "无法从 .lnk 快捷方式解析目标可执行路径".to_string())?;
+        let is_win_abs = {
+            let b = raw_target.as_bytes();
+            (b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/'))
+                || raw_target.starts_with(r"\\")
+        };
         let target_path = {
             let p = PathBuf::from(&raw_target);
-            if p.is_absolute() {
+            if p.is_absolute() || is_win_abs {
                 p
             } else if let Some(parent) = path.parent() {
                 parent.join(p)
@@ -1685,9 +1693,10 @@ pub fn resolve_app_file(
             }
         };
         let target_str = target_path.to_string_lossy().into_owned();
-        let process_name = target_path
-            .file_name()
-            .and_then(|n| n.to_str())
+        let process_name = target_str
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|s| !s.is_empty())
             .map(str::to_string);
         let display_name = path
             .file_stem()

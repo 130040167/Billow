@@ -1170,10 +1170,32 @@ fn parse_private_lan_entry(
     }
 }
 
+fn is_windows_or_native_absolute_path(path: &Path) -> bool {
+    if path.is_absolute() {
+        return true;
+    }
+    let Some(s) = path.to_str() else {
+        return false;
+    };
+    let b = s.as_bytes();
+    (b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/'))
+        || s.starts_with(r"\\")
+}
+
 fn app_target_condition(target: &PersistentAppTarget) -> Option<WfpCondition> {
     match target {
         PersistentAppTarget::ImagePath(path) => {
-            if path.as_os_str().is_empty() || !path.is_absolute() || has_parent_traversal(path) {
+            if path.as_os_str().is_empty()
+                || !is_windows_or_native_absolute_path(path)
+                || has_parent_traversal(path)
+                || path
+                    .to_str()
+                    .map(|s| s.split(['\\', '/']).any(|seg| seg == ".."))
+                    .unwrap_or(false)
+            {
                 None
             } else {
                 Some(WfpCondition::AppPath(path.clone()))
@@ -7648,7 +7670,7 @@ mod tests {
     #[test]
     fn unlock_all_persisted_state_reset_clears_locks_blocks_scenes_and_preserves_lan_guard() {
         let dir = tempfile::tempdir().unwrap();
-        let app_dir = dir.path().to_path_buf();
+        let app_dir = dir.path().canonicalize().unwrap();
         let profiles_dir = app_dir.join("profiles");
         std::fs::create_dir_all(&profiles_dir).unwrap();
 
