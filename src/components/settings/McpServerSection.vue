@@ -7,13 +7,16 @@ import Toggle from '../Toggle.vue'
 import SettingsRow from './SettingsRow.vue'
 import { tr } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
+import { useServerMode } from '../../lib/webSession'
 import type { McpAuditEntry, McpPermissionTier, McpTokenResetView } from '../../lib/types'
 
 defineProps<{ compact?: boolean }>()
 const store = useStore()
+const serverMode = useServerMode()
 
 const status = computed(() => store.mcpStatus.value)
 const busy = computed(() => Boolean(store.busy.mcp))
+const showStdio = computed(() => !serverMode.value && !status.value.headless)
 
 const portText = ref(String(status.value.httpPort))
 const portError = ref<string | null>(null)
@@ -169,6 +172,7 @@ onMounted(() => {
     </SettingsRow>
 
     <SettingsRow
+      v-if="showStdio"
       nested
       :title="tr('CLI stdio 传输（billow mcp）')"
       :description="tr('供 Claude Code / Cursor / Codex 直接拉起，经当前用户本机受鉴权 IPC 通信，不开放网络端口')"

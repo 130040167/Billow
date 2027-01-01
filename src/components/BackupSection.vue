@@ -9,6 +9,7 @@ import SettingsSection from './settings/SettingsSection.vue'
 import { formatRelative } from '../lib/format'
 import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
+import { useServerMode } from '../lib/webSession'
 import {
   BACKUP_CATEGORIES,
   type BackupCategory,
@@ -33,6 +34,7 @@ import {
 defineProps<{ compact?: boolean }>()
 
 const store = useStore()
+const serverMode = useServerMode()
 
 const ENCRYPTED_NAMES_KEY = 'billow.backupEncryptedNames'
 const MAX_ENCRYPTED_NAME_CACHE = 100
@@ -811,19 +813,45 @@ async function onExport() {
   }
 }
 
+function downloadSanitizedJson(text: string): string {
+  const now = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const stamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`
+  const filename = `billow-sanitized-${stamp}.json`
+  if (typeof document !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    const blob = new Blob([text], { type: 'application/json;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    try {
+      const a = document.createElement('a')
+      a.href = url
+      a.download = filename
+      a.style.display = 'none'
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+    } finally {
+      URL.revokeObjectURL(url)
+    }
+  }
+  return filename
+}
+
 async function onExportSanitized() {
   if (exportingSanitized.value) return
   exportingSanitized.value = true
   localError.value = null
   copiedPath.value = false
   try {
-    const path = await store.exportSanitizedPlaintext()
-    if (path) {
-      exported.value = path
-      store.toast(tr('已导出脱敏明文备份（已剥离密码、私钥与令牌）'), 'success')
+    const result = await store.exportSanitizedPlaintext()
+    if (!result) return
+    const trimmed = result.trim()
+    const isJsonPayload = serverMode.value || (trimmed.startsWith('{') && trimmed.endsWith('}'))
+    if (isJsonPayload) {
+      exported.value = downloadSanitizedJson(result)
     } else {
-      store.toast(tr('脱敏明文导出仅在桌面端或支持文件保存的环境可用'), 'info')
+      exported.value = result
     }
+    store.toast(tr('已导出脱敏明文备份（已剥离密码、私钥与令牌）'), 'success')
   } catch (error) {
     localError.value = reason(error)
   } finally {

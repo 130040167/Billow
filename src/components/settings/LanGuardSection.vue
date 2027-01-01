@@ -65,6 +65,7 @@ const trustedSummary = computed(() => {
 
 const editorOpen = ref(false)
 const fillingCtx = ref(false)
+const initialFormSnapshot = ref('')
 const form = reactive({
   ssids: '',
   gateways: '',
@@ -73,6 +74,8 @@ const form = reactive({
   dnsSuffixes: '',
   allowPrivateAndDomain: false,
 })
+const snapshotForm = () => JSON.stringify(form)
+const formDirty = computed(() => snapshotForm() !== initialFormSnapshot.value)
 
 const splitTokens = (raw: string) =>
   Array.from(new Set(raw.split(/[\n,，;；]+/).map((item) => item.trim()).filter(Boolean)))
@@ -85,6 +88,7 @@ function openEditor() {
   form.interfaces = s.trusted_interfaces.join('\n')
   form.dnsSuffixes = s.trusted_dns_suffixes.join('\n')
   form.allowPrivateAndDomain = s.allow_private_and_domain
+  initialFormSnapshot.value = snapshotForm()
   editorOpen.value = true
 }
 
@@ -181,7 +185,7 @@ onMounted(() => {
       :title="tr('配置局域网信任网络')"
       :subtitle="tr('满足任一条件即视为受信任网络，可恢复已保存的局域网共享监听')"
       wide
-      :dirty="true"
+      :dirty="formDirty"
       :saving="busy"
       save-testid="lan-guard-trusted-save"
       @save="saveTrustedList"

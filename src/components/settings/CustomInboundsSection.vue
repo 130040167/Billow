@@ -139,6 +139,7 @@ const editorOpen = ref(false)
 const editingId = ref<string | null>(null)
 const showPassword = ref(false)
 const formError = ref<string | null>(null)
+const initialFormSnapshot = ref('')
 const form = reactive({
   id: '',
   name: '',
@@ -154,6 +155,8 @@ const form = reactive({
   target: '',
   fail_closed: true,
 })
+const snapshotForm = () => JSON.stringify(form)
+const formDirty = computed(() => snapshotForm() !== initialFormSnapshot.value)
 
 function nextAvailablePort(): number {
   const used = new Set<number>([mixedPort.value])
@@ -186,6 +189,7 @@ function openCreate() {
   form.target_type = 'default'
   form.target = ''
   form.fail_closed = true
+  initialFormSnapshot.value = snapshotForm()
   editorOpen.value = true
 }
 
@@ -206,6 +210,7 @@ function openEdit(item: CustomInbound) {
   form.target_type = item.target_type
   form.target = item.target ?? ''
   form.fail_closed = item.fail_closed
+  initialFormSnapshot.value = snapshotForm()
   editorOpen.value = true
 }
 
@@ -423,7 +428,7 @@ async function saveInbound() {
       :title="editingId ? tr('编辑自定义本地入口') : tr('新增自定义本地入口')"
       :subtitle="tr('端口与协议校验失败时将保持现有入口不断流')"
       wide
-      :dirty="true"
+      :dirty="formDirty"
       :saving="busy"
       save-testid="custom-inbound-save"
       @save="saveInbound"

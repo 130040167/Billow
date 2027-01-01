@@ -513,9 +513,9 @@ const dnsAdvancedCount = computed(() => {
   if (d.ipv6 !== dnsDefaults.ipv6) count += 1
   if (d.prefer_h3 !== dnsDefaults.prefer_h3) count += 1
   if (d.cache_algorithm !== dnsDefaults.cache_algorithm) count += 1
-  if (isWindowsTakeover.value && d.sync_nrpt) count += 1
-  if (isDesktopTakeover.value && d.intercept_dot_doq_853) count += 1
-  if (isDesktopTakeover.value && d.fail_closed) count += 1
+  if (isWindowsTakeover.value && rustKernel.value && d.sync_nrpt) count += 1
+  if (isDesktopTakeover.value && rustKernel.value && d.intercept_dot_doq_853) count += 1
+  if (isDesktopTakeover.value && rustKernel.value && d.fail_closed) count += 1
   if (isDesktopTakeover.value && d.block_ipv6) count += 1
   return count
 })
@@ -842,11 +842,11 @@ async function resetDns() {
           data-testid="dns-sync-nrpt-row"
         >
           <Toggle
-            :model-value="Boolean(dns.sync_nrpt)"
+            :model-value="rustKernel && Boolean(dns.sync_nrpt)"
             :label="tr('同步 Windows NRPT 分流 DNS')"
-            :disabled="busy"
+            :disabled="!rustKernel || busy"
             data-testid="dns-sync-nrpt"
-            @update:model-value="(on) => saveDns({ sync_nrpt: on })"
+            @update:model-value="(on) => rustKernel && saveDns({ sync_nrpt: on })"
           />
         </SettingsRow>
         <SettingsRow
@@ -859,11 +859,11 @@ async function resetDns() {
           data-testid="dns-intercept-853-row"
         >
           <Toggle
-            :model-value="Boolean(dns.intercept_dot_doq_853)"
+            :model-value="rustKernel && Boolean(dns.intercept_dot_doq_853)"
             :label="tr('拦截 853 端口加密 DNS 旁路')"
-            :disabled="busy"
+            :disabled="!rustKernel || busy"
             data-testid="dns-intercept-853"
-            @update:model-value="(on) => saveDns({ intercept_dot_doq_853: on })"
+            @update:model-value="(on) => rustKernel && saveDns({ intercept_dot_doq_853: on })"
           />
         </SettingsRow>
         <SettingsRow
@@ -876,11 +876,11 @@ async function resetDns() {
           data-testid="dns-fail-closed-row"
         >
           <Toggle
-            :model-value="Boolean(dns.fail_closed)"
+            :model-value="rustKernel && Boolean(dns.fail_closed)"
             :label="tr('严格 DNS Fail-Closed')"
-            :disabled="busy"
+            :disabled="!rustKernel || busy"
             data-testid="dns-fail-closed"
-            @update:model-value="(on) => saveDns({ fail_closed: on })"
+            @update:model-value="(on) => rustKernel && saveDns({ fail_closed: on })"
           />
         </SettingsRow>
         <SettingsRow
@@ -889,8 +889,10 @@ async function resetDns() {
             ? (isWindowsTakeover
               ? tr('TUN 数据面阻断 + DNS AAAA 抑制 + 原生 WFP 规则三层联动，优先于任何 IPv6 直连白名单')
               : tr('TUN 数据面阻断 + DNS AAAA 抑制双层联动，优先于任何 IPv6 直连白名单'))
-            : tr('仅 Billow Rust 版原生支持数据面与 AAAA 联动 IPv6 阻断')"
-          :badge="!rustKernel ? tr('Rust 专属') : undefined"
+            : (isWindowsTakeover
+              ? tr('Mihomo 版降级生效（禁用 IPv6、DNS AAAA 抑制与 Windows WFP）；完整 TUN 数据面阻断需 Billow Rust 内核')
+              : tr('Mihomo 版降级生效（禁用 IPv6 与 DNS AAAA 抑制）；完整 TUN 数据面阻断需 Billow Rust 内核'))"
+          :badge="!rustKernel ? tr('降级生效') : undefined"
           setting="dns-block-ipv6"
           data-testid="dns-block-ipv6-row"
         >

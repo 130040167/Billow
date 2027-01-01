@@ -7320,9 +7320,31 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       return JSON.parse(JSON.stringify(state.settings.wsl_proxy ?? defaultWslInboundConfig()))
     },
     async setWslProxy(config: WslInboundConfig) {
+      const normalized = normalizeWslInboundConfig(config)
+      if (normalized.enabled) {
+        if (!Number.isInteger(normalized.port) || normalized.port < 1 || normalized.port > 65535) {
+          throw new Error('WSL 2 代理通道端口必须在 1–65535 之间')
+        }
+        if (
+          (normalized.target_type === 'group' || normalized.target_type === 'node') &&
+          !(normalized.target ?? '').trim()
+        ) {
+          throw new Error('WSL 2 代理通道绑定策略组或节点时必须指定目标名称')
+        }
+        const mainPort = state.mixed_port ?? state.settings.mixed_port ?? state.config_values.mixed_port ?? 7890
+        if (normalized.port === mainPort) {
+          throw new Error(`WSL 2 代理通道端口 ${normalized.port} 与「混合端口」冲突，请更换端口`)
+        }
+        const conflict = (state.settings.custom_inbounds ?? []).find(
+          (item) => item.enabled && item.port === normalized.port,
+        )
+        if (conflict) {
+          throw new Error(`WSL 2 代理通道端口 ${normalized.port} 与「入口 ${conflict.name}」冲突，请更换端口`)
+        }
+      }
       state.settings = {
         ...state.settings,
-        wsl_proxy: normalizeWslInboundConfig(config),
+        wsl_proxy: normalized,
       }
       syncDemoInboundSummaries()
       markSyncDirty()

@@ -81,6 +81,7 @@ async function copyCliCommand(cmd: string) {
 const editorOpen = ref(false)
 const editingName = ref<string | null>(null)
 const formError = ref<string | null>(null)
+const initialFormSnapshot = ref('')
 const form = reactive({
   name: '',
   enabled: true,
@@ -95,6 +96,8 @@ const form = reactive({
   targetBinary: '',
   notes: '',
 })
+const snapshotForm = () => JSON.stringify(form)
+const formDirty = computed(() => snapshotForm() !== initialFormSnapshot.value)
 
 function openCreate(prefillName = '') {
   editingName.value = null
@@ -111,6 +114,7 @@ function openCreate(prefillName = '') {
   form.prependArgsText = ''
   form.targetBinary = ''
   form.notes = ''
+  initialFormSnapshot.value = snapshotForm()
   editorOpen.value = true
 }
 
@@ -129,6 +133,7 @@ function openEdit(item: CliShimEntry) {
   form.prependArgsText = item.prependArgs.join(' ')
   form.targetBinary = item.targetBinary ?? ''
   form.notes = item.notes ?? ''
+  initialFormSnapshot.value = snapshotForm()
   editorOpen.value = true
 }
 
@@ -316,7 +321,7 @@ onMounted(() => {
       :title="editingName ? tr('编辑 CLI 托管命令') : tr('添加 CLI 托管命令')"
       :subtitle="tr('在用户 PATH 目录生成透明入口，可通过 billow shim sync 同步二进制')"
       wide
-      :dirty="true"
+      :dirty="formDirty"
       :saving="busy"
       save-testid="cli-shim-save"
       @save="saveShim"

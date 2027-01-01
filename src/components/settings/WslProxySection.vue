@@ -27,7 +27,9 @@ const refreshing = ref(false)
 const firewallSyncing = ref(false)
 const portText = ref(String(wslConfig.value.port))
 const portError = ref<string | null>(null)
+const targetTypeDraft = ref<string>(wslConfig.value.target_type)
 const targetDraft = ref(wslConfig.value.target ?? '')
+const targetError = ref<string | null>(null)
 
 watch(
   () => wslConfig.value.port,
@@ -36,10 +38,18 @@ watch(
   },
 )
 watch(
-  () => wslConfig.value.target,
-  (next) => {
-    targetDraft.value = next ?? ''
+  () => [wslConfig.value.target_type, wslConfig.value.target] as const,
+  ([nextType, nextTarget]) => {
+    targetTypeDraft.value = nextType
+    targetDraft.value = nextTarget ?? ''
+    targetError.value = null
   },
+)
+
+const targetDirty = computed(
+  () =>
+    targetTypeDraft.value !== wslConfig.value.target_type ||
+    targetDraft.value.trim() !== (wslConfig.value.target ?? ''),
 )
 
 const TARGET_TYPES = computed(() => [
@@ -99,10 +109,34 @@ function commitPort() {
   if (port !== wslConfig.value.port) void saveWsl({ port })
 }
 
-function commitTarget() {
+function onTargetTypeChange(next: string) {
+  targetError.value = null
+  targetTypeDraft.value = next
+  if (next === 'default' || next === 'direct') {
+    targetDraft.value = ''
+    if (next !== wslConfig.value.target_type || wslConfig.value.target) {
+      void saveWsl({ target_type: next, target: null })
+    }
+    return
+  }
+  targetDraft.value = next === wslConfig.value.target_type ? (wslConfig.value.target ?? '') : ''
+}
+
+function commitTarget(requireValue = false) {
+  if (targetTypeDraft.value !== 'group' && targetTypeDraft.value !== 'node') return
   const trimmed = targetDraft.value.trim()
-  if ((trimmed || null) !== (wslConfig.value.target ?? null)) {
-    void saveWsl({ target: trimmed || null })
+  if (!trimmed) {
+    if (requireValue) {
+      targetError.value = tr('请选择或填写固定出站目标')
+    }
+    return
+  }
+  targetError.value = null
+  if (
+    targetTypeDraft.value !== wslConfig.value.target_type ||
+    trimmed !== (wslConfig.value.target ?? '')
+  ) {
+    void saveWsl({ target_type: targetTypeDraft.value, target: trimmed })
   }
 }
 
@@ -214,26 +248,42 @@ onMounted(() => {
       </SettingsRow>
 
       <SettingsRow :title="tr('WSL 出站目标')" :stacked="compact">
+        <template #below>
+          <span v-if="targetError" class="field-error small" role="alert" data-testid="wsl-target-error">
+            <Icon name="alert" :size="13" /><span>{{ targetError }}</span>
+          </span>
+        </template>
         <div class="wsl-target-controls">
           <SelectField
-            :model-value="wslConfig.target_type"
+            :model-value="targetTypeDraft"
             :options="TARGET_TYPES"
             :sheet="compact"
             size="sm"
             :label="tr('WSL 出站目标')"
             data-testid="wsl-target-type"
-            @update:model-value="(v) => saveWsl({ target_type: String(v), target: null })"
+            @update:model-value="(v) => onTargetTypeChange(String(v))"
           />
-          <input
-            v-if="wslConfig.target_type === 'group' || wslConfig.target_type === 'node'"
-            v-model="targetDraft"
-            class="input sm srow-input"
-            :list="wslConfig.target_type === 'group' ? 'wsl-group-list' : 'wsl-node-list'"
-            :placeholder="tr('输入或选择目标')"
-            data-testid="wsl-target-input"
-            @blur="commitTarget"
-            @keydown.enter.prevent="commitTarget"
-          />
+          <template v-if="targetTypeDraft === 'group' || targetTypeDraft === 'node'">
+            <input
+              v-model="targetDraft"
+              class="input sm srow-input"
+              :list="targetTypeDraft === 'group' ? 'wsl-group-list' : 'wsl-node-list'"
+              :placeholder="tr('输入或选择目标')"
+              data-testid="wsl-target-input"
+              @input="targetError = null"
+              @blur="commitTarget(false)"
+              @keydown.enter.prevent="commitTarget(true)"
+            />
+            <button
+              v-if="targetDirty || targetError"
+              type="button"
+              class="btn sm"
+              :disabled="busy"
+              data-testid="wsl-target-save"
+              @mousedown.prevent
+              @click="commitTarget(true)"
+            >{{ tr('保存') }}</button>
+          </template>
           <datalist id="wsl-group-list">
             <option v-for="g in groupNames" :key="g" :value="g" />
           </datalist>

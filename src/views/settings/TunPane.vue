@@ -287,7 +287,7 @@ const tunAdvancedCount = computed(() => {
   if (t.strict_route !== tunDefaults.strict_route) count += 1
   if (!store.isAndroid.value && t.route_exclude_address != null) count += 1
   if (!store.isAndroid.value && t.route_address != null) count += 1
-  if (!store.isAndroid.value && t.auto_exclude_vpn) count += 1
+  if (!store.isAndroid.value && rustKernel.value && t.auto_exclude_vpn) count += 1
   if (!store.isAndroid.value && (t.vpn_exclude_cidrs?.length ?? 0) > 0) count += 1
   if (t.auto_detect_interface !== tunDefaults.auto_detect_interface) count += 1
   if (JSON.stringify(t.dns_hijack) !== JSON.stringify(tunDefaults.dns_hijack)) count += 1
@@ -859,11 +859,11 @@ watch(
           data-testid="tun-auto-exclude-vpn-row"
         >
           <Toggle
-            :model-value="Boolean(tun.auto_exclude_vpn)"
+            :model-value="rustKernel && Boolean(tun.auto_exclude_vpn)"
             :label="tr('自动排除活跃 VPN 虚拟网卡')"
-            :disabled="busy"
+            :disabled="!rustKernel || busy"
             data-testid="tun-auto-exclude-vpn"
-            @update:model-value="(on) => saveTun({ auto_exclude_vpn: on })"
+            @update:model-value="(on) => rustKernel && saveTun({ auto_exclude_vpn: on })"
           />
         </SettingsRow>
         <SettingsRow

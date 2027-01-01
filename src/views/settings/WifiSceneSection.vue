@@ -396,6 +396,31 @@ const draftNodeSelections = ref<SceneNodeSelection[]>([])
 const draftNewGroup = ref('')
 const draftNewNode = ref('')
 const ruleError = ref<string | null>(null)
+const initialRuleSnapshot = ref('')
+
+const ruleDraftSnapshot = computed(() =>
+  JSON.stringify({
+    name: draftName.value,
+    condition: draftCondition.value,
+    ssids: draftSsids.value,
+    ssidInput: draftSsidInput.value,
+    values: draftValues.value,
+    valueInput: draftValueInput.value,
+    ifaceMode: draftIfaceMode.value,
+    matchAll: draftMatchAll.value,
+    subConditions: draftSubConditions.value,
+    subKind: draftSubKind.value,
+    subValue: draftSubValue.value,
+    subIfaceMode: draftSubIfaceMode.value,
+    disconnect: draftDisconnect.value,
+    profileId: draftProfileId.value,
+    mode: draftMode.value,
+    nodeSelections: draftNodeSelections.value,
+    newGroup: draftNewGroup.value,
+    newNode: draftNewNode.value,
+  }),
+)
+const ruleDirty = computed(() => ruleDraftSnapshot.value !== initialRuleSnapshot.value)
 
 const conditionOptions = computed(() =>
   supportedConditions.value.map((cond) => ({ id: cond, label: conditionLabel(cond) })),
@@ -518,6 +543,7 @@ function openNewRule() {
   draftNewGroup.value = ''
   draftNewNode.value = ''
   ruleError.value = null
+  initialRuleSnapshot.value = ruleDraftSnapshot.value
   ruleDialogOpen.value = true
   void refreshNetworkContext()
 }
@@ -547,6 +573,7 @@ function openEditRule(rule: SceneRule) {
   draftNewGroup.value = ''
   draftNewNode.value = ''
   ruleError.value = null
+  initialRuleSnapshot.value = ruleDraftSnapshot.value
   ruleDialogOpen.value = true
   void refreshNetworkContext()
 }
@@ -960,7 +987,7 @@ onMounted(() => {
       :title="editingRuleId ? tr('编辑场景规则') : tr('新建场景规则')"
       :subtitle="tr('按列表顺序匹配，离开匹配网络后恢复进入前状态')"
       wide
-      :dirty="true"
+      :dirty="ruleDirty"
       :saving="wifiBusy"
       save-testid="wifi-scene-rule-save"
       @save="saveRuleDialog"
@@ -1123,6 +1150,14 @@ onMounted(() => {
               :label="tr('子条件类型')"
               data-testid="scene-rule-sub-kind"
               @update:model-value="(v) => { draftSubKind = String(v) as SceneConditionKind }"
+            />
+            <Segmented
+              v-if="draftSubKind === 'interface_name'"
+              v-model="draftSubIfaceMode"
+              :options="IFACE_MATCH_MODES"
+              size="sm"
+              :label="tr('网卡匹配方式')"
+              data-testid="scene-rule-sub-iface-mode"
             />
             <input
               v-if="draftSubKind === 'wifi_ssid' || conditionNeedsValues(draftSubKind)"

@@ -1,8 +1,9 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent, h, provide } from 'vue'
+import { computed, defineComponent, h, provide, ref } from 'vue'
 import { createDemoBackend } from '../lib/demo'
 import { createStore, STORE } from '../lib/store'
+import { WEB_SESSION, type WebSessionContext } from '../lib/webSession'
 import BackupSection from './BackupSection.vue'
 
 const cleanups: (() => void)[] = []
@@ -15,12 +16,19 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-async function setup(options?: Parameters<typeof createDemoBackend>[0]) {
+async function setup(options?: Parameters<typeof createDemoBackend>[0], serverMode = false) {
   const backend = createDemoBackend(options)
   const store = createStore(backend)
+  const webSession: WebSessionContext = {
+    isServerMode: computed(() => serverMode),
+    canLogout: computed(() => serverMode),
+    loggingOut: ref(false),
+    logout: async () => {},
+  }
   const Harness = defineComponent({
     setup() {
       provide(STORE, store)
+      if (serverMode) provide(WEB_SESSION, webSession)
       return () => h(BackupSection)
     },
   })
@@ -343,5 +351,41 @@ describe('BackupSection', () => {
       expect(journal.textContent).toContain('已自动回滚至保护快照')
       expect(journal.textContent).toContain('snap-protect-1')
     })
+  })
+
+  it('stays silent when desktop sanitized export dialog is cancelled and downloads JSON file in billow-server mode (R1, R12)', async () => {
+    // Desktop cancel returns empty string: no exported banner and no misleading unsupported toast.
+    const desktop = await setup()
+    const toastSpy = vi.spyOn(desktop.store, 'toast')
+    vi.spyOn(desktop.backend, 'exportSanitizedPlaintext').mockResolvedValueOnce('')
+    await click('backup-export-sanitized')
+    expect(document.querySelector('[data-testid="backup-exported"]')).toBeNull()
+    expect(toastSpy).not.toHaveBeenCalled()
+
+    // Reset DOM for billow-server mode test.
+    cleanups.splice(0).forEach((stop) => stop())
+    document.body.innerHTML = ''
+
+    const server = await setup(undefined, true)
+    const rawJson = JSON.stringify({ format: 'billow-backup', sanitized: true, profiles: [] })
+    vi.spyOn(server.backend, 'exportSanitizedPlaintext').mockResolvedValueOnce(rawJson)
+    const createUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-sanitized')
+    const revokeUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    const clickAnchorSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    try {
+      await click('backup-export-sanitized')
+      await vi.waitFor(() => {
+        expect(createUrlSpy).toHaveBeenCalledTimes(1)
+        expect(clickAnchorSpy).toHaveBeenCalledTimes(1)
+        expect(revokeUrlSpy).toHaveBeenCalledWith('blob:mock-sanitized')
+      })
+      const bannerText = find('[data-testid="backup-exported"]').textContent ?? ''
+      expect(bannerText).toMatch(/billow-sanitized-\d{8}-\d{6}\.json/)
+      expect(bannerText).not.toContain('"format"')
+    } finally {
+      createUrlSpy.mockRestore()
+      revokeUrlSpy.mockRestore()
+      clickAnchorSpy.mockRestore()
+    }
   })
 })

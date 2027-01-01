@@ -42,6 +42,18 @@ const NON_KERNEL_RELOAD_KEYS = new Set<keyof KernelSettings>([
   'system_proxy',
 ])
 
+/**
+ * R2 DNS leak-protection toggles that `profile.rs` applies even when full
+ * `dns_override` is off (blocking IPv6, Windows NRPT sync, 853 interception,
+ * and strict DNS Fail-Closed).
+ */
+const INDEPENDENT_DNS_LEAK_KEYS = [
+  'block_ipv6',
+  'sync_nrpt',
+  'intercept_dot_doq_853',
+  'fail_closed',
+] as const
+
 export type SettingsEffectContext = Pick<
   Snapshot,
   'connected' | 'kernel_running' | 'system_proxy' | 'tun' | 'settings'
@@ -65,11 +77,22 @@ export function classifySettingsEffect(
     return 'immediate'
   }
 
-  // Editing DNS subfields while DNS override remains off only prepares future overrides.
+  // Editing DNS subfields while DNS override remains off only prepares future overrides,
+  // except R2 leak-protection toggles which apply independently of dns_override.
   const onlyDnsSubfields = keys.every((key) => key === 'dns')
   const dnsOverrideActive = patch.dns_override ?? state.settings.dns_override
   if (onlyDnsSubfields && !dnsOverrideActive) {
-    return 'next-connect'
+    const prevDns = state.settings.dns
+    const nextDns = patch.dns
+    const changedIndependentLeak = Boolean(
+      nextDns &&
+        INDEPENDENT_DNS_LEAK_KEYS.some(
+          (field) => Boolean(nextDns[field]) !== Boolean(prevDns?.[field]),
+        ),
+    )
+    if (!changedIndependentLeak) {
+      return 'next-connect'
+    }
   }
 
   // Editing Tailscale routing fields while managed routing stays off only saves preferences for later.

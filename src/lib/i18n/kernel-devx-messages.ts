@@ -423,6 +423,11 @@ export default {
     'Windows NRPT sync and DNS resolver cache flushing are native to Billow Rust only',
   '仅 Billow Rust 版原生支持数据面与 AAAA 联动 IPv6 阻断':
     'Data-plane and AAAA-coupled IPv6 blocking is native to Billow Rust only',
+  'Mihomo 版降级生效（禁用 IPv6、DNS AAAA 抑制与 Windows WFP）；完整 TUN 数据面阻断需 Billow Rust 内核':
+    'Degraded on Mihomo (IPv6 disabled, DNS AAAA suppression & Windows WFP); full TUN data-plane block requires Billow Rust',
+  'Mihomo 版降级生效（禁用 IPv6 与 DNS AAAA 抑制）；完整 TUN 数据面阻断需 Billow Rust 内核':
+    'Degraded on Mihomo (IPv6 disabled & DNS AAAA suppression); full TUN data-plane block requires Billow Rust',
+  '降级生效': 'Degraded',
   '仅 Billow Rust 版原生支持严格 DNS Fail-Closed':
     'Strict DNS Fail-Closed is native to Billow Rust only',
   '仅 Billow Rust 版原生支持自动识别 VPN 虚拟网卡；Mihomo 版请使用下方排除网段':

@@ -7,6 +7,7 @@ import SettingsRow from '../../components/settings/SettingsRow.vue'
 import { tr } from '../../lib/i18n'
 import { killSwitchReasonLabel } from '../../lib/i18n/diagnostics'
 import { useStore } from '../../lib/store'
+import { useServerMode } from '../../lib/webSession'
 import type { PersistentKillSwitchStatus, UnlockAllReport } from '../../lib/types'
 
 /**
@@ -17,6 +18,7 @@ import type { PersistentKillSwitchStatus, UnlockAllReport } from '../../lib/type
 /** `title` names the switch for the platform (VPN platforms say what it does instead of "Kill Switch"). */
 const props = defineProps<{ setting: string; title?: string }>()
 const store = useStore()
+const serverMode = useServerMode()
 
 const status = computed(() => store.killSwitch.value)
 const enabled = computed(() => status.value?.enabled ?? Boolean(store.snapshot.value.settings.kill_switch))
@@ -27,6 +29,8 @@ const confirming = ref(false)
 const confirmingPersistent = ref(false)
 const confirmingUnlockAll = ref(false)
 const persistentStatus = ref<PersistentKillSwitchStatus | null>(null)
+const persistentBusy = ref(false)
+const persistentError = ref<string | null>(null)
 const unlockReport = ref<UnlockAllReport | null>(null)
 const settingsBusy = computed(() => Boolean(store.busy.settings))
 const unlockBusy = computed(() => Boolean(store.busy.unlockAll))
@@ -36,7 +40,7 @@ const unlockBusy = computed(() => Boolean(store.busy.unlockAll))
  * the switch waits for TUN; one already on can still be turned off.
  */
 const desktopTakeover = computed(() => !store.isAndroid.value && !store.isIos.value && !store.snapshot.value.packet_tunnel)
-const isWindowsDesktop = computed(() => desktopTakeover.value && store.isWindows.value)
+const isWindowsDesktop = computed(() => desktopTakeover.value && store.isWindows.value && !serverMode.value)
 const persistentEnabled = computed(() => Boolean(store.snapshot.value.settings.persistent_kill_switch))
 const offlineLanWhitelist = computed(() => Boolean(store.snapshot.value.settings.kill_switch_offline_lan_whitelist))
 const tunRequired = computed(() => desktopTakeover.value && !store.snapshot.value.tun)
@@ -87,18 +91,54 @@ function onTogglePersistent(on: boolean) {
 
 async function setPersistent(on: boolean) {
   confirmingPersistent.value = false
-  const saved = await store.saveSettings({ persistent_kill_switch: on })
-  if (saved) {
-    await store.syncPersistentKillSwitch()
-    await refreshPersistentStatus()
+  if (persistentBusy.value) return
+  const previous = persistentEnabled.value
+  persistentBusy.value = true
+  persistentError.value = null
+  try {
+    const saved = await store.saveSettings({ persistent_kill_switch: on })
+    if (!saved) return
+    try {
+      const synced = await store.syncPersistentKillSwitch()
+      if (synced) persistentStatus.value = synced
+      else await refreshPersistentStatus()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      persistentError.value = message
+      store.toast(message, 'error')
+      if (on !== previous) {
+        await store.saveSettings({ persistent_kill_switch: previous }, { quiet: true })
+      }
+      await refreshPersistentStatus()
+    }
+  } finally {
+    persistentBusy.value = false
   }
 }
 
 async function onToggleOfflineLan(on: boolean) {
-  const saved = await store.saveSettings({ kill_switch_offline_lan_whitelist: on })
-  if (saved) {
-    await store.syncPersistentKillSwitch()
-    await refreshPersistentStatus()
+  if (persistentBusy.value) return
+  const previous = offlineLanWhitelist.value
+  persistentBusy.value = true
+  persistentError.value = null
+  try {
+    const saved = await store.saveSettings({ kill_switch_offline_lan_whitelist: on })
+    if (!saved) return
+    try {
+      const synced = await store.syncPersistentKillSwitch()
+      if (synced) persistentStatus.value = synced
+      else await refreshPersistentStatus()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      persistentError.value = message
+      store.toast(message, 'error')
+      if (on !== previous) {
+        await store.saveSettings({ kill_switch_offline_lan_whitelist: previous }, { quiet: true })
+      }
+      await refreshPersistentStatus()
+    }
+  } finally {
+    persistentBusy.value = false
   }
 }
 
@@ -106,6 +146,7 @@ async function executeEmergencyUnlock() {
   confirmingUnlockAll.value = false
   const report = await store.emergencyUnlockAll()
   if (report) {
+    persistentError.value = null
     unlockReport.value = report
     await store.loadKillSwitch()
     await refreshPersistentStatus()
@@ -117,6 +158,7 @@ const persistentBadge = computed(() => {
   if (persistentStatus.value?.active) {
     return tr('{0} 条 WFP 规则', { 0: persistentStatus.value.persistent_filter_count })
   }
+  if (persistentError.value) return undefined
   return tr('已启用')
 })
 
@@ -177,6 +219,15 @@ watch(isWindowsDesktop, (win) => {
     >
       <template #below>
         <p
+          v-if="persistentError"
+          class="field-error small ks-note"
+          role="alert"
+          data-testid="persistent-kill-switch-error"
+        >
+          <Icon name="alert" :size="13" />
+          <span>{{ persistentError }}</span>
+        </p>
+        <p
           v-if="persistentStatus?.skipped_rules.length"
           class="small ks-note warn"
           data-testid="persistent-kill-switch-skipped"
@@ -187,7 +238,7 @@ watch(isWindowsDesktop, (win) => {
       </template>
       <Toggle
         :model-value="persistentEnabled"
-        :busy="settingsBusy"
+        :busy="settingsBusy || persistentBusy"
         :label="tr('Windows 持久化 WFP 网络锁')"
         data-testid="persistent-kill-switch-toggle"
         @update:model-value="onTogglePersistent"
@@ -204,7 +255,7 @@ watch(isWindowsDesktop, (win) => {
     >
       <Toggle
         :model-value="offlineLanWhitelist"
-        :busy="settingsBusy"
+        :busy="settingsBusy || persistentBusy"
         :label="tr('防泄漏离线时放行内网白名单直连')"
         data-testid="kill-switch-offline-lan-toggle"
         @update:model-value="onToggleOfflineLan"

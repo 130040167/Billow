@@ -1,8 +1,12 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { computed, ref } from 'vue'
 import { createDemoBackend } from '../lib/demo'
 import { SETTINGS_INDEX } from '../lib/settings/catalog'
+import { classifySettingsEffect } from '../lib/settings/save'
 import { createStore, STORE } from '../lib/store'
+import { emptyKernelSettings } from '../lib/types'
+import { WEB_SESSION, type WebSessionContext } from '../lib/webSession'
 import SettingsView from './SettingsView.vue'
 
 afterEach(() => {
@@ -464,24 +468,67 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
       expect(macWrapper.find('[data-testid="custom-inbounds-section"]').exists()).toBe(true)
       expect(macWrapper.find('[data-testid="lan-guard-section"]').exists()).toBe(true)
 
-      // TunPane: Windows persistent WFP & emergency unlock hidden on macOS; VPN auto-exclude marked Rust-only on Mihomo.
+      // TunPane: Windows persistent WFP & emergency unlock hidden on macOS; VPN auto-exclude marked Rust-only & disabled on Mihomo.
       macStore.settingsTab.value = 'tun'
       await flushPromises()
       expect(macWrapper.find('[data-testid="persistent-kill-switch-row"]').exists()).toBe(false)
       expect(macWrapper.find('[data-testid="emergency-unlock-all-row"]').exists()).toBe(false)
       expect(macWrapper.find('[data-testid="open-app-rules-page"]').exists()).toBe(true)
       expect(macWrapper.get('[data-testid="tun-auto-exclude-vpn-row"]').text()).toContain('Rust 专属')
+      const mihomoAutoExclude = macWrapper.get('[data-testid="tun-auto-exclude-vpn"]')
+      expect(mihomoAutoExclude.attributes('disabled')).toBeDefined()
+      await mihomoAutoExclude.trigger('click')
+      await flushPromises()
+      expect(macStore.snapshot.value.settings.tun.auto_exclude_vpn).toBeFalsy()
 
-      // DnsPane: Windows NRPT hidden on macOS; 853/Fail-Closed/IPv6 marked Rust-only on Mihomo.
+      // DnsPane: Windows NRPT hidden on macOS; 853/Fail-Closed disabled on Mihomo (no false-on); IPv6 block is degraded & still usable.
       macStore.settingsTab.value = 'dns'
       await flushPromises()
       expect(macWrapper.find('[data-testid="dns-sync-nrpt-row"]').exists()).toBe(false)
       expect(macWrapper.get('[data-testid="dns-intercept-853-row"]').text()).toContain('Rust 专属')
       expect(macWrapper.get('[data-testid="dns-fail-closed-row"]').text()).toContain('Rust 专属')
-      expect(macWrapper.get('[data-testid="dns-block-ipv6-row"]').text()).toContain('Rust 专属')
+      expect(macWrapper.get('[data-testid="dns-intercept-853"]').attributes('disabled')).toBeDefined()
+      expect(macWrapper.get('[data-testid="dns-fail-closed"]').attributes('disabled')).toBeDefined()
+      await macWrapper.get('[data-testid="dns-intercept-853"]').trigger('click')
+      await macWrapper.get('[data-testid="dns-fail-closed"]').trigger('click')
+      await flushPromises()
+      expect(macStore.snapshot.value.settings.dns.intercept_dot_doq_853).toBeFalsy()
+      expect(macStore.snapshot.value.settings.dns.fail_closed).toBeFalsy()
+
+      const mihomoIpv6Row = macWrapper.get('[data-testid="dns-block-ipv6-row"]')
+      expect(mihomoIpv6Row.text()).not.toContain('Rust 专属')
+      expect(mihomoIpv6Row.text()).toContain('降级生效')
+      expect(macWrapper.get('[data-testid="dns-block-ipv6"]').attributes('disabled')).toBeUndefined()
+      await macWrapper.get('[data-testid="dns-block-ipv6"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(macStore.snapshot.value.settings.dns.block_ipv6).toBe(true)
+      })
     } finally {
       macWrapper.unmount()
       macStore.stop()
+    }
+
+    // Windows + Mihomo: NRPT is disabled (no false-on), while IPv6 block stays usable with Windows WFP degraded copy.
+    const winMihomoStore = createStore(createDemoBackend({ os: 'windows', smart: false }))
+    const winMihomoWrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: winMihomoStore } },
+    })
+    try {
+      winMihomoStore.start()
+      await flushPromises()
+      winMihomoStore.settingsTab.value = 'dns'
+      await flushPromises()
+      expect(winMihomoWrapper.get('[data-testid="dns-sync-nrpt-row"]').text()).toContain('Rust 专属')
+      expect(winMihomoWrapper.get('[data-testid="dns-sync-nrpt"]').attributes('disabled')).toBeDefined()
+      await winMihomoWrapper.get('[data-testid="dns-sync-nrpt"]').trigger('click')
+      await flushPromises()
+      expect(winMihomoStore.snapshot.value.settings.dns.sync_nrpt).toBeFalsy()
+      expect(winMihomoWrapper.get('[data-testid="dns-block-ipv6-row"]').text()).toContain('Windows WFP')
+    } finally {
+      winMihomoWrapper.unmount()
+      winMihomoStore.stop()
     }
 
     // Windows + Rust: all Windows-only items visible and no Rust-only degradation badge.
@@ -679,6 +726,304 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
       await wrapper.get('[data-testid="mcp-audit-open"]').trigger('click')
       await flushPromises()
       expect(document.body.querySelector('[data-testid="mcp-audit-modal"]')).not.toBeNull()
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('binds WSL 2 proxy to group/node using local draft before saving and mirrors backend target validation (R5)', async () => {
+    const backend = createDemoBackend({ os: 'windows', smart: true })
+    await expect(
+      backend.setWslProxy!({
+        enabled: true,
+        port: 7898,
+        target_type: 'group',
+        target: null,
+        bypass_lan: true,
+        udp: true,
+        fail_closed: true,
+      }),
+    ).rejects.toThrow('必须指定目标名称')
+
+    const setWslSpy = vi.spyOn(backend, 'setWslProxy')
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      store.settingsTab.value = 'network'
+      await flushPromises()
+
+      await wrapper.get('[data-testid="wsl-proxy-toggle"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="wsl-target-type"]').exists()).toBe(true)
+      })
+      setWslSpy.mockClear()
+
+      // Selecting 'group' renders the target input & save button without sending an invalid null target.
+      await wrapper.get('[data-testid="wsl-target-type"]').trigger('click')
+      await flushPromises()
+      const groupOption = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((el) =>
+        el.textContent?.includes('指定策略组'),
+      )
+      expect(groupOption).toBeTruthy()
+      groupOption!.click()
+      await flushPromises()
+
+      expect(setWslSpy).not.toHaveBeenCalled()
+      expect(wrapper.find('[data-testid="wsl-target-input"]').exists()).toBe(true)
+
+      // Submitting empty target shows inline validation error and never calls backend.
+      await wrapper.get('[data-testid="wsl-target-save"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="wsl-target-error"]').exists()).toBe(true)
+      expect(setWslSpy).not.toHaveBeenCalled()
+
+      // Filling a group target and saving commits both target_type and target atomically.
+      await wrapper.get('[data-testid="wsl-target-input"]').setValue('节点选择')
+      await wrapper.get('[data-testid="wsl-target-save"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(store.snapshot.value.settings.wsl_proxy?.target_type).toBe('group')
+        expect(store.snapshot.value.settings.wsl_proxy?.target).toBe('节点选择')
+      })
+
+      // Switching back to 'direct' commits immediately with target=null and hides the input.
+      await wrapper.get('[data-testid="wsl-target-type"]').trigger('click')
+      await flushPromises()
+      const directOption = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((el) =>
+        el.textContent?.trim() === '直连',
+      )
+      expect(directOption).toBeTruthy()
+      directOption!.click()
+      await vi.waitFor(() => {
+        expect(store.snapshot.value.settings.wsl_proxy?.target_type).toBe('direct')
+        expect(store.snapshot.value.settings.wsl_proxy?.target).toBeNull()
+        expect(wrapper.find('[data-testid="wsl-target-input"]').exists()).toBe(false)
+      })
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('rolls back persistent WFP Kill Switch and shows error when syncPersistentKillSwitch fails (R8)', async () => {
+    const backend = createDemoBackend({ os: 'windows', smart: true })
+    const syncSpy = vi
+      .spyOn(backend, 'syncPersistentKillSwitch')
+      .mockRejectedValueOnce(new Error('Windows 后台服务未运行，无法安装 WFP 规则'))
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      store.settingsTab.value = 'tun'
+      await flushPromises()
+
+      await wrapper.get('[data-testid="persistent-kill-switch-toggle"]').trigger('click')
+      await flushPromises()
+      document.body.querySelector<HTMLElement>('[data-testid="persistent-kill-switch-confirm-enable"]')!.click()
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="persistent-kill-switch-error"]').text()).toContain('Windows 后台服务未运行')
+        expect(store.snapshot.value.settings.persistent_kill_switch).toBe(false)
+      })
+      expect(wrapper.get('[data-testid="persistent-kill-switch-row"]').text()).not.toContain('已启用')
+
+      // Enable succeeds when service is available, then offline LAN whitelist rollback on sync failure.
+      syncSpy.mockResolvedValueOnce({
+        supported: true,
+        active: true,
+        persistent_filter_count: 4,
+        dynamic_permit_active: true,
+        skipped_rules: [],
+      })
+      await wrapper.get('[data-testid="persistent-kill-switch-toggle"]').trigger('click')
+      await flushPromises()
+      document.body.querySelector<HTMLElement>('[data-testid="persistent-kill-switch-confirm-enable"]')!.click()
+      await vi.waitFor(() => {
+        expect(store.snapshot.value.settings.persistent_kill_switch).toBe(true)
+        expect(wrapper.find('[data-testid="kill-switch-offline-lan-toggle"]').exists()).toBe(true)
+      })
+
+      syncSpy.mockRejectedValueOnce(new Error('WFP 事务提交失败'))
+      await wrapper.get('[data-testid="kill-switch-offline-lan-toggle"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="persistent-kill-switch-error"]').text()).toContain('WFP 事务提交失败')
+        expect(store.snapshot.value.settings.kill_switch_offline_lan_whitelist).toBe(false)
+      })
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('hides Windows persistent WFP and MCP CLI stdio dead entries in billow-server mode (R1, R8, R11)', async () => {
+    const serverCtx = { server: true, windows: true, android: false, linux: false, mac: false }
+    const visibleIds = new Set(
+      SETTINGS_INDEX.filter((entry) => !entry.when || entry.when(serverCtx)).map((entry) => entry.id),
+    )
+    expect(visibleIds.has('persistent-kill-switch')).toBe(false)
+    expect(visibleIds.has('kill-switch-offline-lan')).toBe(false)
+    expect(visibleIds.has('emergency-unlock-all')).toBe(false)
+    expect(visibleIds.has('mcp-stdio')).toBe(false)
+    expect(visibleIds.has('mcp-http')).toBe(true)
+
+    const backend = createDemoBackend({ os: 'windows', smart: true })
+    const store = createStore(backend)
+    const webSession: WebSessionContext = {
+      isServerMode: computed(() => true),
+      canLogout: computed(() => true),
+      loggingOut: ref(false),
+      logout: async () => {},
+    }
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store, [WEB_SESSION]: webSession } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+
+      store.settingsTab.value = 'tun'
+      await flushPromises()
+      expect(wrapper.find('[data-testid="persistent-kill-switch-row"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="emergency-unlock-all-row"]').exists()).toBe(false)
+
+      store.settingsTab.value = 'general'
+      await flushPromises()
+      expect(wrapper.find('[data-testid="cli-shims-section"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="mcp-stdio-row"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="mcp-http-row"]').exists()).toBe(true)
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('tracks real dirty state in new EditorDialogs, renders composite interface match mode, and classifies independent R2 DNS toggles as hot-reload', async () => {
+    // classifySettingsEffect: independent R2 leak-protection toggles hot-reload even when dns_override is off.
+    const baseSettings = emptyKernelSettings()
+    const baseCtx = {
+      connected: true,
+      kernel_running: true,
+      system_proxy: false,
+      tun: true,
+      settings: { ...baseSettings, dns_override: false },
+    }
+    expect(
+      classifySettingsEffect(
+        { dns: { ...baseSettings.dns, block_ipv6: true } },
+        baseCtx,
+      ),
+    ).toBe('hot-reload')
+    expect(
+      classifySettingsEffect(
+        { dns: { ...baseSettings.dns, sync_nrpt: true } },
+        baseCtx,
+      ),
+    ).toBe('hot-reload')
+    expect(
+      classifySettingsEffect(
+        { dns: { ...baseSettings.dns, intercept_dot_doq_853: true } },
+        baseCtx,
+      ),
+    ).toBe('hot-reload')
+    expect(
+      classifySettingsEffect(
+        { dns: { ...baseSettings.dns, fail_closed: true } },
+        baseCtx,
+      ),
+    ).toBe('hot-reload')
+    expect(
+      classifySettingsEffect(
+        { dns: { ...baseSettings.dns, nameserver: ['1.1.1.1'] } },
+        baseCtx,
+      ),
+    ).toBe('next-connect')
+
+    const backend = createDemoBackend({ os: 'windows', smart: true })
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      store.settingsTab.value = 'network'
+      await flushPromises()
+
+      // CustomInboundsSection: cancelling an untouched dialog closes immediately without discard confirmation.
+      await wrapper.get('[data-testid="custom-inbound-add"]').trigger('click')
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="custom-inbound-dialog"]')).not.toBeNull()
+      document.body.querySelector<HTMLElement>('[data-testid="editor-cancel"]')!.click()
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="discard-edits"]')).toBeNull()
+      expect(document.body.querySelector('[data-testid="custom-inbound-dialog"]')).toBeNull()
+
+      // Editing a field makes the dialog dirty so cancel asks before discarding.
+      await wrapper.get('[data-testid="custom-inbound-add"]').trigger('click')
+      await flushPromises()
+      const nameInput = document.body.querySelector<HTMLInputElement>('[data-testid="custom-inbound-name"]')!
+      nameInput.value = 'Temp'
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await flushPromises()
+      document.body.querySelector<HTMLElement>('[data-testid="editor-cancel"]')!.click()
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="discard-edits"]')).not.toBeNull()
+      document.body.querySelector<HTMLElement>('[data-testid="discard-edits"]')!.click()
+      await flushPromises()
+
+      // WifiSceneSection: untouched close skips discard confirm, and composite interface_name renders match mode switcher.
+      await wrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="wifi-scene-rule-add"]').trigger('click')
+      await flushPromises()
+      document.body.querySelector<HTMLElement>('[data-testid="editor-cancel"]')!.click()
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="discard-edits"]')).toBeNull()
+
+      await wrapper.get('[data-testid="wifi-scene-rule-add"]').trigger('click')
+      await flushPromises()
+      document.body.querySelector<HTMLElement>('[data-testid="scene-rule-condition"]')!.click()
+      await flushPromises()
+      const compositeOption = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((el) =>
+        el.textContent?.includes('组合条件'),
+      )
+      expect(compositeOption).toBeTruthy()
+      compositeOption!.click()
+      await flushPromises()
+
+      document.body.querySelector<HTMLElement>('[data-testid="scene-rule-sub-kind"]')!.click()
+      await flushPromises()
+      const ifaceOption = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((el) =>
+        el.textContent?.includes('网卡 / VPN 名称'),
+      )
+      expect(ifaceOption).toBeTruthy()
+      ifaceOption!.click()
+      await flushPromises()
+
+      const subIfaceMode = document.body.querySelector('[data-testid="scene-rule-sub-iface-mode"]')
+      expect(subIfaceMode).not.toBeNull()
+      subIfaceMode!.querySelector<HTMLElement>('[data-value="exact"]')!.click()
+      await flushPromises()
+      const subVal = document.body.querySelector<HTMLInputElement>('[data-testid="scene-rule-sub-value"]')!
+      subVal.value = 'Tailscale'
+      subVal.dispatchEvent(new Event('input', { bubbles: true }))
+      document.body.querySelector<HTMLElement>('[data-testid="scene-rule-sub-add"]')!.click()
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="scene-rule-composite"]')?.textContent).toContain('精确')
     } finally {
       wrapper.unmount()
       store.stop()

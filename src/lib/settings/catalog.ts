@@ -322,7 +322,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     title: () => tr('CLI stdio 传输（billow mcp）'),
     description: () => tr('供本地 AI 客户端直接拉起，经当前用户本机受鉴权 IPC 通信，不开放网络端口'),
     keywords: 'mcp stdio ipc billow mcp pipe socket 命令行 传输',
-    when: desktop,
+    when: (ctx) => !ctx.server && desktop(ctx),
   },
   {
     id: 'mcp-http',
@@ -423,7 +423,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     title: () => tr('Windows 持久化 WFP 网络锁'),
     description: () => tr('基于微软原生用户态 WFP，服务停止、崩溃或系统重启后仍持续阻断直连泄漏'),
     keywords: 'wfp persistent kill switch fwpuclnt fail-closed 持久化 网络锁 断网保护 防泄漏',
-    when: windowsTakeover,
+    when: (ctx) => !ctx.server && windowsTakeover(ctx),
   },
   {
     id: 'kill-switch-offline-lan',
@@ -431,7 +431,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     title: () => tr('防泄漏离线时放行内网白名单直连'),
     description: () => tr('默认关闭；仅按权重放行全局内网白名单交集，53/853/IPv6 阻断仍优先'),
     keywords: 'wfp persistent kill switch offline lan nas whitelist 离线 内网 白名单',
-    when: windowsTakeover,
+    when: (ctx) => !ctx.server && windowsTakeover(ctx),
     requires: { setting: 'persistent-kill-switch', hint: () => tr('请先开启「Windows 持久化 WFP 网络锁」') },
   },
   {
@@ -440,7 +440,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     title: () => tr('紧急解除网络锁'),
     description: () => tr('清除全部持久化 WFP 规则并重置网络锁与 Block 规则（billow-service unlock-all）'),
     keywords: 'unlock-all emergency wfp reset 紧急 解锁 网络锁 恢复联网',
-    when: windowsTakeover,
+    when: (ctx) => !ctx.server && windowsTakeover(ctx),
   },
   {
     id: 'kill-switch-vpn',
