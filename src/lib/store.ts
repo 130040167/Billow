@@ -2436,7 +2436,7 @@ export function createStore(backend: Backend) {
     if (disconnected || profileSwitched || kernelStopped) {
       invalidateNodeTest(true)
     }
-    if (Boolean(next.connected) !== wasConnected || profileSwitched) {
+    if (Boolean(next.connected) !== wasConnected || profileSwitched || kernelReplaced) {
       connectionSessionId.value += 1
     }
     if (disconnected || profileSwitched) {
@@ -2982,6 +2982,10 @@ export function createStore(backend: Backend) {
     () => snapshot.value.failure,
     (next, prev) => {
       if (next && next !== prev) lastActionError.value = next
+      if (!next && prev && lastActionError.value === prev && !lastFailedAction.value
+        && snapshot.value.connected && snapshot.value.kernel_running && snapshot.value.packet_controller_ready !== false) {
+        lastActionError.value = null
+      }
     },
   )
 
@@ -3933,8 +3937,9 @@ export function createStore(backend: Backend) {
     if (connecting.value || !snapshot.value.connected) return undefined
     if (testing.value) invalidateNodeTest(true)
     restarting.value = true
+    const previousSession = connectionSessionId.value
     try {
-      return await act('connect', async () => {
+      const result = await act('connect', async () => {
         connectStage.value = tr('正在重启内核…')
         try {
           return await backend.restartKernel()
@@ -3942,6 +3947,12 @@ export function createStore(backend: Backend) {
           connectStage.value = ''
         }
       }, tr('内核已重启'))
+      // Mihomo need not provide an instance ID, and a successful restart can
+      // complete between polls without an intermediate disconnected snapshot.
+      if (result?.connected && result.kernel_running && !result.failure && previousSession === connectionSessionId.value) {
+        connectionSessionId.value += 1
+      }
+      return result
     } finally {
       restarting.value = false
     }

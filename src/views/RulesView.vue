@@ -18,6 +18,7 @@ import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { ruleKindLabel, ruleKindSearchText, rulePayloadLabel } from '../lib/clashKeywords'
 import { tr } from '../lib/i18n'
 import { provideTabMemory, type RulesTab } from '../lib/navigation'
+import { useResources } from '../lib/resources'
 import { useStore } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
 import { densityRows } from '../lib/ui/density'
@@ -1060,15 +1061,33 @@ watch(
   },
 )
 
+// Do not keep the previous classification or a stale lookup error after
+// updating a database. An explicit DNS-assisted test must not run on its own.
+watch(useResources(store).ruleDataVersion, () => {
+  const repeat = matcherOpen.value && (matchPending.value || matchResult.value || matchError.value)
+  ++matchGen
+  matchPending.value = false
+  matchResult.value = null
+  matchError.value = null
+  clearHighlight()
+  if (!snap.value.kernel_running) return
+  void load(true)
+  if (repeat && matchTarget.value.trim() && !matchResolveDns.value && !newRulePrefill.value) void runMatch()
+})
+
 // A stopped kernel or profile switch drops rows (R31), while a background refresh
 // of the same active profile reloads quietly while keeping filters and scroll position.
 watch(
-  [() => snap.value.kernel_running, () => snap.value.active_id, () => store.current.value?.updated_ms, () => snap.value.packet_controller_ready],
-  ([running, activeId, updatedMs, ready], [prevRunning, prevActiveId, prevUpdatedMs, prevReady]) => {
+  [() => snap.value.kernel_running, () => snap.value.active_id, () => store.current.value?.updated_ms, () => snap.value.packet_controller_ready, store.connectionSessionId],
+  ([running, activeId, updatedMs, ready, session], [prevRunning, prevActiveId, prevUpdatedMs, prevReady, prevSession]) => {
     const sameActiveSession =
       running && prevRunning && activeId === prevActiveId && ready === prevReady
     if (sameActiveSession) {
-      if (updatedMs === prevUpdatedMs) return
+      if (updatedMs === prevUpdatedMs && session === prevSession) return
+      ++matchGen
+      matchPending.value = false
+      matchResult.value = null
+      matchError.value = null
       const savedScrollTop = scroller.value?.scrollTop ?? virtual.scrollTop.value
       void load(true).then(async () => {
         await nextTick()

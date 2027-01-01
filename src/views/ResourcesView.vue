@@ -75,8 +75,7 @@ const geoNeedsAttention = computed(() =>
   isRule &&
   (resources.geoFiles.value.some((file) => !file.exists) ||
     resources.failedGeo.value.length > 0 ||
-    resources.activationFailed.value ||
-    Object.values(resources.geoStatus).some((status) => status.sync === 'failed')),
+    resources.activationFailed.value),
 )
 const showGeo = computed(() => {
   if (!isRule) return false
