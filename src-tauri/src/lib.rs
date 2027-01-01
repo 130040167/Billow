@@ -18,6 +18,7 @@ mod android_tile;
 mod diagnostics;
 mod save_export;
 mod engine;
+mod exit_guard;
 #[cfg(target_os = "windows")]
 mod elevation;
 mod hotkeys;

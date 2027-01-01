@@ -1722,6 +1722,111 @@ pub fn probe_node_with_pool(
     )
 }
 
+/// Combined exit-IP (plus optional IP risk/type details) and selected service
+/// availability result collected through one proxy URL or hidden `BILLOW-PROBE*`
+/// slot without mutating user-selected proxy groups (R9).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct ExitAndServicesProbe {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_ip: Option<ExitIp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_ip_error: Option<String>,
+    pub services: Vec<ServiceProbeResult>,
+}
+
+/// Runs exit-IP lookup (with optional IP risk/datacenter enrichment) and the
+/// requested built-in service checks (`chatgpt`, `claude`, `gemini`, …) through
+/// `proxy_url` (R9). Only executes when explicitly called by an enabled guard.
+#[allow(dead_code)]
+pub fn probe_exit_and_services_via_proxy(
+    proxy_url: &str,
+    service_ids: &[String],
+    fetch_ip_details: bool,
+    cancel: &AtomicBool,
+    exit_timeout: Duration,
+    service_timeouts: ProbeTimeouts,
+) -> Result<ExitAndServicesProbe, String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(REASON_CANCELLED.to_string());
+    }
+    let (exit_ip, exit_ip_error) = match crate::diagnostics::query_exit_ip_via(
+        proxy_url,
+        exit_timeout,
+        &crate::diagnostics::EXIT_IP_SOURCES,
+        Some(cancel),
+    ) {
+        Ok(mut ip) => {
+            if fetch_ip_details && !cancel.load(Ordering::SeqCst) {
+                let details = crate::diagnostics::query_exit_ip_details_from(
+                    proxy_url,
+                    exit_timeout,
+                    &ip.ip,
+                    crate::diagnostics::PROXYCHECK_URL,
+                    crate::diagnostics::IPAPI_IS_URL,
+                    Some(cancel),
+                );
+                crate::diagnostics::apply_exit_ip_details(&mut ip, details);
+            }
+            (Some(ip), None)
+        }
+        Err(err) => (None, Some(err)),
+    };
+    if cancel.load(Ordering::SeqCst) {
+        return Err(REASON_CANCELLED.to_string());
+    }
+    let services = if service_ids.is_empty() {
+        Vec::new()
+    } else {
+        let selected: Vec<ServiceProbe> = service_ids
+            .iter()
+            .filter_map(|id| service(id.trim()).copied())
+            .collect();
+        if selected.is_empty() {
+            Vec::new()
+        } else {
+            run_service_probe_with(proxy_url, &selected, cancel, service_timeouts)?
+        }
+    };
+    Ok(ExitAndServicesProbe {
+        exit_ip,
+        exit_ip_error,
+        services,
+    })
+}
+
+/// Probes a specific node's exit IP and required AI/service availability by
+/// leasing a hidden `BILLOW-PROBE*` slot from `pool` (R9). User-facing proxy
+/// groups are never mutated.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn probe_node_exit_and_services_with_pool(
+    pool: &ProbeSlotPool,
+    endpoint: &crate::nodes::ControllerEndpoint,
+    available_slots: &[ProbeSlot],
+    node: &str,
+    service_ids: &[String],
+    fetch_ip_details: bool,
+    cancel: &AtomicBool,
+    exit_timeout: Duration,
+    service_timeouts: ProbeTimeouts,
+) -> Result<ExitAndServicesProbe, String> {
+    let lease = pool.acquire(available_slots, cancel)?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err(REASON_CANCELLED.to_string());
+    }
+    crate::nodes::put_selection(endpoint, &lease.slot().group, node)?;
+    let proxy_url = format!("http://127.0.0.1:{}", lease.slot().port);
+    probe_exit_and_services_via_proxy(
+        &proxy_url,
+        service_ids,
+        fetch_ip_details,
+        cancel,
+        exit_timeout,
+        service_timeouts,
+    )
+}
+
 /// Aggregated result for one node inside a concurrent group probe run (R8).
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -8514,5 +8619,98 @@ mod tests {
 
         stop_srv.store(true, Ordering::Relaxed);
         let _ = server.join();
+    }
+
+    #[test]
+    fn probe_node_exit_and_services_reuses_hidden_probe_slot_and_honours_cancel() {
+        let (endpoint, controller_seen) = spawn_controller_server();
+        let pool = ProbeSlotPool::new();
+        let slots = vec![ProbeSlot {
+            group: "BILLOW-PROBE".into(),
+            port: 1, // unreachable; pre-cancel returns immediately before network I/O
+        }];
+
+        let pre_cancel = AtomicBool::new(true);
+        let cancelled = probe_node_exit_and_services_with_pool(
+            &pool,
+            &endpoint,
+            &slots,
+            "JP-01",
+            &["chatgpt".into(), "claude".into()],
+            true,
+            &pre_cancel,
+            Duration::from_millis(500),
+            ProbeTimeouts::default(),
+        );
+        assert_eq!(cancelled.unwrap_err(), REASON_CANCELLED);
+        assert!(controller_seen.lock().unwrap().is_empty());
+
+        // Empty slots returns no_probe_slots without touching controller.
+        let no_cancel = AtomicBool::new(false);
+        let missing = probe_node_exit_and_services_with_pool(
+            &pool,
+            &endpoint,
+            &[],
+            "JP-01",
+            &["chatgpt".into()],
+            false,
+            &no_cancel,
+            Duration::from_millis(500),
+            ProbeTimeouts::default(),
+        );
+        assert_eq!(missing.unwrap_err(), "no_probe_slots");
+
+        // With a live local HTTP proxy stub, verify PUT /proxies/BILLOW-PROBE is called
+        // and the leased slot is released cleanly afterwards.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let stop_proxy = Arc::new(AtomicBool::new(false));
+        let stop_clone = stop_proxy.clone();
+        let proxy_thread = std::thread::spawn(move || {
+            let _ = proxy_listener.set_nonblocking(true);
+            while !stop_clone.load(Ordering::Relaxed) {
+                match proxy_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let live_slots = vec![ProbeSlot {
+            group: "BILLOW-PROBE".into(),
+            port: proxy_port,
+        }];
+        let out = probe_node_exit_and_services_with_pool(
+            &pool,
+            &endpoint,
+            &live_slots,
+            "JP-01",
+            &[],
+            false,
+            &no_cancel,
+            Duration::from_millis(500),
+            ProbeTimeouts::default(),
+        )
+        .unwrap();
+        assert!(out.exit_ip.is_none());
+        assert!(out.exit_ip_error.is_some());
+        assert!(out.services.is_empty());
+        let seen = controller_seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].starts_with("PUT /proxies/BILLOW-PROBE"));
+        // Slot must be released immediately after probe returns.
+        assert!(pool.try_acquire(&live_slots).is_some());
+
+        stop_proxy.store(true, Ordering::Relaxed);
+        let _ = proxy_thread.join();
     }
 }

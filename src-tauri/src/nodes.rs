@@ -3358,6 +3358,356 @@ pub fn resolve_node_detail(
     Err(format!("未找到节点：{name}"))
 }
 
+// ---------------------------------------------------------------------------
+// Billow Rust Kernel /billow/* Controller Endpoints (R1, R9, R10)
+// ---------------------------------------------------------------------------
+
+const BILLOW_ENDPOINT_TIMEOUT: Duration = Duration::from_millis(2500);
+pub const KERNEL_UNSUPPORTED_REASON: &str = "kernel_unsupported";
+
+fn default_true_flag() -> bool {
+    true
+}
+
+/// Active kernel-level Exit Guard circuit breaker entry returned by
+/// `GET/POST/DELETE /billow/circuit-break` (R9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KernelCircuitBreaker {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, alias = "rule_id", skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    #[serde(default, alias = "inbound_name", skip_serializing_if = "Option::is_none")]
+    pub inbound_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub created_at_ms: u64,
+}
+
+/// Request body for `POST /billow/circuit-break` (R9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CircuitBreakRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, alias = "rule_id", skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    #[serde(default, alias = "inbound_name", skip_serializing_if = "Option::is_none")]
+    pub inbound_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default = "default_true_flag")]
+    pub close_existing: bool,
+}
+
+impl Default for CircuitBreakRequest {
+    fn default() -> Self {
+        Self {
+            id: None,
+            group: None,
+            rule_id: None,
+            inbound_name: None,
+            reason: None,
+            close_existing: true,
+        }
+    }
+}
+
+/// Response from `GET/POST/DELETE /billow/circuit-break`. On Mihomo kernels
+/// that do not implement `/billow/*`, `supported` is `false` with
+/// `unsupported_reason = Some("kernel_unsupported")` instead of failing hard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CircuitBreakStatus {
+    pub supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_breaker: Option<KernelCircuitBreaker>,
+    #[serde(default)]
+    pub closed_connections: usize,
+    #[serde(default)]
+    pub removed: usize,
+    #[serde(default)]
+    pub circuit_breakers: Vec<KernelCircuitBreaker>,
+}
+
+impl CircuitBreakStatus {
+    pub fn unsupported() -> Self {
+        Self {
+            supported: false,
+            unsupported_reason: Some(KERNEL_UNSUPPORTED_REASON.to_string()),
+            circuit_breaker: None,
+            closed_connections: 0,
+            removed: 0,
+            circuit_breakers: Vec::new(),
+        }
+    }
+}
+
+/// Raw JSON outcome of calling a Billow Rust kernel-only `/billow/*` endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum BillowEndpointResponse {
+    Ok(String),
+    Unsupported(String),
+}
+
+fn is_unsupported_http_status(code: u16) -> bool {
+    matches!(code, 404 | 405 | 501)
+}
+
+fn build_query_string(params: &[(String, String)]) -> String {
+    let mut pairs = Vec::new();
+    for (k, v) in params {
+        if !k.trim().is_empty() && !v.trim().is_empty() {
+            pairs.push(format!("{}={}", encode_segment(k.trim()), encode_segment(v.trim())));
+        }
+    }
+    if pairs.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", pairs.join("&"))
+    }
+}
+
+fn billow_authorize(request: ureq::Request, endpoint: &ControllerEndpoint) -> ureq::Request {
+    let request = request.set("User-Agent", "Billow");
+    if endpoint.secret.is_empty() {
+        request
+    } else {
+        request.set("Authorization", &format!("Bearer {}", endpoint.secret))
+    }
+}
+
+fn call_billow_get(
+    endpoint: &ControllerEndpoint,
+    path: &str,
+    query: &[(String, String)],
+) -> Result<BillowEndpointResponse, String> {
+    if !loopback(&endpoint.host) || endpoint.port == 0 {
+        return Err(KERNEL_DOWN.to_string());
+    }
+    let url = format!(
+        "http://{}:{}{}{}",
+        endpoint.host,
+        endpoint.port,
+        path,
+        build_query_string(query)
+    );
+    let request = billow_authorize(agent(BILLOW_ENDPOINT_TIMEOUT).get(&url), endpoint);
+    match request.call() {
+        Ok(response) => read_body(response)
+            .map(BillowEndpointResponse::Ok)
+            .map_err(|_| "控制器返回无法读取".to_string()),
+        Err(ureq::Error::Status(code, _)) if is_unsupported_http_status(code) => {
+            Ok(BillowEndpointResponse::Unsupported(KERNEL_UNSUPPORTED_REASON.to_string()))
+        }
+        Err(ureq::Error::Status(code, response)) => {
+            Err(with_reason(&format!("控制器请求失败（HTTP {code}）"), response))
+        }
+        Err(ureq::Error::Transport(_)) => Err(KERNEL_DOWN.to_string()),
+    }
+}
+
+/// Fetches raw JSON from `GET /billow/diagnostics/connections` (R10).
+/// Returns `BillowEndpointResponse::Unsupported` on Mihomo kernels (404/405/501).
+#[allow(dead_code)]
+pub fn fetch_billow_diagnostics_json(
+    endpoint: &ControllerEndpoint,
+    query: &[(String, String)],
+) -> Result<BillowEndpointResponse, String> {
+    call_billow_get(endpoint, "/billow/diagnostics/connections", query)
+}
+
+/// Fetches raw JSON from `GET /billow/process-tree` (R10).
+/// Returns `BillowEndpointResponse::Unsupported` on Mihomo kernels (404/405/501).
+#[allow(dead_code)]
+pub fn fetch_billow_process_tree_json(
+    endpoint: &ControllerEndpoint,
+    filter: Option<&str>,
+    only_with_connections: bool,
+) -> Result<BillowEndpointResponse, String> {
+    let mut query = Vec::new();
+    if let Some(f) = filter.map(str::trim).filter(|s| !s.is_empty()) {
+        query.push(("filter".to_string(), f.to_string()));
+    }
+    if only_with_connections {
+        query.push(("onlyWithConnections".to_string(), "true".to_string()));
+    }
+    call_billow_get(endpoint, "/billow/process-tree", &query)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CircuitBreakGetJson {
+    #[serde(default)]
+    circuit_breakers: Vec<KernelCircuitBreaker>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CircuitBreakPostJson {
+    #[serde(default)]
+    circuit_breaker: Option<KernelCircuitBreaker>,
+    #[serde(default)]
+    closed_connections: usize,
+    #[serde(default)]
+    circuit_breakers: Vec<KernelCircuitBreaker>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CircuitBreakDeleteJson {
+    #[serde(default)]
+    removed: usize,
+    #[serde(default)]
+    circuit_breakers: Vec<KernelCircuitBreaker>,
+}
+
+/// Lists active kernel Exit Guard circuit breakers (`GET /billow/circuit-break`, R9).
+#[allow(dead_code)]
+pub fn fetch_circuit_breakers(endpoint: &ControllerEndpoint) -> Result<CircuitBreakStatus, String> {
+    match call_billow_get(endpoint, "/billow/circuit-break", &[])? {
+        BillowEndpointResponse::Unsupported(_) => Ok(CircuitBreakStatus::unsupported()),
+        BillowEndpointResponse::Ok(body) => {
+            let parsed: CircuitBreakGetJson = serde_json::from_str(&body)
+                .map_err(|_| "熔断器状态无法解析".to_string())?;
+            Ok(CircuitBreakStatus {
+                supported: true,
+                unsupported_reason: None,
+                circuit_breaker: None,
+                closed_connections: 0,
+                removed: 0,
+                circuit_breakers: parsed.circuit_breakers,
+            })
+        }
+    }
+}
+
+/// Trips a kernel-level Exit Guard circuit breaker (`POST /billow/circuit-break`, R9).
+/// Gracefully returns `CircuitBreakStatus::unsupported()` on Mihomo kernels.
+#[allow(dead_code)]
+pub fn trip_circuit_breaker(
+    endpoint: &ControllerEndpoint,
+    req: &CircuitBreakRequest,
+) -> Result<CircuitBreakStatus, String> {
+    if !loopback(&endpoint.host) || endpoint.port == 0 {
+        return Err(KERNEL_DOWN.to_string());
+    }
+    if req.group.as_deref().map(str::trim).unwrap_or("").is_empty()
+        && req.rule_id.as_deref().map(str::trim).unwrap_or("").is_empty()
+        && req.inbound_name.as_deref().map(str::trim).unwrap_or("").is_empty()
+    {
+        return Err("熔断请求缺少 group / rule_id / inbound_name 目标".to_string());
+    }
+    let url = format!("http://{}:{}/billow/circuit-break", endpoint.host, endpoint.port);
+    let body = serde_json::to_string(req).map_err(|e| e.to_string())?;
+    let request = billow_authorize(
+        agent(BILLOW_ENDPOINT_TIMEOUT)
+            .post(&url)
+            .set("Content-Type", "application/json"),
+        endpoint,
+    );
+    match request.send_string(&body) {
+        Ok(response) => {
+            let text = read_body(response).map_err(|_| "熔断响应无法读取".to_string())?;
+            let parsed: CircuitBreakPostJson =
+                serde_json::from_str(&text).map_err(|_| "熔断响应无法解析".to_string())?;
+            Ok(CircuitBreakStatus {
+                supported: true,
+                unsupported_reason: None,
+                circuit_breaker: parsed.circuit_breaker,
+                closed_connections: parsed.closed_connections,
+                removed: 0,
+                circuit_breakers: parsed.circuit_breakers,
+            })
+        }
+        Err(ureq::Error::Status(code, _)) if is_unsupported_http_status(code) => {
+            Ok(CircuitBreakStatus::unsupported())
+        }
+        Err(ureq::Error::Status(code, response)) => {
+            Err(with_reason(&format!("熔断请求失败（HTTP {code}）"), response))
+        }
+        Err(ureq::Error::Transport(_)) => Err(KERNEL_DOWN.to_string()),
+    }
+}
+
+/// Clears one or matching kernel Exit Guard circuit breakers (`DELETE /billow/circuit-break[/{id}]`, R9).
+/// Gracefully returns `CircuitBreakStatus::unsupported()` on Mihomo kernels.
+#[allow(dead_code)]
+pub fn clear_circuit_breaker(
+    endpoint: &ControllerEndpoint,
+    id: Option<&str>,
+    group: Option<&str>,
+    rule_id: Option<&str>,
+    inbound_name: Option<&str>,
+) -> Result<CircuitBreakStatus, String> {
+    if !loopback(&endpoint.host) || endpoint.port == 0 {
+        return Err(KERNEL_DOWN.to_string());
+    }
+    let clean_id = id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_group = group.map(str::trim).filter(|s| !s.is_empty());
+    let clean_rule = rule_id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_inbound = inbound_name.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut query = Vec::new();
+    let path = if let Some(exact_id) = clean_id {
+        if clean_group.is_none() && clean_rule.is_none() && clean_inbound.is_none() {
+            format!("/billow/circuit-break/{}", encode_segment(exact_id))
+        } else {
+            query.push(("id".to_string(), exact_id.to_string()));
+            "/billow/circuit-break".to_string()
+        }
+    } else {
+        "/billow/circuit-break".to_string()
+    };
+    if let Some(g) = clean_group {
+        query.push(("group".to_string(), g.to_string()));
+    }
+    if let Some(r) = clean_rule {
+        query.push(("rule_id".to_string(), r.to_string()));
+    }
+    if let Some(i) = clean_inbound {
+        query.push(("inbound_name".to_string(), i.to_string()));
+    }
+    let url = format!(
+        "http://{}:{}{}{}",
+        endpoint.host,
+        endpoint.port,
+        path,
+        build_query_string(&query)
+    );
+    let request = billow_authorize(agent(BILLOW_ENDPOINT_TIMEOUT).delete(&url), endpoint);
+    match request.call() {
+        Ok(response) => {
+            let text = read_body(response).map_err(|_| "解除熔断响应无法读取".to_string())?;
+            let parsed: CircuitBreakDeleteJson =
+                serde_json::from_str(&text).map_err(|_| "解除熔断响应无法解析".to_string())?;
+            Ok(CircuitBreakStatus {
+                supported: true,
+                unsupported_reason: None,
+                circuit_breaker: None,
+                closed_connections: 0,
+                removed: parsed.removed,
+                circuit_breakers: parsed.circuit_breakers,
+            })
+        }
+        Err(ureq::Error::Status(code, _)) if is_unsupported_http_status(code) => {
+            Ok(CircuitBreakStatus::unsupported())
+        }
+        Err(ureq::Error::Status(code, response)) => {
+            Err(with_reason(&format!("解除熔断失败（HTTP {code}）"), response))
+        }
+        Err(ureq::Error::Transport(_)) => Err(KERNEL_DOWN.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5562,5 +5912,151 @@ proxy-providers:
         let seen = seen_urls.lock().unwrap();
         assert!(seen.iter().any(|line| line.contains("group.example")));
         assert!(seen.iter().any(|line| line.contains("ai.example")));
+    }
+
+    #[test]
+    fn billow_controller_circuit_break_and_diagnostics_support_rust_and_degrade_on_mihomo() {
+        use std::io::{BufRead, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let rec_clone = recorded.clone();
+
+        let server = std::thread::spawn(move || {
+            for idx in 0..7 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut auth = String::new();
+                let mut content_len: usize = 0;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h == "\r\n" || h.is_empty() {
+                        break;
+                    }
+                    let lower = h.to_ascii_lowercase();
+                    if lower.starts_with("authorization:") {
+                        auth = h.trim().to_string();
+                    } else if let Some(len) = lower.strip_prefix("content-length:") {
+                        content_len = len.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut buf = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut buf);
+                }
+                rec_clone
+                    .lock()
+                    .unwrap()
+                    .push((req_line.trim().to_string(), auth));
+
+                let (status, body) = match idx {
+                    0 => (
+                        "200 OK",
+                        r#"{"circuitBreaker":{"id":"group:AI","group":"AI","reason":"drift","createdAtMs":100},"closedConnections":2,"circuitBreakers":[{"id":"group:AI","group":"AI","reason":"drift","createdAtMs":100}]}"#,
+                    ),
+                    1 => (
+                        "200 OK",
+                        r#"{"circuitBreakers":[{"id":"group:AI","group":"AI","reason":"drift","createdAtMs":100}]}"#,
+                    ),
+                    2 => (
+                        "200 OK",
+                        r#"{"removed":1,"circuitBreakers":[]}"#,
+                    ),
+                    3 => (
+                        "200 OK",
+                        r#"{"events":[],"total":0,"capacity":512,"circuitBreakers":[]}"#,
+                    ),
+                    4 => (
+                        "200 OK",
+                        r#"{"trees":[],"total_trees":0,"total_nodes":0,"truncated":false}"#,
+                    ),
+                    // Simulate Mihomo 404 for circuit-break & diagnostics
+                    5 => ("404 Not Found", r#"{"message":"not found"}"#),
+                    _ => ("404 Not Found", r#"{"message":"not found"}"#),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let endpoint = ControllerEndpoint {
+            host: "127.0.0.1".into(),
+            port,
+            secret: "top-secret".into(),
+        };
+
+        // 0: POST /billow/circuit-break
+        let tripped = trip_circuit_breaker(
+            &endpoint,
+            &CircuitBreakRequest {
+                id: Some("group:AI".into()),
+                group: Some("AI".into()),
+                reason: Some("drift".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(tripped.supported);
+        assert_eq!(tripped.closed_connections, 2);
+        assert_eq!(tripped.circuit_breakers.len(), 1);
+        assert_eq!(tripped.circuit_breaker.unwrap().id, "group:AI");
+
+        // 1: GET /billow/circuit-break
+        let listed = fetch_circuit_breakers(&endpoint).unwrap();
+        assert!(listed.supported);
+        assert_eq!(listed.circuit_breakers.len(), 1);
+
+        // 2: DELETE /billow/circuit-break/group%3AAI
+        let cleared = clear_circuit_breaker(&endpoint, Some("group:AI"), None, None, None).unwrap();
+        assert!(cleared.supported);
+        assert_eq!(cleared.removed, 1);
+        assert!(cleared.circuit_breakers.is_empty());
+
+        // 3: GET /billow/diagnostics/connections
+        let diag = fetch_billow_diagnostics_json(
+            &endpoint,
+            &[("code".into(), "exit_guard_blocked".into())],
+        )
+        .unwrap();
+        assert!(matches!(diag, BillowEndpointResponse::Ok(_)));
+
+        // 4: GET /billow/process-tree
+        let tree = fetch_billow_process_tree_json(&endpoint, Some("cli"), true).unwrap();
+        assert!(matches!(tree, BillowEndpointResponse::Ok(_)));
+
+        // 5: Mihomo 404 on POST /billow/circuit-break -> graceful unsupported
+        let mihomo_cb = trip_circuit_breaker(
+            &endpoint,
+            &CircuitBreakRequest {
+                group: Some("AI".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!mihomo_cb.supported);
+        assert_eq!(mihomo_cb.unsupported_reason.as_deref(), Some(KERNEL_UNSUPPORTED_REASON));
+
+        // 6: Mihomo 404 on GET /billow/process-tree -> graceful unsupported
+        let mihomo_tree = fetch_billow_process_tree_json(&endpoint, None, false).unwrap();
+        assert_eq!(
+            mihomo_tree,
+            BillowEndpointResponse::Unsupported(KERNEL_UNSUPPORTED_REASON.to_string())
+        );
+
+        server.join().unwrap();
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 7);
+        assert!(reqs.iter().all(|(_, auth)| auth == "Authorization: Bearer top-secret"));
+        assert!(reqs[2].0.starts_with("DELETE /billow/circuit-break/group%3AAI "));
+        assert!(reqs[3].0.contains("/billow/diagnostics/connections?code=exit_guard_blocked"));
+        assert!(reqs[4].0.contains("/billow/process-tree?filter=cli&onlyWithConnections=true"));
     }
 }

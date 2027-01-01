@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{BufReader, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -38,6 +38,26 @@ pub struct SmartEventView {
     pub count: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProcessLineageNodeView {
+    pub pid: u32,
+    #[serde(default)]
+    pub creation_time: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppid: Option<u32>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redacted_cmdline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msix_package_family: Option<String>,
+    #[serde(default)]
+    pub tombstone: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct ConnectionView {
     pub host: String,
@@ -53,6 +73,22 @@ pub struct ConnectionView {
     pub chains: Vec<String>,
     #[serde(rename = "smartDecision", skip_serializing_if = "Option::is_none")]
     pub smart_decision: Option<SmartDecisionView>,
+    #[serde(rename = "inboundName", skip_serializing_if = "Option::is_none")]
+    pub inbound_name: Option<String>,
+    #[serde(rename = "processPath", skip_serializing_if = "Option::is_none")]
+    pub process_path: Option<String>,
+    #[serde(rename = "processPid", skip_serializing_if = "Option::is_none")]
+    pub process_pid: Option<u32>,
+    #[serde(rename = "matchOrigin", skip_serializing_if = "Option::is_none")]
+    pub match_origin: Option<String>,
+    #[serde(rename = "appRuleId", skip_serializing_if = "Option::is_none")]
+    pub app_rule_id: Option<String>,
+    #[serde(rename = "splitLaneId", skip_serializing_if = "Option::is_none")]
+    pub split_lane_id: Option<String>,
+    #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lineage: Vec<ProcessLineageNodeView>,
     pub upload: u64,
     pub download: u64,
     pub start: String,
@@ -2708,6 +2744,36 @@ pub fn read_connections(text: &str) -> ConnectionsReading {
             })
             .unwrap_or("");
         row.process = clean_token(process, 200);
+        row.inbound_name = text_field(metadata, "inboundName")
+            .map(|v| clean_token(v, 120))
+            .filter(|v| !v.is_empty());
+        row.process_path = text_field(metadata, "processPath")
+            .map(|v| clean_token(v, 400))
+            .filter(|v| !v.is_empty());
+        row.process_pid = json_u64(metadata.and_then(|meta| meta.get("processPid")))
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| *v > 0);
+        row.match_origin = text_field(metadata, "matchOrigin")
+            .map(|v| clean_token(v, 32))
+            .filter(|v| !v.is_empty());
+        row.app_rule_id = text_field(metadata, "appRuleId")
+            .map(|v| clean_token(v, 128))
+            .filter(|v| !v.is_empty());
+        row.split_lane_id = text_field(metadata, "splitLaneId")
+            .map(|v| clean_token(v, 128))
+            .filter(|v| !v.is_empty());
+        row.session_id = text_field(metadata, "sessionId")
+            .map(|v| clean_token(v, 128))
+            .filter(|v| !v.is_empty());
+        if let Some(lineage_val) = metadata.and_then(|meta| meta.get("lineage")) {
+            if let Ok(nodes) = serde_json::from_value::<Vec<ProcessLineageNodeView>>(lineage_val.clone()) {
+                row.lineage = nodes
+                    .into_iter()
+                    .take(32)
+                    .map(sanitize_lineage_node)
+                    .collect();
+            }
+        }
         row.rule = clean_token(item.get("rule").and_then(serde_json::Value::as_str).unwrap_or(""), 60);
         row.rule_payload = clean_token(
             item.get("rulePayload").and_then(serde_json::Value::as_str).unwrap_or(""),
@@ -5339,6 +5405,852 @@ fn leading_level(line: &str) -> Option<&str> {
 
 fn loopback(host: &str) -> bool {
     host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+}
+
+// ---------------------------------------------------------------------------
+// Connection Diagnostics Attribution, Fix Actions & Process Tree Bridge (R10)
+// ---------------------------------------------------------------------------
+
+fn sanitize_lineage_node(mut node: ProcessLineageNodeView) -> ProcessLineageNodeView {
+    node.name = clean_token(&node.name, 200);
+    node.image_path = node
+        .image_path
+        .map(|v| clean_token(&v, 400))
+        .filter(|v| !v.is_empty());
+    node.redacted_cmdline = node
+        .redacted_cmdline
+        .map(|v| clean_token(&v, 512))
+        .filter(|v| !v.is_empty());
+    node.cwd = node
+        .cwd
+        .map(|v| clean_token(&v, 400))
+        .filter(|v| !v.is_empty());
+    node.msix_package_family = node
+        .msix_package_family
+        .map(|v| clean_token(&v, 200))
+        .filter(|v| !v.is_empty());
+    node
+}
+
+/// Contextual one-click repair action attached to a diagnostic event or live
+/// connection detail view (R10). Historical snapshots (`read_only == true`)
+/// never emit mutable repair actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticFixAction {
+    /// Machine action identifier:
+    /// `allow_rule_quic` | `disable_ipv6_block` | `disable_dns_fail_closed`
+    /// | `start_kernel` | `rebind_target` | `adopt_exit_guard_baseline`
+    /// | `pause_exit_guard_30m` | `create_app_rule` | `add_to_split_lane`
+    /// | `edit_app_rule` | `open_dns_settings` | `open_kill_switch_settings`
+    pub action: String,
+    pub label_key: String,
+    pub primary: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, String>,
+}
+
+/// Contextual metadata used to compute structured diagnostic attribution and
+/// contextual one-click repair actions.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DiagnosticFixContext {
+    pub host: Option<String>,
+    pub process_name: Option<String>,
+    pub process_path: Option<String>,
+    pub rule_id: Option<String>,
+    pub split_lane_id: Option<String>,
+    pub inbound_name: Option<String>,
+    pub target: Option<String>,
+    pub group: Option<String>,
+    pub has_parent_rule: bool,
+}
+
+/// Structured diagnostic attribution returned to the Connections view (R10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionDiagnosticAttribution {
+    pub code: String,
+    /// `info` | `warning` | `error`
+    pub severity: String,
+    pub title_key: String,
+    pub description_key: String,
+    /// True for historical snapshots; suppresses mutable one-click repair actions.
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fix_actions: Vec<DiagnosticFixAction>,
+}
+
+fn fix_action(
+    action: &str,
+    label_key: &str,
+    primary: bool,
+    pairs: &[(&str, Option<&str>)],
+) -> DiagnosticFixAction {
+    let mut params = BTreeMap::new();
+    for (k, v) in pairs {
+        if let Some(val) = v.map(str::trim).filter(|s| !s.is_empty()) {
+            params.insert((*k).to_string(), val.to_string());
+        }
+    }
+    DiagnosticFixAction {
+        action: action.to_string(),
+        label_key: label_key.to_string(),
+        primary,
+        params,
+    }
+}
+
+/// Produces a structured diagnostic attribution and contextual one-click repair
+/// actions for a kernel `diagnostic_code` (R10). When `read_only` is `true`
+/// (e.g. historical connection snapshots), `fix_actions` is always empty so
+/// historical data can never accidentally mutate live configuration.
+pub fn attribute_connection_diagnostic(
+    raw_code: &str,
+    ctx: &DiagnosticFixContext,
+    read_only: bool,
+) -> ConnectionDiagnosticAttribution {
+    let normalized = raw_code.trim().to_ascii_lowercase();
+    let (code, severity, title_key, description_key) = match normalized.as_str() {
+        "quic_fallback" => (
+            "quic_fallback",
+            "info",
+            "connections.diag.quic_fallback.title",
+            "connections.diag.quic_fallback.desc",
+        ),
+        "udp_unsupported" => (
+            "udp_unsupported",
+            "warning",
+            "connections.diag.udp_unsupported.title",
+            "connections.diag.udp_unsupported.desc",
+        ),
+        "ipv6_blocked" => (
+            "ipv6_blocked",
+            "warning",
+            "connections.diag.ipv6_blocked.title",
+            "connections.diag.ipv6_blocked.desc",
+        ),
+        "dns_fail_closed" => (
+            "dns_fail_closed",
+            "error",
+            "connections.diag.dns_fail_closed.title",
+            "connections.diag.dns_fail_closed.desc",
+        ),
+        "kill_switch_blocked" => (
+            "kill_switch_blocked",
+            "error",
+            "connections.diag.kill_switch_blocked.title",
+            "connections.diag.kill_switch_blocked.desc",
+        ),
+        "kernel_offline" => (
+            "kernel_offline",
+            "error",
+            "connections.diag.kernel_offline.title",
+            "connections.diag.kernel_offline.desc",
+        ),
+        "exit_guard_blocked" => (
+            "exit_guard_blocked",
+            "error",
+            "connections.diag.exit_guard_blocked.title",
+            "connections.diag.exit_guard_blocked.desc",
+        ),
+        "target_missing" => (
+            "target_missing",
+            "error",
+            "connections.diag.target_missing.title",
+            "connections.diag.target_missing.desc",
+        ),
+        "unmatched_direct" => (
+            "unmatched_direct",
+            "info",
+            "connections.diag.unmatched_direct.title",
+            "connections.diag.unmatched_direct.desc",
+        ),
+        "rule_blocked" => (
+            "rule_blocked",
+            "warning",
+            "connections.diag.rule_blocked.title",
+            "connections.diag.rule_blocked.desc",
+        ),
+        _ => (
+            "unknown",
+            "info",
+            "connections.diag.unknown.title",
+            "connections.diag.unknown.desc",
+        ),
+    };
+
+    let mut fix_actions = Vec::new();
+    if !read_only {
+        let host = ctx.host.as_deref();
+        let proc_name = ctx.process_name.as_deref();
+        let proc_path = ctx.process_path.as_deref();
+        let rule_id = ctx.rule_id.as_deref();
+        let inbound = ctx.inbound_name.as_deref();
+        let target = ctx.target.as_deref();
+        let group = ctx.group.as_deref();
+
+        match code {
+            "quic_fallback" => {
+                if rule_id.is_some() {
+                    fix_actions.push(fix_action(
+                        "allow_rule_quic",
+                        "connections.fix.allow_rule_quic",
+                        true,
+                        &[("ruleId", rule_id), ("processName", proc_name)],
+                    ));
+                } else if proc_name.is_some() || proc_path.is_some() {
+                    fix_actions.push(fix_action(
+                        "create_app_rule",
+                        "connections.fix.create_app_rule",
+                        true,
+                        &[
+                            ("processName", proc_name),
+                            ("processPath", proc_path),
+                            ("allowQuic", Some("true")),
+                        ],
+                    ));
+                }
+            }
+            "udp_unsupported" => {
+                fix_actions.push(fix_action(
+                    "rebind_target",
+                    "connections.fix.rebind_target",
+                    true,
+                    &[
+                        ("ruleId", rule_id),
+                        ("group", group),
+                        ("inboundName", inbound),
+                        ("target", target),
+                    ],
+                ));
+                if rule_id.is_some() && (host.is_some() || proc_name.is_some()) {
+                    fix_actions.push(fix_action(
+                        "add_to_split_lane",
+                        "connections.fix.add_to_split_lane",
+                        false,
+                        &[
+                            ("ruleId", rule_id),
+                            ("host", host),
+                            ("processName", proc_name),
+                        ],
+                    ));
+                }
+            }
+            "ipv6_blocked" => {
+                fix_actions.push(fix_action(
+                    "disable_ipv6_block",
+                    "connections.fix.disable_ipv6_block",
+                    true,
+                    &[],
+                ));
+            }
+            "dns_fail_closed" => {
+                fix_actions.push(fix_action(
+                    "disable_dns_fail_closed",
+                    "connections.fix.disable_dns_fail_closed",
+                    true,
+                    &[],
+                ));
+                fix_actions.push(fix_action(
+                    "open_dns_settings",
+                    "connections.fix.open_dns_settings",
+                    false,
+                    &[],
+                ));
+            }
+            "kill_switch_blocked" => {
+                fix_actions.push(fix_action(
+                    "start_kernel",
+                    "connections.fix.start_kernel",
+                    true,
+                    &[],
+                ));
+                fix_actions.push(fix_action(
+                    "open_kill_switch_settings",
+                    "connections.fix.open_kill_switch_settings",
+                    false,
+                    &[("ruleId", rule_id)],
+                ));
+            }
+            "kernel_offline" => {
+                fix_actions.push(fix_action(
+                    "start_kernel",
+                    "connections.fix.start_kernel",
+                    true,
+                    &[],
+                ));
+            }
+            "exit_guard_blocked" => {
+                fix_actions.push(fix_action(
+                    "adopt_exit_guard_baseline",
+                    "connections.fix.adopt_exit_guard_baseline",
+                    true,
+                    &[
+                        ("ruleId", rule_id),
+                        ("group", group),
+                        ("inboundName", inbound),
+                    ],
+                ));
+                fix_actions.push(fix_action(
+                    "pause_exit_guard_30m",
+                    "connections.fix.pause_exit_guard_30m",
+                    false,
+                    &[
+                        ("ruleId", rule_id),
+                        ("group", group),
+                        ("inboundName", inbound),
+                    ],
+                ));
+                fix_actions.push(fix_action(
+                    "rebind_target",
+                    "connections.fix.rebind_target",
+                    false,
+                    &[
+                        ("ruleId", rule_id),
+                        ("group", group),
+                        ("inboundName", inbound),
+                        ("target", target),
+                    ],
+                ));
+            }
+            "target_missing" => {
+                fix_actions.push(fix_action(
+                    "rebind_target",
+                    "connections.fix.rebind_target",
+                    true,
+                    &[
+                        ("ruleId", rule_id),
+                        ("group", group),
+                        ("inboundName", inbound),
+                        ("target", target),
+                    ],
+                ));
+            }
+            "unmatched_direct" => {
+                if proc_name.is_some() || proc_path.is_some() {
+                    fix_actions.push(fix_action(
+                        "create_app_rule",
+                        "connections.fix.create_app_rule",
+                        true,
+                        &[
+                            ("processName", proc_name),
+                            ("processPath", proc_path),
+                            ("host", host),
+                        ],
+                    ));
+                }
+                if (ctx.has_parent_rule || rule_id.is_some()) && (host.is_some() || proc_name.is_some()) {
+                    fix_actions.push(fix_action(
+                        "add_to_split_lane",
+                        "connections.fix.add_to_split_lane",
+                        false,
+                        &[
+                            ("ruleId", rule_id),
+                            ("processName", proc_name),
+                            ("host", host),
+                        ],
+                    ));
+                }
+            }
+            "rule_blocked" => {
+                if rule_id.is_some() {
+                    fix_actions.push(fix_action(
+                        "edit_app_rule",
+                        "connections.fix.edit_app_rule",
+                        true,
+                        &[("ruleId", rule_id), ("processName", proc_name)],
+                    ));
+                }
+                if rule_id.is_some() && (host.is_some() || proc_name.is_some()) {
+                    fix_actions.push(fix_action(
+                        "add_to_split_lane",
+                        "connections.fix.add_to_split_lane",
+                        false,
+                        &[
+                            ("ruleId", rule_id),
+                            ("host", host),
+                            ("processName", proc_name),
+                        ],
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ConnectionDiagnosticAttribution {
+        code: code.to_string(),
+        severity: severity.to_string(),
+        title_key: title_key.to_string(),
+        description_key: description_key.to_string(),
+        read_only,
+        fix_actions,
+    }
+}
+
+/// Best-effort diagnostic attribution inferred directly from a `ConnectionView`
+/// (works on both Billow Rust and Mihomo kernels when no kernel diagnostic
+/// buffer event is matched).
+#[allow(dead_code)]
+pub fn infer_connection_attribution(
+    conn: &ConnectionView,
+    read_only: bool,
+) -> Option<ConnectionDiagnosticAttribution> {
+    let outbound_upper = conn.outbound.trim().to_ascii_uppercase();
+    let rule_upper = conn.rule.trim().to_ascii_uppercase();
+    let ctx = DiagnosticFixContext {
+        host: (!conn.host.is_empty()).then(|| conn.host.clone()),
+        process_name: (!conn.process.is_empty()).then(|| conn.process.clone()),
+        process_path: conn.process_path.clone(),
+        rule_id: conn.app_rule_id.clone(),
+        split_lane_id: conn.split_lane_id.clone(),
+        inbound_name: conn.inbound_name.clone(),
+        target: (!conn.outbound.is_empty()).then(|| conn.outbound.clone()),
+        group: conn.chains.last().cloned(),
+        has_parent_rule: conn.lineage.len() > 1,
+    };
+    if outbound_upper == "REJECT" || outbound_upper == "REJECT-DROP" {
+        if rule_upper.contains("EXITGUARD") || rule_upper.contains("CIRCUIT") {
+            return Some(attribute_connection_diagnostic("exit_guard_blocked", &ctx, read_only));
+        }
+        return Some(attribute_connection_diagnostic("rule_blocked", &ctx, read_only));
+    }
+    if outbound_upper == "DIRECT"
+        && (rule_upper == "MATCH" || rule_upper == "FINAL" || conn.match_origin.as_deref() == Some("default"))
+        && (!conn.process.is_empty() || conn.process_path.is_some())
+    {
+        return Some(attribute_connection_diagnostic("unmatched_direct", &ctx, read_only));
+    }
+    None
+}
+
+/// One structured diagnostic event returned by `GET /billow/diagnostics/connections`
+/// enriched with structured attribution and contextual repair actions (R10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KernelDiagnosticEventView {
+    pub id: u64,
+    pub timestamp_ms: u64,
+    pub diagnostic_code: String,
+    pub network: String,
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sniff_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_ip: Option<String>,
+    pub destination_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<String>,
+    pub source_port: u16,
+    pub inbound_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_lane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub rule: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lineage_chain: Vec<ProcessLineageNodeView>,
+    pub detail: String,
+    pub attribution: ConnectionDiagnosticAttribution,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(dead_code)]
+pub struct ConnectionDiagnosticsQuery {
+    pub limit: Option<usize>,
+    pub code: Option<String>,
+    pub process: Option<String>,
+    pub inbound: Option<String>,
+    /// True when viewing historical data; suppresses mutable fix actions.
+    pub read_only: bool,
+}
+
+/// Aggregated kernel connection diagnostics snapshot (R10).
+/// On Mihomo kernels, `supported` is `false` with `unsupported_reason = Some("kernel_unsupported")`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionDiagnosticsSnapshotView {
+    pub supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_reason: Option<String>,
+    #[serde(default)]
+    pub events: Vec<KernelDiagnosticEventView>,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub capacity: usize,
+    #[serde(default)]
+    pub circuit_breakers: Vec<crate::nodes::KernelCircuitBreaker>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawKernelDiagnosticEvent {
+    id: u64,
+    #[serde(default)]
+    timestamp_ms: u64,
+    diagnostic_code: String,
+    #[serde(default)]
+    network: String,
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    sniff_host: Option<String>,
+    #[serde(default)]
+    destination_ip: Option<String>,
+    #[serde(default)]
+    destination_port: u16,
+    #[serde(default)]
+    source_ip: Option<String>,
+    #[serde(default)]
+    source_port: u16,
+    #[serde(default)]
+    inbound_name: String,
+    #[serde(default)]
+    process_name: Option<String>,
+    #[serde(default)]
+    process_path: Option<String>,
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default)]
+    rule_id: Option<String>,
+    #[serde(default)]
+    split_lane_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    rule: String,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    match_origin: Option<String>,
+    #[serde(default)]
+    lineage_chain: Vec<ProcessLineageNodeView>,
+    #[serde(default)]
+    detail: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawKernelDiagnosticsPayload {
+    #[serde(default)]
+    events: Vec<RawKernelDiagnosticEvent>,
+    #[serde(default)]
+    total: usize,
+    #[serde(default)]
+    capacity: usize,
+    #[serde(default)]
+    circuit_breakers: Vec<crate::nodes::KernelCircuitBreaker>,
+}
+
+/// Parses raw JSON from `GET /billow/diagnostics/connections` and enriches every
+/// event with structured attribution and contextual one-click repair actions (R10).
+pub fn parse_connection_diagnostics_snapshot(
+    body: &str,
+    read_only: bool,
+) -> Result<ConnectionDiagnosticsSnapshotView, String> {
+    let raw: RawKernelDiagnosticsPayload =
+        serde_json::from_str(body).map_err(|_| "连接诊断数据无法解析".to_string())?;
+    let events = raw
+        .events
+        .into_iter()
+        .map(|ev| {
+            let host = clean_token(&ev.host, 253);
+            let sniff_host = ev
+                .sniff_host
+                .map(|v| clean_token(&v, 253))
+                .filter(|v| !v.is_empty());
+            let process_name = ev
+                .process_name
+                .map(|v| clean_token(&v, 200))
+                .filter(|v| !v.is_empty());
+            let process_path = ev
+                .process_path
+                .map(|v| clean_token(&v, 400))
+                .filter(|v| !v.is_empty());
+            let rule_id = ev
+                .rule_id
+                .map(|v| clean_token(&v, 128))
+                .filter(|v| !v.is_empty());
+            let split_lane_id = ev
+                .split_lane_id
+                .map(|v| clean_token(&v, 128))
+                .filter(|v| !v.is_empty());
+            let session_id = ev
+                .session_id
+                .map(|v| clean_token(&v, 128))
+                .filter(|v| !v.is_empty());
+            let inbound_name = clean_token(&ev.inbound_name, 120);
+            let target = ev
+                .target
+                .map(|v| clean_token(&v, 200))
+                .filter(|v| !v.is_empty());
+            let match_origin = ev
+                .match_origin
+                .map(|v| clean_token(&v, 32))
+                .filter(|v| !v.is_empty());
+            let lineage_chain: Vec<ProcessLineageNodeView> = ev
+                .lineage_chain
+                .into_iter()
+                .take(32)
+                .map(sanitize_lineage_node)
+                .collect();
+            let ctx = DiagnosticFixContext {
+                host: (!host.is_empty()).then(|| host.clone()).or_else(|| sniff_host.clone()),
+                process_name: process_name.clone(),
+                process_path: process_path.clone(),
+                rule_id: rule_id.clone(),
+                split_lane_id: split_lane_id.clone(),
+                inbound_name: (!inbound_name.is_empty()).then(|| inbound_name.clone()),
+                target: target.clone(),
+                group: target.clone(),
+                has_parent_rule: lineage_chain.len() > 1,
+            };
+            let attribution =
+                attribute_connection_diagnostic(&ev.diagnostic_code, &ctx, read_only);
+            KernelDiagnosticEventView {
+                id: ev.id,
+                timestamp_ms: ev.timestamp_ms,
+                diagnostic_code: clean_token(&ev.diagnostic_code, 64),
+                network: clean_token(&ev.network, 20),
+                host,
+                sniff_host,
+                destination_ip: ev
+                    .destination_ip
+                    .map(|v| clean_token(&v, 64))
+                    .filter(|v| !v.is_empty()),
+                destination_port: ev.destination_port,
+                source_ip: ev
+                    .source_ip
+                    .map(|v| clean_token(&v, 64))
+                    .filter(|v| !v.is_empty()),
+                source_port: ev.source_port,
+                inbound_name,
+                process_name,
+                process_path,
+                pid: ev.pid,
+                rule_id,
+                split_lane_id,
+                session_id,
+                rule: clean_token(&ev.rule, 120),
+                target,
+                match_origin,
+                lineage_chain,
+                detail: clean_token(&ev.detail, 512),
+                attribution,
+            }
+        })
+        .collect();
+    Ok(ConnectionDiagnosticsSnapshotView {
+        supported: true,
+        unsupported_reason: None,
+        events,
+        total: raw.total,
+        capacity: raw.capacity,
+        circuit_breakers: raw.circuit_breakers,
+    })
+}
+
+/// Fetches aggregated connection diagnostics from Billow Rust kernel
+/// (`GET /billow/diagnostics/connections`). Gracefully returns `supported: false`
+/// on Mihomo kernels (404/405/501) without crashing (R1, R10).
+#[allow(dead_code)]
+pub fn fetch_connection_diagnostics(
+    endpoint: &ControllerEndpoint,
+    query: &ConnectionDiagnosticsQuery,
+) -> Result<ConnectionDiagnosticsSnapshotView, String> {
+    let mut params = Vec::new();
+    if let Some(limit) = query.limit.filter(|n| *n > 0) {
+        params.push(("limit".to_string(), limit.min(512).to_string()));
+    }
+    if let Some(code) = query.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(("code".to_string(), code.to_string()));
+    }
+    if let Some(process) = query.process.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(("process".to_string(), process.to_string()));
+    }
+    if let Some(inbound) = query.inbound.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(("inbound".to_string(), inbound.to_string()));
+    }
+    match crate::nodes::fetch_billow_diagnostics_json(endpoint, &params)? {
+        crate::nodes::BillowEndpointResponse::Unsupported(reason) => {
+            Ok(ConnectionDiagnosticsSnapshotView {
+                supported: false,
+                unsupported_reason: Some(reason),
+                ..Default::default()
+            })
+        }
+        crate::nodes::BillowEndpointResponse::Ok(body) => {
+            parse_connection_diagnostics_snapshot(&body, query.read_only)
+        }
+    }
+}
+
+/// One node in the bounded process-tree snapshot returned by
+/// `GET /billow/process-tree` (R10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProcessTreeNodeView {
+    pub pid: u32,
+    #[serde(default)]
+    pub creation_time: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppid: Option<u32>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redacted_cmdline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msix_package_family: Option<String>,
+    #[serde(default)]
+    pub tombstone: bool,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub active_connections: u32,
+    #[serde(default)]
+    pub top_domains: Vec<(String, u64)>,
+    #[serde(default)]
+    pub children: Vec<ProcessTreeNodeView>,
+}
+
+fn sanitize_process_tree_node(mut node: ProcessTreeNodeView, depth: usize) -> ProcessTreeNodeView {
+    node.name = clean_token(&node.name, 200);
+    node.image_path = node
+        .image_path
+        .map(|v| clean_token(&v, 400))
+        .filter(|v| !v.is_empty());
+    node.redacted_cmdline = node
+        .redacted_cmdline
+        .map(|v| clean_token(&v, 512))
+        .filter(|v| !v.is_empty());
+    node.cwd = node
+        .cwd
+        .map(|v| clean_token(&v, 400))
+        .filter(|v| !v.is_empty());
+    node.msix_package_family = node
+        .msix_package_family
+        .map(|v| clean_token(&v, 200))
+        .filter(|v| !v.is_empty());
+    node.origin = clean_token(&node.origin, 32);
+    node.rule_id = node
+        .rule_id
+        .map(|v| clean_token(&v, 128))
+        .filter(|v| !v.is_empty());
+    node.target = node
+        .target
+        .map(|v| clean_token(&v, 200))
+        .filter(|v| !v.is_empty());
+    node.session_id = node
+        .session_id
+        .map(|v| clean_token(&v, 128))
+        .filter(|v| !v.is_empty());
+    node.top_domains = node
+        .top_domains
+        .into_iter()
+        .take(5)
+        .map(|(d, c)| (clean_token(&d, 253), c))
+        .filter(|(d, _)| !d.is_empty())
+        .collect();
+    if depth >= 32 {
+        node.children.clear();
+    } else {
+        node.children = node
+            .children
+            .into_iter()
+            .map(|child| sanitize_process_tree_node(child, depth + 1))
+            .collect();
+    }
+    node
+}
+
+/// Bounded process-tree snapshot for「活动 › 连接 › 进程树」(R10).
+/// Gracefully degrades with `supported: false` on Mihomo kernels (R1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessTreeSnapshotView {
+    pub supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_reason: Option<String>,
+    #[serde(default)]
+    pub trees: Vec<ProcessTreeNodeView>,
+    #[serde(default)]
+    pub total_trees: usize,
+    #[serde(default)]
+    pub total_nodes: usize,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct RawProcessTreePayload {
+    #[serde(default)]
+    trees: Vec<ProcessTreeNodeView>,
+    #[serde(default)]
+    total_trees: usize,
+    #[serde(default)]
+    total_nodes: usize,
+    #[serde(default)]
+    truncated: bool,
+}
+
+/// Parses raw JSON from `GET /billow/process-tree`.
+pub fn parse_process_tree_snapshot(body: &str) -> Result<ProcessTreeSnapshotView, String> {
+    let raw: RawProcessTreePayload =
+        serde_json::from_str(body).map_err(|_| "进程树快照无法解析".to_string())?;
+    let trees: Vec<ProcessTreeNodeView> = raw
+        .trees
+        .into_iter()
+        .map(|tree| sanitize_process_tree_node(tree, 0))
+        .collect();
+    Ok(ProcessTreeSnapshotView {
+        supported: true,
+        unsupported_reason: None,
+        trees,
+        total_trees: raw.total_trees,
+        total_nodes: raw.total_nodes,
+        truncated: raw.truncated,
+    })
+}
+
+/// Fetches the live process-tree snapshot from Billow Rust kernel
+/// (`GET /billow/process-tree`). Gracefully returns `supported: false`
+/// on Mihomo kernels (404/405/501) without crashing (R1, R10).
+#[allow(dead_code)]
+pub fn fetch_process_tree(
+    endpoint: &ControllerEndpoint,
+    filter: Option<&str>,
+    only_with_connections: bool,
+) -> Result<ProcessTreeSnapshotView, String> {
+    match crate::nodes::fetch_billow_process_tree_json(endpoint, filter, only_with_connections)? {
+        crate::nodes::BillowEndpointResponse::Unsupported(reason) => Ok(ProcessTreeSnapshotView {
+            supported: false,
+            unsupported_reason: Some(reason),
+            ..Default::default()
+        }),
+        crate::nodes::BillowEndpointResponse::Ok(body) => parse_process_tree_snapshot(&body),
+    }
 }
 
 #[cfg(test)]
@@ -8047,5 +8959,307 @@ proxies: [{ name: HK, type: ss, dialer-proxy: Spare }, { name: JP, type: ss, dia
         let config = serde_yaml::from_str("rules: ['MATCH,DIRECT']\nproxy-groups: [{ name: Spare, type: select }]").unwrap();
         let offline = crate::nodes::RuntimeCatalog::default();
         assert_eq!(group_usage(&config, &offline, "Spare"), Unknown, "groups not loaded yet");
+    }
+
+    #[test]
+    fn read_connections_parses_billow_rust_lineage_and_inbound_metadata() {
+        let body = r#"{
+            "uploadTotal": 100,
+            "downloadTotal": 200,
+            "connections": [{
+                "id": "conn-1",
+                "metadata": {
+                    "network": "tcp",
+                    "type": "Mixed",
+                    "sourceIP": "127.0.0.1",
+                    "sourcePort": "50000",
+                    "destinationIP": "1.1.1.1",
+                    "destinationPort": "443",
+                    "host": "api.openai.com",
+                    "inboundName": "WSL 代理",
+                    "process": "curl.exe",
+                    "processPath": "C:\\Windows\\System32\\curl.exe",
+                    "processPid": 4242,
+                    "matchOrigin": "cli",
+                    "appRuleId": "ide-rule",
+                    "splitLaneId": "lane-ai",
+                    "sessionId": "cli-sess-1",
+                    "lineage": [
+                        {
+                            "pid": 4242,
+                            "creation_time": 10,
+                            "ppid": 1000,
+                            "name": "curl.exe",
+                            "image_path": "C:\\Windows\\System32\\curl.exe",
+                            "redacted_cmdline": "curl --header [REDACTED]",
+                            "cwd": "C:\\work",
+                            "msix_package_family": null,
+                            "tombstone": false
+                        },
+                        {
+                            "pid": 1000,
+                            "creation_time": 5,
+                            "ppid": null,
+                            "name": "cursor.exe",
+                            "image_path": "C:\\Apps\\cursor.exe",
+                            "redacted_cmdline": "cursor",
+                            "cwd": "C:\\work",
+                            "msix_package_family": null,
+                            "tombstone": true
+                        }
+                    ]
+                },
+                "upload": 10,
+                "download": 20,
+                "start": "2027-01-01T00:00:00Z",
+                "chains": ["JP-01", "AI"],
+                "rule": "AppRule",
+                "rulePayload": "ide-rule"
+            }]
+        }"#;
+        let reading = read_connections(body);
+        assert_eq!(reading.rows.len(), 1);
+        let row = &reading.rows[0];
+        assert_eq!(row.inbound_name.as_deref(), Some("WSL 代理"));
+        assert_eq!(row.process_path.as_deref(), Some("C:\\Windows\\System32\\curl.exe"));
+        assert_eq!(row.process_pid, Some(4242));
+        assert_eq!(row.match_origin.as_deref(), Some("cli"));
+        assert_eq!(row.app_rule_id.as_deref(), Some("ide-rule"));
+        assert_eq!(row.split_lane_id.as_deref(), Some("lane-ai"));
+        assert_eq!(row.session_id.as_deref(), Some("cli-sess-1"));
+        assert_eq!(row.lineage.len(), 2);
+        assert_eq!(row.lineage[0].pid, 4242);
+        assert!(row.lineage[1].tombstone);
+    }
+
+    #[test]
+    fn diagnostic_attribution_covers_all_codes_and_respects_read_only_snapshots() {
+        let full_ctx = DiagnosticFixContext {
+            host: Some("api.anthropic.com".into()),
+            process_name: Some("cursor.exe".into()),
+            process_path: Some("C:\\Apps\\cursor.exe".into()),
+            rule_id: Some("rule-cursor".into()),
+            split_lane_id: None,
+            inbound_name: Some("WSL 代理".into()),
+            target: Some("AI".into()),
+            group: Some("AI".into()),
+            has_parent_rule: true,
+        };
+
+        let cases = [
+            ("quic_fallback", "allow_rule_quic"),
+            ("udp_unsupported", "rebind_target"),
+            ("ipv6_blocked", "disable_ipv6_block"),
+            ("dns_fail_closed", "disable_dns_fail_closed"),
+            ("kill_switch_blocked", "start_kernel"),
+            ("kernel_offline", "start_kernel"),
+            ("exit_guard_blocked", "adopt_exit_guard_baseline"),
+            ("target_missing", "rebind_target"),
+            ("unmatched_direct", "create_app_rule"),
+            ("rule_blocked", "edit_app_rule"),
+        ];
+
+        for (code, expected_primary_action) in cases {
+            let live = attribute_connection_diagnostic(code, &full_ctx, false);
+            assert_eq!(live.code, code);
+            assert!(!live.read_only);
+            assert!(
+                live.fix_actions
+                    .iter()
+                    .any(|a| a.action == expected_primary_action && a.primary),
+                "code={code} missing primary action {expected_primary_action}: {:?}",
+                live.fix_actions
+            );
+
+            // Historical snapshot (read_only=true) must never expose mutable repair actions.
+            let historical = attribute_connection_diagnostic(code, &full_ctx, true);
+            assert!(historical.read_only);
+            assert!(
+                historical.fix_actions.is_empty(),
+                "historical attribution for {code} must be read-only"
+            );
+        }
+
+        // Exit Guard blocked also exposes pause 30m and rebind_target actions.
+        let eg = attribute_connection_diagnostic("exit_guard_blocked", &full_ctx, false);
+        assert!(eg.fix_actions.iter().any(|a| a.action == "pause_exit_guard_30m"));
+        assert!(eg.fix_actions.iter().any(|a| a.action == "rebind_target"));
+    }
+
+    #[test]
+    fn fetch_connection_diagnostics_and_process_tree_aggregate_rust_and_degrade_on_mihomo() {
+        use std::io::{BufRead, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for idx in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                loop {
+                    let mut h = String::new();
+                    let _ = reader.read_line(&mut h);
+                    if h == "\r\n" || h.is_empty() {
+                        break;
+                    }
+                }
+                let (status, body) = match idx {
+                    0 => (
+                        "200 OK",
+                        r#"{
+                            "events": [{
+                                "id": 1,
+                                "timestampMs": 1700000000000,
+                                "diagnosticCode": "exit_guard_blocked",
+                                "network": "tcp",
+                                "host": "chatgpt.com",
+                                "destinationPort": 443,
+                                "sourcePort": 51234,
+                                "inboundName": "DEFAULT-TUN",
+                                "processName": "cursor.exe",
+                                "ruleId": "rule-ai",
+                                "rule": "ExitGuard",
+                                "target": "AI",
+                                "detail": "circuit breaker tripped: country drift"
+                            }],
+                            "total": 1,
+                            "capacity": 512,
+                            "circuitBreakers": [{
+                                "id": "group:AI",
+                                "group": "AI",
+                                "reason": "country drift",
+                                "createdAtMs": 1700000000000
+                            }]
+                        }"#,
+                    ),
+                    1 => (
+                        "200 OK",
+                        r#"{
+                            "trees": [{
+                                "pid": 1000,
+                                "creation_time": 10,
+                                "ppid": null,
+                                "name": "cursor.exe",
+                                "image_path": "C:\\Apps\\cursor.exe",
+                                "redacted_cmdline": "cursor",
+                                "cwd": "C:\\work",
+                                "msix_package_family": null,
+                                "tombstone": false,
+                                "origin": "direct",
+                                "rule_id": "rule-ai",
+                                "target": "AI",
+                                "session_id": null,
+                                "active_connections": 3,
+                                "top_domains": [["api.openai.com", 3]],
+                                "children": []
+                            }],
+                            "total_trees": 1,
+                            "total_nodes": 1,
+                            "truncated": false
+                        }"#,
+                    ),
+                    // Mihomo 404 responses for both endpoints
+                    2 => ("404 Not Found", r#"{"message":"not found"}"#),
+                    _ => ("404 Not Found", r#"{"message":"not found"}"#),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let endpoint = ControllerEndpoint {
+            host: "127.0.0.1".into(),
+            port,
+            secret: "sec".into(),
+        };
+
+        let diag = fetch_connection_diagnostics(
+            &endpoint,
+            &ConnectionDiagnosticsQuery {
+                code: Some("exit_guard_blocked".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(diag.supported);
+        assert_eq!(diag.events.len(), 1);
+        assert_eq!(diag.events[0].attribution.code, "exit_guard_blocked");
+        assert!(diag.events[0]
+            .attribution
+            .fix_actions
+            .iter()
+            .any(|a| a.action == "adopt_exit_guard_baseline"));
+        assert_eq!(diag.circuit_breakers.len(), 1);
+
+        let tree = fetch_process_tree(&endpoint, Some("controlled"), true).unwrap();
+        assert!(tree.supported);
+        assert_eq!(tree.total_trees, 1);
+        assert_eq!(tree.trees[0].name, "cursor.exe");
+        assert_eq!(tree.trees[0].top_domains, vec![("api.openai.com".into(), 3)]);
+
+        // Mihomo graceful degradation
+        let mihomo_diag =
+            fetch_connection_diagnostics(&endpoint, &ConnectionDiagnosticsQuery::default())
+                .unwrap();
+        assert!(!mihomo_diag.supported);
+        assert_eq!(
+            mihomo_diag.unsupported_reason.as_deref(),
+            Some(crate::nodes::KERNEL_UNSUPPORTED_REASON)
+        );
+        assert!(mihomo_diag.events.is_empty());
+
+        let mihomo_tree = fetch_process_tree(&endpoint, None, false).unwrap();
+        assert!(!mihomo_tree.supported);
+        assert_eq!(
+            mihomo_tree.unsupported_reason.as_deref(),
+            Some(crate::nodes::KERNEL_UNSUPPORTED_REASON)
+        );
+        assert!(mihomo_tree.trees.is_empty());
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn infer_connection_attribution_handles_reject_and_unmatched_direct_and_read_only() {
+        let eg_conn = ConnectionView {
+            host: "chatgpt.com".into(),
+            outbound: "REJECT".into(),
+            rule: "ExitGuard".into(),
+            process: "cursor.exe".into(),
+            app_rule_id: Some("rule-ai".into()),
+            chains: vec!["REJECT".into(), "AI".into()],
+            ..Default::default()
+        };
+        let eg_attr = infer_connection_attribution(&eg_conn, false).unwrap();
+        assert_eq!(eg_attr.code, "exit_guard_blocked");
+        assert!(eg_attr
+            .fix_actions
+            .iter()
+            .any(|a| a.action == "adopt_exit_guard_baseline"));
+
+        let direct_conn = ConnectionView {
+            host: "example.com".into(),
+            outbound: "DIRECT".into(),
+            rule: "MATCH".into(),
+            process: "node.exe".into(),
+            match_origin: Some("default".into()),
+            ..Default::default()
+        };
+        let direct_attr = infer_connection_attribution(&direct_conn, false).unwrap();
+        assert_eq!(direct_attr.code, "unmatched_direct");
+        assert!(direct_attr
+            .fix_actions
+            .iter()
+            .any(|a| a.action == "create_app_rule"));
+
+        let historical = infer_connection_attribution(&direct_conn, true).unwrap();
+        assert!(historical.read_only);
+        assert!(historical.fix_actions.is_empty());
     }
 }
