@@ -1815,7 +1815,7 @@ pub struct ProvidersSnapshot {
 pub struct RulesSnapshot {
     pub rules: Vec<diagnostics::RuleRowView>,
     pub error: Option<String>,
-    /// Rule keys disabled for this run; cleared when the app restarts or the config changes.
+    /// Rule keys disabled for this run; cleared on restart or profile switch.
     pub disabled: Vec<String>,
 }
 
@@ -7502,23 +7502,33 @@ impl ProfileBook {
                 return self.publish(kernel);
             }
         };
-        let mut yaml = self.finish_yaml(&settled, &selected);
-        self.runtime_catalog = Arc::default();
-        self.auto_now.clear();
+        // Applying an inline override re-enters enable() for this same profile.
+        // Only a real switch should discard the session's mode and rule toggles.
+        let same_profile = self.active_id.as_deref() == Some(id);
+        let mode = if same_profile { self.chosen_mode.clone() } else { None };
+        let apply = |book: &mut Self, kernel: &mut dyn KernelLaunch, settled: &str| {
+            let base = book.finish_yaml(settled, &selected);
+            let base = match mode.as_deref() {
+                Some(mode) => force_mode(&base, mode)?,
+                None => base,
+            };
+            if same_profile {
+                book.apply_selected_profile(kernel, &book.filtered_runtime_yaml(&base)?)?;
+            } else {
+                book.apply_selected_profile(kernel, &base)?;
+            }
+            Ok::<_, String>(base)
+        };
         kernel.set_engine(self.engine);
-        let mut launch = self.apply_selected_profile(kernel, &yaml);
+        let mut launch = apply(self, kernel, &settled);
         // The probe listeners must never cost the activation (R1, R8): degrade
         // multi-slot (3) -> single-slot (1) -> disabled (0) cleanly.
         while launch.is_err()
             && self.settings.node_probe
             && !self.node_probe_suppressed
-            && yaml.contains(nodes::PROBE_LISTENER)
+            && settled.contains(nodes::PROBE_LISTENER)
         {
-            let slots_before = serde_yaml::from_str::<Value>(&yaml)
-                .ok()
-                .map(|v| probe_listener_slots(&v).len())
-                .unwrap_or(0);
-            if !self.node_probe_single_slot && slots_before > 1 {
+            if !self.node_probe_single_slot && self.active_probe_slot_count() > 1 {
                 self.node_probe_single_slot = true;
             } else {
                 self.node_probe_suppressed = true;
@@ -7528,36 +7538,37 @@ impl ProfileBook {
                 .and_then(|(retry, _)| self.stage_tun(self.engine, &retry, tun_enable, fd, id))
                 .and_then(|retry| ensure_tun_dns(&retry, &self.settings, self.engine));
             match retry {
-                Ok(retry) => {
-                    let retry = self.finish_yaml(&retry, &selected);
-                    launch = self.apply_selected_profile(kernel, &retry);
-                    yaml = retry;
+                Ok(retry) => launch = apply(self, kernel, &retry),
+                Err(reason) => {
+                    launch = Err(reason);
+                    break;
                 }
-                Err(_) => break,
             }
         }
-        if let Err(message) = launch {
-            let message = if message.is_empty() {
-                kernel_error()
-            } else {
-                message
-            };
-            // A cancelled authorization keeps the running session; the sentinel is
-            // ASCII protocol, not user-visible text (T8).
-            if message.starts_with(takeover::TUN_AUTHORIZATION_FAILED) {
-                self.pending_failure_hint = Some(FailureHint::Tun);
-                let reason = crate::i18n::tr(crate::i18n::Key::TunAuthorizationFailed).to_string();
-                self.profiles[index].failure = Some(reason.clone());
-                self.home_failure = Some(reason);
-                self.remember_current_failure();
-            } else {
-                self.pending_failure_hint = kernel.take_failure_hint();
-                self.fail_activation(index, message, kernel);
+        let yaml = match launch {
+            Ok(yaml) => yaml,
+            Err(message) => {
+                let message = if message.is_empty() { kernel_error() } else { message };
+                // A cancelled authorization keeps the running session.
+                if message.starts_with(takeover::TUN_AUTHORIZATION_FAILED) {
+                    self.pending_failure_hint = Some(FailureHint::Tun);
+                    let reason = crate::i18n::tr(crate::i18n::Key::TunAuthorizationFailed).to_string();
+                    self.profiles[index].failure = Some(reason.clone());
+                    self.home_failure = Some(reason);
+                    self.remember_current_failure();
+                } else {
+                    self.pending_failure_hint = kernel.take_failure_hint();
+                    self.fail_activation(index, message, kernel);
+                }
+                return self.publish(kernel);
             }
-            return self.publish(kernel);
-        }
+        };
+        self.runtime_catalog = Arc::default();
+        self.auto_now.clear();
         self.set_runtime_base(yaml);
-        self.disabled_rules.clear();
+        if !same_profile {
+            self.disabled_rules.clear();
+        }
         let now = now_ms();
         if let Some(fetched_item) = fetched.as_ref() {
             if !self.profiles[index].content.trim().is_empty()
@@ -7588,8 +7599,8 @@ impl ProfileBook {
             self.active_id = Some(profile.id.clone());
         }
         self.mixed_port = settled_port.or(prepared.mixed_port);
-        self.mode = prepared.mode.clone();
-        self.chosen_mode = prepared.mode;
+        self.mode = mode.or(prepared.mode);
+        self.chosen_mode = self.mode.clone();
         self.home_failure = None;
         self.input_error = None;
         self.apply_live_selections(kernel);
@@ -7876,8 +7887,6 @@ impl ProfileBook {
                 .map_err(StartError::Failed)?;
             &filtered
         };
-        self.runtime_catalog = Arc::default();
-        self.auto_now.clear();
         kernel.set_engine(self.engine);
         // Only the Android Rust launch takes the VpnService fd as an argument.
         // Every other path clears it so a restarted process never inherits a
@@ -7930,6 +7939,8 @@ impl ProfileBook {
             self.home_failure = None;
             self.home_failure_hint = None;
         }
+        self.runtime_catalog = Arc::default();
+        self.auto_now.clear();
         self.set_runtime_base_with_topology(base, preserve_topology);
         self.mixed_port = Some(i64::from(port));
         // A respawned TUN kernel can recreate its adapter under a new LUID;
@@ -10059,9 +10070,13 @@ impl ProfileBook {
             if already_applied {
                 continue;
             }
-            if group.proxies.iter().any(|item| item == node)
-                && kernel.select_proxy(&group.name, node).is_ok()
-            {
+            if group.proxies.iter().any(|item| item == node) {
+                if let Err(reason) = kernel.select_proxy(&group.name, node) {
+                    self.append_logs(vec![diagnostics::failure_log(&format!(
+                        "重载后恢复策略组选择失败：{reason}"
+                    ))]);
+                    continue;
+                }
                 if group.pinnable {
                     pinned.push((group.name.clone(), node.clone()));
                 } else {
@@ -12488,7 +12503,6 @@ impl ProfileBook {
         if !changed || self.active_id.as_ref() != Some(&previous.id) {
             return Ok(());
         }
-        let disabled = std::mem::take(&mut self.disabled_rules);
         self.recompute_effective();
         let result = if kernel.running() {
             self.reload_live_config(kernel).map(|_| ()).map_err(|error| match error {
@@ -12505,7 +12519,6 @@ impl ProfileBook {
         };
         if let Err(message) = result {
             self.profiles[index] = previous;
-            self.disabled_rules = disabled;
             self.recompute_effective();
             self.fail_activation(index, message.clone(), kernel);
             self.sync_runtime(kernel);
@@ -13093,8 +13106,7 @@ impl ProfileBook {
         };
         let active = self.active_id.as_deref() == Some(&request.id);
         let live = active && kernel.running();
-        if active {
-            let disabled = std::mem::take(&mut self.disabled_rules);
+        if active && content_changed {
             self.recompute_effective();
             if live {
                 let result = self.reload_live_config(kernel);
@@ -13103,7 +13115,6 @@ impl ProfileBook {
                         self.profiles[index].content = previous;
                         self.profiles[index].node_metadata.take();
                     }
-                    self.disabled_rules = disabled;
                     self.notice = Some(message.clone());
                     self.recompute_effective();
                     self.profiles[index].refresh_failure = Some(message.clone());
@@ -13131,7 +13142,7 @@ impl ProfileBook {
         self.prune_timeout_streaks(index, live);
         self.persist();
         let composite_reloaded = self.auto_resync_dependent_composites(&request.id, kernel);
-        live || composite_reloaded
+        (live && content_changed) || composite_reloaded
     }
 
     /// Drop streaks of nodes the refreshed profile no longer has, so the map
@@ -14845,6 +14856,7 @@ impl ProfileBook {
             }
             return Err(message);
         }
+        self.apply_live_selections(kernel);
         Ok(self.rules(kernel))
     }
 
@@ -16261,6 +16273,7 @@ impl ProfileBook {
             id: item.id.clone(),
             url: item.url.clone(),
             user_agent: item.user_agent.clone(),
+            previous_content: item.content.clone(),
         })
     }
 
@@ -16279,7 +16292,10 @@ impl ProfileBook {
             .override_library
             .items
             .iter()
-            .position(|item| item.id == request.id && item.url == request.url)
+            .position(|item| item.id == request.id
+                && item.source_kind == OverrideSourceKind::Remote
+                && item.url == request.url && item.user_agent == request.user_agent
+                && item.content == request.previous_content)
         else {
             return false;
         };
@@ -18521,7 +18537,7 @@ mod tests {
         assert!(runtime.pull_logs().iter().any(|line| line.message.contains("billow-invalid-test")));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     #[ignore = "requires BILLOW_TEST_KERNEL; uses isolated loopback streams without OS proxy/TUN changes"]
     fn real_selector_switch_reconnects_old_streams_and_keeps_other_groups() {
@@ -18582,13 +18598,21 @@ mod tests {
         let mut book = ProfileBook::open(&dir.0);
         book.set_platform(ClientPlatform::Desktop);
         let config = format!("mixed-port: {port}\nmode: rule\nproxies:\n  - {{name: old, type: direct}}\n  - {{name: new, type: direct}}\n  - {{name: other, type: direct}}\nproxy-groups:\n  - {{name: Switching, type: select, proxies: [old, new]}}\n  - {{name: Unrelated, type: select, proxies: [other]}}\nrules:\n  - DST-PORT,{first_port},Switching\n  - MATCH,Unrelated\n");
-        book.add_local("test", &config);
+        let url = "https://example.test/streams";
+        book.add_subscription(url);
+        let mut source = MapSource { items: HashMap::from([(url.to_string(),
+            Ok(FetchedSubscription { content: config.clone(), userinfo: None }))]) };
         let mut runtime = ProcessRuntime::new(&dir.0);
         runtime.home_dir = dir.0.join("home");
         runtime.set_kernel_path(Some(PathBuf::from(std::env::var_os("BILLOW_TEST_KERNEL").expect("test kernel"))));
         drop(mixed);
-        let initial = book.enable("p1", &RejectSource, &mut runtime);
+        let initial = book.enable("p1", &source, &mut runtime);
         assert!(initial.failure.is_none(), "isolated core did not start");
+        let mut proxy = MemoryProxy::default();
+        let mut tun = MemoryTun::default();
+        let mut vpn = MemoryVpn::default();
+        assert!(book.connect(&mut runtime, &mut proxy, &mut tun, &mut vpn).connected);
+        let process = runtime.process_started().unwrap();
         let mut old = tunnel(port, first_port);
         let mut other = tunnel(port, second_port);
         echo(&mut old); echo(&mut other);
@@ -18604,6 +18628,22 @@ mod tests {
         let mut new = tunnel(port, first_port); echo(&mut new);
         let connections = runtime.connections();
         assert!(connections.iter().any(|connection| connection.chains.iter().any(|name| name == "new")));
+        // A rule edit or subscription refresh must not behave
+        // like another selector switch: both established streams stay open.
+        book.save_override("p1", "+rules: ['DOMAIN,one.test,DIRECT']");
+        assert!(book.enable("p1", &RejectSource, &mut runtime).connected);
+        assert!(book.effective_config().unwrap().contains("one.test"));
+        echo(&mut new); echo(&mut other);
+        let changed = config.replace("  - MATCH", "  - DOMAIN,two.test,REJECT\n  - MATCH");
+        source.items.insert(url.into(), Ok(FetchedSubscription { content: changed, userinfo: None }));
+        assert!(book.refresh_profile("p1", &source, &mut runtime).connected);
+        assert!(book.effective_config().unwrap().contains("two.test"));
+        echo(&mut new); echo(&mut other);
+        assert_eq!(runtime.process_started(), Some(process));
+        assert_eq!(runtime.node_catalog().now["Switching"], "new");
+        assert_eq!(proxy.http.unwrap().port, port);
+        echo(&mut new); echo(&mut other);
+        echo(&mut tunnel(port, first_port));
         drop((old, other, new));
         runtime.stop();
         drop(guard);
@@ -19899,6 +19939,13 @@ proxy-groups:
         assert_eq!(yaml_mode(&kernel.last).as_deref(), Some("global"));
         book.refresh_profile("p1", &source, &mut kernel);
         assert_eq!(yaml_mode(&kernel.last).as_deref(), Some("global"));
+        assert!(!kernel.last.contains("MATCH,DIRECT"));
+        book.save_override("p1", "+rules: ['DOMAIN,test.example,REJECT']");
+        let applied = book.enable("p1", &RejectSource, &mut kernel);
+        assert_eq!(applied.mode.as_deref(), Some("global"));
+        assert!(kernel.last.contains("test.example"));
+        assert!(!kernel.last.contains("MATCH,DIRECT"));
+        assert_eq!(book.effective_config().unwrap(), kernel.last);
         let mut settings = book.settings.clone();
         settings.log_level = Some("debug".to_string());
         let next = book.save_settings(settings, &mut kernel, &mut proxy, &mut tun, &mut vpn);
@@ -24459,7 +24506,7 @@ proxy-groups:
             "re-enabling restores every occurrence"
         );
 
-        // Activating a config starts from a clean runtime rule set.
+        // Applying edits to the current profile keeps the same rule toggles.
         book.set_rule_disabled(
             RuleToggle {
                 key: disabled_key.clone(),
@@ -24469,9 +24516,13 @@ proxy-groups:
         )
         .unwrap();
         book.enable("p1", &RejectSource, &mut kernel);
+        assert_eq!(book.rules(&mut kernel).disabled, [disabled_key.clone()]);
+        book.add_local("other.yaml", &config(7891));
+        book.enable("p2", &RejectSource, &mut kernel);
         assert!(book.rules(&mut kernel).disabled.is_empty());
 
         // The set lives only in memory, so reopening the app starts with no disabled rules.
+        book.enable("p1", &RejectSource, &mut kernel);
         book.set_rule_disabled(
             RuleToggle {
                 key: disabled_key.clone(),
@@ -25703,6 +25754,8 @@ proxy-groups:
             let launches = kernel.launches;
             let establishes = vpn.establish_calls;
 
+            let unchanged = book.refresh_profile("p1", &source, &mut kernel);
+            assert!(unchanged.connected && kernel.reloaded.is_empty());
             source.items.insert(source_url.into(), subscription(new_url, "mrs"));
             let refreshed = book.refresh_profile("p1", &source, &mut kernel);
             assert!(refreshed.connected && refreshed.vpn && vpn.open);
@@ -29373,6 +29426,7 @@ rules:
         assert!(!book.has_offline_probe_catalog());
         let confirmed = book.current_node_test_inputs();
         cache_test_catalog(&mut book, Arc::default());
+        let request = book.prepare_override_refresh("remote").unwrap();
         book.finish_override_refresh(&request, Ok(script.replace("7891", "7892")), &mut stopped);
         assert!(book.override_library.items[0].needs_script_confirmation());
         assert!(confirmed != book.current_node_test_inputs());
@@ -29538,6 +29592,7 @@ rules:
         ));
         book.sync_runtime_view(&mut stopped, false);
         book.retain_offline_probe_catalog(&plan);
+        let request = book.prepare_override_refresh("remote").unwrap();
         book.finish_override_refresh(&request, Ok("mixed-port: 7894".into()), &mut stopped);
         assert_eq!(book.override_library.items[0].content, "mixed-port: 7894");
         assert!(book.has_offline_probe_catalog());
@@ -29555,6 +29610,7 @@ rules:
         );
         book.override_library.items[0].enabled = false;
         book.override_library.items[0].global = true;
+        let request = book.prepare_override_refresh("remote").unwrap();
         book.finish_override_refresh(&request, Ok("mixed-port: 7896".into()), &mut stopped);
         let main = book
             .snapshot()
@@ -29566,6 +29622,7 @@ rules:
         assert_eq!(main.nodes[0].delay_ms, Some(33));
         assert!(book.active_id.is_none());
         book.override_library.items[0].enabled = true;
+        let request = book.prepare_override_refresh("remote").unwrap();
         book.finish_override_refresh(&request, Ok("mixed-port: 7897".into()), &mut stopped);
         assert!(
             !book.has_offline_probe_catalog(),
@@ -29641,6 +29698,7 @@ rules:
         assert!(!book.finish_node_test(&plan, Ok(vec![]), &mut probe, None));
         book.retain_offline_probe_catalog(&plan);
         assert!(!book.has_offline_probe_catalog());
+        let request = book.prepare_override_refresh("leaf-only").unwrap();
         book.finish_override_refresh(&request, Ok("mixed-port: 7893".into()), &mut stopped);
         book.retain_offline_probe_catalog(&plan);
         assert!(book.has_offline_probe_catalog());
@@ -31225,6 +31283,7 @@ rules:
 
         // First valid YAML fetch succeeds while disconnected.
         let ok_yaml = "mixed-port: 7894\n";
+        let stale = book.prepare_override_refresh(&ov_id).unwrap();
         let after_ok = book
             .refresh_override_item(
                 &ov_id,
@@ -31237,6 +31296,8 @@ rules:
         let good_success_ms = after_ok.override_library[0].last_success_ms;
         assert!(good_success_ms.is_some());
         assert_eq!(after_ok.override_library[0].content, ok_yaml);
+        assert!(!book.finish_override_refresh(&stale, Ok("mixed-port: 7895\n".into()), &mut kernel));
+        assert_eq!(book.snapshot().override_library[0].content, ok_yaml);
 
         // Finding 2: HTML error page or broken YAML while disconnected must preserve cached content & timestamps.
         for bad_body in ["<html><body>502 Bad Gateway</body></html>", "dns:\n  enable: [\n", "- bare-list\n", "   "] {
