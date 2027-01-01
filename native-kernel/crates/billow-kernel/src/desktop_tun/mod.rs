@@ -203,7 +203,8 @@ impl DesktopTun {
         }
         let device = device::create(tun)?;
         let mut extra_excludes = options.extra_route_excludes.clone();
-        if options.auto_exclude_vpns && tun.auto_route {
+        let auto_exclude_vpns = tun.auto_exclude_vpn.unwrap_or(options.auto_exclude_vpns);
+        if auto_exclude_vpns && tun.auto_route {
             extra_excludes.extend(detect_active_vpn_exclusions(platform, device.name()));
         }
         let routes = route_plan::plan_with_extra_excludes(

@@ -10895,6 +10895,14 @@ pub fn apply_settings_for_platform_with_context(
         tun.insert(key("auto-route"), Value::Bool(tun_settings.auto_route));
         tun.insert(key("auto-detect-interface"), Value::Bool(tun_settings.auto_detect_interface));
         tun.insert(key("strict-route"), Value::Bool(tun_settings.strict_route));
+        if ctx.engine == Engine::Rust {
+            tun.insert(
+                key("auto-exclude-vpn"),
+                Value::Bool(tun_settings.auto_exclude_vpn),
+            );
+        } else {
+            tun.remove(key("auto-exclude-vpn"));
+        }
         let mut dns_hijack = tun_settings.dns_hijack.clone();
         if settings.dns.intercept_dot_doq_853 && ctx.engine == Engine::Rust {
             for entry in ["any:853", "tcp://any:853"] {
@@ -33847,6 +33855,7 @@ rules:
         settings.dns.fail_closed = true;
         settings.dns.block_ipv6 = true;
         settings.dns.intercept_dot_doq_853 = true;
+        settings.tun.auto_exclude_vpn = true;
         settings.tun.vpn_exclude_cidrs = vec!["10.8.0.0/16".into()];
         settings.app_routing.rules.push(app_rules::AppRule {
             id: "node-ai".into(),
@@ -33902,6 +33911,7 @@ rules:
         assert_eq!(rust_doc["dns"]["ipv6"].as_bool(), Some(false));
         assert_eq!(rust_doc["dns"]["sync-nrpt"].as_bool(), Some(true));
         assert_eq!(rust_doc["dns"]["fail-closed"].as_bool(), Some(true));
+        assert_eq!(rust_doc["tun"]["auto-exclude-vpn"].as_bool(), Some(true));
         let hijack: Vec<&str> = rust_doc["tun"]["dns-hijack"]
             .as_sequence()
             .unwrap()
@@ -33942,6 +33952,7 @@ rules:
         .unwrap();
         let mihomo_doc: Value = serde_yaml::from_str(&mihomo_yaml).unwrap();
         assert!(mihomo_doc.get("x-billow-app-rules").is_none());
+        assert!(mihomo_doc["tun"].get("auto-exclude-vpn").is_none());
         assert!(mihomo_doc["dns"].get("sync-nrpt").is_none());
         assert_eq!(mihomo_doc["allow-lan"].as_bool(), Some(true));
         let m_listeners = mihomo_doc["listeners"].as_sequence().unwrap();

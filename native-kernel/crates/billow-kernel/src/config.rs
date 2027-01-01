@@ -1089,6 +1089,9 @@ pub struct TunConfig {
     /// Billow extension `kill-switch-allow-lan`: keep private, link-local and
     /// multicast destinations reachable while the kill switch blocks.
     pub kill_switch_allow_lan: bool,
+    /// Billow extension `auto-exclude-vpn`: override [`DesktopTunOptions::auto_exclude_vpns`]
+    /// when explicitly configured in profile YAML.
+    pub auto_exclude_vpn: Option<bool>,
 }
 
 /// Pinned `tun.dns-mode`.
@@ -1144,6 +1147,7 @@ impl Default for TunConfig {
             inet6_route_exclude_address: Vec::new(),
             kill_switch: false,
             kill_switch_allow_lan: false,
+            auto_exclude_vpn: None,
         }
     }
 }
@@ -1734,6 +1738,7 @@ fn apply_tun_fields(
             "strict-route" => tun.strict_route = parse_bool(item, path, &label)?,
             "kill-switch" => tun.kill_switch = parse_bool(item, path, &label)?,
             "kill-switch-allow-lan" => tun.kill_switch_allow_lan = parse_bool(item, path, &label)?,
+            "auto-exclude-vpn" => tun.auto_exclude_vpn = Some(parse_bool(item, path, &label)?),
             "dns-mode" => {
                 let mode = parse_string(item, path, &label)?.to_ascii_lowercase();
                 tun.dns_mode = match mode.as_str() {
@@ -1801,7 +1806,7 @@ fn apply_tun_fields(
             }
             other => {
                 return Err(ConfigError::Unsupported(format!(
-                    "{path}: tun.{other} is not implemented (accepted keys: enable, device, stack, mtu, auto-route, auto-detect-interface, strict-route, kill-switch, kill-switch-allow-lan, dns-hijack, dns-mode, inet6-address, iproute2-table-index, iproute2-rule-index, route-address, route-exclude-address, inet4-route-address, inet6-route-address, inet4-route-exclude-address, inet6-route-exclude-address)"
+                    "{path}: tun.{other} is not implemented (accepted keys: enable, device, stack, mtu, auto-route, auto-detect-interface, strict-route, kill-switch, kill-switch-allow-lan, auto-exclude-vpn, dns-hijack, dns-mode, inet6-address, iproute2-table-index, iproute2-rule-index, route-address, route-exclude-address, inet4-route-address, inet6-route-address, inet4-route-exclude-address, inet6-route-exclude-address)"
                 )))
             }
         }
@@ -4720,5 +4725,25 @@ mod kill_switch_tests {
         fields.insert("kill-switch".into(), serde_json::Value::Bool(true));
         let patched = patch_tun(&current, fields, &mut Vec::new()).unwrap();
         assert!(patched.kill_switch && !patched.kill_switch_allow_lan);
+    }
+
+    #[test]
+    fn tun_auto_exclude_vpn_parses_optional_override() {
+        let default_loaded = load_profile_config("mixed-port: 1\ntun: {enable: true}\n", "t.yaml").unwrap();
+        assert_eq!(default_loaded.config.tun.auto_exclude_vpn, None);
+
+        let enabled = load_profile_config(
+            "mixed-port: 1\ntun: {enable: true, auto-exclude-vpn: true}\n",
+            "t.yaml",
+        )
+        .unwrap();
+        assert_eq!(enabled.config.tun.auto_exclude_vpn, Some(true));
+
+        let disabled = load_profile_config(
+            "mixed-port: 1\ntun: {enable: true, auto-exclude-vpn: false}\n",
+            "t.yaml",
+        )
+        .unwrap();
+        assert_eq!(disabled.config.tun.auto_exclude_vpn, Some(false));
     }
 }

@@ -157,12 +157,10 @@ impl CliShimEntry {
             return Err(format!("命令托管名称「{name}」仅支持字母、数字及 - _ ."));
         }
         let lower = name.to_ascii_lowercase();
-        let stem = lower
-            .strip_suffix(".exe")
-            .or_else(|| lower.strip_suffix(".cmd"))
-            .or_else(|| lower.strip_suffix(".bat"))
-            .or_else(|| lower.strip_suffix(".com"))
-            .unwrap_or(&lower);
+        let stem = canonical_shim_key(name);
+        if stem.is_empty() {
+            return Err(format!("命令托管名称「{name}」缺少有效命令名"));
+        }
         if RESERVED_SHIM_NAMES.iter().any(|r| *r == lower || *r == stem) {
             return Err(format!("「{name}」为系统或 Billow 保留命令，禁止托管"));
         }
@@ -181,6 +179,19 @@ impl CliShimEntry {
         }
         Ok(())
     }
+}
+
+/// Canonical deduplication key matching `billow-cli`: trims whitespace, strips a single
+/// trailing Windows executable extension (`.exe`/`.com`/`.cmd`/`.bat`), and lowercases.
+pub fn canonical_shim_key(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .or_else(|| lower.strip_suffix(".bat"))
+        .or_else(|| lower.strip_suffix(".com"))
+        .unwrap_or(&lower);
+    stem.to_string()
 }
 
 /// Persisted CLI shim configuration (`cli-shims.json`).
@@ -213,7 +224,7 @@ impl CliShimsConfig {
             .into_iter()
             .map(CliShimEntry::normalized)
             .filter(|entry| {
-                let key = entry.name.to_ascii_lowercase();
+                let key = canonical_shim_key(&entry.name);
                 !key.is_empty() && seen.insert(key)
             })
             .take(MAX_CLI_SHIMS)
@@ -228,7 +239,7 @@ impl CliShimsConfig {
         let mut seen = BTreeSet::new();
         for entry in &self.shims {
             entry.validate()?;
-            let key = entry.name.to_ascii_lowercase();
+            let key = canonical_shim_key(&entry.name);
             if !seen.insert(key) {
                 return Err(format!("存在重复的命令托管名称「{}」", entry.name));
             }
@@ -1320,5 +1331,31 @@ mod tests {
         // Once released, a fresh server can cleanly bind again.
         let mut rebound = start_server(endpoint, handler).unwrap();
         rebound.stop();
+    }
+
+    #[test]
+    fn cli_shims_reject_bare_exec_ext_and_stem_collision() {
+        let bare = CliShimEntry {
+            name: ".exe".into(),
+            ..CliShimEntry::default()
+        };
+        assert!(bare.validate().is_err());
+
+        let cfg = CliShimsConfig {
+            version: 1,
+            path_enabled: false,
+            shims: vec![
+                CliShimEntry {
+                    name: "claude".into(),
+                    ..CliShimEntry::default()
+                },
+                CliShimEntry {
+                    name: "claude.exe".into(),
+                    ..CliShimEntry::default()
+                },
+            ],
+        };
+        assert!(cfg.validate().is_err());
+        assert_eq!(cfg.normalized().shims.len(), 1);
     }
 }
