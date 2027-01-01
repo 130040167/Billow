@@ -173,6 +173,36 @@ pub enum ExitGuardScope {
 }
 
 impl ExitGuardScope {
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::Group { group } => Self::Group {
+                group: group.trim().to_string(),
+            },
+            Self::AppRule {
+                rule_id,
+                group,
+                inbound_name,
+            } => Self::AppRule {
+                rule_id: rule_id.trim().to_string(),
+                group: group
+                    .map(|g| g.trim().to_string())
+                    .filter(|g| !g.is_empty()),
+                inbound_name: inbound_name
+                    .map(|i| i.trim().to_string())
+                    .filter(|i| !i.is_empty()),
+            },
+            Self::Inbound {
+                inbound_name,
+                group,
+            } => Self::Inbound {
+                inbound_name: inbound_name.trim().to_string(),
+                group: group
+                    .map(|g| g.trim().to_string())
+                    .filter(|g| !g.is_empty()),
+            },
+        }
+    }
+
     pub fn group_name(&self) -> Option<&str> {
         match self {
             Self::Group { group } => non_empty(Some(group.as_str())),
@@ -329,6 +359,7 @@ impl ExitGuardRule {
     pub fn normalized(mut self) -> Self {
         self.id = self.id.trim().to_string();
         self.name = self.name.trim().to_string();
+        self.scope = self.scope.normalized();
         self.allowed_countries = normalize_country_list(&self.allowed_countries);
         let mut seen_ai = BTreeSet::new();
         self.required_ai_services.retain(|s| seen_ai.insert(*s));
@@ -993,23 +1024,32 @@ impl ExitGuardBackend for ControllerExitGuardBackend<'_> {
         cancel: &AtomicBool,
     ) -> Result<ExitObservation, String> {
         let service_ids: Vec<String> = ai_services.iter().map(|s| s.as_str().to_string()).collect();
-        let probe_res = match (node.filter(|n| !n.trim().is_empty()), self.probe_slots.is_empty()) {
-            (Some(target_node), false) => probe::probe_node_exit_and_services_with_pool(
-                self.probe_pool,
-                &self.endpoint,
-                &self.probe_slots,
-                target_node,
-                &service_ids,
-                need_ip_details,
-                cancel,
-                self.exit_timeout,
-                self.service_timeouts,
-            )?,
-            (_, _) => {
+        let target_node = node.map(str::trim).filter(|n| !n.is_empty());
+        let probe_res = match target_node {
+            Some(target_node) => {
+                // Never fall back to `fallback_mixed_port` when a concrete node was
+                // requested: probing the default mixed port would attribute an
+                // unrelated exit to `target_node` and poison the cache/failover.
+                if self.probe_slots.is_empty() {
+                    return Err("no_probe_slots".to_string());
+                }
+                probe::probe_node_exit_and_services_with_pool(
+                    self.probe_pool,
+                    &self.endpoint,
+                    &self.probe_slots,
+                    target_node,
+                    &service_ids,
+                    need_ip_details,
+                    cancel,
+                    self.exit_timeout,
+                    self.service_timeouts,
+                )?
+            }
+            None => {
                 let port = self
                     .fallback_mixed_port
                     .filter(|p| *p > 0)
-                    .ok_or_else(|| "no_probe_slots".to_string())?;
+                    .ok_or_else(|| "no_fallback_mixed_port".to_string())?;
                 probe::probe_exit_and_services_via_proxy(
                     &format!("http://127.0.0.1:{port}"),
                     &service_ids,
@@ -1021,7 +1061,7 @@ impl ExitGuardBackend for ControllerExitGuardBackend<'_> {
             }
         };
         Ok(ExitObservation::from_probe(
-            node.map(str::to_string),
+            target_node.map(str::to_string),
             probe_res,
             now_ms,
         ))
@@ -1055,6 +1095,23 @@ impl ExitGuardBackend for ControllerExitGuardBackend<'_> {
             .ok()
             .and_then(|cat| cat.members.get(group).cloned())
             .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FailoverCandidate {
+    /// Candidate is directly selectable on the guarded strategy group.
+    DirectMember { node: String },
+    /// Candidate belongs to a nested `fallback_group` that is itself a direct
+    /// selectable member of the guarded strategy group.
+    NestedGroupMember { via_group: String, node: String },
+}
+
+impl FailoverCandidate {
+    fn probe_node(&self) -> &str {
+        match self {
+            Self::DirectMember { node } | Self::NestedGroupMember { node, .. } => node.as_str(),
+        }
     }
 }
 
@@ -1101,8 +1158,8 @@ impl ExitGuardEngine {
     }
 
     /// Replaces the active configuration. Any circuit breakers owned by rules
-    /// that were removed or disabled (or when global `enabled` becomes `false`)
-    /// are automatically cleared on `backend`.
+    /// that were removed, disabled, had their scope changed, or when global
+    /// `enabled` becomes `false` are automatically cleared on `backend`.
     pub fn update_config(
         &mut self,
         next: ExitGuardConfig,
@@ -1117,22 +1174,54 @@ impl ExitGuardEngine {
             .map(|r| (r.id.clone(), r))
             .collect();
 
-        if let Some(backend) = backend {
-            for (rule_id, old_rule) in &old_rules {
-                let keep_active = next.enabled
-                    && next
-                        .rules
-                        .iter()
-                        .any(|r| r.id == *rule_id && r.enabled);
-                if !keep_active
-                    && self
-                        .states
-                        .get(rule_id)
-                        .is_some_and(|st| st.circuit_broken)
-                {
-                    let _ = backend.clear_circuit_breaker(&old_rule.scope.breaker_id(rule_id));
+        let mut scope_changed_ids: BTreeSet<String> = BTreeSet::new();
+        for (rule_id, old_rule) in &old_rules {
+            let next_rule = next.rules.iter().find(|r| r.id == *rule_id);
+            let old_breaker_id = old_rule.scope.breaker_id(rule_id);
+            let scope_changed = next_rule.is_some_and(|r| {
+                r.scope != old_rule.scope || r.scope.breaker_id(rule_id) != old_breaker_id
+            });
+            if scope_changed {
+                scope_changed_ids.insert(rule_id.clone());
+            }
+
+            let keep_same_breaker = next.enabled
+                && next_rule.is_some_and(|r| {
+                    r.enabled
+                        && r.scope == old_rule.scope
+                        && r.scope.breaker_id(rule_id) == old_breaker_id
+                });
+            if !keep_same_breaker
+                && self
+                    .states
+                    .get(rule_id)
+                    .is_some_and(|st| st.circuit_broken)
+            {
+                if let Some(backend) = backend {
+                    let still_broken_by_other = next.enabled
+                        && next.rules.iter().any(|other| {
+                            other.id != *rule_id
+                                && other.enabled
+                                && old_rules
+                                    .get(&other.id)
+                                    .is_some_and(|prev| prev.scope == other.scope)
+                                && other.scope.breaker_id(&other.id) == old_breaker_id
+                                && self
+                                    .states
+                                    .get(&other.id)
+                                    .is_some_and(|st| st.circuit_broken)
+                        });
+                    if !still_broken_by_other {
+                        let _ = backend.clear_circuit_breaker(&old_breaker_id);
+                    }
                 }
             }
+        }
+
+        // Reset runtime state for rules whose target scope changed so stale
+        // circuit_broken / node / violations / backoff do not carry over.
+        for rule_id in &scope_changed_ids {
+            self.states.remove(rule_id);
         }
 
         self.config = next;
@@ -1425,17 +1514,55 @@ impl ExitGuardEngine {
                     .and_then(|g| backend.resolve_group_now(g))
             });
 
-        let observation = self.probe_with_cache(
-            target_node.as_deref(),
-            &rule.required_ai_services,
-            rule.needs_ip_details(),
-            backend,
-            now_ms,
-            bypass_cache,
-            cancel,
-        )?;
+        let (observation, probe_error) =
+            if rule.scope.group_name().is_some() && target_node.is_none() {
+                let err = format!(
+                    "group_node_unresolved:{}",
+                    rule.scope.group_name().unwrap_or_default()
+                );
+                (
+                    ExitObservation {
+                        exit_ip_error: Some(err.clone()),
+                        observed_at_ms: now_ms,
+                        ..Default::default()
+                    },
+                    Some(err),
+                )
+            } else {
+                match self.probe_with_cache(
+                    target_node.as_deref(),
+                    &rule.required_ai_services,
+                    rule.needs_ip_details(),
+                    backend,
+                    now_ms,
+                    bypass_cache,
+                    cancel,
+                ) {
+                    Ok(obs) => (obs, None),
+                    Err(err) if err == probe::REASON_CANCELLED => return Err(err),
+                    Err(err) => (
+                        ExitObservation {
+                            node: target_node.clone(),
+                            exit_ip_error: Some(err.clone()),
+                            observed_at_ms: now_ms,
+                            ..Default::default()
+                        },
+                        Some(err),
+                    ),
+                }
+            };
         let from_cache = observation.from_cache;
-        let eval = evaluate_policy(&rule, &observation, false);
+        let eval = if let Some(err) = probe_error.as_ref() {
+            PolicyEvaluation {
+                passed: false,
+                probe_transport_failed: true,
+                violations: vec![ExitViolation::ProbeFailed {
+                    detail: err.clone(),
+                }],
+            }
+        } else {
+            evaluate_policy(&rule, &observation, false)
+        };
 
         let interval_ms = rule.effective_interval_secs(&self.config).saturating_mul(1000);
         let prev_phase = self
@@ -1547,7 +1674,11 @@ impl ExitGuardEngine {
         let mut final_observation = observation;
         let mut final_violations = eval.violations.clone();
         let event_kind;
-        let mut last_error: Option<String> = None;
+        let mut last_error: Option<String> = probe_error
+            .clone()
+            .or_else(|| final_observation.exit_ip_error.clone());
+        let mut final_consecutive_failures = consecutive_failures;
+        let mut final_backoff_until_ms = backoff_until_ms;
 
         match rule.action {
             ExitGuardAction::AlertOnly => {
@@ -1569,7 +1700,10 @@ impl ExitGuardEngine {
                     Err(err) => {
                         circuit_broken = false;
                         circuit_break_degraded = true;
-                        last_error = Some(err);
+                        last_error = Some(match last_error {
+                            Some(prev) if prev != err => format!("{prev}; {err}"),
+                            _ => err,
+                        });
                     }
                 }
                 final_phase = if circuit_broken {
@@ -1580,14 +1714,19 @@ impl ExitGuardEngine {
                 event_kind = ExitGuardEventKind::CircuitBroken;
             }
             ExitGuardAction::AutoFailover => {
-                let failover = self.attempt_failover(
-                    &rule,
-                    target_node.as_deref(),
-                    backend,
-                    now_ms,
-                    cancel,
-                );
+                let failover = if probe_error.as_deref() == Some("no_probe_slots") {
+                    Ok(None)
+                } else {
+                    self.attempt_failover(
+                        &rule,
+                        target_node.as_deref(),
+                        backend,
+                        now_ms,
+                        cancel,
+                    )
+                };
                 match failover {
+                    Err(err) if err == probe::REASON_CANCELLED => return Err(err),
                     Ok(Some((candidate, candidate_obs))) => {
                         if prev_broken {
                             let _ = backend.clear_circuit_breaker(&rule.scope.breaker_id(&rule.id));
@@ -1610,12 +1749,18 @@ impl ExitGuardEngine {
                         }
                         final_observation = candidate_obs;
                         final_violations.clear();
+                        last_error = None;
+                        final_consecutive_failures = 0;
+                        final_backoff_until_ms = None;
                         final_phase = RuleGuardPhase::FailoverSwitched;
                         event_kind = ExitGuardEventKind::FailoverSwitched;
                     }
                     Ok(None) | Err(_) => {
                         if let Err(err) = failover {
-                            last_error = Some(err);
+                            last_error = Some(match last_error {
+                                Some(prev) if prev != err => format!("{prev}; {err}"),
+                                _ => err,
+                            });
                         }
                         if rule.circuit_break_on_failover_exhausted {
                             let reason = format!(
@@ -1631,7 +1776,10 @@ impl ExitGuardEngine {
                                 Err(err) => {
                                     circuit_broken = false;
                                     circuit_break_degraded = true;
-                                    last_error = Some(err);
+                                    last_error = Some(match last_error {
+                                        Some(prev) if prev != err => format!("{prev}; {err}"),
+                                        _ => err,
+                                    });
                                 }
                             }
                             final_phase = if circuit_broken {
@@ -1692,8 +1840,8 @@ impl ExitGuardEngine {
         st.last_violations = final_violations.clone();
         st.last_checked_at_ms = Some(now_ms);
         st.next_due_at_ms = now_ms.saturating_add(interval_ms);
-        st.consecutive_failures = consecutive_failures;
-        st.backoff_until_ms = backoff_until_ms;
+        st.consecutive_failures = final_consecutive_failures;
+        st.backoff_until_ms = final_backoff_until_ms;
         st.last_error = last_error;
 
         let ev = self.make_event(
@@ -1735,49 +1883,137 @@ impl ExitGuardEngine {
         let Some(group) = rule.scope.group_name() else {
             return Ok(None);
         };
-        let mut candidates = Vec::new();
-        let mut seen = BTreeSet::new();
+        let group_members = backend.resolve_group_members(group);
+        let group_member_set: BTreeSet<&str> = group_members.iter().map(String::as_str).collect();
+        let has_member_catalog = !group_member_set.is_empty();
+
+        let fb_group = rule.fallback_group.as_deref();
+        let fb_is_direct_member = fb_group
+            .is_some_and(|fb| has_member_catalog && group_member_set.contains(fb));
+        let fb_members: Vec<String> = fb_group
+            .map(|fb| backend.resolve_group_members(fb))
+            .unwrap_or_default();
+        let fb_member_set: BTreeSet<&str> = fb_members.iter().map(String::as_str).collect();
+        let fb_current = fb_group
+            .filter(|fb| current_node == Some(*fb))
+            .and_then(|fb| backend.resolve_group_now(fb));
+
+        let mut candidates: Vec<FailoverCandidate> = Vec::new();
+        let mut seen_probe_targets: BTreeSet<String> = BTreeSet::new();
         if let Some(cur) = current_node {
-            seen.insert(cur.to_string());
+            seen_probe_targets.insert(cur.to_string());
         }
+        if let Some(cur_fb) = fb_current.as_deref() {
+            seen_probe_targets.insert(cur_fb.to_string());
+        }
+
         for node in &rule.fallback_nodes {
-            if !node.is_empty() && seen.insert(node.clone()) {
-                candidates.push(node.clone());
+            if node.is_empty()
+                || node.eq_ignore_ascii_case("DIRECT")
+                || node.eq_ignore_ascii_case("REJECT")
+            {
+                continue;
             }
-        }
-        if let Some(fb_group) = rule.fallback_group.as_deref() {
-            for member in backend.resolve_group_members(fb_group) {
-                if !member.is_empty()
-                    && !member.eq_ignore_ascii_case("DIRECT")
-                    && !member.eq_ignore_ascii_case("REJECT")
-                    && seen.insert(member.clone())
-                {
-                    candidates.push(member);
+            if !has_member_catalog || group_member_set.contains(node.as_str()) {
+                if seen_probe_targets.insert(node.clone()) {
+                    candidates.push(FailoverCandidate::DirectMember { node: node.clone() });
+                }
+            } else if fb_is_direct_member && fb_member_set.contains(node.as_str()) {
+                if let Some(via_group) = fb_group {
+                    if seen_probe_targets.insert(node.clone()) {
+                        candidates.push(FailoverCandidate::NestedGroupMember {
+                            via_group: via_group.to_string(),
+                            node: node.clone(),
+                        });
+                    }
                 }
             }
         }
 
+        if let Some(via_group) = fb_group {
+            for member in fb_members {
+                if member.is_empty()
+                    || member.eq_ignore_ascii_case("DIRECT")
+                    || member.eq_ignore_ascii_case("REJECT")
+                {
+                    continue;
+                }
+                if !has_member_catalog || group_member_set.contains(member.as_str()) {
+                    if seen_probe_targets.insert(member.clone()) {
+                        candidates.push(FailoverCandidate::DirectMember { node: member });
+                    }
+                } else if fb_is_direct_member {
+                    if seen_probe_targets.insert(member.clone()) {
+                        candidates.push(FailoverCandidate::NestedGroupMember {
+                            via_group: via_group.to_string(),
+                            node: member,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut last_select_err: Option<String> = None;
         for candidate in candidates.into_iter().take(MAX_FAILOVER_CANDIDATES) {
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(probe::REASON_CANCELLED.to_string());
             }
-            let Ok(obs) = self.probe_with_cache(
-                Some(&candidate),
+            let probe_node = candidate.probe_node();
+            let obs = match self.probe_with_cache(
+                Some(probe_node),
                 &rule.required_ai_services,
                 rule.needs_ip_details(),
                 backend,
                 now_ms,
                 false,
                 cancel,
-            ) else {
-                continue;
+            ) {
+                Ok(obs) => obs,
+                Err(err) if err == probe::REASON_CANCELLED => return Err(err),
+                Err(_) => continue,
             };
             let eval = evaluate_policy(rule, &obs, true);
-            if eval.passed {
-                backend.select_group_node(group, &candidate)?;
-                let _ = backend.close_stale_group_connections(group, &candidate);
-                return Ok(Some((candidate, obs)));
+            if !eval.passed {
+                continue;
             }
+            match &candidate {
+                FailoverCandidate::DirectMember { node } => {
+                    if let Err(err) = backend.select_group_node(group, node) {
+                        last_select_err = Some(err);
+                        continue;
+                    }
+                    let _ = backend.close_stale_group_connections(group, node);
+                    return Ok(Some((node.clone(), obs)));
+                }
+                FailoverCandidate::NestedGroupMember { via_group, node } => {
+                    let prev_sub = backend.resolve_group_now(via_group);
+                    let mut changed_sub = false;
+                    if prev_sub.as_deref() != Some(node.as_str()) {
+                        match backend.select_group_node(via_group, node) {
+                            Ok(()) => changed_sub = true,
+                            Err(err) => {
+                                last_select_err = Some(err);
+                                continue;
+                            }
+                        }
+                    }
+                    if let Err(err) = backend.select_group_node(group, via_group) {
+                        if changed_sub {
+                            if let Some(prev) = prev_sub.as_deref() {
+                                let _ = backend.select_group_node(via_group, prev);
+                            }
+                        }
+                        last_select_err = Some(err);
+                        continue;
+                    }
+                    let _ = backend.close_stale_group_connections(via_group, node);
+                    let _ = backend.close_stale_group_connections(group, via_group);
+                    return Ok(Some((node.clone(), obs)));
+                }
+            }
+        }
+        if let Some(err) = last_select_err {
+            return Err(err);
         }
         Ok(None)
     }
@@ -2287,6 +2523,7 @@ mod tests {
         probe_calls: Mutex<Vec<String>>,
         selected: Mutex<BTreeMap<String, String>>,
         members: Mutex<BTreeMap<String, Vec<String>>>,
+        fail_select_for: Mutex<BTreeSet<(String, String)>>,
         tripped_breakers: Mutex<Vec<CircuitBreakRequest>>,
         cleared_breakers: Mutex<Vec<String>>,
         closed_groups: Mutex<Vec<(String, String)>>,
@@ -2300,11 +2537,19 @@ mod tests {
                 probe_calls: Mutex::new(Vec::new()),
                 selected: Mutex::new(BTreeMap::new()),
                 members: Mutex::new(BTreeMap::new()),
+                fail_select_for: Mutex::new(BTreeSet::new()),
                 tripped_breakers: Mutex::new(Vec::new()),
                 cleared_breakers: Mutex::new(Vec::new()),
                 closed_groups: Mutex::new(Vec::new()),
                 circuit_break_supported: true,
             }
+        }
+
+        fn fail_select(&self, group: &str, node: &str) {
+            self.fail_select_for
+                .lock()
+                .unwrap()
+                .insert((group.to_string(), node.to_string()));
         }
 
         fn push_probe(&self, node: &str, res: Result<ExitObservation, String>) {
@@ -2358,6 +2603,24 @@ mod tests {
         }
 
         fn select_group_node(&self, group: &str, node: &str) -> Result<(), String> {
+            if self
+                .fail_select_for
+                .lock()
+                .unwrap()
+                .contains(&(group.to_string(), node.to_string()))
+            {
+                return Err(format!("Selector update error: rejected {node} on {group}"));
+            }
+            let members = self.members.lock().unwrap();
+            let Some(list) = members.get(group) else {
+                return Err(format!("unknown_group:{group}"));
+            };
+            if !list.iter().any(|m| m == node) {
+                return Err(format!(
+                    "Selector update error: proxy not exist ({node} not in {group})"
+                ));
+            }
+            drop(members);
             self.selected
                 .lock()
                 .unwrap()
@@ -2946,5 +3209,353 @@ mod tests {
         engine.update_config(disabled_cfg, Some(&backend));
         assert_eq!(backend.cleared_breakers.lock().unwrap().len(), 2);
         assert!(engine.banner_alerts(75_000).is_empty());
+    }
+
+    #[test]
+    fn controller_backend_refuses_node_probe_without_probe_slots_instead_of_mixed_port() {
+        use std::io::{ErrorKind, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mixed_port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepted_clone = accepted.clone();
+        let stop_clone = stop.clone();
+
+        let srv = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        accepted_clone.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let pool = ProbeSlotPool::new();
+        let endpoint = ControllerEndpoint {
+            host: "127.0.0.1".into(),
+            port: 1,
+            secret: String::new(),
+        };
+        let mut backend =
+            ControllerExitGuardBackend::new(endpoint.clone(), &pool, Vec::new(), Some(mixed_port));
+        backend.exit_timeout = Duration::from_millis(300);
+        let cancel = AtomicBool::new(false);
+
+        // Requesting a concrete node with empty probe_slots MUST fail with no_probe_slots
+        // and MUST NOT touch fallback_mixed_port.
+        let err = backend
+            .probe_target(Some("HK-01"), &[AiServiceId::Chatgpt], false, 10_000, &cancel)
+            .unwrap_err();
+        assert_eq!(err, "no_probe_slots");
+        assert_eq!(accepted.load(Ordering::SeqCst), 0);
+
+        // Requesting default exit (node == None) without fallback_mixed_port fails cleanly.
+        let no_port_backend =
+            ControllerExitGuardBackend::new(endpoint, &pool, Vec::new(), None);
+        assert_eq!(
+            no_port_backend
+                .probe_target(None, &[], false, 10_000, &cancel)
+                .unwrap_err(),
+            "no_fallback_mixed_port"
+        );
+
+        // Requesting default exit (node == None) WITH fallback_mixed_port uses mixed_port
+        // and does not attribute a fake node name.
+        let default_obs = backend
+            .probe_target(None, &[], false, 10_000, &cancel)
+            .unwrap();
+        assert!(default_obs.node.is_none());
+        assert!(accepted.load(Ordering::SeqCst) >= 1);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn probe_backend_errors_update_backoff_last_error_and_exit_pre_check_blocking() {
+        // 1. Periodic run_due_checks: Err("no_probe_slots") must schedule backoff/next_due,
+        // record last_error, emit an event, and NOT cause a retry storm.
+        let mut periodic_rule = sample_rule("r-err", ExitGuardAction::AlertOnly);
+        periodic_rule.interval_secs = Some(30);
+        periodic_rule.drift_lock = DriftLockMode::Off;
+
+        let mut engine = ExitGuardEngine::new(ExitGuardConfig {
+            enabled: true,
+            backoff_base_secs: 30,
+            backoff_max_secs: 120,
+            rules: vec![periodic_rule],
+            ..Default::default()
+        });
+        let backend = MockBackend::new();
+        backend.set_group("AI", "HK-01", &["HK-01"]);
+        backend.push_probe("HK-01", Err("no_probe_slots".into()));
+        backend.push_probe("HK-01", Err("no_probe_slots".into()));
+        let cancel = AtomicBool::new(false);
+
+        let ev1 = engine.run_due_checks(&backend, 10_000, &cancel);
+        assert_eq!(ev1.len(), 1);
+        assert_eq!(ev1[0].kind, ExitGuardEventKind::ViolationDetected);
+        let st1 = &engine.states["r-err"];
+        assert_eq!(st1.consecutive_failures, 1);
+        assert_eq!(st1.backoff_until_ms, Some(40_000));
+        assert_eq!(st1.next_due_at_ms, 40_000);
+        assert_eq!(st1.last_error.as_deref(), Some("no_probe_slots"));
+        assert_eq!(backend.probe_count(), 1);
+
+        // Immediately calling due_rules / run_due_checks again must NOT re-probe.
+        assert!(engine.due_rules(10_001).is_empty());
+        assert!(engine.run_due_checks(&backend, 39_999, &cancel).is_empty());
+        assert_eq!(backend.probe_count(), 1);
+
+        // At 40_000ms the second error doubles backoff to 60s (100_000ms).
+        let ev2 = engine.run_due_checks(&backend, 40_000, &cancel);
+        assert_eq!(ev2.len(), 1);
+        assert_eq!(engine.states["r-err"].consecutive_failures, 2);
+        assert_eq!(engine.states["r-err"].backoff_until_ms, Some(100_000));
+        assert!(engine.due_rules(99_999).is_empty());
+        assert_eq!(backend.probe_count(), 2);
+
+        // 2. Startup / node-change with pre_check_gate must exit PreCheckBlocking and record last_error.
+        let mut pre_alert = sample_rule("r-pre-alert", ExitGuardAction::AlertOnly);
+        pre_alert.pre_check_gate = true;
+        pre_alert.drift_lock = DriftLockMode::Off;
+        let mut pre_break = sample_rule("r-pre-break", ExitGuardAction::CircuitBreak);
+        pre_break.pre_check_gate = true;
+        pre_break.drift_lock = DriftLockMode::Off;
+
+        let mut engine2 = ExitGuardEngine::new(ExitGuardConfig {
+            enabled: true,
+            backoff_base_secs: 30,
+            rules: vec![pre_alert, pre_break],
+            ..Default::default()
+        });
+        let backend2 = MockBackend::new();
+        backend2.set_group("AI", "HK-01", &["HK-01"]);
+        backend2.push_probe("HK-01", Err("no_probe_slots".into()));
+        backend2.push_probe("HK-01", Err("put_selection_failed".into()));
+
+        let startup_ev = engine2.on_startup(&backend2, 50_000, &cancel);
+        assert_eq!(startup_ev.len(), 4);
+        assert_eq!(engine2.states["r-pre-alert"].phase, RuleGuardPhase::Alerting);
+        assert!(!engine2.states["r-pre-alert"].circuit_broken);
+        assert_eq!(
+            engine2.states["r-pre-alert"].last_error.as_deref(),
+            Some("no_probe_slots")
+        );
+        assert_eq!(engine2.states["r-pre-alert"].consecutive_failures, 1);
+        assert_eq!(engine2.states["r-pre-alert"].backoff_until_ms, Some(80_000));
+
+        assert_eq!(
+            engine2.states["r-pre-break"].phase,
+            RuleGuardPhase::CircuitBroken
+        );
+        assert!(engine2.states["r-pre-break"].circuit_broken);
+        assert_eq!(
+            engine2.states["r-pre-break"].last_error.as_deref(),
+            Some("put_selection_failed")
+        );
+        assert_eq!(engine2.states["r-pre-break"].consecutive_failures, 1);
+        assert_eq!(engine2.states["r-pre-break"].backoff_until_ms, Some(80_000));
+
+        // 3. Cancellation must propagate Err(REASON_CANCELLED) without advancing backoff.
+        backend2.push_probe("HK-01", Err(probe::REASON_CANCELLED.into()));
+        let cancel_err = engine2
+            .check_rule("r-pre-alert", &backend2, 90_000, true, &cancel)
+            .unwrap_err();
+        assert_eq!(cancel_err, probe::REASON_CANCELLED);
+        assert_eq!(engine2.states["r-pre-alert"].consecutive_failures, 1);
+    }
+
+    #[test]
+    fn update_config_clears_old_breaker_and_resets_state_when_rule_scope_changes() {
+        let mut rule = sample_rule("r1", ExitGuardAction::CircuitBreak);
+        rule.required_ai_services = vec![];
+        rule.drift_lock = DriftLockMode::Off;
+
+        let mut engine = ExitGuardEngine::new(ExitGuardConfig {
+            enabled: true,
+            rules: vec![rule.clone()],
+            ..Default::default()
+        });
+        let backend = MockBackend::new();
+        backend.set_group("AI", "HK-01", &["HK-01"]);
+        backend.push_probe(
+            "HK-01",
+            Ok(obs("9.9.9.9", "HK", "residential", IpRiskLevel::Low, &[])),
+        );
+        let cancel = AtomicBool::new(false);
+
+        let tripped = engine
+            .check_rule("r1", &backend, 10_000, true, &cancel)
+            .unwrap();
+        assert!(tripped.circuit_broken);
+        assert_eq!(backend.tripped_breakers.lock().unwrap()[0].id.as_deref(), Some("group:AI"));
+
+        // Edit rule r1 keeping id="r1" and enabled=true, but changing scope to Group("Coding").
+        let mut updated_cfg = engine.config().clone();
+        updated_cfg.rules[0].scope = ExitGuardScope::Group {
+            group: "Coding".into(),
+        };
+        engine.update_config(updated_cfg, Some(&backend));
+
+        assert_eq!(
+            backend.cleared_breakers.lock().unwrap().as_slice(),
+            &["group:AI".to_string()]
+        );
+        let st = &engine.states["r1"];
+        assert!(!st.circuit_broken);
+        assert_eq!(st.phase, RuleGuardPhase::Idle);
+        assert!(st.last_violations.is_empty());
+        assert!(st.active_node.is_none());
+        assert_eq!(st.next_due_at_ms, 0);
+
+        // AppRule scope field change (rule_id / inbound_name) must also clear old breaker.
+        let mut app_cfg = engine.config().clone();
+        app_cfg.rules[0].scope = ExitGuardScope::AppRule {
+            rule_id: "app-a".into(),
+            group: Some("AI".into()),
+            inbound_name: None,
+        };
+        engine.update_config(app_cfg, Some(&backend));
+        backend.push_probe(
+            "HK-01",
+            Ok(obs("9.9.9.9", "HK", "residential", IpRiskLevel::Low, &[])),
+        );
+        let tripped_app = engine
+            .check_rule("r1", &backend, 20_000, true, &cancel)
+            .unwrap();
+        assert!(tripped_app.circuit_broken);
+
+        let mut app_cfg2 = engine.config().clone();
+        app_cfg2.rules[0].scope = ExitGuardScope::AppRule {
+            rule_id: "app-b".into(),
+            group: Some("AI".into()),
+            inbound_name: Some("dev-port".into()),
+        };
+        engine.update_config(app_cfg2, Some(&backend));
+        assert_eq!(
+            backend.cleared_breakers.lock().unwrap().as_slice(),
+            &["group:AI".to_string(), "group:AI|rule:app-a".to_string()]
+        );
+        assert!(!engine.states["r1"].circuit_broken);
+    }
+
+    #[test]
+    fn auto_failover_supports_nested_fallback_group_and_skips_ineligible_or_failing_candidates() {
+        let cancel = AtomicBool::new(false);
+
+        // 1. Nested fallback_group: AI -> [HK-01, AI-Backup], AI-Backup -> [JP-01, JP-02].
+        let mut nested_rule = sample_rule("r-nested", ExitGuardAction::AutoFailover);
+        nested_rule.required_ai_services = vec![AiServiceId::Claude];
+        nested_rule.drift_lock = DriftLockMode::Off;
+        nested_rule.fallback_nodes = Vec::new();
+        nested_rule.fallback_group = Some("AI-Backup".into());
+
+        let mut engine = ExitGuardEngine::new(ExitGuardConfig {
+            enabled: true,
+            rules: vec![nested_rule],
+            ..Default::default()
+        });
+        let backend = MockBackend::new();
+        backend.set_group("AI", "HK-01", &["HK-01", "AI-Backup"]);
+        backend.set_group("AI-Backup", "JP-02", &["JP-01", "JP-02"]);
+
+        backend.push_probe(
+            "HK-01",
+            Ok(obs(
+                "1.1.1.1",
+                "HK",
+                "residential",
+                IpRiskLevel::Low,
+                &[(AiServiceId::Claude, "unavailable")],
+            )),
+        );
+        backend.push_probe(
+            "JP-01",
+            Ok(obs(
+                "2.2.2.2",
+                "JP",
+                "residential",
+                IpRiskLevel::Low,
+                &[(AiServiceId::Claude, "available")],
+            )),
+        );
+
+        let events = engine.on_node_changed("AI", "HK-01", &backend, 10_000, &cancel);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, ExitGuardEventKind::FailoverSwitched);
+        assert_eq!(events[0].switched_to.as_deref(), Some("JP-01"));
+        assert_eq!(backend.resolve_group_now("AI").as_deref(), Some("AI-Backup"));
+        assert_eq!(
+            backend.resolve_group_now("AI-Backup").as_deref(),
+            Some("JP-01")
+        );
+        let closed = backend.closed_groups.lock().unwrap();
+        assert!(closed.contains(&("AI-Backup".into(), "JP-01".into())));
+        assert!(closed.contains(&("AI".into(), "AI-Backup".into())));
+
+        // 2. Stale fallback_nodes not in AI are skipped without probing; runtime select error
+        // on one candidate continues to the next valid candidate instead of aborting.
+        let mut fallback_rule = sample_rule("r-stale", ExitGuardAction::AutoFailover);
+        fallback_rule.required_ai_services = vec![];
+        fallback_rule.drift_lock = DriftLockMode::Off;
+        fallback_rule.fallback_group = None;
+        fallback_rule.fallback_nodes = vec![
+            "Removed-Node".into(),
+            "JP-Select-Fail".into(),
+            "JP-Good".into(),
+        ];
+
+        let mut engine2 = ExitGuardEngine::new(ExitGuardConfig {
+            enabled: true,
+            rules: vec![fallback_rule],
+            ..Default::default()
+        });
+        let backend2 = MockBackend::new();
+        backend2.set_group("AI", "HK-01", &["HK-01", "JP-Select-Fail", "JP-Good"]);
+        backend2.fail_select("AI", "JP-Select-Fail");
+
+        backend2.push_probe(
+            "HK-01",
+            Ok(obs("3.3.3.3", "HK", "residential", IpRiskLevel::Low, &[])),
+        );
+        backend2.push_probe(
+            "JP-Select-Fail",
+            Ok(obs("4.4.4.4", "JP", "residential", IpRiskLevel::Low, &[])),
+        );
+        backend2.push_probe(
+            "JP-Good",
+            Ok(obs("5.5.5.5", "JP", "residential", IpRiskLevel::Low, &[])),
+        );
+
+        let outcome = engine2
+            .check_rule("r-stale", &backend2, 20_000, true, &cancel)
+            .unwrap();
+        assert!(outcome.passed);
+        assert_eq!(outcome.phase, RuleGuardPhase::FailoverSwitched);
+        assert_eq!(outcome.switched_to.as_deref(), Some("JP-Good"));
+        assert_eq!(backend2.resolve_group_now("AI").as_deref(), Some("JP-Good"));
+        // Removed-Node must never have been probed.
+        assert!(!backend2
+            .probe_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n == "Removed-Node"));
     }
 }
